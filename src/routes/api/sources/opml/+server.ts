@@ -2,6 +2,7 @@ import type { RequestHandler } from "./$types";
 import {
   ENGINE_UNAVAILABLE_MESSAGE,
   EngineError,
+  SERVICE_AUTH_MISMATCH_CODE,
   engineFetch,
   engineStatus,
 } from "#lib/server/engine.js";
@@ -13,7 +14,11 @@ export const GET: RequestHandler = async () => {
   } catch (error) {
     if (error instanceof EngineError) {
       return Response.json(
-        { detail: error.message, message: error.message },
+        {
+          detail: error.message,
+          message: error.message,
+          ...(error.code === SERVICE_AUTH_MISMATCH_CODE ? { code: error.code } : {}),
+        },
         { status: engineStatus(error), headers: { "cache-control": "private, no-store" } },
       );
     }

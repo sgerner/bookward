@@ -798,7 +798,12 @@ describe('auth form progressive validation and landmarks in Chromium AXTree', ()
 					window.__mockFormAction = async ({ submitter, formElement: submittedForm }) => {
 						window.__flush();
 						const btn = submitter ?? submittedForm.querySelector('button[type="submit"]');
-						if (btn && btn.getAttribute('aria-busy') === 'true' && btn.disabled) {
+						if (
+							btn &&
+							btn.getAttribute('aria-busy') === 'true' &&
+							!btn.disabled &&
+							btn.getAttribute('aria-disabled') === 'true'
+						) {
 							sawBusyDuringSubmit = true;
 						}
 						return {
@@ -1179,5 +1184,236 @@ describe('auth form progressive validation and landmarks in Chromium AXTree', ()
 			errorElementText: 'Use a password between 12 and 1024 characters.',
 			activeElementId: 'reset-password-user-2'
 		});
+	});
+
+	it('preserves keyboard focus across repeated Enter/Space presses on /login HTTP 429 lockouts and /admin <details> forms, and recovers pending state for retry', async () => {
+		// 1. /login ?/login: repeated keyboard activation while pending + HTTP 429 banner focus preservation + retry
+		await session.evaluate(`
+			(() => {
+				window.__setRoute('login', {
+					setup_required: false,
+					local_login_enabled: true,
+					oidc_enabled: false,
+					next: '/',
+					auto_sso: false,
+					manual_login: false,
+					error: '',
+				}, null);
+				window.__flush();
+
+				let loginAttempts = 0;
+				let resolveLogin = null;
+				window.__loginTestState = () => ({ loginAttempts });
+				window.__resolveLogin = (payload) => resolveLogin?.(payload);
+				window.__mockFormAction = () => {
+					loginAttempts += 1;
+					return new Promise((resolve) => {
+						resolveLogin = resolve;
+					});
+				};
+
+				const formEl = document.querySelector('form[action="?/login"]');
+				formEl.querySelector('input[name="username"]').value = 'reader';
+				formEl.querySelector('input[name="password"]').value = 'WrongPassword123!';
+				formEl.querySelector('button[type="submit"]').focus();
+			})()
+		`);
+
+		await session.pressKey('Enter');
+		// Repeated Enter and Space while submitting === true must be cancelled
+		await session.pressKey('Enter');
+		await session.pressKey(' ');
+
+		const loginInFlight = await session.evaluate<
+			Promise<{
+				attempts: number;
+				focusedSubmit: boolean;
+				focusVisible: boolean;
+				disabled: boolean;
+				ariaDisabled: string | null;
+				ariaBusy: string | null;
+			}>
+		>(`(async () => {
+			await new Promise((r) => setTimeout(r, 20));
+			window.__flush();
+			const btn = document.querySelector('form[action="?/login"] button[type="submit"]');
+			return {
+				attempts: window.__loginTestState().loginAttempts,
+				focusedSubmit: document.activeElement === btn,
+				focusVisible: btn.matches(':focus-visible'),
+				disabled: btn.disabled,
+				ariaDisabled: btn.getAttribute('aria-disabled'),
+				ariaBusy: btn.getAttribute('aria-busy'),
+			};
+		})()`);
+
+		expect(loginInFlight).toEqual({
+			attempts: 1,
+			focusedSubmit: true,
+			focusVisible: true,
+			disabled: false,
+			ariaDisabled: 'true',
+			ariaBusy: 'true'
+		});
+
+		const loginAfter429 = await session.evaluate<
+			Promise<{
+				focusedSubmit: boolean;
+				focusVisible: boolean;
+				ariaDisabled: string | null;
+				ariaBusy: string | null;
+				alertText: string;
+			}>
+		>(`(async () => {
+			const lockoutForm = {
+				formId: 'login',
+				error: true,
+				rateLimited: true,
+				message: 'Too many sign-in attempts. Wait 5 minutes before trying again.',
+				fieldErrors: {},
+				values: { username: 'reader' },
+			};
+			window.__resolveLogin({
+				result: { type: 'failure', status: 429, data: lockoutForm },
+				apply: async () => {
+					window.__setForm(lockoutForm);
+					window.__flush();
+				},
+			});
+			await new Promise((r) => setTimeout(r, 30));
+			window.__flush();
+			const btn = document.querySelector('form[action="?/login"] button[type="submit"]');
+			const alert = document.querySelector('form[action="?/login"] [role="alert"]');
+			return {
+				focusedSubmit: document.activeElement === btn,
+				focusVisible: btn.matches(':focus-visible'),
+				ariaDisabled: btn.getAttribute('aria-disabled'),
+				ariaBusy: btn.getAttribute('aria-busy'),
+				alertText: (alert?.textContent ?? '').trim(),
+			};
+		})()`);
+
+		expect(loginAfter429.focusedSubmit).toBe(true);
+		expect(loginAfter429.focusVisible).toBe(true);
+		expect(loginAfter429.ariaDisabled).toBe('false');
+		expect(loginAfter429.ariaBusy).toBe('false');
+		expect(loginAfter429.alertText).toContain('Too many sign-in attempts');
+
+		// Immediate keyboard Enter retry succeeds after pending state recovery
+		await session.pressKey('Enter');
+		const loginAfterRetry = await session.evaluate<Promise<number>>(`(async () => {
+			await new Promise((r) => setTimeout(r, 20));
+			window.__resolveLogin({
+				result: { type: 'redirect', status: 303, location: '/' },
+				apply: async () => {},
+			});
+			await new Promise((r) => setTimeout(r, 20));
+			return window.__loginTestState().loginAttempts;
+		})()`);
+		expect(loginAfterRetry).toBe(2);
+
+		// 2. /admin <details> ?/deleteAccount: per-form pending state in enhanceValidatedForm cancels repeated Enter and keeps <details> open on banner failure
+		await session.evaluate(`
+			(() => {
+				window.__setRoute('admin', {
+					user: { id: 'admin-1', profile_id: 'prof-admin' },
+					current_user_id: 'admin-1',
+					identityBackup: null,
+					accounts: [
+						{
+							id: 'admin-1',
+							profile_id: 'prof-admin',
+							username: 'admin',
+							display_name: 'Admin',
+							role: 'admin',
+							status: 'active',
+						},
+						{
+							id: 'user-2',
+							profile_id: 'prof-2',
+							username: 'alice',
+							display_name: 'Alice',
+							role: 'user',
+							status: 'active',
+						},
+					],
+				}, null);
+				window.__flush();
+
+				let deleteAttempts = 0;
+				let resolveDelete = null;
+				window.__deleteTestState = () => ({ deleteAttempts });
+				window.__resolveDelete = (payload) => resolveDelete?.(payload);
+				window.__mockFormAction = () => {
+					deleteAttempts += 1;
+					return new Promise((resolve) => {
+						resolveDelete = resolve;
+					});
+				};
+
+				const formEl = document.querySelector('form[action="?/deleteAccount"]');
+				const details = formEl.closest('details');
+				details.open = true;
+				formEl.querySelector('input[name="current_password"]').value = 'AdminValid123!';
+				formEl.querySelector('input[name="confirm_username"]').value = 'alice';
+				formEl.querySelector('button[type="submit"]').focus();
+			})()
+		`);
+
+		await session.pressKey('Enter');
+		await session.pressKey('Enter');
+
+		const adminAfterBannerFail = await session.evaluate<
+			Promise<{
+				attempts: number;
+				detailsOpen: boolean;
+				focusedSubmit: boolean;
+			}>
+		>(`(async () => {
+			await new Promise((r) => setTimeout(r, 20));
+			const attempts = window.__deleteTestState().deleteAttempts;
+			const bannerState = {
+				formId: 'deleteAccount-user-2',
+				error: true,
+				rateLimited: true,
+				message: 'Too many password checks. Try again shortly.',
+				fieldErrors: {},
+			};
+			window.__resolveDelete({
+				result: { type: 'failure', status: 429, data: bannerState },
+				apply: async () => {
+					window.__setForm(bannerState);
+					window.__flush();
+				},
+			});
+			await new Promise((r) => setTimeout(r, 30));
+			window.__flush();
+			const formEl = document.querySelector('form[action="?/deleteAccount"]');
+			const btn = formEl.querySelector('button[type="submit"]');
+			return {
+				attempts,
+				detailsOpen: formEl.closest('details').open,
+				focusedSubmit: document.activeElement === btn,
+			};
+		})()`);
+
+		expect(adminAfterBannerFail).toEqual({
+			attempts: 1,
+			detailsOpen: true,
+			focusedSubmit: true
+		});
+
+		// Immediate keyboard Enter retry dispatches after per-form pending state recovery
+		await session.pressKey('Enter');
+		const adminRetryAttempts = await session.evaluate<Promise<number>>(`(async () => {
+			await new Promise((r) => setTimeout(r, 20));
+			window.__resolveDelete({
+				result: { type: 'success', status: 200, data: { formId: 'deleteAccount', message: 'Deleted.' } },
+				apply: async () => {},
+			});
+			await new Promise((r) => setTimeout(r, 20));
+			return window.__deleteTestState().deleteAttempts;
+		})()`);
+		expect(adminRetryAttempts).toBe(2);
 	});
 });

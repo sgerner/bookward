@@ -1,5 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 
+export type EngineUnavailableVerificationReason = 'unreachable' | 'service_auth_mismatch';
+
 export type EngineVerificationOutcome =
 	| 'not_called'
 	| 'authenticated'
@@ -10,6 +12,7 @@ export type EngineVerificationOutcome =
 
 export type EngineVerificationTracker = {
 	outcome: EngineVerificationOutcome;
+	unavailableReason?: EngineUnavailableVerificationReason;
 };
 
 export type RequestContext = {
@@ -214,8 +217,13 @@ export function currentEngineVerification(): EngineVerificationOutcome {
 	return requestContext.getStore()?.verification?.outcome ?? 'not_called';
 }
 
+export function currentEngineUnavailableReason(): EngineUnavailableVerificationReason | undefined {
+	return requestContext.getStore()?.verification?.unavailableReason;
+}
+
 export function recordEngineVerification(
-	outcome: Exclude<EngineVerificationOutcome, 'not_called'>
+	outcome: Exclude<EngineVerificationOutcome, 'not_called'>,
+	unavailableReason?: EngineUnavailableVerificationReason
 ): void {
 	const tracker = requestContext.getStore()?.verification;
 	if (!tracker) return;
@@ -231,4 +239,14 @@ export function recordEngineVerification(
 		return;
 	}
 	tracker.outcome = outcome;
+	if (outcome === 'unavailable') {
+		if (
+			unavailableReason === 'service_auth_mismatch' ||
+			tracker.unavailableReason !== 'service_auth_mismatch'
+		) {
+			tracker.unavailableReason = unavailableReason ?? 'unreachable';
+		}
+	} else {
+		tracker.unavailableReason = undefined;
+	}
 }

@@ -1,9 +1,11 @@
 const env = process.env;
+import { error as httpError } from '@sveltejs/kit';
 import { RESTORE_FENCE_DETAIL } from '#lib/restore-fence.js';
 import {
 	ALLOWED_CLIENT_LABELS,
 	currentClientIp,
 	currentClientLabel,
+	currentEngineUnavailableReason,
 	currentEngineVerification,
 	currentExpectedProfileId,
 	currentSessionToken,
@@ -51,7 +53,8 @@ function internalHeaders(headers?: HeadersInit, accept = 'application/json') {
   merged.delete('x-bookward-client-ip');
   merged.delete('x-bookward-client-label');
   merged.delete('x-bookward-profile');
-  if (env.ENGINE_SERVICE_SECRET?.trim()) merged.set('x-bookward-service', env.ENGINE_SERVICE_SECRET);
+  const serviceSecret = env.ENGINE_SERVICE_SECRET?.trim();
+  if (serviceSecret) merged.set('x-bookward-service', serviceSecret);
   const session = currentSessionToken();
   if (session) merged.set('x-bookward-session', session);
   const expectedProfile = currentExpectedProfileId();
@@ -64,7 +67,44 @@ function internalHeaders(headers?: HeadersInit, accept = 'application/json') {
   }
   return merged;
 }
+export const SERVICE_AUTH_MISMATCH_CODE = 'service_auth_mismatch' as const;
+export type EngineErrorCode = typeof SERVICE_AUTH_MISMATCH_CODE;
+export type EngineUnavailableReason = 'unreachable' | typeof SERVICE_AUTH_MISMATCH_CODE;
+
 export const ENGINE_UNAVAILABLE_MESSAGE = "Bookward's recommendation engine is unavailable.";
+export const SERVICE_AUTH_MISMATCH_MESSAGE =
+  'Bookward is temporarily unavailable due to a server configuration mismatch. Ask an administrator to verify the service secret settings.';
+export const SERVICE_AUTH_WARN_COOLDOWN_MS = 60_000;
+
+let lastServiceAuthWarnAtMs: number | null = null;
+let suppressedServiceAuthMismatchCount = 0;
+
+export function resetServiceAuthWarningState(): void {
+  lastServiceAuthWarnAtMs = null;
+  suppressedServiceAuthMismatchCount = 0;
+}
+
+export function recordServiceAuthMismatchWarning(
+  context = 'request',
+  options: { now?: number; warn?: (message: string) => void } = {}
+): void {
+  const now = options.now ?? Date.now();
+  if (
+    lastServiceAuthWarnAtMs !== null &&
+    now - lastServiceAuthWarnAtMs < SERVICE_AUTH_WARN_COOLDOWN_MS
+  ) {
+    suppressedServiceAuthMismatchCount += 1;
+    return;
+  }
+  const suppressed = suppressedServiceAuthMismatchCount;
+  suppressedServiceAuthMismatchCount = 0;
+  lastServiceAuthWarnAtMs = now;
+  const warn = options.warn ?? console.warn;
+  const suffix = suppressed > 0 ? ` (${suppressed} mismatched requests suppressed).` : '.';
+  warn(
+    `[bookward] Engine service authentication mismatch (${SERVICE_AUTH_MISMATCH_CODE}) during ${context}: verify ENGINE_SERVICE_SECRET on the web server matches AFTERWORD_SERVICE_SECRET on the engine${suffix}`
+  );
+}
 
 function parseRetryAfter(headers: Headers): number | undefined {
   const raw = headers.get('retry-after')?.trim();
@@ -105,6 +145,53 @@ export class EngineError extends Error {
       this.code = cleanCode;
     }
   }
+}
+
+export function isServiceAuthMismatch(
+  error: unknown
+): error is EngineError & { code: typeof SERVICE_AUTH_MISMATCH_CODE } {
+  return error instanceof EngineError && error.code === SERVICE_AUTH_MISMATCH_CODE;
+}
+
+export function isServiceAuthMismatchResponse(
+  status: number,
+  headers: Headers,
+  payload?: unknown
+): boolean {
+  if (status !== 403) return false;
+  if (headers.get('x-bookward-error-code') === SERVICE_AUTH_MISMATCH_CODE) return true;
+  return Boolean(
+    payload &&
+      typeof payload === 'object' &&
+      'code' in payload &&
+      (payload as { code?: unknown }).code === SERVICE_AUTH_MISMATCH_CODE
+  );
+}
+
+export function throwEngineUnavailable(
+  reasonOrError?: EngineUnavailableReason | unknown
+): never {
+  if (
+    reasonOrError === SERVICE_AUTH_MISMATCH_CODE ||
+    isServiceAuthMismatch(reasonOrError)
+  ) {
+    httpError(503, SERVICE_AUTH_MISMATCH_MESSAGE, {
+      code: SERVICE_AUTH_MISMATCH_CODE
+    });
+  }
+  httpError(503, ENGINE_UNAVAILABLE_MESSAGE);
+}
+
+function toServiceAuthMismatchError(context: string): EngineError {
+  recordServiceAuthMismatchWarning(context);
+  recordEngineVerification('unavailable', SERVICE_AUTH_MISMATCH_CODE);
+  return new EngineError(
+    SERVICE_AUTH_MISMATCH_MESSAGE,
+    503,
+    undefined,
+    true,
+    SERVICE_AUTH_MISMATCH_CODE
+  );
 }
 
 export function isEngineUnavailable(error: unknown): boolean {
@@ -153,7 +240,11 @@ export function sanitizeEngineMessage(detail: unknown, status: number): string {
   if (!detail.trim()) return fallback;
 
   let cleaned = detail.trim();
-  for (const rawSecret of [env.ENGINE_SERVICE_SECRET, env.AFTERWORD_SECRET_KEY]) {
+  for (const rawSecret of [
+    env.ENGINE_SERVICE_SECRET,
+    env.AFTERWORD_SERVICE_SECRET,
+    env.AFTERWORD_SECRET_KEY
+  ]) {
     const secret = rawSecret?.trim();
     if (secret && cleaned.includes(secret)) {
       cleaned = cleaned.replaceAll(secret, '[redacted]');
@@ -194,7 +285,7 @@ export function sanitizeEngineMessage(detail: unknown, status: number): string {
 
 export const GOODREADS_CSV_MAX_BYTES = 10_000_000;
 export const GOODREADS_CSV_LIMIT_MESSAGE =
-  'Goodreads or StoryGraph CSV exports must be 10 MB or smaller (up to 20,000 books). Choose a smaller CSV file and try again.';
+  'CSV or TSV library exports must be 10 MB or smaller (up to 20,000 books). Choose a smaller file and try again.';
 export const OPML_MAX_BYTES = 2_000_000;
 export const OPML_LIMIT_MESSAGE =
   'OPML files must be 2 MB or smaller (up to 250 feeds). Choose a smaller OPML file and try again.';
@@ -283,6 +374,9 @@ export async function engineFetch(
       detail?: unknown;
       code?: unknown;
     };
+    if (isServiceAuthMismatchResponse(response.status, response.headers, payload)) {
+      throw toServiceAuthMismatchError(path === '/api/sources/opml' ? 'OPML export' : 'engine request');
+    }
     const cleanCode = sanitizeEngineCode(payload.code);
     const cleanMessage = sanitizeEngineMessage(payload.detail, response.status);
     recordResponseVerification(response, cleanMessage, cleanCode);
@@ -311,6 +405,9 @@ export async function resolveDeferredSessionUser(
     verification === 'must_change_password' ||
     verification === 'unavailable'
   ) {
+    if (verification === 'unavailable' && !locals.engineUnavailableReason) {
+      locals.engineUnavailableReason = currentEngineUnavailableReason() ?? 'unreachable';
+    }
     return 'failed';
   }
   if (locals.user) {
@@ -332,7 +429,12 @@ export async function resolveDeferredSessionUser(
         return 'failed';
       }
       return 'ready';
-    } catch {
+    } catch (error) {
+      if (!(error instanceof EngineError && error.status === 401)) {
+        locals.engineUnavailableReason = isServiceAuthMismatch(error)
+          ? SERVICE_AUTH_MISMATCH_CODE
+          : 'unreachable';
+      }
       return 'failed';
     } finally {
       deferredSessionLookups.delete(locals);
@@ -364,6 +466,9 @@ export async function engine<T>(path: string, init?: RequestInit, timeoutMs = 30
       detail?: unknown;
       code?: unknown;
     };
+    if (isServiceAuthMismatchResponse(response.status, response.headers, payload)) {
+      throw toServiceAuthMismatchError('engine request');
+    }
     const cleanCode = sanitizeEngineCode(payload.code);
     const cleanMessage = sanitizeEngineMessage(payload.detail, response.status);
     recordResponseVerification(response, cleanMessage, cleanCode);
@@ -406,6 +511,9 @@ export async function engineStream(path: string, init?: RequestInit): Promise<Re
       detail?: unknown;
       code?: unknown;
     };
+    if (isServiceAuthMismatchResponse(response.status, response.headers, payload)) {
+      throw toServiceAuthMismatchError('engine stream');
+    }
     const cleanCode = sanitizeEngineCode(payload.code);
     const cleanMessage = sanitizeEngineMessage(payload.detail, response.status);
     recordResponseVerification(response, cleanMessage, cleanCode);

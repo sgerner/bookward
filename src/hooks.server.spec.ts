@@ -8,6 +8,14 @@ import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { handle, init, isPublicApiPath, withSecurityHeaders } from './hooks.server';
 import { RESTORE_FENCE_DETAIL } from '#lib/restore-fence.js';
 import {
+	ENGINE_UNAVAILABLE_MESSAGE,
+	SERVICE_AUTH_MISMATCH_CODE,
+	SERVICE_AUTH_MISMATCH_MESSAGE,
+	engine,
+	engineFetch,
+	resetServiceAuthWarningState
+} from '#lib/server/engine.js';
+import {
 	currentClientIp,
 	currentSessionToken,
 	resetClientAddressFallbackWarning
@@ -24,7 +32,6 @@ import { GET as getRecommendations } from './routes/api/recommendations/+server'
 import { GET as getOpml } from './routes/api/sources/opml/+server';
 import { POST as postTelemetry } from './routes/api/telemetry/+server';
 import { actions as loginActions } from './routes/login/+page.server';
-import { ENGINE_UNAVAILABLE_MESSAGE, engine, engineFetch } from './lib/server/engine';
 import { attachOriginGuard, prepareRuntimeEnv } from '../server.js';
 
 type AdapterResponder = (request: Request) => Promise<Response>;
@@ -73,6 +80,7 @@ adapterBridge.__bookwardHooksSpecRespond = (request) => adapterRespond(request);
 
 afterEach(() => {
 	resetClientAddressFallbackWarning();
+	resetServiceAuthWarningState();
 	vi.unstubAllGlobals();
 	vi.unstubAllEnvs();
 	vi.restoreAllMocks();
@@ -1119,6 +1127,293 @@ describe('authentication boundary', () => {
 		).rejects.toMatchObject({
 			status: 303,
 			location: '/login?manual=1'
+		});
+	});
+
+	it('preserves bookward_session across SSR routes, mutations, API calls, and OIDC start during service_auth_mismatch while allowing explicit logout', async () => {
+		const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+		vi.stubEnv('ORIGIN', 'http://afterword.test');
+		vi.stubGlobal(
+			'fetch',
+			vi.fn().mockImplementation(
+				() =>
+					new Response(
+						JSON.stringify({
+							detail: 'Engine service authentication mismatch.',
+							code: SERVICE_AUTH_MISMATCH_CODE
+						}),
+						{
+							status: 403,
+							headers: {
+								'content-type': 'application/json',
+								'x-bookward-error-code': SERVICE_AUTH_MISMATCH_CODE
+							}
+						}
+					)
+			)
+		);
+
+		for (const pathname of ['/', '/account', '/admin', '/login']) {
+			const event = eventFor(new Request(`http://afterword.test${pathname}`), 'valid-session') as {
+				locals: App.Locals;
+				cookies: { delete: ReturnType<typeof vi.fn> };
+			};
+			const resolve = vi
+				.fn()
+				.mockResolvedValue(new Response('<main id="main-content"></main>', { status: 503 }));
+			const response = await handle({ event: event as never, resolve } as never);
+
+			expect(response.status).toBe(503);
+			expect(response.headers.get('cache-control')).toBe('private, no-store');
+			expect(event.locals.engineUnavailable).toBe(true);
+			expect(event.locals.engineUnavailableReason).toBe(SERVICE_AUTH_MISMATCH_CODE);
+			expect(event.cookies.delete).not.toHaveBeenCalled();
+		}
+
+		// Preflight-checked mutations return typed 503 JSON before resolve without clearing bookward_session.
+		const accountMutationEvent = eventFor(
+			new Request('http://afterword.test/account?/changePassword', {
+				method: 'POST',
+				headers: {
+					origin: 'http://afterword.test',
+					accept: 'text/html,application/xhtml+xml',
+					'content-type': 'application/x-www-form-urlencoded'
+				},
+				body: new URLSearchParams({ __profile_id: 'alice-profile' })
+			}),
+			'valid-session'
+		) as { cookies: { delete: ReturnType<typeof vi.fn>; set: ReturnType<typeof vi.fn> } };
+		const accountMutationResolve = vi.fn();
+		const accountMutationResponse = await handle({
+			event: accountMutationEvent as never,
+			resolve: accountMutationResolve
+		} as never);
+		expect(accountMutationResponse.status).toBe(503);
+		await expect(accountMutationResponse.json()).resolves.toEqual({
+			detail: SERVICE_AUTH_MISMATCH_MESSAGE,
+			message: SERVICE_AUTH_MISMATCH_MESSAGE,
+			code: SERVICE_AUTH_MISMATCH_CODE
+		});
+		expect(accountMutationResolve).not.toHaveBeenCalled();
+		expect(accountMutationEvent.cookies.delete).not.toHaveBeenCalled();
+		expect(accountMutationEvent.cookies.set).not.toHaveBeenCalled();
+
+		// Preflight-bypassed / actions and private /api/* requests return typed 503 JSON without clearing or renewing bookward_session (both on downstream engine calls and early-exit fallback).
+		const bypassedMismatchCases: Array<{
+			request: Request;
+			resolve: () => Promise<Response>;
+		}> = [
+			{
+				request: new Request('http://afterword.test/?/decide', {
+					method: 'POST',
+					headers: {
+						origin: 'http://afterword.test',
+						accept: 'application/json',
+						'x-sveltekit-action': 'true',
+						'content-type': 'application/x-www-form-urlencoded'
+					},
+					body: new URLSearchParams({ __profile_id: 'alice-profile', id: '7', status: 'saved' })
+				}),
+				resolve: async () => {
+					await engine('/api/candidates/7/decision', { method: 'POST', body: '{}' }).catch(
+						() => null
+					);
+					return new Response('{}', { status: 503 });
+				}
+			},
+			{
+				request: new Request('http://afterword.test/api/recommendations'),
+				resolve: async () => getRecommendations({ url: new URL('http://afterword.test/api/recommendations') } as never)
+			},
+			{
+				request: new Request('http://afterword.test/api/recommendations?limit=999'),
+				resolve: async () =>
+					getRecommendations({
+						url: new URL('http://afterword.test/api/recommendations?limit=999')
+					} as never)
+			}
+		];
+		for (const { request, resolve: routeResolve } of bypassedMismatchCases) {
+			const event = eventFor(request, 'valid-session') as {
+				cookies: { delete: ReturnType<typeof vi.fn>; set: ReturnType<typeof vi.fn> };
+			};
+			const resolve = vi.fn(routeResolve);
+			const response = await handle({ event: event as never, resolve } as never);
+
+			expect(response.status).toBe(503);
+			await expect(response.json()).resolves.toEqual({
+				detail: SERVICE_AUTH_MISMATCH_MESSAGE,
+				message: SERVICE_AUTH_MISMATCH_MESSAGE,
+				code: SERVICE_AUTH_MISMATCH_CODE
+			});
+			expect(resolve).toHaveBeenCalledTimes(1);
+			expect(event.cookies.delete).not.toHaveBeenCalled();
+			expect(event.cookies.set).not.toHaveBeenCalled();
+		}
+
+		// Session-bound OIDC start fails closed with 503 and preserves bookward_session.
+		const oidcEvent = eventFor(
+			new Request(
+				'http://afterword.test/auth/oidc/start?intent=link&profile_id=alice-profile',
+				{ headers: { 'sec-fetch-site': 'same-origin' } }
+			),
+			'valid-session'
+		) as { cookies: { delete: ReturnType<typeof vi.fn> } };
+		const oidcResponse = await handle({ event: oidcEvent as never, resolve: vi.fn() } as never);
+		expect(oidcResponse.status).toBe(503);
+		await expect(oidcResponse.text()).resolves.toBe(SERVICE_AUTH_MISMATCH_MESSAGE);
+		expect(oidcEvent.cookies.delete).not.toHaveBeenCalled();
+
+		expect(warnSpy).toHaveBeenCalledTimes(1);
+
+		// Explicit POST /auth/logout still deletes bookward_session and redirects with HTTP 303.
+		const logoutEvent = eventFor(
+			new Request('http://afterword.test/auth/logout', {
+				method: 'POST',
+				headers: {
+					origin: 'http://afterword.test',
+					accept: 'text/html',
+					'content-type': 'application/x-www-form-urlencoded'
+				},
+				body: new URLSearchParams()
+			}),
+			'valid-session'
+		) as { cookies: { delete: ReturnType<typeof vi.fn> } };
+
+		await expect(
+			handle({ event: logoutEvent as never, resolve: vi.fn() } as never)
+		).rejects.toMatchObject({
+			status: 303,
+			location: '/login?manual=1'
+		});
+		expect(logoutEvent.cookies.delete).toHaveBeenCalledWith('bookward_session', {
+			httpOnly: true,
+			secure: false,
+			sameSite: 'lax',
+			path: '/'
+		});
+	});
+
+	it('deletes bookward_session and retains existing redirect and 401 JSON behavior when a session is expired', async () => {
+		vi.stubEnv('ORIGIN', 'http://afterword.test');
+		vi.stubGlobal(
+			'fetch',
+			vi.fn().mockImplementation(
+				() =>
+					new Response(JSON.stringify({ detail: 'Authentication required' }), {
+						status: 401,
+						headers: { 'content-type': 'application/json' }
+					})
+			)
+		);
+		const expectedDeleteOptions = {
+			httpOnly: true,
+			secure: false,
+			sameSite: 'lax',
+			path: '/'
+		};
+
+		// SSR page loads delete the expired cookie and redirect 303 to /login?next=...
+		for (const target of ['/', '/?view=settings', '/account?reauth=1', '/admin']) {
+			const event = eventFor(new Request(`http://afterword.test${target}`), 'expired-session') as {
+				cookies: { delete: ReturnType<typeof vi.fn> };
+			};
+			const resolve = vi.fn();
+
+			await expect(
+				handle({ event: event as never, resolve } as never)
+			).rejects.toMatchObject({
+				status: 303,
+				location: `/login?next=${encodeURIComponent(target)}`
+			});
+			expect(event.cookies.delete).toHaveBeenCalledWith('bookward_session', expectedDeleteOptions);
+			expect(resolve).not.toHaveBeenCalled();
+		}
+
+		// Native unhydrated form posts with an expired session delete the cookie and redirect 303 to /login?next=...
+		const expiredNativePostEvent = eventFor(
+			new Request('http://afterword.test/?/decide', {
+				method: 'POST',
+				headers: {
+					origin: 'http://afterword.test',
+					accept: 'text/html,application/xhtml+xml',
+					'content-type': 'application/x-www-form-urlencoded'
+				},
+				body: new URLSearchParams({ __profile_id: 'alice-profile', id: '7', status: 'saved' })
+			}),
+			'expired-session'
+		) as { cookies: { delete: ReturnType<typeof vi.fn> } };
+		await expect(
+			handle({ event: expiredNativePostEvent as never, resolve: vi.fn() } as never)
+		).rejects.toMatchObject({
+			status: 303,
+			location: `/login?next=${encodeURIComponent('/?/decide')}`
+		});
+		expect(expiredNativePostEvent.cookies.delete).toHaveBeenCalledWith(
+			'bookward_session',
+			expectedDeleteOptions
+		);
+
+		// /login and /auth/oidc/callback delete the expired cookie and resolve without redirecting in a loop.
+		for (const passthroughPath of ['/login', '/auth/oidc/callback']) {
+			const event = eventFor(
+				new Request(`http://afterword.test${passthroughPath}`),
+				'expired-session'
+			) as {
+				locals: App.Locals;
+				cookies: { delete: ReturnType<typeof vi.fn> };
+			};
+			const resolve = vi.fn().mockResolvedValue(new Response('ok', { status: 200 }));
+			const response = await handle({ event: event as never, resolve } as never);
+
+			expect(response.status).toBe(200);
+			expect(event.locals.engineUnavailable).toBeUndefined();
+			expect(event.cookies.delete).toHaveBeenCalledWith('bookward_session', expectedDeleteOptions);
+			expect(resolve).toHaveBeenCalledTimes(1);
+		}
+
+		// Explicit /auth/logout with an expired cookie clears it and redirects 303 to /login?manual=1.
+		const expiredLogoutEvent = eventFor(
+			new Request('http://afterword.test/auth/logout', {
+				method: 'POST',
+				headers: {
+					origin: 'http://afterword.test',
+					accept: 'application/json',
+					'x-sveltekit-action': 'true',
+					'content-type': 'application/x-www-form-urlencoded'
+				},
+				body: new URLSearchParams()
+			}),
+			'expired-session'
+		) as { cookies: { delete: ReturnType<typeof vi.fn> } };
+		await expect(
+			handle({ event: expiredLogoutEvent as never, resolve: vi.fn() } as never)
+		).rejects.toMatchObject({
+			status: 303,
+			location: '/login?manual=1'
+		});
+		expect(expiredLogoutEvent.cookies.delete).toHaveBeenCalledWith(
+			'bookward_session',
+			expectedDeleteOptions
+		);
+
+		// Private /api/* requests with an expired cookie delete it and return 401 JSON.
+		const expiredApiEvent = eventFor(
+			new Request('http://afterword.test/api/recommendations'),
+			'expired-session'
+		) as { cookies: { delete: ReturnType<typeof vi.fn> } };
+		const expiredApiResponse = await handle({
+			event: expiredApiEvent as never,
+			resolve: vi.fn()
+		} as never);
+		expect(expiredApiResponse.status).toBe(401);
+		expect(expiredApiEvent.cookies.delete).toHaveBeenCalledWith(
+			'bookward_session',
+			expectedDeleteOptions
+		);
+		await expect(expiredApiResponse.json()).resolves.toEqual({
+			detail: 'Authentication required. Sign in again to continue.',
+			message: 'Authentication required. Sign in again to continue.'
 		});
 	});
 
