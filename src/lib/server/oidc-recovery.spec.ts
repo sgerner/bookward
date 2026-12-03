@@ -1,0 +1,196 @@
+import { describe, expect, it, vi } from 'vitest';
+import { EngineError } from '#lib/server/engine.js';
+import {
+	buildAccountOidcStartHref,
+	parseEnrollError,
+	parseLinkError,
+	resolveEnrollAlert,
+	resolveLinkAlert
+} from '#lib/oidc-account-state.js';
+import {
+	OIDC_ACCOUNT_CONTEXT_COOKIE,
+	OIDC_INTENT_COOKIE,
+	OIDC_NEXT_COOKIE,
+	OIDC_STATE_COOKIE,
+	accountContextFromStartUrl,
+	accountOidcCallbackErrorLocation,
+	accountOidcCallbackExpiredLocation,
+	accountOidcCallbackProviderErrorLocation,
+	accountOidcCallbackSuccessLocation,
+	accountOidcStartErrorLocation,
+	authenticatedLoginRedirectTarget,
+	consumeOidcCallbackCookies,
+	hookOidcStartOriginErrorLocation,
+	hookOidcStartProfileMismatchLocation,
+	persistOidcStartCookies,
+	resolveAccountReturnPath,
+	resolveOidcCallbackIntent
+} from '#lib/server/oidc-recovery.js';
+
+describe('OIDC account state and recovery helpers', () => {
+	it('builds account OIDC start links and resolves link/enroll alert states', () => {
+		expect(buildAccountOidcStartHref('link', 'alice-profile')).toBe(
+			'/auth/oidc/start?intent=link&profile_id=alice-profile'
+		);
+		expect(
+			buildAccountOidcStartHref('link', 'alice-profile', { forcePasswordChange: true })
+		).toBe('/auth/oidc/start?intent=link&profile_id=alice-profile&force_password_change=1');
+		expect(
+			buildAccountOidcStartHref('enroll', 'alice-profile', { forcePasswordChange: false })
+		).toBe('/auth/oidc/start?intent=enroll&profile_id=alice-profile');
+
+		expect(parseLinkError(null)).toBe(false);
+		expect(parseLinkError('conflict')).toBe('conflict');
+		expect(parseLinkError('unknown')).toBe('1');
+		expect(parseEnrollError(null)).toBe(false);
+		expect(parseEnrollError('stale_auth')).toBe('stale_auth');
+		expect(parseEnrollError('unknown')).toBe('1');
+
+		expect(resolveLinkAlert(false)).toBeNull();
+		expect(resolveLinkAlert('rate_limited')?.tone).toBe('warning');
+		expect(resolveLinkAlert('conflict')?.message).toContain('already linked');
+		expect(resolveEnrollAlert(false)).toBeNull();
+		expect(resolveEnrollAlert('mismatch')?.message).toContain('not linked');
+	});
+
+	it('resolves safe authenticated /login redirects while preventing /login self-redirect loops', () => {
+		expect(authenticatedLoginRedirectTarget(new URL('https://bookward.test/login'))).toBe('/');
+		expect(
+			authenticatedLoginRedirectTarget(new URL('https://bookward.test/login?next=%2Faccount'))
+		).toBe('/account');
+		expect(
+			authenticatedLoginRedirectTarget(
+				new URL('https://bookward.test/login?next=%2Faccount%3Fforce_password_change%3D1')
+			)
+		).toBe('/account?force_password_change=1');
+		expect(
+			authenticatedLoginRedirectTarget(new URL('https://bookward.test/login?next=%2Flogin'))
+		).toBe('/');
+		expect(
+			authenticatedLoginRedirectTarget(
+				new URL('https://bookward.test/login?next=https%3A%2F%2Fevil.example')
+			)
+		).toBe('/');
+	});
+
+	it('round-trips force_password_change account context across OIDC start and callback cookies', () => {
+		const jar = new Map<string, string>();
+		const cookies = {
+			get: vi.fn((name: string) => jar.get(name)),
+			set: vi.fn((name: string, val: string) => {
+				jar.set(name, val);
+			}),
+			delete: vi.fn((name: string) => {
+				jar.delete(name);
+			})
+		};
+		const url = new URL('https://bookward.test/auth/oidc/start');
+
+		persistOidcStartCookies({
+			cookies,
+			url,
+			csrf: 'csrf-token',
+			intent: 'link',
+			next: '/',
+			context: { forcePasswordChange: true }
+		});
+		expect(jar.get(OIDC_STATE_COOKIE)).toBe('csrf-token');
+		expect(jar.get(OIDC_INTENT_COOKIE)).toBe('link');
+		expect(jar.get(OIDC_ACCOUNT_CONTEXT_COOKIE)).toBe('force_password_change');
+		expect(jar.has(OIDC_NEXT_COOKIE)).toBe(false);
+
+		const consumed = consumeOidcCallbackCookies({
+			cookies,
+			url: new URL('https://bookward.test/auth/oidc/callback')
+		});
+		expect(consumed).toEqual({
+			stateCookie: 'csrf-token',
+			rawIntent: 'link',
+			rawNext: undefined,
+			context: { forcePasswordChange: true }
+		});
+		expect(jar.size).toBe(0);
+	});
+
+	it('recovers authenticated callbacks with missing oidc_intent to link and routes mid-flow account switches to /account?stale_profile=1', () => {
+		expect(resolveOidcCallbackIntent(undefined, true)).toBe('link');
+		expect(resolveOidcCallbackIntent(undefined, false)).toBe('login');
+		expect(resolveOidcCallbackIntent('enroll', true)).toBe('enroll');
+
+		const sessionRequired = new EngineError(
+			'Authentication required',
+			401,
+			undefined,
+			undefined,
+			'session_required'
+		);
+		expect(
+			accountOidcCallbackErrorLocation('link', sessionRequired, {
+				hasAuthenticatedSession: true,
+				context: { forcePasswordChange: true }
+			})
+		).toBe('/account?stale_profile=1&force_password_change=1');
+
+		expect(
+			accountOidcCallbackErrorLocation('link', sessionRequired, {
+				hasAuthenticatedSession: false,
+				context: { forcePasswordChange: true }
+			})
+		).toBe('/login?next=%2Faccount%3Fforce_password_change%3D1');
+
+		const serviceAuthMismatch = new EngineError(
+			'Service token mismatch',
+			503,
+			undefined,
+			true,
+			'service_auth_mismatch'
+		);
+		expect(
+			accountOidcCallbackErrorLocation('link', serviceAuthMismatch, {
+				hasAuthenticatedSession: true,
+				context: { forcePasswordChange: true }
+			})
+		).toBe('/account?link_error=unavailable&force_password_change=1');
+
+		expect(
+			accountOidcStartErrorLocation('link', sessionRequired, { forcePasswordChange: true })
+		).toBe('/login?next=%2Faccount%3Fforce_password_change%3D1');
+		expect(
+			accountOidcCallbackProviderErrorLocation('link', { forcePasswordChange: true })
+		).toBe('/account?link_error=1&force_password_change=1');
+		expect(accountOidcCallbackExpiredLocation('enroll', { forcePasswordChange: true })).toBe(
+			'/account?enroll_error=expired&force_password_change=1'
+		);
+		expect(accountOidcCallbackSuccessLocation('linked', { forcePasswordChange: true })).toBe(
+			'/account?linked=1&force_password_change=1'
+		);
+
+		const forcedUrl = new URL(
+			'https://bookward.test/auth/oidc/start?intent=link&profile_id=p1&force_password_change=1'
+		);
+		expect(hookOidcStartOriginErrorLocation(forcedUrl)).toBe(
+			'/account?link_error=1&force_password_change=1'
+		);
+		expect(hookOidcStartProfileMismatchLocation(forcedUrl)).toBe(
+			'/account?stale_profile=1&force_password_change=1'
+		);
+
+		expect(
+			resolveAccountReturnPath('/account?link_error=old&tab=security#account-sso', true)
+		).toBe('/account?tab=security&force_password_change=1#account-sso');
+		expect(resolveAccountReturnPath('https://evil.example/phish', false)).toBe('/account');
+		expect(resolveAccountReturnPath('/admin', false)).toBe('/account');
+
+		const startWithAnchor = new URL(
+			'https://bookward.test/auth/oidc/start?intent=link&profile_id=p1&next=%2Faccount%3Flink_error%3Dexpired%23account-sso'
+		);
+		const anchorCtx = accountContextFromStartUrl(startWithAnchor, true);
+		expect(
+			accountOidcCallbackErrorLocation(
+				'link',
+				new EngineError('Already linked', 409, undefined, undefined, 'identity_conflict'),
+				{ hasAuthenticatedSession: true, context: anchorCtx }
+			)
+		).toBe('/account?link_error=conflict&force_password_change=1#account-sso');
+	});
+});
