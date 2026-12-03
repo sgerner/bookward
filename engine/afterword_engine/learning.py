@@ -143,6 +143,7 @@ def create_recommendation_run(
     session_id: str = "",
     status: str | None = None,
     limit: int | None = None,
+    surface: str | None = None,
     ranking_metadata: dict[str, Any] | None = None,
     discovery_slate_metadata: dict[str, Any] | None = None,
     decision_evidence: dict[str, Any] | None = None,
@@ -155,9 +156,16 @@ def create_recommendation_run(
 
     if session_id:
         _validate_identifier(session_id, "session identifier")
+    if surface is not None:
+        if not isinstance(surface, str) or not re.fullmatch(
+            r"[A-Za-z][A-Za-z0-9_.:-]{0,31}", surface
+        ):
+            raise ValueError("Invalid recommendation surface")
     items = list(recommendations)
     run_id = str(uuid.uuid4())
-    metadata = {"status": status or "all"}
+    metadata: dict[str, Any] = {"status": status or "all"}
+    if surface:
+        metadata["surface"] = surface
     if limit is not None:
         metadata["limit"] = int(limit)
     if ranking_metadata:
@@ -247,6 +255,10 @@ def _values_equal(left: Any, right: float | None) -> bool:
 def validate_candidate_run_id(con, candidate_id: int | None, run_id: str | None) -> str | None:
     if run_id is None:
         return None
+    if isinstance(run_id, str):
+        run_id = run_id.strip()
+        if not run_id:
+            return None
     _validate_identifier(run_id, "recommendation run")
     if candidate_id is None or int(candidate_id) <= 0 or not _candidate_exists(con, int(candidate_id)):
         raise ValueError("Recommendation not found")
@@ -281,8 +293,9 @@ def _existing_event_matches(
 
 
 def _find_latest_impression(con, candidate_id: int, run_id: str | None = None):
-    if run_id:
-        return _run_impression(con, run_id, candidate_id)
+    normalized_run_id = run_id.strip() if isinstance(run_id, str) else run_id
+    if normalized_run_id:
+        return _run_impression(con, normalized_run_id, candidate_id)
     return con.execute(
         "SELECT id,run_id,rank,score,propensity,presented_at,visible_at "
         "FROM recommendation_impressions WHERE candidate_id=?1 "
@@ -357,6 +370,8 @@ def record_event_in_connection(
     candidate_id = int(candidate_id)
     if candidate_id <= 0 or not _candidate_exists(con, candidate_id):
         raise ValueError("Recommendation not found")
+    if isinstance(run_id, str):
+        run_id = run_id.strip() or None
     if run_id is not None:
         _validate_identifier(run_id, "recommendation run")
         if _run_impression(con, run_id, candidate_id) is None:
@@ -527,23 +542,15 @@ def record_event_in_connection(
             occurred_at=timestamp,
         )
     elif active_import is not None and outcome_status in {"created", "updated"}:
-        rev_row = con.execute(
-            "SELECT MAX(revision) revision FROM recommendation_evidence_events WHERE event_key=?",
-            (event_key,),
-        ).fetchone()
-        archived_revision = (
-            int(rev_row["revision"])
-            if rev_row and rev_row["revision"] is not None
-            else archive_recommendation_event(
-                con,
-                event_key=event_key,
-                run_id=effective_run_id,
-                candidate_id=candidate_id,
-                event_type=event_type,
-                value=value,
-                source=source,
-                occurred_at=timestamp,
-            )
+        archived_revision = archive_recommendation_event(
+            con,
+            event_key=event_key,
+            run_id=effective_run_id,
+            candidate_id=candidate_id,
+            event_type=event_type,
+            value=value,
+            source=source,
+            occurred_at=timestamp,
         )
     if (
         archived_revision is not None

@@ -14,7 +14,28 @@ interface WorkflowStep {
   run?: string;
 }
 
+type ParsedPermissions =
+  | { kind: "scalar"; value: string }
+  | { kind: "map"; scopes: Record<string, string> };
+
+interface WorkflowJob {
+  name?: string;
+  uses?: string;
+  timeoutMinutes?: string;
+  permissions?: ParsedPermissions;
+  steps: WorkflowStep[];
+  rawBody: string;
+}
+
+interface ParsedPublishWorkflow {
+  permissions?: ParsedPermissions;
+  jobs: Map<string, WorkflowJob>;
+}
+
 const GHA_EXPRESSION_RE = /\$\{\{[\s\S]*?\}\}/;
+const PINNED_EXTERNAL_ACTION_RE = /^[a-z0-9-]+\/[a-z0-9._-]+@[0-9a-f]{40}$/;
+const POSITIVE_INTEGER_RE = /^[1-9][0-9]*$/;
+const MAX_JOB_TIMEOUT_MINUTES = 60;
 const SAMPLE_WEB_DIGEST = `sha256:${"a".repeat(64)}`;
 const SAMPLE_ENGINE_DIGEST = `sha256:${"b".repeat(64)}`;
 
@@ -28,6 +49,10 @@ function stripYamlInlineComment(value: string): string {
   for (let i = 0; i < value.length; i += 1) {
     const ch = value[i];
     if (ch === "'" && !inDouble) {
+      if (inSingle && value[i + 1] === "'") {
+        i += 1;
+        continue;
+      }
       inSingle = !inSingle;
       continue;
     }
@@ -53,6 +78,57 @@ function unquoteYamlScalar(raw: string): string {
   return cleaned;
 }
 
+function parsePermissionsBlock(
+  lines: string[],
+  startIndex: number,
+  parentIndent: number,
+  rawScalar: string,
+): [ParsedPermissions, number] {
+  const scalar = unquoteYamlScalar(rawScalar);
+  if (scalar.length > 0) {
+    if (scalar === "{}") {
+      return [{ kind: "map", scopes: {} }, startIndex - 1];
+    }
+    if (scalar.startsWith("{") && scalar.endsWith("}")) {
+      const scopes: Record<string, string> = {};
+      for (const entry of scalar.slice(1, -1).split(",")) {
+        const trimmed = entry.trim();
+        if (!trimmed) continue;
+        const colonIdx = trimmed.indexOf(":");
+        if (colonIdx === -1) continue;
+        const key = trimmed.slice(0, colonIdx).trim();
+        const val = unquoteYamlScalar(trimmed.slice(colonIdx + 1));
+        if (key) scopes[key] = val;
+      }
+      return [{ kind: "map", scopes }, startIndex - 1];
+    }
+    return [{ kind: "scalar", value: scalar }, startIndex - 1];
+  }
+
+  const scopes: Record<string, string> = {};
+  let idx = startIndex;
+  while (idx < lines.length) {
+    const candidate = lines[idx];
+    const trimmed = stripYamlInlineComment(candidate);
+    if (!trimmed) {
+      idx += 1;
+      continue;
+    }
+    const indent = /^(\s*)/.exec(candidate)?.[1].length ?? 0;
+    if (indent <= parentIndent) {
+      break;
+    }
+    const colonIdx = trimmed.indexOf(":");
+    if (colonIdx !== -1) {
+      const key = trimmed.slice(0, colonIdx).trim();
+      const val = unquoteYamlScalar(trimmed.slice(colonIdx + 1));
+      if (key) scopes[key] = val;
+    }
+    idx += 1;
+  }
+  return [{ kind: "map", scopes }, idx - 1];
+}
+
 function parseWorkflowJobs(workflowSource: string): Map<string, string> {
   const lines = workflowSource.split(/\r?\n/);
   const jobs = new Map<string, string>();
@@ -62,18 +138,23 @@ function parseWorkflowJobs(workflowSource: string): Map<string, string> {
 
   for (const line of lines) {
     if (!inJobs) {
-      if (/^jobs:\s*$/.test(line)) inJobs = true;
+      if (stripYamlInlineComment(line) === "jobs:" && /^\S/.test(line)) {
+        inJobs = true;
+      }
       continue;
     }
     if (/^\S/.test(line) && !line.startsWith("#")) {
       break;
     }
-    const jobMatch = /^  ([A-Za-z0-9_-]+):\s*$/.exec(line);
-    if (jobMatch) {
-      if (currentJob) jobs.set(currentJob, currentLines.join("\n"));
-      currentJob = jobMatch[1];
-      currentLines = [];
-      continue;
+    if (line.startsWith("  ") && !line.startsWith("   ")) {
+      const cleaned = stripYamlInlineComment(line);
+      const jobMatch = /^([A-Za-z0-9_-]+):$/.exec(cleaned);
+      if (jobMatch) {
+        if (currentJob) jobs.set(currentJob, currentLines.join("\n"));
+        currentJob = jobMatch[1];
+        currentLines = [];
+        continue;
+      }
     }
     if (currentJob) currentLines.push(line);
   }
@@ -92,8 +173,9 @@ function parseJobSteps(jobBody: string): WorkflowStep[] {
   let currentStep: WorkflowStep | null = null;
   let section: "with" | "env" | null = null;
 
-  const consumeBlockScalar = (startIndex: number, minIndent: number): [string, number] => {
+  const consumeBlockScalar = (startIndex: number, parentIndent: number): [string, number] => {
     const blockLines: string[] = [];
+    let blockIndent: number | null = null;
     let idx = startIndex;
     while (idx < lines.length) {
       const candidate = lines[idx];
@@ -103,8 +185,13 @@ function parseJobSteps(jobBody: string): WorkflowStep[] {
         continue;
       }
       const indent = /^(\s*)/.exec(candidate)?.[1].length ?? 0;
-      if (indent < minIndent) break;
-      blockLines.push(candidate.slice(minIndent));
+      if (blockIndent === null) {
+        if (indent <= parentIndent) break;
+        blockIndent = indent;
+      } else if (indent < blockIndent) {
+        break;
+      }
+      blockLines.push(candidate.slice(blockIndent));
       idx += 1;
     }
     while (blockLines.length > 0 && blockLines[blockLines.length - 1] === "") {
@@ -116,7 +203,9 @@ function parseJobSteps(jobBody: string): WorkflowStep[] {
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
     if (!inSteps) {
-      if (/^    steps:\s*$/.test(line)) inSteps = true;
+      if (line.startsWith("    ") && !line.startsWith("     ") && stripYamlInlineComment(line) === "steps:") {
+        inSteps = true;
+      }
       continue;
     }
     if (/^    [A-Za-z0-9_-]+:/.test(line)) {
@@ -135,8 +224,8 @@ function parseJobSteps(jobBody: string): WorkflowStep[] {
       if (key === "name" || key === "id" || key === "uses") {
         currentStep[key] = unquoteYamlScalar(rawVal);
       } else if (key === "run") {
-        if (/^[|>][-+]?$/.test(rawVal.trim())) {
-          const [block, nextIndex] = consumeBlockScalar(i + 1, 10);
+        if (/^[|>][-+]?$/.test(stripYamlInlineComment(rawVal))) {
+          const [block, nextIndex] = consumeBlockScalar(i + 1, 6);
           currentStep.run = block;
           i = nextIndex;
         } else {
@@ -151,7 +240,8 @@ function parseJobSteps(jobBody: string): WorkflowStep[] {
     const stepProp = /^        ([A-Za-z0-9_-]+):\s*(.*)$/.exec(line);
     if (stepProp) {
       const [, key, rawVal] = stepProp;
-      if ((key === "with" || key === "env") && rawVal.trim() === "") {
+      const cleanedVal = stripYamlInlineComment(rawVal);
+      if ((key === "with" || key === "env") && cleanedVal === "") {
         section = key;
         continue;
       }
@@ -159,8 +249,8 @@ function parseJobSteps(jobBody: string): WorkflowStep[] {
       if (key === "name" || key === "id" || key === "uses") {
         currentStep[key] = unquoteYamlScalar(rawVal);
       } else if (key === "run") {
-        if (/^[|>][-+]?$/.test(rawVal.trim())) {
-          const [block, nextIndex] = consumeBlockScalar(i + 1, 10);
+        if (/^[|>][-+]?$/.test(cleanedVal)) {
+          const [block, nextIndex] = consumeBlockScalar(i + 1, 8);
           currentStep.run = block;
           i = nextIndex;
         } else {
@@ -174,8 +264,8 @@ function parseJobSteps(jobBody: string): WorkflowStep[] {
       const nestedProp = /^          ([A-Za-z0-9_-]+):\s*(.*)$/.exec(line);
       if (nestedProp) {
         const [, nestedKey, rawVal] = nestedProp;
-        if (/^[|>][-+]?$/.test(rawVal.trim())) {
-          const [block, nextIndex] = consumeBlockScalar(i + 1, 12);
+        if (/^[|>][-+]?$/.test(stripYamlInlineComment(rawVal))) {
+          const [block, nextIndex] = consumeBlockScalar(i + 1, 10);
           currentStep[section][nestedKey] = block;
           i = nextIndex;
         } else {
@@ -190,6 +280,102 @@ function parseJobSteps(jobBody: string): WorkflowStep[] {
   }
 
   return steps;
+}
+
+function parseJobConfig(jobBody: string): WorkflowJob {
+  const lines = jobBody.split(/\r?\n/);
+  const job: WorkflowJob = {
+    steps: parseJobSteps(jobBody),
+    rawBody: jobBody,
+  };
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (!line.trim() || line.trim().startsWith("#")) continue;
+    const indent = /^(\s*)/.exec(line)?.[1].length ?? 0;
+    if (indent !== 4) continue;
+
+    const trimmed = line.slice(4);
+    const colonIdx = trimmed.indexOf(":");
+    if (colonIdx === -1) continue;
+    const key = trimmed.slice(0, colonIdx).trim();
+    const rawVal = trimmed.slice(colonIdx + 1);
+
+    if (key === "steps") {
+      i += 1;
+      while (i < lines.length) {
+        const nextLine = lines[i];
+        if (nextLine.trim() && !nextLine.trim().startsWith("#")) {
+          const nextIndent = /^(\s*)/.exec(nextLine)?.[1].length ?? 0;
+          if (nextIndent <= 4) {
+            i -= 1;
+            break;
+          }
+        }
+        i += 1;
+      }
+      continue;
+    }
+
+    if (key === "name") {
+      job.name = unquoteYamlScalar(rawVal);
+    } else if (key === "uses") {
+      job.uses = unquoteYamlScalar(rawVal);
+    } else if (key === "timeout-minutes") {
+      job.timeoutMinutes = unquoteYamlScalar(rawVal);
+    } else if (key === "permissions") {
+      const [perms, nextIdx] = parsePermissionsBlock(lines, i + 1, 4, rawVal);
+      job.permissions = perms;
+      i = nextIdx;
+    }
+  }
+
+  return job;
+}
+
+function parsePublishWorkflow(workflowSource: string): ParsedPublishWorkflow {
+  const lines = workflowSource.split(/\r?\n/);
+  let permissions: ParsedPermissions | undefined;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (!line.trim() || line.startsWith(" ") || line.startsWith("\t") || line.startsWith("#")) {
+      continue;
+    }
+    const colonIdx = line.indexOf(":");
+    if (colonIdx === -1) continue;
+    const key = line.slice(0, colonIdx).trim();
+    const rawVal = line.slice(colonIdx + 1);
+    if (key === "permissions") {
+      const [perms, nextIdx] = parsePermissionsBlock(lines, i + 1, 0, rawVal);
+      permissions = perms;
+      i = nextIdx;
+    }
+  }
+
+  const jobs = new Map<string, WorkflowJob>();
+  for (const [jobId, jobBody] of parseWorkflowJobs(workflowSource).entries()) {
+    jobs.set(jobId, parseJobConfig(jobBody));
+  }
+
+  return { permissions, jobs };
+}
+
+function isExactPermissionScopes(
+  perms: ParsedPermissions | undefined,
+  expected: Record<string, string>,
+): boolean {
+  if (!perms || perms.kind !== "map") return false;
+  const keys = Object.keys(perms.scopes);
+  const expectedKeys = Object.keys(expected);
+  if (keys.length !== expectedKeys.length) return false;
+  return expectedKeys.every((key) => perms.scopes[key] === expected[key]);
+}
+
+function grantsPackagesWrite(perms: ParsedPermissions | undefined): boolean {
+  if (!perms) return false;
+  if (perms.kind === "scalar") return perms.value === "write-all";
+  return perms.scopes.packages === "write";
 }
 
 function parseCsvMap(spec: string): Map<string, string> {
@@ -209,18 +395,127 @@ function parseCsvMap(spec: string): Map<string, string> {
 
 function validatePublishWorkflowPolicy(workflowSource: string): string[] {
   const errors: string[] = [];
-  const jobs = parseWorkflowJobs(workflowSource);
-  const publishJob = jobs.get("publish");
-  if (!publishJob) {
-    return ["publish.yml must define the publish job"];
+  const workflow = parsePublishWorkflow(workflowSource);
+
+  if (grantsPackagesWrite(workflow.permissions)) {
+    errors.push("packages: write permission must be restricted to the publish job");
+  }
+  if (!isExactPermissionScopes(workflow.permissions, { contents: "read" })) {
+    errors.push("top-level permissions must be { contents: read }");
   }
 
-  const steps = parseJobSteps(publishJob);
+  for (const requiredJob of ["release-ref", "checks", "publish"]) {
+    if (!workflow.jobs.has(requiredJob)) {
+      errors.push(`publish.yml must define the ${requiredJob} job`);
+    }
+  }
+
+  for (const [jobId, job] of workflow.jobs.entries()) {
+    if (job.uses !== undefined) {
+      if (job.timeoutMinutes !== undefined) {
+        errors.push(`${jobId} reusable workflow caller job must not set timeout-minutes`);
+      }
+    } else {
+      const rawTimeout = job.timeoutMinutes ?? "";
+      const parsedTimeout = Number(rawTimeout);
+      if (
+        !POSITIVE_INTEGER_RE.test(rawTimeout) ||
+        !Number.isInteger(parsedTimeout) ||
+        parsedTimeout < 1 ||
+        parsedTimeout > MAX_JOB_TIMEOUT_MINUTES
+      ) {
+        errors.push(
+          `${jobId} job must set a positive integer timeout-minutes up to ${MAX_JOB_TIMEOUT_MINUTES}`,
+        );
+      }
+    }
+
+    const effectivePermissions = job.permissions ?? workflow.permissions;
+    if (jobId === "publish") {
+      if (
+        !isExactPermissionScopes(job.permissions, {
+          contents: "read",
+          packages: "write",
+        })
+      ) {
+        errors.push("publish job permissions must be { contents: read, packages: write }");
+      }
+    } else {
+      if (grantsPackagesWrite(job.permissions)) {
+        errors.push(
+          `packages: write permission must be restricted to the publish job (found on ${jobId})`,
+        );
+      }
+      if (!isExactPermissionScopes(effectivePermissions, { contents: "read" })) {
+        errors.push(`${jobId} job must have effective { contents: read } permissions`);
+      }
+    }
+
+    job.steps.forEach((step, idx) => {
+      if (step.uses !== undefined && !step.uses.startsWith("./")) {
+        if (!PINNED_EXTERNAL_ACTION_RE.test(step.uses)) {
+          errors.push(
+            `external action "${step.uses}" in ${jobId} must be pinned to a full 40-char commit SHA`,
+          );
+        }
+      }
+
+      if (step.run !== undefined && GHA_EXPRESSION_RE.test(step.run)) {
+        if (jobId === "publish" && step.id === "promote-tags") {
+          errors.push("promote-tags run script must not interpolate ${{ ... }} expressions directly");
+        } else if (jobId === "publish" && step.id === "release") {
+          errors.push("release step run script must not interpolate ${{ ... }} expressions directly");
+        } else {
+          const label = step.id ?? step.name ?? `#${idx + 1}`;
+          errors.push(
+            `${jobId} step "${label}" run script must not interpolate \${{ ... }} expressions directly`,
+          );
+        }
+      }
+    });
+  }
+
+  const releaseRefJob = workflow.jobs.get("release-ref");
+  if (releaseRefJob) {
+    if (releaseRefJob.uses !== undefined) {
+      errors.push("release-ref job must run tag validation steps directly");
+    }
+    const tagGuardStep = releaseRefJob.steps.find((step) => step.run !== undefined);
+    if (!tagGuardStep || !tagGuardStep.run) {
+      errors.push("release-ref job must define a tag validation run step");
+    } else {
+      if (tagGuardStep.env.REF_TYPE !== "${{ github.ref_type }}") {
+        errors.push("release-ref must bind github.ref_type via env.REF_TYPE");
+      }
+      if (tagGuardStep.env.REF_NAME !== "${{ github.ref_name }}") {
+        errors.push("release-ref must bind github.ref_name via env.REF_NAME");
+      }
+      if (!tagGuardStep.run.includes("^v[0-9]+\\.[0-9]+\\.[0-9]+$")) {
+        errors.push("release-ref run script must validate ^v[0-9]+\\.[0-9]+\\.[0-9]+$ tags");
+      }
+    }
+  }
+
+  const checksJob = workflow.jobs.get("checks");
+  if (checksJob && checksJob.uses !== "./.github/workflows/ci.yml") {
+    errors.push("checks job must invoke ./.github/workflows/ci.yml");
+  }
+
+  const publishJob = workflow.jobs.get("publish");
+  if (!publishJob) {
+    return errors;
+  }
+  if (publishJob.uses !== undefined) {
+    errors.push("publish job must run image build and promotion steps directly");
+  }
+
+  const steps = publishJob.steps;
   const stepIndexById = new Map<string, number>();
   steps.forEach((step, idx) => {
     if (step.id) stepIndexById.set(step.id, idx);
   });
 
+  let missingRequiredStepId = false;
   for (const requiredId of [
     "release",
     "web-metadata",
@@ -231,9 +526,10 @@ function validatePublishWorkflowPolicy(workflowSource: string): string[] {
   ]) {
     if (!stepIndexById.has(requiredId)) {
       errors.push(`publish job is missing step id "${requiredId}"`);
+      missingRequiredStepId = true;
     }
   }
-  if (errors.length > 0) return errors;
+  if (missingRequiredStepId) return errors;
 
   const releaseIdx = stepIndexById.get("release")!;
   const webMetaIdx = stepIndexById.get("web-metadata")!;
@@ -256,7 +552,7 @@ function validatePublishWorkflowPolicy(workflowSource: string): string[] {
   if (releaseStep.env.OWNER !== "${{ github.repository_owner }}") {
     errors.push("release step must bind github.repository_owner via env.OWNER");
   }
-  if (!releaseStep.run || GHA_EXPRESSION_RE.test(releaseStep.run)) {
+  if (!releaseStep.run) {
     errors.push("release step run script must not interpolate ${{ ... }} expressions directly");
   }
   if (!releaseStep.run?.includes("owner=")) {
@@ -330,9 +626,6 @@ function validatePublishWorkflowPolicy(workflowSource: string): string[] {
   if (!promoteStep.run) {
     errors.push("promote-tags must define a run script");
   } else {
-    if (GHA_EXPRESSION_RE.test(promoteStep.run)) {
-      errors.push("promote-tags run script must not interpolate ${{ ... }} expressions directly");
-    }
     if (!promoteStep.run.includes("sha256:") || !promoteStep.run.includes("{64}")) {
       errors.push("promote-tags run script must validate 64-hex sha256 digests");
     }
@@ -343,6 +636,31 @@ function validatePublishWorkflowPolicy(workflowSource: string): string[] {
   }
 
   return errors;
+}
+
+function runReleaseRefScript(
+  releaseRefScript: string,
+  envVars: { REF_TYPE: string; REF_NAME: string },
+): { exitCode: number; stderr: string } {
+  try {
+    execFileSync("bash", ["-euo", "pipefail", "-c", releaseRefScript], {
+      cwd: tmpdir(),
+      env: {
+        ...process.env,
+        REF_TYPE: envVars.REF_TYPE,
+        REF_NAME: envVars.REF_NAME,
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    return { exitCode: 0, stderr: "" };
+  } catch (error) {
+    const execErr = error as { status?: number; stderr?: Buffer | string };
+    const stderr =
+      typeof execErr.stderr === "string"
+        ? execErr.stderr
+        : (execErr.stderr?.toString("utf8") ?? "");
+    return { exitCode: execErr.status ?? 1, stderr };
+  }
 }
 
 function runReleaseScript(
@@ -465,14 +783,78 @@ describe("GHCR publish workflow digest-before-tag guardrails", () => {
     const publishSource = readRepoFile("../../.github/workflows/publish.yml");
     expect(validatePublishWorkflowPolicy(publishSource)).toEqual([]);
 
-    const jobs = parseWorkflowJobs(publishSource);
-    const steps = parseJobSteps(jobs.get("publish") ?? "");
+    const workflow = parsePublishWorkflow(publishSource);
+    expect(workflow.permissions).toEqual({
+      kind: "map",
+      scopes: { contents: "read" },
+    });
+
+    const releaseRefJob = workflow.jobs.get("release-ref");
+    expect(releaseRefJob?.timeoutMinutes).toBe("5");
+    expect(releaseRefJob?.permissions).toBeUndefined();
+
+    const checksJob = workflow.jobs.get("checks");
+    expect(checksJob?.uses).toBe("./.github/workflows/ci.yml");
+    expect(checksJob?.timeoutMinutes).toBeUndefined();
+    expect(checksJob?.permissions).toEqual({
+      kind: "map",
+      scopes: { contents: "read" },
+    });
+
+    const publishJob = workflow.jobs.get("publish");
+    expect(publishJob?.timeoutMinutes).toBe("30");
+    expect(publishJob?.permissions).toEqual({
+      kind: "map",
+      scopes: { contents: "read", packages: "write" },
+    });
+
+    const externalActionSteps = (publishJob?.steps ?? []).filter(
+      (step) => step.uses !== undefined && !step.uses.startsWith("./"),
+    );
+    expect(externalActionSteps.length).toBe(7);
+    for (const step of externalActionSteps) {
+      expect(step.uses).toMatch(PINNED_EXTERNAL_ACTION_RE);
+    }
+
+    const steps = publishJob?.steps ?? [];
     const webMeta = steps.find((step) => step.id === "web-metadata");
     const engineMeta = steps.find((step) => step.id === "engine-metadata");
     expect(webMeta?.with.images).toBe("ghcr.io/${{ steps.release.outputs.owner }}/bookward");
     expect(engineMeta?.with.images).toBe(
       "ghcr.io/${{ steps.release.outputs.owner }}/bookward-engine",
     );
+  });
+
+  it("enforces vMAJOR.MINOR.PATCH tag refs in release-ref and rejects branches or non-release tags", () => {
+    const publishSource = readRepoFile("../../.github/workflows/publish.yml");
+    const workflow = parsePublishWorkflow(publishSource);
+    const releaseRefScript =
+      workflow.jobs.get("release-ref")?.steps.find((step) => step.run !== undefined)?.run ?? "";
+    expect(releaseRefScript).not.toBe("");
+
+    for (const validTag of ["v0.0.1", "v1.2.3", "v10.20.30"]) {
+      const accepted = runReleaseRefScript(releaseRefScript, {
+        REF_TYPE: "tag",
+        REF_NAME: validTag,
+      });
+      expect(accepted).toEqual({ exitCode: 0, stderr: "" });
+    }
+
+    for (const rejectedCase of [
+      { REF_TYPE: "branch", REF_NAME: "main" },
+      { REF_TYPE: "branch", REF_NAME: "v1.2.3" },
+      { REF_TYPE: "", REF_NAME: "v1.2.3" },
+      { REF_TYPE: "tag", REF_NAME: "v1.2.3-rc.1" },
+      { REF_TYPE: "tag", REF_NAME: "1.2.3" },
+      { REF_TYPE: "tag", REF_NAME: "v1.2" },
+      { REF_TYPE: "tag", REF_NAME: "v1.2.3+build1" },
+      { REF_TYPE: "tag", REF_NAME: "v1.2.3.4" },
+      { REF_TYPE: "tag", REF_NAME: "latest" },
+    ]) {
+      const rejected = runReleaseRefScript(releaseRefScript, rejectedCase);
+      expect(rejected.exitCode).not.toBe(0);
+      expect(rejected.stderr).toContain("Select a vMAJOR.MINOR.PATCH tag to publish a release.");
+    }
   });
 
   it("promotes both release and latest tags for the highest release and normalizes uppercase fork owners", () => {
@@ -670,6 +1052,103 @@ describe("GHCR publish workflow digest-before-tag guardrails", () => {
     );
     expect(validatePublishWorkflowPolicy(regressedScriptInterpolation)).toContain(
       "promote-tags run script must not interpolate ${{ ... }} expressions directly",
+    );
+
+    const regressedReleaseRefInterpolation = publishSource.replace(
+      '"$REF_NAME"',
+      '"${{ github.ref_name }}"',
+    );
+    expect(validatePublishWorkflowPolicy(regressedReleaseRefInterpolation)).toContain(
+      'release-ref step "Require a version tag for publishing" run script must not interpolate ${{ ... }} expressions directly',
+    );
+
+    const regressedMissingReleaseRefEnv = publishSource.replace(
+      "          REF_TYPE: ${{ github.ref_type }}\n",
+      "",
+    );
+    expect(validatePublishWorkflowPolicy(regressedMissingReleaseRefEnv)).toContain(
+      "release-ref must bind github.ref_type via env.REF_TYPE",
+    );
+
+    const regressedMissingReleaseRefTimeout = publishSource.replace(
+      "    timeout-minutes: 5\n",
+      "",
+    );
+    expect(validatePublishWorkflowPolicy(regressedMissingReleaseRefTimeout)).toContain(
+      "release-ref job must set a positive integer timeout-minutes up to 60",
+    );
+
+    const regressedExcessivePublishTimeout = publishSource.replace(
+      "    timeout-minutes: 30",
+      "    timeout-minutes: 61",
+    );
+    expect(validatePublishWorkflowPolicy(regressedExcessivePublishTimeout)).toContain(
+      "publish job must set a positive integer timeout-minutes up to 60",
+    );
+
+    const regressedZeroPublishTimeout = publishSource.replace(
+      "    timeout-minutes: 30",
+      "    timeout-minutes: 0",
+    );
+    expect(validatePublishWorkflowPolicy(regressedZeroPublishTimeout)).toContain(
+      "publish job must set a positive integer timeout-minutes up to 60",
+    );
+
+    const regressedReusableCallerTimeout = publishSource.replace(
+      "    uses: ./.github/workflows/ci.yml",
+      "    uses: ./.github/workflows/ci.yml\n    timeout-minutes: 15",
+    );
+    expect(validatePublishWorkflowPolicy(regressedReusableCallerTimeout)).toContain(
+      "checks reusable workflow caller job must not set timeout-minutes",
+    );
+
+    const regressedMutableActionTag = publishSource.replace(
+      /actions\/checkout@[0-9a-f]{40}/,
+      "actions/checkout@v7",
+    );
+    expect(validatePublishWorkflowPolicy(regressedMutableActionTag)).toContain(
+      'external action "actions/checkout@v7" in publish must be pinned to a full 40-char commit SHA',
+    );
+
+    const regressedTopLevelPackagesWrite = publishSource.replace(
+      "permissions:\n  contents: read",
+      "permissions:\n  contents: read\n  packages: write",
+    );
+    const topLevelPermErrors = validatePublishWorkflowPolicy(regressedTopLevelPackagesWrite);
+    expect(topLevelPermErrors).toContain(
+      "packages: write permission must be restricted to the publish job",
+    );
+    expect(topLevelPermErrors).toContain("top-level permissions must be { contents: read }");
+    expect(topLevelPermErrors).toContain(
+      "release-ref job must have effective { contents: read } permissions",
+    );
+
+    const regressedReleaseRefPackagesWrite = publishSource.replace(
+      "    timeout-minutes: 5\n    steps:",
+      "    timeout-minutes: 5\n    permissions:\n      contents: read\n      packages: write\n    steps:",
+    );
+    const releaseRefPermErrors = validatePublishWorkflowPolicy(regressedReleaseRefPackagesWrite);
+    expect(releaseRefPermErrors).toContain(
+      "packages: write permission must be restricted to the publish job (found on release-ref)",
+    );
+    expect(releaseRefPermErrors).toContain(
+      "release-ref job must have effective { contents: read } permissions",
+    );
+
+    const regressedChecksWrite = publishSource.replace(
+      "    uses: ./.github/workflows/ci.yml\n    permissions:\n      contents: read",
+      "    uses: ./.github/workflows/ci.yml\n    permissions:\n      contents: write",
+    );
+    expect(validatePublishWorkflowPolicy(regressedChecksWrite)).toContain(
+      "checks job must have effective { contents: read } permissions",
+    );
+
+    const regressedPublishContentsWrite = publishSource.replace(
+      "    permissions:\n      contents: read\n      packages: write",
+      "    permissions:\n      contents: write\n      packages: write",
+    );
+    expect(validatePublishWorkflowPolicy(regressedPublishContentsWrite)).toContain(
+      "publish job permissions must be { contents: read, packages: write }",
     );
   });
 });

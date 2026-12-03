@@ -8097,6 +8097,29 @@ def test_redirected_feeds_propagate_canonical_urls_and_preserve_covers_across_pr
             recs_by_title["A Desolation Called Peace"]["cover_url"]
             == "https://www.publisher.example.test/covers/peace.jpg"
         )
+        digest_candidate_ids = [
+            recs_by_title["A Memory Called Empire"]["id"],
+            recs_by_title["A Desolation Called Peace"]["id"],
+        ]
+        with transaction() as con:
+            con.execute(
+                "INSERT INTO notification_deliveries ("
+                "id, period_key, channel, status, recipient, candidate_ids, attempts, sent_at"
+                ") VALUES ('deliv-redirect-w49', '2026-W49', 'discord', 'sent', 'webhook', ?, 1, CURRENT_TIMESTAMP)",
+                (json.dumps(digest_candidate_ids),),
+            )
+        digest_resp = client.get(
+            "/api/digest/review", params={"period": "2026-W49"}, headers=headers
+        )
+        assert digest_resp.status_code == 200
+        digest_payload = digest_resp.json()
+        assert digest_payload["found"] is True
+        assert digest_payload["recommendation_run_id"]
+        digest_by_title = {item["title"]: item for item in digest_payload["items"]}
+        assert (
+            digest_by_title["A Desolation Called Peace"]["cover_url"]
+            == "https://www.publisher.example.test/covers/peace.jpg"
+        )
 
     # 2. HTTP 308 permanent redirect promotes sources.url as well.
     respx.get("https://93.184.216.34/moved-308.xml").mock(
