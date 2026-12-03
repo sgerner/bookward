@@ -761,6 +761,72 @@ describe('admin page load and actions', () => {
 		});
 	});
 
+	it('forwards Retry-After headers when admin password routes return HTTP 503', async () => {
+		const busyMessage = 'Password verification is busy. Try again shortly.';
+		const candidate = makeLongInput();
+
+		const createHeaders = vi.fn();
+		const createForm = new FormData();
+		createForm.set('username', 'newreader');
+		createForm.set('display_name', 'New Reader');
+		createForm.set('password', candidate);
+		createForm.set('role', 'user');
+		engine.mockRejectedValueOnce(new EngineError(busyMessage, 503, 1));
+		const createBusy = await actions.create!({
+			request: new Request('https://bookward.test/admin?/create', {
+				method: 'POST',
+				body: createForm
+			}),
+			setHeaders: createHeaders
+		} as never);
+		expect(createHeaders).toHaveBeenCalledWith({ 'retry-after': '1' });
+		expect(createBusy).toMatchObject({
+			status: 503,
+			data: { formId: 'create', error: true, message: busyMessage }
+		});
+		assertNoPasswordEcho(createBusy, candidate);
+
+		const resetHeaders = vi.fn();
+		const resetForm = new FormData();
+		resetForm.set('account_id', 'acc-1');
+		resetForm.set('password', candidate);
+		engine.mockRejectedValueOnce(new EngineError(busyMessage, 503, 1));
+		const resetBusy = await actions.resetPassword!({
+			request: new Request('https://bookward.test/admin?/resetPassword', {
+				method: 'POST',
+				body: resetForm
+			}),
+			setHeaders: resetHeaders
+		} as never);
+		expect(resetHeaders).toHaveBeenCalledWith({ 'retry-after': '1' });
+		expect(resetBusy).toMatchObject({
+			status: 503,
+			data: { formId: 'resetPassword-acc-1', error: true, message: busyMessage }
+		});
+		assertNoPasswordEcho(resetBusy, candidate);
+
+		const deleteHeaders = vi.fn();
+		const deleteForm = new FormData();
+		deleteForm.set('account_id', 'acc-1');
+		deleteForm.set('confirm_username', 'reader');
+		deleteForm.set('current_password', candidate);
+		engine.mockRejectedValueOnce(new EngineError(busyMessage, 503, 1));
+		const deleteBusy = await actions.deleteAccount!({
+			request: new Request('https://bookward.test/admin?/deleteAccount', {
+				method: 'POST',
+				body: deleteForm
+			}),
+			locals: { user: { id: 'admin-1', role: 'admin', profile_id: 'legacy' } },
+			setHeaders: deleteHeaders
+		} as never);
+		expect(deleteHeaders).toHaveBeenCalledWith({ 'retry-after': '1' });
+		expect(deleteBusy).toMatchObject({
+			status: 503,
+			data: { formId: 'deleteAccount-acc-1', error: true, message: busyMessage }
+		});
+		assertNoPasswordEcho(deleteBusy, candidate);
+	});
+
 	it('loads restore journal flags as read-only status without a clear action', async () => {
 		engine
 			.mockResolvedValueOnce({

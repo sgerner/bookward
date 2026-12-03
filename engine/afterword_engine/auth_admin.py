@@ -2,6 +2,16 @@
 
 import argparse
 import logging
+import os
+import sys
+
+from .auth_unlock import (
+    format_zero_match_guidance as _format_zero_match_guidance,
+    parse_unlock_ip_filter as _parse_unlock_ip_filter,
+    sanitize_log_field as _sanitize_log_field,
+    unlock_all_accounts,
+    unlock_username,
+)
 from .backups import (
     AUTH_BACKUP_ID,
     BackupError,
@@ -12,14 +22,12 @@ from .backups import (
     identity_backup_status,
     restore_auth_backup,
 )
+from .database import is_profile_tombstoned
 from .profiles import (
     auth_path,
     profile_ids,
     profiles_journal_summary,
-    unlock_all_accounts,
-    unlock_username,
 )
-from .database import is_profile_tombstoned
 from .tenancy import ProfileDeletedError, profile_scope
 
 LOGGER = logging.getLogger(__name__)
@@ -45,7 +53,13 @@ def main(argv: list[str] | None = None):
         "--ip",
         dest="remote_address",
         default=None,
-        help="Optional client IP address to unlock for the specified account",
+        help="Optional client IP address or /24 (IPv4) / /48 (IPv6) CIDR to unlock",
+    )
+    unlock.add_argument(
+        "--sessions",
+        action="store_true",
+        dest="sessions_only",
+        help="Clear only authenticated session password-confirmation lockouts for the account",
     )
     unlock.add_argument(
         "--all",
@@ -117,23 +131,57 @@ def main(argv: list[str] | None = None):
                 print(f"{path.stem}\t{path.stat().st_size} bytes")
         return
     if args.command == "unlock":
-        if args.unlock_all and (args.username or args.remote_address):
-            parser.error("Do not combine --all with a username or --ip filter")
-        if not args.unlock_all and not args.username:
+        if args.unlock_all and (
+            args.username or args.remote_address is not None or args.sessions_only
+        ):
+            parser.error("Do not combine --all with a username, --ip, or --sessions filter")
+        if not args.unlock_all and not (args.username and args.username.strip()):
             parser.error("Provide a username to unlock or pass --all")
+        if args.sessions_only and args.remote_address is not None:
+            parser.error("Do not combine --sessions with --ip")
+        parsed_target = None
+        if args.remote_address is not None:
+            try:
+                parsed_target = _parse_unlock_ip_filter(args.remote_address)
+            except ValueError as exc:
+                parser.error(str(exc))
         if not auth_path().is_file():
-            parser.error("Identity registry database not found")
+            print("Identity registry database not found.", file=sys.stderr)
+            raise SystemExit(1)
         if args.unlock_all:
             result = unlock_all_accounts()
             print(f"Cleared {result['cleared_attempts']} failed sign-in attempts across all accounts.")
             return
         try:
-            result = unlock_username(args.username, args.remote_address)
-        except (LookupError, ValueError) as exc:
+            result = unlock_username(
+                args.username,
+                args.remote_address,
+                sessions_only=args.sessions_only,
+            )
+        except ValueError as exc:
             parser.error(str(exc))
-        scope_note = f" from {args.remote_address.strip()}" if args.remote_address else ""
+        except LookupError as exc:
+            print(_sanitize_log_field(exc), file=sys.stderr)
+            raise SystemExit(1) from exc
+        normalized_target_str = str(parsed_target) if parsed_target is not None else None
+        if result["cleared_attempts"] == 0:
+            print(
+                _format_zero_match_guidance(
+                    result["username"],
+                    normalized_target_str,
+                    sessions_only=args.sessions_only,
+                ),
+                file=sys.stderr,
+            )
+            raise SystemExit(1)
+        if normalized_target_str is not None:
+            scope_note = f" from {normalized_target_str}"
+        elif args.sessions_only:
+            scope_note = " (session buckets)"
+        else:
+            scope_note = ""
         print(
-            f"Unlocked account {result['username']}{scope_note} "
+            f"Unlocked account {_sanitize_log_field(result['username'])}{scope_note} "
             f"(cleared {result['cleared_attempts']} failed sign-in attempts)."
         )
         return

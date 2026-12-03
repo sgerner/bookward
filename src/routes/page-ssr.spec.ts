@@ -223,10 +223,81 @@ describe("+page.svelte URL state & Read history initial render", () => {
       "Bookward could not read recovery-hold status from the current profile database",
     );
     expect(unreadableRender.body).not.toContain(
+      "Recovery hold active — recovery hold status",
+    );
+    expect(unreadableRender.body).not.toContain(
       "Recovery hold active — scheduled backups are paused",
     );
     expect(unreadableRender.body).toContain('name="confirmRecoveryHold"');
     expect(unreadableRender.body).not.toContain("?/dismissRecoveryHold");
+  });
+
+  it("renders Weekly digest preview action, off-schedule channel controls, and per-channel delivery statuses", async () => {
+    mockPage.url = new URL("http://bookward.test/?view=settings");
+    mockPage.shallow = null;
+
+    const rawData = createPageData();
+    rawData.profile.digest = {
+      ...rawData.profile.digest,
+      channels: ["discord"],
+      discord_webhook_set: true,
+      email_to: "reader@example.com",
+      email_from: "bookward@example.com",
+      smtp_host: "smtp.example.com",
+      last_period: "2026-W47",
+      last_delivery: {
+        id: "deliv-email-1",
+        period_key: "2026-W47",
+        channel: "email",
+        status: "failed",
+        error: "SMTP timeout",
+        updated_at: "2026-11-28 09:00:00",
+      },
+      channel_deliveries: {
+        discord: {
+          id: "deliv-discord-1",
+          period_key: "2026-W47",
+          channel: "discord",
+          status: "sent",
+          error: null,
+          updated_at: "2026-11-28 08:59:00",
+        },
+        email: {
+          id: "deliv-email-1",
+          period_key: "2026-W47",
+          channel: "email",
+          status: "failed",
+          error: "SMTP timeout",
+          updated_at: "2026-11-28 09:00:00",
+        },
+      },
+    } as never;
+
+    const data = await load({
+      url: mockPage.url,
+      data: rawData as never,
+    } as never);
+
+    const { body } = render(Page, {
+      props: {
+        data: data as never,
+        form: null,
+      },
+    });
+
+    expect(body).toContain("Preview matching books");
+    expect(body).toContain("SMTP saved · off schedule");
+    expect(body).toContain("Edit SMTP settings");
+    expect(body).toContain("Send discord test");
+    expect(body).toContain("Send email test");
+    expect(body).toContain("Discord weekly delivery");
+    expect(body).toContain("Email weekly delivery");
+    expect(body).toContain("(2026-W47)");
+    expect(body).toContain("<strong>sent</strong>");
+    expect(body).toContain("<strong>failed</strong>");
+    expect(body).toContain("SMTP timeout");
+    expect(body).toContain('value="deliv-email-1"');
+    expect(body).toContain('aria-label="Retry email delivery"');
   });
 
   it("renders Librarr disconnect and embedding key clear controls only when configured and restores Set up Librarr when disconnected", async () => {
@@ -579,5 +650,71 @@ describe("+page.svelte URL state & Read history initial render", () => {
     });
     expect(settingsRender.body).toContain('id="csv-import-settings"');
     expect(settingsRender.body).toContain('action="?/importCsv"');
+  });
+
+  it("renders accessible loading states and exact server shortlist badge counts for unhydrated views without flashing false empty states", async () => {
+    const unhydratedBase = () => ({
+      ...createPageData(),
+      books: [],
+      decisions: [],
+      history: [],
+      shortlistCount: 7,
+      hydrated: {
+        discover: false,
+        saved: false,
+        decisions: false,
+        history: false,
+      },
+    });
+
+    mockPage.url = new URL("http://bookward.test/?view=discover");
+    mockPage.shallow = null;
+    const discoverSsr = render(Page, {
+      props: {
+        data: (await load({ url: mockPage.url, data: unhydratedBase() as never } as never)) as never,
+        form: null,
+      },
+    }).body;
+    expect(discoverSsr).toContain("Loading recommendations…");
+    expect(discoverSsr).toContain('aria-busy="true"');
+    expect(discoverSsr).not.toContain("Set up your recommendations");
+    expect(discoverSsr).not.toContain("You are all caught up");
+    expect(discoverSsr).toContain(">7<");
+
+    mockPage.url = new URL("http://bookward.test/?view=saved");
+    mockPage.shallow = null;
+    const savedSsr = render(Page, {
+      props: {
+        data: (await load({ url: mockPage.url, data: unhydratedBase() as never } as never)) as never,
+        form: null,
+      },
+    }).body;
+    expect(savedSsr).toContain("Loading your shortlist…");
+    expect(savedSsr).not.toContain("Your shortlist is empty");
+    expect(savedSsr).toContain(">7<");
+
+    mockPage.url = new URL("http://bookward.test/?view=decisions");
+    mockPage.shallow = null;
+    const decisionsSsr = render(Page, {
+      props: {
+        data: (await load({ url: mockPage.url, data: unhydratedBase() as never } as never)) as never,
+        form: null,
+      },
+    }).body;
+    expect(decisionsSsr).toContain("Loading past decisions…");
+    expect(decisionsSsr).not.toContain("No past decisions");
+    expect(decisionsSsr).toContain(">7<");
+
+    mockPage.url = new URL("http://bookward.test/?view=settings");
+    mockPage.shallow = null;
+    const settingsSsr = render(Page, {
+      props: {
+        data: (await load({ url: mockPage.url, data: unhydratedBase() as never } as never)) as never,
+        form: null,
+      },
+    }).body;
+    expect(settingsSsr).toContain("Loading recent reads…");
+    expect(settingsSsr).not.toContain("No read books imported yet");
+    expect(settingsSsr).toContain(">7<");
   });
 });

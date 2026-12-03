@@ -1608,7 +1608,8 @@ def _restore_auth_backup_unlocked(backup_id: str) -> dict:
     if path.is_symlink() or not path.is_file() or path.resolve().parent != directory.resolve():
         raise BackupError("That identity-registry snapshot is unavailable.")
     _validate_auth_snapshot(path)
-    from .profiles import AUTH_SCHEMA_INITIALIZED_KEY, auth_path
+    from .auth_retention import prune_auth_registry
+    from .profiles import AUTH_SCHEMA_INITIALIZED_KEY, auth_path, iso, utc_now
 
     live = auth_path()
     live_hold = _read_auth_restore_hold(live)
@@ -1629,6 +1630,8 @@ def _restore_auth_backup_unlocked(backup_id: str) -> dict:
     try:
         shutil.copyfile(path, staged)
         os.chmod(staged, 0o600)
+        now_dt = utc_now()
+        now_iso = iso(now_dt)
         con = sqlite3.connect(staged, timeout=30)
         try:
             con.execute("PRAGMA foreign_keys=ON")
@@ -1644,9 +1647,8 @@ def _restore_auth_backup_unlocked(backup_id: str) -> dict:
             if isinstance(live_hold, str):
                 hold_to_keep = live_hold
             elif live_hold is True:
-                hold_to_keep = staged_hold or _utc_now().isoformat(timespec="seconds")
-            con.execute("UPDATE auth_sessions SET revoked_at=COALESCE(revoked_at,CURRENT_TIMESTAMP)")
-            con.execute("UPDATE api_tokens SET revoked_at=COALESCE(revoked_at,CURRENT_TIMESTAMP)")
+                hold_to_keep = staged_hold or now_iso
+            con.execute("UPDATE api_tokens SET revoked_at=COALESCE(revoked_at,?)", (now_iso,))
             con.execute("DELETE FROM auth_transactions")
             con.execute("DELETE FROM login_attempts")
             con.execute(
@@ -1668,6 +1670,12 @@ def _restore_auth_backup_unlocked(backup_id: str) -> dict:
                 (AUTH_SCHEMA_INITIALIZED_KEY, "1"),
             )
             con.commit()
+        finally:
+            con.close()
+        prune_auth_registry(now=now_dt, db_path=staged, purge_all_sessions=True)
+        con = sqlite3.connect(staged, timeout=30)
+        try:
+            con.execute("PRAGMA foreign_keys=ON")
             integrity = con.execute("PRAGMA integrity_check").fetchone()
             if not integrity or integrity[0] != "ok" or con.execute("PRAGMA foreign_key_check").fetchone():
                 raise BackupError("The restored identity registry failed integrity checks.")
@@ -2949,6 +2957,19 @@ def restore_backup(backup_id: str) -> dict:
 
 
 def _run_scheduled_auth_backup(stop: Any = None) -> dict | None:
+    from .auth_retention import prune_auth_registry
+    from .profiles import auth_path
+
+    if _backup_stop_requested(stop):
+        return None
+    auth_hold: str | bool | None = False
+    if auth_path().is_file():
+        auth_hold = _auth_recovery_hold_value()
+        if not auth_hold:
+            try:
+                prune_auth_registry()
+            except Exception:
+                LOGGER.exception("Scheduled Bookward identity-registry pruning failed")
     if _backup_stop_requested(stop):
         return None
     scrubbed_pending = False
@@ -2957,7 +2978,8 @@ def _run_scheduled_auth_backup(stop: Any = None) -> dict | None:
         scrubbed_pending = True
     if backup_interval_hours() <= 0:
         return None
-    auth_hold = _auth_recovery_hold_value()
+    if auth_hold is False:
+        auth_hold = _auth_recovery_hold_value()
     if isinstance(auth_hold, str):
         LOGGER.warning(
             "Scheduled identity-registry backup skipped while recovery hold is active; "
