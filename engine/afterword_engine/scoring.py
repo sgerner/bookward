@@ -392,6 +392,9 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
     candidate_keys_by_id: dict[
         int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
     ] = {}
+    batch_index_keys_by_id: dict[
+        int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
+    ] = {}
     eligible_candidates = []
     for item in candidates:
         eligible_source = eligible_sources.get(int(item["id"]))
@@ -404,10 +407,14 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
             *candidate_keys
         ):
             continue
-        candidate_keys_by_id[int(item["id"])] = candidate_keys
-        eligible_candidates.append(
-            apply_eligible_source_attribution(dict(item), eligible_source)
-        )
+        cid = int(item["id"])
+        candidate_keys_by_id[cid] = candidate_keys
+        attributed_item = apply_eligible_source_attribution(dict(item), eligible_source)
+        if attributed_item.get("source_url") == item.get("source_url") or "/works/ol" not in (
+            str(attributed_item.get("source_url") or "") + str(item.get("source_url") or "")
+        ).casefold():
+            batch_index_keys_by_id[cid] = candidate_keys
+        eligible_candidates.append(attributed_item)
     candidates = eligible_candidates
     if not candidates: return 0
     from .event_reversals import event_active_embedding_signal_sql, feedback_active_sql
@@ -600,7 +607,10 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
                     to_read_candidate_sources=to_read_written_sources,
                 )
                 capture_status = persist_scoring_batch(
-                    con, batch_id=batch_id, evidence=evidence
+                    con,
+                    batch_id=batch_id,
+                    evidence=evidence,
+                    candidate_match_keys=batch_index_keys_by_id,
                 )
                 if capture_status in {"complete", "incomplete"}:
                     marks = ",".join("?" for _ in written_ids)

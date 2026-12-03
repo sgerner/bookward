@@ -731,4 +731,141 @@ describe("status message formatters", () => {
       }),
     ).toBe("");
   });
+
+  it("announces continuation messages instead of false empty states when discoverHasMore or decisionsHasMore is true", () => {
+    const base = {
+      visibleCount: 0,
+      matchedCount: 0,
+      shortlistTotalCount: 2,
+      totalDecisionCount: 24,
+      hasActiveFilter: false,
+      decisionFilter: "all",
+      digestVisible: false,
+      discoverHasMore: false,
+      decisionsHasMore: false,
+    } as const;
+
+    expect(
+      formatRecommendationStatus({
+        ...base,
+        view: "discover",
+        discoverHasMore: true,
+      }),
+    ).toBe("More recommendations are available.");
+
+    expect(
+      formatRecommendationStatus({
+        ...base,
+        view: "discover",
+        hasActiveFilter: true,
+        discoverHasMore: true,
+      }),
+    ).toBe("More matching recommendations are available.");
+
+    expect(
+      formatRecommendationStatus({
+        ...base,
+        view: "discover",
+        digestVisible: true,
+        digestRequested: false,
+        discoverHasMore: true,
+      }),
+    ).toBe("More recommendations are available.");
+
+    expect(
+      formatRecommendationStatus({
+        ...base,
+        view: "discover",
+        digestVisible: true,
+        digestRequested: true,
+        discoverHasMore: true,
+      }),
+    ).toBe("No unread digest picks left.");
+
+    expect(
+      formatRecommendationStatus({
+        ...base,
+        view: "discover",
+        discoverHasMore: true,
+        loading: true,
+      }),
+    ).toBe("Loading recommendations…");
+
+    expect(
+      formatRecommendationStatus({
+        ...base,
+        view: "discover",
+        discoverHasMore: true,
+        hasError: true,
+      }),
+    ).toBe("");
+
+    expect(
+      formatRecommendationStatus({
+        ...base,
+        view: "decisions",
+        decisionFilter: "all",
+        decisionsHasMore: true,
+      }),
+    ).toBe("More past decisions are available.");
+
+    expect(
+      formatRecommendationStatus({
+        ...base,
+        view: "decisions",
+        decisionFilter: "maybe_later",
+        decisionsHasMore: true,
+      }),
+    ).toBe("More deferred books are available.");
+
+    expect(
+      formatRecommendationStatus({
+        ...base,
+        view: "decisions",
+        decisionFilter: "rejected",
+        decisionsHasMore: true,
+      }),
+    ).toBe("More passed books are available.");
+
+    expect(
+      formatRecommendationStatus({
+        ...base,
+        view: "decisions",
+        decisionFilter: "maybe_later",
+        hasActiveFilter: true,
+        decisionsHasMore: true,
+      }),
+    ).toBe("More matching past decisions are available.");
+
+    expect(
+      formatRecommendationStatus({
+        ...base,
+        view: "decisions",
+        decisionsHasMore: true,
+        hasError: true,
+      }),
+    ).toBe("");
+
+    // Shortlist empty states remain isolated from background Discover/History hasMore flags.
+    expect(
+      formatRecommendationStatus({
+        ...base,
+        view: "saved",
+        shortlistTotalCount: 0,
+        discoverHasMore: true,
+        decisionsHasMore: true,
+      }),
+    ).toBe("Your shortlist is empty.");
+
+    expect(
+      formatRecommendationStatus({
+        ...base,
+        view: "saved",
+        shortlistTotalCount: 3,
+        hasActiveFilter: true,
+        discoverHasMore: true,
+        decisionsHasMore: true,
+      }),
+    ).toBe("No shortlist books match these filters.");
+  });
 });

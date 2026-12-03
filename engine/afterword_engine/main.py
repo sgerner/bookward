@@ -143,10 +143,12 @@ from .digest import (
 )
 from .decision_evidence import retract_recommendation_outcome_evidence
 from .event_reversals import (
+    SHORTLIST_OUTCOME_LABEL_KINDS,
     active_rejected_candidate_sql,
     event_not_undo_compensation_sql,
     event_not_undone_feedback_sql,
     feedback_active_sql,
+    is_feedback_undone,
 )
 from .learning import (
     EVENT_TYPES,
@@ -2717,9 +2719,23 @@ class SourcePreviewIn(UrlIn):
     filters: SourceFilters = Field(default_factory=SourceFilters)
 
 
+def _normalize_optional_run_id(value: Any) -> Any:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        cleaned = value.strip()
+        return cleaned or None
+    return value
+
+
 class FeedbackIn(BaseModel):
     action: Literal["save", "reject", "maybe_later", "restore"]
     run_id: str | None = Field(default=None, min_length=8, max_length=128)
+
+    @field_validator("run_id", mode="before")
+    @classmethod
+    def normalize_run_id(cls, value: Any) -> Any:
+        return _normalize_optional_run_id(value)
 
 
 class UndoFeedbackIn(BaseModel):
@@ -2821,6 +2837,11 @@ class TelemetryEventIn(BaseModel):
     source: str = Field(default="ui", min_length=1, max_length=32)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
+    @field_validator("run_id", mode="before")
+    @classmethod
+    def normalize_run_id(cls, value: Any) -> Any:
+        return _normalize_optional_run_id(value)
+
     @field_validator("event_type")
     @classmethod
     def valid_event_type(cls, value: str) -> str:
@@ -2846,6 +2867,33 @@ class BulkFeedbackIn(BaseModel):
     ids: list[int] = Field(min_length=1, max_length=100)
     action: Literal["save", "reject", "restore"]
     run_id: str | None = Field(default=None, min_length=8, max_length=128)
+    run_ids: dict[int, str] | None = None
+
+    @field_validator("run_id", mode="before")
+    @classmethod
+    def normalize_run_id(cls, value: Any) -> Any:
+        return _normalize_optional_run_id(value)
+
+    @field_validator("run_ids")
+    @classmethod
+    def valid_run_ids(cls, value: dict[int, str] | None) -> dict[int, str] | None:
+        if value is None:
+            return None
+        if len(value) > 100:
+            raise ValueError("Bulk feedback run_ids must have at most 100 entries")
+        normalized: dict[int, str] = {}
+        for raw_id, raw_run_id in value.items():
+            if isinstance(raw_id, bool) or int(raw_id) <= 0:
+                raise ValueError("Candidate IDs in run_ids must be positive integers")
+            if raw_run_id is None:
+                continue
+            cleaned = str(raw_run_id).strip()
+            if not cleaned:
+                continue
+            if len(cleaned) < 8 or len(cleaned) > 128:
+                raise ValueError("Recommendation run ID must be between 8 and 128 characters")
+            normalized[int(raw_id)] = cleaned
+        return normalized
 
 
 class BulkUndoItemIn(BaseModel):
@@ -3140,7 +3188,12 @@ def _prepare_tracked_recommendations(
     private: dict | None = None,
     projected_reads=None,
     pool_summary: dict[str, Any] | None = None,
+    candidate_ids: Sequence[int] | None = None,
+    surface: str | None = None,
+    track: bool = True,
+    track_impressions: bool = True,
 ) -> dict[str, Any]:
+    effective_track = bool(track and track_impressions)
     ranking_at = datetime.now(UTC)
     if decision_index is None and status not in {"decisions", "rejected", "maybe_later"}:
         decision_index = active_decision_identity_index(connection)
@@ -3181,6 +3234,9 @@ def _prepare_tracked_recommendations(
     }
     can_personalize = status in (None, "", "all", "recommended")
     fallback_triggered = False
+    candidate_match_keys: dict[
+        int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
+    ] = {}
     if can_personalize:
         try:
             # Score the full eligible recommendation pool before pagination so
@@ -3194,7 +3250,9 @@ def _prepare_tracked_recommendations(
                 identity_context=identity_context,
                 decision_index=decision_index,
                 include_imported=include_imported,
+                candidate_ids=candidate_ids,
                 format_urls=False,
+                candidate_match_keys=candidate_match_keys,
             )
             if not is_filtered:
                 base_pool = [dict(item) for item in ranked]
@@ -3244,7 +3302,7 @@ def _prepare_tracked_recommendations(
                 personalized_pool = _project_stage_pool(ranked)
             learning_metadata.update(diagnostics)
             has_recommended = any(item.get("status") == "recommended" for item in ranked)
-            if not is_filtered and has_recommended:
+            if effective_track and not is_filtered and has_recommended:
                 try:
                     llm_cfg = {
                         **effective_llm_rerank_settings(connection, private),
@@ -3284,6 +3342,7 @@ def _prepare_tracked_recommendations(
                     limit=None,
                     identity_context=identity_context,
                     decision_index=decision_index,
+                    candidate_ids=candidate_ids,
                 )
                 pool_summary["recommended_total"] = len(fallback_recommended)
                 pool_summary["recommendation_genres"] = _distinct_genres(fallback_recommended)
@@ -3298,6 +3357,8 @@ def _prepare_tracked_recommendations(
                 identity_context=identity_context,
                 decision_index=decision_index,
                 include_imported=include_imported,
+                candidate_match_keys=candidate_match_keys,
+                candidate_ids=candidate_ids,
             )
             learning_metadata = {
                 "mode": "base_ranker_fallback",
@@ -3325,6 +3386,7 @@ def _prepare_tracked_recommendations(
             identity_context=identity_context,
             decision_index=decision_index,
             include_imported=include_imported,
+            candidate_ids=candidate_ids,
         )
 
     return {
@@ -3339,6 +3401,8 @@ def _prepare_tracked_recommendations(
         "identity_context": identity_context,
         "decision_index": decision_index,
         "include_imported": include_imported,
+        "candidate_ids": candidate_ids,
+        "surface": surface,
         "ranking_at": ranking_at,
         "can_personalize": can_personalize,
         "fallback_triggered": fallback_triggered,
@@ -3346,6 +3410,7 @@ def _prepare_tracked_recommendations(
         "personalized_pool": personalized_pool,
         "ranked": ranked,
         "recommendations": recommendations,
+        "candidate_match_keys": candidate_match_keys,
         "interaction_events": interaction_events,
         "cached_vectors": cached_vectors,
         "document_hashes": document_hashes,
@@ -3369,6 +3434,8 @@ def _complete_tracked_recommendations(
     prepared: dict[str, Any],
     *,
     connection=None,
+    track: bool = True,
+    track_impressions: bool = True,
 ):
     status = prepared["status"]
     limit = prepared["limit"]
@@ -3378,6 +3445,8 @@ def _complete_tracked_recommendations(
     is_filtered = prepared["is_filtered"]
     pool_summary = prepared["pool_summary"]
     recommended_limit = prepared["recommended_limit"]
+    candidate_ids = prepared.get("candidate_ids")
+    surface = prepared.get("surface")
     ranking_at = prepared["ranking_at"]
     can_personalize = prepared["can_personalize"]
     base_pool = prepared["base_pool"]
@@ -3495,6 +3564,7 @@ def _complete_tracked_recommendations(
                     limit=None,
                     identity_context=prepared["identity_context"],
                     decision_index=prepared.get("decision_index"),
+                    candidate_ids=candidate_ids,
                 )
                 pool_summary["recommended_total"] = len(fallback_recommended)
                 pool_summary["recommendation_genres"] = _distinct_genres(fallback_recommended)
@@ -3509,6 +3579,7 @@ def _complete_tracked_recommendations(
                 identity_context=prepared["identity_context"],
                 decision_index=prepared.get("decision_index"),
                 include_imported=prepared["include_imported"],
+                candidate_ids=candidate_ids,
             )
             learning_metadata = {
                 "mode": "base_ranker_fallback",
@@ -3525,9 +3596,11 @@ def _complete_tracked_recommendations(
                 "base_ranker_fallback"
             )
 
-    if not can_personalize:
-        # Non-ranking requests (shortlist, history, decisions) never create a
+    if not can_personalize or not track or not track_impressions:
+        # Non-ranking or explicitly untracked requests never create a
         # recommendation run or explore the tail.
+        return recommendations, ""
+    if not recommendations and surface == "digest_review":
         return recommendations, ""
     # Keep exploration outside the scorer and behind an environment flag.  A
     # disabled deployment receives the same deterministic order and scores as
@@ -3564,6 +3637,7 @@ def _complete_tracked_recommendations(
                 "exploration_enabled": settings.exploration_enabled,
                 "exploration_epsilon": settings.exploration_epsilon,
                 "exploration_stable_top_k": settings.exploration_stable_top_k,
+                **({"surface": surface} if surface else {}),
             },
             visible_day_counts=visible_day_counts,
             impression_fatigue_settings=fatigue_settings,
@@ -3588,8 +3662,10 @@ def _complete_tracked_recommendations(
         decision_evidence=decision_evidence,
         status=status,
         limit=limit,
+        surface=surface,
         ranking_metadata=learning_metadata,
         discovery_slate_metadata=discovery_metadata,
+        candidate_match_keys=prepared.get("candidate_match_keys"),
     )
     performance_logger.info(
         "bookward_recommendation_persist elapsed_ms=%.1f",
@@ -3688,7 +3764,12 @@ def tracked_recommendations(
     include_imported: bool = False,
     private: dict | None = None,
     pool_summary: dict[str, Any] | None = None,
+    candidate_ids: Sequence[int] | None = None,
+    surface: str | None = None,
+    track: bool = True,
+    track_impressions: bool = True,
 ):
+    effective_track = bool(track and track_impressions)
     if connection is not None:
         prepared = _prepare_tracked_recommendations(
             status=status,
@@ -3702,8 +3783,17 @@ def tracked_recommendations(
             include_imported=include_imported,
             private=private,
             pool_summary=pool_summary,
+            candidate_ids=candidate_ids,
+            surface=surface,
+            track=effective_track,
+            track_impressions=track_impressions,
         )
-        return _complete_tracked_recommendations(prepared, connection=connection)
+        return _complete_tracked_recommendations(
+            prepared,
+            connection=connection,
+            track=effective_track,
+            track_impressions=track_impressions,
+        )
 
     with connect() as read_con:
         prepared = _prepare_tracked_recommendations(
@@ -3718,11 +3808,25 @@ def tracked_recommendations(
             include_imported=include_imported,
             private=private,
             pool_summary=pool_summary,
+            candidate_ids=candidate_ids,
+            surface=surface,
+            track=effective_track,
+            track_impressions=track_impressions,
         )
         if not prepared["llm_active"]:
-            return _complete_tracked_recommendations(prepared, connection=read_con)
+            return _complete_tracked_recommendations(
+                prepared,
+                connection=read_con,
+                track=effective_track,
+                track_impressions=track_impressions,
+            )
     # Release _LockedConnection before executing outbound LLM network I/O.
-    return _complete_tracked_recommendations(prepared, connection=None)
+    return _complete_tracked_recommendations(
+        prepared,
+        connection=None,
+        track=effective_track,
+        track_impressions=track_impressions,
+    )
 
 
 OverviewView = Literal["discover", "saved", "decisions", "sources", "settings"]
@@ -3940,7 +4044,10 @@ def overview_payload(
     decision_limit: int = 24,
     view: OverviewView | None = None,
     filter: str | None = None,
+    track_recommendations: bool = True,
+    track_impressions: bool = True,
 ):
+    effective_track = bool(track_recommendations and track_impressions)
     deferred_prepared = None
     recommendations: list[dict[str, Any]] = []
     run_id = ""
@@ -4022,12 +4129,17 @@ def overview_payload(
                 private=private,
                 projected_reads=projected_reads,
                 pool_summary=pool_summary,
+                track=effective_track,
+                track_impressions=track_impressions,
             )
             if prepared["llm_active"]:
                 deferred_prepared = prepared
             else:
                 recommendations, run_id = _complete_tracked_recommendations(
-                    prepared, connection=connection
+                    prepared,
+                    connection=connection,
+                    track=effective_track,
+                    track_impressions=track_impressions,
                 )
             history_list = [
                 dict(item)
@@ -4052,15 +4164,20 @@ def overview_payload(
                 private=private,
                 projected_reads=projected_reads,
                 pool_summary=pool_summary,
+                track=effective_track,
+                track_impressions=track_impressions,
             )
             if prepared["llm_active"]:
                 deferred_prepared = prepared
             else:
                 recommendations, run_id = _complete_tracked_recommendations(
-                    prepared, connection=connection
+                    prepared,
+                    connection=connection,
+                    track=effective_track,
+                    track_impressions=track_impressions,
                 )
             assert hydrated is not None
-            hydrated["discover"] = True
+            hydrated["discover"] = effective_track
         elif view == "saved":
             recommendations = [
                 {**item, "recommendation_run_id": ""}
@@ -4113,7 +4230,14 @@ def overview_payload(
 
     if deferred_prepared is not None:
         recommendations, run_id = _complete_tracked_recommendations(
-            deferred_prepared, connection=None
+            deferred_prepared,
+            connection=None,
+            track=effective_track,
+            track_impressions=track_impressions,
+        )
+    for item in recommendations:
+        item["recommendation_run_id"] = (
+            run_id if item.get("status") == "recommended" else ""
         )
     if view in (None, "discover"):
         served_recommended = sum(
@@ -4158,12 +4282,16 @@ def overview(
     decision_limit: int = Query(default=24, ge=1, le=24),
     view: OverviewView | None = Query(default=None),
     filter: Annotated[str | None, Query(max_length=32)] = None,
+    track_recommendations: bool = Query(default=True),
+    track_impressions: bool = Query(default=True),
 ):
     return overview_payload(
         recommendation_limit=recommendation_limit,
         decision_limit=decision_limit,
         view=view,
         filter=filter,
+        track_recommendations=track_recommendations,
+        track_impressions=track_impressions,
     )
 
 
@@ -5112,7 +5240,18 @@ def _recommendation_rows(
     identity_context=None,
     decision_index: WorkIdentityIndex | None = None,
     include_imported: bool = False,
+    candidate_match_keys: dict[
+        int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
+    ]
+    | None = None,
+    candidate_ids: Sequence[int] | None = None,
 ):
+    if candidate_ids is not None:
+        clean_candidate_ids = list(dict.fromkeys(int(cid) for cid in candidate_ids))
+        if not clean_candidate_ids:
+            return []
+    else:
+        clean_candidate_ids = None
     decision_statuses = {"rejected", "maybe_later"}
     shortlist_statuses = {"saved", "imported"}
     is_decision_archive = bool(statuses) and set(statuses).issubset(decision_statuses)
@@ -5138,6 +5277,10 @@ def _recommendation_rows(
             ")",
         ]
     params: list[object] = []
+    if clean_candidate_ids is not None:
+        id_placeholders = ",".join("?" for _ in clean_candidate_ids)
+        clauses.append(f"c.id IN ({id_placeholders})")
+        params.extend(clean_candidate_ids)
     if statuses:
         if not is_decision_archive:
             placeholders = ",".join("?" for _ in statuses)
@@ -5227,6 +5370,8 @@ def _recommendation_rows(
             continue
         if item["status"] == "recommended":
             seen_recommendations.add_keys(exact_keys, prefix_keys)
+        if candidate_match_keys is not None and item.get("id") is not None:
+            candidate_match_keys[int(item["id"])] = (exact_keys, prefix_keys)
         visible.append(item)
     if has_filters:
         visible = [
@@ -5268,7 +5413,12 @@ def recommendation_list(
     identity_context=None,
     decision_index: WorkIdentityIndex | None = None,
     include_imported: bool = False,
+    candidate_ids: Sequence[int] | None = None,
     format_urls: bool = True,
+    candidate_match_keys: dict[
+        int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
+    ]
+    | None = None,
 ):
     effective_include_imported = include_imported or status in {"saved", "imported", "all"}
     if identity_context is None and status not in {"saved", "imported"}:
@@ -5284,6 +5434,8 @@ def recommendation_list(
             genre=genre,
             identity_context=identity_context,
             decision_index=decision_index,
+            candidate_match_keys=candidate_match_keys,
+            candidate_ids=candidate_ids,
         )
         result.extend(
             _recommendation_rows(
@@ -5295,6 +5447,8 @@ def recommendation_list(
                 identity_context=identity_context,
                 decision_index=decision_index,
                 include_imported=effective_include_imported,
+                candidate_match_keys=candidate_match_keys,
+                candidate_ids=candidate_ids,
             )
         )
     else:
@@ -5315,6 +5469,8 @@ def recommendation_list(
             identity_context=identity_context,
             decision_index=decision_index,
             include_imported=effective_include_imported,
+            candidate_match_keys=candidate_match_keys,
+            candidate_ids=candidate_ids,
         )
     provenance_series_map = _load_candidate_provenance_series_tags(
         [int(item["id"]) for item in result if item.get("id") is not None],
@@ -5356,7 +5512,9 @@ def recommendations(
         include_imported=status in {"saved", "imported", "all"},
     )
     for item in values:
-        item["recommendation_run_id"] = run_id
+        item["recommendation_run_id"] = (
+            run_id if item.get("status") == "recommended" else ""
+        )
     if run_id:
         response.headers["X-Bookward-Recommendation-Run"] = run_id
     return values
@@ -5651,15 +5809,22 @@ def _clear_explicit_feedback_outcomes(
     event_type: str,
     source: str = "ui",
     event_key: str | None = None,
+    label_kinds: Sequence[str] = ("explicit_feedback",),
+    delete_live: bool = True,
 ) -> None:
+    normalized_kinds = tuple(dict.fromkeys(str(kind) for kind in label_kinds if kind))
+    if not normalized_kinds:
+        return
+    kind_placeholders = ",".join("?" for _ in normalized_kinds)
     now = datetime.now(UTC).isoformat()
     if event_key is not None:
-        con.execute(
-            "DELETE FROM recommendation_outcomes "
-            "WHERE label_kind='explicit_feedback' AND event_id=("
-            "SELECT id FROM recommendation_events WHERE event_key=?)",
-            (event_key,),
-        )
+        if delete_live:
+            con.execute(
+                "DELETE FROM recommendation_outcomes "
+                f"WHERE label_kind IN ({kind_placeholders}) AND event_id=("
+                "SELECT id FROM recommendation_events WHERE event_key=?)",
+                (*normalized_kinds, event_key),
+            )
         retract_recommendation_outcome_evidence(
             con,
             candidate_id=candidate_id,
@@ -5667,26 +5832,33 @@ def _clear_explicit_feedback_outcomes(
             source=source,
             occurred_at=now,
             event_key=event_key,
+            label_kinds=normalized_kinds,
         )
         return
-    con.execute(
-        "DELETE FROM recommendation_outcomes "
-        "WHERE label_kind='explicit_feedback' AND ("
-        "event_id IN (SELECT id FROM recommendation_events WHERE candidate_id=?) "
-        "OR impression_id IN (SELECT id FROM recommendation_impressions WHERE candidate_id=?))",
-        (candidate_id, candidate_id),
-    )
+    if delete_live:
+        con.execute(
+            "DELETE FROM recommendation_outcomes "
+            f"WHERE label_kind IN ({kind_placeholders}) AND ("
+            "event_id IN (SELECT id FROM recommendation_events WHERE candidate_id=?) "
+            "OR impression_id IN (SELECT id FROM recommendation_impressions WHERE candidate_id=?))",
+            (*normalized_kinds, candidate_id, candidate_id),
+        )
     retract_recommendation_outcome_evidence(
         con,
         candidate_id=candidate_id,
         event_type=event_type,
         source=source,
         occurred_at=now,
+        label_kinds=normalized_kinds,
     )
 
 
-@app.post("/api/recommendations/{candidate_id}/feedback")
-def feedback(candidate_id: int, payload: FeedbackIn):
+def _apply_feedback(
+    candidate_id: int,
+    payload: FeedbackIn,
+    *,
+    source: str = "ui",
+) -> dict[str, Any]:
     status = {
         "save": "saved",
         "reject": "rejected",
@@ -5717,12 +5889,37 @@ def feedback(candidate_id: int, payload: FeedbackIn):
             "INSERT INTO feedback(candidate_id,action,previous_status) VALUES(?,?,?)",
             (candidate_id, payload.action, previous_status),
         ).lastrowid
-        if payload.action in {"restore", "maybe_later"}:
+        if payload.action == "maybe_later":
             _clear_explicit_feedback_outcomes(
                 con,
                 candidate_id,
                 event_type=payload.action,
-                source="ui",
+                source=source,
+                label_kinds=SHORTLIST_OUTCOME_LABEL_KINDS,
+            )
+        elif payload.action == "restore":
+            _clear_explicit_feedback_outcomes(
+                con,
+                candidate_id,
+                event_type=payload.action,
+                source=source,
+            )
+        elif payload.action == "reject":
+            _clear_explicit_feedback_outcomes(
+                con,
+                candidate_id,
+                event_type=payload.action,
+                source=source,
+                label_kinds=SHORTLIST_OUTCOME_LABEL_KINDS,
+                delete_live=False,
+            )
+        elif payload.action == "save":
+            _clear_explicit_feedback_outcomes(
+                con,
+                candidate_id,
+                event_type="save",
+                source=source,
+                delete_live=False,
             )
         label = 1.0 if payload.action == "save" else 0.0 if payload.action == "reject" else None
         try:
@@ -5732,7 +5929,7 @@ def feedback(candidate_id: int, payload: FeedbackIn):
                 candidate_id=candidate_id,
                 event_type=payload.action,
                 run_id=payload.run_id,
-                source="ui",
+                source=source,
                 label=label,
                 label_kind="explicit_feedback" if label is not None else None,
                 confidence=0.8 if payload.run_id and label is not None else 0.5,
@@ -5752,7 +5949,18 @@ def feedback(candidate_id: int, payload: FeedbackIn):
     return result
 
 
-def _undo_feedback_in_connection(con, candidate_id: int, decision_id: int):
+@app.post("/api/recommendations/{candidate_id}/feedback")
+def feedback(candidate_id: int, payload: FeedbackIn):
+    return _apply_feedback(candidate_id, payload, source="ui")
+
+
+def _undo_feedback_in_connection(
+    con,
+    candidate_id: int,
+    decision_id: int,
+    *,
+    source: str = "ui_undo",
+):
     decision = con.execute(
         "SELECT id,action,previous_status,undone_at FROM feedback "
         "WHERE id=? AND candidate_id=?",
@@ -5764,7 +5972,7 @@ def _undo_feedback_in_connection(con, candidate_id: int, decision_id: int):
         or decision["previous_status"] == "read"
     ):
         raise HTTPException(404, "Undo is no longer available")
-    if str(decision["undone_at"] or "").strip():
+    if is_feedback_undone(decision):
         raise HTTPException(409, "This decision has already been undone")
     if decision["action"] not in {"save", "reject", "maybe_later", "restore"}:
         raise HTTPException(404, "Undo is no longer available")
@@ -5815,16 +6023,9 @@ def _undo_feedback_in_connection(con, candidate_id: int, decision_id: int):
         con,
         candidate_id,
         event_type=compensation,
-        source="ui_undo",
-        event_key=f"feedback:{decision_id}",
+        source=source,
+        label_kinds=SHORTLIST_OUTCOME_LABEL_KINDS,
     )
-    if compensation in {"restore", "maybe_later"}:
-        _clear_explicit_feedback_outcomes(
-            con,
-            candidate_id,
-            event_type=compensation,
-            source="ui_undo",
-        )
     undone_event = con.execute(
         "SELECT id,run_id FROM recommendation_events WHERE event_key=?",
         (f"feedback:{decision_id}",),
@@ -5848,7 +6049,7 @@ def _undo_feedback_in_connection(con, candidate_id: int, decision_id: int):
             "FROM recommendation_events e "
             "WHERE e.candidate_id=? "
             "AND e.event_type IN ('save','reject','maybe_later','restore') "
-            f"AND {event_not_undo_compensation_sql('e')} "
+            f"AND {event_not_undo_compensation_sql('e', include_source=True)} "
             f"AND {event_not_undone_feedback_sql('e', 'f')} "
             "ORDER BY datetime(e.occurred_at) DESC, e.id DESC LIMIT 1",
             (candidate_id,),
@@ -5875,44 +6076,73 @@ def _undo_feedback_in_connection(con, candidate_id: int, decision_id: int):
                     is not None
                 ):
                     prior_run_id = str(archived_prior["run_id"])
-                has_live_prior_outcome = (
-                    con.execute(
-                        "SELECT 1 FROM recommendation_outcomes "
-                        "WHERE label_kind='explicit_feedback' AND event_id IN ("
-                        "    SELECT id FROM recommendation_events WHERE candidate_id=?"
-                        ") LIMIT 1",
-                        (candidate_id,),
-                    ).fetchone()
-                    is not None
-                )
-                if not has_live_prior_outcome:
-                    undo_run_id = prior_run_id
-                    undo_label = 1.0 if compensation == "save" else 0.0
-                    undo_label_kind = "explicit_feedback"
-                    if (
-                        archived_prior is not None
-                        and prior_run_id == str(archived_prior["run_id"])
-                    ):
-                        undo_confidence = float(archived_prior["confidence"])
-                    else:
-                        undo_confidence = 0.8 if prior_run_id else 0.5
+                undo_run_id = prior_run_id
+                undo_label = 1.0 if compensation == "save" else 0.0
+                undo_label_kind = "explicit_feedback"
+                if (
+                    archived_prior is not None
+                    and prior_run_id == str(archived_prior["run_id"])
+                ):
+                    undo_confidence = float(archived_prior["confidence"])
                 else:
-                    undo_run_id = undone_run_id or prior_run_id
+                    undo_confidence = 0.8 if prior_run_id else 0.5
             else:
                 undo_run_id = undone_run_id or prior_run_id
-    elif compensation == "librarr_import" and undo_run_id is None:
+        elif prior_event is None and compensation in {"save", "reject"}:
+            legacy_prior = con.execute(
+                f"SELECT id,action FROM feedback f "
+                f"WHERE f.candidate_id=? AND {feedback_active_sql('f')} "
+                "ORDER BY f.id DESC LIMIT 1",
+                (candidate_id,),
+            ).fetchone()
+            if legacy_prior is not None and str(legacy_prior["action"]) == compensation:
+                undo_run_id = None
+                undo_label = 1.0 if compensation == "save" else 0.0
+                undo_label_kind = "explicit_feedback"
+                undo_confidence = 0.5
+    elif compensation == "librarr_import":
         prior_import = con.execute(
-            "SELECT e.run_id FROM recommendation_events e "
+            "SELECT e.id,e.event_key,e.run_id FROM recommendation_events e "
             "WHERE e.candidate_id=? AND e.event_type='librarr_import' "
-            f"AND {event_not_undo_compensation_sql('e')} "
-            "AND e.run_id IS NOT NULL "
+            f"AND {event_not_undo_compensation_sql('e', include_source=True)} "
+            f"AND {event_not_undone_feedback_sql('e', 'f')} "
             "ORDER BY datetime(e.occurred_at) DESC, e.id DESC LIMIT 1",
             (candidate_id,),
         ).fetchone()
-        if prior_import and prior_import["run_id"]:
-            candidate_import_run = str(prior_import["run_id"])
-            if _run_impression(con, candidate_import_run, candidate_id) is not None:
-                undo_run_id = candidate_import_run
+        if prior_import is not None:
+            prior_import_run_id = (
+                str(prior_import["run_id"]) if prior_import["run_id"] else None
+            )
+            if (
+                prior_import_run_id
+                and _run_impression(con, prior_import_run_id, candidate_id) is None
+            ):
+                prior_import_run_id = None
+            archived_import = con.execute(
+                "SELECT run_id,confidence "
+                "FROM recommendation_evidence_outcomes "
+                "WHERE event_key=? AND label_kind='librarr_import' "
+                "ORDER BY event_revision DESC, id DESC LIMIT 1",
+                (str(prior_import["event_key"]),),
+            ).fetchone()
+            if (
+                prior_import_run_id is None
+                and archived_import is not None
+                and archived_import["run_id"]
+                and _run_impression(con, str(archived_import["run_id"]), candidate_id)
+                is not None
+            ):
+                prior_import_run_id = str(archived_import["run_id"])
+            undo_run_id = prior_import_run_id
+            undo_label = 1.0
+            undo_label_kind = "librarr_import"
+            if (
+                archived_import is not None
+                and prior_import_run_id == str(archived_import["run_id"])
+            ):
+                undo_confidence = float(archived_import["confidence"])
+            else:
+                undo_confidence = 0.7
 
     try:
         record_event_in_connection(
@@ -5921,7 +6151,7 @@ def _undo_feedback_in_connection(con, candidate_id: int, decision_id: int):
             candidate_id=candidate_id,
             event_type=compensation,
             run_id=undo_run_id,
-            source="ui_undo",
+            source=source,
             label=undo_label,
             label_kind=undo_label_kind,
             confidence=undo_confidence,
@@ -5931,10 +6161,21 @@ def _undo_feedback_in_connection(con, candidate_id: int, decision_id: int):
     return {"id": candidate_id, "status": previous_status}
 
 
+def _apply_undo_feedback(
+    candidate_id: int,
+    payload: UndoFeedbackIn,
+    *,
+    source: str = "ui_undo",
+) -> dict[str, Any]:
+    with transaction() as con:
+        return _undo_feedback_in_connection(
+            con, candidate_id, payload.decision_id, source=source
+        )
+
+
 @app.post("/api/recommendations/{candidate_id}/undo")
 def undo_feedback(candidate_id: int, payload: UndoFeedbackIn):
-    with transaction() as con:
-        return _undo_feedback_in_connection(con, candidate_id, payload.decision_id)
+    return _apply_undo_feedback(candidate_id, payload, source="ui_undo")
 
 
 @app.post("/api/recommendations/{candidate_id}/read")
@@ -6005,15 +6246,24 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
     }
 
 
-@app.post("/api/recommendations/bulk-feedback")
-def bulk_feedback(payload: BulkFeedbackIn):
+def _apply_bulk_feedback(
+    payload: BulkFeedbackIn,
+    *,
+    source: str = "ui",
+) -> dict[str, Any]:
     status = {"save": "saved", "reject": "rejected", "restore": "recommended"}[payload.action]
     ids = list(dict.fromkeys(payload.ids))
     decisions = []
+    per_item_run_ids = dict(payload.run_ids or {})
     with transaction() as con:
         if payload.run_id is not None:
             try:
                 _validate_identifier(payload.run_id, "recommendation run")
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+        for candidate_run in per_item_run_ids.values():
+            try:
+                _validate_identifier(candidate_run, "recommendation run")
             except ValueError as exc:
                 raise HTTPException(400, str(exc)) from exc
         placeholders = ",".join("?" for _ in ids)
@@ -6039,15 +6289,22 @@ def bulk_feedback(payload: BulkFeedbackIn):
             for candidate_id in found:
                 if candidate_rows[candidate_id] not in {"saved", "imported"}:
                     _ensure_candidate_restorable(rows_found_by_id[candidate_id], con=con)
-        run_candidate_ids: set[int] = set()
-        if payload.run_id is not None and found:
-            run_placeholders = ",".join("?" for _ in found)
-            run_candidate_ids = {
-                int(item["candidate_id"])
+        requested_runs: dict[int, str] = {}
+        for candidate_id in found:
+            req_run = per_item_run_ids.get(candidate_id) or payload.run_id
+            if req_run is not None:
+                requested_runs[candidate_id] = req_run
+        valid_impressions: set[tuple[str, int]] = set()
+        if requested_runs and found:
+            unique_runs = list(dict.fromkeys(requested_runs.values()))
+            run_marks = ",".join("?" for _ in unique_runs)
+            cand_marks = ",".join("?" for _ in found)
+            valid_impressions = {
+                (str(item["run_id"]), int(item["candidate_id"]))
                 for item in con.execute(
-                    f"SELECT candidate_id FROM recommendation_impressions "
-                    f"WHERE run_id=? AND candidate_id IN ({run_placeholders})",
-                    (payload.run_id, *found),
+                    f"SELECT run_id, candidate_id FROM recommendation_impressions "
+                    f"WHERE run_id IN ({run_marks}) AND candidate_id IN ({cand_marks})",
+                    (*unique_runs, *found),
                 ).fetchall()
             }
         applied_statuses: set[str] = set()
@@ -6075,11 +6332,29 @@ def bulk_feedback(payload: BulkFeedbackIn):
                 _clear_explicit_feedback_outcomes(
                     con,
                     candidate_id,
-                    event_type="restore",
-                    source="ui",
+                    event_type=payload.action,
+                    source=source,
                 )
+            elif payload.action == "reject":
+                _clear_explicit_feedback_outcomes(
+                    con,
+                    candidate_id,
+                    event_type=payload.action,
+                    source=source,
+                    label_kinds=SHORTLIST_OUTCOME_LABEL_KINDS,
+                    delete_live=False,
+                )
+            elif payload.action == "save":
+                _clear_explicit_feedback_outcomes(
+                    con,
+                    candidate_id,
+                    event_type="save",
+                    source=source,
+                    delete_live=False,
+                )
+            req_run = requested_runs.get(candidate_id)
             candidate_run_id = (
-                payload.run_id if candidate_id in run_candidate_ids else None
+                req_run if req_run and (req_run, candidate_id) in valid_impressions else None
             )
             label = 1.0 if payload.action == "save" else 0.0 if payload.action == "reject" else None
             try:
@@ -6089,7 +6364,7 @@ def bulk_feedback(payload: BulkFeedbackIn):
                     candidate_id=candidate_id,
                     event_type=payload.action,
                     run_id=candidate_run_id,
-                    source="ui",
+                    source=source,
                     label=label,
                     label_kind="explicit_feedback" if label is not None else None,
                     confidence=0.8 if candidate_run_id and label is not None else 0.5,
@@ -6116,8 +6391,16 @@ def bulk_feedback(payload: BulkFeedbackIn):
     }
 
 
-@app.post("/api/recommendations/bulk-undo")
-def bulk_undo_feedback(payload: BulkUndoFeedbackIn):
+@app.post("/api/recommendations/bulk-feedback")
+def bulk_feedback(payload: BulkFeedbackIn):
+    return _apply_bulk_feedback(payload, source="ui")
+
+
+def _apply_bulk_undo_feedback(
+    payload: BulkUndoFeedbackIn,
+    *,
+    source: str = "ui_undo",
+) -> dict[str, Any]:
     deduped = list(dict.fromkeys((item.id, item.decision_id) for item in payload.decisions))
     by_candidate: dict[int, list[int]] = {}
     for candidate_id, decision_id in deduped:
@@ -6135,8 +6418,17 @@ def bulk_undo_feedback(payload: BulkUndoFeedbackIn):
     restored = []
     with transaction() as con:
         for candidate_id, decision_id in ordered_items:
-            restored.append(_undo_feedback_in_connection(con, candidate_id, decision_id))
+            restored.append(
+                _undo_feedback_in_connection(
+                    con, candidate_id, decision_id, source=source
+                )
+            )
     return {"undone": len(restored), "items": restored}
+
+
+@app.post("/api/recommendations/bulk-undo")
+def bulk_undo_feedback(payload: BulkUndoFeedbackIn):
+    return _apply_bulk_undo_feedback(payload, source="ui_undo")
 
 
 def telemetry_events(payload: TelemetryBatchIn):
@@ -6164,6 +6456,11 @@ def post_telemetry_events(payload: TelemetryBatchIn):
 class LibrarrImportIn(BaseModel):
     run_id: str | None = Field(default=None, min_length=8, max_length=128)
     media_type: str | None = None
+
+    @field_validator("run_id", mode="before")
+    @classmethod
+    def normalize_run_id(cls, value: Any) -> Any:
+        return _normalize_optional_run_id(value)
 
 
 def _librarr_book_key(
@@ -6220,6 +6517,34 @@ def _record_librarr_import_in_connection(
                 (int(impression["id"]),),
             ).fetchone()
             is not None
+        )
+    for undo_import in con.execute(
+        "SELECT event_key FROM recommendation_events "
+        "WHERE candidate_id=? AND event_type='librarr_import' "
+        "AND event_key GLOB 'undo-feedback:*'",
+        (cid,),
+    ).fetchall():
+        _clear_explicit_feedback_outcomes(
+            con,
+            cid,
+            event_type="librarr_import",
+            source="librarr",
+            event_key=str(undo_import["event_key"]),
+            label_kinds=("librarr_import",),
+        )
+    for negative_feedback in con.execute(
+        "SELECT DISTINCT e.event_key FROM recommendation_events e "
+        "JOIN recommendation_outcomes o ON o.event_id=e.id "
+        "WHERE e.candidate_id=? AND o.label_kind='explicit_feedback' AND o.label < 0.5",
+        (cid,),
+    ).fetchall():
+        _clear_explicit_feedback_outcomes(
+            con,
+            cid,
+            event_type="librarr_import",
+            source="librarr",
+            event_key=str(negative_feedback["event_key"]),
+            label_kinds=("explicit_feedback",),
         )
     next_seq = int(
         con.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM recommendation_events").fetchone()[0]
@@ -6439,6 +6764,11 @@ class LibrarrDownloadIn(BaseModel):
     candidate_id: int | None = Field(default=None, gt=0)
     run_id: str | None = Field(default=None, min_length=8, max_length=128)
 
+    @field_validator("run_id", mode="before")
+    @classmethod
+    def normalize_run_id(cls, value: Any) -> Any:
+        return _normalize_optional_run_id(value)
+
 
 @app.post("/api/librarr/download")
 @fenced_async
@@ -6499,10 +6829,12 @@ async def _import_csv_upload(file: UploadFile):
     try: result = import_csv(bytes(content), include_shelves=True)
     except ValueError as exc: raise HTTPException(400, safe_error_message(exc))
     enqueue_job("read_work_identities", dedupe=True)
+    shelves = result["shelves"]
     return {
         "imported": result["imported"],
         "source": result["source"],
-        "shelves": result["shelves"],
+        "shelves": shelves,
+        "shelf_items": sum(int(v) for v in shelves.values()) if isinstance(shelves, dict) else 0,
         "job_id": enqueue_job("score", dedupe=True),
     }
 
@@ -7544,68 +7876,31 @@ def digest_review(period: str = Query(min_length=8, max_length=8)):
             # books from a stale link whose delivery history has been pruned or
             # never existed.
             return {"period": period, "ids": [], "found": False}
-        items: list[dict[str, Any]] = []
-        if ids:
-            placeholders = ",".join("?" for _ in ids)
-            cs_delivery_clause = (
-                "    OR EXISTS ("
-                "        SELECT 1 FROM candidate_sources cs "
-                "        JOIN sources s2 ON s2.id=cs.source_id "
-                "        WHERE cs.candidate_id=c.id AND s2.enabled=1"
-                "    )"
-                if has_candidate_sources_table(connection)
-                else ""
-            )
-            projection = _candidate_quality_identity_projection(connection)
-            raw_delivery_rows = [
-                dict(item)
-                for item in connection.execute(
-                    f"SELECT c.*,s.name source_name,COALESCE(s.enabled,0) source_enabled,"
-                    f"q.metadata_confidence,{projection} "
-                    "FROM candidates c "
-                    "LEFT JOIN sources s ON s.id=c.source_id "
-                    "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
-                    f"WHERE c.id IN ({placeholders}) "
-                    "AND c.status='recommended' "
-                    "AND q.quality_status='accepted' "
-                    "AND ("
-                    f"    COALESCE(s.enabled, 0)=1 {cs_delivery_clause}"
-                    ")",
-                    ids,
-                ).fetchall()
-            ]
-            eligible_delivery_sources = resolve_eligible_candidate_sources(
-                raw_delivery_rows, con=connection
-            )
-            candidate_rows = {
-                int(item["id"]): apply_eligible_source_attribution(
-                    item, eligible_delivery_sources[int(item["id"])]
-                )
-                for item in raw_delivery_rows
-                if int(item["id"]) in eligible_delivery_sources
-            }
-            read_identity_index, shortlisted_index = (
-                _recommendation_identity_context(connection)
-            )
-            decision_index = active_decision_identity_index(connection)
-            seen_candidates = WorkIdentityIndex()
-            for candidate_id in ids:
-                candidate = candidate_rows.get(candidate_id)
-                if not candidate:
-                    continue
-                exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(candidate)
-                if (
-                    read_identity_index.matches(
-                        candidate, candidate_keys=(exact_keys, prefix_keys)
-                    )
-                    or shortlisted_index.matches_keys(exact_keys, prefix_keys)
-                    or decision_index.matches_keys(exact_keys, prefix_keys)
-                    or seen_candidates.matches_keys(exact_keys, prefix_keys)
-                ):
-                    continue
-                seen_candidates.add_keys(exact_keys, prefix_keys)
-                items.append(_format_recommendation_item(candidate))
-    return {"period": period, "ids": ids, "found": True, "items": items}
+    if not ids:
+        return {
+            "period": period,
+            "ids": [],
+            "found": True,
+            "recommendation_run_id": "",
+            "items": [],
+        }
+    items, run_id = tracked_recommendations(
+        status="recommended",
+        limit=max(1, len(ids)),
+        candidate_ids=ids,
+        surface="digest_review",
+    )
+    for item in items:
+        item["recommendation_run_id"] = (
+            run_id if item.get("status") == "recommended" else ""
+        )
+    return {
+        "period": period,
+        "ids": ids,
+        "found": True,
+        "recommendation_run_id": run_id,
+        "items": items,
+    }
 
 
 @app.get("/api/digest/deliveries")
@@ -8301,22 +8596,22 @@ def api_recommendations(
 
 @api_v1.post("/recommendations/bulk-feedback")
 def api_bulk_feedback(payload: BulkFeedbackIn):
-    return bulk_feedback(payload)
+    return _apply_bulk_feedback(payload, source="api_v1")
 
 
 @api_v1.post("/recommendations/bulk-undo")
 def api_bulk_undo_feedback(payload: BulkUndoFeedbackIn):
-    return bulk_undo_feedback(payload)
+    return _apply_bulk_undo_feedback(payload, source="api_v1_undo")
 
 
 @api_v1.post("/recommendations/{candidate_id}/feedback")
 def api_feedback(candidate_id: int, payload: FeedbackIn):
-    return feedback(candidate_id, payload)
+    return _apply_feedback(candidate_id, payload, source="api_v1")
 
 
 @api_v1.post("/recommendations/{candidate_id}/undo")
 def api_undo_feedback(candidate_id: int, payload: UndoFeedbackIn):
-    return undo_feedback(candidate_id, payload)
+    return _apply_undo_feedback(candidate_id, payload, source="api_v1_undo")
 
 
 @api_v1.post("/recommendations/{candidate_id}/read")
