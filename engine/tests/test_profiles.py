@@ -3845,8 +3845,8 @@ def test_auth_registry_key_caches_disk_secret_and_auth_connect_creates_0600_file
     assert disk_reads == 1
 
     # Atomic file replacement (os.replace) refreshes the cached secret.
-    key_path = db_one.with_name("secret.key")
-    replacement_file = db_one.with_name("secret.key.next")
+    key_path = engine_secrets.auth_registry_key_path()
+    replacement_file = db_one.with_name("auth_registry.secret.key.next")
     replacement_key = Fernet.generate_key()
     replacement_file.write_bytes(replacement_key)
     replacement_file.replace(key_path)
@@ -4282,7 +4282,7 @@ def test_concurrent_api_token_derivations_are_capped_without_blocking_loop_or_se
     invalid_tokens = [generate_api_token() for _ in range(8)]
     concurrency_cap = profiles.TOKEN_DERIVATION_CONCURRENCY
 
-    # Verify lifespan primes secret.key at startup and has_cached_api_token runs off the event loop.
+    # Verify lifespan primes auth_registry.secret.key at startup and has_cached_api_token runs off the event loop.
     startup_db = Path(settings.db).parent / "startup-prime" / "afterword.db"
     with monkeypatch.context() as m:
         import afterword_engine.secrets as engine_secrets
@@ -4290,9 +4290,9 @@ def test_concurrent_api_token_derivations_are_capped_without_blocking_loop_or_se
         m.setattr(settings, "db", str(startup_db))
         m.delenv("AFTERWORD_SECRET_KEY", raising=False)
         engine_secrets.clear_auth_registry_key_cache()
-        assert not startup_db.with_name("secret.key").exists()
+        assert not engine_secrets.auth_registry_key_path().exists()
         with TestClient(app):
-            assert startup_db.with_name("secret.key").is_file()
+            assert engine_secrets.auth_registry_key_path().is_file()
             assert engine_secrets._AUTH_REGISTRY_KEY_CACHE is not None
 
     original_has_cached = profiles.has_cached_api_token

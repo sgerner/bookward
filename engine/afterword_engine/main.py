@@ -63,6 +63,7 @@ from .backups import (
     backup_scheduler_loop,
     backup_status,
     compact_database,
+    create_auth_backup,
     create_backup,
     has_pending_auth_backup_scrubs,
     has_restore_journal,
@@ -130,7 +131,7 @@ from .ranking import (
 )
 
 _SCORING_CACHED_VECTORS = cached_vectors
-from .secrets import auth_registry_key, installation_key_path
+from .secrets import auth_registry_key, installation_key_path, migrate_auth_registry_key
 from .librarr import (
     StreamingUnsupportedError,
     download as librarr_download,
@@ -1679,8 +1680,6 @@ async def _engine_lifespan(app):
         identity_store.recover_incomplete_account_erasures()
     except Exception:
         LOGGER.warning("Could not complete interrupted account erasures during startup")
-    if not has_restore_journal("legacy") or installation_key_path().is_file():
-        auth_registry_key()
     ready_profiles: set[str] = set()
     legacy_active = "legacy" in identity_store.profile_ids()
     if has_pending_auth_backup_scrubs():
@@ -1694,10 +1693,15 @@ async def _engine_lifespan(app):
                 recover_interrupted_restore()
                 initialize(seed_demo=True)
                 legacy_tokens = rows("SELECT id,name,token_prefix,token_hash,created_at,last_used_at,revoked_at FROM api_tokens")
+            migrate_auth_registry_key()
             identity_store.migrate_legacy_api_tokens(legacy_tokens)
             ready_profiles.add("legacy")
         except Exception:
             LOGGER.exception("Could not initialize profile legacy during startup")
+    try:
+        migrate_auth_registry_key()
+    except Exception:
+        LOGGER.exception("Could not initialize auth registry key during startup")
     for profile_id in identity_store.profile_ids():
         if profile_id != "legacy":
             try:
@@ -2686,6 +2690,21 @@ def get_identity_backup_status(request: Request):
     return identity_backup_status()
 
 
+@app.post("/admin/auth-backups/create")
+def make_identity_backup(request: Request):
+    _require_admin(request)
+    try:
+        created = create_auth_backup()
+    except BackupError as exc:
+        raise HTTPException(400, safe_error_message(exc, limit=240)) from exc
+    except (OSError, sqlite3.Error) as exc:
+        LOGGER.exception("Manual identity-registry backup failed")
+        raise HTTPException(
+            500, "The identity-registry backup could not be completed."
+        ) from exc
+    return {"backup": created, "status": identity_backup_status()}
+
+
 @app.post("/api/backups/create")
 def make_backup(payload: BackupCreateIn | None = Body(default=None)):
     try:
@@ -2741,7 +2760,7 @@ def update_evidence_rotation(payload: StorageRetentionIn):
 @app.post("/api/backups/{backup_id}/restore")
 def restore_database_backup(backup_id: str):
     try:
-        return restore_backup(backup_id)
+        return {**restore_backup(backup_id), "status": backup_status()}
     except BackupError as exc:
         raise HTTPException(400, str(exc)) from exc
 

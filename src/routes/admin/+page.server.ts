@@ -315,5 +315,23 @@ export const actions: Actions = {
 			formId: 'deleteAccount',
 			message: `Account ${deletedLabel} deleted.`
 		};
+	},
+	createAuthBackup: async ({ setHeaders }) => {
+		try {
+			const result = await engine<{
+				backup: { id: string; created_at: string; size_bytes: number };
+			}>(
+				'/admin/auth-backups/create',
+				{ method: 'POST', body: '{}' },
+				10 * 60_000
+			);
+			return {
+				formId: 'createAuthBackup',
+				backupId: result.backup.id,
+				message: `Account registry snapshot ${result.backup.id} created.`
+			};
+		} catch (error) {
+			return failure('createAuthBackup', error, setHeaders);
+		}
 	}
 };

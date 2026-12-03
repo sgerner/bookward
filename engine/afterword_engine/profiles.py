@@ -30,6 +30,7 @@ from cryptography.hazmat.primitives.hmac import HMAC
 from .api_tokens import (
     TOKEN_MAX_LENGTH,
     TOKEN_PREFIX,
+    fallback_api_token_hashes,
     generate_api_token,
     hash_api_token,
     legacy_hash_api_token,
@@ -2477,12 +2478,24 @@ def authenticate_api_token(token: str):
                 )
             invalidate_auth_caches(cache_key=cache_key)
             legacy_candidate = legacy_hash_api_token(token)
-            if con.execute(_ACTIVE_TOKEN_QUERY, (legacy_candidate,)).fetchone() is None:
+            has_legacy = (
+                con.execute(_ACTIVE_TOKEN_QUERY, (legacy_candidate,)).fetchone()
+                is not None
+            )
+            has_active_prefix = (
+                con.execute(
+                    "SELECT 1 FROM api_tokens WHERE token_prefix=? AND revoked_at IS NULL LIMIT 1",
+                    (token_prefix(token),),
+                ).fetchone()
+                is not None
+            )
+            if not has_legacy and not has_active_prefix:
                 return None
             current_hash = None
 
     current_hash = hash_api_token(token)
     legacy_hash = legacy_hash_api_token(token)
+    should_check_fallback = False
 
     with auth_connect() as con:
         found = con.execute(_ACTIVE_TOKEN_QUERY, (current_hash,)).fetchone()
@@ -2496,6 +2509,42 @@ def authenticate_api_token(token: str):
             else:
                 # A concurrent legacy upgrade may have committed between the two
                 # lookups, so look for the upgraded hash once more before failing.
+                found = con.execute(_ACTIVE_TOKEN_QUERY, (current_hash,)).fetchone()
+                if found is None:
+                    should_check_fallback = (
+                        con.execute(
+                            "SELECT 1 FROM api_tokens WHERE token_prefix=? AND revoked_at IS NULL LIMIT 1",
+                            (token_prefix(token),),
+                        ).fetchone()
+                        is not None
+                    )
+                    if not should_check_fallback:
+                        return None
+        if found is not None:
+            return _complete_api_token_auth(
+                con,
+                found=found,
+                cache_key=cache_key,
+                resolved_hash=current_hash,
+                expected_hash=expected_hash,
+                needs_upgrade=needs_upgrade,
+            )
+
+    fallback_hashes = fallback_api_token_hashes(token)
+    if not fallback_hashes:
+        return None
+    with auth_connect() as con:
+        found = con.execute(_ACTIVE_TOKEN_QUERY, (current_hash,)).fetchone()
+        expected_hash = current_hash
+        needs_upgrade = False
+        if found is None:
+            for candidate_hash in fallback_hashes:
+                found = con.execute(_ACTIVE_TOKEN_QUERY, (candidate_hash,)).fetchone()
+                if found is not None:
+                    expected_hash = candidate_hash
+                    needs_upgrade = candidate_hash != current_hash
+                    break
+            if found is None:
                 found = con.execute(_ACTIVE_TOKEN_QUERY, (current_hash,)).fetchone()
                 if found is None:
                     return None
@@ -2594,7 +2643,9 @@ def _complete_api_token_auth(
 
 def migrate_legacy_api_tokens(legacy_rows: list[dict]):
     with auth_connect() as con:
+        con.execute("BEGIN IMMEDIATE")
         if con.execute("SELECT 1 FROM auth_meta WHERE key='legacy_api_tokens_migrated'").fetchone():
+            con.rollback()
             return
         for token in legacy_rows:
             con.execute(
@@ -2605,7 +2656,11 @@ def migrate_legacy_api_tokens(legacy_rows: list[dict]):
                     token["token_hash"], token["created_at"], token["last_used_at"], token["revoked_at"],
                 ),
             )
-        con.execute("INSERT INTO auth_meta(key,value) VALUES('legacy_api_tokens_migrated','1')")
+        con.execute(
+            "INSERT INTO auth_meta(key,value) VALUES('legacy_api_tokens_migrated','1') "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+        )
+        con.commit()
 
 
 def account_count() -> int:

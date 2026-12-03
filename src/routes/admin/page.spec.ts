@@ -81,6 +81,78 @@ describe('admin page SSR', () => {
 		expect(body).toContain('Type oidc:legacy-reader to confirm.');
 	});
 
+	it('renders manual registry backup trigger, snapshot IDs and UTC times, and offline auth_admin restore command', () => {
+		const { body } = render(AdminPage, {
+			props: {
+				data: {
+					theme: DEFAULT_THEME,
+					mode: DEFAULT_MODE,
+					themeCss: null,
+					themeColor: getThemeColor(DEFAULT_THEME, 'dark'),
+					user: {
+						id: 'admin-1',
+						profile_id: 'legacy',
+						username: 'owner',
+						has_local_username: true,
+						display_name: 'Owner Admin',
+						role: 'admin',
+						must_change_password: false
+					},
+					current_user_id: 'admin-1',
+					accounts: [
+						{
+							id: 'admin-1',
+							profile_id: 'legacy',
+							username: 'owner',
+							has_local_username: true,
+							display_name: 'Owner Admin',
+							role: 'admin',
+							status: 'active'
+						}
+					],
+					identityBackup: {
+						enabled: true,
+						interval_hours: 24,
+						last_success_at: '2026-11-28T18:30:00+00:00',
+						last_attempt_at: '2026-11-28T18:30:00+00:00',
+						last_error: null,
+						last_restore_at: null,
+						backups: [
+							{
+								id: 'bookward-auth-20261128T183000Z-feedface',
+								created_at: '2026-11-28T18:30:00+00:00',
+								size_bytes: 49152
+							},
+							{
+								id: 'bookward-auth-20261127T183000Z-cafebabe',
+								created_at: '2026-11-27T18:30:00+00:00',
+								size_bytes: 45056
+							}
+						]
+					},
+					password_enabled: true
+				},
+				form: {
+					formId: 'createAuthBackup',
+					error: true,
+					message: 'Registry snapshot temporarily deferred.',
+					fieldErrors: {}
+				}
+			}
+		});
+
+		expect(body).toContain('action="?/createAuthBackup"');
+		expect(body).toContain('Create registry backup now');
+		expect(body).toContain('bookward-auth-20261128T183000Z-feedface');
+		expect(body).toContain('bookward-auth-20261127T183000Z-cafebabe');
+		expect(body).toContain('Nov 28, 2026, 6:30 PM UTC');
+		expect(body).toContain('48 KB');
+		expect(body).toContain(
+			'python -m afterword_engine.auth_admin restore &lt;snapshot-id> --confirm'
+		);
+		expect(body.match(/Registry snapshot temporarily deferred\./g)).toHaveLength(1);
+	});
+
 	it('renders Restore fenced warning badges as read-only status for fenced accounts and unattached profiles', () => {
 		const { body } = render(AdminPage, {
 			props: {

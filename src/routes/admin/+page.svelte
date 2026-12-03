@@ -29,17 +29,29 @@
 		timeZone: 'UTC'
 	});
 
+	function formatBackupBytes(bytes: number) {
+		const safe = Math.max(0, Number(bytes ?? 0));
+		if (safe === 0) return '0 KB';
+		if (safe < 1024 * 1024) return `${Math.max(1, Math.round(safe / 1024))} KB`;
+		return `${(safe / (1024 * 1024)).toFixed(1)} MB`;
+	}
+
 	const accountsSectionError = $derived.by(() => {
-		if (!form?.error || !form.formId || form.formId === 'create') return undefined;
-		const renderedInRow =
-			data.accounts.some(
-				(account) =>
-					form.formId === `setStatus-${account.id}` ||
-					form.formId === `unlock-${account.id}` ||
-					(account.id !== data.current_user_id &&
-						(form.formId === `resetPassword-${account.id}` ||
-							form.formId === `deleteAccount-${account.id}`))
-			);
+		if (
+			!form?.error ||
+			!form.formId ||
+			form.formId === 'create' ||
+			form.formId === 'createAuthBackup'
+		)
+			return undefined;
+		const renderedInRow = data.accounts.some(
+			(account) =>
+				form.formId === `setStatus-${account.id}` ||
+				form.formId === `unlock-${account.id}` ||
+				(account.id !== data.current_user_id &&
+					(form.formId === `resetPassword-${account.id}` ||
+						form.formId === `deleteAccount-${account.id}`))
+		);
 		if (renderedInRow) return undefined;
 		return typeof form.message === 'string' && form.message.trim() ? form.message.trim() : undefined;
 	});
@@ -320,21 +332,29 @@
 		{/each}
 	</section>
 	<section class="mt-8 card preset-tonal-surface p-6" aria-labelledby="admin-backups-heading">
-		<div class="flex flex-wrap items-center gap-3">
-			<h2 id="admin-backups-heading" class="text-xl font-semibold">Account registry backups</h2>
-			{#if data.identityBackup}
-				{#if data.identityBackup.recovery_hold}
-					<span class="badge preset-tonal-warning">Recovery hold · backups paused</span>
-				{:else}
-					<span class="badge {data.identityBackup.enabled ? 'preset-tonal-success' : 'preset-tonal-surface'}">
-						{data.identityBackup.enabled ? `Every ${data.identityBackup.interval_hours} hours` : 'Scheduled backups off'}
-					</span>
-				{/if}
-			{/if}
+		<div class="flex flex-wrap items-start justify-between gap-4">
+			<div class="min-w-0">
+				<h2 id="admin-backups-heading" class="text-xl font-semibold">Account registry backups</h2>
+				<p class="mt-1 text-sm text-surface-700-300">
+					Protects user logins, role assignments, and profile mappings separately from individual reading databases.
+				</p>
+			</div>
+			<form method="POST" action="?/createAuthBackup" use:enhanceValidatedForm={adminEnhanceOptions}>
+				<ProfileField profileId={data.user?.profile_id} />
+				<button class="btn btn-reflow min-h-11 preset-filled-secondary-500" type="submit">
+					Create registry backup now
+				</button>
+			</form>
 		</div>
+		{#if formSuccessBanner(form, 'createAuthBackup')}
+			<p class="text-reflow mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, 'createAuthBackup')}</p>
+		{/if}
+		{#if formErrorBanner(form, 'createAuthBackup')}
+			<p class="text-reflow mt-4 rounded-xl p-3 text-sm preset-tonal-error" role="alert">{formErrorBanner(form, 'createAuthBackup')}</p>
+		{/if}
 		{#if data.identityBackup}
 			{@const backup = data.identityBackup}
-			<p class="mt-2 text-sm text-surface-700-300">
+			<p class="mt-3 text-sm text-surface-700-300">
 				{#if backup.recovery_hold}
 					Scheduled identity-registry snapshots and retention pruning are paused to protect existing snapshots.
 				{:else}
@@ -364,13 +384,36 @@
 				<p class="mt-2 text-sm">Last restore <time datetime={backup.last_restore_at}>{backupTime.format(new Date(backup.last_restore_at))} UTC</time></p>
 			{/if}
 			{#if backup.last_error}
-				<p class="mt-3 p-3 preset-tonal-error" role="alert">
+				<p class="text-reflow mt-3 p-3 preset-tonal-error" role="alert">
 					{#if backup.last_attempt_at}<time datetime={backup.last_attempt_at}>{backupTime.format(new Date(backup.last_attempt_at))} UTC</time> <span aria-hidden="true">·</span> {/if}
 					{backup.last_error}
 				</p>
 			{/if}
+			{#if backup.backups.length}
+				<div class="mt-4 min-w-0 divide-y divide-surface-200-800 rounded-xl border border-surface-300-700/60 bg-surface-50-950/40 px-4">
+					{#each backup.backups as snapshot (snapshot.id)}
+						<div class="flex min-w-0 flex-wrap items-center justify-between gap-2 py-3 text-sm">
+							<code class="url-reflow max-w-full font-mono text-xs">{snapshot.id}</code>
+							<span class="text-xs text-surface-700-300">
+								<time datetime={snapshot.created_at}>{backupTime.format(new Date(snapshot.created_at))} UTC</time>
+								<span aria-hidden="true"> · </span>
+								{formatBackupBytes(snapshot.size_bytes)}
+							</span>
+						</div>
+					{/each}
+				</div>
+			{:else}
+				<p class="mt-4 text-sm text-surface-600-400">No registry snapshots have been created yet.</p>
+			{/if}
 		{:else}
-			<p class="mt-2 text-sm text-surface-700-300">Backup status is unavailable.</p>
+			<p class="mt-3 text-sm text-surface-700-300">Backup status is unavailable.</p>
 		{/if}
+		<div class="mt-5 min-w-0 rounded-xl border border-surface-300-700/60 p-4 text-sm">
+			<h3 class="font-semibold">Offline CLI restore</h3>
+			<p class="text-reflow mt-1 text-surface-700-300">
+				Account-registry recovery runs offline while the engine is stopped. Restoring a registry snapshot revokes all active browser sessions and <code class="url-reflow">bkw_</code> API tokens.
+			</p>
+			<code class="url-reflow mt-3 block max-w-full rounded-lg bg-surface-100-900 p-3 font-mono text-xs">python -m afterword_engine.auth_admin restore &lt;snapshot-id&gt; --confirm</code>
+		</div>
 	</section>
 </main>

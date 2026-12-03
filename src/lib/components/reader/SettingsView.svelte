@@ -861,10 +861,54 @@
     );
   }
 
+  const backupDisplayTime = new Intl.DateTimeFormat("en", {
+    dateStyle: "medium",
+    timeStyle: "short",
+    timeZone: "UTC",
+  });
+
   function formatBackupTime(value: string | null) {
     if (!value) return "No successful backup yet";
     const date = new Date(value);
-    return Number.isNaN(date.valueOf()) ? "Unknown" : date.toLocaleString();
+    return Number.isNaN(date.valueOf())
+      ? "Unknown"
+      : `${backupDisplayTime.format(date)} UTC`;
+  }
+
+  function backupOriginLabel(trigger: string | null | undefined) {
+    if (trigger === "scheduled") return "Scheduled";
+    if (trigger === "manual") return "Manual";
+    if (trigger === "safety") return "Pre-restore safety";
+    return "Saved snapshot";
+  }
+
+  function backupOriginBadgeClass(trigger: string | null | undefined) {
+    if (trigger === "scheduled") return "preset-tonal-primary";
+    if (trigger === "manual") return "preset-tonal-secondary";
+    if (trigger === "safety") return "preset-tonal-warning";
+    return "preset-tonal-surface";
+  }
+
+  function formatBackupCounts(backup: {
+    reads_count?: number | null;
+    shortlist_count?: number | null;
+    sources_count?: number | null;
+  }) {
+    const parts: string[] = [];
+    if (typeof backup.reads_count === "number") {
+      parts.push(
+        `${backup.reads_count} ${backup.reads_count === 1 ? "read" : "reads"}`,
+      );
+    }
+    if (typeof backup.shortlist_count === "number") {
+      parts.push(`${backup.shortlist_count} shortlisted`);
+    }
+    if (typeof backup.sources_count === "number") {
+      parts.push(
+        `${backup.sources_count} ${backup.sources_count === 1 ? "source" : "sources"}`,
+      );
+    }
+    return parts.join(" · ");
   }
 
   function formatBackupSize(bytes: number) {
@@ -948,7 +992,7 @@
               Scheduled snapshots and retention pruning are paused because recovery-hold status could not be read from the current database.
             {/if}
           {:else if backupStatus.enabled}
-            Bookward keeps the latest {backupStatus.retention_count} snapshots in its private backup volume.
+            Bookward keeps the latest {backupStatus.retention_count} scheduled or manual snapshots, plus pre-restore safety copies in a separate bucket.
           {/if}
         </p>
       </div>
@@ -995,7 +1039,7 @@
     {/if}
 
     <p class="mb-4 border-l-2 border-warning-500/50 preset-tonal-warning p-3 text-sm leading-6 text-surface-800-200">
-      Backups contain private reading data, encrypted integration credentials, and a matching generated-key recovery file. Both files stay in the engine's private backup directory and are restored together. A configured <code class="break-words wrap-anywhere">AFTERWORD_SECRET_KEY</code> remains external and must stay the same.
+      Backups contain private reading data, encrypted integration credentials, and a matching generated-key recovery file. Both files stay in the engine's private backup directory and are restored together. A configured <code class="url-reflow">AFTERWORD_SECRET_KEY</code> remains external and must stay the same. User accounts, active sign-in sessions, and personal <code class="url-reflow">bkw_</code> API tokens stay in the central account registry and are unaffected by profile restores.
     </p>
 
     <div class="mb-5 grid min-w-0 gap-4 border border-surface-300-700/50 p-4 sm:grid-cols-3">
@@ -1116,8 +1160,22 @@
         <div class="mt-4 space-y-2">
           {#if backupStatus.backups.length}
             {#each backupStatus.backups as backup (backup.id)}
-              <div class="flex flex-wrap items-center justify-between gap-3 border-b border-surface-200-800 py-2 text-sm last:border-0">
-                <span class="min-w-0 text-surface-800-200">{formatBackupTime(backup.created_at)} <span class="text-surface-600-400">· {formatBackupSize(backup.size_bytes)}</span></span>
+              {@const summaryCounts = formatBackupCounts(backup)}
+              <div class="min-w-0 border-b border-surface-200-800 py-2.5 text-sm last:border-0">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <span class="min-w-0 font-medium text-surface-800-200">
+                    <time datetime={backup.created_at}>{formatBackupTime(backup.created_at)}</time>
+                  </span>
+                  <div class="flex flex-wrap items-center gap-2">
+                    <span class={`badge text-xs ${backupOriginBadgeClass(backup.trigger)}`}>
+                      {backupOriginLabel(backup.trigger)}
+                    </span>
+                    <span class="text-xs text-surface-600-400">{formatBackupSize(backup.size_bytes)}</span>
+                  </div>
+                </div>
+                {#if summaryCounts}
+                  <p class="mt-1 text-xs leading-5 text-surface-600-400">{summaryCounts}</p>
+                {/if}
               </div>
             {/each}
           {:else}
@@ -1128,13 +1186,17 @@
 
       <div class="min-w-0 border border-surface-300-700/50 p-4">
         <h3 class="font-semibold text-surface-950-50">Restore a backup</h3>
-        <p class="mt-1 text-sm leading-6 text-surface-700-300">{restoreFenced ? "Choose a valid snapshot below to replace the interrupted database and restore full library access." : `Restoring replaces the current database. Bookward first creates a safety backup of the current state${backupStatus.recovery_hold ? ", and keeps the recovery hold active until an operator releases it via the recovery CLI" : ""}.`}</p>
+        <p class="mt-1 text-sm leading-6 text-surface-700-300">{restoreFenced ? "Choose a valid snapshot below to replace the interrupted database and restore full library access." : "Restoring replaces this profile's reading database while keeping accounts, sign-in sessions, and API tokens in the central registry. Bookward first saves a separate pre-restore safety snapshot without pruning scheduled or manual backups."}</p>
+        {#if backupStatus.recovery_hold}
+          <p class="mt-1 text-sm leading-6 text-surface-700-300">The recovery hold remains active until an operator releases it via the recovery CLI.</p>
+        {/if}
         {#if backupStatus.backups.length}
           <form class="mt-4 space-y-3" method="POST" action="?/restoreBackup" use:enhance={setPending("restore-backup")}>
             <ProfileField profileId={data.user?.profile_id} />
             <label class="block min-w-0 text-sm font-medium text-surface-800-200">Backup<select class="select mt-2 w-full" name="backupId" required>
               {#each backupStatus.backups as backup (backup.id)}
-                <option value={backup.id}>{formatBackupTime(backup.created_at)} · {formatBackupSize(backup.size_bytes)}</option>
+                {@const optionCounts = formatBackupCounts(backup)}
+                <option value={backup.id}>{formatBackupTime(backup.created_at)} · {backupOriginLabel(backup.trigger)}{optionCounts ? ` · ${optionCounts}` : ""} · {formatBackupSize(backup.size_bytes)}</option>
               {/each}
             </select></label>
             <label class="block min-w-0 text-sm font-medium text-surface-800-200">Type RESTORE to confirm<input class="input mt-2 w-full" name="confirm" autocomplete="off" required pattern="RESTORE" /></label>

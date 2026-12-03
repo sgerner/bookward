@@ -58,6 +58,19 @@ from .maintenance import (
 )
 from .secrets import clear_auth_registry_key_cache, installation_key, installation_key_path
 from .security import safe_error_message
+from .snapshot_manifests import (
+    BACKUP_TRIGGERS,
+    MANIFEST_MAX_BYTES,
+    MANIFEST_TEMP_PREFIX,
+    SAFETY_BACKUP_RETENTION_COUNT,
+    collect_snapshot_counts as _collect_snapshot_counts,
+    manifest_sidecar_path as _manifest_sidecar,
+    non_safety_backups,
+    partition_backups_for_retention,
+    read_snapshot_manifest as _read_snapshot_manifest,
+    remove_orphan_manifests,
+    write_snapshot_manifest as _write_snapshot_manifest,
+)
 from .tenancy import (
     ProfileDeletedError,
     allow_restore_database_access,
@@ -72,6 +85,7 @@ BACKUP_ID = re.compile(r"^bookward-(\d{8}T\d{6}Z)-([0-9a-f]{8})$")
 AUTH_BACKUP_ID = re.compile(r"^bookward-auth-(\d{8}T\d{6}Z)-([0-9a-f]{8})$")
 BACKUP_INTERVAL_MAX_HOURS = 24 * 30
 BACKUP_RETENTION_MAX = 100
+_SNAPSHOT_TRIGGER: ContextVar[str] = ContextVar("bookward_snapshot_trigger", default="manual")
 PROFILE_BACKUP_FAILURE_RETRY_SECONDS = 3600
 LAST_ERROR_KEY = "backup_last_error"
 RECOVERY_HOLD_KEY = "backup_recovery_hold"
@@ -618,7 +632,7 @@ def _key_sidecar(backup_path: Path) -> Path:
 
 
 def _has_configured_key() -> bool:
-    return bool(os.getenv("AFTERWORD_SECRET_KEY", ""))
+    return bool(os.getenv("AFTERWORD_SECRET_KEY", "").strip())
 
 
 def _write_generated_key_sidecar(backup_path: Path) -> None:
@@ -677,6 +691,7 @@ def list_backups() -> list[dict]:
                 "id": backup_id,
                 "created_at": created_iso,
                 "size_bytes": stat_result.st_size,
+                **_read_snapshot_manifest(path),
             }
             found.append(
                 (
@@ -1066,7 +1081,12 @@ def backup_status() -> dict:
         backups, skip_database=fenced or status_read_failed
     )
     interval = backup_interval_hours()
-    last_success = backups[0]["created_at"] if backups else None
+    regular_backups = non_safety_backups(backups)
+    last_success = (
+        regular_backups[0]["created_at"]
+        if regular_backups
+        else (backups[0]["created_at"] if backups else None)
+    )
     next_backup = None
     if interval and last_success and not hold_active and not fenced:
         parsed = datetime.fromisoformat(last_success)
@@ -1130,7 +1150,7 @@ def backup_is_due(now: datetime | None = None) -> bool:
         return False
     if recovery_hold_active():
         return False
-    backups = list_backups()
+    backups = non_safety_backups(list_backups())
     if not backups:
         return True
     latest = datetime.fromisoformat(backups[0]["created_at"])
@@ -2258,7 +2278,19 @@ def _restore_auth_backup_unlocked(backup_id: str) -> dict:
         _remove_sidecars(staged)
 
 
-def _create_snapshot_unlocked() -> Path:
+@contextmanager
+def _snapshot_trigger_scope(trigger: str):
+    token = _SNAPSHOT_TRIGGER.set(trigger)
+    try:
+        yield
+    finally:
+        _SNAPSHOT_TRIGGER.reset(token)
+
+
+def _create_snapshot_unlocked(*, trigger: str | None = None) -> Path:
+    resolved_trigger = _SNAPSHOT_TRIGGER.get() if trigger is None else trigger
+    if resolved_trigger not in BACKUP_TRIGGERS:
+        raise ValueError(f"Unsupported backup trigger: {resolved_trigger}")
     if _has_restore_journal():
         raise BackupError(
             "Backup cannot run while an interrupted restore is awaiting recovery."
@@ -2268,7 +2300,8 @@ def _create_snapshot_unlocked() -> Path:
         raise BackupError("The Bookward database is not available for backup.")
     directory = backup_directory()
     _ensure_private_directory(directory)
-    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    created_dt = datetime.now(UTC).replace(microsecond=0)
+    stamp = created_dt.strftime("%Y%m%dT%H%M%SZ")
     backup_id = f"bookward-{stamp}-{uuid.uuid4().hex[:8]}"
     destination = directory / f"{backup_id}.sqlite3"
     descriptor, temporary_name = tempfile.mkstemp(
@@ -2288,6 +2321,7 @@ def _create_snapshot_unlocked() -> Path:
             raise BackupError("SQLite could not verify the completed backup.")
         if target.execute("PRAGMA foreign_key_check").fetchone():
             raise BackupError("The database has unresolved references; backup stopped.")
+        counts = _collect_snapshot_counts(target)
         target.commit()
         target.close()
         target = None
@@ -2297,6 +2331,12 @@ def _create_snapshot_unlocked() -> Path:
         with temporary.open("rb") as handle:
             os.fsync(handle.fileno())
         _write_generated_key_sidecar(destination)
+        _write_snapshot_manifest(
+            destination,
+            trigger=resolved_trigger,
+            created_at=created_dt.isoformat(),
+            counts=counts,
+        )
         os.replace(temporary, destination)
         os.chmod(destination, 0o600)
         directory_fd = os.open(directory, os.O_RDONLY)
@@ -2309,6 +2349,7 @@ def _create_snapshot_unlocked() -> Path:
         LOGGER.exception("SQLite backup creation failed")
         destination.unlink(missing_ok=True)
         _key_sidecar(destination).unlink(missing_ok=True)
+        _manifest_sidecar(destination).unlink(missing_ok=True)
         raise
     finally:
         if target is not None:
@@ -2327,6 +2368,7 @@ def _backup_record(path: Path) -> dict:
         "id": backup_id,
         "created_at": created_at.isoformat(),
         "size_bytes": path.stat().st_size,
+        **_read_snapshot_manifest(path),
     }
 
 
@@ -2352,20 +2394,13 @@ def _prune_backups(
     if preserve_ids:
         protected_ids.update(preserve_ids)
     retained = list_backups()
-    keep = []
-    expired = []
-    retention = backup_retention_count()
-    for index, item in enumerate(retained):
-        if item["id"] in protected_ids:
-            keep.append(item)
-            continue
-        created_at = datetime.fromisoformat(item["created_at"])
-        if index >= retention or (
-            expire_before is not None and created_at <= expire_before
-        ):
-            expired.append(item)
-        else:
-            keep.append(item)
+    keep, expired = partition_backups_for_retention(
+        retained,
+        regular_limit=backup_retention_count(),
+        safety_limit=SAFETY_BACKUP_RETENTION_COUNT,
+        protected_ids=protected_ids,
+        expire_before=expire_before,
+    )
     retained_ids = {item["id"] for item in keep} | protected_ids
     for old in expired:
         if old["id"] in retained_ids:
@@ -2373,12 +2408,26 @@ def _prune_backups(
         try:
             path = _backup_path(old["id"])
             path.unlink()
+            _remove_sidecars(path)
             _key_sidecar(path).unlink(missing_ok=True)
+            _manifest_sidecar(path).unlink(missing_ok=True)
         except (OSError, BackupError):
             LOGGER.warning("Could not remove an expired Bookward backup")
     directory = backup_directory()
     if not directory.is_dir():
         return
+    for suffix in ("-wal", "-shm", "-journal"):
+        for wal_sidecar in directory.glob(f"bookward-*.sqlite3{suffix}"):
+            backup_id = wal_sidecar.name.removesuffix(f".sqlite3{suffix}")
+            if (
+                BACKUP_ID.fullmatch(backup_id)
+                and backup_id not in retained_ids
+                and not wal_sidecar.is_symlink()
+            ):
+                try:
+                    wal_sidecar.unlink(missing_ok=True)
+                except OSError:
+                    LOGGER.warning("Could not remove an orphaned Bookward SQLite sidecar")
     for sidecar in directory.glob("bookward-*.secret.key"):
         backup_id = sidecar.name.removesuffix(".secret.key")
         if backup_id not in retained_ids and not sidecar.is_symlink():
@@ -2386,6 +2435,7 @@ def _prune_backups(
                 sidecar.unlink(missing_ok=True)
             except OSError:
                 LOGGER.warning("Could not remove an orphaned Bookward key recovery file")
+    remove_orphan_manifests(directory, retained_ids)
 
 
 def purge_profile_backups(profile_id: str | None = None) -> int:
@@ -2408,6 +2458,7 @@ def purge_profile_backups(profile_id: str | None = None) -> int:
                     (name.startswith("bookward-") and not name.startswith("bookward-auth-"))
                     or name.startswith(".bookward-backup-")
                     or name.startswith(".bookward-key-")
+                    or name.startswith(MANIFEST_TEMP_PREFIX)
                 ):
                     try:
                         entry.unlink(missing_ok=True)
@@ -2658,9 +2709,12 @@ def compact_database() -> dict:
 
 def create_backup(
     *,
+    trigger: str = "manual",
     confirm_clear_hold: bool = False,
     confirm_recovery_hold: bool = False,
 ) -> dict:
+    if trigger not in {"manual", "scheduled"}:
+        raise ValueError(f"Unsupported backup trigger: {trigger}")
     live_path = profile_database_path()
     confirmed_hold = bool(confirm_recovery_hold or confirm_clear_hold)
     try:
@@ -2683,7 +2737,8 @@ def create_backup(
                     raise RecoveryHoldError(
                         "Scheduled backups are paused to protect existing snapshots. Confirm creating a manual backup while recovery hold remains active, or release the recovery hold first."
                     )
-                path = _create_snapshot_unlocked()
+                with _snapshot_trigger_scope(trigger):
+                    path = _create_snapshot_unlocked()
             _set_last_error("")
             record = _backup_record(path)
             if not hold_was_active:
@@ -3034,7 +3089,7 @@ def _validate_snapshot_key(backup_path: Path, key_sidecar: Path | None) -> None:
         raw_key = (
             key_sidecar.read_bytes().strip()
             if key_sidecar is not None
-            else os.getenv("AFTERWORD_SECRET_KEY", "").encode()
+            else os.getenv("AFTERWORD_SECRET_KEY", "").strip().encode()
         )
         cipher = Fernet(raw_key)
         uri = backup_path.resolve().as_uri() + "?mode=ro"
@@ -3191,8 +3246,6 @@ def _replace_live_database(
                 LOGGER.exception("Failed to restore previous installation key")
         raise
     finally:
-        if key_mutated:
-            clear_auth_registry_key_cache()
         if staged_key is not None:
             staged_key.unlink(missing_ok=True)
 
@@ -3421,7 +3474,8 @@ def restore_backup(backup_id: str) -> dict:
                                 staged, selected_key, rollback=True
                             )
                     else:
-                        safety_backup = _create_snapshot_unlocked()
+                        with _snapshot_trigger_scope("safety"):
+                            safety_backup = _create_snapshot_unlocked()
                         _write_restore_journal(safety_backup, source)
                         replaced = True
                         _replace_live_database(staged, selected_key)
@@ -3635,7 +3689,7 @@ def _run_scheduled_profile_backup(
             ):
                 return None
             try:
-                return create_backup()
+                return create_backup(trigger="scheduled")
             except RecoveryHoldError:
                 LOGGER.info(
                     "Scheduled Bookward backup skipped for profile %s while recovery hold is active",

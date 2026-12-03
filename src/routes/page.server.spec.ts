@@ -6266,6 +6266,92 @@ describe("page actions", () => {
     expect(isHttpError(caughtError, 503)).toBe(true);
   });
 
+  it("formats createBackup timestamps for humans and forwards backupStatus deltas on createBackup and restoreBackup", async () => {
+    const createdStatus = {
+      enabled: true,
+      interval_hours: 24,
+      retention_count: 7,
+      last_success_at: "2026-11-28T20:15:00+00:00",
+      last_error: null,
+      next_backup_at: "2026-11-29T20:15:00+00:00",
+      backups: [
+        {
+          id: "bookward-20261128T201500Z-1234abcd",
+          created_at: "2026-11-28T20:15:00+00:00",
+          size_bytes: 524288,
+          trigger: "manual",
+          reads_count: 10,
+          shortlist_count: 3,
+          sources_count: 2,
+        },
+      ],
+    };
+    const restoredStatus = {
+      ...createdStatus,
+      backups: [
+        {
+          id: "bookward-20261128T201600Z-5678ef01",
+          created_at: "2026-11-28T20:16:00+00:00",
+          size_bytes: 530432,
+          trigger: "safety",
+          reads_count: 11,
+          shortlist_count: 3,
+          sources_count: 2,
+        },
+        ...createdStatus.backups,
+      ],
+    };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            backup: createdStatus.backups[0],
+            status: createdStatus,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            restored_backup: "bookward-20261128T201500Z-1234abcd",
+            safety_backup: restoredStatus.backups[0],
+            status: restoredStatus,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const created = (await actions.createBackup!({} as never)) as {
+      message: string;
+      delta?: { backupStatus: typeof createdStatus };
+    };
+    expect(created.message).toBe("Backup created (Nov 28, 2026, 8:15 PM UTC).");
+    expect(created.message).not.toContain("2026-11-28T20:15:00");
+    expect(created.delta).toEqual({ backupStatus: createdStatus });
+
+    const restoreBody = new FormData();
+    restoreBody.set("backupId", "bookward-20261128T201500Z-1234abcd");
+    restoreBody.set("confirm", "RESTORE");
+    const restored = (await actions.restoreBackup!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: restoreBody,
+      }),
+    } as never)) as {
+      message: string;
+      reloadWorkspace?: boolean;
+      delta?: { backupStatus: typeof restoredStatus };
+    };
+    expect(restored.message).toBe(
+      "Database restored. A safety backup of the previous database was created first.",
+    );
+    expect(restored.reloadWorkspace).toBe(true);
+    expect(restored.delta).toEqual({ backupStatus: restoredStatus });
+  });
+
   it("scopes recommendation_run_id to recommended items and keeps digest=1 without digest_period free of digest review fetches", async () => {
     const overview = {
       recommendation_run_id: "run-discover-9000",

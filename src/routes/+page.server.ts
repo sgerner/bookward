@@ -730,6 +730,18 @@ async function handleOpmlImport(request: Request) {
     return fail(engineStatus(error), { message: message(error) });
   }
 }
+const backupNoticeFormatter = new Intl.DateTimeFormat("en", {
+  dateStyle: "medium",
+  timeStyle: "short",
+  timeZone: "UTC",
+});
+
+function formatBackupNoticeTimestamp(value: string): string {
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.valueOf())) return "just now";
+  return `${backupNoticeFormatter.format(parsed)} UTC`;
+}
+
 export const actions: Actions = {
   createBackup: async ({ request }) => {
     const data = request ? await request.formData().catch(() => new FormData()) : new FormData();
@@ -751,7 +763,7 @@ export const actions: Actions = {
         10 * 60_000,
       );
       return {
-        message: `Backup created at ${result.backup.created_at}.`,
+        message: `Backup created (${formatBackupNoticeTimestamp(result.backup.created_at)}).`,
         ...(result.status && typeof result.status === "object"
           ? {
               delta: {
@@ -883,10 +895,15 @@ export const actions: Actions = {
       const result = await engine<{
         restored_backup?: string;
         safety_backup?: { id?: string } | null;
-      }>(`/api/backups/${encodeURIComponent(id.data)}/restore`, {
-        method: "POST",
-        body: "{}",
-      }, 10 * 60_000);
+        status?: Partial<BackupStatus>;
+      }>(
+        `/api/backups/${encodeURIComponent(id.data)}/restore`,
+        {
+          method: "POST",
+          body: "{}",
+        },
+        10 * 60_000,
+      );
       const recoveredWithoutSafetySnapshot =
         Boolean(result?.restored_backup) &&
         result?.safety_backup?.id === result?.restored_backup;
@@ -895,6 +912,9 @@ export const actions: Actions = {
           ? "Database restored from snapshot and recovery mode cleared."
           : "Database restored. A safety backup of the previous database was created first.",
         reloadWorkspace: true,
+        ...(result?.status && typeof result.status === "object"
+          ? { delta: { backupStatus: result.status } }
+          : {}),
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });

@@ -3558,7 +3558,10 @@ def test_concurrent_backups_and_restores_serialize_per_profile(database, monkeyp
     )
 
     retained = backups.list_backups()
-    assert len(retained) == 2
+    regular_retained = [item for item in retained if item.get("trigger") != "safety"]
+    safety_retained = [item for item in retained if item.get("trigger") == "safety"]
+    assert len(regular_retained) == 2
+    assert len(safety_retained) == 2
     retained_ids = {item["id"] for item in retained}
     backup_dir = database / "backups"
     sidecar_ids = {
