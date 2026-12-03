@@ -1,4 +1,4 @@
-import { fail as kitFail } from "@sveltejs/kit";
+import { fail as kitFail, redirect } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
 import {
   normalizeCatalogQuality,
@@ -14,6 +14,7 @@ import {
   engine,
   engineStatus,
   isPayloadTooLarge,
+  resolveDeferredSessionUser,
   throwEngineUnavailable,
 } from "#lib/server/engine.js";
 import { formatReadingSourceProvider } from "#lib/reading-sources.js";
@@ -132,10 +133,16 @@ type Overview = {
     digest: DigestSettings;
     llm_rerank?: {
       enabled: boolean;
+      mode?: string;
       provider: string;
       api_url: string;
       model: string;
       api_key_set: boolean;
+      last_status?: string;
+      last_error?: string;
+      last_attempt_at?: string;
+      last_success_at?: string;
+      cooldown_until?: string;
     };
     api_tokens: Array<{
       id: number;
@@ -185,9 +192,43 @@ type DigestSettings = {
   };
 };
 
+const toProfileLlmRerank = (
+  raw: Overview["settings"]["llm_rerank"] | undefined,
+  fallback?: {
+    enabled?: boolean;
+    mode?: string;
+    provider?: string;
+    api_url?: string;
+    model?: string;
+    api_key_set?: boolean;
+    last_status?: string;
+  },
+) => ({
+  enabled: raw?.enabled ?? fallback?.enabled ?? false,
+  mode: raw?.mode ?? fallback?.mode ?? "",
+  provider: raw?.provider ?? fallback?.provider ?? "",
+  api_url:
+    raw?.api_url ??
+    fallback?.api_url ??
+    "https://api.openai.com/v1/chat/completions",
+  model: raw?.model ?? fallback?.model ?? "gpt-4o-mini",
+  api_key_set: raw?.api_key_set ?? fallback?.api_key_set ?? false,
+  last_status: raw?.last_status ?? fallback?.last_status ?? "",
+  last_error: raw?.last_error ?? "",
+  last_attempt_at: raw?.last_attempt_at ?? "",
+  last_success_at: raw?.last_success_at ?? "",
+  cooldown_until: raw?.cooldown_until ?? "",
+});
+
 export const load: PageServerLoad = async ({ url, locals }) => {
   if (locals?.engineUnavailable) {
     throwEngineUnavailable(locals.engineUnavailableReason);
+  }
+  if ((await resolveDeferredSessionUser(locals)) === "failed") {
+    if (locals?.user?.must_change_password) {
+      throw redirect(303, "/account?force_password_change=1");
+    }
+    throwEngineUnavailable(locals?.engineUnavailableReason);
   }
   type DigestReviewResponse = {
     ids?: unknown[];
@@ -202,7 +243,12 @@ export const load: PageServerLoad = async ({ url, locals }) => {
       : undefined;
   const fetchBackupStatus = () =>
     engine<BackupStatus>("/api/backups")
-      .then((status) => ({ ...fallbackBackupStatus, ...status }))
+      .then((status) => ({
+        ...fallbackBackupStatus,
+        ...status,
+        recovery_hold: Boolean(status.recovery_hold),
+        recovery_hold_at: status.recovery_hold_at ?? null,
+      }))
       .catch(() => fallbackBackupStatus);
   const isSettings = activeView === "settings";
   const backupStatusRequest = isSettings
@@ -313,23 +359,24 @@ export const load: PageServerLoad = async ({ url, locals }) => {
           google_books_api_key_set: false,
           source_sync_interval_hours: 24,
           digest: defaultDigest,
-          llm_rerank: {
-            enabled: false,
-            provider: "",
-            api_url: "",
-            model: "",
-            api_key_set: false,
-          },
+          llm_rerank: toProfileLlmRerank(undefined),
           api_tokens: [],
         },
       };
     }
     throwEngineUnavailable(error);
   }
-  const [backupStatus, rawCatalogQuality] = await Promise.all([
+  const [rawBackupStatus, rawCatalogQuality] = await Promise.all([
     backupStatusRequest,
     catalogQualityRequest,
   ]);
+  const backupStatus: BackupStatus | null = rawBackupStatus
+    ? {
+        ...rawBackupStatus,
+        recovery_hold: Boolean(rawBackupStatus.recovery_hold),
+        recovery_hold_at: rawBackupStatus.recovery_hold_at ?? null,
+      }
+    : null;
   const catalogQuality = isSettings ? normalizeCatalogQuality(rawCatalogQuality) : null;
   const builtIn = overview.sources.find((source) => source.is_default);
   const mappedOverview = mapOverviewSlicePayload(overview);
@@ -405,6 +452,7 @@ export const load: PageServerLoad = async ({ url, locals }) => {
       librar_url: overview.settings.librarr_url,
       librar_connected: overview.settings.librarr_api_key_set ? 1 : 0,
       ...overview.settings,
+      llm_rerank: toProfileLlmRerank(overview.settings.llm_rerank),
       source_sync_interval_hours: overview.settings.source_sync_interval_hours ?? 24,
       digest: overview.settings.digest,
       // Keep the UI compatible while an already-running engine is being
@@ -686,20 +734,41 @@ function formatBackupNoticeTimestamp(value: string): string {
 }
 
 export const actions: Actions = {
-  createBackup: async () => {
+  createBackup: async ({ request }) => {
+    const data = request ? await request.formData().catch(() => new FormData()) : new FormData();
+    const confirmHold =
+      formText(data, "confirmRecoveryHold") === "CONFIRM" ||
+      formText(data, "confirmClearHold") === "CONFIRM";
     try {
       const result = await engine<{
         backup: { created_at: string };
         status?: Partial<BackupStatus>;
       }>(
         "/api/backups/create",
-        { method: "POST", body: "{}" },
+        {
+          method: "POST",
+          body: JSON.stringify(
+            confirmHold ? { confirm_recovery_hold: true } : {},
+          ),
+        },
         10 * 60_000,
       );
       return {
         message: `Backup created (${formatBackupNoticeTimestamp(result.backup.created_at)}).`,
         ...(result.status && typeof result.status === "object"
-          ? { delta: { backupStatus: result.status } }
+          ? {
+              delta: {
+                backupStatus: {
+                  ...result.status,
+                  ...(typeof result.status.recovery_hold === "boolean"
+                    ? { recovery_hold: Boolean(result.status.recovery_hold) }
+                    : {}),
+                  ...("recovery_hold_at" in result.status
+                    ? { recovery_hold_at: result.status.recovery_hold_at ?? null }
+                    : {}),
+                },
+              },
+            }
           : {}),
       };
     } catch (error) {
@@ -2179,6 +2248,7 @@ export const actions: Actions = {
   configureLlmRerank: async ({ request }) => {
     const data = await request.formData();
     const enabled = data.get("enabled") === "on";
+    const rawMode = data.get("mode");
     const provider = String(data.get("provider") || "").trim();
     const apiUrl = String(data.get("apiUrl") || "").trim();
     const model = String(data.get("model") || "").trim();
@@ -2190,12 +2260,15 @@ export const actions: Actions = {
       });
     }
     try {
-      const saved = await engine<{
+      const response = await engine<{
+        saved?: boolean;
+        checked?: boolean;
         llm_rerank?: Overview["settings"]["llm_rerank"];
       }>("/api/settings/llm-rerank", {
         method: "PUT",
         body: JSON.stringify({
           enabled,
+          ...(rawMode !== null ? { mode: String(rawMode).trim() } : {}),
           provider,
           api_url: apiUrl,
           model,
@@ -2204,18 +2277,67 @@ export const actions: Actions = {
         }),
       });
       return {
-        message: "LLM reranker settings saved.",
+        message: response?.checked
+          ? "LLM reranker settings saved and verified."
+          : "LLM reranker settings saved.",
         delta: {
           profile: {
-            llm_rerank: saved?.llm_rerank ?? {
+            llm_rerank: toProfileLlmRerank(response?.llm_rerank, {
               enabled,
+              mode: rawMode !== null ? String(rawMode).trim() : "",
               provider,
               api_url: apiUrl,
               model,
               api_key_set: clearApiKey ? false : Boolean(apiKey),
-            },
+              last_status: response?.checked ? "succeeded" : "",
+            }),
           },
         },
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
+  testLlmRerank: async ({ request }) => {
+    const data = await request.formData();
+    const rawMode = data.get("mode");
+    const provider = String(data.get("provider") || "").trim();
+    const apiUrl = String(data.get("apiUrl") || "").trim();
+    const model = String(data.get("model") || "").trim();
+    const apiKey = String(data.get("apiKey") || "").trim();
+    const clearApiKey = data.get("clearApiKey") === "on";
+    if (!apiUrl || !model) {
+      return fail(400, {
+        message: "Select or enter both an LLM API URL and model.",
+      });
+    }
+    try {
+      const result = await engine<{
+        ok: boolean;
+        model?: string;
+        llm_rerank?: Overview["settings"]["llm_rerank"];
+      }>("/api/settings/llm-rerank/test", {
+        method: "POST",
+        body: JSON.stringify({
+          ...(rawMode !== null ? { mode: String(rawMode).trim() } : {}),
+          provider,
+          api_url: apiUrl,
+          model,
+          api_key: apiKey || null,
+          clear_api_key: clearApiKey,
+        }),
+      });
+      return {
+        message: `LLM connection verified (${result.model || model}).`,
+        ...(result.llm_rerank
+          ? {
+              delta: {
+                profile: {
+                  llm_rerank: toProfileLlmRerank(result.llm_rerank),
+                },
+              },
+            }
+          : {}),
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });

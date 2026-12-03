@@ -113,6 +113,8 @@ describe('admin page SSR', () => {
 					identityBackup: {
 						enabled: true,
 						interval_hours: 24,
+						recovery_hold: false,
+						recovery_hold_at: null,
 						last_success_at: '2026-11-28T18:30:00+00:00',
 						last_attempt_at: '2026-11-28T18:30:00+00:00',
 						last_error: null,

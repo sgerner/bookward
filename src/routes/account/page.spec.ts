@@ -552,4 +552,85 @@ describe('account page SSR', () => {
 			expect(cls).not.toMatch(/(?:^|\s)(?:p-\S+|text-\S+)(?:\s|$)/);
 		}
 	});
+
+	it('preserves originating account forms, force_password_change state, and retry links when returning from a failed SSO link or stale profile redirect', () => {
+		const failedForcedLink = render(AccountPage, {
+			props: {
+				data: {
+					...layoutThemeData,
+					user: {
+						id: 'alice-1',
+						profile_id: 'alice-profile',
+						username: 'alice',
+						has_local_username: true,
+						display_name: 'Alice',
+						role: 'user',
+						must_change_password: true
+					},
+					methods: {
+						password_enabled: true,
+						has_local_username: true,
+						enrollment_verified: false,
+						oidc_identities: []
+					},
+					oidcEnabled: true,
+					enrollmentVerified: false,
+					forcePasswordChange: true,
+					reauthenticationRequired: false,
+					staleProfile: false,
+					identityLinked: false,
+					linkError: 'conflict',
+					enrollConfirmed: false,
+					enrollError: false
+				},
+				form: null
+			}
+		});
+
+		expect(failedForcedLink.body).toContain('Set a personal password before continuing.');
+		expect(failedForcedLink.body).toContain('already linked to another Bookward account');
+		expect(failedForcedLink.body).toContain('action="?/changePassword"');
+		expect(failedForcedLink.body).toContain(
+			'/auth/oidc/start?intent=link&amp;profile_id=alice-profile&amp;force_password_change=1'
+		);
+
+		const staleProfileReturn = render(AccountPage, {
+			props: {
+				data: {
+					...layoutThemeData,
+					user: {
+						id: 'alice-1',
+						profile_id: 'active-alice-profile',
+						username: 'alice',
+						has_local_username: true,
+						display_name: 'Alice Active',
+						role: 'user',
+						must_change_password: false
+					},
+					methods: {
+						password_enabled: true,
+						has_local_username: true,
+						enrollment_verified: false,
+						oidc_identities: []
+					},
+					oidcEnabled: true,
+					enrollmentVerified: false,
+					forcePasswordChange: false,
+					reauthenticationRequired: false,
+					staleProfile: true,
+					identityLinked: false,
+					linkError: false,
+					enrollConfirmed: false,
+					enrollError: false
+				},
+				form: null
+			}
+		});
+
+		expect(staleProfileReturn.body).toContain('different profile');
+		expect(staleProfileReturn.body).toContain('Reload');
+		expect(staleProfileReturn.body).toContain(
+			'/auth/oidc/start?intent=link&amp;profile_id=active-alice-profile'
+		);
+	});
 });
