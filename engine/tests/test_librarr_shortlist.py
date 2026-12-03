@@ -805,3 +805,355 @@ def test_direct_download_retry_idempotency_by_book_and_media_format(database):
         assert other_book_ok.status_code == 200
         assert len(ebook_keys) == 3
         assert ebook_keys[2] not in {ebook_keys[0], audio_keys[0]}
+
+
+@respx.mock
+def test_two_runs_same_book_repeated_librarr_handoff_undo_and_archive_purge(database):
+    import json
+
+    from afterword_engine.database import connect
+    from afterword_engine.decision_evidence import (
+        load_decision_evidence,
+        purge_recommendation_evidence,
+        verify_decision_evidence_replay,
+    )
+
+    _configure_librarr()
+
+    with transaction() as con:
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE is_default=1 LIMIT 1"
+        ).fetchone()[0]
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM candidate_quality")
+        cand_ids: list[int] = []
+        for idx in range(1, 5):
+            cid = con.execute(
+                "INSERT INTO candidates("
+                "title,author,score,status,source_id,normalized_key"
+                ") VALUES(?,?,?,?,?,?)",
+                (
+                    f"Multi-Run Orbit {idx}",
+                    f"Orbit Author {idx}",
+                    float(100 - idx),
+                    "recommended",
+                    source_id,
+                    f"multi run orbit {idx}",
+                ),
+            ).lastrowid
+            con.execute(
+                "INSERT OR REPLACE INTO candidate_quality("
+                "candidate_id,quality_status,quality_score,metadata_confidence,audited_at"
+                ") VALUES(?,'accepted',0.96,0.92,CURRENT_TIMESTAMP)",
+                (cid,),
+            )
+            cand_ids.append(int(cid))
+        target_id = cand_ids[0]
+        second_id = cand_ids[1]
+        con.execute(
+            "INSERT INTO notification_deliveries("
+            "id,period_key,channel,status,recipient,candidate_ids"
+            ") VALUES(?,?,?,?,?,?)",
+            (
+                "delivery-2026-w41",
+                "2026-W41",
+                "discord",
+                "sent",
+                "webhook",
+                json.dumps([target_id, second_id]),
+            ),
+        )
+
+    wishlist_route = respx.post("http://librarr:5050/api/wishlist").mock(
+        return_value=httpx.Response(201, json={"id": "wish-multi-1"})
+    )
+    download_route = respx.post("http://librarr:5050/api/download/audiobook").mock(
+        return_value=httpx.Response(200, json={"queued": True})
+    )
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        # Run 1: Digest Review exposure for target_id and second_id.
+        digest_res = client.get("/api/digest/review", params={"period": "2026-W41"})
+        assert digest_res.status_code == 200
+        run_1 = digest_res.json()["recommendation_run_id"]
+        assert isinstance(run_1, str) and len(run_1) >= 8
+        assert [item["id"] for item in digest_res.json()["items"]] == [
+            target_id,
+            second_id,
+        ]
+
+        # Run 2: Discover overview exposure for the same books (target_id, second_id, ...).
+        overview_res = client.get("/api/overview", params={"recommendation_limit": 24})
+        assert overview_res.status_code == 200
+        run_2 = overview_res.json()["recommendation_run_id"]
+        assert isinstance(run_2, str) and len(run_2) >= 8
+        assert run_2 != run_1
+
+        # Save target_id under Run 1, then perform first Librarr handoff bound to Run 1.
+        save_res = client.post(
+            f"/api/recommendations/{target_id}/feedback",
+            json={"action": "save", "run_id": run_1},
+        )
+        assert save_res.status_code == 200
+        first_import = client.post(
+            f"/api/recommendations/{target_id}/import",
+            json={"run_id": run_1},
+        )
+        assert first_import.status_code == 200
+        assert first_import.json()["status"] == "imported"
+        assert wishlist_route.call_count == 1
+
+        # Shortlist surface omits run_id on non-recommended items.
+        after_import_overview = client.get(
+            "/api/overview",
+            params={"recommendation_limit": 24, "track_recommendations": "false"},
+        ).json()
+        shortlist_entry = next(
+            item
+            for item in after_import_overview["recommendations"]
+            if item["id"] == target_id
+        )
+        assert shortlist_entry["status"] == "imported"
+        assert shortlist_entry["recommendation_run_id"] == ""
+
+        # Repeated Librarr handoff via duplicate import (empty run_id normalized) and
+        # search/download stays idempotent on Run 1 without creating a second live outcome.
+        duplicate_import = client.post(
+            f"/api/recommendations/{target_id}/import",
+            json={"run_id": ""},
+        )
+        assert duplicate_import.status_code == 200
+        assert duplicate_import.json()["duplicate"] is True
+        assert wishlist_route.call_count == 1
+
+        first_download = client.post(
+            "/api/librarr/download",
+            json={
+                "media_type": "audiobook",
+                "result": {"id": "rel-multi-1", "title": "Multi-Run Orbit 1"},
+                "candidate_id": target_id,
+                "run_id": "",
+            },
+        )
+        assert first_download.status_code == 200
+        assert download_route.call_count == 1
+
+        live_outcomes = rows(
+            "SELECT i.run_id, o.label_kind, o.label, o.confidence "
+            "FROM recommendation_outcomes o "
+            "JOIN recommendation_impressions i ON i.id=o.impression_id "
+            "WHERE i.candidate_id=? ORDER BY o.label_kind",
+            (target_id,),
+        )
+        assert live_outcomes == [
+            {
+                "run_id": run_1,
+                "label_kind": "explicit_feedback",
+                "label": 1.0,
+                "confidence": 0.8,
+            },
+            {
+                "run_id": run_1,
+                "label_kind": "librarr_import",
+                "label": 1.0,
+                "confidence": 0.7,
+            },
+        ]
+
+        # Restore retracts explicit_feedback while keeping Run 1's 0.7 librarr_import outcome;
+        # Undo restores status='imported' (even from dormant 'new') with Run 1 provenance and no duplicates.
+        restore_1 = client.post(
+            f"/api/recommendations/{target_id}/feedback",
+            json={"action": "restore"},
+        )
+        assert restore_1.status_code == 200
+        restore_1_decision = restore_1.json()["decision_id"]
+        with transaction() as con:
+            con.execute("UPDATE candidates SET status='new' WHERE id=?", (target_id,))
+        assert rows(
+            "SELECT i.run_id, o.label_kind, o.label, o.confidence "
+            "FROM recommendation_outcomes o "
+            "JOIN recommendation_impressions i ON i.id=o.impression_id "
+            "WHERE i.candidate_id=?",
+            (target_id,),
+        ) == [
+            {
+                "run_id": run_1,
+                "label_kind": "librarr_import",
+                "label": 1.0,
+                "confidence": 0.7,
+            }
+        ]
+
+        undo_1 = client.post(
+            f"/api/recommendations/{target_id}/undo",
+            json={"decision_id": restore_1_decision},
+        )
+        assert undo_1.status_code == 200
+        assert undo_1.json() == {"id": target_id, "status": "imported"}
+        assert row(
+            "SELECT event_type, run_id, source FROM recommendation_events WHERE event_key=?",
+            (f"undo-feedback:{restore_1_decision}",),
+        ) == {"event_type": "librarr_import", "run_id": run_1, "source": "ui_undo"}
+
+        # Even after import -> restore -> undo, another Librarr download without run_id
+        # sees the live Run 1 librarr_import outcome and does not duplicate onto Run 2.
+        repeat_after_undo = client.post(
+            "/api/librarr/download",
+            json={
+                "media_type": "audiobook",
+                "result": {"id": "rel-multi-2", "title": "Multi-Run Orbit 1 Second"},
+                "candidate_id": target_id,
+            },
+        )
+        assert repeat_after_undo.status_code == 200
+        assert rows(
+            "SELECT i.run_id, o.label_kind FROM recommendation_outcomes o "
+            "JOIN recommendation_impressions i ON i.id=o.impression_id "
+            "WHERE i.candidate_id=?",
+            (target_id,),
+        ) == [{"run_id": run_1, "label_kind": "librarr_import"}]
+
+        # Perform a Run 2 Librarr handoff on second_id (Discover direct download) and an
+        # unlinked Librarr handoff on cand_ids[2] (fallback to Run 2), then defer and undo both.
+        third_id = cand_ids[2]
+        second_handoff = client.post(
+            "/api/librarr/download",
+            json={
+                "media_type": "audiobook",
+                "result": {"id": "rel-multi-second", "title": "Multi-Run Orbit 2"},
+                "candidate_id": second_id,
+                "run_id": run_2,
+            },
+        )
+        assert second_handoff.status_code == 200
+        assert second_handoff.json()["candidate"] == {"id": second_id, "status": "imported"}
+
+        defer_2 = client.post(
+            f"/api/recommendations/{second_id}/feedback",
+            json={"action": "maybe_later"},
+        )
+        assert defer_2.status_code == 200
+        defer_2_decision = defer_2.json()["decision_id"]
+        undo_2 = client.post(
+            f"/api/recommendations/{second_id}/undo",
+            json={"decision_id": defer_2_decision},
+        )
+        assert undo_2.status_code == 200
+        assert undo_2.json() == {"id": second_id, "status": "imported"}
+        assert row(
+            "SELECT event_type, run_id, source FROM recommendation_events WHERE event_key=?",
+            (f"undo-feedback:{defer_2_decision}",),
+        ) == {"event_type": "librarr_import", "run_id": run_2, "source": "ui_undo"}
+
+        third_handoff = client.post(
+            "/api/librarr/download",
+            json={
+                "media_type": "audiobook",
+                "result": {"id": "rel-multi-third", "title": "Multi-Run Orbit 3"},
+                "candidate_id": third_id,
+            },
+        )
+        assert third_handoff.status_code == 200
+        defer_3 = client.post(
+            f"/api/recommendations/{third_id}/feedback",
+            json={"action": "maybe_later"},
+        )
+        assert defer_3.status_code == 200
+        defer_3_decision = defer_3.json()["decision_id"]
+        undo_3 = client.post(
+            f"/api/recommendations/{third_id}/undo",
+            json={"decision_id": defer_3_decision},
+        )
+        assert undo_3.status_code == 200
+        assert undo_3.json() == {"id": third_id, "status": "imported"}
+        assert row(
+            "SELECT event_type, run_id, source FROM recommendation_events WHERE event_key=?",
+            (f"undo-feedback:{defer_3_decision}",),
+        ) == {"event_type": "librarr_import", "run_id": None, "source": "ui_undo"}
+        assert rows(
+            "SELECT i.run_id, o.label_kind, o.confidence FROM recommendation_outcomes o "
+            "JOIN recommendation_impressions i ON i.id=o.impression_id "
+            "WHERE i.candidate_id=?",
+            (third_id,),
+        ) == [{"run_id": run_2, "label_kind": "librarr_import", "confidence": 0.7}]
+
+        with connect() as con:
+            bundle_1 = load_decision_evidence(con, run_1)
+            bundle_2 = load_decision_evidence(con, run_2)
+            assert bundle_1 is not None and bundle_2 is not None
+            assert bundle_1["decision"]["request_context"]["surface"] == "digest_review"
+            assert verify_decision_evidence_replay(bundle_1)["matches_archived"] is True
+            assert verify_decision_evidence_replay(bundle_2)["matches_archived"] is True
+            assert [
+                (item["candidate_id"], item["label_kind"], item["label"])
+                for item in bundle_1["outcomes"]
+                if item["candidate_id"] == target_id
+            ] == [(target_id, "librarr_import", 1.0)]
+            assert [
+                (item["candidate_id"], item["label_kind"], item["label"], item["confidence"])
+                for item in bundle_2["outcomes"]
+                if item["candidate_id"] == second_id
+            ] == [(second_id, "librarr_import", 1.0, 0.7)]
+
+        # Purge Run 1: Run 1 evidence is removed, while Run 2's live & archived
+        # librarr_import outcome and replay parity remain intact.
+        with transaction() as con:
+            purged_1 = purge_recommendation_evidence(con, run_ids=[run_1])
+            assert purged_1["runs_removed"] == 1
+            assert load_decision_evidence(con, run_1) is None
+            surviving_bundle_2 = load_decision_evidence(con, run_2)
+            assert surviving_bundle_2 is not None
+            assert verify_decision_evidence_replay(surviving_bundle_2)["matches_archived"] is True
+            assert [
+                (item["candidate_id"], item["label_kind"], item["label"])
+                for item in surviving_bundle_2["outcomes"]
+                if item["candidate_id"] == second_id
+            ] == [(second_id, "librarr_import", 1.0)]
+
+        # Save + unlinked restore on second_id, then purge Run 2: once no run references
+        # target_id, second_id, or third_id, orphaned unlinked retraction/undo evidence rows
+        # are swept cleanly and late undo will not fabricate an outcome.
+        save_before_purge = client.post(
+            f"/api/recommendations/{second_id}/feedback",
+            json={"action": "save", "run_id": run_2},
+        )
+        assert save_before_purge.status_code == 200
+        restore_3 = client.post(
+            f"/api/recommendations/{second_id}/feedback",
+            json={"action": "restore"},
+        )
+        assert restore_3.status_code == 200
+        restore_3_decision = restore_3.json()["decision_id"]
+
+        with transaction() as con:
+            purged_2 = purge_recommendation_evidence(con, run_ids=[run_2])
+            assert purged_2["runs_removed"] == 1
+            assert load_decision_evidence(con, run_2) is None
+
+        assert (
+            row(
+                "SELECT COUNT(*) count FROM recommendation_evidence_events WHERE candidate_id IN (?, ?, ?)",
+                (target_id, second_id, third_id),
+            )["count"]
+            == 0
+        )
+        assert (
+            row(
+                "SELECT COUNT(*) count FROM recommendation_evidence_outcomes WHERE candidate_id IN (?, ?, ?)",
+                (target_id, second_id, third_id),
+            )["count"]
+            == 0
+        )
+
+        # Undoing restore_3 after both runs are purged restores status='saved'
+        # without raising or fabricating any outcome.
+        undo_after_purge = client.post(
+            f"/api/recommendations/{second_id}/undo",
+            json={"decision_id": restore_3_decision},
+        )
+        assert undo_after_purge.status_code == 200
+        assert undo_after_purge.json() == {"id": second_id, "status": "saved"}
+        assert (
+            row("SELECT COUNT(*) count FROM recommendation_outcomes")["count"] == 0
+        )

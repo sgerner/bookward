@@ -94,6 +94,7 @@ const CHROMIUM_SPEC_FILES = [
 	'src/routes/discover-continuation.spec.ts',
 	'src/routes/lazy-hydration.spec.ts',
 	'src/routes/page-load.spec.ts',
+	'src/routes/page-ssr.spec.ts',
 ];
 
 export default defineConfig({
