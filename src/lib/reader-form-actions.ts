@@ -1,11 +1,16 @@
 import type { SubmitFunction } from '$app/forms';
 import { tick } from 'svelte';
 import { actionResultMessage } from '#lib/action-result-message.js';
+import { reconcilePendingFocusAfterUpdate } from '#lib/pending-focus.js';
 
 export type OptimisticChange = {
 	commit?: () => void;
 	rollback?: () => void;
 };
+
+export function isTerminalUndoErrorStatus(status: number | undefined): boolean {
+	return status === 404 || status === 409;
+}
 
 const FULL_RELOAD_PENDING_KEYS = new Set([
 	'sync',
@@ -74,8 +79,23 @@ function clearTransientSecretInputs(formElement: HTMLFormElement | undefined) {
 	}
 }
 
+function applySubmitterFormData(
+	formData: FormData,
+	submitter: HTMLElement | null
+): void {
+	if (
+		typeof HTMLButtonElement !== 'undefined' &&
+		submitter instanceof HTMLButtonElement &&
+		submitter.name &&
+		!formData.has(submitter.name)
+	) {
+		formData.set(submitter.name, submitter.value);
+	}
+}
+
 export function createMarkReadSubmit<TData = Record<string, unknown>>(options: {
 	bookId: number;
+	isPending?: (key: string) => boolean;
 	setError: (message: string) => void;
 	setPending: (key: string, pending: boolean) => void;
 	startOptimistic: (formData: FormData) => OptimisticChange | void;
@@ -83,12 +103,24 @@ export function createMarkReadSubmit<TData = Record<string, unknown>>(options: {
 	getView?: () => string;
 }): SubmitFunction {
 	const key = `shortlist-read-${options.bookId}`;
-	return ({ action, formData, submitter }) => {
+	return ({ action, formData, formElement, submitter, cancel }) => {
+		const resolvedSubmitter = submitter ?? null;
+		if (
+			options.isPending?.(key) ||
+			resolvedSubmitter?.getAttribute?.('aria-disabled') === 'true'
+		) {
+			cancel?.();
+			return;
+		}
 		const view = options.getView?.();
 		if (view) {
 			action?.searchParams.set('view', view);
 			if (!formData.has('view')) formData.set('view', view);
 		}
+		const doc =
+			formElement?.ownerDocument ??
+			(typeof document !== 'undefined' ? document : undefined);
+		const hadFocus = Boolean(resolvedSubmitter && doc?.activeElement === resolvedSubmitter);
 		options.setError('');
 		options.setPending(key, true);
 		let change: OptimisticChange | void;
@@ -128,17 +160,13 @@ export function createMarkReadSubmit<TData = Record<string, unknown>>(options: {
 				);
 			} finally {
 				options.setPending(key, false);
-				if (failed && typeof HTMLElement !== 'undefined' && submitter instanceof HTMLElement) {
+				if (failed && hadFocus) {
 					await tick();
-					const dialogNode = submitter.closest('dialog, [role="dialog"]');
-					if (
-						submitter.isConnected &&
-						dialogNode &&
-						typeof document !== 'undefined' &&
-						!dialogNode.contains(document.activeElement)
-					) {
-						submitter.focus({ preventScroll: true });
-					}
+					reconcilePendingFocusAfterUpdate({
+						doc,
+						submitter: resolvedSubmitter,
+						hadFocus
+					});
 				}
 			}
 		};
@@ -150,27 +178,56 @@ export function createUndoDecisionSubmit<
 	TState = void
 >(options: {
 	key: string;
+	isPending?: (key: string) => boolean;
 	setPending: (key: string, pending: boolean) => void;
 	startOptimistic: (formData: FormData) => OptimisticChange | void;
 	clearUndoKey: (key: string) => void;
+	clearUndoSnapshots?: (ids: number[]) => void;
 	announceError: (message: string) => void;
 	onSuccess?: (data?: TData, formData?: FormData) => void;
+	onFailure?: (params: {
+		status: number;
+		terminalConflict: boolean;
+		ids: number[];
+		data?: TData;
+		formData: FormData;
+	}) => void;
 	onBeforeOptimistic?: (params: {
 		formData: FormData;
 		submitter: HTMLElement | null;
+		ids: number[];
 	}) => TState;
 	onAfterOptimistic?: (state: TState) => void;
 	onFinally?: (params: {
 		failed: boolean;
+		terminalConflict: boolean;
 		submitter: HTMLElement | null;
 		state: TState;
 	}) => void | Promise<void>;
 }): SubmitFunction {
-	return ({ formData, submitter }) => {
+	return ({ formData, submitter, cancel }) => {
 		const resolvedSubmitter = submitter ?? null;
+
+		if (
+			options.isPending?.(options.key) ||
+			resolvedSubmitter?.getAttribute?.('aria-disabled') === 'true'
+		) {
+			cancel?.();
+			return;
+		}
+		const ids = [
+			...new Set(
+				formData
+					.getAll('id')
+					.map((value) => Number(value))
+					.filter((id) => Number.isInteger(id))
+			)
+		];
+
 		const state = options.onBeforeOptimistic?.({
 			formData,
-			submitter: resolvedSubmitter
+			submitter: resolvedSubmitter,
+			ids
 		}) as TState;
 		options.setPending(options.key, true);
 		let change: OptimisticChange | void;
@@ -183,6 +240,9 @@ export function createUndoDecisionSubmit<
 		return async ({ update, result }) => {
 			const succeeded = result.type === 'success' || result.type === 'redirect';
 			let failed = !succeeded;
+			const status =
+				'status' in result && typeof result.status === 'number' ? result.status : undefined;
+			const terminalConflict = !succeeded && isTerminalUndoErrorStatus(status);
 			const rollback = () => {
 				try {
 					change?.rollback?.();
@@ -194,19 +254,29 @@ export function createUndoDecisionSubmit<
 				if (!succeeded) {
 					rollback();
 				}
+				if (terminalConflict) {
+					options.clearUndoSnapshots?.(ids);
+					options.clearUndoKey(options.key);
+				}
 				if (result.type === 'error') {
 					options.announceError(actionResultMessage(result));
 					return;
 				}
-				if (succeeded) {
-					options.clearUndoKey(options.key);
-				}
 				await update({ reset: false, navigate: false, invalidateAll: false });
 				if (succeeded) {
+					options.clearUndoKey(options.key);
 					const payload =
 						result.type === 'success' ? (result.data as TData | undefined) : undefined;
 					options.onSuccess?.(payload, formData);
 					change?.commit?.();
+				} else if (result.type === 'failure') {
+					options.onFailure?.({
+						status: result.status,
+						terminalConflict,
+						ids,
+						data: result.data as TData | undefined,
+						formData
+					});
 				}
 			} catch (error) {
 				failed = true;
@@ -220,6 +290,7 @@ export function createUndoDecisionSubmit<
 				options.setPending(options.key, false);
 				await options.onFinally?.({
 					failed,
+					terminalConflict,
 					submitter: resolvedSubmitter,
 					state
 				});
@@ -233,6 +304,13 @@ export function createPendingActionSubmit<
 	TState = void
 >(options: {
 	key: string;
+	isPending?: (key: string) => boolean;
+	shouldCancel?: (params: {
+		key: string;
+		submitter: HTMLElement | null;
+		formElement?: HTMLFormElement;
+		formData: FormData;
+	}) => boolean;
 	setPending: (key: string, pending: boolean) => void;
 	startOptimistic?: (
 		formData: FormData,
@@ -257,32 +335,41 @@ export function createPendingActionSubmit<
 	onBeforeOptimistic?: (params: {
 		formData: FormData;
 		submitter: HTMLElement | null;
+		formElement?: HTMLFormElement;
 	}) => TState;
 	onAfterOptimistic?: (state: TState) => void;
 	onFinally?: (params: {
 		failed: boolean;
 		submitter: HTMLElement | null;
+		formElement?: HTMLFormElement;
 		state: TState;
 	}) => void | Promise<void>;
 }): SubmitFunction {
-	return ({ action, formData, formElement, submitter }) => {
+	return ({ action, formData, formElement, submitter, cancel }) => {
+		const resolvedSubmitter = submitter ?? null;
+		if (
+			options.isPending?.(options.key) ||
+			options.shouldCancel?.({
+				key: options.key,
+				submitter: resolvedSubmitter,
+				formElement,
+				formData
+			}) ||
+			resolvedSubmitter?.getAttribute?.('aria-disabled') === 'true'
+		) {
+			cancel?.();
+			return;
+		}
 		const view = options.getView?.();
 		if (view) {
 			action?.searchParams.set('view', view);
 			if (!formData.has('view')) formData.set('view', view);
 		}
-		const resolvedSubmitter = submitter ?? null;
-		if (
-			typeof HTMLButtonElement !== 'undefined' &&
-			resolvedSubmitter instanceof HTMLButtonElement &&
-			resolvedSubmitter.name &&
-			!formData.has(resolvedSubmitter.name)
-		) {
-			formData.set(resolvedSubmitter.name, resolvedSubmitter.value);
-		}
+		applySubmitterFormData(formData, resolvedSubmitter);
 		const state = options.onBeforeOptimistic?.({
 			formData,
-			submitter: resolvedSubmitter
+			submitter: resolvedSubmitter,
+			formElement
 		}) as TState;
 		options.setPending(options.key, true);
 		let change: OptimisticChange | void;
@@ -370,6 +457,7 @@ export function createPendingActionSubmit<
 				await options.onFinally?.({
 					failed,
 					submitter: resolvedSubmitter,
+					formElement,
 					state
 				});
 			}
@@ -377,17 +465,50 @@ export function createPendingActionSubmit<
 	};
 }
 
-export function createSourceEditSubmit<TData = Record<string, unknown>>(options: {
+export function createSourceEditSubmit<
+	TData = Record<string, unknown>,
+	TState = void
+>(options: {
 	sourceId: number;
+	isPending?: (key: string) => boolean;
 	setPending: (key: string, pending: boolean) => void;
+	onBeforeSubmit?: (params: {
+		formData: FormData;
+		submitter: HTMLElement | null;
+		formElement?: HTMLFormElement;
+	}) => TState;
 	saveDraft: (sourceId: number, draft: { label: string; url: string }) => void;
 	clearDraft: (sourceId: number) => void;
 	setOpen: (sourceId: number, open: boolean) => void;
 	announceError: (message: string) => void;
 	onSuccess?: (data?: TData, formData?: FormData) => void;
+	onFinally?: (params: {
+		submitter: HTMLElement | null;
+		formElement?: HTMLFormElement;
+		state: TState;
+	}) => void | Promise<void>;
 }): SubmitFunction {
 	const key = `edit-source-${options.sourceId}`;
-	return ({ formData }) => {
+	return ({ formData, formElement, submitter, cancel }) => {
+		const resolvedSubmitter = submitter ?? null;
+		if (
+			options.isPending?.(key) ||
+			resolvedSubmitter?.getAttribute?.('aria-disabled') === 'true'
+		) {
+			cancel?.();
+			return;
+		}
+		applySubmitterFormData(formData, resolvedSubmitter);
+		const doc =
+			formElement?.ownerDocument ??
+			(typeof document !== 'undefined' ? document : undefined);
+		const hadFocus = Boolean(resolvedSubmitter && doc?.activeElement === resolvedSubmitter);
+		const detailsElement = formElement?.closest?.('details') ?? null;
+		const state = options.onBeforeSubmit?.({
+			formData,
+			submitter: resolvedSubmitter,
+			formElement
+		}) as TState;
 		options.setPending(key, true);
 		const submittedLabel = String(formData.get('label') ?? '');
 		const submittedUrl = String(formData.get('url') ?? '');
@@ -414,27 +535,57 @@ export function createSourceEditSubmit<TData = Record<string, unknown>>(options:
 				);
 			} finally {
 				options.setPending(key, false);
+				if (hadFocus) {
+					await tick();
+					reconcilePendingFocusAfterUpdate({
+						doc,
+						submitter: resolvedSubmitter,
+						hadFocus,
+						fallback: [
+							() =>
+								formElement?.querySelector<HTMLElement>(
+									'button[type="submit"]:not(:disabled)'
+								) ?? null,
+							() => detailsElement?.querySelector<HTMLElement>('summary') ?? null
+						]
+					});
+				}
+				await options.onFinally?.({
+					submitter: resolvedSubmitter,
+					formElement,
+					state
+				});
 			}
 		};
 	};
 }
 
 export function createLogoutSubmit(options: {
+	isPending?: () => boolean;
 	setPending: (pending: boolean) => void;
-	closeMenu: () => void;
+	closeMenu: (closeOptions?: { restoreFocus?: boolean }) => void;
 	announceError: (message: string) => void;
 	notifyLogout?: () => void;
 }): SubmitFunction {
-	return () => {
+	return (input) => {
+		const resolvedSubmitter = input?.submitter ?? null;
+		if (
+			options.isPending?.() ||
+			resolvedSubmitter?.getAttribute?.('aria-disabled') === 'true'
+		) {
+			input?.cancel?.();
+			return;
+		}
 		options.setPending(true);
 		return async ({ update, result }) => {
 			const succeeded = result.type === 'success' || result.type === 'redirect';
 			try {
-				options.closeMenu();
 				if (!succeeded) {
+					options.closeMenu({ restoreFocus: true });
 					options.announceError(actionResultMessage(result, 'Sign-out could not be completed.'));
 					return;
 				}
+				options.closeMenu({ restoreFocus: false });
 				if (options.notifyLogout) {
 					options.notifyLogout();
 				} else if (typeof window !== 'undefined') {
@@ -442,7 +593,7 @@ export function createLogoutSubmit(options: {
 				}
 				await update();
 			} catch (error) {
-				options.closeMenu();
+				options.closeMenu({ restoreFocus: true });
 				options.announceError(
 					error instanceof Error ? error.message : 'Sign-out could not be completed.'
 				);

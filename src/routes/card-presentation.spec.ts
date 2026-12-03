@@ -242,6 +242,39 @@ describe("recommendation card presentation", () => {
     expect(savedBody).not.toContain('name="run_id"');
   });
 
+  it("explains Shortlist, Librarr, and Read options on non-restorable History cards", () => {
+    mockedView = "decisions";
+    const { body } = render(Page, {
+      props: {
+        data: basePageData({
+          decisions: [
+            sampleBook({
+              id: 204,
+              title: "Paused Feed Deferral",
+              status: "maybe_later",
+              source_enabled: false,
+            }),
+            sampleBook({
+              id: 205,
+              title: "Quarantined Rejection",
+              status: "rejected",
+              source_enabled: true,
+              quality_status: "quarantine",
+            }),
+          ],
+        }) as never,
+        form: null,
+      },
+    });
+
+    expect(body).toContain(
+      "Re-enable this book’s source in Sources to return it to Discover. You can still shortlist it—and remove it later—or mark it read.",
+    );
+    expect(body).toContain(
+      "This book has not passed Discover catalog quality checks, so it stays off Discover. You can still shortlist it—and remove it later—or mark it read.",
+    );
+  });
+
   it("renders a read-only series badge alongside clean topical genre chips on Discover cards when series_label is present", () => {
     mockedView = "discover";
     const { body } = render(Page, {

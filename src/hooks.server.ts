@@ -3,10 +3,14 @@ import { error as httpError, redirect } from '@sveltejs/kit';
 import {
 	ENGINE_UNAVAILABLE_MESSAGE,
 	EngineError,
+	type EngineUnavailableReason,
 	GOODREADS_CSV_LIMIT_MESSAGE,
 	OPML_LIMIT_MESSAGE,
+	SERVICE_AUTH_MISMATCH_CODE,
+	SERVICE_AUTH_MISMATCH_MESSAGE,
 	engine,
 	isPayloadTooLarge,
+	isServiceAuthMismatch,
 	validateClientIpConfig
 } from '#lib/server/engine.js';
 import {
@@ -29,7 +33,7 @@ const STALE_PROFILE_DETAIL = 'This page belongs to a different profile. Reload b
 type SessionLookup =
 	| { status: 'authenticated'; user: NonNullable<App.Locals['user']> }
 	| { status: 'unauthenticated' }
-	| { status: 'unavailable' };
+	| { status: 'unavailable'; reason: EngineUnavailableReason };
 
 function prefersHtmlError(request: Request, path: string): boolean {
 	if (path.startsWith('/api/') || request.headers.get('x-sveltekit-action') === 'true') return false;
@@ -74,9 +78,9 @@ function escapeHtml(value: string) {
 		.replaceAll("'", '&#39;');
 }
 
-function jsonError(status: number, detail: string) {
+function jsonError(status: number, detail: string, code?: string) {
 	return withSecurityHeaders(
-		new Response(JSON.stringify({ detail, message: detail }), {
+		new Response(JSON.stringify({ detail, message: detail, ...(code ? { code } : {}) }), {
 			status,
 			headers: { 'content-type': 'application/json', 'cache-control': 'no-store' }
 		})
@@ -144,6 +148,31 @@ function wantsJsonAuthError(request: Request, path: string) {
 	return path.startsWith('/api/') || (request.headers.get('x-sveltekit-action') === 'true' && !path.startsWith('/auth/'));
 }
 
+function unauthenticatedResponse(
+	event: Parameters<Handle>[0]['event'],
+	path: string
+): Response {
+	// Enhanced SvelteKit actions outside `/auth/*` get JSON 401; native form posts redirect.
+	if (wantsJsonAuthError(event.request, path)) return jsonError(401, AUTH_REQUIRED_DETAIL);
+	if (path === '/auth/logout') throw redirect(303, '/login?manual=1');
+	const next = `${event.url.pathname}${event.url.search}`;
+	throw redirect(303, `/login?next=${encodeURIComponent(next)}`);
+}
+
+function unavailableDetail(reason?: EngineUnavailableReason): string {
+	return reason === SERVICE_AUTH_MISMATCH_CODE
+		? SERVICE_AUTH_MISMATCH_MESSAGE
+		: ENGINE_UNAVAILABLE_MESSAGE;
+}
+
+function unavailableJsonError(reason?: EngineUnavailableReason): Response {
+	return jsonError(
+		503,
+		unavailableDetail(reason),
+		reason === SERVICE_AUTH_MISMATCH_CODE ? SERVICE_AUTH_MISMATCH_CODE : undefined
+	);
+}
+
 async function sessionUser(token: string): Promise<SessionLookup> {
 	try {
 		const user = await engine<NonNullable<App.Locals['user']>>('/auth/me', {
@@ -154,7 +183,10 @@ async function sessionUser(token: string): Promise<SessionLookup> {
 		if (error instanceof EngineError && error.status === 401) {
 			return { status: 'unauthenticated' };
 		}
-		return { status: 'unavailable' };
+		return {
+			status: 'unavailable',
+			reason: isServiceAuthMismatch(error) ? SERVICE_AUTH_MISMATCH_CODE : 'unreachable'
+		};
 	}
 }
 
@@ -236,6 +268,7 @@ export const handle: Handle = async ({ event, resolve }) => {
 				event.cookies.delete(SESSION_COOKIE, sessionCookieDeleteOptions(event.url));
 			} else {
 				event.locals.engineUnavailable = true;
+				event.locals.engineUnavailableReason = lookup.reason;
 			}
 			const response = await resolve(event);
 			if (event.locals.engineUnavailable) response.headers.set('cache-control', 'private, no-store');
@@ -243,11 +276,7 @@ export const handle: Handle = async ({ event, resolve }) => {
 		}
 
 		if (!session && path !== '/login' && !callback) {
-			// Enhanced SvelteKit actions outside `/auth/*` get JSON 401; native form posts redirect.
-			if (wantsJsonAuthError(event.request, path)) return jsonError(401, AUTH_REQUIRED_DETAIL);
-			if (path === '/auth/logout') throw redirect(303, '/login?manual=1');
-			const next = `${event.url.pathname}${event.url.search}`;
-			throw redirect(303, `/login?next=${encodeURIComponent(next)}`);
+			return unauthenticatedResponse(event, path);
 		}
 
 		if (!session) return withSecurityHeaders(await resolve(event));
@@ -256,10 +285,7 @@ export const handle: Handle = async ({ event, resolve }) => {
 		if (lookup.status === 'unauthenticated') {
 			event.cookies.delete(SESSION_COOKIE, sessionCookieDeleteOptions(event.url));
 			if (callback) return withSecurityHeaders(await resolve(event));
-			// Enhanced SvelteKit actions outside `/auth/*` get JSON 401; native form posts redirect.
-			if (wantsJsonAuthError(event.request, path)) return jsonError(401, AUTH_REQUIRED_DETAIL);
-			if (path === '/auth/logout') throw redirect(303, '/login?manual=1');
-			throw redirect(303, `/login?next=${encodeURIComponent(`${event.url.pathname}${event.url.search}`)}`);
+			return unauthenticatedResponse(event, path);
 		}
 		if (lookup.status === 'unavailable') {
 			if (path.startsWith('/api/') || mutation) {
@@ -267,12 +293,18 @@ export const handle: Handle = async ({ event, resolve }) => {
 					event.cookies.delete(SESSION_COOKIE, sessionCookieDeleteOptions(event.url));
 					throw redirect(303, '/login?manual=1');
 				}
-				return jsonError(503, ENGINE_UNAVAILABLE_MESSAGE);
+				return unavailableJsonError(lookup.reason);
 			}
 			if (sessionBoundOidcStart) {
-				return withSecurityHeaders(new Response(ENGINE_UNAVAILABLE_MESSAGE, { status: 503, headers: { 'cache-control': 'no-store' } }));
+				return withSecurityHeaders(
+					new Response(unavailableDetail(lookup.reason), {
+						status: 503,
+						headers: { 'cache-control': 'no-store' }
+					})
+				);
 			}
 			event.locals.engineUnavailable = true;
+			event.locals.engineUnavailableReason = lookup.reason;
 			const response = await withSessionToken(session, () => resolve(event), clientIp, clientLabel);
 			response.headers.set('cache-control', 'private, no-store');
 			return withSecurityHeaders(response);

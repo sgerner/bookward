@@ -231,7 +231,13 @@ def test_report_loads_json_join_and_cli_emits_json(tmp_path: Path):
     rows = load_rows(path)
     report = build_report(rows, bootstrap_iterations=3, minimums={"runs": 0, "labeled_impressions": 0, "positive_impressions": 0, "negative_impressions": 0})
     assert report["protocol"].startswith("temporal run split")
-    assert set(report["splits"]["test"]) == {"champion"}
+    assert set(report["splits"]["test"]) == {"champion", "facets", "signal_diagnostics"}
+    assert set(report["splits"]["test"]["facets"]) == {
+        "interest",
+        "shortlist_intent",
+        "completion",
+        "enjoyment",
+    }
     result = subprocess.run(
         [sys.executable, "engine/scripts/evaluate_recommendations.py", str(path), "--bootstrap-iterations", "1", "--minimum-runs", "0", "--minimum-labeled-impressions", "0", "--minimum-positive-impressions", "0", "--minimum-negative-impressions", "0"],
         check=True,
@@ -723,7 +729,9 @@ def test_signal_diagnostics_reports_multiclass_facets_and_per_kind_counts():
     assert diagnostics["shortlist_intent"]["auc"] == pytest.approx(1.0)
     assert diagnostics["explicit_ratings"]["labeled_impressions"] == 3
     assert diagnostics["explicit_ratings"]["auc"] == pytest.approx(1.0)
-    assert diagnostics["completion"]["labeled_impressions"] == 1
+    assert diagnostics["enjoyment"] == diagnostics["explicit_ratings"]
+    assert diagnostics["completion"]["labeled_impressions"] == 4
+    assert diagnostics["completion"]["positive_impressions"] == 4
     assert diagnostics["completion"]["auc"] is None
     assert diagnostics["save"]["labeled_impressions"] == 1
     assert diagnostics["explicit_feedback"]["labeled_impressions"] == 1
@@ -1036,3 +1044,733 @@ def test_sqlite_cli_preserves_report_contract_with_shortlisted_neutral_reads(tmp
     assert report["enjoyment"]["precision_at_20"] == pytest.approx(0.5)
     assert report["signal_diagnostics"]["explicit_ratings"]["auc"] is None
     assert report["signal_diagnostics"]["explicit_ratings"]["grade_concordance"] == pytest.approx(1.0)
+    assert (
+        report["signal_diagnostics"]["explicit_ratings"]["precision_at_20"]
+        == report["enjoyment"]["precision_at_20"]
+    )
+
+
+def test_load_rows_reconstructs_legacy_interest_events_and_scores_interest_facet():
+    corpus = {
+        "recommendation_runs": [
+            {"id": "run-1", "created_at": "2026-01-01T00:00:00Z"},
+        ],
+        "recommendation_impressions": [
+            {"id": 1, "run_id": "run-1", "candidate_id": 101, "rank": 1, "score": 98.0, "propensity": 1.0, "presented_at": "2026-01-01T00:00:00Z"},
+            {"id": 2, "run_id": "run-1", "candidate_id": 102, "rank": 2, "score": 94.0, "propensity": 1.0, "presented_at": "2026-01-01T00:00:00Z"},
+            {"id": 3, "run_id": "run-1", "candidate_id": 103, "rank": 3, "score": 90.0, "propensity": 1.0, "presented_at": "2026-01-01T00:00:00Z"},
+            {"id": 4, "run_id": "run-1", "candidate_id": 104, "rank": 4, "score": 80.0, "propensity": 1.0, "presented_at": "2026-01-01T00:00:00Z"},
+            {"id": 5, "run_id": "run-1", "candidate_id": 105, "rank": 5, "score": 70.0, "propensity": 1.0, "presented_at": "2026-01-01T00:00:00Z"},
+            {"id": 6, "run_id": "run-1", "candidate_id": 106, "rank": 6, "score": 60.0, "propensity": 1.0, "presented_at": "2026-01-01T00:00:00Z"},
+        ],
+        "recommendation_outcomes": [],
+        "recommendation_events": [
+            {"id": 11, "event_key": "evt-detail-101", "run_id": "run-1", "candidate_id": 101, "event_type": "detail_open", "occurred_at": "2026-01-01T01:00:00Z"},
+            {"id": 12, "event_key": "evt-source-102", "run_id": None, "candidate_id": 102, "event_type": "source_open", "occurred_at": "2026-01-01T02:00:00Z"},
+            {"id": 13, "event_key": "evt-search-103", "run_id": "run-1", "candidate_id": 103, "event_type": "librarr_search", "occurred_at": "2026-01-01T03:00:00Z"},
+            # Inspected then explicitly rejected -> explicit rejection wins in interest
+            {"id": 14, "event_key": "evt-detail-104", "run_id": "run-1", "candidate_id": 104, "event_type": "detail_open", "occurred_at": "2026-01-01T04:00:00Z"},
+            {"id": 15, "event_key": "feedback:1", "run_id": "run-1", "candidate_id": 104, "event_type": "reject", "occurred_at": "2026-01-01T05:00:00Z"},
+            # Saved without card inspection -> excluded from interest, unacted 106 stays censored
+            {"id": 16, "event_key": "feedback:2", "run_id": "run-1", "candidate_id": 105, "event_type": "save", "occurred_at": "2026-01-01T06:00:00Z"},
+        ],
+    }
+    rows = load_rows(corpus)
+    by_cand = {item["candidate_id"]: item for item in rows}
+    assert by_cand[101]["label_kind"] == "detail_open"
+    assert by_cand[101]["label"] == 1.0
+    assert by_cand[102]["label_kind"] == "source_open"
+    assert by_cand[102]["label"] == 1.0
+    assert by_cand[103]["label_kind"] == "librarr_search"
+    assert by_cand[103]["label"] == 1.0
+    assert by_cand[104]["label_kind"] == "explicit_feedback"
+    assert by_cand[104]["label"] == 0.0
+    assert by_cand[106]["label"] is None
+
+    diagnostics = signal_diagnostics(rows)
+    interest = diagnostics["interest"]
+    assert interest["labeled_impressions"] == 4
+    assert interest["positive_impressions"] == 3
+    assert interest["negative_impressions"] == 1
+    assert interest["auc"] == pytest.approx(1.0)
+
+
+def test_completion_facet_scores_all_rated_and_unrated_reads_positive_and_rejections_negative():
+    assert evaluation._read_label_from_value(0.0) == (0.75, "completed_unrated", 0.4)
+    assert evaluation._read_label_from_value(-1.0) == (0.75, "completed_unrated", 0.4)
+    assert evaluation._read_label_from_value(float("nan")) == (0.75, "completed_unrated", 0.4)
+    assert evaluation._read_label_from_value(0.25) == (0.0, "rating_negative", 1.0)
+    assert set(evaluation.FACET_SIGNAL_KINDS) == {
+        "interest",
+        "shortlist_intent",
+        "completion",
+        "enjoyment",
+    }
+    corpus = {
+        "recommendation_runs": [{"id": "run-1", "created_at": "2026-01-01T00:00:00Z"}],
+        "recommendation_impressions": [
+            {"id": 1, "run_id": "run-1", "candidate_id": 1, "rank": 1, "score": 99.0, "propensity": 1.0},
+            {"id": 2, "run_id": "run-1", "candidate_id": 2, "rank": 2, "score": 95.0, "propensity": 1.0},
+            {"id": 3, "run_id": "run-1", "candidate_id": 3, "rank": 3, "score": 90.0, "propensity": 1.0},
+            {"id": 4, "run_id": "run-1", "candidate_id": 4, "rank": 4, "score": 85.0, "propensity": 1.0},
+            {"id": 5, "run_id": "run-1", "candidate_id": 5, "rank": 5, "score": 70.0, "propensity": 1.0},
+            {"id": 6, "run_id": "run-1", "candidate_id": 6, "rank": 6, "score": 60.0, "propensity": 1.0},
+            {"id": 7, "run_id": "run-1", "candidate_id": 7, "rank": 7, "score": 50.0, "propensity": 1.0},
+        ],
+        "recommendation_outcomes": [
+            {"impression_id": 1, "label": 1.0, "confidence": 1.0, "label_kind": "rating_positive", "attributed_at": "2026-01-02T00:00:00Z"},
+            {"impression_id": 2, "label": 0.5, "confidence": 0.25, "label_kind": "rating_neutral", "attributed_at": "2026-01-02T00:00:00Z"},
+            {"impression_id": 3, "label": 0.0, "confidence": 1.0, "label_kind": "rating_negative", "attributed_at": "2026-01-02T00:00:00Z"},
+            {"impression_id": 4, "label": 0.75, "confidence": 0.4, "label_kind": "completed_unrated", "attributed_at": "2026-01-02T00:00:00Z"},
+            {"impression_id": 5, "label": 0.0, "confidence": 0.8, "label_kind": "explicit_feedback", "attributed_at": "2026-01-02T00:00:00Z"},
+            # Unread save and unacted impression must remain censored in completion
+            {"impression_id": 6, "label": 1.0, "confidence": 0.8, "label_kind": "explicit_feedback", "attributed_at": "2026-01-02T00:00:00Z"},
+        ],
+    }
+    rows = load_rows(corpus)
+    completion_rows = evaluation._facet_rows(rows, "completion")
+    assert [item["impression_id"] for item in completion_rows] == [1, 2, 3, 4, 5]
+    assert [item["label"] for item in completion_rows] == [1.0, 1.0, 1.0, 1.0, 0.0]
+
+    diagnostics = signal_diagnostics(rows)
+    completion = diagnostics["completion"]
+    assert completion["labeled_impressions"] == 5
+    assert completion["positive_impressions"] == 4
+    assert completion["negative_impressions"] == 1
+    assert completion["auc"] == pytest.approx(1.0)
+
+
+def test_select_primary_outcome_prefers_newer_decision_within_equal_priority_tier():
+    selected_reject = evaluation._select_primary_outcome(
+        [
+            {
+                "label": 1.0,
+                "confidence": 0.8,
+                "label_kind": "explicit_feedback",
+                "attributed_at": "2026-01-01T10:00:00Z",
+            },
+            {
+                "label": 0.0,
+                "confidence": 0.5,
+                "label_kind": "explicit_feedback",
+                "attributed_at": "2026-01-02T10:00:00Z",
+            },
+        ]
+    )
+    assert selected_reject is not None
+    assert selected_reject["label"] == 0.0
+
+    selected_save = evaluation._select_primary_outcome(
+        [
+            {
+                "label": 0.0,
+                "confidence": 0.8,
+                "label_kind": "reject",
+                "attributed_at": "2026-01-01T10:00:00Z",
+            },
+            {
+                "label": 1.0,
+                "confidence": 0.5,
+                "label_kind": "save",
+                "attributed_at": "2026-01-02T10:00:00Z",
+            },
+        ]
+    )
+    assert selected_save is not None
+    assert selected_save["label"] == 1.0
+
+
+def test_cutoff_event_log_reconstruction_preserves_precutoff_saves_and_unrated_reads():
+    corpus = {
+        "recommendation_runs": [
+            {"id": f"run-{day}", "created_at": f"2026-01-0{day}T00:00:00Z"}
+            for day in range(1, 6)
+        ],
+        "recommendation_impressions": [
+            # Train runs (run-1..run-3, cutoff = 2026-01-04T00:00:00Z)
+            {"id": 11, "run_id": "run-1", "candidate_id": 101, "rank": 1, "score": 98.0, "propensity": 1.0, "presented_at": "2026-01-01T00:00:00Z"},
+            {"id": 12, "run_id": "run-1", "candidate_id": 102, "rank": 2, "score": 94.0, "propensity": 1.0, "presented_at": "2026-01-01T00:00:00Z"},
+            {"id": 13, "run_id": "run-1", "candidate_id": 103, "rank": 3, "score": 88.0, "propensity": 1.0, "presented_at": "2026-01-01T00:00:00Z"},
+            {"id": 14, "run_id": "run-1", "candidate_id": 104, "rank": 4, "score": 70.0, "propensity": 1.0, "presented_at": "2026-01-01T00:00:00Z"},
+            {"id": 21, "run_id": "run-2", "candidate_id": 201, "rank": 1, "score": 92.0, "propensity": 1.0, "presented_at": "2026-01-02T00:00:00Z"},
+            {"id": 31, "run_id": "run-3", "candidate_id": 301, "rank": 1, "score": 91.0, "propensity": 1.0, "presented_at": "2026-01-03T00:00:00Z"},
+            # Validation run (run-4, cutoff = 2026-01-05T00:00:00Z)
+            {"id": 41, "run_id": "run-4", "candidate_id": 401, "rank": 1, "score": 96.0, "propensity": 1.0, "presented_at": "2026-01-04T00:00:00Z"},
+            {"id": 42, "run_id": "run-4", "candidate_id": 402, "rank": 2, "score": 72.0, "propensity": 1.0, "presented_at": "2026-01-04T00:00:00Z"},
+            # Test run (run-5, cutoff = None)
+            {"id": 51, "run_id": "run-5", "candidate_id": 501, "rank": 1, "score": 97.0, "propensity": 1.0, "presented_at": "2026-01-05T00:00:00Z"},
+            {"id": 52, "run_id": "run-5", "candidate_id": 502, "rank": 2, "score": 75.0, "propensity": 1.0, "presented_at": "2026-01-05T00:00:00Z"},
+        ],
+        # Current DB outcomes reflect post-cutoff test mutations (101 flipped to reject, 102 restored, 103 rated 2★)
+        "recommendation_outcomes": [
+            {"id": 1, "impression_id": 11, "event_id": 1002, "label": 0.0, "confidence": 0.5, "label_kind": "explicit_feedback", "attributed_at": "2026-01-06T00:00:00Z"},
+            {"id": 2, "impression_id": 13, "event_id": 1005, "read_id": 7, "label": 0.0, "confidence": 1.0, "label_kind": "rating_negative", "attributed_at": "2026-01-06T02:00:00Z"},
+            {"id": 3, "impression_id": 14, "event_id": 1007, "label": 0.0, "confidence": 0.8, "label_kind": "explicit_feedback", "attributed_at": "2026-01-02T06:00:00Z"},
+            {"id": 4, "impression_id": 41, "event_id": 1008, "label": 1.0, "confidence": 1.0, "label_kind": "rating_positive", "attributed_at": "2026-01-04T12:00:00Z"},
+            {"id": 5, "impression_id": 42, "event_id": 1009, "label": 0.5, "confidence": 0.25, "label_kind": "rating_neutral", "attributed_at": "2026-01-04T13:00:00Z"},
+            {"id": 6, "impression_id": 51, "event_id": 1010, "label": 1.0, "confidence": 1.0, "label_kind": "rating_positive", "attributed_at": "2026-01-05T12:00:00Z"},
+            {"id": 7, "impression_id": 52, "event_id": 1011, "label": 0.5, "confidence": 0.25, "label_kind": "rating_neutral", "attributed_at": "2026-01-05T13:00:00Z"},
+        ],
+        "recommendation_events": [
+            # Candidate 101: saved in train, flipped to reject from Shortlist in test
+            {"id": 1001, "event_key": "feedback:1", "run_id": "run-1", "candidate_id": 101, "event_type": "save", "occurred_at": "2026-01-02T01:00:00Z"},
+            {"id": 1002, "event_key": "feedback:2", "run_id": None, "candidate_id": 101, "event_type": "reject", "occurred_at": "2026-01-06T00:00:00Z"},
+            # Candidate 102: saved in train, restored from Shortlist in test
+            {"id": 1003, "event_key": "feedback:3", "run_id": "run-1", "candidate_id": 102, "event_type": "save", "occurred_at": "2026-01-02T02:00:00Z"},
+            {"id": 1004, "event_key": "feedback:4", "run_id": None, "candidate_id": 102, "event_type": "restore", "occurred_at": "2026-01-06T01:00:00Z"},
+            # Candidate 103: completed unrated in train, rated 2★ in test
+            {"id": 1005, "event_key": "read:00000007", "run_id": "run-1", "candidate_id": 103, "event_type": "read", "value": 2.0, "occurred_at": "2026-01-02T05:00:00Z"},
+            {
+                "id": 1006,
+                "event_key": "read:00000007:rating:00000001",
+                "run_id": "run-1",
+                "candidate_id": 103,
+                "event_type": "read_rating_edit",
+                "value": 2.0,
+                "occurred_at": "2026-01-06T02:00:00Z",
+                "metadata": json.dumps({"previous_value": None, "read_event_id": 1005, "read_id": 7}),
+            },
+            # Candidate 104: rejected in train
+            {"id": 1007, "event_key": "feedback:5", "run_id": "run-1", "candidate_id": 104, "event_type": "reject", "occurred_at": "2026-01-02T06:00:00Z"},
+            # Validation and test reads
+            {"id": 1008, "event_key": "read:00000008", "run_id": "run-4", "candidate_id": 401, "event_type": "read", "value": 5.0, "occurred_at": "2026-01-04T12:00:00Z"},
+            {"id": 1009, "event_key": "read:00000009", "run_id": "run-4", "candidate_id": 402, "event_type": "read", "value": 3.0, "occurred_at": "2026-01-04T13:00:00Z"},
+            {"id": 1010, "event_key": "read:00000010", "run_id": "run-5", "candidate_id": 501, "event_type": "read", "value": 5.0, "occurred_at": "2026-01-05T12:00:00Z"},
+            {"id": 1011, "event_key": "read:00000011", "run_id": "run-5", "candidate_id": 502, "event_type": "read", "value": 3.0, "occurred_at": "2026-01-05T13:00:00Z"},
+        ],
+    }
+    rows = load_rows(corpus)
+    by_sample = {item["candidate_id"]: item for item in rows}
+    assert by_sample[101]["label"] == 0.0
+    assert by_sample[102]["label"] is None
+    assert by_sample[103]["label_kind"] == "rating_negative"
+
+    splits = temporal_split(rows)
+    by_train = {item["candidate_id"]: item for item in splits["train"]}
+    assert by_train[101]["label"] == 1.0
+    assert by_train[101]["label_kind"] == "explicit_feedback"
+    assert by_train[102]["label"] == 1.0
+    assert by_train[102]["label_kind"] == "explicit_feedback"
+    assert by_train[103]["label"] == 0.75
+    assert by_train[103]["label_kind"] == "completed_unrated"
+
+    report = build_report(rows, bootstrap_iterations=0)
+    assert set(report["sample"]["facets"]) == {
+        "interest",
+        "shortlist_intent",
+        "completion",
+        "enjoyment",
+    }
+    for split_name in ("train", "validation", "test"):
+        split = report["splits"][split_name]
+        assert set(split["facets"]) == {
+            "interest",
+            "shortlist_intent",
+            "completion",
+            "enjoyment",
+        }
+        assert (
+            split["facets"]["enjoyment"]["precision_at_20"]
+            == split["signal_diagnostics"]["explicit_ratings"]["precision_at_20"]
+        )
+        assert (
+            split["facets"]["enjoyment"]["grade_concordance"]
+            == split["signal_diagnostics"]["explicit_ratings"]["grade_concordance"]
+        )
+
+    assert report["splits"]["train"]["facets"]["shortlist_intent"]["positive_impressions"] == 2
+    assert report["splits"]["train"]["facets"]["shortlist_intent"]["negative_impressions"] == 1
+    assert report["splits"]["train"]["facets"]["completion"]["positive_impressions"] == 1
+    assert report["splits"]["train"]["facets"]["enjoyment"]["labeled_impressions"] == 0
+    assert (
+        report["enjoyment"]["precision_at_20"]
+        == report["signal_diagnostics"]["explicit_ratings"]["precision_at_20"]
+    )
+    assert (
+        report["enjoyment"]["grade_concordance"]
+        == report["signal_diagnostics"]["explicit_ratings"]["grade_concordance"]
+    )
+
+
+def test_replay_cutoff_before_and_after_undo_reconciles_reversal_semantics():
+    corpus = {
+        "recommendation_runs": [
+            {"id": f"run-{day}", "created_at": f"2026-01-0{day}T00:00:00Z"}
+            for day in range(1, 6)
+        ],
+        "recommendation_impressions": [
+            {"id": 101, "run_id": "run-1", "candidate_id": 1001, "rank": 1, "score": 98.0, "propensity": 1.0, "presented_at": "2026-01-01T00:00:00Z"},
+            {"id": 102, "run_id": "run-1", "candidate_id": 1002, "rank": 2, "score": 95.0, "propensity": 1.0, "presented_at": "2026-01-01T00:00:00Z"},
+            {"id": 103, "run_id": "run-1", "candidate_id": 1003, "rank": 3, "score": 92.0, "propensity": 1.0, "presented_at": "2026-01-01T00:00:00Z"},
+            {"id": 104, "run_id": "run-1", "candidate_id": 1004, "rank": 4, "score": 89.0, "propensity": 1.0, "presented_at": "2026-01-01T00:00:00Z"},
+            {"id": 105, "run_id": "run-1", "candidate_id": 1005, "rank": 5, "score": 84.0, "propensity": 1.0, "presented_at": "2026-01-01T00:00:00Z"},
+            {"id": 106, "run_id": "run-1", "candidate_id": 1006, "rank": 6, "score": 80.0, "propensity": 1.0, "presented_at": "2026-01-01T00:00:00Z"},
+            {"id": 107, "run_id": "run-1", "candidate_id": 1007, "rank": 7, "score": 76.0, "propensity": 1.0, "presented_at": "2026-01-01T00:00:00Z"},
+            {"id": 201, "run_id": "run-2", "candidate_id": 2001, "rank": 1, "score": 90.0, "propensity": 1.0, "presented_at": "2026-01-02T00:00:00Z"},
+            {"id": 301, "run_id": "run-3", "candidate_id": 3001, "rank": 1, "score": 91.0, "propensity": 1.0, "presented_at": "2026-01-03T00:00:00Z"},
+            {"id": 401, "run_id": "run-4", "candidate_id": 4001, "rank": 1, "score": 93.0, "propensity": 1.0, "presented_at": "2026-01-04T00:00:00Z"},
+            {"id": 501, "run_id": "run-5", "candidate_id": 5001, "rank": 1, "score": 94.0, "propensity": 1.0, "presented_at": "2026-01-05T00:00:00Z"},
+        ],
+        # Live outcomes after all undos have settled (e.g. undone feedback:1 deleted, imported outcome preserved)
+        "recommendation_outcomes": [
+            {"id": 1, "impression_id": 104, "event_id": 40, "label": 1.0, "confidence": 0.7, "label_kind": "librarr_import", "attributed_at": "2026-01-01T12:00:00Z"},
+        ],
+        "feedback": [
+            # 1001: save at Jan 2 01:00, undone at Jan 4 00:00 (exact train/validation boundary)
+            {"id": 1, "candidate_id": 1001, "action": "save", "previous_status": "recommended", "created_at": "2026-01-02T01:00:00Z", "undone_at": "2026-01-04 00:00:00"},
+            # 1002: save (d=2) -> reject (d=3) -> undo d=3 at Jan 4 12:00
+            {"id": 2, "candidate_id": 1002, "action": "save", "previous_status": "recommended", "created_at": "2026-01-02T02:00:00Z", "undone_at": None},
+            {"id": 3, "candidate_id": 1002, "action": "reject", "previous_status": "saved", "created_at": "2026-01-03T02:00:00Z", "undone_at": "2026-01-04 12:00:00"},
+            # 1003: stacked decisions: save (d=4) -> restore (d=5, undone at Jan 3 12:00) -> reject (d=6, undone at Jan 5 12:00)
+            {"id": 4, "candidate_id": 1003, "action": "save", "previous_status": "recommended", "created_at": "2026-01-01T06:00:00Z", "undone_at": None},
+            {"id": 5, "candidate_id": 1003, "action": "restore", "previous_status": "saved", "created_at": "2026-01-02T06:00:00Z", "undone_at": "2026-01-03 12:00:00"},
+            {"id": 6, "candidate_id": 1003, "action": "reject", "previous_status": "saved", "created_at": "2026-01-04T06:00:00Z", "undone_at": "2026-01-05 12:00:00"},
+            # 1004: librarr_import -> reject (d=7, undone at Jan 4 08:00)
+            {"id": 7, "candidate_id": 1004, "action": "reject", "previous_status": "imported", "created_at": "2026-01-02T08:00:00Z", "undone_at": "2026-01-04 08:00:00"},
+            # 1005: legacy feedback-table-only row (no recommendation_events entry), undone at Jan 4 15:00
+            {"id": 8, "candidate_id": 1005, "action": "reject", "previous_status": "recommended", "created_at": "2026-01-02T10:00:00Z", "undone_at": "2026-01-04T15:00:00Z"},
+            # 1006: legacy pre-telemetry saved candidate -> reject (d=9) -> undo d=9 (fallback save) -> restore (d=10)
+            {"id": 9, "candidate_id": 1006, "action": "reject", "previous_status": "saved", "created_at": "2026-01-02T04:00:00Z", "undone_at": "2026-01-03T04:00:00Z"},
+            {"id": 10, "candidate_id": 1006, "action": "restore", "previous_status": "saved", "created_at": "2026-01-05T04:00:00Z", "undone_at": None},
+            # 1007: corrupt undone_at timestamp must fail closed under dated cutoffs
+            {"id": 11, "candidate_id": 1007, "action": "save", "previous_status": "recommended", "created_at": "2026-01-02T05:00:00Z", "undone_at": "not-a-timestamp"},
+        ],
+        "recommendation_events": [
+            {"id": 10, "event_key": "feedback:1", "run_id": "run-1", "candidate_id": 1001, "event_type": "save", "source": "ui", "occurred_at": "2026-01-02T01:00:00Z"},
+            {"id": 11, "event_key": "undo-feedback:1", "run_id": None, "candidate_id": 1001, "event_type": "restore", "source": "ui_undo", "occurred_at": "2026-01-04T00:00:00Z"},
+            {"id": 20, "event_key": "feedback:2", "run_id": "run-1", "candidate_id": 1002, "event_type": "save", "source": "ui", "occurred_at": "2026-01-02T02:00:00Z"},
+            {"id": 21, "event_key": "feedback:3", "run_id": None, "candidate_id": 1002, "event_type": "reject", "source": "ui", "occurred_at": "2026-01-03T02:00:00Z"},
+            {"id": 22, "event_key": "undo-feedback:3", "run_id": None, "candidate_id": 1002, "event_type": "save", "source": "ui_undo", "occurred_at": "2026-01-04T12:00:00Z"},
+            {"id": 30, "event_key": "feedback:4", "run_id": "run-1", "candidate_id": 1003, "event_type": "save", "source": "ui", "occurred_at": "2026-01-01T06:00:00Z"},
+            {"id": 31, "event_key": "feedback:5", "run_id": None, "candidate_id": 1003, "event_type": "restore", "source": "ui", "occurred_at": "2026-01-02T06:00:00Z"},
+            {"id": 32, "event_key": "undo-feedback:5", "run_id": "run-1", "candidate_id": 1003, "event_type": "save", "source": "ui_undo", "occurred_at": "2026-01-03T12:00:00Z"},
+            {"id": 33, "event_key": "feedback:6", "run_id": None, "candidate_id": 1003, "event_type": "reject", "source": "ui", "occurred_at": "2026-01-04T06:00:00Z"},
+            {"id": 34, "event_key": "undo-feedback:6", "run_id": "run-1", "candidate_id": 1003, "event_type": "save", "source": "ui_undo", "occurred_at": "2026-01-05T12:00:00Z"},
+            {"id": 40, "event_key": "librarr-import:1004", "run_id": "run-1", "candidate_id": 1004, "event_type": "librarr_import", "source": "librarr", "occurred_at": "2026-01-01T12:00:00Z"},
+            {"id": 41, "event_key": "feedback:7", "run_id": None, "candidate_id": 1004, "event_type": "reject", "source": "ui", "occurred_at": "2026-01-02T08:00:00Z"},
+            {"id": 42, "event_key": "undo-feedback:7", "run_id": "run-1", "candidate_id": 1004, "event_type": "librarr_import", "source": "ui_undo", "occurred_at": "2026-01-04T08:00:00Z"},
+            {"id": 60, "event_key": "feedback:9", "run_id": None, "candidate_id": 1006, "event_type": "reject", "source": "ui", "occurred_at": "2026-01-02T04:00:00Z"},
+            {"id": 61, "event_key": "undo-feedback:9", "run_id": "run-1", "candidate_id": 1006, "event_type": "save", "source": "ui_undo", "occurred_at": "2026-01-03T04:00:00Z"},
+            {"id": 62, "event_key": "feedback:10", "run_id": None, "candidate_id": 1006, "event_type": "restore", "source": "ui", "occurred_at": "2026-01-05T04:00:00Z"},
+            {"id": 70, "event_key": "feedback:11", "run_id": "run-1", "candidate_id": 1007, "event_type": "save", "source": "ui", "occurred_at": "2026-01-02T05:00:00Z"},
+        ],
+    }
+
+    with pytest.raises(ValueError, match="Invalid cutoff"):
+        load_rows(corpus, cutoff="invalid-cutoff")
+
+    # 1. Early cutoff (2026-01-02T12:00:00Z): before d=3 (reject on 1002), during d=5 (restore on 1003), during d=7 (reject on 1004), before undo on 1001/1005/1006
+    early = {r["candidate_id"]: r for r in load_rows(corpus, cutoff="2026-01-02T12:00:00Z")}
+    assert set(early) == {1001, 1002, 1003, 1004, 1005, 1006, 1007, 2001}
+    assert early[1001]["label"] == 1.0
+    assert early[1001]["confidence"] == 0.8
+    assert early[1002]["label"] == 1.0
+    assert early[1002]["confidence"] == 0.8
+    assert early[1003]["label"] is None  # restore d=5 not undone yet
+    assert early[1004]["label"] == 0.0  # reject d=7 supersedes earlier librarr_import
+    assert early[1005]["label"] == 0.0  # legacy feedback row active before undo
+    assert early[1006]["label"] == 0.0  # reject d=9 active before undo
+    assert early[1007]["label"] is None  # corrupt undone_at fails closed
+
+    # 2. Train split cutoff (2026-01-04T00:00:00Z):
+    # - 1001 undo is at exact 2026-01-04T00:00:00Z -> still active in train (< cutoff)
+    # - 1002 reject d=3 active (undo is at Jan 4 12:00)
+    # - 1003 restore d=5 was undone at Jan 3 12:00 -> reverts to original save d=4 (T1 = Jan 1 06:00)
+    # - 1004 reject d=7 still active (undo is at Jan 4 08:00)
+    # - 1005 legacy reject still active (undo is at Jan 4 15:00)
+    # - 1006 reject d=9 undone at Jan 3 04:00 -> fallback undo-feedback:9 save active before Jan 5 restore
+    all_rows = load_rows(corpus)
+    splits = temporal_split(all_rows)
+    by_train = {r["candidate_id"]: r for r in splits["train"]}
+    assert by_train[1001]["label"] == 1.0
+    assert by_train[1001]["confidence"] == 0.8
+    assert by_train[1001]["attributed_at"] == "2026-01-02T01:00:00Z"
+    assert by_train[1002]["label"] == 0.0
+    assert by_train[1002]["confidence"] == 0.5
+    assert by_train[1003]["label"] == 1.0
+    assert by_train[1003]["confidence"] == 0.8
+    assert by_train[1003]["attributed_at"] == "2026-01-01T06:00:00Z"
+    assert by_train[1004]["label"] == 0.0
+    assert by_train[1005]["label"] == 0.0
+    assert by_train[1006]["label"] == 1.0
+    assert by_train[1007]["label"] is None
+
+    # 3. Mid-validation cutoff (2026-01-05T00:00:00Z):
+    # - 1001 undo (Jan 4 00:00 < Jan 5) has occurred -> censored None
+    # - 1002 reject d=3 undone (Jan 4 12:00 < Jan 5) -> restores d=2 save with original 0.8 confidence & Jan 2 timestamp
+    # - 1003 reject d=6 active (Jan 4 06:00 < Jan 5 <= Jan 5 12:00 undo) -> 0.0
+    # - 1004 reject d=7 undone (Jan 4 08:00 < Jan 5) -> preserves single 0.7 librarr_import at Jan 1 12:00
+    # - 1005 legacy reject undone (Jan 4 15:00 < Jan 5) -> censored None
+    mid = {r["candidate_id"]: r for r in load_rows(corpus, cutoff="2026-01-05T00:00:00Z")}
+    assert mid[1001]["label"] is None
+    assert mid[1001]["observed_outcomes"] == []
+    assert mid[1002]["label"] == 1.0
+    assert mid[1002]["confidence"] == 0.8
+    assert mid[1002]["attributed_at"] == "2026-01-02T02:00:00Z"
+    assert mid[1003]["label"] == 0.0
+    assert mid[1004]["label"] == 1.0
+    assert mid[1004]["label_kind"] == "librarr_import"
+    assert mid[1004]["confidence"] == 0.7
+    assert mid[1004]["attributed_at"] == "2026-01-01T12:00:00Z"
+    assert len(mid[1004]["observed_outcomes"]) == 1
+    assert mid[1005]["label"] is None
+    assert mid[1006]["label"] == 1.0
+
+    # 4. Final state after all undos and restores (cutoff=None):
+    final = {r["candidate_id"]: r for r in all_rows}
+    assert final[1001]["label"] is None
+    assert final[1002]["label"] == 1.0
+    assert final[1002]["confidence"] == 0.8
+    assert final[1002]["attributed_at"] == "2026-01-02T02:00:00Z"
+    assert final[1003]["label"] == 1.0
+    assert final[1003]["confidence"] == 0.8
+    assert final[1003]["attributed_at"] == "2026-01-01T06:00:00Z"
+    assert final[1004]["label"] == 1.0
+    assert final[1004]["label_kind"] == "librarr_import"
+    assert final[1004]["confidence"] == 0.7
+    assert len(final[1004]["observed_outcomes"]) == 1
+    assert final[1005]["label"] is None
+    assert final[1006]["label"] is None  # fallback save cleared by later restore d=10
+    assert final[1007]["label"] is None
+
+
+def test_reading_attribution_reconciles_with_409_and_rejects_same_day_historical_reads():
+    from afterword_engine.identity import read_metadata_identity_hash
+
+    work_read = {
+        "id": 5,
+        "title": "The Shadow of the Torturer",
+        "author": "Gene Wolfe",
+        "isbn": "9780671540661",
+        "rating": 5.0,
+        "read_at": "2026-01-08",
+        "source": "goodreads_csv",
+        "created_at": "2026-01-10T00:00:00Z",
+    }
+
+    corpus = {
+        "recommendation_runs": [
+            {"id": "run-1", "created_at": "2026-01-01T10:00:00Z"},
+            {"id": "run-2", "created_at": "2026-01-02T10:00:00Z"},
+            {"id": "run-3", "created_at": "2026-01-05T09:00:00Z"},
+        ],
+        "candidates": [
+            # 1. Candidate with NO impressions
+            {"id": 10, "title": "Unserved Overlap", "author": "Ursula K. Le Guin", "status": "rejected", "score": 88.0},
+            # 2. Punctuation + subtitle variant with multiple impressions (COALESCE(visible_at, presented_at))
+            {"id": 20, "title": "The Fifth Season: A Novel", "author": "N.K. Jemisin", "status": "read", "score": 95.0},
+            # 3. Co-author match via reads.additional_authors
+            {"id": 30, "title": "Good Omens", "author": "Neil Gaiman", "status": "rejected", "score": 91.0},
+            # 4. Verified work_id match via read_metadata (non-quarantine candidate_quality vs quarantined 41)
+            {"id": 40, "title": "L'Ombre du bourreau", "author": "Gene Wolfe", "status": "recommended", "score": 90.0},
+            {"id": 41, "title": "Quarantined Clone", "author": "Other", "status": "recommended", "score": 99.0},
+            # 5. Historical read with ONLY later exposures
+            {"id": 50, "title": "Read Years Ago", "author": "Octavia E. Butler", "status": "recommended", "score": 85.0},
+            # 6. Same-day historical reads with NO defensible exposure:
+            # 6a: Same-day Goodreads CSV date == presented_at date (even with stale outcome & run_id)
+            {"id": 60, "title": "Same Day Goodreads", "author": "Susanna Clarke", "status": "read", "score": 84.0},
+            # 6b: Pre-midnight presented_at, same-day visible_at == StoryGraph slash date
+            {"id": 61, "title": "Same Day Visible", "author": "Ted Chiang", "status": "read", "score": 83.0},
+            # 6c: Undated manual_history & goodreads_csv imported later on the same day as exposure
+            {"id": 62, "title": "Undated Manual History", "author": "Kazuo Ishiguro", "status": "read", "score": 82.0},
+            {"id": 63, "title": "Undated Goodreads Import", "author": " Liu Cixin", "status": "read", "score": 81.0},
+            # 6d: Historical triage ("Already read") logged on the same day after exposure
+            {"id": 64, "title": "Historical Triage Card", "author": "Ann Leckie", "status": "read", "score": 80.0},
+            # 7. Candidate with BOTH an earlier defensible exposure (run-1) and a same-day exposure (run-3)
+            {"id": 70, "title": "Earlier And Same Day", "author": "Adrian Tchaikovsky", "status": "read", "score": 87.0},
+        ],
+        "candidate_quality": [
+            {"candidate_id": 20, "quality_status": "accepted"},
+            {"candidate_id": 30, "quality_status": "rejected"},
+            {"candidate_id": 40, "quality_status": "accepted", "work_id": "/works/OL14872900W", "provider": "openlibrary", "provider_id": "/works/OL14872900W"},
+            {"candidate_id": 41, "quality_status": "quarantine", "work_id": "/works/OL14872900W", "provider": "openlibrary", "provider_id": "/works/OL14872900W"},
+        ],
+        "recommendation_impressions": [
+            # Candidate 20: run-1 visible_at (Jan 3 18:00) is newer than run-2 presented_at (Jan 2 10:00)
+            {"id": 201, "run_id": "run-1", "candidate_id": 20, "rank": 1, "score": 95.0, "propensity": 1.0, "presented_at": "2026-01-01T10:00:00Z", "visible_at": "2026-01-03T18:00:00Z"},
+            {"id": 202, "run_id": "run-2", "candidate_id": 20, "rank": 1, "score": 89.0, "propensity": 1.0, "presented_at": "2026-01-02T10:00:00Z", "visible_at": None},
+            # Candidate 30, 40, 41
+            {"id": 301, "run_id": "run-1", "candidate_id": 30, "rank": 2, "score": 91.0, "propensity": 1.0, "presented_at": "2026-01-01T10:00:00Z"},
+            {"id": 401, "run_id": "run-2", "candidate_id": 40, "rank": 2, "score": 90.0, "propensity": 1.0, "presented_at": "2026-01-02T10:00:00Z"},
+            {"id": 411, "run_id": "run-3", "candidate_id": 41, "rank": 1, "score": 99.0, "propensity": 1.0, "presented_at": "2026-01-05T09:00:00Z"},
+            # Candidate 50: exposed on Jan 5, read was Jan 1 (only later exposures)
+            {"id": 501, "run_id": "run-3", "candidate_id": 50, "rank": 2, "score": 85.0, "propensity": 1.0, "presented_at": "2026-01-05T09:00:00Z"},
+            # Same-day historical read impressions on 2026-01-05
+            {"id": 601, "run_id": "run-3", "candidate_id": 60, "rank": 3, "score": 84.0, "propensity": 1.0, "presented_at": "2026-01-05T00:00:00Z"},
+            {"id": 611, "run_id": "run-3", "candidate_id": 61, "rank": 4, "score": 83.0, "propensity": 1.0, "presented_at": "2026-01-04T23:55:00Z", "visible_at": "2026-01-05T08:00:00Z"},
+            {"id": 621, "run_id": "run-3", "candidate_id": 62, "rank": 5, "score": 82.0, "propensity": 1.0, "presented_at": "2026-01-05T09:00:00Z"},
+            {"id": 631, "run_id": "run-3", "candidate_id": 63, "rank": 6, "score": 81.0, "propensity": 1.0, "presented_at": "2026-01-05T09:00:00Z"},
+            {"id": 641, "run_id": "run-3", "candidate_id": 64, "rank": 7, "score": 80.0, "propensity": 1.0, "presented_at": "2026-01-05T09:00:00Z"},
+            # Candidate 70: exposed on Jan 1 (imp 701) AND on Jan 5 (imp 702)
+            {"id": 701, "run_id": "run-1", "candidate_id": 70, "rank": 3, "score": 87.0, "propensity": 1.0, "presented_at": "2026-01-01T10:00:00Z"},
+            {"id": 702, "run_id": "run-3", "candidate_id": 70, "rank": 8, "score": 86.0, "propensity": 1.0, "presented_at": "2026-01-05T09:00:00Z"},
+        ],
+        "reads": [
+            {"id": 1, "title": "Unserved Overlap", "author": "Ursula K. Le Guin", "rating": 5.0, "read_at": "2026-01-08", "source": "goodreads_csv", "created_at": "2026-01-10T00:00:00Z"},
+            {"id": 2, "title": "The Fifth Season", "author": "N. K. Jemisin", "rating": 5.0, "read_at": "2026-01-06", "source": "manual", "created_at": "2026-01-06T12:00:00Z"},
+            {"id": 3, "title": "Good Omens: A Novel", "author": "Terry Pratchett", "additional_authors": "Neil Gaiman", "rating": 4.0, "read_at": "2026-01-06", "source": "goodreads_csv", "created_at": "2026-01-10T00:00:00Z"},
+            work_read,
+            {"id": 6, "title": "Read Years Ago", "author": "Octavia E. Butler", "rating": 5.0, "read_at": "2026-01-01", "source": "goodreads_csv", "created_at": "2026-01-06T00:00:00Z"},
+            {"id": 7, "title": "Same Day Goodreads", "author": "Susanna Clarke", "rating": 5.0, "read_at": "2026-01-05", "source": "goodreads_csv", "created_at": "2026-01-05T18:00:00Z"},
+            {"id": 8, "title": "Same Day Visible", "author": "Ted Chiang", "rating": 4.5, "read_at": "2026/01/05", "source": "storygraph_csv", "created_at": "2026-01-05T18:00:00Z"},
+            {"id": 9, "title": "Undated Manual History", "author": "Kazuo Ishiguro", "rating": 4.0, "read_at": None, "source": "manual_history", "created_at": "2026-01-05T15:00:00Z"},
+            {"id": 10, "title": "Undated Goodreads Import", "author": "Liu Cixin", "rating": 5.0, "read_at": "", "source": "goodreads_csv", "created_at": "2026-01-05T15:00:00Z"},
+            {"id": 11, "title": "Historical Triage Card", "author": "Ann Leckie", "rating": 5.0, "read_at": "2026-01-05", "source": "manual_history", "created_at": "2026-01-05T16:00:00Z"},
+            {"id": 12, "title": "Earlier And Same Day", "author": "Adrian Tchaikovsky", "rating": 5.0, "read_at": "2026-01-05", "source": "goodreads_csv", "created_at": "2026-01-05T19:00:00Z"},
+        ],
+        "read_metadata": [
+            {
+                "read_id": 5,
+                "verified_work_id": "/works/OL14872900W",
+                "identity_provider": "openlibrary",
+                "identity_provider_id": "/works/OL14872900W",
+                "identity_hash": read_metadata_identity_hash(work_read),
+            }
+        ],
+        # Include stale/erroneous links on same-day historical reads to verify evaluation rejects them
+        "recommendation_outcomes": [
+            {"id": 900, "impression_id": 601, "event_id": 800, "read_id": 7, "label": 1.0, "confidence": 1.0, "label_kind": "rating_positive", "attributed_at": "2026-01-05T18:00:00Z"},
+        ],
+        "recommendation_events": [
+            {"id": 800, "event_key": "read:00000007", "run_id": "run-3", "candidate_id": 60, "event_type": "read", "value": 5.0, "source": "read_import", "occurred_at": "2026-01-05", "metadata": json.dumps({"read_source": "goodreads_csv", "time_precision": "day"})},
+            {"id": 801, "event_key": "manual-read:64:00000011", "run_id": None, "candidate_id": 64, "event_type": "read", "value": 5.0, "source": "manual_read", "occurred_at": "2026-01-05T16:00:00Z", "metadata": json.dumps({"read_source": "manual_history", "time_precision": "day", "historical": True})},
+        ],
+    }
+
+    rows = load_rows(corpus)
+    by_imp = {r["impression_id"]: r for r in rows}
+
+    # Candidate 10 has no impressions -> absent from impression rows
+    assert all(r["candidate_id"] != 10 for r in rows)
+
+    # Candidate 20 attributes to imp 201 (newest COALESCE(visible_at, presented_at) = Jan 3 18:00), not imp 202
+    assert by_imp[201]["label"] == 1.0
+    assert by_imp[201]["label_kind"] == "rating_positive"
+    assert by_imp[201]["attributed_at"] == "2026-01-06"
+    assert by_imp[202]["label"] is None
+
+    # Co-author (301) and verified read_metadata work_id (401) match asymmetrically; quarantined 411 stays None
+    assert by_imp[301]["label"] == 1.0
+    assert by_imp[301]["label_kind"] == "rating_positive"
+    assert by_imp[401]["label"] == 1.0
+    assert by_imp[401]["label_kind"] == "rating_positive"
+    assert by_imp[411]["label"] is None
+
+    # Historical read with only later exposure (501) and all same-day historical reads (601..641) stay censored
+    for unattributable_imp in (501, 601, 611, 621, 631, 641):
+        assert by_imp[unattributable_imp]["label"] is None, f"expected {unattributable_imp} to stay censored"
+        assert by_imp[unattributable_imp]["observed_outcomes"] == []
+
+    # Candidate 70 rejects same-day exposure 702 and attributes to earlier preceding exposure 701
+    assert by_imp[702]["label"] is None
+    assert by_imp[701]["label"] == 1.0
+    assert by_imp[701]["label_kind"] == "rating_positive"
+    assert by_imp[701]["attributed_at"] == "2026-01-05"
+
+    # Before the Jan 5 read date (cutoff = 2026-01-05T00:00:00Z), 701 is also censored
+    before_jan5 = {r["impression_id"]: r for r in load_rows(corpus, cutoff="2026-01-05T00:00:00Z")}
+    assert before_jan5[701]["label"] is None
+
+
+def test_sqlite_live_pipeline_replays_cutoffs_across_undo_rating_edits_and_same_day_historical_reads(
+    tmp_path,
+    monkeypatch,
+):
+    import csv
+    import io
+    import time
+    from datetime import UTC, datetime
+    from fastapi.testclient import TestClient
+    from auth_helpers import authenticated_headers
+    from afterword_engine.config import settings
+    from afterword_engine.database import initialize, row, transaction
+    from afterword_engine.ingestion import import_goodreads_csv
+    from afterword_engine.learning import sync_read_rating_in_connection
+    from afterword_engine.main import app, tracked_recommendations
+
+    database = tmp_path / "eval_live.db"
+    monkeypatch.setattr(settings, "db", str(database))
+    initialize()
+
+    with transaction() as con:
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE is_default=1 LIMIT 1"
+        ).fetchone()[0]
+        for idx, (title, author) in enumerate(
+            [
+                ("Replay Undo Save Novel", "Author One"),
+                ("Replay Flip Undo Novel", "Author Two"),
+                ("Replay Read Edit Novel", "Author Three"),
+                ("Replay Same Day Novel", "Author Four"),
+                ("Replay Undated Triage Novel", "Author Five"),
+            ]
+        ):
+            cid = con.execute(
+                "INSERT INTO candidates(title,author,genres,score,status,source_id,normalized_key) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (
+                    title,
+                    author,
+                    json.dumps(["Literary fiction"]),
+                    95 - idx,
+                    "recommended",
+                    source_id,
+                    f"{title.casefold()}::{author.casefold()}",
+                ),
+            ).lastrowid
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',metadata_confidence=1 "
+                "WHERE candidate_id=?",
+                (cid,),
+            )
+
+    recommendations, run_id = tracked_recommendations()
+    cand_undo_save = recommendations[0]
+    cand_flip_undo = recommendations[1]
+    cand_read_edit = recommendations[2]
+    cand_same_day = recommendations[3]
+    cand_undated_hist = recommendations[4]
+
+    with transaction() as con:
+        con.execute(
+            "UPDATE recommendation_runs SET created_at='2026-01-01T10:00:00Z' WHERE id=?",
+            (run_id,),
+        )
+        con.execute(
+            "UPDATE recommendation_impressions "
+            "SET presented_at='2026-01-01T10:00:00Z', visible_at='2026-01-01T10:05:00Z' "
+            "WHERE run_id=?",
+            (run_id,),
+        )
+        # Put cand_same_day and cand_undated_hist exposures on 2026-01-02
+        con.execute(
+            "UPDATE recommendation_impressions "
+            "SET presented_at='2026-01-02T09:00:00Z', visible_at='2026-01-02T09:05:00Z' "
+            "WHERE run_id=? AND candidate_id IN (?,?)",
+            (run_id, cand_same_day["id"], cand_undated_hist["id"]),
+        )
+
+    # Import Goodreads CSV with:
+    # - cand_read_edit completed unrated on 2026-01-03 (strictly after 2026-01-01 exposure)
+    # - cand_same_day completed 5★ on 2026-01-02 (same calendar day as its 2026-01-02 exposure -> no defensible exposure)
+    csv_buf = io.StringIO()
+    writer = csv.writer(csv_buf)
+    writer.writerow(["Title", "Author", "My Rating", "Date Read", "Exclusive Shelf"])
+    writer.writerow([cand_read_edit["title"], cand_read_edit["author"], "0", "2026/01/03", "read"])
+    writer.writerow([cand_same_day["title"], cand_same_day["author"], "5", "2026/01/02", "read"])
+    assert import_goodreads_csv(csv_buf.getvalue().encode("utf-8")) == 2
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        # Undated historical triage ("Already read") on cand_undated_hist
+        hist_resp = client.post(
+            f"/api/recommendations/{cand_undated_hist['id']}/read",
+            json={"historical": True, "rating": 5},
+        )
+        assert hist_resp.status_code == 200
+
+        # Save cand_undo_save and cand_flip_undo
+        save_1 = client.post(
+            f"/api/recommendations/{cand_undo_save['id']}/feedback",
+            json={"action": "save", "run_id": run_id},
+        ).json()
+        save_2 = client.post(
+            f"/api/recommendations/{cand_flip_undo['id']}/feedback",
+            json={"action": "save", "run_id": run_id},
+        ).json()
+        assert "decision_id" in save_1 and "decision_id" in save_2
+
+        time.sleep(0.01)
+        cutoff_after_saves = datetime.now(UTC).isoformat()
+        time.sleep(0.01)
+
+        # Flip cand_flip_undo to reject (unlinked, from Shortlist)
+        reject_2 = client.post(
+            f"/api/recommendations/{cand_flip_undo['id']}/feedback",
+            json={"action": "reject"},
+        ).json()
+        assert "decision_id" in reject_2
+
+        time.sleep(0.01)
+        cutoff_before_undo_and_rating_edit = datetime.now(UTC).isoformat()
+        time.sleep(0.01)
+
+        # Undo save on cand_undo_save and undo reject on cand_flip_undo
+        assert (
+            client.post(
+                f"/api/recommendations/{cand_undo_save['id']}/undo",
+                json={"decision_id": save_1["decision_id"]},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                f"/api/recommendations/{cand_flip_undo['id']}/undo",
+                json={"decision_id": reject_2["decision_id"]},
+            ).status_code
+            == 200
+        )
+
+    # Inline rating edit on cand_read_edit (unrated -> 2★) using untouched origin/main sync_read_rating_in_connection
+    read_row = row(
+        "SELECT * FROM reads WHERE title=? AND author=?",
+        (cand_read_edit["title"], cand_read_edit["author"]),
+    )
+    with transaction() as con:
+        con.execute("UPDATE reads SET rating=2.0 WHERE id=?", (read_row["id"],))
+        updated_read = dict(
+            con.execute("SELECT * FROM reads WHERE id=?", (read_row["id"],)).fetchone()
+        )
+        sync_read_rating_in_connection(con, updated_read)
+
+    time.sleep(0.01)
+    cutoff_after_undo_and_rating_edit = datetime.now(UTC).isoformat()
+
+    # 1. Replay at cutoff_after_saves: both saves active, read is unrated 0.75, same-day & historical reads censored
+    by_cand_saves = {
+        r["candidate_id"]: r
+        for r in load_rows(database, cutoff=cutoff_after_saves)
+        if r["run_id"] == run_id
+    }
+    assert by_cand_saves[cand_undo_save["id"]]["label"] == 1.0
+    assert by_cand_saves[cand_undo_save["id"]]["confidence"] == 0.8
+    assert by_cand_saves[cand_flip_undo["id"]]["label"] == 1.0
+    assert by_cand_saves[cand_flip_undo["id"]]["confidence"] == 0.8
+    assert by_cand_saves[cand_read_edit["id"]]["label"] == 0.75
+    assert by_cand_saves[cand_read_edit["id"]]["label_kind"] == "completed_unrated"
+    assert by_cand_saves[cand_same_day["id"]]["label"] is None
+    assert by_cand_saves[cand_undated_hist["id"]]["label"] is None
+
+    # 2. Replay BEFORE undo & rating edit: cand_undo_save is 1.0, cand_flip_undo is 0.0 (reject), cand_read_edit is still unrated 0.75
+    by_cand_before_undo = {
+        r["candidate_id"]: r
+        for r in load_rows(database, cutoff=cutoff_before_undo_and_rating_edit)
+        if r["run_id"] == run_id
+    }
+    assert by_cand_before_undo[cand_undo_save["id"]]["label"] == 1.0
+    assert by_cand_before_undo[cand_flip_undo["id"]]["label"] == 0.0
+    assert by_cand_before_undo[cand_flip_undo["id"]]["confidence"] == 0.5
+    assert by_cand_before_undo[cand_read_edit["id"]]["label"] == 0.75
+    assert by_cand_before_undo[cand_read_edit["id"]]["label_kind"] == "completed_unrated"
+    assert by_cand_before_undo[cand_same_day["id"]]["label"] is None
+    assert by_cand_before_undo[cand_undated_hist["id"]]["label"] is None
+
+    # 3. Replay AFTER undo & rating edit (and full sample):
+    # - cand_undo_save reversed to None
+    # - cand_flip_undo restored to original 0.8-confidence save
+    # - cand_read_edit upgraded to rating_negative (0.0)
+    # - same-day historical & undated triage reads remain censored
+    for rows_after in (
+        load_rows(database, cutoff=cutoff_after_undo_and_rating_edit),
+        load_rows(database),
+    ):
+        by_cand_after = {
+            r["candidate_id"]: r for r in rows_after if r["run_id"] == run_id
+        }
+        assert by_cand_after[cand_undo_save["id"]]["label"] is None
+        assert by_cand_after[cand_undo_save["id"]]["observed_outcomes"] == []
+        assert by_cand_after[cand_flip_undo["id"]]["label"] == 1.0
+        assert by_cand_after[cand_flip_undo["id"]]["confidence"] == 0.8
+        assert by_cand_after[cand_read_edit["id"]]["label"] == 0.0
+        assert by_cand_after[cand_read_edit["id"]]["label_kind"] == "rating_negative"
+        assert by_cand_after[cand_same_day["id"]]["label"] is None
+        assert by_cand_after[cand_undated_hist["id"]]["label"] is None

@@ -16,10 +16,14 @@ import sqlite3
 import uuid
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from .database import transaction
+from .database import (
+    IMPRESSION_EFFECTIVE_US_SQL,
+    IMPRESSION_PRESENTED_US_SQL,
+    transaction,
+)
 from .decision_evidence import (
     POLICY,
     POLICY_VERSION,
@@ -34,7 +38,6 @@ from .identity import (
     AsymmetricIdentityLookup,
     _isbn_match_keys,
     book_identity,
-    book_row_identity_match_keys,
     book_rows_match_asymmetrically,
 )
 from .run_metadata import (
@@ -48,7 +51,7 @@ from .tenancy import current_profile_id
 
 
 LOGGER = logging.getLogger(__name__)
-IMPRESSION_QUERY_CHUNK_SIZE = 500
+_UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 EVENT_TYPES = {
     "visible",
     "detail_open",
@@ -61,7 +64,18 @@ EVENT_TYPES = {
     "restore",
     "read",
 }
-HISTORICAL_READ_SOURCES = frozenset({"manual_history", "goodreads_csv", "storygraph_csv"})
+HISTORICAL_READ_SOURCES = frozenset(
+    {
+        "manual_history",
+        "goodreads_csv",
+        "storygraph_csv",
+        "bookwyrm_csv",
+        "calibre_csv",
+        "openlibrary_csv",
+        "openreads_csv",
+        "librarything_tsv",
+    }
+)
 INACTIVE_CANDIDATE_STATUSES = frozenset({"rejected", "maybe_later", "hidden"})
 READ_OUTCOME_LABEL_KINDS = (
     "completed_unrated",
@@ -395,9 +409,9 @@ def _find_latest_impression(con, candidate_id: int, run_id: str | None = None):
     return con.execute(
         f"SELECT id,run_id,rank,score,propensity,presented_at,visible_at,"
         f"{_DISCOVER_IMPRESSION_SQL} AS is_discover "
-        f"FROM recommendation_impressions "
-        f"WHERE candidate_id=? AND {_DISCOVER_IMPRESSION_SQL} = 1 "
-        "ORDER BY COALESCE(visible_at,presented_at) DESC, id DESC LIMIT 1",
+        "FROM recommendation_impressions WHERE candidate_id=?1 "
+        f"AND {_DISCOVER_IMPRESSION_SQL} = 1 "
+        f"ORDER BY {IMPRESSION_EFFECTIVE_US_SQL} DESC, id DESC LIMIT 1",
         (candidate_id,),
     ).fetchone()
 
@@ -694,17 +708,41 @@ def _read_time(value: Any):
     raw = str(value or "").strip()
     if not raw:
         return None, False
+    if len(raw) >= 10 and raw[4:5] == "/" and raw[7:8] == "/":
+        raw = f"{raw[:4]}-{raw[5:7]}-{raw[8:]}"
     try:
         if len(raw) == 10:
-            try:
-                parsed = datetime.fromisoformat(raw)
-            except ValueError:
-                parsed = datetime.strptime(raw, "%Y/%m/%d")
+            if raw[4:5] != "-" or raw[7:8] != "-":
+                return None, False
+            parsed = datetime.strptime(raw, "%Y-%m-%d")
             return parsed.replace(tzinfo=UTC), True
-        try:
-            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-        except ValueError:
+        if "/" in raw and " " not in raw and "T" not in raw and "t" not in raw:
             parsed = datetime.strptime(raw, "%Y/%m/%d")
+            return parsed.replace(tzinfo=UTC), False
+        if (
+            len(raw) < 16
+            or raw[4:5] != "-"
+            or raw[7:8] != "-"
+            or raw[10:11] not in ("T", "t", " ")
+            or raw[13:14] != ":"
+        ):
+            return None, False
+        if len(raw) > 19 and raw[19:20] in (".", ",") and not raw[20:21].isdigit():
+            return None, False
+        if raw[-1:] in ("Z", "z"):
+            raw = f"{raw[:-1]}+00:00"
+        time_part = raw[11:]
+        tz_pos = max(time_part.find("+"), time_part.find("-"))
+        if tz_pos != -1:
+            tz_body = time_part[tz_pos + 1 :]
+            tz_parts = tz_body.split(":") if ":" in tz_body else [tz_body[:2], tz_body[2:4], tz_body[4:]]
+            if (
+                len(tz_parts) >= 2
+                and tz_parts[1]
+                and int(tz_parts[1]) >= 60
+            ) or (len(tz_parts) >= 3 and tz_parts[2] not in ("", "00")):
+                return None, False
+        parsed = datetime.fromisoformat(raw)
     except (TypeError, ValueError):
         return None, False
     return parsed.replace(tzinfo=parsed.tzinfo or UTC).astimezone(UTC), False
@@ -714,26 +752,49 @@ def _impression_precedes(impression, read_time: datetime, day_precision: bool) -
     impression_time, _ = _read_time(impression["presented_at"])
     if impression_time is None:
         return False
-    # A Goodreads date without a time is deliberately strict: an exposure on
-    # the same date could have happened after the book was finished.
-    return impression_time.date() < read_time.date() if day_precision else impression_time < read_time
+    return _impression_cutoff_us(impression_time, False) < _impression_cutoff_us(
+        read_time, day_precision
+    )
 
 
-def _read_label(read: dict[str, Any]):
-    rating = read.get("rating")
-    if rating is None:
-        return 0.75, "completed_unrated", 0.4
-    try:
-        rating = float(rating)
-    except (TypeError, ValueError):
-        return 0.75, "completed_unrated", 0.4
-    if not math.isfinite(rating) or rating <= 0:
-        return 0.75, "completed_unrated", 0.4
-    if rating >= 4:
-        return 1.0, "rating_positive", 1.0
-    if 0 < rating <= 2:
-        return 0.0, "rating_negative", 1.0
-    return 0.5, "rating_neutral", 0.25
+def _impression_cutoff_us(read_time: datetime, day_precision: bool) -> int:
+    utc_time = read_time.astimezone(UTC)
+    if day_precision:
+        # A Goodreads date without a time is deliberately strict: an exposure on
+        # the same date could have happened after the book was finished.
+        utc_time = datetime(
+            utc_time.year,
+            utc_time.month,
+            utc_time.day,
+            tzinfo=UTC,
+        )
+    return (utc_time - _UNIX_EPOCH) // timedelta(microseconds=1)
+
+
+def _latest_preceding_impression_before_cutoff(
+    con,
+    candidate_id: int,
+    cutoff_us: int,
+):
+    return con.execute(
+        "SELECT id,run_id,rank,score,propensity,presented_at,visible_at,1 AS is_discover FROM ("
+        "SELECT id,run_id,rank,score,propensity,presented_at,visible_at "
+        "FROM recommendation_impressions "
+        f"WHERE candidate_id=?1 AND {IMPRESSION_EFFECTIVE_US_SQL} >= ?2 "
+        f"AND {IMPRESSION_PRESENTED_US_SQL} < ?2 "
+        f"AND {_DISCOVER_IMPRESSION_SQL} = 1 "
+        f"ORDER BY {IMPRESSION_EFFECTIVE_US_SQL} DESC, id DESC LIMIT 1"
+        ") UNION ALL "
+        "SELECT id,run_id,rank,score,propensity,presented_at,visible_at,1 AS is_discover FROM ("
+        "SELECT id,run_id,rank,score,propensity,presented_at,visible_at "
+        "FROM recommendation_impressions "
+        f"WHERE candidate_id=?1 AND {IMPRESSION_EFFECTIVE_US_SQL} < ?2 "
+        f"AND {IMPRESSION_PRESENTED_US_SQL} < ?2 "
+        f"AND {_DISCOVER_IMPRESSION_SQL} = 1 "
+        f"ORDER BY {IMPRESSION_EFFECTIVE_US_SQL} DESC, id DESC LIMIT 1"
+        ") LIMIT 1",
+        (candidate_id, cutoff_us),
+    ).fetchone()
 
 
 def _latest_preceding_impression(
@@ -744,27 +805,42 @@ def _latest_preceding_impression(
 ):
     if read_time is None:
         return None
-    impression_rows = con.execute(
-        f"SELECT id,run_id,rank,score,propensity,presented_at,visible_at,"
-        f"{_DISCOVER_IMPRESSION_SQL} AS is_discover "
-        f"FROM recommendation_impressions "
-        f"WHERE candidate_id=? AND {_DISCOVER_IMPRESSION_SQL} = 1 "
-        "ORDER BY COALESCE(visible_at,presented_at) DESC, id DESC",
-        (candidate_id,),
+    return _latest_preceding_impression_before_cutoff(
+        con,
+        candidate_id,
+        _impression_cutoff_us(read_time, day_precision),
     )
-    return next(
-        (
-            item
-            for item in impression_rows
-            if _impression_precedes(item, read_time, day_precision)
-        ),
-        None,
-    )
+
+
+def _read_label(read: dict[str, Any]):
+    rating = read.get("rating")
+    if rating is None:
+        return 0.75, "completed_unrated", 0.4
+    try:
+        rating = float(rating)
+    except (TypeError, ValueError):
+        return 0.75, "completed_unrated", 0.4
+    if not math.isfinite(rating) or rating <= 0 or rating > 5:
+        return 0.75, "completed_unrated", 0.4
+    if rating >= 4:
+        return 1.0, "rating_positive", 1.0
+    if 0 < rating <= 2:
+        return 0.0, "rating_negative", 1.0
+    if rating == 3:
+        return 0.5, "rating_neutral", 0.25
+    label = 0.5 + (rating - 3.0) / 2.0
+    confidence = 0.25 + 0.75 * abs(rating - 3.0)
+    if rating >= 3.5:
+        return label, "rating_positive", confidence
+    if rating <= 2.5:
+        return label, "rating_negative", confidence
+    return label, "rating_neutral", confidence
 
 
 def _impression_sort_key(impression) -> tuple[int, datetime, int]:
-    raw_time = impression["visible_at"] or impression["presented_at"]
-    parsed, _ = _read_time(raw_time)
+    parsed, _ = _read_time(impression["visible_at"])
+    if parsed is None:
+        parsed, _ = _read_time(impression["presented_at"])
     if parsed is None:
         parsed = datetime.min.replace(tzinfo=UTC)
     is_discover = (
@@ -800,21 +876,6 @@ def _attribute_read_outcomes_in_connection(con) -> dict[str, int]:
     from .ingestion import read_identity_rows_with_current_verified_work_ids
 
     scanned = created = updated = attributed = 0
-    raw_reads = [dict(item) for item in con.execute("SELECT * FROM reads ORDER BY id").fetchall()]
-    try:
-        read_metadata_rows = [
-            dict(item)
-            for item in con.execute(
-                "SELECT read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash "
-                "FROM read_metadata WHERE verified_work_id!=''"
-            ).fetchall()
-        ]
-    except sqlite3.OperationalError as exc:
-        if "no such table: read_metadata" not in str(exc).casefold():
-            raise
-        read_metadata_rows = []
-    reads = read_identity_rows_with_current_verified_work_ids(raw_reads, read_metadata_rows)
-
     quality_projection = _candidate_quality_attribution_projection(con)
     candidates = [
         dict(item)
@@ -826,8 +887,6 @@ def _attribute_read_outcomes_in_connection(con) -> dict[str, int]:
             "ORDER BY c.id"
         ).fetchall()
     ]
-    candidate_lookup = AsymmetricIdentityLookup.from_rows(candidates)
-
     existing_read_events_by_read_id: dict[int, list[dict[str, Any]]] = defaultdict(list)
     for event_row in con.execute(
         "SELECT id,event_key,run_id,candidate_id,occurred_at,metadata "
@@ -843,21 +902,47 @@ def _attribute_read_outcomes_in_connection(con) -> dict[str, int]:
         elif len(parts) == 3 and parts[0] == "manual-read" and parts[2].isdigit():
             existing_read_events_by_read_id[int(parts[2])].append(event_dict)
 
-    eligible_reads: list[
-        tuple[
-            dict[str, Any],
-            int,
-            datetime,
-            bool,
-            dict[int, dict[str, Any]],
-            list[dict[str, Any]],
-            dict[str, str],
-            float | None,
-            Any,
-        ]
-    ] = []
-    needed_candidate_ids: set[int] = set()
-    for read in reads:
+    if not candidates and not existing_read_events_by_read_id:
+        scanned = int(con.execute("SELECT COUNT(*) FROM reads").fetchone()[0])
+        return {
+            "reads_scanned": scanned,
+            "outcomes_created": 0,
+            "outcomes_updated": 0,
+            "reads_attributed": 0,
+        }
+
+    candidate_lookup = AsymmetricIdentityLookup.from_rows(candidates)
+    read_cursor = con.execute("SELECT * FROM reads ORDER BY id")
+    metadata_by_read_id: dict[int, dict[str, Any]] = {}
+    try:
+        for meta_row in con.execute(
+            "SELECT read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash "
+            "FROM read_metadata WHERE verified_work_id!=''"
+        ):
+            try:
+                metadata_by_read_id[int(meta_row["read_id"])] = dict(meta_row)
+            except (KeyError, TypeError, ValueError, OverflowError):
+                continue
+    except sqlite3.OperationalError as exc:
+        if "no such table: read_metadata" not in str(exc).casefold():
+            raise
+
+    def _iter_projected_reads():
+        while batch := read_cursor.fetchmany(500):
+            raw_batch = [dict(row) for row in batch]
+            batch_meta = [
+                meta
+                for row in raw_batch
+                if (meta := metadata_by_read_id.get(int(row["id"]))) is not None
+            ]
+            yield from read_identity_rows_with_current_verified_work_ids(
+                raw_batch, batch_meta
+            )
+
+    latest_impression_by_candidate_cutoff: dict[
+        tuple[int, int], sqlite3.Row | None
+    ] = {}
+    for read in _iter_projected_reads():
         scanned += 1
         read_id = int(read["id"])
         matched_by_id: dict[int, dict[str, Any]] = {
@@ -908,62 +993,23 @@ def _attribute_read_outcomes_in_connection(con) -> dict[str, int]:
         if read_time is None:
             continue
 
-        eligible_reads.append(
-            (
-                read,
-                read_id,
-                read_time,
-                day_precision,
-                matched_by_id,
-                existing_events,
-                metadata,
-                read_value,
-                occurred_at,
-            )
-        )
-        needed_candidate_ids.update(matched_by_id)
-
-    impression_rows_by_candidate: dict[int, list[sqlite3.Row]] = {}
-    sorted_candidate_ids = sorted(needed_candidate_ids)
-    for start in range(0, len(sorted_candidate_ids), IMPRESSION_QUERY_CHUNK_SIZE):
-        chunk = sorted_candidate_ids[start : start + IMPRESSION_QUERY_CHUNK_SIZE]
-        placeholders = ",".join("?" for _ in chunk)
-        for item in con.execute(
-            f"SELECT id,run_id,candidate_id,rank,score,propensity,presented_at,visible_at,"
-            f"{_DISCOVER_IMPRESSION_SQL} AS is_discover "
-            f"FROM recommendation_impressions WHERE candidate_id IN ({placeholders}) "
-            "ORDER BY candidate_id, COALESCE(visible_at,presented_at) DESC, id DESC",
-            chunk,
-        ).fetchall():
-            if int(item["is_discover"]) == 1:
-                impression_rows_by_candidate.setdefault(
-                    int(item["candidate_id"]), []
-                ).append(item)
-
-    for (
-        read,
-        read_id,
-        read_time,
-        day_precision,
-        matched_by_id,
-        existing_events,
-        metadata,
-        read_value,
-        occurred_at,
-    ) in eligible_reads:
         exact_identity = book_identity(read["title"], read["author"])
         read_isbn_keys = _isbn_match_keys(read)
-        impressions_by_candidate: dict[int, Any] = {
-            cand_id: next(
-                (
-                    item
-                    for item in impression_rows_by_candidate.get(cand_id, ())
-                    if _impression_precedes(item, read_time, day_precision)
-                ),
-                None,
+        cutoff_us = _impression_cutoff_us(read_time, day_precision)
+        impressions_by_candidate: dict[int, Any] = {}
+        for cand_id in matched_by_id:
+            cache_key = (cand_id, cutoff_us)
+            if cache_key not in latest_impression_by_candidate_cutoff:
+                latest_impression_by_candidate_cutoff[cache_key] = (
+                    _latest_preceding_impression_before_cutoff(
+                        con,
+                        cand_id,
+                        cutoff_us,
+                    )
+                )
+            impressions_by_candidate[cand_id] = (
+                latest_impression_by_candidate_cutoff[cache_key]
             )
-            for cand_id in matched_by_id
-        }
 
         def _candidate_rank_key(item: dict[str, Any]):
             cand_id = int(item["id"])
