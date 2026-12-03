@@ -1395,6 +1395,386 @@ def test_manual_candidate_audit_defaults_incremental_supports_full_and_reports_s
     assert done_summary["audit"]["remaining"] == 0
 
 
+def test_quality_summary_empty_candidate_quality_table_preserves_null_identifier_sums(
+    database, monkeypatch
+):
+    from afterword_engine import quality as quality_module
+
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM candidate_quality")
+        con.execute("DELETE FROM jobs")
+
+    connections = []
+    original_connect = quality_module.connect
+
+    def tracking_connect():
+        con = original_connect()
+        connections.append(con)
+        return con
+
+    monkeypatch.setattr(quality_module, "connect", tracking_connect)
+    summary = quality_module.quality_summary()
+    assert len(connections) == 1
+    assert summary["statuses"] == []
+    assert summary["identifiers"] == {
+        "total": 0,
+        "with_isbn13": None,
+        "with_catalog_match": None,
+    }
+    assert summary["flags"] == {}
+    assert summary["due"] == 0
+    assert summary["due_breakdown"] == {}
+    assert summary["audit"]["status"] == "idle"
+    assert summary["audit"]["remaining"] == 0
+
+
+def test_incremental_sweep_cutoff_and_batch_completion_deduplicate_scans_and_close_read_con(
+    database, monkeypatch
+):
+    from afterword_engine import profiles
+    from afterword_engine import quality as quality_module
+
+    monkeypatch.setattr(profiles, "profile_ids", lambda: ["legacy"])
+    monkeypatch.setattr(
+        engine_main, "score_all", lambda *_a, **_k: asyncio.sleep(0, result=1)
+    )
+
+    sweep_started_at = "2026-06-01T00:00:00Z"
+    pre_cutoff = "2026-05-01T00:00:00Z"
+    post_cutoff = "2026-07-01T00:00:00Z"
+
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM candidate_quality")
+        con.execute("DELETE FROM jobs")
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE url='builtin://upcoming'"
+        ).fetchone()[0]
+        pre_pending_id = con.execute(
+            "INSERT INTO candidates(title,author,source_url,source_id,normalized_key) "
+            "VALUES(?,?,?,?,?)",
+            ("Pre Cutoff Pending", "Cutoff Writer", "https://example.com/pre-p", source_id, "pre-cutoff-pending"),
+        ).lastrowid
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='pending',audited_at=NULL WHERE candidate_id=?",
+            (pre_pending_id,),
+        )
+        pre_gated_id = con.execute(
+            "INSERT INTO candidates(title,author,source_url,source_id,isbn13,normalized_key) "
+            "VALUES(?,?,?,?,?,?)",
+            ("Pre Cutoff ISBN", "Cutoff Writer", "https://example.com/pre-g", source_id, "9780307474278", "pre-cutoff-isbn"),
+        ).lastrowid
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',audit_version='candidate-quality-v3',audited_at=? "
+            "WHERE candidate_id=?",
+            (pre_cutoff, pre_gated_id),
+        )
+        post_gated_id = con.execute(
+            "INSERT INTO candidates(title,author,source_url,source_id,isbn13,normalized_key) "
+            "VALUES(?,?,?,?,?,?)",
+            ("Post Cutoff ISBN", "Cutoff Writer", "https://example.com/post-g", source_id, "9780061120084", "post-cutoff-isbn"),
+        ).lastrowid
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',audit_version='candidate-quality-v3',audited_at=? "
+            "WHERE candidate_id=?",
+            (post_cutoff, post_gated_id),
+        )
+        for key, value in (
+            (quality_module.QUALITY_SWEEP_MODE_KEY, "incremental"),
+            (quality_module.QUALITY_SWEEP_STARTED_AT_KEY, sweep_started_at),
+            (quality_module.QUALITY_SWEEP_ACTIVE_KEY, "1"),
+            (quality_module.QUALITY_SWEEP_COMPLETED_AT_KEY, ""),
+        ):
+            con.execute(
+                "INSERT OR REPLACE INTO settings(key,value,secret) VALUES(?,?,0)",
+                (key, value),
+            )
+        con.execute(
+            "INSERT INTO jobs(id,kind,status,progress) VALUES('inc-cutoff-job','candidate_quality','queued',0.0)"
+        )
+
+    # During an active incremental sweep, due stays unfiltered (3) while audit.remaining reflects pre-cutoff rows (2).
+    mid_summary = quality_module.quality_summary()
+    assert mid_summary["due"] == 3
+    assert mid_summary["due_breakdown"] == {"pending": 1, "prior_version_isbn": 2}
+    assert mid_summary["audit"]["mode"] == "incremental"
+    assert mid_summary["audit"]["active"] is True
+    assert mid_summary["audit"]["remaining"] == 2
+
+    async def fake_audit_one(candidate, *_args, **_kwargs):
+        cid = int(candidate["id"])
+        return {
+            "candidate_id": cid,
+            "quality_status": "accepted",
+            "quality_score": 0.94,
+            "flags": [],
+            "provider": "openlibrary",
+            "provider_id": f"/works/OL{cid}",
+            "work_id": f"/works/OL{cid}",
+            "title_match": 1.0,
+            "author_match": 1.0,
+        }
+
+    monkeypatch.setattr(quality_module, "_audit_one", fake_audit_one)
+
+    def forbid_trailing_audit_count(*_args, **_kwargs):
+        raise AssertionError(
+            "handle_job('candidate_quality') should pass include_remaining=False to audit_candidates"
+        )
+
+    monkeypatch.setattr(
+        quality_module,
+        "count_candidate_quality_audit_candidates",
+        forbid_trailing_audit_count,
+    )
+
+    scan_calls: list[str | None] = []
+    original_scan = engine_main._scan_due_candidate_quality
+
+    def tracking_scan(**kwargs):
+        scan_calls.append(kwargs.get("sweep_audited_before"))
+        return original_scan(**kwargs)
+
+    monkeypatch.setattr(engine_main, "_scan_due_candidate_quality", tracking_scan)
+    monkeypatch.setattr(quality_module, "_scan_due_candidate_quality", tracking_scan)
+
+    read_connections = []
+    original_main_connect = engine_main.connect
+
+    def tracking_main_connect():
+        con = original_main_connect()
+        read_connections.append(con)
+        return con
+
+    monkeypatch.setattr(engine_main, "connect", tracking_main_connect)
+
+    original_finish_batch = engine_main.finish_candidate_quality_batch
+    read_con_closed_before_write: list[bool] = []
+
+    def checking_finish_batch(*args, **kwargs):
+        assert read_connections, "Expected read_con to be opened before finish_candidate_quality_batch"
+        read_con_closed_before_write.append(
+            not getattr(read_connections[-1], "_database_lock_held", True)
+        )
+        assert kwargs.get("remaining") == 0
+        return original_finish_batch(*args, **kwargs)
+
+    monkeypatch.setattr(
+        engine_main, "finish_candidate_quality_batch", checking_finish_batch
+    )
+
+    with transaction() as con:
+        con.execute("DELETE FROM jobs WHERE kind='candidate_quality'")
+
+    batch_result = asyncio.run(handle_job("candidate_quality"))
+    assert batch_result["audited"] == 2
+    assert batch_result["remaining"] == 0
+    assert scan_calls == [sweep_started_at]
+    assert read_con_closed_before_write == [True]
+    # Post-cutoff due row was not part of this sweep cutoff, so unfiltered due is 1 while the sweep completed cleanly.
+    assert batch_result["quality_summary"]["due"] == 1
+    assert batch_result["quality_summary"]["due_breakdown"] == {
+        "prior_version_isbn": 1
+    }
+    assert batch_result["quality_summary"]["audit"]["status"] == "complete"
+    assert batch_result["quality_summary"]["audit"]["active"] is False
+    assert batch_result["quality_summary"]["audit"]["remaining"] == 1
+
+
+def test_queue_candidate_audit_and_failed_sweep_retry_share_remaining_counts(
+    database, monkeypatch
+):
+    from afterword_engine import quality as quality_module
+
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM candidate_quality")
+        con.execute("DELETE FROM jobs")
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE url='builtin://upcoming'"
+        ).fetchone()[0]
+        for idx in range(3):
+            cid = con.execute(
+                "INSERT INTO candidates(title,author,source_url,source_id,normalized_key) "
+                "VALUES(?,?,?,?,?)",
+                (
+                    f"Queue Audit {idx}",
+                    "Queue Writer",
+                    f"https://example.com/q-{idx}",
+                    source_id,
+                    f"queue-audit-{idx}",
+                ),
+            ).lastrowid
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='pending',audited_at=NULL WHERE candidate_id=?",
+                (cid,),
+            )
+
+    remaining_helper_calls = 0
+    original_remaining = quality_module.candidate_quality_audit_remaining
+
+    def tracking_remaining(*args, **kwargs):
+        nonlocal remaining_helper_calls
+        remaining_helper_calls += 1
+        return original_remaining(*args, **kwargs)
+
+    scan_calls = 0
+    original_scan = quality_module._scan_due_candidate_quality
+
+    def tracking_scan(**kwargs):
+        nonlocal scan_calls
+        scan_calls += 1
+        return original_scan(**kwargs)
+
+    monkeypatch.setattr(
+        quality_module, "candidate_quality_audit_remaining", tracking_remaining
+    )
+    monkeypatch.setattr(quality_module, "_scan_due_candidate_quality", tracking_scan)
+
+    queued = asyncio.run(
+        engine_main.candidate_audit(engine_main.CandidateAuditIn(mode="incremental"))
+    )
+    # configure_candidate_quality_sweep runs with compute_remaining=False, and quality_summary scans once.
+    assert remaining_helper_calls == 0
+    assert scan_calls == 1
+    assert queued["remaining"] == 3
+    assert queued["quality_summary"]["audit"]["remaining"] == 3
+    sweep_started_at = queued["started_at"]
+
+    # Insert a post-cutoff due row after started_at and mark the manual job failed.
+    with transaction() as con:
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE url='builtin://upcoming'"
+        ).fetchone()[0]
+        late_cid = con.execute(
+            "INSERT INTO candidates(title,author,source_url,source_id,isbn13,normalized_key) "
+            "VALUES(?,?,?,?,?,?)",
+            (
+                "Late Post Cutoff",
+                "Queue Writer",
+                "https://example.com/q-late",
+                source_id,
+                "9780307474278",
+                "queue-audit-late",
+            ),
+        ).lastrowid
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',audit_version='candidate-quality-v3',audited_at='2099-01-01T00:00:00Z' "
+            "WHERE candidate_id=?",
+            (late_cid,),
+        )
+        con.execute(
+            "UPDATE jobs SET status='failed',error='catalog upstream timeout' WHERE id=?",
+            (queued["job_id"],),
+        )
+
+    scan_calls = 0
+    failed_summary = quality_module.quality_summary()
+    assert scan_calls == 1
+    assert failed_summary["due"] == 4
+    assert failed_summary["audit"]["status"] == "failed"
+    assert failed_summary["audit"]["active"] is False
+    assert failed_summary["audit"]["can_retry"] is True
+    assert failed_summary["audit"]["last_error"] == "catalog upstream timeout"
+    assert failed_summary["audit"]["remaining"] == 3
+
+    scan_calls = 0
+    retried = asyncio.run(
+        engine_main.candidate_audit(engine_main.CandidateAuditIn(retry=True))
+    )
+    assert remaining_helper_calls == 0
+    assert scan_calls == 1
+    assert retried["started_at"] == sweep_started_at
+    assert retried["remaining"] == 3
+    assert retried["quality_summary"]["audit"]["status"] == "queued"
+    assert retried["quality_summary"]["audit"]["active"] is True
+    assert retried["quality_summary"]["audit"]["last_error"] is None
+    assert retried["quality_summary"]["audit"]["remaining"] == 3
+
+
+def test_catalog_quality_reads_and_batch_writes_respect_restore_fences(database):
+    import sqlite3
+
+    from afterword_engine import backups
+    from afterword_engine import quality as quality_module
+    from afterword_engine.database import (
+        RestoreEpochError,
+        bind_request_restore_epoch,
+        bind_restore_epoch,
+        record_restore_epoch,
+    )
+
+    with transaction() as con:
+        con.execute(
+            "INSERT OR REPLACE INTO settings(key,value,secret) VALUES('restore_epoch','3',0)"
+        )
+    record_restore_epoch(3)
+
+    # Every consolidated read still enters connect() and latches request restore epochs.
+    with bind_request_restore_epoch() as binding:
+        assert binding.epoch is None
+        summary = quality_module.quality_summary()
+        assert binding.epoch == 3
+        assert summary["version"] == QUALITY_VERSION
+
+    # Interrupted restore journal blocks consolidated reads via connect().
+    db_path = Path(database)
+    backups._write_restore_journal(db_path, db_path, preserve_live_key=False)
+    try:
+        with pytest.raises(
+            sqlite3.OperationalError, match="interrupted restore recovery"
+        ):
+            quality_module.quality_summary()
+        with pytest.raises(
+            sqlite3.OperationalError, match="interrupted restore recovery"
+        ):
+            quality_module.get_candidate_quality_sweep_status()
+        with pytest.raises(
+            sqlite3.OperationalError, match="interrupted restore recovery"
+        ):
+            quality_module.candidate_quality_audit_candidates(limit=10)
+    finally:
+        backups._clear_restore_journal()
+
+    # Advancing restore_epoch fences stale sweep configuration and batch completion writes.
+    with transaction() as con:
+        con.execute("DELETE FROM jobs")
+        con.execute(
+            "INSERT OR REPLACE INTO settings(key,value,secret) VALUES('restore_epoch','4',0)"
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO settings(key,value,secret) VALUES(?,?,0)",
+            (quality_module.QUALITY_SWEEP_ACTIVE_KEY, "1"),
+        )
+    record_restore_epoch(4)
+
+    with bind_restore_epoch(3):
+        with pytest.raises(RestoreEpochError):
+            quality_module.configure_candidate_quality_sweep(mode="incremental")
+        with pytest.raises(RestoreEpochError):
+            engine_main._finish_candidate_quality_batch_job(
+                {
+                    "audited": 0,
+                    "accepted": 0,
+                    "quarantine": 0,
+                    "rejected": 0,
+                    "status_changed": True,
+                },
+                mode="incremental",
+                started_at="2000-01-01T00:00:00Z",
+            )
+
+    assert (
+        row(
+            "SELECT value FROM settings WHERE key=?",
+            (quality_module.QUALITY_SWEEP_ACTIVE_KEY,),
+        )["value"]
+        == "1"
+    )
+    assert row("SELECT COUNT(*) AS count FROM jobs")["count"] == 0
+
+
 def test_candidate_quality_queues_score_behind_running_score_and_dedupes_queued(
     database, monkeypatch
 ):

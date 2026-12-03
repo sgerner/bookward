@@ -195,8 +195,11 @@ from .quality import (
     CATALOG_QUARANTINE_RETRY_DAYS,
     QUALITY_AUDIT_BATCH_SIZE,
     QUALITY_SWEEP_ACTIVE_KEY,
+    _due_candidate_quality_breakdown,
+    _scan_due_candidate_quality,
     _utc_audit_timestamp,
     audit_candidates,
+    candidate_quality_audit_remaining,
     configure_candidate_quality_sweep,
     finish_candidate_quality_batch,
     get_candidate_quality_sweep_status,
@@ -1123,10 +1126,33 @@ def _finish_candidate_quality_batch_job(
 ) -> dict[str, Any]:
     stopped = bool(quality.get("stopped"))
     sync_post_audit_source_health()
+    normalized_started_at = started_at.strip() or None
+    with connect() as read_con:
+        if mode == "full":
+            due_total, due_breakdown = _due_candidate_quality_breakdown(con=read_con)
+            computed_remaining = candidate_quality_audit_remaining(
+                mode="full",
+                audited_before=normalized_started_at,
+                con=read_con,
+            )
+            remaining_counts: dict[tuple[str, str | None], int] = {
+                ("incremental", None): due_total,
+                ("full", normalized_started_at): computed_remaining,
+            }
+        else:
+            due_total, due_breakdown, computed_remaining = _scan_due_candidate_quality(
+                sweep_audited_before=normalized_started_at,
+                con=read_con,
+            )
+            remaining_counts = {
+                ("incremental", None): due_total,
+                ("incremental", normalized_started_at): computed_remaining,
+            }
     remaining = finish_candidate_quality_batch(
         mode=mode,
         started_at=started_at,
         stopped=stopped,
+        remaining=computed_remaining,
     )
     changed = bool(
         quality.get("status_changed")
@@ -1153,7 +1179,10 @@ def _finish_candidate_quality_batch_job(
         "remaining": remaining,
         "followup_job_id": followup_job_id,
         "score_job_id": score_job_id,
-        "quality_summary": quality_summary(),
+        "quality_summary": quality_summary(
+            due=(due_total, due_breakdown),
+            remaining_counts=remaining_counts,
+        ),
     }
 
 
@@ -1362,6 +1391,7 @@ async def handle_job(kind: str):
             only_pending=(mode != "full"),
             limit=QUALITY_AUDIT_BATCH_SIZE,
             audited_before=started_at,
+            include_remaining=False,
         )
         return await asyncio.to_thread(
             lambda: _finish_candidate_quality_batch_job(
@@ -8749,17 +8779,22 @@ def _queue_candidate_audit(
         if not active_job("candidate_quality_recovery"):
             settings_updates[QUALITY_RECOVERY_CHAIN_STARTED_AT_KEY] = ""
         _set_quality_recovery_settings(**settings_updates)
-        queued = {
+        queued: dict[str, Any] = {
             "job_id": enqueue_job("candidate_quality_recovery", dedupe=True),
             "mode": "incremental",
             "retry_quarantined": True,
             "quarantine_retry_days": CATALOG_QUARANTINE_RETRY_DAYS,
         }
+        summary = quality_summary()
     else:
         queued = configure_candidate_quality_sweep(
-            mode=effective_mode, retry=effective_retry
+            mode=effective_mode,
+            retry=effective_retry,
+            compute_remaining=False,
         )
-    return {**queued, "quality_summary": quality_summary()}
+        summary = quality_summary()
+        queued["remaining"] = int(summary["audit"]["remaining"])
+    return {**queued, "quality_summary": summary}
 
 
 @app.post("/api/candidates/audit")
