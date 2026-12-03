@@ -285,6 +285,52 @@ export function sanitizeEngineMessage(detail: unknown, status: number): string {
   return cleaned;
 }
 
+export function sanitizeJobError(detail: unknown): string | null {
+  if (detail === undefined || detail === null) return null;
+  if (typeof detail === 'string' && !detail.trim()) return null;
+  return sanitizeEngineMessage(detail, 400);
+}
+
+function sanitizeJobValue(value: unknown, depth = 0): unknown {
+  if (depth > 6 || value === null || value === undefined) return value ?? null;
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeJobValue(item, depth + 1));
+  }
+  if (typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      if (key === 'lease_token' || key === 'heartbeat_at') continue;
+      if ((key === 'error' || key === 'last_error') && entry !== null && entry !== undefined) {
+        out[key] = sanitizeJobError(entry);
+      } else if (key === 'last_status' && typeof entry === 'string' && entry.startsWith('error:')) {
+        out[key] = `error:${sanitizeJobError(entry.slice('error:'.length)) ?? ''}`;
+      } else {
+        out[key] = sanitizeJobValue(entry, depth + 1);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+export function sanitizeJobResult(rawResult: unknown): Record<string, unknown> | null {
+  if (rawResult === undefined || rawResult === null) return null;
+  let parsed: unknown = rawResult;
+  if (typeof rawResult === 'string') {
+    const trimmed = rawResult.trim();
+    if (!trimmed) return null;
+    try {
+      parsed = JSON.parse(trimmed) as unknown;
+    } catch {
+      return null;
+    }
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return null;
+  }
+  return sanitizeJobValue(parsed) as Record<string, unknown>;
+}
+
 export const GOODREADS_CSV_MAX_BYTES = 10_000_000;
 export const GOODREADS_CSV_LIMIT_MESSAGE =
   'CSV or TSV library exports must be 10 MB or smaller (up to 20,000 books). Choose a smaller file and try again.';

@@ -425,7 +425,7 @@ describe("+page.svelte URL state & Read history initial render", () => {
     expect(shouldResetReadingHistoryAfterAction("restore-backup", true)).toBe(true);
     expect(shouldResetReadingHistoryAfterAction("restore-backup", false)).toBe(true);
     expect(pageSource).toMatch(
-      /if\s*\(\s*actionKey\s*===\s*"sync"\s*\|\|\s*actionKey\s*===\s*"restore-backup"\s*\)\s*\{\s*resetClientPagination\(\);/s,
+      /if\s*\(\s*\(\s*actionKey\s*===\s*"sync"\s*&&\s*reloadedWorkspace\s*\)\s*\|\|\s*actionKey\s*===\s*"restore-backup"\s*\)\s*\{\s*resetClientPagination\(\);/s,
     );
     expect(pageSource).toMatch(
       /if\s*\(\s*shouldResetReadingHistoryAfterAction\(\s*actionKey\s*,\s*reloadedWorkspace\s*\)\s*\)\s*\{\s*resetReadingHistory\(\);/s,
@@ -1043,6 +1043,29 @@ describe("+page.svelte URL state & Read history initial render", () => {
     expect(body).toContain("Only public HTTPS feed URLs are allowed.");
   });
 
+  it("renders an In progress notice and keeps the header refresh button disabled when a sync form action is still running", () => {
+    mockPage.url = new URL("http://bookward.test/");
+    mockPage.shallow = null;
+
+    const { body } = render(Page, {
+      props: {
+        data: createPageData() as never,
+        form: {
+          message: "Refresh is still running (550e8400).",
+          job_id: "550e8400-e29b-41d4-a716-446655440000",
+          pending: true,
+        } as never,
+      },
+    });
+
+    expect(body).toContain("In progress");
+    expect(body).toContain("Refresh is still running (550e8400).");
+    expect(body).not.toContain("All set");
+    expect(body).toMatch(
+      /<button[^>]*aria-disabled="true"[^>]*aria-label="Refresh recommendations"[^>]*aria-busy="true"/,
+    );
+  });
+
   it("shows cold-start setup guidance with import and source actions on empty Discover when readCount is 0 and no prior decisions exist", () => {
     mockPage.url = new URL("http://bookward.test/");
     mockPage.shallow = null;
@@ -1169,6 +1192,58 @@ describe("+page.svelte URL state & Read history initial render", () => {
     });
     expect(settingsRender.body).toContain('id="csv-import-settings"');
     expect(settingsRender.body).toContain('action="?/importCsv"');
+  });
+
+  it("renders SSR pending action notices as 'In progress' and marks matching header and Settings controls busy", async () => {
+    mockPage.url = new URL("http://bookward.test/");
+    mockPage.shallow = null;
+    const discoverData = await load({
+      url: mockPage.url,
+      data: createPageData() as never,
+    } as never);
+    const pendingSyncRender = render(Page, {
+      props: {
+        data: discoverData as never,
+        form: {
+          pending: true,
+          message: "Refresh is still running. Recommendations will update automatically.",
+          job_id: "00000000-0000-4000-8000-000000000001",
+        } as never,
+      },
+    });
+    expect(pendingSyncRender.body).toContain("In progress");
+    expect(pendingSyncRender.body).toContain(
+      "Refresh is still running. Recommendations will update automatically.",
+    );
+    expect(pendingSyncRender.body).toMatch(
+      /aria-label="Refresh recommendations"[^>]*aria-busy="true"|disabled[^>]*aria-label="Refresh recommendations"[^>]*aria-busy="true"/,
+    );
+
+    mockPage.url = new URL("http://bookward.test/?view=settings");
+    mockPage.shallow = null;
+    const rawSettings = createPageData();
+    rawSettings.profile.digest.channels = ["discord"];
+    rawSettings.profile.digest.discord_webhook_set = true;
+    const settingsData = await load({
+      url: mockPage.url,
+      data: rawSettings as never,
+    } as never);
+    const pendingDiscordRender = render(Page, {
+      props: {
+        data: settingsData as never,
+        form: {
+          pending: true,
+          message: "Sending Discord test…",
+          job_id: "00000000-0000-4000-8000-000000000002",
+        } as never,
+      },
+    });
+    expect(pendingDiscordRender.body).toContain("In progress");
+    expect(pendingDiscordRender.body).toContain("Sending Discord test…");
+    expect(pendingDiscordRender.body).toContain("Send discord test");
+    expect(pendingDiscordRender.body).toMatch(
+      /action="\?\/sendDigestTest"[\s\S]*?disabled[\s\S]*?aria-busy="true"[\s\S]*?Send discord test/,
+    );
   });
 
   it("renders accessible loading states and exact server shortlist badge counts for unhydrated views without flashing false empty states", async () => {
