@@ -20,10 +20,11 @@ from afterword_engine.impression_fatigue import (
     apply_impression_fatigue,
     load_unacted_visible_impression_counts,
 )
-from afterword_engine.ingestion import scan_source
-from afterword_engine.learning import attribute_read_outcomes, create_recommendation_run
+from afterword_engine.ingestion import _read_date_value, scan_source
+from afterword_engine.learning import _read_time, attribute_read_outcomes, create_recommendation_run
 from afterword_engine.main import app
 from afterword_engine.ranking import rank_candidates
+from afterword_engine.read_dates import read_day
 from afterword_engine.scoring import document, score_all
 from afterword_engine.tenancy import profile_scope
 
@@ -107,6 +108,51 @@ def _insert_accepted_candidate(
         (quality_status, candidate_id),
     )
     return candidate_id
+
+
+def test_partial_completion_dates_preserve_precision_across_import_and_api(database):
+    assert read_day("2024") is not None
+    assert read_day("2024").isoformat() == "2024-01-01"
+    assert read_day("2024/06").isoformat() == "2024-06-01"
+    assert _read_date_value("2024") == "2024"
+    assert _read_date_value("2024/06") == "2024/06"
+    assert _read_date_value("2024-13") is None
+    assert _read_time("2024")[1] is True
+    assert _read_time("2024-06")[0].isoformat() == "2024-06-01T00:00:00+00:00"
+
+    with transaction() as con:
+        candidate_id = _insert_accepted_candidate(
+            con, title="Partial Date Read", author="Date Writer"
+        )
+
+    client = TestClient(app, headers=authenticated_headers())
+    marked = client.post(
+        f"/api/recommendations/{candidate_id}/read",
+        json={"read_at": "2024"},
+    )
+    assert marked.status_code == 200
+    read_id = marked.json()["read_id"]
+    assert marked.json()["read_at"] == "2024"
+
+    updated = client.put(
+        f"/api/reading-history/{read_id}",
+        json={"read_at": "2025/06", "timezone": "UTC"},
+    )
+    assert updated.status_code == 200
+    assert updated.json()["read_at"] == "2025-06"
+    assert row("SELECT read_at FROM reads WHERE id=?", (read_id,))["read_at"] == "2025-06"
+
+    assert client.post(
+        f"/api/recommendations/{candidate_id}/read",
+        json={"read_at": "9999"},
+    ).status_code == 400
+    assert client.put(
+        f"/api/reading-history/{read_id}",
+        json={"read_at": "9999-12", "timezone": "UTC"},
+    ).status_code == 400
+    assert client.put(
+        f"/api/reading-history/{read_id}", json={"read_at": "2024-13"}
+    ).status_code == 400
 
 
 def test_deferred_archive_orders_most_recent_decision_first_with_bounded_paging(database):
