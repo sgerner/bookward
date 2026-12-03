@@ -1795,6 +1795,35 @@ export function applyReadHistoryDelta<
   };
 }
 
+export type DrainedSliceRefillInput = {
+  loadedCount: number;
+  visibleCount?: number;
+  hasMore: boolean;
+  loading: boolean;
+  pending?: boolean;
+  loadError?: string | null;
+  hydrated?: boolean;
+  hasUncommittedOverrides?: boolean;
+};
+
+export function shouldRefillDrainedSlice({
+  loadedCount,
+  visibleCount = loadedCount,
+  hasMore,
+  loading,
+  pending = false,
+  loadError = "",
+  hydrated = true,
+  hasUncommittedOverrides = false,
+}: DrainedSliceRefillInput): boolean {
+  if (!hydrated || hasUncommittedOverrides) return false;
+  if (loadedCount > 0 || visibleCount > 0) return false;
+  if (!hasMore) return false;
+  if (loading || pending) return false;
+  if (Boolean(loadError?.trim())) return false;
+  return true;
+}
+
 export function shouldReloadForSourceToggle<
   T extends { status: string; source_id?: number | null },
 >(params: {

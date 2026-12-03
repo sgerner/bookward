@@ -500,20 +500,29 @@ const updateSourceLifecycle = async (
 };
 type SyncedShelves = Partial<Record<"to-read" | "currently-reading", number>>;
 
-function formatSyncedShelvesSummary(shelves?: SyncedShelves | null): string | null {
-  if (!shelves) return null;
-  const toRead = Math.max(0, Math.trunc(Number(shelves["to-read"] ?? 0) || 0));
-  const currentlyReading = Math.max(
-    0,
-    Math.trunc(Number(shelves["currently-reading"] ?? 0) || 0),
-  );
-  const total = toRead + currentlyReading;
-  if (total === 0) return null;
-  const parts: string[] = [];
-  if (toRead > 0) parts.push(`${toRead} to-read`);
-  if (currentlyReading > 0) parts.push(`${currentlyReading} currently-reading`);
-  const shelfNoun = total === 1 ? "shelf book" : "shelf books";
-  return `${total} ${shelfNoun} (${parts.join(", ")})`;
+function formatSyncedShelvesSummary(
+  shelves?: SyncedShelves | null,
+  shelfItems?: number | null,
+): string | null {
+  if (shelves) {
+    const toRead = Math.max(0, Math.trunc(Number(shelves["to-read"] ?? 0) || 0));
+    const currentlyReading = Math.max(
+      0,
+      Math.trunc(Number(shelves["currently-reading"] ?? 0) || 0),
+    );
+    const total = toRead + currentlyReading;
+    if (total > 0) {
+      const parts: string[] = [];
+      if (toRead > 0) parts.push(`${toRead} to-read`);
+      if (currentlyReading > 0) parts.push(`${currentlyReading} currently-reading`);
+      const shelfNoun = total === 1 ? "shelf book" : "shelf books";
+      return `${total} ${shelfNoun} (${parts.join(", ")})`;
+    }
+  }
+  const fallbackTotal = Math.max(0, Math.trunc(Number(shelfItems ?? 0) || 0));
+  if (fallbackTotal === 0) return null;
+  const fallbackNoun = fallbackTotal === 1 ? "shelf book" : "shelf books";
+  return `${fallbackTotal} ${fallbackNoun}`;
 }
 
 async function handleCsvImport(request: Request) {
@@ -538,6 +547,7 @@ async function handleCsvImport(request: Request) {
       imported: number;
       source?: string;
       shelves?: SyncedShelves;
+      shelf_items?: number;
       job_id?: string | null;
     }>(
       "/api/import/csv",
@@ -545,7 +555,10 @@ async function handleCsvImport(request: Request) {
     );
     const provider = formatReadingSourceProvider(result.source);
     const noun = result.imported === 1 ? "book" : "books";
-    const shelfSummary = formatSyncedShelvesSummary(result.shelves);
+    const shelfSummary = formatSyncedShelvesSummary(
+      result.shelves,
+      result.shelf_items,
+    );
     const importSummary = shelfSummary
       ? result.imported === 0
         ? `Synced ${shelfSummary} from ${provider}`

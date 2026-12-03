@@ -5519,6 +5519,44 @@ describe("page actions", () => {
     } finally {
       vi.useRealTimers();
     }
+
+    fetchMock
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            imported: 0,
+            source: "storygraph_csv",
+            shelf_items: 2,
+            job_id: null,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            imported: 1,
+            source: "goodreads_csv",
+            shelf_items: 1,
+            job_id: null,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+
+    await expect(
+      actions.importCsv!({ request: makeCsvRequest("storygraph-count.csv") } as never),
+    ).resolves.toEqual({
+      message: "Synced 2 shelf books from The StoryGraph.",
+      reloadWorkspace: true,
+    });
+
+    await expect(
+      actions.importCsv!({ request: makeCsvRequest("goodreads-count.csv") } as never),
+    ).resolves.toEqual({
+      message: "Imported 1 book and synced 1 shelf book from Goodreads.",
+      reloadWorkspace: true,
+    });
   });
 
   it("includes synced shelf counts in connectGoodreads RSS notices when imported is 0 or mixed", async () => {
