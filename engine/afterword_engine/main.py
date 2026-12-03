@@ -134,6 +134,12 @@ from .digest import (
     validate_digest_config,
 )
 from .decision_evidence import retract_recommendation_outcome_evidence
+from .event_reversals import (
+    active_rejected_candidate_sql,
+    event_not_undo_compensation_sql,
+    event_not_undone_feedback_sql,
+    feedback_active_sql,
+)
 from .learning import (
     EVENT_TYPES,
     HISTORICAL_READ_SOURCES,
@@ -3588,10 +3594,7 @@ def _decision_archive_query(
     """Build the ordered active-decision query shared by the archive readers."""
     archive_terms = []
     if "rejected" in statuses:
-        archive_terms.append(
-            "(c.status='rejected' AND EXISTS(SELECT 1 FROM feedback f "
-            "WHERE f.candidate_id=c.id AND f.action='reject' AND f.undone_at IS NULL))"
-        )
+        archive_terms.append(active_rejected_candidate_sql("c", "f"))
     if "maybe_later" in statuses:
         archive_terms.append("c.status='maybe_later'")
     clauses = ["(" + " OR ".join(archive_terms) + ")"]
@@ -3604,12 +3607,12 @@ def _decision_archive_query(
         params.extend(candidate_ids)
 
     decision_select = (
-        ",COALESCE((SELECT f.created_at FROM feedback f "
-        "WHERE f.candidate_id=c.id AND f.undone_at IS NULL "
+        f",COALESCE((SELECT f.created_at FROM feedback f "
+        f"WHERE f.candidate_id=c.id AND {feedback_active_sql('f')} "
         "AND f.action=CASE c.status WHEN 'rejected' THEN 'reject' ELSE 'maybe_later' END "
         "ORDER BY f.id DESC LIMIT 1),c.updated_at,c.created_at) active_decision_at"
-        ",COALESCE((SELECT f.id FROM feedback f "
-        "WHERE f.candidate_id=c.id AND f.undone_at IS NULL "
+        f",COALESCE((SELECT f.id FROM feedback f "
+        f"WHERE f.candidate_id=c.id AND {feedback_active_sql('f')} "
         "AND f.action=CASE c.status WHEN 'rejected' THEN 'reject' ELSE 'maybe_later' END "
         "ORDER BY f.id DESC LIMIT 1),0) active_decision_id"
     )
@@ -3741,19 +3744,11 @@ def overview_payload(
             """
         ).fetchone()["count"]
         counts["decision_candidates"] = connection.execute(
-            """
+            f"""
             SELECT COUNT(*) count
             FROM candidates c
             WHERE c.status IN ('saved', 'imported', 'maybe_later')
-               OR (
-                   c.status = 'rejected'
-                   AND EXISTS (
-                       SELECT 1 FROM feedback f
-                       WHERE f.candidate_id = c.id
-                         AND f.action = 'reject'
-                         AND f.undone_at IS NULL
-                   )
-               )
+               OR {active_rejected_candidate_sql('c', 'f')}
             """
         ).fetchone()["count"]
         prep_row = connection.execute(
@@ -4977,12 +4972,13 @@ def _undo_feedback_in_connection(con, candidate_id: int, decision_id: int):
         or decision["previous_status"] == "read"
     ):
         raise HTTPException(404, "Undo is no longer available")
-    if decision["undone_at"]:
+    if str(decision["undone_at"] or "").strip():
         raise HTTPException(409, "This decision has already been undone")
     if decision["action"] not in {"save", "reject", "maybe_later", "restore"}:
         raise HTTPException(404, "Undo is no longer available")
     latest = con.execute(
-        "SELECT id FROM feedback WHERE candidate_id=? "
+        f"SELECT id FROM feedback WHERE candidate_id=? "
+        f"AND {feedback_active_sql('feedback')} "
         "ORDER BY id DESC LIMIT 1",
         (candidate_id,),
     ).fetchone()
@@ -5060,16 +5056,8 @@ def _undo_feedback_in_connection(con, candidate_id: int, decision_id: int):
             "FROM recommendation_events e "
             "WHERE e.candidate_id=? "
             "AND e.event_type IN ('save','reject','maybe_later','restore') "
-            "AND e.event_key NOT GLOB 'undo-feedback:*' "
-            "AND NOT EXISTS ("
-            "    SELECT 1 FROM feedback f "
-            "    WHERE f.id = CASE "
-            "        WHEN e.event_key GLOB 'feedback:*' "
-            "        THEN CAST(substr(e.event_key, 10) AS INTEGER) "
-            "    END "
-            "    AND e.event_key = 'feedback:' || f.id "
-            "    AND NULLIF(f.undone_at, '') IS NOT NULL"
-            ") "
+            f"AND {event_not_undo_compensation_sql('e')} "
+            f"AND {event_not_undone_feedback_sql('e', 'f')} "
             "ORDER BY datetime(e.occurred_at) DESC, e.id DESC LIMIT 1",
             (candidate_id,),
         ).fetchone()
@@ -5122,11 +5110,11 @@ def _undo_feedback_in_connection(con, candidate_id: int, decision_id: int):
                 undo_run_id = undone_run_id or prior_run_id
     elif compensation == "librarr_import" and undo_run_id is None:
         prior_import = con.execute(
-            "SELECT run_id FROM recommendation_events "
-            "WHERE candidate_id=? AND event_type='librarr_import' "
-            "AND event_key NOT GLOB 'undo-feedback:*' "
-            "AND run_id IS NOT NULL "
-            "ORDER BY datetime(occurred_at) DESC, id DESC LIMIT 1",
+            "SELECT e.run_id FROM recommendation_events e "
+            "WHERE e.candidate_id=? AND e.event_type='librarr_import' "
+            f"AND {event_not_undo_compensation_sql('e')} "
+            "AND e.run_id IS NOT NULL "
+            "ORDER BY datetime(e.occurred_at) DESC, e.id DESC LIMIT 1",
             (candidate_id,),
         ).fetchone()
         if prior_import and prior_import["run_id"]:
@@ -5335,10 +5323,23 @@ def bulk_feedback(payload: BulkFeedbackIn):
 
 @app.post("/api/recommendations/bulk-undo")
 def bulk_undo_feedback(payload: BulkUndoFeedbackIn):
-    items = list(dict.fromkeys((item.id, item.decision_id) for item in payload.decisions))
+    deduped = list(dict.fromkeys((item.id, item.decision_id) for item in payload.decisions))
+    by_candidate: dict[int, list[int]] = {}
+    for candidate_id, decision_id in deduped:
+        by_candidate.setdefault(candidate_id, []).append(decision_id)
+    for candidate_decisions in by_candidate.values():
+        candidate_decisions.sort(reverse=True)
+    ordered_items: list[tuple[int, int]] = []
+    seen_candidates: set[int] = set()
+    for candidate_id, _decision_id in deduped:
+        if candidate_id in seen_candidates:
+            continue
+        seen_candidates.add(candidate_id)
+        for sorted_decision_id in by_candidate[candidate_id]:
+            ordered_items.append((candidate_id, sorted_decision_id))
     restored = []
     with transaction() as con:
-        for candidate_id, decision_id in items:
+        for candidate_id, decision_id in ordered_items:
             restored.append(_undo_feedback_in_connection(con, candidate_id, decision_id))
     return {"undone": len(restored), "items": restored}
 
