@@ -1,5 +1,7 @@
 <script lang="ts">
 	import FormField from '#lib/components/FormField.svelte';
+	import InlineAlert from '#lib/components/InlineAlert.svelte';
+	import LogoutMenuForm from '#lib/components/LogoutMenuForm.svelte';
 	import ProfileField from '#lib/components/ProfileField.svelte';
 	import { formatWaitDuration } from '#lib/lockout-ui.js';
 	import {
@@ -12,8 +14,18 @@
 		type EnhanceValidatedFormOptions,
 		type StructuredFormState
 	} from '#lib/form-errors.js';
+	import { createLogoutSubmit } from '#lib/reader-form-actions.js';
 	import type { ActionData, PageData } from './$types';
-	let { data, form: serverForm }: { data: PageData; form: ActionData } = $props();
+	type AdminPageData = Omit<
+		PageData,
+		'enrollment_verified' | 'recent_auth_verified' | 'enrollConfirmed' | 'enrollError'
+	> & {
+		enrollment_verified?: PageData['enrollment_verified'];
+		recent_auth_verified?: PageData['recent_auth_verified'];
+		enrollConfirmed?: PageData['enrollConfirmed'];
+		enrollError?: PageData['enrollError'];
+	};
+	let { data, form: serverForm }: { data: AdminPageData; form: ActionData } = $props();
 	let hookForm = $state<{ base: ActionData; state: NonNullable<StructuredFormState> } | null>(null);
 	const form = $derived(hookForm && hookForm.base === serverForm ? hookForm.state : serverForm);
 	const setHookFormError = (next: NonNullable<StructuredFormState> | null) => {
@@ -28,6 +40,75 @@
 		timeStyle: 'short',
 		timeZone: 'UTC'
 	});
+	const recentAuthVerified = $derived(
+		Boolean(data.recent_auth_verified ?? data.enrollment_verified)
+	);
+
+	let logoutPending = $state(false);
+	let logoutError = $state('');
+	const submitLogout = createLogoutSubmit({
+		isPending: () => logoutPending,
+		setPending: (pending) => {
+			logoutPending = pending;
+			if (pending) logoutError = '';
+		},
+		closeMenu: () => {},
+		announceError: (message) => {
+			logoutError = message;
+		}
+	});
+
+	function resolveAdminEnrollAlert(
+		reason: PageData['enrollError'] | boolean | undefined
+	): { message: string; tone: 'error' | 'warning' } | null {
+		if (!reason) return null;
+		switch (reason) {
+			case 'mismatch':
+				return {
+					tone: 'error',
+					message:
+						'That single sign-on identity is not linked to this account. Confirm using your connected SSO account.'
+				};
+			case 'no_identity':
+				return {
+					tone: 'error',
+					message:
+						'Link a single sign-on identity in Account settings before confirming with SSO.'
+				};
+			case 'stale_auth':
+				return {
+					tone: 'error',
+					message:
+						'The SSO provider did not confirm a fresh sign-in. Sign in again at your provider when prompted.'
+				};
+			case 'expired':
+				return {
+					tone: 'error',
+					message:
+						'The single sign-on confirmation expired or could not be verified. Select Confirm with SSO to try again.'
+				};
+			case 'rate_limited':
+				return {
+					tone: 'warning',
+					message:
+						'Too many single sign-on attempts are in progress. Wait a moment before confirming again.'
+				};
+			case 'unavailable':
+				return {
+					tone: 'error',
+					message:
+						'Single sign-on confirmation is temporarily unavailable. Try again shortly.'
+				};
+			default:
+				return {
+					tone: 'error',
+					message:
+						'Single sign-on could not be confirmed. Complete a fresh sign-in with your connected SSO account and try again.'
+				};
+		}
+	}
+
+	const enrollAlert = $derived(resolveAdminEnrollAlert(data.enrollError));
 
 	function formatBackupBytes(bytes: number) {
 		const safe = Math.max(0, Number(bytes ?? 0));
@@ -61,9 +142,25 @@
 
 <a href="#main-content" class="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-50 focus:btn focus:preset-filled-primary-500">Skip to content</a>
 <main id="main-content" tabindex="-1" class="mx-auto max-w-4xl px-4 py-10 sm:px-6">
-	<a href="/" class="inline-flex min-h-11 items-center text-primary-600-400">← Bookward</a>
+	<div class="flex flex-wrap items-center justify-between gap-3">
+		<a href="/" class="inline-flex min-h-11 items-center text-primary-600-400">← Bookward</a>
+		<LogoutMenuForm
+			inline
+			profileId={data.user?.profile_id}
+			pending={logoutPending}
+			onSubmit={submitLogout}
+		/>
+	</div>
+	{#if logoutError}
+		<InlineAlert tone="error" class="mt-4" message={logoutError} />
+	{/if}
 	<h1 class="mt-6 text-3xl font-semibold">Manage accounts</h1>
 	<p class="mt-2 text-surface-700-300">Each account opens one private profile. Existing data stays with the original administrator profile.</p>
+	{#if enrollAlert}
+		<InlineAlert tone={enrollAlert.tone} class="mt-5" message={enrollAlert.message} />
+	{:else if data.enrollConfirmed}
+		<p class="mt-5 rounded-xl p-4 text-sm preset-tonal-success" role="status">Single sign-on confirmed for the next 10 minutes.</p>
+	{/if}
 	<section class="mt-8 rounded-2xl border border-surface-300-700 p-6" aria-labelledby="admin-create-account-heading">
 		<h2 id="admin-create-account-heading" class="text-xl font-semibold">Create an account</h2>
 		<p class="mt-1 text-sm text-surface-700-300">Share the temporary password privately. The new reader must set a personal password on first sign-in.</p>
@@ -222,8 +319,16 @@
 												<input {...field} class="input min-w-0 text-sm" type="password" name="current_password" autocomplete="current-password" required />
 											{/snippet}
 										</FormField>
+									{:else if recentAuthVerified}
+										<p class="text-xs text-surface-700-300">Single sign-on confirmed for the next 10 minutes.</p>
 									{:else}
-										<p class="text-xs text-surface-700-300">Deleting an account requires a sign-in within the last 10 minutes.</p>
+										<div class="grid justify-items-start gap-2">
+											<p class="text-xs text-surface-700-300">Confirm with single sign-on within 10 minutes before deleting an account.</p>
+											<a
+												class="btn btn-sm btn-reflow preset-tonal-primary"
+												href="/auth/oidc/start?intent=enroll&amp;profile_id={encodeURIComponent(data.user?.profile_id ?? '')}&amp;next=%2Fadmin"
+											>Confirm with SSO</a>
+										</div>
 									{/if}
 									<FormField
 										id={`delete-confirm-${account.id}`}

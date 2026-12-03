@@ -195,5 +195,25 @@ describe('OIDC login start route', () => {
 			status: 303,
 			location: '/login?next=%2Faccount%3Fforce_password_change%3D1'
 		});
+
+		engine.mockRejectedValueOnce(new EngineError('Authentication required', 401, undefined, undefined, 'session_required'));
+		await expect(GET({
+			url: new URL('https://bookward.test/auth/oidc/start?intent=enroll&profile_id=p1&force_password_change=1'),
+			locals: {},
+			cookies: { set: vi.fn(), delete: vi.fn() }
+		} as never)).rejects.toMatchObject({
+			status: 303,
+			location: '/login?next=%2Faccount%3Fforce_password_change%3D1'
+		});
+
+		engine.mockRejectedValueOnce(new EngineError('No linked SSO identity', 400, undefined, undefined, 'no_linked_identity'));
+		await expect(GET({
+			url: new URL('https://bookward.test/auth/oidc/start?intent=enroll&profile_id=p1&force_password_change=1'),
+			locals: { user: { must_change_password: true } },
+			cookies: { set: vi.fn(), delete: vi.fn() }
+		} as never)).rejects.toMatchObject({
+			status: 303,
+			location: '/account?enroll_error=no_identity&force_password_change=1'
+		});
 	});
 });

@@ -28,6 +28,7 @@ const TRANSIENT_ACCOUNT_OIDC_PARAMS = [
 export type AccountOriginContext = {
 	forcePasswordChange?: boolean;
 	returnPath?: string;
+	enrollTarget?: '/admin';
 };
 
 export type OidcIntent = 'login' | 'link' | 'enroll';
@@ -65,6 +66,20 @@ export function accountContextFromStartUrl(
 ): AccountOriginContext {
 	const forcePasswordChange = hasForcePasswordChangeContext(url, mustChangePassword);
 	const rawNext = url.searchParams.get('next');
+	const isAdminEnroll =
+		url.searchParams.get('intent') === 'enroll' && Boolean(rawNext) && safeNext(rawNext) === '/admin';
+	if (isAdminEnroll) {
+		if (forcePasswordChange) {
+			return {
+				forcePasswordChange: true,
+				returnPath: '/account?force_password_change=1&next=%2Fadmin'
+			};
+		}
+		return {
+			forcePasswordChange: false,
+			enrollTarget: '/admin'
+		};
+	}
 	const returnPath = rawNext ? resolveAccountReturnPath(rawNext, forcePasswordChange) : undefined;
 	return {
 		forcePasswordChange:
@@ -99,15 +114,38 @@ export function accountLocationWithContext(
 	return `${target.pathname}${search ? `?${search}` : ''}${target.hash}`;
 }
 
+function targetLocationWithContext(
+	intent: AccountOidcIntent,
+	params: Record<string, string> = {},
+	context: AccountOriginContext = {}
+): string {
+	if (intent === 'enroll' && context.enrollTarget === '/admin' && !context.forcePasswordChange) {
+		const query = new URLSearchParams(params);
+		const search = query.toString();
+		return `/admin${search ? `?${search}` : ''}`;
+	}
+	return accountLocationWithContext(params, context);
+}
+
 export function accountReturnPathFromUrl(
 	url: Pick<URL, 'searchParams'>,
 	mustChangePassword?: boolean
 ): string {
-	return accountLocationWithContext({}, accountContextFromStartUrl(url, mustChangePassword));
+	const context = accountContextFromStartUrl(url, mustChangePassword);
+	if (context.enrollTarget === '/admin' && !context.forcePasswordChange) {
+		return '/admin';
+	}
+	return accountLocationWithContext({}, context);
 }
 
-export function loginLocationForAccountReturn(context: AccountOriginContext = {}): string {
-	const next = accountLocationWithContext({}, context);
+export function loginLocationForAccountReturn(
+	context: AccountOriginContext = {},
+	intent: AccountOidcIntent = 'link'
+): string {
+	const next =
+		intent === 'enroll' && context.enrollTarget === '/admin' && !context.forcePasswordChange
+			? '/admin'
+			: accountLocationWithContext({}, context);
 	return `/login?next=${encodeURIComponent(next)}`;
 }
 
@@ -123,8 +161,14 @@ export function hookOidcStartOriginErrorLocation(url: Pick<URL, 'searchParams'>)
 	return accountLocationWithContext({ link_error: '1' }, accountContextFromStartUrl(url));
 }
 
-export function hookOidcStartProfileMismatchLocation(url: Pick<URL, 'searchParams'>): string {
-	return accountLocationWithContext({ stale_profile: '1' }, accountContextFromStartUrl(url));
+export function hookOidcStartProfileMismatchLocation(
+	url: Pick<URL, 'searchParams'>,
+	mustChangePassword?: boolean
+): string {
+	return accountLocationWithContext(
+		{ stale_profile: '1' },
+		accountContextFromStartUrl(url, mustChangePassword)
+	);
 }
 
 export function loginOidcErrorLocation(
@@ -147,19 +191,19 @@ export function accountOidcStartErrorLocation(
 			if (intent === 'link' && error.code !== 'session_required') {
 				return accountLocationWithContext({ reauth: '1' }, context);
 			}
-			return loginLocationForAccountReturn(context);
+			return loginLocationForAccountReturn(context, intent);
 		}
 		if (error.code === 'rate_limited' || error.status === 429) {
-			return accountLocationWithContext({ [param]: 'rate_limited' }, context);
+			return targetLocationWithContext(intent, { [param]: 'rate_limited' }, context);
 		}
 		if (intent === 'enroll' && error.code === 'no_linked_identity') {
-			return accountLocationWithContext({ enroll_error: 'no_identity' }, context);
+			return targetLocationWithContext(intent, { enroll_error: 'no_identity' }, context);
 		}
 		if (intent === 'enroll' && error.status === 400 && !error.code) {
-			return accountLocationWithContext({ enroll_error: '1' }, context);
+			return targetLocationWithContext(intent, { enroll_error: '1' }, context);
 		}
 	}
-	return accountLocationWithContext({ [param]: 'unavailable' }, context);
+	return targetLocationWithContext(intent, { [param]: 'unavailable' }, context);
 }
 
 export function persistOidcStartCookies(params: {
@@ -178,6 +222,11 @@ export function persistOidcStartCookies(params: {
 	cookies.set(OIDC_INTENT_COOKIE, intent, cookieOptions);
 	if (intent === 'login') {
 		cookies.set(OIDC_NEXT_COOKIE, next, cookieOptions);
+		if (existingContext) {
+			cookies.delete(OIDC_ACCOUNT_CONTEXT_COOKIE, deleteOptions);
+		}
+	} else if (intent === 'enroll' && context?.enrollTarget === '/admin' && !context.forcePasswordChange) {
+		cookies.set(OIDC_NEXT_COOKIE, '/admin', cookieOptions);
 		if (existingContext) {
 			cookies.delete(OIDC_ACCOUNT_CONTEXT_COOKIE, deleteOptions);
 		}
@@ -224,10 +273,14 @@ export function consumeOidcCallbackCookies(params: {
 		cookies.delete(OIDC_ACCOUNT_CONTEXT_COOKIE, deleteOptions);
 	}
 
+	const isAdminEnroll =
+		rawIntent === 'enroll' && Boolean(rawNext) && safeNext(rawNext) === '/admin';
 	const customReturnPath =
 		rawAccountContext && rawAccountContext !== FORCE_PASSWORD_CHANGE_CONTEXT
 			? resolveAccountReturnPath(rawAccountContext, Boolean(mustChangePassword))
-			: undefined;
+			: isAdminEnroll && mustChangePassword
+				? '/account?force_password_change=1&next=%2Fadmin'
+				: undefined;
 	const forcePasswordChange =
 		rawAccountContext === FORCE_PASSWORD_CHANGE_CONTEXT ||
 		Boolean(mustChangePassword) ||
@@ -247,7 +300,8 @@ export function consumeOidcCallbackCookies(params: {
 			customReturnPath !== '/account' &&
 			customReturnPath !== '/account?force_password_change=1'
 				? { returnPath: customReturnPath }
-				: {})
+				: {}),
+			...(isAdminEnroll && !forcePasswordChange ? { enrollTarget: '/admin' as const } : {})
 		}
 	};
 }
@@ -266,7 +320,7 @@ export function accountOidcCallbackProviderErrorLocation(
 	context: AccountOriginContext = {}
 ): string {
 	const param = intent === 'enroll' ? 'enroll_error' : 'link_error';
-	return accountLocationWithContext({ [param]: '1' }, context);
+	return targetLocationWithContext(intent, { [param]: '1' }, context);
 }
 
 export function accountOidcCallbackExpiredLocation(
@@ -274,13 +328,16 @@ export function accountOidcCallbackExpiredLocation(
 	context: AccountOriginContext = {}
 ): string {
 	const param = intent === 'enroll' ? 'enroll_error' : 'link_error';
-	return accountLocationWithContext({ [param]: 'expired' }, context);
+	return targetLocationWithContext(intent, { [param]: 'expired' }, context);
 }
 
 export function accountOidcCallbackSuccessLocation(
 	kind: 'linked' | 'enroll_verified',
 	context: AccountOriginContext = {}
 ): string {
+	if (kind === 'enroll_verified' && context.enrollTarget === '/admin' && !context.forcePasswordChange) {
+		return '/admin?enroll=1';
+	}
 	return accountLocationWithContext(
 		kind === 'linked' ? { linked: '1' } : { enroll: '1' },
 		context
@@ -298,32 +355,35 @@ export function accountOidcCallbackErrorLocation(
 	const param = intent === 'enroll' ? 'enroll_error' : 'link_error';
 	const context = options.context ?? {};
 	if (error instanceof EngineError) {
-		if (error.code === 'session_required') {
+		if (
+			error.code === 'session_required' ||
+			(error.status === 401 && !error.code && !options.hasAuthenticatedSession)
+		) {
 			if (options.hasAuthenticatedSession) {
 				return accountLocationWithContext({ stale_profile: '1' }, context);
 			}
-			return loginLocationForAccountReturn(context);
+			return loginLocationForAccountReturn(context, intent);
 		}
 		if (error.code === 'reauth_required') {
 			return accountLocationWithContext({ reauth: '1' }, context);
 		}
 		if (error.code === 'invalid_state') {
-			return accountLocationWithContext({ [param]: 'expired' }, context);
+			return targetLocationWithContext(intent, { [param]: 'expired' }, context);
 		}
 		if (error.code === 'rate_limited' || error.status === 429) {
-			return accountLocationWithContext({ [param]: 'rate_limited' }, context);
+			return targetLocationWithContext(intent, { [param]: 'rate_limited' }, context);
 		}
 		if (intent === 'link' && (error.code === 'identity_conflict' || error.status === 409)) {
 			return accountLocationWithContext({ link_error: 'conflict' }, context);
 		}
 		if (intent === 'enroll' && error.code === 'identity_mismatch') {
-			return accountLocationWithContext({ enroll_error: 'mismatch' }, context);
+			return targetLocationWithContext(intent, { enroll_error: 'mismatch' }, context);
 		}
 		if (intent === 'enroll' && error.code === 'stale_auth_time') {
-			return accountLocationWithContext({ enroll_error: 'stale_auth' }, context);
+			return targetLocationWithContext(intent, { enroll_error: 'stale_auth' }, context);
 		}
 		if (intent === 'enroll' && error.code === 'no_linked_identity') {
-			return accountLocationWithContext({ enroll_error: 'no_identity' }, context);
+			return targetLocationWithContext(intent, { enroll_error: 'no_identity' }, context);
 		}
 		if (
 			error.code === 'oidc_provider_unavailable' ||
@@ -334,11 +394,11 @@ export function accountOidcCallbackErrorLocation(
 			error.code === 'service_auth_mismatch' ||
 			error.status >= 500
 		) {
-			return accountLocationWithContext({ [param]: 'unavailable' }, context);
+			return targetLocationWithContext(intent, { [param]: 'unavailable' }, context);
 		}
-		return accountLocationWithContext({ [param]: '1' }, context);
+		return targetLocationWithContext(intent, { [param]: '1' }, context);
 	}
-	return accountLocationWithContext({ [param]: 'unavailable' }, context);
+	return targetLocationWithContext(intent, { [param]: 'unavailable' }, context);
 }
 
 export function loginOidcCallbackErrorLocation(error: unknown, next: string): string {
