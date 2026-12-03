@@ -6,12 +6,10 @@ from .backups import (
     AUTH_BACKUP_ID,
     BackupError,
     auth_backup_directory,
-    auth_recovery_hold_active,
     clear_interrupted_restore_journal,
     dismiss_auth_recovery_hold,
     dismiss_recovery_hold,
     identity_backup_status,
-    recovery_hold_active,
     restore_auth_backup,
 )
 from .profiles import (
@@ -224,8 +222,8 @@ def main(argv: list[str] | None = None):
             )
         if target in _AUTH_HOLD_TARGETS:
             try:
-                had_hold = auth_recovery_hold_active()
-                dismiss_auth_recovery_hold(confirm=True)
+                result = dismiss_auth_recovery_hold(confirm=True)
+                had_hold = bool(result.get("released"))
             except (BackupError, ValueError) as exc:
                 parser.error(str(exc))
             LOGGER.warning(
@@ -253,8 +251,8 @@ def main(argv: list[str] | None = None):
             parser.error(f"Profile not found: {safe_target}")
         try:
             with profile_scope(target):
-                had_hold = recovery_hold_active()
-                dismiss_recovery_hold(confirm=True)
+                result = dismiss_recovery_hold(confirm=True)
+                had_hold = bool(result.get("released"))
         except (ProfileDeletedError, BackupError, ValueError) as exc:
             parser.error(str(exc))
         safe_profile = target.replace("\r", "").replace("\n", "")

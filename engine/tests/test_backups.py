@@ -4226,8 +4226,22 @@ def test_recovery_retention_preserves_all_snapshots_and_sidecars_until_explicit_
     assert set(auth_snaps) <= auth_ids_after_restore
     assert len(auth_ids_after_restore) == 4  # 3 surviving + 1 safety snapshot
 
-    # Initialize Alice and disabled_acct on fresh /data, restore middle/older snapshots, then disable disabled_acct.
+    # Before Alice's live DB is initialized on fresh /data, recovery_hold_active() and
+    # profiles_journal_summary(include_recovery_hold=True) already treat Alice as held
+    # because surviving snapshots exist, and _prune_backups() preserves all 3 snapshots + sidecars.
+    summary_by_profile = {
+        item["profile_id"]: item
+        for item in profiles.profiles_journal_summary(include_recovery_hold=True)
+    }
+    assert summary_by_profile[alice["profile_id"]]["has_recovery_hold"] is True
+    assert summary_by_profile[erased_acct["profile_id"]]["has_recovery_hold"] is True
     with profile_scope(alice["profile_id"]):
+        assert not backups.profile_database_path().exists()
+        assert backups.recovery_hold_active() is True
+        with monkeypatch.context() as mp:
+            mp.setattr(backups, "auth_recovery_hold_active", lambda: False)
+            backups._prune_backups()
+        assert {item["id"] for item in backups.list_backups()} == set(alice_snaps)
         initialize(seed_demo=False)
         assert backups.recovery_hold_active() is True
         alice_restore = backups.restore_backup(alice_snaps[1])
@@ -4839,15 +4853,24 @@ def test_interrupted_restore_fresh_registry_and_confirmed_manual_backup_retain_s
     assert backups.auth_recovery_hold_active() is True
     assert {item["id"] for item in backups.identity_backup_status()["backups"]} == expected_auth_ids
 
-    # Releasing a hold on a 0-byte uninitialized profile DB fails cleanly via CLI parser.error (exit 2).
+    # Releasing a hold on a missing or 0-byte uninitialized profile DB fails cleanly via CLI
+    # parser.error (exit 2) without writing a WAL header to the 0-byte file, and _prune_backups()
+    # fails closed when the live DB is missing while surviving snapshots exist.
     with profile_scope(rebound_reader_a["profile_id"]):
         uninit_db = profile_database_path()
+        assert not uninit_db.exists()
+    with pytest.raises(SystemExit) as missing_db_release:
+        auth_admin.main(["release-hold", rebound_reader_a["profile_id"], "--confirm"])
+    assert missing_db_release.value.code == 2
+    assert "not initialized" in capsys.readouterr().err
+    with profile_scope(rebound_reader_a["profile_id"]):
         uninit_db.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         uninit_db.write_bytes(b"")
     with pytest.raises(SystemExit) as zero_byte_release:
         auth_admin.main(["release-hold", rebound_reader_a["profile_id"], "--confirm"])
     assert zero_byte_release.value.code == 2
-    capsys.readouterr()
+    assert "not initialized" in capsys.readouterr().err
+    assert uninit_db.stat().st_size == 0
     with profile_scope(rebound_reader_a["profile_id"]):
         uninit_db.unlink(missing_ok=True)
 

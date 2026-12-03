@@ -1042,14 +1042,18 @@ def _safe_has_restore_journal(profile_id: str) -> bool:
 
 def _safe_has_recovery_hold(profile_id: str) -> bool:
     from . import backups
-    from .tenancy import profile_database_path
+    from .tenancy import profile_database_path, profile_scope
 
     try:
         db_path = profile_database_path(profile_id)
     except ValueError:
         return False
+    with profile_scope(profile_id):
+        has_backups = backups.has_profile_backups()
     return bool(
-        backups._read_profile_restore_hold(db_path, treat_uninitialized_as_held=False)
+        backups._read_profile_restore_hold(
+            db_path, treat_uninitialized_as_held=has_backups
+        )
     )
 
 

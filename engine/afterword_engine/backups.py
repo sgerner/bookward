@@ -523,7 +523,7 @@ def _recovery_hold_value() -> str | bool | None:
         return True
     path = profile_database_path()
     if not path.is_file():
-        return None
+        return True if has_profile_backups() else None
     try:
         with connect() as con:
             found = con.execute(
@@ -549,22 +549,37 @@ def dismiss_recovery_hold(*, confirm: bool = False) -> dict:
             "Confirm keeping the current database before resuming scheduled backups."
         )
     live_path = profile_database_path()
+    released = False
     with _profile_backup_lock(live_path), database_lock(live_path):
         if _has_restore_journal():
             raise BackupError(RESTORE_FENCE_DETAIL)
-        if live_path.is_file():
-            if _file_size(live_path) == 0:
-                raise BackupError(
-                    "The profile database is not initialized; restore a snapshot or start Bookward before releasing the recovery hold."
+        if not live_path.is_file() or _file_size(live_path) == 0:
+            raise BackupError(
+                "The profile database is not initialized; restore a snapshot or start Bookward before releasing the recovery hold."
+            )
+        try:
+            with unbind_restore_epoch(), transaction() as con:
+                has_settings = (
+                    con.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'"
+                    ).fetchone()
+                    is not None
                 )
-            try:
-                with unbind_restore_epoch(), transaction() as con:
-                    con.execute("DELETE FROM settings WHERE key=?", (RECOVERY_HOLD_KEY,))
-            except (sqlite3.Error, OSError) as exc:
-                raise BackupError(
-                    "The profile database is unavailable; restore a snapshot before releasing the recovery hold."
-                ) from exc
-    return backup_status()
+                if not has_settings:
+                    raise BackupError(
+                        "The profile database is not initialized; restore a snapshot or start Bookward before releasing the recovery hold."
+                    )
+                cursor = con.execute(
+                    "DELETE FROM settings WHERE key=?", (RECOVERY_HOLD_KEY,)
+                )
+                released = cursor.rowcount > 0
+        except BackupError:
+            raise
+        except (sqlite3.Error, OSError) as exc:
+            raise BackupError(
+                "The profile database is unavailable; restore a snapshot before releasing the recovery hold."
+            ) from exc
+    return {**backup_status(), "released": released}
 
 
 def _auth_recovery_hold_value() -> str | bool | None:
@@ -572,7 +587,7 @@ def _auth_recovery_hold_value() -> str | bool | None:
 
     registry = auth_path()
     if not registry.is_file():
-        return None
+        return True if has_auth_backups() else None
     con = None
     try:
         con = sqlite3.connect(
@@ -606,6 +621,7 @@ def dismiss_auth_recovery_hold(*, confirm: bool = False) -> dict:
     from .profiles import auth_path
 
     path = auth_path()
+    released = False
     with _AUTH_BACKUP_LOCK, _profile_backup_lock(path), database_lock(path):
         if not path.is_file() or _file_size(path) == 0:
             raise BackupError("The Bookward identity registry is not available.")
@@ -615,8 +631,23 @@ def dismiss_auth_recovery_hold(*, confirm: bool = False) -> dict:
             raise BackupError("The Bookward identity registry is not available.") from exc
         try:
             con.execute("BEGIN IMMEDIATE")
-            con.execute("DELETE FROM auth_meta WHERE key=?", (AUTH_BACKUP_HOLD_KEY,))
+            has_meta = (
+                con.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='auth_meta'"
+                ).fetchone()
+                is not None
+            )
+            if not has_meta:
+                raise BackupError("The Bookward identity registry is not available.")
+            cursor = con.execute(
+                "DELETE FROM auth_meta WHERE key=?", (AUTH_BACKUP_HOLD_KEY,)
+            )
+            released = cursor.rowcount > 0
             con.commit()
+        except BackupError:
+            if con.in_transaction:
+                con.rollback()
+            raise
         except (sqlite3.Error, OSError) as exc:
             if con.in_transaction:
                 con.rollback()
@@ -627,7 +658,7 @@ def dismiss_auth_recovery_hold(*, confirm: bool = False) -> dict:
             raise
         finally:
             con.close()
-    return identity_backup_status()
+    return {**identity_backup_status(), "released": released}
 
 
 def _file_size(path: Path) -> int:
@@ -2088,6 +2119,10 @@ def create_backup(
                 if _has_restore_journal():
                     raise BackupError(
                         "Backup cannot run while an interrupted restore is awaiting recovery."
+                    )
+                if not live_path.is_file():
+                    raise BackupError(
+                        "The Bookward database is not available for backup."
                     )
                 hold_was_active = recovery_hold_active()
                 if hold_was_active and not confirmed_hold:
