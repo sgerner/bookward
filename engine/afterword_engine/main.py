@@ -1750,9 +1750,13 @@ app.add_middleware(
     # API.
     allow_origins=[settings.cors_origin],
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allow_headers=["accept", "content-type", "authorization", "x-api-key", "idempotency-key", "x-bookward-service", "x-bookward-session", "x-oidc-state"],
+    allow_headers=["accept", "content-type", "authorization", "x-api-key", "idempotency-key", "x-bookward-service", "x-bookward-session", "x-bookward-profile", "x-oidc-state"],
     allow_credentials=False,
 )
+
+
+STALE_PROFILE_DETAIL = "This page belongs to a different profile. Reload before continuing."
+FORCED_CREDENTIAL_CHANGE_DETAIL = "Update your temporary sign-in credential before continuing."
 
 
 _API_TOKEN_DERIVATION_LIMITERS: weakref.WeakKeyDictionary[
@@ -1919,6 +1923,21 @@ async def authenticate_engine_request(request: Request, call_next):
             )
         return JSONResponse({"detail": "Authentication required"}, status_code=401)
     request.state.account = account
+    expected_profile = request.headers.get("x-bookward-profile")
+    if expected_profile is not None and (
+        not expected_profile or expected_profile != account["profile_id"]
+    ):
+        return JSONResponse(
+            {"detail": STALE_PROFILE_DETAIL, "code": "profile_mismatch"},
+            status_code=409,
+            headers={"cache-control": "private, no-store"},
+        )
+    if account.get("must_change_password") and not path.startswith("/auth/"):
+        return JSONResponse(
+            {"detail": FORCED_CREDENTIAL_CHANGE_DETAIL, "code": "must_change_password"},
+            status_code=403,
+            headers={"cache-control": "private, no-store"},
+        )
     is_restore_route = (
         request.method == "POST" and _RESTORE_ROUTE_RE.fullmatch(path) is not None
     )
@@ -1943,7 +1962,7 @@ async def authenticate_engine_request(request: Request, call_next):
                     account["profile_id"],
                 )
                 return JSONResponse(
-                    {"detail": RESTORE_FENCE_DETAIL},
+                    {"detail": RESTORE_FENCE_DETAIL, "code": "restore_fence"},
                     status_code=503,
                     headers={"cache-control": "private, no-store"},
                 )
@@ -2019,7 +2038,7 @@ async def initial_admin_setup(payload: InitialAdminIn, request: Request):
 
 
 @app.get("/auth/me")
-def auth_me(request: Request):
+async def auth_me(request: Request):
     account = _principal(request)
     return {
         key: account[key]

@@ -7,6 +7,7 @@ from pathlib import Path
 import socket
 import threading
 import time
+import uuid
 import xml.etree.ElementTree as ET
 
 from fastapi.testclient import TestClient
@@ -918,6 +919,7 @@ def test_opml_export_and_v1_profile_isolation(database, monkeypatch: pytest.Monk
     second_account = profiles.create_account(
         "reader-two", "second-reader-strong-password", role="user"
     )
+    profiles.update_password(second_account["id"], f"cred-{uuid.uuid4().hex}")
     second_profile_id = second_account["profile_id"]
     with profile_scope(second_profile_id):
         initialize()
