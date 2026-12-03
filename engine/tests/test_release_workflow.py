@@ -951,14 +951,14 @@ def test_dependabot_isolates_uv_docker_updates_without_registry_prefix_and_prese
                 if ignore_item.get("dependency-name") == "astral-sh/uv":
                     ignore_item["dependency-name"] = "ghcr.io/astral-sh/uv"
     prefixed_errors = _validate_docker_dependabot_config(registry_prefixed)
-    assert any(
-        "docker.groups.containers.exclude-patterns" in err and "ghcr.io/" in err
-        for err in prefixed_errors
-    )
-    assert any(
-        "docker.ignore dependency-name 'ghcr.io/astral-sh/uv'" in err
-        for err in prefixed_errors
-    )
+    assert (
+        "docker.groups.containers.exclude-patterns entry 'ghcr.io/astral-sh/uv' "
+        "must omit registry host prefixes such as 'ghcr.io/'"
+    ) in prefixed_errors
+    assert (
+        "docker.ignore dependency-name 'ghcr.io/astral-sh/uv' "
+        "must omit registry host prefixes such as 'ghcr.io/'"
+    ) in prefixed_errors
 
     # Reject missing semver update-types or missing containers exclusion on astral-sh/uv.
     unisolated = yaml.safe_load(DEPENDABOT_CONFIG_PATH.read_text(encoding="utf-8"))
