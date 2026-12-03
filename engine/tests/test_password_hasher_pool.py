@@ -114,6 +114,7 @@ def test_password_routes_are_async_and_enforce_bounded_argon2_pool_and_503_retry
     reader_input = _synthetic_input("reader")
     next_input = _synthetic_input("next")
     reader = profiles.create_account("pool-reader", reader_input)
+    profiles.update_password(reader["id"], reader_input)
     with profile_scope(reader["profile_id"]):
         initialize(seed_demo=False)
     reader_session, _ = profiles.create_session(reader["id"])

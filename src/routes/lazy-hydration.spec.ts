@@ -372,10 +372,57 @@ describe("+page.svelte lazy slice hydration, cancellation, badge deltas, and sco
                 ),
               );
             }
-            if (parsed.pathname === "/api/reading-history") {
+            if (parsed.pathname === "/api/reading-history" && (init?.method ?? "GET").toUpperCase() === "GET") {
               return Promise.resolve(
                 new Response(
-                  JSON.stringify({ items: serverState.historyRows }),
+                  JSON.stringify({
+                    items: serverState.historyRows.map((row) => ({
+                      source: "manual",
+                      created_at: "2026-02-01T00:00:00Z",
+                      rank_score: null,
+                      algorithm_score: 90,
+                      algorithm_explanation: ["Matched reader taste"],
+                      metadata_confidence: 0.9,
+                      ...row,
+                    })),
+                  }),
+                  { status: 200, headers: { "content-type": "application/json" } },
+                ),
+              );
+            }
+            const deletePrefix = "/api/reading-history/";
+            if (
+              parsed.pathname.startsWith(deletePrefix) &&
+              (init?.method ?? "GET").toUpperCase() === "DELETE"
+            ) {
+              const deletedId = Number(parsed.pathname.slice(deletePrefix.length));
+              const body = init?.body ? JSON.parse(String(init.body)) : {};
+              const removedRow = serverState.historyRows.find((r) => r.id === deletedId);
+              serverState.historyRows = serverState.historyRows.filter((r) => r.id !== deletedId);
+              const targetStatus = body.target_status === "shortlist" ? "saved" : "recommended";
+              const restoredId = 400 + deletedId;
+              const restoredBook = makeBook(
+                restoredId,
+                removedRow?.title ?? "Restored Read",
+                targetStatus,
+                94,
+              );
+              if (targetStatus === "saved") {
+                serverState.shortlistBooks = [restoredBook, ...serverState.shortlistBooks];
+              } else {
+                serverState.discoverBooks = [restoredBook, ...serverState.discoverBooks];
+              }
+              return Promise.resolve(
+                new Response(
+                  JSON.stringify({
+                    deleted_id: deletedId,
+                    id: deletedId,
+                    target_status: body.target_status ?? "discover",
+                    updated_candidate_ids: [restoredId],
+                    restored_candidates: [{ id: restoredId, status: targetStatus }],
+                    still_suppressed_by_other_read: false,
+                    job_id: "job-del-1",
+                  }),
                   { status: 200, headers: { "content-type": "application/json" } },
                 ),
               );
@@ -561,6 +608,23 @@ describe("+page.svelte lazy slice hydration, cancellation, badge deltas, and sco
               props.data = buildScopedData(view, nextProfileId);
               flushSync();
             },
+            prepareRemoveReadLazyScenario: () => {
+              fastPollMs = 0;
+              serverState.profileId = "profile-remove-lazy";
+              serverState.shortlistBooks = [
+                makeBook(201, "Saved Starlight", "saved", 93),
+                makeBook(202, "Imported Nebula", "imported", 89),
+              ];
+              serverState.historyRows = [
+                { id: 401, title: "Read Dune", author: "Frank Herbert", rating: 5, read_at: "2026-02-01" },
+                { id: 402, title: "Read Hyperion", author: "Dan Simmons", rating: 4, read_at: "2026-01-20" },
+              ];
+              window.history.replaceState({}, "", "http://bookward.test/?view=saved");
+              page.url = new URL("http://bookward.test/?view=saved");
+              page.shallow = null;
+              props.data = buildScopedData("saved", "profile-remove-lazy");
+              flushSync();
+            },
             configureJobPollingTest: (opts: {
               fastMs: number;
               jobId?: string;
@@ -599,6 +663,10 @@ describe("+page.svelte lazy slice hydration, cancellation, badge deltas, and sco
             ) => {
               jobPollBehavior = [...queue];
               if (jobId) nextRefreshJobId = jobId;
+            },
+            resetJobPollingTest: () => {
+              fastPollMs = 0;
+              jobPollBehavior = [];
             },
             getRefreshSourceSubmissions: () => refreshSourceSubmissions,
           };
@@ -1026,6 +1094,112 @@ describe("+page.svelte lazy slice hydration, cancellation, badge deltas, and sco
     expect(reloadResults.rehydratedDiscoverAfterReload).toBe(1);
   });
 
+  it("scopes workspace reloads, preserves ReadingHistoryPanel cache and focus, and re-hydrates Shortlist when removing an unhydrated read candidate", async () => {
+    const outcome = await session.evaluate<{
+      reloadGotos: Array<{ url: string; opts: Record<string, unknown> }>;
+      discoverFetchesDuringDelete: number;
+      historyListRefetchesDuringDelete: number;
+      focusedTriggerAfterDelete: string | null;
+      shortlistBadgeAfterDelete: string;
+      shortlistRehydratedFetches: number;
+      shortlistTitlesAfterNav: string[];
+    }>(`
+      (async () => {
+        const h = window.__harness;
+        h.prepareRemoveReadLazyScenario();
+        h.gotoLog.length = 0;
+
+        // Shallow-navigate from Shortlist (?view=saved) to History -> Read (?view=decisions&filter=read)
+        const historyBtn = Array.from(document.querySelectorAll("header nav button")).find((b) =>
+          b.textContent?.includes("History")
+        );
+        historyBtn.click();
+        h.flush();
+        const readChip = Array.from(document.querySelectorAll('section[aria-label="History filters"] button')).find(
+          (b) => b.textContent?.includes("Read")
+        );
+        readChip.click();
+        h.flush();
+
+        for (let i = 0; i < 30 && !document.querySelector('[data-remove-read-trigger="history-401"]'); i++) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+
+        const fetchIndexBeforeDelete = h.fetchLog.length;
+        h.gotoLog.length = 0;
+
+        const trigger401 = document.querySelector('[data-remove-read-trigger="history-401"]');
+        trigger401.focus();
+        trigger401.click();
+        h.flush();
+
+        for (let i = 0; i < 30 && !document.querySelector("dialog#remove-read-dialog[open]"); i++) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+
+        const dialog = document.querySelector("dialog#remove-read-dialog[open]");
+        dialog.querySelector('[data-remove-read-option="shortlist"]').click();
+        h.flush();
+        dialog.querySelector("[data-remove-read-submit]").click();
+
+        for (let i = 0; i < 30 && document.querySelector("dialog#remove-read-dialog[open]"); i++) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        await new Promise((r) => setTimeout(r, 30));
+        h.flush();
+
+        const fetchesDuringDelete = h.fetchLog.slice(fetchIndexBeforeDelete);
+        const discoverFetchesDuringDelete = fetchesDuringDelete.filter((f) =>
+          f.url.startsWith("/api/overview?view=discover")
+        ).length;
+        const historyListRefetchesDuringDelete = fetchesDuringDelete.filter(
+          (f) => f.url === "/api/reading-history"
+        ).length;
+        const reloadGotos = h.gotoLog.filter((g) => Boolean(g.opts?.refreshAll));
+        const focusedTriggerAfterDelete =
+          document.activeElement?.getAttribute("data-remove-read-trigger") ?? null;
+
+        const shortlistBtn = Array.from(document.querySelectorAll("header nav button")).find((b) =>
+          b.textContent?.includes("Shortlist")
+        );
+        const shortlistBadgeAfterDelete =
+          shortlistBtn?.querySelector(".badge")?.textContent?.trim() ?? "";
+
+        const fetchIndexBeforeShortlistNav = h.fetchLog.length;
+        shortlistBtn.click();
+        await new Promise((r) => setTimeout(r, 40));
+        h.flush();
+
+        const shortlistRehydratedFetches = h.fetchLog
+          .slice(fetchIndexBeforeShortlistNav)
+          .filter((f) => f.url === "/api/overview?view=saved").length;
+        const shortlistTitlesAfterNav = Array.from(
+          document.querySelectorAll("main article[data-book-card] h2")
+        ).map((el) => el.textContent?.trim() ?? "");
+
+        return {
+          reloadGotos,
+          discoverFetchesDuringDelete,
+          historyListRefetchesDuringDelete,
+          focusedTriggerAfterDelete,
+          shortlistBadgeAfterDelete,
+          shortlistRehydratedFetches,
+          shortlistTitlesAfterNav,
+        };
+      })()
+    `);
+
+    expect(outcome.discoverFetchesDuringDelete).toBe(0);
+    expect(outcome.historyListRefetchesDuringDelete).toBe(0);
+    expect(outcome.reloadGotos.map((g) => g.url)).toEqual([
+      "/?view=decisions&filter=read",
+    ]);
+    expect(outcome.focusedTriggerAfterDelete).toBe("history-402");
+    expect(outcome.shortlistBadgeAfterDelete).toBe("3");
+    expect(outcome.shortlistRehydratedFetches).toBe(1);
+    expect(outcome.shortlistTitlesAfterNav).toContain("Read Dune");
+  });
+
   it("stops polling after prolonged 5xx/network failures, clears pending indicators, and permits manual retry without poll storms", async () => {
     const outcome = await session.evaluate<{
       initialScanningRendered: boolean;
@@ -1211,6 +1385,7 @@ describe("+page.svelte lazy slice hydration, cancellation, badge deltas, and sco
         const extraJobPollsAfterCompletion =
           h.fetchLog.filter((f) => f.url === "/api/jobs/job-src-2").length -
           (countBeforeRecoveryRetry + retryJobPollsOnRecovery);
+        h.resetJobPollingTest();
 
         return {
           initialScanningRendered,

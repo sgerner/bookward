@@ -1,5 +1,10 @@
 import type { RequestHandler } from "./$types";
 import {
+  parseReadingHistoryDeleteTarget,
+  type ReadingHistoryDeleteTarget,
+  type RestoredCandidateSummary,
+} from "#lib/reading-history-delete.js";
+import {
   RATING_VALIDATION_MESSAGE,
   parseReadingHistoryId,
   parseStarRating,
@@ -21,8 +26,21 @@ type ReadingHistoryRatingResponse = {
   job_id: string | null;
 };
 
+type ReadingHistoryDeleteResponse = {
+  deleted_id: number;
+  id: number;
+  target_status: ReadingHistoryDeleteTarget;
+  updated_candidate_ids: number[];
+  restored_candidates: RestoredCandidateSummary[];
+  still_suppressed_by_other_read: boolean;
+  job_id: string | null;
+};
+
 const updateErrorMessage = (error: unknown) =>
   error instanceof Error ? error.message : "Reading history could not be saved.";
+
+const deleteErrorMessage = (error: unknown) =>
+  error instanceof Error ? error.message : "Read entry could not be removed.";
 
 export const PUT: RequestHandler = async ({ params, request }) => {
   const parsedId = parseReadingHistoryId(params.id);
@@ -81,5 +99,79 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     return Response.json({ item, job_id });
   } catch (error) {
     return Response.json({ message: updateErrorMessage(error) }, { status: engineStatus(error) });
+  }
+};
+
+export const DELETE: RequestHandler = async ({ params, request, url }) => {
+  const parsedId = parseReadingHistoryId(params.id);
+  if (!parsedId.ok) {
+    return Response.json({ message: parsedId.message }, { status: 400 });
+  }
+
+  const queryTargetRaw = url.searchParams.get("target_status");
+  let queryTarget: ReadingHistoryDeleteTarget | undefined;
+  if (queryTargetRaw !== null) {
+    const parsedQueryTarget = parseReadingHistoryDeleteTarget(queryTargetRaw);
+    if (!parsedQueryTarget.ok) {
+      return Response.json({ message: parsedQueryTarget.message }, { status: 400 });
+    }
+    queryTarget = parsedQueryTarget.value;
+  }
+
+  let bodyTarget: ReadingHistoryDeleteTarget | undefined;
+  let rawBodyText = "";
+  try {
+    rawBodyText = await request.text();
+  } catch {
+    return Response.json({ message: "Send a valid JSON request body." }, { status: 400 });
+  }
+  if (rawBodyText.trim().length > 0) {
+    let parsedBody: unknown;
+    try {
+      parsedBody = JSON.parse(rawBodyText);
+    } catch {
+      return Response.json({ message: "Send a valid JSON request body." }, { status: 400 });
+    }
+    if (!parsedBody || typeof parsedBody !== "object" || Array.isArray(parsedBody)) {
+      return Response.json({ message: "Send a valid JSON request body." }, { status: 400 });
+    }
+    const record = parsedBody as Record<string, unknown>;
+    if (Object.prototype.hasOwnProperty.call(record, "target_status")) {
+      const parsedBodyTarget = parseReadingHistoryDeleteTarget(record.target_status);
+      if (!parsedBodyTarget.ok) {
+        return Response.json({ message: parsedBodyTarget.message }, { status: 400 });
+      }
+      bodyTarget = parsedBodyTarget.value;
+    }
+  }
+
+  if (queryTarget !== undefined && bodyTarget !== undefined && queryTarget !== bodyTarget) {
+    return Response.json(
+      { message: "Conflicting target_status values in query and request body." },
+      { status: 400 },
+    );
+  }
+
+  const targetStatus: ReadingHistoryDeleteTarget = queryTarget ?? bodyTarget ?? "discover";
+
+  try {
+    const deleted = await engine<ReadingHistoryDeleteResponse>(
+      `/api/reading-history/${parsedId.value}`,
+      {
+        method: "DELETE",
+        body: JSON.stringify({ target_status: targetStatus }),
+      },
+    );
+    return Response.json({
+      deleted_id: deleted.deleted_id,
+      id: deleted.id,
+      target_status: deleted.target_status,
+      updated_candidate_ids: deleted.updated_candidate_ids ?? [],
+      restored_candidates: deleted.restored_candidates ?? [],
+      still_suppressed_by_other_read: Boolean(deleted.still_suppressed_by_other_read),
+      job_id: deleted.job_id ?? null,
+    });
+  } catch (error) {
+    return Response.json({ message: deleteErrorMessage(error) }, { status: engineStatus(error) });
   }
 };

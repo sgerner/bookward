@@ -79,7 +79,16 @@ from .shelf_evidence_index import (
 LOGGER = logging.getLogger(__name__)
 
 POLICY = "rating-neighborhood"
-POLICY_VERSION = "rating-kernel-recency-era-confidence-interaction-installation-slate-v2"
+POLICY_VERSION = "rating-kernel-recency-era-confidence-interaction-installation-slate-v3"
+_LEGACY_DECISION_POLICY_VERSIONS = frozenset(
+    {
+        "",
+        "v1",
+        "v2",
+        "rating-kernel-recency-interaction-installation-slate-v1",
+        "rating-kernel-recency-era-confidence-interaction-installation-slate-v2",
+    }
+)
 EVIDENCE_SCHEMA_VERSION = 2
 
 # Request-time caps keep evidence work predictable. Current recommendation
@@ -91,7 +100,7 @@ MAX_PROFILE_ITEMS = 5_000
 MAX_VECTOR_COUNT = 6_000
 MAX_VECTOR_BYTES = 32 * 1024 * 1024
 MAX_EVIDENCE_JSON_BYTES = 8 * 1024 * 1024
-MAX_STORED_EVIDENCE_BYTES = 512 * 1024 * 1024
+MAX_STORED_EVIDENCE_BYTES = 2 * 1024 * 1024 * 1024
 EVIDENCE_HIGH_WATERMARK_RATIO = 0.80
 EVIDENCE_LOW_WATERMARK_RATIO = 0.65
 EVIDENCE_ROTATION_ENABLED_KEY = "evidence_rotation_enabled"
@@ -101,7 +110,7 @@ MAX_ARCHIVED_EVENTS_PER_RUN = 2_000
 MAX_ARCHIVED_OUTCOMES_PER_RUN = 2_000
 
 POOL_FIELDS = (
-    "id", "title", "author", "description", "genres", "score", "explanation",
+    "id", "title", "author", "additional_authors", "description", "genres", "score", "explanation",
     "status", "source_id", "source_name", "source_weight", "catalog_confidence",
     "quality_score", "quality_status", "quality_work_id", "quality_provider", "quality_provider_id",
     "quality_isbn13", "quality_isbn10", "score_batch_id", "metadata_confidence", "release_date",
@@ -117,7 +126,7 @@ _STAGE_DELTA_MUTABLE_FIELDS = (
 _STAGE_DELTA_KEY_SET = frozenset(STAGE_DELTA_FIELDS)
 PROFILE_FIELDS = (
     "id", "candidate_id", "event_type", "value", "occurred_at", "title",
-    "author", "genres", "description", "release_date", "date_kind",
+    "author", "additional_authors", "genres", "description", "release_date", "date_kind",
     "first_publication_year", "publication_work_id",
 )
 REQUEST_FIELDS = (
@@ -671,7 +680,7 @@ def _read_bool_setting_fail_closed(
 
 
 def is_evidence_rotation_enabled(connection=None) -> bool:
-    """Return whether 512 MiB replay-evidence watermark rotation is enabled."""
+    """Return whether 2 GiB replay-evidence watermark rotation is enabled."""
 
     return _read_bool_setting_fail_closed(
         EVIDENCE_ROTATION_ENABLED_KEY,
@@ -2140,6 +2149,27 @@ def replay_decision_evidence(record_or_decision: Mapping[str, Any]) -> dict[str,
         else None
     )
 
+    policy = decision.get("policy") or {}
+    policy_version = (
+        str(policy.get("version") or "").strip()
+        if isinstance(policy, Mapping)
+        else ""
+    )
+    use_legacy_policy = (
+        policy_version != POLICY_VERSION
+        and (
+            policy_version in _LEGACY_DECISION_POLICY_VERSIONS
+            or policy_version.endswith(("-v1", "-v2"))
+        )
+    )
+    slate_policy = policy.get("discovery_slate") if isinstance(policy, Mapping) else {}
+    slate_policy = slate_policy if isinstance(slate_policy, Mapping) else {}
+    slate_policy_version = str(slate_policy.get("policy_version") or "").strip()
+    use_legacy_slate = (
+        slate_policy_version == "discovery-slate-v1"
+        or (not slate_policy_version and use_legacy_policy)
+    )
+
     pools = decision.get("pools") or {}
     base_pool = [dict(item) for item in pools.get("base") or []]
     replayed_personalized, personalization_diag = personalize_recommendations(
@@ -2148,6 +2178,7 @@ def replay_decision_evidence(record_or_decision: Mapping[str, Any]) -> dict[str,
         now=ranking_at,
         interaction_vectors=interaction_vectors,
         candidate_vectors=vector_map,
+        legacy_author_keys=use_legacy_policy,
     )
 
     stage_inputs = decision.get("stage_inputs") if schema_version >= 2 else {}
@@ -2182,9 +2213,6 @@ def replay_decision_evidence(record_or_decision: Mapping[str, Any]) -> dict[str,
                 ),
             )
 
-    policy = decision.get("policy") or {}
-    slate_policy = policy.get("discovery_slate") if isinstance(policy, Mapping) else {}
-    slate_policy = slate_policy if isinstance(slate_policy, Mapping) else {}
     recommended = [
         item for item in replayed_personalized if item.get("status") == "recommended"
     ]
@@ -2222,12 +2250,16 @@ def replay_decision_evidence(record_or_decision: Mapping[str, Any]) -> dict[str,
             max_score_sacrifice=float(
                 slate_policy.get("max_score_sacrifice", MAX_SCORE_SACRIFICE)
             ),
+            legacy_author_keys=use_legacy_slate,
         )
         replayed_final = diversified + [
             item for item in replayed_personalized if item.get("status") != "recommended"
         ]
     else:
-        slate_diag = empty_slate_diagnostics("no_recommended_candidates")
+        slate_diag = empty_slate_diagnostics(
+            "no_recommended_candidates",
+            policy_version="discovery-slate-v1" if use_legacy_slate else "discovery-slate-v2",
+        )
         replayed_final = list(replayed_personalized)
 
     req_status = request_context.get("status")

@@ -56,13 +56,24 @@
     shouldShowDigestTestButton,
     visibleDigestDeliveries,
   } from "#lib/digest-ui.js";
+  import {
+    applyLlmRerankFormOverrides,
+    llmCardStatus,
+    resetLlmRerankOverrides,
+    selectLlmCatalogProvider,
+  } from "#lib/llm-rerank-ui.js";
   import { formatLlmCatalogStatus } from "#lib/live-status.js";
   import type { DecisionFilter, View } from "#lib/page-state.js";
-  import { applyRatingOverrides } from "#lib/reading-history-ratings.js";
+  import RemoveReadModal from "./RemoveReadModal.svelte";
   import {
+    deriveRecentReads,
+    type DateOverridePatch,
+  } from "#lib/reading-history-dates.js";
+  import {
+    getOrCreateReadingHistoryCacheEntry,
+    getSharedDateSession,
     getSharedRatingSession,
-    markCachedReadingHistoryRating,
-    markCachedReadingHistoryScoreRefreshNeeded,
+    subscribeCachedReadingHistoryItems,
   } from "./shared-rating-session.js";
   import type {
     MediaType,
@@ -70,6 +81,8 @@
     PageHistoryItem,
     PageProfile,
     ReaderPageData,
+    RemoveReadBookItem,
+    ReadingHistoryItem,
     SetPendingFn,
   } from "./types.js";
 
@@ -107,6 +120,7 @@
     announceActionSuccess,
     announceActionError,
     onHistoryItemRated,
+    onRequestRemoveRead,
     onCatalogAuditCompleted,
     restoreFenced = false,
     restoreFenceDetail = "",
@@ -140,6 +154,13 @@
     announceActionSuccess: (message: string) => void;
     announceActionError: (message: string) => void;
     onHistoryItemRated?: (id: number, rating: number | null) => void;
+    onRequestRemoveRead?: (request: {
+      item: RemoveReadBookItem;
+      surface: "recent";
+      listIds: number[];
+      opener: HTMLElement;
+      modalComponent: typeof RemoveReadModal;
+    }) => void;
     onCatalogAuditCompleted: () => Promise<void> | void;
     restoreFenced?: boolean;
     restoreFenceDetail?: string;
@@ -157,9 +178,18 @@
   );
   let pendingRatingIds = $state(ratingSession.getPendingIds());
 
+  const dateSession = untrack(() => getSharedDateSession(sessionKey));
+  let historyDateOverrides = $state<Record<number, DateOverridePatch>>(
+    dateSession.getOverrides(),
+  );
+  let cachedReadingHistoryItems = $state<ReadingHistoryItem[]>(
+    untrack(() => getOrCreateReadingHistoryCacheEntry(readingHistoryCacheKey).items),
+  );
+
   $effect(() => {
     ratingSession.setHandlers({
       getProfileHeaders: () => profileHeaders,
+      getCacheKey: () => readingHistoryCacheKey,
       announceSuccess: announceActionSuccess,
       announceError: announceActionError,
       onItemRated: onHistoryItemRated,
@@ -168,7 +198,14 @@
 
   $effect(() => {
     ratingSession.reconcileHistoryIfChanged(history);
+    dateSession.reconcileHistoryIfChanged(history);
   });
+
+  $effect(() =>
+    subscribeCachedReadingHistoryItems(readingHistoryCacheKey, (items) => {
+      cachedReadingHistoryItems = items;
+    }),
+  );
 
   const unsubscribeState = ratingSession.subscribeState(
     ({ overrides, pendingIds }) => {
@@ -176,24 +213,25 @@
       pendingRatingIds = pendingIds;
     },
   );
-  const unsubscribeItem = ratingSession.subscribeItemRating((id, rating) => {
-    markCachedReadingHistoryRating(readingHistoryCacheKey, id, rating);
-  });
-  const unsubscribeScoreRefresh = ratingSession.subscribeScoreRefresh(() => {
-    markCachedReadingHistoryScoreRefreshNeeded(readingHistoryCacheKey);
+  const unsubscribeDateState = dateSession.subscribeState(({ overrides }) => {
+    historyDateOverrides = overrides;
   });
 
   onDestroy(() => {
     unsubscribeState();
-    unsubscribeItem();
-    unsubscribeScoreRefresh();
+    unsubscribeDateState();
     initialCatalogQualityAbortController?.abort();
     digestPreviewAbortController?.abort();
     catalogQualityPoller.stop();
   });
 
   const recentReads = $derived(
-    applyRatingOverrides(history, historyRatingOverrides),
+    deriveRecentReads(
+      history,
+      cachedReadingHistoryItems,
+      historyDateOverrides,
+      historyRatingOverrides,
+    ),
   );
 
   let embeddingBackendOverride = $state<string | null>(null);
@@ -244,16 +282,29 @@
   const llmRerank = $derived(
     profile.llm_rerank ?? {
       enabled: false,
+      mode: "",
       provider: "",
       api_url: "https://api.openai.com/v1/chat/completions",
       model: "gpt-4o-mini",
       api_key_set: false,
+      last_status: "",
+      last_error: "",
+      last_attempt_at: "",
+      last_success_at: "",
+      cooldown_until: "",
     },
   );
   const llmEnabled = $derived(llmEnabledOverride ?? llmRerank.enabled);
   const llmProvider = $derived(llmProviderOverride ?? llmRerank.provider);
   const llmApiUrl = $derived(llmApiUrlOverride ?? llmRerank.api_url);
   const llmModel = $derived(llmModelOverride ?? llmRerank.model);
+  const llmStatus = $derived(
+    llmCardStatus({
+      enabled: llmEnabled,
+      last_status: llmRerank.last_status,
+      last_error: llmRerank.last_error,
+    }),
+  );
 
   const filteredLlmProviders = $derived.by(() => {
     const q = llmProviderSearch.trim().toLowerCase();
@@ -321,17 +372,16 @@
   }
 
   function handleLlmProviderChange(providerId: string) {
-    llmProviderOverride = providerId;
+    const selection = selectLlmCatalogProvider(providerId, llmCatalogProviders);
+    llmProviderOverride = selection.provider;
     llmModelSearch = "";
     llmActiveFilter = "none";
     llmCatalogImmediate = true;
-    const match = llmCatalogProviders.find((p) => p.id === providerId);
-    if (!match) return;
-    if (match.api) {
-      llmApiUrlOverride = match.api;
+    if (selection.apiUrl !== null) {
+      llmApiUrlOverride = selection.apiUrl;
     }
-    if (match.models.length > 0) {
-      llmModelOverride = match.models[0].id;
+    if (selection.model !== null) {
+      llmModelOverride = selection.model;
     }
   }
 
@@ -691,14 +741,22 @@
     };
   }
 
-  function optimisticLlmRerank() {
+  function optimisticLlmRerank(formData: FormData) {
+    const next = applyLlmRerankFormOverrides(formData);
+    llmEnabledOverride = next.enabled;
+    llmProviderOverride = next.provider;
+    llmApiUrlOverride = next.apiUrl;
+    llmModelOverride = next.model;
+    const clear = () => {
+      const reset = resetLlmRerankOverrides();
+      llmEnabledOverride = reset.enabled;
+      llmProviderOverride = reset.provider;
+      llmApiUrlOverride = reset.apiUrl;
+      llmModelOverride = reset.model;
+    };
     return {
-      commit: () => {
-        llmEnabledOverride = null;
-        llmProviderOverride = null;
-        llmApiUrlOverride = null;
-        llmModelOverride = null;
-      },
+      commit: clear,
+      rollback: clear,
     };
   }
 
@@ -829,7 +887,7 @@
     usedBytes: number | undefined,
     quotaBytes: number | undefined,
   ) {
-    const quota = Math.max(1, Number(quotaBytes ?? 512 * 1024 * 1024));
+    const quota = Math.max(1, Number(quotaBytes ?? 2 * 1024 * 1024 * 1024));
     const used = Math.max(0, Number(usedBytes ?? 0));
     return Math.min(100, Math.round((used / quota) * 100));
   }
@@ -873,13 +931,25 @@
           {#if restoreFenced}
             <span class="badge preset-tonal-warning">Recovery mode</span>
           {/if}
-          <span class={`badge ${backupStatus.enabled ? "preset-tonal-success" : "preset-tonal-surface"}`}>
-            {backupStatus.enabled ? `Every ${backupStatus.interval_hours} hours` : "Scheduled backups off"}
-          </span>
+          {#if backupStatus.recovery_hold}
+            <span class="badge preset-tonal-warning">Recovery hold · backups paused</span>
+          {:else}
+            <span class={`badge ${backupStatus.enabled ? "preset-tonal-success" : "preset-tonal-surface"}`}>
+              {backupStatus.enabled ? `Every ${backupStatus.interval_hours} hours` : "Scheduled backups off"}
+            </span>
+          {/if}
         </div>
         <p class="mt-1 text-sm leading-6 text-surface-700-300">
           Last successful backup: <strong class="font-medium text-surface-950-50">{formatBackupTime(backupStatus.last_success_at)}</strong>.
-          {#if backupStatus.enabled} Bookward keeps the latest {backupStatus.retention_count} snapshots in its private backup volume.{/if}
+          {#if backupStatus.recovery_hold}
+            {#if backupStatus.recovery_hold_at}
+              Scheduled snapshots and retention pruning are paused until an operator releases the recovery hold via the recovery CLI.
+            {:else}
+              Scheduled snapshots and retention pruning are paused because recovery-hold status could not be read from the current database.
+            {/if}
+          {:else if backupStatus.enabled}
+            Bookward keeps the latest {backupStatus.retention_count} snapshots in its private backup volume.
+          {/if}
         </p>
       </div>
     </div>
@@ -890,6 +960,27 @@
         <div class="min-w-0 flex-1">
           <p class="font-semibold">Database recovery mode</p>
           <p class="mt-1 leading-6">{restoreFenceDetail}</p>
+        </div>
+      </div>
+    {/if}
+
+    {#if backupStatus.recovery_hold}
+      <div class="mb-4 border-l-2 border-warning-500 preset-tonal-warning p-4 text-sm leading-6" role="alert">
+        <div class="flex items-start gap-2.5">
+          <TriangleAlert size={18} class="mt-0.5 shrink-0" />
+          <div class="min-w-0 flex-1">
+            {#if backupStatus.recovery_hold_at}
+              <p class="font-semibold text-surface-950-50">Recovery hold active — scheduled backups are paused</p>
+              <p class="mt-1 text-surface-800-200">
+                Automatic snapshots and retention pruning remain paused—even after restoring a backup or creating a manual snapshot—so {backupStatus.backups.length === 1 ? "the surviving recovery snapshot stays" : `all ${backupStatus.backups.length} recovery snapshots stay`} intact until a host operator releases the hold with <code class="break-words wrap-anywhere">afterword_engine.auth_admin release-hold</code>.
+              </p>
+            {:else}
+              <p class="font-semibold text-surface-950-50">Scheduled backups paused — recovery hold status could not be read</p>
+              <p class="mt-1 text-surface-800-200">
+                Bookward could not read recovery-hold status from the current profile database, so automatic snapshots and retention pruning are paused to protect existing backups until database access recovers.
+              </p>
+            {/if}
+          </div>
         </div>
       </div>
     {/if}
@@ -945,7 +1036,7 @@
             </span>
           </div>
           <p class="mt-1 text-sm font-medium text-surface-950-50">
-            {formatStorageSize(backupStatus.evidence_used_bytes)} <span class="font-normal text-surface-600-400">of {formatStorageSize(backupStatus.evidence_quota_bytes ?? 512 * 1024 * 1024)}</span>
+            {formatStorageSize(backupStatus.evidence_used_bytes)} <span class="font-normal text-surface-600-400">of {formatStorageSize(backupStatus.evidence_quota_bytes ?? 2 * 1024 * 1024 * 1024)}</span>
           </p>
           <div
             class="mt-2 h-2 w-full overflow-hidden bg-surface-200-800"
@@ -1011,6 +1102,12 @@
       <div class="min-w-0">
         <form method="POST" action="?/createBackup" use:enhance={setPending("create-backup")}>
           <ProfileField profileId={data.user?.profile_id} />
+          {#if backupStatus.recovery_hold}
+            <label class="mb-3 flex min-h-10 cursor-pointer items-center gap-3 text-xs leading-5 text-surface-800-200">
+              <input class="checkbox size-6 shrink-0" type="checkbox" name="confirmRecoveryHold" value="CONFIRM" required />
+              <span>Snapshot this current database while keeping the recovery hold active (all recovery snapshots stay retained until an operator releases the hold via the recovery CLI).</span>
+            </label>
+          {/if}
           <button class="btn btn-reflow min-h-11 w-full preset-filled-secondary-500" type="submit" disabled={restoreFenced} aria-disabled={isPending("create-backup")} aria-busy={isPending("create-backup")}>
             {#if isPending("create-backup")}<RefreshCw size={16} class="animate-spin" />{:else}<Check size={16} />{/if} Create backup now
           </button>
@@ -1031,7 +1128,7 @@
 
       <div class="min-w-0 border border-surface-300-700/50 p-4">
         <h3 class="font-semibold text-surface-950-50">Restore a backup</h3>
-        <p class="mt-1 text-sm leading-6 text-surface-700-300">{restoreFenced ? "Choose a valid snapshot below to replace the interrupted database and restore full library access." : "Restoring replaces the current database. Bookward first creates a safety backup of the current state."}</p>
+        <p class="mt-1 text-sm leading-6 text-surface-700-300">{restoreFenced ? "Choose a valid snapshot below to replace the interrupted database and restore full library access." : `Restoring replaces the current database. Bookward first creates a safety backup of the current state${backupStatus.recovery_hold ? ", and keeps the recovery hold active until an operator releases it via the recovery CLI" : ""}.`}</p>
         {#if backupStatus.backups.length}
           <form class="mt-4 space-y-3" method="POST" action="?/restoreBackup" use:enhance={setPending("restore-backup")}>
             <ProfileField profileId={data.user?.profile_id} />
@@ -1699,8 +1796,10 @@
         </h2>
       </div>
       <span
-        class={`badge shrink-0 ${llmEnabled ? "preset-tonal-success" : "preset-tonal-surface"}`}
-        >{llmEnabled ? "Enabled" : "Disabled"}</span
+        class={`badge shrink-0 ${llmStatus.badgeClass}`}
+        >{#if llmStatus.degraded}<TriangleAlert
+            size={13}
+          /> {/if}{llmStatus.label}</span
       >
     </div>
     <p class="text-sm leading-6 text-surface-700-300">
@@ -1714,6 +1813,19 @@
       >
       or enter an endpoint directly.
     </p>
+    {#if llmRerank.last_success_at && !llmStatus.degraded}
+      <p class="mt-2 break-words text-xs text-surface-600-400">
+        Last verified (UTC): {llmRerank.last_success_at}
+      </p>
+    {/if}
+    {#if llmRerank.last_status === "failed" || llmRerank.last_error}
+      <p
+        class="mt-3 break-words border-l-2 border-error-500 preset-tonal-error p-3 text-sm leading-6"
+        role="alert"
+      >
+        LLM reranking failed{#if llmRerank.last_attempt_at} on <time datetime={llmRerank.last_attempt_at}>{llmRerank.last_attempt_at}</time> UTC{/if}: {llmRerank.last_error || "Check the endpoint URL, model, and API key."}{#if llmRerank.cooldown_until} Serving base rankings until <time datetime={llmRerank.cooldown_until}>{llmRerank.cooldown_until}</time> UTC.{/if}
+      </p>
+    {/if}
     <div class="mt-4 min-w-0 space-y-3 border border-surface-300-700/50 p-3">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <span class="text-xs font-semibold uppercase tracking-wide text-surface-600-400"
@@ -1862,7 +1974,10 @@
           name="apiKey"
           type="password"
           placeholder={llmRerank.api_key_set
-            ? "Already configured · leave blank to keep"
+            ? llmApiUrl.trim() !== llmRerank.api_url.trim() ||
+              llmProvider.trim() !== llmRerank.provider.trim()
+              ? "Enter new API key for updated endpoint"
+              : "Already configured · leave blank to keep"
             : "sk-…"}
         /></label
       >
@@ -1873,16 +1988,29 @@
           Clear saved LLM API key</label
         >
       {/if}
-      <button
-        class="btn btn-reflow min-h-11 w-full preset-filled-primary-500"
-        type="submit"
-        aria-disabled={isPending("llm-rerank")}
-        aria-busy={isPending("llm-rerank")}
-        >{#if isPending("llm-rerank")}<RefreshCw
-            size={16}
-            class="animate-spin"
-          />{:else}<Check size={16} />{/if} Save LLM reranker</button
-      >
+      <div class="grid gap-2 sm:grid-cols-2">
+        <button
+          class="btn btn-reflow min-h-11 w-full preset-tonal-secondary"
+          type="submit"
+          formaction="?/testLlmRerank"
+          aria-disabled={isPending("llm-rerank") || isPending("llm-rerank-test")}
+          aria-busy={isPending("llm-rerank-test")}
+          >{#if isPending("llm-rerank-test")}<RefreshCw
+              size={16}
+              class="animate-spin"
+            />{:else}<Send size={16} />{/if} Test connection</button
+        >
+        <button
+          class="btn btn-reflow min-h-11 w-full preset-filled-primary-500"
+          type="submit"
+          aria-disabled={isPending("llm-rerank") || isPending("llm-rerank-test")}
+          aria-busy={isPending("llm-rerank")}
+          >{#if isPending("llm-rerank")}<RefreshCw
+              size={16}
+              class="animate-spin"
+            />{:else}<Check size={16} />{/if} Save LLM reranker</button
+        >
+      </div>
     </form>
   </section>
   <section
@@ -2241,6 +2369,7 @@
     {/if}
   </section>
   <section
+    aria-label="Recent reads"
     in:fly={{
       y: 12,
       duration: motionDuration(300),
@@ -2300,7 +2429,7 @@
                 rating={item.rating}
                 class="shrink-0 text-xs font-semibold text-primary-600-400"
               />{/if}
-            <div class="min-w-0 basis-full">
+            <div class="flex min-w-0 basis-full flex-wrap items-center justify-between gap-2">
               <StarRating
                 value={item.rating}
                 label={`Rating for ${item.title}`}
@@ -2309,6 +2438,29 @@
                 onchange={(nextRating, trigger, clearedViaButton) =>
                   void ratingSession.controller.update(item, nextRating, "recent", trigger, clearedViaButton)}
               />
+              {#if onRequestRemoveRead}
+                <button
+                  type="button"
+                  data-remove-read-trigger={`recent-${item.id}`}
+                  class="btn btn-xs btn-reflow min-h-9 preset-tonal-error"
+                  aria-label={`Remove from read: ${item.title} by ${item.author}`}
+                  onclick={(event) =>
+                    onRequestRemoveRead({
+                      item: {
+                        id: item.id,
+                        title: item.title,
+                        author: item.author,
+                        source: "source" in item && typeof item.source === "string" ? item.source : undefined,
+                      },
+                      surface: "recent",
+                      listIds: recentReads.map((entry) => entry.id),
+                      opener: event.currentTarget,
+                      modalComponent: RemoveReadModal,
+                    })}
+                >
+                  <Trash size={13} /> Remove from read
+                </button>
+              {/if}
             </div>
           </div>{/each}
       </div>{:else}<p
