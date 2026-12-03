@@ -5,6 +5,7 @@
 	import PopoverDialog from './PopoverDialog.svelte';
 	import RadioGroup from '#lib/components/RadioGroup.svelte';
 	import { motionDuration } from '#lib/motion.js';
+	import { subscribeStickyShell } from '#lib/sticky-shell.js';
 	import {
 		DEFAULT_MODE,
 		DEFAULT_THEME,
@@ -62,35 +63,26 @@
 			clearInlineBounds();
 			return;
 		}
-		const siteHeaderEl =
-			headerRowEl.closest('header') ??
-			document.querySelector<HTMLElement>('[data-sticky-shell] > header');
-		if (!siteHeaderEl) {
-			clearInlineBounds();
-			return;
-		}
 
-		const syncBounds = () => {
-			const headerPosition = getComputedStyle(siteHeaderEl).position;
-			if (headerPosition !== 'sticky' && headerPosition !== 'fixed') {
+		const cleanupSubscription = subscribeStickyShell(headerRowEl, (snapshot) => {
+			if (snapshot.demoted || snapshot.headerBottom <= 0) {
 				clearInlineBounds();
 				return;
 			}
-			const headerRect = siteHeaderEl.getBoundingClientRect();
-			const topOffset = Math.max(80, Math.ceil(Math.max(0, headerRect.bottom) + 12));
-			const availableHeight = Math.max(160, Math.floor(window.innerHeight - topOffset - 16));
+			const topOffset = Math.max(80, Math.ceil(snapshot.headerBottom + 12));
+			const bottomLimit = Math.min(snapshot.viewportHeight, snapshot.mobileNavTop);
+			const availableHeight = Math.max(
+				120,
+				Math.min(
+					Math.floor(snapshot.viewportHeight - topOffset - 8),
+					Math.floor(bottomLimit - topOffset - 16),
+				),
+			);
 			panelEl.style.top = `${topOffset}px`;
 			panelEl.style.maxHeight = `min(42rem, ${availableHeight}px)`;
-		};
-
-		syncBounds();
-		const observer =
-			typeof ResizeObserver !== 'undefined' ? new ResizeObserver(syncBounds) : null;
-		observer?.observe(siteHeaderEl);
-		window.addEventListener('resize', syncBounds);
+		});
 		return () => {
-			observer?.disconnect();
-			window.removeEventListener('resize', syncBounds);
+			cleanupSubscription();
 			clearInlineBounds();
 		};
 	});

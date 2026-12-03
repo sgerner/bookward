@@ -424,18 +424,29 @@ describe('WCAG 2.2 non-text and focus contrast across all 48 theme-mode pairs', 
 				vars,
 				mode,
 			);
+			const primaryTonalBg = resolveColorExpr('var(--color-primary-50-950)', vars, mode);
+			const primaryTonalFg = resolveColorExpr('var(--color-primary-950-50)', vars, mode);
 			const secondaryTonalBg = resolveColorExpr('var(--color-secondary-50-950)', vars, mode);
 			const secondaryTonalFg = resolveColorExpr('var(--color-secondary-950-50)', vars, mode);
+			const surfaceTonalFg = resolveColorExpr('var(--color-surface-950-50)', vars, mode);
 			const surfaceMutedFg = resolveColorExpr('var(--color-surface-700-300)', vars, mode);
+			const focusOuter = resolveColorExpr('var(--focus-ring-outer)', vars, mode);
 			const restingBorder = resolveColorExpr('var(--control-border)', vars, mode);
 			const activeBorder = resolveColorExpr('var(--control-border-strong)', vars, mode);
 
 			// WCAG 2.2 SC 1.4.11 / G209: resting 1px (`--control-border`) and active 2px
 			// (`--control-border-strong`) selector perimeters achieve >= 3:1 against surfaces,
-			// inactive tonal chips, 8%-10% card tints, and Past Decisions tonal cards.
+			// inactive/hovered tonal chips (`primary-50-950`, `secondary-50-950`), 8%-10% card tints,
+			// and Past Decisions tonal cards.
+			const tonalSurfaceMix = {
+				L: surfaceBg.L * 0.9 + oppositeSurfaceBg.L * 0.1,
+				a: surfaceBg.a * 0.9 + oppositeSurfaceBg.a * 0.1,
+				b: surfaceBg.b * 0.9 + oppositeSurfaceBg.b * 0.1,
+			};
 			const selectorBackgrounds = [
 				surfaceBg,
 				rootBg,
+				primaryTonalBg,
 				secondaryTonalBg,
 				resolveColorExpr(
 					'color-mix(in oklab, var(--color-primary-500) 8%, var(--color-surface-50-950))',
@@ -447,11 +458,7 @@ describe('WCAG 2.2 non-text and focus contrast across all 48 theme-mode pairs', 
 					vars,
 					mode,
 				),
-				{
-					L: surfaceBg.L * 0.9 + oppositeSurfaceBg.L * 0.1,
-					a: surfaceBg.a * 0.9 + oppositeSurfaceBg.a * 0.1,
-					b: surfaceBg.b * 0.9 + oppositeSurfaceBg.b * 0.1,
-				},
+				tonalSurfaceMix,
 				resolveColorExpr('var(--color-warning-50-950)', vars, mode),
 				resolveColorExpr('var(--color-error-50-950)', vars, mode),
 				resolveColorExpr('var(--color-success-50-950)', vars, mode),
@@ -460,15 +467,55 @@ describe('WCAG 2.2 non-text and focus contrast across all 48 theme-mode pairs', 
 				expect(contrastRatio(restingBorder, bg)).toBeGreaterThanOrEqual(3);
 				expect(contrastRatio(activeBorder, bg)).toBeGreaterThanOrEqual(3);
 			}
+			expect(contrastRatio(focusOuter, primaryTonalBg)).toBeGreaterThanOrEqual(3);
 
 			// Active primary/secondary fills achieve >= 3:1 against solid surfaceBg, and
-			// foreground labels/checkmarks/2px indicator bars achieve >= 4.5:1 (SC 1.4.3 & G207).
+			// foreground labels/checkmarks/counts/2px indicator bars achieve >= 4.5:1 (SC 1.4.3 & G207),
+			// including inactive (`preset-tonal-surface`) and hovered (`hover:preset-tonal-primary`,
+			// `hover:preset-tonal-secondary`) selector states from #360.
 			expect(contrastRatio(primary500, surfaceBg)).toBeGreaterThanOrEqual(3);
 			expect(contrastRatio(secondary500, surfaceBg)).toBeGreaterThanOrEqual(3);
 			expect(contrastRatio(secondaryContrast500, secondary500)).toBeGreaterThanOrEqual(4.5);
 			expect(contrastRatio(primaryContrast500, primary500)).toBeGreaterThanOrEqual(4.5);
+			expect(contrastRatio(primaryTonalFg, primaryTonalBg)).toBeGreaterThanOrEqual(4.5);
 			expect(contrastRatio(secondaryTonalFg, secondaryTonalBg)).toBeGreaterThanOrEqual(4.5);
+			expect(contrastRatio(surfaceTonalFg, surfaceBg)).toBeGreaterThanOrEqual(4.5);
 			expect(contrastRatio(surfaceMutedFg, surfaceBg)).toBeGreaterThanOrEqual(4.5);
+
+			// Calibrated role-scale pairs (`600-400`, `700-300`, `800-200`, `900-100`) resolved via
+			// Skeleton's `light-dark(var(--color-<role>-<light>), var(--color-<role>-<dark>))`
+			// achieve >= 4.5:1 normal-text contrast across solid and 10% tonal surfaces.
+			for (const role of [
+				'primary',
+				'secondary',
+				'tertiary',
+				'success',
+				'warning',
+				'error',
+				'surface',
+			] as const) {
+				for (const [lightShade, darkShade] of [
+					['600', '400'],
+					['700', '300'],
+					['800', '200'],
+					['900', '100'],
+				] as const) {
+					const fg = resolveColorExpr(
+						`light-dark(var(--color-${role}-${lightShade}), var(--color-${role}-${darkShade}))`,
+						vars,
+						mode,
+					);
+					const pairedVarFg = resolveColorExpr(
+						`var(--color-${role}-${lightShade}-${darkShade})`,
+						vars,
+						mode,
+					);
+					expect(pairedVarFg).toEqual(fg);
+					expect(contrastRatio(fg, surfaceBg)).toBeGreaterThanOrEqual(4.5);
+					expect(contrastRatio(fg, rootBg)).toBeGreaterThanOrEqual(4.5);
+					expect(contrastRatio(fg, tonalSurfaceMix)).toBeGreaterThanOrEqual(4.5);
+				}
+			}
 		},
 	);
 });

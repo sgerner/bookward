@@ -9,6 +9,7 @@
     BookOpen,
     Check,
     Clock,
+    Compass,
     Copy,
     Database,
     ExternalLink,
@@ -50,8 +51,10 @@
   import {
     canRunDigestNow,
     canTestDigestChannel,
+    hasSavedDigestChannelCredentials,
     hasUnsavedDigestChanges,
     shouldShowDigestTestButton,
+    visibleDigestDeliveries,
   } from "#lib/digest-ui.js";
   import { formatLlmCatalogStatus } from "#lib/live-status.js";
   import type {
@@ -89,6 +92,10 @@
     history,
     backupStatus = $bindable<BackupStatus | null>(null),
     catalogQuality = $bindable<CatalogQuality>(EMPTY_CATALOG_QUALITY),
+    hasLoadedCatalogQuality = $bindable<boolean>(false),
+    historyHydrated = true,
+    historyHydrationError = "",
+    onRetryHistoryHydration,
     activeView,
     sessionKey,
     readingHistoryCacheKey,
@@ -119,6 +126,10 @@
     history: PageHistoryItem[];
     backupStatus?: BackupStatus | null;
     catalogQuality?: CatalogQuality;
+    hasLoadedCatalogQuality?: boolean;
+    historyHydrated?: boolean;
+    historyHydrationError?: string;
+    onRetryHistoryHydration?: () => void;
     activeView: View;
     sessionKey: object;
     readingHistoryCacheKey: object;
@@ -165,7 +176,7 @@
   });
 
   $effect(() => {
-    ratingSession.reconcileHistoryIfChanged(data.history);
+    ratingSession.reconcileHistoryIfChanged(history);
   });
 
   const unsubscribeState = ratingSession.subscribeState(
@@ -190,6 +201,7 @@
     unsubscribeSource();
     unsubscribeScoreRefresh();
     initialCatalogQualityAbortController?.abort();
+    digestPreviewAbortController?.abort();
     catalogQualityPoller.stop();
   });
 
@@ -337,17 +349,29 @@
   }
 
   $effect(() => {
-    if (activeView !== "settings" || data.backupStatus) return;
-    backupStatus = null;
+    if (activeView !== "settings") return;
+    if (untrack(() => backupStatus) !== null) return;
+    const capturedProfileId = data.user?.profile_id ?? "";
+    const headers = profileHeaders;
     const controller = new AbortController();
-    void fetch("/api/backups", { headers: profileHeaders, signal: controller.signal })
+    void fetch("/api/backups", { headers, signal: controller.signal })
       .then(async (response) => {
         if (!response.ok) throw new Error("Backup status unavailable");
         const status: BackupStatus = await response.json();
-        if (!controller.signal.aborted) backupStatus = status;
+        if (
+          !controller.signal.aborted &&
+          (data.user?.profile_id ?? "") === capturedProfileId
+        ) {
+          backupStatus = status;
+        }
       })
       .catch(() => {
-        if (!controller.signal.aborted) backupStatus = fallbackBackupStatus;
+        if (
+          !controller.signal.aborted &&
+          (data.user?.profile_id ?? "") === capturedProfileId
+        ) {
+          backupStatus = fallbackBackupStatus;
+        }
       });
     return () => controller.abort();
   });
@@ -356,7 +380,9 @@
   let initialCatalogQualityAbortController: AbortController | null = null;
 
   $effect(() => {
-    if (activeView !== "settings" || data.catalogQuality || restoreFenced) return;
+    if (activeView !== "settings" || restoreFenced) return;
+    if (untrack(() => hasLoadedCatalogQuality || Boolean(data.catalogQuality))) return;
+    const capturedProfileId = data.user?.profile_id ?? "";
     const headers = profileHeaders;
     const controller = new AbortController();
     initialCatalogQualityAbortController = controller;
@@ -364,7 +390,13 @@
       .then(async (response) => {
         if (!response.ok) return;
         const quality = normalizeCatalogQuality(await response.json());
-        if (!controller.signal.aborted) catalogQuality = quality;
+        if (
+          !controller.signal.aborted &&
+          (data.user?.profile_id ?? "") === capturedProfileId
+        ) {
+          catalogQuality = quality;
+          hasLoadedCatalogQuality = true;
+        }
       })
       .catch(() => {
         // Settings remains usable if catalog status is temporarily unavailable.
@@ -480,6 +512,42 @@
   let digestSmtpUsername = $state("");
   let digestSmtpPassword = $state("");
   let digestClearSmtpCredentials = $state(false);
+  type DigestPreviewBook = {
+    id: number;
+    title: string;
+    author: string;
+    score: number;
+    source_name?: string | null;
+  };
+  type DigestPreviewData = {
+    period: string;
+    items: DigestPreviewBook[];
+    count: number;
+    minimum_score: number;
+    maximum_books: number;
+  };
+  let digestDiscordExpanded = $state(false);
+  let digestEmailExpanded = $state(false);
+  let digestPreview = $state<DigestPreviewData | null>(null);
+  let digestPreviewLoading = $state(false);
+  let digestPreviewError = $state("");
+  let digestPreviewAbortController: AbortController | null = null;
+  let previousProfileId: string | undefined = untrack(
+    () => data.user?.profile_id,
+  );
+
+  $effect(() => {
+    const nextProfileId = data.user?.profile_id;
+    if (previousProfileId === nextProfileId) return;
+    previousProfileId = nextProfileId;
+    digestPreviewAbortController?.abort();
+    digestPreviewAbortController = null;
+    digestPreview = null;
+    digestPreviewError = "";
+    digestPreviewLoading = false;
+    digestDiscordExpanded = false;
+    digestEmailExpanded = false;
+  });
 
   const digestSettings = $derived(profile.digest);
   const digestEnabled = $derived(
@@ -546,6 +614,74 @@
   const digestDirty = $derived(
     hasUnsavedDigestChanges(digestSettings, digestDraft),
   );
+  const showDiscordFields = $derived(digestDiscord || digestDiscordExpanded);
+  const showEmailFields = $derived(digestEmail || digestEmailExpanded);
+  const digestDeliveries = $derived(visibleDigestDeliveries(digestSettings));
+  const digestDeliveryStatusMessage = $derived(
+    digestDeliveries
+      .map(
+        (delivery) =>
+          `Last ${delivery.channel} delivery: ${delivery.status}${delivery.error ? `. ${delivery.error}` : ""}`,
+      )
+      .join(" "),
+  );
+  const digestPreviewStatusMessage = $derived(
+    digestPreviewLoading
+      ? "Loading matching books for weekly digest preview."
+      : digestPreview
+        ? digestPreview.count === 0
+          ? `Preview matched 0 books at minimum score ${digestPreview.minimum_score}.`
+          : `Preview matched ${digestPreview.count} book${digestPreview.count === 1 ? "" : "s"} at minimum score ${digestPreview.minimum_score}.`
+        : "",
+  );
+
+  async function loadDigestPreview() {
+    if (digestPreviewLoading) return;
+    const controller = new AbortController();
+    digestPreviewAbortController = controller;
+    digestPreviewLoading = true;
+    digestPreviewError = "";
+    try {
+      const response = await fetch("/api/digest/preview", {
+        headers: profileHeaders,
+        signal: controller.signal,
+      });
+      const body = await response.json().catch(() => ({}));
+      if (controller.signal.aborted) return;
+      if (!response.ok) {
+        digestPreviewError = payloadErrorMessage(
+          body,
+          "Could not load digest preview.",
+        );
+        return;
+      }
+      const items = Array.isArray(body?.items) ? body.items : [];
+      digestPreview = {
+        period: typeof body?.period === "string" ? body.period : "",
+        items,
+        count: typeof body?.count === "number" ? body.count : items.length,
+        minimum_score:
+          typeof body?.minimum_score === "number"
+            ? body.minimum_score
+            : digestSettings.minimum_score,
+        maximum_books:
+          typeof body?.maximum_books === "number"
+            ? body.maximum_books
+            : digestSettings.maximum_books,
+      };
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      digestPreviewError =
+        error instanceof Error
+          ? error.message
+          : "Could not load digest preview.";
+    } finally {
+      if (digestPreviewAbortController === controller) {
+        digestPreviewAbortController = null;
+        digestPreviewLoading = false;
+      }
+    }
+  }
 
   function optimisticEmbeddings(formData: FormData) {
     const nextBackend = String(formData.get("backend") ?? "");
@@ -648,6 +784,8 @@
         digestSmtpUsername = "";
         digestSmtpPassword = "";
         digestClearSmtpCredentials = false;
+        digestPreview = null;
+        digestPreviewError = "";
       },
       rollback: () => {
         digestEnabledOverride = previousOverrides.enabled;
@@ -1953,10 +2091,23 @@
                     bind:checked={() => digestDiscord, (next) => (digestDiscordOverride = next)}
                   />
                 </div>
-                {#if digestDiscord}<div in:slide={{ duration: motionDuration(200) }} out:fade={{ duration: motionDuration(140) }} class="mt-4 min-w-0 space-y-3">
+                {#if !digestDiscord}
+                  <div class="mt-3 flex flex-wrap items-center justify-between gap-2">
+                    {#if digestSettings.discord_webhook_set}<span class="badge preset-tonal-surface">Webhook saved · off schedule</span>{/if}
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-reflow min-h-9 preset-tonal-surface"
+                      aria-expanded={showDiscordFields}
+                      onclick={() => (digestDiscordExpanded = !digestDiscordExpanded)}
+                    >
+                      {showDiscordFields ? "Hide webhook settings" : digestSettings.discord_webhook_set ? "Edit webhook" : "Configure webhook"}
+                    </button>
+                  </div>
+                {/if}
+                {#if showDiscordFields}<div in:slide={{ duration: motionDuration(200) }} out:fade={{ duration: motionDuration(140) }} class="mt-4 min-w-0 space-y-3">
                   <label class="block min-w-0 text-sm font-medium text-surface-800-200">Webhook URL<input class="input mt-2" name="discordWebhook" type="url" value={digestDiscordWebhook} oninput={(event) => (digestDiscordWebhook = (event.currentTarget as HTMLInputElement).value)} placeholder={digestSettings.discord_webhook_set ? "Already configured · leave blank to keep" : "https://discord.com/api/webhooks/…"} /></label>
                   {#if digestSettings.discord_webhook_set}<label class="flex min-h-10 cursor-pointer items-center gap-3 text-xs text-surface-700-300"><input class="checkbox size-6 shrink-0" type="checkbox" name="clearDiscord" checked={digestClearDiscord} onchange={(event) => (digestClearDiscord = (event.currentTarget as HTMLInputElement).checked)} /> Clear saved webhook</label>{/if}
-                </div>{:else}<input type="hidden" name="discordWebhook" value="" />{/if}
+                </div>{:else}<input type="hidden" name="discordWebhook" value={digestDiscordWebhook} />{#if digestClearDiscord}<input type="hidden" name="clearDiscord" value="on" />{/if}{/if}
               </div>
 
               <div class="relative min-w-0 border border-surface-300-700/50 p-4">
@@ -1977,7 +2128,20 @@
                     bind:checked={() => digestEmail, (next) => (digestEmailOverride = next)}
                   />
                 </div>
-                {#if digestEmail}<div in:slide={{ duration: motionDuration(200) }} out:fade={{ duration: motionDuration(140) }} class="mt-4 min-w-0 space-y-4">
+                {#if !digestEmail}
+                  <div class="mt-3 flex flex-wrap items-center justify-between gap-2">
+                    {#if hasSavedDigestChannelCredentials(digestSettings, "email")}<span class="badge preset-tonal-surface">SMTP saved · off schedule</span>{/if}
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-reflow min-h-9 preset-tonal-surface"
+                      aria-expanded={showEmailFields}
+                      onclick={() => (digestEmailExpanded = !digestEmailExpanded)}
+                    >
+                      {showEmailFields ? "Hide SMTP settings" : hasSavedDigestChannelCredentials(digestSettings, "email") ? "Edit SMTP settings" : "Configure SMTP"}
+                    </button>
+                  </div>
+                {/if}
+                {#if showEmailFields}<div in:slide={{ duration: motionDuration(200) }} out:fade={{ duration: motionDuration(140) }} class="mt-4 min-w-0 space-y-4">
                   <div class="grid min-w-0 gap-4 sm:grid-cols-2">
                     <label class="block min-w-0 text-sm font-medium text-surface-800-200">Recipient<input class="input mt-2" name="emailTo" type="email" value={digestEmailTo} oninput={(event) => (digestEmailToOverride = (event.currentTarget as HTMLInputElement).value)} placeholder="you@example.com" /></label>
                     <label class="block min-w-0 text-sm font-medium text-surface-800-200">From address<input class="input mt-2" name="emailFrom" type="email" value={digestEmailFrom} oninput={(event) => (digestEmailFromOverride = (event.currentTarget as HTMLInputElement).value)} placeholder="bookward@example.com" /></label>
@@ -1988,7 +2152,7 @@
                     <label class="block min-w-0 text-sm font-medium text-surface-800-200">Password<input class="input mt-2" name="smtpPassword" type="password" value={digestSmtpPassword} oninput={(event) => (digestSmtpPassword = (event.currentTarget as HTMLInputElement).value)} placeholder={digestSettings.smtp_password_set ? "Already configured · leave blank" : "Optional"} /></label>
                   </div>
                   {#if digestSettings.smtp_username_set || digestSettings.smtp_password_set}<label class="flex min-h-10 cursor-pointer items-center gap-3 text-xs text-surface-700-300"><input class="checkbox size-6 shrink-0" type="checkbox" name="clearSmtpCredentials" checked={digestClearSmtpCredentials} onchange={(event) => (digestClearSmtpCredentials = (event.currentTarget as HTMLInputElement).checked)} /> Clear saved credentials</label>{/if}
-                </div>{:else}<input type="hidden" name="emailTo" value={digestEmailTo} /><input type="hidden" name="emailFrom" value={digestEmailFrom} /><input type="hidden" name="smtpHost" value={digestSmtpHost} /><input type="hidden" name="smtpPort" value={digestSmtpPort} /><input type="hidden" name="smtpSecurity" value={digestSmtpSecurity} />{/if}
+                </div>{:else}<input type="hidden" name="emailTo" value={digestEmailTo} /><input type="hidden" name="emailFrom" value={digestEmailFrom} /><input type="hidden" name="smtpHost" value={digestSmtpHost} /><input type="hidden" name="smtpPort" value={digestSmtpPort} /><input type="hidden" name="smtpSecurity" value={digestSmtpSecurity} /><input type="hidden" name="smtpUsername" value={digestSmtpUsername} /><input type="hidden" name="smtpPassword" value={digestSmtpPassword} />{#if digestClearSmtpCredentials}<input type="hidden" name="clearSmtpCredentials" value="on" />{/if}{/if}
               </div>
             </div>
           </section>
@@ -2011,6 +2175,16 @@
       </div>
     </form>
     <div class="mt-5 flex flex-wrap items-center gap-2 border-t border-surface-300-700/40 pt-5">
+      <button
+        type="button"
+        class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
+        onclick={() => void loadDigestPreview()}
+        aria-disabled={digestPreviewLoading}
+        aria-busy={digestPreviewLoading}
+      >
+        {#if digestPreviewLoading}<RefreshCw size={15} class="animate-spin" />{:else}<Search size={15} />{/if}
+        Preview matching books
+      </button>
       {#each ["discord", "email"] as const as channel}
         {#if shouldShowDigestTestButton(digestSettings, digestDraft, channel)}<form method="POST" action="?/sendDigestTest" use:enhance={setPending(`digest-test-${channel}`)}>
           <ProfileField profileId={data.user?.profile_id} />
@@ -2018,25 +2192,64 @@
           <button class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" type="submit" disabled={!canTestDigestChannel(digestSettings, digestDraft, channel)} aria-disabled={isPending(`digest-test-${channel}`)} aria-busy={isPending(`digest-test-${channel}`)}>{#if channel === "discord"}<MessageCircle size={15} />{:else}<Mail size={15} />{/if}{#if isPending(`digest-test-${channel}`)}<RefreshCw size={15} class="animate-spin" />{:else}Send {channel} test{/if}</button>
         </form>{/if}
       {/each}
-      <form method="POST" action="?/runDigest" use:enhance={setPending("digest-run")} class="ml-auto">
+      <form method="POST" action="?/runDigest" use:enhance={setPending("digest-run")} class="sm:ml-auto">
         <ProfileField profileId={data.user?.profile_id} />
         <button class="btn btn-sm btn-reflow min-h-10 preset-filled-tertiary-500" type="submit" disabled={!canRunDigestNow(digestSettings, digestDraft)} aria-disabled={isPending("digest-run")} aria-busy={isPending("digest-run")}><Send size={15} /> Run digest now</button>
       </form>
     </div>
     <StatusRegion
-      message={digestSettings.last_delivery
-        ? `Last ${digestSettings.last_delivery.channel} delivery: ${digestSettings.last_delivery.status}${digestSettings.last_delivery.error ? `. ${digestSettings.last_delivery.error}` : ""}`
-        : ""}
+      message={digestPreviewStatusMessage}
       immediate
       paused={activeView !== "settings"}
     />
-    {#if digestSettings.last_delivery}
-      {@const delivery = digestSettings.last_delivery}
-      <div class={`mt-4 flex flex-wrap items-center gap-3 border-l-2 p-3 text-sm ${delivery.status === "failed" ? "border-error-500 preset-tonal-error" : delivery.status === "sent" ? "border-success-500 preset-tonal-success" : "border-secondary-500 preset-tonal-secondary"}`}>
-        {#if delivery.status === "sent"}<Check size={16} class="shrink-0" />{:else if delivery.status === "failed"}<TriangleAlert size={16} class="shrink-0" />{:else}<Clock size={16} class="shrink-0" aria-hidden="true" />{/if}
-        <span class="min-w-0 flex-1">Last {delivery.channel} delivery: <strong>{delivery.status}</strong>{#if delivery.sent_at} · {formatDeliveryDate(delivery.sent_at)}{:else if delivery.updated_at} · {formatDeliveryDate(delivery.updated_at)}{/if}{#if delivery.error}<span class="mt-1 block text-xs">{delivery.error}</span>{/if}</span>
-        {#if delivery.status === "failed"}<form method="POST" action="?/retryDigest" use:enhance={setPending("digest-retry")}>
-          <ProfileField profileId={data.user?.profile_id} /><input type="hidden" name="id" value={delivery.id} /><button class="btn btn-sm min-h-9 preset-tonal-secondary" type="submit" aria-disabled={isPending("digest-retry")} aria-busy={isPending("digest-retry")}><RefreshCw size={14} /> Retry</button></form>{/if}
+    <InlineAlert message={digestPreviewError} size="sm" class="mt-3" />
+    {#if digestPreview}
+      <div class="mt-4 min-w-0 space-y-3 border border-surface-300-700/50 p-4 text-sm">
+        <div class="flex min-w-0 flex-wrap items-center justify-between gap-2">
+          <p class="min-w-0 font-medium text-surface-950-50">
+            {#if digestPreview.count === 0}
+              0 matching books (score ≥ {digestPreview.minimum_score})
+            {:else}
+              {digestPreview.count} matching book{digestPreview.count === 1 ? "" : "s"} (score ≥ {digestPreview.minimum_score}, up to {digestPreview.maximum_books})
+            {/if}
+          </p>
+          <a
+            href="?view=discover&digest=1"
+            class="btn btn-sm btn-reflow min-h-9 preset-tonal-secondary"
+          >
+            <Compass size={14} /> Open in Discover
+          </a>
+        </div>
+        {#if digestPreview.items.length > 0}
+          <ul class="space-y-2 border-t border-surface-300-700/40 pt-3">
+            {#each digestPreview.items as item (item.id)}
+              <li class="flex min-w-0 flex-wrap items-baseline justify-between gap-x-3 gap-y-1 text-surface-800-200">
+                <span class="min-w-0 break-words"><strong class="font-medium text-surface-950-50">{item.title}</strong>{#if item.author}{" — "}{item.author}{/if}</span>
+                <span class="shrink-0 text-xs text-surface-600-400">Score {Number(item.score).toFixed(0)}</span>
+              </li>
+            {/each}
+          </ul>
+        {:else}
+          <p class="text-xs text-surface-700-300">No unread recommendations currently clear your saved minimum score.</p>
+        {/if}
+      </div>
+    {/if}
+    <StatusRegion
+      message={digestDeliveryStatusMessage}
+      immediate
+      paused={activeView !== "settings"}
+    />
+    {#if digestDeliveries.length > 0}
+      <div class="mt-4 space-y-2">
+        {#each digestDeliveries as delivery (delivery.channel)}
+          {@const channelLabel = delivery.channel === "discord" ? "Discord" : "Email"}
+          <div class={`flex min-w-0 flex-wrap items-center gap-3 border-l-2 p-3 text-sm ${delivery.status === "failed" ? "border-error-500 preset-tonal-error" : delivery.status === "sent" ? "border-success-500 preset-tonal-success" : "border-secondary-500 preset-tonal-secondary"}`}>
+            {#if delivery.status === "sent"}<Check size={16} class="shrink-0" />{:else if delivery.status === "failed"}<TriangleAlert size={16} class="shrink-0" />{:else}<Clock size={16} class="shrink-0" aria-hidden="true" />{/if}
+            <span class="min-w-0 flex-1 break-words">{channelLabel} weekly delivery{#if delivery.period_key}{` (${delivery.period_key})`}{/if}: <strong>{delivery.status}</strong>{#if delivery.sent_at}{` · ${formatDeliveryDate(delivery.sent_at)}`}{:else if delivery.updated_at}{` · ${formatDeliveryDate(delivery.updated_at)}`}{/if}{#if delivery.error}<span class="mt-1 block text-xs">{delivery.error}</span>{/if}</span>
+            {#if delivery.status === "failed"}<form method="POST" action="?/retryDigest" use:enhance={setPending(`digest-retry-${delivery.channel}`)}>
+              <ProfileField profileId={data.user?.profile_id} /><input type="hidden" name="id" value={delivery.id} /><button class="btn btn-sm btn-reflow min-h-9 preset-tonal-secondary" type="submit" aria-label={`Retry ${delivery.channel} delivery`} aria-disabled={isPending(`digest-retry-${delivery.channel}`)} aria-busy={isPending(`digest-retry-${delivery.channel}`)}><RefreshCw size={14} /> Retry</button></form>{/if}
+          </div>
+        {/each}
       </div>
     {/if}
   </section>
@@ -2056,7 +2269,25 @@
       <h2 class="text-reflow flex-1 text-lg font-semibold text-surface-950-50">Recent reads</h2>
       <button id="recent-reads-view-history" type="button" class="btn btn-sm btn-reflow min-h-9 preset-tonal-secondary" onclick={() => go("decisions", "read")}>View full history <ArrowRight size={14} /></button>
     </div>
-    {#if recentReads.length}<div
+    {#if !historyHydrated && !restoreFenced}
+      {#if historyHydrationError}
+        <div class="flex min-h-28 flex-col items-center justify-center gap-3 preset-tonal-surface p-6 text-center">
+          <InlineAlert message={historyHydrationError} size="sm" />
+          <button
+            type="button"
+            class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500"
+            onclick={() => onRetryHistoryHydration?.()}
+          ><RefreshCw size={14} /> Try again</button>
+        </div>
+      {:else}
+        <div
+          class="flex min-h-28 items-center justify-center gap-3 preset-tonal-surface p-6 text-sm text-surface-700-300"
+          aria-busy="true"
+        >
+          <RefreshCw size={17} class="animate-spin" />Loading recent reads…
+        </div>
+      {/if}
+    {:else if recentReads.length}<div
         class="grid min-w-0 gap-2 sm:grid-cols-2 lg:grid-cols-3"
       >
         {#each recentReads as item (item.id)}<div
