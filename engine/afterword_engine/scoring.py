@@ -335,11 +335,15 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
         read_identity_rows_with_current_verified_work_ids,
         resolve_eligible_candidate_sources,
     )
+    from .quality import active_decision_identity_index, recover_stale_hidden_candidates
 
     read_identity_history = read_identity_rows_with_current_verified_work_ids(
         read_history, read_metadata_rows
     )
     read_identity_index = ReadIdentityIndex.from_reads(read_identity_history)
+    with transaction() as con:
+        recover_stale_hidden_candidates(con)
+    decision_index = active_decision_identity_index()
     cs_enabled_clause = (
         "    OR EXISTS ("
         "        SELECT 1 FROM candidate_sources cs "
@@ -394,6 +398,10 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
             continue
         candidate_keys = book_row_exact_and_prefix_match_keys(item)
         if read_identity_index.matches(item, candidate_keys=candidate_keys):
+            continue
+        if item.get("status") != "maybe_later" and decision_index.matches_keys(
+            *candidate_keys
+        ):
             continue
         candidate_keys_by_id[int(item["id"])] = candidate_keys
         eligible_candidates.append(
