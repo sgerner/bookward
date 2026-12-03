@@ -51,6 +51,7 @@
     type CatalogQuality,
   } from "#lib/catalog-quality.js";
   import {
+    createLibrarrWaitlistSubmit,
     createLogoutSubmit,
     createMarkReadSubmit,
     createPendingActionSubmit,
@@ -2424,6 +2425,42 @@
     });
   }
 
+  function submitLibrarrWaitlist(
+    bookId: number,
+    callbacks: {
+      setError: (message: string) => void;
+      setMessage: (message: string) => void;
+    },
+  ): SubmitFunction {
+    return createLibrarrWaitlistSubmit<ActionResponseData>({
+      bookId,
+      isPending,
+      setError: callbacks.setError,
+      setMessage: callbacks.setMessage,
+      setPending: withPending,
+      startOptimistic: optimisticImport,
+      onSuccess: (responseData) => {
+        const fallbackBook = allBooks.find((item) => item.id === bookId);
+        const fallbackMap = fallbackBook
+          ? new Map<number, PageBook>([[bookId, fallbackBook]])
+          : undefined;
+        applyActionDelta(responseData?.delta, fallbackMap, {
+          focusSnapshot: librarrFocusSnapshot,
+        });
+        const updatedStatus = responseData?.delta?.books?.find(
+          (entry) => entry.id === bookId,
+        )?.status;
+        if (
+          updatedStatus === "imported" ||
+          (!updatedStatus && fallbackBook?.status !== "read")
+        ) {
+          notifications.clearUndoForBook(bookId);
+          undoBookSnapshots.delete(bookId);
+        }
+      },
+    });
+  }
+
   function submitLogout(
     closePopover?: (restoreFocus?: boolean) => void,
   ): SubmitFunction {
@@ -2853,6 +2890,7 @@
 
     const id = Number(formData.get("id"));
     if (!Number.isInteger(id)) return undefined;
+    if (allBooks.find((item) => item.id === id)?.status === "read") return undefined;
     const change = optimisticBookStatus(id, "imported");
     return {
       commit: () => {
@@ -5417,8 +5455,11 @@
       configuredMediaType={configuredLibrarrMediaType}
       opener={librarrOpener}
       {resolveLibrarrFallback}
+      profileId={data.user?.profile_id}
       {profileHeaders}
       getRunId={getBookRunId}
+      {isPending}
+      {submitLibrarrWaitlist}
       {recordBookEvent}
       {announceActionSuccess}
       onBookImported={handleLibrarrBookImported}

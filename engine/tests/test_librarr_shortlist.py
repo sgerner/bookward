@@ -793,6 +793,160 @@ def test_direct_download_retry_idempotency_by_book_and_media_format(database):
 
 
 @respx.mock
+def test_import_waitlist_supports_discovered_and_second_format_across_internal_and_v1_routes(
+    database, monkeypatch
+):
+    from uuid import uuid4
+
+    monkeypatch.setattr(settings, "librarr_allowed_hosts", "librarr")
+    _configure_librarr()
+    with transaction() as con:
+        con.execute("INSERT OR REPLACE INTO settings(key,value,secret) VALUES('librarr_media_type','audiobook',0)")
+        con.execute("UPDATE candidates SET status='recommended' WHERE id IN (1, 2)")
+        con.execute("UPDATE candidates SET status='rejected' WHERE id=3")
+
+    recommendations, run_id = tracked_recommendations(include_imported=True)
+    assert {1, 2}.issubset({item["id"] for item in recommendations})
+
+    primary_calls: list[dict] = []
+    secondary_calls: list[dict] = []
+
+    def handle_primary(request: httpx.Request) -> httpx.Response:
+        import json as _json
+
+        payload = _json.loads(request.content.decode("utf-8"))
+        primary_calls.append(
+            {
+                "idempotency_key": request.headers.get("idempotency-key", ""),
+                "payload": payload,
+            }
+        )
+        return httpx.Response(200, json={"id": f"wl-primary-{len(primary_calls)}"})
+
+    def handle_secondary(request: httpx.Request) -> httpx.Response:
+        import json as _json
+
+        payload = _json.loads(request.content.decode("utf-8"))
+        secondary_calls.append(
+            {
+                "idempotency_key": request.headers.get("idempotency-key", ""),
+                "payload": payload,
+            }
+        )
+        return httpx.Response(200, json={"id": f"wl-secondary-{len(secondary_calls)}"})
+
+    respx.post("http://librarr:5050/api/wishlist").mock(side_effect=handle_primary)
+    respx.post("http://librarr:5051/api/wishlist").mock(side_effect=handle_secondary)
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        token = client.post("/api/settings/api-tokens", json={"name": f"wl-{uuid4().hex[:8]}"}).json()["token"]
+        v1_headers = {"Authorization": f"Bearer {token}"}
+
+        # 1. Discovered ('recommended') book waitlisted from search modal with explicit 'ebook'
+        #    succeeds without 409 and places the book onto the shortlist ('imported').
+        discovered_ebook = client.post(
+            "/api/recommendations/1/import",
+            json={"run_id": run_id, "media_type": "ebook"},
+        )
+        assert discovered_ebook.status_code == 200
+        assert discovered_ebook.json() == {
+            "id": 1,
+            "status": "imported",
+            "remote_id": "wl-primary-1",
+        }
+        assert row("SELECT status FROM candidates WHERE id=1")["status"] == "imported"
+        assert len(primary_calls) == 1
+        assert primary_calls[0]["payload"]["media_type"] == "ebook"
+        ebook_key = primary_calls[0]["idempotency_key"]
+
+        # 2. Repeating the same (book 1, ebook, librarr:5050) returns duplicate=True without calling Librarr.
+        duplicate_ebook = client.post(
+            "/api/recommendations/1/import",
+            json={"run_id": run_id, "media_type": "ebook"},
+        )
+        assert duplicate_ebook.status_code == 200
+        assert duplicate_ebook.json() == {
+            "id": 1,
+            "status": "imported",
+            "remote_id": "wl-primary-1",
+            "duplicate": True,
+        }
+        assert len(primary_calls) == 1
+
+        # 3. Second-format waitlist ('audiobook') on the now-'imported' book succeeds without 409,
+        #    uses a distinct Idempotency-Key, and triggers a fresh POST /api/wishlist.
+        second_format = client.post(
+            "/api/recommendations/1/import",
+            json={"run_id": run_id, "media_type": "audiobook"},
+        )
+        assert second_format.status_code == 200
+        assert second_format.json() == {
+            "id": 1,
+            "status": "imported",
+            "remote_id": "wl-primary-2",
+        }
+        assert len(primary_calls) == 2
+        assert primary_calls[1]["payload"]["media_type"] == "audiobook"
+        assert primary_calls[1]["idempotency_key"] != ebook_key
+
+        # 4. External v1 route accepts optional media_type for a discovered book, places it on shortlist,
+        #    and rejects unsupported media_type values.
+        v1_discovered = client.post(
+            "/api/v1/recommendations/2/import",
+            headers=v1_headers,
+            json={"run_id": run_id, "media_type": "ebook"},
+        )
+        assert v1_discovered.status_code == 200
+        assert v1_discovered.json() == {
+            "id": 2,
+            "status": "imported",
+            "remote_id": "wl-primary-3",
+        }
+        assert row("SELECT status FROM candidates WHERE id=2")["status"] == "imported"
+        assert primary_calls[2]["payload"]["media_type"] == "ebook"
+
+        v1_duplicate = client.post(
+            "/api/v1/recommendations/2/import",
+            headers=v1_headers,
+            json={"media_type": "ebook"},
+        )
+        assert v1_duplicate.status_code == 200
+        assert v1_duplicate.json()["duplicate"] is True
+        assert len(primary_calls) == 3
+
+        v1_invalid_format = client.post(
+            "/api/v1/recommendations/2/import",
+            headers=v1_headers,
+            json={"media_type": "vinyl"},
+        )
+        assert v1_invalid_format.status_code == 400
+
+        # 5. Rejected books still require shortlisting first (409).
+        rejected_import = client.post(
+            "/api/recommendations/3/import",
+            json={"media_type": "ebook"},
+        )
+        assert rejected_import.status_code == 409
+
+        # 6. Switching librarr_url produces a distinct Idempotency-Key for (book 1, ebook) and posts to the new server.
+        with transaction() as con:
+            con.execute("UPDATE settings SET value='http://librarr:5051' WHERE key='librarr_url'")
+            con.execute("UPDATE settings SET value=? WHERE key='librarr_api_key'", (seal(uuid4().hex),))
+        different_server = client.post(
+            "/api/recommendations/1/import",
+            json={"media_type": "ebook"},
+        )
+        assert different_server.status_code == 200
+        assert different_server.json() == {
+            "id": 1,
+            "status": "imported",
+            "remote_id": "wl-secondary-1",
+        }
+        assert len(secondary_calls) == 1
+        assert secondary_calls[0]["idempotency_key"] != ebook_key
+
+
+@respx.mock
 def test_two_runs_same_book_repeated_librarr_handoff_undo_and_archive_purge(database):
     import json
 
