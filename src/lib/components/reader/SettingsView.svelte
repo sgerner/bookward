@@ -829,7 +829,7 @@
     usedBytes: number | undefined,
     quotaBytes: number | undefined,
   ) {
-    const quota = Math.max(1, Number(quotaBytes ?? 512 * 1024 * 1024));
+    const quota = Math.max(1, Number(quotaBytes ?? 2 * 1024 * 1024 * 1024));
     const used = Math.max(0, Number(usedBytes ?? 0));
     return Math.min(100, Math.round((used / quota) * 100));
   }
@@ -945,7 +945,7 @@
             </span>
           </div>
           <p class="mt-1 text-sm font-medium text-surface-950-50">
-            {formatStorageSize(backupStatus.evidence_used_bytes)} <span class="font-normal text-surface-600-400">of {formatStorageSize(backupStatus.evidence_quota_bytes ?? 512 * 1024 * 1024)}</span>
+            {formatStorageSize(backupStatus.evidence_used_bytes)} <span class="font-normal text-surface-600-400">of {formatStorageSize(backupStatus.evidence_quota_bytes ?? 2 * 1024 * 1024 * 1024)}</span>
           </p>
           <div
             class="mt-2 h-2 w-full overflow-hidden bg-surface-200-800"
