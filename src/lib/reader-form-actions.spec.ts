@@ -563,6 +563,64 @@ describe('reader-form-actions enhancers and reload policy', () => {
 		]);
 	});
 
+	it('delegates workspace reloads to options.reloadWorkspace and passes invalidateAll: false to update()', async () => {
+		for (const [key, actionPath, hasResultReloadFlag, expectsReset] of [
+			['csv-import', '/?/importCsv', false, true],
+			['source-opml', '/?/importOpml', true, false],
+			['restore-backup', '/?/restoreBackup', false, true],
+			['goodreads-rss', '/?/connectGoodreads', true, false],
+			['rebuild-embeddings', '/?/rebuildEmbeddings', false, false],
+			['sync', '/?/runSync', false, false],
+			['audit-catalog', '/?/auditCatalog', true, false],
+			['retry-catalog-audit', '/?/retryCatalogAudit', true, false]
+		] as const) {
+			const order: string[] = [];
+			const reloadWorkspace = vi.fn(async () => {
+				order.push('reloadWorkspace');
+			});
+			const update = vi.fn(async (opts: unknown) => {
+				order.push(`update:${JSON.stringify(opts)}`);
+			});
+			const onSuccess = vi.fn(({ reloadedWorkspace }: { reloadedWorkspace: boolean }) => {
+				order.push(`onSuccess:${reloadedWorkspace}`);
+			});
+			const submit = createPendingActionSubmit<Record<string, unknown>>({
+				key,
+				setPending: () => {},
+				announceError: () => {},
+				reloadWorkspace,
+				onSuccess
+			});
+
+			const run = submit({
+				action: new URL(`http://bookward.test${actionPath}`),
+				formData: new FormData(),
+				formElement: { querySelectorAll: () => [], reset: () => {} } as never,
+				submitter: null
+			} as never);
+			await (run as (arg: unknown) => Promise<void>)({
+				update,
+				result: {
+					type: 'success',
+					status: 200,
+					data: {
+						message: 'Done',
+						...(hasResultReloadFlag ? { reloadWorkspace: true } : {})
+					}
+				}
+			});
+
+			expect(reloadWorkspace).toHaveBeenCalledTimes(1);
+			expect(order[0]).toBe('reloadWorkspace');
+			expect(update).toHaveBeenCalledWith({
+				reset: expectsReset,
+				navigate: false,
+				invalidateAll: false
+			});
+			expect(order.at(-1)).toBe('onSuccess:true');
+		}
+	});
+
 	it('cancels duplicate submissions across all enhancers while pending and recovers pending state after failure so retries succeed', async () => {
 		const pendingKeys = new Set<string>();
 		const setPending = (key: string, pending: boolean) => {

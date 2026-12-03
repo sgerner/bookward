@@ -56,6 +56,12 @@
     createPendingActionSubmit,
     createUndoDecisionSubmit,
   } from "#lib/reader-form-actions.js";
+  import {
+    formatLocalIsoDate,
+    compareRecentReadsOrder,
+    resolveBrowserTimeZone,
+    type DateOverridePatch,
+  } from "#lib/reading-history-dates.js";
   import { tokenForView } from "#lib/api-token-ui.js";
   import { payloadErrorMessage } from "#lib/client-errors.js";
   import {
@@ -63,6 +69,13 @@
     type TransientNotice,
     type UndoBanner,
   } from "#lib/notification-channels.js";
+  import {
+    canDismissNotificationsOnEscape,
+    resetStickyShellScrollTop,
+    scrollIntoStickyShellView,
+    stickyShell,
+    stickyShellToast,
+  } from "#lib/sticky-shell.js";
   import {
     isFocusableTarget,
     resolveFocusTarget,
@@ -89,17 +102,27 @@
     applyBookStatusDeltas,
     applyReadHistoryDelta,
     applySourceEnabledToBookSlices,
+    buildActiveWorkspaceReloadUrl,
+    collectShortlistBookIds,
+    computeShortlistTotalCount,
     createUrlNavigationController,
+    normalizeHydratedSlices,
     readUrlViewState,
     reconcilePagedBooks,
+    resolveNeededHydrationTarget,
     runPagedRecommendationsRequest,
+    shouldNavigateForWorkspaceReload,
     shouldReloadForSourceToggle,
+    splitOverviewBooks,
     type BookStatusDelta,
     type DecisionFilter,
+    type HydratedOverviewSlices,
+    type HydrationTarget,
     type ReadHistoryDelta,
     type RecommendationsStatus,
     type View,
   } from "#lib/page-state.js";
+  import type { MappedOverviewSlicePayload } from "#lib/server/overview.js";
   import bookwardMark from "#lib/assets/bookward-mark.svg";
   import {
     buildReadDeletionFocusTargets,
@@ -149,18 +172,71 @@
   const restoreFenceDetail = $derived(
     typeof data.restoreFenceDetail === "string" ? data.restoreFenceDetail : "",
   );
-  let workspaceBooks = $state<PageBook[]>(untrack(() => data.books));
+  const initialSplitBooks = untrack(() => splitOverviewBooks(data.books));
+  let workspaceDiscoverBooks = $state<PageBook[]>(initialSplitBooks.discoverBooks);
+  let workspaceShortlistBooks = $state<PageBook[]>(initialSplitBooks.shortlistBooks);
   let workspaceDecisions = $state<PageBook[]>(untrack(() => data.decisions));
   let workspaceDigestBooks = $state<PageBook[] | undefined>(
     untrack(() => data.digestReview.books),
   );
   let detachedBooks = $state(new Map<number, PageBook>());
+  let workspaceRecommendationGenres = $state<string[]>(
+    untrack(() => data.recommendation_genres ?? []),
+  );
+  let workspaceDecisionGenres = $state<string[]>(
+    untrack(() => data.decision_genres ?? []),
+  );
+  let workspacePreparation = $state(
+    untrack(
+      () =>
+        data.preparation ?? {
+          active: false,
+          scanning: false,
+          scoring: false,
+        },
+    ),
+  );
+  let workspacePriorDecisionCount = $state<number>(
+    untrack(() => data.priorDecisionCount ?? 0),
+  );
+  let hydratedSlices = $state<HydratedOverviewSlices>(
+    untrack(() => normalizeHydratedSlices(data.hydrated)),
+  );
+  let workspaceShortlistCount = $state<number>(
+    untrack(() =>
+      typeof data.shortlistCount === "number"
+        ? data.shortlistCount
+        : initialSplitBooks.shortlistBooks.length,
+    ),
+  );
+  let baselineShortlistIds = $state<ReadonlySet<number>>(
+    untrack(() =>
+      collectShortlistBookIds([
+        initialSplitBooks.shortlistBooks,
+        initialSplitBooks.discoverBooks,
+        data.decisions,
+        data.digestReview.books,
+      ]),
+    ),
+  );
+  let sliceHydrationErrors = $state<Record<HydrationTarget, string>>({
+    discover: "",
+    saved: "",
+    decisions: "",
+    settings: "",
+  });
+  let sliceHydrationRetrySeq = $state(0);
+  let sliceHydrationAbortController: AbortController | null = null;
+  let sliceHydrationGeneration = 0;
   let workspaceHistory = $state<PageHistoryItem[]>(untrack(() => data.history));
   let workspaceReadCount = $state<number>(untrack(() => data.readCount));
   let workspaceSources = $state<PageSource[]>(untrack(() => data.sources));
   let workspaceProfile = $state<PageProfile>(untrack(() => data.profile));
   let workspaceBackupStatus = $state<PageBackupStatus | null>(
     untrack(() => data.backupStatus),
+  );
+  let hasLoadedCatalogQuality = $state<boolean>(
+    untrack(() => Boolean(data.catalogQuality)),
   );
   let workspaceCatalogQuality = $state<CatalogQuality>(
     untrack(() => data.catalogQuality ?? EMPTY_CATALOG_QUALITY),
@@ -288,7 +364,9 @@
   let sourcesChunkError = $state("");
   let settingsChunkLoading = $state(false);
   let settingsChunkError = $state("");
-  let pendingSettingsSectionId = $state<string | null>(null);
+  let pendingSettingsSectionId = $state<
+    "librarr-settings" | "csv-import-settings" | null
+  >(null);
   let readingHistoryChunkLoading = $state(false);
   let readingHistoryChunkError = $state("");
 
@@ -321,7 +399,8 @@
   let removeReadPending = $state(false);
   let removeReadError = $state("");
   let removeReadRestoreFocus = $state(true);
-  const todayIsoDate = new Date().toISOString().slice(0, 10);
+  let todayIsoDate = $state(formatLocalIsoDate());
+  let browserTimeZone = $state(resolveBrowserTimeZone());
   let discoverSearch = $state("");
   let savedSearch = $state("");
   let decisionsSearch = $state("");
@@ -335,13 +414,18 @@
   let measuredSynopses = $state(new Set<number>());
   let overflowingSynopses = $state(new Set<number>());
   let openReadMenuId = $state<number | null>(null);
+  let pendingSettingsAnchorId = $state<"librarr-settings" | "csv-import-settings" | null>(null);
   const DISCOVER_PAGE_SIZE = 8;
   const DECISION_PAGE_SIZE = 24;
   const FILTER_DEBOUNCE_MS = 180;
   let discoverVisibleCount = $state(DISCOVER_PAGE_SIZE);
   let additionalDiscoverBooks = $state<PageBook[]>([]);
   let unfilteredDiscoverOffset = $state(
-    untrack(() => workspaceBooks.filter((book) => book.status === "recommended").length),
+    untrack(
+      () =>
+        workspaceDiscoverBooks.filter((book) => book.status === "recommended")
+          .length,
+    ),
   );
   let unfilteredDiscoverHasMore = $state(
     untrack(() => Boolean(data.recommendations_has_more)),
@@ -377,6 +461,7 @@
   let readingHistoryStatusMessage = $state("");
   // Keep identity sentinels outside `$state` to avoid proxying server arrays
   // and retriggering synchronization effects unnecessarily.
+  let previousServerData: typeof data | null = untrack(() => data);
   let previousDataBooks: PageBook[] | null = untrack(() => data.books);
   let previousDataRecommendationsHasMore: boolean | null = untrack(() =>
     Boolean(data.recommendations_has_more),
@@ -531,7 +616,11 @@
     return sourceEnabledOverrides[source.id] ?? Boolean(source.enabled);
   }
   function isBookSourceEnabled(book: PageBook) {
-    if (book.source_id === null) {
+    const defaultSourceId = workspaceProfile.default_source_id ?? null;
+    if (
+      book.source_id === null ||
+      (defaultSourceId !== null && book.source_id === defaultSourceId)
+    ) {
       return defaultSourceEnabledOverride ?? book.source_enabled !== false;
     }
     if (sourceEnabledOverrides[book.source_id] !== undefined) {
@@ -559,7 +648,8 @@
   const allBooks = $derived.by(() => {
     const byId = new Map<number, PageBook>();
     for (const book of [
-      ...workspaceBooks,
+      ...workspaceDiscoverBooks,
+      ...workspaceShortlistBooks,
       ...(workspaceDigestBooks ?? []),
       ...workspaceDecisions,
       ...additionalDiscoverBooks,
@@ -603,7 +693,7 @@
   const unfilteredDiscoverBooks = $derived.by(() => {
     const seen = new Set<number>();
     const items: PageBook[] = [];
-    for (const raw of [...workspaceBooks, ...additionalDiscoverBooks]) {
+    for (const raw of [...workspaceDiscoverBooks, ...additionalDiscoverBooks]) {
       if (seen.has(raw.id)) continue;
       seen.add(raw.id);
       const book = withStatusOverride(raw);
@@ -676,7 +766,14 @@
   const savedBooks = $derived(
     allBooks.filter((book) => book.status === "saved" || book.status === "imported"),
   );
-  const shortlistTotalCount = $derived(savedBooks.length);
+  const shortlistTotalCount = $derived(
+    computeShortlistTotalCount({
+      hydratedSaved: hydratedSlices.saved,
+      serverShortlistCount: workspaceShortlistCount,
+      baselineShortlistIds,
+      effectiveBooks: allBooks,
+    }),
+  );
   const shortlistBooks = $derived.by(() =>
     savedBooks
       .filter((book) => matchesBookFilter(book, savedSearch, savedGenre))
@@ -740,11 +837,7 @@
     return ordered;
   });
   const discoverPreparation = $derived.by(() => {
-    const base = data.preparation ?? {
-      active: false,
-      scanning: false,
-      scoring: false,
-    };
+    const base = workspacePreparation;
     const scanning = Boolean(base.scanning || localScanningQueued);
     const scoring = Boolean(base.scoring || workspaceCatalogQuality.audit.active);
     return {
@@ -759,7 +852,7 @@
   );
   const priorDecisionCount = $derived(
     Math.max(
-      data.priorDecisionCount ?? 0,
+      workspacePriorDecisionCount,
       shortlistTotalCount + unfilteredDecisionBooks.length,
     ),
   );
@@ -779,6 +872,7 @@
     if (typeof window === "undefined") return;
     if (
       activeView !== "discover" ||
+      !hydratedSlices.discover ||
       discoverViewVisibleBooks.length > 0 ||
       !discoverPreparation.active
     ) {
@@ -786,10 +880,10 @@
     }
     if (untrack(() => localScanningQueued)) {
       localScanningQueued = false;
-      void refreshAll();
+      void reloadActiveWorkspace();
     }
     const timer = window.setInterval(() => {
-      void refreshAll();
+      void reloadActiveWorkspace();
     }, 4000);
     return () => window.clearInterval(timer);
   });
@@ -823,7 +917,7 @@
     digestRequested
       ? mergeGenres(...activeDigestReviewBooks.map((book) => book.genres))
       : mergeGenres(
-          data.recommendation_genres ?? [],
+          workspaceRecommendationGenres,
           ...unfilteredDiscoverBooks.map((book) => book.genres),
           ...filteredDiscoverBooks.map((book) => book.genres),
         ),
@@ -835,7 +929,7 @@
     decisionFilter === "read"
       ? []
       : mergeGenres(
-          data.decision_genres ?? [],
+          workspaceDecisionGenres,
           ...workspaceDecisions.map((book) => book.genres),
           ...additionalDecisionBooks.map((book) => book.genres),
           ...queriedDecisionBooks.map((book) => book.genres),
@@ -898,6 +992,239 @@
     notifications.applyForm(form as FormState);
   });
 
+  function collectCommittedShortlistIds() {
+    return collectShortlistBookIds([
+      workspaceDiscoverBooks,
+      workspaceShortlistBooks,
+      workspaceDecisions,
+      workspaceDigestBooks ?? [],
+      additionalDiscoverBooks,
+      filteredDiscoverBooks,
+      additionalDecisionBooks,
+      queriedDecisionBooks,
+      [...detachedBooks.values()],
+    ]);
+  }
+
+  function fallbackHydrationErrorMessage(target: HydrationTarget): string {
+    if (target === "saved") return "Your shortlist could not be loaded.";
+    if (target === "decisions") return "Past decisions could not be loaded.";
+    if (target === "settings") return "Recent reads could not be loaded.";
+    return "Recommendations could not be loaded.";
+  }
+
+  function startOverviewSliceHydration(
+    target: HydrationTarget,
+    filterHint?: DecisionFilter,
+  ): () => void {
+    sliceHydrationAbortController?.abort();
+    const controller = new AbortController();
+    sliceHydrationAbortController = controller;
+    const generation = ++sliceHydrationGeneration;
+    const capturedProfileId = data.user?.profile_id ?? "";
+    const headers = { "x-bookward-profile": capturedProfileId };
+    const committedShortlistAtStart = untrack(() => collectCommittedShortlistIds());
+    const hadOptimisticOverridesAtStart = untrack(
+      () => Object.keys(bookStatusOverrides).length > 0,
+    );
+
+    const params = new URLSearchParams({ view: target });
+    if (target === "decisions" && filterHint) {
+      params.set("filter", filterHint);
+    }
+
+    void fetch(`/api/overview?${params.toString()}`, {
+      headers,
+      signal: controller.signal,
+    })
+      .then(async (response) => {
+        if (
+          controller.signal.aborted ||
+          generation !== sliceHydrationGeneration ||
+          (data.user?.profile_id ?? "") !== capturedProfileId
+        ) {
+          return;
+        }
+        const payload = (await response.json().catch((error: unknown) => {
+          if (controller.signal.aborted) throw error;
+          return {};
+        })) as Partial<MappedOverviewSlicePayload> & {
+          message?: unknown;
+          detail?: unknown;
+        };
+        if (
+          controller.signal.aborted ||
+          generation !== sliceHydrationGeneration ||
+          (data.user?.profile_id ?? "") !== capturedProfileId
+        ) {
+          return;
+        }
+        if (!response.ok) {
+          throw new Error(
+            payloadErrorMessage(payload, fallbackHydrationErrorMessage(target)),
+          );
+        }
+
+        if (typeof payload.readCount === "number") {
+          workspaceReadCount = payload.readCount;
+        }
+        if (typeof payload.priorDecisionCount === "number") {
+          workspacePriorDecisionCount = payload.priorDecisionCount;
+        }
+        if (payload.preparation) {
+          workspacePreparation = payload.preparation;
+        }
+
+        if (target === "discover") {
+          const split = splitOverviewBooks(payload.books ?? []);
+          workspaceDiscoverBooks = split.discoverBooks;
+          additionalDiscoverBooks = [];
+          unfilteredDiscoverOffset = split.discoverBooks.filter(
+            (book) => book.status === "recommended",
+          ).length;
+          unfilteredDiscoverHasMore = Boolean(payload.recommendations_has_more);
+          workspaceRecommendationGenres = payload.recommendation_genres ?? [];
+          discoverLoadError = "";
+          hydratedSlices = { ...hydratedSlices, discover: true };
+          recommendationsImmediate = true;
+        } else if (target === "saved") {
+          const split = splitOverviewBooks(payload.books ?? []);
+          workspaceShortlistBooks = split.shortlistBooks;
+          const shortlistIds = new Set(split.shortlistBooks.map((book) => book.id));
+          if (detachedBooks.size > 0) {
+            const nextDetached = new Map(detachedBooks);
+            for (const id of shortlistIds) {
+              nextDetached.delete(id);
+            }
+            detachedBooks = nextDetached;
+          }
+          hydratedSlices = { ...hydratedSlices, saved: true };
+          recommendationsImmediate = true;
+        } else if (target === "decisions") {
+          const nextDecisions = payload.decisions ?? [];
+          workspaceDecisions = nextDecisions;
+          additionalDecisionBooks = [];
+          unfilteredDecisionOffset = nextDecisions.length;
+          decisionsHasMoreOverride = Boolean(payload.decisions_has_more);
+          workspaceDecisionGenres = payload.decision_genres ?? [];
+          decisionsLoadError = "";
+          hydratedSlices = { ...hydratedSlices, decisions: true };
+          recommendationsImmediate = true;
+        } else if (target === "settings") {
+          workspaceHistory = payload.history ?? [];
+          hydratedSlices = { ...hydratedSlices, history: true };
+        }
+
+        if (target === "saved") {
+          workspaceShortlistCount =
+            typeof payload.shortlistCount === "number"
+              ? payload.shortlistCount
+              : workspaceShortlistBooks.length;
+          baselineShortlistIds = collectCommittedShortlistIds();
+        } else if (
+          !hydratedSlices.saved &&
+          typeof payload.shortlistCount === "number" &&
+          !hadOptimisticOverridesAtStart &&
+          Object.keys(bookStatusOverrides).length === 0
+        ) {
+          const currentCommitted = collectCommittedShortlistIds();
+          const sameCommitted =
+            currentCommitted.size === committedShortlistAtStart.size &&
+            [...currentCommitted].every((id) => committedShortlistAtStart.has(id));
+          if (sameCommitted) {
+            workspaceShortlistCount = payload.shortlistCount;
+            baselineShortlistIds = currentCommitted;
+          }
+        }
+      })
+      .catch((error: unknown) => {
+        if (
+          controller.signal.aborted ||
+          generation !== sliceHydrationGeneration ||
+          (data.user?.profile_id ?? "") !== capturedProfileId
+        ) {
+          return;
+        }
+        const message =
+          error instanceof Error && error.message
+            ? error.message
+            : fallbackHydrationErrorMessage(target);
+        sliceHydrationErrors = {
+          ...sliceHydrationErrors,
+          [target]: message,
+        };
+      })
+      .finally(() => {
+        if (sliceHydrationAbortController === controller) {
+          sliceHydrationAbortController = null;
+        }
+      });
+
+    return () => {
+      controller.abort();
+      if (sliceHydrationAbortController === controller) {
+        sliceHydrationAbortController = null;
+      }
+    };
+  }
+
+  function retrySliceHydration(target: HydrationTarget) {
+    sliceHydrationErrors = {
+      ...sliceHydrationErrors,
+      [target]: "",
+    };
+    sliceHydrationRetrySeq += 1;
+  }
+
+  async function reloadActiveWorkspace(
+    options: { preserveReadingHistory?: boolean } = {},
+  ) {
+    sliceHydrationGeneration += 1;
+    sliceHydrationAbortController?.abort();
+    sliceHydrationAbortController = null;
+    discoverFilterAbortController?.abort();
+    discoverFilterAbortController = null;
+    decisionQueryAbortController?.abort();
+    decisionQueryAbortController = null;
+    if (!options.preserveReadingHistory) {
+      resetReadingHistory();
+    }
+
+    if (typeof window === "undefined") {
+      await refreshAll();
+      return;
+    }
+
+    const currentLocation = new URL(window.location.href);
+    const preserveDigestPeriod =
+      activeView === "discover" &&
+      digestMode &&
+      currentLocation.searchParams.has("digest_period") &&
+      data.digestReview.requested;
+    const targetUrl = buildActiveWorkspaceReloadUrl({
+      baseUrl: currentLocation,
+      activeView,
+      decisionFilter,
+      digestMode,
+      preserveDigestPeriod,
+    });
+    if (
+      shouldNavigateForWorkspaceReload({
+        routedUrl: page.url,
+        shallowUrl: page.shallow?.url ?? null,
+        targetUrl,
+      })
+    ) {
+      await goto(targetUrl, {
+        replace: true,
+        refreshAll: true,
+        reset: false,
+      });
+      return;
+    }
+    await refreshAll();
+  }
+
   function resetClientPagination() {
     discoverFilterAbortController?.abort();
     discoverFilterAbortController = null;
@@ -905,7 +1232,7 @@
     decisionQueryAbortController = null;
     additionalDiscoverBooks = [];
     detachedBooks = new Map();
-    unfilteredDiscoverOffset = workspaceBooks.filter(
+    unfilteredDiscoverOffset = workspaceDiscoverBooks.filter(
       (book) => book.status === "recommended",
     ).length;
     unfilteredDiscoverHasMore = Boolean(data.recommendations_has_more);
@@ -980,11 +1307,11 @@
       const section = document.getElementById(sectionId);
       if (section) {
         pendingSettingsSectionId = null;
-        section.scrollIntoView({
+        pendingSettingsAnchorId =
+          workspaceBackupStatus === null ? sectionId : null;
+        scrollIntoStickyShellView(section, {
           behavior: motionScrollBehavior(),
-          block: "start",
         });
-        section.focus({ preventScroll: true });
         return;
       }
     }
@@ -994,7 +1321,10 @@
   }
 
   function requestSettingsView(
-    options: { clearError?: boolean; focusSectionId?: string } = {},
+    options: {
+      clearError?: boolean;
+      focusSectionId?: "librarr-settings" | "csv-import-settings";
+    } = {},
   ) {
     if (options.focusSectionId) {
       pendingSettingsSectionId = options.focusSectionId;
@@ -1085,9 +1415,7 @@
       typeof window !== "undefined" ? new URL(window.location.href) : null,
     pushUrl: (nextUrl) => void goto(nextUrl, { shallow: true }),
     scrollToTop: () => {
-      if (typeof window !== "undefined") {
-        window.scrollTo(0, 0);
-      }
+      resetStickyShellScrollTop();
     },
     onViewEvaluated: (view) => {
       const nextToken = tokenForView(view, untrack(() => revealedApiToken));
@@ -1095,6 +1423,7 @@
       revealedApiToken = nextToken;
       if (view !== "settings") {
         pendingSettingsSectionId = null;
+        pendingSettingsAnchorId = null;
       }
       librarrChunkError = "";
       librarrChunkErrorBook = null;
@@ -1110,6 +1439,9 @@
           void requestSettingsView({ clearError: true });
         }
       }
+    },
+    onViewChange: () => {
+      notifications.dismissUndo();
     },
     onResetDecisionPagination: () => {
       readingHistoryVisibleCount = 30;
@@ -1233,19 +1565,20 @@
     }
     urlNavigation.goHome();
   }
-  async function goToLibrarrSettings() {
+  async function jumpToSettingsSection(
+    sectionId: "librarr-settings" | "csv-import-settings",
+  ) {
     go("settings");
     await requestSettingsView({
       clearError: true,
-      focusSectionId: "librarr-settings",
+      focusSectionId: sectionId,
     });
   }
+  async function goToLibrarrSettings() {
+    await jumpToSettingsSection("librarr-settings");
+  }
   async function goToCsvImportSettings() {
-    go("settings");
-    await requestSettingsView({
-      clearError: true,
-      focusSectionId: "csv-import-settings",
-    });
+    await jumpToSettingsSection("csv-import-settings");
   }
   function announceActionError(message: string) {
     notifications.announceError(message);
@@ -1254,6 +1587,157 @@
   function announceActionSuccess(message: string) {
     notifications.announceSuccess(message);
   }
+
+  function positionReadMenu(
+    node: HTMLElement,
+    initial: { open: boolean; panelId: string },
+  ) {
+    let current = initial;
+    let observer: ResizeObserver | null = null;
+    let listening = false;
+
+    const clearInlinePosition = (panelEl: HTMLElement | null) => {
+      if (!panelEl) return;
+      panelEl.style.removeProperty("left");
+      panelEl.style.removeProperty("top");
+      panelEl.style.removeProperty("max-height");
+    };
+
+    const syncPosition = () => {
+      if (!current.open || typeof window === "undefined") return;
+      const panelEl =
+        (document.getElementById(current.panelId) as HTMLElement | null) ??
+        node.closest<HTMLElement>('[role="dialog"]');
+      if (!panelEl) return;
+      const siteHeaderEl = document.querySelector<HTMLElement>(
+        '[data-sticky-shell] > header',
+      );
+      const mobileNavEl = document.querySelector<HTMLElement>(
+        '[data-sticky-shell] > nav[aria-label="Mobile navigation"]',
+      );
+      const triggerEl = Array.from(
+        document.querySelectorAll<HTMLElement>(
+          "[data-popover-root] > button[aria-controls]",
+        ),
+      ).find((btn) => btn.getAttribute("aria-controls") === current.panelId);
+      if (!triggerEl) return;
+
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      let headerBottom = 0;
+      if (siteHeaderEl) {
+        const headerPos = getComputedStyle(siteHeaderEl).position;
+        if (headerPos === "sticky" || headerPos === "fixed") {
+          headerBottom = Math.max(0, siteHeaderEl.getBoundingClientRect().bottom);
+        }
+      }
+      const minTop = Math.max(8, Math.ceil(headerBottom + 8));
+
+      let bottomLimit = vh;
+      if (mobileNavEl) {
+        const navStyle = getComputedStyle(mobileNavEl);
+        if (navStyle.display !== "none") {
+          bottomLimit = Math.min(
+            vh,
+            Math.max(0, mobileNavEl.getBoundingClientRect().top),
+          );
+        }
+      }
+      const maxBottom = Math.max(minTop + 80, Math.floor(bottomLimit - 8));
+      panelEl.style.maxHeight = `${Math.max(80, maxBottom - minTop)}px`;
+
+      const triggerRect = triggerEl.getBoundingClientRect();
+      const panelRect = panelEl.getBoundingClientRect();
+      const panelWidth = panelRect.width || Math.min(224, Math.max(160, vw - 32));
+      const panelHeight = panelRect.height || 104;
+
+      const rawLeft = triggerRect.right - panelWidth;
+      const clampedLeft = Math.min(
+        Math.max(8, Math.round(rawLeft)),
+        Math.max(8, Math.floor(vw - panelWidth - 8)),
+      );
+
+      const GAP = 8;
+      const aboveTop = triggerRect.top - GAP - panelHeight;
+      const belowTop = Math.max(minTop, triggerRect.bottom + GAP);
+      const spaceAbove = triggerRect.top - GAP - minTop;
+      const spaceBelow = maxBottom - (triggerRect.bottom + GAP);
+
+      let nextTop: number;
+      if (aboveTop >= minTop) {
+        nextTop = Math.round(aboveTop);
+      } else if (belowTop + panelHeight <= maxBottom || spaceBelow >= spaceAbove) {
+        nextTop = Math.round(
+          Math.min(belowTop, Math.max(minTop, maxBottom - panelHeight)),
+        );
+      } else {
+        nextTop = Math.round(
+          Math.max(minTop, Math.min(aboveTop, maxBottom - panelHeight)),
+        );
+      }
+
+      panelEl.style.left = `${clampedLeft}px`;
+      panelEl.style.top = `${nextTop}px`;
+    };
+
+    const detach = () => {
+      observer?.disconnect();
+      observer = null;
+      if (listening && typeof window !== "undefined") {
+        window.removeEventListener("resize", syncPosition);
+        window.removeEventListener("scroll", syncPosition, true);
+        listening = false;
+      }
+      const panelEl =
+        typeof document !== "undefined"
+          ? ((document.getElementById(current.panelId) as HTMLElement | null) ??
+            node.closest<HTMLElement>('[role="dialog"]'))
+          : null;
+      clearInlinePosition(panelEl);
+    };
+
+    const syncLifecycle = () => {
+      if (!current.open || typeof window === "undefined") {
+        detach();
+        return;
+      }
+      syncPosition();
+      queueMicrotask(syncPosition);
+      if (!listening) {
+        window.addEventListener("resize", syncPosition);
+        window.addEventListener("scroll", syncPosition, true);
+        listening = true;
+      }
+      if (!observer && typeof ResizeObserver !== "undefined") {
+        observer = new ResizeObserver(syncPosition);
+        const panelEl =
+          (document.getElementById(current.panelId) as HTMLElement | null) ??
+          node.closest<HTMLElement>('[role="dialog"]');
+        const siteHeaderEl = document.querySelector<HTMLElement>(
+          '[data-sticky-shell] > header',
+        );
+        const mobileNavEl = document.querySelector<HTMLElement>(
+          '[data-sticky-shell] > nav[aria-label="Mobile navigation"]',
+        );
+        if (panelEl) observer.observe(panelEl);
+        if (siteHeaderEl) observer.observe(siteHeaderEl);
+        if (mobileNavEl) observer.observe(mobileNavEl);
+      }
+    };
+
+    syncLifecycle();
+
+    return {
+      update(next: { open: boolean; panelId: string }) {
+        current = next;
+        syncLifecycle();
+      },
+      destroy() {
+        detach();
+      },
+    };
+  }
+
 
   function withPending(key: string, add: boolean) {
     const next = new Set(pendingActions);
@@ -1301,7 +1785,7 @@
     const actionEl = sourceEl?.closest<HTMLElement>("[data-card-action]") ?? null;
     const action =
       actionEl?.dataset.cardAction ??
-      (sourceEl?.closest("[data-read-menu-root]") ? "read-menu" : null);
+      (sourceEl?.closest('[id^="read-menu-panel-"]') ? "read-menu" : null);
     const cardEl =
       sourceEl?.closest<HTMLElement>("[data-book-card]") ??
       (fallbackBookId != null
@@ -1355,7 +1839,7 @@
       : (snapshot?.action ?? null);
 
     if (options.includeReadMenuTrigger && snapshot?.bookId != null) {
-      targets.push(`[data-read-menu-trigger="${snapshot.bookId}"]`);
+      targets.push(`button[aria-controls="read-menu-panel-${snapshot.bookId}"]`);
     }
 
     if (snapshot?.bookId != null) {
@@ -1461,7 +1945,8 @@
     }
     const applied = applyBookStatusDeltas(
       {
-        serverBooks: workspaceBooks,
+        serverBooks: workspaceDiscoverBooks,
+        serverShortlistBooks: workspaceShortlistBooks,
         serverDecisions: workspaceDecisions,
         digestReviewBooks: workspaceDigestBooks ?? [],
         additionalDiscoverBooks,
@@ -1477,7 +1962,8 @@
         hasLoadedQueriedDecisions: queriedDecisionLoadedKey !== "",
       },
     );
-    workspaceBooks = applied.serverBooks;
+    workspaceDiscoverBooks = applied.serverBooks;
+    workspaceShortlistBooks = applied.serverShortlistBooks;
     workspaceDecisions = applied.serverDecisions;
     if (Array.isArray(workspaceDigestBooks)) {
       workspaceDigestBooks = applied.digestReviewBooks;
@@ -1562,7 +2048,8 @@
     if (delta.sourceToggle) {
       const updatedSlices = applySourceEnabledToBookSlices(
         {
-          serverBooks: workspaceBooks,
+          serverBooks: workspaceDiscoverBooks,
+          serverShortlistBooks: workspaceShortlistBooks,
           serverDecisions: workspaceDecisions,
           digestReviewBooks: workspaceDigestBooks ?? [],
           additionalDiscoverBooks,
@@ -1577,7 +2064,8 @@
           isDefault: delta.sourceToggle.isDefault,
         },
       );
-      workspaceBooks = updatedSlices.serverBooks;
+      workspaceDiscoverBooks = updatedSlices.serverBooks;
+      workspaceShortlistBooks = updatedSlices.serverShortlistBooks;
       workspaceDecisions = updatedSlices.serverDecisions;
       if (Array.isArray(workspaceDigestBooks)) {
         workspaceDigestBooks = updatedSlices.digestReviewBooks;
@@ -1623,6 +2111,7 @@
     }
     if (delta.catalogQuality) {
       workspaceCatalogQuality = delta.catalogQuality;
+      hasLoadedCatalogQuality = true;
       catalogPollerControls?.reset();
     } else if (delta.catalogAuditPatch) {
       workspaceCatalogQuality = {
@@ -1812,12 +2301,13 @@
           reloadWorkspace: typed?.reloadWorkspace,
           toggle: typed?.delta?.sourceToggle,
           activeBooks: [
-            ...workspaceBooks,
+            ...workspaceDiscoverBooks,
             ...additionalDiscoverBooks,
             ...filteredDiscoverBooks,
           ],
         });
       },
+      reloadWorkspace: reloadActiveWorkspace,
       onSuccess: ({ key: actionKey, data: responseData, reloadedWorkspace }) => {
         if (!reloadedWorkspace) {
           applyActionDelta(responseData?.delta);
@@ -1833,6 +2323,7 @@
           localScanningQueued = false;
           if (responseData?.delta?.catalogQuality) {
             workspaceCatalogQuality = responseData.delta.catalogQuality;
+            hasLoadedCatalogQuality = true;
             catalogPollerControls?.reset();
           }
         }
@@ -1850,8 +2341,12 @@
           resetReadingHistory();
         }
         if (reloadedWorkspace) {
-          if (hasActiveDiscoverFilter) reloadFilteredDiscover();
-          if (isQueriedDecisionMode) reloadQueriedDecisions();
+          if (activeView === "discover" && hasActiveDiscoverFilter) {
+            reloadFilteredDiscover();
+          }
+          if (activeView === "decisions" && isQueriedDecisionMode) {
+            reloadQueriedDecisions();
+          }
         }
       },
       onFailureData: ({ data: failureData }) => {
@@ -1935,10 +2430,43 @@
     );
   }
 
+  function handleHistoryItemDateChanged(id: number, patch: DateOverridePatch) {
+    const currentOrder = new Map(
+      workspaceHistory.map((entry, index) => [entry.id, index]),
+    );
+    workspaceHistory = workspaceHistory
+      .map((entry) =>
+        entry.id === id
+          ? {
+              ...entry,
+              read_at: patch.read_at,
+              ...(patch.source !== undefined && "source" in entry
+                ? { source: patch.source }
+                : {}),
+            }
+          : entry,
+      )
+      .sort((left, right) => {
+        const leftDated = Boolean(left.read_at?.trim());
+        const rightDated = Boolean(right.read_at?.trim());
+        if (leftDated !== rightDated) return leftDated ? -1 : 1;
+        if (leftDated) return compareRecentReadsOrder(left, right);
+        return (currentOrder.get(left.id) ?? 0) - (currentOrder.get(right.id) ?? 0);
+      });
+  }
+
+  function refreshLocalToday(): string {
+    const nextToday = formatLocalIsoDate();
+    if (todayIsoDate !== nextToday) todayIsoDate = nextToday;
+    const nextTimeZone = resolveBrowserTimeZone();
+    if (browserTimeZone !== nextTimeZone) browserTimeZone = nextTimeZone;
+    return nextToday;
+  }
+
   async function handleCatalogAuditCompleted() {
-    await refreshAll();
-    if (hasActiveDiscoverFilter) reloadFilteredDiscover();
-    if (isQueriedDecisionMode) reloadQueriedDecisions();
+    await reloadActiveWorkspace();
+    if (activeView === "discover" && hasActiveDiscoverFilter) reloadFilteredDiscover();
+    if (activeView === "decisions" && isQueriedDecisionMode) reloadQueriedDecisions();
   }
 
   function handleLibrarrBookImported(candidate?: {
@@ -2249,6 +2777,7 @@
     searchQuery: string,
     selectedGenre: string,
   ) {
+    const capturedProfileId = data.user?.profile_id ?? "";
     await runPagedRecommendationsRequest<PageBook>({
       query: {
         status: "recommended",
@@ -2269,6 +2798,10 @@
       setError: (message) => {
         discoverLoadError = message;
       },
+      isCurrent: () =>
+        activeView === "discover" &&
+        activeDiscoverFilterKey === key &&
+        (data.user?.profile_id ?? "") === capturedProfileId,
       onSuccess: (result) => {
         filteredDiscoverBooks = result.items;
         filteredDiscoverOffset = result.items.length;
@@ -2313,6 +2846,7 @@
 
     const filteredMode = hasActiveDiscoverFilter;
     const expectedFilterKey = activeDiscoverFilterKey;
+    const capturedProfileId = data.user?.profile_id ?? "";
     const offset = filteredMode ? filteredDiscoverOffset : unfilteredDiscoverOffset;
     await runPagedRecommendationsRequest<PageBook>({
       query: {
@@ -2338,7 +2872,10 @@
       setError: (message) => {
         discoverLoadError = message;
       },
-      isCurrent: () => !filteredMode || activeDiscoverFilterKey === expectedFilterKey,
+      isCurrent: () =>
+        activeView === "discover" &&
+        (data.user?.profile_id ?? "") === capturedProfileId &&
+        (!filteredMode || activeDiscoverFilterKey === expectedFilterKey),
       onSuccess: (result) => {
         if (filteredMode) {
           const appended = appendPagedBooks({
@@ -2354,7 +2891,7 @@
             current: additionalDiscoverBooks,
             incoming: result.items,
             offset,
-            exclude: workspaceBooks,
+            exclude: workspaceDiscoverBooks,
           });
           additionalDiscoverBooks = appended.items;
           unfilteredDiscoverOffset = appended.nextOffset;
@@ -2372,6 +2909,7 @@
     searchQuery: string,
     selectedGenre: string,
   ) {
+    const capturedProfileId = data.user?.profile_id ?? "";
     await runPagedRecommendationsRequest<PageBook>({
       query: {
         status: apiStatus,
@@ -2392,6 +2930,10 @@
       setError: (message) => {
         decisionsLoadError = message;
       },
+      isCurrent: () =>
+        activeView === "decisions" &&
+        activeDecisionQueryKey === key &&
+        (data.user?.profile_id ?? "") === capturedProfileId,
       onSuccess: (result) => {
         queriedDecisionBooks = result.items;
         queriedDecisionOffset = result.items.length;
@@ -2426,6 +2968,7 @@
     if (decisionsLoading || queriedDecisionPending || !decisionsHasMore) return;
     const queriedMode = isQueriedDecisionMode;
     const expectedKey = activeDecisionQueryKey;
+    const capturedProfileId = data.user?.profile_id ?? "";
     const apiStatus = activeDecisionApiStatus;
     const offset = queriedMode ? queriedDecisionOffset : unfilteredDecisionOffset;
     await runPagedRecommendationsRequest<PageBook>({
@@ -2452,7 +2995,10 @@
       setError: (message) => {
         decisionsLoadError = message;
       },
-      isCurrent: () => !queriedMode || activeDecisionQueryKey === expectedKey,
+      isCurrent: () =>
+        activeView === "decisions" &&
+        (data.user?.profile_id ?? "") === capturedProfileId &&
+        (!queriedMode || activeDecisionQueryKey === expectedKey),
       onSuccess: (result) => {
         if (queriedMode) {
           const appended = appendPagedBooks({
@@ -2581,6 +3127,7 @@
     book: PageBook,
     options: { historical?: boolean; preserveOpener?: boolean } = {},
   ) {
+    refreshLocalToday();
     if (!options.preserveOpener) {
       const activeBeforeOpen =
         typeof document !== "undefined" ? document.activeElement : null;
@@ -2703,6 +3250,7 @@
       const payload = (await response.json().catch(() => ({}))) as {
         deleted_id?: number;
         target_status?: string;
+        updated_candidate_ids?: number[];
         restored_candidates?: RestoredCandidateSummary[];
         still_suppressed_by_other_read?: boolean;
         message?: string;
@@ -2718,6 +3266,13 @@
       }
       const deletedId =
         typeof payload.deleted_id === "number" ? payload.deleted_id : item.id;
+      const updatedCandidateIds = new Set(
+        Array.isArray(payload.updated_candidate_ids)
+          ? payload.updated_candidate_ids.filter(
+              (cid): cid is number => Number.isInteger(cid) && cid > 0,
+            )
+          : [],
+      );
       const restoredCandidates = Array.isArray(payload.restored_candidates)
         ? payload.restored_candidates
         : [];
@@ -2736,11 +3291,28 @@
       removeCachedReadingHistoryItem(readingHistoryCacheKey, deletedId);
       getSharedRatingSession(sessionKey).notifyItemRemoved(deletedId);
 
+      const knownBookIds = new Set<number>();
+      for (const book of allBooks) knownBookIds.add(book.id);
+      for (const id of undoBookSnapshots.keys()) knownBookIds.add(id);
+
       for (const rc of restoredCandidates) {
         undoBookSnapshots.delete(rc.id);
         notifications.clearUndoForBook(rc.id);
       }
       if (restoredCandidates.length > 0) {
+        const unknownShortlistRestored = restoredCandidates.filter(
+          (rc) =>
+            !knownBookIds.has(rc.id) &&
+            (rc.status === "saved" || rc.status === "imported"),
+        );
+        const newlyShortlistedUnknownCount = unknownShortlistRestored.filter(
+          (rc) => updatedCandidateIds.has(rc.id),
+        ).length;
+        const hasUnknownDiscoverRestored = restoredCandidates.some(
+          (rc) => !knownBookIds.has(rc.id) && rc.status === "recommended",
+        );
+        const currentShortlistTotal = shortlistTotalCount;
+
         commitBookStatusDeltas(restoredCandidates);
         let detachedChanged = false;
         const cleanedDetached = new Map(detachedBooks);
@@ -2751,6 +3323,20 @@
         }
         if (detachedChanged) {
           detachedBooks = cleanedDetached;
+        }
+
+        if (unknownShortlistRestored.length > 0) {
+          if (hydratedSlices.saved) {
+            hydratedSlices = { ...hydratedSlices, saved: false };
+            workspaceShortlistCount =
+              currentShortlistTotal + newlyShortlistedUnknownCount;
+            baselineShortlistIds = collectCommittedShortlistIds();
+          } else if (newlyShortlistedUnknownCount > 0) {
+            workspaceShortlistCount += newlyShortlistedUnknownCount;
+          }
+        }
+        if (hasUnknownDiscoverRestored && hydratedSlices.discover) {
+          hydratedSlices = { ...hydratedSlices, discover: false };
         }
       }
 
@@ -2769,9 +3355,17 @@
         }),
       );
 
-      await refreshAll();
-      if (hasActiveDiscoverFilter) reloadFilteredDiscover();
-      if (isQueriedDecisionMode) reloadQueriedDecisions();
+      try {
+        await reloadActiveWorkspace({ preserveReadingHistory: true });
+        if (activeView === "discover" && hasActiveDiscoverFilter) {
+          reloadFilteredDiscover();
+        }
+        if (activeView === "decisions" && isQueriedDecisionMode) {
+          reloadQueriedDecisions();
+        }
+      } catch {
+        // Post-delete background slice refresh failure should not surface as a modal delete failure.
+      }
       await tick();
       if (isFocusLost()) {
         preserveFocusAfterReadDeletion({
@@ -2841,11 +3435,51 @@
     }
   });
 
+  const neededHydrationTarget = $derived(
+    resolveNeededHydrationTarget({
+      activeView,
+      decisionFilter,
+      hydrated: hydratedSlices,
+      restoreFenced,
+    }),
+  );
+
+  $effect(() => {
+    if (typeof window === "undefined") return;
+    const target = neededHydrationTarget;
+    const currentProfileId = data.user?.profile_id ?? "";
+    const retrySeq = sliceHydrationRetrySeq;
+    void currentProfileId;
+    void retrySeq;
+    const currentError = target
+      ? untrack(() => sliceHydrationErrors[target])
+      : "";
+    if (!target || currentError) {
+      sliceHydrationAbortController?.abort();
+      sliceHydrationAbortController = null;
+      return;
+    }
+    const filterHint =
+      target === "decisions" ? untrack(() => decisionFilter) : undefined;
+    return startOverviewSliceHydration(target, filterHint);
+  });
+
   $effect(() => {
     const nextProfileId = data.user?.profile_id;
     notifications.setProfile(nextProfileId);
     if (previousProfileId === nextProfileId) return;
     previousProfileId = nextProfileId;
+    sliceHydrationGeneration += 1;
+    sliceHydrationAbortController?.abort();
+    sliceHydrationAbortController = null;
+    sliceHydrationErrors = {
+      discover: "",
+      saved: "",
+      decisions: "",
+      settings: "",
+    };
+    workspaceBackupStatus = data.backupStatus;
+    hasLoadedCatalogQuality = Boolean(data.catalogQuality);
     workspaceCatalogQuality = data.catalogQuality ?? EMPTY_CATALOG_QUALITY;
     catalogPollerControls?.reset();
     localScanningQueued = false;
@@ -2895,11 +3529,13 @@
   });
 
   $effect(() => {
+    const nextData = data;
     const nextBooks = data.books;
     const nextRecommendationsHasMore = Boolean(data.recommendations_has_more);
     const nextDecisions = data.decisions;
     const nextDecisionsHasMore = Boolean(data.decisions_has_more);
     if (
+      previousServerData === nextData &&
       previousDataBooks === nextBooks &&
       previousDataRecommendationsHasMore === nextRecommendationsHasMore &&
       previousDataDecisions === nextDecisions &&
@@ -2907,38 +3543,118 @@
     ) {
       return;
     }
+    const serverDataChanged = previousServerData !== nextData;
     const prevDiscover = untrack(() => additionalDiscoverBooks);
     const prevDecisions = untrack(() => additionalDecisionBooks);
     const prevDiscoverHasMore = untrack(() => unfilteredDiscoverHasMore);
     const prevDecisionsOverride = untrack(() => decisionsHasMoreOverride);
+    previousServerData = nextData;
     previousDataBooks = nextBooks;
     previousDataRecommendationsHasMore = nextRecommendationsHasMore;
     previousDataDecisions = nextDecisions;
     previousDataDecisionsHasMore = nextDecisionsHasMore;
-    workspaceBooks = nextBooks;
-    workspaceDecisions = nextDecisions;
+
+    const nextHydrated = normalizeHydratedSlices(data.hydrated);
+    const split = splitOverviewBooks(nextBooks);
+    hydratedSlices = nextHydrated;
+    sliceHydrationErrors = {
+      discover: "",
+      saved: "",
+      decisions: "",
+      settings: "",
+    };
+    if (serverDataChanged) {
+      if (data.backupStatus === null) {
+        workspaceBackupStatus = null;
+      }
+      if (data.catalogQuality === null) {
+        hasLoadedCatalogQuality = false;
+        workspaceCatalogQuality = EMPTY_CATALOG_QUALITY;
+        catalogPollerControls?.reset();
+      }
+    }
+    workspaceDiscoverBooks = nextHydrated.discover ? split.discoverBooks : [];
+    workspaceShortlistBooks = nextHydrated.saved ? split.shortlistBooks : [];
+    workspaceDecisions = nextHydrated.decisions ? nextDecisions : [];
+    workspaceRecommendationGenres = nextHydrated.discover
+      ? (data.recommendation_genres ?? [])
+      : [];
+    workspaceDecisionGenres = nextHydrated.decisions
+      ? (data.decision_genres ?? [])
+      : [];
+    workspacePriorDecisionCount = data.priorDecisionCount ?? 0;
+    workspacePreparation = data.preparation ?? {
+      active: false,
+      scanning: false,
+      scoring: false,
+    };
     detachedBooks = new Map();
-    const reconciled = reconcilePagedBooks(
-      nextBooks,
-      nextDecisions,
-      prevDiscover,
-      prevDecisions,
-    );
-    additionalDiscoverBooks = reconciled.additionalDiscoverBooks;
-    additionalDecisionBooks = reconciled.additionalDecisionBooks;
-    unfilteredDiscoverOffset =
-      nextBooks.filter((book) => book.status === "recommended").length +
-      reconciled.additionalDiscoverBooks.length;
-    unfilteredDiscoverHasMore =
-      nextRecommendationsHasMore &&
-      (prevDiscover.length > 0 ? prevDiscoverHasMore : true);
-    unfilteredDecisionOffset =
-      nextDecisions.length + reconciled.additionalDecisionBooks.length;
-    decisionsHasMoreOverride = !nextDecisionsHasMore
-      ? false
-      : prevDecisions.length > 0 && prevDecisionsOverride === false
+    bookStatusOverrides = {};
+
+    if (nextHydrated.discover || nextHydrated.decisions) {
+      const reconciled = reconcilePagedBooks(
+        nextHydrated.discover ? split.discoverBooks : [],
+        nextHydrated.decisions ? nextDecisions : [],
+        nextHydrated.discover ? prevDiscover : [],
+        nextHydrated.decisions ? prevDecisions : [],
+      );
+      additionalDiscoverBooks = reconciled.additionalDiscoverBooks;
+      additionalDecisionBooks = reconciled.additionalDecisionBooks;
+      unfilteredDiscoverOffset = nextHydrated.discover
+        ? split.discoverBooks.filter((book) => book.status === "recommended")
+            .length + reconciled.additionalDiscoverBooks.length
+        : 0;
+      unfilteredDiscoverHasMore = nextHydrated.discover
+        ? nextRecommendationsHasMore &&
+          (prevDiscover.length > 0 ? prevDiscoverHasMore : true)
+        : false;
+      unfilteredDecisionOffset = nextHydrated.decisions
+        ? nextDecisions.length + reconciled.additionalDecisionBooks.length
+        : 0;
+      decisionsHasMoreOverride = !nextHydrated.decisions || !nextDecisionsHasMore
         ? false
-        : null;
+        : prevDecisions.length > 0 && prevDecisionsOverride === false
+          ? false
+          : null;
+    } else {
+      additionalDiscoverBooks = [];
+      additionalDecisionBooks = [];
+      unfilteredDiscoverOffset = 0;
+      unfilteredDiscoverHasMore = false;
+      unfilteredDecisionOffset = 0;
+      decisionsHasMoreOverride = false;
+    }
+
+    if (!nextHydrated.discover) {
+      filteredDiscoverBooks = [];
+      filteredDiscoverOffset = 0;
+      filteredDiscoverHasMore = false;
+      filteredDiscoverLoadedKey = "";
+      filteredDiscoverPending = false;
+    } else {
+      filteredDiscoverLoadedKey = "";
+    }
+
+    if (!nextHydrated.decisions) {
+      queriedDecisionBooks = [];
+      queriedDecisionOffset = 0;
+      queriedDecisionsHasMore = false;
+      queriedDecisionLoadedKey = "";
+      queriedDecisionPending = false;
+    } else {
+      queriedDecisionLoadedKey = "";
+    }
+
+    workspaceShortlistCount =
+      typeof data.shortlistCount === "number"
+        ? data.shortlistCount
+        : split.shortlistBooks.length;
+    baselineShortlistIds = collectShortlistBookIds([
+      workspaceShortlistBooks,
+      workspaceDiscoverBooks,
+      workspaceDecisions,
+      data.digestReview.books,
+    ]);
     discoverLoadError = "";
     decisionsLoadError = "";
   });
@@ -2990,6 +3706,7 @@
     const nextCatalogQuality = data.catalogQuality;
     if (previousDataCatalogQuality === nextCatalogQuality) return;
     previousDataCatalogQuality = nextCatalogQuality;
+    hasLoadedCatalogQuality = Boolean(nextCatalogQuality);
     workspaceCatalogQuality = nextCatalogQuality ?? EMPTY_CATALOG_QUALITY;
     catalogPollerControls?.reset();
   });
@@ -2998,6 +3715,11 @@
     const nextPreparation = data.preparation;
     if (previousDataPreparation === nextPreparation) return;
     previousDataPreparation = nextPreparation;
+    workspacePreparation = nextPreparation ?? {
+      active: false,
+      scanning: false,
+      scoring: false,
+    };
     localScanningQueued = false;
   });
 
@@ -3020,6 +3742,7 @@
       clearTimeout(discoverFilterDebounceTimer);
       discoverFilterDebounceTimer = null;
     }
+    const inDiscover = activeView === "discover";
     const filtered = hasActiveDiscoverFilter;
     const key = activeDiscoverFilterKey;
     const loadedKey = untrack(() => filteredDiscoverLoadedKey);
@@ -3035,6 +3758,13 @@
       filteredDiscoverLoadedKey = "";
       discoverLoading = false;
       discoverLoadError = "";
+      return;
+    }
+    if (!inDiscover) {
+      discoverFilterAbortController?.abort();
+      discoverFilterAbortController = null;
+      filteredDiscoverPending = false;
+      discoverLoading = false;
       return;
     }
     if (loadedKey === key) return;
@@ -3057,6 +3787,7 @@
       clearTimeout(decisionQueryDebounceTimer);
       decisionQueryDebounceTimer = null;
     }
+    const inDecisions = activeView === "decisions";
     const queried = isQueriedDecisionMode;
     const key = activeDecisionQueryKey;
     const apiStatus = activeDecisionApiStatus;
@@ -3074,6 +3805,13 @@
       previousQueriedDecisionStatus = apiStatus;
       decisionsLoading = false;
       decisionsLoadError = "";
+      return;
+    }
+    if (!inDecisions) {
+      decisionQueryAbortController?.abort();
+      decisionQueryAbortController = null;
+      queriedDecisionPending = false;
+      decisionsLoading = false;
       return;
     }
     const statusChanged = previousQueriedDecisionStatus !== apiStatus;
@@ -3101,6 +3839,7 @@
   });
 
   $effect(() => {
+    if (!hydratedSlices.discover) return;
     const selected = discoverGenre.trim().toLowerCase();
     if (selected && !discoverGenres.some((genre) => genre.toLowerCase() === selected)) {
       discoverGenre = "";
@@ -3108,6 +3847,7 @@
   });
 
   $effect(() => {
+    if (!hydratedSlices.saved) return;
     const selected = savedGenre.trim().toLowerCase();
     if (selected && !savedGenres.some((genre) => genre.toLowerCase() === selected)) {
       savedGenre = "";
@@ -3115,13 +3855,46 @@
   });
 
   $effect(() => {
-    if (decisionFilter === "read") return;
+    if (decisionFilter === "read" || !hydratedSlices.decisions) return;
     const selected = decisionsGenre.trim().toLowerCase();
     if (selected && !decisionGenres.some((genre) => genre.toLowerCase() === selected)) {
       decisionsGenre = "";
     }
   });
 
+
+  $effect(() => {
+    const anchorId = pendingSettingsAnchorId;
+    if (!anchorId || typeof window === "undefined") return;
+    if (activeView !== "settings" || restoreFenced) {
+      pendingSettingsAnchorId = null;
+      return;
+    }
+    if (workspaceBackupStatus !== null) {
+      pendingSettingsAnchorId = null;
+      void tick().then(() => {
+        if (activeView !== "settings" || restoreFenced) return;
+        scrollIntoStickyShellView(document.getElementById(anchorId), {
+          behavior: "auto",
+          focus: false,
+        });
+      });
+      return;
+    }
+    const cancelPendingAnchor = () => {
+      pendingSettingsAnchorId = null;
+    };
+    window.addEventListener("wheel", cancelPendingAnchor, { passive: true });
+    window.addEventListener("touchmove", cancelPendingAnchor, { passive: true });
+    window.addEventListener("pointerdown", cancelPendingAnchor, { passive: true });
+    window.addEventListener("keydown", cancelPendingAnchor);
+    return () => {
+      window.removeEventListener("wheel", cancelPendingAnchor);
+      window.removeEventListener("touchmove", cancelPendingAnchor);
+      window.removeEventListener("pointerdown", cancelPendingAnchor);
+      window.removeEventListener("keydown", cancelPendingAnchor);
+    };
+  });
 
   $effect(() => {
     if (restoreFenced) {
@@ -3163,22 +3936,22 @@
       syncFromUrl(new URL(window.location.href));
     };
     const onKeydown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && openReadMenuId !== null) {
-        const menuId = openReadMenuId;
-        openReadMenuId = null;
-        document.querySelector<HTMLButtonElement>(`[data-read-menu-trigger="${menuId}"]`)?.focus();
-      }
-    };
-    const onPointerDown = (event: PointerEvent) => {
-      const target = event.target;
-      if (openReadMenuId !== null && target instanceof Node) {
-        const menuRoot = document.querySelector<HTMLElement>(`[data-read-menu-root="${openReadMenuId}"]`);
-        if (menuRoot && !menuRoot.contains(target)) openReadMenuId = null;
+      if (!event.defaultPrevented && canDismissNotificationsOnEscape(event, { openReadMenuId })) {
+        const focusWasInToast = Boolean(
+          document.activeElement?.closest?.("[data-sticky-toast-stack]"),
+        );
+        if (notifications.dismissAll() && focusWasInToast) {
+          void tick().then(() => {
+            if (!isFocusLost()) return;
+            resolveFocusTarget(
+              resolveCardHandoffTargets(null, { preferPrimaryAction: true }),
+            )?.focus({ preventScroll: true });
+          });
+        }
       }
     };
     window.addEventListener("popstate", onPopState);
     window.addEventListener("keydown", onKeydown);
-    document.addEventListener("pointerdown", onPointerDown);
     const context = (
       document as Document & {
         modelContext?: {
@@ -3280,6 +4053,7 @@
       notifications.destroy();
       if (discoverFilterDebounceTimer) clearTimeout(discoverFilterDebounceTimer);
       if (decisionQueryDebounceTimer) clearTimeout(decisionQueryDebounceTimer);
+      sliceHydrationAbortController?.abort();
       discoverFilterAbortController?.abort();
       decisionQueryAbortController?.abort();
       catalogPollerControls?.abortInFlight();
@@ -3287,10 +4061,16 @@
       telemetry.destroy();
       window.removeEventListener("popstate", onPopState);
       window.removeEventListener("keydown", onKeydown);
-      document.removeEventListener("pointerdown", onPointerDown);
     };
   });
 </script>
+
+<svelte:window onfocus={refreshLocalToday} />
+<svelte:document
+  onvisibilitychange={() => {
+    if (document.visibilityState === "visible") refreshLocalToday();
+  }}
+/>
 
 <svelte:head>
   <title>{activeView === "saved" ? "Shortlist · Bookward" : activeView === "decisions" && decisionFilter === "read" ? "Reading history · Bookward" : activeView === "decisions" ? "History · Bookward" : activeView === "sources" ? "Sources · Bookward" : activeView === "settings" ? "Settings · Bookward" : "Discover · Bookward"}</title>
@@ -3308,6 +4088,11 @@
 
 <div
   data-sticky-shell
+  use:stickyShell={{
+    toastActive: Boolean(undoBanner || transientNotice),
+    toastKey: `${undoBanner?.key ?? ""}:${transientNotice?.id ?? ""}`,
+    viewKey: activeView,
+  }}
   class="relative isolate flex min-h-screen flex-col overflow-x-clip text-surface-900-100 before:pointer-events-none before:fixed before:inset-0 before:-z-10 before:content-[''] before:bg-[radial-gradient(circle_at_14%_2%,_color-mix(in_oklab,_var(--color-primary-500)_72%,_transparent)_0%,_transparent_36%),radial-gradient(circle_at_86%_8%,_color-mix(in_oklab,_var(--color-secondary-500)_60%,_transparent)_0%,_transparent_32%),radial-gradient(circle_at_52%_100%,_color-mix(in_oklab,_var(--color-tertiary-500)_64%,_transparent)_0%,_transparent_44%)] before:opacity-70 after:pointer-events-none after:fixed after:inset-0 after:-z-10 after:content-[''] after:bg-[linear-gradient(118deg,_transparent_0%,_color-mix(in_oklab,_var(--color-primary-500)_22%,_transparent)_42%,_transparent_68%),linear-gradient(180deg,_transparent_50%,_color-mix(in_oklab,_var(--color-secondary-500)_18%,_transparent)_100%)] after:opacity-90 dark:before:opacity-90 dark:after:opacity-100"
 >
   <header
@@ -3393,10 +4178,14 @@
     </div>
   </header>
 
-  <div
-    class="mx-auto flex w-full max-w-7xl flex-1 gap-10 px-4 pb-10 pt-8 sm:px-6 lg:px-8 lg:pb-14 lg:pt-12"
+  <main
+    id="main-content"
+    tabindex="-1"
+    class="min-h-0 min-w-0 w-full flex-1 overflow-y-auto md:overflow-y-visible"
   >
-    <main id="main-content" tabindex="-1" class="min-w-0 flex-1">
+    <div
+      class="mx-auto min-w-0 w-full max-w-7xl px-4 pb-10 pt-8 sm:px-6 lg:px-8 lg:pb-14 lg:pt-12"
+    >
       <div
         class="sr-only"
         role={formIsError ? "alert" : "status"}
@@ -3411,12 +4200,14 @@
       />
       {#if undoBanners.length > 0 || transientNotice}
         <div
+          data-sticky-toast-stack
+          use:stickyShellToast
           inert={Boolean(
             (markReadBook && MarkReadModalComponent) ||
               (librarrSearchOpen && LibrarrModalComponent) ||
               (removeReadItem && RemoveReadModalComponent),
           )}
-          class="pointer-events-none fixed inset-x-0 top-[calc(env(safe-area-inset-top)+4.75rem)] z-50 flex flex-col items-end gap-3 px-4 sm:inset-x-auto sm:right-5 sm:w-[min(26rem,calc(100vw-2.5rem))] sm:px-0"
+          class="pointer-events-none fixed inset-x-0 z-50 flex flex-col items-end gap-3 px-4 sm:inset-x-auto sm:right-5 sm:w-[min(26rem,calc(100vw-2.5rem))] sm:px-0"
         >
           <div
             class="pointer-events-auto flex max-h-[calc(100dvh-env(safe-area-inset-top)-5.25rem)] w-full max-w-md flex-col gap-2.5 overflow-x-hidden overflow-y-auto overscroll-contain"
@@ -3556,9 +4347,36 @@
         {@const viewGenre = genreForView(view)}
         {@const viewGenres = genresForView(view)}
         {@const viewHasFilter = Boolean(viewSearch.trim() || viewGenre.trim())}
-        {@const viewBooks = view === "discover" ? discoverViewBooks : view === "saved" ? shortlistBooks : decisionBooks}
-        {@const viewVisibleBooks = view === "discover" ? discoverViewVisibleBooks : viewBooks}
-        {@const viewHasMoreDiscoverBooks = view === "discover" && (viewVisibleBooks.length < viewBooks.length || effectiveDiscoverHasMore)}
+        {@const viewSliceHydrated =
+          view === "discover"
+            ? hydratedSlices.discover
+            : view === "saved"
+              ? hydratedSlices.saved
+              : decisionFilter === "read" || hydratedSlices.decisions}
+        {@const viewHydrationTarget =
+          view === "discover"
+            ? ("discover" as const)
+            : view === "saved"
+              ? ("saved" as const)
+              : ("decisions" as const)}
+        {@const viewHydrationError = !viewSliceHydrated
+          ? sliceHydrationErrors[viewHydrationTarget]
+          : ""}
+        {@const viewUnhydratedLoading = !viewSliceHydrated && !viewHydrationError}
+        {@const rawViewBooks =
+          view === "discover"
+            ? discoverViewBooks
+            : view === "saved"
+              ? shortlistBooks
+              : decisionBooks}
+        {@const viewBooks = viewSliceHydrated ? rawViewBooks : []}
+        {@const viewVisibleBooks =
+          !viewSliceHydrated
+            ? []
+            : view === "discover"
+              ? discoverViewVisibleBooks
+              : viewBooks}
+        {@const viewHasMoreDiscoverBooks = view === "discover" && viewSliceHydrated && (viewVisibleBooks.length < viewBooks.length || effectiveDiscoverHasMore)}
         {@const viewInitialLoading = (view === "discover" && hasActiveDiscoverFilter && (filteredDiscoverPending || (discoverLoading && filteredDiscoverLoadedKey !== activeDiscoverFilterKey))) || (view === "decisions" && isQueriedDecisionMode && (queriedDecisionPending || (decisionsLoading && queriedDecisionLoadedKey !== activeDecisionQueryKey)))}
         {@const viewFilterError = view === "discover" && hasActiveDiscoverFilter ? discoverLoadError : view === "decisions" && isQueriedDecisionMode ? decisionsLoadError : ""}
         {@const totalDecisionBooks = unfilteredDecisionBooks.length}
@@ -3573,8 +4391,9 @@
           digestVisible,
           digestRequested,
           discoverHasMore: effectiveDiscoverHasMore,
+          hydrating: viewUnhydratedLoading,
           loading: viewInitialLoading,
-          hasError: Boolean(viewFilterError),
+          hasError: Boolean(viewHydrationError || viewFilterError),
           emptyDiscoverState,
         })}
         <section class="mb-8 flex min-w-0 flex-col gap-5 px-1 sm:px-0 xl:flex-row xl:items-end xl:justify-between">
@@ -3708,6 +4527,7 @@
         {/if}
         <section
           class="grid min-w-0 gap-3 sm:gap-4 lg:grid-cols-2 lg:items-start"
+          aria-busy={viewUnhydratedLoading || viewInitialLoading || undefined}
         >
           {#each viewVisibleBooks as book, index (book.id)}
             {@const releaseLabel = formatRelease(book.published_on, book.published_kind)}
@@ -3723,7 +4543,7 @@
               use:trackRecommendation={{ candidateId: book.id }}
               out:fade={{ duration: motionDuration(160) }}
               animate:flip={{ duration: motionDuration(360) }}
-              class={`relative isolate card group grid min-w-0 grid-cols-1 bg-gradient-to-br from-primary-500/8 via-transparent to-secondary-500/8 ${view === "decisions" ? decisionVariant : "preset-tonal-surface"} shadow-lg shadow-primary-500/5 transition duration-300 hover:-translate-y-1 hover:shadow-2xl hover:shadow-primary-500/10 ${openReadMenuId === book.id ? "z-30 overflow-visible" : "overflow-hidden"} sm:grid-cols-[10rem_minmax(0,1fr)] ${index === 0 && view === "discover" ? "lg:col-span-2 lg:grid-cols-[12rem_minmax(0,1fr)]" : ""}`}
+              class={`relative isolate card group grid min-w-0 grid-cols-1 bg-gradient-to-br from-primary-500/8 via-transparent to-secondary-500/8 ${view === "decisions" ? decisionVariant : "preset-tonal-surface"} shadow-lg shadow-primary-500/5 transition duration-300 hover:-translate-y-1 hover:shadow-2xl hover:shadow-primary-500/10 overflow-hidden sm:grid-cols-[10rem_minmax(0,1fr)] ${index === 0 && view === "discover" ? "lg:col-span-2 lg:grid-cols-[12rem_minmax(0,1fr)]" : ""}`}
             >
               <BookCoverTrigger
                 title={book.title}
@@ -3839,31 +4659,39 @@
                       <ProfileField profileId={data.user?.profile_id} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="maybe_later" /><input type="hidden" name="run_id" value={book.recommendation_run_id ?? ""} /><button type="submit" data-card-action="later" class="btn btn-icon btn-sm min-h-10 min-w-10 preset-tonal-surface" aria-label={`Maybe later on ${book.title}`} title="Maybe later — never expires; hides from Discover and digests until you act on it in History" aria-busy={isPending(`later-${book.id}`)}>{#if isPending(`later-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<Clock size={16} />{/if}</button>
                     </form>
-                    <div class="relative z-50 ml-auto shrink-0" data-read-menu-root={book.id}>
-                      <button
-                        type="button"
-                        class="btn btn-icon btn-xs min-h-8 min-w-8 preset-tonal-surface"
-                        aria-label={`More options for ${book.title}`}
-                        data-read-menu-trigger={book.id}
-                        data-card-action="read-menu"
-                        aria-expanded={openReadMenuId === book.id}
-                        title="More options"
-                        onclick={() => (openReadMenuId = openReadMenuId === book.id ? null : book.id)}
-                      ><EllipsisVertical size={15} /></button>
-                      {#if openReadMenuId === book.id}<div
-                        in:fly={{ y: 8, duration: motionDuration(180) }}
-                        out:fly={{ y: 8, duration: motionDuration(140) }}
-                        class="absolute bottom-full right-0 z-50 mb-2 w-56 border preset-filled-surface-50-950 p-3 text-left normal-case shadow-xl"
-                      >
-                        <p class="text-sm font-semibold text-surface-950-50">Already read this?</p>
-                        <button
-                          type="button"
-                          class="btn btn-sm btn-reflow mt-3 min-h-10 w-full preset-filled-primary-500"
-                          aria-label={`Mark Read: ${book.title} by ${book.author}`}
-                          onclick={() => openMarkRead(book, { historical: true })}
-                        ><BookOpen size={14} /> Mark Read</button>
-                      </div>{/if}
-                    </div>
+                    <PopoverDialog
+                      bind:open={() => openReadMenuId === book.id, (next) => {
+                        if (next) openReadMenuId = book.id;
+                        else if (openReadMenuId === book.id) openReadMenuId = null;
+                      }}
+                      topLayer
+                      panelId={`read-menu-panel-${book.id}`}
+                      class="relative ml-auto shrink-0"
+                      triggerClass="btn btn-icon btn-xs min-h-8 min-w-8 preset-tonal-surface"
+                      triggerLabel={`More options for ${book.title}`}
+                      triggerTitle="More options"
+                      triggerCardAction="read-menu"
+                      dialogLabel={`More options for ${book.title}`}
+                      panelClass="fixed left-0 top-0 right-auto bottom-auto z-50 m-0 min-w-0 w-[min(14rem,calc(100vw-2rem))] overflow-x-hidden overflow-y-auto rounded-container border border-surface-200-800 preset-filled-surface-50-950 p-3 text-left normal-case shadow-xl"
+                    >
+                      {#snippet trigger()}
+                        <EllipsisVertical size={15} aria-hidden="true" />
+                      {/snippet}
+                      {#snippet children({ close, panelId })}
+                        <div use:positionReadMenu={{ open: openReadMenuId === book.id, panelId }}>
+                          <p class="text-reflow text-sm font-semibold text-surface-950-50">Already read this?</p>
+                          <button
+                            type="button"
+                            class="btn btn-sm btn-reflow mt-3 min-h-10 w-full preset-filled-primary-500"
+                            aria-label={`Mark Read: ${book.title} by ${book.author}`}
+                            onclick={() => {
+                              close(true);
+                              openMarkRead(book, { historical: true });
+                            }}
+                          ><BookOpen size={14} aria-hidden="true" /> Mark Read</button>
+                        </div>
+                      {/snippet}
+                    </PopoverDialog>
                   {:else if book.status === "saved" || book.status === "imported"}
                     {#if librarrConnected}
                       <button in:fly={{ y: 8, duration: motionDuration(180) }} type="button" data-card-action="librarr" class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" aria-label={`Find in Librarr: ${book.title} by ${book.author}`} aria-busy={librarrChunkLoadingBookId === book.id || undefined} onclick={() => openLibrarrSearch(book)}>{#if librarrChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Search size={15} />{/if} Find in Librarr</button>
@@ -3974,7 +4802,14 @@
               </div>
             </article>
           {:else}
-            {#if viewInitialLoading}<div class="card col-span-full flex min-h-48 items-center justify-center gap-3 preset-tonal-surface p-8 text-sm text-surface-700-300">
+            {#if viewUnhydratedLoading}<div class="card col-span-full flex min-h-48 items-center justify-center gap-3 preset-tonal-surface p-8 text-sm text-surface-700-300" aria-busy="true">
+                <RefreshCw size={17} class="animate-spin" />{view === "decisions" ? "Loading past decisions…" : view === "saved" ? "Loading your shortlist…" : "Loading recommendations…"}
+              </div>
+            {:else if viewHydrationError}<div class="card col-span-full flex min-h-48 flex-col items-center justify-center gap-3 preset-tonal-surface p-8 text-center">
+                <InlineAlert message={viewHydrationError} />
+                <button type="button" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" onclick={() => retrySliceHydration(viewHydrationTarget)}><RefreshCw size={14} /> Try again</button>
+              </div>
+            {:else if viewInitialLoading}<div class="card col-span-full flex min-h-48 items-center justify-center gap-3 preset-tonal-surface p-8 text-sm text-surface-700-300" aria-busy="true">
                 <RefreshCw size={17} class="animate-spin" />{view === "decisions" ? "Loading past decisions…" : "Searching recommendations…"}
               </div>
             {:else if viewFilterError}<div class="card col-span-full flex min-h-48 flex-col items-center justify-center gap-3 preset-tonal-surface p-8 text-center">
@@ -4035,7 +4870,7 @@
               onLoadMore={loadMoreDiscover}
             />
           {/if}
-          {#if view === "decisions" && decisionFilter !== "read" && decisionsHasMore}<div class="col-span-full flex flex-col items-center gap-2 pt-1">
+          {#if view === "decisions" && decisionFilter !== "read" && viewSliceHydrated && decisionsHasMore}<div class="col-span-full flex flex-col items-center gap-2 pt-1">
               <InlineAlert message={decisionsLoadError} />
               <button type="button" class="btn btn-sm btn-reflow preset-tonal-secondary" onclick={loadMoreDecisions} aria-disabled={decisionsLoading} aria-busy={decisionsLoading}>
                 {#if decisionsLoading}<RefreshCw size={14} class="animate-spin" />{:else if decisionsLoadError}<RefreshCw size={14} />{:else}<ArrowRight size={14} />{/if} {decisionsLoadError ? "Try again" : "Load more decisions"}
@@ -4048,16 +4883,18 @@
             cacheKey={readingHistoryCacheKey}
             {sessionKey}
             isOpen={activeView === "decisions" && decisionFilter === "read"}
-            serverHistory={data.history}
+            serverHistory={workspaceHistory}
             {decisionsSearch}
             bind:visibleCount={readingHistoryVisibleCount}
             bind:statusMessage={readingHistoryStatusMessage}
             bind:immediate={readingHistoryImmediate}
-            {todayIsoDate}
+            {browserTimeZone}
+            onRefreshToday={refreshLocalToday}
             {profileHeaders}
             {announceActionSuccess}
             {announceActionError}
             onHistoryItemRated={handleHistoryItemRated}
+            onHistoryItemDateChanged={handleHistoryItemDateChanged}
             onRequestRemoveRead={openRemoveRead}
           />
         {:else}
@@ -4197,6 +5034,10 @@
                 history={workspaceHistory}
                 bind:backupStatus={workspaceBackupStatus}
                 bind:catalogQuality={workspaceCatalogQuality}
+                bind:hasLoadedCatalogQuality
+                historyHydrated={hydratedSlices.history}
+                historyHydrationError={sliceHydrationErrors.settings}
+                onRetryHistoryHydration={() => retrySliceHydration("settings")}
                 {activeView}
                 {sessionKey}
                 {readingHistoryCacheKey}
@@ -4259,8 +5100,8 @@
           </div>
         {/if}
       </div>
-    </main>
-  </div>
+    </div>
+  </main>
 
   <nav
     class="sticky inset-x-0 bottom-0 z-40 mt-auto flex flex-wrap border-t preset-filled-surface-50-950 pb-[env(safe-area-inset-bottom)] md:hidden"
@@ -4292,7 +5133,7 @@
       opener={markReadOpener}
       {resolveMarkReadFallback}
       profileId={data.user?.profile_id}
-      {todayIsoDate}
+      onRefreshToday={refreshLocalToday}
       {isPending}
       {submitMarkRead}
       {motionDuration}
