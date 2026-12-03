@@ -115,6 +115,13 @@ export type ReadingHistoryItem = {
   metadata_confidence: number | null;
 };
 
+export type RemoveReadBookItem = {
+  id: number;
+  title: string;
+  author: string;
+  source?: string;
+};
+
 export type OptimisticChange = {
   commit?: () => void;
   rollback?: () => void;
