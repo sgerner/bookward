@@ -144,6 +144,7 @@ from .learning import (
     record_events,
     sync_read_rating_in_connection,
     validate_candidate_run_id,
+    _latest_preceding_impression,
     _find_latest_impression,
     _impression_precedes,
     _read_label,
@@ -4736,18 +4737,11 @@ def _mark_candidate_read_in_connection(
     read_time, day_precision = _read_time(read["read_at"])
     impression = None
     if not historical and read_time is not None:
-        prior_impressions = con.execute(
-            "SELECT id,run_id,rank,score,propensity,presented_at,visible_at "
-            "FROM recommendation_impressions WHERE candidate_id=? "
-            "ORDER BY COALESCE(visible_at,presented_at) DESC,id DESC",
-            (candidate["id"],),
-        ).fetchall()
-        impression = next(
-            (
-                item for item in prior_impressions
-                if _impression_precedes(item, read_time, day_precision)
-            ),
-            None,
+        impression = _latest_preceding_impression(
+            con,
+            int(candidate["id"]),
+            read_time,
+            day_precision,
         )
     label, label_kind, confidence = _read_label({"rating": saved_rating})
     event_metadata: dict[str, Any] = {
