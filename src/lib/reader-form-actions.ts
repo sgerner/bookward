@@ -480,8 +480,13 @@ export function createPendingActionSubmit<
 }): SubmitFunction {
 	return ({ action, formData, formElement, submitter, cancel }) => {
 		const resolvedSubmitter = submitter ?? null;
+		const isLlmTest =
+			options.key === 'llm-rerank' && Boolean(action?.search.includes('testLlmRerank'));
+		const pendingKey = isLlmTest ? 'llm-rerank-test' : options.key;
 		if (
 			options.isPending?.(options.key) ||
+			options.isPending?.(pendingKey) ||
+			(options.key === 'llm-rerank' && options.isPending?.('llm-rerank-test')) ||
 			options.shouldCancel?.({
 				key: options.key,
 				submitter: resolvedSubmitter,
@@ -499,12 +504,14 @@ export function createPendingActionSubmit<
 			submitter: resolvedSubmitter,
 			formElement
 		}) as TState;
-		options.setPending(options.key, true);
+		options.setPending(pendingKey, true);
 		let change: OptimisticChange | void;
-		try {
-			change = options.startOptimistic?.(formData, { action, submitter: resolvedSubmitter });
-		} catch {
-			change = undefined;
+		if (!isLlmTest) {
+			try {
+				change = options.startOptimistic?.(formData, { action, submitter: resolvedSubmitter });
+			} catch {
+				change = undefined;
+			}
 		}
 		options.onAfterOptimistic?.(state);
 		return async ({ update, result }) => {
@@ -531,14 +538,14 @@ export function createPendingActionSubmit<
 						: undefined;
 				const reloadWorkspace = succeeded
 					? shouldReloadPendingAction({
-							key: options.key,
+							key: pendingKey,
 							action,
 							formData,
 							resultData: rawData,
 							shouldReloadSourceToggle: options.shouldReloadSourceToggle
 						})
 					: false;
-				const resetForm = succeeded && shouldResetPendingForm(options.key);
+				const resetForm = succeeded && shouldResetPendingForm(pendingKey);
 				if (reloadWorkspace && options.reloadWorkspace) {
 					await options.reloadWorkspace();
 					await update({
@@ -554,11 +561,11 @@ export function createPendingActionSubmit<
 					});
 				}
 				if (succeeded) {
-					if (!resetForm) {
+					if (!resetForm && !isLlmTest) {
 						clearTransientSecretInputs(formElement);
 					}
 					options.onSuccess?.({
-						key: options.key,
+						key: pendingKey,
 						data: rawData as TData | undefined,
 						formData,
 						reloadedWorkspace: reloadWorkspace,
@@ -567,7 +574,7 @@ export function createPendingActionSubmit<
 					change?.commit?.();
 				} else if (result.type === 'failure' && rawData) {
 					options.onFailureData?.({
-						key: options.key,
+						key: pendingKey,
 						data: rawData as TData | undefined,
 						formData
 					});
@@ -581,7 +588,7 @@ export function createPendingActionSubmit<
 						: 'The request could not be completed. Your change was reverted.'
 				);
 			} finally {
-				options.setPending(options.key, false);
+				options.setPending(pendingKey, false);
 				await options.onFinally?.({
 					failed,
 					submitter: resolvedSubmitter,
