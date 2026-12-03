@@ -1223,10 +1223,16 @@ def test_impression_fatigue_and_llm_reranker_replay_without_network_or_secret_le
 ):
     import httpx
     import socket
-    from afterword_engine.llm_reranker import clear_llm_rerank_cache
+    from types import SimpleNamespace
+
+    from afterword_engine import llm_reranker
     from afterword_engine.secrets import seal
 
-    clear_llm_rerank_cache()
+    llm_reranker.clear_llm_rerank_cache()
+    monkeypatch.setattr(
+        llm_reranker, "_BACKGROUND_RERANK_EXECUTOR",
+        SimpleNamespace(submit=lambda refresh: refresh()),
+    )
     monkeypatch.setattr(settings, "exploration_enabled", False)
     monkeypatch.setattr(settings, "impression_fatigue_enabled", True)
     monkeypatch.setattr(settings, "impression_fatigue_window_days", 21)
@@ -1353,6 +1359,9 @@ def test_impression_fatigue_and_llm_reranker_replay_without_network_or_secret_le
 
     monkeypatch.setattr(httpx, "Client", _ServingClient)
     with connect() as con:
+        cold_served, cold_run_id = tracked_recommendations(
+            status="recommended", limit=10, offset=0, connection=con
+        )
         served, run_id = tracked_recommendations(
             status="recommended", limit=10, offset=0, connection=con
         )
@@ -1367,12 +1376,22 @@ def test_impression_fatigue_and_llm_reranker_replay_without_network_or_secret_le
     monkeypatch.setattr(httpx, "AsyncClient", _BlockedClient)
 
     with connect() as con:
+        cold_evidence = load_decision_evidence(con, cold_run_id)
         raw_blob = con.execute(
             "SELECT payload FROM recommendation_run_evidence WHERE run_id=?",
             (run_id,),
         ).fetchone()["payload"]
         raw_decompressed = zlib.decompress(raw_blob).decode("utf-8")
         record = load_decision_evidence(con, run_id)
+
+    cold_decision = cold_evidence["decision"]
+    assert cold_decision["stage_inputs"]["llm_rerank"]["mode"] == "none"
+    assert cold_decision["policy"]["ranking"]["llm_rerank"]["reason"] == "cache_miss"
+    cold_replay = replay_decision_evidence(cold_evidence)
+    assert cold_replay["verification"]["matches_archived"]
+    assert [row["id"] for row in cold_replay["pools"]["served"]] == [
+        row["id"] for row in cold_served
+    ]
 
     assert record["capture_status"] == "complete"
     decision = record["decision"]
@@ -1708,10 +1727,16 @@ def test_llm_rerank_precedes_discovery_slate_diversification_in_replay(
 
     import httpx
 
-    from afterword_engine.llm_reranker import clear_llm_rerank_cache
+    from types import SimpleNamespace
+
+    from afterword_engine import llm_reranker
     from afterword_engine.secrets import seal
 
-    clear_llm_rerank_cache()
+    llm_reranker.clear_llm_rerank_cache()
+    monkeypatch.setattr(
+        llm_reranker, "_BACKGROUND_RERANK_EXECUTOR",
+        SimpleNamespace(submit=lambda refresh: refresh()),
+    )
     monkeypatch.setattr(
         socket,
         "getaddrinfo",
@@ -1789,6 +1814,9 @@ def test_llm_rerank_precedes_discovery_slate_diversification_in_replay(
 
     monkeypatch.setattr(httpx, "Client", _ServingClient)
     with connect() as con:
+        tracked_recommendations(
+            status="recommended", limit=10, offset=0, connection=con
+        )
         served, run_id = tracked_recommendations(
             status="recommended", limit=10, offset=0, connection=con
         )
