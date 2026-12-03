@@ -261,6 +261,29 @@ describe('ModalDialog', () => {
 
 		expect(headingFallback.focus).toHaveBeenCalledTimes(1);
 		expect(fakeDoc.activeElement).toBe(headingFallback);
+
+		// Explicit pre-captured opener restores focus even when document.activeElement changed before lazy modal mounted
+		const preCapturedOpener = new FakeHTMLElement();
+		const unrelatedActive = new FakeHTMLElement();
+		fakeDoc.activeElement = unrelatedActive;
+		const lazyDialog = createFakeDialog(true);
+		Object.setPrototypeOf(lazyDialog.initialButton, FakeHTMLElement.prototype);
+		Object.setPrototypeOf(lazyDialog.selectControl, FakeHTMLElement.prototype);
+		lazyDialog.dialog.showModal = vi.fn(() => {
+			lazyDialog.dialog.open = true;
+			fakeDoc.activeElement = lazyDialog.initialButton;
+		});
+
+		const lazyAction = attachModalDialog(
+			lazyDialog.dialog as unknown as HTMLDialogElement,
+			{
+				opener: preCapturedOpener as unknown as Element,
+				fallback: headingFallback as unknown as HTMLElement,
+			},
+		);
+		lazyAction.destroy();
+		expect(preCapturedOpener.focus).toHaveBeenCalledTimes(1);
+		expect(fakeDoc.activeElement).toBe(preCapturedOpener);
 	});
 
 	it('activates z-60 fixed modal fallback and bubble Escape/outside-pointerdown when showModal is absent', () => {
@@ -312,5 +335,37 @@ describe('ModalDialog', () => {
 
 		action.destroy();
 		expect(docListeners.get('pointerdown')?.size ?? 0).toBe(0);
+	});
+
+	it('restores a pre-captured opener element when document.activeElement changed during async import', () => {
+		class FakeHTMLElement {
+			isConnected = true;
+			focus = vi.fn(() => {
+				fakeDoc.activeElement = this;
+			});
+		}
+		const opener = new FakeHTMLElement();
+		const bodyPlaceholder = new FakeHTMLElement();
+		const fakeDoc = {
+			activeElement: bodyPlaceholder as unknown,
+			addEventListener: vi.fn(),
+			removeEventListener: vi.fn(),
+		};
+		vi.stubGlobal('HTMLElement', FakeHTMLElement);
+		vi.stubGlobal('document', fakeDoc);
+		vi.stubGlobal('getComputedStyle', () => ({ visibility: 'visible' }));
+
+		const { dialog, initialButton, selectControl } = createFakeDialog(true);
+		Object.setPrototypeOf(initialButton, FakeHTMLElement.prototype);
+		Object.setPrototypeOf(selectControl, FakeHTMLElement.prototype);
+
+		const action = attachModalDialog(dialog as unknown as HTMLDialogElement, {
+			opener: opener as unknown as Element,
+		});
+		action.destroy();
+
+		expect(opener.focus).toHaveBeenCalledTimes(1);
+		expect(opener.focus).toHaveBeenCalledWith({ preventScroll: true });
+		expect(fakeDoc.activeElement).toBe(opener);
 	});
 });

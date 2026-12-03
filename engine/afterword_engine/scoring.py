@@ -1,3 +1,4 @@
+import itertools
 import json
 import logging
 import uuid
@@ -8,10 +9,83 @@ import numpy as np
 from .database import fenced_async, rows, transaction, connect
 from .embeddings import get_embedder, content_hash, vector_blob
 from .ranking import rank_candidates
-from .identity import ReadIdentityIndex
+from .identity import (
+    AsymmetricIdentityLookup,
+    ReadIdentityIndex,
+    book_row_exact_and_prefix_match_keys,
+)
 from .subjects import normalize_subjects
 SCORING_BATCH_SIZE = 256
 LOGGER = logging.getLogger(__name__)
+GOODREADS_TO_READ_EXPLANATION = "On your Goodreads to-read shelf"
+STORYGRAPH_TO_READ_EXPLANATION = "On your StoryGraph to-read shelf"
+COMBINED_TO_READ_EXPLANATION = "On your Goodreads and StoryGraph to-read shelves"
+TO_READ_SHELF_PROVIDER_ORDER: tuple[tuple[str, str], ...] = (
+    ("goodreads", "Goodreads"),
+    ("storygraph", "StoryGraph"),
+    ("bookwyrm", "BookWyrm"),
+    ("calibre", "Calibre"),
+    ("openlibrary", "Open Library"),
+    ("openreads", "OpenReads"),
+    ("librarything", "LibraryThing"),
+)
+TO_READ_SHELF_PROVIDER_LABELS: dict[str, str] = dict(TO_READ_SHELF_PROVIDER_ORDER)
+VALID_TO_READ_SHELF_PROVIDERS: frozenset[str] = frozenset(TO_READ_SHELF_PROVIDER_LABELS)
+SHELF_SOURCE_TO_PROVIDER: dict[str, str] = {
+    "goodreads_csv": "goodreads",
+    "goodreads_rss": "goodreads",
+    "legacy": "goodreads",
+    "storygraph_csv": "storygraph",
+    "bookwyrm_csv": "bookwyrm",
+    "calibre_csv": "calibre",
+    "openlibrary_csv": "openlibrary",
+    "openreads_csv": "openreads",
+    "librarything_tsv": "librarything",
+}
+
+
+def to_read_shelf_provider(raw_source: object) -> str:
+    source_key = str(raw_source or "").strip()
+    return SHELF_SOURCE_TO_PROVIDER.get(source_key, "goodreads")
+
+
+def format_to_read_shelf_explanation(providers) -> str:
+    provider_set = {
+        str(item)
+        for item in providers
+        if str(item) in VALID_TO_READ_SHELF_PROVIDERS
+    }
+    ordered_labels = [
+        label
+        for slug, label in TO_READ_SHELF_PROVIDER_ORDER
+        if slug in provider_set
+    ]
+    if not ordered_labels:
+        return GOODREADS_TO_READ_EXPLANATION
+    if len(ordered_labels) == 1:
+        return f"On your {ordered_labels[0]} to-read shelf"
+    if len(ordered_labels) == 2:
+        return f"On your {ordered_labels[0]} and {ordered_labels[1]} to-read shelves"
+    leading = ", ".join(ordered_labels[:-1])
+    return f"On your {leading}, and {ordered_labels[-1]} to-read shelves"
+
+
+def _build_to_read_shelf_explanation_map() -> dict[str, tuple[str, ...]]:
+    slugs = [slug for slug, _label in TO_READ_SHELF_PROVIDER_ORDER]
+    mapping: dict[str, tuple[str, ...]] = {}
+    for size in range(1, len(slugs) + 1):
+        for combo in itertools.combinations(slugs, size):
+            canonical = tuple(sorted(combo))
+            mapping[format_to_read_shelf_explanation(combo)] = canonical
+    return mapping
+
+
+TO_READ_SHELF_EXPLANATION_PROVIDERS: dict[str, tuple[str, ...]] = (
+    _build_to_read_shelf_explanation_map()
+)
+TO_READ_SHELF_EXPLANATIONS: frozenset[str] = frozenset(
+    TO_READ_SHELF_EXPLANATION_PROVIDERS
+)
 
 def document(item):
     # Read embeddings already exist in production with this exact representation.
@@ -35,6 +109,38 @@ def document(item):
         if str(value or "").strip()
     )
 
+class _CachedVectorList(list):
+    """Vector list carrying precomputed document hashes and SQLite cache metadata."""
+
+    __slots__ = (
+        "entity_type",
+        "embedding_backend",
+        "embedding_model",
+        "document_hashes",
+        "embedding_rows",
+        "queried_ids",
+    )
+
+    def __init__(
+        self,
+        iterable=(),
+        *,
+        entity_type=None,
+        embedding_backend=None,
+        embedding_model=None,
+        document_hashes=None,
+        embedding_rows=None,
+        queried_ids=None,
+    ):
+        super().__init__(iterable)
+        self.entity_type = entity_type
+        self.embedding_backend = embedding_backend
+        self.embedding_model = embedding_model
+        self.document_hashes = document_hashes if document_hashes is not None else {}
+        self.embedding_rows = embedding_rows if embedding_rows is not None else {}
+        self.queried_ids = queried_ids if queried_ids is not None else frozenset()
+
+
 @fenced_async
 async def cached_vectors(
     embedder,
@@ -54,7 +160,8 @@ async def cached_vectors(
     vectors, missing = [None] * len(items), []
 
     cached_by_id = {}
-    entity_ids = [item["id"] for item in items]
+    embedding_rows: dict[int, tuple[str, int]] = {}
+    entity_ids = [int(item["id"]) for item in items]
     # Keep the lookup bounded for large Goodreads imports while replacing the
     # per-item connection/query loop with a small number of batch reads.
     for start in range(0, len(entity_ids), 500):
@@ -62,22 +169,34 @@ async def cached_vectors(
         if not batch_ids:
             continue
         placeholders = ",".join("?" for _ in batch_ids)
-        cached_by_id.update(
-            {
-                int(cached["entity_id"]): cached
-                for cached in rows(
-                    f"SELECT entity_id,vector,dimensions,content_hash FROM embeddings "
-                    f"WHERE entity_type=? AND backend=? AND model=? "
-                    f"AND entity_id IN ({placeholders})",
-                    (entity_type, embedder.name, embedder.model, *batch_ids),
+        for cached in rows(
+            f"SELECT entity_id,vector,dimensions,content_hash FROM embeddings "
+            f"WHERE entity_type=? AND backend=? AND model=? "
+            f"AND entity_id IN ({placeholders})",
+            (entity_type, embedder.name, embedder.model, *batch_ids),
+        ):
+            entity_id = int(cached["entity_id"])
+            cached_by_id[entity_id] = cached
+            try:
+                stored_dims = (
+                    0
+                    if isinstance(cached["dimensions"], bool)
+                    else int(cached["dimensions"] or 0)
                 )
-            }
-        )
+            except (TypeError, ValueError, OverflowError):
+                stored_dims = 0
+            embedding_rows[entity_id] = (
+                str(cached["content_hash"] or ""),
+                stored_dims,
+            )
 
+    document_hashes: dict[int, str] = {}
     cached_dimensions = set()
     for index, item in enumerate(items):
+        entity_id = int(item["id"])
         text = document(item); digest = content_hash(text)
-        cached = None if force else cached_by_id.get(item["id"])
+        document_hashes[entity_id] = digest
+        cached = None if force else cached_by_id.get(entity_id)
         if cached and cached["content_hash"] == digest:
             vector = _cached_vector_values(cached)
             if vector is not None:
@@ -109,8 +228,10 @@ async def cached_vectors(
             raise ValueError("Embedding provider dimensions differ from valid cached vectors; rebuild the full cache")
         if persist:
             cache_rows = []
+            persisted_rows: dict[int, tuple[str, int]] = {}
             with transaction() as con:
                 for (index,item,_text,digest), vector in zip(missing,generated):
+                    entity_id = int(item["id"])
                     vectors[index] = vector
                     cache_rows.append(
                         (
@@ -123,6 +244,7 @@ async def cached_vectors(
                             digest,
                         )
                     )
+                    persisted_rows[entity_id] = (digest, len(vector))
                 con.executemany(
                     "INSERT INTO embeddings(entity_type,entity_id,backend,model,vector,dimensions,content_hash) "
                     "VALUES(?,?,?,?,?,?,?) ON CONFLICT(entity_type,entity_id,backend,model) "
@@ -130,10 +252,19 @@ async def cached_vectors(
                     "content_hash=excluded.content_hash,updated_at=CURRENT_TIMESTAMP",
                     cache_rows,
                 )
+            embedding_rows.update(persisted_rows)
         else:
             for (index,_item,_text,_digest), vector in zip(missing,generated):
                 vectors[index] = vector
-    return vectors
+    return _CachedVectorList(
+        vectors,
+        entity_type=entity_type,
+        embedding_backend=embedder.name,
+        embedding_model=embedder.model,
+        document_hashes=document_hashes,
+        embedding_rows=embedding_rows,
+        queried_ids=frozenset(entity_ids),
+    )
 
 
 def _vector_dimensions(vectors):
@@ -186,8 +317,14 @@ def _provider_vector_values(vectors):
 
 @fenced_async
 async def score_all(backend=None, model=None, url=None, api_key=None, embedder=None):
-    reads = rows("SELECT * FROM reads WHERE rating BETWEEN 1 AND 5 ORDER BY id")
     read_history = rows("SELECT * FROM reads ORDER BY id")
+    reads = [
+        dict(row)
+        for row in read_history
+        if isinstance(row.get("rating"), (int, float))
+        and not isinstance(row.get("rating"), bool)
+        and 1 <= row["rating"] <= 5
+    ]
     read_metadata_rows = rows(
         "SELECT read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash "
         "FROM read_metadata WHERE verified_work_id!=''"
@@ -247,11 +384,18 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
                     WHERE status='recommended' AND id IN ({placeholders})""",
                     batch,
                 )
+    candidate_keys_by_id: dict[
+        int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
+    ] = {}
     eligible_candidates = []
     for item in candidates:
         eligible_source = eligible_sources.get(int(item["id"]))
-        if eligible_source is None or read_identity_index.matches(item):
+        if eligible_source is None:
             continue
+        candidate_keys = book_row_exact_and_prefix_match_keys(item)
+        if read_identity_index.matches(item, candidate_keys=candidate_keys):
+            continue
+        candidate_keys_by_id[int(item["id"])] = candidate_keys
         eligible_candidates.append(
             apply_eligible_source_attribution(dict(item), eligible_source)
         )
@@ -293,16 +437,19 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
         for item, vector in zip(candidate_items, all_candidate_vectors)
     }
     candidate_vectors = [vectors_by_id[int(item["id"])] for item in candidates]
-    from .identity import AsymmetricIdentityLookup
     with connect() as con:
         shelf_rows = con.execute(
-            "SELECT shelf, title, author, additional_authors, isbn, openlibrary_work_id FROM goodreads_shelf_items"
+            "SELECT shelf, source, title, author, additional_authors, isbn, openlibrary_work_id "
+            "FROM goodreads_shelf_items"
         ).fetchall()
     currently_reading_rows: list[dict] = []
     to_read_rows: list[dict] = []
     for srow in shelf_rows:
-        target = currently_reading_rows if srow["shelf"] == "currently-reading" else to_read_rows
-        target.append(dict(srow))
+        sdict = dict(srow)
+        if srow["shelf"] in {"currently-reading", "did-not-finish"}:
+            currently_reading_rows.append(sdict)
+        elif srow["shelf"] == "to-read":
+            to_read_rows.append(sdict)
     currently_reading_lookup = AsymmetricIdentityLookup.from_rows(currently_reading_rows)
     to_read_lookup = AsymmetricIdentityLookup.from_rows(to_read_rows)
 
@@ -313,8 +460,15 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
     with transaction() as con:
         written = []
         to_read_written_ids: list[int] = []
+        to_read_written_sources: dict[int, list[str]] = {}
         for candidate in ranked:
-            if currently_reading_lookup.matches(candidate) and candidate.get("status") in {"new", "recommended"}:
+            candidate_keys = candidate_keys_by_id.get(int(candidate["id"]))
+            if candidate_keys is None:
+                candidate_keys = book_row_exact_and_prefix_match_keys(candidate)
+            if (
+                currently_reading_lookup.matches(candidate, candidate_keys=candidate_keys)
+                and candidate.get("status") in {"new", "recommended"}
+            ):
                 con.execute(
                     "UPDATE candidates SET status='hidden', score=0, explanation='[]', score_batch_id=NULL, "
                     "updated_at=CURRENT_TIMESTAMP WHERE id=? AND status IN ('new', 'recommended')",
@@ -322,12 +476,24 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
                 )
                 continue
             base_score = float(candidate["score"])
-            on_to_read = to_read_lookup.matches(candidate)
+            matched_to_read_rows = to_read_lookup.matching_rows(candidate, candidate_keys=candidate_keys)
+            on_to_read = bool(matched_to_read_rows)
+            matched_providers: list[str] = []
             if on_to_read:
+                matched_providers = sorted(
+                    {
+                        to_read_shelf_provider(srow.get("source"))
+                        for srow in matched_to_read_rows
+                    }
+                )
+                shelf_explanation = format_to_read_shelf_explanation(matched_providers)
                 candidate["score"] = round(min(100.0, base_score + 10.0), 1)
-                explanation = list(candidate.get("explanation") or [])
-                if "On your Goodreads to-read shelf" not in explanation:
-                    explanation.insert(0, "On your Goodreads to-read shelf")
+                explanation = [
+                    item
+                    for item in (candidate.get("explanation") or [])
+                    if item not in TO_READ_SHELF_EXPLANATIONS
+                ]
+                explanation.insert(0, shelf_explanation)
                 candidate["explanation"] = explanation
             candidate["base_score"] = base_score
             candidate["shelf_boost"] = round(float(candidate["score"]) - base_score, 1)
@@ -346,7 +512,9 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
             )
             written.append(candidate)
             if on_to_read:
-                to_read_written_ids.append(int(candidate["id"]))
+                cid = int(candidate["id"])
+                to_read_written_ids.append(cid)
+                to_read_written_sources[cid] = matched_providers
         if written:
             written_ids = {int(item["id"]) for item in written}
             written_inputs = [
@@ -364,6 +532,16 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
                     persist_scoring_batch,
                 )
 
+                read_cache_matches = (
+                    getattr(read_vectors, "embedding_backend", None) == embedder.name
+                    and getattr(read_vectors, "embedding_model", None) == embedder.model
+                )
+                candidate_cache_matches = (
+                    getattr(all_candidate_vectors, "embedding_backend", None)
+                    == embedder.name
+                    and getattr(all_candidate_vectors, "embedding_model", None)
+                    == embedder.model
+                )
                 con.execute("SAVEPOINT scoring_batch_evidence")
                 evidence = build_scoring_batch_evidence(
                     con,
@@ -378,6 +556,31 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
                     model=embedder.model,
                     scoring_batch_size=SCORING_BATCH_SIZE,
                     to_read_candidate_ids=to_read_written_ids,
+                    read_document_hashes=getattr(read_vectors, "document_hashes", None),
+                    candidate_document_hashes=getattr(
+                        all_candidate_vectors, "document_hashes", None
+                    ),
+                    read_embedding_rows=(
+                        getattr(read_vectors, "embedding_rows", None)
+                        if read_cache_matches
+                        else None
+                    ),
+                    candidate_embedding_rows=(
+                        getattr(all_candidate_vectors, "embedding_rows", None)
+                        if candidate_cache_matches
+                        else None
+                    ),
+                    queried_read_ids=(
+                        getattr(read_vectors, "queried_ids", None)
+                        if read_cache_matches
+                        else None
+                    ),
+                    queried_candidate_ids=(
+                        getattr(all_candidate_vectors, "queried_ids", None)
+                        if candidate_cache_matches
+                        else None
+                    ),
+                    to_read_candidate_sources=to_read_written_sources,
                 )
                 capture_status = persist_scoring_batch(
                     con, batch_id=batch_id, evidence=evidence

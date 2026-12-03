@@ -24,15 +24,18 @@ const SVELTEKIT_SHIMS: Record<string, string> = {
 		};
 	`,
 	'$app/navigation': `
+		import { page } from '$app/state';
 		export async function refreshAll() {}
 		export async function goto(url, opts = {}) {
 			if (typeof window !== 'undefined' && url) {
+				const resolved = new URL(String(url), window.location.href);
 				const state = opts?.state ?? {};
 				if (opts?.replace) {
-					window.history.replaceState(state, '', String(url));
+					window.history.replaceState(state, '', resolved);
 				} else {
-					window.history.pushState(state, '', String(url));
+					window.history.pushState(state, '', resolved);
 				}
+				page.url = resolved;
 			}
 		}
 	`,
@@ -109,6 +112,7 @@ export async function compileSvelteClientBundle(options: {
 	entryFile: string;
 	files: VirtualFiles;
 	includeTailwindAndLayoutCss?: boolean;
+	plugins?: Plugin[];
 }): Promise<{ js: string; css: string }> {
 	resolveChromeBinary();
 	const rootDir = process.cwd();
@@ -187,6 +191,7 @@ export async function compileSvelteClientBundle(options: {
 					filename.split(/[/\\]/).includes('node_modules') ? undefined : true,
 			},
 		}) as Plugin[]),
+		...(options.plugins ?? []),
 	];
 
 	const result = await build({
@@ -497,6 +502,40 @@ export class CdpBrowserSession {
 			y,
 			button: 'left',
 			clickCount: 1,
+		});
+	}
+
+	async pressKey(
+		key: 'Tab' | 'Enter' | ' ' | 'Escape',
+		options: { shiftKey?: boolean } = {},
+	) {
+		const keyMap: Record<
+			'Tab' | 'Enter' | ' ' | 'Escape',
+			{ code: string; vk: number; text?: string }
+		> = {
+			Tab: { code: 'Tab', vk: 9 },
+			Enter: { code: 'Enter', vk: 13, text: '\r' },
+			' ': { code: 'Space', vk: 32, text: ' ' },
+			Escape: { code: 'Escape', vk: 27 },
+		};
+		const spec = keyMap[key];
+		const modifiers = options.shiftKey ? 8 : 0;
+		await this.send('Input.dispatchKeyEvent', {
+			type: 'keyDown',
+			key,
+			code: spec.code,
+			windowsVirtualKeyCode: spec.vk,
+			nativeVirtualKeyCode: spec.vk,
+			modifiers,
+			...(spec.text ? { text: spec.text, unmodifiedText: spec.text } : {}),
+		});
+		await this.send('Input.dispatchKeyEvent', {
+			type: 'keyUp',
+			key,
+			code: spec.code,
+			windowsVirtualKeyCode: spec.vk,
+			nativeVirtualKeyCode: spec.vk,
+			modifiers,
 		});
 	}
 

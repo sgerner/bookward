@@ -459,13 +459,38 @@ def test_evidence_watermark_rotation_evicts_unattributed_and_protects_outcomes(
     tight_quota = int(used_before / 0.85)
     monkeypatch.setattr(decision_evidence_module, "MAX_STORED_EVIDENCE_BYTES", tight_quota)
 
+    rotation_results = []
+    real_rotate = decision_evidence_module.rotate_recommendation_evidence_if_needed
+
+    def capture_rotation_result(connection, **kwargs):
+        result = real_rotate(connection, **kwargs)
+        rotation_results.append(result)
+        return result
+
+    monkeypatch.setattr(
+        decision_evidence_module,
+        "rotate_recommendation_evidence_if_needed",
+        capture_rotation_result,
+    )
     newest_run = _build_complete_run(rec_id, 9)
+    actual_rotations = [
+        result
+        for result in rotation_results
+        if result["rotated_runs"] or result["rotated_scoring_batches"]
+    ]
+    assert actual_rotations
+    assert any(
+        result["used_bytes_after"] < result["used_bytes_before"]
+        for result in actual_rotations
+    )
 
     with connect() as con:
         used_after = int(
             con.execute("SELECT used_bytes FROM recommendation_evidence_budget WHERE id=1").fetchone()[0]
         )
         assert used_after <= tight_quota
+        assert actual_rotations[-1]["used_bytes_after"] < actual_rotations[-1]["used_bytes_before"]
+        assert actual_rotations[-1]["used_bytes_after"] <= tight_quota
 
         # Unreferenced batch 1 and oldest unattributed run(s) rotated out.
         assert load_scoring_batch(con, first_batch_id) is None
@@ -477,6 +502,13 @@ def test_evidence_watermark_rotation_evicts_unattributed_and_protects_outcomes(
             verified = load_decision_evidence(con, protected_run)
             assert verified is not None
             assert verified["capture_status"] == "complete"
+            # Loading verifies both the compressed payload checksum and each linked
+            # vector's artifact and byte checksums after the real rotation.
+            assert verified["decision"]["vectors"]
+            assert all(
+                isinstance(vector["vector_bytes"], bytes)
+                for vector in verified["decision"]["vectors"]
+            )
         assert (
             con.execute(
                 "SELECT COUNT(*) FROM recommendation_evidence_outcomes WHERE run_id IN (?, ?)",
@@ -484,7 +516,14 @@ def test_evidence_watermark_rotation_evicts_unattributed_and_protects_outcomes(
             ).fetchone()[0]
             == 2
         )
-        assert load_scoring_batch(con, active_batch_id) is not None
+        active_batch = load_scoring_batch(con, active_batch_id)
+        assert active_batch is not None
+        assert active_batch["capture_status"] == "complete"
+        assert active_batch["decision"]["vectors"]
+        assert all(
+            isinstance(vector["vector_bytes"], bytes)
+            for vector in active_batch["decision"]["vectors"]
+        )
 
         # When quota is lowered below the non-evictable attributed footprint,
         # new captures fail open to 'incomplete' without evicting attributed runs.

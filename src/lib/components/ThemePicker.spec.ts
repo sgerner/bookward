@@ -37,10 +37,17 @@ describe('ThemePicker focus and template invariants', () => {
 	});
 
 	it('replaces all six inline switches and star buttons in +page.svelte with SwitchControl and StarRating', () => {
-		const pageSource = readFileSync(
-			join(process.cwd(), 'src/routes/+page.svelte'),
-			'utf8',
-		);
+		const readerFiles = [
+			'src/routes/+page.svelte',
+			'src/lib/components/reader/SourcesView.svelte',
+			'src/lib/components/reader/SettingsView.svelte',
+			'src/lib/components/reader/ReadingHistoryPanel.svelte',
+			'src/lib/components/reader/MarkReadModal.svelte',
+			'src/lib/components/reader/LibrarrModal.svelte',
+		];
+		const pageSource = readerFiles
+			.map((rel) => readFileSync(join(process.cwd(), rel), 'utf8'))
+			.join('\n');
 		expect(pageSource).not.toContain('role="switch"');
 		expect(pageSource).not.toContain('text-amber-300');
 		expect((pageSource.match(/<SwitchControl\b/g) ?? []).length).toBe(6);
