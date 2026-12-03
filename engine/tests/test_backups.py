@@ -4470,6 +4470,27 @@ def test_scheduled_backup_skips_snapshot_when_stop_set_during_maintenance(
     assert snapshot_calls == []
 
 
+def test_scheduled_auth_backup_preserves_snapshots_during_profile_recovery(database, monkeypatch):
+    monkeypatch.setattr(settings, "backup_interval_hours", 24)
+    monkeypatch.setattr(settings, "backup_retention_count", 1)
+    profiles.initialize_auth()
+    profiles.create_first_admin("hold-owner", uuid.uuid4().hex)
+    with profile_scope("legacy"):
+        initialize(seed_demo=False)
+        with transaction() as con:
+            con.execute(
+                "INSERT OR REPLACE INTO settings(key,value,secret) VALUES(?,?,0)",
+                (backups.RECOVERY_HOLD_KEY, datetime.now(UTC).isoformat()),
+            )
+    aged = _backdate_auth_snapshot(
+        backups.create_auth_backup()["id"], datetime.now(UTC) - timedelta(hours=25)
+    )
+
+    assert backups.auth_backup_is_due()
+    assert backups._run_scheduled_auth_backup() is None
+    assert (backups.auth_backup_directory() / f"{aged}.sqlite3").is_file()
+
+
 def test_admin_accounts_and_auth_admin_cli_list_and_clear_restore_journals(
     database, monkeypatch, capsys, caplog
 ):

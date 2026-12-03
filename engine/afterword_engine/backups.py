@@ -2958,7 +2958,7 @@ def restore_backup(backup_id: str) -> dict:
 
 def _run_scheduled_auth_backup(stop: Any = None) -> dict | None:
     from .auth_retention import prune_auth_registry
-    from .profiles import auth_path
+    from .profiles import auth_path, profiles_journal_summary
 
     if _backup_stop_requested(stop):
         return None
@@ -2995,9 +2995,17 @@ def _run_scheduled_auth_backup(stop: Any = None) -> dict | None:
         return None
     if _backup_stop_requested(stop):
         return None
-    if auth_backup_is_due():
-        return create_auth_backup()
-    return None
+    if not auth_backup_is_due():
+        return None
+    if any(
+        profile["has_recovery_hold"] or profile["has_restore_journal"]
+        for profile in profiles_journal_summary(include_recovery_hold=True)
+    ):
+        LOGGER.warning(
+            "Scheduled identity-registry backup skipped while a profile recovery hold is active"
+        )
+        return None
+    return create_auth_backup()
 
 
 def _run_scheduled_profile_backup(
