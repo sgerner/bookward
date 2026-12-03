@@ -163,4 +163,92 @@ describe('OIDC callback route', () => {
 			} as never)).rejects.toMatchObject({ status: 303, location: expectedLocation });
 		}
 	});
+
+	it('returns unsuccessful or ambiguous callbacks to originating /account context when authenticated or force_password_change is active', async () => {
+		const makeCookies = (values: Record<string, string>) => ({
+			get: vi.fn((key: string) => values[key]),
+			set: vi.fn(),
+			delete: vi.fn()
+		});
+
+		// Missing oidc_intent and oidc_state while authenticated returns to /account instead of /login?error=sso
+		await expect(GET({
+			url: new URL('https://bookward.test/auth/oidc/callback?code=c&state=s'),
+			locals: { user: { id: 'alice', must_change_password: true } },
+			cookies: makeCookies({})
+		} as never)).rejects.toMatchObject({
+			status: 303,
+			location: '/account?link_error=expired&force_password_change=1'
+		});
+
+		// Mid-flow account switch where engine reports session_required while browser holds another session
+		engine.mockRejectedValueOnce(
+			new EngineError('Session required', 401, undefined, undefined, 'session_required')
+		);
+		await expect(GET({
+			url: new URL('https://bookward.test/auth/oidc/callback?code=c&state=s'),
+			locals: { user: { id: 'bob', must_change_password: false } },
+			cookies: makeCookies({
+				oidc_state: 'csrf-value',
+				oidc_intent: 'link',
+				oidc_account_ctx: 'force_password_change'
+			})
+		} as never)).rejects.toMatchObject({
+			status: 303,
+			location: '/account?stale_profile=1&force_password_change=1'
+		});
+
+		// Empty callback payload on link/enroll returns to /account?link_error=1 instead of /login?error=sso
+		engine.mockResolvedValueOnce({});
+		await expect(GET({
+			url: new URL('https://bookward.test/auth/oidc/callback?code=c&state=s'),
+			locals: { user: { id: 'alice', must_change_password: false } },
+			cookies: makeCookies({
+				oidc_state: 'csrf-value',
+				oidc_intent: 'link',
+				oidc_account_ctx: 'force_password_change'
+			})
+		} as never)).rejects.toMatchObject({
+			status: 303,
+			location: '/account?link_error=1&force_password_change=1'
+		});
+
+		// Expired session (session_required with no locals.user) on forced-password link and enroll callbacks preserves force_password_change in /login?next=...
+		for (const intent of ['link', 'enroll'] as const) {
+			engine.mockRejectedValueOnce(
+				new EngineError('Session required', 401, undefined, undefined, 'session_required')
+			);
+			await expect(GET({
+				url: new URL('https://bookward.test/auth/oidc/callback?code=c&state=s'),
+				locals: {},
+				cookies: makeCookies({
+					oidc_state: 'csrf-value',
+					oidc_intent: intent,
+					oidc_account_ctx: 'force_password_change'
+				})
+			} as never)).rejects.toMatchObject({
+				status: 303,
+				location: '/login?next=%2Faccount%3Fforce_password_change%3D1'
+			});
+		}
+
+		// Forced-password OIDC login callback redirects through forcedPasswordLocation while preserving next.
+		engine.mockResolvedValueOnce({
+			session_token: 'oidc-forced-session',
+			max_age: 3600,
+			account: { must_change_password: true }
+		});
+		await expect(GET({
+			url: new URL('https://bookward.test/auth/oidc/callback?code=c&state=s'),
+			locals: {},
+			cookies: makeCookies({
+				oidc_state: 'csrf-value',
+				oidc_intent: 'login',
+				oidc_next: '/admin'
+			})
+		} as never)).rejects.toMatchObject({
+			status: 303,
+			location: '/account?force_password_change=1&next=%2Fadmin'
+		});
+	});
 });

@@ -11,9 +11,17 @@ import {
 	engine,
 	throwEngineUnavailable
 } from '#lib/server/engine.js';
+import {
+	parseEnrollError,
+	parseLinkError,
+	type EnrollErrorCode,
+	type LinkErrorCode
+} from '#lib/server/oidc-recovery.js';
 import { runPasswordConfirmedAction } from '#lib/server/password-reauth.js';
 import { setCurrentSessionToken } from '#lib/server/request-context.js';
-import { safeNext } from '#lib/server/safe-next.js';
+import { safePostPasswordChangeTarget } from '#lib/server/safe-next.js';
+
+export type { EnrollErrorCode, LinkErrorCode };
 
 type IdentityInfo = { id: number; issuer: string; email: string; created_at: string };
 export type ActiveSession = {
@@ -35,42 +43,6 @@ type AuthMethods = {
 	oidc_identities: IdentityInfo[];
 };
 type AuthConfig = { oidc_enabled: boolean };
-export type LinkErrorCode = '1' | 'conflict' | 'expired' | 'rate_limited' | 'unavailable';
-export type EnrollErrorCode =
-	| '1'
-	| 'no_identity'
-	| 'mismatch'
-	| 'stale_auth'
-	| 'expired'
-	| 'rate_limited'
-	| 'unavailable';
-
-const LINK_ERROR_CODES = new Set<LinkErrorCode>([
-	'1',
-	'conflict',
-	'expired',
-	'rate_limited',
-	'unavailable'
-]);
-const ENROLL_ERROR_CODES = new Set<EnrollErrorCode>([
-	'1',
-	'no_identity',
-	'mismatch',
-	'stale_auth',
-	'expired',
-	'rate_limited',
-	'unavailable'
-]);
-
-function parseLinkError(raw: string | null): LinkErrorCode | false {
-	if (!raw) return false;
-	return LINK_ERROR_CODES.has(raw as LinkErrorCode) ? (raw as LinkErrorCode) : '1';
-}
-
-function parseEnrollError(raw: string | null): EnrollErrorCode | false {
-	if (!raw) return false;
-	return ENROLL_ERROR_CODES.has(raw as EnrollErrorCode) ? (raw as EnrollErrorCode) : '1';
-}
 const hasControlCharacters = (value: string) =>
 	[...value].some((character) => character.charCodeAt(0) < 32);
 
@@ -119,7 +91,7 @@ export const load: PageServerLoad = async ({ locals, url }) => {
 	const enrollmentVerified = Boolean(methods.enrollment_verified);
 	const recentAuthVerified = Boolean(methods.recent_auth_verified ?? enrollmentVerified);
 	const forcePasswordChange = Boolean(locals.user.must_change_password);
-	const next = safeNext(url.searchParams.get('next'));
+	const next = safePostPasswordChangeTarget(url.searchParams.get('next'));
 	return {
 		user: {
 			...locals.user,
@@ -142,7 +114,8 @@ export const load: PageServerLoad = async ({ locals, url }) => {
 		identityLinked: url.searchParams.get('linked') === '1',
 		linkError: parseLinkError(url.searchParams.get('link_error')),
 		enrollConfirmed: url.searchParams.get('enroll') === '1',
-		enrollError: parseEnrollError(url.searchParams.get('enroll_error'))
+		enrollError: parseEnrollError(url.searchParams.get('enroll_error')),
+		staleProfile: url.searchParams.get('stale_profile') === '1'
 	};
 };
 
@@ -225,7 +198,10 @@ export const actions: Actions = {
 			};
 		}
 		if (wasForced) {
-			throw redirect(303, safeNext(form.get('next') ?? url.searchParams.get('next')));
+			throw redirect(
+				303,
+				safePostPasswordChangeTarget(form.get('next') ?? url.searchParams.get('next'))
+			);
 		}
 		return { formId: 'changePassword', message: 'Password updated.' };
 	},

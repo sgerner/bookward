@@ -11,6 +11,7 @@ import {
 	throwEngineUnavailable
 } from '#lib/server/engine.js';
 import { formatWaitDuration } from '#lib/lockout-ui.js';
+import { authenticatedLoginRedirectTarget } from '#lib/server/oidc-recovery.js';
 import {
 	currentClientIp,
 	currentClientLabel,
@@ -37,7 +38,7 @@ export const load: PageServerLoad = async ({ url, locals }) => {
 	} catch (error) {
 		throwEngineUnavailable(error);
 	}
-	const next = safeNext(url.searchParams.get('next'));
+	const next = authenticatedLoginRedirectTarget(url);
 	const errorCode = url.searchParams.get('error');
 	const error =
 		errorCode === 'disabled'
@@ -147,7 +148,11 @@ export const actions: Actions = {
 			);
 		}
 		cookies.set(SESSION_COOKIE, result.session_token, sessionCookieOptions(url, result.max_age));
-		const next = safeNext(form.get('next'));
+		const rawNext = safeNext(form.get('next'));
+		const next =
+			rawNext === '/login' || rawNext.startsWith('/login?') || rawNext.startsWith('/login/')
+				? '/'
+				: rawNext;
 		if (result.account?.must_change_password) {
 			throw redirect(303, forcedPasswordLocation(next));
 		}

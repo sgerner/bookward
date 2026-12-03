@@ -25,7 +25,13 @@ import {
 	withRequestContext,
 	withSessionToken
 } from '#lib/server/request-context.js';
-import { forcedPasswordLocation, safeNext } from '#lib/server/safe-next.js';
+import {
+	accountReturnPathFromUrl,
+	authenticatedLoginRedirectTarget,
+	hookOidcStartOriginErrorLocation,
+	hookOidcStartProfileMismatchLocation
+} from '#lib/server/oidc-recovery.js';
+import { forcedPasswordLocation } from '#lib/server/safe-next.js';
 
 const ORIGIN_ERROR_DETAIL = 'Request origin could not be verified';
 const AUTH_REQUIRED_DETAIL = 'Authentication required. Sign in again to continue.';
@@ -166,12 +172,15 @@ function wantsJsonAuthError(request: Request, path: string) {
 
 function unauthenticatedWithoutSessionResponse(
 	event: Parameters<Handle>[0]['event'],
-	path: string
+	path: string,
+	sessionBoundOidcStart = false
 ): Response {
 	// Enhanced SvelteKit actions outside `/auth/*` get JSON 401; native form posts redirect.
 	if (wantsJsonAuthError(event.request, path)) return jsonError(401, AUTH_REQUIRED_DETAIL);
 	if (path === '/auth/logout') throw redirect(303, '/login?manual=1');
-	const next = `${event.url.pathname}${event.url.search}`;
+	const next = sessionBoundOidcStart
+		? accountReturnPathFromUrl(event.url)
+		: `${event.url.pathname}${event.url.search}`;
 	throw redirect(303, `/login?next=${encodeURIComponent(next)}`);
 }
 
@@ -349,6 +358,9 @@ export const handle: Handle = async ({ event, resolve }) => {
 			const origin = event.request.headers.get('origin');
 			const fetchSite = event.request.headers.get('sec-fetch-site');
 			if ((origin && origin !== event.url.origin) || (!origin && fetchSite !== 'same-origin')) {
+				if (oidcIntent === 'link') {
+					throw redirect(303, hookOidcStartOriginErrorLocation(event.url));
+				}
 				return withSecurityHeaders(new Response(ORIGIN_ERROR_DETAIL, { status: 403 }));
 			}
 		}
@@ -361,7 +373,7 @@ export const handle: Handle = async ({ event, resolve }) => {
 		if (path === '/login' && session) {
 			const lookup = await sessionUser(session);
 			if (lookup.status === 'authenticated') {
-				const loginNext = safeNext(event.url.searchParams.get('next'));
+				const loginNext = authenticatedLoginRedirectTarget(event.url);
 				if (lookup.user.must_change_password) {
 					throw redirect(303, forcedPasswordLocation(loginNext));
 				}
@@ -379,7 +391,7 @@ export const handle: Handle = async ({ event, resolve }) => {
 		}
 
 		if (!session && path !== '/login' && !callback) {
-			return unauthenticatedWithoutSessionResponse(event, path);
+			return unauthenticatedWithoutSessionResponse(event, path, sessionBoundOidcStart);
 		}
 
 		if (!session) return withSecurityHeaders(await resolve(event));
@@ -466,9 +478,10 @@ export const handle: Handle = async ({ event, resolve }) => {
 
 		const lookup = await sessionUser(session);
 		if (lookup.status === 'unauthenticated') {
-			if (callback) {
+			if (callback || sessionBoundOidcStart) {
 				event.cookies.delete(SESSION_COOKIE, sessionCookieDeleteOptions(event.url));
-				return withSecurityHeaders(await resolve(event));
+				if (callback) return withSecurityHeaders(await resolve(event));
+				return unauthenticatedWithoutSessionResponse(event, path, true);
 			}
 			return unauthenticatedResponse(event, path);
 		}
@@ -507,12 +520,21 @@ export const handle: Handle = async ({ event, resolve }) => {
 				throw cause;
 			}
 			if (!expected || expected !== user.profile_id) {
+				if (oidcIntent === 'link') {
+					throw redirect(
+						303,
+						hookOidcStartProfileMismatchLocation(event.url, user.must_change_password)
+					);
+				}
 				return profileMismatchResponse(event.request, path, mutation);
 			}
 		}
 		event.locals.user = user;
 		if (user.must_change_password && path !== '/account' && !path.startsWith('/auth/')) {
-			throw redirect(303, forcedPasswordLocation(`${event.url.pathname}${event.url.search}`));
+			throw redirect(
+				303,
+				forcedPasswordLocation(mutation ? path : `${event.url.pathname}${event.url.search}`)
+			);
 		}
 		event.cookies.set(SESSION_COOKIE, session, sessionRefreshCookieOptions(event.url));
 		const response = await withSessionToken(session, () => resolve(event), clientIp, clientLabel);

@@ -19,15 +19,46 @@ export function safeNext(value: unknown): string {
 	}
 }
 
-export function forcedPasswordLocation(value: unknown): string {
+export function safePostPasswordChangeTarget(value: unknown): string {
 	const next = safeNext(value);
 	if (
-		next === '/' ||
-		next === '/account' ||
-		next.startsWith('/account?') ||
-		next.startsWith('/account#')
+		next === '/login' ||
+		next.startsWith('/login?') ||
+		next.startsWith('/login/') ||
+		next === '/api' ||
+		next.startsWith('/api/') ||
+		next === '/auth' ||
+		next.startsWith('/auth/')
 	) {
+		return '/';
+	}
+	return next;
+}
+
+export function forcedPasswordLocation(value: unknown): string {
+	const next = safePostPasswordChangeTarget(value);
+	if (next === '/' || next.startsWith('/account/')) {
 		return '/account?force_password_change=1';
+	}
+	if (next === '/account' || next.startsWith('/account?') || next.startsWith('/account#')) {
+		const base = 'https://bookward.invalid';
+		const target = new URL(next, base);
+		if (target.searchParams.has('next')) {
+			const nestedNext = safePostPasswordChangeTarget(target.searchParams.get('next'));
+			if (
+				nestedNext === '/' ||
+				nestedNext === '/account' ||
+				nestedNext.startsWith('/account?') ||
+				nestedNext.startsWith('/account#') ||
+				nestedNext.startsWith('/account/')
+			) {
+				target.searchParams.delete('next');
+			} else {
+				target.searchParams.set('next', nestedNext);
+			}
+		}
+		target.searchParams.set('force_password_change', '1');
+		return `${target.pathname}?${target.searchParams.toString()}${target.hash}`;
 	}
 	const query = new URLSearchParams({ force_password_change: '1', next });
 	return `/account?${query}`;

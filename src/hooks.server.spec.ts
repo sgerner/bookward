@@ -968,6 +968,90 @@ describe('authentication boundary', () => {
 		expect(outageResponse.status).toBe(503);
 	});
 
+	it('redirects 403 and 409 OIDC link requests and unauthenticated link starts back to the originating /account context while retaining bookward_session', async () => {
+		mockSessionLookup('alice-profile');
+
+		const crossSiteLink = new Request(
+			'http://afterword.test/auth/oidc/start?intent=link&profile_id=alice-profile',
+			{ headers: { 'sec-fetch-site': 'cross-site' } }
+		);
+		const crossSiteEvent = eventFor(crossSiteLink, 'valid-session') as {
+			cookies: { delete: ReturnType<typeof vi.fn> };
+		};
+		await expect(
+			handle({ event: crossSiteEvent as never, resolve: vi.fn() } as never)
+		).rejects.toMatchObject({
+			status: 303,
+			location: '/account?link_error=1'
+		});
+		expect(crossSiteEvent.cookies.delete).not.toHaveBeenCalled();
+
+		const forcedCrossSiteLink = new Request(
+			'http://afterword.test/auth/oidc/start?intent=link&profile_id=alice-profile&force_password_change=1',
+			{ headers: { 'sec-fetch-site': 'cross-site' } }
+		);
+		await expect(
+			handle({ event: eventFor(forcedCrossSiteLink, 'valid-session'), resolve: vi.fn() } as never)
+		).rejects.toMatchObject({
+			status: 303,
+			location: '/account?link_error=1&force_password_change=1'
+		});
+
+		const staleProfileLink = new Request(
+			'http://afterword.test/auth/oidc/start?intent=link&profile_id=other-profile',
+			{ headers: { 'sec-fetch-site': 'same-origin' } }
+		);
+		const staleEvent = eventFor(staleProfileLink, 'valid-session') as {
+			cookies: { delete: ReturnType<typeof vi.fn> };
+		};
+		await expect(
+			handle({ event: staleEvent as never, resolve: vi.fn() } as never)
+		).rejects.toMatchObject({
+			status: 303,
+			location: '/account?stale_profile=1'
+		});
+		expect(staleEvent.cookies.delete).not.toHaveBeenCalled();
+
+		const missingProfileLink = new Request(
+			'http://afterword.test/auth/oidc/start?intent=link',
+			{ headers: { 'sec-fetch-site': 'same-origin' } }
+		);
+		await expect(
+			handle({ event: eventFor(missingProfileLink, 'valid-session'), resolve: vi.fn() } as never)
+		).rejects.toMatchObject({
+			status: 303,
+			location: '/account?stale_profile=1'
+		});
+
+		const unauthLink = new Request(
+			'http://afterword.test/auth/oidc/start?intent=link&profile_id=alice-profile&force_password_change=1'
+		);
+		await expect(
+			handle({ event: eventFor(unauthLink), resolve: vi.fn() } as never)
+		).rejects.toMatchObject({
+			status: 303,
+			location: '/login?next=%2Faccount%3Fforce_password_change%3D1'
+		});
+
+		const loginWithNext = new Request(
+			'http://afterword.test/login?next=%2Faccount%3Fforce_password_change%3D1'
+		);
+		await expect(
+			handle({ event: eventFor(loginWithNext, 'valid-session'), resolve: vi.fn() } as never)
+		).rejects.toMatchObject({
+			status: 303,
+			location: '/account?force_password_change=1'
+		});
+
+		const loginSelfNext = new Request('http://afterword.test/login?next=%2Flogin');
+		await expect(
+			handle({ event: eventFor(loginSelfNext, 'valid-session'), resolve: vi.fn() } as never)
+		).rejects.toMatchObject({
+			status: 303,
+			location: '/'
+		});
+	});
+
 	it('allows POST /auth/logout to clear bookward_session and redirect 303 during an engine outage', async () => {
 		vi.stubEnv('ORIGIN', 'http://afterword.test');
 		vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('fetch failed: ECONNREFUSED')));
@@ -1507,6 +1591,79 @@ describe('authentication boundary', () => {
 		} as never);
 		expect(logoutRes.status).toBe(303);
 		expect(logoutResolve).toHaveBeenCalledTimes(1);
+
+		// /login with OIDC recovery query params in next preserves them when redirecting a forced-password session.
+		await expect(
+			handle({
+				event: eventFor(
+					new Request(
+						'http://afterword.test/login?next=%2Faccount%3Flink_error%3Dexpired'
+					),
+					'temp-session'
+				),
+				resolve: vi.fn()
+			} as never)
+		).rejects.toMatchObject({
+			status: 303,
+			location: '/account?link_error=expired&force_password_change=1'
+		});
+
+		await expect(
+			handle({
+				event: eventFor(
+					new Request(
+						'http://afterword.test/login?next=%2Faccount%3Fenroll_error%3Dexpired%26next%3D%252Fadmin'
+					),
+					'temp-session'
+				),
+				resolve: vi.fn()
+			} as never)
+		).rejects.toMatchObject({
+			status: 303,
+			location: '/account?enroll_error=expired&next=%2Fadmin&force_password_change=1'
+		});
+
+		// Expired session on session-bound /auth/oidc/start (link and enroll) deletes bookward_session and redirects to /login?next=... with originating context.
+		vi.stubGlobal(
+			'fetch',
+			vi.fn().mockResolvedValue(
+				new Response(JSON.stringify({ detail: 'Authentication required' }), {
+					status: 401,
+					headers: { 'content-type': 'application/json' }
+				})
+			)
+		);
+		for (const [startUrl, expectedLoginLocation] of [
+			[
+				'http://afterword.test/auth/oidc/start?intent=link&profile_id=temp-admin-profile&force_password_change=1',
+				'/login?next=%2Faccount%3Fforce_password_change%3D1'
+			],
+			[
+				'http://afterword.test/auth/oidc/start?intent=enroll&profile_id=temp-admin-profile&force_password_change=1',
+				'/login?next=%2Faccount%3Fforce_password_change%3D1'
+			],
+			[
+				'http://afterword.test/auth/oidc/start?intent=enroll&profile_id=temp-admin-profile&next=%2Fadmin',
+				'/login?next=%2Fadmin'
+			]
+		]) {
+			const expiredStartEvent = eventFor(
+				new Request(startUrl, { headers: { 'sec-fetch-site': 'same-origin' } }),
+				'expired-session'
+			) as { cookies: { delete: ReturnType<typeof vi.fn> } };
+			await expect(
+				handle({ event: expiredStartEvent as never, resolve: vi.fn() } as never)
+			).rejects.toMatchObject({
+				status: 303,
+				location: expectedLoginLocation
+			});
+			expect(expiredStartEvent.cookies.delete).toHaveBeenCalledWith('bookward_session', {
+				httpOnly: true,
+				secure: false,
+				sameSite: 'lax',
+				path: '/'
+			});
+		}
 	});
 
 	it('skips GET /auth/me preflight on /api/* and / form actions so single-endpoint routes execute 1 engine HTTP call', async () => {
