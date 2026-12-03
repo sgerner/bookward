@@ -1568,7 +1568,7 @@ async def handle_job(kind: str):
             ):
                 enqueue_followup_job(kind)
 
-        def _reconcile_completed_source_scan() -> None:
+        def _reconcile_completed_source_scan() -> str | None:
             current, url_changed, needs_rescan = _concurrent_source_state()
             if needs_rescan and current:
                 with transaction() as con:
@@ -1583,7 +1583,8 @@ async def handle_job(kind: str):
                             (source_id,),
                         )
                 if current["enabled"] and current["kind"] not in {"builtin", "association"}:
-                    enqueue_followup_job(kind)
+                    return enqueue_followup_job(kind)
+            return None
 
         try:
             collected = await scan_source(source)
@@ -1593,14 +1594,24 @@ async def handle_job(kind: str):
             message = safe_error_message(exc)
             await asyncio.to_thread(_reconcile_failed_source_scan, message)
             raise
-        await asyncio.to_thread(_reconcile_completed_source_scan)
+        followup_job_id = await asyncio.to_thread(_reconcile_completed_source_scan)
         metadata = await refresh_missing_candidate_metadata()
         await asyncio.to_thread(_enqueue_metadata_if_remaining)
         quality = await audit_candidates(only_pending=True, limit=QUALITY_AUDIT_BATCH_SIZE)
         await asyncio.to_thread(_enqueue_post_audit_jobs)
         scored = await score_all(config.get("embedding_backend"),config.get("embedding_model"),config.get("embedding_url"),config.get("embedding_api_key"))
         digest_job_id = await run_fenced_write_stage(queue_digest_if_due)
-        return {"collected":collected,"metadata":metadata,"quality":quality,"scored":scored,"source_id":source_id,"digest_job_id":digest_job_id}
+        updated_source = await asyncio.to_thread(row, "SELECT * FROM sources WHERE id=?", (source_id,))
+        return {
+            "collected": collected,
+            "metadata": metadata,
+            "quality": quality,
+            "scored": scored,
+            "source_id": source_id,
+            "digest_job_id": digest_job_id,
+            "source": _serialize_source(updated_source) if updated_source else None,
+            **({"followup_job_id": followup_job_id} if followup_job_id else {}),
+        }
     if kind in {"sync", "sync_due"}:
         total = 0
         errors = []
@@ -1656,14 +1667,33 @@ async def handle_job(kind: str):
                 if error is not None:
                     errors.append(error)
         if kind == "sync_due" and len(errors) == len(sources):
-            return {"collected": total, "errors": errors, "skipped": "all_sources_failed"}
+            updated_sources = await asyncio.to_thread(
+                rows, "SELECT * FROM sources WHERE is_default=0 ORDER BY id ASC"
+            )
+            return {
+                "collected": total,
+                "errors": errors,
+                "skipped": "all_sources_failed",
+                "sources": [_serialize_source(item) for item in updated_sources],
+            }
         metadata = await refresh_missing_candidate_metadata()
         await asyncio.to_thread(_enqueue_metadata_if_remaining)
         quality = await audit_candidates(only_pending=True, limit=QUALITY_AUDIT_BATCH_SIZE)
         await asyncio.to_thread(_enqueue_post_audit_jobs)
         scored = await score_all(config.get("embedding_backend"),config.get("embedding_model"),config.get("embedding_url"),config.get("embedding_api_key"))
         digest_job_id = await run_fenced_write_stage(queue_digest_if_due)
-        return {"collected":total,"metadata":metadata,"quality":quality,"scored":scored,"errors":errors,"digest_job_id":digest_job_id}
+        updated_sources = await asyncio.to_thread(
+            rows, "SELECT * FROM sources WHERE is_default=0 ORDER BY id ASC"
+        )
+        return {
+            "collected": total,
+            "metadata": metadata,
+            "quality": quality,
+            "scored": scored,
+            "errors": errors,
+            "digest_job_id": digest_job_id,
+            "sources": [_serialize_source(item) for item in updated_sources],
+        }
     raise ValueError(f"Unsupported job kind: {kind}")
 
 @asynccontextmanager
@@ -4401,6 +4431,57 @@ def _overview_decision_archive_in_snapshot(
     )
     return decisions, visible_count > limit, decision_genres
 
+def _overview_job_state(connection) -> tuple[dict[str, bool], dict[str, object]]:
+    rows = connection.execute(
+        "SELECT id, kind FROM jobs WHERE status IN ('queued', 'running') ORDER BY created_at"
+    ).fetchall()
+    source_ids: list[int] = []
+    seen_sources: set[int] = set()
+    sync_active = False
+    scanning_active = False
+    scoring_active = False
+    job_ids: list[str] = []
+    entries: list[dict[str, str]] = []
+    for row in rows:
+        job_id = str(row["id"] or "").strip()
+        kind = str(row["kind"] or "")
+        if job_id:
+            job_ids.append(job_id)
+            entries.append({"id": job_id, "kind": kind})
+        if kind == "sync":
+            sync_active = True
+            scanning_active = True
+        elif kind == "sync_due":
+            scanning_active = True
+        elif kind.startswith("source:"):
+            scanning_active = True
+            raw_id = kind.split(":", 1)[1].strip()
+            if raw_id.isdigit():
+                parsed = int(raw_id)
+                if parsed > 0 and parsed not in seen_sources:
+                    seen_sources.add(parsed)
+                    source_ids.append(parsed)
+        elif kind in {
+            "score",
+            "rebuild_embeddings",
+            "candidate_quality",
+            "candidate_quality_recovery",
+        }:
+            scoring_active = True
+    preparation = {
+        "active": scanning_active or scoring_active,
+        "scanning": scanning_active,
+        "scoring": scoring_active,
+    }
+    jobs_payload: dict[str, object] = {
+        "active": bool(job_ids),
+        "source_ids": source_ids,
+        "sync": sync_active,
+        "score": scoring_active,
+        "job_ids": job_ids,
+        "entries": entries,
+    }
+    return preparation, jobs_payload
 def overview_payload(
     *,
     include_api_tokens: bool = True,
@@ -4463,33 +4544,7 @@ def overview_payload(
                OR {active_rejected_candidate_sql('c', 'f')}
             """
         ).fetchone()["count"]
-        prep_row = connection.execute(
-            """
-            SELECT
-                EXISTS(
-                    SELECT 1 FROM jobs
-                    WHERE status IN ('queued', 'running')
-                      AND (kind IN ('sync', 'sync_due') OR kind LIKE 'source:%')
-                ) AS scanning,
-                EXISTS(
-                    SELECT 1 FROM jobs
-                    WHERE status IN ('queued', 'running')
-                      AND kind IN (
-                          'score',
-                          'rebuild_embeddings',
-                          'candidate_quality',
-                          'candidate_quality_recovery'
-                      )
-                ) AS scoring
-            """
-        ).fetchone()
-        scanning_active = bool(prep_row["scanning"])
-        scoring_active = bool(prep_row["scoring"])
-        preparation = {
-            "active": scanning_active or scoring_active,
-            "scanning": scanning_active,
-            "scoring": scoring_active,
-        }
+        preparation, jobs_payload = _overview_job_state(connection)
         private = private_settings(connection)
         if view is None:
             counts["shortlist_candidates"] = _shortlist_candidate_count(connection)
@@ -4645,6 +4700,7 @@ def overview_payload(
     payload: dict[str, Any] = {
         "counts": counts,
         "preparation": preparation,
+        "jobs": jobs_payload,
         "recommendations": recommendations,
         "recommendations_has_more": recommendations_has_more,
         "recommendation_genres": recommendation_genres,
@@ -10384,6 +10440,29 @@ def rebuild_embeddings():
 def job(job_id:str):
     found=row("SELECT * FROM jobs WHERE id=?",(job_id,))
     if not found: raise HTTPException(404,"Job not found")
+    kind = str(found.get("kind") or "")
+    status = str(found.get("status") or "")
+    if status in {"complete", "failed"} and kind.startswith("source:"):
+        try:
+            source_id = int(kind.partition(":")[2])
+        except ValueError:
+            source_id = 0
+        if source_id > 0:
+            parsed_result: dict[str, Any] = {}
+            raw_result = found.get("result")
+            if isinstance(raw_result, str) and raw_result.strip():
+                try:
+                    loaded = json.loads(raw_result)
+                    if isinstance(loaded, dict):
+                        parsed_result = dict(loaded)
+                except Exception:
+                    parsed_result = {}
+            if "source" not in parsed_result:
+                source_row = row("SELECT * FROM sources WHERE id=?", (source_id,))
+                if source_row and not source_row.get("is_default"):
+                    parsed_result.setdefault("source_id", source_id)
+                    parsed_result["source"] = _serialize_source(source_row)
+                    found = {**found, "result": json.dumps(parsed_result)}
     return found
 
 
