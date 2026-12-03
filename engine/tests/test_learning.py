@@ -4729,6 +4729,7 @@ def test_successive_decisions_enforce_lifo_undo_order_bulk_sorting_and_profile_i
     second_account = profiles.create_account(
         "second-reader", "test-password-with-sufficient-length", role="user"
     )
+    profiles.update_password(second_account["id"], "test-password-with-sufficient-length")
     second_session, _ = profiles.create_session(second_account["id"])
     second_headers = {"x-bookward-session": second_session}
     with profile_scope(second_account["profile_id"]):
