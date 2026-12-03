@@ -1,4 +1,8 @@
 import { payloadErrorMessage } from "./client-errors.js";
+import {
+  parseCalendarDateParts,
+  parsePartialCalendarDate,
+} from "./reading-history-dates.js";
 
 export type View = "discover" | "saved" | "decisions" | "sources" | "settings";
 export type DecisionFilter = "all" | "maybe_later" | "rejected" | "read";
@@ -301,6 +305,7 @@ export type UrlNavigationControllerOptions = {
   pushUrl: (url: URL) => void;
   scrollToTop?: () => void;
   onViewEvaluated?: (view: View) => void;
+  onViewChange?: (nextView: View, previousView: View) => void;
   onResetDecisionPagination?: () => void;
   onClearDecisionsError?: () => void;
   onExitDigestMode?: () => void;
@@ -321,6 +326,7 @@ export function createUrlNavigationController(
       options.onViewEvaluated?.(nextUrlState.view);
       if (previous.view !== nextUrlState.view) {
         options.setState({ view: nextUrlState.view });
+        options.onViewChange?.(nextUrlState.view, previous.view);
         options.scrollToTop?.();
       }
       if (previous.decisionFilter !== nextUrlState.decisionFilter) {
@@ -383,6 +389,9 @@ export function createUrlNavigationController(
         decisionFilter: targetFilter,
         digestMode: keepDigestMode,
       });
+      if (viewChanged) {
+        options.onViewChange?.(view, current.view);
+      }
       if (exitedDigestMode) {
         options.onExitDigestMode?.();
       }
@@ -411,12 +420,16 @@ export function createUrlNavigationController(
 
     goHome() {
       const current = options.getState();
+      const viewChanged = current.view !== "discover";
       options.onViewEvaluated?.("discover");
       options.setState({
         view: "discover",
         decisionFilter: "all",
         digestMode: false,
       });
+      if (viewChanged) {
+        options.onViewChange?.("discover", current.view);
+      }
       if (current.digestMode) {
         options.onExitDigestMode?.();
       }
@@ -1216,7 +1229,20 @@ export function sortReadingHistory<
     const cached = timestamps.get(item.id);
     if (cached !== undefined) return cached;
     const raw = hasReadDate(item) ? item.read_at! : item.created_at;
-    const timestamp = Date.parse(raw);
+    const partial = parsePartialCalendarDate(raw);
+    const normalizedPartial = partial
+      ? partial.kind === "year"
+        ? Date.UTC(partial.year, 0, 1)
+        : Date.UTC(partial.year, partial.month - 1, 1)
+      : null;
+    const normalizedDate = raw.includes("T") || raw.includes(" ")
+      ? null
+      : parseCalendarDateParts(raw.replace(/\//g, "-"));
+    const timestamp =
+      normalizedPartial ??
+      (normalizedDate
+        ? Date.UTC(normalizedDate.year, normalizedDate.month - 1, normalizedDate.day)
+        : Date.parse(raw));
     const normalized = Number.isFinite(timestamp) ? timestamp : 0;
     timestamps.set(item.id, normalized);
     return normalized;
