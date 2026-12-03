@@ -5,7 +5,9 @@ import { SESSION_COOKIE, sessionCookieOptions } from '#lib/server/cookies.js';
 import {
 	EngineError,
 	SELF_DELETE_DEFERRED_MESSAGE,
+	SERVICE_AUTH_MISMATCH_CODE,
 	engine,
+	isServiceAuthMismatch,
 	throwEngineUnavailable
 } from '#lib/server/engine.js';
 import { formatWaitDuration } from '#lib/lockout-ui.js';
@@ -63,15 +65,15 @@ const formFail = (
 	message: string,
 	fieldErrors: Record<string, string> = {},
 	values?: Record<string, string>,
-	code?: string
+	code?: typeof SERVICE_AUTH_MISMATCH_CODE
 ) =>
 	fail(status, {
 		formId,
 		error: true as const,
-		...(code ? { code } : {}),
 		message,
 		fieldErrors,
-		...(values ? { values } : {})
+		...(values ? { values } : {}),
+		...(code ? { code } : {})
 	});
 
 const hasControlCharacters = (value: string) =>
@@ -110,7 +112,6 @@ export const actions: Actions = {
 					formId: 'login' as const,
 					error: true as const,
 					credentialError: true as const,
-					...(error.code ? { code: error.code } : {}),
 					message: 'Username or password is incorrect.',
 					fieldErrors: {} as Record<string, string>,
 					values: { username: cleanUsername }
@@ -124,7 +125,6 @@ export const actions: Actions = {
 					error: true as const,
 					rateLimited: true as const,
 					retryAfterSeconds,
-					...(error.code ? { code: error.code } : {}),
 					message: `Too many sign-in attempts from this address. Wait ${formatWaitDuration(retryAfterSeconds)} before trying again.`,
 					fieldErrors: {} as Record<string, string>,
 					values: { username: cleanUsername }
@@ -139,7 +139,7 @@ export const actions: Actions = {
 				error instanceof Error ? error.message : 'Sign-in is unavailable.',
 				{},
 				{ username: cleanUsername },
-				error instanceof EngineError ? error.code : undefined
+				isServiceAuthMismatch(error) ? SERVICE_AUTH_MISMATCH_CODE : undefined
 			);
 		}
 		cookies.set(SESSION_COOKIE, result.session_token, sessionCookieOptions(url, result.max_age));
@@ -184,17 +184,23 @@ export const actions: Actions = {
 				setHeaders?.({ 'retry-after': String(error.retryAfterSeconds) });
 			}
 			const status = error instanceof EngineError ? error.status : 503;
-			const code = error instanceof EngineError ? error.code : undefined;
 			const msg = error instanceof Error ? error.message : 'Account setup is unavailable.';
 			const mappedFieldErrors: Record<string, string> =
-				status === 400 && !code
+				status === 400
 					? /username/i.test(msg)
 						? { username: msg }
 						: /password/i.test(msg)
 							? { password: msg }
 							: {}
 					: {};
-			return formFail(status, 'setup', msg, mappedFieldErrors, { username: cleanUsername }, code);
+			return formFail(
+				status,
+				'setup',
+				msg,
+				mappedFieldErrors,
+				{ username: cleanUsername },
+				isServiceAuthMismatch(error) ? SERVICE_AUTH_MISMATCH_CODE : undefined
+			);
 		}
 		cookies.set(SESSION_COOKIE, result.session_token, sessionCookieOptions(url, result.max_age));
 		throw redirect(303, '/');

@@ -542,10 +542,8 @@ export function createSourceEditSubmit<
 		options.setOpen(options.sourceId, true);
 		return async ({ update, result }) => {
 			const succeeded = result.type === 'success' || result.type === 'redirect';
-			let failed = !succeeded;
 			try {
 				if (result.type === 'error') {
-					options.setOpen(options.sourceId, true);
 					options.announceError(actionResultMessage(result));
 					return;
 				}
@@ -556,12 +554,8 @@ export function createSourceEditSubmit<
 					options.clearDraft(options.sourceId);
 					options.setOpen(options.sourceId, false);
 					options.onSuccess?.(payload, formData);
-				} else {
-					options.setOpen(options.sourceId, true);
 				}
 			} catch (error) {
-				failed = true;
-				options.setOpen(options.sourceId, true);
 				options.announceError(
 					error instanceof Error ? error.message : 'The request could not be completed.'
 				);

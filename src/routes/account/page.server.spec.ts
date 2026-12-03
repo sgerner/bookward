@@ -57,7 +57,7 @@ describe('account page loader', () => {
 		).rejects.toMatchObject({ status: 503 });
 	});
 
-	it('throws HTTP 503 on /account?link_error=1 during outages and reads stale_profile=1 when healthy', async () => {
+	it('preserves forcePasswordChange and staleProfile recovery state when returning from failed OIDC links', async () => {
 		await expect(
 			load({
 				locals: { engineUnavailable: true },
@@ -72,9 +72,10 @@ describe('account page loader', () => {
 				enrollment_verified: false,
 				oidc_identities: []
 			})
-			.mockResolvedValueOnce({ oidc_enabled: true });
+			.mockResolvedValueOnce({ oidc_enabled: true })
+			.mockResolvedValueOnce({ sessions: [] });
 
-		const loaded = await load({
+		const staleLoaded = await load({
 			locals: {
 				user: {
 					id: 'alice',
@@ -88,9 +89,39 @@ describe('account page loader', () => {
 			url: new URL('https://bookward.test/account?stale_profile=1')
 		} as never);
 
-		expect(loaded).toMatchObject({
+		expect(staleLoaded).toMatchObject({
 			staleProfile: true,
 			linkError: false
+		});
+
+		engine
+			.mockResolvedValueOnce({
+				password_enabled: true,
+				has_local_username: true,
+				enrollment_verified: false,
+				oidc_identities: []
+			})
+			.mockResolvedValueOnce({ oidc_enabled: true })
+			.mockResolvedValueOnce({ sessions: [] });
+
+		const forcedLoaded = await load({
+			locals: {
+				user: {
+					id: 'alice',
+					profile_id: 'alice-profile',
+					username: 'alice',
+					display_name: 'Alice',
+					role: 'user',
+					must_change_password: true
+				}
+			},
+			url: new URL('https://bookward.test/account?link_error=conflict')
+		} as never);
+
+		expect(forcedLoaded).toMatchObject({
+			forcePasswordChange: true,
+			linkError: 'conflict',
+			staleProfile: false
 		});
 	});
 });
@@ -1191,77 +1222,5 @@ describe('account page server', () => {
 				message: 'Service unavailable'
 			}
 		});
-
-		// Derives forcePasswordChange from locals.user.must_change_password even without ?force_password_change=1
-		engine
-			.mockResolvedValueOnce({
-				password_enabled: true,
-				has_local_username: true,
-				enrollment_verified: false,
-				oidc_identities: []
-			})
-			.mockResolvedValueOnce({ oidc_enabled: true })
-			.mockResolvedValueOnce({ sessions: [] });
-		const forcedLoad = await load({
-			locals: {
-				user: {
-					id: 'reader-1',
-					profile_id: 'reader-profile',
-					username: 'reader',
-					has_local_username: true,
-					display_name: 'Reader',
-					role: 'user',
-					must_change_password: true
-				}
-			},
-			url: new URL('https://bookward.test/account?link_error=conflict')
-		} as never);
-		expect(forcedLoad).toMatchObject({
-			forcePasswordChange: true,
-			linkError: 'conflict'
-		});
-
-		// 409 profile_mismatch on changePassword stays form-level (not bound to hidden/missing username)
-		const currentCandidate = makeLongInput();
-		const nextCandidate = makeLongInput();
-		engine.mockRejectedValueOnce(
-			new EngineError(
-				'This page belongs to a different profile.',
-				409,
-				undefined,
-				undefined,
-				'profile_mismatch'
-			)
-		);
-		const mismatchChange = await actions.changePassword!({
-			request: makeRequest({
-				current_password: currentCandidate,
-				new_password: nextCandidate
-			}),
-			cookies: { set: vi.fn() },
-			url: new URL('https://bookward.test/account'),
-			locals: {
-				user: {
-					id: 'reader-1',
-					profile_id: 'reader-profile',
-					username: 'reader',
-					has_local_username: true,
-					display_name: 'Reader',
-					role: 'user',
-					must_change_password: false
-				}
-			}
-		} as never);
-		expect(mismatchChange).toMatchObject({
-			status: 409,
-			data: {
-				formId: 'changePassword',
-				code: 'profile_mismatch',
-				error: true,
-				fieldErrors: {},
-				message: 'This page belongs to a different profile.'
-			}
-		});
-		assertNoPasswordEcho(mismatchChange, currentCandidate, nextCandidate);
 	});
 });

@@ -927,7 +927,7 @@ describe('authentication boundary', () => {
 		expect(outageResponse.status).toBe(503);
 	});
 
-	it('redirects 403, 503, and 409 OIDC link requests to /account while retaining bookward_session', async () => {
+	it('redirects 403 and 409 OIDC link requests and unauthenticated link starts back to the originating /account context while retaining bookward_session', async () => {
 		mockSessionLookup('alice-profile');
 
 		const crossSiteLink = new Request(
@@ -944,6 +944,17 @@ describe('authentication boundary', () => {
 			location: '/account?link_error=1'
 		});
 		expect(crossSiteEvent.cookies.delete).not.toHaveBeenCalled();
+
+		const forcedCrossSiteLink = new Request(
+			'http://afterword.test/auth/oidc/start?intent=link&profile_id=alice-profile&force_password_change=1',
+			{ headers: { 'sec-fetch-site': 'cross-site' } }
+		);
+		await expect(
+			handle({ event: eventFor(forcedCrossSiteLink, 'valid-session'), resolve: vi.fn() } as never)
+		).rejects.toMatchObject({
+			status: 303,
+			location: '/account?link_error=1&force_password_change=1'
+		});
 
 		const staleProfileLink = new Request(
 			'http://afterword.test/auth/oidc/start?intent=link&profile_id=other-profile',
@@ -971,45 +982,6 @@ describe('authentication boundary', () => {
 			location: '/account?stale_profile=1'
 		});
 
-		const validLink = new Request(
-			'http://afterword.test/auth/oidc/start?intent=link&profile_id=alice-profile',
-			{ headers: { 'sec-fetch-site': 'same-origin' } }
-		);
-		const validResponse = await handle({
-			event: eventFor(validLink, 'valid-session'),
-			resolve: vi.fn(() => Promise.resolve(new Response('ok', { status: 302 })))
-		} as never);
-		expect(validResponse.status).toBe(302);
-
-		vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('fetch failed')));
-		const outageLink = new Request(
-			'http://afterword.test/auth/oidc/start?intent=link&profile_id=alice-profile',
-			{ headers: { 'sec-fetch-site': 'same-origin' } }
-		);
-		const outageEvent = eventFor(outageLink, 'valid-session') as {
-			cookies: { delete: ReturnType<typeof vi.fn> };
-		};
-		await expect(
-			handle({ event: outageEvent as never, resolve: vi.fn() } as never)
-		).rejects.toMatchObject({
-			status: 303,
-			location: '/account?link_error=unavailable'
-		});
-		expect(outageEvent.cookies.delete).not.toHaveBeenCalled();
-
-		const forcedOutageLink = new Request(
-			'http://afterword.test/auth/oidc/start?intent=link&profile_id=alice-profile&force_password_change=1',
-			{ headers: { 'sec-fetch-site': 'same-origin' } }
-		);
-		await expect(
-			handle({ event: eventFor(forcedOutageLink, 'valid-session'), resolve: vi.fn() } as never)
-		).rejects.toMatchObject({
-			status: 303,
-			location: '/account?link_error=unavailable&force_password_change=1'
-		});
-	});
-
-	it('preserves originating /account context on unauthenticated OIDC link starts, authenticated /login?next=... visits, and service_auth_mismatch mutations', async () => {
 		const unauthLink = new Request(
 			'http://afterword.test/auth/oidc/start?intent=link&profile_id=alice-profile&force_password_change=1'
 		);
@@ -1020,7 +992,6 @@ describe('authentication boundary', () => {
 			location: '/login?next=%2Faccount%3Fforce_password_change%3D1'
 		});
 
-		mockSessionLookup('alice-profile');
 		const loginWithNext = new Request(
 			'http://afterword.test/login?next=%2Faccount%3Fforce_password_change%3D1'
 		);
@@ -1037,46 +1008,6 @@ describe('authentication boundary', () => {
 		).rejects.toMatchObject({
 			status: 303,
 			location: '/'
-		});
-
-		vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-		vi.stubEnv('ORIGIN', 'http://afterword.test');
-		vi.stubGlobal(
-			'fetch',
-			vi.fn().mockResolvedValue(
-				new Response(
-					JSON.stringify({
-						code: 'service_auth_mismatch',
-						detail: 'Engine service token mismatch'
-					}),
-					{
-						status: 403,
-						headers: {
-							'content-type': 'application/json',
-							'x-bookward-error-code': 'service_auth_mismatch'
-						}
-					}
-				)
-			)
-		);
-		const mismatchAction = new Request('http://afterword.test/account?/changePassword', {
-			method: 'POST',
-			headers: {
-				origin: 'http://afterword.test',
-				accept: 'application/json',
-				'x-sveltekit-action': 'true',
-				'content-type': 'application/x-www-form-urlencoded'
-			},
-			body: new URLSearchParams({ __profile_id: 'alice-profile' })
-		});
-		const mismatchResponse = await handle({
-			event: eventFor(mismatchAction, 'valid-session'),
-			resolve: vi.fn()
-		} as never);
-		expect(mismatchResponse.status).toBe(503);
-		expect(mismatchResponse.headers.get('x-bookward-error-code')).toBe('service_auth_mismatch');
-		await expect(mismatchResponse.json()).resolves.toMatchObject({
-			code: 'service_auth_mismatch'
 		});
 	});
 
@@ -1322,36 +1253,18 @@ describe('authentication boundary', () => {
 			expect(event.cookies.delete).not.toHaveBeenCalled();
 		}
 
-		// Session-bound OIDC link redirects to /account?link_error=unavailable while enroll fails closed with 503, both preserving bookward_session.
-		const oidcLinkEvent = eventFor(
+		// Session-bound OIDC start fails closed with 503 and preserves bookward_session.
+		const oidcEvent = eventFor(
 			new Request(
 				'http://afterword.test/auth/oidc/start?intent=link&profile_id=alice-profile',
 				{ headers: { 'sec-fetch-site': 'same-origin' } }
 			),
 			'valid-session'
 		) as { cookies: { delete: ReturnType<typeof vi.fn> } };
-		await expect(
-			handle({ event: oidcLinkEvent as never, resolve: vi.fn() } as never)
-		).rejects.toMatchObject({
-			status: 303,
-			location: '/account?link_error=unavailable'
-		});
-		expect(oidcLinkEvent.cookies.delete).not.toHaveBeenCalled();
-
-		const oidcEnrollEvent = eventFor(
-			new Request(
-				'http://afterword.test/auth/oidc/start?intent=enroll&profile_id=alice-profile',
-				{ headers: { 'sec-fetch-site': 'same-origin' } }
-			),
-			'valid-session'
-		) as { cookies: { delete: ReturnType<typeof vi.fn> } };
-		const oidcEnrollResponse = await handle({
-			event: oidcEnrollEvent as never,
-			resolve: vi.fn()
-		} as never);
-		expect(oidcEnrollResponse.status).toBe(503);
-		await expect(oidcEnrollResponse.text()).resolves.toBe(SERVICE_AUTH_MISMATCH_MESSAGE);
-		expect(oidcEnrollEvent.cookies.delete).not.toHaveBeenCalled();
+		const oidcResponse = await handle({ event: oidcEvent as never, resolve: vi.fn() } as never);
+		expect(oidcResponse.status).toBe(503);
+		await expect(oidcResponse.text()).resolves.toBe(SERVICE_AUTH_MISMATCH_MESSAGE);
+		expect(oidcEvent.cookies.delete).not.toHaveBeenCalled();
 
 		expect(warnSpy).toHaveBeenCalledTimes(1);
 

@@ -16,9 +16,18 @@ export const OIDC_NEXT_COOKIE = 'oidc_next';
 export const OIDC_ACCOUNT_CONTEXT_COOKIE = 'oidc_account_ctx';
 
 const FORCE_PASSWORD_CHANGE_CONTEXT = 'force_password_change';
+const TRANSIENT_ACCOUNT_OIDC_PARAMS = [
+	'linked',
+	'link_error',
+	'enroll',
+	'enroll_error',
+	'reauth',
+	'stale_profile'
+] as const;
 
 export type AccountOriginContext = {
 	forcePasswordChange?: boolean;
+	returnPath?: string;
 };
 
 export type OidcIntent = 'login' | 'link' | 'enroll';
@@ -31,25 +40,70 @@ export function hasForcePasswordChangeContext(
 	return url.searchParams.get('force_password_change') === '1' || Boolean(mustChangePassword);
 }
 
+export function resolveAccountReturnPath(
+	rawReturnPath?: string | null,
+	forcePasswordChange?: boolean
+): string {
+	const base = 'https://bookward.invalid';
+	const candidate = rawReturnPath ? safeNext(rawReturnPath) : '/account';
+	let target = new URL(candidate, base);
+	if (target.origin !== base || target.pathname !== '/account') {
+		target = new URL('/account', base);
+	}
+	for (const key of TRANSIENT_ACCOUNT_OIDC_PARAMS) {
+		target.searchParams.delete(key);
+	}
+	if (forcePasswordChange) {
+		target.searchParams.set('force_password_change', '1');
+	}
+	return `${target.pathname}${target.search}${target.hash}`;
+}
+
+export function accountContextFromStartUrl(
+	url: Pick<URL, 'searchParams'>,
+	mustChangePassword?: boolean
+): AccountOriginContext {
+	const forcePasswordChange = hasForcePasswordChangeContext(url, mustChangePassword);
+	const rawNext = url.searchParams.get('next');
+	const returnPath = rawNext ? resolveAccountReturnPath(rawNext, forcePasswordChange) : undefined;
+	return {
+		forcePasswordChange:
+			forcePasswordChange ||
+			(returnPath
+				? new URL(returnPath, 'https://bookward.invalid').searchParams.get(
+						'force_password_change'
+					) === '1'
+				: false),
+		...(returnPath && returnPath !== '/account' && returnPath !== '/account?force_password_change=1'
+			? { returnPath }
+			: {})
+	};
+}
+
 export function accountLocationWithContext(
 	params: Record<string, string> = {},
 	context: AccountOriginContext = {}
 ): string {
+	const base = 'https://bookward.invalid';
+	const target = new URL(
+		resolveAccountReturnPath(context.returnPath, context.forcePasswordChange),
+		base
+	);
 	const query = new URLSearchParams(params);
-	if (context.forcePasswordChange) {
-		query.set('force_password_change', '1');
+	for (const [key, value] of target.searchParams.entries()) {
+		if (!query.has(key)) {
+			query.set(key, value);
+		}
 	}
 	const search = query.toString();
-	return search ? `/account?${search}` : '/account';
+	return `${target.pathname}${search ? `?${search}` : ''}${target.hash}`;
 }
 
 export function accountReturnPathFromUrl(
 	url: Pick<URL, 'searchParams'>,
 	mustChangePassword?: boolean
 ): string {
-	return accountLocationWithContext({}, {
-		forcePasswordChange: hasForcePasswordChangeContext(url, mustChangePassword)
-	});
+	return accountLocationWithContext({}, accountContextFromStartUrl(url, mustChangePassword));
 }
 
 export function loginLocationForAccountReturn(context: AccountOriginContext = {}): string {
@@ -66,24 +120,11 @@ export function authenticatedLoginRedirectTarget(url: Pick<URL, 'searchParams'>)
 }
 
 export function hookOidcStartOriginErrorLocation(url: Pick<URL, 'searchParams'>): string {
-	return accountLocationWithContext(
-		{ link_error: '1' },
-		{ forcePasswordChange: hasForcePasswordChangeContext(url) }
-	);
-}
-
-export function hookOidcStartUnavailableLocation(url: Pick<URL, 'searchParams'>): string {
-	return accountLocationWithContext(
-		{ link_error: 'unavailable' },
-		{ forcePasswordChange: hasForcePasswordChangeContext(url) }
-	);
+	return accountLocationWithContext({ link_error: '1' }, accountContextFromStartUrl(url));
 }
 
 export function hookOidcStartProfileMismatchLocation(url: Pick<URL, 'searchParams'>): string {
-	return accountLocationWithContext(
-		{ stale_profile: '1' },
-		{ forcePasswordChange: hasForcePasswordChangeContext(url) }
-	);
+	return accountLocationWithContext({ stale_profile: '1' }, accountContextFromStartUrl(url));
 }
 
 export function loginOidcErrorLocation(
@@ -142,7 +183,16 @@ export function persistOidcStartCookies(params: {
 		}
 	} else {
 		cookies.delete(OIDC_NEXT_COOKIE, deleteOptions);
-		if (context?.forcePasswordChange) {
+		const normalizedReturnPath = context?.returnPath
+			? resolveAccountReturnPath(context.returnPath, context.forcePasswordChange)
+			: undefined;
+		if (
+			normalizedReturnPath &&
+			normalizedReturnPath !== '/account' &&
+			normalizedReturnPath !== '/account?force_password_change=1'
+		) {
+			cookies.set(OIDC_ACCOUNT_CONTEXT_COOKIE, normalizedReturnPath, cookieOptions);
+		} else if (context?.forcePasswordChange) {
 			cookies.set(OIDC_ACCOUNT_CONTEXT_COOKIE, FORCE_PASSWORD_CHANGE_CONTEXT, cookieOptions);
 		} else if (existingContext) {
 			cookies.delete(OIDC_ACCOUNT_CONTEXT_COOKIE, deleteOptions);
@@ -174,13 +224,30 @@ export function consumeOidcCallbackCookies(params: {
 		cookies.delete(OIDC_ACCOUNT_CONTEXT_COOKIE, deleteOptions);
 	}
 
+	const customReturnPath =
+		rawAccountContext && rawAccountContext !== FORCE_PASSWORD_CHANGE_CONTEXT
+			? resolveAccountReturnPath(rawAccountContext, Boolean(mustChangePassword))
+			: undefined;
+	const forcePasswordChange =
+		rawAccountContext === FORCE_PASSWORD_CHANGE_CONTEXT ||
+		Boolean(mustChangePassword) ||
+		(customReturnPath
+			? new URL(customReturnPath, 'https://bookward.invalid').searchParams.get(
+					'force_password_change'
+				) === '1'
+			: false);
+
 	return {
 		stateCookie,
 		rawIntent,
 		rawNext,
 		context: {
-			forcePasswordChange:
-				rawAccountContext === FORCE_PASSWORD_CHANGE_CONTEXT || Boolean(mustChangePassword)
+			forcePasswordChange,
+			...(customReturnPath &&
+			customReturnPath !== '/account' &&
+			customReturnPath !== '/account?force_password_change=1'
+				? { returnPath: customReturnPath }
+				: {})
 		}
 	};
 }

@@ -50,9 +50,9 @@ const fail = (
 	data: {
 		formId: string;
 		message: string;
-		code?: string;
 		fieldErrors?: Record<string, string>;
 		values?: Record<string, string>;
+		code?: string;
 		rateLimited?: true;
 		retryAfterSeconds?: number;
 	}
@@ -104,9 +104,7 @@ export const load: PageServerLoad = async ({ locals, url }) => {
 		linkError: parseLinkError(url.searchParams.get('link_error')),
 		enrollConfirmed: url.searchParams.get('enroll') === '1',
 		enrollError: parseEnrollError(url.searchParams.get('enroll_error')),
-		...({ staleProfile: url.searchParams.get('stale_profile') === '1' } as {
-			staleProfile?: boolean;
-		})
+		staleProfile: url.searchParams.get('stale_profile') === '1'
 	};
 };
 
@@ -154,12 +152,8 @@ export const actions: Actions = {
 			values: !hasLocalUsername ? { username } : undefined,
 			fallbackMessage: 'Password could not be updated.',
 			errorMatchers: [
-				...(!hasLocalUsername
-					? ([
-							{ status: 409, field: 'username' },
-							{ status: 400, pattern: /username/i, field: 'username' }
-						] as const)
-					: []),
+				{ status: 409, field: 'username' },
+				{ status: 400, pattern: /username/i, field: 'username' },
 				{ status: 400, pattern: /password/i, field: 'new_password' }
 			],
 			execute: (current_password) =>

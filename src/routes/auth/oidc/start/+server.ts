@@ -2,9 +2,9 @@ import { redirect } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { engine } from '#lib/server/engine.js';
 import {
+	accountContextFromStartUrl,
 	accountLocationWithContext,
 	accountOidcStartErrorLocation,
-	hasForcePasswordChangeContext,
 	loginOidcErrorLocation,
 	persistOidcStartCookies
 } from '#lib/server/oidc-recovery.js';
@@ -14,9 +14,7 @@ export const GET: RequestHandler = async ({ url, cookies, locals }) => {
 	const rawIntent = url.searchParams.get('intent');
 	const intent = rawIntent === 'link' || rawIntent === 'enroll' ? rawIntent : 'login';
 	const next = intent === 'login' ? safeNext(url.searchParams.get('next')) : '/';
-	const accountContext = {
-		forcePasswordChange: hasForcePasswordChangeContext(url, locals?.user?.must_change_password)
-	};
+	const accountContext = accountContextFromStartUrl(url, locals?.user?.must_change_password);
 	let result: { authorization_url: string; csrf: string };
 	try {
 		result = await engine<{ authorization_url: string; csrf: string }>(

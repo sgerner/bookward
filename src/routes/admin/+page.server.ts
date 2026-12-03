@@ -1,10 +1,7 @@
 import { fail, redirect } from '@sveltejs/kit';
 import type { Actions, PageServerLoad } from './$types';
 import { EngineError, engine, throwEngineUnavailable } from '#lib/server/engine.js';
-import {
-	mapPasswordActionFieldErrors,
-	runPasswordConfirmedAction
-} from '#lib/server/password-reauth.js';
+import { runPasswordConfirmedAction } from '#lib/server/password-reauth.js';
 
 type Account = {
 	id: string;
@@ -51,9 +48,9 @@ const failure = (
 		formId,
 		message: error instanceof Error ? error.message : 'Account operation failed.',
 		error: true as const,
-		...(error instanceof EngineError && error.code ? { code: error.code } : {}),
 		fieldErrors,
-		...(values ? { values } : {})
+		...(values ? { values } : {}),
+		...(error instanceof EngineError && error.code ? { code: error.code } : {})
 	});
 };
 
@@ -148,19 +145,15 @@ export const actions: Actions = {
 			return { formId: 'create', message: `Profile for ${username} created.` };
 		} catch (error) {
 			const status = error instanceof EngineError ? error.status : 503;
-			const code = error instanceof EngineError ? error.code : undefined;
 			const msg = error instanceof Error ? error.message : 'Account operation failed.';
-			const mappedFieldErrors = mapPasswordActionFieldErrors(
-				status,
-				msg,
-				[
-					{ status: 409, field: 'username' },
-					{ status: 400, pattern: /username/i, field: 'username' },
-					{ status: 400, pattern: /password/i, field: 'password' },
-					{ status: 400, pattern: /role/i, field: 'role' }
-				],
-				code
-			);
+			const mappedFieldErrors: Record<string, string> =
+				status === 409 || (status === 400 && /username/i.test(msg))
+					? { username: msg }
+					: status === 400 && /password/i.test(msg)
+						? { password: msg }
+						: status === 400 && /role/i.test(msg)
+							? { role: msg }
+							: {};
 			return failure('create', error, setHeaders, mappedFieldErrors, values);
 		}
 	},
@@ -207,15 +200,11 @@ export const actions: Actions = {
 			await engine(`/admin/accounts/${encodeURIComponent(account_id)}/password`, { method: 'POST', body: JSON.stringify({ password }) });
 			return { formId, message: 'Password reset; previous sessions were signed out.' };
 		} catch (error) {
-			const status = error instanceof EngineError ? error.status : 503;
-			const code = error instanceof EngineError ? error.code : undefined;
 			const msg = error instanceof Error ? error.message : 'Account operation failed.';
-			const mappedFieldErrors = mapPasswordActionFieldErrors(
-				status,
-				msg,
-				[{ status: 400, pattern: /password/i, field: 'password' }],
-				code
-			);
+			const mappedFieldErrors: Record<string, string> =
+				error instanceof EngineError && error.status === 400 && /password/i.test(msg)
+					? { password: msg }
+					: {};
 			return failure(formId, error, setHeaders, mappedFieldErrors);
 		}
 	},

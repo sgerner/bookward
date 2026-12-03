@@ -473,18 +473,9 @@
   });
 
   let revokedApiTokenIds = $state(new Set<number>());
-  let openRevokeTokenIds = $state(new Set<number>());
   const apiTokens = $derived(
     profile.api_tokens.filter((token) => !revokedApiTokenIds.has(token.id)),
   );
-
-  function setRevokeTokenOpen(id: number, isOpen: boolean) {
-    if (openRevokeTokenIds.has(id) === isOpen) return;
-    const next = new Set(openRevokeTokenIds);
-    if (isOpen) next.add(id);
-    else next.delete(id);
-    openRevokeTokenIds = next;
-  }
 
   let digestEnabledOverride = $state<boolean | null>(null);
   let digestOnlyNewOverride = $state<boolean | null>(null);
@@ -721,11 +712,9 @@
         const next = new Set(revokedApiTokenIds);
         next.delete(id);
         revokedApiTokenIds = next;
-        setRevokeTokenOpen(id, false);
       },
       rollback: () => {
         if (previous) return;
-        setRevokeTokenOpen(id, true);
         const next = new Set(revokedApiTokenIds);
         next.delete(id);
         revokedApiTokenIds = next;
@@ -1978,18 +1967,13 @@
               {#if token.revoked_at}
                 <span class="badge preset-tonal-error">Revoked</span>
               {:else}
-                <details
-                  open={openRevokeTokenIds.has(token.id) || undefined}
-                  ontoggle={(event) => {
-                    setRevokeTokenOpen(token.id, (event.currentTarget as HTMLDetailsElement).open);
-                  }}
-                >
+                <details>
                   <summary class="btn btn-sm btn-reflow min-h-9 cursor-pointer preset-tonal-error" aria-label={`Revoke API token ${token.name}`}><Trash size={14} /> Revoke</summary>
                   <form method="POST" action="?/revokeApiToken" use:enhance={setPending(`revoke-api-token-${token.id}`, optimisticRevokeToken)} class="mt-2 grid max-w-xs justify-items-start gap-2">
                     <ProfileField profileId={data.user?.profile_id} />
                     <input type="hidden" name="id" value={token.id} />
                     <p class="text-xs text-surface-700-300">Apps using this token will lose access to Bookward.</p>
-                    <button class="btn btn-sm btn-reflow min-h-9 preset-filled-error-500" type="submit" data-revoke-token-confirm={token.id} aria-label={`Confirm revoke: ${token.name}`} aria-disabled={isPending(`revoke-api-token-${token.id}`)} aria-busy={isPending(`revoke-api-token-${token.id}`)}>Confirm revoke</button>
+                    <button class="btn btn-sm btn-reflow min-h-9 preset-filled-error-500" type="submit" aria-label={`Confirm revoke: ${token.name}`} aria-disabled={isPending(`revoke-api-token-${token.id}`)} aria-busy={isPending(`revoke-api-token-${token.id}`)}>Confirm revoke</button>
                   </form>
                 </details>
               {/if}

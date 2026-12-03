@@ -4,16 +4,14 @@
 	import PasswordActionAlert from '#lib/components/PasswordActionAlert.svelte';
 	import ProfileField from '#lib/components/ProfileField.svelte';
 	import {
-		StickyFormValues,
+		enhanceValidatedForm,
 		fieldError,
 		formErrorBanner,
 		formSuccessBanner,
+		formValue,
+		type EnhanceValidatedFormOptions,
 		type StructuredFormState
 	} from '#lib/form-errors.js';
-	import {
-		enhanceGuardedForm,
-		type EnhanceGuardedFormOptions
-	} from '#lib/guarded-form-enhance.js';
 	import {
 		buildAccountOidcStartHref,
 		resolveEnrollAlert,
@@ -21,11 +19,17 @@
 	} from '#lib/oidc-account-state.js';
 	import type { ActionData, PageData } from './$types';
 
-	type AccountPageData = Omit<PageData, 'sessions'> & { sessions?: PageData['sessions'] };
-	let { data, form }: { data: AccountPageData; form: ActionData } = $props();
-	const stickyValues = new StickyFormValues();
+	type AccountPageData = Omit<PageData, 'sessions' | 'staleProfile'> & {
+		sessions?: PageData['sessions'];
+		staleProfile?: boolean;
+	};
+	let { data, form: serverForm }: { data: AccountPageData; form: ActionData } = $props();
 	let hookForm = $state<{ base: ActionData; state: NonNullable<StructuredFormState> } | null>(null);
-	const activeForm = $derived(hookForm && hookForm.base === form ? hookForm.state : form);
+	const form = $derived(hookForm && hookForm.base === serverForm ? hookForm.state : serverForm);
+	const setHookFormError = (next: NonNullable<StructuredFormState> | null) => {
+		hookForm = next ? { base: serverForm, state: next } : null;
+	};
+	const accountEnhanceOptions: EnhanceValidatedFormOptions = { setFormError: setHookFormError };
 	const sessionTime = new Intl.DateTimeFormat('en', {
 		dateStyle: 'medium',
 		timeStyle: 'short',
@@ -68,17 +72,9 @@
 		})
 	);
 
-	const setHookFormError = (next: NonNullable<StructuredFormState> | null) => {
-		hookForm = next ? { base: form, state: next } : null;
-	};
-
-	const accountEnhanceOptions: EnhanceGuardedFormOptions = {
-		setFormError: setHookFormError
-	};
-
-	const deleteAccountEnhanceOptions: EnhanceGuardedFormOptions = {
+	const deleteAccountEnhanceOptions: EnhanceValidatedFormOptions = {
+		...accountEnhanceOptions,
 		formId: 'deleteAccount',
-		setFormError: setHookFormError,
 		onResult: (result) => {
 			if (result.type === 'redirect') {
 				try {
@@ -126,25 +122,25 @@
 				Choose a username and password as another way to sign in.
 			{/if}
 		</p>
-		{#if formSuccessBanner(activeForm, 'changePassword')}
-			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(activeForm, 'changePassword')}</p>
+		{#if formSuccessBanner(form, 'changePassword')}
+			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, 'changePassword')}</p>
 		{/if}
 		{#if localLoginReady || enrollmentVerified}
-			<form method="POST" action="?/changePassword" use:enhanceGuardedForm={accountEnhanceOptions} class="mt-5 grid gap-4">
+			<form method="POST" action="?/changePassword" use:enhanceValidatedForm={accountEnhanceOptions} class="mt-5 grid gap-4">
 				<ProfileField profileId={data.user?.profile_id} />
 				{#if !hasLocalUsername}
 					<FormField
 						id="account-username"
 						label="Username"
 						hint="Choose a unique username for local sign-in."
-						error={fieldError(activeForm, 'changePassword', 'username')}
+						error={fieldError(form, 'changePassword', 'username')}
 					>
 						{#snippet children(field)}
 							<input
 								{...field}
 								class="input"
 								name="username"
-								value={stickyValues.read(form, 'changePassword', 'username')}
+								value={formValue(form, 'changePassword', 'username')}
 								autocomplete="username"
 								autocapitalize="none"
 								spellcheck="false"
@@ -159,7 +155,7 @@
 						id="account-current-password"
 						label="Current password"
 						srLabel="to change your password"
-						error={fieldError(activeForm, 'changePassword', 'current_password')}
+						error={fieldError(form, 'changePassword', 'current_password')}
 					>
 						{#snippet children(field)}
 							<input {...field} class="input" type="password" name="current_password" autocomplete="current-password" required />
@@ -170,18 +166,18 @@
 					id="account-new-password"
 					label="New password"
 					hint="Use at least 12 characters."
-					error={fieldError(activeForm, 'changePassword', 'new_password')}
+					error={fieldError(form, 'changePassword', 'new_password')}
 				>
 					{#snippet children(field)}
 						<input {...field} class="input" type="password" name="new_password" autocomplete="new-password" minlength="12" maxlength="1024" required />
 					{/snippet}
 				</FormField>
-				<PasswordActionAlert form={activeForm} formId="changePassword" />
+				<PasswordActionAlert {form} formId="changePassword" />
 				<button class="btn btn-reflow preset-filled-primary-500 justify-self-start" type="submit">Update password</button>
 			</form>
 		{:else}
 			<div class="mt-4 grid justify-items-start gap-3">
-				<PasswordActionAlert form={activeForm} formId="changePassword" class="w-full" />
+				<PasswordActionAlert {form} formId="changePassword" class="w-full" />
 				<p class="text-sm text-surface-700-300">Confirm your single sign-on identity in a fresh sign-in before adding local credentials.</p>
 				{#if data.oidcEnabled}
 					<a class="btn btn-reflow preset-filled-primary-500" href={enrollOidcHref}>Confirm with SSO</a>
@@ -194,11 +190,11 @@
 	<section class="mt-6 rounded-2xl border border-surface-300-700 p-6" aria-labelledby="account-sso-heading">
 		<h2 id="account-sso-heading" class="text-xl font-semibold">Single sign-on</h2>
 		<p class="mt-1 text-sm text-surface-700-300">Link your provider once. Future SSO sign-ins open this profile automatically.</p>
-		{#if formSuccessBanner(activeForm, 'unlink')}
-			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(activeForm, 'unlink')}</p>
+		{#if formSuccessBanner(form, 'unlink')}
+			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, 'unlink')}</p>
 		{/if}
-		{#if formErrorBanner(activeForm, 'unlink')}
-			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-error" role="alert">{formErrorBanner(activeForm, 'unlink')}</p>
+		{#if formErrorBanner(form, 'unlink')}
+			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-error" role="alert">{formErrorBanner(form, 'unlink')}</p>
 		{/if}
 		{#if data.methods.oidc_identities.length}
 			<div class="mt-4 grid gap-3">
@@ -208,7 +204,7 @@
 						{#if canUnlinkSso}
 							<details>
 								<summary class="btn btn-sm btn-reflow cursor-pointer preset-tonal-error" aria-label={`Disconnect ${identity.email || identity.issuer} from this account`}>Disconnect</summary>
-								<form method="POST" action="?/unlink" use:enhanceGuardedForm={accountEnhanceOptions} class="mt-2 grid max-w-xs justify-items-start gap-2">
+								<form method="POST" action="?/unlink" use:enhanceValidatedForm={accountEnhanceOptions} class="mt-2 grid max-w-xs justify-items-start gap-2">
 									<ProfileField profileId={data.user?.profile_id} />
 									<input type="hidden" name="id" value={identity.id} />
 									<p class="text-xs text-surface-700-300">You will need another sign-in method to access this profile.</p>
@@ -238,17 +234,17 @@
 	<section class="mt-6 rounded-2xl border border-surface-300-700 p-6" aria-labelledby="account-sessions-heading">
 		<h2 id="account-sessions-heading" class="text-xl font-semibold">Active sessions</h2>
 		<p class="mt-1 text-sm text-surface-700-300">Review browsers and devices currently signed in to this profile, and sign out sessions you no longer use.</p>
-		{#if formSuccessBanner(activeForm, 'revokeSession')}
-			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(activeForm, 'revokeSession')}</p>
+		{#if formSuccessBanner(form, 'revokeSession')}
+			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, 'revokeSession')}</p>
 		{/if}
-		{#if formSuccessBanner(activeForm, 'revokeOtherSessions')}
-			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(activeForm, 'revokeOtherSessions')}</p>
+		{#if formSuccessBanner(form, 'revokeOtherSessions')}
+			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, 'revokeOtherSessions')}</p>
 		{/if}
-		{#if formErrorBanner(activeForm, 'revokeSession')}
-			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-error" role="alert">{formErrorBanner(activeForm, 'revokeSession')}</p>
+		{#if formErrorBanner(form, 'revokeSession')}
+			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-error" role="alert">{formErrorBanner(form, 'revokeSession')}</p>
 		{/if}
-		{#if formErrorBanner(activeForm, 'revokeOtherSessions')}
-			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-error" role="alert">{formErrorBanner(activeForm, 'revokeOtherSessions')}</p>
+		{#if formErrorBanner(form, 'revokeOtherSessions')}
+			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-error" role="alert">{formErrorBanner(form, 'revokeOtherSessions')}</p>
 		{/if}
 		{#if activeSessions.length}
 			<div class="mt-4 grid gap-3">
@@ -277,7 +273,7 @@
 								<form
 									method="POST"
 									action="?/revokeSession"
-									use:enhanceGuardedForm={accountEnhanceOptions}
+									use:enhanceValidatedForm={accountEnhanceOptions}
 									class="mt-2 grid min-w-0 max-w-xs justify-items-start gap-2"
 								>
 									<ProfileField profileId={data.user?.profile_id} />
@@ -303,7 +299,7 @@
 				<form
 					method="POST"
 					action="?/revokeOtherSessions"
-					use:enhanceGuardedForm={accountEnhanceOptions}
+					use:enhanceValidatedForm={accountEnhanceOptions}
 					class="mt-3 grid min-w-0 max-w-md justify-items-start gap-2"
 				>
 					<ProfileField profileId={data.user?.profile_id} />
@@ -318,17 +314,17 @@
 	<section class="mt-6 rounded-2xl border border-surface-300-700 p-6" aria-labelledby="account-reset-history-heading">
 		<h2 id="account-reset-history-heading" class="text-xl font-semibold">Reset reading history</h2>
 		<p class="mt-1 text-sm text-surface-700-300">Clear your read books, imported shelf history, curation feedback, derived candidate scores, and recommendation decision evidence, disconnect automatic Goodreads RSS polling, and queue fresh recommendations while keeping your Shortlist, login account, configured sources, and profile backup snapshots.</p>
-		{#if formSuccessBanner(activeForm, 'resetHistory')}
-			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(activeForm, 'resetHistory')}</p>
+		{#if formSuccessBanner(form, 'resetHistory')}
+			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, 'resetHistory')}</p>
 		{/if}
-		<form method="POST" action="?/resetHistory" use:enhanceGuardedForm={accountEnhanceOptions} class="mt-5 grid gap-4">
+		<form method="POST" action="?/resetHistory" use:enhanceValidatedForm={accountEnhanceOptions} class="mt-5 grid gap-4">
 			<ProfileField profileId={data.user?.profile_id} />
 			{#if data.methods.password_enabled}
 				<FormField
 					id="reset-history-current-password"
 					label="Current password"
 					srLabel="to reset your reading history"
-					error={fieldError(activeForm, 'resetHistory', 'current_password')}
+					error={fieldError(form, 'resetHistory', 'current_password')}
 				>
 					{#snippet children(field)}
 						<input {...field} class="input" type="password" name="current_password" autocomplete="current-password" required />
@@ -342,13 +338,13 @@
 				label="Confirmation"
 				srLabel="to reset your reading history"
 				hint="Type RESET in uppercase to confirm."
-				error={fieldError(activeForm, 'resetHistory', 'confirm')}
+				error={fieldError(form, 'resetHistory', 'confirm')}
 			>
 				{#snippet children(field)}
 					<input {...field} class="input" name="confirm" autocomplete="off" pattern="RESET" title="Type RESET in uppercase to confirm." required />
 				{/snippet}
 			</FormField>
-			<PasswordActionAlert form={activeForm} formId="resetHistory" />
+			<PasswordActionAlert {form} formId="resetHistory" />
 			<button class="btn btn-reflow preset-tonal-error justify-self-start" type="submit">Reset reading history</button>
 		</form>
 	</section>
@@ -358,7 +354,7 @@
 		<form
 			method="POST"
 			action="?/deleteAccount"
-			use:enhanceGuardedForm={deleteAccountEnhanceOptions}
+			use:enhanceValidatedForm={deleteAccountEnhanceOptions}
 			class="mt-5 grid gap-4"
 		>
 			<ProfileField profileId={data.user?.profile_id} />
@@ -367,7 +363,7 @@
 					id="delete-account-current-password"
 					label="Current password"
 					srLabel="to delete your account"
-					error={fieldError(activeForm, 'deleteAccount', 'current_password')}
+					error={fieldError(form, 'deleteAccount', 'current_password')}
 				>
 					{#snippet children(field)}
 						<input {...field} class="input" type="password" name="current_password" autocomplete="current-password" required />
@@ -381,13 +377,13 @@
 				label="Confirmation"
 				srLabel="to delete your account"
 				hint="Type DELETE in uppercase to confirm."
-				error={fieldError(activeForm, 'deleteAccount', 'confirm')}
+				error={fieldError(form, 'deleteAccount', 'confirm')}
 			>
 				{#snippet children(field)}
 					<input {...field} class="input" name="confirm" autocomplete="off" pattern="DELETE" title="Type DELETE in uppercase to confirm." required />
 				{/snippet}
 			</FormField>
-			<PasswordActionAlert form={activeForm} formId="deleteAccount" />
+			<PasswordActionAlert {form} formId="deleteAccount" />
 			<button class="btn btn-reflow preset-filled-error-500 justify-self-start" type="submit">Delete account</button>
 		</form>
 	</section>

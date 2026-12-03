@@ -3,41 +3,26 @@
 	import ProfileField from '#lib/components/ProfileField.svelte';
 	import { formatWaitDuration } from '#lib/lockout-ui.js';
 	import {
-		StickyFormValues,
+		adminFormId,
+		enhanceValidatedForm,
 		fieldError,
 		formErrorBanner,
 		formSuccessBanner,
-		isRateLimitedForm,
+		formValue,
+		type EnhanceValidatedFormOptions,
 		type StructuredFormState
 	} from '#lib/form-errors.js';
-	import {
-		adminFormId,
-		enhanceGuardedForm,
-		type EnhanceGuardedFormOptions
-	} from '#lib/guarded-form-enhance.js';
 	import type { ActionData, PageData } from './$types';
-	let { data, form }: { data: PageData; form: ActionData } = $props();
-	const stickyValues = new StickyFormValues();
-	let openDeleteIds = $state(new Set<string>());
-	let syncedDeleteForm: StructuredFormState = undefined;
+	let { data, form: serverForm }: { data: PageData; form: ActionData } = $props();
 	let hookForm = $state<{ base: ActionData; state: NonNullable<StructuredFormState> } | null>(null);
-	const activeForm = $derived(hookForm && hookForm.base === form ? hookForm.state : form);
-
-	function setDeleteOpen(accountId: string, isOpen: boolean) {
-		if (openDeleteIds.has(accountId) === isOpen) return;
-		const next = new Set(openDeleteIds);
-		if (isOpen) next.add(accountId);
-		else next.delete(accountId);
-		openDeleteIds = next;
-	}
-
-	$effect.pre(() => {
-		if (activeForm === syncedDeleteForm) return;
-		syncedDeleteForm = activeForm;
-		if (activeForm?.error && activeForm.formId?.startsWith('deleteAccount-')) {
-			setDeleteOpen(activeForm.formId.slice('deleteAccount-'.length), true);
-		}
-	});
+	const form = $derived(hookForm && hookForm.base === serverForm ? hookForm.state : serverForm);
+	const setHookFormError = (next: NonNullable<StructuredFormState> | null) => {
+		hookForm = next ? { base: serverForm, state: next } : null;
+	};
+	const adminEnhanceOptions: EnhanceValidatedFormOptions = {
+		formId: adminFormId,
+		setFormError: setHookFormError
+	};
 	const backupTime = new Intl.DateTimeFormat('en', {
 		dateStyle: 'medium',
 		timeStyle: 'short',
@@ -45,27 +30,19 @@
 	});
 
 	const accountsSectionError = $derived.by(() => {
-		if (!activeForm?.error || !activeForm.formId || activeForm.formId === 'create') return undefined;
-		const renderedInRow = data.accounts.some(
-			(account) =>
-				activeForm.formId === `setStatus-${account.id}` ||
-				activeForm.formId === `unlock-${account.id}` ||
-				(account.id !== data.current_user_id &&
-					(activeForm.formId === `resetPassword-${account.id}` ||
-						activeForm.formId === `deleteAccount-${account.id}`))
-		);
+		if (!form?.error || !form.formId || form.formId === 'create') return undefined;
+		const renderedInRow =
+			data.accounts.some(
+				(account) =>
+					form.formId === `setStatus-${account.id}` ||
+					form.formId === `unlock-${account.id}` ||
+					(account.id !== data.current_user_id &&
+						(form.formId === `resetPassword-${account.id}` ||
+							form.formId === `deleteAccount-${account.id}`))
+			);
 		if (renderedInRow) return undefined;
-		return typeof activeForm.message === 'string' && activeForm.message.trim()
-			? activeForm.message.trim()
-			: undefined;
+		return typeof form.message === 'string' && form.message.trim() ? form.message.trim() : undefined;
 	});
-
-	const adminEnhanceOptions: EnhanceGuardedFormOptions = {
-		formId: adminFormId,
-		setFormError: (next) => {
-			hookForm = next ? { base: form, state: next } : null;
-		}
-	};
 </script>
 
 <svelte:head><title>Manage accounts · Bookward</title></svelte:head>
@@ -78,22 +55,22 @@
 	<section class="mt-8 rounded-2xl border border-surface-300-700 p-6" aria-labelledby="admin-create-account-heading">
 		<h2 id="admin-create-account-heading" class="text-xl font-semibold">Create an account</h2>
 		<p class="mt-1 text-sm text-surface-700-300">Share the temporary password privately. The new reader must set a personal password on first sign-in.</p>
-		{#if formSuccessBanner(activeForm, 'create')}
-			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(activeForm, 'create')}</p>
+		{#if formSuccessBanner(form, 'create')}
+			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, 'create')}</p>
 		{/if}
-		<form method="POST" action="?/create" use:enhanceGuardedForm={adminEnhanceOptions} class="mt-5 grid items-start gap-4 sm:grid-cols-2">
+		<form method="POST" action="?/create" use:enhanceValidatedForm={adminEnhanceOptions} class="mt-5 grid items-start gap-4 sm:grid-cols-2">
 			<ProfileField profileId={data.user?.profile_id} />
 			<FormField
 				id="create-username"
 				label="Username"
-				error={fieldError(activeForm, 'create', 'username')}
+				error={fieldError(form, 'create', 'username')}
 			>
 				{#snippet children(field)}
 					<input
 						{...field}
 						class="input"
 						name="username"
-						value={stickyValues.read(form, 'create', 'username')}
+						value={formValue(form, 'create', 'username')}
 						autocomplete="off"
 						maxlength="160"
 						required
@@ -103,14 +80,14 @@
 			<FormField
 				id="create-display-name"
 				label="Display name"
-				error={fieldError(activeForm, 'create', 'display_name')}
+				error={fieldError(form, 'create', 'display_name')}
 			>
 				{#snippet children(field)}
 					<input
 						{...field}
 						class="input"
 						name="display_name"
-						value={stickyValues.read(form, 'create', 'display_name')}
+						value={formValue(form, 'create', 'display_name')}
 						maxlength="160"
 					/>
 				{/snippet}
@@ -119,7 +96,7 @@
 				id="create-password"
 				label="Temporary password"
 				hint="Use at least 12 characters."
-				error={fieldError(activeForm, 'create', 'password')}
+				error={fieldError(form, 'create', 'password')}
 			>
 				{#snippet children(field)}
 					<input
@@ -136,25 +113,25 @@
 			<FormField
 				id="create-role"
 				label="Role"
-				error={fieldError(activeForm, 'create', 'role')}
+				error={fieldError(form, 'create', 'role')}
 			>
 				{#snippet children(field)}
 					<select {...field} class="select" name="role">
-						<option value="user" selected={stickyValues.read(form, 'create', 'role') !== 'admin'}>User</option>
-						<option value="admin" selected={stickyValues.read(form, 'create', 'role') === 'admin'}>Administrator</option>
+						<option value="user" selected={formValue(form, 'create', 'role') !== 'admin'}>User</option>
+						<option value="admin" selected={formValue(form, 'create', 'role') === 'admin'}>Administrator</option>
 					</select>
 				{/snippet}
 			</FormField>
-			{#if formErrorBanner(activeForm, 'create')}
-				<p class="rounded-xl p-3 text-sm preset-tonal-error sm:col-span-2" role="alert">{formErrorBanner(activeForm, 'create')}</p>
+			{#if formErrorBanner(form, 'create')}
+				<p class="rounded-xl p-3 text-sm preset-tonal-error sm:col-span-2" role="alert">{formErrorBanner(form, 'create')}</p>
 			{/if}
 			<button class="btn btn-reflow preset-filled-primary-500 justify-self-start sm:col-span-2" type="submit">Create profile</button>
 		</form>
 	</section>
 	<section class="mt-8 grid gap-4" aria-labelledby="admin-accounts-heading">
 		<h2 id="admin-accounts-heading" class="text-xl font-semibold">Accounts</h2>
-		{#if formSuccessBanner(activeForm, 'deleteAccount')}
-			<p class="rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(activeForm, 'deleteAccount')}</p>
+		{#if formSuccessBanner(form, 'deleteAccount')}
+			<p class="rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, 'deleteAccount')}</p>
 		{/if}
 		{#if accountsSectionError}
 			<p class="rounded-xl p-3 text-sm preset-tonal-error" role="alert">{accountsSectionError}</p>
@@ -171,11 +148,13 @@
 			{@const resetFormId = `resetPassword-${account.id}`}
 			{@const deleteFormId = `deleteAccount-${account.id}`}
 			{@const deleteHasError = Boolean(
-				fieldError(activeForm, deleteFormId, 'current_password') ||
-					fieldError(activeForm, deleteFormId, 'confirm_username') ||
-					formErrorBanner(activeForm, deleteFormId)
+				fieldError(form, deleteFormId, 'current_password') ||
+					fieldError(form, deleteFormId, 'confirm_username') ||
+					formErrorBanner(form, deleteFormId)
 			)}
-			{@const deleteRateLimited = isRateLimitedForm(activeForm, deleteFormId)}
+			{@const deleteRateLimited = Boolean(
+				form && form.formId === deleteFormId && 'rateLimited' in form && form.rateLimited
+			)}
 			<article class="rounded-2xl border border-surface-300-700 p-5" aria-labelledby={accountHeadingId}>
 				<div class="flex flex-wrap items-start justify-between gap-4">
 					<div>
@@ -195,7 +174,7 @@
 						</p>
 					</div>
 					<div class="flex flex-wrap items-start gap-2">
-						<form method="POST" action="?/unlock" use:enhanceGuardedForm={adminEnhanceOptions}>
+						<form method="POST" action="?/unlock" use:enhanceValidatedForm={adminEnhanceOptions}>
 							<ProfileField profileId={data.user?.profile_id} />
 							<input type="hidden" name="account_id" value={account.id} />
 							<button
@@ -209,18 +188,12 @@
 
 						{#if account.id !== data.current_user_id}
 							{@const confirmTarget = hasLocalUsername ? account.username : account.display_name.trim() || 'DELETE'}
-							<form method="POST" action="?/setStatus" use:enhanceGuardedForm={adminEnhanceOptions}>
+							<form method="POST" action="?/setStatus" use:enhanceValidatedForm={adminEnhanceOptions}>
 								<ProfileField profileId={data.user?.profile_id} /><input type="hidden" name="account_id" value={account.id} /><input type="hidden" name="status" value={account.status === 'active' ? 'disabled' : 'active'} /><button class="btn btn-sm btn-reflow {account.status === 'active' ? 'preset-tonal-error' : 'preset-tonal-success'}" type="submit" aria-label={`${account.status === 'active' ? 'Disable' : 'Enable'} account ${headingLabel}`}>{account.status === 'active' ? 'Disable' : 'Enable'}</button>
 							</form>
-							<details
-								open={(typeof document !== 'undefined' ? openDeleteIds.has(account.id) : deleteHasError) || undefined}
-								ontoggle={(event) => {
-									setDeleteOpen(account.id, (event.currentTarget as HTMLDetailsElement).open);
-								}}
-								class="max-w-full"
-							>
+							<details open={deleteHasError} class="max-w-full">
 								<summary class="btn btn-sm btn-reflow cursor-pointer preset-tonal-error" aria-label={`Delete account ${headingLabel}`}>Delete</summary>
-								<form method="POST" action="?/deleteAccount" use:enhanceGuardedForm={adminEnhanceOptions} class="mt-3 grid max-w-xs min-w-0 gap-3 rounded-xl border border-surface-300-700 bg-surface-50-900 p-3">
+								<form method="POST" action="?/deleteAccount" use:enhanceValidatedForm={adminEnhanceOptions} class="mt-3 grid max-w-xs min-w-0 gap-3 rounded-xl border border-surface-300-700 bg-surface-50-900 p-3">
 									<ProfileField profileId={data.user?.profile_id} />
 									<input type="hidden" name="account_id" value={account.id} />
 									<p class="text-xs text-surface-700-300">Permanently removes this login, profile database, encryption key, and snapshots.</p>
@@ -229,7 +202,7 @@
 											id={`delete-password-${account.id}`}
 											label="Your password"
 											srLabel={`to delete ${headingLabel}`}
-											error={fieldError(activeForm, deleteFormId, 'current_password')}
+											error={fieldError(form, deleteFormId, 'current_password')}
 											class="grid min-w-0 gap-1"
 											labelClass="block text-xs font-medium text-surface-800-200"
 										>
@@ -245,7 +218,7 @@
 										label={hasLocalUsername ? 'Confirm username' : 'Confirm account'}
 										srLabel={`for ${headingLabel}`}
 										hint={`Type ${confirmTarget} to confirm.`}
-										error={fieldError(activeForm, deleteFormId, 'confirm_username')}
+										error={fieldError(form, deleteFormId, 'confirm_username')}
 										class="grid min-w-0 gap-1"
 										labelClass="block text-xs font-medium text-surface-800-200"
 									>
@@ -253,8 +226,8 @@
 											<input {...field} class="input min-w-0 text-sm" name="confirm_username" autocomplete="off" required />
 										{/snippet}
 									</FormField>
-									{#if formErrorBanner(activeForm, deleteFormId)}
-										<p class="rounded-xl p-2 text-xs {deleteRateLimited ? 'preset-tonal-warning' : 'preset-tonal-error'}" role="alert">{formErrorBanner(activeForm, deleteFormId)}</p>
+									{#if formErrorBanner(form, deleteFormId)}
+										<p class="rounded-xl p-2 text-xs {deleteRateLimited ? 'preset-tonal-warning' : 'preset-tonal-error'}" role="alert">{formErrorBanner(form, deleteFormId)}</p>
 									{/if}
 									<button class="btn btn-sm btn-reflow preset-filled-error-500 justify-self-start" type="submit" aria-label={`Confirm deleting account ${headingLabel}`}>Delete permanently</button>
 								</form>
@@ -264,24 +237,24 @@
 						{/if}
 					</div>
 				</div>
-				{#if formSuccessBanner(activeForm, unlockFormId)}
-					<p class="mt-3 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(activeForm, unlockFormId)}</p>
+				{#if formSuccessBanner(form, unlockFormId)}
+					<p class="mt-3 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, unlockFormId)}</p>
 				{/if}
-				{#if formErrorBanner(activeForm, unlockFormId)}
-					<p class="mt-3 rounded-xl p-3 text-sm preset-tonal-error" role="alert">{formErrorBanner(activeForm, unlockFormId)}</p>
+				{#if formErrorBanner(form, unlockFormId)}
+					<p class="mt-3 rounded-xl p-3 text-sm preset-tonal-error" role="alert">{formErrorBanner(form, unlockFormId)}</p>
 				{/if}
-				{#if formSuccessBanner(activeForm, statusFormId)}
-					<p class="mt-3 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(activeForm, statusFormId)}</p>
+				{#if formSuccessBanner(form, statusFormId)}
+					<p class="mt-3 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, statusFormId)}</p>
 				{/if}
-				{#if formErrorBanner(activeForm, statusFormId)}
-					<p class="mt-3 rounded-xl p-3 text-sm preset-tonal-error" role="alert">{formErrorBanner(activeForm, statusFormId)}</p>
+				{#if formErrorBanner(form, statusFormId)}
+					<p class="mt-3 rounded-xl p-3 text-sm preset-tonal-error" role="alert">{formErrorBanner(form, statusFormId)}</p>
 				{/if}
 				{#if account.id !== data.current_user_id}
-					{#if formSuccessBanner(activeForm, resetFormId)}
-						<p class="mt-3 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(activeForm, resetFormId)}</p>
+					{#if formSuccessBanner(form, resetFormId)}
+						<p class="mt-3 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, resetFormId)}</p>
 					{/if}
 					{#if hasLocalUsername}
-						<form method="POST" action="?/resetPassword" use:enhanceGuardedForm={adminEnhanceOptions} class="mt-4 flex flex-wrap items-start gap-3">
+						<form method="POST" action="?/resetPassword" use:enhanceValidatedForm={adminEnhanceOptions} class="mt-4 flex flex-wrap items-start gap-3">
 							<ProfileField profileId={data.user?.profile_id} />
 							<input type="hidden" name="account_id" value={account.id} />
 							<FormField
@@ -289,7 +262,7 @@
 								label="Set password"
 								srLabel={`for ${headingLabel}`}
 								hint="Use at least 12 characters."
-								error={fieldError(activeForm, resetFormId, 'password')}
+								error={fieldError(form, resetFormId, 'password')}
 								class="grid min-w-64 flex-1 gap-2"
 							>
 								{#snippet children(field)}
@@ -305,8 +278,8 @@
 								{/snippet}
 							</FormField>
 							<button class="btn btn-sm btn-reflow preset-tonal-surface sm:mt-7" type="submit" aria-label={`Reset password for ${headingLabel}`}>Reset password</button>
-							{#if formErrorBanner(activeForm, resetFormId)}
-								<p class="w-full rounded-xl p-3 text-sm preset-tonal-error" role="alert">{formErrorBanner(activeForm, resetFormId)}</p>
+							{#if formErrorBanner(form, resetFormId)}
+								<p class="w-full rounded-xl p-3 text-sm preset-tonal-error" role="alert">{formErrorBanner(form, resetFormId)}</p>
 							{/if}
 						</form>
 					{:else}
@@ -324,8 +297,8 @@
 								{/snippet}
 							</FormField>
 							<button class="btn btn-sm btn-reflow preset-tonal-surface sm:mt-7" type="button" disabled aria-label={`Reset password unavailable for ${headingLabel}`}>Reset password</button>
-							{#if formErrorBanner(activeForm, resetFormId)}
-								<p class="w-full rounded-xl p-3 text-sm preset-tonal-error" role="alert">{formErrorBanner(activeForm, resetFormId)}</p>
+							{#if formErrorBanner(form, resetFormId)}
+								<p class="w-full rounded-xl p-3 text-sm preset-tonal-error" role="alert">{formErrorBanner(form, resetFormId)}</p>
 							{/if}
 						</div>
 					{/if}

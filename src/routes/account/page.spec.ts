@@ -391,46 +391,6 @@ describe('account page SSR', () => {
 		expect(body).not.toContain('token_hash');
 	});
 
-	it('renders reload guidance and the active profile OIDC link when staleProfile is true', () => {
-		const { body } = render(AccountPage, {
-			props: {
-				data: {
-					...layoutThemeData,
-					user: {
-						id: 'alice-1',
-						profile_id: 'active-alice-profile',
-						username: 'alice',
-						has_local_username: true,
-						display_name: 'Alice Active',
-						role: 'user',
-						must_change_password: false
-					},
-					methods: {
-						password_enabled: true,
-						has_local_username: true,
-						enrollment_verified: false,
-						oidc_identities: []
-					},
-					oidcEnabled: true,
-					enrollmentVerified: false,
-					forcePasswordChange: false,
-					reauthenticationRequired: false,
-					identityLinked: false,
-					linkError: false,
-					enrollConfirmed: false,
-					enrollError: false,
-					staleProfile: true
-				},
-				form: null
-			}
-		});
-
-		expect(body).toContain('role="alert"');
-		expect(body).toContain('different profile');
-		expect(body).toContain('Reload');
-		expect(body).toContain('/auth/oidc/start?intent=link&amp;profile_id=active-alice-profile');
-	});
-
 	it('renders InlineAlert warning banners with formatted wait duration and recovery help on HTTP 429 across changePassword, resetHistory, and deleteAccount', () => {
 		const baseData = {
 			...layoutThemeData,
@@ -591,5 +551,86 @@ describe('account page SSR', () => {
 			const cls = attrMap.get('class') ?? '';
 			expect(cls).not.toMatch(/(?:^|\s)(?:p-\S+|text-\S+)(?:\s|$)/);
 		}
+	});
+
+	it('preserves originating account forms, force_password_change state, and retry links when returning from a failed SSO link or stale profile redirect', () => {
+		const failedForcedLink = render(AccountPage, {
+			props: {
+				data: {
+					...layoutThemeData,
+					user: {
+						id: 'alice-1',
+						profile_id: 'alice-profile',
+						username: 'alice',
+						has_local_username: true,
+						display_name: 'Alice',
+						role: 'user',
+						must_change_password: true
+					},
+					methods: {
+						password_enabled: true,
+						has_local_username: true,
+						enrollment_verified: false,
+						oidc_identities: []
+					},
+					oidcEnabled: true,
+					enrollmentVerified: false,
+					forcePasswordChange: true,
+					reauthenticationRequired: false,
+					staleProfile: false,
+					identityLinked: false,
+					linkError: 'conflict',
+					enrollConfirmed: false,
+					enrollError: false
+				},
+				form: null
+			}
+		});
+
+		expect(failedForcedLink.body).toContain('Set a personal password before continuing.');
+		expect(failedForcedLink.body).toContain('already linked to another Bookward account');
+		expect(failedForcedLink.body).toContain('action="?/changePassword"');
+		expect(failedForcedLink.body).toContain(
+			'/auth/oidc/start?intent=link&amp;profile_id=alice-profile&amp;force_password_change=1'
+		);
+
+		const staleProfileReturn = render(AccountPage, {
+			props: {
+				data: {
+					...layoutThemeData,
+					user: {
+						id: 'alice-1',
+						profile_id: 'active-alice-profile',
+						username: 'alice',
+						has_local_username: true,
+						display_name: 'Alice Active',
+						role: 'user',
+						must_change_password: false
+					},
+					methods: {
+						password_enabled: true,
+						has_local_username: true,
+						enrollment_verified: false,
+						oidc_identities: []
+					},
+					oidcEnabled: true,
+					enrollmentVerified: false,
+					forcePasswordChange: false,
+					reauthenticationRequired: false,
+					staleProfile: true,
+					identityLinked: false,
+					linkError: false,
+					enrollConfirmed: false,
+					enrollError: false
+				},
+				form: null
+			}
+		});
+
+		expect(staleProfileReturn.body).toContain('different profile');
+		expect(staleProfileReturn.body).toContain('Reload');
+		expect(staleProfileReturn.body).toContain(
+			'/auth/oidc/start?intent=link&amp;profile_id=active-alice-profile'
+		);
 	});
 });

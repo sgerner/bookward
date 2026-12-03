@@ -9,21 +9,33 @@ vi.mock('$app/forms', () => ({
 }));
 
 import {
-	StickyFormValues,
+	actionFormId,
+	adminFormId,
 	conciseFieldErrorToast,
 	enhanceValidatedForm,
 	fieldError,
 	focusFirstInvalidControl,
-	focusFormAfterFailure,
 	formErrorBanner,
 	formSuccessBanner,
 	formValue,
 	hasFieldErrors,
-	isCredentialError,
-	isRateLimitedForm
+	isCredentialError
 } from './form-errors';
 
 describe('form-errors utilities', () => {
+	it('resolves admin hook errors to the submitted account row', () => {
+		const formData = new FormData();
+		formData.set('account_id', '  acct-7  ');
+		expect(
+			adminFormId({
+				action: new URL('http://bookward.test/admin?/resetPassword'),
+				formData
+			})
+		).toBe('resetPassword-acct-7');
+		expect(adminFormId({ action: new URL('http://bookward.test/admin?/create') })).toBe('create');
+		expect(actionFormId(new URL('http://bookward.test/login?/login'))).toBe('login');
+	});
+
 	it('scopes field errors strictly to the matching formId', () => {
 		const state = {
 			formId: 'resetPassword-acct-1',
@@ -42,11 +54,10 @@ describe('form-errors utilities', () => {
 		expect(formErrorBanner(state, 'resetPassword-acct-1')).toBeUndefined();
 	});
 
-	it('exposes non-field error banners, rate-limit flags, and success banners only for the submitted form', () => {
+	it('exposes non-field error banners and success banners only for the submitted form', () => {
 		const failed = {
 			formId: 'setStatus-acct-2',
 			error: true,
-			code: 'rate_limited',
 			message: 'The installation must retain an active administrator',
 			fieldErrors: {}
 		};
@@ -59,13 +70,11 @@ describe('form-errors utilities', () => {
 			'The installation must retain an active administrator'
 		);
 		expect(formErrorBanner(failed, 'setStatus-acct-1')).toBeUndefined();
-		expect(isRateLimitedForm(failed, 'setStatus-acct-2')).toBe(true);
-		expect(isRateLimitedForm(failed, 'setStatus-acct-1')).toBe(false);
 		expect(formSuccessBanner(succeeded, 'changePassword')).toBe('Password updated.');
 		expect(formSuccessBanner(succeeded, 'unlink')).toBeUndefined();
 	});
 
-	it('handles credential-pair failures, sticky multi-form values, and concise toast summaries', () => {
+	it('handles credential-pair failures, preserved values, and concise toast summaries', () => {
 		const single = {
 			formId: 'login',
 			error: true,
@@ -89,31 +98,6 @@ describe('form-errors utilities', () => {
 		expect(formErrorBanner(credential, 'login')).toBe('Username or password is incorrect.');
 		expect(formValue(single, 'login', 'username')).toBe('reader');
 		expect(formValue(single, 'setup', 'username')).toBeUndefined();
-
-		const sticky = new StickyFormValues();
-		const createFailure = {
-			formId: 'create',
-			error: true,
-			values: { username: 'new-admin', display_name: 'New Admin', role: 'admin' }
-		};
-		expect(sticky.read(createFailure, 'create', 'role')).toBe('admin');
-
-		// Failing a sibling nested form must not wipe previously failed create values.
-		const siblingFailure = {
-			formId: 'deleteAccount-user-2',
-			error: true,
-			message: 'Enter your current password.'
-		};
-		expect(sticky.read(siblingFailure, 'create', 'username')).toBe('new-admin');
-		expect(sticky.read(siblingFailure, 'create', 'role')).toBe('admin');
-
-		// Succeeding on create clears its cached sticky values.
-		const createSuccess = {
-			formId: 'create',
-			message: 'Account created.'
-		};
-		expect(sticky.read(createSuccess, 'create', 'username')).toBeUndefined();
-		expect(sticky.read(siblingFailure, 'create', 'role')).toBeUndefined();
 	});
 
 	it('focuses first aria-invalid control on field errors and preserves submitter focus on banner-only errors', () => {
@@ -177,58 +161,7 @@ describe('form-errors utilities', () => {
 		expect(submitFocus).not.toHaveBeenCalled();
 	});
 
-	it('restores focus to invalid fields, submitters, or first enabled controls while opening ancestor details in focusFormAfterFailure', () => {
-		const unlinkDetails = { open: false, parentElement: { closest: () => null } };
-		const unlinkFormElement = {
-			querySelector: () => null,
-			closest: (selector: string) => (selector === 'details' ? unlinkDetails : null)
-		} as unknown as HTMLFormElement;
-		expect(focusFirstInvalidControl(unlinkFormElement)).toBe(false);
-		expect(unlinkDetails.open).toBe(true);
-
-		const submitterFocus = vi.fn();
-		const nestedDetails = { open: false, parentElement: { closest: () => null } };
-		const submitter = {
-			disabled: false,
-			focus: submitterFocus,
-			closest: (selector: string) => (selector === 'details' ? nestedDetails : null)
-		} as unknown as HTMLElement;
-		const nestedForm = {
-			querySelector: () => null,
-			contains: () => false,
-			closest: (selector: string) => (selector === 'details' ? nestedDetails : null)
-		} as unknown as HTMLFormElement;
-
-		expect(focusFormAfterFailure(nestedForm, submitter)).toBe(true);
-		expect(nestedDetails.open).toBe(true);
-		expect(submitterFocus).toHaveBeenCalledTimes(1);
-
-		// Falls back to first enabled non-hidden control when submitter is absent or disabled.
-		const fallbackFocus = vi.fn();
-		const fallbackDetails = { open: false, parentElement: { closest: () => null } };
-		const firstInput = {
-			disabled: false,
-			focus: fallbackFocus,
-			closest: (selector: string) => (selector === 'details' ? fallbackDetails : null)
-		};
-		const formWithDisabledSubmitter = {
-			querySelector: (selector: string) =>
-				selector.startsWith('input:not([type="hidden"])') ? firstInput : null,
-			contains: () => false,
-			closest: () => null
-		} as unknown as HTMLFormElement;
-
-		expect(
-			focusFormAfterFailure(formWithDisabledSubmitter, {
-				disabled: true,
-				focus: vi.fn()
-			} as unknown as HTMLElement)
-		).toBe(true);
-		expect(fallbackDetails.open).toBe(true);
-		expect(fallbackFocus).toHaveBeenCalledTimes(1);
-	});
-
-	it('progressively sets noValidate on mount, finishes before focusing invalid controls on failure, cancels duplicate submits, supports custom submit delegation, and restores noValidate on destroy', async () => {
+	it('progressively sets noValidate on mount, focuses invalid controls on failure, cancels duplicate submits, and restores noValidate on destroy', async () => {
 		let capturedSubmit:
 			| ((input: unknown) => ((outcome: unknown) => Promise<void>) | undefined)
 			| undefined;
@@ -238,24 +171,20 @@ describe('form-errors utilities', () => {
 			return { destroy: destroySpy };
 		});
 
-		const events: string[] = [];
+		const focusSpy = vi.fn();
 		const detailsParent = { open: false, parentElement: null };
 		const invalidControl = {
-			disabled: false,
-			focus: () => {
-				events.push('focus');
-			},
+			focus: focusSpy,
 			closest: (sel: string) => (sel === 'details' ? detailsParent : null)
 		};
 		const formElement = {
 			noValidate: false,
-			getAttribute: (name: string) => (name === 'action' ? '?/changePassword' : null),
-			closest: (sel: string) => (sel === 'details' ? detailsParent : null),
 			querySelector: vi.fn((sel: string) =>
 				sel === '[aria-invalid="true"]:not(:disabled)' ? invalidControl : null
 			)
 		} as unknown as HTMLFormElement;
 
+		const events: string[] = [];
 		const action = enhanceValidatedForm(formElement, {
 			onStart: () => {
 				events.push('start');
@@ -295,8 +224,9 @@ describe('form-errors utilities', () => {
 			update: updateFailure
 		});
 
-		expect(events).toEqual(['start', 'result:failure', 'update:reset=false', 'finish', 'focus']);
+		expect(events).toEqual(['start', 'result:failure', 'update:reset=false', 'finish']);
 		expect(detailsParent.open).toBe(true);
+		expect(focusSpy).toHaveBeenCalledTimes(1);
 
 		// Hook-level result.type === 'error' coordinates with #382 setFormError without calling update(), and recovers pending state
 		const setFormError = vi.fn();
@@ -351,15 +281,6 @@ describe('form-errors utilities', () => {
 		});
 		expect(updateSuccess).toHaveBeenCalledWith({ reset: true });
 		expect(nextFinish).toHaveBeenCalledTimes(3);
-
-		// Custom submit delegation
-		const delegated = vi.fn(() => async () => {});
-		action.update({ submit: delegated as never });
-		await capturedSubmit!({ formElement })!({
-			result: { type: 'success', status: 200 },
-			update: vi.fn()
-		});
-		expect(delegated).toHaveBeenCalledTimes(1);
 
 		action.destroy();
 		expect(destroySpy).toHaveBeenCalledTimes(1);

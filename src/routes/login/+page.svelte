@@ -4,31 +4,30 @@
 	import FormField from '#lib/components/FormField.svelte';
 	import InlineAlert from '#lib/components/InlineAlert.svelte';
 	import {
-		StickyFormValues,
+		enhanceValidatedForm,
 		fieldError,
 		formErrorBanner,
+		formValue,
 		isCredentialError,
-		isRateLimitedForm,
+		type EnhanceValidatedFormOptions,
 		type StructuredFormState
 	} from '#lib/form-errors.js';
-	import {
-		enhanceGuardedForm,
-		type EnhanceGuardedFormOptions
-	} from '#lib/guarded-form-enhance.js';
 	import bookwardMark from '#lib/assets/bookward-mark.svg';
 
-	let { data, form }: { data: PageData; form: ActionData } = $props();
-	const stickyValues = new StickyFormValues();
-	let submitting = $state(false);
+	let { data, form: serverForm }: { data: PageData; form: ActionData } = $props();
 	let hookForm = $state<{ base: ActionData; state: NonNullable<StructuredFormState> } | null>(null);
-	const activeForm = $derived(hookForm && hookForm.base === form ? hookForm.state : form);
-	const loginBanner = $derived(formErrorBanner(activeForm, 'login'));
-	const loginCredentialError = $derived(Boolean(isCredentialError(activeForm, 'login') && loginBanner));
-	const loginRateLimited = $derived(isRateLimitedForm(activeForm, 'login'));
-	const loginEnhanceOptions: EnhanceGuardedFormOptions = {
-		setFormError: (next) => {
-			hookForm = next ? { base: form, state: next } : null;
-		},
+	const form = $derived(hookForm && hookForm.base === serverForm ? hookForm.state : serverForm);
+	const setHookFormError = (next: NonNullable<StructuredFormState> | null) => {
+		hookForm = next ? { base: serverForm, state: next } : null;
+	};
+	let submitting = $state(false);
+	const loginBanner = $derived(formErrorBanner(form, 'login'));
+	const loginCredentialError = $derived(Boolean(isCredentialError(form, 'login') && loginBanner));
+	const loginRateLimited = $derived(
+		Boolean(form && form.formId === 'login' && 'rateLimited' in form && form.rateLimited)
+	);
+	const loginEnhanceOptions: EnhanceValidatedFormOptions = {
+		setFormError: setHookFormError,
 		shouldCancel: () => submitting,
 		onStart: () => {
 			submitting = true;
@@ -111,19 +110,19 @@
 					<p id="setup-description" class="mt-3 text-base leading-7 text-surface-700-300">
 						Choose a username and password for the first administrator. Setup closes as soon as this account is created.
 					</p>
-					<form class="mt-8 grid gap-5" method="POST" action="?/setup" use:enhanceGuardedForm={loginEnhanceOptions} aria-describedby="setup-description">
+					<form class="mt-8 grid gap-5" method="POST" action="?/setup" use:enhanceValidatedForm={loginEnhanceOptions} aria-describedby="setup-description">
 						<FormField
 							id="setup-username"
 							label="Username"
 							labelClass="block text-sm font-semibold text-surface-800-200"
-							error={fieldError(activeForm, 'setup', 'username')}
+							error={fieldError(form, 'setup', 'username')}
 						>
 							{#snippet children(field)}
 								<input
 									{...field}
 									class="input min-h-12 w-full"
 									name="username"
-									value={stickyValues.read(form, 'setup', 'username')}
+									value={formValue(form, 'setup', 'username')}
 									autocomplete="username"
 									autocapitalize="none"
 									spellcheck="false"
@@ -138,7 +137,7 @@
 							labelClass="block text-sm font-semibold text-surface-800-200"
 							hintClass="text-sm font-normal leading-6 text-surface-700-300"
 							hint="Use at least 12 characters."
-							error={fieldError(activeForm, 'setup', 'password')}
+							error={fieldError(form, 'setup', 'password')}
 						>
 							{#snippet children(field)}
 								<input
@@ -152,7 +151,7 @@
 								/>
 							{/snippet}
 						</FormField>
-						{#if formErrorBanner(activeForm, 'setup')}<p class="rounded-xl border border-error-500/30 p-3 text-sm leading-6 preset-tonal-error" role="alert">{formErrorBanner(activeForm, 'setup')}</p>{/if}
+						{#if formErrorBanner(form, 'setup')}<p class="rounded-xl border border-error-500/30 p-3 text-sm leading-6 preset-tonal-error" role="alert">{formErrorBanner(form, 'setup')}</p>{/if}
 						<button class="login-submit btn btn-reflow group min-h-12 w-full justify-between text-left" type="submit" aria-disabled={submitting} aria-busy={submitting}>
 							<span class="min-w-0">{submitting ? 'Creating administrator…' : 'Create administrator'}</span>{#if submitting}<RefreshCw size={17} class="shrink-0 animate-spin" />{:else}<ArrowRight size={17} class="shrink-0 transition-transform group-hover:translate-x-0.5" />{/if}
 						</button>
@@ -165,7 +164,7 @@
 					<p class="mt-3 text-base leading-7 text-surface-700-300">Your Bookward profile opens automatically after you sign in.</p>
 					{#if data.notice}<p class="mt-5 rounded-xl border border-surface-300-700/60 p-3 text-sm leading-6 preset-tonal-surface" role="status">{data.notice}</p>{/if}
 					{#if data.error}<InlineAlert message={data.error} class="mt-5 border border-error-500/30 leading-6" />{/if}
-					<form class="mt-8 grid gap-5" method="POST" action="?/login" use:enhanceGuardedForm={loginEnhanceOptions}>
+					<form class="mt-8 grid gap-5" method="POST" action="?/login" use:enhanceValidatedForm={loginEnhanceOptions}>
 						<input type="hidden" name="next" value={data.next} />
 						{#if loginBanner}
 							{#if loginRateLimited}
@@ -193,7 +192,7 @@
 							id="login-username"
 							label="Username"
 							labelClass="block text-sm font-semibold text-surface-800-200"
-							error={fieldError(activeForm, 'login', 'username')}
+							error={fieldError(form, 'login', 'username')}
 							invalid={loginCredentialError}
 							describedBy={loginCredentialError ? 'login-error-summary' : undefined}
 						>
@@ -202,7 +201,7 @@
 									{...field}
 									class="input min-h-12 w-full"
 									name="username"
-									value={stickyValues.read(form, 'login', 'username')}
+									value={formValue(form, 'login', 'username')}
 									autocomplete="username"
 									autocapitalize="none"
 									spellcheck="false"
@@ -215,7 +214,7 @@
 							id="login-password"
 							label="Password"
 							labelClass="block text-sm font-semibold text-surface-800-200"
-							error={fieldError(activeForm, 'login', 'password')}
+							error={fieldError(form, 'login', 'password')}
 							invalid={loginCredentialError}
 							describedBy={loginCredentialError ? 'login-error-summary' : undefined}
 						>

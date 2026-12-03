@@ -4039,3 +4039,1199 @@ def test_undo_compensation_events_have_lowest_per_work_precedence_in_personaliza
         "Multi Edition Novel"
     ]
     assert rerank_payload["recent_discovery_saved_books"] == []
+
+def test_single_and_bulk_undo_of_restore_and_maybe_later_restore_outcomes_and_evaluation_rows(
+    database,
+):
+    from afterword_engine.evaluation import load_rows
+
+    with transaction() as con:
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE is_default=1 LIMIT 1"
+        ).fetchone()[0]
+        extra_id = con.execute(
+            "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+            "VALUES('Extra Undo Book','Extra Undo Author',88.0,'recommended',?,'extra-undo-book')",
+            (source_id,),
+        ).lastrowid
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',metadata_confidence=0.9 "
+            "WHERE candidate_id=?",
+            (extra_id,),
+        )
+
+    recommendations, run_id = tracked_recommendations()
+    cand_save_restore = recommendations[0]["id"]
+    cand_reject_defer = recommendations[1]["id"]
+    cand_bulk_save = recommendations[2]["id"]
+    cand_bulk_reject = recommendations[3]["id"]
+    cand_unlinked = recommendations[4]["id"]
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        # Initial explicit feedback decisions (4 run-linked at 0.8 confidence, 1 unlinked at 0.5 confidence)
+        client.post(
+            f"/api/recommendations/{cand_save_restore}/feedback",
+            json={"action": "save", "run_id": run_id},
+        )
+        client.post(
+            f"/api/recommendations/{cand_reject_defer}/feedback",
+            json={"action": "reject", "run_id": run_id},
+        )
+        client.post(
+            "/api/recommendations/bulk-feedback",
+            json={"ids": [cand_bulk_save], "action": "save", "run_id": run_id},
+        )
+        client.post(
+            "/api/recommendations/bulk-feedback",
+            json={"ids": [cand_bulk_reject], "action": "reject", "run_id": run_id},
+        )
+        client.post(
+            f"/api/recommendations/{cand_unlinked}/feedback",
+            json={"action": "save"},
+        )
+
+        # Displace all 5 explicit outcomes via single and bulk restore / maybe_later
+        single_restore = client.post(
+            f"/api/recommendations/{cand_save_restore}/feedback",
+            json={"action": "restore"},
+        ).json()
+        single_defer = client.post(
+            f"/api/recommendations/{cand_reject_defer}/feedback",
+            json={"action": "maybe_later"},
+        ).json()
+        bulk_restore = client.post(
+            "/api/recommendations/bulk-feedback",
+            json={"ids": [cand_bulk_save, cand_unlinked], "action": "restore"},
+        )
+        assert bulk_restore.status_code == 200
+        bulk_restore_data = bulk_restore.json()
+        defer_for_bulk_undo = client.post(
+            f"/api/recommendations/{cand_bulk_reject}/feedback",
+            json={"action": "maybe_later"},
+        )
+        assert defer_for_bulk_undo.status_code == 200
+        defer_for_bulk_undo_data = defer_for_bulk_undo.json()
+
+        eval_cleared = {
+            item["candidate_id"]: item
+            for item in load_rows(database)
+            if item["run_id"] == run_id
+        }
+        for cid in (
+            cand_save_restore,
+            cand_reject_defer,
+            cand_bulk_save,
+            cand_bulk_reject,
+            cand_unlinked,
+        ):
+            assert eval_cleared[cid]["label"] is None
+
+        # Undo all 5 via single undo and bulk-undo
+        assert (
+            client.post(
+                f"/api/recommendations/{cand_save_restore}/undo",
+                json={"decision_id": single_restore["decision_id"]},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                f"/api/recommendations/{cand_reject_defer}/undo",
+                json={"decision_id": single_defer["decision_id"]},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                "/api/recommendations/bulk-undo",
+                json={
+                    "decisions": [
+                        *bulk_restore_data["decisions"],
+                        {
+                            "id": cand_bulk_reject,
+                            "decision_id": defer_for_bulk_undo_data["decision_id"],
+                        },
+                    ]
+                },
+            ).status_code
+            == 200
+        )
+
+        # Multi-step check: rejecting cand_save_restore and immediately undoing does not duplicate its restored outcome.
+        transient_reject = client.post(
+            f"/api/recommendations/{cand_save_restore}/feedback",
+            json={"action": "reject", "run_id": run_id},
+        ).json()
+        assert (
+            client.post(
+                f"/api/recommendations/{cand_save_restore}/undo",
+                json={"decision_id": transient_reject["decision_id"]},
+            ).status_code
+            == 200
+        )
+
+    assert (
+        row(
+            "SELECT COUNT(*) count FROM recommendation_outcomes "
+            "WHERE label_kind='explicit_feedback' AND event_id IN ("
+            "SELECT id FROM recommendation_events WHERE candidate_id=?)",
+            (cand_save_restore,),
+        )["count"]
+        == 1
+    )
+
+    eval_restored = {
+        item["candidate_id"]: item
+        for item in load_rows(database)
+        if item["run_id"] == run_id
+    }
+    assert eval_restored[cand_save_restore]["label"] == 1.0
+    assert eval_restored[cand_save_restore]["confidence"] == 0.8
+    assert eval_restored[cand_save_restore]["label_kind"] == "explicit_feedback"
+    assert eval_restored[cand_reject_defer]["label"] == 0.0
+    assert eval_restored[cand_reject_defer]["confidence"] == 0.8
+    assert eval_restored[cand_bulk_save]["label"] == 1.0
+    assert eval_restored[cand_bulk_save]["confidence"] == 0.8
+    assert eval_restored[cand_bulk_reject]["label"] == 0.0
+    assert eval_restored[cand_bulk_reject]["confidence"] == 0.8
+    assert eval_restored[cand_unlinked]["label"] == 1.0
+    assert eval_restored[cand_unlinked]["confidence"] == 0.5
+
+    with connect() as con:
+        evidence = load_decision_evidence(con, run_id)
+        outcomes_by_cid = {
+            item["candidate_id"]: item for item in evidence["outcomes"]
+        }
+        assert set(outcomes_by_cid) == {
+            cand_save_restore,
+            cand_reject_defer,
+            cand_bulk_save,
+            cand_bulk_reject,
+        }
+        assert outcomes_by_cid[cand_save_restore]["label"] == 1.0
+        assert outcomes_by_cid[cand_save_restore]["confidence"] == 0.8
+        assert outcomes_by_cid[cand_reject_defer]["label"] == 0.0
+        assert outcomes_by_cid[cand_reject_defer]["confidence"] == 0.8
+        assert (
+            con.execute(
+                "SELECT used_bytes FROM recommendation_evidence_budget WHERE id=1"
+            ).fetchone()["used_bytes"]
+            == _expected_evidence_budget(con)
+        )
+
+def test_undo_on_imported_and_rated_shortlist_cards_preserves_acquisition_weight_decay_and_visibility(
+    database,
+):
+    from datetime import UTC, datetime, timedelta
+    from afterword_engine.interaction_personalization import _latest_observations
+
+    now_ref = datetime(2026, 11, 20, 12, tzinfo=UTC)
+    two_years_ago = (now_ref - timedelta(days=730)).isoformat()
+
+    recommendations, run_id = tracked_recommendations()
+    cand_imported = recommendations[0]
+    cand_legacy_imported = recommendations[1]
+    cand_rated_one = recommendations[2]
+    cand_rated_five = recommendations[3]
+
+    with transaction() as con:
+        con.execute(
+            "UPDATE candidates SET status='imported', genres=? WHERE id IN (?,?)",
+            (json.dumps(["Space opera"]), cand_imported["id"], cand_legacy_imported["id"]),
+        )
+        con.execute(
+            "UPDATE candidates SET genres=? WHERE id=?",
+            (json.dumps(["Noir"]), cand_rated_one["id"]),
+        )
+        con.execute(
+            "UPDATE candidates SET genres=? WHERE id=?",
+            (json.dumps(["Solarpunk"]), cand_rated_five["id"]),
+        )
+        con.execute(
+            "UPDATE recommendation_impressions SET presented_at='2024-01-01T00:00:00+00:00' "
+            "WHERE run_id=?",
+            (run_id,),
+        )
+        record_event_in_connection(
+            con,
+            event_key=f"librarr-import:{cand_imported['id']}",
+            candidate_id=cand_imported["id"],
+            event_type="librarr_import",
+            run_id=run_id,
+            source="librarr",
+            occurred_at=two_years_ago,
+            label=1.0,
+            label_kind="librarr_import",
+            confidence=0.7,
+        )
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        # Shortlist cand_rated_one and cand_rated_five, then record 1-star and 5-star attributed reads
+        client.post(
+            f"/api/recommendations/{cand_rated_one['id']}/feedback",
+            json={"action": "save", "run_id": run_id},
+        )
+        client.post(
+            f"/api/recommendations/{cand_rated_five['id']}/feedback",
+            json={"action": "save", "run_id": run_id},
+        )
+        with transaction() as con:
+            con.execute(
+                "UPDATE recommendation_events SET occurred_at='2026-09-01T00:00:00+00:00' "
+                "WHERE candidate_id IN (?,?) AND event_type='save'",
+                (cand_rated_one["id"], cand_rated_five["id"]),
+            )
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source) VALUES(?,?,?,?,?)",
+                (cand_rated_one["title"], cand_rated_one["author"], 1, "2026-10-01", "goodreads_csv"),
+            )
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source) VALUES(?,?,?,?,?)",
+                (cand_rated_five["title"], cand_rated_five["author"], 5, "2026-10-02", "goodreads_csv"),
+            )
+        assert attribute_read_outcomes()["reads_attributed"] >= 2
+
+        # Accidental pass on imported + legacy_imported, and accidental pass/restore on rated shortlist cards
+        imp_pass = client.post(
+            f"/api/recommendations/{cand_imported['id']}/feedback",
+            json={"action": "reject", "run_id": run_id},
+        ).json()
+        legacy_imp_pass = client.post(
+            f"/api/recommendations/{cand_legacy_imported['id']}/feedback",
+            json={"action": "reject"},
+        ).json()
+        rated_bulk = client.post(
+            "/api/recommendations/bulk-feedback",
+            json={"ids": [cand_rated_one["id"], cand_rated_five["id"]], "action": "reject", "run_id": run_id},
+        ).json()
+
+        assert (
+            client.post(
+                f"/api/recommendations/{cand_imported['id']}/undo",
+                json={"decision_id": imp_pass["decision_id"]},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                f"/api/recommendations/{cand_legacy_imported['id']}/undo",
+                json={"decision_id": legacy_imp_pass["decision_id"]},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                "/api/recommendations/bulk-undo",
+                json={"decisions": rated_bulk["decisions"]},
+            ).status_code
+            == 200
+        )
+
+    assert row("SELECT status FROM candidates WHERE id=?", (cand_imported["id"],))["status"] == "imported"
+    assert row("SELECT status FROM candidates WHERE id=?", (cand_legacy_imported["id"],))["status"] == "imported"
+    assert (
+        row(
+            "SELECT COUNT(*) count FROM recommendation_outcomes "
+            "WHERE label_kind='explicit_feedback' AND event_id IN ("
+            "SELECT id FROM recommendation_events WHERE candidate_id IN (?,?))",
+            (cand_imported["id"], cand_legacy_imported["id"]),
+        )["count"]
+        == 0
+    )
+    imported_outcomes = rows(
+        "SELECT label,label_kind,confidence FROM recommendation_outcomes "
+        "WHERE event_id IN (SELECT id FROM recommendation_events WHERE candidate_id=?)",
+        (cand_imported["id"],),
+    )
+    assert imported_outcomes == [
+        {"label": 1.0, "label_kind": "librarr_import", "confidence": 0.7}
+    ]
+
+    shortlist_ids = {item["id"] for item in recommendation_list(status="saved", limit=None)}
+    assert {
+        cand_imported["id"],
+        cand_legacy_imported["id"],
+        cand_rated_one["id"],
+        cand_rated_five["id"],
+    } <= shortlist_ids
+
+    obs_by_cid = {
+        item["candidate_id"]: item
+        for item in _latest_observations(load_interaction_events(), now=now_ref)
+    }
+    assert obs_by_cid[cand_imported["id"]]["reliability"] == 0.70
+    assert abs(obs_by_cid[cand_imported["id"]]["weight"] - 0.35) < 1e-6
+    assert obs_by_cid[cand_legacy_imported["id"]]["reliability"] == 0.70
+    assert obs_by_cid[cand_rated_one["id"]]["label"] == 0.0
+    assert obs_by_cid[cand_rated_one["id"]]["reliability"] == 1.0
+    assert obs_by_cid[cand_rated_five["id"]]["label"] == 1.0
+    assert obs_by_cid[cand_rated_five["id"]]["reliability"] == 1.0
+
+def test_successive_decisions_enforce_lifo_undo_order_bulk_sorting_and_profile_isolation(database):
+    from datetime import UTC, datetime
+    from afterword_engine import profiles
+    from afterword_engine.evaluation import load_rows
+    from afterword_engine.interaction_personalization import _latest_observations
+    from afterword_engine.tenancy import profile_scope
+
+    now_ref = datetime(2026, 11, 1, tzinfo=UTC)
+    recommendations, run_id = tracked_recommendations()
+    cand_chain = recommendations[0]["id"]
+    cand_bulk_a = recommendations[1]["id"]
+    cand_bulk_b = recommendations[2]["id"]
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        # 4-step successive decision chain on one book:
+        # recommended -> save (0.8) -> reject (0.5) -> maybe_later -> restore
+        d1 = client.post(
+            f"/api/recommendations/{cand_chain}/feedback",
+            json={"action": "save", "run_id": run_id},
+        ).json()["decision_id"]
+        d2 = client.post(
+            f"/api/recommendations/{cand_chain}/feedback",
+            json={"action": "reject"},
+        ).json()["decision_id"]
+        d3 = client.post(
+            f"/api/recommendations/{cand_chain}/feedback",
+            json={"action": "maybe_later"},
+        ).json()["decision_id"]
+        d4 = client.post(
+            f"/api/recommendations/{cand_chain}/feedback",
+            json={"action": "restore"},
+        ).json()["decision_id"]
+
+        # Out-of-order single undos must be rejected with 409 without mutating state.
+        for stale_id in (d1, d2, d3):
+            resp = client.post(
+                f"/api/recommendations/{cand_chain}/undo",
+                json={"decision_id": stale_id},
+            )
+            assert resp.status_code == 409
+
+        # Unwind d4 (restore -> maybe_later): neutral observation, zero shortlist outcomes.
+        u4 = client.post(
+            f"/api/recommendations/{cand_chain}/undo",
+            json={"decision_id": d4},
+        )
+        assert u4.status_code == 200
+        assert u4.json()["status"] == "maybe_later"
+        # Duplicate undo of d4 must fail with 409.
+        assert (
+            client.post(
+                f"/api/recommendations/{cand_chain}/undo",
+                json={"decision_id": d4},
+            ).status_code
+            == 409
+        )
+        assert (
+            row(
+                "SELECT COUNT(*) count FROM recommendation_outcomes "
+                "WHERE event_id IN (SELECT id FROM recommendation_events WHERE candidate_id=?)",
+                (cand_chain,),
+            )["count"]
+            == 0
+        )
+
+        # Unwind d3 (maybe_later -> rejected): restores d2's unlinked 0.5 explicit_feedback outcome.
+        u3 = client.post(
+            f"/api/recommendations/{cand_chain}/undo",
+            json={"decision_id": d3},
+        )
+        assert u3.status_code == 200
+        assert u3.json()["status"] == "rejected"
+        assert rows(
+            "SELECT label,label_kind,confidence FROM recommendation_outcomes "
+            "WHERE event_id IN (SELECT id FROM recommendation_events WHERE candidate_id=?)",
+            (cand_chain,),
+        ) == [{"label": 0.0, "label_kind": "explicit_feedback", "confidence": 0.5}]
+        obs_after_u3 = {
+            item["candidate_id"]: item
+            for item in _latest_observations(load_interaction_events(), now=now_ref)
+        }
+        assert obs_after_u3[cand_chain]["label"] == 0.0
+
+        # Unwind d2 (reject -> saved): clears 0.5 reject outcome and restores d1's run-linked 0.8 save outcome.
+        u2 = client.post(
+            f"/api/recommendations/{cand_chain}/undo",
+            json={"decision_id": d2},
+        )
+        assert u2.status_code == 200
+        assert u2.json()["status"] == "saved"
+        assert rows(
+            "SELECT label,label_kind,confidence FROM recommendation_outcomes "
+            "WHERE event_id IN (SELECT id FROM recommendation_events WHERE candidate_id=?)",
+            (cand_chain,),
+        ) == [{"label": 1.0, "label_kind": "explicit_feedback", "confidence": 0.8}]
+        obs_after_u2 = {
+            item["candidate_id"]: item
+            for item in _latest_observations(load_interaction_events(), now=now_ref)
+        }
+        assert obs_after_u2[cand_chain]["label"] == 1.0
+
+        # New decision after partial unwind (saved -> maybe_later), then LIFO unwind maybe_later and d1!
+        d5 = client.post(
+            f"/api/recommendations/{cand_chain}/feedback",
+            json={"action": "maybe_later"},
+        ).json()["decision_id"]
+        assert (
+            client.post(
+                f"/api/recommendations/{cand_chain}/undo",
+                json={"decision_id": d1},
+            ).status_code
+            == 409
+        )
+        assert (
+            client.post(
+                f"/api/recommendations/{cand_chain}/undo",
+                json={"decision_id": d5},
+            ).status_code
+            == 200
+        )
+        u1 = client.post(
+            f"/api/recommendations/{cand_chain}/undo",
+            json={"decision_id": d1},
+        )
+        assert u1.status_code == 200
+        assert u1.json()["status"] == "recommended"
+        assert (
+            row(
+                "SELECT COUNT(*) count FROM recommendation_outcomes "
+                "WHERE event_id IN (SELECT id FROM recommendation_events WHERE candidate_id=?)",
+                (cand_chain,),
+            )["count"]
+            == 0
+        )
+        obs_after_u1 = {
+            item["candidate_id"]: item
+            for item in _latest_observations(load_interaction_events(), now=now_ref)
+        }
+        assert cand_chain not in obs_after_u1
+        assert all(r["candidate_id"] != cand_chain or r["label"] is None for r in load_rows(database))
+
+        # Bulk-undo with oldest-first caller order across two multi-step books unwinds LIFO per book.
+        ba1 = client.post(
+            f"/api/recommendations/{cand_bulk_a}/feedback",
+            json={"action": "save", "run_id": run_id},
+        ).json()["decision_id"]
+        ba2 = client.post(
+            f"/api/recommendations/{cand_bulk_a}/feedback",
+            json={"action": "reject"},
+        ).json()["decision_id"]
+        ba3 = client.post(
+            f"/api/recommendations/{cand_bulk_a}/feedback",
+            json={"action": "maybe_later"},
+        ).json()["decision_id"]
+        bb1 = client.post(
+            f"/api/recommendations/{cand_bulk_b}/feedback",
+            json={"action": "reject", "run_id": run_id},
+        ).json()["decision_id"]
+        bb2 = client.post(
+            f"/api/recommendations/{cand_bulk_b}/feedback",
+            json={"action": "restore"},
+        ).json()["decision_id"]
+
+        # Supply oldest-first for cand_bulk_a (ba2, ba3) while keeping ba1 active -> unwinds back to saved!
+        bulk_resp = client.post(
+            "/api/recommendations/bulk-undo",
+            json={
+                "decisions": [
+                    {"id": cand_bulk_a, "decision_id": ba2},
+                    {"id": cand_bulk_b, "decision_id": bb1},
+                    {"id": cand_bulk_a, "decision_id": ba3},
+                    {"id": cand_bulk_b, "decision_id": bb2},
+                ]
+            },
+        )
+        assert bulk_resp.status_code == 200
+        assert row("SELECT status FROM candidates WHERE id=?", (cand_bulk_a,))["status"] == "saved"
+        assert row("SELECT status FROM candidates WHERE id=?", (cand_bulk_b,))["status"] == "recommended"
+        assert rows(
+            "SELECT label,confidence FROM recommendation_outcomes "
+            "WHERE event_id IN (SELECT id FROM recommendation_events WHERE candidate_id=?)",
+            (cand_bulk_a,),
+        ) == [{"label": 1.0, "confidence": 0.8}]
+
+    # Profile-local isolation: overlapping candidate/decision IDs on a second profile never interfere.
+    second_account = profiles.create_account(
+        "second-reader", "test-password-with-sufficient-length", role="user"
+    )
+    second_session, _ = profiles.create_session(second_account["id"])
+    second_headers = {"x-bookward-session": second_session}
+    with profile_scope(second_account["profile_id"]):
+        initialize()
+        with transaction() as con2:
+            src2 = con2.execute("SELECT id FROM sources LIMIT 1").fetchone()[0]
+            p2_cand = con2.execute(
+                "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+                "VALUES('Profile Two Book','Profile Two Author',88,'recommended',?,'p2-book')",
+                (src2,),
+            ).lastrowid
+            con2.execute(
+                "UPDATE candidate_quality SET quality_status='accepted' WHERE candidate_id=?",
+                (p2_cand,),
+            )
+
+    with TestClient(app, headers=second_headers) as client2:
+        p2_save = client2.post(
+            f"/api/recommendations/{p2_cand}/feedback",
+            json={"action": "save"},
+        ).json()["decision_id"]
+        p2_reject = client2.post(
+            f"/api/recommendations/{p2_cand}/feedback",
+            json={"action": "reject"},
+        ).json()["decision_id"]
+        assert (
+            client2.post(
+                f"/api/recommendations/{p2_cand}/undo",
+                json={"decision_id": p2_reject},
+            ).status_code
+            == 200
+        )
+        assert (
+            client2.post(
+                f"/api/recommendations/{p2_cand}/undo",
+                json={"decision_id": p2_save},
+            ).status_code
+            == 200
+        )
+
+    # Profile 1's cand_bulk_a remains untouched in 'saved' state.
+    assert row("SELECT status FROM candidates WHERE id=?", (cand_bulk_a,))["status"] == "saved"
+
+def test_later_outcome_updates_and_later_reads_keep_outcomes_and_evidence_consistent(database):
+    import numpy as np
+    from afterword_engine.evaluation import load_rows, signal_diagnostics
+    from afterword_engine.main import _record_librarr_import_in_connection
+
+    vec = np.asarray([0.8, 0.2], dtype=np.float32)
+    with transaction() as con:
+        source_id = con.execute("SELECT id FROM sources WHERE is_default=1 LIMIT 1").fetchone()[0]
+        con.execute("UPDATE candidates SET status='excluded'")
+        cands = []
+        for idx, title in enumerate(
+            ("Save Then Reject", "Reject Then Save", "Imported Lifecycle", "Reject Then Import"),
+            start=1,
+        ):
+            cid = con.execute(
+                "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+                "VALUES(?,?,?,'recommended',?,?)",
+                (title, f"Author {idx}", 95.0 - idx, source_id, f"later-outcome-{idx}"),
+            ).lastrowid
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted' WHERE candidate_id=?",
+                (cid,),
+            )
+            item = dict(con.execute("SELECT * FROM candidates WHERE id=?", (cid,)).fetchone())
+            cands.append(item)
+        evidence = build_decision_evidence(
+            con,
+            base_pool=cands,
+            personalized_pool=cands,
+            final_pool=cands,
+            interaction_events=[],
+            cached_vectors={item["id"]: vec for item in cands},
+            ranking_metadata={"applied": False},
+            discovery_slate_metadata={"applied": False},
+            request_context={"status": "recommended", "limit": 10, "offset": 0},
+        )
+    run_id = create_recommendation_run(cands, decision_evidence=evidence)
+    for item in cands:
+        _set_candidate_exposure_time(item["id"], run_id, "2026-03-01T10:00:00+00:00")
+
+    c_save_reject, c_reject_save, c_imported, c_reject_import = [item["id"] for item in cands]
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        # 1. save (run-linked 0.8) -> later reject (unlinked 0.5): superseded 1.0 @ 0.8 must not mask 0.0 @ 0.5!
+        client.post(
+            f"/api/recommendations/{c_save_reject}/feedback",
+            json={"action": "save", "run_id": run_id},
+        )
+        flip_to_reject = client.post(
+            f"/api/recommendations/{c_save_reject}/feedback",
+            json={"action": "reject"},
+        ).json()["decision_id"]
+
+        # 2. reject (run-linked 0.8) -> later save (unlinked 0.5): superseded 0.0 @ 0.8 must not tie/mask 1.0 @ 0.5!
+        client.post(
+            f"/api/recommendations/{c_reject_save}/feedback",
+            json={"action": "reject", "run_id": run_id},
+        )
+        flip_to_save = client.post(
+            f"/api/recommendations/{c_reject_save}/feedback",
+            json={"action": "save"},
+        ).json()["decision_id"]
+
+        # 3. imported (0.7) -> reject (0.5) -> maybe_later -> undo -> undo
+        with transaction() as con:
+            con.execute("UPDATE candidates SET status='imported' WHERE id=?", (c_imported,))
+            _record_librarr_import_in_connection(con, c_imported, run_id=run_id)
+        imp_reject = client.post(
+            f"/api/recommendations/{c_imported}/feedback",
+            json={"action": "reject"},
+        ).json()["decision_id"]
+
+        # 4. reject (0.8) -> librarr_import (0.7): clears negative explicit_feedback outcome
+        client.post(
+            f"/api/recommendations/{c_reject_import}/feedback",
+            json={"action": "reject", "run_id": run_id},
+        )
+        with transaction() as con:
+            con.execute("UPDATE candidates SET status='imported' WHERE id=?", (c_reject_import,))
+            _record_librarr_import_in_connection(con, c_reject_import, run_id=run_id)
+
+        eval_rows = load_rows(database)
+        by_cid = {r["candidate_id"]: r for r in eval_rows}
+        diag = signal_diagnostics(eval_rows)
+        with connect() as con:
+            archived = load_decision_evidence(con, run_id)
+
+        assert by_cid[c_save_reject]["label"] == 0.0
+        assert by_cid[c_save_reject]["label_kind"] == "explicit_feedback"
+        assert by_cid[c_reject_save]["label"] == 1.0
+        assert by_cid[c_reject_save]["label_kind"] == "explicit_feedback"
+        assert by_cid[c_imported]["label"] == 0.0
+        assert by_cid[c_imported]["label_kind"] == "explicit_feedback"
+        assert by_cid[c_reject_import]["label"] == 1.0
+        assert by_cid[c_reject_import]["label_kind"] == "librarr_import"
+        assert diag["shortlist_intent"]["positive_impressions"] == 2
+        assert diag["shortlist_intent"]["negative_impressions"] == 2
+        assert [o["candidate_id"] for o in archived["outcomes"]] == [c_reject_import]
+        assert any(e["revision"] >= 2 for e in archived["events"])
+
+        # Defer imported candidate, then LIFO unwind maybe_later -> rejected (0.5) -> imported (0.7)
+        imp_defer = client.post(
+            f"/api/recommendations/{c_imported}/feedback",
+            json={"action": "maybe_later"},
+        ).json()["decision_id"]
+        assert {r["candidate_id"]: r for r in load_rows(database)}[c_imported]["label"] is None
+        assert (
+            client.post(
+                f"/api/recommendations/{c_imported}/undo",
+                json={"decision_id": imp_defer},
+            ).status_code
+            == 200
+        )
+        assert {r["candidate_id"]: r for r in load_rows(database)}[c_imported]["label"] == 0.0
+        assert (
+            client.post(
+                f"/api/recommendations/{c_imported}/undo",
+                json={"decision_id": imp_reject},
+            ).status_code
+            == 200
+        )
+        restored_imp = {r["candidate_id"]: r for r in load_rows(database)}[c_imported]
+        assert restored_imp["label"] == 1.0
+        assert restored_imp["label_kind"] == "librarr_import"
+
+        # Undo flip_to_reject and flip_to_save: restores original 0.8 outcomes!
+        assert (
+            client.post(
+                f"/api/recommendations/{c_save_reject}/undo",
+                json={"decision_id": flip_to_reject},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                f"/api/recommendations/{c_reject_save}/undo",
+                json={"decision_id": flip_to_save},
+            ).status_code
+            == 200
+        )
+        restored_rows = {r["candidate_id"]: r for r in load_rows(database)}
+        assert restored_rows[c_save_reject]["label"] == 1.0
+        assert restored_rows[c_reject_save]["label"] == 0.0
+
+        # Later read lifecycle on c_save_reject: mark read (unrated) -> rate 5 -> rate 1 -> pre-exposure date!
+        read_resp = client.post(f"/api/recommendations/{c_save_reject}/read", json={})
+        assert read_resp.status_code == 200
+        read_id = row(
+            "SELECT id FROM reads WHERE title=? AND author=?",
+            (cands[0]["title"], cands[0]["author"]),
+        )["id"]
+        after_unrated = {r["candidate_id"]: r for r in load_rows(database)}[c_save_reject]
+        assert after_unrated["label_kind"] == "completed_unrated"
+        assert after_unrated["label"] == pytest.approx(0.75)
+
+        assert (
+            client.put(
+                f"/api/reading-history/{read_id}",
+                json={"rating": 5, "read_at": "2026-03-10"},
+            ).status_code
+            == 200
+        )
+        after_five = {r["candidate_id"]: r for r in load_rows(database)}[c_save_reject]
+        assert after_five["label_kind"] == "rating_positive"
+        assert after_five["label"] == pytest.approx(1.0)
+
+        assert (
+            client.put(
+                f"/api/reading-history/{read_id}",
+                json={"rating": 1, "read_at": "2026-03-10"},
+            ).status_code
+            == 200
+        )
+        after_one = {r["candidate_id"]: r for r in load_rows(database)}[c_save_reject]
+        assert after_one["label_kind"] == "rating_negative"
+        assert after_one["label"] == pytest.approx(0.0)
+
+        # Shift completion date strictly before exposure: read outcome is retracted,
+        # falling back cleanly to the restored explicit_feedback save (1.0), NOT the undone reject!
+        assert (
+            client.put(
+                f"/api/reading-history/{read_id}",
+                json={"rating": 1, "read_at": "2025-01-01"},
+            ).status_code
+            == 200
+        )
+        after_pre_exposure = {r["candidate_id"]: r for r in load_rows(database)}[c_save_reject]
+        assert after_pre_exposure["label_kind"] == "explicit_feedback"
+        assert after_pre_exposure["label"] == pytest.approx(1.0)
+
+def test_reads_from_existing_event_history_honor_reversals_and_read_precedence(database):
+    from datetime import UTC, datetime
+    from afterword_engine.event_reversals import (
+        filter_active_embedding_signal_events,
+        filter_active_interaction_events,
+    )
+    from afterword_engine.interaction_personalization import _latest_observations
+    from afterword_engine.llm_reranker import build_rerank_prompt
+
+    now_ref = datetime(2026, 11, 10, tzinfo=UTC)
+    with transaction() as con:
+        source_id = con.execute("SELECT id FROM sources WHERE is_default=1 LIMIT 1").fetchone()[0]
+        con.execute("DELETE FROM recommendation_events")
+        con.execute("DELETE FROM feedback")
+        con.execute("DELETE FROM reads")
+        con.execute("UPDATE candidates SET status='excluded'")
+
+        cids = {}
+        for key, title, author, genre in (
+            ("undone_only", "Undone Pass Novel", "Writer One", "Cyberpunk"),
+            ("active_empty_marker", "Empty Marker Save", "Writer Two", "Solarpunk"),
+            ("legacy_fb_only", "Legacy Feedback Reject", "Writer Three", "Gothic"),
+            ("read_over_save", "Saved Then Disliked Read", "Writer Four", "Thriller"),
+            ("unwound_chain", "Unwound Multi Chain", "Writer Five", "Space Opera"),
+        ):
+            cid = con.execute(
+                "INSERT INTO candidates(title,author,score,status,source_id,genres,normalized_key) "
+                "VALUES(?,?,85,'recommended',?,?,?)",
+                (title, author, source_id, json.dumps([genre]), f"hist-{key}"),
+            ).lastrowid
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted' WHERE candidate_id=?",
+                (cid,),
+            )
+            cids[key] = cid
+
+        # 1. Undone feedback:1 on undone_only + neutral restore compensation
+        con.execute(
+            "INSERT INTO feedback(id,candidate_id,action,previous_status,created_at,undone_at) "
+            "VALUES(1,?,'reject','recommended','2026-10-01T10:00:00Z','2026-10-01T10:05:00Z')",
+            (cids["undone_only"],),
+        )
+        con.execute(
+            "INSERT INTO recommendation_events(event_key,candidate_id,event_type,source,occurred_at) "
+            "VALUES('feedback:1',?,'reject','ui','2026-10-01T10:00:00Z')",
+            (cids["undone_only"],),
+        )
+        con.execute(
+            "INSERT INTO recommendation_events(event_key,candidate_id,event_type,source,occurred_at) "
+            "VALUES('undo-feedback:1',?,'restore','ui_undo','2026-10-01T10:05:00Z')",
+            (cids["undone_only"],),
+        )
+
+        # 2. Active feedback with empty-string undone_at=''
+        con.execute(
+            "INSERT INTO feedback(id,candidate_id,action,previous_status,created_at,undone_at) "
+            "VALUES(2,?,'save','recommended','2026-10-02T10:00:00Z','')",
+            (cids["active_empty_marker"],),
+        )
+        con.execute(
+            "INSERT INTO recommendation_events(event_key,candidate_id,event_type,source,occurred_at) "
+            "VALUES('feedback:2',?,'save','ui','2026-10-02T10:00:00Z')",
+            (cids["active_empty_marker"],),
+        )
+
+        # 3. Legacy feedback row without recommendation_events counterpart (plus an undone legacy row)
+        con.execute(
+            "INSERT INTO feedback(id,candidate_id,action,previous_status,created_at,undone_at) "
+            "VALUES(3,?,'reject','recommended','2026-10-03T10:00:00Z',NULL)",
+            (cids["legacy_fb_only"],),
+        )
+        con.execute(
+            "INSERT INTO feedback(id,candidate_id,action,previous_status,created_at,undone_at) "
+            "VALUES(4,?,'save','rejected','2026-10-03T11:00:00Z','2026-10-03T11:05:00Z')",
+            (cids["legacy_fb_only"],),
+        )
+
+        # 4. Existing history with active save + later 1-star read event + newer undo compensation on read_over_save
+        con.execute(
+            "INSERT INTO feedback(id,candidate_id,action,previous_status,created_at,undone_at) "
+            "VALUES(5,?,'save','recommended','2026-10-04T10:00:00Z',NULL)",
+            (cids["read_over_save"],),
+        )
+        con.execute(
+            "INSERT INTO recommendation_events(event_key,candidate_id,event_type,source,occurred_at) "
+            "VALUES('feedback:5',?,'save','ui','2026-10-04T10:00:00Z')",
+            (cids["read_over_save"],),
+        )
+        con.execute(
+            "INSERT INTO recommendation_events(event_key,candidate_id,event_type,value,source,occurred_at) "
+            "VALUES('read:00000099',?,'read',1.0,'read_import','2026-10-06T10:00:00Z')",
+            (cids["read_over_save"],),
+        )
+        con.execute(
+            "INSERT INTO recommendation_events(event_key,candidate_id,event_type,source,occurred_at) "
+            "VALUES('undo-feedback:99',?,'save','ui_undo','2026-10-07T10:00:00Z')",
+            (cids["read_over_save"],),
+        )
+
+        # 5. Multi-step chain completely unwound (feedback:6 save undone, feedback:7 reject undone -> undo-feedback:7 save -> undo-feedback:6 restore)
+        con.execute(
+            "INSERT INTO feedback(id,candidate_id,action,previous_status,created_at,undone_at) "
+            "VALUES(6,?,'save','recommended','2026-10-05T10:00:00Z','2026-10-05T10:20:00Z')",
+            (cids["unwound_chain"],),
+        )
+        con.execute(
+            "INSERT INTO feedback(id,candidate_id,action,previous_status,created_at,undone_at) "
+            "VALUES(7,?,'reject','saved','2026-10-05T10:10:00Z','2026-10-05T10:15:00Z')",
+            (cids["unwound_chain"],),
+        )
+        con.execute(
+            "INSERT INTO recommendation_events(event_key,candidate_id,event_type,source,occurred_at) "
+            "VALUES('feedback:6',?,'save','ui','2026-10-05T10:00:00Z')",
+            (cids["unwound_chain"],),
+        )
+        con.execute(
+            "INSERT INTO recommendation_events(event_key,candidate_id,event_type,source,occurred_at) "
+            "VALUES('feedback:7',?,'reject','ui','2026-10-05T10:10:00Z')",
+            (cids["unwound_chain"],),
+        )
+        con.execute(
+            "INSERT INTO recommendation_events(event_key,candidate_id,event_type,source,occurred_at) "
+            "VALUES('undo-feedback:7',?,'save','ui_undo','2026-10-05T10:15:00Z')",
+            (cids["unwound_chain"],),
+        )
+        con.execute(
+            "INSERT INTO recommendation_events(event_key,candidate_id,event_type,source,occurred_at) "
+            "VALUES('undo-feedback:6',?,'restore','ui_undo','2026-10-05T10:20:00Z')",
+            (cids["unwound_chain"],),
+        )
+
+        raw_events = [dict(r) for r in con.execute("SELECT * FROM recommendation_events").fetchall()]
+        raw_feedback = [dict(r) for r in con.execute("SELECT * FROM feedback").fetchall()]
+
+    loaded = load_interaction_events()
+    obs = {item["candidate_id"]: item for item in _latest_observations(loaded, now=now_ref)}
+    assert set(obs) == {
+        cids["active_empty_marker"],
+        cids["legacy_fb_only"],
+        cids["read_over_save"],
+    }
+    assert obs[cids["active_empty_marker"]]["label"] == 1.0
+    assert obs[cids["legacy_fb_only"]]["label"] == 0.0
+    assert obs[cids["read_over_save"]]["label"] == 0.0
+    assert obs[cids["read_over_save"]]["reliability"] == 1.0
+
+    # Exported raw table helpers agree with SQL queries on active embedding signals and interactions.
+    assert {ev["event_key"] for ev in filter_active_interaction_events(raw_events, raw_feedback)} == {
+        "undo-feedback:1",
+        "feedback:2",
+        "feedback:5",
+        "read:00000099",
+        "undo-feedback:99",
+        "undo-feedback:7",
+        "undo-feedback:6",
+    }
+    assert {ev["event_key"] for ev in filter_active_embedding_signal_events(raw_events, raw_feedback)} == {
+        "feedback:2",
+        "feedback:5",
+        "read:00000099",
+    }
+
+    prompt_msgs = build_rerank_prompt(
+        reads=[],
+        candidates=[
+            {"id": 999, "title": "Fresh Pick", "author": "New Writer", "genres": ["Sci-Fi"], "score": 82.0}
+        ],
+        interaction_events=loaded,
+    )
+    prompt_data = json.loads(prompt_msgs[1]["content"])
+    assert {item["title"] for item in prompt_data["recent_discovery_saved_books"]} == {
+        "Empty Marker Save"
+    }
+    assert {item["title"] for item in prompt_data["recent_discovery_rejected_books"]} == {
+        "Legacy Feedback Reject"
+    }
+    assert {item["title"] for item in prompt_data["rated_reads_disliked"]} == {
+        "Saved Then Disliked Read"
+    }
+
+def test_learning_digest_and_evaluation_share_identical_reversal_semantics(database):
+    from datetime import UTC, datetime
+    import numpy as np
+    from afterword_engine.decision_evidence import verify_decision_evidence_replay
+    from afterword_engine.digest import digest_preview
+    from afterword_engine.embeddings import content_hash
+    from afterword_engine.evaluation import build_report, load_rows, signal_diagnostics
+    from afterword_engine.impression_fatigue import load_unacted_visible_impression_counts
+    from afterword_engine.interaction_personalization import _latest_observations
+    from afterword_engine.llm_reranker import build_rerank_prompt
+    from afterword_engine.maintenance import prune_stale_and_dismissed_embeddings
+    from afterword_engine.scoring import document
+
+    now_ref = datetime(2026, 11, 15, tzinfo=UTC)
+    vec = np.asarray([1.0, 0.0], dtype=np.float32)
+
+    with transaction() as con:
+        source_id = con.execute("SELECT id FROM sources WHERE is_default=1 LIMIT 1").fetchone()[0]
+        con.execute("UPDATE candidates SET status='excluded'")
+        con.execute("DELETE FROM reads")
+        con.execute(
+            "INSERT INTO reads(title,author,rating,read_at,source,created_at) "
+            "VALUES('Anchor Read','Anchor Writer',5,'2025-01-10','manual','2025-01-10T00:00:00Z')"
+        )
+        anchor_read = dict(con.execute("SELECT * FROM reads LIMIT 1").fetchone())
+        con.execute(
+            "INSERT OR REPLACE INTO embeddings(entity_type,entity_id,backend,model,dimensions,content_hash,vector) "
+            "VALUES('read',?,'test','shared-reversals',2,?,?)",
+            (anchor_read["id"], content_hash(document(anchor_read)), vec.tobytes()),
+        )
+
+        cand_a_id = con.execute(
+            "INSERT INTO candidates(title,author,score,status,source_id,genres,normalized_key) "
+            "VALUES('Cross Surface Alpha','Shared Author',94,'recommended',?,'[\"Solar myth\"]','cs-alpha')",
+            (source_id,),
+        ).lastrowid
+        # Sibling edition of cand_a: exercises shortlist & read work-identity suppression in Digest!
+        cand_a_edition_id = con.execute(
+            "INSERT INTO candidates(title,author,score,status,source_id,genres,normalized_key) "
+            "VALUES('Cross Surface Alpha (Deluxe Edition)','Shared Author',93,'recommended',?,'[\"Solar myth\"]','cs-alpha-ed')",
+            (source_id,),
+        ).lastrowid
+        cand_b_id = con.execute(
+            "INSERT INTO candidates(title,author,score,status,source_id,genres,normalized_key) "
+            "VALUES('Cross Surface Beta','Other Author',91,'recommended',?,'[\"Dark thriller\"]','cs-beta')",
+            (source_id,),
+        ).lastrowid
+
+        served = []
+        for cid in (cand_a_id, cand_a_edition_id, cand_b_id):
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted' WHERE candidate_id=?",
+                (cid,),
+            )
+            item = dict(con.execute("SELECT * FROM candidates WHERE id=?", (cid,)).fetchone())
+            con.execute(
+                "INSERT OR REPLACE INTO embeddings(entity_type,entity_id,backend,model,dimensions,content_hash,vector) "
+                "VALUES('candidate',?,'test','shared-reversals',2,?,?)",
+                (cid, content_hash(document(item)), vec.tobytes()),
+            )
+            served.append(item)
+
+        ev = build_decision_evidence(
+            con,
+            base_pool=served,
+            personalized_pool=served,
+            final_pool=served,
+            interaction_events=[],
+            cached_vectors={item["id"]: vec for item in served},
+            ranking_metadata={"applied": False},
+            discovery_slate_metadata={"applied": False},
+            request_context={"status": "recommended", "limit": 10, "offset": 0},
+        )
+
+    run_id = create_recommendation_run(served, decision_evidence=ev)
+    with transaction() as con:
+        con.execute(
+            "UPDATE recommendation_impressions SET presented_at='2026-10-01T10:00:00+00:00', "
+            "visible_at='2026-10-01T10:00:05+00:00' WHERE run_id=?",
+            (run_id,),
+        )
+        con.execute(
+            "INSERT INTO notification_deliveries(period_key,channel,status,candidate_ids,attempts) "
+            "VALUES('2026-W40','discord','sent',?,1)",
+            (json.dumps([cand_a_id, cand_a_edition_id, cand_b_id]),),
+        )
+
+    digest_cfg = {"digest_minimum_score": "50", "digest_maximum_books": "10", "digest_only_new": "false"}
+
+    class FakeEmbedder:
+        name, model = "test", "shared-reversals"
+
+        async def embed(self, texts):
+            return [[1.0, 0.0] for _ in texts]
+
+    fatigue_now = datetime(2026, 10, 5, tzinfo=UTC)
+    with TestClient(app, headers=authenticated_headers()) as client:
+        # Phase 1: Initial recommended state (before any decisions)
+        preview_1 = {item["id"] for item in digest_preview(digest_cfg)["items"]}
+        review_1 = {item["id"] for item in client.get("/api/digest/review?period=2026-W40").json()["items"]}
+        # Deduplicates sibling edition, so Alpha + Beta appear in Digest!
+        assert preview_1 == {cand_a_id, cand_b_id}
+        assert review_1 == {cand_a_id, cand_b_id}
+        with connect() as con:
+            assert load_unacted_visible_impression_counts(con, now=fatigue_now) == {
+                cand_a_id: 1,
+                cand_a_edition_id: 1,
+                cand_b_id: 1,
+            }
+        assert build_report(load_rows(database), bootstrap_iterations=5)["sample"]["labeled_impressions"] == 0
+
+        # Phase 2: Save Alpha, Reject Beta
+        save_a = client.post(
+            f"/api/recommendations/{cand_a_id}/feedback",
+            json={"action": "save", "run_id": run_id},
+        ).json()["decision_id"]
+        reject_b = client.post(
+            f"/api/recommendations/{cand_b_id}/feedback",
+            json={"action": "reject", "run_id": run_id},
+        ).json()["decision_id"]
+
+        # Digest suppresses Alpha AND its sibling edition (shortlisted work!) and excludes rejected Beta.
+        assert digest_preview(digest_cfg)["items"] == []
+        assert client.get("/api/digest/review?period=2026-W40").json()["items"] == []
+        with connect() as con:
+            assert load_unacted_visible_impression_counts(con, now=fatigue_now) == {
+                cand_a_edition_id: 1,
+            }
+        diag_2 = signal_diagnostics(load_rows(database))["shortlist_intent"]
+        assert diag_2["labeled_impressions"] == 2
+        assert diag_2["positive_impressions"] == 1
+        assert diag_2["negative_impressions"] == 1
+
+        # Phase 3: Flip Alpha (save -> reject) and Defer Beta (reject -> maybe_later)
+        flip_a_reject = client.post(
+            f"/api/recommendations/{cand_a_id}/feedback",
+            json={"action": "reject"},
+        ).json()["decision_id"]
+        defer_b = client.post(
+            f"/api/recommendations/{cand_b_id}/feedback",
+            json={"action": "maybe_later"},
+        ).json()["decision_id"]
+
+        # Learning: Alpha is negative (0.0), Beta is neutral (absent from observations & prompt passed/shortlisted).
+        events_3 = load_interaction_events()
+        obs_3 = {item["candidate_id"]: item for item in _latest_observations(events_3, now=now_ref)}
+        assert obs_3[cand_a_id]["label"] == 0.0
+        assert cand_b_id not in obs_3
+        prompt_3 = json.loads(
+            build_rerank_prompt([], [{"id": 9999, "title": "Unrelated Slate Book", "author": "Other", "score": 90}], interaction_events=events_3)[1]["content"]
+        )
+        assert [item["title"] for item in prompt_3["recent_discovery_rejected_books"]] == [
+            "Cross Surface Alpha"
+        ]
+        assert prompt_3["recent_discovery_saved_books"] == []
+
+        # The active rejection suppresses Alpha's alternate edition across both digest surfaces.
+        assert digest_preview(digest_cfg)["items"] == []
+        assert client.get("/api/digest/review?period=2026-W40").json()["items"] == []
+
+        # Evaluation: Alpha primary outcome updated to 0.0, Beta cleared to unlabeled!
+        rows_3 = load_rows(database)
+        eval_3 = {r["candidate_id"]: r["label"] for r in rows_3}
+        assert eval_3[cand_a_id] == 0.0
+        assert eval_3[cand_b_id] is None
+        diag_3 = signal_diagnostics(rows_3)["shortlist_intent"]
+        assert diag_3["labeled_impressions"] == 1
+        assert diag_3["positive_impressions"] == 0
+        assert diag_3["negative_impressions"] == 1
+
+        # Phase 4: LIFO Undo Alpha (reject -> saved) and LIFO Undo Beta twice (maybe_later -> rejected -> recommended)
+        assert (
+            client.post(
+                f"/api/recommendations/{cand_a_id}/undo",
+                json={"decision_id": flip_a_reject},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                f"/api/recommendations/{cand_b_id}/undo",
+                json={"decision_id": defer_b},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                f"/api/recommendations/{cand_b_id}/undo",
+                json={"decision_id": reject_b},
+            ).status_code
+            == 200
+        )
+
+        # Learning: Alpha back to +1, Beta back to unobserved with visible unacted fatigue count=1!
+        events_4 = load_interaction_events()
+        obs_4 = {item["candidate_id"]: item for item in _latest_observations(events_4, now=now_ref)}
+        assert obs_4[cand_a_id]["label"] == 1.0
+        assert cand_b_id not in obs_4
+        assert asyncio.run(score_all(embedder=FakeEmbedder())) >= 2
+        with transaction() as con:
+            prune_stale_and_dismissed_embeddings(con)
+        with connect() as con:
+            assert load_unacted_visible_impression_counts(con, now=fatigue_now) == {
+                cand_a_edition_id: 1,
+                cand_b_id: 1,
+            }
+            assert verify_decision_evidence_replay(load_decision_evidence(con, run_id))[
+                "matches_archived"
+            ] is True
+        # Evaluation: Alpha restored to 1.0, Beta unlabeled!
+        rows_4 = load_rows(database)
+        eval_4 = {r["candidate_id"]: r["label"] for r in rows_4}
+        assert eval_4[cand_a_id] == 1.0
+        assert eval_4[cand_b_id] is None
+        diag_4 = signal_diagnostics(rows_4)["shortlist_intent"]
+        assert diag_4["labeled_impressions"] == 1
+        assert diag_4["positive_impressions"] == 1
+        assert diag_4["negative_impressions"] == 0
+
+        # Digest: Alpha AND its sibling edition suppressed again (Alpha is saved); Beta re-enters Digest!
+        assert [item["id"] for item in digest_preview(digest_cfg)["items"]] == [cand_b_id]
+        assert [item["id"] for item in client.get("/api/digest/review?period=2026-W40").json()["items"]] == [
+            cand_b_id
+        ]
+
+        # Phase 5: Mark Alpha read and rate 2 stars -> Learning, Digest, and Evaluation all reflect disliked read!
+        assert client.post(f"/api/recommendations/{cand_a_id}/read", json={}).status_code == 200
+        alpha_read_id = row(
+            "SELECT id FROM reads WHERE title='Cross Surface Alpha' AND author='Shared Author'"
+        )["id"]
+        assert (
+            client.put(
+                f"/api/reading-history/{alpha_read_id}",
+                json={"rating": 2},
+            ).status_code
+            == 200
+        )
+
+        events_5 = load_interaction_events()
+        obs_5 = {
+            item["candidate_id"]: item
+            for item in _latest_observations(events_5, now=datetime.now(UTC))
+        }
+        assert obs_5[cand_a_id]["label"] == 0.0
+        assert obs_5[cand_a_id]["reliability"] == pytest.approx(0.85)
+        prompt_5 = json.loads(
+            build_rerank_prompt(
+                [dict(r) for r in rows("SELECT * FROM reads")],
+                [{"id": cand_b_id, "title": "Cross Surface Beta", "author": "Other Author", "score": 91}],
+                interaction_events=events_5,
+            )[1]["content"]
+        )
+        assert prompt_5["recent_discovery_saved_books"] == []
+        assert "Cross Surface Alpha" in {item["title"] for item in prompt_5["rated_reads_disliked"]}
+
+        # Digest still suppresses Alpha + sibling edition via ReadIdentityIndex while keeping Beta!
+        assert [item["id"] for item in digest_preview(digest_cfg)["items"]] == [cand_b_id]
+        assert [item["id"] for item in client.get("/api/digest/review?period=2026-W40").json()["items"]] == [
+            cand_b_id
+        ]
+
+        # Evaluation primary outcome on Alpha is now rating_negative (0.0 @ 1.0)!
+        eval_5 = {r["candidate_id"]: r for r in load_rows(database)}
+        assert eval_5[cand_a_id]["label_kind"] == "rating_negative"
+        assert eval_5[cand_a_id]["label"] == pytest.approx(0.0)
+        assert eval_5[cand_b_id]["label"] is None
+        assert save_a > 0

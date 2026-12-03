@@ -47,10 +47,6 @@ export function resolvePendingActionFallback(
 			() => formElement?.closest?.('details')?.querySelector<HTMLElement>('summary') ?? null
 		];
 	}
-	if (key.startsWith('revoke-api-token-')) {
-		const id = key.slice('revoke-api-token-'.length);
-		return `[data-revoke-token-confirm="${id}"]`;
-	}
 	if (key === 'goodreads-rss' || key === 'librarr' || key === 'source') {
 		return () =>
 			formElement?.querySelector<HTMLElement>('button[type="submit"]:not(:disabled)') ?? null;

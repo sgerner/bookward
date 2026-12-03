@@ -28,8 +28,7 @@ import {
 	accountReturnPathFromUrl,
 	authenticatedLoginRedirectTarget,
 	hookOidcStartOriginErrorLocation,
-	hookOidcStartProfileMismatchLocation,
-	hookOidcStartUnavailableLocation
+	hookOidcStartProfileMismatchLocation
 } from '#lib/server/oidc-recovery.js';
 
 const ORIGIN_ERROR_DETAIL = 'Request origin could not be verified';
@@ -103,11 +102,7 @@ function jsonError(status: number, detail: string, code?: string) {
 	return withSecurityHeaders(
 		new Response(JSON.stringify({ detail, message: detail, ...(code ? { code } : {}) }), {
 			status,
-			headers: {
-				'content-type': 'application/json',
-				'cache-control': 'no-store',
-				...(code ? { 'x-bookward-error-code': code } : {})
-			}
+			headers: { 'content-type': 'application/json', 'cache-control': 'no-store' }
 		})
 	);
 }
@@ -174,17 +169,16 @@ function wantsJsonAuthError(request: Request, path: string) {
 }
 
 function unauthenticatedResponse(
-	request: Request,
-	url: URL,
-	sessionBoundOidcStart: boolean
+	event: Parameters<Handle>[0]['event'],
+	path: string,
+	sessionBoundOidcStart = false
 ): Response {
-	const path = url.pathname;
 	// Enhanced SvelteKit actions outside `/auth/*` get JSON 401; native form posts redirect.
-	if (wantsJsonAuthError(request, path)) return jsonError(401, AUTH_REQUIRED_DETAIL);
+	if (wantsJsonAuthError(event.request, path)) return jsonError(401, AUTH_REQUIRED_DETAIL);
 	if (path === '/auth/logout') throw redirect(303, '/login?manual=1');
 	const next = sessionBoundOidcStart
-		? accountReturnPathFromUrl(url)
-		: `${url.pathname}${url.search}`;
+		? accountReturnPathFromUrl(event.url)
+		: `${event.url.pathname}${event.url.search}`;
 	throw redirect(303, `/login?next=${encodeURIComponent(next)}`);
 }
 
@@ -200,31 +194,6 @@ function unavailableJsonError(reason?: EngineUnavailableReason): Response {
 		unavailableDetail(reason),
 		reason === SERVICE_AUTH_MISMATCH_CODE ? SERVICE_AUTH_MISMATCH_CODE : undefined
 	);
-}
-
-function payloadTooLargeResponse(request: Request, url: URL): Response {
-	const limitMessage = url.searchParams.has('/importOpml')
-		? OPML_LIMIT_MESSAGE
-		: GOODREADS_CSV_LIMIT_MESSAGE;
-	if (prefersHtmlError(request, url.pathname)) {
-		throw httpError(413, limitMessage);
-	}
-	return jsonError(413, limitMessage);
-}
-
-function profileMismatchResponse(
-	request: Request,
-	url: URL,
-	mutation: boolean,
-	oidcIntent: string | null
-): Response {
-	if (oidcIntent === 'link') {
-		throw redirect(303, hookOidcStartProfileMismatchLocation(url));
-	}
-	if (mutation && isUnhydratedFormPost(request, url.pathname)) {
-		return htmlError(409, 'Profile changed', STALE_PROFILE_DETAIL, 'Reload Bookward', '/');
-	}
-	return jsonError(409, STALE_PROFILE_DETAIL);
 }
 
 async function sessionUser(token: string): Promise<SessionLookup> {
@@ -327,7 +296,7 @@ export const handle: Handle = async ({ event, resolve }) => {
 		}
 
 		if (!session && path !== '/login' && !callback) {
-			return unauthenticatedResponse(event.request, event.url, sessionBoundOidcStart);
+			return unauthenticatedResponse(event, path, sessionBoundOidcStart);
 		}
 
 		if (!session) return withSecurityHeaders(await resolve(event));
@@ -336,7 +305,7 @@ export const handle: Handle = async ({ event, resolve }) => {
 		if (lookup.status === 'unauthenticated') {
 			event.cookies.delete(SESSION_COOKIE, sessionCookieDeleteOptions(event.url));
 			if (callback) return withSecurityHeaders(await resolve(event));
-			return unauthenticatedResponse(event.request, event.url, sessionBoundOidcStart);
+			return unauthenticatedResponse(event, path, sessionBoundOidcStart);
 		}
 		if (lookup.status === 'unavailable') {
 			if (path.startsWith('/api/') || mutation) {
@@ -347,9 +316,6 @@ export const handle: Handle = async ({ event, resolve }) => {
 				return unavailableJsonError(lookup.reason);
 			}
 			if (sessionBoundOidcStart) {
-				if (oidcIntent === 'link') {
-					throw redirect(303, hookOidcStartUnavailableLocation(event.url));
-				}
 				return withSecurityHeaders(
 					new Response(unavailableDetail(lookup.reason), {
 						status: 503,
@@ -371,12 +337,24 @@ export const handle: Handle = async ({ event, resolve }) => {
 				expected = await submittedProfile(event.request);
 			} catch (cause) {
 				if (isPayloadTooLarge(cause)) {
-					return payloadTooLargeResponse(event.request, event.url);
+					const limitMessage = event.url.searchParams.has('/importOpml')
+						? OPML_LIMIT_MESSAGE
+						: GOODREADS_CSV_LIMIT_MESSAGE;
+					if (prefersHtmlError(event.request, path)) {
+						throw httpError(413, limitMessage);
+					}
+					return jsonError(413, limitMessage);
 				}
 				throw cause;
 			}
 			if (!expected || expected !== user.profile_id) {
-				return profileMismatchResponse(event.request, event.url, mutation, oidcIntent);
+				if (oidcIntent === 'link') {
+					throw redirect(303, hookOidcStartProfileMismatchLocation(event.url));
+				}
+				if (mutation && isUnhydratedFormPost(event.request, path)) {
+					return htmlError(409, 'Profile changed', STALE_PROFILE_DETAIL, 'Reload Bookward', '/');
+				}
+				return jsonError(409, STALE_PROFILE_DETAIL);
 			}
 		}
 		event.locals.user = user;

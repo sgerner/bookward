@@ -12,6 +12,7 @@ import {
 	OIDC_INTENT_COOKIE,
 	OIDC_NEXT_COOKIE,
 	OIDC_STATE_COOKIE,
+	accountContextFromStartUrl,
 	accountOidcCallbackErrorLocation,
 	accountOidcCallbackExpiredLocation,
 	accountOidcCallbackProviderErrorLocation,
@@ -21,8 +22,8 @@ import {
 	consumeOidcCallbackCookies,
 	hookOidcStartOriginErrorLocation,
 	hookOidcStartProfileMismatchLocation,
-	hookOidcStartUnavailableLocation,
 	persistOidcStartCookies,
+	resolveAccountReturnPath,
 	resolveOidcCallbackIntent
 } from '#lib/server/oidc-recovery.js';
 
@@ -170,11 +171,26 @@ describe('OIDC account state and recovery helpers', () => {
 		expect(hookOidcStartOriginErrorLocation(forcedUrl)).toBe(
 			'/account?link_error=1&force_password_change=1'
 		);
-		expect(hookOidcStartUnavailableLocation(forcedUrl)).toBe(
-			'/account?link_error=unavailable&force_password_change=1'
-		);
 		expect(hookOidcStartProfileMismatchLocation(forcedUrl)).toBe(
 			'/account?stale_profile=1&force_password_change=1'
 		);
+
+		expect(
+			resolveAccountReturnPath('/account?link_error=old&tab=security#account-sso', true)
+		).toBe('/account?tab=security&force_password_change=1#account-sso');
+		expect(resolveAccountReturnPath('https://evil.example/phish', false)).toBe('/account');
+		expect(resolveAccountReturnPath('/admin', false)).toBe('/account');
+
+		const startWithAnchor = new URL(
+			'https://bookward.test/auth/oidc/start?intent=link&profile_id=p1&next=%2Faccount%3Flink_error%3Dexpired%23account-sso'
+		);
+		const anchorCtx = accountContextFromStartUrl(startWithAnchor, true);
+		expect(
+			accountOidcCallbackErrorLocation(
+				'link',
+				new EngineError('Already linked', 409, undefined, undefined, 'identity_conflict'),
+				{ hasAuthenticatedSession: true, context: anchorCtx }
+			)
+		).toBe('/account?link_error=conflict&force_password_change=1#account-sso');
 	});
 });
