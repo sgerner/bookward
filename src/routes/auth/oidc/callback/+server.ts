@@ -17,32 +17,37 @@ import { safeNext } from '#lib/server/safe-next.js';
 
 type CallbackResult = { linked?: boolean; enroll_verified?: boolean; session_token?: string; max_age?: number };
 
-function accountCallbackErrorLocation(intent: 'link' | 'enroll', error: unknown): string {
+function accountCallbackErrorLocation(
+	intent: 'link' | 'enroll',
+	error: unknown,
+	returnPath: '/account' | '/admin' = '/account'
+): string {
+	const basePath = intent === 'enroll' ? returnPath : '/account';
 	const param = intent === 'enroll' ? 'enroll_error' : 'link_error';
 	if (error instanceof EngineError) {
 		if (error.code === 'session_required') {
-			return '/login?next=%2Faccount';
+			return `/login?next=${encodeURIComponent(basePath)}`;
 		}
 		if (error.code === 'reauth_required') {
 			return '/account?reauth=1';
 		}
 		if (error.code === 'invalid_state') {
-			return `/account?${param}=expired`;
+			return `${basePath}?${param}=expired`;
 		}
 		if (error.code === 'rate_limited' || error.status === 429) {
-			return `/account?${param}=rate_limited`;
+			return `${basePath}?${param}=rate_limited`;
 		}
 		if (intent === 'link' && (error.code === 'identity_conflict' || error.status === 409)) {
 			return '/account?link_error=conflict';
 		}
 		if (intent === 'enroll' && error.code === 'identity_mismatch') {
-			return '/account?enroll_error=mismatch';
+			return `${basePath}?enroll_error=mismatch`;
 		}
 		if (intent === 'enroll' && error.code === 'stale_auth_time') {
-			return '/account?enroll_error=stale_auth';
+			return `${basePath}?enroll_error=stale_auth`;
 		}
 		if (intent === 'enroll' && error.code === 'no_linked_identity') {
-			return '/account?enroll_error=no_identity';
+			return `${basePath}?enroll_error=no_identity`;
 		}
 		if (
 			error.code === 'oidc_provider_unavailable' ||
@@ -52,19 +57,22 @@ function accountCallbackErrorLocation(intent: 'link' | 'enroll', error: unknown)
 			error.code === 'profile_unavailable' ||
 			error.status >= 500
 		) {
-			return `/account?${param}=unavailable`;
+			return `${basePath}?${param}=unavailable`;
 		}
-		return `/account?${param}=1`;
+		return `${basePath}?${param}=1`;
 	}
-	return `/account?${param}=unavailable`;
+	return `${basePath}?${param}=unavailable`;
 }
 
 export const GET: RequestHandler = async (event) => {
 	const { url, cookies } = event;
 	const stateCookie = cookies.get('oidc_state');
 	const rawIntent = cookies.get('oidc_intent');
+	const rawNext = cookies.get('oidc_next');
 	const intent = rawIntent === 'link' || rawIntent === 'enroll' ? rawIntent : 'login';
-	const next = intent === 'login' ? safeNext(cookies.get('oidc_next')) : '/';
+	const next = intent === 'login' ? safeNext(rawNext) : '/';
+	const enrollReturnPath: '/account' | '/admin' =
+		intent === 'enroll' && rawNext && safeNext(rawNext) === '/admin' ? '/admin' : '/account';
 	const oidcDeleteOptions = oidcCookieDeleteOptions(url);
 	cookies.delete('oidc_state', oidcDeleteOptions);
 	cookies.delete('oidc_intent', oidcDeleteOptions);
@@ -75,9 +83,11 @@ export const GET: RequestHandler = async (event) => {
 		return `/login?${query}`;
 	};
 	const accountGenericErrorLocation =
-		intent === 'enroll' ? '/account?enroll_error=1' : '/account?link_error=1';
+		intent === 'enroll' ? `${enrollReturnPath}?enroll_error=1` : '/account?link_error=1';
 	const accountExpiredLocation =
-		intent === 'enroll' ? '/account?enroll_error=expired' : '/account?link_error=expired';
+		intent === 'enroll'
+			? `${enrollReturnPath}?enroll_error=expired`
+			: '/account?link_error=expired';
 	const providerError = url.searchParams.get('error');
 	if (providerError) {
 		throw redirect(303, intent === 'login' ? loginLocation('sso') : accountGenericErrorLocation);
@@ -106,11 +116,13 @@ export const GET: RequestHandler = async (event) => {
 			throw redirect(303, next);
 		}
 		if (result.linked) throw redirect(303, '/account?linked=1');
-		if (result.enroll_verified) throw redirect(303, '/account?enroll=1');
+		if (result.enroll_verified) throw redirect(303, `${enrollReturnPath}?enroll=1`);
 		throw redirect(303, loginLocation('sso'));
 	} catch (error) {
 		if (error && typeof error === 'object' && 'status' in error && 'location' in error) throw error;
-		if (intent !== 'login') throw redirect(303, accountCallbackErrorLocation(intent, error));
+		if (intent !== 'login') {
+			throw redirect(303, accountCallbackErrorLocation(intent, error, enrollReturnPath));
+		}
 		if (error instanceof EngineError && error.code === 'account_disabled') {
 			throw redirect(303, loginLocation('disabled'));
 		}

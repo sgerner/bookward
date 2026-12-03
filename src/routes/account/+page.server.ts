@@ -13,6 +13,7 @@ import {
 } from '#lib/server/engine.js';
 import { runPasswordConfirmedAction } from '#lib/server/password-reauth.js';
 import { setCurrentSessionToken } from '#lib/server/request-context.js';
+import { safeNext } from '#lib/server/safe-next.js';
 
 type IdentityInfo = { id: number; issuer: string; email: string; created_at: string };
 export type ActiveSession = {
@@ -30,6 +31,7 @@ type AuthMethods = {
 	password_enabled: boolean;
 	has_local_username?: boolean;
 	enrollment_verified?: boolean;
+	recent_auth_verified?: boolean;
 	oidc_identities: IdentityInfo[];
 };
 type AuthConfig = { oidc_enabled: boolean };
@@ -115,17 +117,27 @@ export const load: PageServerLoad = async ({ locals, url }) => {
 		methods.has_local_username ?? locals.user.has_local_username
 	);
 	const enrollmentVerified = Boolean(methods.enrollment_verified);
+	const recentAuthVerified = Boolean(methods.recent_auth_verified ?? enrollmentVerified);
+	const forcePasswordChange = Boolean(locals.user.must_change_password);
+	const next = safeNext(url.searchParams.get('next'));
 	return {
 		user: {
 			...locals.user,
 			username: hasLocalUsername ? locals.user.username : '',
 			has_local_username: hasLocalUsername
 		},
-		methods: { ...methods, has_local_username: hasLocalUsername, enrollment_verified: enrollmentVerified },
+		methods: {
+			...methods,
+			has_local_username: hasLocalUsername,
+			enrollment_verified: enrollmentVerified,
+			recent_auth_verified: recentAuthVerified
+		},
 		sessions,
 		oidcEnabled: config.oidc_enabled,
 		enrollmentVerified,
-		forcePasswordChange: url.searchParams.get('force_password_change') === '1',
+		recentAuthVerified,
+		forcePasswordChange,
+		next,
 		reauthenticationRequired: url.searchParams.get('reauth') === '1',
 		identityLinked: url.searchParams.get('linked') === '1',
 		linkError: parseLinkError(url.searchParams.get('link_error')),
@@ -198,6 +210,7 @@ export const actions: Actions = {
 				})
 		});
 		if (!outcome.ok) return outcome.failure;
+		const wasForced = Boolean(locals?.user?.must_change_password);
 		const result = outcome.data;
 		cookies.set(SESSION_COOKIE, result.session_token, sessionCookieOptions(url, result.max_age));
 		setCurrentSessionToken(result.session_token);
@@ -211,7 +224,38 @@ export const actions: Actions = {
 					: {})
 			};
 		}
+		if (wasForced) {
+			throw redirect(303, safeNext(form.get('next') ?? url.searchParams.get('next')));
+		}
 		return { formId: 'changePassword', message: 'Password updated.' };
+	},
+	confirmReauth: async (event) => {
+		const form = await event.request.formData();
+		const rawPassword = form.get('current_password');
+		const fieldErrors: Record<string, string> = {};
+		if (typeof rawPassword !== 'string' || !rawPassword) {
+			fieldErrors.current_password = 'Enter your current password.';
+		}
+		const outcome = await runPasswordConfirmedAction({
+			event,
+			form,
+			formId: 'confirmReauth',
+			requireCurrentPassword: true,
+			fieldErrors,
+			validationMessage: (errors) =>
+				errors.current_password ?? 'Identity could not be confirmed.',
+			fallbackMessage: 'Identity could not be confirmed.',
+			execute: (current_password) =>
+				engine('/auth/reauth', {
+					method: 'POST',
+					body: JSON.stringify({ current_password })
+				})
+		});
+		if (!outcome.ok) return outcome.failure;
+		return {
+			formId: 'confirmReauth',
+			message: 'Password confirmed for the next 10 minutes.'
+		};
 	},
 	unlink: async ({ request, setHeaders }) => {
 		const form = await request.formData();

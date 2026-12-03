@@ -18,3 +18,17 @@ export function safeNext(value: unknown): string {
 		return '/';
 	}
 }
+
+export function forcedPasswordLocation(value: unknown): string {
+	const next = safeNext(value);
+	if (
+		next === '/' ||
+		next === '/account' ||
+		next.startsWith('/account?') ||
+		next.startsWith('/account#')
+	) {
+		return '/account?force_password_change=1';
+	}
+	const query = new URLSearchParams({ force_password_change: '1', next });
+	return `/account?${query}`;
+}

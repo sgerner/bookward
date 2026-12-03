@@ -1334,4 +1334,96 @@ describe('authentication boundary', () => {
 			message: 'Authentication required. Sign in again to continue.'
 		});
 	});
+
+	it('preserves safe next destinations when redirecting must_change_password sessions while keeping /account and /auth/logout reachable', async () => {
+		vi.stubGlobal(
+			'fetch',
+			vi.fn().mockImplementation(
+				() =>
+					new Response(
+						JSON.stringify({
+							id: 'temp-admin',
+							profile_id: 'temp-admin-profile',
+							username: 'temp-admin',
+							display_name: 'Temp Admin',
+							role: 'admin',
+							must_change_password: true
+						}),
+						{ status: 200, headers: { 'content-type': 'application/json' } }
+					)
+			)
+		);
+
+		await expect(
+			handle({
+				event: eventFor(new Request('http://afterword.test/'), 'temp-session'),
+				resolve: vi.fn()
+			} as never)
+		).rejects.toMatchObject({
+			status: 303,
+			location: '/account?force_password_change=1'
+		});
+
+		await expect(
+			handle({
+				event: eventFor(new Request('http://afterword.test/admin'), 'temp-session'),
+				resolve: vi.fn()
+			} as never)
+		).rejects.toMatchObject({
+			status: 303,
+			location: '/account?force_password_change=1&next=%2Fadmin'
+		});
+
+		await expect(
+			handle({
+				event: eventFor(new Request('http://afterword.test/?view=settings'), 'temp-session'),
+				resolve: vi.fn()
+			} as never)
+		).rejects.toMatchObject({
+			status: 303,
+			location: '/account?force_password_change=1&next=%2F%3Fview%3Dsettings'
+		});
+
+		await expect(
+			handle({
+				event: eventFor(
+					new Request('http://afterword.test/login?next=%2Fadmin'),
+					'temp-session'
+				),
+				resolve: vi.fn()
+			} as never)
+		).rejects.toMatchObject({
+			status: 303,
+			location: '/account?force_password_change=1&next=%2Fadmin'
+		});
+
+		const accountResolve = vi.fn().mockResolvedValue(new Response('account-page', { status: 200 }));
+		const accountRes = await handle({
+			event: eventFor(
+				new Request('http://afterword.test/account?force_password_change=1&next=%2Fadmin'),
+				'temp-session'
+			),
+			resolve: accountResolve
+		} as never);
+		expect(accountRes.status).toBe(200);
+		expect(accountResolve).toHaveBeenCalledTimes(1);
+
+		const logoutResolve = vi.fn().mockResolvedValue(new Response(null, { status: 303 }));
+		const logoutRes = await handle({
+			event: eventFor(
+				new Request('http://afterword.test/auth/logout', {
+					method: 'POST',
+					headers: {
+						origin: 'http://afterword.test',
+						'content-type': 'application/x-www-form-urlencoded'
+					},
+					body: new URLSearchParams({ __profile_id: 'temp-admin-profile' })
+				}),
+				'temp-session'
+			),
+			resolve: logoutResolve
+		} as never);
+		expect(logoutRes.status).toBe(303);
+		expect(logoutResolve).toHaveBeenCalledTimes(1);
+	});
 });

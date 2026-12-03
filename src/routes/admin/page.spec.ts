@@ -141,4 +141,116 @@ describe('admin page SSR', () => {
 		expect(body).not.toContain('clearRestoreJournal');
 		expect(body).not.toContain('Type CLEAR to confirm.');
 	});
+
+	it('renders header Sign out and inline SSO step-up confirmation for SSO-only admins returning to /admin', () => {
+		const unverifiedSsoAdmin = render(AdminPage, {
+			props: {
+				data: {
+					theme: DEFAULT_THEME,
+					mode: DEFAULT_MODE,
+					themeCss: null,
+					themeColor: getThemeColor(DEFAULT_THEME, 'dark'),
+					user: {
+						id: 'sso-admin',
+						profile_id: 'sso-admin-profile',
+						username: '',
+						has_local_username: false,
+						display_name: 'SSO Admin',
+						role: 'admin',
+						must_change_password: false
+					},
+					current_user_id: 'sso-admin',
+					accounts: [
+						{
+							id: 'sso-admin',
+							profile_id: 'sso-admin-profile',
+							username: '',
+							has_local_username: false,
+							display_name: 'SSO Admin',
+							role: 'admin',
+							status: 'active'
+						},
+						{
+							id: 'reader-2',
+							profile_id: 'reader-profile',
+							username: 'bob',
+							has_local_username: true,
+							display_name: 'Bob Reader',
+							role: 'user',
+							status: 'active'
+						}
+					],
+					identityBackup: null,
+					password_enabled: false,
+					enrollment_verified: false,
+					recent_auth_verified: false,
+					enrollConfirmed: false,
+					enrollError: false
+				},
+				form: null
+			}
+		});
+
+		expect(unverifiedSsoAdmin.body).toContain('← Bookward');
+		expect(unverifiedSsoAdmin.body).toContain('action="/auth/logout"');
+		expect(unverifiedSsoAdmin.body).toContain('name="__profile_id" value="sso-admin-profile"');
+		expect(unverifiedSsoAdmin.body).toContain(
+			'/auth/oidc/start?intent=enroll&amp;profile_id=sso-admin-profile&amp;next=%2Fadmin'
+		);
+		expect(unverifiedSsoAdmin.body).toContain('Confirm with SSO');
+		expect(unverifiedSsoAdmin.body).not.toContain(
+			'Deleting an account requires a sign-in within the last 10 minutes.'
+		);
+
+		const verifiedSsoAdmin = render(AdminPage, {
+			props: {
+				data: {
+					theme: DEFAULT_THEME,
+					mode: DEFAULT_MODE,
+					themeCss: null,
+					themeColor: getThemeColor(DEFAULT_THEME, 'dark'),
+					user: {
+						id: 'sso-admin',
+						profile_id: 'sso-admin-profile',
+						username: '',
+						has_local_username: false,
+						display_name: 'SSO Admin',
+						role: 'admin',
+						must_change_password: false
+					},
+					current_user_id: 'sso-admin',
+					accounts: [
+						{
+							id: 'sso-admin',
+							profile_id: 'sso-admin-profile',
+							username: '',
+							has_local_username: false,
+							display_name: 'SSO Admin',
+							role: 'admin',
+							status: 'active'
+						},
+						{
+							id: 'reader-2',
+							profile_id: 'reader-profile',
+							username: 'bob',
+							has_local_username: true,
+							display_name: 'Bob Reader',
+							role: 'user',
+							status: 'active'
+						}
+					],
+					identityBackup: null,
+					password_enabled: false,
+					enrollment_verified: true,
+					recent_auth_verified: true,
+					enrollConfirmed: true,
+					enrollError: false
+				},
+				form: null
+			}
+		});
+
+		expect(verifiedSsoAdmin.body).toContain('Single sign-on confirmed for the next 10 minutes.');
+		expect(verifiedSsoAdmin.body).not.toContain('Confirm with SSO');
+	});
 });

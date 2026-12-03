@@ -584,9 +584,13 @@ def test_external_url_full_stack_mode_runs_all_69_requests_without_engine_port(m
             failed_buckets.pop(bucket, None)
             tok = f"tok-{username}-{len(sessions)}"
             sessions[tok] = username
+            login_location = "/account?force_password_change=1" if target["must_change"] else "/"
             return httpx.Response(
                 303,
-                headers={"location": "/", "set-cookie": f"bookward_session={tok}; Path=/; HttpOnly"},
+                headers={
+                    "location": login_location,
+                    "set-cookie": f"bookward_session={tok}; Path=/; HttpOnly",
+                },
             )
 
         if not acct:
@@ -618,8 +622,11 @@ def test_external_url_full_stack_mode_runs_all_69_requests_without_engine_port(m
             return render_admin(acct["profile_id"])
         if path == "/account?/changePassword":
             assert form["current_password"] == acct["secret"]
+            was_forced = acct["must_change"]
             acct["secret"] = form["new_password"]
             acct["must_change"] = False
+            if was_forced:
+                return httpx.Response(303, headers={"location": form.get("next") or "/"})
             return render_page(acct["profile_id"], "<p>Password updated.</p>")
 
         return httpx.Response(404, text="Not Found")

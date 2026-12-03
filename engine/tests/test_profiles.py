@@ -6422,3 +6422,229 @@ def test_admin_create_account_and_oidc_callback_queue_deduplicated_sync_for_unsc
         assert manual_only.status_code == 200
         with profile_scope(manual_only.json()["profile_id"]), connect() as con:
             assert con.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 0
+
+
+def test_inline_reauth_and_sso_step_up_satisfy_recent_authentication(
+    identity_store, monkeypatch
+):
+    import afterword_engine.main as main_module
+
+    monkeypatch.setattr(settings, "oidc_issuer", "https://idp.example")
+    monkeypatch.setattr(settings, "oidc_client_id", "bookward-client")
+    monkeypatch.setattr(settings, "oidc_client_secret", f"secret-{uuid.uuid4().hex}")  # ggignore
+    monkeypatch.setattr(settings, "oidc_redirect_uri", "https://bookward.test/auth/oidc/callback")
+
+    async def fake_discovery():
+        return (
+            type("Cfg", (), {"redirect_uri": "https://bookward.test/auth/oidc/callback"})(),
+            {"authorization_endpoint": "https://idp.example/authorize"},
+        )
+
+    token_specs: dict[str, dict] = {}
+
+    async def fake_exchange(*, code: str, code_verifier: str, expected_nonce: str, purpose: str):
+        spec = token_specs[code]
+        assert spec["nonce"] == expected_nonce
+        if purpose == "enroll":
+            auth_time = spec.get("auth_time")
+            if not isinstance(auth_time, int) or int(time.time()) - auth_time > 600:
+                raise main_module.CodedHTTPException(
+                    401,
+                    "Sign in again to confirm single sign-on",
+                    code="stale_auth_time",
+                )
+        return "https://idp.example", {
+            "sub": spec["sub"],
+            "email": spec.get("email", "sso@example.test"),
+            "name": spec.get("name", "SSO User"),
+        }
+
+    monkeypatch.setattr(main_module.oidc_client, "get_discovery_metadata", fake_discovery)
+    monkeypatch.setattr(main_module.oidc_client, "exchange_code_and_verify", fake_exchange)
+
+    with TestClient(app) as client:
+        owner_login = client.post(
+            "/auth/login",
+            json={"username": "owner", "password": OWNER_PASSWORD},
+        )
+        assert owner_login.status_code == 200
+        admin_session = owner_login.json()["session_token"]
+        sibling_login = client.post(
+            "/auth/login",
+            json={"username": "owner", "password": OWNER_PASSWORD},
+        )
+        assert sibling_login.status_code == 200
+        sibling_session = sibling_login.json()["session_token"]
+        admin_id = sibling_login.json()["account"]["id"]
+
+        fresh_methods = client.get(
+            "/auth/identities", headers={"x-bookward-session": admin_session}
+        )
+        assert fresh_methods.status_code == 200
+        assert fresh_methods.json()["recent_auth_verified"] is True
+
+        # Age both local admin sessions past the 10-minute recent-auth window.
+        with profiles.auth_connect() as con:
+            con.execute(
+                "UPDATE auth_sessions SET created_at='2000-01-01T00:00:00+00:00' "
+                "WHERE account_id=?",
+                (admin_id,),
+            )
+
+        stale_methods = client.get(
+            "/auth/identities", headers={"x-bookward-session": admin_session}
+        )
+        assert stale_methods.status_code == 200
+        assert stale_methods.json()["recent_auth_verified"] is False
+
+        stale_link = client.get(
+            "/auth/oidc/start?intent=link",
+            headers={"x-bookward-session": admin_session},
+        )
+        assert stale_link.status_code == 401
+        assert stale_link.json()["code"] == "reauth_required"
+
+        bad_reauth = client.post(
+            "/auth/reauth",
+            headers={"x-bookward-session": admin_session},
+            json={"current_password": WRONG_PASSWORD},
+        )
+        assert bad_reauth.status_code == 401
+
+        good_reauth = client.post(
+            "/auth/reauth",
+            headers={"x-bookward-session": admin_session},
+            json={"current_password": OWNER_PASSWORD},
+        )
+        assert good_reauth.status_code == 200
+        assert good_reauth.json() == {
+            "verified": True,
+            "enrollment_verified": True,
+            "recent_auth_verified": True,
+        }
+
+        # Step-up applies only to the verified session, not sibling sessions.
+        assert (
+            client.get("/auth/identities", headers={"x-bookward-session": admin_session}).json()[
+                "recent_auth_verified"
+            ]
+            is True
+        )
+        assert (
+            client.get("/auth/identities", headers={"x-bookward-session": sibling_session}).json()[
+                "recent_auth_verified"
+            ]
+            is False
+        )
+        assert (
+            client.get(
+                "/auth/oidc/start?intent=link",
+                headers={"x-bookward-session": admin_session},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.get(
+                "/auth/oidc/start?intent=link",
+                headers={"x-bookward-session": sibling_session},
+            ).status_code
+            == 401
+        )
+
+        # Stale SSO-only admin and reader sessions can confirm inline via OIDC intent=enroll
+        # without signing out to perform reset-history, admin account deletion, and self-deletion.
+        sso_admin = profiles.create_oidc_account(
+            "https://idp.example", "sso-admin-sub", "sso-admin@example.test", "SSO Admin"
+        )
+        with profiles.auth_connect() as con:
+            con.execute("UPDATE accounts SET role='admin' WHERE id=?", (sso_admin["id"],))
+        sso_admin_session, _ = profiles.create_session(sso_admin["id"], auth_method="oidc")
+
+        sso_target = profiles.create_oidc_account(
+            "https://idp.example", "sso-target-sub", "target@example.test", "SSO Target"
+        )
+        sso_reader = profiles.create_oidc_account(
+            "https://idp.example", "sso-reader-sub", "reader@example.test", "SSO Reader"
+        )
+        with profile_scope(sso_reader["profile_id"]):
+            initialize()
+        sso_reader_session, _ = profiles.create_session(sso_reader["id"], auth_method="oidc")
+
+        with profiles.auth_connect() as con:
+            con.execute(
+                "UPDATE auth_sessions SET created_at='2000-01-01T00:00:00+00:00' "
+                "WHERE account_id IN (?, ?)",
+                (sso_admin["id"], sso_reader["id"]),
+            )
+
+        assert (
+            client.post(
+                "/auth/account/reset-history",
+                headers={"x-bookward-session": sso_reader_session},
+                json={"confirm": "RESET"},
+            ).status_code
+            == 401
+        )
+        assert (
+            client.request(
+                "DELETE",
+                f"/admin/accounts/{sso_target['id']}",
+                headers={"x-bookward-session": sso_admin_session},
+                json={"confirm_username": "SSO Target"},
+            ).status_code
+            == 401
+        )
+
+        def enroll_sso_session(session_token: str, sub: str, code_name: str) -> None:
+            start = client.get(
+                "/auth/oidc/start?intent=enroll",
+                headers={"x-bookward-session": session_token},
+            )
+            assert start.status_code == 200
+            query = parse_qs(urlparse(start.json()["authorization_url"]).query)
+            token_specs[code_name] = {
+                "sub": sub,
+                "nonce": query["nonce"][0],
+                "auth_time": int(time.time()),
+            }
+            cb = client.get(
+                "/auth/oidc/callback",
+                params={"code": code_name, "state": query["state"][0]},
+                headers={
+                    "x-bookward-session": session_token,
+                    "x-oidc-state": start.json()["csrf"],
+                },
+            )
+            assert cb.status_code == 200
+            assert cb.json()["enroll_verified"] is True
+
+        enroll_sso_session(sso_reader_session, "sso-reader-sub", "reader-stepup")
+        enroll_sso_session(sso_admin_session, "sso-admin-sub", "admin-stepup")
+
+        assert (
+            client.post(
+                "/auth/account/reset-history",
+                headers={"x-bookward-session": sso_reader_session},
+                json={"confirm": "RESET"},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.request(
+                "DELETE",
+                f"/admin/accounts/{sso_target['id']}",
+                headers={"x-bookward-session": sso_admin_session},
+                json={"confirm_username": "SSO Target"},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.request(
+                "DELETE",
+                "/auth/account",
+                headers={"x-bookward-session": sso_reader_session},
+                json={"confirm": "DELETE"},
+            ).status_code
+            == 200
+        )
+

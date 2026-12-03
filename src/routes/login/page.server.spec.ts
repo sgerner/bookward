@@ -521,4 +521,57 @@ describe('login page actions', () => {
 		});
 		assertNoPasswordEcho(setupBusy, setupCandidate);
 	});
+
+	it('redirects must_change_password sign-ins directly to /account while preserving safe next paths', async () => {
+		const password = makeLongInput();
+		engine.mockResolvedValueOnce({
+			session_token: 'temp-session-1',
+			max_age: 3600,
+			account: { must_change_password: true }
+		});
+		const adminNextForm = new FormData();
+		adminNextForm.set('username', 'temp-admin');
+		adminNextForm.set('password', password);
+		adminNextForm.set('next', '/admin');
+
+		await expect(
+			actions.login({
+				request: new Request('https://bookward.test/login?/login', {
+					method: 'POST',
+					body: adminNextForm
+				}),
+				cookies: { set: vi.fn() },
+				url: new URL('https://bookward.test/login?next=%2Fadmin'),
+				getClientAddress: () => '198.51.100.10'
+			} as never)
+		).rejects.toMatchObject({
+			status: 303,
+			location: '/account?force_password_change=1&next=%2Fadmin'
+		});
+
+		engine.mockResolvedValueOnce({
+			session_token: 'temp-session-2',
+			max_age: 3600,
+			account: { must_change_password: true }
+		});
+		const unsafeNextForm = new FormData();
+		unsafeNextForm.set('username', 'temp-reader');
+		unsafeNextForm.set('password', password);
+		unsafeNextForm.set('next', '//evil.example');
+
+		await expect(
+			actions.login({
+				request: new Request('https://bookward.test/login?/login', {
+					method: 'POST',
+					body: unsafeNextForm
+				}),
+				cookies: { set: vi.fn() },
+				url: new URL('https://bookward.test/login'),
+				getClientAddress: () => '198.51.100.10'
+			} as never)
+		).rejects.toMatchObject({
+			status: 303,
+			location: '/account?force_password_change=1'
+		});
+	});
 });

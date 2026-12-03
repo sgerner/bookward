@@ -18,10 +18,14 @@ import {
 	resolveClientLabel,
 	withRequestContext
 } from '#lib/server/request-context.js';
-import { safeNext } from '#lib/server/safe-next.js';
+import { forcedPasswordLocation, safeNext } from '#lib/server/safe-next.js';
 
 type AuthConfig = { setup_required: boolean; local_login_enabled: boolean; oidc_enabled: boolean };
-type SessionResult = { session_token: string; max_age: number };
+type SessionResult = {
+	session_token: string;
+	max_age: number;
+	account?: { must_change_password?: boolean };
+};
 
 export const load: PageServerLoad = async ({ url, locals }) => {
 	if (locals?.engineUnavailable) {
@@ -143,7 +147,11 @@ export const actions: Actions = {
 			);
 		}
 		cookies.set(SESSION_COOKIE, result.session_token, sessionCookieOptions(url, result.max_age));
-		throw redirect(303, safeNext(form.get('next')));
+		const next = safeNext(form.get('next'));
+		if (result.account?.must_change_password) {
+			throw redirect(303, forcedPasswordLocation(next));
+		}
+		throw redirect(303, next);
 	},
 	setup: async (event) => {
 		const { request, cookies, url, setHeaders } = event;

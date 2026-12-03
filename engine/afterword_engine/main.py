@@ -300,6 +300,10 @@ class AdminAccountDeleteIn(BaseModel):
     confirm_username: str | None = Field(default=None, max_length=160)
 
 
+class SessionReauthIn(BaseModel):
+    current_password: str = Field(default="", max_length=1024)
+
+
 class CandidateAuditIn(BaseModel):
     mode: Literal["incremental", "full"] | None = None
     dry_run: bool = False
@@ -538,9 +542,21 @@ def _require_admin(request):
     return account
 
 
+def _has_recent_authentication(account: dict) -> bool:
+    if identity_store.is_enrollment_verified(account.get("enrollment_verified_at")):
+        return True
+    try:
+        authenticated_at = datetime.fromisoformat(account.get("session_created_at", ""))
+    except (TypeError, ValueError):
+        return False
+    return datetime.now(UTC) - authenticated_at <= timedelta(minutes=10)
+
+
 def _require_recent_authentication(
     account, message: str = "Sign in again before adding a login method"
 ):
+    if identity_store.is_enrollment_verified(account.get("enrollment_verified_at")):
+        return
     try:
         authenticated_at = datetime.fromisoformat(account.get("session_created_at", ""))
     except (TypeError, ValueError):
@@ -2128,6 +2144,27 @@ def auth_identities(request: Request):
     return {
         **methods,
         "enrollment_verified": bool(account.get("enrollment_verified")),
+        "recent_auth_verified": _has_recent_authentication(account),
+    }
+
+
+@app.post("/auth/reauth")
+async def auth_reauth(
+    request: Request,
+    payload: SessionReauthIn | None = Body(default=None),
+):
+    account = _principal(request)
+    current_password = payload.current_password if payload is not None else ""
+    await _verify_account_confirmation(account, current_password, request)
+    if not await asyncio.to_thread(
+        identity_store.mark_session_enrollment_verified,
+        request.headers.get("x-bookward-session"),
+    ):
+        raise HTTPException(401, "Authentication required")
+    return {
+        "verified": True,
+        "enrollment_verified": True,
+        "recent_auth_verified": True,
     }
 
 

@@ -24,6 +24,7 @@ import {
 	withRequestContext,
 	withSessionToken
 } from '#lib/server/request-context.js';
+import { forcedPasswordLocation, safeNext } from '#lib/server/safe-next.js';
 
 const ORIGIN_ERROR_DETAIL = 'Request origin could not be verified';
 const AUTH_REQUIRED_DETAIL = 'Authentication required. Sign in again to continue.';
@@ -269,7 +270,13 @@ export const handle: Handle = async ({ event, resolve }) => {
 		const callback = path === '/auth/oidc/callback';
 		if (path === '/login' && session) {
 			const lookup = await sessionUser(session);
-			if (lookup.status === 'authenticated') throw redirect(303, '/');
+			if (lookup.status === 'authenticated') {
+				const loginNext = safeNext(event.url.searchParams.get('next'));
+				if (lookup.user.must_change_password) {
+					throw redirect(303, forcedPasswordLocation(loginNext));
+				}
+				throw redirect(303, loginNext);
+			}
 			if (lookup.status === 'unauthenticated') {
 				event.cookies.delete(SESSION_COOKIE, sessionCookieDeleteOptions(event.url));
 			} else {
@@ -341,7 +348,9 @@ export const handle: Handle = async ({ event, resolve }) => {
 			}
 		}
 		event.locals.user = user;
-		if (user.must_change_password && path !== '/account' && !path.startsWith('/auth/')) throw redirect(303, '/account?force_password_change=1');
+		if (user.must_change_password && path !== '/account' && !path.startsWith('/auth/')) {
+			throw redirect(303, forcedPasswordLocation(`${event.url.pathname}${event.url.search}`));
+		}
 		event.cookies.set(SESSION_COOKIE, session, sessionRefreshCookieOptions(event.url));
 		const response = await withSessionToken(session, () => resolve(event), clientIp, clientLabel);
 		response.headers.set('cache-control', 'private, no-store');

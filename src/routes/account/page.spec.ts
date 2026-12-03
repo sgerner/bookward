@@ -536,7 +536,7 @@ describe('account page SSR', () => {
 		visit(ast.fragment);
 
 		expect(inlineAlerts.length).toBeGreaterThanOrEqual(4);
-		expect(passwordAlerts).toHaveLength(4);
+		expect(passwordAlerts).toHaveLength(5);
 		for (const alert of [...inlineAlerts, ...passwordAlerts]) {
 			const attrMap = new Map(
 				alert.attributes
@@ -551,5 +551,137 @@ describe('account page SSR', () => {
 			const cls = attrMap.get('class') ?? '';
 			expect(cls).not.toMatch(/(?:^|\s)(?:p-\S+|text-\S+)(?:\s|$)/);
 		}
+	});
+
+	it('isolates forced-password updates by hiding the back link and secondary sections while preserving next and header Sign out', () => {
+		const { body } = render(AccountPage, {
+			props: {
+				data: {
+					...layoutThemeData,
+					user: {
+						id: 'temp-admin',
+						profile_id: 'temp-admin-profile',
+						username: 'temp-admin',
+						has_local_username: true,
+						display_name: 'Temp Admin',
+						role: 'admin',
+						must_change_password: true
+					},
+					methods: {
+						password_enabled: true,
+						has_local_username: true,
+						enrollment_verified: false,
+						recent_auth_verified: true,
+						oidc_identities: []
+					},
+					oidcEnabled: true,
+					enrollmentVerified: false,
+					recentAuthVerified: true,
+					forcePasswordChange: true,
+					next: '/admin',
+					reauthenticationRequired: false,
+					identityLinked: false,
+					linkError: false,
+					enrollConfirmed: false,
+					enrollError: false
+				},
+				form: null
+			}
+		});
+
+		expect(body).toContain('action="/auth/logout"');
+		expect(body).toContain('Sign out');
+		expect(body).toContain('name="next" value="/admin"');
+		expect(body).toContain('Set a personal password before continuing.');
+		expect(body).not.toContain('← Bookward');
+		expect(body).not.toContain('Single sign-on');
+		expect(body).not.toContain('Active sessions');
+		expect(body).not.toContain('Reset reading history');
+		expect(body).not.toContain('Delete account');
+		expect(body).not.toContain('Manage accounts');
+	});
+
+	it('renders header Sign out and inline password or SSO step-up prompts without sign-out-and-back-in instructions', () => {
+		const staleLocal = render(AccountPage, {
+			props: {
+				data: {
+					...layoutThemeData,
+					user: {
+						id: 'local-1',
+						profile_id: 'local-profile',
+						username: 'alice',
+						has_local_username: true,
+						display_name: 'Alice',
+						role: 'user',
+						must_change_password: false
+					},
+					methods: {
+						password_enabled: true,
+						has_local_username: true,
+						enrollment_verified: false,
+						recent_auth_verified: false,
+						oidc_identities: []
+					},
+					oidcEnabled: true,
+					enrollmentVerified: false,
+					recentAuthVerified: false,
+					forcePasswordChange: false,
+					reauthenticationRequired: true,
+					identityLinked: false,
+					linkError: false,
+					enrollConfirmed: false,
+					enrollError: false
+				},
+				form: null
+			}
+		});
+
+		expect(staleLocal.body).toContain('← Bookward');
+		expect(staleLocal.body).toContain('action="/auth/logout"');
+		expect(staleLocal.body).toContain('action="?/confirmReauth"');
+		expect(staleLocal.body).toContain('Confirm your password below before linking single sign-on.');
+		expect(staleLocal.body).toContain('Confirm password');
+		expect(staleLocal.body).not.toContain('sign out and sign back in');
+		expect(staleLocal.body).not.toContain('Sign out and back in');
+
+		const confirmedLocal = render(AccountPage, {
+			props: {
+				data: {
+					...layoutThemeData,
+					user: {
+						id: 'local-1',
+						profile_id: 'local-profile',
+						username: 'alice',
+						has_local_username: true,
+						display_name: 'Alice',
+						role: 'user',
+						must_change_password: false
+					},
+					methods: {
+						password_enabled: true,
+						has_local_username: true,
+						enrollment_verified: false,
+						recent_auth_verified: false,
+						oidc_identities: []
+					},
+					oidcEnabled: true,
+					enrollmentVerified: false,
+					recentAuthVerified: false,
+					forcePasswordChange: false,
+					reauthenticationRequired: true,
+					identityLinked: false,
+					linkError: false,
+					enrollConfirmed: false,
+					enrollError: false
+				},
+				form: {
+					formId: 'confirmReauth',
+					message: 'Password confirmed for the next 10 minutes.'
+				}
+			}
+		});
+		expect(confirmedLocal.body).toContain('Password confirmed for the next 10 minutes.');
+		expect(confirmedLocal.body).toContain('Link SSO identity');
+		expect(confirmedLocal.body).not.toContain('action="?/confirmReauth"');
 	});
 });
