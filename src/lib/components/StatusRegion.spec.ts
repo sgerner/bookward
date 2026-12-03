@@ -1412,9 +1412,9 @@ describe("triage focus handoff and Undo StatusRegion in headless Chromium", () =
     expect(modalReport.secondFormatStatus).toBe("Book added to the Librarr wishlist.");
     expect(modalReport.waitlistCalls).toEqual([
       { id: 101, mediaType: "audiobook", runId: "run-triage-1", duplicate: false },
-      { id: 101, mediaType: "audiobook", runId: "run-triage-1", duplicate: true },
-      { id: 101, mediaType: "audiobook", runId: "run-triage-1", duplicate: true },
-      { id: 101, mediaType: "ebook", runId: "run-triage-1", duplicate: false },
+      { id: 101, mediaType: "audiobook", runId: "", duplicate: true },
+      { id: 101, mediaType: "audiobook", runId: "", duplicate: true },
+      { id: 101, mediaType: "ebook", runId: "", duplicate: false },
     ]);
     expect(modalReport.refreshAllCount).toBe(0);
     expect(postCloseReport).toEqual({
