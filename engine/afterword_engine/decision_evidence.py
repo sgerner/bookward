@@ -227,27 +227,15 @@ def _resolve_pools(pools: Mapping[str, Any]) -> dict[str, Any]:
             else []
         ),
     }
-def _is_undo_compensation_profile_item(item: Mapping[str, Any]) -> bool:
-    if str(item.get("event_key") or "").startswith("undo-feedback:"):
-        return True
-    if str(item.get("source") or "").strip().casefold() == "ui_undo":
-        return True
-    raw_id = item.get("id")
-    if raw_id is not None and not isinstance(raw_id, bool):
-        try:
-            return int(raw_id) < 0
-        except (TypeError, ValueError, OverflowError):
-            return False
-    return False
-
-
 def _profile_snapshot(
     item: Mapping[str, Any],
     *,
     state: _RawJsonState | None = None,
 ) -> dict[str, Any]:
+    from .event_reversals import is_undo_compensation_event
+
     result = _snapshot(item, PROFILE_FIELDS, state=state)
-    if _is_undo_compensation_profile_item(item):
+    if is_undo_compensation_event(item):
         raw_id = result.get("id")
         neg_id = (
             -abs(raw_id)
@@ -2317,16 +2305,21 @@ def retract_recommendation_outcome_evidence(
     source: str,
     occurred_at: str,
     event_key: str | None = None,
+    label_kinds: Sequence[str] = ("explicit_feedback",),
 ) -> int:
-    """Append retraction revisions so replay hides retracted explicit feedback without deleting rows."""
+    """Append retraction revisions so replay hides retracted curation outcomes without deleting rows."""
 
+    normalized_kinds = tuple(dict.fromkeys(str(kind) for kind in label_kinds if kind))
+    if not normalized_kinds:
+        return 0
+    kind_placeholders = ",".join("?" for _ in normalized_kinds)
     params: tuple[Any, ...]
     if event_key is not None:
-        where_clause = "o.event_key=? AND o.label_kind='explicit_feedback'"
-        params = (event_key,)
+        where_clause = f"o.event_key=? AND o.label_kind IN ({kind_placeholders})"
+        params = (event_key, *normalized_kinds)
     else:
-        where_clause = "o.candidate_id=? AND o.label_kind='explicit_feedback'"
-        params = (int(candidate_id),)
+        where_clause = f"o.candidate_id=? AND o.label_kind IN ({kind_placeholders})"
+        params = (int(candidate_id), *normalized_kinds)
     active_keys = [
         str(item["event_key"])
         for item in connection.execute(

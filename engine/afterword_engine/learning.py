@@ -20,6 +20,10 @@ from datetime import UTC, datetime
 from typing import Any
 
 from .database import transaction
+from .event_reversals import (
+    event_not_undo_compensation_sql,
+    event_not_undone_feedback_sql,
+)
 from .decision_evidence import (
     POLICY,
     POLICY_VERSION,
@@ -361,16 +365,8 @@ def record_event_in_connection(
             "SELECT e.id,e.event_key,e.run_id,e.event_type FROM recommendation_events e "
             "WHERE e.candidate_id=? AND e.event_type IN "
             "('save','reject','maybe_later','restore','read','librarr_import') "
-            "AND e.event_key NOT GLOB 'undo-feedback:*' "
-            "AND NOT EXISTS ("
-            "    SELECT 1 FROM feedback f "
-            "    WHERE f.id = CASE "
-            "        WHEN e.event_key GLOB 'feedback:*' "
-            "        THEN CAST(substr(e.event_key, 10) AS INTEGER) "
-            "    END "
-            "    AND e.event_key = 'feedback:' || f.id "
-            "    AND NULLIF(f.undone_at, '') IS NOT NULL"
-            ") "
+            f"AND {event_not_undo_compensation_sql('e')} "
+            f"AND {event_not_undone_feedback_sql('e', 'f')} "
             "ORDER BY datetime(e.occurred_at) DESC, e.id DESC LIMIT 1",
             (candidate_id,),
         ).fetchone()

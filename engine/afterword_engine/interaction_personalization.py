@@ -22,6 +22,13 @@ import numpy as np
 from .config import settings
 from .database import rows
 from .embeddings import content_hash
+from .event_reversals import (
+    event_not_undone_feedback_sql,
+    feedback_active_sql,
+    filter_active_interaction_events,
+    is_undo_compensation_event,
+    normalize_event_order_id,
+)
 from .identity import book_identity
 from .scoring import document
 from .subjects import (
@@ -120,7 +127,7 @@ def load_interaction_events(
     profile across browsers and devices.
     """
     values: tuple[Any, ...] = (max(1, min(MAX_INTERACTION_EVENTS, int(limit))),)
-    query = """
+    query = f"""
         SELECT id,event_key,candidate_id,event_type,value,occurred_at,title,author,genres,description,release_date,metadata
         FROM (
             SELECT e.id,e.event_key,e.candidate_id,e.event_type,e.value,e.occurred_at,
@@ -128,15 +135,7 @@ def load_interaction_events(
             FROM recommendation_events e
             JOIN candidates c ON c.id=e.candidate_id
             WHERE e.event_type IN ('save','reject','maybe_later','restore','read','librarr_import')
-              AND NOT EXISTS (
-                  SELECT 1 FROM feedback f
-                  WHERE f.id = CASE
-                      WHEN e.event_key GLOB 'feedback:*'
-                      THEN CAST(substr(e.event_key, 10) AS INTEGER)
-                  END
-                    AND e.event_key = 'feedback:' || f.id
-                    AND NULLIF(f.undone_at, '') IS NOT NULL
-              )
+              AND {event_not_undone_feedback_sql('e', 'f')}
             UNION ALL
             SELECT 1000000000+f.id AS id,NULL AS event_key,f.candidate_id,f.action AS event_type,
                    NULL AS value,f.created_at AS occurred_at,
@@ -144,7 +143,7 @@ def load_interaction_events(
             FROM feedback f
             JOIN candidates c ON c.id=f.candidate_id
             WHERE f.action IN ('save','reject','maybe_later','restore')
-              AND NULLIF(f.undone_at, '') IS NULL
+              AND {feedback_active_sql('f')}
               AND NOT EXISTS (
                   SELECT 1 FROM recommendation_events e
                   WHERE e.event_key='feedback:' || f.id
@@ -309,17 +308,7 @@ _UNSET = object()
 
 
 def _is_undo_compensation(event: Mapping[str, Any]) -> bool:
-    if str(event.get("event_key") or "").startswith("undo-feedback:"):
-        return True
-    if str(event.get("source") or "").strip().casefold() == "ui_undo":
-        return True
-    raw_id = event.get("id")
-    if raw_id is not None and not isinstance(raw_id, bool):
-        try:
-            return int(raw_id) < 0
-        except (TypeError, ValueError, OverflowError):
-            return False
-    return False
+    return is_undo_compensation_event(event)
 
 
 def _event_order(
@@ -335,16 +324,7 @@ def _event_order(
     # Stable event ids and input order break timestamp ties. Missing timestamps
     # sort before dated events, allowing a later known action to supersede them.
     timestamp = occurred.timestamp() if isinstance(occurred, datetime) else float("-inf")
-    raw_id = event.get("id")
-    if isinstance(raw_id, bool):
-        event_id = 0
-    else:
-        try:
-            event_id = int(raw_id or 0)
-        except (TypeError, ValueError, OverflowError):
-            event_id = 0
-    if event_id < 0:
-        event_id = -event_id
+    event_id = normalize_event_order_id(event.get("id"))
     return timestamp, event_id, input_index
 
 
@@ -434,8 +414,7 @@ def _latest_observations(
     interaction_vectors: dict[int, np.ndarray] | None = None,
 ) -> list[dict[str, Any]]:
     deduped: dict[str, list[Any]] = {}
-    for input_index, raw_event in enumerate(events):
-        event = dict(raw_event)
+    for input_index, event in enumerate(filter_active_interaction_events(events)):
         event_type = str(event.get("event_type") or "").casefold()
         if event_type not in _ELIGIBLE_EVENT_TYPES:
             continue
