@@ -4,7 +4,7 @@ Guidelines for coding agents working in the Bookward repository.
 
 ## Repository overview
 
-- `src/`: SvelteKit web application (Node 24, TypeScript, Svelte 5), server form actions, and unit tests (`src/**/*.spec.ts`).
+- `src/`: SvelteKit web application (Node 24, TypeScript, Svelte 5), server form actions, and Vitest specs (`src/**/*.{test,spec}.{js,ts}`, routed across `server`, `runes` for `*.svelte.{test,spec}.{js,ts}`, and serialized `chromium` / `chromium-runes` for `*.browser.{test,spec}.{js,ts}`, `*.browser.svelte.{test,spec}.{js,ts}`, and `CHROMIUM_SPEC_FILES` exceptions).
 - `engine/`: Python 3.12 FastAPI ingestion, scoring, SQLite, and recommendation engine (`engine/afterword_engine/`) with pytest tests (`engine/tests/`).
 - `scripts/community_smoke.py`: End-to-end integration smoke test using isolated temporary storage.
 - `scripts/reflow_overlay_audit.py`: Headless Chromium Playwright audit for 320x256 WCAG 1.4.10 reflow, top-layer `<dialog>` / `Popover` overlays, and legacy top-layer fallbacks.
@@ -15,7 +15,10 @@ Guidelines for coding agents working in the Bookward repository.
 Run the same local checks enforced by `.github/workflows/ci.yml` before opening a pull request:
 
 ~~~bash
-# Frontend (npm test requires headless Chrome or Chromium; set CHROME_BIN=/path/to/chrome to override)
+# Frontend (npm test requires headless Chrome or Chromium; set CHROME_BIN=/path/to/chrome to override.
+# vite.config.ts routes specs across server, runes, chromium, and chromium-runes by filename suffix
+# and CHROMIUM_SPEC_FILES exceptions; run targeted specs with:
+# npx vitest run --project <server|runes|chromium|chromium-runes> <spec>)
 npm ci
 npm run check
 npm test

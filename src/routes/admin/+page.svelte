@@ -425,13 +425,43 @@
 		{/each}
 	</section>
 	<section class="mt-8 card preset-tonal-surface p-6" aria-labelledby="admin-backups-heading">
-		<h2 id="admin-backups-heading" class="text-xl font-semibold">Account registry backups</h2>
+		<div class="flex flex-wrap items-center gap-3">
+			<h2 id="admin-backups-heading" class="text-xl font-semibold">Account registry backups</h2>
+			{#if data.identityBackup}
+				{#if data.identityBackup.recovery_hold}
+					<span class="badge preset-tonal-warning">Recovery hold · backups paused</span>
+				{:else}
+					<span class="badge {data.identityBackup.enabled ? 'preset-tonal-success' : 'preset-tonal-surface'}">
+						{data.identityBackup.enabled ? `Every ${data.identityBackup.interval_hours} hours` : 'Scheduled backups off'}
+					</span>
+				{/if}
+			{/if}
+		</div>
 		{#if data.identityBackup}
 			{@const backup = data.identityBackup}
 			<p class="mt-2 text-sm text-surface-700-300">
-				{backup.enabled ? `Scheduled every ${backup.interval_hours} hours.` : 'Scheduled backups are off.'}
+				{#if backup.recovery_hold}
+					Scheduled identity-registry snapshots and retention pruning are paused to protect existing snapshots.
+				{:else}
+					{backup.enabled ? `Scheduled every ${backup.interval_hours} hours.` : 'Scheduled backups are off.'}
+				{/if}
 				{backup.backups.length} snapshot{backup.backups.length === 1 ? '' : 's'} available.
 			</p>
+			{#if backup.recovery_hold}
+				<div class="mt-4 border-l-2 border-warning-500 preset-tonal-warning p-4 text-sm leading-6" role="alert">
+					{#if backup.recovery_hold_at}
+						<p class="font-semibold">Recovery hold active — scheduled identity backups are paused</p>
+						<p class="mt-1">
+							Automatic snapshots and retention pruning remain paused—even after an offline restore—so {backup.backups.length === 1 ? 'the surviving snapshot in' : `all ${backup.backups.length} surviving snapshots in`} <code class="break-words wrap-anywhere">auth-registry</code> stay retained until a host operator releases the hold with <code class="break-words wrap-anywhere">afterword_engine.auth_admin release-hold auth --confirm</code>.
+						</p>
+					{:else}
+						<p class="font-semibold">Scheduled identity backups paused — recovery hold status could not be read</p>
+						<p class="mt-1">
+							Bookward could not read recovery-hold status from the account registry, so scheduled identity snapshots and retention pruning are paused to protect existing snapshots until registry access recovers.
+						</p>
+					{/if}
+				</div>
+			{/if}
 			{#if backup.last_success_at}
 				<p class="mt-2 text-sm">Last successful backup <time datetime={backup.last_success_at}>{backupTime.format(new Date(backup.last_success_at))} UTC</time></p>
 			{/if}

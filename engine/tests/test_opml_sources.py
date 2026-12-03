@@ -1123,3 +1123,183 @@ def test_opml_batch_sync_job_scans_and_scores_imported_feeds(
         tuple(body["source_ids"]),
     )
     assert all(item["last_scanned_at"] is not None for item in scanned)
+
+
+@respx.mock
+def test_opml_sync_promotes_permanent_redirects_and_autodiscovered_feeds_in_exports(
+    database, monkeypatch: pytest.MonkeyPatch
+):
+    _mock_public_dns(
+        monkeypatch,
+        {
+            "legacy-301.example": "93.184.216.34",
+            "canonical-301.example": "93.184.216.35",
+            "legacy-308.example": "93.184.216.36",
+            "canonical-308.example": "93.184.216.37",
+            "homepage-opml.example": "93.184.216.38",
+            "temp-302.example": "93.184.216.39",
+            "ephemeral-cdn.example": "93.184.216.40",
+        },
+    )
+    with transaction() as con:
+        con.execute("UPDATE sources SET enabled=0 WHERE kind='web'")
+        con.execute("DELETE FROM candidates")
+
+    # 1. HTTP 301 permanent redirect
+    respx.get(url__regex=r"^https://93\.184\.216\.34/rss\.xml$").mock(
+        return_value=httpx.Response(
+            301, headers={"location": "https://canonical-301.example/feed.xml"}
+        )
+    )
+    respx.get(url__regex=r"^https://93\.184\.216\.35/feed\.xml$").mock(
+        return_value=httpx.Response(
+            200,
+            headers={"content-type": "application/rss+xml"},
+            content=b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Canonical 301</title>
+  <item>
+    <title>Kindred by Octavia E. Butler</title>
+    <link>/books/kindred</link>
+    <description>A contemporary writer is pulled repeatedly into the antebellum South.</description>
+    <enclosure url="https://www.canonical-301.example/covers/kindred.jpg" type="image/jpeg" />
+  </item>
+</channel></rss>""",
+        )
+    )
+
+    # 2. HTTP 308 permanent redirect
+    respx.get(url__regex=r"^https://93\.184\.216\.36/rss\.xml$").mock(
+        return_value=httpx.Response(
+            308, headers={"location": "https://canonical-308.example/atom.xml"}
+        )
+    )
+    respx.get(url__regex=r"^https://93\.184\.216\.37/atom\.xml$").mock(
+        return_value=httpx.Response(
+            200,
+            headers={"content-type": "application/atom+xml"},
+            content=b"""<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Canonical 308</title>
+  <entry>
+    <title>Parable of the Sower</title>
+    <author><name>Octavia E. Butler</name></author>
+    <link rel="alternate" href="/books/parable-of-the-sower" />
+    <summary>Lauren Olamina forges Earthseed amid near-future collapse.</summary>
+  </entry>
+</feed>""",
+        )
+    )
+
+    # 3. HTML homepage autodiscovery
+    respx.get(url__regex=r"^https://93\.184\.216\.38/$").mock(
+        return_value=httpx.Response(
+            200,
+            headers={"content-type": "text/html; charset=utf-8"},
+            content=b"""<html><head>
+  <link rel="alternate" type="application/rss+xml" title="Books RSS" href="/books/feed.xml" />
+</head><body><p>Book reviews homepage.</p></body></html>""",
+        )
+    )
+    respx.get(url__regex=r"^https://93\.184\.216\.38/books/feed\.xml$").mock(
+        return_value=httpx.Response(
+            200,
+            headers={"content-type": "application/rss+xml"},
+            content=b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Discovered Books</title>
+  <item>
+    <title>Earthsea by Ursula K. Le Guin</title>
+    <link>/reviews/earthsea</link>
+    <description>A young mage confronts the shadow he loosed upon the archipelago.</description>
+  </item>
+</channel></rss>""",
+        )
+    )
+
+    # 4. HTTP 302 temporary redirect (must NOT overwrite exported xmlUrl)
+    respx.get(url__regex=r"^https://93\.184\.216\.39/rss\.xml$").mock(
+        return_value=httpx.Response(
+            302, headers={"location": "https://ephemeral-cdn.example/rss.xml"}
+        )
+    )
+    respx.get(url__regex=r"^https://93\.184\.216\.40/rss\.xml$").mock(
+        return_value=httpx.Response(
+            200,
+            headers={"content-type": "application/rss+xml"},
+            content=b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Temporary Redirect Feed</title>
+  <item>
+    <title>The Tombs of Atuan by Ursula K. Le Guin</title>
+    <link>/books/atuan</link>
+    <description>Tenar guards the nameless labyrinth beneath the desert temple.</description>
+    <enclosure url="https://ephemeral-cdn.example/covers/atuan.jpg" type="image/jpeg" />
+  </item>
+</channel></rss>""",
+        )
+    )
+
+    respx.route(host="openlibrary.org").mock(
+        return_value=httpx.Response(200, json={"docs": [], "numFound": 0})
+    )
+    respx.route(host="www.googleapis.com").mock(
+        return_value=httpx.Response(200, json={"items": [], "totalItems": 0})
+    )
+
+    opml_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="Feed 301" xmlUrl="https://legacy-301.example/rss.xml" />
+    <outline text="Feed 308" xmlUrl="https://legacy-308.example/rss.xml" />
+    <outline text="Feed Autodiscover" xmlUrl="https://homepage-opml.example/" />
+    <outline text="Feed 302" xmlUrl="https://temp-302.example/rss.xml" />
+  </body>
+</opml>
+"""
+
+    headers = authenticated_headers()
+    with TestClient(app) as client:
+        token = client.post(
+            "/api/settings/api-tokens",
+            headers=headers,
+            json={"name": "opml-redirect-check"},
+        ).json()["token"]
+        imported = client.post(
+            "/api/sources/opml",
+            headers=headers,
+            files={"file": ("redirects.opml", opml_xml, "text/x-opml")},
+        )
+        assert imported.status_code == 200, imported.text
+        assert imported.json()["imported"] == 4
+
+        sync_result = asyncio.run(handle_job("sync"))
+        assert sync_result["collected"] == 4
+        assert not sync_result["errors"]
+
+        for export_resp in (
+            client.get("/api/sources/opml", headers=headers),
+            client.get(
+                "/api/v1/sources/opml",
+                headers={"Authorization": f"Bearer {token}"},
+            ),
+        ):
+            assert export_resp.status_code == 200
+            exported_by_title = {
+                el.attrib["title"]: el.attrib["xmlUrl"]
+                for el in ET.fromstring(export_resp.content).findall("./body/outline")
+            }
+            assert exported_by_title == {
+                "Feed 301": "https://canonical-301.example/feed.xml",
+                "Feed 308": "https://canonical-308.example/atom.xml",
+                "Feed Autodiscover": "https://homepage-opml.example/books/feed.xml",
+                "Feed 302": "https://temp-302.example/rss.xml",
+            }
+
+    kindred = row(
+        "SELECT source_url, cover_url FROM candidates WHERE title='Kindred'"
+    )
+    assert kindred["source_url"] == "https://canonical-301.example/books/kindred"
+    assert kindred["cover_url"] == "https://www.canonical-301.example/covers/kindred.jpg"
+    atuan = row(
+        "SELECT source_url, cover_url FROM candidates WHERE title='The Tombs of Atuan'"
+    )
+    assert atuan["source_url"] == "https://ephemeral-cdn.example/books/atuan"
+    assert atuan["cover_url"] == "https://ephemeral-cdn.example/covers/atuan.jpg"

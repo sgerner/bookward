@@ -25,6 +25,9 @@ type UnattachedFencedProfile = {
 type IdentityBackupStatus = {
 	enabled: boolean;
 	interval_hours: number;
+	retention_count?: number;
+	recovery_hold: boolean;
+	recovery_hold_at?: string | null;
 	last_success_at: string | null;
 	last_attempt_at: string | null;
 	last_error: string | null;
@@ -90,14 +93,14 @@ export const load: PageServerLoad = async ({ locals, url }) => {
 		accounts: Account[];
 		unattached_fenced_profiles?: UnattachedFencedProfile[];
 	};
-	let identityBackup: IdentityBackupStatus | null;
+	let rawIdentityBackup: IdentityBackupStatus | null;
 	let methods: {
 		password_enabled: boolean;
 		enrollment_verified?: boolean;
 		recent_auth_verified?: boolean;
 	};
 	try {
-		[result, identityBackup, methods] = await Promise.all([
+		[result, rawIdentityBackup, methods] = await Promise.all([
 			engine<{
 				accounts: Account[];
 				unattached_fenced_profiles?: UnattachedFencedProfile[];
@@ -116,6 +119,9 @@ export const load: PageServerLoad = async ({ locals, url }) => {
 		if (error instanceof EngineError && error.status === 403) throw redirect(303, '/');
 		throwEngineUnavailable(error);
 	}
+	const identityBackup = rawIdentityBackup
+		? { ...rawIdentityBackup, recovery_hold: Boolean(rawIdentityBackup.recovery_hold) }
+		: null;
 	const accounts = result.accounts.map((account) => {
 		const hasLocal =
 			typeof account.has_local_username === 'boolean'
