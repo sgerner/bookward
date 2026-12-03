@@ -3987,10 +3987,22 @@ def test_isolated_overlap_migration_recovers_prior_overlap_rejections_without_ex
     from afterword_engine.learning import create_recommendation_run
     from afterword_engine.overlap_migration import REVERSIBLE_OVERLAP_MIGRATION_VERSION
 
-    assert REVERSIBLE_OVERLAP_MIGRATION_VERSION == 408
-    assert REVERSIBLE_OVERLAP_MIGRATION_VERSION > 38
+    assert REVERSIBLE_OVERLAP_MIGRATION_VERSION == 39
+    assert [version for version, _ in MIGRATIONS] == list(range(1, 40))
+    db_module._validate_migrations()
 
-    monkeypatch.setattr(settings, "db", str(tmp_path / "migration_408.db"))
+    for invalid_migrations in (
+        [*MIGRATIONS[:-1], (408, "-- gap")],
+        [*MIGRATIONS, (39, "-- duplicate")],
+        [MIGRATIONS[1], MIGRATIONS[0], *MIGRATIONS[2:]],
+    ):
+        monkeypatch.setattr(db_module, "MIGRATIONS", invalid_migrations)
+        with pytest.raises(RuntimeError, match="MIGRATIONS must have unique sequential versions"):
+            db_module._validate_migrations()
+    monkeypatch.setattr(db_module, "MIGRATIONS", MIGRATIONS)
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "migration_39.db"))
+    monkeypatch.setattr(db_module, "MIGRATIONS", MIGRATIONS[:38])
     initialize(seed_demo=False)
 
     with transaction() as con:
@@ -4158,33 +4170,19 @@ def test_isolated_overlap_migration_recovers_prior_overlap_rejections_without_ex
         )
 
     run_id = create_recommendation_run([active_cand_dict], decision_evidence=evidence)
-    with transaction() as con:
-        con.execute(
-            "DELETE FROM schema_migrations WHERE version >= ?",
-            (REVERSIBLE_OVERLAP_MIGRATION_VERSION,),
-        )
+    assert [
+        item["version"] for item in rows("SELECT version FROM schema_migrations ORDER BY version")
+    ] == list(range(1, 39))
 
-    # Verify isolated migration 408 coexists cleanly alongside migration 38 and future sequential migrations.
-    base_migrations = [
-        item for item in MIGRATIONS if item[0] != REVERSIBLE_OVERLAP_MIGRATION_VERSION
+    # Upgrade from version-38 schema to sequential migration 39 twice to verify correctness and idempotency.
+    monkeypatch.setattr(db_module, "MIGRATIONS", MIGRATIONS)
+    initialize(seed_demo=False)
+    initialize(seed_demo=False)
+
+    applied_versions = [
+        item["version"] for item in rows("SELECT version FROM schema_migrations ORDER BY version")
     ]
-    overlap_entry = next(
-        item for item in MIGRATIONS if item[0] == REVERSIBLE_OVERLAP_MIGRATION_VERSION
-    )
-    monkeypatch.setattr(
-        db_module,
-        "MIGRATIONS",
-        [*base_migrations, (39, "SELECT 1;"), overlap_entry],
-    )
-
-    # Run isolated migration twice to verify both correctness and idempotency.
-    initialize(seed_demo=False)
-    initialize(seed_demo=False)
-
-    applied_versions = {
-        item["version"] for item in rows("SELECT version FROM schema_migrations")
-    }
-    assert {36, 37, 38, 39, REVERSIBLE_OVERLAP_MIGRATION_VERSION} <= applied_versions
+    assert applied_versions == list(range(1, 40))
 
     assert row("SELECT status FROM candidates WHERE id=?", (recovered_demo_overlap,))["status"] == "recommended"
     assert row(

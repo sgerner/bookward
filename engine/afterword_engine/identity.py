@@ -577,6 +577,18 @@ def book_catalog_title_identity_key(value: object) -> str:
     ``Heartstopper (Vol. 2)``) to a shared volume-scoped key.
     """
 
+    text = str(value or "")
+    if len(text) <= 512:
+        return _cached_catalog_title_identity_key(text)
+    return _book_catalog_title_identity_key(text)
+
+
+@lru_cache(maxsize=4096)
+def _cached_catalog_title_identity_key(value: str) -> str:
+    return _book_catalog_title_identity_key(value)
+
+
+def _book_catalog_title_identity_key(value: str) -> str:
     series_info = extract_series_info(value)
     if (
         series_info.volume
@@ -587,6 +599,20 @@ def book_catalog_title_identity_key(value: object) -> str:
         if base_canon:
             return canonical_part(f"{base_canon} volume {series_info.volume}")
     return canonical_part(_title_without_format_suffix(value))
+
+
+def book_canonical_author_key(value: object) -> str:
+    """Return the canonical author component shared with ``book_identity``."""
+
+    text = str(value or "")
+    if len(text) <= 512:
+        return _cached_canonical_author(text)
+    return _canonical_author(text)
+
+
+@lru_cache(maxsize=4096)
+def _cached_canonical_author(value: str) -> str:
+    return _canonical_author(value)
 
 
 def _canonical_author(value: object) -> str:
@@ -601,15 +627,27 @@ def _canonical_author(value: object) -> str:
     return " ".join(tokens)
 
 
-def _author_match_key(value: object) -> str:
-    """Normalize harmless generational suffix differences in author names."""
+@lru_cache(maxsize=4096)
+def _cached_author_match_key(value: str) -> str:
+    return _uncached_author_match_key(value)
 
-    tokens = _canonical_author(value).split()
+
+def _uncached_author_match_key(value: object) -> str:
+    tokens = book_canonical_author_key(value).split()
     while len(tokens) >= 2 and tokens[-2:] == ["et", "al"]:
         tokens = tokens[:-2]
     while tokens and tokens[-1] in _AUTHOR_SUFFIXES:
         tokens.pop()
     return " ".join(tokens)
+
+
+def _author_match_key(value: object) -> str:
+    """Normalize harmless generational suffix differences in author names."""
+
+    text = str(value or "")
+    if len(text) <= 512:
+        return _cached_author_match_key(text)
+    return _uncached_author_match_key(text)
 
 
 def book_author_identity_key(value: object) -> str:
@@ -1618,10 +1656,17 @@ class ReadIdentityIndex:
         return False
 
 
+def book_identity_and_author_key(title: object, author: object) -> tuple[str, str]:
+    """Return ``(book_identity(title, author), book_canonical_author_key(author))``."""
+
+    author_key = book_canonical_author_key(author)
+    return f"{book_catalog_title_identity_key(title)}\x1f{author_key}", author_key
+
+
 def book_identity(title: object, author: object) -> str:
     """Return a conservative, deterministic title/author identity."""
 
-    return f"{book_catalog_title_identity_key(title)}\x1f{_canonical_author(author)}"
+    return f"{book_catalog_title_identity_key(title)}\x1f{book_canonical_author_key(author)}"
 
 
 def book_identity_matches(

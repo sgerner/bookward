@@ -3343,9 +3343,9 @@ def test_existing_profile_migration_upgrades_and_query_plans(
             ),
             (expected_index_version, index_sql),
             *[
-                item
-                for item in MIGRATIONS
-                if item[0] > IMPRESSION_EFFECTIVE_TIME_INDEX_MIGRATION_VERSION
+                (version + 1, script)
+                for version, script in MIGRATIONS
+                if version > IMPRESSION_EFFECTIVE_TIME_INDEX_MIGRATION_VERSION
             ],
         ]
         expected_versions = [version for version, _ in patched_migrations]
@@ -3544,7 +3544,7 @@ def test_lifespan_upgrades_existing_legacy_and_secondary_profiles_with_indexed_q
                         "SELECT version FROM schema_migrations ORDER BY version"
                     ).fetchall()
                 ]
-                assert versions == [version for version, _ in MIGRATIONS]
+                assert versions == list(range(1, len(MIGRATIONS) + 1))
                 stat = con.execute(
                     "SELECT stat FROM sqlite_stat1 "
                     "WHERE tbl='recommendation_impressions' "

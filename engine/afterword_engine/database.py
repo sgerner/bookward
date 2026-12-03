@@ -77,7 +77,6 @@ CREATE INDEX IF NOT EXISTS idx_candidates_status_score ON candidates(status, sco
 CREATE INDEX IF NOT EXISTS idx_candidates_source ON candidates(source_id);
 CREATE INDEX IF NOT EXISTS idx_reads_rating ON reads(rating);
 """
-LEGACY_SEQUENTIAL_MIGRATION_MAX = 38
 IMPRESSION_EFFECTIVE_TIME_INDEX_MIGRATION_VERSION = 38
 
 
@@ -3816,15 +3815,10 @@ def _execute_migration_script(con: sqlite3.Connection, script: str) -> None:
 
 def _validate_migrations() -> None:
     versions = [version for version, _ in MIGRATIONS]
-    legacy_count = min(len(versions), LEGACY_SEQUENTIAL_MIGRATION_MAX)
-    expected_legacy = list(range(1, legacy_count + 1))
-    strictly_ascending = all(
-        isinstance(version, int) and not isinstance(version, bool) and version >= 1
-        for version in versions
-    ) and all(curr > prev for prev, curr in zip(versions, versions[1:]))
-    if versions[:legacy_count] != expected_legacy or not strictly_ascending:
+    expected = list(range(1, len(MIGRATIONS) + 1))
+    if versions != expected:
         raise RuntimeError(
-            f"MIGRATIONS must have unique sequential versions (1..{legacy_count} baseline, strictly ascending), got {versions}"
+            f"MIGRATIONS must have unique sequential versions 1..{len(MIGRATIONS)}, got {versions}"
         )
 
 

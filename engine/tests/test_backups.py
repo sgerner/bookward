@@ -3070,18 +3070,19 @@ def test_admin_accounts_and_auth_admin_cli_list_and_clear_restore_journals(
     ] == ["legacy"]
 
 
-def test_validate_snapshot_rejects_unknown_post_36_migration_versions(database, tmp_path):
+def test_validate_snapshot_rejects_post_39_migration_versions(database, tmp_path):
     import shutil
     import sqlite3
 
     from afterword_engine.overlap_migration import REVERSIBLE_OVERLAP_MIGRATION_VERSION
 
+    assert REVERSIBLE_OVERLAP_MIGRATION_VERSION == 39
     snap = backups.create_backup()
     source_snap = backups.backup_directory() / f"{snap['id']}.sqlite3"
-    assert backups._validate_snapshot(source_snap) == REVERSIBLE_OVERLAP_MIGRATION_VERSION
+    assert backups._validate_snapshot(source_snap) == 39
 
-    for unmerged_version in (39, 387):
-        unknown_branch_snap = tmp_path / f"sibling-migration-{unmerged_version}.sqlite3"
+    for unmerged_version in (40, 387):
+        unknown_branch_snap = tmp_path / f"future-migration-{unmerged_version}.sqlite3"
         shutil.copy2(source_snap, unknown_branch_snap)
         with sqlite3.connect(unknown_branch_snap) as con:
             con.execute("INSERT INTO schema_migrations(version) VALUES(?)", (unmerged_version,))

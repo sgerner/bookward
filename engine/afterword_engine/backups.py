@@ -22,7 +22,6 @@ from cryptography.fernet import Fernet, InvalidToken
 
 from .config import settings
 from .database import (
-    LEGACY_SEQUENTIAL_MIGRATION_MAX,
     MIGRATIONS,
     RESTORE_EPOCH_KEY,
     TOMBSTONE_SUFFIX,
@@ -1244,7 +1243,8 @@ def _restore_auth_backup_unlocked(backup_id: str) -> dict:
     if path.is_symlink() or not path.is_file() or path.resolve().parent != directory.resolve():
         raise BackupError("That identity-registry snapshot is unavailable.")
     _validate_auth_snapshot(path)
-    from .profiles import auth_path
+    from .auth_retention import prune_auth_registry
+    from .profiles import auth_path, iso, utc_now
 
     live = auth_path()
     live.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -1264,16 +1264,23 @@ def _restore_auth_backup_unlocked(backup_id: str) -> dict:
     try:
         shutil.copyfile(path, staged)
         os.chmod(staged, 0o600)
+        now_dt = utc_now()
+        now_iso = iso(now_dt)
         con = sqlite3.connect(staged, timeout=30)
         try:
             con.execute("PRAGMA foreign_keys=ON")
             con.execute("BEGIN IMMEDIATE")
-            con.execute("UPDATE auth_sessions SET revoked_at=COALESCE(revoked_at,CURRENT_TIMESTAMP)")
-            con.execute("UPDATE api_tokens SET revoked_at=COALESCE(revoked_at,CURRENT_TIMESTAMP)")
+            con.execute("UPDATE api_tokens SET revoked_at=COALESCE(revoked_at,?)", (now_iso,))
             con.execute("DELETE FROM auth_transactions")
             con.execute("DELETE FROM login_attempts")
             con.execute("DELETE FROM auth_meta WHERE key='setup_token_hash' OR (key>='lockout_notice:' AND key<'lockout_notice;')")
             con.commit()
+        finally:
+            con.close()
+        prune_auth_registry(now=now_dt, db_path=staged, purge_all_sessions=True)
+        con = sqlite3.connect(staged, timeout=30)
+        try:
+            con.execute("PRAGMA foreign_keys=ON")
             integrity = con.execute("PRAGMA integrity_check").fetchone()
             if not integrity or integrity[0] != "ok" or con.execute("PRAGMA foreign_key_check").fetchone():
                 raise BackupError("The restored identity registry failed integrity checks.")
@@ -1750,12 +1757,8 @@ def _validate_snapshot(path: Path) -> int:
         ]
         if not versions:
             raise BackupError("This backup has no Bookward schema version.")
-        known_versions = {mig_version for mig_version, _ in MIGRATIONS}
         version = max(versions)
-        if version > MIGRATIONS[-1][0] or any(
-            item > LEGACY_SEQUENTIAL_MIGRATION_MAX and item not in known_versions
-            for item in versions
-        ):
+        if version > MIGRATIONS[-1][0]:
             raise BackupError(
                 "This backup was made by a newer Bookward version. Upgrade Bookward before restoring it."
             )
@@ -2446,6 +2449,18 @@ def restore_backup(backup_id: str) -> dict:
 
 
 def _run_scheduled_auth_backup(stop: Any = None) -> dict | None:
+    from .auth_retention import prune_auth_registry
+    from .profiles import auth_path
+
+    if _backup_stop_requested(stop):
+        return None
+    if auth_path().is_file():
+        try:
+            prune_auth_registry()
+        except Exception:
+            LOGGER.exception("Scheduled Bookward identity-registry pruning failed")
+    if _backup_stop_requested(stop):
+        return None
     if has_pending_auth_backup_scrubs():
         retry_pending_auth_backup_scrubs()
         return None

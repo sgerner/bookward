@@ -5,8 +5,8 @@ from __future__ import annotations
 import json
 import sqlite3
 
-REVERSIBLE_OVERLAP_MIGRATION_VERSION = 408
-REVERSIBLE_OVERLAP_MIGRATION_MARKER = "-- MIGRATE_REVERSIBLE_OVERLAP_REJECTIONS_V408"
+REVERSIBLE_OVERLAP_MIGRATION_VERSION = 39
+REVERSIBLE_OVERLAP_MIGRATION_MARKER = "-- MIGRATE_REVERSIBLE_OVERLAP_REJECTIONS_V39"
 
 
 def migrate_reversible_overlap_rejections(con: sqlite3.Connection) -> None:
@@ -15,6 +15,7 @@ def migrate_reversible_overlap_rejections(con: sqlite3.Connection) -> None:
     from .quality import (
         DYNAMIC_OVERLAP_FLAGS,
         INTRINSIC_LOCAL_REJECT_FLAGS,
+        _NON_CATALOG_PROVIDERS,
         _POLLUTION_FLAGS,
         _parse_flags_list,
         _strip_dynamic_flags,
@@ -236,8 +237,10 @@ def migrate_reversible_overlap_rejections(con: sqlite3.Connection) -> None:
                 str(item.get("audit_version") or "") == "builtin-curated-v1"
                 or str(item.get("source_kind") or "") == "builtin"
             )
+            provider_name = str(item.get("provider") or "").strip().casefold()
             has_accepted_catalog_match = (
-                bool(str(item.get("provider") or "").strip())
+                bool(provider_name)
+                and provider_name not in _NON_CATALOG_PROVIDERS
                 and float(item.get("quality_score") or 0) > 0
             )
             if is_curated or has_accepted_catalog_match:

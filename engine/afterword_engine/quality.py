@@ -4281,6 +4281,7 @@ def _dedupe_and_hide(
         if not read_index.matches(projected_srow, candidate_keys=s_keys):
             shortlisted_index.add_keys(*s_keys)
 
+    dismissed_work_index = active_decision_identity_index(con)
     any_hidden_or_recoverable = any(
         str(item["status"]) == "hidden" for item in pool
     ) or bool(legacy_recoverable_rejected)
@@ -4296,10 +4297,8 @@ def _dedupe_and_hide(
             if "no such table: goodreads_shelf_items" not in str(exc).casefold():
                 raise
         currently_reading_index = WorkIdentityIndex.from_items(currently_reading_rows)
-        dismissed_work_index = active_decision_identity_index(con)
     else:
         currently_reading_index = WorkIdentityIndex()
-        dismissed_work_index = WorkIdentityIndex()
 
     eligible: list[tuple[Any, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]]] = []
     for item in pool:
@@ -4321,10 +4320,11 @@ def _dedupe_and_hide(
         if shortlisted_index.matches_keys(exact_keys, prefix_keys):
             hide_candidate(item, "shortlisted_overlap")
             continue
-        if is_hidden and (
-            dismissed_work_index.matches_keys(exact_keys, prefix_keys)
-            or currently_reading_index.matches_keys(exact_keys, prefix_keys)
-        ):
+        if dismissed_work_index.matches_keys(exact_keys, prefix_keys):
+            if is_hidden:
+                hide_candidate(item, None)
+            continue
+        if is_hidden and currently_reading_index.matches_keys(exact_keys, prefix_keys):
             hide_candidate(item, None)
             continue
         eligible.append((item, cand_keys))
@@ -4503,11 +4503,36 @@ def reconcile_hidden_candidates(
         ) in ('["duplicate_identity"]', '["shortlisted_overlap"]'):
             target_work_index.add({**trow_dict, "quality_status": "accepted"})
         if str(trow_dict.get("status") or "") == "read":
-            for rrow in con.execute(
-                "SELECT * FROM reads WHERE title=? AND author=?",
-                (trow_dict.get("title") or "", trow_dict.get("author") or ""),
-            ).fetchall():
-                target_work_index.add(dict(rrow))
+            from .ingestion import read_identity_rows_with_current_verified_work_ids
+
+            matched_reads = [
+                dict(rrow)
+                for rrow in con.execute(
+                    "SELECT * FROM reads WHERE title=? AND author=?",
+                    (trow_dict.get("title") or "", trow_dict.get("author") or ""),
+                ).fetchall()
+            ]
+            if matched_reads:
+                read_ids = [int(rrow["id"]) for rrow in matched_reads]
+                r_marks = ",".join("?" for _ in read_ids)
+                try:
+                    rm_rows = [
+                        dict(mrow)
+                        for mrow in con.execute(
+                            f"SELECT read_id,verified_work_id,identity_provider,"
+                            f"identity_provider_id,identity_hash "
+                            f"FROM read_metadata WHERE read_id IN ({r_marks}) AND verified_work_id!=''",
+                            read_ids,
+                        ).fetchall()
+                    ]
+                except sqlite3.OperationalError as exc:
+                    if "no such table: read_metadata" not in str(exc).casefold():
+                        raise
+                    rm_rows = []
+                for enriched_read in read_identity_rows_with_current_verified_work_ids(
+                    matched_reads, rm_rows
+                ):
+                    target_work_index.add(enriched_read)
 
     return _dedupe_and_hide(
         con,
