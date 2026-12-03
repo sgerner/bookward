@@ -16,10 +16,16 @@ import {
   isPayloadTooLarge,
   throwEngineUnavailable,
 } from "#lib/server/engine.js";
+import { formatReadingSourceProvider } from "#lib/reading-sources.js";
 import {
   RESTORE_FENCE_DETAIL,
   isRestoreFenceMessage,
 } from "#lib/restore-fence.js";
+import {
+  RATING_VALIDATION_MESSAGE,
+  isQuarterStarRating,
+  parseStarRating,
+} from "#lib/reading-history-ratings.js";
 import { toPageBook } from "#lib/server/recommendations.js";
 import { z } from "zod";
 import { fallbackBackupStatus, type BackupStatus } from "#lib/backup-status.js";
@@ -522,7 +528,7 @@ async function handleCsvImport(request: Request) {
   }
   const file = incoming.get("file");
   if (!(file instanceof File) || file.size === 0)
-    return fail(400, { message: "Choose a Goodreads or StoryGraph CSV export." });
+    return fail(400, { message: "Choose a CSV or TSV library export." });
   if (file.size > GOODREADS_CSV_MAX_BYTES)
     return fail(413, { message: GOODREADS_CSV_LIMIT_MESSAGE });
   const body = new FormData();
@@ -532,8 +538,7 @@ async function handleCsvImport(request: Request) {
       "/api/import/csv",
       { method: "POST", body },
     );
-    const provider =
-      result.source === "storygraph_csv" ? "The StoryGraph" : "Goodreads";
+    const provider = formatReadingSourceProvider(result.source);
     const noun = result.imported === 1 ? "book" : "books";
     return {
       message: `Imported ${result.imported} ${noun} from ${provider}.`,
@@ -960,17 +965,32 @@ export const actions: Actions = {
   markRead: async ({ request }) => {
     const data = await request.formData();
     const id = idSchema.safeParse(data.get("id"));
-    const rawRating = formText(data, "rating");
-    const rating = rawRating ? Number(rawRating) : undefined;
+    const rawRatingEntry = data.get("rating");
+    const rawRating =
+      typeof rawRatingEntry === "string" ? rawRatingEntry.trim() : "";
+    const parsedRating =
+      rawRatingEntry instanceof File
+        ? ({ ok: false, message: RATING_VALIDATION_MESSAGE } as const)
+        : rawRating
+          ? parseStarRating(rawRating)
+          : ({ ok: true, value: null } as const);
+    const rating =
+      parsedRating.ok && parsedRating.value !== null
+        ? parsedRating.value
+        : undefined;
     const historical = ["1", "true", "on"].includes(
       formText(data, "historical").toLowerCase(),
     );
     const parsedReadAt = parseReadAtDateInput(formText(data, "read_at"));
     if (
       !id.success ||
-      (rating !== undefined && (!Number.isInteger(rating) || rating < 1 || rating > 5))
+      !parsedRating.ok ||
+      (rating !== undefined && !isQuarterStarRating(rating))
     ) {
-      return fail(400, { message: "Choose a valid book and an optional rating from 1 to 5." });
+      return fail(400, {
+        message:
+          "Choose a valid book and an optional rating in 0.25-star increments from 0.25 to 5.",
+      });
     }
     if (!parsedReadAt.ok) {
       return fail(400, { message: parsedReadAt.message });

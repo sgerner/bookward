@@ -377,13 +377,27 @@ describe("page actions", () => {
     expect(warnSpy).not.toHaveBeenCalled();
   });
 
-  it("marks a recommended book as read with an optional rating and no device session", async () => {
-    const fetchMock = vi.fn().mockResolvedValue(
-      new Response(JSON.stringify({ status: "read", rating: 5 }), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      }),
-    );
+  it("marks a recommended book as read with whole, quarter-star, or cleared blank rating and no device session", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ status: "read", rating: 5 }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ status: "read", rating: 4.25, read_id: 77, title: "Piranesi", author: "Susanna Clarke" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ status: "read", rating: null, read_id: 78, title: "Station Eleven", author: "Emily St. John Mandel" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
     vi.stubGlobal("fetch", fetchMock);
     const body = new FormData();
     body.set("id", "42");
@@ -398,27 +412,93 @@ describe("page actions", () => {
         books: [{ id: 42, status: "read" }],
       },
     });
-    expect(fetchMock).toHaveBeenCalledWith(
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
       expect.stringContaining("/api/recommendations/42/read"),
       expect.objectContaining({
         method: "POST",
         body: JSON.stringify({ rating: 5 }),
       }),
     );
+
+    const quarterBody = new FormData();
+    quarterBody.set("id", "43");
+    quarterBody.set("rating", "4.25");
+    const quarterResult = await actions.markRead!({
+      request: new Request("http://afterword.test", { method: "POST", body: quarterBody }),
+    } as never);
+    expect(quarterResult).toMatchObject({
+      message: "Marked Read and added to your history with a 4.25-star rating.",
+      delta: {
+        books: [{ id: 43, status: "read" }],
+        read: expect.objectContaining({ id: 77, rating: 4.25 }),
+      },
+    });
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      expect.stringContaining("/api/recommendations/43/read"),
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ rating: 4.25 }),
+      }),
+    );
+
+    // Cleared rating submits rating="" -> omitted rating -> unrated read
+    const clearedBody = new FormData();
+    clearedBody.set("id", "44");
+    clearedBody.set("rating", "");
+    const clearedResult = await actions.markRead!({
+      request: new Request("http://afterword.test", { method: "POST", body: clearedBody }),
+    } as never);
+    expect(clearedResult).toEqual({
+      message: "Marked Read and added to your history.",
+      delta: {
+        books: [{ id: 44, status: "read" }],
+        read: {
+          id: 78,
+          candidate_id: 44,
+          title: "Station Eleven",
+          author: "Emily St. John Mandel",
+          rating: null,
+          read_at: null,
+          already_present: false,
+        },
+      },
+    });
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      3,
+      expect.stringContaining("/api/recommendations/44/read"),
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({}),
+      }),
+    );
   });
 
-  it("rejects an invalid manual read rating without contacting the engine", async () => {
+  it("rejects out-of-range and unsupported non-quarter manual read ratings without contacting the engine", async () => {
     const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
-    const body = new FormData();
-    body.set("id", "42");
-    body.set("rating", "6");
-    const result = await actions.markRead!({
-      request: new Request("http://afterword.test", { method: "POST", body }),
+    for (const invalid of ["6", "0", "-0.25", "5.25", "3.33", "4.3", "0.1", "NaN"]) {
+      const body = new FormData();
+      body.set("id", "42");
+      body.set("rating", invalid);
+      const result = (await actions.markRead!({
+        request: new Request("http://afterword.test", { method: "POST", body }),
+        cookies: { get: vi.fn() },
+      } as never)) as { status: number; data: { message: string } };
+
+      expect(result.status).toBe(400);
+      expect(result.data.message).toContain("0.25-star increments");
+    }
+
+    const fileBody = new FormData();
+    fileBody.set("id", "42");
+    fileBody.set("rating", new File(["4"], "rating.txt", { type: "text/plain" }));
+    const fileResult = await actions.markRead!({
+      request: new Request("http://afterword.test", { method: "POST", body: fileBody }),
       cookies: { get: vi.fn() },
     } as never);
-
-    expect(result).toMatchObject({ status: 400 });
+    expect(fileResult).toMatchObject({ status: 400 });
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
@@ -3524,39 +3604,97 @@ describe("page actions", () => {
     }
   });
 
-  it("imports a StoryGraph CSV export through the unified CSV action and names The StoryGraph", async () => {
-    const fetchMock = vi.fn().mockResolvedValue(
-      new Response(
-        JSON.stringify({ imported: 3, source: "storygraph_csv", job_id: "job-sg" }),
-        {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        },
-      ),
-    );
-    vi.stubGlobal("fetch", fetchMock);
-    const body = new FormData();
-    body.set(
-      "file",
-      new File(
-        ["Title,Authors,Read Status,Star Rating\nPiranesi,Susanna Clarke,read,4.75\n"],
-        "storygraph.csv",
-        { type: "text/csv" },
-      ),
-    );
-    const result = await actions.importCsv!({
-      request: new Request("http://afterword.test", { method: "POST", body }),
-    } as never);
-    expect(result).toEqual({
-      message: "Imported 3 books from The StoryGraph.",
-      reloadWorkspace: true,
-    });
-    expect(fetchMock.mock.calls[0][0]).toBe(
-      "http://127.0.0.1:8000/api/import/csv",
-    );
+  it("imports CSV and TSV exports across all seven trackers and names each provider accurately", async () => {
+    const cases = [
+      {
+        source: "goodreads_csv",
+        imported: 1,
+        filename: "goodreads.csv",
+        type: "text/csv",
+        expected: "Imported 1 book from Goodreads.",
+      },
+      {
+        source: "storygraph_csv",
+        imported: 3,
+        filename: "storygraph.csv",
+        type: "text/csv",
+        expected: "Imported 3 books from The StoryGraph.",
+      },
+      {
+        source: "bookwyrm_csv",
+        imported: 2,
+        filename: "bookwyrm.csv",
+        type: "text/csv",
+        expected: "Imported 2 books from BookWyrm.",
+      },
+      {
+        source: "calibre_csv",
+        imported: 4,
+        filename: "calibre.csv",
+        type: "text/csv",
+        expected: "Imported 4 books from Calibre.",
+      },
+      {
+        source: "openlibrary_csv",
+        imported: 2,
+        filename: "openlibrary.csv",
+        type: "text/csv",
+        expected: "Imported 2 books from Open Library.",
+      },
+      {
+        source: "openreads_csv",
+        imported: 5,
+        filename: "openreads.csv",
+        type: "text/csv",
+        expected: "Imported 5 books from OpenReads.",
+      },
+      {
+        source: "librarything_tsv",
+        imported: 1,
+        filename: "librarything.tsv",
+        type: "text/tab-separated-values",
+        expected: "Imported 1 book from LibraryThing.",
+      },
+    ];
+
+    for (const item of cases) {
+      const fetchMock = vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            imported: item.imported,
+            source: item.source,
+            job_id: `job-${item.source}`,
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+      );
+      vi.stubGlobal("fetch", fetchMock);
+      const body = new FormData();
+      body.set(
+        "file",
+        new File(["Title\tAuthors\nPiranesi\tSusanna Clarke\n"], item.filename, {
+          type: item.type,
+        }),
+      );
+      const result = await actions.importCsv!({
+        request: new Request("http://afterword.test", { method: "POST", body }),
+      } as never);
+      expect(result).toEqual({
+        message: item.expected,
+        reloadWorkspace: true,
+      });
+      expect(fetchMock.mock.calls[0][0]).toBe(
+        "http://127.0.0.1:8000/api/import/csv",
+      );
+    }
   });
 
   it("retains importGoodreadsCsv compatibility and surfaces 400 format errors clearly", async () => {
+    const unsupportedDetail =
+      "CSV or TSV must match Goodreads, The StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing export format";
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce(
@@ -3571,7 +3709,7 @@ describe("page actions", () => {
       .mockResolvedValueOnce(
         new Response(
           JSON.stringify({
-            detail: "CSV must match Goodreads or The StoryGraph export format",
+            detail: unsupportedDetail,
           }),
           {
             status: 400,
@@ -3608,14 +3746,14 @@ describe("page actions", () => {
       request: new Request("http://afterword.test", { method: "POST", body: invalidBody }),
     } as never)) as { status: number; data: { message: string } };
     expect(failed.status).toBe(400);
-    expect(failed.data.message).toContain("Goodreads or The StoryGraph");
+    expect(failed.data.message).toBe(unsupportedDetail);
 
     const emptyResult = (await actions.importCsv!({
       request: new Request("http://afterword.test", { method: "POST", body: new FormData() }),
     } as never)) as { status: number; data: { message: string } };
     expect(emptyResult.status).toBe(400);
     expect(emptyResult.data.message).toBe(
-      "Choose a Goodreads or StoryGraph CSV export.",
+      "Choose a CSV or TSV library export.",
     );
   });
 
@@ -3630,7 +3768,7 @@ describe("page actions", () => {
       } as never),
     ).resolves.toMatchObject({
       status: 400,
-      data: { message: "Choose a Goodreads or StoryGraph CSV export.", error: true },
+      data: { message: "Choose a CSV or TSV library export.", error: true },
     });
 
     const oversizedForm = new FormData();
