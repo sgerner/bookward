@@ -4678,7 +4678,7 @@ def _candidate_was_actively_imported(
 def _resolve_shortlist_save_provenance(
     con,
     candidate_id: int,
-) -> tuple[bool, str | None, float | None, str | None, float | None]:
+) -> tuple[bool, str | None, float | None, str | None, float | None, int | None]:
     """Resolve prior saved run_id and explicit_feedback outcome provenance after read purge."""
     cid = int(candidate_id)
     prior_event = con.execute(
@@ -4697,6 +4697,18 @@ def _resolve_shortlist_save_provenance(
         "ORDER BY id DESC LIMIT 1",
         (cid,),
     ).fetchone()
+    latest_undo_comp = (
+        con.execute(
+            "SELECT e.id, e.event_key, e.run_id, e.event_type "
+            "FROM recommendation_events e "
+            "WHERE e.candidate_id=? "
+            "AND COALESCE(e.event_key, '') GLOB 'undo-feedback:*' "
+            "ORDER BY datetime(e.occurred_at) DESC, e.id DESC LIMIT 1",
+            (cid,),
+        ).fetchone()
+        if prior_event is None and latest_active_fb is None
+        else None
+    )
     prior_was_saved = (
         str(prior_event["event_type"]) == "save"
         and (
@@ -4705,16 +4717,21 @@ def _resolve_shortlist_save_provenance(
         )
         if prior_event is not None
         else (
-            latest_active_fb is not None
-            and str(latest_active_fb["action"]) == "save"
+            str(latest_active_fb["action"]) == "save"
+            if latest_active_fb is not None
+            else (
+                latest_undo_comp is not None
+                and str(latest_undo_comp["event_type"]) == "save"
+            )
         )
     )
     if not prior_was_saved:
-        return False, None, 1.0, "explicit_feedback", 0.5
+        return False, None, 1.0, "explicit_feedback", 0.5, None
 
+    source_event = prior_event if prior_event is not None else latest_undo_comp
     prior_run_id = (
-        str(prior_event["run_id"])
-        if prior_event is not None and prior_event["run_id"]
+        str(source_event["run_id"])
+        if source_event is not None and source_event["run_id"]
         else None
     )
     if prior_run_id and _run_impression(con, prior_run_id, cid) is None:
@@ -4726,9 +4743,9 @@ def _resolve_shortlist_save_provenance(
             "FROM recommendation_evidence_outcomes "
             "WHERE event_key=? AND label_kind='explicit_feedback' "
             "ORDER BY event_revision DESC, id DESC LIMIT 1",
-            (str(prior_event["event_key"]),),
+            (str(source_event["event_key"]),),
         ).fetchone()
-        if prior_event is not None and prior_event["event_key"]
+        if source_event is not None and source_event["event_key"]
         else None
     )
     if (
@@ -4740,7 +4757,7 @@ def _resolve_shortlist_save_provenance(
         prior_run_id = str(archived_prior["run_id"])
 
     live_prior_outcome = con.execute(
-        "SELECT o.id, o.confidence, i.run_id "
+        "SELECT o.id, o.impression_id, o.confidence, i.run_id "
         "FROM recommendation_outcomes o "
         "LEFT JOIN recommendation_impressions i ON i.id=o.impression_id "
         "WHERE o.label_kind='explicit_feedback' AND o.label >= 0.5 AND ("
@@ -4750,7 +4767,7 @@ def _resolve_shortlist_save_provenance(
         (cid, cid),
     ).fetchone()
     if (
-        prior_event is None
+        source_event is None
         and prior_run_id is None
         and live_prior_outcome is not None
         and live_prior_outcome["run_id"]
@@ -4760,7 +4777,17 @@ def _resolve_shortlist_save_provenance(
         prior_run_id = str(live_prior_outcome["run_id"])
 
     if live_prior_outcome is not None:
-        return True, prior_run_id, None, None, None
+        expected_unlinked_conf = 0.8 if prior_run_id else 0.5
+        latest_imp = _find_latest_impression(con, cid, prior_run_id)
+        rebind_outcome_id: int | None = None
+        if live_prior_outcome["impression_id"] is not None and (
+            latest_imp is None
+            or int(latest_imp["id"]) != int(live_prior_outcome["impression_id"])
+            or abs(float(live_prior_outcome["confidence"]) - expected_unlinked_conf)
+            > 1e-9
+        ):
+            rebind_outcome_id = int(live_prior_outcome["id"])
+        return True, prior_run_id, None, None, None, rebind_outcome_id
 
     if (
         archived_prior is not None
@@ -4769,7 +4796,7 @@ def _resolve_shortlist_save_provenance(
         restored_confidence = float(archived_prior["confidence"])
     else:
         restored_confidence = 0.8 if prior_run_id else 0.5
-    return True, prior_run_id, 1.0, "explicit_feedback", restored_confidence
+    return True, prior_run_id, 1.0, "explicit_feedback", restored_confidence, None
 
 
 @app.delete("/api/reading-history/{read_id}")
@@ -5088,6 +5115,7 @@ def delete_reading_history_entry(
                         save_label,
                         save_label_kind,
                         save_confidence,
+                        rebind_outcome_id,
                     ) = _resolve_shortlist_save_provenance(con, cid)
                     if not prior_was_saved:
                         _clear_explicit_feedback_outcomes(
@@ -5102,7 +5130,7 @@ def delete_reading_history_entry(
                             (cid, "save", "read"),
                         ).lastrowid
                     )
-                    record_event_in_connection(
+                    saved_event = record_event_in_connection(
                         con,
                         event_key=f"feedback:{feedback_id}",
                         candidate_id=cid,
@@ -5113,6 +5141,11 @@ def delete_reading_history_entry(
                         label_kind=save_label_kind,
                         confidence=save_confidence,
                     )
+                    if rebind_outcome_id is not None:
+                        con.execute(
+                            "UPDATE recommendation_outcomes SET event_id=? WHERE id=?",
+                            (int(saved_event["id"]), rebind_outcome_id),
+                        )
             else:
                 if _is_candidate_restorable(cand, con=con):
                     next_status = "recommended"

@@ -1920,20 +1920,22 @@ def test_delete_reading_history_coordinates_shared_runs_exact_candidate_states_a
             score=81.0,
             status="recommended",
         )
+        seeded_undo_saved_cid = _insert_accepted_candidate(
+            con,
+            title="Seeded Saved Restored Then Undone",
+            author="Author Eleven",
+            score=83.0,
+            status="saved",
+        )
         for extra_rank, extra_cid in enumerate(
-            (undo_chain_saved_cid, unattributed_saved_cid), start=10
+            (undo_chain_saved_cid, unattributed_saved_cid, seeded_undo_saved_cid),
+            start=10,
         ):
             con.execute(
                 "INSERT INTO recommendation_impressions(run_id,candidate_id,rank,score,propensity,presented_at,visible_at) "
                 "VALUES(?,?,?,?,0.5,'2026-02-01T10:00:00+00:00','2026-02-01T10:00:05+00:00')",
                 (shared_run_id, extra_cid, extra_rank, 85.0),
             )
-        later_run_id = _insert_run_and_impression(
-            con,
-            shortlist_saved_cid,
-            visible_at="2026-02-04T10:00:00+00:00",
-            score=88.0,
-        )
 
     assert (
         client.post(
@@ -1969,11 +1971,71 @@ def test_delete_reading_history_coordinates_shared_runs_exact_candidate_states_a
         == 200
     )
 
-    # Unattributed prior save (run_id=None -> 0.5 confidence) stays 0.5 on Move to Shortlist.
+    # Seeded saved candidate -> restore(shared_run_id) -> undo -> read -> delete("shortlist")
+    # preserves shared_run_id and 0.8 confidence via undo-feedback:* compensation.
+    seeded_restore = client.post(
+        f"/api/recommendations/{seeded_undo_saved_cid}/feedback",
+        json={"action": "restore", "run_id": shared_run_id},
+    )
+    assert seeded_restore.status_code == 200
+    assert (
+        client.post(
+            f"/api/recommendations/{seeded_undo_saved_cid}/undo",
+            json={"decision_id": int(seeded_restore.json()["decision_id"])},
+        ).status_code
+        == 200
+    )
+    seeded_read_id = int(
+        client.post(
+            f"/api/recommendations/{seeded_undo_saved_cid}/read",
+            json={"rating": 3.75},
+        ).json()["read_id"]
+    )
+    assert (
+        client.request(
+            "DELETE",
+            f"/api/reading-history/{seeded_read_id}",
+            json={"target_status": "shortlist"},
+        ).status_code
+        == 200
+    )
+
+    # Unattributed prior save (run_id=None -> 0.5 confidence) stays 0.5 on shared_run_id
+    # even when a chronologically newer run exposes the candidate before deletion!
     assert (
         client.post(
             f"/api/recommendations/{unattributed_saved_cid}/feedback",
             json={"action": "save"},
+        ).status_code
+        == 200
+    )
+    with transaction() as con:
+        newer_ts = datetime.now(UTC).isoformat()
+        later_run_id = _insert_run_and_impression(
+            con,
+            shortlist_saved_cid,
+            visible_at=newer_ts,
+            score=88.0,
+        )
+        con.execute(
+            "INSERT INTO recommendation_impressions"
+            "(run_id,candidate_id,rank,score,propensity,presented_at,visible_at) "
+            "VALUES(?,?,2,81.0,1.0,?,?)",
+            (later_run_id, unattributed_saved_cid, newer_ts, newer_ts),
+        )
+    # Re-read and delete shortlist_saved_cid as well after later_run_id exists to prove
+    # attributed 0.8 provenance also never shifts onto chronologically newer runs.
+    shortlist_saved_read_2 = int(
+        client.post(
+            f"/api/recommendations/{shortlist_saved_cid}/read",
+            json={"rating": 4.5},
+        ).json()["read_id"]
+    )
+    assert (
+        client.request(
+            "DELETE",
+            f"/api/reading-history/{shortlist_saved_read_2}",
+            json={"target_status": "shortlist"},
         ).status_code
         == 200
     )
@@ -2012,10 +2074,11 @@ def test_delete_reading_history_coordinates_shared_runs_exact_candidate_states_a
         ("visible", shared_run_id),
         ("save", shared_run_id),
         ("save", shared_run_id),
+        ("save", shared_run_id),
     ]
 
     # Verify evaluation.load_rows sees the exact reconciled primary outcome for every choice on shared_run_id,
-    # and does NOT shift shortlist_saved_cid onto later_run_id.
+    # and does NOT shift shortlist_saved_cid or unattributed_saved_cid onto later_run_id.
     from afterword_engine.database import profile_database_path
     from afterword_engine.evaluation import _censor_row, load_rows
 
@@ -2031,6 +2094,7 @@ def test_delete_reading_history_coordinates_shared_runs_exact_candidate_states_a
         if item["run_id"] == later_run_id
     }
     assert later_eval_by_cid[shortlist_saved_cid]["label_kind"] is None
+    assert later_eval_by_cid[unattributed_saved_cid]["label_kind"] is None
     assert (
         eval_by_cid[sibling_shortlisted_cid]["label_kind"],
         eval_by_cid[sibling_shortlisted_cid]["label"],
@@ -2080,6 +2144,11 @@ def test_delete_reading_history_coordinates_shared_runs_exact_candidate_states_a
         eval_by_cid[undo_chain_saved_cid]["label_kind"],
         eval_by_cid[undo_chain_saved_cid]["label"],
         eval_by_cid[undo_chain_saved_cid]["confidence"],
+    ) == ("explicit_feedback", 1.0, 0.8)
+    assert (
+        eval_by_cid[seeded_undo_saved_cid]["label_kind"],
+        eval_by_cid[seeded_undo_saved_cid]["label"],
+        eval_by_cid[seeded_undo_saved_cid]["confidence"],
     ) == ("explicit_feedback", 1.0, 0.8)
     assert (
         eval_by_cid[unattributed_saved_cid]["label_kind"],
