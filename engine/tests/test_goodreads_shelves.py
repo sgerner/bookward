@@ -795,6 +795,35 @@ def test_import_storygraph_csv_populates_shelves_skips_dnf_and_clears_completed_
     ]
 
 
+def test_import_storygraph_csv_keeps_author_contributors_and_filters_other_roles(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from afterword_engine.ingestion import import_csv
+
+    db_path = tmp_path / "storygraph_contributors.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=False)
+
+    csv_data = (
+        "Title,Authors,Contributors,ISBN/UID,Read Status\n"
+        'Collaboration,"Primary Writer (Author), Secondary Writer",'
+        '"Third Writer (Co-Author), Cover Artist (Illustrator), Secondary Writer (Author)",'
+        "9780306406157,to-read\n"
+    ).encode("utf-8")
+
+    assert import_csv(csv_data) == {"imported": 0, "source": "storygraph_csv"}
+
+    con = sqlite3.connect(db_path)
+    try:
+        shelves = con.execute(
+            "SELECT author, additional_authors FROM goodreads_shelf_items WHERE title='Collaboration'"
+        ).fetchall()
+    finally:
+        con.close()
+
+    assert shelves == [("Primary Writer", "Secondary Writer, Third Writer")]
+
+
 def test_import_goodreads_csv_accepts_completed_custom_shelves_and_skips_abandoned_or_unrated(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -3657,35 +3686,30 @@ def test_mark_recommendation_read_deletes_matching_shelves_across_all_sources_an
             "UPDATE candidate_quality SET quality_status='accepted', metadata_confidence=1.0 "
             "WHERE candidate_id=302"
         )
-        # Seed matching shelf rows across goodreads_csv, goodreads_rss, storygraph_csv, and legacy
-        con.execute(
-            "INSERT INTO goodreads_shelf_items(shelf, source, title, author, isbn) "
-            "VALUES('to-read', 'goodreads_csv', 'Piranesi', 'Susanna Clarke', '9781635575637')"
-        )
-        con.execute(
-            "INSERT INTO goodreads_shelf_items(shelf, source, title, author, isbn) "
-            "VALUES('to-read', 'goodreads_rss', 'Piranesi: A Novel', 'Susanna Clarke', '9781635575637')"
-        )
-        con.execute(
-            "INSERT INTO goodreads_shelf_items(shelf, source, title, author, isbn) "
-            "VALUES('to-read', 'storygraph_csv', 'Piranesi (Unabridged)', 'Susanna Clarke', NULL)"
-        )
-        con.execute(
-            "INSERT INTO goodreads_shelf_items(shelf, source, title, author, isbn) "
-            "VALUES('currently-reading', 'legacy', 'Piranesi', 'Susanna Clarke', NULL)"
-        )
-        con.execute(
-            "INSERT INTO goodreads_shelf_items(shelf, source, title, author, isbn) "
-            "VALUES('to-read', 'goodreads_csv', 'The Dark Tower: The Drawing of the Three', 'Stephen King', NULL)"
-        )
-        con.execute(
-            "INSERT INTO goodreads_shelf_items(shelf, source, title, author, isbn) "
-            "VALUES('to-read', 'goodreads_csv', 'Unrelated Shelf Book', 'Other Author', NULL)"
+        # Seed matching shelf rows across all tracker families (#427/#470) and shelf states (#411)
+        con.executemany(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author, additional_authors, isbn) "
+            "VALUES(?, ?, ?, ?, ?, ?)",
+            [
+                ("to-read", "goodreads_csv", "Piranesi", "Susanna Clarke", "", "9781635575637"),
+                ("to-read", "goodreads_rss", "Piranesi: A Novel", "Susanna Clarke", "", "9781635575637"),
+                ("did-not-finish", "storygraph_csv", "Piranesi (Unabridged)", "Susanna Clarke", "Foreword Author", None),
+                ("to-read", "bookwyrm_csv", "Piranesi", "Susanna Clarke", "", None),
+                ("to-read", "calibre_csv", "Piranesi", "Susanna Clarke", "", "9781635575637"),
+                ("to-read", "openlibrary_csv", "Piranesi", "Susanna Clarke", "", None),
+                ("to-read", "openreads_csv", "Piranesi", "Susanna Clarke", "", None),
+                ("to-read", "librarything_tsv", "Piranesi", "Susanna Clarke", "", None),
+                ("currently-reading", "legacy", "Piranesi", "Susanna Clarke", "", None),
+                ("to-read", "goodreads_csv", "The Dark Tower: The Drawing of the Three", "Stephen King", "", None),
+                ("to-read", "storygraph_csv", "Unrelated Shelf Book", "Other Author", "", None),
+            ],
         )
 
-    # Temporarily clear legacy currently-reading so 301 is served and gets an impression, then re-seed
+    # Temporarily clear suppressed shelves so 301 is served and gets an impression, then re-seed
     with transaction() as con:
-        con.execute("DELETE FROM goodreads_shelf_items WHERE source='legacy'")
+        con.execute(
+            "DELETE FROM goodreads_shelf_items WHERE source IN ('legacy', 'storygraph_csv') AND title LIKE 'Piranesi%'"
+        )
     asyncio.run(score_all("local", "hashing-768"))
     recs, run_id = tracked_recommendations(limit=5)
     assert any(int(r["id"]) == 301 for r in recs) and run_id
@@ -3693,13 +3717,17 @@ def test_mark_recommendation_read_deletes_matching_shelves_across_all_sources_an
         con.execute(
             "UPDATE recommendation_impressions SET presented_at='2026-01-01T00:00:00+00:00' WHERE candidate_id=301"
         )
-        con.execute(
-            "INSERT INTO goodreads_shelf_items(shelf, source, title, author, isbn) "
-            "VALUES('currently-reading', 'legacy', 'Piranesi', 'Susanna Clarke', NULL)"
+        con.executemany(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author, additional_authors, isbn) "
+            "VALUES(?, ?, ?, ?, ?, ?)",
+            [
+                ("currently-reading", "legacy", "Piranesi", "Susanna Clarke", "", None),
+                ("did-not-finish", "storygraph_csv", "Piranesi (Unabridged)", "Susanna Clarke", "Foreword Author", None),
+            ],
         )
 
     with TestClient(app, headers=authenticated_headers()) as client:
-        resp = client.post("/api/recommendations/301/read", json={"rating": 5})
+        resp = client.post("/api/recommendations/301/read", json={"rating": 4.5})
         assert resp.status_code == 200
         read_id = int(resp.json()["read_id"])
         sequel_resp = client.post("/api/recommendations/302/read", json={"rating": 4})
@@ -3714,7 +3742,7 @@ def test_mark_recommendation_read_deletes_matching_shelves_across_all_sources_an
         ]
     assert remaining == [
         ("goodreads_csv", "to-read", "The Dark Tower: The Drawing of the Three"),
-        ("goodreads_csv", "to-read", "Unrelated Shelf Book"),
+        ("storygraph_csv", "to-read", "Unrelated Shelf Book"),
     ]
     outcome = row("SELECT * FROM recommendation_outcomes WHERE read_id=?", (read_id,))
     assert outcome is not None
@@ -3743,6 +3771,29 @@ def test_csv_import_endpoint_returns_synced_shelf_counts_without_changing_import
         "imported": 0,
         "source": "goodreads_csv",
         "shelves": {"to-read": 2, "currently-reading": 1},
+    }
+
+    # Intra-CSV shelf-to-read promotion returns post-promotion shelf counts from the import transaction,
+    # and a subsequent header-minimal read-only CSV without shelf rows reports 0 synced shelves.
+    promoted_gr = (
+        "Title,Author,My Rating,Date Read,Exclusive Shelf\n"
+        "Book A,Author A,0,,to-read\n"
+        "Book A,Author A,5,2026/02/10,read\n"
+        "Book B,Author B,0,,to-read\n"
+    ).encode("utf-8")
+    assert import_csv(promoted_gr, include_shelves=True) == {
+        "imported": 1,
+        "source": "goodreads_csv",
+        "shelves": {"to-read": 1, "currently-reading": 0},
+    }
+    minimal_read_gr = (
+        "Title,Author,My Rating,Date Read\n"
+        "Book D,Author D,4,2026/02/11\n"
+    ).encode("utf-8")
+    assert import_csv(minimal_read_gr, include_shelves=True) == {
+        "imported": 1,
+        "source": "goodreads_csv",
+        "shelves": {"to-read": 0, "currently-reading": 0},
     }
 
     shelf_only_sg = (

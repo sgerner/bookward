@@ -79,6 +79,12 @@ def test_inline_rating_set_change_clear_and_validation(database):
     assert clear_resp.json()["rating"] is None
     assert row("SELECT rating FROM reads WHERE id=?", (read_id,))["rating"] is None
 
+    # Quarter-star ratings (0.25 to 5.0) are accepted, preserving exact quarters and integer canonicalization
+    for quarter_in, expected_out in [(0.25, 0.25), (0.5, 0.5), (3.75, 3.75), ("4.5", 4.5), (4.0, 4)]:
+        q_resp = client.put(f"/api/reading-history/{read_id}", json={"rating": quarter_in})
+        assert q_resp.status_code == 200
+        assert q_resp.json()["rating"] == expected_out
+
     # Empty or whitespace-only strings are rejected with 400 (never silently clearing)
     assert client.put(f"/api/reading-history/{read_id}", json={"rating": 4}).status_code == 200
     for blank in ("", "   "):
@@ -86,8 +92,8 @@ def test_inline_rating_set_change_clear_and_validation(database):
         assert empty_resp.status_code == 400
         assert row("SELECT rating FROM reads WHERE id=?", (read_id,))["rating"] == 4
 
-    # Reject invalid ratings and missing IDs
-    for invalid in [0, -1, 6, 3.5, 4.0, True, False, "0", "6", "4.5", "five", [], {}]:
+    # Reject invalid ratings (0, out-of-range, non-quarter fractions, booleans, malformed) and missing IDs
+    for invalid in [0, 0.0, 0.1, -0.25, -1, 5.25, 6, 3.3, 3.125, True, False, "0", "6", "3.3", "1e0", "five", [], {}]:
         bad = client.put(f"/api/reading-history/{read_id}", json={"rating": invalid})
         assert bad.status_code == 422, f"Expected 422 for {invalid!r}, got {bad.status_code}"
 
@@ -1152,16 +1158,19 @@ def test_unrated_csv_and_rss_syncs_preserve_bookward_ratings_while_explicit_rati
 def test_zero_star_read_label_and_legacy_zero_rated_rows_attribute_as_completed_unrated(database):
     from afterword_engine.learning import _read_label, attribute_read_outcomes
 
-    for unrated_input in (None, 0, 0.0, "0", "0.0", -1, -0.5, float("nan"), float("inf"), ""):
+    for unrated_input in (None, 0, 0.0, "0", "0.0", -1, -0.5, 6, float("nan"), float("inf"), "", True, False):
         assert _read_label({"rating": unrated_input}) == (0.75, "completed_unrated", 0.4)
 
     assert _read_label({"rating": 0.25}) == (0.0, "rating_negative", 1.0)
     assert _read_label({"rating": 1}) == (0.0, "rating_negative", 1.0)
     assert _read_label({"rating": 1.75}) == (0.0, "rating_negative", 1.0)
     assert _read_label({"rating": 2}) == (0.0, "rating_negative", 1.0)
-    assert _read_label({"rating": 2.5}) == (0.5, "rating_neutral", 0.25)
+    assert _read_label({"rating": 2.5}) == (0.25, "rating_negative", 0.625)
+    assert _read_label({"rating": 2.75}) == (0.375, "rating_neutral", 0.4375)
     assert _read_label({"rating": 3}) == (0.5, "rating_neutral", 0.25)
-    assert _read_label({"rating": 3.75}) == (0.5, "rating_neutral", 0.25)
+    assert _read_label({"rating": 3.25}) == (0.625, "rating_neutral", 0.4375)
+    assert _read_label({"rating": 3.5}) == (0.75, "rating_positive", 0.625)
+    assert _read_label({"rating": 3.75}) == (0.875, "rating_positive", 0.8125)
     assert _read_label({"rating": 4}) == (1.0, "rating_positive", 1.0)
     assert _read_label({"rating": 4.5}) == (1.0, "rating_positive", 1.0)
     assert _read_label({"rating": 5}) == (1.0, "rating_positive", 1.0)
@@ -1295,9 +1304,9 @@ def test_unrated_refreshes_preserve_existing_fractional_ratings_metadata_and_out
         )["value"] == pytest.approx(4.75)
 
         out_neu = row("SELECT * FROM recommendation_outcomes WHERE read_id=?", (neu_id,))
-        assert out_neu["label_kind"] == "rating_neutral"
-        assert out_neu["label"] == pytest.approx(0.5)
-        assert out_neu["confidence"] == pytest.approx(0.25)
+        assert out_neu["label_kind"] == "rating_positive"
+        assert out_neu["label"] == pytest.approx(0.75)
+        assert out_neu["confidence"] == pytest.approx(0.625)
         assert row(
             "SELECT value FROM recommendation_events WHERE id=?", (out_neu["event_id"],)
         )["value"] == pytest.approx(3.5)

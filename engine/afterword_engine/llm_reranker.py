@@ -19,8 +19,14 @@ from urllib.parse import urljoin, urlparse
 import httpx
 
 from .config import settings
+from .event_reversals import is_undo_compensation_event, normalize_event_order_id
 from .http_bounds import read_bounded_json_sync
-from .identity import ReadIdentityIndex, book_identity, book_row_identity_match_keys
+from .identity import (
+    ReadIdentityIndex,
+    WorkIdentityIndex,
+    book_identity,
+    book_row_exact_and_prefix_match_keys,
+)
 from .security import safe_error_message, validate_public_url
 from .tenancy import current_profile_id, profile_database_path
 
@@ -120,16 +126,16 @@ def _with_work_identity_fields(item: Mapping[str, Any]) -> dict[str, Any]:
     return projected
 
 
-def _work_match_keys(item: Mapping[str, Any], *, cid: int | None = None) -> set[tuple[str, ...]]:
+def _work_match_keys(item: Mapping[str, Any], *, cid: int | None = None) -> WorkIdentityIndex:
     projected = _with_work_identity_fields(item)
-    keys = set(book_row_identity_match_keys(projected))
-    if not keys:
+    exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(projected)
+    if not exact_keys and not prefix_keys:
         ident = book_identity(item.get("title", ""), item.get("author", ""))
         if ident != "\x1f":
-            keys.add(("identity", ident))
+            exact_keys.add(("identity", ident))
     if cid is not None and cid > 0:
-        keys.add(("candidate_id", str(cid)))
-    return keys
+        exact_keys.add(("candidate_id", str(cid)))
+    return WorkIdentityIndex(exact_keys=exact_keys, prefix_keys=prefix_keys)
 
 
 def _parse_genres(raw_genres: object, *, limit: int = 4) -> list[str]:
@@ -155,7 +161,7 @@ def _event_chronological_key(seq_index: int, event: Mapping[str, Any]) -> tuple[
     occurred = _parse_datetime(event.get("occurred_at") or event.get("created_at"))
     has_ts = 1 if occurred is not None else 0
     ts = occurred.timestamp() if occurred is not None else float("-inf")
-    event_id = _safe_int(event.get("id"), 0)
+    event_id = normalize_event_order_id(event.get("id"))
     return (has_ts, ts, event_id, seq_index)
 
 
@@ -180,7 +186,7 @@ def _resolve_active_discovery_decisions(
     for seq_idx, raw in enumerate(interaction_events):
         if not isinstance(raw, Mapping):
             continue
-        if raw.get("undone_at") or raw.get("undone"):
+        if str(raw.get("undone_at") or "").strip() or raw.get("undone"):
             continue
         event_type = str(raw.get("event_type") or raw.get("action") or "").strip().casefold()
         if event_type not in _DECISION_EVENT_TYPES:
@@ -193,6 +199,7 @@ def _resolve_active_discovery_decisions(
     work_records: list[dict[str, Any]] = []
     for order_key, event in indexed_events:
         event_type = str(event.get("event_type") or event.get("action") or "").strip().casefold()
+        is_fallback = is_undo_compensation_event(event)
         cid_raw = event.get("candidate_id")
         cid = _safe_int(cid_raw, -1) if cid_raw is not None else -1
         title = " ".join(str(event.get("title") or "").split())[:120].strip()
@@ -202,16 +209,20 @@ def _resolve_active_discovery_decisions(
             continue
 
         matching_indices = [
-            idx for idx, existing in enumerate(work_records) if existing["keys"] & keys
+            idx
+            for idx, existing in enumerate(work_records)
+            if existing["keys"].matches_index(keys)
         ]
-        merged_keys = set(keys)
+        merged_keys = keys.copy()
         merged_title = title
         merged_author = author
         merged_genres = _parse_genres(event.get("genres"))
         merged_raw = dict(event)
+        popped_priors: list[dict[str, Any]] = []
         if matching_indices:
             for idx in reversed(matching_indices):
                 prior = work_records.pop(idx)
+                popped_priors.append(prior)
                 merged_keys.update(prior["keys"])
                 if not merged_title:
                     merged_title = prior["title"]
@@ -238,6 +249,25 @@ def _resolve_active_discovery_decisions(
                     if not merged_raw.get(field) and prior["raw_event"].get(field):
                         merged_raw[field] = prior["raw_event"][field]
 
+        prior_primary = [item for item in popped_priors if not item["is_fallback"]]
+        if is_fallback and prior_primary:
+            winner = max(prior_primary, key=lambda item: item["order_key"])
+            work_records.append(
+                {
+                    "keys": merged_keys,
+                    "cid": winner["cid"],
+                    "event_type": winner["event_type"],
+                    "value": winner["value"],
+                    "order_key": winner["order_key"],
+                    "title": winner["title"] or merged_title,
+                    "author": winner["author"] or merged_author,
+                    "genres": winner["genres"] or merged_genres,
+                    "raw_event": {**merged_raw, **winner["raw_event"]},
+                    "is_fallback": False,
+                }
+            )
+            continue
+
         work_records.append(
             {
                 "keys": merged_keys,
@@ -249,6 +279,7 @@ def _resolve_active_discovery_decisions(
                 "author": merged_author,
                 "genres": merged_genres,
                 "raw_event": merged_raw,
+                "is_fallback": is_fallback,
             }
         )
 
@@ -310,7 +341,7 @@ def _build_rerank_prompt_data(
         reverse=True,
     )
 
-    seen_read_keys: set[tuple[str, ...]] = set()
+    seen_reads = WorkIdentityIndex()
     liked: list[dict[str, Any]] = []
     disliked: list[dict[str, Any]] = []
     for _recency, r in ordered_reads:
@@ -324,17 +355,17 @@ def _build_rerank_prompt_data(
         if _is_on_slate(r):
             continue
         r_keys = _work_match_keys(r)
-        if r_keys & seen_read_keys:
+        if seen_reads.matches_index(r_keys):
             continue
-        seen_read_keys.update(r_keys)
+        seen_reads.update(r_keys)
         rating = _safe_float(r.get("rating"))
         if rating is None:
             continue
         author = " ".join(str(r.get("author") or "").split())[:100].strip()
         entry = {"title": title, "author": author, "rating": rating}
-        if rating >= 4.0 and len(liked) < cap_items:
+        if rating >= 3.5 and len(liked) < cap_items:
             liked.append(entry)
-        elif 0.0 < rating <= 2.0 and len(disliked) < disliked_cap:
+        elif 0.0 < rating <= 2.5 and len(disliked) < disliked_cap:
             disliked.append(entry)
 
     active_decisions = _resolve_active_discovery_decisions(interaction_events)
@@ -356,12 +387,12 @@ def _build_rerank_prompt_data(
             continue
         if event_type == "read":
             rating = decision["value"]
-            if rating is not None and not (decision["keys"] & seen_read_keys):
-                seen_read_keys.update(decision["keys"])
+            if rating is not None and not seen_reads.matches_index(decision["keys"]):
+                seen_reads.update(decision["keys"])
                 read_entry = {"title": title, "author": author, "rating": rating}
-                if rating >= 4.0 and len(liked) < cap_items:
+                if rating >= 3.5 and len(liked) < cap_items:
                     liked.append(read_entry)
-                elif 0.0 < rating <= 2.0 and len(disliked) < disliked_cap:
+                elif 0.0 < rating <= 2.5 and len(disliked) < disliked_cap:
                     disliked.append(read_entry)
             continue
 
