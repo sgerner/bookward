@@ -105,7 +105,7 @@ PROFILE_FIELDS = (
     "first_publication_year", "publication_work_id",
 )
 REQUEST_FIELDS = (
-    "status", "limit", "offset", "recommended_limit", "build_id",
+    "status", "limit", "offset", "recommended_limit", "surface", "build_id",
     "engine_revision", "pipeline_version", "ranking_at", "exploration_enabled",
     "exploration_epsilon", "exploration_stable_top_k",
 )
@@ -323,7 +323,7 @@ def _safe_context(context: Mapping[str, Any] | None) -> dict[str, Any]:
         if key not in context:
             continue
         value = context[key]
-        if key in {"build_id", "engine_revision", "pipeline_version"}:
+        if key in {"build_id", "engine_revision", "pipeline_version", "surface"}:
             output[key] = _safe_identifier(value)
         else:
             output[key] = _json_value(value)

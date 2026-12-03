@@ -2,7 +2,7 @@ services:
   afterword:
     build: .
     restart: unless-stopped
-    ports: ["${BIND_ADDRESS:-127.0.0.1}:3000:3000"]
+    ports: ["${BIND_ADDRESS:-127.0.0.1}:${HOST_PORT:-3000}:3000"]
     environment:
       ORIGIN: ${ORIGIN:-}
       PROTOCOL_HEADER: ${PROTOCOL_HEADER:-}
@@ -13,6 +13,9 @@ services:
       ADDRESS_HEADER: ${ADDRESS_HEADER:-}
       XFF_DEPTH: ${XFF_DEPTH:-1}
       BODY_SIZE_LIMIT: ${BODY_SIZE_LIMIT:-12M}
+    healthcheck:
+      start_period: 10s
+      start_interval: 2s
     depends_on:
       engine:
         condition: service_healthy
@@ -59,6 +62,9 @@ services:
     volumes: ["afterword-data:/data", "afterword-backups:/backups"]
     expose: ["8000"]
     extra_hosts: ["host.docker.internal:host-gateway"]
+    healthcheck:
+      start_period: 10s
+      start_interval: 2s
     networks: ["books"]
 
   ollama:
