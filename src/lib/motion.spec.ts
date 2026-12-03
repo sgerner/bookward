@@ -244,7 +244,7 @@ describe('Settings Weekly Digest delivery status icon', () => {
 			},
 		});
 
-		const bannerIdx = pendingRender.body.indexOf('Last email delivery:');
+		const bannerIdx = pendingRender.body.indexOf('Email weekly delivery');
 		expect(bannerIdx).toBeGreaterThan(-1);
 		const bannerSnippet = pendingRender.body.slice(
 			Math.max(0, bannerIdx - 450),
@@ -264,7 +264,8 @@ describe('Settings Weekly Digest delivery status icon', () => {
 				form: null,
 			},
 		});
-		const failedIdx = failedRender.body.indexOf('Last email delivery:');
+		const failedIdx = failedRender.body.indexOf('Email weekly delivery');
+		expect(failedIdx).toBeGreaterThan(-1);
 		const failedSnippet = failedRender.body.slice(Math.max(0, failedIdx - 450), failedIdx + 450);
 		expect(failedSnippet).toContain('lucide-triangle-alert');
 		expect(failedSnippet).not.toContain('animate-spin');

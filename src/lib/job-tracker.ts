@@ -344,7 +344,7 @@ export function formatCompletedJobNotice(job: SettledJobRecord): string | null {
 	if (kind === 'digest:manual' || kind === 'digest:force' || job.actionKey === 'digest-run') {
 		if (result?.status === 'skipped') {
 			if (result.reason === 'no_new_recommendations') {
-				return 'Digest skipped: no new recommendations matched your minimum score.';
+				return 'Digest skipped: no new recommendations matched your minimum score. Your weekly schedule stays armed.';
 			}
 			if (result.reason === 'already_delivered') {
 				return result.period
