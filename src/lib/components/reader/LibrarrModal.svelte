@@ -53,7 +53,7 @@
     getRunId: (bookId: number) => string;
     recordBookEvent: (
       candidateId: number,
-      eventType: "librarr_search" | "librarr_import",
+      eventType: "librarr_search",
       metadata?: Record<string, unknown>,
     ) => void;
     announceActionSuccess: (message: string) => void;
@@ -307,7 +307,7 @@
 
   async function addLibrarrResult(
     result: LibrarrResult,
-    index: number,
+    _index: number,
     closeAfter = true,
   ) {
     const identity = resultIdentity(result);
@@ -341,7 +341,6 @@
       if (!response.ok)
         throw new Error(payloadErrorMessage(payload, "Librarr could not add that book."));
       onBookImported?.(payload.candidate);
-      if (book) recordBookEvent(book.id, "librarr_import", { result_index: index });
       librarrSearchMessage = `${resultTitle(result)} added to Librarr.`;
       if (closeAfter) {
         announceActionSuccess(`${resultTitle(result)} added to Librarr.`);
