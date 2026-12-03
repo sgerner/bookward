@@ -132,6 +132,9 @@
     announceActionError,
     onHistoryItemRated,
     onRequestRemoveRead,
+    beginScoreMutation,
+    onScoreJobQueued,
+    catalogAuditJobRunning = false,
     onCatalogAuditCompleted,
     restoreFenced = false,
     restoreFenceDetail = "",
@@ -172,6 +175,16 @@
       opener: HTMLElement;
       modalComponent: typeof RemoveReadModal;
     }) => void;
+    beginScoreMutation?: (actionKey: string) => {
+      seq: number;
+      finish: () => void;
+    };
+    onScoreJobQueued?: (
+      actionKey: string,
+      payload: unknown,
+      trackedSeq?: number,
+    ) => void;
+    catalogAuditJobRunning?: boolean;
     onCatalogAuditCompleted: () => Promise<void> | void;
     restoreFenced?: boolean;
     restoreFenceDetail?: string;
@@ -204,6 +217,8 @@
       announceSuccess: announceActionSuccess,
       announceError: announceActionError,
       onItemRated: onHistoryItemRated,
+      beginScoreMutation,
+      onScoreJobQueued,
     });
   });
 
@@ -648,7 +663,9 @@
   });
 
   const catalogAudit = $derived(catalogQuality.audit);
-  const isCatalogAuditActive = $derived(catalogAudit.active);
+  const isCatalogAuditActive = $derived(
+    Boolean(catalogAudit.active || catalogAuditJobRunning),
+  );
   const catalogStatusCounts = $derived.by(() => {
     const counts: Record<string, number> = {};
     for (const item of catalogQuality.statuses) {
@@ -710,6 +727,7 @@
     if (typeof window === "undefined") return;
     if (
       restoreFenced ||
+      catalogAuditJobRunning ||
       !shouldPollCatalogAudit(activeView, { active: isCatalogAuditActive }) ||
       catalogQualityPollStopped
     ) {
@@ -1985,7 +2003,7 @@
             class="btn btn-sm min-h-9 preset-tonal-secondary"
             type="submit"
             disabled={catalogAudit.active}
-            aria-disabled={isPending("catalog-audit-retry")}
+            aria-disabled={isPending("catalog-audit-retry") || isCatalogAuditActive}
             aria-busy={isPending("catalog-audit-retry")}
           >
             {#if isPending("catalog-audit-retry")}<RefreshCw
@@ -2009,10 +2027,10 @@
           class="btn btn-reflow min-h-11 w-full preset-filled-primary-500"
           type="submit"
           disabled={catalogAudit.active}
-          aria-disabled={isPending("catalog-audit-incremental") || isPending("catalog-audit-full")}
+          aria-disabled={isPending("catalog-audit-incremental") || isPending("catalog-audit-full") || isCatalogAuditActive}
           aria-busy={isPending("catalog-audit-incremental")}
         >
-          {#if isPending("catalog-audit-incremental") || (catalogAudit.active && catalogAudit.mode === "incremental")}<RefreshCw
+          {#if isPending("catalog-audit-incremental") || (isCatalogAuditActive && catalogAudit.mode === "incremental")}<RefreshCw
               size={16}
               class="animate-spin"
             />{:else}<Search size={16} />{/if} Audit due books
@@ -2029,10 +2047,10 @@
           class="btn btn-reflow min-h-11 w-full preset-tonal-secondary"
           type="submit"
           disabled={catalogAudit.active && catalogAudit.mode === "full"}
-          aria-disabled={isPending("catalog-audit-full") || isPending("catalog-audit-incremental")}
+          aria-disabled={isPending("catalog-audit-full") || isPending("catalog-audit-incremental") || (isCatalogAuditActive && catalogAudit.mode === "full")}
           aria-busy={isPending("catalog-audit-full")}
         >
-          {#if isPending("catalog-audit-full") || (catalogAudit.active && catalogAudit.mode === "full")}<RefreshCw
+          {#if isPending("catalog-audit-full") || (isCatalogAuditActive && catalogAudit.mode === "full")}<RefreshCw
               size={16}
               class="animate-spin"
             />{:else}<RefreshCw size={16} />{/if} Re-check full catalog
@@ -2687,12 +2705,12 @@
         {#if shouldShowDigestTestButton(digestSettings, digestDraft, channel)}<form method="POST" action="?/sendDigestTest" use:enhance={setPending(`digest-test-${channel}`)}>
           <ProfileField profileId={data.user?.profile_id} />
           <input type="hidden" name="channel" value={channel} />
-          <button class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" type="submit" disabled={!canTestDigestChannel(digestSettings, digestDraft, channel)} aria-disabled={isPending(`digest-test-${channel}`)} aria-busy={isPending(`digest-test-${channel}`)}>{#if channel === "discord"}<MessageCircle size={15} />{:else}<Mail size={15} />{/if}{#if isPending(`digest-test-${channel}`)}<RefreshCw size={15} class="animate-spin" />{:else}Send {channel} test{/if}</button>
+          <button class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" type="submit" disabled={!canTestDigestChannel(digestSettings, digestDraft, channel)} aria-disabled={isPending(`digest-test-${channel}`)} aria-busy={isPending(`digest-test-${channel}`)}>{#if isPending(`digest-test-${channel}`)}<RefreshCw size={15} class="animate-spin" />{:else if channel === "discord"}<MessageCircle size={15} />{:else}<Mail size={15} />{/if} Send {channel} test</button>
         </form>{/if}
       {/each}
       <form method="POST" action="?/runDigest" use:enhance={setPending("digest-run")} class="sm:ml-auto">
         <ProfileField profileId={data.user?.profile_id} />
-        <button class="btn btn-sm btn-reflow min-h-10 preset-filled-tertiary-500" type="submit" disabled={!canRunDigestNow(digestSettings, digestDraft)} aria-disabled={isPending("digest-run")} aria-busy={isPending("digest-run")}><Send size={15} /> Run digest now</button>
+        <button class="btn btn-sm btn-reflow min-h-10 preset-filled-tertiary-500" type="submit" disabled={!canRunDigestNow(digestSettings, digestDraft)} aria-disabled={isPending("digest-run")} aria-busy={isPending("digest-run")}>{#if isPending("digest-run")}<RefreshCw size={15} class="animate-spin" />{:else}<Send size={15} />{/if} Run digest now</button>
       </form>
     </div>
     <StatusRegion
@@ -2745,7 +2763,7 @@
             {#if delivery.status === "sent"}<Check size={16} class="shrink-0" />{:else if delivery.status === "failed"}<TriangleAlert size={16} class="shrink-0" />{:else}<Clock size={16} class="shrink-0" aria-hidden="true" />{/if}
             <span class="min-w-0 flex-1 break-words">{channelLabel} weekly delivery{#if delivery.period_key}{` (${delivery.period_key})`}{/if}: <strong>{delivery.status}</strong>{#if delivery.sent_at}{` · ${formatDeliveryDate(delivery.sent_at)}`}{:else if delivery.updated_at}{` · ${formatDeliveryDate(delivery.updated_at)}`}{/if}{#if delivery.error}<span class="mt-1 block text-xs">{delivery.error}</span>{/if}</span>
             {#if delivery.status === "failed"}<form method="POST" action="?/retryDigest" use:enhance={setPending(`digest-retry-${delivery.channel}`)}>
-              <ProfileField profileId={data.user?.profile_id} /><input type="hidden" name="id" value={delivery.id} /><button class="btn btn-sm btn-reflow min-h-9 preset-tonal-secondary" type="submit" aria-label={`Retry ${delivery.channel} delivery`} aria-disabled={isPending(`digest-retry-${delivery.channel}`)} aria-busy={isPending(`digest-retry-${delivery.channel}`)}><RefreshCw size={14} /> Retry</button></form>{/if}
+              <ProfileField profileId={data.user?.profile_id} /><input type="hidden" name="id" value={delivery.id} /><button class="btn btn-sm btn-reflow min-h-9 preset-tonal-secondary" type="submit" aria-label={`Retry ${delivery.channel} delivery`} aria-disabled={isPending(`digest-retry-${delivery.channel}`)} aria-busy={isPending(`digest-retry-${delivery.channel}`)}><RefreshCw size={14} class={isPending(`digest-retry-${delivery.channel}`) ? "animate-spin" : ""} /> Retry</button></form>{/if}
           </div>
         {/each}
       </div>
