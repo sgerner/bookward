@@ -2,6 +2,10 @@ import type { SubmitFunction } from '$app/forms';
 import { tick } from 'svelte';
 import { actionResultMessage } from '#lib/action-result-message.js';
 import { reconcilePendingFocusAfterUpdate } from '#lib/pending-focus.js';
+import {
+	READ_DATE_INPUT_VALIDATION_MESSAGE,
+	resolveBrowserTimeZone,
+} from '#lib/reading-history-dates.js';
 
 export type OptimisticChange = {
 	commit?: () => void;
@@ -132,6 +136,19 @@ export function createMarkReadSubmit<TData = Record<string, unknown>>(options: {
 }): SubmitFunction {
 	const key = `shortlist-read-${options.bookId}`;
 	return ({ formData, formElement, submitter, cancel }) => {
+		const dateInput = formElement?.querySelector?.('input[name="read_at"]') as
+			| HTMLInputElement
+			| null
+			| undefined;
+		if (dateInput?.validity?.badInput) {
+			options.setError(READ_DATE_INPUT_VALIDATION_MESSAGE);
+			cancel?.();
+			return;
+		}
+		if (!String(formData.get('timezone') ?? '').trim()) {
+			const timezone = resolveBrowserTimeZone();
+			if (timezone) formData.set('timezone', timezone);
+		}
 		const resolvedSubmitter = submitter ?? null;
 		if (
 			options.isPending?.(key) ||
@@ -333,6 +350,7 @@ export function createPendingActionSubmit<
 	) => OptimisticChange | void;
 	announceError: (message: string) => void;
 	shouldReloadSourceToggle?: (resultData?: Record<string, unknown>, formData?: FormData) => boolean;
+	reloadWorkspace?: () => Promise<void>;
 	onSuccess?: (params: {
 		key: string;
 		data?: TData;
@@ -419,11 +437,20 @@ export function createPendingActionSubmit<
 						})
 					: false;
 				const resetForm = succeeded && shouldResetPendingForm(options.key);
-				await update({
-					reset: resetForm,
-					navigate: false,
-					invalidateAll: reloadWorkspace
-				});
+				if (reloadWorkspace && options.reloadWorkspace) {
+					await options.reloadWorkspace();
+					await update({
+						reset: resetForm,
+						navigate: false,
+						invalidateAll: false
+					});
+				} else {
+					await update({
+						reset: resetForm,
+						navigate: false,
+						invalidateAll: reloadWorkspace
+					});
+				}
 				if (succeeded) {
 					if (!resetForm) {
 						clearTransientSecretInputs(formElement);

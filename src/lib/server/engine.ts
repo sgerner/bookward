@@ -206,6 +206,7 @@ export const ADMIN_DELETE_DEFERRED_MESSAGE =
 const SAFE_EXACT_5XX_MESSAGES = new Set([
   RESTORE_FENCE_DETAIL,
   'API token verification is busy. Try again shortly.',
+  'Password verification is busy. Try again shortly.',
   'Your Bookward profile is temporarily unavailable. Please try again.',
   'The account was created but its profile could not be initialized',
   SELF_DELETE_DEFERRED_MESSAGE,

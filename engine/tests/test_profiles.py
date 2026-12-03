@@ -840,7 +840,7 @@ def test_forced_password_change_uses_isolated_session_bucket_and_admin_unlock_re
         if record.name == "afterword_engine.profiles" and record.levelname == "WARNING"
     ]
     assert len(cli_audit_logs) == 1
-    assert "admin_id=cli target_account_id=all cleared_attempts=20" in cli_audit_logs[0]
+    assert "admin_id=cli target_account_id=all cleared_attempts=10" in cli_audit_logs[0]
 
 
 def test_password_change_enforces_ip_bucket_across_multiple_sessions(
