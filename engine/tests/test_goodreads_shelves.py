@@ -795,6 +795,35 @@ def test_import_storygraph_csv_populates_shelves_skips_dnf_and_clears_completed_
     ]
 
 
+def test_import_storygraph_csv_keeps_author_contributors_and_filters_other_roles(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from afterword_engine.ingestion import import_csv
+
+    db_path = tmp_path / "storygraph_contributors.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=False)
+
+    csv_data = (
+        "Title,Authors,Contributors,ISBN/UID,Read Status\n"
+        'Collaboration,"Primary Writer (Author), Secondary Writer",'
+        '"Third Writer (Co-Author), Cover Artist (Illustrator), Secondary Writer (Author)",'
+        "9780306406157,to-read\n"
+    ).encode("utf-8")
+
+    assert import_csv(csv_data) == {"imported": 0, "source": "storygraph_csv"}
+
+    con = sqlite3.connect(db_path)
+    try:
+        shelves = con.execute(
+            "SELECT author, additional_authors FROM goodreads_shelf_items WHERE title='Collaboration'"
+        ).fetchall()
+    finally:
+        con.close()
+
+    assert shelves == [("Primary Writer", "Secondary Writer, Third Writer")]
+
+
 def test_import_goodreads_csv_accepts_completed_custom_shelves_and_skips_abandoned_or_unrated(
     tmp_path: Path, monkeypatch
 ) -> None:

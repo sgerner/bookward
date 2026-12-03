@@ -64,28 +64,46 @@ def migrate_reversible_overlap_rejections(con: sqlite3.Connection) -> None:
 
         dismissal_clauses: list[str] = []
         if has_feedback:
+            from .event_reversals import feedback_active_sql
+
             dismissal_clauses.append(
-                """EXISTS (
+                f"""EXISTS (
                     SELECT 1 FROM feedback f
                     WHERE f.candidate_id = c.id
-                      AND f.undone_at IS NULL
+                      AND {feedback_active_sql('f')}
                       AND f.action IN ('reject', 'maybe_later')
                       AND f.id = (
                           SELECT MAX(f2.id) FROM feedback f2
                           WHERE f2.candidate_id = c.id
-                            AND f2.undone_at IS NULL
+                            AND {feedback_active_sql('f2')}
                       )
                 )"""
             )
         if has_events:
+            event_cols = {
+                str(col[1])
+                for col in con.execute(
+                    "PRAGMA table_info(recommendation_events)"
+                ).fetchall()
+            }
+            if has_feedback and "event_key" in event_cols:
+                from .event_reversals import event_not_undone_feedback_sql
+
+                event_guard = f"AND {event_not_undone_feedback_sql('e', 'ef')}"
+                event_max_guard = f"AND {event_not_undone_feedback_sql('e2', 'ef2')}"
+            else:
+                event_guard = ""
+                event_max_guard = ""
             dismissal_clauses.append(
-                """EXISTS (
+                f"""EXISTS (
                     SELECT 1 FROM recommendation_events e
                     WHERE e.candidate_id = c.id
                       AND e.event_type IN ('reject', 'maybe_later')
+                      {event_guard}
                       AND e.id = (
                           SELECT MAX(e2.id) FROM recommendation_events e2
                           WHERE e2.candidate_id = c.id
+                            {event_max_guard}
                       )
                 )"""
             )

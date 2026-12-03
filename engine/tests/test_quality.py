@@ -3988,7 +3988,7 @@ def test_isolated_overlap_migration_recovers_prior_overlap_rejections_without_ex
     from afterword_engine.overlap_migration import REVERSIBLE_OVERLAP_MIGRATION_VERSION
 
     assert REVERSIBLE_OVERLAP_MIGRATION_VERSION == 408
-    assert REVERSIBLE_OVERLAP_MIGRATION_VERSION > 37
+    assert REVERSIBLE_OVERLAP_MIGRATION_VERSION > 38
 
     monkeypatch.setattr(settings, "db", str(tmp_path / "migration_408.db"))
     initialize(seed_demo=False)
@@ -4164,7 +4164,7 @@ def test_isolated_overlap_migration_recovers_prior_overlap_rejections_without_ex
             (REVERSIBLE_OVERLAP_MIGRATION_VERSION,),
         )
 
-    # Verify isolated migration 408 coexists cleanly alongside migration 37 and future sequential migrations.
+    # Verify isolated migration 408 coexists cleanly alongside migration 38 and future sequential migrations.
     base_migrations = [
         item for item in MIGRATIONS if item[0] != REVERSIBLE_OVERLAP_MIGRATION_VERSION
     ]
@@ -4174,7 +4174,7 @@ def test_isolated_overlap_migration_recovers_prior_overlap_rejections_without_ex
     monkeypatch.setattr(
         db_module,
         "MIGRATIONS",
-        [*base_migrations, (38, "SELECT 1;"), overlap_entry],
+        [*base_migrations, (39, "SELECT 1;"), overlap_entry],
     )
 
     # Run isolated migration twice to verify both correctness and idempotency.
@@ -4184,7 +4184,7 @@ def test_isolated_overlap_migration_recovers_prior_overlap_rejections_without_ex
     applied_versions = {
         item["version"] for item in rows("SELECT version FROM schema_migrations")
     }
-    assert {36, 37, 38, REVERSIBLE_OVERLAP_MIGRATION_VERSION} <= applied_versions
+    assert {36, 37, 38, 39, REVERSIBLE_OVERLAP_MIGRATION_VERSION} <= applied_versions
 
     assert row("SELECT status FROM candidates WHERE id=?", (recovered_demo_overlap,))["status"] == "recommended"
     assert row(

@@ -27,8 +27,8 @@ from .config import settings
 from .database import RestoreEpochError, fenced_async, row, rows, transaction, upsert_setting
 from .http_bounds import stream_bytes_async
 from .identity import (
-    AsymmetricIdentityLookup,
     ReadIdentityIndex,
+    WorkIdentityIndex,
     book_row_exact_and_prefix_match_keys,
 )
 from .ingestion import (
@@ -36,7 +36,7 @@ from .ingestion import (
     read_identity_rows_with_current_verified_work_ids,
     resolve_eligible_candidate_sources,
 )
-from .quality import _projected_verified_identity_row, active_decision_identity_lookup
+from .quality import _projected_verified_identity_row, active_decision_identity_index
 from .security import BLOCKED_HOSTS, safe_error_message, validate_public_url
 
 
@@ -395,7 +395,7 @@ def _candidate_rows(config: dict, include_seen: bool = False) -> list[dict]:
     read_index = ReadIdentityIndex.from_reads(
         read_identity_rows_with_current_verified_work_ids(read_rows, read_metadata)
     )
-    shortlist_key_pairs: list[tuple[set[tuple[str, ...]], set[tuple[str, ...]]]] = []
+    shortlist_index = WorkIdentityIndex()
     for srow in rows(
         "SELECT c.*,q.openlibrary_work_id quality_openlibrary_work_id,"
         "q.work_id quality_work_id,q.provider quality_provider,"
@@ -409,27 +409,22 @@ def _candidate_rows(config: dict, include_seen: bool = False) -> list[dict]:
         projected_srow = _projected_verified_identity_row(srow)
         s_keys = book_row_exact_and_prefix_match_keys(projected_srow)
         if not read_index.matches(projected_srow, candidate_keys=s_keys):
-            shortlist_key_pairs.append(s_keys)
-    shortlist_lookup = AsymmetricIdentityLookup.from_precomputed_keys(shortlist_key_pairs)
-    decision_lookup = active_decision_identity_lookup()
+            shortlist_index.add_keys(*s_keys)
+    decision_index = active_decision_identity_index()
     selected = []
-    seen_exact_keys: set[tuple[str, ...]] = set()
-    seen_any_keys: set[tuple[str, ...]] = set()
+    seen_candidates = WorkIdentityIndex()
     for item in result:
         projected_item = _projected_verified_identity_row(item)
         exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(projected_item)
         if (
             read_index.matches(projected_item, candidate_keys=(exact_keys, prefix_keys))
-            or shortlist_lookup.matches_keys(exact_keys, prefix_keys)
-            or decision_lookup.matches_keys(exact_keys, prefix_keys)
-            or (exact_keys & seen_any_keys)
-            or (prefix_keys & seen_exact_keys)
+            or shortlist_index.matches_keys(exact_keys, prefix_keys)
+            or decision_index.matches_keys(exact_keys, prefix_keys)
+            or seen_candidates.matches_keys(exact_keys, prefix_keys)
         ):
             continue
         selected.append(item)
-        seen_exact_keys.update(exact_keys)
-        seen_any_keys.update(exact_keys)
-        seen_any_keys.update(prefix_keys)
+        seen_candidates.add_keys(exact_keys, prefix_keys)
         if len(selected) >= config["maximum_books"]:
             break
     result = selected

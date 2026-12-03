@@ -77,7 +77,49 @@ CREATE INDEX IF NOT EXISTS idx_candidates_status_score ON candidates(status, sco
 CREATE INDEX IF NOT EXISTS idx_candidates_source ON candidates(source_id);
 CREATE INDEX IF NOT EXISTS idx_reads_rating ON reads(rating);
 """
-LEGACY_SEQUENTIAL_MIGRATION_MAX = 37
+LEGACY_SEQUENTIAL_MIGRATION_MAX = 38
+IMPRESSION_EFFECTIVE_TIME_INDEX_MIGRATION_VERSION = 38
+
+
+def sql_impression_timestamp_us(column_expr: str) -> str:
+    """Build a deterministic SQLite UTC-microsecond expression matching ``_read_time``."""
+    s = f"upper(replace(replace(trim({column_expr}), '/', '-'), ',', '.'))"
+    rest = f"substr({s}, 21)"
+    tz_dot = f"ltrim({rest}, '0123456789')"
+    frac = f"substr({rest}, 1, length({rest}) - length({tz_dot}))"
+    whole = (
+        f"CASE "
+        f"WHEN substr({s}, 20, 1) = '.' THEN "
+        f"CASE WHEN length({frac}) = 0 THEN NULL "
+        f"ELSE substr({s}, 1, 19) || (CASE "
+        f"WHEN {tz_dot} GLOB '[+-][0-9][0-9][0-9][0-9]' THEN substr({tz_dot}, 1, 3) || ':' || substr({tz_dot}, 4, 2) "
+        f"WHEN {tz_dot} GLOB '[+-][0-9][0-9]' THEN {tz_dot} || ':00' "
+        f"WHEN {tz_dot} GLOB '[+-][0-9][0-9]:[0-9][0-9]:00' THEN substr({tz_dot}, 1, 6) "
+        f"ELSE {tz_dot} END) END "
+        f"WHEN {s} GLOB '????-??-??[T ]??:??:??[+-][0-9][0-9][0-9][0-9]' THEN substr({s}, 1, 22) || ':' || substr({s}, 23, 2) "
+        f"WHEN {s} GLOB '????-??-??[T ]??:??:??[+-][0-9][0-9]' THEN {s} || ':00' "
+        f"WHEN {s} GLOB '????-??-??[T ]??:??:??[+-][0-9][0-9]:[0-9][0-9]:00' THEN substr({s}, 1, 25) "
+        f"WHEN {s} GLOB '????-??-??[T ]??:??[+-][0-9][0-9][0-9][0-9]' THEN substr({s}, 1, 19) || ':' || substr({s}, 20, 2) "
+        f"WHEN {s} GLOB '????-??-??[T ]??:??[+-][0-9][0-9]' THEN {s} || ':00' "
+        f"WHEN {s} GLOB '????-??-??[T ]??:??[+-][0-9][0-9]:[0-9][0-9]:00' THEN substr({s}, 1, 22) "
+        f"ELSE {s} END"
+    )
+    micros = (
+        f"CASE WHEN substr({s}, 20, 1) = '.' AND length({frac}) > 0 "
+        f"THEN CAST(substr({frac} || '000000', 1, 6) AS INTEGER) ELSE 0 END"
+    )
+    return (
+        f"(CASE WHEN date(substr({s}, 1, 10)) = substr({s}, 1, 10) "
+        f"AND substr({s}, 12, 2) != '24' "
+        f"THEN unixepoch({whole}) * 1000000 + {micros} ELSE NULL END)"
+    )
+
+
+IMPRESSION_PRESENTED_US_SQL = sql_impression_timestamp_us("presented_at")
+IMPRESSION_VISIBLE_US_SQL = sql_impression_timestamp_us("NULLIF(trim(visible_at), '')")
+IMPRESSION_EFFECTIVE_US_SQL = (
+    f"COALESCE({IMPRESSION_VISIBLE_US_SQL}, {IMPRESSION_PRESENTED_US_SQL})"
+)
 
 MIGRATIONS = [
     (1, SCHEMA),
@@ -2040,6 +2082,21 @@ MIGRATIONS = [
             ON goodreads_shelf_items(source, shelf);
         CREATE INDEX idx_goodreads_shelf_items_title_author
             ON goodreads_shelf_items(title, author);
+        """,
+    ),
+    (
+        IMPRESSION_EFFECTIVE_TIME_INDEX_MIGRATION_VERSION,
+        f"""
+        -- CREATE_IMPRESSION_EFFECTIVE_TIME_INDEX
+        DROP INDEX IF EXISTS idx_recommendation_impressions_effective_time;
+        CREATE INDEX idx_recommendation_impressions_effective_time
+            ON recommendation_impressions(
+                candidate_id,
+                {IMPRESSION_EFFECTIVE_US_SQL} DESC,
+                id DESC,
+                {IMPRESSION_PRESENTED_US_SQL}
+            );
+        ANALYZE recommendation_impressions;
         """,
     ),
     (
