@@ -188,6 +188,7 @@ export type RecommendationStatusInput = {
   digestRequested?: boolean;
   discoverHasMore: boolean;
   decisionsHasMore?: boolean;
+  hydrating?: boolean;
   loading?: boolean;
   hasError?: boolean;
   emptyDiscoverState?: EmptyDiscoverState;
@@ -205,11 +206,17 @@ export function formatRecommendationStatus({
   digestRequested = false,
   discoverHasMore,
   decisionsHasMore = false,
+  hydrating = false,
   loading = false,
   hasError = false,
   emptyDiscoverState = "caught_up",
 }: RecommendationStatusInput): string {
   if (hasError) return "";
+  if (hydrating) {
+    if (view === "decisions") return "Loading past decisions…";
+    if (view === "saved") return "Loading your shortlist…";
+    return "Loading recommendations…";
+  }
   if (loading) {
     return view === "decisions"
       ? "Loading past decisions…"

@@ -734,4 +734,50 @@ describe("status message formatters", () => {
       vi.useRealTimers();
     }
   });
+
+  it("formats accessible loading status messages while unhydrated slices are hydrating", () => {
+    const base = {
+      visibleCount: 0,
+      matchedCount: 0,
+      shortlistTotalCount: 0,
+      totalDecisionCount: 0,
+      hasActiveFilter: false,
+      decisionFilter: "all",
+      digestVisible: false,
+      discoverHasMore: false,
+    } as const;
+
+    expect(
+      formatRecommendationStatus({
+        ...base,
+        view: "discover",
+        hydrating: true,
+      }),
+    ).toBe("Loading recommendations…");
+
+    expect(
+      formatRecommendationStatus({
+        ...base,
+        view: "saved",
+        hydrating: true,
+      }),
+    ).toBe("Loading your shortlist…");
+
+    expect(
+      formatRecommendationStatus({
+        ...base,
+        view: "decisions",
+        hydrating: true,
+      }),
+    ).toBe("Loading past decisions…");
+
+    expect(
+      formatRecommendationStatus({
+        ...base,
+        view: "saved",
+        hydrating: true,
+        hasError: true,
+      }),
+    ).toBe("");
+  });
 });

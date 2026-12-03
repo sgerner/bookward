@@ -1,0 +1,83 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { EngineError } from "#lib/server/engine.js";
+
+const { engineMock } = vi.hoisted(() => ({ engineMock: vi.fn() }));
+
+vi.mock("#lib/server/engine.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("#lib/server/engine.js")>()),
+  engine: engineMock,
+}));
+
+import { GET } from "./preview/+server";
+
+afterEach(() => vi.clearAllMocks());
+
+describe("GET /api/digest/preview", () => {
+  it("projects safe matching book summaries without leaking extra engine fields", async () => {
+    engineMock.mockResolvedValue({
+      period: "2026-W48",
+      count: 2,
+      channels: ["discord"],
+      minimum_score: 75,
+      maximum_books: 5,
+      discord_webhook_url: "https://discord.com/api/webhooks/secret",
+      items: [
+        {
+          id: 42,
+          title: "Piranesi",
+          author: "Susanna Clarke",
+          score: 91.4,
+          source_name: "Booker Archive",
+          normalized_key: "piranesi::susanna-clarke",
+        },
+        {
+          id: 43,
+          title: "The Spear Cuts Through Water",
+          author: "Simon Jimenez",
+          score: 88,
+        },
+      ],
+    });
+
+    const res = await GET({} as never);
+    expect(res.status).toBe(200);
+    expect(engineMock).toHaveBeenCalledTimes(1);
+    expect(engineMock).toHaveBeenCalledWith("/api/digest/preview");
+
+    const body = await res.json();
+    expect(body).toEqual({
+      period: "2026-W48",
+      count: 2,
+      channels: ["discord"],
+      minimum_score: 75,
+      maximum_books: 5,
+      items: [
+        {
+          id: 42,
+          title: "Piranesi",
+          author: "Susanna Clarke",
+          score: 91.4,
+          source_name: "Booker Archive",
+        },
+        {
+          id: 43,
+          title: "The Spear Cuts Through Water",
+          author: "Simon Jimenez",
+          score: 88,
+        },
+      ],
+    });
+    expect(JSON.stringify(body)).not.toContain("webhooks/secret");
+    expect(JSON.stringify(body)).not.toContain("normalized_key");
+  });
+
+  it("maps upstream EngineError status codes cleanly", async () => {
+    engineMock.mockRejectedValue(new EngineError("Recommendation engine unavailable.", 503));
+
+    const res = await GET({} as never);
+    expect(res.status).toBe(503);
+    await expect(res.json()).resolves.toEqual({
+      message: "Recommendation engine unavailable.",
+    });
+  });
+});

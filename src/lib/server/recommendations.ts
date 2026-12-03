@@ -1,6 +1,6 @@
 export type Recommendation = {
   id: number;
-  recommendation_run_id?: string;
+  recommendation_run_id?: string | null;
   title: string;
   author: string;
   description: string;
