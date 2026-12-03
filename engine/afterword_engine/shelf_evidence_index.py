@@ -8,6 +8,7 @@ stale-shelf reconciliation (`ingestion.purge_deleted_shelf_evidence`).
 
 from __future__ import annotations
 
+import itertools
 import json
 import sqlite3
 from collections.abc import Iterable, Mapping, Sequence
@@ -25,16 +26,37 @@ OPENREADS_SHELF_PROVIDER = "openreads"
 LIBRARYTHING_SHELF_PROVIDER = "librarything"
 ANY_SHELF_PROVIDER = "any"
 
+_SHELF_PROVIDER_DISPLAY_ORDER: tuple[tuple[str, str], ...] = (
+    (GOODREADS_SHELF_PROVIDER, "Goodreads"),
+    (STORYGRAPH_SHELF_PROVIDER, "StoryGraph"),
+    (BOOKWYRM_SHELF_PROVIDER, "BookWyrm"),
+    (CALIBRE_SHELF_PROVIDER, "Calibre"),
+    (OPENLIBRARY_SHELF_PROVIDER, "Open Library"),
+    (OPENREADS_SHELF_PROVIDER, "OpenReads"),
+    (LIBRARYTHING_SHELF_PROVIDER, "LibraryThing"),
+)
+
+
+def _format_provider_combo_explanation(labels: Sequence[str]) -> str:
+    if len(labels) == 1:
+        return f"On your {labels[0]} to-read shelf"
+    if len(labels) == 2:
+        return f"On your {labels[0]} and {labels[1]} to-read shelves"
+    leading = ", ".join(labels[:-1])
+    return f"On your {leading}, and {labels[-1]} to-read shelves"
+
+
 GOODREADS_TO_READ_EXPLANATION = "On your Goodreads to-read shelf"
 STORYGRAPH_TO_READ_EXPLANATION = "On your StoryGraph to-read shelf"
 COMBINED_TO_READ_EXPLANATION = "On your Goodreads and StoryGraph to-read shelves"
-TO_READ_SHELF_EXPLANATIONS = frozenset(
-    {
-        GOODREADS_TO_READ_EXPLANATION,
-        STORYGRAPH_TO_READ_EXPLANATION,
-        COMBINED_TO_READ_EXPLANATION,
-    }
-)
+_EXPLANATION_TO_PROVIDERS: dict[str, tuple[str, ...]] = {
+    _format_provider_combo_explanation([label for _slug, label in combo]): tuple(
+        slug for slug, _label in combo
+    )
+    for size in range(1, len(_SHELF_PROVIDER_DISPLAY_ORDER) + 1)
+    for combo in itertools.combinations(_SHELF_PROVIDER_DISPLAY_ORDER, size)
+}
+TO_READ_SHELF_EXPLANATIONS = frozenset(_EXPLANATION_TO_PROVIDERS)
 
 DEFAULT_STAGE_DELTA_KEYS = frozenset(
     {"id", "score", "explanation", "fatigue_penalty", "propensity"}
@@ -115,13 +137,9 @@ def _explanation_shelf_providers(explanation: Any) -> set[str]:
     for entry in explanation:
         if not isinstance(entry, str):
             continue
-        if entry == COMBINED_TO_READ_EXPLANATION:
-            providers.add(GOODREADS_SHELF_PROVIDER)
-            providers.add(STORYGRAPH_SHELF_PROVIDER)
-        elif entry == STORYGRAPH_TO_READ_EXPLANATION:
-            providers.add(STORYGRAPH_SHELF_PROVIDER)
-        elif entry == GOODREADS_TO_READ_EXPLANATION:
-            providers.add(GOODREADS_SHELF_PROVIDER)
+        exact_provs = _EXPLANATION_TO_PROVIDERS.get(entry)
+        if exact_provs is not None:
+            providers.update(exact_provs)
         elif "to-read shelf" in entry or "to-read shelves" in entry:
             lowered = entry.lower()
             matched_named = False
@@ -293,7 +311,15 @@ def shelf_evidence_match_entries(
     entries: set[tuple[str, str]] = set()
     resolved_cid = _positive_int(candidate_id)
     if precomputed_keys is not None:
-        exact_keys, prefix_keys = precomputed_keys
+        if hasattr(precomputed_keys, "exact_keys") and hasattr(
+            precomputed_keys, "prefix_keys"
+        ):
+            exact_keys, prefix_keys = (
+                precomputed_keys.exact_keys,
+                precomputed_keys.prefix_keys,
+            )
+        else:
+            exact_keys, prefix_keys = precomputed_keys
         for key in exact_keys:
             entries.add(("exact", encode_shelf_match_key(key)))
         for key in prefix_keys:

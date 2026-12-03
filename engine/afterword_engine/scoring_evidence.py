@@ -15,14 +15,16 @@ import numpy as np
 from . import decision_evidence as _decision_evidence
 from . import evidence_archive as _evidence_archive
 from .embeddings import content_hash
-from .scoring import document
-from .shelf_evidence_index import (
-    COMBINED_TO_READ_EXPLANATION,
-    GOODREADS_SHELF_PROVIDER,
+from .scoring import (
     GOODREADS_TO_READ_EXPLANATION,
-    STORYGRAPH_SHELF_PROVIDER,
-    STORYGRAPH_TO_READ_EXPLANATION,
+    TO_READ_SHELF_EXPLANATION_PROVIDERS,
     TO_READ_SHELF_EXPLANATIONS,
+    TO_READ_SHELF_PROVIDER_ORDER,
+    VALID_TO_READ_SHELF_PROVIDERS,
+    document,
+    format_to_read_shelf_explanation,
+)
+from .shelf_evidence_index import (
     batch_payload_shelf_match_rows_with_status,
     batch_shelf_providers_by_candidate,
 )
@@ -145,6 +147,14 @@ def _incomplete(
     }
 
 
+def _infer_to_read_providers_from_explanation(explanation: Any) -> list[str]:
+    if isinstance(explanation, list):
+        for entry in explanation:
+            if isinstance(entry, str) and entry in TO_READ_SHELF_EXPLANATION_PROVIDERS:
+                return list(TO_READ_SHELF_EXPLANATION_PROVIDERS[entry])
+    return ["goodreads"]
+
+
 def build_scoring_batch_evidence(
     connection,
     *,
@@ -165,6 +175,7 @@ def build_scoring_batch_evidence(
     candidate_embedding_rows: Mapping[int, tuple[str, int]] | None = None,
     queried_read_ids: set[int] | frozenset[int] | None = None,
     queried_candidate_ids: set[int] | frozenset[int] | None = None,
+    to_read_candidate_sources: Mapping[Any, Iterable[str]] | None = None,
 ) -> dict[str, Any]:
     """Build replay inputs for the exact inputs and outputs written by a scorer job.
 
@@ -259,6 +270,48 @@ def build_scoring_batch_evidence(
                 except (TypeError, ValueError, OverflowError):
                     pass
         matched_to_read_ids = _TrackedList(sorted(matched_to_read_set), state=raw_state)
+        matched_to_read_sources: dict[str, list[str]] = {}
+        if to_read_candidate_sources is not None:
+            if not isinstance(to_read_candidate_sources, Mapping):
+                raise _LimitError("invalid_shelf_match_manifest")
+            for raw_cid, raw_providers in to_read_candidate_sources.items():
+                if isinstance(raw_cid, bool):
+                    raise _LimitError("invalid_shelf_match_manifest")
+                try:
+                    cid = int(raw_cid)
+                except (TypeError, ValueError, OverflowError) as exc:
+                    raise _LimitError("invalid_shelf_match_manifest") from exc
+                if (
+                    cid not in matched_to_read_set
+                    or isinstance(raw_providers, (str, bytes))
+                    or not isinstance(raw_providers, Iterable)
+                ):
+                    raise _LimitError("invalid_shelf_match_manifest")
+                raw_list = list(raw_providers)
+                provider_set = {
+                    str(provider)
+                    for provider in raw_list
+                    if isinstance(provider, str)
+                    and provider in VALID_TO_READ_SHELF_PROVIDERS
+                }
+                providers = [
+                    slug
+                    for slug, _label in TO_READ_SHELF_PROVIDER_ORDER
+                    if slug in provider_set
+                ]
+                if not providers or any(
+                    not isinstance(provider, str)
+                    or provider not in VALID_TO_READ_SHELF_PROVIDERS
+                    for provider in raw_list
+                ):
+                    raise _LimitError("invalid_shelf_match_manifest")
+                matched_to_read_sources[str(cid)] = providers
+        for cid in matched_to_read_ids:
+            key = str(cid)
+            if key not in matched_to_read_sources:
+                matched_to_read_sources[key] = _infer_to_read_providers_from_explanation(
+                    output_by_id[cid].get("explanation")
+                )
 
         precomputed_read_hashes = (
             read_document_hashes
@@ -509,6 +562,16 @@ def build_scoring_batch_evidence(
                 ),
                 ("candidate_count", len(candidate_items)),
                 ("to_read_candidate_ids", matched_to_read_ids),
+                (
+                    "to_read_candidate_sources",
+                    _wrap_tracked(
+                        {
+                            str(cid): matched_to_read_sources[str(cid)]
+                            for cid in matched_to_read_ids
+                        },
+                        raw_state,
+                    ),
+                ),
             ],
             state=raw_state,
         )
@@ -1257,6 +1320,45 @@ def load_scoring_batch(connection, batch_id: str) -> dict[str, Any] | None:
             or len(set(to_read_ids)) != len(to_read_ids)
         ):
             raise ValueError("Scoring batch Goodreads shelf match manifest is invalid")
+        to_read_id_lookup = set(to_read_ids)
+        raw_to_read_sources = (
+            input_selection.get("to_read_candidate_sources")
+            if isinstance(input_selection, dict)
+            else None
+        )
+        if raw_to_read_sources is not None:
+            if (
+                not isinstance(raw_to_read_sources, dict)
+                or len(raw_to_read_sources) > len(to_read_ids)
+            ):
+                raise ValueError("Scoring batch Goodreads shelf match manifest is invalid")
+            for raw_key, raw_providers in raw_to_read_sources.items():
+                if not isinstance(raw_key, str) or not re.fullmatch(r"[0-9]+", raw_key):
+                    raise ValueError("Scoring batch Goodreads shelf match manifest is invalid")
+                cid = int(raw_key)
+                if (
+                    cid not in to_read_id_lookup
+                    or not isinstance(raw_providers, list)
+                    or not raw_providers
+                    or len(set(raw_providers)) != len(raw_providers)
+                    or any(
+                        not isinstance(provider, str)
+                        or provider not in VALID_TO_READ_SHELF_PROVIDERS
+                        for provider in raw_providers
+                    )
+                ):
+                    raise ValueError("Scoring batch Goodreads shelf match manifest is invalid")
+        for optional_key in ("goodreads_to_read_candidate_ids", "storygraph_to_read_candidate_ids"):
+            if isinstance(input_selection, dict) and optional_key in input_selection:
+                opt_ids = input_selection[optional_key]
+                if (
+                    not isinstance(opt_ids, list)
+                    or len(opt_ids) > MAX_SCORING_CANDIDATES
+                    or any(isinstance(cid, bool) or not isinstance(cid, int) for cid in opt_ids)
+                    or len(set(opt_ids)) != len(opt_ids)
+                    or not set(opt_ids).issubset(to_read_id_lookup)
+                ):
+                    raise ValueError("Scoring batch Goodreads shelf match manifest is invalid")
     vectors = _evidence_archive.load_verified_vectors(
         connection,
         owner_id=batch_id,
@@ -1376,6 +1478,7 @@ def replay_scoring_batch(record_or_decision: Mapping[str, Any]) -> dict[str, Any
     providers_by_cid = batch_shelf_providers_by_candidate(decision)
     input_selection = decision.get("input_selection")
     input_selection = input_selection if isinstance(input_selection, Mapping) else {}
+    to_read_explanations: dict[int, str] = {}
     if schema_version >= 2:
         raw_to_read_ids = input_selection.get("to_read_candidate_ids") or ()
         to_read_ids = {
@@ -1383,16 +1486,60 @@ def replay_scoring_batch(record_or_decision: Mapping[str, Any]) -> dict[str, Any
             for cid in raw_to_read_ids
             if not isinstance(cid, bool)
         }
-    else:
-        to_read_ids = {
-            int(item["candidate_id"])
-            for item in archived_outputs
-            if isinstance(item, Mapping)
-            and item.get("candidate_id") is not None
-            and not isinstance(item.get("candidate_id"), bool)
-            and isinstance(item.get("explanation"), list)
-            and any(label in item["explanation"] for label in TO_READ_SHELF_EXPLANATIONS)
+        raw_sources = input_selection.get("to_read_candidate_sources")
+        sources_map = raw_sources if isinstance(raw_sources, Mapping) else {}
+        legacy_gr_ids = {
+            int(cid)
+            for cid in (input_selection.get("goodreads_to_read_candidate_ids") or ())
+            if not isinstance(cid, bool)
         }
+        legacy_sg_ids = {
+            int(cid)
+            for cid in (input_selection.get("storygraph_to_read_candidate_ids") or ())
+            if not isinstance(cid, bool)
+        }
+        for cid in to_read_ids:
+            providers = sources_map.get(str(cid))
+            if providers is None:
+                providers = sources_map.get(cid)
+            if isinstance(providers, Iterable) and not isinstance(providers, (str, bytes)):
+                to_read_explanations[cid] = format_to_read_shelf_explanation(providers)
+            elif legacy_gr_ids or legacy_sg_ids:
+                fallback_providers: list[str] = []
+                if cid in legacy_gr_ids:
+                    fallback_providers.append("goodreads")
+                if cid in legacy_sg_ids:
+                    fallback_providers.append("storygraph")
+                to_read_explanations[cid] = format_to_read_shelf_explanation(
+                    fallback_providers or ("goodreads",)
+                )
+            elif providers_by_cid.get(cid):
+                to_read_explanations[cid] = format_to_read_shelf_explanation(
+                    providers_by_cid[cid]
+                )
+            else:
+                to_read_explanations[cid] = GOODREADS_TO_READ_EXPLANATION
+    else:
+        to_read_ids = set()
+        for item in archived_outputs:
+            if (
+                isinstance(item, Mapping)
+                and item.get("candidate_id") is not None
+                and not isinstance(item.get("candidate_id"), bool)
+                and isinstance(item.get("explanation"), list)
+            ):
+                matched_label = next(
+                    (
+                        label
+                        for label in item["explanation"]
+                        if isinstance(label, str) and label in TO_READ_SHELF_EXPLANATIONS
+                    ),
+                    None,
+                )
+                if matched_label is not None:
+                    cid = int(item["candidate_id"])
+                    to_read_ids.add(cid)
+                    to_read_explanations[cid] = matched_label
 
     ranked = rank_candidates(
         rated_reads, read_vectors, candidate_inputs, candidate_vectors
@@ -1406,18 +1553,11 @@ def replay_scoring_batch(record_or_decision: Mapping[str, Any]) -> dict[str, Any
         on_to_read = cid in to_read_ids
         if on_to_read:
             score = round(min(100.0, base_score + 10.0), 1)
-            item_providers = providers_by_cid.get(cid, frozenset())
-            if (
-                GOODREADS_SHELF_PROVIDER in item_providers
-                and STORYGRAPH_SHELF_PROVIDER in item_providers
-            ):
-                shelf_label = COMBINED_TO_READ_EXPLANATION
-            elif STORYGRAPH_SHELF_PROVIDER in item_providers:
-                shelf_label = STORYGRAPH_TO_READ_EXPLANATION
-            else:
-                shelf_label = GOODREADS_TO_READ_EXPLANATION
-            if shelf_label not in explanation:
-                explanation.insert(0, shelf_label)
+            shelf_label = to_read_explanations.get(cid, GOODREADS_TO_READ_EXPLANATION)
+            explanation = [
+                item for item in explanation if item not in TO_READ_SHELF_EXPLANATIONS
+            ]
+            explanation.insert(0, shelf_label)
         replayed_outputs.append(
             {
                 "candidate_id": cid,

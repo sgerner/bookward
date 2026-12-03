@@ -252,14 +252,15 @@ def _compress_payload(payload: dict) -> tuple[bytes, str, int]:
 def test_bidirectional_migration_order_with_source_scoped_shelves_and_truthful_backfill(
     tmp_path: Path, monkeypatch
 ) -> None:
-    shelf_idx_sql = dict(MIGRATIONS)[SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION]
-    base_migrations = [
-        item for item in MIGRATIONS if item[0] < SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION
-    ]
-    v_first = SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION
-    v_second = v_first + 1
+    migrations_by_version = dict(MIGRATIONS)
+    multi_tracker_sql = migrations_by_version[37]
+    shelf_idx_sql = migrations_by_version[SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION]
+    base_migrations = [item for item in MIGRATIONS if item[0] < 37]
+    v_first = 37
+    v_second = SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION
+    assert v_second == 38
 
-    # Order A: #454 shelf match index at v_first, then #411/#457 shelf table rebuild at v_second.
+    # Order A: #454 shelf match index at v_first (37), then #470 multi-tracker shelf rebuild at v_second (38).
     db_order_a = tmp_path / "order_a.db"
     monkeypatch.setattr(settings, "db", str(db_order_a))
     monkeypatch.setattr(settings, "backup_dir", "")
@@ -280,7 +281,7 @@ def test_bidirectional_migration_order_with_source_scoped_shelves_and_truthful_b
         [
             *base_migrations,
             (v_first, shelf_idx_sql),
-            (v_second, SIMULATED_SOURCE_SCOPED_SHELF_REBUILD_SQL),
+            (v_second, multi_tracker_sql),
         ],
     )
     initialize(seed_demo=False)
@@ -295,14 +296,14 @@ def test_bidirectional_migration_order_with_source_scoped_shelves_and_truthful_b
         ]
         assert applied_a[-2:] == [v_first, v_second]
 
-    # Order B: #411/#457 shelf table rebuild lands first at v_first, StoryGraph & corrupt legacy
-    # archives are recorded, and #454 shelf match index runs afterward at v_second!
+    # Order B: #470 multi-tracker shelf rebuild lands first at v_first (37), StoryGraph & corrupt legacy
+    # archives are recorded, and #454 shelf match index runs afterward at v_second (38)!
     db_order_b = tmp_path / "order_b.db"
     monkeypatch.setattr(settings, "db", str(db_order_b))
     monkeypatch.setattr(
         db_module,
         "MIGRATIONS",
-        [*base_migrations, (v_first, SIMULATED_SOURCE_SCOPED_SHELF_REBUILD_SQL)],
+        [*base_migrations, (v_first, multi_tracker_sql)],
     )
     monkeypatch.setattr(db_module, "SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION", v_second)
     initialize(seed_demo=False)
@@ -549,14 +550,13 @@ def test_provider_scoped_purge_across_migrated_and_legacy_rows_through_rotation_
         }
         assert "zlib" not in imported_modules
 
-    # 1) Initialize at pre-index migration 36 + source-scoped goodreads_shelf_items so
-    #    migrated archives are genuinely captured BEFORE migration 37 exists.
+    # 1) Initialize at pre-index migration 37 (which includes multi-tracker goodreads_shelf_items)
+    #    so migrated archives are genuinely captured BEFORE migration 38 exists.
     shelf_idx_sql = dict(MIGRATIONS)[SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION]
     base_migrations = [
         item for item in MIGRATIONS if item[0] < SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION
     ]
-    v_source_shelves = SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION
-    v_shelf_index = SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION + 1
+    v_shelf_index = SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION
 
     db_path = tmp_path / "provider_rotation_replay.db"
     monkeypatch.setattr(settings, "db", str(db_path))
@@ -564,7 +564,7 @@ def test_provider_scoped_purge_across_migrated_and_legacy_rows_through_rotation_
     monkeypatch.setattr(
         db_module,
         "MIGRATIONS",
-        [*base_migrations, (v_source_shelves, SIMULATED_SOURCE_SCOPED_SHELF_REBUILD_SQL)],
+        base_migrations,
     )
     monkeypatch.setattr(
         db_module, "SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION", v_shelf_index
@@ -903,13 +903,12 @@ def test_provider_scoped_purge_across_migrated_and_legacy_rows_through_rotation_
     with transaction() as con:
         con.execute("DELETE FROM candidates WHERE id=?", (int(cand_sg_mig["id"]),))
 
-    # 2) Upgrade to migration 37 (shelf_evidence_index DDL + backfill) and verify migrated rows.
+    # 2) Upgrade to migration 38 (shelf_evidence_index DDL + backfill) and verify migrated rows.
     monkeypatch.setattr(
         db_module,
         "MIGRATIONS",
         [
             *base_migrations,
-            (v_source_shelves, SIMULATED_SOURCE_SCOPED_SHELF_REBUILD_SQL),
             (v_shelf_index, shelf_idx_sql),
         ],
     )

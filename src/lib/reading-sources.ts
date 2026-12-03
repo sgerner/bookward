@@ -1,12 +1,32 @@
 const READING_SOURCE_LABELS: Record<string, string> = {
   goodreads_csv: "Goodreads CSV export",
   storygraph_csv: "StoryGraph CSV export",
+  bookwyrm_csv: "BookWyrm CSV export",
+  calibre_csv: "Calibre CSV export",
+  openlibrary_csv: "Open Library CSV export",
+  openreads_csv: "OpenReads CSV export",
+  librarything_tsv: "LibraryThing TSV export",
   goodreads_rss: "Goodreads read shelf RSS",
   manual: "Added in Bookward",
   manual_history: "Past read added in Bookward",
   demo: "Demo data",
 };
 
+const READING_SOURCE_PROVIDERS: Record<string, string> = {
+  goodreads_csv: "Goodreads",
+  storygraph_csv: "The StoryGraph",
+  bookwyrm_csv: "BookWyrm",
+  calibre_csv: "Calibre",
+  openlibrary_csv: "Open Library",
+  openreads_csv: "OpenReads",
+  librarything_tsv: "LibraryThing",
+};
+
 export function formatReadingSourceLabel(source: string): string {
   return READING_SOURCE_LABELS[source] ?? (source || "Unknown source");
+}
+
+export function formatReadingSourceProvider(source?: string): string {
+  if (!source) return "Goodreads";
+  return READING_SOURCE_PROVIDERS[source] ?? source;
 }

@@ -1980,6 +1980,65 @@ MIGRATIONS = [
     (
         37,
         """
+        -- DYNAMIC_SHELF_ITEMS_MULTI_TRACKER_V37
+        DROP TABLE IF EXISTS goodreads_shelf_items_v3;
+        CREATE TABLE goodreads_shelf_items_v3 (
+            id INTEGER PRIMARY KEY,
+            shelf TEXT NOT NULL CHECK(shelf IN ('to-read', 'currently-reading', 'did-not-finish')),
+            source TEXT NOT NULL DEFAULT 'goodreads_csv' CHECK(source IN ('goodreads_csv', 'goodreads_rss', 'storygraph_csv', 'bookwyrm_csv', 'calibre_csv', 'openlibrary_csv', 'openreads_csv', 'librarything_tsv', 'legacy')),
+            title TEXT NOT NULL,
+            author TEXT NOT NULL,
+            isbn TEXT,
+            openlibrary_work_id TEXT,
+            added_at TEXT,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            additional_authors TEXT NOT NULL DEFAULT '',
+            UNIQUE(source, title, author)
+        );
+        INSERT INTO goodreads_shelf_items_v3(
+            shelf, source, title, author, isbn, openlibrary_work_id, added_at, updated_at, additional_authors
+        )
+        SELECT
+            shelf,
+            CASE WHEN source IN ('goodreads_csv', 'goodreads_rss', 'storygraph_csv', 'bookwyrm_csv', 'calibre_csv', 'openlibrary_csv', 'openreads_csv', 'librarything_tsv', 'legacy') THEN source ELSE 'legacy' END,
+            title,
+            author,
+            isbn,
+            openlibrary_work_id,
+            added_at,
+            updated_at,
+            additional_authors
+        FROM (
+            SELECT shelf, source, title, author, isbn, openlibrary_work_id, added_at, updated_at, additional_authors
+            FROM goodreads_shelf_items
+            WHERE shelf IN ('to-read', 'currently-reading', 'did-not-finish')
+            ORDER BY updated_at ASC, id ASC
+            LIMIT -1
+        )
+        WHERE 1=1
+        ON CONFLICT(source, title, author) DO UPDATE SET
+            shelf=excluded.shelf,
+            isbn=COALESCE(excluded.isbn, goodreads_shelf_items_v3.isbn),
+            openlibrary_work_id=COALESCE(NULLIF(excluded.openlibrary_work_id, ''), goodreads_shelf_items_v3.openlibrary_work_id),
+            added_at=COALESCE(excluded.added_at, goodreads_shelf_items_v3.added_at),
+            updated_at=excluded.updated_at,
+            additional_authors=COALESCE(NULLIF(excluded.additional_authors, ''), goodreads_shelf_items_v3.additional_authors, excluded.additional_authors);
+        DROP INDEX IF EXISTS idx_goodreads_shelf_items_shelf;
+        DROP INDEX IF EXISTS idx_goodreads_shelf_items_source_shelf;
+        DROP INDEX IF EXISTS idx_goodreads_shelf_items_title_author;
+        DROP TABLE goodreads_shelf_items;
+        ALTER TABLE goodreads_shelf_items_v3 RENAME TO goodreads_shelf_items;
+        CREATE INDEX idx_goodreads_shelf_items_shelf
+            ON goodreads_shelf_items(shelf, updated_at DESC);
+        CREATE INDEX idx_goodreads_shelf_items_source_shelf
+            ON goodreads_shelf_items(source, shelf);
+        CREATE INDEX idx_goodreads_shelf_items_title_author
+            ON goodreads_shelf_items(title, author);
+        """,
+    ),
+    (
+        38,
+        """
         -- DYNAMIC_BACKFILL_SHELF_EVIDENCE_MATCHES
         ALTER TABLE scoring_batches
             ADD COLUMN shelf_evidence_indexed INTEGER NOT NULL DEFAULT 0
@@ -2048,7 +2107,7 @@ MIGRATIONS = [
     ),
 ]
 
-SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION = 37
+SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION = 38
 
 # Digest settings are stored in the same encrypted key/value store as the
 # other installation settings. The API exposes a safe, typed projection while
@@ -3115,6 +3174,216 @@ def _rebuild_goodreads_shelf_items_migration(con: sqlite3.Connection) -> None:
     )
 
 
+GOODREADS_SHELF_NAMES = (
+    "to-read",
+    "currently-reading",
+    "did-not-finish",
+)
+GOODREADS_SHELF_SOURCES = (
+    "goodreads_csv",
+    "goodreads_rss",
+    "storygraph_csv",
+    "bookwyrm_csv",
+    "calibre_csv",
+    "openlibrary_csv",
+    "openreads_csv",
+    "librarything_tsv",
+    "legacy",
+)
+
+
+def _widen_goodreads_shelf_items_multi_tracker_migration(con: sqlite3.Connection) -> None:
+    """Widen goodreads_shelf_items source and shelf constraints across supported trackers while preserving rows, extra columns, and indexes."""
+
+    allowed_shelves_sql = "(" + ", ".join(f"'{item}'" for item in GOODREADS_SHELF_NAMES) + ")"
+    allowed_sources_sql = "(" + ", ".join(f"'{item}'" for item in GOODREADS_SHELF_SOURCES) + ")"
+
+    table_exists = con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='goodreads_shelf_items'"
+    ).fetchone()
+    if table_exists is None:
+        con.execute(
+            f"""
+            CREATE TABLE goodreads_shelf_items (
+                id INTEGER PRIMARY KEY,
+                shelf TEXT NOT NULL CHECK(shelf IN {allowed_shelves_sql}),
+                source TEXT NOT NULL DEFAULT 'goodreads_csv' CHECK(source IN {allowed_sources_sql}),
+                title TEXT NOT NULL,
+                author TEXT NOT NULL,
+                isbn TEXT,
+                openlibrary_work_id TEXT,
+                added_at TEXT,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                additional_authors TEXT NOT NULL DEFAULT '',
+                UNIQUE(source, title, author)
+            )
+            """
+        )
+        con.execute(
+            "CREATE INDEX IF NOT EXISTS idx_goodreads_shelf_items_shelf "
+            "ON goodreads_shelf_items(shelf, updated_at DESC)"
+        )
+        con.execute(
+            "CREATE INDEX IF NOT EXISTS idx_goodreads_shelf_items_source_shelf "
+            "ON goodreads_shelf_items(source, shelf)"
+        )
+        con.execute(
+            "CREATE INDEX IF NOT EXISTS idx_goodreads_shelf_items_title_author "
+            "ON goodreads_shelf_items(title, author)"
+        )
+        return
+
+    table_info = con.execute("PRAGMA table_info(goodreads_shelf_items)").fetchall()
+    existing_names = {str(col[1]) for col in table_info}
+    core_columns = {
+        "id",
+        "shelf",
+        "source",
+        "title",
+        "author",
+        "isbn",
+        "openlibrary_work_id",
+        "added_at",
+        "updated_at",
+    }
+    extra_cols = [col for col in table_info if str(col[1]) not in core_columns]
+    extra_ddls = []
+    extra_quoted = []
+    extra_conflict_updates = []
+    for col in extra_cols:
+        col_name = str(col[1])
+        col_type = str(col[2] or "").strip()
+        notnull = bool(col[3])
+        dflt_value = col[4]
+        qname = _quote_sqlite_ident(col_name)
+        parts = [qname]
+        if col_type:
+            parts.append(col_type)
+        if notnull:
+            parts.append("NOT NULL")
+        if dflt_value is not None:
+            parts.append(f"DEFAULT {dflt_value}")
+        extra_ddls.append(" ".join(parts))
+        extra_quoted.append(qname)
+        extra_conflict_updates.append(
+            f"{qname}=COALESCE(NULLIF(excluded.{qname}, ''), goodreads_shelf_items_v3.{qname}, excluded.{qname})"
+        )
+    if "additional_authors" not in existing_names:
+        extra_ddls.append('"additional_authors" TEXT NOT NULL DEFAULT \'\'')
+
+    canonical_index_names = {
+        "idx_goodreads_shelf_items_shelf",
+        "idx_goodreads_shelf_items_source_shelf",
+        "idx_goodreads_shelf_items_title_author",
+    }
+    extra_index_sqls = [
+        str(idx_row[1])
+        for idx_row in con.execute(
+            "SELECT name, sql FROM sqlite_master "
+            "WHERE type='index' AND tbl_name='goodreads_shelf_items' AND sql IS NOT NULL"
+        ).fetchall()
+        if str(idx_row[0]) not in canonical_index_names
+    ]
+
+    extra_ddl_clause = (
+        ",\n            " + ",\n            ".join(extra_ddls) if extra_ddls else ""
+    )
+    con.execute("DROP TABLE IF EXISTS goodreads_shelf_items_v3")
+    con.execute(
+        f"""
+        CREATE TABLE goodreads_shelf_items_v3 (
+            id INTEGER PRIMARY KEY,
+            shelf TEXT NOT NULL CHECK(shelf IN {allowed_shelves_sql}),
+            source TEXT NOT NULL DEFAULT 'goodreads_csv' CHECK(source IN {allowed_sources_sql}),
+            title TEXT NOT NULL,
+            author TEXT NOT NULL,
+            isbn TEXT,
+            openlibrary_work_id TEXT,
+            added_at TEXT,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP{extra_ddl_clause},
+            UNIQUE(source, title, author)
+        )
+        """
+    )
+
+    has_source = "source" in existing_names
+    inner_cols = ["shelf"]
+    if has_source:
+        inner_cols.append("source")
+    inner_cols.extend(
+        ["title", "author", "isbn", "openlibrary_work_id", "added_at", "updated_at", *extra_quoted]
+    )
+    outer_select_cols = [
+        "shelf",
+        (
+            f"CASE WHEN source IN {allowed_sources_sql} THEN source ELSE 'legacy' END"
+            if has_source
+            else "'legacy'"
+        ),
+        "title",
+        "author",
+        "isbn",
+        "openlibrary_work_id",
+        "added_at",
+        "updated_at",
+        *extra_quoted,
+    ]
+    target_cols = [
+        "shelf",
+        "source",
+        "title",
+        "author",
+        "isbn",
+        "openlibrary_work_id",
+        "added_at",
+        "updated_at",
+        *extra_quoted,
+    ]
+    conflict_updates = [
+        "shelf=excluded.shelf",
+        "isbn=COALESCE(excluded.isbn, goodreads_shelf_items_v3.isbn)",
+        "openlibrary_work_id=COALESCE(NULLIF(excluded.openlibrary_work_id, ''), goodreads_shelf_items_v3.openlibrary_work_id)",
+        "added_at=COALESCE(excluded.added_at, goodreads_shelf_items_v3.added_at)",
+        "updated_at=excluded.updated_at",
+        *extra_conflict_updates,
+    ]
+    con.execute(
+        f"""
+        INSERT INTO goodreads_shelf_items_v3({", ".join(target_cols)})
+        SELECT {", ".join(outer_select_cols)}
+        FROM (
+            SELECT {", ".join(inner_cols)}
+            FROM goodreads_shelf_items
+            WHERE shelf IN {allowed_shelves_sql}
+            ORDER BY updated_at ASC, id ASC
+            LIMIT -1
+        )
+        WHERE 1=1
+        ON CONFLICT(source, title, author) DO UPDATE SET
+            {", ".join(conflict_updates)}
+        """
+    )
+    con.execute("DROP INDEX IF EXISTS idx_goodreads_shelf_items_shelf")
+    con.execute("DROP INDEX IF EXISTS idx_goodreads_shelf_items_source_shelf")
+    con.execute("DROP INDEX IF EXISTS idx_goodreads_shelf_items_title_author")
+    con.execute("DROP TABLE goodreads_shelf_items")
+    con.execute("ALTER TABLE goodreads_shelf_items_v3 RENAME TO goodreads_shelf_items")
+    con.execute(
+        "CREATE INDEX idx_goodreads_shelf_items_shelf "
+        "ON goodreads_shelf_items(shelf, updated_at DESC)"
+    )
+    con.execute(
+        "CREATE INDEX idx_goodreads_shelf_items_source_shelf "
+        "ON goodreads_shelf_items(source, shelf)"
+    )
+    con.execute(
+        "CREATE INDEX idx_goodreads_shelf_items_title_author "
+        "ON goodreads_shelf_items(title, author)"
+    )
+    for index_sql in extra_index_sqls:
+        con.execute(index_sql)
+
+
 def _repair_zero_read_ratings_migration(con: sqlite3.Connection) -> None:
     """Clear stored non-positive read ratings, resync read outcomes, and queue rescoring."""
 
@@ -3414,6 +3683,9 @@ def _backfill_shelf_evidence_matches_migration(con: sqlite3.Connection) -> None:
 def _execute_migration_script(con: sqlite3.Connection, script: str) -> None:
     """Execute complete SQL statements on the caller's active transaction."""
 
+    if "-- DYNAMIC_SHELF_ITEMS_MULTI_TRACKER_V37" in script:
+        _widen_goodreads_shelf_items_multi_tracker_migration(con)
+        return
     if "-- DYNAMIC_GOODREADS_SHELF_ITEMS_REBUILD" in script:
         _rebuild_goodreads_shelf_items_migration(con)
         return

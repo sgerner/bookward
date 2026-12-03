@@ -54,8 +54,12 @@
 					: 'secondary'),
 	);
 
-	function handleClick() {
-		if (disabled || type === 'submit') return;
+	function handleClick(event: MouseEvent) {
+		if (disabled || busy) {
+			event.preventDefault();
+			return;
+		}
+		if (type === 'submit') return;
 		const next = nextSwitchChecked(checked);
 		checked = next;
 		onToggle?.(next);
@@ -74,10 +78,11 @@
 	aria-labelledby={ariaLabelledBy}
 	aria-describedby={ariaDescribedBy}
 	aria-busy={busy}
+	aria-disabled={busy || disabled ? 'true' : undefined}
 	{disabled}
 	data-checked={checked ? 'true' : 'false'}
 	data-tone={resolvedTone}
-	class={`switch-control relative inline-flex h-7 w-12 shrink-0 cursor-pointer items-center rounded-full p-1 transition disabled:cursor-not-allowed disabled:opacity-50 ${checked ? activeClass : inactiveClass} ${focusClass} ${className}`.trim()}
+	class={`switch-control relative inline-flex h-7 w-12 shrink-0 cursor-pointer items-center rounded-full p-1 transition disabled:cursor-not-allowed disabled:opacity-50 aria-disabled:cursor-not-allowed aria-disabled:opacity-50 ${checked ? activeClass : inactiveClass} ${focusClass} ${className}`.trim()}
 	onclick={handleClick}
 >
 	<span class="switch-thumb" data-checked={checked ? 'true' : 'false'} aria-hidden="true">
