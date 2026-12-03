@@ -535,24 +535,27 @@ def test_digest_review_mints_personalized_run_and_replays_evidence(database):
         assert row("SELECT COUNT(*) count FROM recommendation_runs")["count"] == 0
         assert row("SELECT COUNT(*) count FROM recommendation_impressions")["count"] == 0
 
-        for flag_name in ("track_recommendations", "track_impressions"):
-            untracked = client.get(
-                "/api/overview",
-                params={
+        for view_param in (None, "discover"):
+            for flag_name in ("track_recommendations", "track_impressions"):
+                overview_params: dict[str, Any] = {
                     "recommendation_limit": 24,
                     "decision_limit": 24,
                     flag_name: "false",
-                },
-            )
-            assert untracked.status_code == 200
-            untracked_payload = untracked.json()
-            assert untracked_payload["recommendation_run_id"] == ""
-            assert all(
-                item["recommendation_run_id"] == ""
-                for item in untracked_payload["recommendations"]
-            )
-            assert row("SELECT COUNT(*) count FROM recommendation_runs")["count"] == 0
-            assert row("SELECT COUNT(*) count FROM recommendation_impressions")["count"] == 0
+                }
+                if view_param is not None:
+                    overview_params["view"] = view_param
+                untracked = client.get("/api/overview", params=overview_params)
+                assert untracked.status_code == 200
+                untracked_payload = untracked.json()
+                assert untracked_payload["recommendation_run_id"] == ""
+                if view_param == "discover":
+                    assert untracked_payload["hydrated"]["discover"] is False
+                assert all(
+                    item["recommendation_run_id"] == ""
+                    for item in untracked_payload["recommendations"]
+                )
+                assert row("SELECT COUNT(*) count FROM recommendation_runs")["count"] == 0
+                assert row("SELECT COUNT(*) count FROM recommendation_impressions")["count"] == 0
 
         # A resolved digest period with zero unread recommended books mints zero runs.
         resolved_review = client.get("/api/digest/review", params={"period": "2026-W40"})
