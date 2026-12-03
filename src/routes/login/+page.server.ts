@@ -1,11 +1,12 @@
 const env = process.env;
-import { error as httpError, fail, redirect } from '@sveltejs/kit';
+import { fail, redirect } from '@sveltejs/kit';
 import type { Actions, PageServerLoad } from './$types';
 import { SESSION_COOKIE, sessionCookieOptions } from '#lib/server/cookies.js';
 import {
 	EngineError,
 	SELF_DELETE_DEFERRED_MESSAGE,
-	engine
+	engine,
+	throwEngineUnavailable
 } from '#lib/server/engine.js';
 import { formatWaitDuration } from '#lib/lockout-ui.js';
 import {
@@ -22,13 +23,13 @@ type SessionResult = { session_token: string; max_age: number };
 
 export const load: PageServerLoad = async ({ url, locals }) => {
 	if (locals?.engineUnavailable) {
-		throw httpError(503, "Bookward's recommendation engine is unavailable.");
+		throwEngineUnavailable(locals.engineUnavailableReason);
 	}
 	let config: AuthConfig;
 	try {
 		config = await engine<AuthConfig>('/auth/config');
-	} catch {
-		throw httpError(503, "Bookward's recommendation engine is unavailable.");
+	} catch (error) {
+		throwEngineUnavailable(error);
 	}
 	const next = safeNext(url.searchParams.get('next'));
 	const errorCode = url.searchParams.get('error');

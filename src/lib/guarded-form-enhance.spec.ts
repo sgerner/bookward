@@ -366,4 +366,52 @@ describe('guarded-form-enhance utilities', () => {
 		expect(destroySpy).toHaveBeenCalledTimes(1);
 		expect(formElement.noValidate).toBe(false);
 	});
+
+	it('cancels duplicate submissions while pending or aria-disabled and recovers pending state after failure', async () => {
+		let capturedSubmit:
+			| ((input: unknown) => ((outcome: unknown) => Promise<void>) | undefined)
+			| undefined;
+		enhanceMock.mockImplementationOnce((_formEl, submitFn) => {
+			capturedSubmit = submitFn;
+			return { destroy: vi.fn() };
+		});
+
+		const formElement = {
+			noValidate: false,
+			getAttribute: (name: string) => (name === 'action' ? '?/deleteAccount' : null),
+			closest: () => null,
+			contains: () => false,
+			querySelector: () => null
+		} as unknown as HTMLFormElement;
+
+		enhanceGuardedForm(formElement, {
+			formId: adminFormId,
+			setFormError: vi.fn()
+		});
+
+		const cancelAriaDisabled = vi.fn();
+		expect(
+			capturedSubmit!({
+				formElement,
+				submitter: {
+					getAttribute: (attr: string) => (attr === 'aria-disabled' ? 'true' : null)
+				} as unknown as HTMLElement,
+				cancel: cancelAriaDisabled
+			})
+		).toBeUndefined();
+		expect(cancelAriaDisabled).toHaveBeenCalledTimes(1);
+
+		const inFlight = capturedSubmit!({ formElement })!;
+		const cancelDuplicate = vi.fn();
+		expect(capturedSubmit!({ formElement, cancel: cancelDuplicate })).toBeUndefined();
+		expect(cancelDuplicate).toHaveBeenCalledTimes(1);
+
+		await inFlight({
+			result: { type: 'error', status: 503, error: { detail: 'Unavailable' } },
+			update: vi.fn()
+		});
+
+		const retry = capturedSubmit!({ formElement });
+		expect(retry).toBeTypeOf('function');
+	});
 });

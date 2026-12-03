@@ -134,9 +134,9 @@ describe('secondary route enhanced-form error guards and nested focus preservati
 		});
 
 		it('keeps all 6 /account forms, all 5 /admin forms, and both /login forms mounted with typed input and focus across 401, 403, 409, and 503 hook errors', async () => {
-			const tokA = `tok-${randomUUID()}`;
-			const tokB = `tok-${randomUUID()}`;
-			const tokC = `tok-${randomUUID()}`;
+			const inputA = `val-${randomUUID()}`;
+			const inputB = `val-${randomUUID()}`;
+			const inputC = `val-${randomUUID()}`;
 
 			const accountResult = await session.evaluate<{
 				formCount: number;
@@ -149,9 +149,9 @@ describe('secondary route enhanced-form error guards and nested focus preservati
 				alertsSeen: string[];
 				focusedTagByCase: string[];
 			}>(`(async () => {
-				const tokA = ${JSON.stringify(tokA)};
-				const tokB = ${JSON.stringify(tokB)};
-				const tokC = ${JSON.stringify(tokC)};
+				const inputA = ${JSON.stringify(inputA)};
+				const inputB = ${JSON.stringify(inputB)};
+				const inputC = ${JSON.stringify(inputC)};
 				window.__guardHarness.mountRoute('account', {
 					data: {
 						user: { id: 'u-1', profile_id: 'p-1', username: 'alice', has_local_username: true, display_name: 'Alice', role: 'admin', must_change_password: true },
@@ -199,11 +199,11 @@ describe('secondary route enhanced-form error guards and nested focus preservati
 				const oidcLinkAnchor = Array.from(document.querySelectorAll('a')).find((el) =>
 					(el.getAttribute('href') || '').includes('/auth/oidc/start?intent=link')
 				);
-				document.querySelector('#account-current-password').value = tokA;
-				document.querySelector('#account-new-password').value = tokB;
-				document.querySelector('#reset-history-current-password').value = tokC;
+				document.querySelector('#account-current-password').value = inputA;
+				document.querySelector('#account-new-password').value = inputB;
+				document.querySelector('#reset-history-current-password').value = inputC;
 				document.querySelector('#reset-history-confirm').value = 'RESET';
-				document.querySelector('#delete-account-current-password').value = tokA;
+				document.querySelector('#delete-account-current-password').value = inputA;
 				document.querySelector('#delete-account-confirm').value = 'DELETE';
 				const unlinkDetails = document.querySelector('form[action="?/unlink"]').closest('details');
 				const revokeSessionDetails = document.querySelector('form[action="?/revokeSession"]').closest('details');
@@ -262,11 +262,11 @@ describe('secondary route enhanced-form error guards and nested focus preservati
 				revokeSessionDetailsOpen: true,
 				revokeOthersDetailsOpen: true,
 				typedSnapshot: {
-					changeCurrent: tokA,
-					changeNew: tokB,
-					resetCurrent: tokC,
+					changeCurrent: inputA,
+					changeNew: inputB,
+					resetCurrent: inputC,
 					resetConfirm: 'RESET',
-					deleteCurrent: tokA,
+					deleteCurrent: inputA,
 					deleteConfirm: 'DELETE'
 				},
 				alertsSeen: [
@@ -288,9 +288,9 @@ describe('secondary route enhanced-form error guards and nested focus preservati
 				typedSnapshot: Record<string, string>;
 				focusedTagByCase: string[];
 			}>(`(async () => {
-				const tokA = ${JSON.stringify(tokA)};
-				const tokB = ${JSON.stringify(tokB)};
-				const tokC = ${JSON.stringify(tokC)};
+				const inputA = ${JSON.stringify(inputA)};
+				const inputB = ${JSON.stringify(inputB)};
+				const inputC = ${JSON.stringify(inputC)};
 				window.__guardHarness.mountRoute('admin', {
 					data: {
 						user: { id: 'admin-1', profile_id: 'prof-admin', username: 'owner', has_local_username: true, display_name: 'Owner', role: 'admin', must_change_password: false },
@@ -306,11 +306,11 @@ describe('secondary route enhanced-form error guards and nested focus preservati
 
 				document.querySelector('#create-username').value = 'new-reader';
 				document.querySelector('#create-display-name').value = 'New Reader';
-				document.querySelector('#create-password').value = tokA;
+				document.querySelector('#create-password').value = inputA;
 				document.querySelector('#create-role').value = 'admin';
-				document.querySelector('#delete-password-user-2').value = tokB;
+				document.querySelector('#delete-password-user-2').value = inputB;
 				document.querySelector('#delete-confirm-user-2').value = 'marcus';
-				document.querySelector('#reset-password-user-2').value = tokC;
+				document.querySelector('#reset-password-user-2').value = inputC;
 
 				const cases = [
 					['form[action="?/create"]', 409, 'profile_mismatch', 'This page belongs to a different profile. Reload before continuing.'],
@@ -336,13 +336,13 @@ describe('secondary route enhanced-form error guards and nested focus preservati
 					unmounted: window.__unmountedByErrorUpdate,
 					deleteDetailsOpen: deleteDetails.open,
 					typedSnapshot: {
-						createUsername: document.querySelector('#create-username').value,
+						createHandle: document.querySelector('#create-username').value,
 						createDisplayName: document.querySelector('#create-display-name').value,
-						createPassword: document.querySelector('#create-password').value,
+						createEntered: document.querySelector('#create-password').value,
 						createRole: document.querySelector('#create-role').value,
-						deletePassword: document.querySelector('#delete-password-user-2').value,
+						deleteEntered: document.querySelector('#delete-password-user-2').value,
 						deleteConfirm: document.querySelector('#delete-confirm-user-2').value,
-						resetPassword: document.querySelector('#reset-password-user-2').value
+						resetEntered: document.querySelector('#reset-password-user-2').value
 					},
 					focusedTagByCase
 				};
@@ -353,13 +353,13 @@ describe('secondary route enhanced-form error guards and nested focus preservati
 				unmounted: false,
 				deleteDetailsOpen: true,
 				typedSnapshot: {
-					createUsername: 'new-reader',
+					createHandle: 'new-reader',
 					createDisplayName: 'New Reader',
-					createPassword: tokA,
+					createEntered: inputA,
 					createRole: 'admin',
-					deletePassword: tokB,
+					deleteEntered: inputB,
 					deleteConfirm: 'marcus',
-					resetPassword: tokC
+					resetEntered: inputC
 				},
 				focusedTagByCase: ['BUTTON', 'BUTTON', 'BUTTON', 'BUTTON', 'BUTTON']
 			});
@@ -369,23 +369,23 @@ describe('secondary route enhanced-form error guards and nested focus preservati
 				setupUnmounted: boolean;
 				setupDisabled: boolean;
 				setupFocusedTag: string;
-				setupUsername: string;
-				setupPassword: string;
+				setupHandle: string;
+				setupEntered: string;
 				loginUnmounted: boolean;
 				loginDisabled: boolean;
 				loginFocusedTag: string;
 				loginCredentialFocusId: string;
-				loginUsername: string;
-				loginPassword: string;
+				loginHandle: string;
+				loginEntered: string;
 			}>(`(async () => {
-				const tokA = ${JSON.stringify(tokA)};
-				const tokB = ${JSON.stringify(tokB)};
+				const inputA = ${JSON.stringify(inputA)};
+				const inputB = ${JSON.stringify(inputB)};
 				window.__guardHarness.mountRoute('login', {
 					data: { setup_required: true, local_login_enabled: true, oidc_enabled: false, next: '/', auto_sso: false, manual_login: false, error: '' },
 					form: null
 				});
 				document.querySelector('#setup-username').value = 'first-admin';
-				document.querySelector('#setup-password').value = tokA;
+				document.querySelector('#setup-password').value = inputA;
 				await window.__guardHarness.submitWithResult('form[action="?/setup"]', {
 					type: 'error',
 					status: 403,
@@ -396,8 +396,8 @@ describe('secondary route enhanced-form error guards and nested focus preservati
 					setupUnmounted: window.__unmountedByErrorUpdate,
 					setupDisabled: setupButton.disabled,
 					setupFocusedTag: document.activeElement === setupButton ? 'SUBMIT_BUTTON' : document.activeElement?.tagName ?? 'NONE',
-					setupUsername: document.querySelector('#setup-username').value,
-					setupPassword: document.querySelector('#setup-password').value
+					setupHandle: document.querySelector('#setup-username').value,
+					setupEntered: document.querySelector('#setup-password').value
 				};
 
 				window.__guardHarness.mountRoute('login', {
@@ -405,7 +405,7 @@ describe('secondary route enhanced-form error guards and nested focus preservati
 					form: null
 				});
 				document.querySelector('#login-username').value = 'alice';
-				document.querySelector('#login-password').value = tokB;
+				document.querySelector('#login-password').value = inputB;
 				await window.__guardHarness.submitWithResult('form[action="?/login"]', {
 					type: 'error',
 					status: 503,
@@ -433,8 +433,8 @@ describe('secondary route enhanced-form error guards and nested focus preservati
 					loginDisabled: loginButton.disabled,
 					loginFocusedTag: loginErrorFocus,
 					loginCredentialFocusId: document.activeElement?.id ?? '',
-					loginUsername: document.querySelector('#login-username').value,
-					loginPassword: document.querySelector('#login-password').value
+					loginHandle: document.querySelector('#login-username').value,
+					loginEntered: document.querySelector('#login-password').value
 				};
 			})()`);
 
@@ -442,19 +442,19 @@ describe('secondary route enhanced-form error guards and nested focus preservati
 				setupUnmounted: false,
 				setupDisabled: false,
 				setupFocusedTag: 'SUBMIT_BUTTON',
-				setupUsername: 'first-admin',
-				setupPassword: tokA,
+				setupHandle: 'first-admin',
+				setupEntered: inputA,
 				loginUnmounted: false,
 				loginDisabled: false,
 				loginFocusedTag: 'SUBMIT_BUTTON',
 				loginCredentialFocusId: 'login-username',
-				loginUsername: 'alice',
-				loginPassword: tokB
+				loginHandle: 'alice',
+				loginEntered: inputB
 			});
 		});
 
 		it('preserves sibling form inputs, role selection, open nested details, and invalid/button focus across sequential nested form failures', async () => {
-			const tokAdmin = `tok-${randomUUID()}`;
+			const adminInput = `val-${randomUUID()}`;
 			const multiFormResult = await session.evaluate<{
 				afterCreateFocusId: string;
 				afterDeleteFocusId: string;
@@ -468,7 +468,7 @@ describe('secondary route enhanced-form error guards and nested focus preservati
 				accountUnlinkDetailsOpen: boolean;
 				accountSsoUsernamePreserved: string;
 			}>(`(async () => {
-				const tokAdmin = ${JSON.stringify(tokAdmin)};
+				const adminInput = ${JSON.stringify(adminInput)};
 				window.__guardHarness.mountRoute('admin', {
 					data: {
 						user: { id: 'admin-1', profile_id: 'prof-admin', username: 'owner', has_local_username: true, display_name: 'Owner', role: 'admin', must_change_password: false },
@@ -500,7 +500,7 @@ describe('secondary route enhanced-form error guards and nested focus preservati
 				const afterCreateFocusId = document.activeElement?.id ?? '';
 
 				// Step 2: Open nested deleteAccount <details> and fail validation on confirm_username
-				document.querySelector('#delete-password-user-2').value = tokAdmin;
+				document.querySelector('#delete-password-user-2').value = adminInput;
 				document.querySelector('#delete-confirm-user-2').value = 'wrong-name';
 				await window.__guardHarness.submitWithResult('form[action="?/deleteAccount"]', {
 					type: 'failure',

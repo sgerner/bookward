@@ -157,6 +157,10 @@ export function resolveFormId(
 export type GuardedFormEnhanceOptions = {
 	formId?: FormIdResolver;
 	setFormError: (state: NonNullable<StructuredFormState> | null) => void;
+	shouldCancel?: (params: {
+		submitter: HTMLElement | null;
+		formElement: HTMLFormElement | null;
+	}) => boolean;
 	setPending?: (pending: boolean) => void;
 	onStart?: () => void;
 	onResult?: (result: GuardedActionResult) => void | Promise<void>;
@@ -165,9 +169,26 @@ export type GuardedFormEnhanceOptions = {
 };
 
 export function createGuardedFormEnhance(options: GuardedFormEnhanceOptions): SubmitFunction {
+	let pending = false;
 	return (input) => {
-		const { action, formData, formElement: submittedForm, submitter } = input ?? {};
+		const {
+			action,
+			formData,
+			formElement: submittedForm,
+			submitter: rawSubmitter,
+			cancel
+		} = input ?? {};
 		const targetForm = submittedForm ?? options.fallbackFormElement ?? null;
+		const submitter = rawSubmitter ?? null;
+		if (
+			pending ||
+			options.shouldCancel?.({ submitter, formElement: targetForm }) ||
+			submitter?.getAttribute?.('aria-disabled') === 'true'
+		) {
+			cancel?.();
+			return;
+		}
+		pending = true;
 		options.onStart?.();
 		options.setPending?.(true);
 		const resolvedFormId = resolveFormId(options.formId, {
@@ -180,6 +201,7 @@ export function createGuardedFormEnhance(options: GuardedFormEnhanceOptions): Su
 		const finishOnce = () => {
 			if (finished) return;
 			finished = true;
+			pending = false;
 			options.setPending?.(false);
 			options.onFinish?.();
 		};
@@ -198,7 +220,7 @@ export function createGuardedFormEnhance(options: GuardedFormEnhanceOptions): Su
 					);
 					finishOnce();
 					await tick();
-					focusFormAfterFailure(targetForm, submitter ?? null);
+					focusFormAfterFailure(targetForm, submitter);
 					return;
 				}
 				options.setFormError(null);
@@ -209,7 +231,7 @@ export function createGuardedFormEnhance(options: GuardedFormEnhanceOptions): Su
 				if (result.type === 'failure') {
 					finishOnce();
 					await tick();
-					focusFormAfterFailure(targetForm, submitter ?? null);
+					focusFormAfterFailure(targetForm, submitter);
 				}
 			} catch (error) {
 				options.setFormError(
@@ -224,7 +246,7 @@ export function createGuardedFormEnhance(options: GuardedFormEnhanceOptions): Su
 				);
 				finishOnce();
 				await tick();
-				focusFormAfterFailure(targetForm, submitter ?? null);
+				focusFormAfterFailure(targetForm, submitter);
 			} finally {
 				finishOnce();
 			}
@@ -239,12 +261,20 @@ export function enhanceGuardedForm(
 	options: EnhanceGuardedFormOptions
 ) {
 	let currentOptions = options;
+	const guardedSubmit = createGuardedFormEnhance({
+		get formId() {
+			return currentOptions.formId;
+		},
+		setFormError: (state) => currentOptions.setFormError(state),
+		shouldCancel: (params) => currentOptions.shouldCancel?.(params) ?? false,
+		setPending: (next) => currentOptions.setPending?.(next),
+		onStart: () => currentOptions.onStart?.(),
+		onResult: (result) => currentOptions.onResult?.(result),
+		onFinish: () => currentOptions.onFinish?.(),
+		fallbackFormElement: formElement
+	});
 	const action = enhanceValidatedForm(formElement, {
-		submit: (input) =>
-			createGuardedFormEnhance({
-				...currentOptions,
-				fallbackFormElement: formElement
-			})(input)
+		submit: guardedSubmit
 	});
 
 	return {

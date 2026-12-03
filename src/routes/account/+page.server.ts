@@ -1,4 +1,4 @@
-import { error as httpError, fail as kitFail, redirect } from '@sveltejs/kit';
+import { fail as kitFail, redirect } from '@sveltejs/kit';
 import type { Actions, PageServerLoad } from './$types';
 import {
 	SESSION_COOKIE,
@@ -8,7 +8,8 @@ import {
 import {
 	EngineError,
 	SELF_DELETE_DEFERRED_MESSAGE,
-	engine
+	engine,
+	throwEngineUnavailable
 } from '#lib/server/engine.js';
 import {
 	hasForcePasswordChangeContext,
@@ -68,7 +69,7 @@ function ownsLocalUsername(username: string | undefined, explicitFlag?: boolean)
 
 export const load: PageServerLoad = async ({ locals, url }) => {
 	if (locals?.engineUnavailable) {
-		throw httpError(503, "Bookward's recommendation engine is unavailable.");
+		throwEngineUnavailable(locals.engineUnavailableReason);
 	}
 	if (!locals.user) throw redirect(303, '/login');
 	let methods: AuthMethods;
@@ -82,7 +83,7 @@ export const load: PageServerLoad = async ({ locals, url }) => {
 		]);
 	} catch (error) {
 		if (error instanceof EngineError && error.status === 401) throw redirect(303, '/login');
-		throw httpError(503, "Bookward's recommendation engine is unavailable.");
+		throwEngineUnavailable(error);
 	}
 	const sessions = Array.isArray(sessionsPayload?.sessions) ? sessionsPayload.sessions : [];
 	const hasLocalUsername = ownsLocalUsername(

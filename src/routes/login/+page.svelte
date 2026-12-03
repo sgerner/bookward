@@ -29,6 +29,7 @@
 		setFormError: (next) => {
 			hookForm = next ? { base: form, state: next } : null;
 		},
+		shouldCancel: () => submitting,
 		onStart: () => {
 			submitting = true;
 		},
@@ -152,7 +153,7 @@
 							{/snippet}
 						</FormField>
 						{#if formErrorBanner(activeForm, 'setup')}<p class="rounded-xl border border-error-500/30 p-3 text-sm leading-6 preset-tonal-error" role="alert">{formErrorBanner(activeForm, 'setup')}</p>{/if}
-						<button class="login-submit btn btn-reflow group min-h-12 w-full justify-between text-left" type="submit" disabled={submitting} aria-busy={submitting}>
+						<button class="login-submit btn btn-reflow group min-h-12 w-full justify-between text-left" type="submit" aria-disabled={submitting} aria-busy={submitting}>
 							<span class="min-w-0">{submitting ? 'Creating administrator…' : 'Create administrator'}</span>{#if submitting}<RefreshCw size={17} class="shrink-0 animate-spin" />{:else}<ArrowRight size={17} class="shrink-0 transition-transform group-hover:translate-x-0.5" />{/if}
 						</button>
 					</form>
@@ -229,7 +230,7 @@
 								/>
 							{/snippet}
 						</FormField>
-						<button class="login-submit btn btn-reflow group min-h-12 w-full justify-between text-left" type="submit" disabled={submitting} aria-busy={submitting}>
+						<button class="login-submit btn btn-reflow group min-h-12 w-full justify-between text-left" type="submit" aria-disabled={submitting} aria-busy={submitting}>
 							<span class="min-w-0">{submitting ? 'Signing in…' : 'Sign in'}</span>{#if submitting}<RefreshCw size={17} class="shrink-0 animate-spin" />{:else}<ArrowRight size={17} class="shrink-0 transition-transform group-hover:translate-x-0.5" />{/if}
 						</button>
 					</form>
@@ -276,12 +277,17 @@
 		transition: filter 160ms ease, box-shadow 160ms ease, transform 160ms ease;
 	}
 
-	.login-submit:hover {
+	.login-submit:not([aria-disabled='true']):hover {
 		filter: brightness(1.08);
 		box-shadow: 0 14px 34px color-mix(in oklab, var(--color-primary-500) 38%, transparent);
 	}
 
-	.login-submit:active {
+	.login-submit:not([aria-disabled='true']):active {
 		transform: translateY(1px);
+	}
+
+	.login-submit[aria-disabled='true'] {
+		cursor: not-allowed;
+		opacity: 0.65;
 	}
 </style>
