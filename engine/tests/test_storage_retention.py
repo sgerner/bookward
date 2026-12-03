@@ -619,6 +619,13 @@ def test_migration_37_backfills_shelf_evidence_matches_idempotently(tmp_path: Pa
         )
         assert (
             con.execute("SELECT 1 FROM recommendation_runs WHERE id=?", (shelf_run_id,)).fetchone()
+            is not None
+        )
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_run_evidence WHERE run_id=?",
+                (shelf_run_id,),
+            ).fetchone()
             is None
         )
         assert (

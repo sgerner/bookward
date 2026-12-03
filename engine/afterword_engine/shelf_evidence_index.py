@@ -74,6 +74,14 @@ def _positive_int(value: Any) -> int | None:
     return parsed if parsed > 0 else None
 
 
+def archive_snapshot_identity_row(item: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Treat catalog-derived ISBNs on legacy unannotated snapshots as unverified."""
+
+    if item.get("quality_isbn_verified") is None and item.get("isbn_verified") is None:
+        return {**item, "quality_isbn_verified": 0, "quality_audit_version": ""}
+    return item
+
+
 def snapshot_candidate_id(item: Mapping[str, Any]) -> int | None:
     """Extract a positive integer candidate ID from `id` or `candidate_id`."""
 
@@ -329,7 +337,9 @@ def shelf_evidence_match_entries(
     elif isinstance(item, Mapping):
         from .identity import book_row_exact_and_prefix_match_keys
 
-        exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(item)
+        exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(
+            archive_snapshot_identity_row(item)
+        )
         for key in exact_keys:
             entries.add(("exact", encode_shelf_match_key(key)))
         for key in prefix_keys:
@@ -564,7 +574,9 @@ def exposure_shelf_match_rows_with_status(
     elif snapshot_status == "complete" and bool(snapshot_dict):
         from .identity import book_row_exact_and_prefix_match_keys
 
-        parsed_pair = book_row_exact_and_prefix_match_keys(snapshot_dict)
+        parsed_pair = book_row_exact_and_prefix_match_keys(
+            archive_snapshot_identity_row(snapshot_dict)
+        )
         if isinstance(candidate_match_keys, dict):
             candidate_match_keys[cid] = parsed_pair
         entries_set = set(
@@ -674,6 +686,54 @@ def query_run_shelf_matches_table(
             if rid:
                 matched_runs.add(str(rid))
     return matched_runs
+
+
+def query_exposure_shelf_matches(
+    connection,
+    *,
+    key_kind: str,
+    encoded_keys: Sequence[str],
+    providers: Sequence[str] | None = None,
+    chunk_size: int = SHELF_MATCH_QUERY_CHUNK_SIZE,
+) -> tuple[set[str], set[tuple[str, int]], set[int]]:
+    """Query `recommendation_exposure_shelf_matches` via its `WITHOUT ROWID` PK."""
+
+    matched_runs: set[str] = set()
+    matched_exposures: set[tuple[str, int]] = set()
+    matched_cids: set[int] = set()
+    prov_tuple = tuple(dict.fromkeys(providers)) if providers is not None else None
+    if prov_tuple is not None and not prov_tuple:
+        return matched_runs, matched_exposures, matched_cids
+    for start in range(0, len(encoded_keys), chunk_size):
+        chunk = encoded_keys[start : start + chunk_size]
+        if not chunk:
+            continue
+        marks = ",".join("?" for _ in chunk)
+        if prov_tuple is None:
+            sql = (
+                "SELECT run_id, candidate_id FROM recommendation_exposure_shelf_matches "
+                f"WHERE key_kind=? AND match_key IN ({marks})"
+            )
+            params: tuple[Any, ...] = (key_kind, *chunk)
+        else:
+            pmarks = ",".join("?" for _ in prov_tuple)
+            sql = (
+                "SELECT run_id, candidate_id FROM recommendation_exposure_shelf_matches "
+                f"WHERE key_kind=? AND match_key IN ({marks}) "
+                f"AND shelf_provider IN ({pmarks})"
+            )
+            params = (key_kind, *chunk, *prov_tuple)
+        for row in connection.execute(sql, params):
+            rid = row[0]
+            cid = _positive_int(row[1])
+            if rid:
+                rid_str = str(rid)
+                matched_runs.add(rid_str)
+                if cid is not None:
+                    matched_exposures.add((rid_str, cid))
+            if cid is not None:
+                matched_cids.add(cid)
+    return matched_runs, matched_exposures, matched_cids
 
 
 def _mark_ids_indexed(

@@ -4410,7 +4410,7 @@ def _csv_shelf_persistence_scope(
         or not re.search(r"\bsource\s+in\s*\(", lowered)
     ):
         return source, (source,)
-    return "goodreads_csv", ("goodreads_csv", "legacy")
+    return "goodreads_csv", ()
 
 
 def _upsert_goodreads_shelf_items(
@@ -4962,7 +4962,6 @@ def purge_deleted_shelf_evidence(
 
     if not previous_suppressed_candidates and not stale_rows:
         return None
-
     raw_reads = [
         dict(row)
         for row in con.execute(
@@ -4995,32 +4994,33 @@ def purge_deleted_shelf_evidence(
             *(dict(row) for row in extra_read_rows),
         ]
     )
+    should_rescore = False
+    available_quality_cols = {
+        str(col[1])
+        for col in con.execute("PRAGMA table_info(candidate_quality)").fetchall()
+    }
+    ol_expr = (
+        "q.openlibrary_work_id"
+        if "openlibrary_work_id" in available_quality_cols
+        else "''"
+    )
+    provider_id_expr = (
+        "q.provider_id" if "provider_id" in available_quality_cols else "''"
+    )
+    verified_expr = (
+        "COALESCE(q.isbn_verified, 0)"
+        if "isbn_verified" in available_quality_cols
+        else "0"
+    )
+    version_expr = (
+        "q.audit_version" if "audit_version" in available_quality_cols else "''"
+    )
     cleared_suppressed_rows = [
         row for row in previous_suppressed_candidates if not read_lookup.matches(row)
     ]
     if cleared_suppressed_rows:
         cleared_suppressed_lookup = AsymmetricIdentityLookup.from_rows(
             cleared_suppressed_rows
-        )
-        available_quality_cols = {
-            str(col[1])
-            for col in con.execute("PRAGMA table_info(candidate_quality)").fetchall()
-        }
-        ol_expr = (
-            "q.openlibrary_work_id"
-            if "openlibrary_work_id" in available_quality_cols
-            else "''"
-        )
-        provider_id_expr = (
-            "q.provider_id" if "provider_id" in available_quality_cols else "''"
-        )
-        verified_expr = (
-            "COALESCE(q.isbn_verified, 0)"
-            if "isbn_verified" in available_quality_cols
-            else "0"
-        )
-        version_expr = (
-            "q.audit_version" if "audit_version" in available_quality_cols else "''"
         )
         hidden_candidates = [
             dict(crow)
@@ -5044,7 +5044,7 @@ def purge_deleted_shelf_evidence(
         ]
         if unhide_ids:
             marks = ",".join("?" for _ in unhide_ids)
-            con.execute(
+            updated_hidden = con.execute(
                 f"""
                 UPDATE candidates
                 SET status='new', score=0, explanation='[]', score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP
@@ -5072,8 +5072,14 @@ def purge_deleted_shelf_evidence(
                   )
                 """,
                 unhide_ids,
-            )
+            ).rowcount
+            if updated_hidden > 0:
+                should_rescore = True
     if not stale_rows:
+        if should_rescore:
+            from .decision_evidence import _schedule_rescore_if_needed
+
+            _schedule_rescore_if_needed(con)
         return None
     # Intentional: books promoted from shelves into `reads` remain part
     # of the user's library and retain prior batches/runs so read-outcome
@@ -5082,11 +5088,21 @@ def purge_deleted_shelf_evidence(
     deleted_shelf_rows = [
         row for row in stale_rows if not read_lookup.matches(row)
     ]
+    result: dict[str, int] | None = None
     if deleted_shelf_rows:
         from .decision_evidence import purge_recommendation_evidence
 
-        return purge_recommendation_evidence(con, shelf_items=deleted_shelf_rows)
-    return None
+        result = purge_recommendation_evidence(
+            con,
+            shelf_items=deleted_shelf_rows,
+            preserve_runs=True,
+        )
+        should_rescore = True
+    if should_rescore:
+        from .decision_evidence import _schedule_rescore_if_needed
+
+        _schedule_rescore_if_needed(con)
+    return result
 
 
 def _apply_goodreads_shelves(
