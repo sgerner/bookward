@@ -4561,3 +4561,184 @@ def test_independent_review_failure_isolation_no_valid_ids_and_draft_test_hygien
     assert "sk-live-secret" not in caplog.text
     assert "tok-secondary" not in caplog.text
     assert "sk-live-secret" not in main_module.safe_llm_rerank_settings()["last_error"]
+
+
+def test_same_day_1_star_read_overrides_save_and_import_while_next_day_restore_wins() -> None:
+    from afterword_engine.llm_reranker import _resolve_active_discovery_decisions
+
+    candidates = [
+        {"id": 1, "title": "Fresh Candidate Alpha", "author": "Author Alpha", "score": 82.0},
+        {"id": 2, "title": "Fresh Candidate Beta", "author": "Author Beta", "score": 81.0},
+    ]
+    reads = [
+        {
+            "id": 10,
+            "title": "Afternoon Saved Then Hated",
+            "author": "Writer One",
+            "rating": 1.0,
+            "read_at": "2026-09-24",
+        },
+        {
+            "id": 11,
+            "title": "Afternoon Acquired Then Hated",
+            "author": "Writer Two",
+            "rating": 1.0,
+            "read_at": "2026-09-24",
+        },
+    ]
+    events = [
+        {
+            "id": 1,
+            "candidate_id": 501,
+            "title": "Afternoon Saved Then Hated",
+            "author": "Writer One",
+            "event_type": "save",
+            "occurred_at": "2026-09-24T14:00:00Z",
+        },
+        {
+            "id": 2,
+            "candidate_id": 501,
+            "title": "Afternoon Saved Then Hated",
+            "author": "Writer One",
+            "event_type": "read",
+            "value": 1.0,
+            "occurred_at": "2026-09-24",
+            "metadata": json.dumps({"time_precision": "day"}),
+        },
+        # Undo fallback compensation on a sibling edition must not overwrite the primary 1-star read
+        {
+            "id": 3,
+            "event_key": "undo-feedback:99",
+            "candidate_id": 501,
+            "title": "Afternoon Saved Then Hated",
+            "author": "Writer One",
+            "event_type": "save",
+            "occurred_at": "2026-09-25T09:00:00Z",
+        },
+        {
+            "id": 4,
+            "candidate_id": 502,
+            "title": "Afternoon Acquired Then Hated: A Novel",
+            "author": "Writer Two",
+            "event_type": "librarr_import",
+            "occurred_at": "2026-09-24T14:00:00Z",
+        },
+        {
+            "id": 5,
+            "candidate_id": 502,
+            "title": "Afternoon Acquired Then Hated",
+            "author": "Writer Two",
+            "event_type": "read",
+            "value": 1.0,
+            "occurred_at": "2026-09-24",
+            "metadata": json.dumps(
+                {"time_precision": "day", "rated_at": "2026-09-24T18:05:00+00:00"}
+            ),
+        },
+        # Unedited partial month '2026-09' stays at start-of-month (2026-09-01T00:00:00Z),
+        # so a later 2026-09-01T14:00:00Z restore supersedes it
+        {
+            "id": 6,
+            "candidate_id": 503,
+            "title": "Unedited Partial Month Read",
+            "author": "Writer Three",
+            "event_type": "read",
+            "value": 1.0,
+            "occurred_at": "2026-09",
+            "metadata": json.dumps({"time_precision": "day"}),
+        },
+        {
+            "id": 7,
+            "candidate_id": 503,
+            "title": "Unedited Partial Month Read",
+            "author": "Writer Three",
+            "event_type": "restore",
+            "occurred_at": "2026-09-01T14:00:00Z",
+        },
+        # Partial month '2026-09' rated interactively via rated_at overrides an earlier save
+        {
+            "id": 8,
+            "candidate_id": 504,
+            "title": "Rated Partial Month Read",
+            "author": "Writer Four",
+            "event_type": "save",
+            "occurred_at": "2026-09-20T10:00:00Z",
+        },
+        {
+            "id": 9,
+            "candidate_id": 504,
+            "title": "Rated Partial Month Read",
+            "author": "Writer Four",
+            "event_type": "read",
+            "value": 5.0,
+            "occurred_at": "2026-09",
+            "metadata": json.dumps(
+                {"time_precision": "day", "rated_at": "2026-09-24T19:00:00+00:00"}
+            ),
+        },
+        # Day-precision read on day D followed by restore on day D + 1 -> restore clears it
+        {
+            "id": 10,
+            "candidate_id": 505,
+            "title": "Restored On Next Day",
+            "author": "Writer Five",
+            "event_type": "read",
+            "value": 1.0,
+            "occurred_at": "2026-09-24",
+            "metadata": json.dumps({"time_precision": "day"}),
+        },
+        {
+            "id": 11,
+            "candidate_id": 505,
+            "title": "Restored On Next Day",
+            "author": "Writer Five",
+            "event_type": "restore",
+            "occurred_at": "2026-09-25T00:00:00Z",
+        },
+        # Active control save and acquisition that should remain
+        {
+            "id": 12,
+            "candidate_id": 506,
+            "title": "Still Shortlisted Book",
+            "author": "Writer Six",
+            "event_type": "save",
+            "occurred_at": "2026-09-24T15:00:00Z",
+        },
+        {
+            "id": 13,
+            "candidate_id": 507,
+            "title": "Still Acquired Book",
+            "author": "Writer Seven",
+            "event_type": "librarr_import",
+            "occurred_at": "2026-09-24T15:05:00Z",
+        },
+    ]
+
+    decisions = _resolve_active_discovery_decisions(events)
+    decision_types_by_title = {item["title"]: item["event_type"] for item in decisions}
+    assert decision_types_by_title == {
+        "Afternoon Saved Then Hated": "read",
+        "Afternoon Acquired Then Hated": "read",
+        "Unedited Partial Month Read": "restore",
+        "Rated Partial Month Read": "read",
+        "Restored On Next Day": "restore",
+        "Still Shortlisted Book": "save",
+        "Still Acquired Book": "librarr_import",
+    }
+
+    messages = build_rerank_prompt(reads, candidates, interaction_events=events, top_k=24)
+    payload = json.loads(messages[1]["content"])
+
+    assert {b["title"] for b in payload["rated_reads_liked"]} == {
+        "Rated Partial Month Read",
+    }
+    assert {b["title"] for b in payload["rated_reads_disliked"]} == {
+        "Afternoon Saved Then Hated",
+        "Afternoon Acquired Then Hated",
+    }
+    assert [b["title"] for b in payload["recent_discovery_saved_books"]] == [
+        "Still Shortlisted Book"
+    ]
+    assert [b["title"] for b in payload["recent_discovery_acquired_books"]] == [
+        "Still Acquired Book"
+    ]

@@ -630,6 +630,18 @@ def _parse_datetime(value: object) -> datetime | None:
         try:
             parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
         except ValueError:
+            if len(raw) == 4 and raw.isdigit():
+                year = int(raw)
+                return datetime(year, 1, 1, tzinfo=UTC) if 1000 <= year <= 9999 else None
+            if len(raw) == 7 and raw[4] in ("-", "/"):
+                try:
+                    year = int(raw[:4])
+                    month = int(raw[5:])
+                except ValueError:
+                    return None
+                if 1000 <= year <= 9999 and 1 <= month <= 12:
+                    return datetime(year, month, 1, tzinfo=UTC)
+                return None
             parsed = None
             for fmt in ("%Y/%m/%d", "%Y-%m-%d %H:%M:%S"):
                 try:
@@ -724,10 +736,69 @@ def _parse_genres(raw_genres: object, *, limit: int = 4) -> list[str]:
     return result
 
 
-def _event_chronological_key(
-    seq_index: int, event: Mapping[str, Any]
-) -> tuple[int, float, int, int]:
-    occurred = _parse_datetime(event.get("occurred_at") or event.get("created_at"))
+_DAY_ONLY_DATE_RE = re.compile(r"^\d{4}[-/]\d{2}[-/]\d{2}$")
+_PARTIAL_DATE_RE = re.compile(r"^\d{4}(?:[-/](?:0[1-9]|1[0-2]))?$")
+
+
+def _extract_read_event_metadata(raw_metadata: object) -> tuple[str | None, str | None]:
+    if not raw_metadata:
+        return None, None
+    parsed: Any = raw_metadata
+    if isinstance(raw_metadata, str):
+        text = raw_metadata.strip()
+        if not text or ("rated_at" not in text and "time_precision" not in text):
+            return None, None
+        try:
+            parsed = json.loads(text)
+        except Exception:
+            return None, None
+    if not isinstance(parsed, Mapping):
+        return None, None
+    rated_raw = parsed.get("rated_at")
+    rated_at = str(rated_raw).strip() if isinstance(rated_raw, str) and rated_raw.strip() else None
+    precision_raw = parsed.get("time_precision")
+    precision = (
+        str(precision_raw).strip().casefold()
+        if isinstance(precision_raw, str) and precision_raw.strip()
+        else None
+    )
+    return rated_at, precision
+
+
+def _is_day_precision_timestamp(raw_occurred: object, time_precision: str | None) -> bool:
+    if isinstance(raw_occurred, str) and _PARTIAL_DATE_RE.match(raw_occurred.strip()):
+        return False
+    if time_precision in {"year", "month"}:
+        return False
+    if time_precision == "day":
+        return True
+    if time_precision == "timestamp":
+        return False
+    if isinstance(raw_occurred, date) and not isinstance(raw_occurred, datetime):
+        return True
+    if isinstance(raw_occurred, str):
+        return bool(_DAY_ONLY_DATE_RE.match(raw_occurred.strip()))
+    return False
+
+
+def _effective_event_datetime(event: Mapping[str, Any]) -> datetime | None:
+    event_type = str(event.get("event_type") or event.get("action") or "").strip().casefold()
+    raw_occurred = event.get("occurred_at") or event.get("created_at")
+    if event_type != "read":
+        return _parse_datetime(raw_occurred)
+    rated_at_str, time_precision = _extract_read_event_metadata(event.get("metadata"))
+    if rated_at_str:
+        rated_dt = _parse_datetime(rated_at_str)
+        if rated_dt is not None:
+            return rated_dt
+    occurred = _parse_datetime(raw_occurred)
+    if occurred is not None and _is_day_precision_timestamp(event.get("occurred_at"), time_precision):
+        return occurred.replace(hour=23, minute=59, second=59, microsecond=999999)
+    return occurred
+
+
+def _event_chronological_key(seq_index: int, event: Mapping[str, Any]) -> tuple[int, float, int, int]:
+    occurred = _effective_event_datetime(event)
     has_ts = 1 if occurred is not None else 0
     ts = occurred.timestamp() if occurred is not None else float("-inf")
     event_id = normalize_event_order_id(event.get("id"))

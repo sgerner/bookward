@@ -139,6 +139,7 @@ PROFILE_FIELDS = (
     "author", "additional_authors", "genres", "description", "release_date", "date_kind",
     "first_publication_year", "publication_work_id",
 )
+PROFILE_METADATA_FIELDS = ("rated_at", "time_precision", "read_source")
 REQUEST_FIELDS = (
     "status", "limit", "offset", "recommended_limit", "surface", "build_id",
     "engine_revision", "pipeline_version", "ranking_at", "exploration_enabled",
@@ -281,6 +282,35 @@ def _profile_snapshot(
             else -1
         )
         dict.__setitem__(result, "id", neg_id)
+    raw_meta = item.get("metadata")
+    parsed_meta: Mapping[str, Any] | None = None
+    if isinstance(raw_meta, Mapping):
+        parsed_meta = raw_meta
+    elif isinstance(raw_meta, str):
+        text = raw_meta.strip()
+        if text:
+            if len(text.encode("utf-8")) > MAX_FIELD_BYTES:
+                raise _EvidenceLimitError("field_limit_exceeded")
+            try:
+                decoded = json.loads(text)
+            except ValueError:
+                decoded = None
+            if isinstance(decoded, Mapping):
+                parsed_meta = decoded
+    if parsed_meta is not None:
+        safe_pairs = [
+            (key, _json_value(parsed_meta[key], depth=1, state=state))
+            for key in PROFILE_METADATA_FIELDS
+            if key in parsed_meta and parsed_meta[key] is not None
+        ]
+        if safe_pairs:
+            dict.__setitem__(
+                result,
+                "metadata",
+                _TrackedDict(safe_pairs, state=state)
+                if state is not None
+                else dict(safe_pairs),
+            )
     return result
 
 

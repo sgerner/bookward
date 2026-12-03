@@ -179,6 +179,7 @@ from .learning import (
     reconcile_read_outcomes_in_connection,
     record_event_in_connection,
     record_events,
+    select_best_candidate_for_read_in_connection,
     sync_read_rating_in_connection,
     validate_candidate_run_id,
     _event_marked_historical,
@@ -4939,6 +4940,7 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
                 con,
                 updated,
                 read_at_updated=read_at_updated,
+                rating_updated=rating_updated,
             )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
@@ -7235,15 +7237,24 @@ def _mark_candidate_read_in_connection(
                 f"DELETE FROM goodreads_shelf_items WHERE id IN ({marks})",
                 chunk,
             )
-    manual_event_key = f"manual-read:{int(candidate['id'])}:{int(read['id']):08d}"
-    read_event_key = f"read:{int(read['id']):08d}"
-    candidate_read_event_key = f"read:{int(read['id']):08d}:{int(candidate['id'])}"
+    clicked_candidate_id = int(candidate["id"])
+    read_id_int = int(read["id"])
+    read_event_key = f"read:{read_id_int:08d}"
     existing_read_event = con.execute(
-        "SELECT event_key,candidate_id FROM recommendation_events "
-        "WHERE event_key IN (?,?,?) ORDER BY id",
-        (manual_event_key, read_event_key, candidate_read_event_key),
+        "SELECT id,event_key,candidate_id FROM recommendation_events "
+        "WHERE event_type='read' AND ("
+        "event_key=? OR event_key GLOB ? OR event_key GLOB ?"
+        ") ORDER BY id",
+        (
+            read_event_key,
+            f"read:{read_id_int:08d}:*",
+            f"manual-read:[0-9]*:{read_id_int:08d}",
+        ),
     ).fetchall()
-    if any(str(item["event_key"]) == manual_event_key for item in existing_read_event):
+    if any(
+        str(item["event_key"]).startswith("manual-read:")
+        for item in existing_read_event
+    ):
         try:
             reconcile_read_outcomes_in_connection(
                 con,
@@ -7257,14 +7268,26 @@ def _mark_candidate_read_in_connection(
 
     saved_rating = _normalized_read_rating(read["rating"])
     read_time, day_precision = _read_time(read["read_at"])
+    target_candidate_id = clicked_candidate_id
     impression = None
     if not historical and read_time is not None:
         impression = _latest_preceding_impression(
             con,
-            int(candidate["id"]),
+            clicked_candidate_id,
             read_time,
             day_precision,
         )
+        if impression is None:
+            best_cand, best_imp = select_best_candidate_for_read_in_connection(
+                con,
+                dict(read),
+                read_time=read_time,
+                day_precision=day_precision,
+                preferred_candidate_id=clicked_candidate_id,
+            )
+            if best_cand is not None and best_imp is not None:
+                target_candidate_id = int(best_cand["id"])
+                impression = best_imp
     label, label_kind, confidence = _read_label({"rating": saved_rating})
     event_metadata: dict[str, Any] = {
         "read_source": str(read["source"] or "unknown")[:32],
@@ -7280,20 +7303,20 @@ def _mark_candidate_read_in_connection(
         (
             str(item["event_key"])
             for item in existing_read_event
-            if int(item["candidate_id"]) == int(candidate["id"])
+            if int(item["candidate_id"]) == target_candidate_id
         ),
         None,
     )
     event_key = (
         matched_existing_key
         if matched_existing_key is not None
-        else manual_event_key
+        else f"manual-read:{target_candidate_id}:{read_id_int:08d}"
     )
     try:
         recorded = record_event_in_connection(
             con,
             event_key=event_key,
-            candidate_id=int(candidate["id"]),
+            candidate_id=target_candidate_id,
             event_type="read",
             value=saved_rating,
             source="manual_read",
@@ -7303,7 +7326,7 @@ def _mark_candidate_read_in_connection(
             label=label if impression is not None else None,
             label_kind=label_kind if impression is not None else None,
             confidence=confidence if impression is not None else None,
-            read_id=int(read["id"]) if impression is not None else None,
+            read_id=read_id_int if impression is not None else None,
             clear_read_outcome=impression is None,
         )
     except ValueError as exc:
@@ -7311,7 +7334,12 @@ def _mark_candidate_read_in_connection(
     if impression is None:
         con.execute(
             "DELETE FROM recommendation_outcomes WHERE read_id=? OR event_id=?",
-            (int(read["id"]), int(recorded["id"])),
+            (read_id_int, int(recorded["id"])),
+        )
+    else:
+        con.execute(
+            "DELETE FROM recommendation_outcomes WHERE read_id=? AND NOT (impression_id=? AND event_id=?)",
+            (read_id_int, int(impression["id"]), int(recorded["id"])),
         )
     return read, already_present
 
