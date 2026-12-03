@@ -144,6 +144,17 @@ type Overview = {
   };
 };
 
+type DigestDelivery = {
+  id: string;
+  period_key: string;
+  channel: "discord" | "email";
+  status: "pending" | "sent" | "failed";
+  error: string | null;
+  created_at: string;
+  updated_at: string;
+  sent_at: string | null;
+};
+
 type DigestSettings = {
   enabled: boolean;
   channels: Array<"discord" | "email">;
@@ -163,16 +174,11 @@ type DigestSettings = {
   smtp_username_set: boolean;
   smtp_password_set: boolean;
   last_period: string;
-  last_delivery: {
-    id: string;
-    period_key: string;
-    channel: "discord" | "email";
-    status: "pending" | "sent" | "failed";
-    error: string | null;
-    created_at: string;
-    updated_at: string;
-    sent_at: string | null;
-  } | null;
+  last_delivery: DigestDelivery | null;
+  channel_deliveries?: {
+    discord: DigestDelivery | null;
+    email: DigestDelivery | null;
+  };
 };
 
 const distinctGenres = (items: Array<{ genres: string[] }>) => {
@@ -2688,7 +2694,7 @@ function digestRunMessage(result: string | null, jobId: string, jobStatus: strin
   const parsed = parseDigestJobResult(result);
   if (parsed?.status === "skipped") {
     if (parsed.reason === "no_new_recommendations") {
-      return "Digest skipped: no new recommendations matched your minimum score.";
+      return "Digest skipped: no new recommendations matched your minimum score. Your weekly schedule stays armed.";
     }
     if (parsed.reason === "already_delivered") {
       return parsed.period
