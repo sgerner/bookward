@@ -2022,9 +2022,66 @@ def load_decision_evidence(connection, run_id: str) -> dict[str, Any] | None:
     result["events"] = [
         dict(item)
         for item in connection.execute(
-            "SELECT event_key,revision,candidate_id,event_type,value,source,occurred_at "
-            "FROM recommendation_evidence_events WHERE run_id=? ORDER BY id",
-            (run_id,),
+            """
+            SELECT e.event_key,e.revision,e.candidate_id,e.event_type,e.value,e.source,e.occurred_at
+            FROM recommendation_evidence_events e
+            WHERE e.run_id=?
+               OR (
+                   e.run_id IS NULL
+                   AND (
+                       EXISTS (
+                           SELECT 1 FROM recommendation_evidence_events e2
+                           WHERE e2.run_id=? AND e2.event_key=e.event_key
+                       )
+                       OR EXISTS (
+                           SELECT 1 FROM recommendation_evidence_outcomes o2
+                           WHERE o2.run_id=? AND o2.event_key=e.event_key
+                       )
+                       OR (
+                           e.event_key GLOB 'undo-feedback:*'
+                           AND (
+                               EXISTS (
+                                   SELECT 1 FROM recommendation_evidence_events ef
+                                   WHERE ef.run_id=?
+                                     AND ef.event_key='feedback:' || substr(e.event_key, 15)
+                               )
+                               OR EXISTS (
+                                   SELECT 1 FROM recommendation_evidence_outcomes ofb
+                                   WHERE ofb.run_id=?
+                                     AND ofb.event_key='feedback:' || substr(e.event_key, 15)
+                               )
+                               OR (
+                                   NOT EXISTS (
+                                       SELECT 1 FROM recommendation_evidence_events ef_any
+                                       WHERE ef_any.run_id IS NOT NULL
+                                         AND ef_any.event_key='feedback:' || substr(e.event_key, 15)
+                                   )
+                                   AND NOT EXISTS (
+                                       SELECT 1 FROM recommendation_evidence_outcomes ofb_any
+                                       WHERE ofb_any.event_key='feedback:' || substr(e.event_key, 15)
+                                   )
+                                   AND (
+                                       EXISTS (
+                                           SELECT 1 FROM recommendation_evidence_exposures ex
+                                           WHERE ex.run_id=? AND ex.candidate_id=e.candidate_id
+                                       )
+                                       OR EXISTS (
+                                           SELECT 1 FROM recommendation_evidence_events ec
+                                           WHERE ec.run_id=? AND ec.candidate_id=e.candidate_id
+                                       )
+                                       OR EXISTS (
+                                           SELECT 1 FROM recommendation_evidence_outcomes oc
+                                           WHERE oc.run_id=? AND oc.candidate_id=e.candidate_id
+                                       )
+                                   )
+                               )
+                           )
+                       )
+                   )
+               )
+            ORDER BY e.id
+            """,
+            (run_id, run_id, run_id, run_id, run_id, run_id, run_id, run_id),
         ).fetchall()
     ]
     result["outcomes"] = [
@@ -2297,8 +2354,9 @@ def archive_recommendation_event(
     """
 
     if not run_id:
-        # Unlinked retraction/superseding revisions are not tied to one run_id;
-        # they bypass MAX_ARCHIVED_EVENTS_PER_RUN and rely on _budget_allows below.
+        # Unlinked retraction/superseding revisions and unlinked undo-feedback
+        # events are not tied to one run_id; they bypass MAX_ARCHIVED_EVENTS_PER_RUN
+        # and rely on _budget_allows below when prior archived run evidence exists.
         has_prior_evidence = (
             connection.execute(
                 "SELECT 1 FROM recommendation_evidence_events WHERE event_key=? LIMIT 1",
@@ -2311,6 +2369,28 @@ def archive_recommendation_event(
             ).fetchone()
             is not None
         )
+        if not has_prior_evidence and event_key.startswith("undo-feedback:"):
+            target_feedback_key = "feedback:" + event_key[len("undo-feedback:") :]
+            has_prior_evidence = (
+                connection.execute(
+                    "SELECT 1 FROM recommendation_evidence_events "
+                    "WHERE event_key=? OR (candidate_id=? AND run_id IS NOT NULL) LIMIT 1",
+                    (target_feedback_key, int(candidate_id)),
+                ).fetchone()
+                is not None
+                or connection.execute(
+                    "SELECT 1 FROM recommendation_evidence_outcomes "
+                    "WHERE event_key=? OR candidate_id=? LIMIT 1",
+                    (target_feedback_key, int(candidate_id)),
+                ).fetchone()
+                is not None
+                or connection.execute(
+                    "SELECT 1 FROM recommendation_evidence_exposures "
+                    "WHERE candidate_id=? LIMIT 1",
+                    (int(candidate_id),),
+                ).fetchone()
+                is not None
+            )
         if not has_prior_evidence:
             return None
     else:
@@ -2370,16 +2450,21 @@ def retract_recommendation_outcome_evidence(
     source: str,
     occurred_at: str,
     event_key: str | None = None,
+    label_kinds: Sequence[str] = ("explicit_feedback",),
 ) -> int:
-    """Append retraction revisions so replay hides retracted explicit feedback without deleting rows."""
+    """Append retraction revisions so replay hides retracted curation outcomes without deleting rows."""
 
+    normalized_kinds = tuple(dict.fromkeys(str(kind) for kind in label_kinds if kind))
+    if not normalized_kinds:
+        return 0
+    kind_placeholders = ",".join("?" for _ in normalized_kinds)
     params: tuple[Any, ...]
     if event_key is not None:
-        where_clause = "o.event_key=? AND o.label_kind='explicit_feedback'"
-        params = (event_key,)
+        where_clause = f"o.event_key=? AND o.label_kind IN ({kind_placeholders})"
+        params = (event_key, *normalized_kinds)
     else:
-        where_clause = "o.candidate_id=? AND o.label_kind='explicit_feedback'"
-        params = (int(candidate_id),)
+        where_clause = f"o.candidate_id=? AND o.label_kind IN ({kind_placeholders})"
+        params = (int(candidate_id), *normalized_kinds)
     active_keys = [
         str(item["event_key"])
         for item in connection.execute(
@@ -3323,6 +3408,8 @@ def purge_recommendation_evidence(
                     )
         else:
             purged_run_event_key_set: set[str] = set()
+            targeted_undo_key_set: set[str] = set()
+            candidate_scoped_undo_key_set: set[str] = set()
             archived_run_event_tables = [
                 table
                 for table in (
@@ -3331,6 +3418,16 @@ def purge_recommendation_evidence(
                 )
                 if table in existing_tables
             ]
+            has_archived_events = "recommendation_evidence_events" in existing_tables
+            has_archived_outcomes = (
+                "recommendation_evidence_outcomes" in existing_tables
+            )
+            has_archived_exposures = (
+                "recommendation_evidence_exposures" in existing_tables
+            )
+            has_run_candidates = (
+                "recommendation_run_evidence_candidates" in existing_tables
+            )
             has_runs_table = "recommendation_runs" in existing_tables
             has_live_event_run_id = (
                 "recommendation_events" in existing_tables
@@ -3344,10 +3441,58 @@ def purge_recommendation_evidence(
                         f"SELECT DISTINCT event_key FROM {table} WHERE run_id IN ({run_marks})"
                         for table in archived_run_event_tables
                     )
-                    purged_run_event_key_set.update(
+                    run_keys = [
                         str(row[0])
                         for row in connection.execute(
                             union_sql, tuple(batch) * len(archived_run_event_tables)
+                        )
+                        if row[0]
+                    ]
+                    purged_run_event_key_set.update(run_keys)
+                    for key in run_keys:
+                        if key.startswith("feedback:"):
+                            targeted_undo_key_set.add(
+                                "undo-feedback:" + key[len("feedback:") :]
+                            )
+                if has_archived_events:
+                    cand_run_clauses: list[str] = []
+                    if has_archived_exposures:
+                        cand_run_clauses.append(
+                            f"EXISTS (SELECT 1 FROM recommendation_evidence_exposures ex WHERE ex.run_id IN ({run_marks}) AND ex.candidate_id=e.candidate_id)"
+                        )
+                    cand_run_clauses.append(
+                        f"EXISTS (SELECT 1 FROM recommendation_evidence_events e2 WHERE e2.run_id IN ({run_marks}) AND e2.candidate_id=e.candidate_id)"
+                    )
+                    if has_archived_outcomes:
+                        cand_run_clauses.append(
+                            f"EXISTS (SELECT 1 FROM recommendation_evidence_outcomes o2 WHERE o2.run_id IN ({run_marks}) AND o2.candidate_id=e.candidate_id)"
+                        )
+                    if has_run_candidates:
+                        cand_run_clauses.append(
+                            f"EXISTS (SELECT 1 FROM recommendation_run_evidence_candidates rc WHERE rc.run_id IN ({run_marks}) AND rc.candidate_id=e.candidate_id)"
+                        )
+                    ofb_any_guard = (
+                        "AND NOT EXISTS ("
+                        "    SELECT 1 FROM recommendation_evidence_outcomes ofb_any "
+                        "    WHERE ofb_any.event_key='feedback:' || substr(e.event_key, 15)"
+                        ") "
+                        if has_archived_outcomes
+                        else ""
+                    )
+                    candidate_scoped_undo_key_set.update(
+                        str(row[0])
+                        for row in connection.execute(
+                            "SELECT DISTINCT e.event_key "
+                            "FROM recommendation_evidence_events e "
+                            "WHERE e.run_id IS NULL AND e.event_key GLOB 'undo-feedback:*' "
+                            "AND NOT EXISTS ("
+                            "    SELECT 1 FROM recommendation_evidence_events ef_any "
+                            "    WHERE ef_any.run_id IS NOT NULL "
+                            "      AND ef_any.event_key='feedback:' || substr(e.event_key, 15)"
+                            ") "
+                            f"{ofb_any_guard}"
+                            f"AND ({' OR '.join(cand_run_clauses)})",
+                            tuple(batch) * len(cand_run_clauses),
                         )
                         if row[0]
                     )
@@ -3370,11 +3515,7 @@ def purge_recommendation_evidence(
                         f"DELETE FROM recommendation_runs WHERE id IN ({run_marks})",
                         batch,
                     )
-            if "recommendation_evidence_events" in existing_tables:
-                purged_run_event_keys = sorted(purged_run_event_key_set)
-                has_archived_outcomes = (
-                    "recommendation_evidence_outcomes" in existing_tables
-                )
+            if has_archived_events:
                 outcome_guard = (
                     " AND NOT EXISTS ("
                     "SELECT 1 FROM recommendation_evidence_outcomes o2 "
@@ -3382,8 +3523,13 @@ def purge_recommendation_evidence(
                     if has_archived_outcomes
                     else ""
                 )
-                for start in range(0, len(purged_run_event_keys), 400):
-                    key_batch = purged_run_event_keys[start : start + 400]
+                non_undo_keys = sorted(
+                    purged_run_event_key_set
+                    - targeted_undo_key_set
+                    - candidate_scoped_undo_key_set
+                )
+                for start in range(0, len(non_undo_keys), 400):
+                    key_batch = non_undo_keys[start : start + 400]
                     key_marks = ",".join("?" for _ in key_batch)
                     connection.execute(
                         "DELETE FROM recommendation_evidence_events "
@@ -3392,6 +3538,66 @@ def purge_recommendation_evidence(
                         "SELECT 1 FROM recommendation_evidence_events e2 "
                         "WHERE e2.event_key=recommendation_evidence_events.event_key "
                         f"AND e2.run_id IS NOT NULL){outcome_guard}",
+                        key_batch,
+                    )
+                ofb_guard = (
+                    " AND NOT EXISTS ("
+                    "SELECT 1 FROM recommendation_evidence_outcomes ofb "
+                    "WHERE ofb.event_key='feedback:' || substr(recommendation_evidence_events.event_key, 15))"
+                    if has_archived_outcomes
+                    else ""
+                )
+                targeted_undo_keys = sorted(targeted_undo_key_set)
+                for start in range(0, len(targeted_undo_keys), 400):
+                    key_batch = targeted_undo_keys[start : start + 400]
+                    key_marks = ",".join("?" for _ in key_batch)
+                    connection.execute(
+                        "DELETE FROM recommendation_evidence_events "
+                        f"WHERE run_id IS NULL AND event_key IN ({key_marks}) "
+                        "AND NOT EXISTS ("
+                        "SELECT 1 FROM recommendation_evidence_events e2 "
+                        "WHERE e2.event_key=recommendation_evidence_events.event_key "
+                        f"AND e2.run_id IS NOT NULL){outcome_guard} "
+                        "AND NOT EXISTS ("
+                        "SELECT 1 FROM recommendation_evidence_events ef "
+                        "WHERE ef.run_id IS NOT NULL "
+                        f"  AND ef.event_key='feedback:' || substr(recommendation_evidence_events.event_key, 15)){ofb_guard}",
+                        key_batch,
+                    )
+                cand_surviving_guards: list[str] = []
+                if has_archived_exposures:
+                    cand_surviving_guards.append(
+                        "AND NOT EXISTS ("
+                        "SELECT 1 FROM recommendation_evidence_exposures ex "
+                        "WHERE ex.candidate_id=recommendation_evidence_events.candidate_id)"
+                    )
+                cand_surviving_guards.append(
+                    "AND NOT EXISTS ("
+                    "SELECT 1 FROM recommendation_evidence_events ec "
+                    "WHERE ec.run_id IS NOT NULL "
+                    "  AND ec.candidate_id=recommendation_evidence_events.candidate_id)"
+                )
+                if has_archived_outcomes:
+                    cand_surviving_guards.append(
+                        "AND NOT EXISTS ("
+                        "SELECT 1 FROM recommendation_evidence_outcomes oc "
+                        "WHERE oc.candidate_id=recommendation_evidence_events.candidate_id)"
+                    )
+                cand_surviving_sql = " ".join(cand_surviving_guards)
+                candidate_scoped_undo_keys = sorted(
+                    candidate_scoped_undo_key_set - targeted_undo_key_set
+                )
+                for start in range(0, len(candidate_scoped_undo_keys), 400):
+                    key_batch = candidate_scoped_undo_keys[start : start + 400]
+                    key_marks = ",".join("?" for _ in key_batch)
+                    connection.execute(
+                        "DELETE FROM recommendation_evidence_events "
+                        f"WHERE run_id IS NULL AND event_key IN ({key_marks}) "
+                        "AND NOT EXISTS ("
+                        "SELECT 1 FROM recommendation_evidence_events e2 "
+                        "WHERE e2.event_key=recommendation_evidence_events.event_key "
+                        f"AND e2.run_id IS NOT NULL){outcome_guard} "
+                        f"{cand_surviving_sql}",
                         key_batch,
                     )
     if candidates:
