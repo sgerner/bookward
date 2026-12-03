@@ -697,15 +697,21 @@ def _latest_preceding_impression(con, candidate_id: int, read_time: datetime, da
     )
 
 
-def _read_label(read: dict[str, Any]):
-    rating = read.get("rating")
-    if rating is None:
-        return 0.75, "completed_unrated", 0.4
+def _normalized_read_rating(raw_rating: Any) -> float | None:
+    if raw_rating is None or isinstance(raw_rating, bool):
+        return None
     try:
-        rating = float(rating)
+        rating = float(raw_rating)
     except (TypeError, ValueError):
-        return 0.75, "completed_unrated", 0.4
+        return None
     if not math.isfinite(rating) or rating <= 0 or rating > 5:
+        return None
+    return rating
+
+
+def _read_label(read: dict[str, Any]):
+    rating = _normalized_read_rating(read.get("rating"))
+    if rating is None:
         return 0.75, "completed_unrated", 0.4
     if rating >= 4:
         return 1.0, "rating_positive", 1.0
@@ -843,9 +849,9 @@ def _attribute_read_outcomes_in_connection(con) -> dict[str, int]:
             "read_source": str(read.get("source") or "unknown")[:32],
             "time_precision": "day" if day_precision else "timestamp",
         }
-        if existing_rated_at:
+        read_value = _normalized_read_rating(read.get("rating"))
+        if existing_rated_at and read_value is not None:
             metadata["rated_at"] = existing_rated_at
-        read_value = float(read["rating"]) if read.get("rating") is not None else None
         occurred_at = read.get("read_at") or read.get("created_at") or utc_now()
 
         # Candidate foreign keys cascade on delete, so any surviving read event
@@ -1140,10 +1146,13 @@ def sync_read_rating_in_connection(
     """Synchronize read telemetry and attributed outcomes after an inline rating edit."""
 
     read_id = int(read["id"])
-    rating_raw = read.get("rating")
-    rating_value = _validate_value(float(rating_raw) if rating_raw is not None else None)
+    rating_value = _validate_value(_normalized_read_rating(read.get("rating")))
     label, label_kind, confidence = _read_label(read)
-    effective_rated_at = None if preserve_only else (rated_at or utc_now())
+    effective_rated_at = (
+        None
+        if preserve_only or rating_value is None
+        else (rated_at or utc_now())
+    )
 
     read_time, day_precision = _read_time(read.get("read_at"))
     source = str(read.get("source") or "").strip().casefold()
@@ -1229,7 +1238,9 @@ def sync_read_rating_in_connection(
                         else ("day" if day_precision else "timestamp")
                     ),
                 }
-            if effective_rated_at is not None:
+            if rating_value is None:
+                ev_meta.pop("rated_at", None)
+            elif effective_rated_at is not None:
                 ev_meta["rated_at"] = effective_rated_at
             encoded_ev_meta = _json_metadata(ev_meta)
             meta_changed = ev.get("metadata") != encoded_ev_meta
@@ -1321,9 +1332,20 @@ def sync_read_rating_in_connection(
                     "read_source": str(read.get("source") or "unknown")[:32],
                     "time_precision": "day" if day_precision else "timestamp",
                 }
-                saved_rated_at = effective_rated_at or next(
-                    (ts for ev in existing_events if (ts := _event_rated_at(ev.get("metadata")))),
-                    None,
+                saved_rated_at = (
+                    None
+                    if rating_value is None
+                    else (
+                        effective_rated_at
+                        or next(
+                            (
+                                ts
+                                for ev in existing_events
+                                if (ts := _event_rated_at(ev.get("metadata")))
+                            ),
+                            None,
+                        )
+                    )
                 )
                 if saved_rated_at:
                     fallback_meta["rated_at"] = saved_rated_at
@@ -1563,13 +1585,13 @@ def reconcile_read_outcomes_in_connection(
         ).rowcount
         return {"outcome": "deleted" if removed else "none", "outcomes_deleted": max(0, int(removed))}
 
-    rating_value = (
-        _validate_value(float(read_row["rating"]))
-        if read_row.get("rating") is not None
-        else None
-    )
+    rating_value = _validate_value(_normalized_read_rating(read_row.get("rating")))
     label, label_kind, confidence = _read_label(read_row)
-    effective_rated_at = (rated_at or utc_now()) if rating_updated else existing_rated_at
+    effective_rated_at = (
+        None
+        if rating_value is None
+        else ((rated_at or utc_now()) if rating_updated else existing_rated_at)
+    )
     metadata: dict[str, Any] = {
         "read_source": str(read_row.get("source") or "unknown")[:32],
         "time_precision": (

@@ -386,6 +386,52 @@ def test_preview_source_reuses_stored_genres_bounds_sample_and_reports_untagged(
     assert timed_preview["raw_count"] == 14
 
 
+def test_preview_source_leaves_uninitialized_profile_database_untouched(
+    tmp_path, monkeypatch
+):
+    database_path = tmp_path / "cold-profile.db"
+    monkeypatch.setattr(settings, "db", str(database_path))
+
+    async def fake_fetch(_url, include_resolved_url=False):
+        items = [
+            {"title": "Cold Feed Book One", "author": "A. Reader", "genres": []},
+            {"title": "Cold Feed Book Two", "author": "B. Reader", "genres": []},
+        ]
+        if include_resolved_url:
+            return "application/rss+xml", items, _url
+        return "application/rss+xml", items
+
+    async def fake_resolve_metadata(title, author, *_args, **_kwargs):
+        return {
+            "cover_url": "",
+            "description": "",
+            "release_date": "",
+            "genres": [],
+            "provider": "",
+            "provider_id": "",
+            "work_id": "",
+            "title_match": 0.0,
+            "author_match": 0.0,
+            "description_candidate": None,
+            "metadata_provenance": {},
+        }
+
+    monkeypatch.setattr(ingestion, "_fetch_and_parse_source", fake_fetch)
+    monkeypatch.setattr(ingestion, "resolve_book_metadata", fake_resolve_metadata)
+
+    preview = asyncio.run(
+        preview_source(
+            "https://example.com/cold-feed.xml",
+            filters={"include_genres": ["Science fiction"]},
+        )
+    )
+
+    assert preview["raw_count"] == 2
+    assert preview["count"] == 0
+    assert preview["untagged_count"] == 2
+    assert not database_path.exists()
+
+
 @pytest.mark.parametrize("provider", ["openlibrary", "google_books", "apple_books"])
 def test_excluded_catalog_genres_from_audits_and_metadata_refresh_never_appear_in_discover(
     database, monkeypatch, provider

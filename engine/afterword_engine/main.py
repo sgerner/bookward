@@ -167,6 +167,7 @@ from .learning import (
     _latest_preceding_impression_before_cutoff,
     _find_latest_impression,
     _impression_precedes,
+    _normalized_read_rating,
     _read_label,
     _read_time,
     _run_impression,
@@ -210,6 +211,7 @@ from .llm_reranker import (
 
 rerank_with_llm_sync = _default_rerank_with_llm_sync
 from .identity import (
+    AsymmetricIdentityLookup,
     ReadIdentityIndex,
     WorkIdentityIndex,
     _is_unknown_author_row,
@@ -3710,6 +3712,17 @@ def tracked_recommendations(
     return _complete_tracked_recommendations(prepared, connection=None)
 
 
+OverviewView = Literal["discover", "saved", "decisions", "sources", "settings"]
+
+
+def _shortlist_candidate_count(connection) -> int:
+    return int(
+        connection.execute(
+            "SELECT COUNT(*) count FROM candidates WHERE status IN ('saved', 'imported')"
+        ).fetchone()["count"]
+    )
+
+
 def _decision_archive_query(
     connection,
     *,
@@ -3856,17 +3869,33 @@ def _overview_decision_archive_in_snapshot(
     )
     return decisions, visible_count > limit, decision_genres
 
-
 def overview_payload(
     *,
     include_api_tokens: bool = True,
     recommendation_limit: int | None = None,
     decision_limit: int = 24,
+    view: OverviewView | None = None,
+    filter: str | None = None,
 ):
     deferred_prepared = None
-    recommendations = None
-    run_id = None
+    recommendations: list[dict[str, Any]] = []
+    run_id = ""
     pool_summary: dict[str, Any] = {}
+    decisions: list[dict[str, Any]] = []
+    decisions_has_more = False
+    decision_genres: list[str] = []
+    history_list: list[dict[str, Any]] = []
+    hydrated: dict[str, bool] | None = (
+        {
+            "discover": False,
+            "saved": False,
+            "decisions": False,
+            "history": False,
+        }
+        if view is not None
+        else None
+    )
+    normalized_filter = (filter or "all").strip().casefold()
     with connect() as connection:
         counts = {
             name: connection.execute(f"SELECT COUNT(*) count FROM {name}").fetchone()["count"]
@@ -3926,48 +3955,116 @@ def overview_payload(
             "scanning": scanning_active,
             "scoring": scoring_active,
         }
-        read_index, projected_reads = _load_recommendation_read_context(connection)
-        identity_context = _recommendation_identity_context(connection, read_index=read_index)
-        accepted_decision_keys: dict[
-            int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
-        ] = {}
-        decisions, decisions_has_more, decision_genres = _overview_decision_archive(
-            connection,
-            limit=decision_limit,
-            identity_context=identity_context,
-            accepted_decision_keys=accepted_decision_keys,
-        )
-        decision_index = active_decision_identity_index(
-            connection, precomputed_keys=accepted_decision_keys
-        )
         private = private_settings(connection)
-        prepared = _prepare_tracked_recommendations(
-            connection=connection,
-            limit=recommendation_limit or 100,
-            recommended_limit=recommendation_limit,
-            identity_context=identity_context,
-            decision_index=decision_index,
-            include_imported=True,
-            private=private,
-            projected_reads=projected_reads,
-            pool_summary=pool_summary,
-        )
-        if prepared["llm_active"]:
-            deferred_prepared = prepared
-        else:
-            recommendations, run_id = _complete_tracked_recommendations(
-                prepared, connection=connection
+        if view is None:
+            counts["shortlist_candidates"] = _shortlist_candidate_count(connection)
+            read_index, projected_reads = _load_recommendation_read_context(connection)
+            identity_context = _recommendation_identity_context(
+                connection, read_index=read_index
             )
+            accepted_decision_keys: dict[
+                int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
+            ] = {}
+            decisions, decisions_has_more, decision_genres = _overview_decision_archive(
+                connection,
+                limit=decision_limit,
+                identity_context=identity_context,
+                accepted_decision_keys=accepted_decision_keys,
+            )
+            decision_index = active_decision_identity_index(
+                connection, precomputed_keys=accepted_decision_keys
+            )
+            prepared = _prepare_tracked_recommendations(
+                connection=connection,
+                limit=recommendation_limit or 100,
+                recommended_limit=recommendation_limit,
+                identity_context=identity_context,
+                decision_index=decision_index,
+                include_imported=True,
+                private=private,
+                projected_reads=projected_reads,
+                pool_summary=pool_summary,
+            )
+            if prepared["llm_active"]:
+                deferred_prepared = prepared
+            else:
+                recommendations, run_id = _complete_tracked_recommendations(
+                    prepared, connection=connection
+                )
+            history_list = [
+                dict(item)
+                for item in connection.execute(
+                    f"SELECT * FROM reads ORDER BY {READS_RECENT_ORDER_SQL} LIMIT 12"
+                ).fetchall()
+            ]
+        elif view == "discover":
+            counts["shortlist_candidates"] = _shortlist_candidate_count(connection)
+            read_index, projected_reads = _load_recommendation_read_context(connection)
+            identity_context = _recommendation_identity_context(
+                connection, read_index=read_index
+            )
+            decision_index = active_decision_identity_index(connection)
+            prepared = _prepare_tracked_recommendations(
+                connection=connection,
+                status="recommended",
+                limit=recommendation_limit or 100,
+                identity_context=identity_context,
+                decision_index=decision_index,
+                include_imported=False,
+                private=private,
+                projected_reads=projected_reads,
+                pool_summary=pool_summary,
+            )
+            if prepared["llm_active"]:
+                deferred_prepared = prepared
+            else:
+                recommendations, run_id = _complete_tracked_recommendations(
+                    prepared, connection=connection
+                )
+            assert hydrated is not None
+            hydrated["discover"] = True
+        elif view == "saved":
+            recommendations = [
+                {**item, "recommendation_run_id": ""}
+                for item in recommendation_list(
+                    connection,
+                    status="saved",
+                    limit=None,
+                    include_imported=True,
+                )
+            ]
+            counts["shortlist_candidates"] = len(recommendations)
+            assert hydrated is not None
+            hydrated["saved"] = True
+        elif view == "decisions":
+            counts["shortlist_candidates"] = _shortlist_candidate_count(connection)
+            if normalized_filter != "read":
+                identity_context = _recommendation_identity_context(connection)
+                decisions, decisions_has_more, decision_genres = (
+                    _overview_decision_archive(
+                        connection,
+                        limit=decision_limit,
+                        identity_context=identity_context,
+                    )
+                )
+                assert hydrated is not None
+                hydrated["decisions"] = True
+        elif view == "settings":
+            counts["shortlist_candidates"] = _shortlist_candidate_count(connection)
+            history_list = [
+                dict(item)
+                for item in connection.execute(
+                    f"SELECT * FROM reads ORDER BY {READS_RECENT_ORDER_SQL} LIMIT 12"
+                ).fetchall()
+            ]
+            assert hydrated is not None
+            hydrated["history"] = True
+        else:
+            counts["shortlist_candidates"] = _shortlist_candidate_count(connection)
         sources_list = [
             _serialize_source(item)
             for item in connection.execute(
                 "SELECT * FROM sources ORDER BY is_default DESC,name"
-            ).fetchall()
-        ]
-        history_list = [
-            dict(item)
-            for item in connection.execute(
-                f"SELECT * FROM reads ORDER BY {READS_RECENT_ORDER_SQL} LIMIT 12"
             ).fetchall()
         ]
         settings_payload = safe_settings(
@@ -3980,15 +4077,19 @@ def overview_payload(
         recommendations, run_id = _complete_tracked_recommendations(
             deferred_prepared, connection=None
         )
-    served_recommended = sum(
-        1 for item in recommendations if item.get("status") == "recommended"
-    )
-    recommendations_has_more = (
-        int(pool_summary.get("recommended_total", served_recommended))
-        > served_recommended
-    )
-    recommendation_genres = list(pool_summary.get("recommendation_genres") or [])
-    return {
+    if view in (None, "discover"):
+        served_recommended = sum(
+            1 for item in recommendations if item.get("status") == "recommended"
+        )
+        recommendations_has_more = (
+            int(pool_summary.get("recommended_total", served_recommended))
+            > served_recommended
+        )
+        recommendation_genres = list(pool_summary.get("recommendation_genres") or [])
+    else:
+        recommendations_has_more = False
+        recommendation_genres = []
+    payload: dict[str, Any] = {
         "counts": counts,
         "preparation": preparation,
         "recommendations": recommendations,
@@ -4002,6 +4103,9 @@ def overview_payload(
         "history": history_list,
         "settings": settings_payload,
     }
+    if hydrated is not None:
+        payload["hydrated"] = hydrated
+    return payload
 
 
 @app.get("/api/health")
@@ -4013,10 +4117,14 @@ async def health():
 def overview(
     recommendation_limit: int | None = Query(default=None, ge=1, le=100),
     decision_limit: int = Query(default=24, ge=1, le=24),
+    view: OverviewView | None = Query(default=None),
+    filter: Annotated[str | None, Query(max_length=32)] = None,
 ):
     return overview_payload(
         recommendation_limit=recommendation_limit,
         decision_limit=decision_limit,
+        view=view,
+        filter=filter,
     )
 
 
@@ -4968,8 +5076,10 @@ def _recommendation_rows(
     include_imported: bool = False,
 ):
     decision_statuses = {"rejected", "maybe_later"}
+    shortlist_statuses = {"saved", "imported"}
     is_decision_archive = bool(statuses) and set(statuses).issubset(decision_statuses)
-    if is_decision_archive:
+    is_shortlist_only = bool(statuses) and set(statuses).issubset(shortlist_statuses)
+    if is_decision_archive or is_shortlist_only:
         clauses = []
     else:
         cs_enabled_clause = (
@@ -5023,7 +5133,7 @@ def _recommendation_rows(
     )
     eligible_sources = (
         {}
-        if is_decision_archive
+        if is_decision_archive or is_shortlist_only
         else resolve_eligible_candidate_sources(
             [
                 item
@@ -5033,11 +5143,15 @@ def _recommendation_rows(
             con=connection,
         )
     )
-    if identity_context is None:
-        identity_context = _recommendation_identity_context(connection)
-    read_identity_index, shortlisted_index = identity_context
-    if not is_decision_archive and decision_index is None:
-        decision_index = active_decision_identity_index(connection)
+    if is_shortlist_only:
+        read_identity_index = None
+        shortlisted_index = WorkIdentityIndex()
+    else:
+        if identity_context is None:
+            identity_context = _recommendation_identity_context(connection)
+        read_identity_index, shortlisted_index = identity_context
+        if not is_decision_archive and decision_index is None:
+            decision_index = active_decision_identity_index(connection)
     has_filters = bool((search and search.strip()) or (genre and genre.strip()))
     visible = []
     seen_recommendations = WorkIdentityIndex()
@@ -5119,7 +5233,7 @@ def recommendation_list(
     format_urls: bool = True,
 ):
     effective_include_imported = include_imported or status in {"saved", "imported", "all"}
-    if identity_context is None:
+    if identity_context is None and status not in {"saved", "imported"}:
         identity_context = _recommendation_identity_context(connection)
     if recommended_limit is not None and status is None and offset == 0:
         if decision_index is None:
@@ -5259,10 +5373,13 @@ def _mark_candidate_read_in_connection(
             ),
         )
     else:
+        existing_rating = existing["rating"]
+        if existing_rating is not None and float(existing_rating) <= 0:
+            existing_rating = None
         target_rating = (
             rating
             if rating_provided or rating is not None
-            else existing["rating"]
+            else existing_rating
         )
         if read_at_provided:
             target_read_at = read_at
@@ -5287,7 +5404,7 @@ def _mark_candidate_read_in_connection(
             ),
         )
     read = con.execute(
-        "SELECT id,title,author,rating,read_at,source,isbn,openlibrary_work_id,created_at "
+        "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at "
         "FROM reads WHERE title=? AND author=?",
         (candidate["title"], candidate["author"]),
     ).fetchone()
@@ -5299,10 +5416,52 @@ def _mark_candidate_read_in_connection(
             (openlibrary_work_id, read["id"]),
         )
         read = con.execute(
-            "SELECT id,title,author,rating,read_at,source,isbn,openlibrary_work_id,created_at "
+            "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at "
             "FROM reads WHERE id=?",
             (read["id"],),
         ).fetchone()
+    # Manual Bookward completions promote matching shelf entries across all
+    # tracker sources (`GOODREADS_SHELF_SOURCES`) and shelf states (`to-read`,
+    # `currently-reading`, `did-not-finish`) while keeping prior scoring batches
+    # and serving runs intact for outcome attribution.
+    con.execute(
+        "DELETE FROM goodreads_shelf_items WHERE title=? AND author=?",
+        (candidate["title"], candidate["author"]),
+    )
+    remaining_shelf_rows = con.execute(
+        "SELECT id, shelf, source, title, author, additional_authors, isbn, openlibrary_work_id "
+        "FROM goodreads_shelf_items"
+    ).fetchall()
+    if remaining_shelf_rows:
+        read_metadata_rows = [
+            dict(mrow)
+            for mrow in con.execute(
+                "SELECT read_id, verified_work_id, identity_provider, "
+                "identity_provider_id, identity_hash "
+                "FROM read_metadata WHERE read_id=? AND verified_work_id != ''",
+                (read["id"],),
+            ).fetchall()
+        ]
+        target_shelf_lookup = AsymmetricIdentityLookup.from_rows(
+            [
+                dict(candidate),
+                *read_identity_rows_with_current_verified_work_ids(
+                    [dict(read)], read_metadata_rows
+                ),
+            ]
+        )
+        matching_shelf_ids = [
+            int(srow["id"])
+            for srow in remaining_shelf_rows
+            if target_shelf_lookup.matches(dict(srow))
+        ]
+        for start in range(0, len(matching_shelf_ids), 500):
+            chunk = matching_shelf_ids[start : start + 500]
+            marks = ",".join("?" for _ in chunk)
+            con.execute(
+                f"DELETE FROM goodreads_shelf_items WHERE id IN ({marks})",
+                chunk,
+            )
     clicked_candidate_id = int(candidate["id"])
     read_id_int = int(read["id"])
     read_event_key = f"read:{read_id_int:08d}"
@@ -5332,7 +5491,7 @@ def _mark_candidate_read_in_connection(
             raise HTTPException(400, str(exc)) from exc
         return read, already_present
 
-    saved_rating = read["rating"]
+    saved_rating = _normalized_read_rating(read["rating"])
     read_time, day_precision = _read_time(read["read_at"])
     target_candidate_id = clicked_candidate_id
     impression = None
@@ -5775,11 +5934,14 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
     )
     with transaction() as con:
         candidate = con.execute(
-            "SELECT c.id,c.title,c.author,c.source_url,"
+            "SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,"
             "q.openlibrary_work_id quality_openlibrary_work_id,"
             "q.work_id quality_work_id,q.provider quality_provider,"
+            "q.provider_id AS quality_provider_id,"
             "COALESCE(NULLIF(q.isbn13,''),NULLIF(c.isbn13,''),'') quality_isbn13,"
-            "COALESCE(NULLIF(q.isbn10,''),NULLIF(c.isbn10,''),'') quality_isbn10 "
+            "COALESCE(NULLIF(q.isbn10,''),NULLIF(c.isbn10,''),'') quality_isbn10,"
+            "COALESCE(q.isbn_verified,0) quality_isbn_verified,"
+            "q.quality_status quality_status,q.audit_version quality_audit_version "
             "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
             "WHERE c.id=?",
             (candidate_id,),
@@ -6322,12 +6484,13 @@ async def _import_csv_upload(file: UploadFile):
     while chunk := await file.read(1024 * 1024):
         content.extend(chunk)
         if len(content) > 10_000_000: raise HTTPException(413, "CSV is larger than 10 MB")
-    try: result = import_csv(bytes(content))
+    try: result = import_csv(bytes(content), include_shelves=True)
     except ValueError as exc: raise HTTPException(400, safe_error_message(exc))
     enqueue_job("read_work_identities", dedupe=True)
     return {
         "imported": result["imported"],
         "source": result["source"],
+        "shelves": result["shelves"],
         "job_id": enqueue_job("score", dedupe=True),
     }
 
