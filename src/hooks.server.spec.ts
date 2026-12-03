@@ -1501,6 +1501,171 @@ describe('authentication boundary', () => {
 		});
 	});
 
+	it('preserves safe next destinations when redirecting must_change_password sessions while keeping /account and /auth/logout reachable', async () => {
+		vi.stubGlobal(
+			'fetch',
+			vi.fn().mockImplementation(
+				() =>
+					new Response(
+						JSON.stringify({
+							id: 'temp-admin',
+							profile_id: 'temp-admin-profile',
+							username: 'temp-admin',
+							display_name: 'Temp Admin',
+							role: 'admin',
+							must_change_password: true
+						}),
+						{ status: 200, headers: { 'content-type': 'application/json' } }
+					)
+			)
+		);
+
+		await expect(
+			handle({
+				event: eventFor(new Request('http://afterword.test/'), 'temp-session'),
+				resolve: vi.fn()
+			} as never)
+		).rejects.toMatchObject({
+			status: 303,
+			location: '/account?force_password_change=1'
+		});
+
+		await expect(
+			handle({
+				event: eventFor(new Request('http://afterword.test/admin'), 'temp-session'),
+				resolve: vi.fn()
+			} as never)
+		).rejects.toMatchObject({
+			status: 303,
+			location: '/account?force_password_change=1&next=%2Fadmin'
+		});
+
+		await expect(
+			handle({
+				event: eventFor(new Request('http://afterword.test/?view=settings'), 'temp-session'),
+				resolve: vi.fn()
+			} as never)
+		).rejects.toMatchObject({
+			status: 303,
+			location: '/account?force_password_change=1&next=%2F%3Fview%3Dsettings'
+		});
+
+		await expect(
+			handle({
+				event: eventFor(
+					new Request('http://afterword.test/login?next=%2Fadmin'),
+					'temp-session'
+				),
+				resolve: vi.fn()
+			} as never)
+		).rejects.toMatchObject({
+			status: 303,
+			location: '/account?force_password_change=1&next=%2Fadmin'
+		});
+
+		const accountResolve = vi.fn().mockResolvedValue(new Response('account-page', { status: 200 }));
+		const accountRes = await handle({
+			event: eventFor(
+				new Request('http://afterword.test/account?force_password_change=1&next=%2Fadmin'),
+				'temp-session'
+			),
+			resolve: accountResolve
+		} as never);
+		expect(accountRes.status).toBe(200);
+		expect(accountResolve).toHaveBeenCalledTimes(1);
+
+		const logoutResolve = vi.fn().mockResolvedValue(new Response(null, { status: 303 }));
+		const logoutRes = await handle({
+			event: eventFor(
+				new Request('http://afterword.test/auth/logout', {
+					method: 'POST',
+					headers: {
+						origin: 'http://afterword.test',
+						'content-type': 'application/x-www-form-urlencoded'
+					},
+					body: new URLSearchParams({ __profile_id: 'temp-admin-profile' })
+				}),
+				'temp-session'
+			),
+			resolve: logoutResolve
+		} as never);
+		expect(logoutRes.status).toBe(303);
+		expect(logoutResolve).toHaveBeenCalledTimes(1);
+
+		// /login with OIDC recovery query params in next preserves them when redirecting a forced-password session.
+		await expect(
+			handle({
+				event: eventFor(
+					new Request(
+						'http://afterword.test/login?next=%2Faccount%3Flink_error%3Dexpired'
+					),
+					'temp-session'
+				),
+				resolve: vi.fn()
+			} as never)
+		).rejects.toMatchObject({
+			status: 303,
+			location: '/account?link_error=expired&force_password_change=1'
+		});
+
+		await expect(
+			handle({
+				event: eventFor(
+					new Request(
+						'http://afterword.test/login?next=%2Faccount%3Fenroll_error%3Dexpired%26next%3D%252Fadmin'
+					),
+					'temp-session'
+				),
+				resolve: vi.fn()
+			} as never)
+		).rejects.toMatchObject({
+			status: 303,
+			location: '/account?enroll_error=expired&next=%2Fadmin&force_password_change=1'
+		});
+
+		// Expired session on session-bound /auth/oidc/start (link and enroll) deletes bookward_session and redirects to /login?next=... with originating context.
+		vi.stubGlobal(
+			'fetch',
+			vi.fn().mockResolvedValue(
+				new Response(JSON.stringify({ detail: 'Authentication required' }), {
+					status: 401,
+					headers: { 'content-type': 'application/json' }
+				})
+			)
+		);
+		for (const [startUrl, expectedLoginLocation] of [
+			[
+				'http://afterword.test/auth/oidc/start?intent=link&profile_id=temp-admin-profile&force_password_change=1',
+				'/login?next=%2Faccount%3Fforce_password_change%3D1'
+			],
+			[
+				'http://afterword.test/auth/oidc/start?intent=enroll&profile_id=temp-admin-profile&force_password_change=1',
+				'/login?next=%2Faccount%3Fforce_password_change%3D1'
+			],
+			[
+				'http://afterword.test/auth/oidc/start?intent=enroll&profile_id=temp-admin-profile&next=%2Fadmin',
+				'/login?next=%2Fadmin'
+			]
+		]) {
+			const expiredStartEvent = eventFor(
+				new Request(startUrl, { headers: { 'sec-fetch-site': 'same-origin' } }),
+				'expired-session'
+			) as { cookies: { delete: ReturnType<typeof vi.fn> } };
+			await expect(
+				handle({ event: expiredStartEvent as never, resolve: vi.fn() } as never)
+			).rejects.toMatchObject({
+				status: 303,
+				location: expectedLoginLocation
+			});
+			expect(expiredStartEvent.cookies.delete).toHaveBeenCalledWith('bookward_session', {
+				httpOnly: true,
+				secure: false,
+				sameSite: 'lax',
+				path: '/'
+			});
+		}
+	});
+
 	it('skips GET /auth/me preflight on /api/* and / form actions so single-endpoint routes execute 1 engine HTTP call', async () => {
 		const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
 			const url = String(input);
@@ -2041,11 +2206,12 @@ describe('authentication boundary', () => {
 				if (parsed.pathname === '/auth/config') {
 					return jsonRes({ oidc_enabled: false });
 				}
-				if (parsed.pathname === '/auth/methods') {
+				if (parsed.pathname === '/auth/methods' || parsed.pathname === '/auth/identities') {
 					return jsonRes({
 						password_enabled: true,
 						has_local_username: true,
 						enrollment_verified: false,
+						recent_auth_verified: false,
 						oidc_identities: []
 					});
 				}
@@ -2321,12 +2487,15 @@ describe('authentication boundary', () => {
 				mustChangePassword: true
 			});
 
-			// SSR GET / and GET /admin redirect 303 to /account?force_password_change=1 without renewing cookie or calling data routes.
-			for (const ssrUrl of ['https://books.test/', 'https://books.test/admin']) {
+			// SSR GET / and GET /admin redirect 303 to forced-password /account without renewing cookie or calling data routes.
+			for (const [ssrUrl, expectedLocation] of [
+				['https://books.test/', '/account?force_password_change=1'],
+				['https://books.test/admin', '/account?force_password_change=1&next=%2Fadmin']
+			]) {
 				sim.engineCalls.length = 0;
 				const res = await dispatchRealRoute(new Request(ssrUrl), 'temp-session');
 				expect(res.status).toBe(303);
-				expect(res.headers.get('location')).toBe('/account?force_password_change=1');
+				expect(res.headers.get('location')).toBe(expectedLocation);
 				expect(res.headers.get('set-cookie')).toBeNull();
 				expect(sim.engineCalls.map((c) => c.path)).toEqual(['/auth/me']);
 			}

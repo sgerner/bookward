@@ -19,13 +19,14 @@ import {
 	resolveClientLabel,
 	withRequestContext
 } from '#lib/server/request-context.js';
-import { safeNext } from '#lib/server/safe-next.js';
+import { forcedPasswordLocation, safeNext } from '#lib/server/safe-next.js';
 
 type CallbackResult = {
 	linked?: boolean;
 	enroll_verified?: boolean;
 	session_token?: string;
 	max_age?: number;
+	account?: { must_change_password?: boolean };
 };
 
 export const GET: RequestHandler = async (event) => {
@@ -74,6 +75,9 @@ export const GET: RequestHandler = async (event) => {
 		);
 		if (result.session_token) {
 			cookies.set(SESSION_COOKIE, result.session_token, sessionCookieOptions(url, result.max_age));
+			if (result.account?.must_change_password) {
+				throw redirect(303, forcedPasswordLocation(next));
+			}
 			throw redirect(303, next);
 		}
 		if (result.linked) {
