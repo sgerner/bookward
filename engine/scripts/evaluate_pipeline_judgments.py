@@ -21,7 +21,7 @@ def run(snapshot_path,directory):
  blind={x['blind_id']:x for x in manifest['sample']};labels={blind[x['blind_id']]['id']:x['judgment'] for x in answers['judgments']}
  con=audit._fixture_connection(snapshot);base=recommendation_list(con,status='recommended',limit=None)
  events=load_interaction_events(con);now=audit._as_datetime(snapshot['exported_at_utc'])
- reads=[dict(x) for x in con.execute('SELECT * FROM reads WHERE rating BETWEEN 1 AND 5 ORDER BY id')]
+ reads=[dict(x) for x in con.execute('SELECT * FROM reads WHERE rating > 0 AND rating <= 5 ORDER BY id')]
  active={int(x['id']):x for x in audit._score_eligible_candidates(con)}
  rows=[active[int(x['id'])] for x in base]
  rv=[audit._vector_record(snapshot,'read',x,backend='ollama',model='qwen3-embedding:4b')[0] for x in reads]

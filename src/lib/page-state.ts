@@ -628,8 +628,22 @@ export function reconcileBookMutation<T extends { id: number; status: string }>(
   );
 
   const inServerSlice =
-    serverBooks.some((book) => book.id === id) ||
-    serverDecisions.some((book) => book.id === id);
+    nextStatus === "recommended"
+      ? serverBooks.some(
+          (book) => book.id === id && book.status === "recommended",
+        )
+      : nextStatus === "rejected" || nextStatus === "maybe_later"
+        ? serverDecisions.some(
+            (book) => book.id === id && book.status === nextStatus,
+          )
+        : nextStatus === "saved" || nextStatus === "imported"
+          ? serverBooks.some(
+              (book) =>
+                book.id === id &&
+                (book.status === "saved" || book.status === "imported"),
+            )
+          : serverBooks.some((book) => book.id === id) ||
+            serverDecisions.some((book) => book.id === id);
   if (inServerSlice || !snapshot) {
     return reconciled;
   }
@@ -826,7 +840,6 @@ export async function runPagedRecommendationsRequest<T>(params: {
     }
   }
 }
-
 export function applyReadingHistoryScores<
   T extends {
     id: number;
@@ -1461,6 +1474,30 @@ export function countDistinctStatusBooks<
 export function applyBookStatusDeltas<
   T extends { id: number; status: string; score?: number },
 >(
+  slices: WorkspaceBookSlices<T> & { serverShortlistBooks: readonly T[] },
+  updates: readonly BookStatusDelta[],
+  options?: {
+    fallbackSnapshots?: ReadonlyMap<number, T>;
+    queriedDecisionApiStatus?: "decisions" | "rejected" | "maybe_later";
+    hasLoadedQueriedDecisions?: boolean;
+  },
+): AppliedBookStatusDeltas<T>;
+export function applyBookStatusDeltas<
+  T extends { id: number; status: string; score?: number },
+>(
+  slices: WorkspaceBookSlices<T>,
+  updates: readonly BookStatusDelta[],
+  options?: {
+    fallbackSnapshots?: ReadonlyMap<number, T>;
+    queriedDecisionApiStatus?: "decisions" | "rejected" | "maybe_later";
+    hasLoadedQueriedDecisions?: boolean;
+  },
+): Omit<AppliedBookStatusDeltas<T>, "serverShortlistBooks"> & {
+  serverShortlistBooks?: T[];
+};
+export function applyBookStatusDeltas<
+  T extends { id: number; status: string; score?: number },
+>(
   slices: WorkspaceBookSlices<T>,
   updates: readonly BookStatusDelta[],
   options: {
@@ -1468,7 +1505,10 @@ export function applyBookStatusDeltas<
     queriedDecisionApiStatus?: "decisions" | "rejected" | "maybe_later";
     hasLoadedQueriedDecisions?: boolean;
   } = {},
-): AppliedBookStatusDeltas<T> {
+): Omit<AppliedBookStatusDeltas<T>, "serverShortlistBooks"> & {
+  serverShortlistBooks?: T[];
+} {
+  const hasShortlistSlice = slices.serverShortlistBooks !== undefined;
   const statusById = new Map<number, string>();
   for (const item of updates) {
     if (Number.isInteger(item.id) && item.id > 0 && item.status) {
@@ -1544,13 +1584,13 @@ export function applyBookStatusDeltas<
     const updatedBook: T =
       known.status === nextStatus ? known : { ...known, status: nextStatus };
 
-    if (nextStatus === "read") {
+    if (nextStatus === "read" || nextStatus === "new") {
       nextDetachedBooks.delete(id);
       continue;
     }
 
     if (nextStatus === "saved" || nextStatus === "imported") {
-      if (slices.serverShortlistBooks !== undefined) {
+      if (hasShortlistSlice) {
         if (!inShortlistSlice.has(id)) {
           nextServerShortlistBooks.unshift(updatedBook);
           inShortlistSlice.add(id);
@@ -1601,7 +1641,9 @@ export function applyBookStatusDeltas<
 
   return {
     serverBooks: nextServerBooks,
-    serverShortlistBooks: nextServerShortlistBooks,
+    ...(hasShortlistSlice
+      ? { serverShortlistBooks: nextServerShortlistBooks }
+      : {}),
     serverDecisions: nextServerDecisions,
     digestReviewBooks: nextDigestBooks,
     additionalDiscoverBooks: nextAdditionalDiscover,
