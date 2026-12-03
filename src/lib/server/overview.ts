@@ -101,6 +101,7 @@ export function buildEngineOverviewPath(
     filter?: DecisionFilter;
     recommendationLimit?: number;
     decisionLimit?: number;
+    trackRecommendations?: boolean;
   } = {},
 ): string {
   const params = new URLSearchParams({
@@ -112,6 +113,9 @@ export function buildEngineOverviewPath(
     if (options.view === "decisions" && options.filter) {
       params.set("filter", options.filter);
     }
+  }
+  if (options.trackRecommendations === false) {
+    params.set("track_recommendations", "false");
   }
   return `/api/overview?${params.toString()}`;
 }

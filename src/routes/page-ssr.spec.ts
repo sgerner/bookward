@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
+import {
+  CdpBrowserSession,
+  compileSvelteClientBundle,
+} from "../lib/components/svelte-dom-test-harness";
 
 const { mockPage } = vi.hoisted(() => ({
   mockPage: {
@@ -50,7 +54,11 @@ const createPageData = () => ({
     next_backup_at: null,
     backups: [],
   },
-  digestReview: { requested: false, ids: [], books: [] },
+  digestReview: {
+    requested: false,
+    ids: [] as number[],
+    books: [] as Array<Record<string, unknown>>,
+  },
   sources: [],
   profile: {
     goodreads_url: "",
@@ -339,6 +347,383 @@ describe("+page.svelte URL state & Read history initial render", () => {
     expect(body).toContain('aria-label="Retry email delivery"');
   });
 
+  it("renders personalized Digest Review picks beyond Discover's first page on ?view=discover&digest=1&digest_period=...", async () => {
+    mockPage.url = new URL(
+      "http://bookward.test/?view=discover&digest=1&digest_period=2026-W39",
+    );
+    mockPage.shallow = null;
+    const rawData = createPageData();
+    rawData.digestReview = {
+      requested: true,
+      ids: [1, 30],
+      books: [
+        {
+          id: 1,
+          recommendation_run_id: "run-digest-2026w39",
+          title: "Digest Orbit One",
+          author: "Writer One",
+          cover_url: null,
+          source_url: "https://books.example/1",
+          source_id: 1,
+          source_name: "Feed A",
+          source_enabled: true,
+          quality_status: "accepted",
+          published_on: "2026-09-01",
+          published_kind: "day",
+          genres: ["Space Opera"],
+          score: 96,
+          metadata_confidence: 0.92,
+          synopsis: "Personalized top pick",
+          explanation: ["Matches rated books"],
+          reason: "Matches rated books",
+          status: "recommended",
+        },
+        {
+          id: 30,
+          recommendation_run_id: "run-digest-2026w39",
+          title: "Rank Thirty Digest Gem",
+          author: "Writer Thirty",
+          cover_url: null,
+          source_url: "https://books.example/30",
+          source_id: 1,
+          source_name: "Feed B",
+          source_enabled: true,
+          quality_status: "accepted",
+          published_on: "2026-09-15",
+          published_kind: "day",
+          genres: ["Xenolinguistics"],
+          score: 89,
+          metadata_confidence: 0.9,
+          synopsis: "Ranked outside top 24",
+          explanation: ["Shared subject affinity"],
+          reason: "Shared subject affinity",
+          status: "recommended",
+        },
+      ] as never,
+    };
+
+    const data = await load({
+      url: mockPage.url,
+      data: rawData as never,
+    } as never);
+
+    const { body } = render(Page, {
+      props: {
+        data: data as never,
+        form: null,
+      },
+    });
+
+    expect(body).toContain("Digest Orbit One");
+    expect(body).toContain("Rank Thirty Digest Gem");
+  });
+
+  it(
+    "emits per-item run_ids for mixed Digest Review batch selections and avoids duplicate librarr_import browser telemetry",
+    async () => {
+      const baseData = createPageData();
+      const domData = {
+        ...baseData,
+        hydrated: {
+          discover: false,
+          saved: true,
+          decisions: false,
+          history: false,
+        },
+        profile: {
+          ...baseData.profile,
+          librar_url: "http://librarr.local:5000",
+          librar_connected: 1,
+          librarr_url: "http://librarr.local:5000",
+          librarr_api_key_set: true,
+        },
+        books: [
+          {
+            id: 77,
+            recommendation_run_id: "run-shortlist-7777",
+            title: "Shortlisted Acquisition Pick",
+            author: "Archive Author",
+            cover_url: null,
+            source_url: "https://books.example/77",
+            source_id: 1,
+            source_name: "Feed S",
+            source_enabled: true,
+            quality_status: "accepted",
+            published_on: "2026-08-10",
+            published_kind: "day",
+            genres: ["Science Fiction"],
+            score: 92,
+            metadata_confidence: 0.91,
+            synopsis: "Ready to acquire via Librarr",
+            explanation: ["Trusted list"],
+            reason: "Trusted list",
+            status: "saved",
+          },
+        ],
+        digestReview: {
+          requested: true,
+          ids: [1, 30, 42],
+          books: [
+            {
+              id: 1,
+              recommendation_run_id: "run-digest-1111",
+              title: "Digest Pick Alpha",
+              author: "Writer Alpha",
+              cover_url: null,
+              source_url: "https://books.example/1",
+              source_id: 1,
+              source_name: "Feed A",
+              source_enabled: true,
+              quality_status: "accepted",
+              published_on: "2026-09-01",
+              published_kind: "day",
+              genres: ["Space Opera"],
+              score: 96,
+              metadata_confidence: 0.92,
+              synopsis: "Alpha synopsis",
+              explanation: ["Matches rated books"],
+              reason: "Matches rated books",
+              status: "recommended",
+            },
+            {
+              id: 30,
+              recommendation_run_id: "run-digest-2222",
+              title: "Digest Pick Beta",
+              author: "Writer Beta",
+              cover_url: null,
+              source_url: "https://books.example/30",
+              source_id: 1,
+              source_name: "Feed B",
+              source_enabled: true,
+              quality_status: "accepted",
+              published_on: "2026-09-15",
+              published_kind: "day",
+              genres: ["Xenolinguistics"],
+              score: 88,
+              metadata_confidence: 0.9,
+              synopsis: "Beta synopsis",
+              explanation: ["Matches rated books"],
+              reason: "Matches rated books",
+              status: "recommended",
+            },
+            {
+              id: 42,
+              recommendation_run_id: "",
+              title: "Legacy Unattributed Pick",
+              author: "Writer Gamma",
+              cover_url: null,
+              source_url: "https://books.example/42",
+              source_id: 1,
+              source_name: "Feed C",
+              source_enabled: true,
+              quality_status: "accepted",
+              published_on: "2026-09-20",
+              published_kind: "day",
+              genres: ["Fantasy"],
+              score: 84,
+              metadata_confidence: 0.88,
+              synopsis: "Unattributed synopsis",
+              explanation: ["Trusted list"],
+              reason: "Trusted list",
+              status: "recommended",
+            },
+          ],
+        },
+      };
+
+      const bundle = await compileSvelteClientBundle({
+        entryFile: "src/routes/__digest_provenance_entry.ts",
+        files: {
+          "src/routes/__digest_provenance_entry.ts": `
+            import { mount } from 'svelte';
+            import { page } from '$app/state';
+            import Page from './+page.svelte';
+
+            window.__recordedRequests = [];
+            window.fetch = async (input, init = {}) => {
+              const url = typeof input === 'string' ? input : input.url;
+              const method = (init.method || 'GET').toUpperCase();
+              const rawBody = typeof init.body === 'string' ? init.body : null;
+              window.__recordedRequests.push({ url, method, body: rawBody });
+              if (url.includes('/api/librarr/search/stream')) {
+                return new Response(null, { status: 404 });
+              }
+              if (url.includes('/api/librarr/search')) {
+                const isDigestPick = url.includes('Digest+Pick+Alpha') || url.includes('Digest%20Pick%20Alpha');
+                return new Response(
+                  JSON.stringify({
+                    results: [
+                      isDigestPick
+                        ? {
+                            id: 'remote-book-1',
+                            title: 'Digest Pick Alpha',
+                            author: 'Writer Alpha',
+                            format: 'audiobook',
+                            score: 97,
+                          }
+                        : {
+                            id: 'remote-book-77',
+                            title: 'Shortlisted Acquisition Pick',
+                            author: 'Archive Author',
+                            format: 'audiobook',
+                            score: 95,
+                          },
+                    ],
+                  }),
+                  { status: 200, headers: { 'content-type': 'application/json' } },
+                );
+              }
+              if (url.includes('/api/librarr/download')) {
+                return new Response(
+                  JSON.stringify({ message: 'Sent to Librarr', status: 'imported' }),
+                  { status: 200, headers: { 'content-type': 'application/json' } },
+                );
+              }
+              return new Response('{}', {
+                status: 202,
+                headers: { 'content-type': 'application/json' },
+              });
+            };
+            navigator.sendBeacon = (url, data) => {
+              window.__recordedRequests.push({
+                url: String(url),
+                method: 'BEACON',
+                body: typeof data === 'string' ? data : null,
+              });
+              return true;
+            };
+
+            const initialUrl = new URL('http://bookward.test/?view=discover&digest=1&digest_period=2026-W39');
+            window.history.replaceState({}, '', initialUrl.toString());
+            page.url = initialUrl;
+            page.data = ${JSON.stringify(domData)};
+            mount(Page, {
+              target: document.getElementById('app'),
+              props: { data: page.data, form: null },
+            });
+          `,
+        },
+      });
+
+      const session = await CdpBrowserSession.launch({ width: 1280, height: 900 });
+      try {
+        await session.loadBundle(bundle);
+        const batchInputs = await session.evaluate<{
+          ids: string[];
+          runIds: string[];
+          scalarRunIds: string[];
+        }>(`
+          (async () => {
+            const checkboxes = Array.from(
+              document.querySelectorAll('input[type="checkbox"][aria-label*="Select "]'),
+            );
+            for (const box of checkboxes) {
+              box.click();
+            }
+            await new Promise((r) => setTimeout(r, 50));
+            const form = document.querySelector('form[action="?/shortlistBulk"]');
+            if (!form) throw new Error('shortlistBulk form not rendered');
+            return {
+              ids: Array.from(form.querySelectorAll('input[name="ids"]')).map((el) => el.value),
+              runIds: Array.from(form.querySelectorAll('input[name="run_ids"]')).map((el) => el.value),
+              scalarRunIds: Array.from(form.querySelectorAll('input[name="run_id"]')).map((el) => el.value),
+            };
+          })()
+        `);
+
+        expect(batchInputs.ids).toEqual(["1", "30", "42"]);
+        expect(batchInputs.runIds).toEqual([
+          "1:run-digest-1111",
+          "30:run-digest-2222",
+        ]);
+        expect(batchInputs.scalarRunIds).toEqual([]);
+
+        const librarrRequests = await session.evaluate<
+          Array<{ url: string; method: string; body: string | null }>
+        >(`
+          (async () => {
+            const digestSearchTrigger = document.querySelector(
+              'button[aria-label="Find in Librarr: Digest Pick Alpha by Writer Alpha"]',
+            );
+            if (!digestSearchTrigger) throw new Error('Digest Librarr search trigger not found');
+            digestSearchTrigger.click();
+            let digestAddBtn = null;
+            for (let i = 0; i < 40; i++) {
+              digestAddBtn = document.querySelector(
+                'button[aria-label="Add Digest Pick Alpha to Librarr"]',
+              );
+              if (digestAddBtn) break;
+              await new Promise((r) => setTimeout(r, 20));
+            }
+            if (!digestAddBtn) throw new Error('Digest Librarr Add button not found');
+            digestAddBtn.click();
+            await new Promise((r) => setTimeout(r, 120));
+
+            const shortlistNav = Array.from(document.querySelectorAll('button')).find((btn) =>
+              (btn.textContent || '').includes('Shortlist'),
+            );
+            if (!shortlistNav) throw new Error('Shortlist nav button not found');
+            shortlistNav.click();
+            await new Promise((r) => setTimeout(r, 100));
+
+            const searchTrigger = document.querySelector(
+              'button[aria-label="Find in Librarr: Shortlisted Acquisition Pick by Archive Author"]',
+            );
+            if (!searchTrigger) throw new Error('Shortlist Librarr search trigger not found');
+            searchTrigger.click();
+            let addBtn = null;
+            for (let i = 0; i < 40; i++) {
+              addBtn = document.querySelector(
+                'button[aria-label="Add Shortlisted Acquisition Pick to Librarr"]',
+              );
+              if (addBtn) break;
+              await new Promise((r) => setTimeout(r, 20));
+            }
+            if (!addBtn) throw new Error('Librarr Add button not found');
+            addBtn.click();
+            await new Promise((r) => setTimeout(r, 100));
+
+            window.dispatchEvent(new Event('pagehide'));
+            await new Promise((r) => setTimeout(r, 1200));
+            return window.__recordedRequests;
+          })()
+        `);
+
+        expect(
+          librarrRequests.filter((req) => req.url.includes("/api/overview")),
+        ).toEqual([]);
+        const downloads = librarrRequests.filter((req) =>
+          req.url.includes("/api/librarr/download"),
+        );
+        expect(downloads).toHaveLength(2);
+        expect(JSON.parse(String(downloads[0].body))).toMatchObject({
+          candidate_id: 1,
+          run_id: "run-digest-1111",
+        });
+        const shortlistDownloadPayload = JSON.parse(String(downloads[1].body)) as Record<
+          string,
+          unknown
+        >;
+        expect(shortlistDownloadPayload.candidate_id).toBe(77);
+        expect(shortlistDownloadPayload).not.toHaveProperty("run_id");
+
+        const telemetryEvents = librarrRequests
+          .filter((req) => req.url.includes("/api/telemetry/events") && req.body)
+          .flatMap((req) => {
+            const parsed = JSON.parse(String(req.body)) as {
+              events?: Array<{ event_type?: string }>;
+            };
+            return parsed.events ?? [];
+          });
+        expect(
+          telemetryEvents.filter((ev) => ev.event_type === "librarr_import"),
+        ).toEqual([]);
+      } finally {
+        await session.close();
+      }
+    },
+    30_000,
+  );
   it("renders Librarr disconnect and embedding key clear controls only when configured and restores Set up Librarr when disconnected", async () => {
     mockPage.url = new URL("http://bookward.test/?view=settings");
     mockPage.shallow = null;
@@ -755,5 +1140,87 @@ describe("+page.svelte URL state & Read history initial render", () => {
     expect(settingsSsr).toContain("Loading recent reads…");
     expect(settingsSsr).not.toContain("No read books imported yet");
     expect(settingsSsr).toContain(">7<");
+  });
+
+  it("renders neutral continuation cards and load-more controls instead of false empty states during SSR when recommendations_has_more or decisions_has_more is true", async () => {
+    mockPage.url = new URL("http://bookward.test/");
+    mockPage.shallow = null;
+    const discoverPagedSsr = render(Page, {
+      props: {
+        data: (await load({
+          url: mockPage.url,
+          data: {
+            ...createPageData(),
+            books: [],
+            recommendations_has_more: true,
+            readCount: 12,
+            priorDecisionCount: 4,
+            preparation: { active: false, scanning: false, scoring: false },
+          } as never,
+        } as never)) as never,
+        form: null,
+      },
+    }).body;
+    expect(discoverPagedSsr).toContain("More recommendations available");
+    expect(discoverPagedSsr).toContain("Load more");
+    expect(discoverPagedSsr).not.toContain("You are all caught up");
+    expect(discoverPagedSsr).not.toContain("Set up your recommendations");
+
+    mockPage.url = new URL("http://bookward.test/?view=decisions");
+    mockPage.shallow = null;
+    const decisionsAllPagedSsr = render(Page, {
+      props: {
+        data: (await load({
+          url: mockPage.url,
+          data: {
+            ...createPageData(),
+            decisions: [],
+            decisions_has_more: true,
+          } as never,
+        } as never)) as never,
+        form: null,
+      },
+    }).body;
+    expect(decisionsAllPagedSsr).toContain("More past decisions available");
+    expect(decisionsAllPagedSsr).toContain("Load more decisions");
+    expect(decisionsAllPagedSsr).not.toContain("No past decisions");
+
+    mockPage.url = new URL("http://bookward.test/?view=decisions&filter=maybe_later");
+    mockPage.shallow = null;
+    const deferredPagedSsr = render(Page, {
+      props: {
+        data: (await load({
+          url: mockPage.url,
+          data: {
+            ...createPageData(),
+            decisions: [],
+            decisions_has_more: true,
+          } as never,
+        } as never)) as never,
+        form: null,
+      },
+    }).body;
+    expect(deferredPagedSsr).toContain("More deferred books available");
+    expect(deferredPagedSsr).toContain("Load more decisions");
+    expect(deferredPagedSsr).not.toContain("No deferred books");
+
+    mockPage.url = new URL("http://bookward.test/?view=decisions&filter=rejected");
+    mockPage.shallow = null;
+    const rejectedPagedSsr = render(Page, {
+      props: {
+        data: (await load({
+          url: mockPage.url,
+          data: {
+            ...createPageData(),
+            decisions: [],
+            decisions_has_more: true,
+          } as never,
+        } as never)) as never,
+        form: null,
+      },
+    }).body;
+    expect(rejectedPagedSsr).toContain("More passed books available");
+    expect(rejectedPagedSsr).toContain("Load more decisions");
+    expect(rejectedPagedSsr).not.toContain("No passed books");
   });
 });

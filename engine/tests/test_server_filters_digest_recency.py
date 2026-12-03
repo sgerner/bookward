@@ -1266,6 +1266,212 @@ def test_continuation_pages_attribute_outcomes_to_exact_run_and_scope_seed_owner
         assert mixed_event["run_id"] == run_mixed
 
 
+def test_digest_review_mints_personalized_run_and_replays_evidence(database):
+    from afterword_engine.database import connect, rows
+    from afterword_engine.decision_evidence import (
+        load_decision_evidence,
+        verify_decision_evidence_replay,
+    )
+    from afterword_engine.main import tracked_recommendations
+
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM candidate_quality")
+        seeded_ids: list[int] = []
+        for idx in range(1, 31):
+            is_boosted_digest_pick = idx in {2, 30}
+            cid = _seed_candidate(
+                con,
+                title=f"Digest Catalog {idx:02d}",
+                author=(
+                    "Beloved Digest Author"
+                    if is_boosted_digest_pick
+                    else f"Catalog Writer {idx:02d}"
+                ),
+                score=float(100 - idx),
+                genres=(
+                    ["Xenolinguistics", "Space Opera"]
+                    if is_boosted_digest_pick
+                    else ["Contemporary Fiction"]
+                ),
+            )
+            seeded_ids.append(cid)
+        # Seed mixed positive and negative interaction history so empirical-Bayes
+        # personalization adjusts Digest Review scores relative to raw SQL scores.
+        for hist_idx in range(1, 9):
+            hist_id = _seed_candidate(
+                con,
+                title=f"Prior Favorite {hist_idx:02d}",
+                author="Beloved Digest Author",
+                score=82.0,
+                genres=["Science Fiction", "Space Opera"],
+                status="saved",
+            )
+            con.execute(
+                "INSERT INTO recommendation_events("
+                "event_key,candidate_id,event_type,source,occurred_at"
+                ") VALUES(?,?,?,?,CURRENT_TIMESTAMP)",
+                (f"seed-save:{hist_idx}", hist_id, "save", "ui"),
+            )
+        for rej_idx in range(1, 9):
+            rej_id = _seed_candidate(
+                con,
+                title=f"Prior Reject {rej_idx:02d}",
+                author=f"Disliked Writer {rej_idx:02d}",
+                score=65.0,
+                genres=["Mystery", "Thriller"],
+                status="rejected",
+            )
+            con.execute(
+                "INSERT INTO recommendation_events("
+                "event_key,candidate_id,event_type,source,occurred_at"
+                ") VALUES(?,?,?,?,CURRENT_TIMESTAMP)",
+                (f"seed-reject:{rej_idx}", rej_id, "reject", "ui"),
+            )
+        already_shortlisted_id = seeded_ids[4]
+        con.execute(
+            "UPDATE candidates SET status='saved' WHERE id=?",
+            (already_shortlisted_id,),
+        )
+        digest_pick_ids = [seeded_ids[1], already_shortlisted_id, seeded_ids[29]]
+        con.execute(
+            "INSERT INTO notification_deliveries("
+            "id,period_key,channel,status,recipient,candidate_ids"
+            ") VALUES(?,?,?,?,?,?)",
+            (
+                "delivery-2026-w39",
+                "2026-W39",
+                "discord",
+                "sent",
+                "webhook",
+                json.dumps(digest_pick_ids),
+            ),
+        )
+        con.execute(
+            "INSERT INTO notification_deliveries("
+            "id,period_key,channel,status,recipient,candidate_ids"
+            ") VALUES(?,?,?,?,?,?)",
+            (
+                "delivery-2026-w40-resolved",
+                "2026-W40",
+                "discord",
+                "sent",
+                "webhook",
+                json.dumps([already_shortlisted_id]),
+            ),
+        )
+
+    expected_items, _ = tracked_recommendations(
+        status="recommended",
+        limit=len(digest_pick_ids),
+        candidate_ids=digest_pick_ids,
+        surface="digest_review",
+        track=False,
+    )
+    expected_by_id = {item["id"]: item["score"] for item in expected_items}
+    assert set(expected_by_id) == {seeded_ids[1], seeded_ids[29]}
+    assert expected_by_id[seeded_ids[29]] != 70.0
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        # Pure preview requests stay strictly read-only (#394 coordination).
+        preview_res = client.get("/api/digest/preview")
+        assert preview_res.status_code == 200
+        assert row("SELECT COUNT(*) count FROM recommendation_runs")["count"] == 0
+        assert row("SELECT COUNT(*) count FROM recommendation_impressions")["count"] == 0
+
+        for view_param in (None, "discover"):
+            for flag_name in ("track_recommendations", "track_impressions"):
+                overview_params: dict[str, object] = {
+                    "recommendation_limit": 24,
+                    "decision_limit": 24,
+                    flag_name: "false",
+                }
+                if view_param is not None:
+                    overview_params["view"] = view_param
+                untracked = client.get("/api/overview", params=overview_params)
+                assert untracked.status_code == 200
+                untracked_payload = untracked.json()
+                assert untracked_payload["recommendation_run_id"] == ""
+                if view_param == "discover":
+                    assert untracked_payload["hydrated"]["discover"] is False
+                assert all(
+                    item["recommendation_run_id"] == ""
+                    for item in untracked_payload["recommendations"]
+                )
+                assert row("SELECT COUNT(*) count FROM recommendation_runs")["count"] == 0
+                assert row("SELECT COUNT(*) count FROM recommendation_impressions")["count"] == 0
+
+        # A resolved digest period with zero unread recommended books mints zero runs.
+        resolved_review = client.get("/api/digest/review", params={"period": "2026-W40"})
+        assert resolved_review.status_code == 200
+        assert resolved_review.json() == {
+            "period": "2026-W40",
+            "ids": [already_shortlisted_id],
+            "found": True,
+            "recommendation_run_id": "",
+            "items": [],
+        }
+        assert row("SELECT COUNT(*) count FROM recommendation_runs")["count"] == 0
+
+        review_res = client.get("/api/digest/review", params={"period": "2026-W39"})
+        assert review_res.status_code == 200
+        review = review_res.json()
+        run_id = review["recommendation_run_id"]
+        assert review["found"] is True
+        assert review["ids"] == digest_pick_ids
+        assert isinstance(run_id, str) and len(run_id) >= 8
+        assert [item["id"] for item in review["items"]] == [
+            item["id"] for item in expected_items
+        ]
+        for item in review["items"]:
+            assert item["status"] == "recommended"
+            assert item["recommendation_run_id"] == run_id
+            assert item["score"] == pytest.approx(expected_by_id[item["id"]])
+            assert item["explanation"]
+
+        runs = rows("SELECT id, metadata FROM recommendation_runs")
+        assert len(runs) == 1
+        assert runs[0]["id"] == run_id
+        assert json.loads(runs[0]["metadata"])["surface"] == "digest_review"
+        impressions = rows(
+            "SELECT candidate_id FROM recommendation_impressions WHERE run_id=? ORDER BY rank",
+            (run_id,),
+        )
+        assert [item["candidate_id"] for item in impressions] == [
+            item["id"] for item in review["items"]
+        ]
+
+        with connect() as con:
+            evidence = load_decision_evidence(con, run_id)
+            assert evidence is not None
+            assert evidence["decision"]["request_context"]["surface"] == "digest_review"
+            replay = verify_decision_evidence_replay(evidence)
+            assert replay["matches_archived"] is True
+
+        token = client.post(
+            "/api/settings/api-tokens", json={"name": "Automation Reader"}
+        ).json()["token"]
+        v1_overview = client.get(
+            "/api/v1/overview",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert v1_overview.status_code == 200
+        v1_payload = v1_overview.json()
+        v1_run_id = v1_payload["recommendation_run_id"]
+        assert isinstance(v1_run_id, str) and len(v1_run_id) >= 8
+        assert any(
+            item["status"] == "recommended" for item in v1_payload["recommendations"]
+        )
+        assert any(
+            item["status"] == "saved" for item in v1_payload["recommendations"]
+        )
+        assert all(
+            item["recommendation_run_id"]
+            == (v1_run_id if item["status"] == "recommended" else "")
+            for item in v1_payload["recommendations"]
+        )
+
+
 def test_overview_decision_archive_summarizes_visible_rows_beyond_the_page(database):
     with transaction() as con:
         con.execute("DELETE FROM candidates")

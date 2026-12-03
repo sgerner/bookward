@@ -113,7 +113,9 @@
     resolveNeededHydrationTarget,
     runPagedRecommendationsRequest,
     shouldNavigateForWorkspaceReload,
+    shouldRefillDrainedSlice,
     shouldReloadForSourceToggle,
+    shouldResetReadingHistoryAfterAction,
     splitOverviewBooks,
     type BookStatusDelta,
     type DecisionFilter,
@@ -479,7 +481,8 @@
       () =>
         normalizeHydratedSlices(data.hydrated).decisions &&
         initialDecisionApiStatus !== "decisions" &&
-        !initialHydratedDecisionSlice,
+        !initialHydratedDecisionSlice &&
+        !Boolean(data.decisions_has_more),
     ),
   );
   let decisionQueryAbortController: AbortController | null = null;
@@ -574,6 +577,9 @@
   let librarrConnectedOverride = $state<boolean | null>(null);
   let librarrMediaTypeOverride = $state<MediaType | null>(null);
   let bookStatusOverrides = $state<Record<number, string>>({});
+  const hasUncommittedBookStatusOverrides = $derived(
+    Object.keys(bookStatusOverrides).length > 0,
+  );
   let profileHeaders = $derived({ "x-bookward-profile": data.user?.profile_id ?? "" });
   const telemetry = createTelemetryClient();
   $effect(() => telemetry.setProfileId(data.user?.profile_id));
@@ -662,14 +668,16 @@
         book.genres.some((item) => item.trim().toLowerCase() === genre))
     );
   }
+  function normalizeBookProvenance(book: PageBook): PageBook {
+    return book.status === "recommended" || !book.recommendation_run_id
+      ? book
+      : { ...book, recommendation_run_id: "" };
+  }
   function withStatusOverride(book: PageBook): PageBook {
     const status = bookStatusOverrides[book.id];
-    if (status === undefined) return book;
-    return {
-      ...book,
-      status,
-      ...(status !== "recommended" ? { recommendation_run_id: "" } : {}),
-    };
+    return normalizeBookProvenance(
+      status === undefined ? book : { ...book, status },
+    );
   }
   function sourceEnabled(source: { id: number; enabled: number }) {
     return sourceEnabledOverrides[source.id] ?? Boolean(source.enabled);
@@ -706,19 +714,45 @@
   );
   const allBooks = $derived.by(() => {
     const byId = new Map<number, PageBook>();
-    for (const book of [
-      ...workspaceDiscoverBooks,
-      ...workspaceShortlistBooks,
-      ...(workspaceDigestBooks ?? []),
-      ...workspaceDecisions,
-      ...additionalDiscoverBooks,
-      ...filteredDiscoverBooks,
-      ...additionalDecisionBooks,
-      ...queriedDecisionBooks,
-      ...detachedBooks.values(),
-    ]) {
-      if (!byId.has(book.id)) {
-        byId.set(book.id, withStatusOverride(book));
+    const orderedSlices = digestRequested
+      ? [
+          ...(workspaceDigestBooks ?? []),
+          ...workspaceDiscoverBooks,
+          ...workspaceShortlistBooks,
+          ...additionalDiscoverBooks,
+          ...filteredDiscoverBooks,
+          ...workspaceDecisions,
+          ...additionalDecisionBooks,
+          ...queriedDecisionBooks,
+          ...detachedBooks.values(),
+        ]
+      : [
+          ...workspaceDiscoverBooks,
+          ...workspaceShortlistBooks,
+          ...additionalDiscoverBooks,
+          ...filteredDiscoverBooks,
+          ...(workspaceDigestBooks ?? []),
+          ...workspaceDecisions,
+          ...additionalDecisionBooks,
+          ...queriedDecisionBooks,
+          ...detachedBooks.values(),
+        ];
+    for (const raw of orderedSlices) {
+      const book = withStatusOverride(raw);
+      const existing = byId.get(book.id);
+      if (!existing) {
+        byId.set(book.id, book);
+      } else if (
+        digestRequested &&
+        existing.status === "recommended" &&
+        !existing.recommendation_run_id &&
+        book.status === "recommended" &&
+        book.recommendation_run_id
+      ) {
+        byId.set(book.id, {
+          ...existing,
+          recommendation_run_id: book.recommendation_run_id,
+        });
       }
     }
     for (const [id, snap] of undoBookSnapshots) {
@@ -827,17 +861,6 @@
       ? discoverViewBooks
       : discoverViewBooks.slice(0, discoverVisibleCount),
   );
-  const hasPendingBookMutation = $derived(
-    Object.keys(bookStatusOverrides).length > 0,
-  );
-  const discoverRefillPending = $derived(
-    hydratedSlices.discover &&
-      !digestRequested &&
-      discoverBooks.length === 0 &&
-      effectiveDiscoverHasMore &&
-      !discoverQueryPending &&
-      !discoverLoadError,
-  );
   const savedBooks = $derived(
     allBooks.filter((book) => book.status === "saved" || book.status === "imported"),
   );
@@ -873,12 +896,6 @@
   );
   const committedDecisionStatus = $derived(
     queriedDecisionLoadedKey ? queriedDecisionLoadedKey.split("\u0000")[0] : "",
-  );
-  const decisionQueryPending = $derived(
-    isQueriedDecisionMode &&
-      (queriedDecisionPending ||
-        (decisionsLoading && queriedDecisionLoadedKey !== activeDecisionQueryKey) ||
-        (queriedDecisionLoadedKey !== activeDecisionQueryKey && !decisionsLoadError)),
   );
   const unfilteredDecisionBooks = $derived.by(() => {
     const decisionIdSet = new Set(
@@ -958,6 +975,7 @@
       activeView !== "discover" ||
       !hydratedSlices.discover ||
       discoverViewVisibleBooks.length > 0 ||
+      effectiveDiscoverHasMore ||
       !discoverPreparation.active
     ) {
       return;
@@ -1010,18 +1028,21 @@
     }
     return unfilteredDecisionBooks.filter(matchesDecisionTab);
   });
-  const decisionsHasMore = $derived(
-    isQueriedDecisionMode
-      ? queriedDecisionLoadedKey === activeDecisionQueryKey && queriedDecisionsHasMore
-      : decisionsHasMoreOverride ?? Boolean(data.decisions_has_more),
+  const unfilteredDecisionsHasMore = $derived(
+    decisionsHasMoreOverride ?? Boolean(data.decisions_has_more),
   );
-  const decisionRefillPending = $derived(
-    hydratedSlices.decisions &&
-      decisionFilter !== "read" &&
-      decisionBooks.length === 0 &&
-      decisionsHasMore &&
-      !decisionQueryPending &&
-      !decisionsLoadError,
+  const decisionsHasMore = $derived(
+    decisionFilter === "read"
+      ? false
+      : isQueriedDecisionMode
+        ? queriedDecisionLoadedKey === activeDecisionQueryKey
+          ? queriedDecisionsHasMore
+          : !queriedDecisionPending &&
+              !decisionsLoading &&
+              !decisionsSearch.trim() &&
+              !decisionsGenre.trim() &&
+              unfilteredDecisionsHasMore
+        : unfilteredDecisionsHasMore,
   );
   const discoverGenres = $derived(
     digestRequested
@@ -1067,22 +1088,45 @@
       rawGenre.trim()
     );
   }
+  function resolveActiveSurfaceBook(candidateId: number): PageBook | undefined {
+    if (activeView === "discover") {
+      const activeList = digestRequested ? activeDigestReviewBooks : discoverViewBooks;
+      return (
+        activeList.find((book) => book.id === candidateId) ??
+        (digestRequested
+          ? undefined
+          : unfilteredDiscoverBooks.find((book) => book.id === candidateId)) ??
+        allBooks.find((book) => book.id === candidateId)
+      );
+    }
+    if (activeView === "saved") {
+      return (
+        savedBooks.find((book) => book.id === candidateId) ??
+        allBooks.find((book) => book.id === candidateId)
+      );
+    }
+    if (activeView === "decisions") {
+      return (
+        decisionBooks.find((book) => book.id === candidateId) ??
+        allBooks.find((book) => book.id === candidateId)
+      );
+    }
+    return allBooks.find((book) => book.id === candidateId);
+  }
   const selectedDigestCount = $derived(selectedDigestIds.size);
-  const selectedDigestRunId = $derived.by(() => {
-    if (!selectedDigestIds.size) return "";
-    const booksById = new Map(allBooks.map((book) => [book.id, book]));
-    let sharedRunId = "";
-    for (const id of selectedDigestIds) {
-      const book = booksById.get(id);
+  const selectedDigestEntries = $derived.by(() => {
+    if (!selectedDigestIds.size) return [] as Array<{ id: number; runId: string }>;
+    const activeList = digestRequested ? activeDigestReviewBooks : discoverViewBooks;
+    const activeById = new Map(activeList.map((book) => [book.id, book]));
+    const fallbackById = new Map(allBooks.map((book) => [book.id, book]));
+    return [...selectedDigestIds].map((id) => {
+      const book = activeById.get(id) ?? fallbackById.get(id);
       const runId =
         book?.status === "recommended"
           ? (book.recommendation_run_id?.trim() ?? "")
           : "";
-      if (runId.length < 8) return "";
-      if (!sharedRunId) sharedRunId = runId;
-      else if (sharedRunId !== runId) return "";
-    }
-    return sharedRunId;
+      return { id, runId: runId.length >= 8 ? runId : "" };
+    });
   });
   const defaultSourceEnabled = $derived(
     defaultSourceEnabledOverride ?? Boolean(workspaceProfile.default_source_enabled),
@@ -1912,6 +1956,7 @@
   };
   let markReadFocusSnapshot: CardFocusSnapshot | null = null;
   let librarrFocusSnapshot: CardFocusSnapshot | null = null;
+  let lastCardActionFocusSnapshot: CardFocusSnapshot | null = null;
 
   function isFocusLost(): boolean {
     return typeof document !== "undefined" && isDocumentFocusLost(document);
@@ -2087,9 +2132,112 @@
     });
   }
 
+  type CommitDeltaOptions = {
+    skipRefill?: boolean;
+    focusSnapshot?: CardFocusSnapshot | null;
+  };
+
+  function countCommittedDiscoverSliceBooks(): number {
+    if (digestRequested) return activeDigestReviewBooks.length;
+    let items: PageBook[];
+    if (hasActiveDiscoverFilter) {
+      if (filteredDiscoverLoadedKey !== activeDiscoverFilterKey) {
+        return 0;
+      }
+      items = filteredDiscoverBooks.filter(
+        (book) =>
+          book.status === "recommended" &&
+          matchesBookFilter(book, discoverSearch, discoverGenre),
+      );
+    } else {
+      const seen = new Set<number>();
+      items = [];
+      for (const book of [...workspaceDiscoverBooks, ...additionalDiscoverBooks]) {
+        if (seen.has(book.id)) continue;
+        seen.add(book.id);
+        if (book.status === "recommended") {
+          items.push(book);
+        }
+      }
+    }
+    return digestVisible
+      ? items.filter((book) => book.score >= digestSettings.minimum_score).length
+      : items.length;
+  }
+
+  function countCommittedDecisionSliceBooks(): number {
+    if (decisionFilter === "read") return 0;
+    const matchesTab = (book: PageBook) =>
+      (book.status === "rejected" || book.status === "maybe_later") &&
+      (decisionFilter === "all" || book.status === decisionFilter) &&
+      matchesBookFilter(book, decisionsSearch, decisionsGenre);
+    if (isQueriedDecisionMode) {
+      if (queriedDecisionLoadedKey !== activeDecisionQueryKey) {
+        return 0;
+      }
+      return queriedDecisionBooks.filter(matchesTab).length;
+    }
+    const seen = new Set<number>();
+    let count = 0;
+    for (const book of [...workspaceDecisions, ...additionalDecisionBooks]) {
+      if (seen.has(book.id)) continue;
+      seen.add(book.id);
+      if (book.status === "rejected" || book.status === "maybe_later") {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  function refillDrainedActiveSlice(focusSnapshot?: CardFocusSnapshot | null) {
+    if (typeof window === "undefined") return;
+    if (activeView === "discover" && !digestRequested) {
+      const filterReady =
+        !hasActiveDiscoverFilter ||
+        filteredDiscoverLoadedKey === activeDiscoverFilterKey;
+      if (
+        filterReady &&
+        shouldRefillDrainedSlice({
+          loadedCount: countCommittedDiscoverSliceBooks(),
+          visibleCount: discoverViewVisibleBooks.length,
+          hasMore: effectiveDiscoverHasMore,
+          loading: discoverLoading,
+          pending: filteredDiscoverPending,
+          loadError: discoverLoadError,
+          hydrated: hydratedSlices.discover,
+          hasUncommittedOverrides: hasUncommittedBookStatusOverrides,
+        })
+      ) {
+        void loadMoreDiscover({ autoRefill: true, focusSnapshot });
+      }
+      return;
+    }
+    if (activeView === "decisions" && decisionFilter !== "read") {
+      const queriedReady =
+        !isQueriedDecisionMode ||
+        queriedDecisionLoadedKey === activeDecisionQueryKey;
+      if (
+        queriedReady &&
+        shouldRefillDrainedSlice({
+          loadedCount: countCommittedDecisionSliceBooks(),
+          visibleCount: decisionBooks.length,
+          hasMore: decisionsHasMore,
+          loading: decisionsLoading,
+          pending: queriedDecisionPending,
+          loadError: decisionsLoadError,
+          hydrated: hydratedSlices.decisions,
+          hasUncommittedOverrides: hasUncommittedBookStatusOverrides,
+        })
+      ) {
+        void loadMoreDecisions({ autoRefill: true, focusSnapshot });
+      }
+    }
+  }
+
   function commitBookStatusDeltas(
     updates: readonly BookStatusDelta[],
     fallbackSnapshots?: ReadonlyMap<number, PageBook>,
+    commitOptions?: CommitDeltaOptions,
   ) {
     if (!updates.length) return;
     const snapshots = new Map<number, PageBook>();
@@ -2139,18 +2287,27 @@
     filteredDiscoverBooks = applied.filteredDiscoverBooks;
     queriedDecisionBooks = applied.queriedDecisionBooks;
     detachedBooks = applied.detachedBooks;
-    unfilteredDiscoverOffset = Math.max(
-      applied.unfilteredDiscoverOffset,
-      unfilteredDiscoverOffset +
-        (applied.unfilteredDiscoverOffset - beforeUnfilteredRecommended),
-    );
+    unfilteredDiscoverOffset =
+      applied.unfilteredDiscoverOffset === 0
+        ? 0
+        : Math.max(
+            applied.unfilteredDiscoverOffset,
+            unfilteredDiscoverOffset +
+              (applied.unfilteredDiscoverOffset - beforeUnfilteredRecommended),
+          );
+    if (beforeUnfilteredRecommended > 0 && applied.unfilteredDiscoverOffset === 0) {
+      discoverSeedRunId = "";
+    }
     unfilteredDecisionOffset = applied.unfilteredDecisionOffset;
     if (filteredDiscoverLoadedKey !== "") {
-      filteredDiscoverOffset = Math.max(
-        applied.filteredDiscoverOffset,
-        filteredDiscoverOffset +
-          (applied.filteredDiscoverOffset - beforeFilteredRecommended),
-      );
+      filteredDiscoverOffset =
+        applied.filteredDiscoverOffset === 0
+          ? 0
+          : Math.max(
+              applied.filteredDiscoverOffset,
+              filteredDiscoverOffset +
+                (applied.filteredDiscoverOffset - beforeFilteredRecommended),
+            );
     }
     if (queriedDecisionLoadedKey !== "") {
       queriedDecisionOffset = applied.queriedDecisionOffset;
@@ -2166,11 +2323,17 @@
     if (overridesChanged) {
       bookStatusOverrides = cleanedOverrides;
     }
+    if (!commitOptions?.skipRefill) {
+      refillDrainedActiveSlice(
+        commitOptions?.focusSnapshot ?? lastCardActionFocusSnapshot,
+      );
+    }
   }
 
   function applyActionDelta(
     delta: ActionDeltaPayload | undefined,
     fallbackSnapshots?: ReadonlyMap<number, PageBook>,
+    commitOptions?: CommitDeltaOptions,
   ) {
     if (!delta) return;
     if (delta.read) {
@@ -2196,7 +2359,7 @@
       }
     }
     if (delta.books?.length) {
-      commitBookStatusDeltas(delta.books, fallbackSnapshots);
+      commitBookStatusDeltas(delta.books, fallbackSnapshots, { skipRefill: true });
     }
     if (delta.sourceUpsert && !delta.sourceUpsert.is_default) {
       const upserted = delta.sourceUpsert;
@@ -2297,6 +2460,11 @@
       };
       catalogPollerControls?.reset();
     }
+    if (!commitOptions?.skipRefill && (delta.books?.length || delta.sourceToggle)) {
+      refillDrainedActiveSlice(
+        commitOptions?.focusSnapshot ?? lastCardActionFocusSnapshot,
+      );
+    }
   }
 
   function submitUndoDecision(key: string): SubmitFunction {
@@ -2322,6 +2490,7 @@
           restoredIds
             .map((id) => captureCardFocusSnapshot(undefined, id))
             .find((item): item is CardFocusSnapshot => item !== null) ?? null;
+        lastCardActionFocusSnapshot = preUndoSnapshot;
         return {
           restoredIds,
           preUndoSnapshot,
@@ -2386,7 +2555,19 @@
       setPending: withPending,
       startOptimistic: optimisticShortlistRead,
       onSuccess: (responseData) => {
-        applyActionDelta(responseData?.delta, fallbackMap);
+        const markReadRefillFocus: CardFocusSnapshot | null = markReadFocusSnapshot
+          ? {
+              ...markReadFocusSnapshot,
+              action:
+                markReadFocusSnapshot.action === "read-menu"
+                  ? null
+                  : markReadFocusSnapshot.action,
+            }
+          : null;
+        lastCardActionFocusSnapshot = markReadRefillFocus;
+        applyActionDelta(responseData?.delta, fallbackMap, {
+          focusSnapshot: markReadRefillFocus,
+        });
         resetReadingHistory();
         notifications.clearUndoForBook(bookId);
       },
@@ -2449,6 +2630,9 @@
                 };
               })()
             : null;
+        if (cardSnapshot) {
+          lastCardActionFocusSnapshot = cardSnapshot;
+        }
         return {
           doc,
           hadFocus,
@@ -2504,14 +2688,7 @@
         if (actionKey === "sync") {
           resetClientPagination();
         }
-        if (
-          actionKey.startsWith("read-") ||
-          actionKey.startsWith("shortlist-read-") ||
-          (reloadedWorkspace && actionKey === "goodreads-rss") ||
-          actionKey === "csv-import" ||
-          actionKey === "goodreads-csv" ||
-          actionKey === "restore-backup"
-        ) {
+        if (shouldResetReadingHistoryAfterAction(actionKey, reloadedWorkspace)) {
           resetReadingHistory();
         }
         if (reloadedWorkspace) {
@@ -2667,6 +2844,7 @@
       commitBookStatusDeltas(
         [{ id: candidateId, status: candidateStatus }],
         existingBook ? new Map([[candidateId, existingBook]]) : undefined,
+        { focusSnapshot: librarrFocusSnapshot },
       );
     }
   }
@@ -3016,7 +3194,30 @@
     );
   }
 
-  async function loadMoreDiscover() {
+  type PagedLoadOptions = {
+    autoRefill?: boolean;
+    focusSnapshot?: CardFocusSnapshot | null;
+  };
+
+  async function reconcilePostPaginationFocus(options?: PagedLoadOptions) {
+    if (typeof document === "undefined") return;
+    await tick();
+    const autoRefill = Boolean(options?.autoRefill);
+    const snapshot = options?.focusSnapshot ?? null;
+    const activeEl = document.activeElement;
+    const parkedOnHeading =
+      autoRefill &&
+      activeEl instanceof HTMLElement &&
+      activeEl.hasAttribute("data-view-heading");
+    if (!isFocusLost() && !parkedOnHeading) return;
+    resolveFocusTarget(
+      resolveCardHandoffTargets(snapshot, {
+        preferPrimaryAction: !snapshot?.action || snapshot.action === "read-menu",
+      }),
+    )?.focus({ preventScroll: true });
+  }
+
+  async function loadMoreDiscover(options?: PagedLoadOptions) {
     if (
       !hydratedSlices.discover ||
       discoverLoading ||
@@ -3028,7 +3229,10 @@
     if (discoverVisibleCount < discoverViewBooks.length) {
       recommendationsImmediate = true;
       discoverVisibleCount = Math.min(
-        discoverVisibleCount + DISCOVER_PAGE_SIZE,
+        Math.max(
+          DISCOVER_PAGE_SIZE,
+          discoverViewVisibleBooks.length + DISCOVER_PAGE_SIZE,
+        ),
         discoverViewBooks.length,
       );
       return;
@@ -3047,8 +3251,10 @@
       : unfilteredDiscoverOffset;
     const seedRunId = filteredMode
       ? filteredDiscoverSeedRunId
-      : discoverSeedRunId;
-    await runPagedRecommendationsRequest<PageBook>({
+      : offset > 0
+        ? discoverSeedRunId
+        : "";
+    const outcome = await runPagedRecommendationsRequest<PageBook>({
       query: {
         status: "recommended",
         limit: DISCOVER_PAGE_SIZE,
@@ -3112,17 +3318,21 @@
           additionalDiscoverBooks = appended.items;
           unfilteredDiscoverOffset = appended.nextOffset;
           unfilteredDiscoverHasMore = nextHasMore;
-          if (!discoverSeedRunId && result.recommendationRunId) {
+          if (result.recommendationRunId && (offset === 0 || !discoverSeedRunId)) {
             discoverSeedRunId = result.recommendationRunId;
           }
         }
         recommendationsImmediate = true;
-        discoverVisibleCount =
-          wasEmptyBeforeLoad || hasNewRecommended
+        discoverVisibleCount = wasEmptyBeforeLoad
+          ? DISCOVER_PAGE_SIZE
+          : hasNewRecommended
             ? visibleBase + DISCOVER_PAGE_SIZE
             : visibleBase;
       },
     });
+    if (outcome.status === "ready" || outcome.status === "error") {
+      await reconcilePostPaginationFocus(options);
+    }
   }
 
   async function fetchInitialQueriedDecisions(
@@ -3187,23 +3397,22 @@
     );
   }
 
-  async function loadMoreDecisions() {
+  async function loadMoreDecisions(options?: PagedLoadOptions) {
+    const queriedMode = isQueriedDecisionMode;
     if (
       !hydratedSlices.decisions ||
       decisionsLoading ||
-      decisionQueryPending ||
+      queriedDecisionPending ||
+      (queriedMode && queriedDecisionLoadedKey !== activeDecisionQueryKey) ||
       !decisionsHasMore
     ) {
       return;
     }
-    const queriedMode = isQueriedDecisionMode;
     const expectedKey = activeDecisionQueryKey;
     const capturedProfileId = data.user?.profile_id ?? "";
     const apiStatus = activeDecisionApiStatus;
-    const offset = queriedMode
-      ? queriedDecisionOffset
-      : unfilteredDecisionOffset;
-    await runPagedRecommendationsRequest<PageBook>({
+    const offset = queriedMode ? queriedDecisionOffset : unfilteredDecisionOffset;
+    const outcome = await runPagedRecommendationsRequest<PageBook>({
       query: {
         status: apiStatus,
         limit: DECISION_PAGE_SIZE,
@@ -3256,6 +3465,9 @@
         recommendationsImmediate = true;
       },
     });
+    if (outcome.status === "ready" || outcome.status === "error") {
+      await reconcilePostPaginationFocus(options);
+    }
   }
 
   function retryEmptyViewLoad(view: "discover" | "decisions") {
@@ -3309,10 +3521,9 @@
   }
 
   function getBookRunId(bookId: number) {
-    if (activeView !== "discover") return "";
-    const matchedBook = allBooks.find((book) => book.id === bookId);
-    return matchedBook?.status === "recommended"
-      ? String(matchedBook.recommendation_run_id || "").trim()
+    const targetBook = resolveActiveSurfaceBook(bookId);
+    return activeView === "discover" && targetBook?.status === "recommended"
+      ? String(targetBook.recommendation_run_id || "").trim()
       : "";
   }
 
@@ -3452,21 +3663,23 @@
 
   function recordBookEvent(
     candidateId: number,
-    eventType: "visible" | "detail_open" | "source_open" | "librarr_search" | "librarr_import",
+    eventType: "visible" | "detail_open" | "source_open" | "librarr_search",
     metadata: Record<string, unknown> = {},
     explicitRunId?: string,
   ) {
-    const matchedBook = allBooks.find((book) => book.id === candidateId);
+    const book = resolveActiveSurfaceBook(candidateId);
     if (
       eventType === "visible" &&
-      (activeView !== "discover" || matchedBook?.status !== "recommended")
+      (activeView !== "discover" || book?.status !== "recommended")
     ) {
       return;
     }
     const runId =
       explicitRunId !== undefined
         ? explicitRunId.trim()
-        : getBookRunId(candidateId);
+        : activeView === "discover" && book?.status === "recommended"
+          ? String(book.recommendation_run_id || "").trim()
+          : "";
     telemetry.enqueue({
       candidate_id: candidateId,
       event_type: eventType,
@@ -3524,6 +3737,7 @@
       decisionFilter,
       hydrated: hydratedSlices,
       restoreFenced,
+      digestRequested,
     }),
   );
 
@@ -3898,40 +4112,6 @@
   });
 
   $effect(() => {
-    if (
-      !hydratedSlices.discover ||
-      activeView !== "discover" ||
-      digestRequested ||
-      discoverBooks.length > 0 ||
-      !effectiveDiscoverHasMore ||
-      discoverLoading ||
-      discoverQueryPending ||
-      Boolean(discoverLoadError) ||
-      hasPendingBookMutation
-    ) {
-      return;
-    }
-    void loadMoreDiscover();
-  });
-
-  $effect(() => {
-    if (
-      !hydratedSlices.decisions ||
-      activeView !== "decisions" ||
-      decisionFilter === "read" ||
-      decisionBooks.length > 0 ||
-      !decisionsHasMore ||
-      decisionsLoading ||
-      decisionQueryPending ||
-      Boolean(decisionsLoadError) ||
-      hasPendingBookMutation
-    ) {
-      return;
-    }
-    void loadMoreDecisions();
-  });
-
-  $effect(() => {
     if (decisionQueryDebounceTimer) {
       clearTimeout(decisionQueryDebounceTimer);
       decisionQueryDebounceTimer = null;
@@ -3989,7 +4169,7 @@
   });
 
   $effect(() => {
-    if (!hydratedSlices.discover) return;
+    if (!digestRequested && !hydratedSlices.discover) return;
     const selected = discoverGenre.trim().toLowerCase();
     if (selected && !discoverGenres.some((genre) => genre.toLowerCase() === selected)) {
       discoverGenre = "";
@@ -4176,11 +4356,13 @@
                   applyActionDelta(
                     resultData.delta,
                     new Map([[id, snapshot]]),
+                    { skipRefill: true },
                   );
                 } else {
                   commitBookStatusDeltas(
                     [{ id, status: "saved" }],
                     new Map([[id, snapshot]]),
+                    { skipRefill: true },
                   );
                 }
                 change?.commit?.();
@@ -4499,7 +4681,7 @@
         {@const viewHasFilter = Boolean(viewSearch.trim() || viewGenre.trim())}
         {@const viewSliceHydrated =
           view === "discover"
-            ? hydratedSlices.discover
+            ? digestRequested || hydratedSlices.discover
             : view === "saved"
               ? hydratedSlices.saved
               : decisionFilter === "read" || hydratedSlices.decisions}
@@ -4526,40 +4708,64 @@
             : view === "discover"
               ? discoverViewVisibleBooks
               : viewBooks}
-        {@const viewRefillPending =
-          viewSliceHydrated &&
-          ((view === "discover" && discoverRefillPending) ||
-            (view === "decisions" &&
-              decisionFilter !== "read" &&
-              decisionRefillPending))}
         {@const viewHasMoreDiscoverBooks =
           view === "discover" &&
           viewSliceHydrated &&
-          viewVisibleBooks.length > 0 &&
           (viewVisibleBooks.length < viewBooks.length || effectiveDiscoverHasMore)}
-        {@const viewHasMoreDecisionBooks =
+        {@const viewHasMoreDecisions =
           view === "decisions" &&
           decisionFilter !== "read" &&
           viewSliceHydrated &&
-          viewVisibleBooks.length > 0 &&
           decisionsHasMore}
-        {@const viewInitialLoading =
-          viewSliceHydrated &&
-          ((view === "discover" && discoverQueryPending) ||
-            (view === "decisions" && decisionQueryPending))}
-        {@const viewEmptyLoading = viewInitialLoading || viewRefillPending}
-        {@const viewFilterError =
+        {@const viewHasMoreBooks = viewHasMoreDiscoverBooks || viewHasMoreDecisions}
+        {@const viewPaginationError =
           !viewSliceHydrated
             ? ""
             : view === "discover"
-              ? hasActiveDiscoverFilter || viewVisibleBooks.length === 0
-                ? discoverLoadError
-                : ""
+              ? discoverLoadError
               : view === "decisions" && decisionFilter !== "read"
-                ? isQueriedDecisionMode || viewVisibleBooks.length === 0
-                  ? decisionsLoadError
-                  : ""
+                ? decisionsLoadError
                 : ""}
+        {@const viewEmptyRefillLoading =
+          viewSliceHydrated &&
+          viewVisibleBooks.length === 0 &&
+          ((view === "discover" &&
+            (discoverLoading ||
+              (!digestRequested &&
+                effectiveDiscoverHasMore &&
+                hasUncommittedBookStatusOverrides &&
+                !discoverLoadError))) ||
+            (view === "decisions" &&
+              decisionFilter !== "read" &&
+              (decisionsLoading ||
+                (decisionsHasMore &&
+                  hasUncommittedBookStatusOverrides &&
+                  !decisionsLoadError))))}
+        {@const viewInitialLoading =
+          viewSliceHydrated &&
+          ((view === "discover" &&
+            hasActiveDiscoverFilter &&
+            (filteredDiscoverPending ||
+              (discoverLoading &&
+                filteredDiscoverLoadedKey !== activeDiscoverFilterKey))) ||
+            (view === "decisions" &&
+              isQueriedDecisionMode &&
+              (queriedDecisionPending ||
+                (decisionsLoading &&
+                  queriedDecisionLoadedKey !== activeDecisionQueryKey))) ||
+            viewEmptyRefillLoading)}
+        {@const viewFilterError =
+          !viewSliceHydrated
+            ? ""
+            : view === "discover" && hasActiveDiscoverFilter
+              ? discoverLoadError
+              : view === "decisions" && isQueriedDecisionMode
+                ? decisionsLoadError
+                : ""}
+        {@const viewShowDiscoverFooter =
+          viewHasMoreDiscoverBooks && !viewEmptyRefillLoading}
+        {@const viewShowDecisionFooter =
+          viewHasMoreDecisions && !viewEmptyRefillLoading}
         {@const totalDecisionBooks = unfilteredDecisionBooks.length}
         {@const recommendationStatusMessage = formatRecommendationStatus({
           view,
@@ -4575,7 +4781,7 @@
           decisionsHasMore,
           hydrating: viewUnhydratedLoading,
           loading: viewInitialLoading,
-          hasError: Boolean(viewHydrationError || viewFilterError),
+          hasError: Boolean(viewHydrationError || viewPaginationError),
           emptyDiscoverState,
         })}
         <section class="mb-8 flex min-w-0 flex-col gap-5 px-1 sm:px-0 xl:flex-row xl:items-end xl:justify-between">
@@ -4671,8 +4877,7 @@
               {#if selectedDigestCount > 0}
                 <form method="POST" action="?/shortlistBulk" use:enhance={setPendingDigestBulk()}>
                   <ProfileField profileId={data.user?.profile_id} />
-                  {#if selectedDigestRunId}<input type="hidden" name="run_id" value={selectedDigestRunId} />{/if}
-                  {#each [...selectedDigestIds] as id (id)}<input type="hidden" name="ids" value={id} />{/each}
+                  {#each selectedDigestEntries as entry (entry.id)}<input type="hidden" name="ids" value={entry.id} />{#if entry.runId}<input type="hidden" name="run_ids" value={`${entry.id}:${entry.runId}`} />{/if}{/each}
                   <button type="submit" class="btn btn-sm btn-reflow min-h-10 preset-filled-secondary-500" aria-disabled={isPending("shortlist-bulk")} aria-busy={isPending("shortlist-bulk")}>
                     {#if isPending("shortlist-bulk")}<RefreshCw size={15} class="animate-spin" />{:else}<Bookmark size={15} />{/if} Add {selectedDigestCount} to shortlist
                   </button>
@@ -4718,7 +4923,7 @@
         {/if}
         <section
           class="grid min-w-0 gap-3 sm:gap-4 lg:grid-cols-2 lg:items-start"
-          aria-busy={viewUnhydratedLoading || viewEmptyLoading || undefined}
+          aria-busy={viewUnhydratedLoading || (viewInitialLoading && viewVisibleBooks.length === 0) || undefined}
         >
           {#each viewVisibleBooks as book, index (book.id)}
             {@const releaseLabel = formatRelease(book.published_on, book.published_kind)}
@@ -5000,9 +5205,14 @@
                 <InlineAlert message={viewHydrationError} />
                 <button type="button" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" onclick={() => retrySliceHydration(viewHydrationTarget)}><RefreshCw size={14} /> Try again</button>
               </div>
-            {:else if viewEmptyLoading}<div class="card col-span-full flex min-h-48 items-center justify-center gap-3 preset-tonal-surface p-8 text-sm text-surface-700-300" aria-busy="true">
-                <RefreshCw size={17} class="animate-spin" />{view === "decisions" ? "Loading past decisions…" : "Searching recommendations…"}
+            {:else if viewInitialLoading}<div class="card col-span-full flex min-h-48 items-center justify-center gap-3 preset-tonal-surface p-8 text-sm text-surface-700-300" aria-busy="true">
+                <RefreshCw size={17} class="animate-spin" />{view === "decisions" ? "Loading past decisions…" : viewHasFilter ? "Searching recommendations…" : "Loading recommendations…"}
               </div>
+            {:else if viewHasMoreBooks}
+              {#if !viewPaginationError}<div class="card col-span-full flex min-h-48 flex-col items-center justify-center gap-2 preset-tonal-surface p-8 text-center">
+                  <h2 class="text-reflow text-lg font-semibold text-surface-950-50">{view === "decisions" ? (decisionFilter === "maybe_later" ? "More deferred books available" : decisionFilter === "rejected" ? "More passed books available" : "More past decisions available") : viewHasFilter ? "More matching recommendations available" : "More recommendations available"}</h2>
+                  <p class="max-w-md text-sm leading-6 text-surface-700-300">{view === "decisions" ? "You cleared this loaded page. Load the next page of decisions below to keep browsing." : "You cleared this loaded page. Load the next page of recommendations below to keep browsing."}</p>
+                </div>{/if}
             {:else if viewFilterError && (view === "discover" || view === "decisions")}<div class="card col-span-full flex min-h-48 flex-col items-center justify-center gap-3 preset-tonal-surface p-8 text-center">
                 <InlineAlert message={viewFilterError} />
                 <button type="button" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" onclick={() => retryEmptyViewLoad(view)}><RefreshCw size={14} /> Try again</button>
@@ -5052,18 +5262,18 @@
                   {/if}
                 {/if}
               </div>{/if}{/each}
-          {#if viewHasMoreDiscoverBooks}
+          {#if viewShowDiscoverFooter}
             <DiscoverLoadMoreFooter
-              observeEnabled={hasMoreDiscoverBooks && !discoverQueryPending}
+              observeEnabled={hasMoreDiscoverBooks && !discoverQueryPending && !hasUncommittedBookStatusOverrides}
               loading={discoverLoading}
               error={discoverLoadError}
               resetKey={`${discoverViewVisibleBooks.length}:${hasActiveDiscoverFilter ? filteredDiscoverOffset : unfilteredDiscoverOffset}`}
-              onLoadMore={loadMoreDiscover}
+              onLoadMore={() => loadMoreDiscover()}
             />
           {/if}
-          {#if viewHasMoreDecisionBooks}<div class="col-span-full flex flex-col items-center gap-2 pt-1">
+          {#if viewShowDecisionFooter}<div class="col-span-full flex flex-col items-center gap-2 pt-1">
               <InlineAlert message={decisionsLoadError} />
-              <button type="button" class="btn btn-sm btn-reflow preset-tonal-secondary" onclick={loadMoreDecisions} aria-disabled={decisionsLoading} aria-busy={decisionsLoading}>
+              <button type="button" class="btn btn-sm btn-reflow preset-tonal-secondary" onclick={() => loadMoreDecisions()} aria-disabled={decisionsLoading} aria-busy={decisionsLoading}>
                 {#if decisionsLoading}<RefreshCw size={14} class="animate-spin" />{:else if decisionsLoadError}<RefreshCw size={14} />{:else}<ArrowRight size={14} />{/if} {decisionsLoadError ? "Try again" : "Load more decisions"}
               </button>
             </div>{/if}

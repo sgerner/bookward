@@ -76,6 +76,7 @@ CREATE INDEX IF NOT EXISTS idx_reads_rating ON reads(rating);
 
 
 IMPRESSION_EFFECTIVE_TIME_INDEX_MIGRATION_VERSION = 38
+SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION = 39
 
 
 def sql_impression_timestamp_us(column_expr: str) -> str:
@@ -1602,7 +1603,7 @@ MIGRATIONS = [
         CREATE TABLE goodreads_shelf_items_v2 (
             id INTEGER PRIMARY KEY,
             shelf TEXT NOT NULL CHECK(shelf IN ('to-read', 'currently-reading')),
-            source TEXT NOT NULL DEFAULT 'goodreads_csv' CHECK(source IN ('goodreads_csv', 'goodreads_rss', 'legacy')),
+            source TEXT NOT NULL DEFAULT 'goodreads_csv' CHECK(source IN ('goodreads_csv', 'goodreads_rss', 'storygraph_csv', 'legacy')),
             title TEXT NOT NULL,
             author TEXT NOT NULL,
             isbn TEXT,
@@ -2094,6 +2095,75 @@ MIGRATIONS = [
                 {IMPRESSION_PRESENTED_US_SQL}
             );
         ANALYZE recommendation_impressions;
+        """,
+    ),
+    (
+        SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION,
+        """
+        -- DYNAMIC_BACKFILL_SHELF_EVIDENCE_MATCHES
+        ALTER TABLE scoring_batches
+            ADD COLUMN shelf_evidence_indexed INTEGER NOT NULL DEFAULT 0
+                CHECK(shelf_evidence_indexed IN (0, 1));
+        ALTER TABLE recommendation_run_evidence
+            ADD COLUMN shelf_evidence_indexed INTEGER NOT NULL DEFAULT 0
+                CHECK(shelf_evidence_indexed IN (0, 1));
+        ALTER TABLE recommendation_evidence_exposures
+            ADD COLUMN shelf_evidence_indexed INTEGER NOT NULL DEFAULT 0
+                CHECK(shelf_evidence_indexed IN (0, 1));
+
+        CREATE TABLE IF NOT EXISTS scoring_batch_shelf_matches (
+            key_kind TEXT NOT NULL CHECK(key_kind IN ('exact', 'prefix', 'candidate')),
+            match_key TEXT NOT NULL,
+            shelf_provider TEXT NOT NULL DEFAULT 'goodreads' CHECK(length(shelf_provider) > 0),
+            batch_id TEXT NOT NULL REFERENCES scoring_batches(id) ON DELETE CASCADE,
+            candidate_id INTEGER NOT NULL,
+            PRIMARY KEY (key_kind, match_key, shelf_provider, batch_id, candidate_id)
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS idx_scoring_batch_shelf_matches_batch
+            ON scoring_batch_shelf_matches(batch_id);
+        CREATE TRIGGER IF NOT EXISTS scoring_batch_shelf_matches_immutable
+        BEFORE UPDATE ON scoring_batch_shelf_matches
+        BEGIN SELECT RAISE(ABORT,'scoring batch shelf matches are immutable'); END;
+
+        CREATE TABLE IF NOT EXISTS recommendation_run_shelf_matches (
+            key_kind TEXT NOT NULL CHECK(key_kind IN ('exact', 'prefix', 'candidate')),
+            match_key TEXT NOT NULL,
+            shelf_provider TEXT NOT NULL DEFAULT 'goodreads' CHECK(length(shelf_provider) > 0),
+            run_id TEXT NOT NULL REFERENCES recommendation_run_evidence(run_id) ON DELETE CASCADE,
+            PRIMARY KEY (key_kind, match_key, shelf_provider, run_id)
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS idx_recommendation_run_shelf_matches_run
+            ON recommendation_run_shelf_matches(run_id);
+        CREATE TRIGGER IF NOT EXISTS recommendation_run_shelf_matches_immutable
+        BEFORE UPDATE ON recommendation_run_shelf_matches
+        BEGIN SELECT RAISE(ABORT,'recommendation run shelf matches are immutable'); END;
+
+        CREATE TABLE IF NOT EXISTS recommendation_exposure_shelf_matches (
+            key_kind TEXT NOT NULL CHECK(key_kind IN ('exact', 'prefix', 'candidate')),
+            match_key TEXT NOT NULL,
+            shelf_provider TEXT NOT NULL DEFAULT 'goodreads' CHECK(length(shelf_provider) > 0),
+            run_id TEXT NOT NULL,
+            candidate_id INTEGER NOT NULL,
+            PRIMARY KEY (key_kind, match_key, shelf_provider, run_id, candidate_id),
+            FOREIGN KEY (run_id, candidate_id)
+                REFERENCES recommendation_evidence_exposures(run_id, candidate_id)
+                ON DELETE CASCADE
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS idx_recommendation_exposure_shelf_matches_exposure
+            ON recommendation_exposure_shelf_matches(run_id, candidate_id);
+        CREATE TRIGGER IF NOT EXISTS recommendation_exposure_shelf_matches_immutable
+        BEFORE UPDATE ON recommendation_exposure_shelf_matches
+        BEGIN SELECT RAISE(ABORT,'recommendation exposure shelf matches are immutable'); END;
+
+        CREATE INDEX IF NOT EXISTS idx_scoring_batches_shelf_unindexed
+            ON scoring_batches(capture_status, id)
+            WHERE shelf_evidence_indexed = 0;
+        CREATE INDEX IF NOT EXISTS idx_recommendation_run_evidence_shelf_unindexed
+            ON recommendation_run_evidence(capture_status, run_id)
+            WHERE shelf_evidence_indexed = 0;
+        CREATE INDEX IF NOT EXISTS idx_recommendation_evidence_exposures_shelf_unindexed
+            ON recommendation_evidence_exposures(run_id, candidate_id)
+            WHERE shelf_evidence_indexed = 0;
         """,
     ),
 ]
@@ -3041,13 +3111,32 @@ def _rebuild_goodreads_shelf_items_migration(con: sqlite3.Connection) -> None:
     extra_ddl_clause = (
         ",\n            " + ",\n            ".join(extra_ddls) if extra_ddls else ""
     )
+    existing_table_sql_row = con.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='goodreads_shelf_items'"
+    ).fetchone()
+    existing_table_sql = str(existing_table_sql_row[0] or "") if existing_table_sql_row else ""
+    is_multi_tracker_schema = (
+        "'bookwyrm_csv'" in existing_table_sql or "'did-not-finish'" in existing_table_sql
+    )
+    allowed_shelves = (
+        GOODREADS_SHELF_NAMES
+        if is_multi_tracker_schema
+        else ("to-read", "currently-reading")
+    )
+    allowed_sources = (
+        GOODREADS_SHELF_SOURCES
+        if is_multi_tracker_schema
+        else ("goodreads_csv", "goodreads_rss", "storygraph_csv", "legacy")
+    )
+    allowed_shelves_sql = ", ".join(f"'{name}'" for name in allowed_shelves)
+    allowed_sources_sql = ", ".join(f"'{name}'" for name in allowed_sources)
     con.execute("DROP TABLE IF EXISTS goodreads_shelf_items_v2")
     con.execute(
         f"""
         CREATE TABLE goodreads_shelf_items_v2 (
             id INTEGER PRIMARY KEY,
-            shelf TEXT NOT NULL CHECK(shelf IN ('to-read', 'currently-reading')),
-            source TEXT NOT NULL DEFAULT 'goodreads_csv' CHECK(source IN ('goodreads_csv', 'goodreads_rss', 'legacy')),
+            shelf TEXT NOT NULL CHECK(shelf IN ({allowed_shelves_sql})),
+            source TEXT NOT NULL DEFAULT 'goodreads_csv' CHECK(source IN ({allowed_sources_sql})),
             title TEXT NOT NULL,
             author TEXT NOT NULL,
             isbn TEXT,
@@ -3069,7 +3158,7 @@ def _rebuild_goodreads_shelf_items_migration(con: sqlite3.Connection) -> None:
     outer_select_cols = [
         "shelf",
         (
-            "CASE WHEN source IN ('goodreads_csv', 'goodreads_rss', 'legacy') THEN source ELSE 'legacy' END"
+            f"CASE WHEN source IN ({allowed_sources_sql}) THEN source ELSE 'legacy' END"
             if has_source
             else "'legacy'"
         ),
@@ -3661,6 +3750,14 @@ def purge_demo_reads(con: sqlite3.Connection) -> int:
     return deleted or len(orphan_demo_events)
 
 
+def _backfill_shelf_evidence_matches_migration(con: sqlite3.Connection) -> None:
+    """Create shelf-match index tables and backfill existing archive rows via streaming cursors."""
+
+    from .shelf_evidence_index import backfill_shelf_evidence_matches
+
+    backfill_shelf_evidence_matches(con)
+
+
 def _execute_migration_script(con: sqlite3.Connection, script: str) -> None:
     """Execute complete SQL statements on the caller's active transaction."""
 
@@ -3672,6 +3769,9 @@ def _execute_migration_script(con: sqlite3.Connection, script: str) -> None:
         return
     if "-- DYNAMIC_REPAIR_ZERO_READ_RATINGS" in script:
         _repair_zero_read_ratings_migration(con)
+        return
+    if "-- DYNAMIC_BACKFILL_SHELF_EVIDENCE_MATCHES" in script:
+        _backfill_shelf_evidence_matches_migration(con)
         return
     start = 0
     for index, character in enumerate(script):
@@ -4157,7 +4257,10 @@ _LEGACY_PERSONAL_TABLES = (
     "recommendation_outcomes",
     "recommendation_events",
     "recommendation_impressions",
+    "recommendation_exposure_shelf_matches",
+    "recommendation_run_shelf_matches",
     "recommendation_runs",
+    "scoring_batch_shelf_matches",
     "scoring_batch_reads",
     "scoring_batch_candidates",
     "scoring_batch_vectors",

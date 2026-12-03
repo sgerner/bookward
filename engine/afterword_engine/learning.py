@@ -223,9 +223,11 @@ def create_recommendation_run(
     status: str | None = None,
     limit: int | None = None,
     offset: int = 0,
+    surface: str | None = None,
     ranking_metadata: dict[str, Any] | None = None,
     discovery_slate_metadata: dict[str, Any] | None = None,
     decision_evidence: dict[str, Any] | None = None,
+    candidate_match_keys: Mapping[int, Any] | None = None,
 ) -> str:
     """Persist a ranked discovery slate and return its opaque run identifier.
 
@@ -248,6 +250,11 @@ def create_recommendation_run(
         _validate_identifier(exploration_seed, "exploration seed")
     if isinstance(offset, bool) or int(offset) < 0:
         raise ValueError("Recommendation offset must be a non-negative integer")
+    if surface is not None:
+        if not isinstance(surface, str) or not re.fullmatch(
+            r"[A-Za-z][A-Za-z0-9_.:-]{0,31}", surface
+        ):
+            raise ValueError("Invalid recommendation surface")
     if status is not None and (
         not isinstance(status, str) or status.strip() not in DISCOVERY_RUN_STATUSES
     ):
@@ -262,6 +269,8 @@ def create_recommendation_run(
     page_offset = int(offset)
     normalized_status = status.strip() if isinstance(status, str) else ""
     metadata: dict[str, Any] = {"status": "recommended", "offset": page_offset}
+    if surface:
+        metadata["surface"] = surface
     if resolved_profile_id:
         metadata["profile_id"] = resolved_profile_id
     if exploration_seed:
@@ -301,6 +310,11 @@ def create_recommendation_run(
                 "VALUES(?,?,?,?,?,?)",
                 (resolved_run_id, int(item["id"]), rank, float(item.get("score") or 0), propensity, now),
             )
+        shared_match_keys: dict[int, Any] = (
+            dict(candidate_match_keys)
+            if isinstance(candidate_match_keys, Mapping)
+            else {}
+        )
         try:
             con.execute("SAVEPOINT archive_served_exposures")
             precomputed_identities = (
@@ -315,6 +329,7 @@ def create_recommendation_run(
                 presented_at=now,
                 offset=page_offset,
                 identity_hashes=precomputed_identities,
+                candidate_match_keys=shared_match_keys,
             )
             con.execute("RELEASE SAVEPOINT archive_served_exposures")
         except Exception:
@@ -324,7 +339,12 @@ def create_recommendation_run(
         if decision_evidence is not None:
             try:
                 con.execute("SAVEPOINT persist_decision_evidence")
-                persist_run_evidence(con, run_id=resolved_run_id, evidence=decision_evidence)
+                persist_run_evidence(
+                    con,
+                    run_id=resolved_run_id,
+                    evidence=decision_evidence,
+                    candidate_match_keys=shared_match_keys,
+                )
                 con.execute("RELEASE SAVEPOINT persist_decision_evidence")
             except Exception:
                 con.execute("ROLLBACK TO SAVEPOINT persist_decision_evidence")
@@ -362,6 +382,10 @@ def _values_equal(left: Any, right: float | None) -> bool:
 def validate_candidate_run_id(con, candidate_id: int | None, run_id: str | None) -> str | None:
     if run_id is None or (isinstance(run_id, str) and not run_id.strip()):
         return None
+    if isinstance(run_id, str):
+        run_id = run_id.strip()
+        if not run_id:
+            return None
     _validate_identifier(run_id, "recommendation run")
     if candidate_id is None or int(candidate_id) <= 0 or not _candidate_exists(con, int(candidate_id)):
         raise ValueError("Recommendation not found")
@@ -410,16 +434,8 @@ def _fetchone_with_discovery_impression_guard(
 
 def _find_latest_impression(con, candidate_id: int, run_id: str | None = None):
     normalized_run_id = run_id.strip() if isinstance(run_id, str) else run_id
-    if normalized_run_id is not None and normalized_run_id != "":
-        discover_clause = _discover_impression_sql_for(con)
-        return con.execute(
-            "SELECT i.id,i.run_id,i.rank,i.score,i.propensity,i.presented_at,i.visible_at,"
-            "r.metadata AS run_metadata "
-            "FROM recommendation_impressions i "
-            "JOIN recommendation_runs r ON r.id=i.run_id "
-            f"WHERE i.run_id=? AND i.candidate_id=? AND {discover_clause}",
-            (str(normalized_run_id), candidate_id),
-        ).fetchone()
+    if normalized_run_id:
+        return _run_impression(con, str(normalized_run_id), candidate_id)
 
     def _sql(check_evidence: bool) -> str:
         discover_clause = _discover_impression_sql(
@@ -504,8 +520,8 @@ def record_event_in_connection(
     candidate_id = int(candidate_id)
     if candidate_id <= 0 or not _candidate_exists(con, candidate_id):
         raise ValueError("Recommendation not found")
-    if isinstance(run_id, str) and not run_id.strip():
-        run_id = None
+    if isinstance(run_id, str):
+        run_id = run_id.strip() or None
     if run_id is not None:
         _validate_identifier(run_id, "recommendation run")
         if _run_impression(con, run_id, candidate_id) is None:
@@ -676,23 +692,15 @@ def record_event_in_connection(
             occurred_at=timestamp,
         )
     elif active_import is not None and outcome_status in {"created", "updated"}:
-        rev_row = con.execute(
-            "SELECT MAX(revision) revision FROM recommendation_evidence_events WHERE event_key=?",
-            (event_key,),
-        ).fetchone()
-        archived_revision = (
-            int(rev_row["revision"])
-            if rev_row and rev_row["revision"] is not None
-            else archive_recommendation_event(
-                con,
-                event_key=event_key,
-                run_id=effective_run_id,
-                candidate_id=candidate_id,
-                event_type=event_type,
-                value=value,
-                source=source,
-                occurred_at=timestamp,
-            )
+        archived_revision = archive_recommendation_event(
+            con,
+            event_key=event_key,
+            run_id=effective_run_id,
+            candidate_id=candidate_id,
+            event_type=event_type,
+            value=value,
+            source=source,
+            occurred_at=timestamp,
         )
     if (
         archived_revision is not None
