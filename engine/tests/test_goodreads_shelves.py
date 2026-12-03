@@ -3649,3 +3649,183 @@ def test_importing_each_new_tracker_format_preserves_goodreads_and_storygraph_sh
     }
     with connect() as con:
         assert _snapshot_by_source(con) == expected_shelves_by_source
+
+
+def test_mark_recommendation_read_deletes_matching_shelves_across_all_sources_and_preserves_attribution(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from afterword_engine.database import connect, row, transaction
+    from afterword_engine.main import tracked_recommendations
+
+    db_path = tmp_path / "mark_read_shelves.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=False)
+
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO sources(id, name, url, kind, weight, enabled) "
+            "VALUES(999, 'Test Catalog', 'https://example.com/feed.xml', 'rss', 1.0, 1)"
+        )
+        con.execute(
+            "INSERT INTO reads(title, author, rating, source) "
+            "VALUES('Dune', 'Frank Herbert', 5, 'goodreads_csv')"
+        )
+        con.execute(
+            "INSERT INTO candidates(id, source_id, title, author, isbn13, status, score, explanation, normalized_key) "
+            "VALUES(301, 999, 'Piranesi', 'Susanna Clarke', '9781635575637', 'new', 0.0, '[]', ?)",
+            (normalize_key("Piranesi", "Susanna Clarke"),),
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted', isbn13='9781635575637', metadata_confidence=1.0 "
+            "WHERE candidate_id=301"
+        )
+        con.execute(
+            "INSERT INTO candidates(id, source_id, title, author, status, score, explanation, normalized_key) "
+            "VALUES(302, 999, 'The Dark Tower: The Gunslinger', 'Stephen King', 'recommended', 85.0, '[]', ?)",
+            (normalize_key("The Dark Tower: The Gunslinger", "Stephen King"),),
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted', metadata_confidence=1.0 "
+            "WHERE candidate_id=302"
+        )
+        # Seed matching shelf rows across all tracker families (#427/#470) and shelf states (#411)
+        con.executemany(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author, additional_authors, isbn) "
+            "VALUES(?, ?, ?, ?, ?, ?)",
+            [
+                ("to-read", "goodreads_csv", "Piranesi", "Susanna Clarke", "", "9781635575637"),
+                ("to-read", "goodreads_rss", "Piranesi: A Novel", "Susanna Clarke", "", "9781635575637"),
+                ("did-not-finish", "storygraph_csv", "Piranesi (Unabridged)", "Susanna Clarke", "Foreword Author", None),
+                ("to-read", "bookwyrm_csv", "Piranesi", "Susanna Clarke", "", None),
+                ("to-read", "calibre_csv", "Piranesi", "Susanna Clarke", "", "9781635575637"),
+                ("to-read", "openlibrary_csv", "Piranesi", "Susanna Clarke", "", None),
+                ("to-read", "openreads_csv", "Piranesi", "Susanna Clarke", "", None),
+                ("to-read", "librarything_tsv", "Piranesi", "Susanna Clarke", "", None),
+                ("currently-reading", "legacy", "Piranesi", "Susanna Clarke", "", None),
+                ("to-read", "goodreads_csv", "The Dark Tower: The Drawing of the Three", "Stephen King", "", None),
+                ("to-read", "storygraph_csv", "Unrelated Shelf Book", "Other Author", "", None),
+            ],
+        )
+
+    # Temporarily clear suppressed shelves so 301 is served and gets an impression, then re-seed
+    with transaction() as con:
+        con.execute(
+            "DELETE FROM goodreads_shelf_items WHERE source IN ('legacy', 'storygraph_csv') AND title LIKE 'Piranesi%'"
+        )
+    asyncio.run(score_all("local", "hashing-768"))
+    recs, run_id = tracked_recommendations(limit=5)
+    assert any(int(r["id"]) == 301 for r in recs) and run_id
+    with transaction() as con:
+        con.execute(
+            "UPDATE recommendation_impressions SET presented_at='2026-01-01T00:00:00+00:00' WHERE candidate_id=301"
+        )
+        con.executemany(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author, additional_authors, isbn) "
+            "VALUES(?, ?, ?, ?, ?, ?)",
+            [
+                ("currently-reading", "legacy", "Piranesi", "Susanna Clarke", "", None),
+                ("did-not-finish", "storygraph_csv", "Piranesi (Unabridged)", "Susanna Clarke", "Foreword Author", None),
+            ],
+        )
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        resp = client.post("/api/recommendations/301/read", json={"rating": 4.5})
+        assert resp.status_code == 200
+        read_id = int(resp.json()["read_id"])
+        sequel_resp = client.post("/api/recommendations/302/read", json={"rating": 4})
+        assert sequel_resp.status_code == 200
+
+    with connect() as con:
+        remaining = [
+            tuple(item)
+            for item in con.execute(
+                "SELECT source, shelf, title FROM goodreads_shelf_items ORDER BY source, title"
+            ).fetchall()
+        ]
+    assert remaining == [
+        ("goodreads_csv", "to-read", "The Dark Tower: The Drawing of the Three"),
+        ("storygraph_csv", "to-read", "Unrelated Shelf Book"),
+    ]
+    outcome = row("SELECT * FROM recommendation_outcomes WHERE read_id=?", (read_id,))
+    assert outcome is not None
+    assert outcome["label_kind"] == "rating_positive"
+
+
+def test_csv_import_endpoint_returns_synced_shelf_counts_without_changing_import_csv_default(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from afterword_engine.ingestion import import_csv
+
+    db_path = tmp_path / "csv_shelf_counts.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=False)
+
+    shelf_only_gr = (
+        "Title,Author,My Rating,Date Read,Exclusive Shelf\n"
+        "Book A,Author A,0,,to-read\n"
+        "Book B,Author B,0,,to-read\n"
+        "Book C,Author C,0,,currently-reading\n"
+    ).encode("utf-8")
+
+    # Default direct call signature stays unchanged for backward compatibility
+    assert import_csv(shelf_only_gr) == {"imported": 0, "source": "goodreads_csv"}
+    assert import_csv(shelf_only_gr, include_shelves=True) == {
+        "imported": 0,
+        "source": "goodreads_csv",
+        "shelves": {"to-read": 2, "currently-reading": 1},
+    }
+
+    # Intra-CSV shelf-to-read promotion returns post-promotion shelf counts from the import transaction,
+    # and a subsequent header-minimal read-only CSV without shelf rows reports 0 synced shelves.
+    promoted_gr = (
+        "Title,Author,My Rating,Date Read,Exclusive Shelf\n"
+        "Book A,Author A,0,,to-read\n"
+        "Book A,Author A,5,2026/02/10,read\n"
+        "Book B,Author B,0,,to-read\n"
+    ).encode("utf-8")
+    assert import_csv(promoted_gr, include_shelves=True) == {
+        "imported": 1,
+        "source": "goodreads_csv",
+        "shelves": {"to-read": 1, "currently-reading": 0},
+    }
+    minimal_read_gr = (
+        "Title,Author,My Rating,Date Read\n"
+        "Book D,Author D,4,2026/02/11\n"
+    ).encode("utf-8")
+    assert import_csv(minimal_read_gr, include_shelves=True) == {
+        "imported": 1,
+        "source": "goodreads_csv",
+        "shelves": {"to-read": 0, "currently-reading": 0},
+    }
+
+    shelf_only_sg = (
+        "Title,Authors,Read Status,Star Rating,Last Date Read\n"
+        "Story A,Writer A,to-read,,\n"
+    ).encode("utf-8")
+    with TestClient(app, headers=authenticated_headers()) as client:
+        res = client.post(
+            "/api/import/csv",
+            files={"file": ("storygraph.csv", shelf_only_sg, "text/csv")},
+        )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["imported"] == 0
+    assert body["source"] == "storygraph_csv"
+    assert body["shelves"] == {"to-read": 1, "currently-reading": 0}
+    assert body["job_id"]
+
+    shelf_only_bw = (
+        "remote_id,title,author_text,shelf_name\n"
+        "https://bw.example/1,BookWyrm Queue,Writer BW,To Read\n"
+    ).encode("utf-8")
+    with TestClient(app, headers=authenticated_headers()) as client:
+        bw_res = client.post(
+            "/api/import/csv",
+            files={"file": ("bookwyrm.csv", shelf_only_bw, "text/csv")},
+        )
+    assert bw_res.status_code == 200
+    bw_body = bw_res.json()
+    assert bw_body["imported"] == 0
+    assert bw_body["source"] == "bookwyrm_csv"
+    assert bw_body["shelves"] == {"to-read": 1, "currently-reading": 0}
+    assert bw_body["job_id"]

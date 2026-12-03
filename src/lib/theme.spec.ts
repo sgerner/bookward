@@ -252,9 +252,34 @@ describe('theme preferences', () => {
 			from: stylesheetPath,
 			onDependency: () => undefined,
 		});
-		const compiled = compiler.build([]);
+		const compiled = compiler.build([
+			'preset-tonal-warning',
+			'text-secondary-800-200',
+			'hover:text-secondary-800-200',
+			'hover:text-tertiary-800-200',
+			'text-warning-700-300',
+		]);
 		expect(compiled).toContain(`[data-theme="${DEFAULT_THEME}"]`);
+		expect(compiled).toContain('--bookward-tonal-fg');
+		expect(compiled).toContain('.text-secondary-800-200');
+		expect(compiled).toContain('hover\\:text-secondary-800-200');
+		expect(compiled).toContain('hover\\:text-tertiary-800-200');
+		expect(compiled).toContain('.text-warning-700-300');
 		expect(compiled).not.toContain('[data-scope=');
+
+		const mainPage = readFileSync(join(process.cwd(), 'src/routes/+page.svelte'), 'utf8');
+		const sourcesView = readFileSync(
+			join(process.cwd(), 'src/lib/components/reader/SourcesView.svelte'),
+			'utf8',
+		);
+		expect(mainPage).not.toMatch(
+			/text-(?:primary|secondary|tertiary|success|warning|error|surface)-500-300/,
+		);
+		expect(sourcesView).not.toMatch(
+			/text-(?:primary|secondary|tertiary|success|warning|error|surface)-500-300/,
+		);
+		expect(sourcesView).toContain('hover:text-secondary-800-200');
+		expect(sourcesView).toContain('hover:text-tertiary-800-200');
 	});
 
 	it('calibrates every Skeleton palette and :root fallback to WCAG 2.2 G18 4.5:1 across solid and translucent mixes (5%-30%)', () => {
@@ -285,6 +310,27 @@ describe('theme preferences', () => {
 					surfaceLightness[i],
 					`${palette.id} surface-${THEME_SHADES[i]} > surface-${THEME_SHADES[i + 1]}`,
 				).toBeGreaterThan(surfaceLightness[i + 1]);
+			}
+
+			// Every role's calibrated non-500 scale (50..400, 600..950) must be strictly monotonic
+			// from 50 (lightest) to 950 (darkest), with single shades emitted once in the base rule
+			// and inherited in `.dark` while paired light-dark tokens flip in `.dark`.
+			const nonMidShades = ['50', '100', '200', '300', '400', '600', '700', '800', '900', '950'] as const;
+			for (const role of THEME_COLOR_ROLES) {
+				const roleLightness = nonMidShades.map((shade) => {
+					const token = calibrated.light[`--color-${role}-${shade}`];
+					expect(token, `${palette.id} --color-${role}-${shade}`).toBeDefined();
+					if (role !== 'surface') {
+						expect(calibrated.dark[`--color-${role}-${shade}`]).toBeUndefined();
+					}
+					return parseCssColor(token).L;
+				});
+				for (let i = 0; i < roleLightness.length - 1; i += 1) {
+					expect(
+						roleLightness[i],
+						`${palette.id} ${role}-${nonMidShades[i]} > ${role}-${nonMidShades[i + 1]}`,
+					).toBeGreaterThan(roleLightness[i + 1]);
+				}
 			}
 
 			for (const mode of ['light', 'dark'] as const) {
@@ -329,7 +375,7 @@ describe('theme preferences', () => {
 					`${palette.id}/${mode} --color-surface-contrast-950-50 on surface-950-50`,
 				).toBeGreaterThanOrEqual(4.5);
 
-				// Solid surfaces + 5%-8% envelope + real translucent card/modal/callout/login mixes (10%-30%):
+				// Solid surfaces + 5%-8% envelope + real translucent card/modal/callout/login/shell mixes (10%-30%):
 				const backgroundMixes: Array<[string, ReturnType<typeof parseCssColor>]> = [
 					['surface-50-950', surfaceBg],
 					['root-bg', rootBg],
@@ -385,21 +431,36 @@ describe('theme preferences', () => {
 					}
 				}
 
-				// Underlying 600 (light) and 400 (dark) tokens inlined by Tailwind v4 utilities,
-				// paired 600-400 tokens, tonal presets (+ 10-15% overlays), filled-500 presets, and switches.
+				// Underlying single-shade (600..900 in light; 400..100 in dark) and paired
+				// (600-400, 700-300, 800-200, 900-100) tokens across all 7 roles, tonal presets (+ 8%-15% overlays),
+				// filled-500 presets, and switches.
+				const modeSingleShades =
+					mode === 'light'
+						? (['600', '700', '800', '900'] as const)
+						: (['400', '300', '200', '100'] as const);
+				const pairedScaleSuffixes = ['600-400', '700-300', '800-200', '900-100'] as const;
+
 				for (const role of THEME_COLOR_ROLES) {
-					const shadeProp = `--color-${role}-${mode === 'light' ? '600' : '400'}`;
-					const shadeFg = parseCssColor(active[shadeProp]);
-					const paired600400 = parseCssColor(active[`--color-${role}-600-400`]);
-					for (const [mixLabel, bg] of backgroundMixes) {
-						expect(
-							contrastRatio(shadeFg, bg),
-							`${palette.id}/${mode} ${shadeProp} on ${mixLabel}`,
-						).toBeGreaterThanOrEqual(4.5);
-						expect(
-							contrastRatio(paired600400, bg),
-							`${palette.id}/${mode} --color-${role}-600-400 on ${mixLabel}`,
-						).toBeGreaterThanOrEqual(4.5);
+					for (const shade of modeSingleShades) {
+						const shadeProp = `--color-${role}-${shade}`;
+						const shadeFg = parseCssColor(active[shadeProp]);
+						for (const [mixLabel, bg] of backgroundMixes) {
+							expect(
+								contrastRatio(shadeFg, bg),
+								`${palette.id}/${mode} ${shadeProp} on ${mixLabel}`,
+							).toBeGreaterThanOrEqual(4.5);
+						}
+					}
+
+					for (const pairSuffix of pairedScaleSuffixes) {
+						const pairProp = `--color-${role}-${pairSuffix}`;
+						const pairFg = parseCssColor(active[pairProp]);
+						for (const [mixLabel, bg] of backgroundMixes) {
+							expect(
+								contrastRatio(pairFg, bg),
+								`${palette.id}/${mode} ${pairProp} on ${mixLabel}`,
+							).toBeGreaterThanOrEqual(4.5);
+						}
 					}
 
 					const tonalBg = parseCssColor(active[`--color-${role}-50-950`]);
@@ -408,6 +469,9 @@ describe('theme preferences', () => {
 						['solid tonal', tonalBg],
 						['tonal + 5% primary-500', mixSrgbAlpha(tonalBg, primary500, 0.05)],
 						['tonal + 5% surface-950-50', mixSrgbAlpha(tonalBg, oppositeSurfaceBg, 0.05)],
+						['tonal + 8% primary-500', mixSrgbAlpha(tonalBg, primary500, 0.08)],
+						['tonal + 8% secondary-500', mixSrgbAlpha(tonalBg, secondary500, 0.08)],
+						['tonal + 8% tertiary-500', mixSrgbAlpha(tonalBg, tertiary500, 0.08)],
 						['tonal + 15% primary-500', mixSrgbAlpha(tonalBg, primary500, 0.15)],
 						['tonal + 15% secondary-500', mixSrgbAlpha(tonalBg, secondary500, 0.15)],
 						['tonal + 10% surface-950-50', mixSrgbAlpha(tonalBg, oppositeSurfaceBg, 0.1)],
@@ -433,15 +497,61 @@ describe('theme preferences', () => {
 						).toBeGreaterThanOrEqual(3);
 					}
 				}
+
+				// Colored role text utilities inside Past Decisions `.preset-tonal-{warning,error,success}` cards
+				// (both solid and with 8% card overlays) maintain >= 4.5:1 normal-text contrast:
+				for (const cardRole of ['warning', 'error', 'success'] as const) {
+					const cardTonalBg = parseCssColor(active[`--color-${cardRole}-50-950`]);
+					const cardMixes: Array<[string, ReturnType<typeof parseCssColor>]> = [
+						[`preset-tonal-${cardRole}`, cardTonalBg],
+						[`preset-tonal-${cardRole} + 8% primary-500`, mixSrgbAlpha(cardTonalBg, primary500, 0.08)],
+						[
+							`preset-tonal-${cardRole} + 8% secondary-500`,
+							mixSrgbAlpha(cardTonalBg, secondary500, 0.08),
+						],
+						[
+							`preset-tonal-${cardRole} + 8% tertiary-500`,
+							mixSrgbAlpha(cardTonalBg, tertiary500, 0.08),
+						],
+					];
+					for (const fgToken of [
+						'--color-primary-600-400',
+						'--color-secondary-700-300',
+						'--color-secondary-900-100',
+						'--color-surface-700-300',
+						'--color-surface-800-200',
+					] as const) {
+						const fg = parseCssColor(active[fgToken]);
+						for (const [cardLabel, bg] of cardMixes) {
+							expect(
+								contrastRatio(fg, bg),
+								`${palette.id}/${mode} ${fgToken} on ${cardLabel}`,
+							).toBeGreaterThanOrEqual(4.5);
+						}
+					}
+				}
 			}
 		}
 	});
 
-	it('serves build-time calibrated and selector-elevated CSS through loadThemeCss in SSR without DOM globals', async () => {
+	it('serves build-time calibrated and selector-elevated CSS through loadThemeCss in SSR with full client/SSR parity across all themes', async () => {
 		vi.unstubAllGlobals();
 		expect(typeof document).toBe('undefined');
 		expect(await loadThemeCss(DEFAULT_THEME)).toBeNull();
 		expect(await loadThemeCss('not-a-theme' as never)).toBeNull();
+
+		const plugin = calibratedSkeletonThemes();
+		const resolveHook =
+			typeof plugin.resolveId === 'function' ? plugin.resolveId : plugin.resolveId?.handler;
+		const loadHook = typeof plugin.load === 'function' ? plugin.load : plugin.load?.handler;
+		const clientCtx = {
+			environment: { config: { consumer: 'client' } },
+			addWatchFile: vi.fn(),
+		};
+		const serverCtx = {
+			environment: { config: { consumer: 'server' } },
+			addWatchFile: vi.fn(),
+		};
 
 		for (const theme of THEMES) {
 			if (theme.id === DEFAULT_THEME) continue;
@@ -451,6 +561,26 @@ describe('theme preferences', () => {
 			expect(ssrCss).toContain(`:root[data-theme="${theme.id}"] {`);
 			expect(ssrCss).toContain(`:root[data-theme="${theme.id}"].dark {`);
 
+			const clientVirtualId = resolveHook!.call(
+				clientCtx as never,
+				`@skeletonlabs/skeleton/themes/${theme.id}`,
+				'/app/src/lib/theme.ts',
+				{ attributes: {}, isEntry: false, ssr: false },
+			);
+			const ssrVirtualId = resolveHook!.call(
+				serverCtx as never,
+				`@skeletonlabs/skeleton/themes/${theme.id}`,
+				'/app/src/lib/theme.ts',
+				{ attributes: {}, isEntry: false, ssr: true },
+			);
+			const clientLoadedCss = String(loadHook!.call(clientCtx as never, String(clientVirtualId)));
+			const ssrLoadedJs = String(loadHook!.call(serverCtx as never, String(ssrVirtualId)));
+			const ssrExportedCss = JSON.parse(
+				ssrLoadedJs.replace(/^export default /, '').replace(/;$/, ''),
+			) as string;
+			expect(ssrExportedCss, `Vite client/SSR CSS parity for ${theme.id}`).toBe(clientLoadedCss);
+			expect(ssrCss, `loadThemeCss matches Vite virtual CSS for ${theme.id}`).toBe(clientLoadedCss);
+
 			const rawCss = readFileSync(
 				join(process.cwd(), `node_modules/@skeletonlabs/skeleton/src/themes/${theme.id}.css`),
 				'utf8',
@@ -458,11 +588,7 @@ describe('theme preferences', () => {
 			for (const mode of ['light', 'dark'] as const) {
 				const emittedVars = parseEmittedThemeStylesheetVars(ssrCss!, mode);
 				const expectedVars = resolveCalibratedThemeStylesheetVars(rawCss, mode);
-				expect(emittedVars['--color-root-bg-light']).toBe(expectedVars['--color-root-bg-light']);
-				expect(emittedVars['--color-root-bg-dark']).toBe(expectedVars['--color-root-bg-dark']);
-				expect(emittedVars['--color-surface-50-950']).toBe(expectedVars['--color-surface-50-950']);
-				expect(emittedVars['--color-primary-500']).toBe(expectedVars['--color-primary-500']);
-				expect(emittedVars['--color-primary-600-400']).toBe(expectedVars['--color-primary-600-400']);
+				expect(emittedVars, `${theme.id}/${mode} SSR emitted token parity`).toEqual(expectedVars);
 			}
 		}
 	});

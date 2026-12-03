@@ -178,25 +178,75 @@ def validate_digest_config(config: dict, *, previous: dict | None = None) -> Non
     ):
         raise ValueError("Digest app URL must use HTTP or HTTPS")
     webhook = str(config.get("discord_webhook_url") or "").strip()
-    if "discord" in channels_to_validate and not webhook:
-        raise ValueError("Discord webhook URL is required when Discord is enabled")
-    if webhook:
+    if "discord" in channels_to_validate:
+        validate_digest_channel_credentials(config, "discord")
+    elif webhook:
         # Validate any non-empty webhook regardless of enabled or previous state
         # so manual test/run actions cannot reach an unverified host.
         validate_discord_webhook_url(webhook)
     if config.get("smtp_security") not in SMTP_SECURITY:
         raise ValueError("SMTP security must be none, starttls, or ssl")
+    if "email" in channels_to_validate:
+        validate_digest_channel_credentials(config, "email")
+    else:
+        for label in ("email_to", "email_from"):
+            raw_email = str(config.get(label) or "").strip()
+            if raw_email and not _valid_email(raw_email):
+                raise ValueError(f"Valid {label.replace('_', ' ')} is required when email is enabled")
+        raw_smtp_host = str(config.get("smtp_host") or "").strip()
+        if raw_smtp_host:
+            validate_smtp_host(raw_smtp_host)
+
+
+def validate_digest_channel_credentials(config: dict, channel: str) -> None:
+    """Validate that saved credentials for a single channel are complete and safe."""
+
+    normalized = str(channel or "").strip().lower()
+    if normalized not in CHANNELS:
+        raise ValueError("Unsupported digest channel")
+    if normalized == "discord":
+        webhook = str(config.get("discord_webhook_url") or "").strip()
+        if not webhook:
+            raise ValueError("Discord webhook URL is required when Discord is enabled")
+        validate_discord_webhook_url(webhook)
+        return
+    if config.get("smtp_security") not in SMTP_SECURITY:
+        raise ValueError("SMTP security must be none, starttls, or ssl")
+    try:
+        port = int(config.get("smtp_port", 587))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("SMTP port must be between 1 and 65535") from exc
+    if port < 1 or port > 65535:
+        raise ValueError("SMTP port must be between 1 and 65535")
     for label in ("email_to", "email_from"):
         raw_email = str(config.get(label) or "").strip()
-        if raw_email and not _valid_email(raw_email):
-            raise ValueError(f"Valid {label.replace('_', ' ')} is required when email is enabled")
-        if "email" in channels_to_validate and not raw_email:
+        if not raw_email or not _valid_email(raw_email):
             raise ValueError(f"Valid {label.replace('_', ' ')} is required when email is enabled")
     raw_smtp_host = str(config.get("smtp_host") or "").strip()
-    if raw_smtp_host:
-        validate_smtp_host(raw_smtp_host)
-    elif "email" in channels_to_validate:
+    if not raw_smtp_host:
         raise ValueError("SMTP host is required when email is enabled")
+    validate_smtp_host(raw_smtp_host)
+
+
+def has_digest_channel_credentials(config: dict, channel: str) -> bool:
+    normalized = str(channel or "").strip().lower()
+    if normalized == "discord":
+        return bool(str(config.get("discord_webhook_url") or "").strip())
+    if normalized == "email":
+        if config.get("smtp_security") not in SMTP_SECURITY:
+            return False
+        try:
+            port = int(config.get("smtp_port", 587))
+        except (TypeError, ValueError):
+            return False
+        if port < 1 or port > 65535:
+            return False
+        return (
+            _valid_email(str(config.get("email_to") or "").strip())
+            and _valid_email(str(config.get("email_from") or "").strip())
+            and bool(str(config.get("smtp_host") or "").strip())
+        )
+    return False
 
 
 def validate_discord_webhook_url(webhook: str) -> str:
@@ -628,19 +678,54 @@ async def send_digest(
     channels = [channel for channel in channels if channel in CHANNELS]
     key = f"test-{uuid.uuid4().hex[:12]}" if test_channel else period_key(timezone_name=config["timezone"])
     test = bool(test_channel)
+    if test:
+        if not channels:
+            return {"status": "skipped", "reason": "no_channels", "period": key, "items": 0, "deliveries": []}
+        body = _lines([], config, key, True)
+        subject = "Bookward weekly digest test"
+
+        async def deliver_test(channel: str) -> dict:
+            try:
+                if channel == "discord":
+                    payload = _discord_payload([], config, key, True)
+                    await _send_discord(config, payload)
+                else:
+                    await _send_email(config, subject, body)
+                return {"channel": channel, "status": "sent"}
+            except RestoreEpochError:
+                raise
+            except Exception as exc:
+                return {
+                    "channel": channel,
+                    "status": "failed",
+                    "error": safe_error_message(exc),
+                }
+
+        test_deliveries = list(
+            await asyncio.gather(*(deliver_test(channel) for channel in channels))
+        )
+        all_sent = bool(test_deliveries) and all(
+            item["status"] == "sent" for item in test_deliveries
+        )
+        return {
+            "status": "sent" if all_sent else "failed",
+            "period": key,
+            "items": 0,
+            "deliveries": test_deliveries,
+        }
     configured_channels = list(channels)
-    items = [] if test else _candidate_rows(config)
+    items = _candidate_rows(config)
     existing_deliveries = {
         item["channel"]: item
         for item in rows(
             "SELECT channel,status,candidate_ids,attempts FROM notification_deliveries WHERE period_key=?",
             (key,),
         )
-    } if not test else {}
+    }
     # If one channel succeeded and another failed, retry only the missing
     # channel with the same candidate set. This prevents duplicate Discord or
     # email notifications while the failed channel is being recovered.
-    if not test and existing_deliveries:
+    if existing_deliveries:
         for delivery in existing_deliveries.values():
             if delivery["candidate_ids"]:
                 try:
@@ -663,21 +748,21 @@ async def send_digest(
                         except (TypeError, json.JSONDecodeError):
                             item["explanation"] = []
                     break
-    if not test:
-        channels = [
-            channel
-            for channel in channels
-            if existing_deliveries.get(channel, {}).get("status") != "sent"
-            and (
-                not automatic
-                or int(existing_deliveries.get(channel, {}).get("attempts") or 0)
-                < MAX_DELIVERY_ATTEMPTS
-            )
-        ]
-    if not test and not items:
+    channels = [
+        channel
+        for channel in channels
+        if existing_deliveries.get(channel, {}).get("status") != "sent"
+        and (
+            not automatic
+            or int(existing_deliveries.get(channel, {}).get("attempts") or 0)
+            < MAX_DELIVERY_ATTEMPTS
+        )
+    ]
+    if not items:
         # The scheduler records the period even when the threshold produced no
-        # matches, preventing a tight loop until the next week.
-        if not test:
+        # matches, preventing a tight loop until the next week. Manual runs keep
+        # the weekly schedule armed for books that arrive later in the week.
+        if automatic:
             upsert_setting("digest_last_period", key)
         return {"status": "skipped", "reason": "no_new_recommendations", "period": key, "items": 0, "deliveries": []}
     if not channels:
@@ -803,10 +888,28 @@ def safe_digest_settings(values: dict | None = None, connection=None) -> dict:
     config = digest_config(values)
     query = (
         "SELECT id,period_key,channel,status,error,created_at,updated_at,sent_at "
-        "FROM notification_deliveries ORDER BY created_at DESC LIMIT 1"
+        "FROM notification_deliveries WHERE period_key NOT LIKE 'test-%' "
+        "ORDER BY created_at DESC, rowid DESC LIMIT 1"
     )
-    latest_row = connection.execute(query).fetchone() if connection is not None else row(query)
-    latest = dict(latest_row) if latest_row else None
+    channel_query = (
+        "SELECT id,period_key,channel,status,error,created_at,updated_at,sent_at "
+        "FROM notification_deliveries WHERE channel=? AND period_key NOT LIKE 'test-%' "
+        "ORDER BY created_at DESC, rowid DESC LIMIT 1"
+    )
+    if connection is not None:
+        latest_row = connection.execute(query).fetchone()
+        latest = dict(latest_row) if latest_row else None
+        channel_deliveries = {}
+        for channel_name in ("discord", "email"):
+            channel_row = connection.execute(channel_query, (channel_name,)).fetchone()
+            channel_deliveries[channel_name] = dict(channel_row) if channel_row else None
+    else:
+        latest_row = row(query)
+        latest = dict(latest_row) if latest_row else None
+        channel_deliveries = {}
+        for channel_name in ("discord", "email"):
+            channel_row = row(channel_query, (channel_name,))
+            channel_deliveries[channel_name] = dict(channel_row) if channel_row else None
     return {
         "enabled": config["enabled"],
         "channels": config["channels"],
@@ -827,4 +930,5 @@ def safe_digest_settings(values: dict | None = None, connection=None) -> dict:
         "smtp_password_set": bool(config["smtp_password"]),
         "last_period": config["last_period"],
         "last_delivery": latest,
+        "channel_deliveries": channel_deliveries,
     }

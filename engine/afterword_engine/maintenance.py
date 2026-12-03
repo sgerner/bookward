@@ -582,15 +582,21 @@ def prune_operational_tables(
                     FROM notification_deliveries d
                     WHERE d.status IN ('sent', 'failed')
                       AND d.period_key != ?
-                      AND datetime(COALESCE(d.sent_at, d.updated_at, d.created_at)) < datetime(?)
-                      AND d.id NOT IN (
-                          SELECT kept.id
-                          FROM notification_deliveries kept
-                          WHERE kept.channel = d.channel
-                            AND kept.status IN ('sent', 'failed')
-                          ORDER BY datetime(COALESCE(kept.sent_at, kept.updated_at, kept.created_at)) DESC,
-                                   kept.rowid DESC
-                          LIMIT ?
+                      AND (
+                          d.period_key LIKE 'test-%'
+                          OR (
+                              datetime(COALESCE(d.sent_at, d.updated_at, d.created_at)) < datetime(?)
+                              AND d.id NOT IN (
+                                  SELECT kept.id
+                                  FROM notification_deliveries kept
+                                  WHERE kept.channel = d.channel
+                                    AND kept.status IN ('sent', 'failed')
+                                    AND kept.period_key NOT LIKE 'test-%'
+                                  ORDER BY datetime(COALESCE(kept.sent_at, kept.updated_at, kept.created_at)) DESC,
+                                           kept.rowid DESC
+                                  LIMIT ?
+                              )
+                          )
                       )
                     LIMIT ?
                 )

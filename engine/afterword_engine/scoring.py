@@ -31,7 +31,8 @@ from .jobs import (
     run_fenced_write_stage,
     verify_active_job_claim,
 )
-from .ranking import rank_candidates
+from .ranking import rank_candidates, rank_candidates_with_profile
+from .read_profile import prepare_read_profile
 from .identity import (
     AsymmetricIdentityLookup,
     ReadIdentityIndex,
@@ -566,7 +567,12 @@ async def score_all(
     currently_reading_lookup = AsymmetricIdentityLookup.from_rows(currently_reading_rows)
     to_read_lookup = AsymmetricIdentityLookup.from_rows(to_read_rows)
 
-    ranked = rank_candidates(reads, read_vectors, candidates, candidate_vectors)
+    read_profile = prepare_read_profile(reads, read_vectors)
+    ranked = rank_candidates_with_profile(
+        read_profile,
+        candidates,
+        candidate_vectors,
+    )
     candidate_inputs_by_id = {int(item["id"]): item for item in candidates}
     batch_id = uuid.uuid4().hex
     captured_at = datetime.now(UTC).isoformat()

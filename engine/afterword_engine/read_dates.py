@@ -1,10 +1,14 @@
 """Date parsing and sync-window cutoffs shared by reading-history signals."""
 
+import re
 from datetime import UTC, date, datetime, timedelta
 from email.utils import parsedate_to_datetime
 
 GOODREADS_RSS_SYNC_HOUR_UTC = 2
 GOODREADS_RSS_SYNC_WINDOW = timedelta(hours=6)
+
+_YEAR_ONLY_RE = re.compile(r"^(\d{4})$")
+_YEAR_MONTH_RE = re.compile(r"^(\d{4})[-/](0[1-9]|1[0-2])$")
 
 
 def read_day(value: object) -> date | None:
@@ -15,6 +19,17 @@ def read_day(value: object) -> date | None:
         return value
     elif isinstance(value, str):
         value = value.strip()
+        if not value:
+            return None
+        year_match = _YEAR_ONLY_RE.fullmatch(value)
+        if year_match:
+            year = int(year_match.group(1))
+            return date(year, 1, 1) if 1000 <= year <= 9999 else None
+        month_match = _YEAR_MONTH_RE.fullmatch(value)
+        if month_match:
+            year = int(month_match.group(1))
+            month = int(month_match.group(2))
+            return date(year, month, 1) if 1000 <= year <= 9999 else None
         try:
             parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
         except ValueError:
