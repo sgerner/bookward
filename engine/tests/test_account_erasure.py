@@ -816,6 +816,7 @@ def test_two_admins_deleting_each_other_concurrently_retains_active_admin_and_bl
     owner_cred = _fake_cred("owner")
     admin2_cred = _fake_cred("admin2-01")
     admin2 = profiles.create_account("admin2", admin2_cred, "Admin Two", role="admin")
+    profiles.update_password(admin2["id"], admin2_cred)
     _populate_profile_activity(admin2["profile_id"])
 
     owner_session, _ = profiles.create_session(identity_store["id"])
@@ -890,6 +891,7 @@ def test_erasing_legacy_wipes_personal_rows_and_snapshots_while_preserving_share
     co_admin = profiles.create_account(
         "second-admin", _fake_cred("second-1"), "Second Admin", role="admin"
     )
+    profiles.update_password(co_admin["id"], _fake_cred("second-1"))
     _populate_profile_activity(co_admin["profile_id"])
     pre_snap = backups.create_auth_backup(prune=True)
 
@@ -1951,6 +1953,7 @@ def test_reset_profile_history_queues_score_and_immediately_promotes_accepted_ca
 
     reader_pass = _fake_cred("rescore-001")
     reader = profiles.create_account("rescorer", reader_pass, "Rescorer")
+    profiles.update_password(reader["id"], reader_pass)
     seeded = _populate_profile_activity(reader["profile_id"])
     session_token, _ = profiles.create_session(reader["id"])
 
