@@ -1547,7 +1547,7 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
           // Both undoBanner and transientNotice are active inside [data-sticky-toast-stack]
           expect(
             await cdp.eval<number>(
-              "document.querySelectorAll('[data-sticky-toast-stack] > :not([inert])').length",
+              "document.querySelectorAll('[data-sticky-toast-stack] [role=\"group\"]:not([inert])').length",
             ),
           ).toBe(2);
 
@@ -1567,7 +1567,7 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
           ).toBe("false");
           expect(
             await cdp.eval<number>(
-              "document.querySelectorAll('[data-sticky-toast-stack] > :not([inert])').length",
+              "document.querySelectorAll('[data-sticky-toast-stack] [role=\"group\"]:not([inert])').length",
             ),
           ).toBe(2);
 
@@ -1587,7 +1587,7 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
           ).toBe(false);
           expect(
             await cdp.eval<number>(
-              "document.querySelectorAll('[data-sticky-toast-stack] > :not([inert])').length",
+              "document.querySelectorAll('[data-sticky-toast-stack] [role=\"group\"]:not([inert])').length",
             ),
           ).toBe(2);
 
@@ -1610,7 +1610,7 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
           ).toBe(false);
           expect(
             await cdp.eval<number>(
-              "document.querySelectorAll('[data-sticky-toast-stack] > :not([inert])').length",
+              "document.querySelectorAll('[data-sticky-toast-stack] [role=\"group\"]:not([inert])').length",
             ),
           ).toBe(2);
 
@@ -1623,7 +1623,7 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
           await new Promise((r) => setTimeout(r, 25));
           expect(
             await cdp.eval<number>(
-              "document.querySelectorAll('[data-sticky-toast-stack] > :not([inert])').length",
+              "document.querySelectorAll('[data-sticky-toast-stack] [role=\"group\"]:not([inert])').length",
             ),
           ).toBe(2);
 
