@@ -3,6 +3,7 @@ import ipaddress
 import json
 import asyncio
 import logging
+import math
 import base64
 import hmac
 import re
@@ -365,8 +366,105 @@ def _verified_client_ip(request: Request, *, service_authenticated: bool = False
     return peer_host[:80] if peer_host else "unknown"
 
 
+SERVICE_AUTH_MISMATCH_CODE = "service_auth_mismatch"
+SERVICE_AUTH_MISMATCH_DETAIL = (
+    "Engine service authentication mismatch. Verify that ENGINE_SERVICE_SECRET "
+    "on the web server matches AFTERWORD_SERVICE_SECRET on the engine."
+)
+SERVICE_AUTH_WARN_COOLDOWN_SECONDS = 60.0
+_service_auth_warn_clock = time.monotonic
+_service_auth_warn_lock = threading.Lock()
+_service_auth_last_warn_monotonic: float | None = None
+_service_auth_suppressed_count: int = 0
+
+
+def _reset_service_auth_warning_state() -> None:
+    global _service_auth_last_warn_monotonic, _service_auth_suppressed_count
+    with _service_auth_warn_lock:
+        _service_auth_last_warn_monotonic = None
+        _service_auth_suppressed_count = 0
+
+
+def _configured_service_secret() -> str:
+    return (settings.service_secret or "").strip()
+
+
+def _sanitize_log_path(path: str) -> str:
+    cleaned = re.sub(r"[\x00-\x1f\x7f]", "", path or "")
+    return cleaned[:120] or "/"
+
+
+def _record_service_auth_mismatch_warning(reason: str, path: str) -> None:
+    global _service_auth_last_warn_monotonic, _service_auth_suppressed_count
+    now = _service_auth_warn_clock()
+    with _service_auth_warn_lock:
+        if (
+            _service_auth_last_warn_monotonic is not None
+            and (now - _service_auth_last_warn_monotonic) < SERVICE_AUTH_WARN_COOLDOWN_SECONDS
+        ):
+            _service_auth_suppressed_count += 1
+            return
+        suppressed = _service_auth_suppressed_count
+        _service_auth_suppressed_count = 0
+        _service_auth_last_warn_monotonic = now
+    safe_path = _sanitize_log_path(path)
+    if suppressed > 0:
+        LOGGER.warning(
+            "Service authentication mismatch (%s, code=%s) on %s: verify ENGINE_SERVICE_SECRET "
+            "on the web server matches AFTERWORD_SERVICE_SECRET on the engine "
+            "(%d mismatched requests suppressed).",
+            reason,
+            SERVICE_AUTH_MISMATCH_CODE,
+            safe_path,
+            suppressed,
+        )
+    else:
+        LOGGER.warning(
+            "Service authentication mismatch (%s, code=%s) on %s: verify ENGINE_SERVICE_SECRET "
+            "on the web server matches AFTERWORD_SERVICE_SECRET on the engine.",
+            reason,
+            SERVICE_AUTH_MISMATCH_CODE,
+            safe_path,
+        )
+
+
+def _service_auth_mismatch_response(reason: str, path: str) -> JSONResponse:
+    _record_service_auth_mismatch_warning(reason, path)
+    return JSONResponse(
+        {
+            "detail": SERVICE_AUTH_MISMATCH_DETAIL,
+            "code": SERVICE_AUTH_MISMATCH_CODE,
+        },
+        status_code=403,
+        headers={
+            "cache-control": "no-store",
+            "x-bookward-error-code": SERVICE_AUTH_MISMATCH_CODE,
+        },
+    )
+
+
+def _verify_service_auth(request: Request) -> tuple[JSONResponse | None, bool]:
+    expected = _configured_service_secret()
+    header_values = request.headers.getlist("x-bookward-service")
+    path = request.url.path
+    if not expected:
+        if header_values:
+            return _service_auth_mismatch_response("unexpected_service_header", path), False
+        return None, False
+    if not header_values:
+        return _service_auth_mismatch_response("missing_service_header", path), False
+    if len(header_values) > 1:
+        return _service_auth_mismatch_response("mismatched_service_secret", path), False
+    supplied = header_values[0].strip()
+    if not supplied:
+        return _service_auth_mismatch_response("missing_service_header", path), False
+    if not hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8")):
+        return _service_auth_mismatch_response("mismatched_service_secret", path), False
+    return None, True
+
+
 def _warn_if_shared_rate_limit_bucket() -> None:
-    if not settings.service_secret.strip():
+    if not _configured_service_secret():
         LOGGER.warning(
             "AFTERWORD_SERVICE_SECRET is not set; x-bookward-client-ip headers are ignored "
             "and sign-in rate limiting shares the caller peer IP bucket. Set ENGINE_SERVICE_SECRET "
@@ -884,7 +982,7 @@ def _finish_read_work_identities_job(result: dict[str, Any]) -> None:
 def _rated_publication_years() -> dict[int, tuple[Any, Any]]:
     from .publication_year_metadata import attach_publication_years
 
-    rated = rows("SELECT * FROM reads WHERE rating BETWEEN 1 AND 5 ORDER BY id")
+    rated = rows("SELECT * FROM reads WHERE rating > 0 AND rating <= 5 ORDER BY id")
     with connect() as con:
         attach_publication_years(con, rated, [])
     return {
@@ -1460,6 +1558,7 @@ async def handle_job(kind: str):
 
 @asynccontextmanager
 async def lifespan(app):
+    _reset_service_auth_warning_state()
     _warn_if_shared_rate_limit_bucket()
     identity_store.initialize_auth()
     try:
@@ -1649,16 +1748,9 @@ async def authenticate_engine_request(request: Request, call_next):
     path = request.url.path
     if request.method == "OPTIONS" or path == "/api/health":
         return await call_next(request)
-    service_authenticated = False
-    if settings.service_secret.strip():
-        supplied = request.headers.get("x-bookward-service", "")
-        if not hmac.compare_digest(supplied, settings.service_secret):
-            return JSONResponse(
-                {"detail": "Engine service authentication required"},
-                status_code=401,
-                headers={"cache-control": "no-store"},
-            )
-        service_authenticated = True
+    mismatch_response, service_authenticated = _verify_service_auth(request)
+    if mismatch_response is not None:
+        return mismatch_response
     request.state.service_authenticated = service_authenticated
     request.state.client_ip = _verified_client_ip(
         request, service_authenticated=service_authenticated
@@ -2541,8 +2633,42 @@ class UndoFeedbackIn(BaseModel):
     decision_id: int = Field(gt=0)
 
 
+QUARTER_STAR_RATING_ERROR = (
+    "Rating must be in 0.25-star increments between 0.25 and 5, or null for unrated"
+)
+
+
+def _validate_quarter_star_rating(
+    value: Any, *, blank_http_400: bool = False
+) -> int | float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(QUARTER_STAR_RATING_ERROR)
+    if isinstance(value, (int, float)):
+        numeric = float(value)
+    elif isinstance(value, str):
+        trimmed = value.strip()
+        if trimmed == "":
+            if blank_http_400:
+                raise HTTPException(400, QUARTER_STAR_RATING_ERROR)
+            raise ValueError(QUARTER_STAR_RATING_ERROR)
+        if not re.fullmatch(r"\d+(?:\.\d+)?", trimmed):
+            raise ValueError(QUARTER_STAR_RATING_ERROR)
+        numeric = float(trimmed)
+    else:
+        raise ValueError(QUARTER_STAR_RATING_ERROR)
+    if not math.isfinite(numeric):
+        raise ValueError(QUARTER_STAR_RATING_ERROR)
+    steps = round(numeric * 4.0)
+    if not (1 <= steps <= 20 and abs(numeric * 4.0 - steps) < 1e-9):
+        raise ValueError(QUARTER_STAR_RATING_ERROR)
+    canonical = steps / 4.0
+    return int(canonical) if canonical.is_integer() else canonical
+
+
 class MarkReadIn(BaseModel):
-    rating: int | None = Field(default=None, ge=1, le=5)
+    rating: int | float | None = None
     historical: bool = False
     read_at: str | None = Field(default=None, max_length=64)
     session_id: str | None = Field(
@@ -2552,33 +2678,20 @@ class MarkReadIn(BaseModel):
         pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$",
     )
 
+    @field_validator("rating", mode="before")
+    @classmethod
+    def validate_quarter_star_rating(cls, value: Any) -> int | float | None:
+        return _validate_quarter_star_rating(value, blank_http_400=True)
+
 
 class ReadingHistoryRatingIn(BaseModel):
-    rating: int | None = None
+    rating: int | float | None = None
     read_at: str | None = Field(default=None, max_length=64)
 
     @field_validator("rating", mode="before")
     @classmethod
-    def validate_whole_star_rating(cls, value: Any) -> int | None:
-        if value is None:
-            return None
-        if isinstance(value, bool):
-            raise ValueError("Rating must be a whole number between 1 and 5, or null for unrated")
-        if isinstance(value, int):
-            if 1 <= value <= 5:
-                return value
-            raise ValueError("Rating must be a whole number between 1 and 5, or null for unrated")
-        if isinstance(value, str):
-            trimmed = value.strip()
-            if trimmed == "":
-                raise HTTPException(
-                    400,
-                    "Rating must be a whole number between 1 and 5, or null for unrated",
-                )
-            if trimmed in {"1", "2", "3", "4", "5"}:
-                return int(trimmed)
-            raise ValueError("Rating must be a whole number between 1 and 5, or null for unrated")
-        raise ValueError("Rating must be a whole number between 1 and 5, or null for unrated")
+    def validate_whole_star_rating(cls, value: Any) -> int | float | None:
+        return _validate_quarter_star_rating(value, blank_http_400=True)
 
     @field_validator("read_at", mode="before")
     @classmethod
@@ -3948,7 +4061,7 @@ def _load_reading_history_rater_inputs(
     rated_reads = [
         dict(item)
         for item in connection.execute(
-            "SELECT * FROM reads WHERE rating BETWEEN 1 AND 5 ORDER BY id"
+            "SELECT * FROM reads WHERE rating > 0 AND rating <= 5 ORDER BY id"
         ).fetchall()
     ]
     read_embedding_rows = [
@@ -4951,13 +5064,19 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
         enqueue_job("read_metadata", dedupe=True) if read["isbn"] else None
     )
     job_id = enqueue_job("score", dedupe=True)
+    raw_rating = read["rating"]
+    normalized_rating = (
+        int(raw_rating)
+        if raw_rating is not None and float(raw_rating).is_integer()
+        else raw_rating
+    )
     return {
         "id": candidate_id,
         "read_id": int(read["id"]),
         "title": read["title"],
         "author": read["author"],
         "status": "read",
-        "rating": read["rating"],
+        "rating": normalized_rating,
         "read_at": read["read_at"],
         "source": read["source"],
         "created_at": read["created_at"],
@@ -5383,15 +5502,9 @@ def update_goodreads_rss_settings(payload: GoodreadsRSSSettingsIn):
             previous_url = ""
         upsert_setting("goodreads_rss_url", url, connection=con)
         if not url or (previous_url and previous_url != url):
-            previous_rss_shelves = [
-                dict(row)
-                for row in con.execute(
-                    "SELECT shelf, title, author, additional_authors, isbn, openlibrary_work_id "
-                    "FROM goodreads_shelf_items WHERE source='goodreads_rss'"
-                ).fetchall()
-            ]
-            con.execute(
-                "DELETE FROM goodreads_shelf_items WHERE source='goodreads_rss'"
+            previous_rss_shelves = ingestion.clear_goodreads_shelf_items(
+                con,
+                sources=("goodreads_rss",),
             )
             ingestion.purge_deleted_shelf_evidence(con, previous_rss_shelves)
             if not url:

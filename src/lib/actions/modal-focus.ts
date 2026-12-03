@@ -24,7 +24,30 @@ function isHtmlElement(value: unknown): value is HTMLElement {
   return typeof (value as HTMLElement).focus === "function";
 }
 
+function isInsideClosedDetails(element: Element): boolean {
+  let current: Element | null = element.parentElement ?? null;
+  let child: Element = element;
+  while (current) {
+    if (
+      current.tagName?.toUpperCase?.() === "DETAILS" &&
+      (current as HTMLDetailsElement).open === false
+    ) {
+      const isDirectSummary =
+        child === element &&
+        element.tagName?.toUpperCase?.() === "SUMMARY" &&
+        element.parentElement === current;
+      if (!isDirectSummary) {
+        return true;
+      }
+    }
+    child = current;
+    current = current.parentElement ?? null;
+  }
+  return false;
+}
+
 function isElementInertOrHidden(element: Element): boolean {
+  if (isInsideClosedDetails(element)) return true;
   let cursor: Element | null = element;
   while (cursor) {
     const htmlCursor = cursor as HTMLElement & { inert?: boolean };
@@ -121,8 +144,15 @@ export function resolveFocusTarget(
     }
 
     if (typeof candidate === "string") {
-      if (!root || typeof root.querySelectorAll !== "function") continue;
-      const matches = Array.from(root.querySelectorAll<HTMLElement>(candidate));
+      if (!root) continue;
+      const matches =
+        typeof root.querySelectorAll === "function"
+          ? Array.from(root.querySelectorAll<HTMLElement>(candidate))
+          : typeof root.querySelector === "function"
+            ? [root.querySelector<HTMLElement>(candidate)].filter(
+                (element): element is HTMLElement => Boolean(element),
+              )
+            : [];
       const match = matches.find((element) => isFocusableTarget(element));
       if (match) return match;
       continue;
