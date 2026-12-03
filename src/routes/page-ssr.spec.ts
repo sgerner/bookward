@@ -49,6 +49,8 @@ const createPageData = () => ({
     enabled: false,
     interval_hours: 24,
     retention_count: 14,
+    recovery_hold: false,
+    recovery_hold_at: null,
     last_success_at: null,
     last_error: null,
     next_backup_at: null,
@@ -277,6 +279,87 @@ describe("+page.svelte URL state & Read history initial render", () => {
 
     expect(body).toContain("Loading past decisions");
     expect(body).not.toContain("No deferred books");
+  });
+
+  it("distinguishes persisted recovery hold banner copy from unreadable hold status in Settings", async () => {
+    mockPage.url = new URL("http://bookward.test/?view=settings");
+    mockPage.shallow = null;
+
+    const persistedRaw = createPageData();
+    Object.assign(persistedRaw.backupStatus, {
+      enabled: true,
+      recovery_hold: true,
+      recovery_hold_at: "2026-11-21T20:00:00+00:00",
+      backups: [
+        {
+          id: "bookward-20261120T190000Z-aaaa1111",
+          created_at: "2026-11-20T19:00:00+00:00",
+          size_bytes: 65536,
+        },
+      ],
+    });
+    const persistedData = await load({
+      url: mockPage.url,
+      data: persistedRaw as never,
+    } as never);
+    const persistedRender = render(Page, {
+      props: {
+        data: persistedData as never,
+        form: null,
+      },
+    });
+    expect(persistedRender.body).toContain("Recovery hold · backups paused");
+    expect(persistedRender.body).toContain(
+      "Recovery hold active — scheduled backups are paused",
+    );
+    expect(persistedRender.body).toContain(
+      "afterword_engine.auth_admin release-hold",
+    );
+    expect(persistedRender.body).toContain(
+      "Snapshot this current database while keeping the recovery hold active",
+    );
+    expect(persistedRender.body).toContain('name="confirmRecoveryHold"');
+    expect(persistedRender.body).not.toContain("?/dismissRecoveryHold");
+
+    const unreadableRaw = createPageData();
+    Object.assign(unreadableRaw.backupStatus, {
+      enabled: true,
+      recovery_hold: true,
+      recovery_hold_at: null,
+      last_error: "Backup status is temporarily unavailable.",
+      backups: [
+        {
+          id: "bookward-20261120T190000Z-aaaa1111",
+          created_at: "2026-11-20T19:00:00+00:00",
+          size_bytes: 65536,
+        },
+      ],
+    });
+    const unreadableData = await load({
+      url: mockPage.url,
+      data: unreadableRaw as never,
+    } as never);
+    const unreadableRender = render(Page, {
+      props: {
+        data: unreadableData as never,
+        form: null,
+      },
+    });
+    expect(unreadableRender.body).toContain("Recovery hold · backups paused");
+    expect(unreadableRender.body).toContain(
+      "Scheduled backups paused — recovery hold status could not be read",
+    );
+    expect(unreadableRender.body).toContain(
+      "Bookward could not read recovery-hold status from the current profile database",
+    );
+    expect(unreadableRender.body).not.toContain(
+      "Recovery hold active — recovery hold status",
+    );
+    expect(unreadableRender.body).not.toContain(
+      "Recovery hold active — scheduled backups are paused",
+    );
+    expect(unreadableRender.body).toContain('name="confirmRecoveryHold"');
+    expect(unreadableRender.body).not.toContain("?/dismissRecoveryHold");
   });
 
   it("renders Weekly digest preview action, off-schedule channel controls, and per-channel delivery statuses", async () => {

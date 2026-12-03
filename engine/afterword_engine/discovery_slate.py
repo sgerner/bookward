@@ -16,8 +16,12 @@ from typing import Any
 
 import numpy as np
 
+from .identity import book_row_author_identity_keys_readonly
+from .ranking import is_caveat_explanation
 
-POLICY_VERSION = "discovery-slate-v1"
+
+POLICY_VERSION = "discovery-slate-v2"
+LEGACY_POLICY_VERSION = "discovery-slate-v1"
 DEFAULT_SLATE_SIZE = 8
 MAX_DISPLACEMENT = 3
 MAX_SCORE_SACRIFICE = 5.0
@@ -25,11 +29,11 @@ MAX_BOOKS_PER_AUTHOR = 2
 NEAR_DUPLICATE_COSINE = 0.75
 
 
-def empty_diagnostics(reason: str) -> dict[str, Any]:
+def empty_diagnostics(reason: str, *, policy_version: str = POLICY_VERSION) -> dict[str, Any]:
     """Return aggregate run metadata without reader or candidate details."""
 
     return {
-        "policy_version": POLICY_VERSION,
+        "policy_version": policy_version,
         "scope": "recommended_only",
         "applied": False,
         "reason": reason,
@@ -44,9 +48,47 @@ def empty_diagnostics(reason: str) -> dict[str, Any]:
     }
 
 
-def _author_key(item: Mapping[str, Any]) -> str:
+def _legacy_author_key(item: Mapping[str, Any]) -> str:
     author = unicodedata.normalize("NFKC", str(item.get("author") or ""))
     return " ".join(author.casefold().split())
+
+
+def _author_keys(
+    item: Mapping[str, Any], *, legacy_author_keys: bool = False
+) -> frozenset[str] | set[str]:
+    if legacy_author_keys:
+        key = _legacy_author_key(item)
+        return frozenset((key,)) if key else frozenset()
+    return book_row_author_identity_keys_readonly(item)
+
+
+def _resolve_slate_contributor_keys(
+    items: Iterable[Mapping[str, Any]], *, legacy_author_keys: bool = False
+) -> list[frozenset[str] | set[str]]:
+    return [
+        _author_keys(item, legacy_author_keys=legacy_author_keys) for item in items
+    ]
+
+
+def _insert_variety_explanation(
+    existing_list: list[str],
+    variety_reason: str,
+    *,
+    legacy_append: bool = False,
+) -> list[str]:
+    if variety_reason in existing_list:
+        return existing_list
+    if legacy_append or not existing_list:
+        return [*existing_list, variety_reason]
+    first_caveat = next(
+        (idx for idx, line in enumerate(existing_list) if is_caveat_explanation(line)),
+        len(existing_list),
+    )
+    return [
+        *existing_list[:first_caveat],
+        variety_reason,
+        *existing_list[first_caveat:],
+    ]
 
 
 def _score(item: Mapping[str, Any]) -> float:
@@ -106,13 +148,21 @@ def _similarity(
 
 def _redundancy(
     candidate: Mapping[str, Any],
+    candidate_authors: frozenset[str] | set[str],
     selected: list[Mapping[str, Any]],
+    selected_author_sets: list[frozenset[str] | set[str]],
     vectors: Mapping[int, Any],
     normalized_vectors: dict[int, np.ndarray | None],
 ) -> tuple[int, int]:
-    author = _author_key(candidate)
-    author_count = sum(bool(author) and _author_key(item) == author for item in selected)
-    author_overflow = int(author_count >= MAX_BOOKS_PER_AUTHOR)
+    author_overflow = 0
+    if candidate_authors:
+        author_overflow = int(
+            any(
+                sum(author_key in item_authors for item_authors in selected_author_sets)
+                >= MAX_BOOKS_PER_AUTHOR
+                for author_key in candidate_authors
+            )
+        )
     similar_pairs = sum(
         (similarity := _similarity(candidate, item, vectors, normalized_vectors)) is not None
         and similarity >= NEAR_DUPLICATE_COSINE
@@ -128,6 +178,7 @@ def diversify_discovery_slate(
     slate_size: int = DEFAULT_SLATE_SIZE,
     max_displacement: int = MAX_DISPLACEMENT,
     max_score_sacrifice: float = MAX_SCORE_SACRIFICE,
+    legacy_author_keys: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Reduce third-and-later author repeats and near-duplicate pairs locally.
 
@@ -151,12 +202,20 @@ def diversify_discovery_slate(
         raise ValueError("max_score_sacrifice must be non-negative")
 
     items = [dict(item) for item in recommendations]
+    author_sets = _resolve_slate_contributor_keys(
+        items, legacy_author_keys=legacy_author_keys
+    )
     original_positions = list(range(len(items)))
     slate_size = min(int(slate_size), len(items))
     max_displacement = int(max_displacement)
     vectors = candidate_vectors or {}
     normalized_vectors: dict[int, np.ndarray | None] = {}
-    diagnostics = empty_diagnostics("no_qualifying_swaps")
+    active_policy_version = (
+        LEGACY_POLICY_VERSION if legacy_author_keys else POLICY_VERSION
+    )
+    diagnostics = empty_diagnostics(
+        "no_qualifying_swaps", policy_version=active_policy_version
+    )
     diagnostics.update(
         {
             "slate_size": slate_size,
@@ -169,8 +228,14 @@ def diversify_discovery_slate(
     similarity_swaps = 0
     for position in range(slate_size):
         prefix = items[:position]
+        prefix_authors = author_sets[:position]
         current_redundancy = _redundancy(
-            items[position], prefix, vectors, normalized_vectors
+            items[position],
+            author_sets[position],
+            prefix,
+            prefix_authors,
+            vectors,
+            normalized_vectors,
         )
         current_cost = sum(current_redundancy)
         if current_cost == 0:
@@ -191,7 +256,12 @@ def diversify_discovery_slate(
             if _score(candidate) < current_score - max_score_sacrifice:
                 continue
             candidate_redundancy = _redundancy(
-                candidate, prefix, vectors, normalized_vectors
+                candidate,
+                author_sets[candidate_position],
+                prefix,
+                prefix_authors,
+                vectors,
+                normalized_vectors,
             )
             candidate_cost = sum(candidate_redundancy)
             if candidate_cost >= current_cost:
@@ -220,6 +290,10 @@ def diversify_discovery_slate(
             items[candidate_position],
             items[position],
         )
+        author_sets[position], author_sets[candidate_position] = (
+            author_sets[candidate_position],
+            author_sets[position],
+        )
         original_positions[position], original_positions[candidate_position] = (
             original_positions[candidate_position],
             original_positions[position],
@@ -235,7 +309,11 @@ def diversify_discovery_slate(
             else "Moved up for variety alongside closely related books in your top picks"
         )
         if variety_reason not in explanation_list:
-            promoted["explanation"] = [*explanation_list, variety_reason]
+            promoted["explanation"] = _insert_variety_explanation(
+                explanation_list,
+                variety_reason,
+                legacy_append=legacy_author_keys,
+            )
 
     reordered = sum(
         original_positions[position] != position for position in range(slate_size)

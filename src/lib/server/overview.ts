@@ -16,6 +16,8 @@ export type OverviewHistoryItem = {
   author: string;
   rating: number | null;
   read_at: string | null;
+  source?: string;
+  created_at?: string;
 };
 
 export type EngineOverviewCounts = {

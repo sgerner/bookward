@@ -5,7 +5,11 @@ import {
 	ALLOWED_CLIENT_LABELS,
 	currentClientIp,
 	currentClientLabel,
-	currentSessionToken
+	currentEngineUnavailableReason,
+	currentEngineVerification,
+	currentExpectedProfileId,
+	currentSessionToken,
+	recordEngineVerification
 } from '#lib/server/request-context.js';
 
 const base = (env.ENGINE_URL || 'http://127.0.0.1:8000').replace(/\/$/, '');
@@ -48,10 +52,13 @@ function internalHeaders(headers?: HeadersInit, accept = 'application/json') {
   merged.delete('x-bookward-service');
   merged.delete('x-bookward-client-ip');
   merged.delete('x-bookward-client-label');
+  merged.delete('x-bookward-profile');
   const serviceSecret = env.ENGINE_SERVICE_SECRET?.trim();
   if (serviceSecret) merged.set('x-bookward-service', serviceSecret);
   const session = currentSessionToken();
   if (session) merged.set('x-bookward-session', session);
+  const expectedProfile = currentExpectedProfileId();
+  if (expectedProfile) merged.set('x-bookward-profile', expectedProfile);
   const clientIp = currentClientIp();
   if (clientIp) merged.set('x-bookward-client-ip', clientIp);
   const clientLabel = currentClientLabel();
@@ -177,6 +184,7 @@ export function throwEngineUnavailable(
 
 function toServiceAuthMismatchError(context: string): EngineError {
   recordServiceAuthMismatchWarning(context);
+  recordEngineVerification('unavailable', SERVICE_AUTH_MISMATCH_CODE);
   return new EngineError(
     SERVICE_AUTH_MISMATCH_MESSAGE,
     503,
@@ -208,7 +216,7 @@ const SAFE_EXACT_5XX_MESSAGES = new Set([
 ]);
 
 const SAFE_INTEGRATION_502_PREFIX =
-  /^(?:Librarr (?:request|search|download) failed:|Unable to fetch models\.dev catalog:|The SSO provider\b|Google Books preview failed:)/;
+  /^(?:Librarr (?:request|search|download) failed:|Unable to fetch models\.dev catalog:|The SSO provider\b|Google Books preview failed:|LLM connection (?:check|test|verification) failed:)/;
 
 /**
  * Scrubs upstream error payloads before returning them to browsers or `/api/v1`
@@ -218,7 +226,8 @@ const SAFE_INTEGRATION_502_PREFIX =
  *   exception strings, proxy gateway messages, or upstream hostnames never leak
  *   through; only explicit user-facing recovery/config messages and `502`
  *   third-party integration prefixes (Librarr, models.dev, OIDC discovery,
- *   Google Books) are preserved when free of internal leaks.
+ *   Google Books, LLM reranker connection probes) are preserved when free of
+ *   internal leaks.
  * - `status < 500` preserves user-actionable validation/auth messages after
  *   redacting configured secrets, API/Bearer tokens, and URL credentials, while
  *   replacing stack traces, driver/OS exception names, and local filesystem
@@ -312,6 +321,131 @@ export function engineStatus(error: unknown, passthroughStatus?: number): number
   return 503;
 }
 
+function recordResponseVerification(
+  response: Response,
+  sanitizedMessage: string,
+  code?: string
+): void {
+  const { status } = response;
+  if (status === 401) {
+    recordEngineVerification('unauthenticated');
+    return;
+  }
+  if (status === 409 && code === 'profile_mismatch') {
+    recordEngineVerification('profile_mismatch');
+    return;
+  }
+  if (status === 403 && code === 'must_change_password') {
+    recordEngineVerification('must_change_password');
+    return;
+  }
+  if (status >= 500) {
+    const cacheControl = response.headers.get('cache-control')?.toLowerCase() ?? '';
+    const postAuthError =
+      code === 'restore_fence' ||
+      sanitizedMessage !== ENGINE_UNAVAILABLE_MESSAGE ||
+      cacheControl.includes('private');
+    recordEngineVerification(postAuthError ? 'authenticated' : 'unavailable');
+    return;
+  }
+  recordEngineVerification('authenticated');
+}
+
+export async function engineFetch(
+  path: string,
+  init?: RequestInit,
+  accept = 'application/json',
+  timeoutMs = 30_000
+): Promise<Response> {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  const requestHeaders = internalHeaders(init?.headers, accept);
+  let response: Response;
+  try {
+    response = await fetch(`${base}${path}`, {
+      ...init,
+      headers: requestHeaders,
+      signal: init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout
+    });
+  } catch (error) {
+    if (init?.signal?.aborted) throw error;
+    recordEngineVerification('unavailable');
+    throw new EngineError(ENGINE_UNAVAILABLE_MESSAGE, 503, true);
+  }
+  if (!response.ok) {
+    const payload = (await response.json().catch(() => ({}))) as {
+      detail?: unknown;
+      code?: unknown;
+    };
+    if (isServiceAuthMismatchResponse(response.status, response.headers, payload)) {
+      throw toServiceAuthMismatchError(path === '/api/sources/opml' ? 'OPML export' : 'engine request');
+    }
+    const cleanCode = sanitizeEngineCode(payload.code);
+    const cleanMessage = sanitizeEngineMessage(payload.detail, response.status);
+    recordResponseVerification(response, cleanMessage, cleanCode);
+    throw new EngineError(
+      cleanMessage,
+      response.status,
+      parseRetryAfter(response.headers),
+      undefined,
+      cleanCode
+    );
+  }
+  recordEngineVerification('authenticated');
+  return response;
+}
+
+const deferredSessionLookups = new WeakMap<object, Promise<'ready' | 'failed'>>();
+
+export async function resolveDeferredSessionUser(
+  locals: App.Locals | undefined
+): Promise<'ready' | 'failed'> {
+  if (!locals || locals.engineUnavailable) return 'ready';
+  const verification = currentEngineVerification();
+  if (
+    verification === 'unauthenticated' ||
+    verification === 'profile_mismatch' ||
+    verification === 'must_change_password' ||
+    verification === 'unavailable'
+  ) {
+    if (verification === 'unavailable' && !locals.engineUnavailableReason) {
+      locals.engineUnavailableReason = currentEngineUnavailableReason() ?? 'unreachable';
+    }
+    return 'failed';
+  }
+  if (locals.user) {
+    if (locals.user.must_change_password) {
+      recordEngineVerification('must_change_password');
+      return 'failed';
+    }
+    return 'ready';
+  }
+  if (!currentSessionToken()) return 'ready';
+  const existing = deferredSessionLookups.get(locals);
+  if (existing) return existing;
+  const pending = (async (): Promise<'ready' | 'failed'> => {
+    try {
+      const user = await engine<NonNullable<App.Locals['user']>>('/auth/me');
+      locals.user = user;
+      if (user.must_change_password) {
+        recordEngineVerification('must_change_password');
+        return 'failed';
+      }
+      return 'ready';
+    } catch (error) {
+      if (!(error instanceof EngineError && error.status === 401)) {
+        locals.engineUnavailableReason = isServiceAuthMismatch(error)
+          ? SERVICE_AUTH_MISMATCH_CODE
+          : 'unreachable';
+      }
+      return 'failed';
+    } finally {
+      deferredSessionLookups.delete(locals);
+    }
+  })();
+  deferredSessionLookups.set(locals, pending);
+  return pending;
+}
+
 export type EngineResponse<T> = {
   data: T;
   headers: Headers;
@@ -335,6 +469,7 @@ export async function engineWithHeaders<T>(
     });
   } catch (error) {
     if (init?.signal?.aborted) throw error;
+    recordEngineVerification('unavailable');
     throw new EngineError(ENGINE_UNAVAILABLE_MESSAGE, 503, true);
   }
   if (!response.ok) {
@@ -345,20 +480,26 @@ export async function engineWithHeaders<T>(
     if (isServiceAuthMismatchResponse(response.status, response.headers, payload)) {
       throw toServiceAuthMismatchError('engine request');
     }
+    const cleanCode = sanitizeEngineCode(payload.code);
+    const cleanMessage = sanitizeEngineMessage(payload.detail, response.status);
+    recordResponseVerification(response, cleanMessage, cleanCode);
     throw new EngineError(
-      sanitizeEngineMessage(payload.detail, response.status),
+      cleanMessage,
       response.status,
       parseRetryAfter(response.headers),
       undefined,
-      sanitizeEngineCode(payload.code)
+      cleanCode
     );
   }
   try {
+    const parsed = (await response.json()) as T;
+    recordEngineVerification('authenticated');
     return {
-      data: (await response.json()) as T,
+      data: parsed,
       headers: response.headers
     };
   } catch {
+    recordEngineVerification('unavailable');
     throw new EngineError(ENGINE_UNAVAILABLE_MESSAGE, 503, true);
   }
 }
@@ -380,6 +521,7 @@ export async function engineStream(path: string, init?: RequestInit): Promise<Re
     });
   } catch (error) {
     if (init?.signal?.aborted) throw error;
+    recordEngineVerification('unavailable');
     throw new EngineError(ENGINE_UNAVAILABLE_MESSAGE, 503, true);
   }
   if (!response.ok) {
@@ -390,14 +532,18 @@ export async function engineStream(path: string, init?: RequestInit): Promise<Re
     if (isServiceAuthMismatchResponse(response.status, response.headers, payload)) {
       throw toServiceAuthMismatchError('engine stream');
     }
+    const cleanCode = sanitizeEngineCode(payload.code);
+    const cleanMessage = sanitizeEngineMessage(payload.detail, response.status);
+    recordResponseVerification(response, cleanMessage, cleanCode);
     throw new EngineError(
-      sanitizeEngineMessage(payload.detail, response.status),
+      cleanMessage,
       response.status,
       parseRetryAfter(response.headers),
       undefined,
-      sanitizeEngineCode(payload.code)
+      cleanCode
     );
   }
+  recordEngineVerification('authenticated');
   if (!response.headers.get('content-type')?.toLowerCase().startsWith('text/event-stream')) {
     await response.body?.cancel();
     throw new EngineError('Engine did not return a Librarr event stream.', 501);
