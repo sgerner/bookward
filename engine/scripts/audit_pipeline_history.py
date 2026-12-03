@@ -14,11 +14,21 @@ import math
 import os
 import re
 import statistics
+import sys
 from collections import Counter, defaultdict
 from collections.abc import Mapping
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
+
+_ENGINE_ROOT = str(Path(__file__).resolve().parents[1])
+if _ENGINE_ROOT not in sys.path:
+    sys.path.insert(0, _ENGINE_ROOT)
+
+from afterword_engine.event_reversals import (
+    filter_active_embedding_signal_events,
+    is_feedback_undone,
+)
 
 
 LEARNING_EVENT_TYPES = {
@@ -110,16 +120,20 @@ def _event_sources(data: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Return action-log rows that can feed the learner, without identities."""
 
     events = _rows(data, "recommendation_events")
+    feedback_rows = _rows(data, "feedback")
+    active_events = filter_active_embedding_signal_events(events, feedback_rows)
     result = [
         {"created_at": row.get("created_at"), "event_type": row.get("event_type")}
-        for row in events
+        for row in active_events
         if str(row.get("event_type") or "").casefold() in LEARNING_EVENT_TYPES
     ]
 
     # Legacy feedback participates in learning only when its equivalent
-    # recommendation event has not already been recorded.
+    # recommendation event has not already been recorded and it has not been undone.
     event_keys = {str(row.get("event_key") or "") for row in events}
-    for row in _rows(data, "feedback"):
+    for row in feedback_rows:
+        if is_feedback_undone(row):
+            continue
         action = str(row.get("action") or "").casefold()
         event_key = f"{FEEDBACK_EVENT_PREFIX}{row.get('id')}"
         if action in {"save", "reject", "maybe_later", "restore"} and event_key not in event_keys:
