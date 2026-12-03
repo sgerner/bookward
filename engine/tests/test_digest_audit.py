@@ -842,7 +842,8 @@ def test_digest_preview_v1_and_internal_endpoints_are_non_mutating_and_safe(
 ):
     import socket
     from fastapi.testclient import TestClient
-    from afterword_engine.database import rows
+    from afterword_engine.database import private_settings, rows
+    from afterword_engine.learning import create_recommendation_run
     from afterword_engine.main import app
 
     monkeypatch.setattr(settings, "db", str(tmp_path / "preview-v1.db"))
@@ -855,13 +856,17 @@ def test_digest_preview_v1_and_internal_endpoints_are_non_mutating_and_safe(
 
     client = TestClient(app)
     headers = _auth_headers(client)
+    due_now = datetime(2026, 11, 30, 12, 0, tzinfo=UTC)
 
     client.put(
         "/api/digest/settings",
         headers=headers,
         json={
-            "enabled": False,
+            "enabled": True,
             "channels": ["discord"],
+            "day": due_now.isoweekday(),
+            "time": "09:00",
+            "timezone": "UTC",
             "minimum_score": 0,
             "maximum_books": 3,
             "discord_webhook_url": "https://discord.com/api/webhooks/888/preview-secret-hook",
@@ -883,6 +888,7 @@ def test_digest_preview_v1_and_internal_endpoints_are_non_mutating_and_safe(
     unauth_v1 = client.get("/api/v1/digest/preview")
     assert unauth_v1.status_code == 401
 
+    preview_items: list[dict] = []
     for path, req_headers in (
         ("/api/digest/preview", headers),
         ("/api/v1/digest/preview", bearer),
@@ -890,6 +896,7 @@ def test_digest_preview_v1_and_internal_endpoints_are_non_mutating_and_safe(
         res = client.get(path, headers=req_headers)
         assert res.status_code == 200
         payload = res.json()
+        assert payload["count"] >= 1
         assert payload["count"] == len(payload["items"])
         assert payload["maximum_books"] == 3
         assert payload["minimum_score"] == 0
@@ -897,9 +904,66 @@ def test_digest_preview_v1_and_internal_endpoints_are_non_mutating_and_safe(
         serialized = json.dumps(payload)
         assert "preview-secret-hook" not in serialized
         assert "preview-secret-smtp-pass" not in serialized
+        preview_items = payload["items"]
 
     assert row("SELECT value FROM settings WHERE key='digest_last_period'")["value"] == ""
+    assert digest.digest_is_due(private_settings(), at=due_now) is True
     assert rows("SELECT * FROM digest_items") == []
     assert rows("SELECT * FROM notification_deliveries") == []
     assert rows("SELECT * FROM recommendation_runs") == []
+    assert rows("SELECT * FROM recommendation_impressions") == []
+
+    # Seed pre-existing delivery state and recommendation impressions, then verify
+    # repeated preview calls leave every delivery and impression record untouched.
+    seeded_candidate_id = int(preview_items[0]["id"])
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO notification_deliveries("
+            "id,period_key,channel,status,recipient,payload,candidate_ids,attempts,error,created_at,updated_at"
+            ") VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                "prior-failed-discord",
+                "2026-W48",
+                "discord",
+                "failed",
+                "discord webhook",
+                "{}",
+                json.dumps([seeded_candidate_id]),
+                1,
+                "webhook timeout",
+                "2026-11-23 09:00:00",
+                "2026-11-23 09:00:05",
+            ),
+        )
+        con.execute(
+            "INSERT INTO digest_items(candidate_id,first_period) VALUES(?,?)",
+            (seeded_candidate_id, "2026-W47"),
+        )
+    create_recommendation_run(
+        [{"id": seeded_candidate_id, "score": 88.5, "propensity": 1.0}],
+        session_id="preview-check-session",
+    )
+
+    deliveries_before = rows("SELECT * FROM notification_deliveries ORDER BY id")
+    digest_items_before = rows("SELECT * FROM digest_items ORDER BY candidate_id, first_period")
+    safe_digest_before = digest.safe_digest_settings(private_settings())
+    runs_before = rows("SELECT * FROM recommendation_runs ORDER BY id")
+    impressions_before = rows("SELECT * FROM recommendation_impressions ORDER BY id")
+    assert len(deliveries_before) == 1
+    assert len(impressions_before) == 1
+
+    for path, req_headers in (
+        ("/api/digest/preview", headers),
+        ("/api/v1/digest/preview", bearer),
+    ):
+        res = client.get(path, headers=req_headers)
+        assert res.status_code == 200
+
+    assert row("SELECT value FROM settings WHERE key='digest_last_period'")["value"] == ""
+    assert digest.digest_is_due(private_settings(), at=due_now) is True
+    assert rows("SELECT * FROM notification_deliveries ORDER BY id") == deliveries_before
+    assert rows("SELECT * FROM digest_items ORDER BY candidate_id, first_period") == digest_items_before
+    assert digest.safe_digest_settings(private_settings()) == safe_digest_before
+    assert rows("SELECT * FROM recommendation_runs ORDER BY id") == runs_before
+    assert rows("SELECT * FROM recommendation_impressions ORDER BY id") == impressions_before
 

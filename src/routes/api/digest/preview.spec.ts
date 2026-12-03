@@ -41,6 +41,7 @@ describe("GET /api/digest/preview", () => {
 
     const res = await GET({} as never);
     expect(res.status).toBe(200);
+    expect(engineMock).toHaveBeenCalledTimes(1);
     expect(engineMock).toHaveBeenCalledWith("/api/digest/preview");
 
     const body = await res.json();
