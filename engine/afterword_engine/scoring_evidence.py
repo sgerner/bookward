@@ -7,6 +7,8 @@ import math
 import os
 import platform
 import re
+import threading
+import time
 from collections.abc import Iterable, Mapping
 from typing import Any
 
@@ -14,6 +16,7 @@ import numpy as np
 
 from . import decision_evidence as _decision_evidence
 from . import evidence_archive as _evidence_archive
+from .database import JobClaimError, RestoreEpochError
 from .embeddings import content_hash
 from .scoring import (
     GOODREADS_TO_READ_EXPLANATION,
@@ -28,6 +31,7 @@ from .shelf_evidence_index import (
     batch_payload_shelf_match_rows_with_status,
     batch_shelf_providers_by_candidate,
 )
+from .tenancy import ProfileDeletedError
 
 
 LOGGER = logging.getLogger(__name__)
@@ -84,6 +88,40 @@ class _LimitError(ValueError):
     def __init__(self, reason: str):
         super().__init__(reason)
         self.reason = reason
+
+
+def _canonical_evidence_json(evidence: Mapping[str, Any]) -> bytes:
+    """Encode large evidence dicts in worker-thread slices with exact canonical_json byte parity."""
+    dump = _evidence_archive.canonical_json
+    encoded_pairs: list[bytes] = []
+    for key in sorted(evidence):
+        encoded_key = dump(key)
+        value = evidence[key]
+        if isinstance(value, list) and len(value) > 64:
+            chunks: list[bytes] = []
+            for start in range(0, len(value), 64):
+                if start:
+                    time.sleep(0)
+                chunks.append(dump(value[start : start + 64])[1:-1])
+            encoded_val = b"[" + b",".join(chunks) + b"]"
+        else:
+            encoded_val = dump(value)
+        encoded_pairs.append(encoded_key + b":" + encoded_val)
+    return b"{" + b",".join(encoded_pairs) + b"}"
+
+
+def compress_scoring_batch_evidence(evidence: dict[str, Any]) -> dict[str, Any]:
+    """Pre-compress raw JSON and compute its digest off the event loop before write locks."""
+    if evidence.get("capture_status") != "complete":
+        return evidence
+    raw_json = evidence.get("_raw_json")
+    if not isinstance(raw_json, bytes):
+        return evidence
+    packed, payload_sha256 = _evidence_archive.pack_zlib_payload(raw_json)
+    dict.__setitem__(evidence, "_packed_json", packed)
+    dict.__setitem__(evidence, "_payload_sha256", payload_sha256)
+    dict.__setitem__(evidence, "_packed_source_raw_json", raw_json)
+    return evidence
 
 
 def _is_hex64(value: Any) -> bool:
@@ -221,10 +259,13 @@ def build_scoring_batch_evidence(
         if not candidate_vector_ids.issubset(candidate_vectors):
             raise _LimitError("candidate_vector_missing")
 
+        in_worker = threading.current_thread() is not threading.main_thread()
         raw_state = _RawJsonState()
         read_snapshots_list: list[dict[str, Any]] = []
         read_identity_list: list[dict[str, Any]] = []
-        for item in all_reads:
+        for idx, item in enumerate(all_reads):
+            if in_worker and idx and idx % 128 == 0:
+                time.sleep(0)
             snap = _snapshot(item, READ_FIELDS, state=raw_state)
             read_snapshots_list.append(snap)
             id_pairs: list[tuple[str, Any]] = []
@@ -241,14 +282,22 @@ def build_scoring_batch_evidence(
         read_snapshots = _TrackedList(read_snapshots_list, state=raw_state)
         read_identity = _TrackedList(read_identity_list, state=raw_state)
         rated_read_ids = [int(item["id"]) for item in reads]
-        rated_read_snapshots = _TrackedList(
-            (_snapshot(item, READ_FIELDS, state=raw_state) for item in reads),
-            state=raw_state,
-        )
-        candidate_snapshots = _TrackedList(
-            (_snapshot(item, CANDIDATE_FIELDS, state=raw_state) for item in candidate_items),
-            state=raw_state,
-        )
+        rated_read_snapshots_list: list[dict[str, Any]] = []
+        for idx, item in enumerate(reads):
+            if in_worker and idx and idx % 128 == 0:
+                time.sleep(0)
+            rated_read_snapshots_list.append(
+                _snapshot(item, READ_FIELDS, state=raw_state)
+            )
+        rated_read_snapshots = _TrackedList(rated_read_snapshots_list, state=raw_state)
+        candidate_snapshots_list: list[dict[str, Any]] = []
+        for idx, item in enumerate(candidate_items):
+            if in_worker and idx and idx % 128 == 0:
+                time.sleep(0)
+            candidate_snapshots_list.append(
+                _snapshot(item, CANDIDATE_FIELDS, state=raw_state)
+            )
+        candidate_snapshots = _TrackedList(candidate_snapshots_list, state=raw_state)
 
         if to_read_candidate_ids is not None:
             raw_matched = _bounded_list(
@@ -335,7 +384,9 @@ def build_scoring_batch_evidence(
         outputs_list: list[_TrackedDict] = []
         candidate_descriptors = {}
         source_hashes: dict[tuple[str, int], str] = {}
-        for candidate_id in candidate_ids:
+        for out_idx, candidate_id in enumerate(candidate_ids):
+            if in_worker and out_idx and out_idx % 128 == 0:
+                time.sleep(0)
             output = output_by_id[candidate_id]
             try:
                 score = float(output["score"])
@@ -468,14 +519,28 @@ def build_scoring_batch_evidence(
             missing_entities.extend(("candidate", candidate_id) for candidate_id in candidate_ids)
 
         if missing_entities:
-            vector_rows.update(
-                _vector_cache_rows(
-                    connection,
-                    backend=configured_backend,
-                    model=configured_model,
-                    entities=missing_entities,
+            if connection is None:
+                from .database import connect, verify_connection_restore_fence
+
+                with connect() as owned:
+                    verify_connection_restore_fence(owned)
+                    vector_rows.update(
+                        _vector_cache_rows(
+                            owned,
+                            backend=configured_backend,
+                            model=configured_model,
+                            entities=missing_entities,
+                        )
+                    )
+            else:
+                vector_rows.update(
+                    _vector_cache_rows(
+                        connection,
+                        backend=configured_backend,
+                        model=configured_model,
+                        entities=missing_entities,
+                    )
                 )
-            )
 
         vector_specs = [
             *(('read', read_id, read_vectors[position]) for position, read_id in enumerate(rated_read_ids)),
@@ -487,7 +552,9 @@ def build_scoring_batch_evidence(
         vector_manifest_list: list[_TrackedDict] = []
         vector_bytes_total = 0
         seen_vector_keys: set[tuple[str, int]] = set()
-        for entity_type, entity_id, vector in vector_specs:
+        for spec_idx, (entity_type, entity_id, vector) in enumerate(vector_specs):
+            if in_worker and spec_idx and spec_idx % 64 == 0:
+                time.sleep(0)
             key = (entity_type, int(entity_id))
             if key in seen_vector_keys:
                 raise _LimitError("duplicate_vector_identity")
@@ -613,7 +680,14 @@ def build_scoring_batch_evidence(
             ],
             state=raw_state,
         )
-        raw_json = _canonical_json(evidence)
+        if (
+            _canonical_json is _evidence_archive.canonical_json
+            and threading.current_thread() is not threading.main_thread()
+            and (read_count + candidate_count + vector_count) > 128
+        ):
+            raw_json = _canonical_evidence_json(evidence)
+        else:
+            raw_json = _canonical_json(evidence)
         if len(raw_json) > MAX_SCORING_JSON_BYTES:
             raise _LimitError("evidence_json_bytes_exceeded")
         dict.__setitem__(evidence, "_raw_json", raw_json)
@@ -633,6 +707,12 @@ def build_scoring_batch_evidence(
             candidate_count=candidate_count,
             vector_count=vector_count,
         )
+    except (
+        RestoreEpochError,
+        ProfileDeletedError,
+        JobClaimError,
+    ):
+        raise
     except Exception:
         LOGGER.warning("Scoring batch evidence capture failed")
         return _incomplete(
@@ -1021,13 +1101,16 @@ def persist_scoring_batch(
         and isinstance(raw_state.raw_json, bytes)
         and evidence.get("_raw_json") is raw_state.raw_json
     )
+    in_worker = threading.current_thread() is not threading.main_thread()
     vector_records: list[tuple[str, int, str, str, int, bytes, str, str]] = []
     try:
         if len(artifacts) > MAX_SCORING_VECTORS:
             raise _LimitError("vector_count_exceeded")
         vector_bytes_total = 0
         seen_vector_keys: set[tuple[str, int]] = set()
-        for descriptor in artifacts:
+        for desc_idx, descriptor in enumerate(artifacts):
+            if in_worker and desc_idx and desc_idx % 256 == 0:
+                time.sleep(0)
             if not isinstance(descriptor, Mapping):
                 raise TypeError("Vector artifact must be a mapping")
             raw = descriptor.get("vector_bytes")
@@ -1166,7 +1249,18 @@ def persist_scoring_batch(
             index_source = payload_value
         if len(raw_json) > MAX_SCORING_JSON_BYTES:
             raise _LimitError("storage_quota_exceeded")
-        packed, payload_sha256 = _evidence_archive.pack_zlib_payload(raw_json)
+        prepacked = evidence.get("_packed_json")
+        precomputed_sha = evidence.get("_payload_sha256")
+        if (
+            unmodified_raw_json
+            and isinstance(prepacked, bytes)
+            and _is_hex64(precomputed_sha)
+            and evidence.get("_packed_source_raw_json") is raw_json
+        ):
+            packed = prepacked
+            payload_sha256 = precomputed_sha
+        else:
+            packed, payload_sha256 = _evidence_archive.pack_zlib_payload(raw_json)
         if len(packed) > MAX_SCORING_JSON_BYTES:
             raise _LimitError("storage_quota_exceeded")
         unique_vector_bytes: dict[str, int] = {}
@@ -1199,6 +1293,12 @@ def persist_scoring_batch(
         )
     except _LimitError as exc:
         return _insert_incomplete(connection, batch_id=batch_id, evidence=evidence, reason=exc.reason)
+    except (
+        RestoreEpochError,
+        ProfileDeletedError,
+        JobClaimError,
+    ):
+        raise
     except Exception:
         LOGGER.warning("Scoring batch evidence validation failed")
         return _insert_incomplete(connection, batch_id=batch_id, evidence=evidence, reason="validation_failed")
