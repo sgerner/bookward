@@ -23,7 +23,11 @@ from urllib.parse import quote, urljoin, urlparse, urlsplit, urlunsplit
 import httpx
 
 from .config import settings
-from .event_reversals import is_undo_compensation_event, normalize_event_order_id
+from .event_reversals import (
+    filter_active_interaction_events,
+    is_undo_compensation_event,
+    normalize_event_order_id,
+)
 from .http_bounds import (
     ERROR_BODY_MAX_BYTES,
     JSON_CONTENT_TYPES,
@@ -745,11 +749,9 @@ def _resolve_active_discovery_decisions(
         return []
 
     indexed_events: list[tuple[tuple[int, float, int, int], dict[str, Any]]] = []
-    for seq_idx, raw in enumerate(interaction_events):
-        if not isinstance(raw, Mapping):
-            continue
-        if str(raw.get("undone_at") or "").strip() or raw.get("undone"):
-            continue
+    for seq_idx, raw in enumerate(
+        filter_active_interaction_events(interaction_events)
+    ):
         event_type = (
             str(raw.get("event_type") or raw.get("action") or "").strip().casefold()
         )

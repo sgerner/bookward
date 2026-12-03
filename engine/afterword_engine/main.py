@@ -143,10 +143,12 @@ from .digest import (
 )
 from .decision_evidence import retract_recommendation_outcome_evidence
 from .event_reversals import (
+    SHORTLIST_OUTCOME_LABEL_KINDS,
     active_rejected_candidate_sql,
     event_not_undo_compensation_sql,
     event_not_undone_feedback_sql,
     feedback_active_sql,
+    is_feedback_undone,
 )
 from .learning import (
     EVENT_TYPES,
@@ -5805,15 +5807,22 @@ def _clear_explicit_feedback_outcomes(
     event_type: str,
     source: str = "ui",
     event_key: str | None = None,
+    label_kinds: Sequence[str] = ("explicit_feedback",),
+    delete_live: bool = True,
 ) -> None:
+    normalized_kinds = tuple(dict.fromkeys(str(kind) for kind in label_kinds if kind))
+    if not normalized_kinds:
+        return
+    kind_placeholders = ",".join("?" for _ in normalized_kinds)
     now = datetime.now(UTC).isoformat()
     if event_key is not None:
-        con.execute(
-            "DELETE FROM recommendation_outcomes "
-            "WHERE label_kind='explicit_feedback' AND event_id=("
-            "SELECT id FROM recommendation_events WHERE event_key=?)",
-            (event_key,),
-        )
+        if delete_live:
+            con.execute(
+                "DELETE FROM recommendation_outcomes "
+                f"WHERE label_kind IN ({kind_placeholders}) AND event_id=("
+                "SELECT id FROM recommendation_events WHERE event_key=?)",
+                (*normalized_kinds, event_key),
+            )
         retract_recommendation_outcome_evidence(
             con,
             candidate_id=candidate_id,
@@ -5821,21 +5830,24 @@ def _clear_explicit_feedback_outcomes(
             source=source,
             occurred_at=now,
             event_key=event_key,
+            label_kinds=normalized_kinds,
         )
         return
-    con.execute(
-        "DELETE FROM recommendation_outcomes "
-        "WHERE label_kind='explicit_feedback' AND ("
-        "event_id IN (SELECT id FROM recommendation_events WHERE candidate_id=?) "
-        "OR impression_id IN (SELECT id FROM recommendation_impressions WHERE candidate_id=?))",
-        (candidate_id, candidate_id),
-    )
+    if delete_live:
+        con.execute(
+            "DELETE FROM recommendation_outcomes "
+            f"WHERE label_kind IN ({kind_placeholders}) AND ("
+            "event_id IN (SELECT id FROM recommendation_events WHERE candidate_id=?) "
+            "OR impression_id IN (SELECT id FROM recommendation_impressions WHERE candidate_id=?))",
+            (*normalized_kinds, candidate_id, candidate_id),
+        )
     retract_recommendation_outcome_evidence(
         con,
         candidate_id=candidate_id,
         event_type=event_type,
         source=source,
         occurred_at=now,
+        label_kinds=normalized_kinds,
     )
 
 
@@ -5871,12 +5883,37 @@ def feedback(candidate_id: int, payload: FeedbackIn):
             "INSERT INTO feedback(candidate_id,action,previous_status) VALUES(?,?,?)",
             (candidate_id, payload.action, previous_status),
         ).lastrowid
-        if payload.action in {"restore", "maybe_later"}:
+        if payload.action == "maybe_later":
             _clear_explicit_feedback_outcomes(
                 con,
                 candidate_id,
                 event_type=payload.action,
                 source="ui",
+                label_kinds=SHORTLIST_OUTCOME_LABEL_KINDS,
+            )
+        elif payload.action == "restore":
+            _clear_explicit_feedback_outcomes(
+                con,
+                candidate_id,
+                event_type=payload.action,
+                source="ui",
+            )
+        elif payload.action == "reject":
+            _clear_explicit_feedback_outcomes(
+                con,
+                candidate_id,
+                event_type=payload.action,
+                source="ui",
+                label_kinds=SHORTLIST_OUTCOME_LABEL_KINDS,
+                delete_live=False,
+            )
+        elif payload.action == "save":
+            _clear_explicit_feedback_outcomes(
+                con,
+                candidate_id,
+                event_type="save",
+                source="ui",
+                delete_live=False,
             )
         label = 1.0 if payload.action == "save" else 0.0 if payload.action == "reject" else None
         try:
@@ -5918,7 +5955,7 @@ def _undo_feedback_in_connection(con, candidate_id: int, decision_id: int):
         or decision["previous_status"] == "read"
     ):
         raise HTTPException(404, "Undo is no longer available")
-    if str(decision["undone_at"] or "").strip():
+    if is_feedback_undone(decision):
         raise HTTPException(409, "This decision has already been undone")
     if decision["action"] not in {"save", "reject", "maybe_later", "restore"}:
         raise HTTPException(404, "Undo is no longer available")
@@ -5970,15 +6007,8 @@ def _undo_feedback_in_connection(con, candidate_id: int, decision_id: int):
         candidate_id,
         event_type=compensation,
         source="ui_undo",
-        event_key=f"feedback:{decision_id}",
+        label_kinds=SHORTLIST_OUTCOME_LABEL_KINDS,
     )
-    if compensation in {"restore", "maybe_later"}:
-        _clear_explicit_feedback_outcomes(
-            con,
-            candidate_id,
-            event_type=compensation,
-            source="ui_undo",
-        )
     undone_event = con.execute(
         "SELECT id,run_id FROM recommendation_events WHERE event_key=?",
         (f"feedback:{decision_id}",),
@@ -6002,7 +6032,7 @@ def _undo_feedback_in_connection(con, candidate_id: int, decision_id: int):
             "FROM recommendation_events e "
             "WHERE e.candidate_id=? "
             "AND e.event_type IN ('save','reject','maybe_later','restore') "
-            f"AND {event_not_undo_compensation_sql('e')} "
+            f"AND {event_not_undo_compensation_sql('e', include_source=True)} "
             f"AND {event_not_undone_feedback_sql('e', 'f')} "
             "ORDER BY datetime(e.occurred_at) DESC, e.id DESC LIMIT 1",
             (candidate_id,),
@@ -6029,44 +6059,73 @@ def _undo_feedback_in_connection(con, candidate_id: int, decision_id: int):
                     is not None
                 ):
                     prior_run_id = str(archived_prior["run_id"])
-                has_live_prior_outcome = (
-                    con.execute(
-                        "SELECT 1 FROM recommendation_outcomes "
-                        "WHERE label_kind='explicit_feedback' AND event_id IN ("
-                        "    SELECT id FROM recommendation_events WHERE candidate_id=?"
-                        ") LIMIT 1",
-                        (candidate_id,),
-                    ).fetchone()
-                    is not None
-                )
-                if not has_live_prior_outcome:
-                    undo_run_id = prior_run_id
-                    undo_label = 1.0 if compensation == "save" else 0.0
-                    undo_label_kind = "explicit_feedback"
-                    if (
-                        archived_prior is not None
-                        and prior_run_id == str(archived_prior["run_id"])
-                    ):
-                        undo_confidence = float(archived_prior["confidence"])
-                    else:
-                        undo_confidence = 0.8 if prior_run_id else 0.5
+                undo_run_id = prior_run_id
+                undo_label = 1.0 if compensation == "save" else 0.0
+                undo_label_kind = "explicit_feedback"
+                if (
+                    archived_prior is not None
+                    and prior_run_id == str(archived_prior["run_id"])
+                ):
+                    undo_confidence = float(archived_prior["confidence"])
                 else:
-                    undo_run_id = undone_run_id or prior_run_id
+                    undo_confidence = 0.8 if prior_run_id else 0.5
             else:
                 undo_run_id = undone_run_id or prior_run_id
-    elif compensation == "librarr_import" and undo_run_id is None:
+        elif prior_event is None and compensation in {"save", "reject"}:
+            legacy_prior = con.execute(
+                f"SELECT id,action FROM feedback f "
+                f"WHERE f.candidate_id=? AND {feedback_active_sql('f')} "
+                "ORDER BY f.id DESC LIMIT 1",
+                (candidate_id,),
+            ).fetchone()
+            if legacy_prior is not None and str(legacy_prior["action"]) == compensation:
+                undo_run_id = None
+                undo_label = 1.0 if compensation == "save" else 0.0
+                undo_label_kind = "explicit_feedback"
+                undo_confidence = 0.5
+    elif compensation == "librarr_import":
         prior_import = con.execute(
-            "SELECT e.run_id FROM recommendation_events e "
+            "SELECT e.id,e.event_key,e.run_id FROM recommendation_events e "
             "WHERE e.candidate_id=? AND e.event_type='librarr_import' "
-            f"AND {event_not_undo_compensation_sql('e')} "
-            "AND e.run_id IS NOT NULL "
+            f"AND {event_not_undo_compensation_sql('e', include_source=True)} "
+            f"AND {event_not_undone_feedback_sql('e', 'f')} "
             "ORDER BY datetime(e.occurred_at) DESC, e.id DESC LIMIT 1",
             (candidate_id,),
         ).fetchone()
-        if prior_import and prior_import["run_id"]:
-            candidate_import_run = str(prior_import["run_id"])
-            if _run_impression(con, candidate_import_run, candidate_id) is not None:
-                undo_run_id = candidate_import_run
+        if prior_import is not None:
+            prior_import_run_id = (
+                str(prior_import["run_id"]) if prior_import["run_id"] else None
+            )
+            if (
+                prior_import_run_id
+                and _run_impression(con, prior_import_run_id, candidate_id) is None
+            ):
+                prior_import_run_id = None
+            archived_import = con.execute(
+                "SELECT run_id,confidence "
+                "FROM recommendation_evidence_outcomes "
+                "WHERE event_key=? AND label_kind='librarr_import' "
+                "ORDER BY event_revision DESC, id DESC LIMIT 1",
+                (str(prior_import["event_key"]),),
+            ).fetchone()
+            if (
+                prior_import_run_id is None
+                and archived_import is not None
+                and archived_import["run_id"]
+                and _run_impression(con, str(archived_import["run_id"]), candidate_id)
+                is not None
+            ):
+                prior_import_run_id = str(archived_import["run_id"])
+            undo_run_id = prior_import_run_id
+            undo_label = 1.0
+            undo_label_kind = "librarr_import"
+            if (
+                archived_import is not None
+                and prior_import_run_id == str(archived_import["run_id"])
+            ):
+                undo_confidence = float(archived_import["confidence"])
+            else:
+                undo_confidence = 0.7
 
     try:
         record_event_in_connection(
@@ -6229,8 +6288,25 @@ def bulk_feedback(payload: BulkFeedbackIn):
                 _clear_explicit_feedback_outcomes(
                     con,
                     candidate_id,
-                    event_type="restore",
+                    event_type=payload.action,
                     source="ui",
+                )
+            elif payload.action == "reject":
+                _clear_explicit_feedback_outcomes(
+                    con,
+                    candidate_id,
+                    event_type=payload.action,
+                    source="ui",
+                    label_kinds=SHORTLIST_OUTCOME_LABEL_KINDS,
+                    delete_live=False,
+                )
+            elif payload.action == "save":
+                _clear_explicit_feedback_outcomes(
+                    con,
+                    candidate_id,
+                    event_type="save",
+                    source="ui",
+                    delete_live=False,
                 )
             candidate_run_id = (
                 payload.run_id if candidate_id in run_candidate_ids else None
@@ -6374,6 +6450,34 @@ def _record_librarr_import_in_connection(
                 (int(impression["id"]),),
             ).fetchone()
             is not None
+        )
+    for undo_import in con.execute(
+        "SELECT event_key FROM recommendation_events "
+        "WHERE candidate_id=? AND event_type='librarr_import' "
+        "AND event_key GLOB 'undo-feedback:*'",
+        (cid,),
+    ).fetchall():
+        _clear_explicit_feedback_outcomes(
+            con,
+            cid,
+            event_type="librarr_import",
+            source="librarr",
+            event_key=str(undo_import["event_key"]),
+            label_kinds=("librarr_import",),
+        )
+    for negative_feedback in con.execute(
+        "SELECT DISTINCT e.event_key FROM recommendation_events e "
+        "JOIN recommendation_outcomes o ON o.event_id=e.id "
+        "WHERE e.candidate_id=? AND o.label_kind='explicit_feedback' AND o.label < 0.5",
+        (cid,),
+    ).fetchall():
+        _clear_explicit_feedback_outcomes(
+            con,
+            cid,
+            event_type="librarr_import",
+            source="librarr",
+            event_key=str(negative_feedback["event_key"]),
+            label_kinds=("explicit_feedback",),
         )
     next_seq = int(
         con.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM recommendation_events").fetchone()[0]
