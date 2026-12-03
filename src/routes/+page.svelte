@@ -56,6 +56,12 @@
     createPendingActionSubmit,
     createUndoDecisionSubmit,
   } from "#lib/reader-form-actions.js";
+  import {
+    formatLocalIsoDate,
+    compareRecentReadsOrder,
+    resolveBrowserTimeZone,
+    type DateOverridePatch,
+  } from "#lib/reading-history-dates.js";
   import { tokenForView } from "#lib/api-token-ui.js";
   import { payloadErrorMessage } from "#lib/client-errors.js";
   import {
@@ -63,6 +69,13 @@
     type TransientNotice,
     type UndoBanner,
   } from "#lib/notification-channels.js";
+  import {
+    canDismissNotificationsOnEscape,
+    resetStickyShellScrollTop,
+    scrollIntoStickyShellView,
+    stickyShell,
+    stickyShellToast,
+  } from "#lib/sticky-shell.js";
   import {
     isFocusableTarget,
     resolveFocusTarget,
@@ -273,7 +286,9 @@
   let sourcesChunkError = $state("");
   let settingsChunkLoading = $state(false);
   let settingsChunkError = $state("");
-  let pendingSettingsSectionId = $state<string | null>(null);
+  let pendingSettingsSectionId = $state<
+    "librarr-settings" | "csv-import-settings" | null
+  >(null);
   let readingHistoryChunkLoading = $state(false);
   let readingHistoryChunkError = $state("");
 
@@ -298,7 +313,8 @@
   let markReadInitialHistorical = $state(false);
   let markReadError = $state("");
   let markReadOpener = $state<Element | null>(null);
-  const todayIsoDate = new Date().toISOString().slice(0, 10);
+  let todayIsoDate = $state(formatLocalIsoDate());
+  let browserTimeZone = $state(resolveBrowserTimeZone());
   let discoverSearch = $state("");
   let savedSearch = $state("");
   let decisionsSearch = $state("");
@@ -312,6 +328,7 @@
   let measuredSynopses = $state(new Set<number>());
   let overflowingSynopses = $state(new Set<number>());
   let openReadMenuId = $state<number | null>(null);
+  let pendingSettingsAnchorId = $state<"librarr-settings" | "csv-import-settings" | null>(null);
   const DISCOVER_PAGE_SIZE = 8;
   const DECISION_PAGE_SIZE = 24;
   const FILTER_DEBOUNCE_MS = 180;
@@ -1016,11 +1033,11 @@
       const section = document.getElementById(sectionId);
       if (section) {
         pendingSettingsSectionId = null;
-        section.scrollIntoView({
+        pendingSettingsAnchorId =
+          workspaceBackupStatus === null ? sectionId : null;
+        scrollIntoStickyShellView(section, {
           behavior: motionScrollBehavior(),
-          block: "start",
         });
-        section.focus({ preventScroll: true });
         return;
       }
     }
@@ -1030,7 +1047,10 @@
   }
 
   function requestSettingsView(
-    options: { clearError?: boolean; focusSectionId?: string } = {},
+    options: {
+      clearError?: boolean;
+      focusSectionId?: "librarr-settings" | "csv-import-settings";
+    } = {},
   ) {
     if (options.focusSectionId) {
       pendingSettingsSectionId = options.focusSectionId;
@@ -1121,9 +1141,7 @@
       typeof window !== "undefined" ? new URL(window.location.href) : null,
     pushUrl: (nextUrl) => void goto(nextUrl, { shallow: true }),
     scrollToTop: () => {
-      if (typeof window !== "undefined") {
-        window.scrollTo(0, 0);
-      }
+      resetStickyShellScrollTop();
     },
     onViewEvaluated: (view) => {
       const nextToken = tokenForView(view, untrack(() => revealedApiToken));
@@ -1131,6 +1149,7 @@
       revealedApiToken = nextToken;
       if (view !== "settings") {
         pendingSettingsSectionId = null;
+        pendingSettingsAnchorId = null;
       }
       librarrChunkError = "";
       librarrChunkErrorBook = null;
@@ -1146,6 +1165,9 @@
           void requestSettingsView({ clearError: true });
         }
       }
+    },
+    onViewChange: () => {
+      notifications.dismissUndo();
     },
     onResetDecisionPagination: () => {
       readingHistoryVisibleCount = 30;
@@ -1269,19 +1291,20 @@
     }
     urlNavigation.goHome();
   }
-  async function goToLibrarrSettings() {
+  async function jumpToSettingsSection(
+    sectionId: "librarr-settings" | "csv-import-settings",
+  ) {
     go("settings");
     await requestSettingsView({
       clearError: true,
-      focusSectionId: "librarr-settings",
+      focusSectionId: sectionId,
     });
   }
+  async function goToLibrarrSettings() {
+    await jumpToSettingsSection("librarr-settings");
+  }
   async function goToCsvImportSettings() {
-    go("settings");
-    await requestSettingsView({
-      clearError: true,
-      focusSectionId: "csv-import-settings",
-    });
+    await jumpToSettingsSection("csv-import-settings");
   }
   function announceActionError(message: string) {
     notifications.announceError(message);
@@ -1290,6 +1313,157 @@
   function announceActionSuccess(message: string) {
     notifications.announceSuccess(message);
   }
+
+  function positionReadMenu(
+    node: HTMLElement,
+    initial: { open: boolean; panelId: string },
+  ) {
+    let current = initial;
+    let observer: ResizeObserver | null = null;
+    let listening = false;
+
+    const clearInlinePosition = (panelEl: HTMLElement | null) => {
+      if (!panelEl) return;
+      panelEl.style.removeProperty("left");
+      panelEl.style.removeProperty("top");
+      panelEl.style.removeProperty("max-height");
+    };
+
+    const syncPosition = () => {
+      if (!current.open || typeof window === "undefined") return;
+      const panelEl =
+        (document.getElementById(current.panelId) as HTMLElement | null) ??
+        node.closest<HTMLElement>('[role="dialog"]');
+      if (!panelEl) return;
+      const siteHeaderEl = document.querySelector<HTMLElement>(
+        '[data-sticky-shell] > header',
+      );
+      const mobileNavEl = document.querySelector<HTMLElement>(
+        '[data-sticky-shell] > nav[aria-label="Mobile navigation"]',
+      );
+      const triggerEl = Array.from(
+        document.querySelectorAll<HTMLElement>(
+          "[data-popover-root] > button[aria-controls]",
+        ),
+      ).find((btn) => btn.getAttribute("aria-controls") === current.panelId);
+      if (!triggerEl) return;
+
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      let headerBottom = 0;
+      if (siteHeaderEl) {
+        const headerPos = getComputedStyle(siteHeaderEl).position;
+        if (headerPos === "sticky" || headerPos === "fixed") {
+          headerBottom = Math.max(0, siteHeaderEl.getBoundingClientRect().bottom);
+        }
+      }
+      const minTop = Math.max(8, Math.ceil(headerBottom + 8));
+
+      let bottomLimit = vh;
+      if (mobileNavEl) {
+        const navStyle = getComputedStyle(mobileNavEl);
+        if (navStyle.display !== "none") {
+          bottomLimit = Math.min(
+            vh,
+            Math.max(0, mobileNavEl.getBoundingClientRect().top),
+          );
+        }
+      }
+      const maxBottom = Math.max(minTop + 80, Math.floor(bottomLimit - 8));
+      panelEl.style.maxHeight = `${Math.max(80, maxBottom - minTop)}px`;
+
+      const triggerRect = triggerEl.getBoundingClientRect();
+      const panelRect = panelEl.getBoundingClientRect();
+      const panelWidth = panelRect.width || Math.min(224, Math.max(160, vw - 32));
+      const panelHeight = panelRect.height || 104;
+
+      const rawLeft = triggerRect.right - panelWidth;
+      const clampedLeft = Math.min(
+        Math.max(8, Math.round(rawLeft)),
+        Math.max(8, Math.floor(vw - panelWidth - 8)),
+      );
+
+      const GAP = 8;
+      const aboveTop = triggerRect.top - GAP - panelHeight;
+      const belowTop = Math.max(minTop, triggerRect.bottom + GAP);
+      const spaceAbove = triggerRect.top - GAP - minTop;
+      const spaceBelow = maxBottom - (triggerRect.bottom + GAP);
+
+      let nextTop: number;
+      if (aboveTop >= minTop) {
+        nextTop = Math.round(aboveTop);
+      } else if (belowTop + panelHeight <= maxBottom || spaceBelow >= spaceAbove) {
+        nextTop = Math.round(
+          Math.min(belowTop, Math.max(minTop, maxBottom - panelHeight)),
+        );
+      } else {
+        nextTop = Math.round(
+          Math.max(minTop, Math.min(aboveTop, maxBottom - panelHeight)),
+        );
+      }
+
+      panelEl.style.left = `${clampedLeft}px`;
+      panelEl.style.top = `${nextTop}px`;
+    };
+
+    const detach = () => {
+      observer?.disconnect();
+      observer = null;
+      if (listening && typeof window !== "undefined") {
+        window.removeEventListener("resize", syncPosition);
+        window.removeEventListener("scroll", syncPosition, true);
+        listening = false;
+      }
+      const panelEl =
+        typeof document !== "undefined"
+          ? ((document.getElementById(current.panelId) as HTMLElement | null) ??
+            node.closest<HTMLElement>('[role="dialog"]'))
+          : null;
+      clearInlinePosition(panelEl);
+    };
+
+    const syncLifecycle = () => {
+      if (!current.open || typeof window === "undefined") {
+        detach();
+        return;
+      }
+      syncPosition();
+      queueMicrotask(syncPosition);
+      if (!listening) {
+        window.addEventListener("resize", syncPosition);
+        window.addEventListener("scroll", syncPosition, true);
+        listening = true;
+      }
+      if (!observer && typeof ResizeObserver !== "undefined") {
+        observer = new ResizeObserver(syncPosition);
+        const panelEl =
+          (document.getElementById(current.panelId) as HTMLElement | null) ??
+          node.closest<HTMLElement>('[role="dialog"]');
+        const siteHeaderEl = document.querySelector<HTMLElement>(
+          '[data-sticky-shell] > header',
+        );
+        const mobileNavEl = document.querySelector<HTMLElement>(
+          '[data-sticky-shell] > nav[aria-label="Mobile navigation"]',
+        );
+        if (panelEl) observer.observe(panelEl);
+        if (siteHeaderEl) observer.observe(siteHeaderEl);
+        if (mobileNavEl) observer.observe(mobileNavEl);
+      }
+    };
+
+    syncLifecycle();
+
+    return {
+      update(next: { open: boolean; panelId: string }) {
+        current = next;
+        syncLifecycle();
+      },
+      destroy() {
+        detach();
+      },
+    };
+  }
+
 
   function withPending(key: string, add: boolean) {
     const next = new Set(pendingActions);
@@ -1337,7 +1511,7 @@
     const actionEl = sourceEl?.closest<HTMLElement>("[data-card-action]") ?? null;
     const action =
       actionEl?.dataset.cardAction ??
-      (sourceEl?.closest("[data-read-menu-root]") ? "read-menu" : null);
+      (sourceEl?.closest('[id^="read-menu-panel-"]') ? "read-menu" : null);
     const cardEl =
       sourceEl?.closest<HTMLElement>("[data-book-card]") ??
       (fallbackBookId != null
@@ -1391,7 +1565,7 @@
       : (snapshot?.action ?? null);
 
     if (options.includeReadMenuTrigger && snapshot?.bookId != null) {
-      targets.push(`[data-read-menu-trigger="${snapshot.bookId}"]`);
+      targets.push(`button[aria-controls="read-menu-panel-${snapshot.bookId}"]`);
     }
 
     if (snapshot?.bookId != null) {
@@ -1969,6 +2143,39 @@
     workspaceHistory = workspaceHistory.map((entry) =>
       entry.id === id ? { ...entry, rating } : entry,
     );
+  }
+
+  function handleHistoryItemDateChanged(id: number, patch: DateOverridePatch) {
+    const currentOrder = new Map(
+      workspaceHistory.map((entry, index) => [entry.id, index]),
+    );
+    workspaceHistory = workspaceHistory
+      .map((entry) =>
+        entry.id === id
+          ? {
+              ...entry,
+              read_at: patch.read_at,
+              ...(patch.source !== undefined && "source" in entry
+                ? { source: patch.source }
+                : {}),
+            }
+          : entry,
+      )
+      .sort((left, right) => {
+        const leftDated = Boolean(left.read_at?.trim());
+        const rightDated = Boolean(right.read_at?.trim());
+        if (leftDated !== rightDated) return leftDated ? -1 : 1;
+        if (leftDated) return compareRecentReadsOrder(left, right);
+        return (currentOrder.get(left.id) ?? 0) - (currentOrder.get(right.id) ?? 0);
+      });
+  }
+
+  function refreshLocalToday(): string {
+    const nextToday = formatLocalIsoDate();
+    if (todayIsoDate !== nextToday) todayIsoDate = nextToday;
+    const nextTimeZone = resolveBrowserTimeZone();
+    if (browserTimeZone !== nextTimeZone) browserTimeZone = nextTimeZone;
+    return nextToday;
   }
 
   async function handleCatalogAuditCompleted() {
@@ -2618,6 +2825,7 @@
     book: PageBook,
     options: { historical?: boolean; preserveOpener?: boolean } = {},
   ) {
+    refreshLocalToday();
     if (!options.preserveOpener) {
       const activeBeforeOpen =
         typeof document !== "undefined" ? document.activeElement : null;
@@ -3008,6 +3216,39 @@
 
 
   $effect(() => {
+    const anchorId = pendingSettingsAnchorId;
+    if (!anchorId || typeof window === "undefined") return;
+    if (activeView !== "settings" || restoreFenced) {
+      pendingSettingsAnchorId = null;
+      return;
+    }
+    if (workspaceBackupStatus !== null) {
+      pendingSettingsAnchorId = null;
+      void tick().then(() => {
+        if (activeView !== "settings" || restoreFenced) return;
+        scrollIntoStickyShellView(document.getElementById(anchorId), {
+          behavior: "auto",
+          focus: false,
+        });
+      });
+      return;
+    }
+    const cancelPendingAnchor = () => {
+      pendingSettingsAnchorId = null;
+    };
+    window.addEventListener("wheel", cancelPendingAnchor, { passive: true });
+    window.addEventListener("touchmove", cancelPendingAnchor, { passive: true });
+    window.addEventListener("pointerdown", cancelPendingAnchor, { passive: true });
+    window.addEventListener("keydown", cancelPendingAnchor);
+    return () => {
+      window.removeEventListener("wheel", cancelPendingAnchor);
+      window.removeEventListener("touchmove", cancelPendingAnchor);
+      window.removeEventListener("pointerdown", cancelPendingAnchor);
+      window.removeEventListener("keydown", cancelPendingAnchor);
+    };
+  });
+
+  $effect(() => {
     if (restoreFenced) {
       if (activeView !== "settings") {
         activeView = "settings";
@@ -3047,22 +3288,22 @@
       syncFromUrl(new URL(window.location.href));
     };
     const onKeydown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && openReadMenuId !== null) {
-        const menuId = openReadMenuId;
-        openReadMenuId = null;
-        document.querySelector<HTMLButtonElement>(`[data-read-menu-trigger="${menuId}"]`)?.focus();
-      }
-    };
-    const onPointerDown = (event: PointerEvent) => {
-      const target = event.target;
-      if (openReadMenuId !== null && target instanceof Node) {
-        const menuRoot = document.querySelector<HTMLElement>(`[data-read-menu-root="${openReadMenuId}"]`);
-        if (menuRoot && !menuRoot.contains(target)) openReadMenuId = null;
+      if (!event.defaultPrevented && canDismissNotificationsOnEscape(event, { openReadMenuId })) {
+        const focusWasInToast = Boolean(
+          document.activeElement?.closest?.("[data-sticky-toast-stack]"),
+        );
+        if (notifications.dismissAll() && focusWasInToast) {
+          void tick().then(() => {
+            if (!isFocusLost()) return;
+            resolveFocusTarget(
+              resolveCardHandoffTargets(null, { preferPrimaryAction: true }),
+            )?.focus({ preventScroll: true });
+          });
+        }
       }
     };
     window.addEventListener("popstate", onPopState);
     window.addEventListener("keydown", onKeydown);
-    document.addEventListener("pointerdown", onPointerDown);
     const context = (
       document as Document & {
         modelContext?: {
@@ -3171,10 +3412,16 @@
       telemetry.destroy();
       window.removeEventListener("popstate", onPopState);
       window.removeEventListener("keydown", onKeydown);
-      document.removeEventListener("pointerdown", onPointerDown);
     };
   });
 </script>
+
+<svelte:window onfocus={refreshLocalToday} />
+<svelte:document
+  onvisibilitychange={() => {
+    if (document.visibilityState === "visible") refreshLocalToday();
+  }}
+/>
 
 <svelte:head>
   <title>{activeView === "saved" ? "Shortlist · Bookward" : activeView === "decisions" && decisionFilter === "read" ? "Reading history · Bookward" : activeView === "decisions" ? "History · Bookward" : activeView === "sources" ? "Sources · Bookward" : activeView === "settings" ? "Settings · Bookward" : "Discover · Bookward"}</title>
@@ -3192,6 +3439,11 @@
 
 <div
   data-sticky-shell
+  use:stickyShell={{
+    toastActive: Boolean(undoBanner || transientNotice),
+    toastKey: `${undoBanner?.key ?? ""}:${transientNotice?.id ?? ""}`,
+    viewKey: activeView,
+  }}
   class="relative isolate flex min-h-screen flex-col overflow-x-clip text-surface-900-100 before:pointer-events-none before:fixed before:inset-0 before:-z-10 before:content-[''] before:bg-[radial-gradient(circle_at_14%_2%,_color-mix(in_oklab,_var(--color-primary-500)_72%,_transparent)_0%,_transparent_36%),radial-gradient(circle_at_86%_8%,_color-mix(in_oklab,_var(--color-secondary-500)_60%,_transparent)_0%,_transparent_32%),radial-gradient(circle_at_52%_100%,_color-mix(in_oklab,_var(--color-tertiary-500)_64%,_transparent)_0%,_transparent_44%)] before:opacity-70 after:pointer-events-none after:fixed after:inset-0 after:-z-10 after:content-[''] after:bg-[linear-gradient(118deg,_transparent_0%,_color-mix(in_oklab,_var(--color-primary-500)_22%,_transparent)_42%,_transparent_68%),linear-gradient(180deg,_transparent_50%,_color-mix(in_oklab,_var(--color-secondary-500)_18%,_transparent)_100%)] after:opacity-90 dark:before:opacity-90 dark:after:opacity-100"
 >
   <header
@@ -3277,10 +3529,14 @@
     </div>
   </header>
 
-  <div
-    class="mx-auto flex w-full max-w-7xl flex-1 gap-10 px-4 pb-10 pt-8 sm:px-6 lg:px-8 lg:pb-14 lg:pt-12"
+  <main
+    id="main-content"
+    tabindex="-1"
+    class="min-h-0 min-w-0 w-full flex-1 overflow-y-auto md:overflow-y-visible"
   >
-    <main id="main-content" tabindex="-1" class="min-w-0 flex-1">
+    <div
+      class="mx-auto min-w-0 w-full max-w-7xl px-4 pb-10 pt-8 sm:px-6 lg:px-8 lg:pb-14 lg:pt-12"
+    >
       <div
         class="sr-only"
         role={formIsError ? "alert" : "status"}
@@ -3295,11 +3551,13 @@
       />
       {#if undoBanners.length > 0 || transientNotice}
         <div
+          data-sticky-toast-stack
+          use:stickyShellToast
           inert={Boolean(
             (markReadBook && MarkReadModalComponent) ||
               (librarrSearchOpen && LibrarrModalComponent),
           )}
-          class="pointer-events-none fixed inset-x-0 top-[calc(env(safe-area-inset-top)+4.75rem)] z-50 flex flex-col items-end gap-3 px-4 sm:inset-x-auto sm:right-5 sm:w-[min(26rem,calc(100vw-2.5rem))] sm:px-0"
+          class="pointer-events-none fixed inset-x-0 z-50 flex flex-col items-end gap-3 px-4 sm:inset-x-auto sm:right-5 sm:w-[min(26rem,calc(100vw-2.5rem))] sm:px-0"
         >
           <div
             class="pointer-events-auto flex max-h-[calc(100dvh-env(safe-area-inset-top)-5.25rem)] w-full max-w-md flex-col gap-2.5 overflow-x-hidden overflow-y-auto overscroll-contain"
@@ -3605,7 +3863,7 @@
               use:trackRecommendation={{ candidateId: book.id }}
               out:fade={{ duration: motionDuration(160) }}
               animate:flip={{ duration: motionDuration(360) }}
-              class={`relative isolate card group grid min-w-0 grid-cols-1 bg-gradient-to-br from-primary-500/8 via-transparent to-secondary-500/8 ${view === "decisions" ? decisionVariant : "preset-tonal-surface"} shadow-lg shadow-primary-500/5 transition duration-300 hover:-translate-y-1 hover:shadow-2xl hover:shadow-primary-500/10 ${openReadMenuId === book.id ? "z-30 overflow-visible" : "overflow-hidden"} sm:grid-cols-[10rem_minmax(0,1fr)] ${index === 0 && view === "discover" ? "lg:col-span-2 lg:grid-cols-[12rem_minmax(0,1fr)]" : ""}`}
+              class={`relative isolate card group grid min-w-0 grid-cols-1 bg-gradient-to-br from-primary-500/8 via-transparent to-secondary-500/8 ${view === "decisions" ? decisionVariant : "preset-tonal-surface"} shadow-lg shadow-primary-500/5 transition duration-300 hover:-translate-y-1 hover:shadow-2xl hover:shadow-primary-500/10 overflow-hidden sm:grid-cols-[10rem_minmax(0,1fr)] ${index === 0 && view === "discover" ? "lg:col-span-2 lg:grid-cols-[12rem_minmax(0,1fr)]" : ""}`}
             >
               <BookCoverTrigger
                 title={book.title}
@@ -3721,31 +3979,39 @@
                       <ProfileField profileId={data.user?.profile_id} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="maybe_later" /><input type="hidden" name="run_id" value={book.recommendation_run_id ?? ""} /><button type="submit" data-card-action="later" class="btn btn-icon btn-sm min-h-10 min-w-10 preset-tonal-surface" aria-label={`Maybe later on ${book.title}`} title="Maybe later — never expires; hides from Discover and digests until you act on it in History" aria-busy={isPending(`later-${book.id}`)}>{#if isPending(`later-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<Clock size={16} />{/if}</button>
                     </form>
-                    <div class="relative z-50 ml-auto shrink-0" data-read-menu-root={book.id}>
-                      <button
-                        type="button"
-                        class="btn btn-icon btn-xs min-h-8 min-w-8 preset-tonal-surface"
-                        aria-label={`More options for ${book.title}`}
-                        data-read-menu-trigger={book.id}
-                        data-card-action="read-menu"
-                        aria-expanded={openReadMenuId === book.id}
-                        title="More options"
-                        onclick={() => (openReadMenuId = openReadMenuId === book.id ? null : book.id)}
-                      ><EllipsisVertical size={15} /></button>
-                      {#if openReadMenuId === book.id}<div
-                        in:fly={{ y: 8, duration: motionDuration(180) }}
-                        out:fly={{ y: 8, duration: motionDuration(140) }}
-                        class="absolute bottom-full right-0 z-50 mb-2 w-56 border preset-filled-surface-50-950 p-3 text-left normal-case shadow-xl"
-                      >
-                        <p class="text-sm font-semibold text-surface-950-50">Already read this?</p>
-                        <button
-                          type="button"
-                          class="btn btn-sm btn-reflow mt-3 min-h-10 w-full preset-filled-primary-500"
-                          aria-label={`Mark Read: ${book.title} by ${book.author}`}
-                          onclick={() => openMarkRead(book, { historical: true })}
-                        ><BookOpen size={14} /> Mark Read</button>
-                      </div>{/if}
-                    </div>
+                    <PopoverDialog
+                      bind:open={() => openReadMenuId === book.id, (next) => {
+                        if (next) openReadMenuId = book.id;
+                        else if (openReadMenuId === book.id) openReadMenuId = null;
+                      }}
+                      topLayer
+                      panelId={`read-menu-panel-${book.id}`}
+                      class="relative ml-auto shrink-0"
+                      triggerClass="btn btn-icon btn-xs min-h-8 min-w-8 preset-tonal-surface"
+                      triggerLabel={`More options for ${book.title}`}
+                      triggerTitle="More options"
+                      triggerCardAction="read-menu"
+                      dialogLabel={`More options for ${book.title}`}
+                      panelClass="fixed left-0 top-0 right-auto bottom-auto z-50 m-0 min-w-0 w-[min(14rem,calc(100vw-2rem))] overflow-x-hidden overflow-y-auto rounded-container border border-surface-200-800 preset-filled-surface-50-950 p-3 text-left normal-case shadow-xl"
+                    >
+                      {#snippet trigger()}
+                        <EllipsisVertical size={15} aria-hidden="true" />
+                      {/snippet}
+                      {#snippet children({ close, panelId })}
+                        <div use:positionReadMenu={{ open: openReadMenuId === book.id, panelId }}>
+                          <p class="text-reflow text-sm font-semibold text-surface-950-50">Already read this?</p>
+                          <button
+                            type="button"
+                            class="btn btn-sm btn-reflow mt-3 min-h-10 w-full preset-filled-primary-500"
+                            aria-label={`Mark Read: ${book.title} by ${book.author}`}
+                            onclick={() => {
+                              close(true);
+                              openMarkRead(book, { historical: true });
+                            }}
+                          ><BookOpen size={14} aria-hidden="true" /> Mark Read</button>
+                        </div>
+                      {/snippet}
+                    </PopoverDialog>
                   {:else if book.status === "saved" || book.status === "imported"}
                     {#if librarrConnected}
                       <button in:fly={{ y: 8, duration: motionDuration(180) }} type="button" data-card-action="librarr" class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" aria-label={`Find in Librarr: ${book.title} by ${book.author}`} aria-busy={librarrChunkLoadingBookId === book.id || undefined} onclick={() => openLibrarrSearch(book)}>{#if librarrChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Search size={15} />{/if} Find in Librarr</button>
@@ -3935,11 +4201,13 @@
             bind:visibleCount={readingHistoryVisibleCount}
             bind:statusMessage={readingHistoryStatusMessage}
             bind:immediate={readingHistoryImmediate}
-            {todayIsoDate}
+            {browserTimeZone}
+            onRefreshToday={refreshLocalToday}
             {profileHeaders}
             {announceActionSuccess}
             {announceActionError}
             onHistoryItemRated={handleHistoryItemRated}
+            onHistoryItemDateChanged={handleHistoryItemDateChanged}
           />
         {:else}
           <section
@@ -4139,8 +4407,8 @@
           </div>
         {/if}
       </div>
-    </main>
-  </div>
+    </div>
+  </main>
 
   <nav
     class="sticky inset-x-0 bottom-0 z-40 mt-auto flex flex-wrap border-t preset-filled-surface-50-950 pb-[env(safe-area-inset-bottom)] md:hidden"
@@ -4172,7 +4440,7 @@
       opener={markReadOpener}
       {resolveMarkReadFallback}
       profileId={data.user?.profile_id}
-      {todayIsoDate}
+      onRefreshToday={refreshLocalToday}
       {isPending}
       {submitMarkRead}
       {motionDuration}

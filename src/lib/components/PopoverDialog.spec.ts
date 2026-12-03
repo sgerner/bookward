@@ -33,18 +33,20 @@ describe("PopoverDialog", () => {
 
     expect(body).toContain('aria-haspopup="dialog"');
     expect(body).toContain('aria-expanded="false"');
+    expect(body).not.toContain('data-card-action=');
     expect(body).toContain(`id="${panelId}"`);
     expect(body).toContain('role="dialog"');
     expect(body).toContain('aria-label="Menu"');
     expect(body).toMatch(new RegExp(`<div[^>]*id="${panelId}"[^>]*hidden`));
   });
 
-  it("supports an explicit panelId and unhidden open state", () => {
+  it("supports an explicit panelId, triggerCardAction, and unhidden open state", () => {
     const { body } = render(PopoverDialog, {
       props: {
         open: true,
         panelId: "profile-menu-panel",
         triggerLabel: "Open profile menu",
+        triggerCardAction: "read-menu",
         dialogLabel: "Profile",
         trigger: triggerSnippet,
         children: panelSnippet,
@@ -52,6 +54,7 @@ describe("PopoverDialog", () => {
     });
 
     expect(body).toContain('aria-controls="profile-menu-panel"');
+    expect(body).toContain('data-card-action="read-menu"');
     expect(body).toContain('aria-expanded="true"');
     expect(body).toContain('id="profile-menu-panel"');
     expect(body).toContain('aria-label="Profile"');
