@@ -28,7 +28,15 @@ describe("StarRatingBadge", () => {
     expect(body).not.toContain("aria-label");
   });
 
-  it("omits markup when rating is null or zero", () => {
+  it("renders quarter-star and arbitrary imported fractional ratings losslessly and omits markup when null or zero", () => {
+    const quarter = render(StarRatingBadge, { props: { rating: 0.25 } }).body;
+    expect(quarter).toContain('<span aria-hidden="true">0.25 ★</span>');
+    expect(quarter).toContain('<span class="sr-only">Your rating: 0.25 stars</span>');
+
+    const imported = render(StarRatingBadge, { props: { rating: 3.33 } }).body;
+    expect(imported).toContain('<span aria-hidden="true">3.33 ★</span>');
+    expect(imported).toContain('<span class="sr-only">Your rating: 3.33 stars</span>');
+
     expect(render(StarRatingBadge, { props: { rating: null } }).body).not.toContain("★");
     expect(render(StarRatingBadge, { props: { rating: 0 } }).body).not.toContain("★");
   });
