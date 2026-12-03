@@ -4018,7 +4018,7 @@ def _dedupe_and_hide(con) -> int:
         try:
             for shelf_row in con.execute(
                 "SELECT title, author, additional_authors, isbn, openlibrary_work_id "
-                "FROM goodreads_shelf_items WHERE shelf='currently-reading'"
+                "FROM goodreads_shelf_items WHERE shelf IN ('currently-reading', 'did-not-finish')"
             ).fetchall():
                 currently_reading_rows.append(dict(shelf_row))
         except sqlite3.OperationalError as exc:

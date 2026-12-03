@@ -3047,12 +3047,13 @@ def test_validate_snapshot_rejects_unknown_post_36_migration_versions(database, 
     source_snap = backups.backup_directory() / f"{snap['id']}.sqlite3"
     assert backups._validate_snapshot(source_snap) == REVERSIBLE_OVERLAP_MIGRATION_VERSION
 
-    unknown_branch_snap = tmp_path / "sibling-migration.sqlite3"
-    shutil.copy2(source_snap, unknown_branch_snap)
-    with sqlite3.connect(unknown_branch_snap) as con:
-        con.execute("INSERT INTO schema_migrations(version) VALUES(387)")
-        con.commit()
+    for unmerged_version in (38, 387):
+        unknown_branch_snap = tmp_path / f"sibling-migration-{unmerged_version}.sqlite3"
+        shutil.copy2(source_snap, unknown_branch_snap)
+        with sqlite3.connect(unknown_branch_snap) as con:
+            con.execute("INSERT INTO schema_migrations(version) VALUES(?)", (unmerged_version,))
+            con.commit()
 
-    with pytest.raises(backups.BackupError, match="newer Bookward version"):
-        backups._validate_snapshot(unknown_branch_snap)
+        with pytest.raises(backups.BackupError, match="newer Bookward version"):
+            backups._validate_snapshot(unknown_branch_snap)
 

@@ -4164,7 +4164,7 @@ def test_isolated_overlap_migration_recovers_prior_overlap_rejections_without_ex
             (REVERSIBLE_OVERLAP_MIGRATION_VERSION,),
         )
 
-    # Verify isolated migration 408 coexists cleanly when another PR adds migration 37.
+    # Verify isolated migration 408 coexists cleanly alongside migration 37 and future sequential migrations.
     base_migrations = [
         item for item in MIGRATIONS if item[0] != REVERSIBLE_OVERLAP_MIGRATION_VERSION
     ]
@@ -4174,7 +4174,7 @@ def test_isolated_overlap_migration_recovers_prior_overlap_rejections_without_ex
     monkeypatch.setattr(
         db_module,
         "MIGRATIONS",
-        [*base_migrations, (37, "SELECT 1;"), overlap_entry],
+        [*base_migrations, (38, "SELECT 1;"), overlap_entry],
     )
 
     # Run isolated migration twice to verify both correctness and idempotency.
@@ -4184,7 +4184,7 @@ def test_isolated_overlap_migration_recovers_prior_overlap_rejections_without_ex
     applied_versions = {
         item["version"] for item in rows("SELECT version FROM schema_migrations")
     }
-    assert {36, 37, REVERSIBLE_OVERLAP_MIGRATION_VERSION} <= applied_versions
+    assert {36, 37, 38, REVERSIBLE_OVERLAP_MIGRATION_VERSION} <= applied_versions
 
     assert row("SELECT status FROM candidates WHERE id=?", (recovered_demo_overlap,))["status"] == "recommended"
     assert row(
@@ -4710,6 +4710,62 @@ def test_restoring_hidden_candidates_leaves_intrinsically_rejected_items_rejecte
         (undo_bulk_rej,),
     )["quality_status"] == "rejected"
 
+    # 4. Clearing currently-reading / did-not-finish shelves via purge_deleted_shelf_evidence
+    #    must keep active did-not-finish rows hidden and leave intrinsically rejected hidden rows in 'rejected'.
+    from afterword_engine.ingestion import purge_deleted_shelf_evidence
+
+    with transaction() as con:
+        dnf_active_cid = con.execute(
+            "INSERT INTO candidates(title,author,description,source_id,status,normalized_key) "
+            "VALUES('Active DNF Book','Author DNF','Desc',?,'hidden','active-dnf-book') RETURNING id",
+            (src_id,),
+        ).fetchone()[0]
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.90,audit_version=? WHERE candidate_id=?",
+            (QUALITY_VERSION, dnf_active_cid),
+        )
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf,source,title,author) "
+            "VALUES('did-not-finish','storygraph_csv','Active DNF Book','Author DNF')"
+        )
+        shelf_cleared_rej_cid = con.execute(
+            "INSERT INTO candidates(title,author,description,source_id,status,normalized_key) "
+            "VALUES('Fourth Wing Omnibus','Rebecca Yarros','Desc',?,'hidden','fourth-wing-omnibus') RETURNING id",
+            (src_id,),
+        ).fetchone()[0]
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='pending',flags_json='[]' WHERE candidate_id=?",
+            (shelf_cleared_rej_cid,),
+        )
+        reconcile_hidden_candidates(con)
+        assert (
+            con.execute("SELECT status FROM candidates WHERE id=?", (dnf_active_cid,)).fetchone()[0]
+            == "hidden"
+        )
+        purge_deleted_shelf_evidence(
+            con,
+            [
+                {
+                    "shelf": "currently-reading",
+                    "source": "goodreads_csv",
+                    "title": "Fourth Wing Omnibus",
+                    "author": "Rebecca Yarros",
+                    "additional_authors": "",
+                    "isbn": None,
+                    "openlibrary_work_id": None,
+                }
+            ],
+        )
+
+    assert row("SELECT status FROM candidates WHERE id=?", (shelf_cleared_rej_cid,))["status"] == "rejected"
+    assert (
+        row(
+            "SELECT quality_status FROM candidate_quality WHERE candidate_id=?",
+            (shelf_cleared_rej_cid,),
+        )["quality_status"]
+        == "rejected"
+    )
+
     discover_ids = {item["id"] for item in recommendation_list(status="recommended", limit=None)}
     assert discover_ids.isdisjoint(
         {
@@ -4720,6 +4776,8 @@ def test_restoring_hidden_candidates_leaves_intrinsically_rejected_items_rejecte
             demo_local_study_guide,
             int(undo_hidden_rej),
             int(undo_bulk_rej),
+            int(dnf_active_cid),
+            int(shelf_cleared_rej_cid),
         }
     )
 

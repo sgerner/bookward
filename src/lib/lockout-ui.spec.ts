@@ -48,6 +48,9 @@ describe('lockout and unlock SSR markup with FormField structured errors', () =>
 		expect(html).toContain('auth_admin unlock');
 		expect(html).toContain('value="reader"');
 		expect(html).not.toContain('aria-invalid="true"');
+		expect(html).toContain('aria-disabled="false"');
+		expect(html).toContain('aria-busy="false"');
+		expect(html).not.toMatch(/<button\b[^>]*\sdisabled(?:=""|(?=[\s>]))/);
 	});
 
 	it('renders /account HTTP 429 password-change lockout banner with warning styling', () => {

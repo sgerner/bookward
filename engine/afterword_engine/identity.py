@@ -1312,12 +1312,25 @@ class AsymmetricIdentityLookup:
             query_exact, query_prefix = candidate_keys
         return self.matches_keys(query_exact, query_prefix)
 
-    def matching_rows(self, item) -> list[object]:
+    def matching_rows(
+        self,
+        item,
+        *,
+        candidate_keys=None,
+    ) -> list[object]:
         """Return deduplicated indexed rows matching ``item`` in insertion order."""
 
         if not self.any_match_keys:
             return []
-        query_exact, query_prefix = book_row_exact_and_prefix_match_keys(item)
+        if candidate_keys is None:
+            query_exact, query_prefix = book_row_exact_and_prefix_match_keys(item)
+        elif hasattr(candidate_keys, "exact_keys") and hasattr(
+            candidate_keys, "prefix_keys"
+        ):
+            query_exact = candidate_keys.exact_keys
+            query_prefix = candidate_keys.prefix_keys
+        else:
+            query_exact, query_prefix = candidate_keys
         seen_object_ids: set[int] = set()
         matched: list[object] = []
         for key in query_exact:
