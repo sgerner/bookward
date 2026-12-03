@@ -57,6 +57,7 @@ from .identity import (
     book_row_identity_match_keys,
     read_metadata_identity_hash,
 )
+from .tenancy import profile_database_path
 from .http_bounds import (
     JSON_CONTENT_TYPES,
     SOURCE_CONTENT_TYPES,
@@ -6084,6 +6085,8 @@ async def enrich_book_metadata(items):
     lookup_cache = {}
     google_books_api_key = (
         await asyncio.to_thread(private_setting, "association_google_books_api_key", "")
+        if profile_database_path().exists()
+        else ""
     ).strip()
 
     async with metadata_client() as client:
@@ -7356,7 +7359,7 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
 
 
 def _load_stored_preview_candidates(possible_keys: list[str]) -> dict[str, dict]:
-    if not possible_keys:
+    if not possible_keys or not profile_database_path().exists():
         return {}
     try:
         return _load_stored_scan_candidates(possible_keys)
