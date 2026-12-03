@@ -2911,7 +2911,7 @@ describe("page actions", () => {
       reclaimable_bytes: 2 * 1024 * 1024,
       auto_vacuum_mode: "incremental",
       evidence_used_bytes: 64 * 1024 * 1024,
-      evidence_quota_bytes: 512 * 1024 * 1024,
+      evidence_quota_bytes: 2 * 1024 * 1024 * 1024,
       evidence_status: "healthy",
     };
     let compactCalls = 0;
