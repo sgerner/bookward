@@ -23,6 +23,12 @@ import numpy as np
 from .config import settings
 from .database import rows
 from .embeddings import content_hash, resolve_embedding_target
+from .event_reversals import (
+    event_not_undone_feedback_sql,
+    feedback_active_sql,
+    is_undo_compensation_event,
+    normalize_event_order_id,
+)
 from .identity import book_identity
 from .scoring import document
 from .subjects import (
@@ -121,22 +127,23 @@ def load_interaction_events(
     profile across browsers and devices.
     """
     values: tuple[Any, ...] = (max(1, min(MAX_INTERACTION_EVENTS, int(limit))),)
-    query = """
-        SELECT id,candidate_id,event_type,value,occurred_at,title,author,genres,description,release_date,metadata
+    query = f"""
+        SELECT id,event_key,candidate_id,event_type,value,occurred_at,title,author,genres,description,release_date,metadata
         FROM (
-            SELECT e.id,e.candidate_id,e.event_type,e.value,e.occurred_at,
+            SELECT e.id,e.event_key,e.candidate_id,e.event_type,e.value,e.occurred_at,
                    c.title,c.author,c.genres,c.description,c.release_date,e.metadata
             FROM recommendation_events e
             JOIN candidates c ON c.id=e.candidate_id
             WHERE e.event_type IN ('save','reject','maybe_later','restore','read','librarr_import')
+              AND {event_not_undone_feedback_sql('e', 'f')}
             UNION ALL
-            SELECT 1000000000+f.id AS id,f.candidate_id,f.action AS event_type,
+            SELECT 1000000000+f.id AS id,NULL AS event_key,f.candidate_id,f.action AS event_type,
                    NULL AS value,f.created_at AS occurred_at,
                    c.title,c.author,c.genres,c.description,c.release_date,NULL AS metadata
             FROM feedback f
             JOIN candidates c ON c.id=f.candidate_id
             WHERE f.action IN ('save','reject','maybe_later','restore')
-              AND f.undone_at IS NULL
+              AND {feedback_active_sql('f')}
               AND NOT EXISTS (
                   SELECT 1 FROM recommendation_events e
                   WHERE e.event_key='feedback:' || f.id
@@ -437,6 +444,10 @@ def _effective_event_datetime(
     return occurred
 
 
+def _is_undo_compensation(event: Mapping[str, Any]) -> bool:
+    return is_undo_compensation_event(event)
+
+
 def _event_order(
     event: dict[str, Any],
     input_index: int = 0,
@@ -450,10 +461,7 @@ def _event_order(
     # Stable event ids and input order break timestamp ties. Missing timestamps
     # sort before dated events, allowing a later known action to supersede them.
     timestamp = occurred.timestamp() if isinstance(occurred, datetime) else float("-inf")
-    try:
-        event_id = int(event.get("id") or 0)
-    except (TypeError, ValueError):
-        event_id = 0
+    event_id = normalize_event_order_id(event.get("id"))
     return timestamp, event_id, input_index
 
 
@@ -478,12 +486,20 @@ def _event_label(event: dict[str, Any]) -> tuple[float | None, float]:
             rating = float(event.get("value"))
         except (TypeError, ValueError):
             return None, 0.0
-        if not math.isfinite(rating):
+        if not math.isfinite(rating) or rating <= 0:
             return None, 0.0
-        if rating >= 4:
-            return 1.0, 1.0 if rating >= 5 else 0.85
-        if 0 < rating <= 2:
-            return 0.0, 1.0 if rating <= 1 else 0.85
+        if rating >= 3.5:
+            if rating >= 5:
+                return 1.0, 1.0
+            if rating >= 4:
+                return 1.0, 0.85
+            return 1.0, 0.7
+        if rating <= 2.5:
+            if rating <= 1:
+                return 0.0, 1.0
+            if rating <= 2:
+                return 0.0, 0.85
+            return 0.0, 0.7
     # Three-star and unrated reads are neutral. Opens, searches, and missing
     # actions are not satisfaction labels.
     return None, 0.0
@@ -551,11 +567,16 @@ def _latest_observations(
         identity = book_identity(event.get("title", ""), event.get("author", ""))
         if identity == "\x1f":
             continue
+        is_fallback = _is_undo_compensation(event)
+        existing = deduped.get(identity)
+        if existing is not None and not existing[5] and is_fallback:
+            continue
         occurred = _effective_event_datetime(event, event_type=event_type)
         order_key = _event_order(event, input_index, occurred=occurred)
-        existing = deduped.get(identity)
         if existing is None:
-            deduped[identity] = [order_key, order_key, identity, event, occurred]
+            deduped[identity] = [order_key, order_key, identity, event, occurred, is_fallback]
+        elif existing[5] and not is_fallback:
+            existing[:] = [order_key, order_key, identity, event, occurred, False]
         else:
             if order_key < existing[0]:
                 existing[0] = order_key
@@ -566,7 +587,7 @@ def _latest_observations(
 
     vectors = interaction_vectors or {}
     observations: list[dict[str, Any]] = []
-    for _first_key, _winner_key, identity, event, occurred in sorted(
+    for _first_key, _winner_key, identity, event, occurred, _is_fallback in sorted(
         deduped.values(), key=lambda entry: entry[0]
     ):
         label, reliability = _event_label(event)

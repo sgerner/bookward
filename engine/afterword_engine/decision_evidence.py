@@ -229,12 +229,24 @@ def _resolve_pools(pools: Mapping[str, Any]) -> dict[str, Any]:
             else []
         ),
     }
+
+
 def _profile_snapshot(
     item: Mapping[str, Any],
     *,
     state: _RawJsonState | None = None,
 ) -> dict[str, Any]:
+    from .event_reversals import is_undo_compensation_event
+
     result = _snapshot(item, PROFILE_FIELDS, state=state)
+    if is_undo_compensation_event(item):
+        raw_id = result.get("id")
+        neg_id = (
+            -abs(raw_id)
+            if isinstance(raw_id, int) and not isinstance(raw_id, bool) and raw_id != 0
+            else -1
+        )
+        dict.__setitem__(result, "id", neg_id)
     raw_meta = item.get("metadata")
     parsed_meta: Mapping[str, Any] | None = None
     if isinstance(raw_meta, Mapping):
