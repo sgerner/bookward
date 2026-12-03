@@ -114,6 +114,7 @@
     shouldNavigateForWorkspaceReload,
     shouldRefillDrainedSlice,
     shouldReloadForSourceToggle,
+    shouldResetReadingHistoryAfterAction,
     splitOverviewBooks,
     type BookStatusDelta,
     type DecisionFilter,
@@ -2818,14 +2819,7 @@
         if (actionKey === "sync") {
           resetClientPagination();
         }
-        if (
-          actionKey.startsWith("read-") ||
-          actionKey.startsWith("shortlist-read-") ||
-          (reloadedWorkspace && actionKey === "goodreads-rss") ||
-          actionKey === "csv-import" ||
-          actionKey === "goodreads-csv" ||
-          actionKey === "restore-backup"
-        ) {
+        if (shouldResetReadingHistoryAfterAction(actionKey, reloadedWorkspace)) {
           resetReadingHistory();
         }
         if (reloadedWorkspace) {
