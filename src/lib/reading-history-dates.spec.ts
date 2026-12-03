@@ -1,10 +1,13 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
-  applyReadingHistoryDatePatch,
   FUTURE_READ_DATE_MESSAGE,
   READ_DATE_INPUT_VALIDATION_MESSAGE,
   READ_DATE_UPDATE_VALIDATION_MESSAGE,
+  applyDateOverrides,
+  applyReadingHistoryDatePatch,
   compareRecentReadsOrder,
+  createReadingHistoryDateController,
+  deriveRecentReads,
   formatHistoryDate,
   formatLocalIsoDate,
   isReadDateSaveDisabled,
@@ -296,5 +299,205 @@ describe("reading-history-dates", () => {
       { id: 3, read_at: "2024-05-15", created_at: "2026-01-01 00:00:00" },
     ].sort(compareRecentReadsOrder);
     expect(partialOrdered.map((item) => item.id)).toEqual([3, 2, 1]);
+  });
+
+  it("updates Recent Reads from full loaded history across optimistic edits, server reconciliation, and rollbacks without resetting concurrent rating or score updates", async () => {
+    let resolveCommit!: (saved: { read_at: string | null; source?: string }) => void;
+    let rejectFail!: (err: Error) => void;
+    let mode: "commit" | "fail" = "commit";
+
+    const saveDate = vi.fn(
+      () =>
+        new Promise<{ read_at: string | null; source?: string }>(
+          (resolve, reject) => {
+            if (mode === "commit") {
+              resolveCommit = resolve;
+            } else {
+              rejectFail = reject;
+            }
+          },
+        ),
+    );
+
+    let serverHistory = [
+      {
+        id: 10,
+        title: "Older Dated",
+        author: "Author A",
+        rating: 4 as number | null,
+        read_at: "2026-05-10" as string | null,
+      },
+      {
+        id: 11,
+        title: "Undated Newer Created",
+        author: "Author B",
+        rating: 5 as number | null,
+        read_at: null as string | null,
+      },
+      {
+        id: 12,
+        title: "Undated Older Created",
+        author: "Author C",
+        rating: null as number | null,
+        read_at: null as string | null,
+      },
+    ];
+    let loadedHistory = [
+      {
+        id: 10,
+        title: "Older Dated",
+        author: "Author A",
+        rating: 4 as number | null,
+        read_at: "2026-05-10" as string | null,
+        source: "manual",
+        created_at: "2026-10-01 12:00:00",
+        algorithm_score: 78.2 as number | null,
+        algorithm_explanation: ["Initial A"],
+      },
+      {
+        id: 11,
+        title: "Undated Newer Created",
+        author: "Author B",
+        rating: 5 as number | null,
+        read_at: null as string | null,
+        source: "manual_history",
+        created_at: "2026-09-02 08:00:00",
+        algorithm_score: 81.0 as number | null,
+        algorithm_explanation: ["Initial B"],
+      },
+      {
+        id: 12,
+        title: "Undated Older Created",
+        author: "Author C",
+        rating: null as number | null,
+        read_at: null as string | null,
+        source: "goodreads_csv",
+        created_at: "2026-09-01 23:00:00",
+        algorithm_score: 74.5 as number | null,
+        algorithm_explanation: ["Initial C"],
+      },
+      {
+        id: 25,
+        title: "Promoted From Full History",
+        author: "Author D",
+        rating: 3 as number | null,
+        read_at: null as string | null,
+        source: "manual_history",
+        created_at: "2026-01-01 00:00:00",
+        algorithm_score: 71.4 as number | null,
+        algorithm_explanation: ["Initial D"],
+      },
+    ];
+
+    const controller = createReadingHistoryDateController({
+      saveDate,
+      onItemDateChange: (id, patch) => {
+        loadedHistory = applyReadingHistoryDatePatch(loadedHistory, id, patch);
+        serverHistory = serverHistory.map((entry) =>
+          entry.id === id ? { ...entry, read_at: patch.read_at } : entry,
+        );
+      },
+    });
+
+    // 1. Start date edit on item 25 (outside serverHistory) and concurrently update its rating & score.
+    const commitPromise = controller.update(loadedHistory[3], "2026-11-20");
+    loadedHistory = loadedHistory.map((entry) =>
+      entry.id === 25
+        ? {
+            ...entry,
+            rating: 4.75,
+            algorithm_score: 94.8,
+            algorithm_explanation: ["Refreshed score"],
+          }
+        : entry,
+    );
+
+    const optimisticRecent = deriveRecentReads(
+      serverHistory,
+      loadedHistory,
+      controller.getState().overrides,
+      { 25: 4.75 },
+      3,
+    );
+    expect(optimisticRecent.map((item) => item.id)).toEqual([25, 10, 11]);
+    expect(optimisticRecent[0]).toMatchObject({
+      id: 25,
+      read_at: "2026-11-20",
+      rating: 4.75,
+    });
+
+    resolveCommit({ read_at: "2026-11-20", source: "manual" });
+    await commitPromise;
+
+    // Even after serverHistory reconciliation clears dateOverrides/ratingOverrides,
+    // item 25 stays promoted in Recent Reads and keeps concurrent rating & score updates.
+    controller.reconcileServerHistory();
+    expect(controller.getState().overrides).toEqual({});
+
+    const reconciledRecent = deriveRecentReads(
+      serverHistory,
+      loadedHistory,
+      controller.getState().overrides,
+      {},
+      3,
+    );
+    expect(reconciledRecent.map((item) => item.id)).toEqual([25, 10, 11]);
+    expect(reconciledRecent[0]).toMatchObject({
+      id: 25,
+      read_at: "2026-11-20",
+      rating: 4.75,
+    });
+    expect(loadedHistory.find((entry) => entry.id === 25)).toMatchObject({
+      id: 25,
+      rating: 4.75,
+      read_at: "2026-11-20",
+      source: "manual",
+      algorithm_score: 94.8,
+      algorithm_explanation: ["Refreshed score"],
+    });
+
+    // 2. Failed date clear on item 10 rolls back Recent Reads order while preserving concurrent rating & score updates.
+    mode = "fail";
+    const failPromise = controller.update(loadedHistory[0], null);
+    loadedHistory = loadedHistory.map((entry) =>
+      entry.id === 10
+        ? {
+            ...entry,
+            rating: 4.25,
+            algorithm_score: 91.3,
+            algorithm_explanation: ["Concurrent score A"],
+          }
+        : entry,
+    );
+    serverHistory = serverHistory.map((entry) =>
+      entry.id === 10 ? { ...entry, rating: 4.25 } : entry,
+    );
+
+    // While pending clear, undated item 10 (created_at 2026-10-01) orders after dated 25 and ahead of undated 11 (2026-09-02).
+    const pendingClearRecent = deriveRecentReads(
+      serverHistory,
+      loadedHistory,
+      controller.getState().overrides,
+      {},
+      3,
+    );
+    expect(pendingClearRecent.map((item) => item.id)).toEqual([25, 10, 11]);
+    expect(pendingClearRecent[1]?.read_at).toBeNull();
+
+    rejectFail(new Error("Upstream 500"));
+    await failPromise;
+
+    const syncedAfterRollback = applyDateOverrides(
+      loadedHistory,
+      controller.getState().overrides,
+    );
+    expect(syncedAfterRollback.find((entry) => entry.id === 10)).toMatchObject({
+      id: 10,
+      rating: 4.25,
+      read_at: "2026-05-10",
+      source: "manual",
+      algorithm_score: 91.3,
+      algorithm_explanation: ["Concurrent score A"],
+    });
   });
 });

@@ -1,4 +1,5 @@
 import type { LayoutServerLoad } from './$types';
+import { resolveDeferredSessionUser } from '#lib/server/engine.js';
 import {
 	DEFAULT_MODE,
 	DEFAULT_THEME,
@@ -11,6 +12,7 @@ import {
 } from '#lib/theme.js';
 
 export const load: LayoutServerLoad = async ({ locals, cookies }) => {
+	await resolveDeferredSessionUser(locals);
 	const cookieTheme = cookies.get(THEME_STORAGE_KEY);
 	const cookieMode = cookies.get(MODE_STORAGE_KEY);
 	let theme = isThemeName(cookieTheme) ? cookieTheme : DEFAULT_THEME;

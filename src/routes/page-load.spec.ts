@@ -381,6 +381,7 @@ describe("universal +page.ts view preloading and SSR form rendering", () => {
 
     const lazyHelperPaths = [
       "src/lib/components/ModalDialog.svelte",
+      "src/lib/components/reader/RemoveReadModal.svelte",
       "src/lib/librarr-stream.ts",
       "src/lib/api-token-clipboard.ts",
       "src/lib/digest-ui.ts",
@@ -393,6 +394,12 @@ describe("universal +page.ts view preloading and SSR form rendering", () => {
         `${helper} must not be included in the initial / static closure`,
       ).toBe(false);
     }
+    expect(
+      dynamicModuleIds.some((id) =>
+        id.endsWith("src/lib/components/reader/RemoveReadModal.svelte"),
+      ),
+      "RemoveReadModal.svelte should be emitted in a dynamically imported chunk",
+    ).toBe(true);
 
     expect(
       staticModuleIds.some((id) => id.endsWith("src/routes/+page.svelte")),
@@ -404,6 +411,7 @@ describe("universal +page.ts view preloading and SSR form rendering", () => {
     expect(combinedInMemoryStaticJs).not.toContain("Choose your sources.");
     expect(combinedInMemoryStaticJs).not.toContain("Backup & recovery");
     expect(combinedInMemoryStaticJs).not.toContain("mark-read-title");
+    expect(combinedInMemoryStaticJs).not.toContain("remove-read-title");
     expect(combinedInMemoryStaticJs).not.toContain("librarr-search-title");
     expect(combinedInMemoryStaticJs).not.toContain("/api/reading-history/scores");
     expect(combinedInMemoryStaticJs).not.toContain("Could not load models.dev catalog.");
@@ -456,6 +464,7 @@ describe("universal +page.ts view preloading and SSR form rendering", () => {
     expect(combinedStaticJs).not.toContain("Choose your sources.");
     expect(combinedStaticJs).not.toContain("Backup & recovery");
     expect(combinedStaticJs).not.toContain("mark-read-title");
+    expect(combinedStaticJs).not.toContain("remove-read-title");
     expect(combinedStaticJs).not.toContain("librarr-search-title");
     expect(combinedStaticJs).not.toContain("/api/reading-history/scores");
     expect(combinedStaticJs).not.toContain("Could not load models.dev catalog.");
@@ -475,6 +484,10 @@ describe("lazy view/modal client interactions and focus restoration", () => {
 
             let profileId = $state('profile-a');
             let librarrConnected = $state(0);
+            let goodreadsUrl = $state('');
+            let readCount = $state(1);
+            let recentHistory = $state<Array<Record<string, unknown>>>([]);
+            let extraBooks = $state<Array<Record<string, unknown>>>([]);
 
             const savedBook = {
               id: 501,
@@ -505,14 +518,14 @@ describe("lazy view/modal client interactions and focus restoration", () => {
                 auth_methods: ['password'],
               },
               recommendation_run_id: 'run-lazy',
-              books: [savedBook],
+              books: [savedBook, ...extraBooks],
               recommendations_has_more: false,
               recommendation_genres: ['Science Fiction'],
               decisions: [],
               decisions_has_more: false,
               decision_genres: [],
-              history: [],
-              readCount: 1,
+              history: recentHistory,
+              readCount,
               backupStatus: {
                 enabled: false,
                 interval_hours: 24,
@@ -525,7 +538,7 @@ describe("lazy view/modal client interactions and focus restoration", () => {
               digestReview: { requested: false, ids: [], books: [] },
               sources: [],
               profile: {
-                goodreads_url: '',
+                goodreads_url: goodreadsUrl,
                 goodreads_rss_last_sync_at: '',
                 goodreads_rss_last_status: '',
                 goodreads_rss_last_attempt_at: '',
@@ -575,6 +588,55 @@ describe("lazy view/modal client interactions and focus restoration", () => {
             export function switchProfile(nextId: string) {
               profileId = nextId;
             }
+
+            export function prepareRemoveReadScenario() {
+              profileId = 'profile-remove-read';
+              goodreadsUrl = 'https://www.goodreads.com/review/list_rss/42?shelf=read';
+              readCount = 2;
+              recentHistory = [
+                {
+                  id: 11,
+                  title: 'Dune',
+                  author: 'Frank Herbert',
+                  rating: 5,
+                  read_at: '2026-01-15',
+                  source: 'manual',
+                  created_at: '2026-01-15T00:00:00Z',
+                },
+                {
+                  id: 12,
+                  title: 'Left Hand of Darkness',
+                  author: 'Ursula K. Le Guin',
+                  rating: null,
+                  read_at: '2026-01-10',
+                  source: 'manual',
+                  created_at: '2026-01-10T00:00:00Z',
+                },
+              ];
+              extraBooks = [
+                {
+                  id: 711,
+                  title: 'Dune',
+                  author: 'Frank Herbert',
+                  synopsis: 'Desert planet Arrakis.',
+                  cover_url: '',
+                  source_url: '',
+                  published_on: '1965-08-01',
+                  published_kind: 'published',
+                  genres: ['Science Fiction'],
+                  score: 90,
+                  metadata_confidence: 0.95,
+                  reason: 'Classic sci-fi.',
+                  status: 'read',
+                  source: 'Bookward Curated',
+                  recommendation_run_id: 'run-lazy',
+                },
+              ];
+            }
+
+            export function setGoodreadsUrl(nextUrl: string) {
+              goodreadsUrl = nextUrl;
+            }
           </script>
 
           <ReaderPage {data} form={null} />
@@ -583,46 +645,82 @@ describe("lazy view/modal client interactions and focus restoration", () => {
           import { flushSync, mount } from 'svelte';
           import LazyHost from './__virtual_LazyHost.svelte';
 
-          (window as unknown as { __historyFetches: string[] }).__historyFetches = [];
-          (window as unknown as { __scoreQueries: string[] }).__scoreQueries = [];
+          const w = window as unknown as {
+            __historyFetches: string[];
+            __scoreQueries: string[];
+            __deleteRequests: Array<{ id: number; body: unknown }>;
+            __failNextDeleteMessage: string | null;
+          };
+          w.__historyFetches = [];
+          w.__scoreQueries = [];
+          w.__deleteRequests = [];
+          w.__failNextDeleteMessage = null;
+          let removedIds = new Set<number>();
+
           window.fetch = async (input, init) => {
             const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
             const parsed = new URL(rawUrl, 'http://bookward.test');
-            if (parsed.pathname === '/api/reading-history') {
+            const method = (init?.method ?? 'GET').toUpperCase();
+            if (parsed.pathname === '/api/reading-history' && method === 'GET') {
               const headers = new Headers(init?.headers);
-              (window as unknown as { __historyFetches: string[] }).__historyFetches.push(
-                headers.get('x-bookward-profile') ?? 'none',
+              w.__historyFetches.push(headers.get('x-bookward-profile') ?? 'none');
+              const baseItems = [
+                {
+                  id: 11,
+                  title: 'Dune',
+                  author: 'Frank Herbert',
+                  rating: 5,
+                  read_at: '2026-01-15',
+                  source: 'manual',
+                  created_at: '2026-01-15T00:00:00Z',
+                  rank_score: 90,
+                  algorithm_score: 90,
+                  algorithm_explanation: ['Classic sci-fi'],
+                  metadata_confidence: 0.95,
+                },
+                {
+                  id: 12,
+                  title: 'Left Hand of Darkness',
+                  author: 'Ursula K. Le Guin',
+                  rating: null,
+                  read_at: '2026-01-10',
+                  source: 'manual',
+                  created_at: '2026-01-10T00:00:00Z',
+                  rank_score: null,
+                  algorithm_score: null,
+                  algorithm_explanation: [],
+                  metadata_confidence: null,
+                },
+              ].filter((entry) => !removedIds.has(entry.id));
+              return new Response(
+                JSON.stringify({ items: baseItems }),
+                { status: 200, headers: { 'content-type': 'application/json' } },
               );
+            }
+            const deleteMatch = parsed.pathname.match(/^\\/api\\/reading-history\\/(\\d+)$/);
+            if (deleteMatch && method === 'DELETE') {
+              const id = Number(deleteMatch[1]);
+              const body = init?.body ? JSON.parse(String(init.body)) : {};
+              w.__deleteRequests.push({ id, body });
+              if (w.__failNextDeleteMessage) {
+                const msg = w.__failNextDeleteMessage;
+                w.__failNextDeleteMessage = null;
+                return new Response(JSON.stringify({ detail: msg }), {
+                  status: 500,
+                  headers: { 'content-type': 'application/json' },
+                });
+              }
+              removedIds.add(id);
+              const restoredStatus = body.target_status === 'shortlist' ? 'saved' : 'recommended';
               return new Response(
                 JSON.stringify({
-                  items: [
-                    {
-                      id: 11,
-                      title: 'Dune',
-                      author: 'Frank Herbert',
-                      rating: 5,
-                      read_at: '2026-01-15',
-                      source: 'manual',
-                      created_at: '2026-01-15T00:00:00Z',
-                      rank_score: 90,
-                      algorithm_score: 90,
-                      algorithm_explanation: ['Classic sci-fi'],
-                      metadata_confidence: 0.95,
-                    },
-                    {
-                      id: 12,
-                      title: 'Left Hand of Darkness',
-                      author: 'Ursula K. Le Guin',
-                      rating: null,
-                      read_at: '2026-01-10',
-                      source: 'manual',
-                      created_at: '2026-01-10T00:00:00Z',
-                      rank_score: null,
-                      algorithm_score: null,
-                      algorithm_explanation: [],
-                      metadata_confidence: null,
-                    },
-                  ],
+                  deleted_id: id,
+                  id,
+                  target_status: body.target_status ?? 'discover',
+                  updated_candidate_ids: [700 + id],
+                  restored_candidates: [{ id: 700 + id, status: restoredStatus }],
+                  still_suppressed_by_other_read: false,
+                  job_id: 1,
                 }),
                 { status: 200, headers: { 'content-type': 'application/json' } },
               );
@@ -790,6 +888,254 @@ describe("lazy view/modal client interactions and focus restoration", () => {
     expect(historyTelemetry).toEqual({
       historyFetches: ["profile-a", "profile-b"],
       scoreQueries: ["profile-a:?ids=12", "profile-b:?ids=12"],
+    });
+  });
+
+  it("keeps RemoveReadModal focused on deletion choices, preserves state and focus on failure, and restores focus across History and Settings", async () => {
+    const openAndCancelResult = await session.evaluate<{
+      isModal: boolean;
+      titleText: string | null;
+      radioValues: string[];
+      initialFocusOption: string | null;
+      hasGoodreadsWarning: boolean;
+      hasArticleInsideDialog: boolean;
+      restoredTriggerOnCancel: string | null;
+    }>(`(async () => {
+      window.__host.prepareRemoveReadScenario();
+      window.__flush();
+
+      const clickNav = (label) => {
+        const btn = Array.from(document.querySelectorAll('header nav button')).find(
+          (b) => b.textContent?.includes(label),
+        );
+        btn.click();
+        window.__flush();
+      };
+
+      clickNav('History');
+      const readChip = Array.from(document.querySelectorAll('section[aria-label="History filters"] button')).find(
+        (b) => b.textContent?.includes('Read'),
+      );
+      if (readChip?.getAttribute('aria-pressed') !== 'true') {
+        readChip.click();
+        window.__flush();
+      }
+      for (let i = 0; i < 30 && !document.querySelector('[data-remove-read-trigger="history-11"]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+
+      const trigger11 = document.querySelector('[data-remove-read-trigger="history-11"]');
+      trigger11.focus();
+      trigger11.click();
+      window.__flush();
+
+      for (let i = 0; i < 30 && !document.querySelector('dialog#remove-read-dialog[open]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      await new Promise((r) => setTimeout(r, 20));
+
+      const dialog = document.querySelector('dialog#remove-read-dialog[open]');
+      const isModal = Boolean(dialog && dialog.matches(':modal'));
+      const titleText = dialog?.querySelector('#remove-read-title')?.textContent?.trim() ?? null;
+      const radioValues = Array.from(dialog?.querySelectorAll('[role="radio"]') ?? []).map(
+        (el) => el.getAttribute('data-remove-read-option') ?? '',
+      );
+      const initialFocusOption = document.activeElement?.getAttribute('data-remove-read-option') ?? null;
+      const hasGoodreadsWarning = Boolean(dialog?.querySelector('[data-goodreads-sync-warning]'));
+      const hasArticleInsideDialog = Boolean(dialog?.querySelector('article'));
+
+      const cancelBtn = Array.from(dialog?.querySelectorAll('button') ?? []).find(
+        (b) => b.textContent?.trim() === 'Cancel',
+      );
+      cancelBtn.click();
+      window.__flush();
+      for (let i = 0; i < 20 && document.querySelector('dialog#remove-read-dialog[open]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+
+      return {
+        isModal,
+        titleText,
+        radioValues,
+        initialFocusOption,
+        hasGoodreadsWarning,
+        hasArticleInsideDialog,
+        restoredTriggerOnCancel: document.activeElement?.getAttribute('data-remove-read-trigger') ?? null,
+      };
+    })()`);
+
+    expect(openAndCancelResult).toEqual({
+      isModal: true,
+      titleText: "Remove from read",
+      radioValues: ["discover", "shortlist"],
+      initialFocusOption: "discover",
+      hasGoodreadsWarning: true,
+      hasArticleInsideDialog: false,
+      restoredTriggerOnCancel: "history-11",
+    });
+
+    const failureRollbackResult = await session.evaluate<{
+      hasGoodreadsWarning: boolean;
+      dialogStillOpen: boolean;
+      alertText: string | null;
+      focusedSubmitButton: boolean;
+      activeCardTriggers: string[];
+      readChipText: string | null;
+    }>(`(async () => {
+      window.__host.setGoodreadsUrl('');
+      window.__flush();
+      window.__failNextDeleteMessage = 'Database write failed during read removal.';
+
+      const trigger11 = document.querySelector('[data-remove-read-trigger="history-11"]');
+      trigger11.focus();
+      trigger11.click();
+      window.__flush();
+      for (let i = 0; i < 20 && !document.querySelector('dialog#remove-read-dialog[open]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+
+      const dialog = document.querySelector('dialog#remove-read-dialog[open]');
+      const hasGoodreadsWarning = Boolean(dialog?.querySelector('[data-goodreads-sync-warning]'));
+      const shortlistRadio = dialog.querySelector('[data-remove-read-option="shortlist"]');
+      shortlistRadio.click();
+      window.__flush();
+
+      const submitBtn = dialog.querySelector('[data-remove-read-submit]');
+      submitBtn.focus();
+      submitBtn.click();
+
+      for (let i = 0; i < 30 && !dialog.querySelector('[role="alert"]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      await new Promise((r) => setTimeout(r, 20));
+
+      const activeCardTriggers = Array.from(
+        document.querySelectorAll('section[aria-label="Read books"] [data-remove-read-trigger]'),
+      )
+        .filter((el) => !el.closest('[inert]'))
+        .map((el) => el.getAttribute('data-remove-read-trigger') ?? '');
+      const readChip = Array.from(document.querySelectorAll('section[aria-label="History filters"] button')).find(
+        (b) => b.textContent?.includes('Read'),
+      );
+
+      return {
+        hasGoodreadsWarning,
+        dialogStillOpen: Boolean(document.querySelector('dialog#remove-read-dialog[open]')),
+        alertText: dialog.querySelector('[role="alert"]')?.textContent?.trim() ?? null,
+        focusedSubmitButton: Boolean(document.activeElement?.hasAttribute('data-remove-read-submit')),
+        activeCardTriggers,
+        readChipText: readChip?.textContent?.replace(/\\s+/g, ' ').trim() ?? null,
+      };
+    })()`);
+
+    expect(failureRollbackResult).toEqual({
+      hasGoodreadsWarning: false,
+      dialogStillOpen: true,
+      alertText: "Database write failed during read removal.",
+      focusedSubmitButton: true,
+      activeCardTriggers: ["history-11", "history-12"],
+      readChipText: "Read (2)",
+    });
+
+    const confirmShortlistResult = await session.evaluate<{
+      dialogClosed: boolean;
+      deleteRequests: Array<{ id: number; body: unknown }>;
+      activeCardTriggers: string[];
+      focusedTrigger: string | null;
+      readChipText: string | null;
+      shortlistBadge: string | null;
+    }>(`(async () => {
+      const dialog = document.querySelector('dialog#remove-read-dialog[open]');
+      dialog.querySelector('[data-remove-read-submit]').click();
+
+      for (let i = 0; i < 30 && document.querySelector('dialog#remove-read-dialog[open]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      await new Promise((r) => setTimeout(r, 30));
+
+      const activeCardTriggers = Array.from(
+        document.querySelectorAll('section[aria-label="Read books"] [data-remove-read-trigger]'),
+      )
+        .filter((el) => !el.closest('[inert]'))
+        .map((el) => el.getAttribute('data-remove-read-trigger') ?? '');
+      const readChip = Array.from(document.querySelectorAll('section[aria-label="History filters"] button')).find(
+        (b) => b.textContent?.includes('Read'),
+      );
+      const shortlistNav = Array.from(document.querySelectorAll('header nav button')).find(
+        (b) => b.textContent?.includes('Shortlist'),
+      );
+
+      return {
+        dialogClosed: !document.querySelector('dialog#remove-read-dialog[open]'),
+        deleteRequests: window.__deleteRequests,
+        activeCardTriggers,
+        focusedTrigger: document.activeElement?.getAttribute('data-remove-read-trigger') ?? null,
+        readChipText: readChip?.textContent?.replace(/\\s+/g, ' ').trim() ?? null,
+        shortlistBadge: shortlistNav?.querySelector('.badge')?.textContent?.trim() ?? null,
+      };
+    })()`);
+
+    expect(confirmShortlistResult).toEqual({
+      dialogClosed: true,
+      deleteRequests: [
+        { id: 11, body: { target_status: "shortlist" } },
+        { id: 11, body: { target_status: "shortlist" } },
+      ],
+      activeCardTriggers: ["history-12"],
+      focusedTrigger: "history-12",
+      readChipText: "Read (1)",
+      shortlistBadge: "2",
+    });
+
+    const confirmRecentDiscoverResult = await session.evaluate<{
+      lastDeleteRequest: { id: number; body: unknown };
+      focusedId: string | null;
+      activeRecentTriggers: string[];
+    }>(`(async () => {
+      const settingsBtn = Array.from(document.querySelectorAll('header nav button')).find(
+        (b) => b.textContent?.includes('Settings'),
+      );
+      settingsBtn.click();
+      window.__flush();
+
+      for (let i = 0; i < 30 && !document.querySelector('[data-remove-read-trigger="recent-12"]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+
+      const recentTrigger = document.querySelector('[data-remove-read-trigger="recent-12"]');
+      recentTrigger.focus();
+      recentTrigger.click();
+      window.__flush();
+
+      for (let i = 0; i < 20 && !document.querySelector('dialog#remove-read-dialog[open]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+
+      const dialog = document.querySelector('dialog#remove-read-dialog[open]');
+      dialog.querySelector('[data-remove-read-submit]').click();
+
+      for (let i = 0; i < 30 && document.querySelector('dialog#remove-read-dialog[open]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      await new Promise((r) => setTimeout(r, 30));
+
+      const activeRecentTriggers = Array.from(
+        document.querySelectorAll('[aria-label="Recent reads"] [data-remove-read-trigger]'),
+      )
+        .filter((el) => !el.closest('[inert]'))
+        .map((el) => el.getAttribute('data-remove-read-trigger') ?? '');
+
+      return {
+        lastDeleteRequest: window.__deleteRequests[window.__deleteRequests.length - 1],
+        focusedId: document.activeElement?.id ?? null,
+        activeRecentTriggers,
+      };
+    })()`);
+
+    expect(confirmRecentDiscoverResult).toEqual({
+      lastDeleteRequest: { id: 12, body: { target_status: "discover" } },
+      focusedId: "recent-reads-view-history",
+      activeRecentTriggers: [],
     });
   });
 });

@@ -1399,3 +1399,299 @@ def test_quarter_star_fractional_ratings_parity_and_explanations():
         reads[:5], read_vecs[:5], candidates, cand_vecs, publication_era=False
     )
     assert rank_candidates_with_profile(sub, candidates, cand_vecs, publication_era=False) == expected_sub
+
+
+def test_read_profile_contributor_identity_keys_and_merged_archive_replay_parity(
+    tmp_path: Path, monkeypatch
+):
+    from afterword_engine.decision_evidence import (
+        load_decision_evidence,
+        verify_decision_evidence_replay,
+    )
+    from afterword_engine.main import tracked_recommendations
+    from afterword_engine.scoring_evidence import SCORING_POLICY_VERSION
+
+    reads = [
+        {
+            "id": 1,
+            "title": "The Talisman",
+            "author": "Stephen King",
+            "additional_authors": "Peter Straub",
+            "rating": 5,
+            "read_at": "2024-02-10",
+            "first_publication_year": 1984,
+        },
+        {
+            "id": 2,
+            "title": "Good Omens",
+            "author": "Terry Pratchett & Neil Gaiman (Goodreads Author)",
+            "additional_authors": "",
+            "rating": 5,
+            "read_at": "2024-04-15",
+            "first_publication_year": 1990,
+        },
+        {
+            "id": 3,
+            "title": "Anonymous Anthology",
+            "author": "Unknown author",
+            "additional_authors": "Various",
+            "rating": 5,
+            "read_at": "2024-05-01",
+            "first_publication_year": 2005,
+        },
+        {
+            "id": 4,
+            "title": "Slump Thriller",
+            "author": "James Tiptree Jr.",
+            "additional_authors": "Coauthor Low (Author)",
+            "rating": 1,
+            "read_at": "2024-06-12",
+            "first_publication_year": 1978,
+        },
+        {
+            "id": 5,
+            "title": "Baseline Contemporary",
+            "author": "N. K. Jemisin",
+            "additional_authors": "",
+            "rating": 4,
+            "read_at": "2024-08-20",
+            "first_publication_year": 2020,
+        },
+    ]
+    read_vecs = [
+        [1.0, 0.1, 0.0, 0.0],
+        [0.1, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        [0.6, 0.6, 0.2, 0.0],
+    ]
+    candidates = [
+        {
+            "id": 101,
+            "title": "Ghost Story",
+            "author": "Peter Straub (Goodreads Author)",
+            "source_name": "Feed",
+            "first_publication_year": 1979,
+        },
+        {
+            "id": 102,
+            "title": "Black House",
+            "author": "Stephen King and Peter Straub",
+            "source_name": "Feed",
+            "first_publication_year": 2001,
+        },
+        {
+            "id": 103,
+            "title": "Neverwhere",
+            "author": "Neil Gaiman",
+            "source_name": "Feed",
+            "first_publication_year": 1996,
+        },
+        {
+            "id": 104,
+            "title": "Mystery Collection",
+            "author": "Unknown author",
+            "source_name": "Feed",
+            "first_publication_year": 2010,
+        },
+        {
+            "id": 105,
+            "title": "Edited Volume",
+            "author": "Coauthor Low",
+            "source_name": "Feed",
+            "first_publication_year": 1982,
+        },
+        {
+            "id": 106,
+            "title": "TheTalisman",
+            "author": "Stephen King",
+            "additional_authors": "Peter Straub",
+            "source_name": "Feed",
+            "first_publication_year": 1984,
+        },
+    ]
+    # Fix typo in candidate 106 title so leave-one-out matches read id=1 ("The Talisman")
+    candidates[-1]["title"] = "The Talisman"
+    cand_vecs = [
+        [0.95, 0.15, 0.0, 0.0],
+        [0.95, 0.15, 0.0, 0.0],
+        [0.15, 0.95, 0.0, 0.0],
+        [0.0, 0.0, 0.95, 0.05],
+        [0.0, 0.0, 0.05, 0.95],
+        [1.0, 0.1, 0.0, 0.0],
+    ]
+
+    full_profile = prepare_read_profile(reads, read_vecs, retain_full_rows=True)
+    slim_profile = prepare_read_profile(reads, read_vecs, retain_full_rows=False)
+    rehydrated = rehydrate_read_profile_rows(slim_profile, reads)
+    legacy_profile = prepare_read_profile(
+        reads, read_vecs, retain_full_rows=False, legacy_author_keys=True
+    )
+
+    for idx, ident in enumerate(full_profile.history_identities):
+        assert ident.partition("\x1f")[2] == full_profile.author_keys[idx]
+    assert full_profile.contributor_keys == slim_profile.contributor_keys
+    assert full_profile.author_history_indices == slim_profile.author_history_indices
+    assert rehydrated.contributor_keys == full_profile.contributor_keys
+    assert "peter straub" in full_profile.author_history_indices
+    assert "neil gaiman" in full_profile.author_history_indices
+    assert "coauthor low" in full_profile.author_history_indices
+    assert "" not in full_profile.author_history_indices
+    assert "unknown author" not in full_profile.author_history_indices
+    assert "various" not in full_profile.author_history_indices
+    assert full_profile.contributor_keys[2] == frozenset()
+
+    for exclude in (False, True):
+        for pub_era in (False, True):
+            expected = rank_candidates(
+                reads,
+                read_vecs,
+                candidates,
+                cand_vecs,
+                exclude_candidate_identity=exclude,
+                publication_era=pub_era,
+            )
+            assert (
+                rank_candidates_with_profile(
+                    full_profile,
+                    candidates,
+                    cand_vecs,
+                    exclude_candidate_identity=exclude,
+                    publication_era=pub_era,
+                )
+                == expected
+            )
+            if not pub_era or exclude:
+                assert (
+                    rank_candidates_with_profile(
+                        slim_profile,
+                        candidates,
+                        cand_vecs,
+                        exclude_candidate_identity=exclude,
+                        publication_era=pub_era,
+                    )
+                    == expected
+                )
+            assert (
+                rank_candidates_with_profile(
+                    rehydrated,
+                    candidates,
+                    cand_vecs,
+                    exclude_candidate_identity=exclude,
+                    publication_era=pub_era,
+                )
+                == expected
+            )
+
+    ranked_by_id = {
+        item["id"]: item
+        for item in rank_candidates_with_profile(
+            slim_profile, candidates, cand_vecs, publication_era=False
+        )
+    }
+    legacy_by_id = {
+        item["id"]: item
+        for item in rank_candidates_with_profile(
+            legacy_profile, candidates, cand_vecs, publication_era=False
+        )
+    }
+    # Solo Peter Straub (101) and King & Straub collaboration (102) both match The Talisman once (no double-count).
+    assert ranked_by_id[101]["score"] == ranked_by_id[102]["score"]
+    assert "You rated a book by this author highly" in ranked_by_id[101]["explanation"]
+    assert ranked_by_id[101]["score"] > legacy_by_id[101]["score"]
+    assert "You rated a book by this author highly" in ranked_by_id[103]["explanation"]
+    assert "You rated a book by this author highly" not in ranked_by_id[104]["explanation"]
+    assert "Reduced: you rated a book by this author poorly" in ranked_by_id[105]["explanation"]
+
+    # Subset preserves contributor_keys and matches fresh prepare_read_profile on the subset.
+    sub_profile = full_profile.subset([0, 1, 3])
+    expected_sub = rank_candidates(
+        [reads[0], reads[1], reads[3]],
+        [read_vecs[0], read_vecs[1], read_vecs[3]],
+        candidates,
+        cand_vecs,
+        publication_era=False,
+    )
+    assert (
+        rank_candidates_with_profile(
+            sub_profile, candidates, cand_vecs, publication_era=False
+        )
+        == expected_sub
+    )
+
+    # Merged-archive replay parity across scoring_evidence (v3 + legacy v2) and decision_evidence.
+    db_path = tmp_path / "contributor-read-profile-archive.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize()
+    embedder = LocalHashingEmbedder()
+
+    with connect() as con:
+        con.execute("DELETE FROM recommendation_runs")
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM reads")
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE url='builtin://upcoming'"
+        ).fetchone()[0]
+        con.execute(
+            "INSERT INTO reads(id, title, author, additional_authors, rating, read_at, source) VALUES "
+            "(1, 'The Talisman', 'Stephen King', 'Peter Straub', 5, '2024-02-10', 'goodreads_csv'),"
+            "(2, 'Good Omens', 'Terry Pratchett', 'Neil Gaiman (Goodreads Author)', 5, '2024-04-15', 'goodreads_csv'),"
+            "(3, 'Slump Thriller', 'Other Author', 'Coauthor Low', 1, '2024-06-12', 'goodreads_csv')"
+        )
+        con.execute(
+            "INSERT INTO candidates(id, title, author, description, genres, source_id, status, normalized_key) VALUES "
+            "(10, 'Ghost Story', 'Peter Straub (Goodreads Author)', 'A literary horror novel ' || ?, '[\"Horror\", \"Fiction\"]', ?, 'new', 'ghost story::peter straub'),"
+            "(11, 'Neverwhere', 'Neil Gaiman', 'Urban fantasy beneath London ' || ?, '[\"Fantasy\", \"Fiction\"]', ?, 'new', 'neverwhere::neil gaiman'),"
+            "(12, 'Low Followup', 'Coauthor Low (Author)', 'Sparse thriller synopsis ' || ?, '[\"Thriller\"]', ?, 'new', 'low followup::coauthor low')",
+            ("word " * 40, source_id, "word " * 40, source_id, "word " * 40, source_id),
+        )
+        con.execute(
+            "INSERT INTO candidate_quality(candidate_id, quality_status, quality_score, metadata_confidence) VALUES "
+            "(10, 'accepted', 0.92, 0.95), (11, 'accepted', 0.91, 0.95), (12, 'accepted', 0.85, 0.90) "
+            "ON CONFLICT(candidate_id) DO UPDATE SET quality_status=excluded.quality_status, "
+            "quality_score=excluded.quality_score, metadata_confidence=excluded.metadata_confidence"
+        )
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author, added_at) VALUES "
+            "('to-read', 'storygraph_csv', 'Ghost Story', 'Peter Straub', '2025-01-10')"
+        )
+        con.commit()
+
+    assert asyncio.run(score_all(embedder=embedder)) == 3
+
+    with connect() as con:
+        batch_id = str(
+            con.execute(
+                "SELECT score_batch_id FROM candidates WHERE id=10"
+            ).fetchone()[0]
+        )
+        archived_batch = load_scoring_batch(con, batch_id)
+        assert archived_batch is not None
+        assert archived_batch["decision"]["policy"]["version"] == SCORING_POLICY_VERSION
+
+        replayed_v3 = replay_scoring_batch(archived_batch)
+        assert replayed_v3["verification"]["matches_archived"] is True
+        assert replayed_v3["verification"]["candidate_ids_match"] is True
+        assert replayed_v3["verification"]["explanations_match"] is True
+        assert replayed_v3["verification"]["max_score_drift"] == 0.0
+        assert replayed_v3["verification"]["max_base_score_drift"] == 0.0
+        assert verify_scoring_batch_replay(archived_batch)["matches_archived"] is True
+
+        out_by_id = {
+            int(item["candidate_id"]): item
+            for item in replayed_v3["candidate_outputs"]
+        }
+        assert out_by_id[10]["explanation"][0] == "On your StoryGraph to-read shelf"
+        assert "You rated a book by this author highly" in out_by_id[10]["explanation"]
+        assert "You rated a book by this author highly" in out_by_id[11]["explanation"]
+
+        served_rows, served_run_id = tracked_recommendations(
+            status="recommended", limit=10, offset=0, connection=con
+        )
+        assert len(served_rows) == 3
+        assert served_run_id is not None
+        served_evidence = load_decision_evidence(con, served_run_id)
+        assert served_evidence is not None
+        decision_verify = verify_decision_evidence_replay(served_evidence)
+        assert decision_verify["matches_archived"] is True
+        assert decision_verify["max_score_drift"] == 0.0

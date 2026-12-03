@@ -81,6 +81,7 @@ SESSION_ABSOLUTE_DAYS = 7
 ENROLLMENT_VERIFICATION_MINUTES = 10
 LOGIN_FAILURE_LIMIT = 10
 LOGIN_LOCKOUT_WINDOW = timedelta(minutes=15)
+AUTH_SCHEMA_INITIALIZED_KEY = "schema_initialized"
 AUTH_BUSY_TIMEOUT_MS = 5000
 TOKEN_CACHE_MAX_ENTRIES = 1024
 TOKEN_DERIVATION_CONCURRENCY = max(1, min(2, (os.cpu_count() or 2) // 2))
@@ -602,6 +603,43 @@ def validate_credentials(username: str, password: str) -> tuple[str, str]:
 def initialize_auth() -> None:
     """Create the identity store and establish the existing-data profile."""
     with auth_connect() as con:
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            existing_tables = {
+                row[0]
+                for row in con.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+                )
+            }
+            schema_initialized = (
+                "auth_meta" in existing_tables
+                and con.execute(
+                    "SELECT 1 FROM auth_meta WHERE key=?",
+                    (AUTH_SCHEMA_INITIALIZED_KEY,),
+                ).fetchone()
+                is not None
+            )
+            has_existing_identities = any(
+                table in existing_tables
+                and con.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() is not None
+                for table in ("accounts", "profiles")
+            )
+            if not schema_initialized and not has_existing_identities:
+                from . import backups
+
+                if backups.has_auth_backups():
+                    con.execute(
+                        "CREATE TABLE IF NOT EXISTS auth_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+                    )
+                    con.execute(
+                        "INSERT OR IGNORE INTO auth_meta(key,value) VALUES(?,?)",
+                        (backups.AUTH_BACKUP_HOLD_KEY, iso(utc_now())),
+                    )
+            con.commit()
+        except Exception:
+            if con.in_transaction:
+                con.rollback()
+            raise
         con.executescript(AUTH_SCHEMA)
         account_columns = {row[1] for row in con.execute("PRAGMA table_info(accounts)")}
         if "must_change_password" not in account_columns:
@@ -722,6 +760,10 @@ def initialize_auth() -> None:
         # Older releases stored a setup-token digest here. First-admin setup
         # is now an atomic first-visitor claim, so remove any obsolete digest.
         con.execute("DELETE FROM auth_meta WHERE key='setup_token_hash'")
+        con.execute(
+            "INSERT OR IGNORE INTO auth_meta(key,value) VALUES(?,?)",
+            (AUTH_SCHEMA_INITIALIZED_KEY, "1"),
+        )
 
 
 def setup_required() -> bool:
@@ -1237,6 +1279,23 @@ def _safe_has_restore_journal(profile_id: str) -> bool:
         return backups.has_restore_journal(profile_id)
     except ValueError:
         return False
+
+
+def _safe_has_recovery_hold(profile_id: str) -> bool:
+    from . import backups
+    from .tenancy import profile_database_path, profile_scope
+
+    try:
+        db_path = profile_database_path(profile_id)
+    except ValueError:
+        return False
+    with profile_scope(profile_id):
+        has_backups = backups.has_profile_backups()
+    return bool(
+        backups._read_profile_restore_hold(
+            db_path, treat_uninitialized_as_held=has_backups
+        )
+    )
 
 
 def accounts_list():
@@ -2492,7 +2551,7 @@ def profile_ids(active_only: bool = True) -> list[str]:
         return [row[0] for row in con.execute(f"SELECT id FROM profiles {where} ORDER BY created_at,id")]
 
 
-def profiles_journal_summary() -> list[dict]:
+def profiles_journal_summary(*, include_recovery_hold: bool = False) -> list[dict]:
     from .database import is_profile_tombstoned
 
     rows: list[dict] = []
@@ -2517,30 +2576,31 @@ def profiles_journal_summary() -> list[dict]:
                     continue
             except ValueError:
                 pass
-            rows.append(
-                {
-                    "profile_id": pid,
-                    "profile_display_name": str(row["profile_display_name"] or ""),
-                    "profile_status": str(row["profile_status"] or "active"),
-                    "account_id": str(row["account_id"]) if row["account_id"] else None,
-                    "username": str(row["username"]) if row["username"] else None,
-                    "account_display_name": str(row["account_display_name"]) if row["account_display_name"] else None,
-                    "account_status": str(row["account_status"]) if row["account_status"] else None,
-                    "has_restore_journal": _safe_has_restore_journal(pid),
-                }
-            )
+            entry = {
+                "profile_id": pid,
+                "profile_display_name": str(row["profile_display_name"] or ""),
+                "profile_status": str(row["profile_status"] or "active"),
+                "account_id": str(row["account_id"]) if row["account_id"] else None,
+                "username": str(row["username"]) if row["username"] else None,
+                "account_display_name": str(row["account_display_name"]) if row["account_display_name"] else None,
+                "account_status": str(row["account_status"]) if row["account_status"] else None,
+                "has_restore_journal": _safe_has_restore_journal(pid),
+            }
+            if include_recovery_hold:
+                entry["has_recovery_hold"] = _safe_has_recovery_hold(pid)
+            rows.append(entry)
     if "legacy" not in seen_ids:
-        rows.insert(
-            0,
-            {
-                "profile_id": "legacy",
-                "profile_display_name": "My profile",
-                "profile_status": "active",
-                "account_id": None,
-                "username": None,
-                "account_display_name": None,
-                "account_status": None,
-                "has_restore_journal": _safe_has_restore_journal("legacy"),
-            },
-        )
+        legacy_entry = {
+            "profile_id": "legacy",
+            "profile_display_name": "My profile",
+            "profile_status": "active",
+            "account_id": None,
+            "username": None,
+            "account_display_name": None,
+            "account_status": None,
+            "has_restore_journal": _safe_has_restore_journal("legacy"),
+        }
+        if include_recovery_hold:
+            legacy_entry["has_recovery_hold"] = _safe_has_recovery_hold("legacy")
+        rows.insert(0, legacy_entry)
     return rows

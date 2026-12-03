@@ -5,16 +5,20 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, date, datetime
+import contextvars
+from datetime import UTC, date, datetime, timedelta
 import hashlib
+import hmac
+import ipaddress
 import json
 import logging
 import math
 import re
+import secrets
 import threading
 import time
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import quote, urljoin, urlparse, urlsplit, urlunsplit
 
 import httpx
 
@@ -24,18 +28,30 @@ from .event_reversals import (
     is_undo_compensation_event,
     normalize_event_order_id,
 )
-from .http_bounds import read_bounded_json_sync
+from .http_bounds import (
+    ERROR_BODY_MAX_BYTES,
+    JSON_CONTENT_TYPES,
+    read_bounded_bytes_sync,
+    read_bounded_json_sync,
+)
 from .identity import (
     ReadIdentityIndex,
     WorkIdentityIndex,
     book_identity,
     book_row_exact_and_prefix_match_keys,
 )
-from .security import safe_error_message, validate_public_url
+from .security import (
+    resolve_public_target,
+    safe_error_message,
+    sanitize_pinned_error_message,
+    validate_public_url,
+)
 from .tenancy import current_profile_id, profile_database_path
 
 LOGGER = logging.getLogger(__name__)
 PERFORMANCE_LOGGER = logging.getLogger("uvicorn.error.bookward.performance")
+
+LLM_RERANK_MODES: tuple[str, ...] = ("cloud", "ollama", "openai-compatible")
 
 MAX_LLM_TIMEOUT_SECONDS = 25.0
 MIN_LLM_TIMEOUT_SECONDS = 0.001
@@ -46,6 +62,13 @@ MAX_CACHE_ENTRIES_PER_PROFILE = 32
 MAX_CACHED_PROFILES = 128
 MAX_BACKGROUND_RERANK_JOBS = 4
 MAX_DISLIKED_READS = 8
+LLM_CIRCUIT_COOLDOWN_SECONDS = 300.0
+
+_KEY_FINGERPRINT_SALT = secrets.token_bytes(16)
+_SAFE_LLM_PATH_RE = re.compile(r"^/[A-Za-z0-9._~:/=-]*$")
+_SAFE_LLM_QUERY_RE = re.compile(r"^[A-Za-z0-9._~:/?@!$&'()*+,;=%-]*$")
+_BEARER_TOKEN_RE = re.compile(r"(?i)\bBearer\s+[^\s'\"<>]+")
+_BARE_OPEN_LIBRARY_WORK = re.compile(r"^OL\d+W$", re.IGNORECASE)
 
 _DECISION_EVENT_TYPES = frozenset(
     {"save", "reject", "librarr_import", "maybe_later", "restore", "undo", "read"}
@@ -59,6 +82,542 @@ _BACKGROUND_RERANK_EXECUTOR = ThreadPoolExecutor(
     max_workers=MAX_BACKGROUND_RERANK_JOBS, thread_name_prefix="bookward-llm-rerank"
 )
 _PENDING_RERANKS: dict[str, threading.Event] = {}
+
+_STATE_LOCK = threading.Lock()
+_CIRCUIT_BREAKER: OrderedDict[str, dict[str, Any]] = OrderedDict()
+_LAST_ERROR = threading.local()
+
+
+def last_rerank_error() -> str:
+    """Return the credential-redacted error recorded by the latest fallback on this thread."""
+    return str(getattr(_LAST_ERROR, "message", "") or "")
+
+
+def _set_last_rerank_error(message: str) -> None:
+    _LAST_ERROR.message = message
+
+
+def current_llm_profile_key() -> str:
+    """Return an isolated per-profile circuit-breaker scope key."""
+    profile = current_profile_id() or "legacy"
+    try:
+        db_path = str(profile_database_path())
+    except Exception:
+        db_path = settings.db
+    return f"{profile}::{db_path}"
+
+
+def _profile_cache_scope(profile_id: str | None = None) -> str:
+    explicit = (profile_id or "").strip()
+    if explicit:
+        return f"profile:{explicit}"
+    active = current_profile_id()
+    if active:
+        return f"profile:{active}"
+    return f"db:{profile_database_path()}"
+
+
+def normalize_llm_rerank_mode(
+    value: str | None,
+    *,
+    allow_blank: bool = True,
+) -> str:
+    """Validate and normalize an LLM reranker mode against ``LLM_RERANK_MODES``."""
+    if value is None:
+        return "" if allow_blank else "cloud"
+    cleaned = str(value).strip().lower()
+    if not cleaned:
+        return "" if allow_blank else "cloud"
+    if cleaned not in LLM_RERANK_MODES:
+        allowed = ", ".join(LLM_RERANK_MODES)
+        raise ValueError(
+            f"Unsupported LLM reranker mode {cleaned!r}; expected one of: {allowed}"
+        )
+    return cleaned
+
+
+def effective_llm_rerank_mode(value: str | None) -> str:
+    """Return the canonical active connector mode, mapping unset/blank values to ``'cloud'``."""
+    try:
+        return normalize_llm_rerank_mode(value, allow_blank=False)
+    except ValueError:
+        return "cloud"
+
+
+def llm_rerank_allowed_hosts(raw: str | None = None) -> set[str]:
+    source = settings.llm_rerank_allowed_hosts if raw is None else raw
+    hosts: set[str] = set()
+    for entry in str(source or "").split(","):
+        cleaned = entry.strip().lower().strip("[]").rstrip(".")
+        if cleaned:
+            hosts.add(cleaned)
+    return hosts
+
+
+llm_allowed_hosts = llm_rerank_allowed_hosts
+
+
+def _format_host_for_authority(host: str) -> str:
+    try:
+        parsed_ip = ipaddress.ip_address(host)
+    except ValueError:
+        return host
+    return f"[{host}]" if parsed_ip.version == 6 else host
+
+
+def _normalize_chat_url(url: str) -> str:
+    """Normalize an OpenAI-compatible base or chat-completions endpoint URL."""
+    cleaned = url.strip()
+    if not cleaned:
+        return ""
+    if "?" in cleaned or "#" in cleaned:
+        parts = urlsplit(cleaned)
+        norm_path = parts.path.rstrip("/")
+        if norm_path.endswith("/chat/completions"):
+            pass
+        elif norm_path.endswith(("/v1", "/openai")):
+            norm_path = f"{norm_path}/chat/completions"
+        return urlunsplit((parts.scheme, parts.netloc, norm_path, parts.query, ""))
+    cleaned = cleaned.rstrip("/")
+    if not cleaned:
+        return ""
+    if cleaned.endswith("/chat/completions"):
+        return cleaned
+    if cleaned.endswith(("/v1", "/openai")):
+        return f"{cleaned}/chat/completions"
+    return cleaned
+
+
+def normalized_llm_origin(url: str) -> str:
+    """Return canonical scheme://host[:non_default_port] for credential-reuse checks."""
+    cleaned = _normalize_chat_url(str(url or "").strip())
+    if not cleaned:
+        return ""
+    parsed = urlparse(cleaned)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if scheme not in {"http", "https"} or not host:
+        return ""
+    if parsed.username or parsed.password or "@" in parsed.netloc:
+        return ""
+    if ":" in host:
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            return ""
+    default_port = 443 if scheme == "https" else 80
+    try:
+        port = parsed.port
+    except ValueError:
+        return ""
+    if port is not None and not (1 <= port <= 65535):
+        return ""
+    formatted_host = _format_host_for_authority(host)
+    port_suffix = f":{port}" if port is not None and port != default_port else ""
+    return f"{scheme}://{formatted_host}{port_suffix}"
+
+
+def canonical_llm_url(url: str) -> str:
+    """Return canonical scheme://host[:non_default_port]/normalized-chat-path[?query]."""
+    origin = normalized_llm_origin(url)
+    if not origin:
+        return ""
+    normalized = _normalize_chat_url(str(url or "").strip())
+    parsed = urlparse(normalized)
+    path = parsed.path or "/"
+    query_suffix = f"?{parsed.query}" if parsed.query else ""
+    return f"{origin}{path}{query_suffix}"
+
+
+def is_custom_llm_endpoint(api_url: str | None) -> bool:
+    """Return whether ``api_url`` points to a non-default custom LLM endpoint."""
+    raw = str(api_url or "").strip()
+    if not raw:
+        return False
+    canonical_target = canonical_llm_url(raw)
+    canonical_default = canonical_llm_url(settings.llm_rerank_api_url or "")
+    if canonical_target and canonical_default:
+        return canonical_target != canonical_default
+    return _normalize_chat_url(raw) != _normalize_chat_url(
+        settings.llm_rerank_api_url or ""
+    )
+
+
+def resolve_llm_rerank_credentials(
+    api_url: str | None,
+    profile_api_key: str | None,
+) -> tuple[str, str]:
+    """Resolve ``(effective_api_url, effective_api_key)`` under one shared rule.
+
+    A non-empty profile API key always takes precedence. Otherwise, the host
+    environment key (``settings.llm_rerank_api_key``) is used only when the
+    endpoint matches ``settings.llm_rerank_api_url`` and is never forwarded to
+    a custom endpoint URL.
+    """
+    cleaned_url = (api_url or "").strip()
+    effective_url = cleaned_url or (settings.llm_rerank_api_url or "").strip()
+    own_key = (profile_api_key or "").strip()
+    if own_key:
+        return effective_url, own_key
+    if is_custom_llm_endpoint(effective_url):
+        # Custom profile URLs must never inherit default host credentials.
+        return effective_url, ""
+    return effective_url, (settings.llm_rerank_api_key or "").strip()
+
+
+def _validate_llm_url_structure(
+    url: str,
+    allowed_hosts: set[str] | None = None,
+    *,
+    has_api_key: bool = True,
+    normalize_chat_path: bool = True,
+) -> tuple[str, str, str, set[str]]:
+    cleaned = str(url or "").strip()
+    if not cleaned:
+        raise ValueError("LLM API URL is required")
+    parsed = urlparse(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"}:
+        raise ValueError("LLM API URL must use HTTP or HTTPS")
+    if parsed.username or parsed.password or "@" in parsed.netloc:
+        raise ValueError("LLM API URL cannot contain credentials")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Invalid LLM API URL port") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("Invalid LLM API URL port")
+    requested_host = (parsed.hostname or "").lower().rstrip(".")
+    if not requested_host or any(ch.isspace() or ch in "\\/" for ch in requested_host):
+        raise ValueError("LLM API URL must include a hostname")
+    if ":" in requested_host:
+        try:
+            ipaddress.ip_address(requested_host)
+        except ValueError as exc:
+            raise ValueError("LLM API URL must include a hostname") from exc
+    hosts = llm_rerank_allowed_hosts() if allowed_hosts is None else allowed_hosts
+    if scheme == "http" and has_api_key and requested_host not in hosts:
+        raise ValueError(
+            "LLM API URL must use HTTPS when an API key is configured unless the host is allowlisted"
+        )
+    default_port = 443 if scheme == "https" else 80
+    port_suffix = f":{port}" if port is not None and port != default_port else ""
+    authority = f"{_format_host_for_authority(requested_host)}{port_suffix}"
+    parts = urlsplit(cleaned)
+    if normalize_chat_path:
+        norm_path = parts.path.rstrip("/")
+        if norm_path.endswith("/chat/completions"):
+            pass
+        elif norm_path.endswith(("/v1", "/openai")):
+            norm_path = f"{norm_path}/chat/completions"
+    else:
+        norm_path = parts.path or "/"
+    check_path = norm_path or "/"
+    if any(seg in {".", ".."} for seg in check_path.split("/")) or not _SAFE_LLM_PATH_RE.fullmatch(
+        check_path
+    ):
+        raise ValueError("LLM API URL contains an invalid path")
+    if parts.query and not _SAFE_LLM_QUERY_RE.fullmatch(parts.query):
+        raise ValueError("LLM API URL contains invalid query characters")
+    normalized = urlunsplit((scheme, authority, norm_path, parts.query, ""))
+    return cleaned, normalized, requested_host, hosts
+
+
+def validate_llm_api_url(
+    url: str,
+    allowed_hosts: set[str] | None = None,
+    *,
+    has_api_key: bool = True,
+) -> str:
+    """Validate an LLM endpoint URL against SSRF and HTTPS guards and normalize its chat path."""
+    _cleaned, normalized, requested_host, hosts = _validate_llm_url_structure(
+        url, allowed_hosts=allowed_hosts, has_api_key=has_api_key
+    )
+    parsed = urlparse(normalized)
+    if requested_host not in hosts:
+        validate_public_url(
+            normalized,
+            allow_http=(parsed.scheme == "http" and not has_api_key),
+        )
+    return normalized
+
+
+def _prepare_llm_request_target(
+    url: str,
+    allowed_hosts: set[str] | None = None,
+    *,
+    has_api_key: bool = True,
+    normalize_chat_path: bool = True,
+) -> tuple[str, dict[str, str], dict[str, str] | None]:
+    """Validate and pin an outbound LLM endpoint URL against SSRF, cleartext credential use, and DNS rebinding."""
+    _cleaned, normalized, requested_host, hosts = _validate_llm_url_structure(
+        url,
+        allowed_hosts=allowed_hosts,
+        has_api_key=has_api_key,
+        normalize_chat_path=normalize_chat_path,
+    )
+    parsed = urlparse(normalized)
+    if parsed.scheme == "https":
+        scheme = "https"
+        default_port = 443
+    elif parsed.scheme == "http":
+        scheme = "http"
+        default_port = 80
+    else:
+        raise ValueError("LLM API URL must use HTTP or HTTPS")
+
+    port = parsed.port
+    port_suffix = ""
+    if port is not None and port != default_port:
+        if not (1 <= port <= 65535):
+            raise ValueError("Invalid LLM API URL port")
+        port_suffix = f":{port}"
+
+    raw_path = parsed.path or "/"
+    if any(seg in {".", ".."} for seg in raw_path.split("/")) or not _SAFE_LLM_PATH_RE.fullmatch(
+        raw_path
+    ):
+        raise ValueError("LLM API URL contains an invalid path")
+
+    raw_query = parsed.query
+    if raw_query and not _SAFE_LLM_QUERY_RE.fullmatch(raw_query):
+        raise ValueError("LLM API URL contains invalid query characters")
+    query_suffix = f"?{raw_query}" if raw_query else ""
+
+    matched_allowed: str | None = None
+    for allowed_host in hosts:
+        if allowed_host and requested_host == allowed_host:
+            matched_allowed = allowed_host
+            break
+
+    if matched_allowed is not None:
+        connect_host = _format_host_for_authority(matched_allowed)
+        return (
+            f"{scheme}://{connect_host}{port_suffix}{raw_path}{query_suffix}",
+            {},
+            None,
+        )
+
+    if scheme == "http" and has_api_key:
+        raise ValueError(
+            "LLM API URL must use HTTPS when an API key is configured unless the host is allowlisted"
+        )
+
+    _, address, resolved_host = resolve_public_target(
+        normalized, allow_http=(scheme == "http" and not has_api_key)
+    )
+    try:
+        ipaddress.ip_address(resolved_host)
+        is_ip_literal = True
+    except ValueError:
+        is_ip_literal = False
+    connect_host = _format_host_for_authority(address)
+    formatted_host = _format_host_for_authority(resolved_host)
+    host_header = (
+        formatted_host if not port_suffix else f"{formatted_host}{port_suffix}"
+    )
+    extensions = (
+        {"sni_hostname": resolved_host}
+        if scheme == "https" and not is_ip_literal
+        else None
+    )
+    return (
+        f"{scheme}://{connect_host}{port_suffix}{raw_path}{query_suffix}",
+        {"Host": host_header},
+        extensions,
+    )
+
+
+def sanitize_llm_error(error: Any, api_key: str = "", limit: int = 300) -> str:
+    """Return a bounded, credential-redacted error message."""
+    raw = str(error or "").strip() or "Request failed"
+    secret = str(api_key or "").strip()
+    secret_variants: list[str] = []
+    if secret:
+        secret_variants.append(secret)
+        encoded = quote(secret, safe="")
+        if encoded and encoded != secret:
+            secret_variants.append(encoded)
+    for token in secret_variants:
+        if token in raw:
+            raw = raw.replace(token, "[redacted]")
+    raw = _BEARER_TOKEN_RE.sub("Bearer [redacted]", raw)
+    redacted = safe_error_message(raw, limit=limit)
+    for token in secret_variants:
+        if token in redacted:
+            redacted = redacted.replace(token, "[redacted]")
+    redacted = _BEARER_TOKEN_RE.sub("Bearer [redacted]", redacted)
+    return redacted[:limit]
+
+
+def _derive_api_key_fingerprint(api_key: str) -> str:
+    """Derive a fast, non-reversible HMAC-SHA256 fingerprint using the process salt."""
+    if not api_key:
+        return ""
+    return hmac.digest(
+        api_key.encode("utf-8"),
+        _KEY_FINGERPRINT_SALT,
+        "sha256",
+    )[:16].hex()
+
+
+def _config_fingerprint(
+    *,
+    api_url: str,
+    api_key: str,
+    model: str,
+    top_k: int,
+    max_delta: float,
+    mode: str = "",
+) -> str:
+    normalized_mode = effective_llm_rerank_mode(mode)
+    non_secret_payload = json.dumps(
+        {
+            "mode": normalized_mode,
+            "url": canonical_llm_url(api_url) or _normalize_chat_url(api_url),
+            "model": model.strip(),
+            "top_k": int(top_k),
+            "max_delta": round(float(max_delta), 4),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    cfg_digest = hashlib.sha256(non_secret_payload.encode("utf-8")).hexdigest()[:24]
+    key_fp = _derive_api_key_fingerprint(api_key)
+    return f"{cfg_digest}:{key_fp}"
+
+
+def get_circuit_breaker_state(
+    profile_key: str,
+    *,
+    api_url: str,
+    api_key: str,
+    model: str,
+    top_k: int | None = None,
+    max_delta: float | None = None,
+    mode: str = "",
+) -> dict[str, Any] | None:
+    now = time.monotonic()
+    with _STATE_LOCK:
+        entry = _CIRCUIT_BREAKER.get(profile_key)
+        if not entry:
+            return None
+        if now >= float(entry.get("open_until") or 0.0):
+            _CIRCUIT_BREAKER.pop(profile_key, None)
+            return None
+    cfg_fp = _config_fingerprint(
+        api_url=api_url,
+        api_key=api_key,
+        model=model,
+        top_k=settings.llm_rerank_top_k if top_k is None else top_k,
+        max_delta=settings.llm_rerank_max_delta if max_delta is None else max_delta,
+        mode=mode,
+    )
+    now = time.monotonic()
+    with _STATE_LOCK:
+        entry = _CIRCUIT_BREAKER.get(profile_key)
+        if not entry:
+            return None
+        if entry.get("cfg") != cfg_fp or now >= float(entry.get("open_until") or 0.0):
+            _CIRCUIT_BREAKER.pop(profile_key, None)
+            return None
+        _CIRCUIT_BREAKER.move_to_end(profile_key)
+        return dict(entry)
+
+
+def trip_circuit_breaker(
+    profile_key: str,
+    *,
+    api_url: str,
+    api_key: str,
+    model: str,
+    error: str,
+    cooldown_seconds: float = LLM_CIRCUIT_COOLDOWN_SECONDS,
+    top_k: int | None = None,
+    max_delta: float | None = None,
+    mode: str = "",
+) -> dict[str, Any]:
+    cfg_fp = _config_fingerprint(
+        api_url=api_url,
+        api_key=api_key,
+        model=model,
+        top_k=settings.llm_rerank_top_k if top_k is None else top_k,
+        max_delta=settings.llm_rerank_max_delta if max_delta is None else max_delta,
+        mode=mode,
+    )
+    cooldown = max(1.0, float(cooldown_seconds))
+    now_mono = time.monotonic()
+    cooldown_until = (
+        datetime.now(UTC) + timedelta(seconds=cooldown)
+    ).isoformat(timespec="seconds")
+    record = {
+        "cfg": cfg_fp,
+        "open_until": now_mono + cooldown,
+        "cooldown_until": cooldown_until,
+        "error": error,
+    }
+    with _STATE_LOCK:
+        _CIRCUIT_BREAKER[profile_key] = record
+        _CIRCUIT_BREAKER.move_to_end(profile_key)
+        while len(_CIRCUIT_BREAKER) > MAX_CACHED_PROFILES:
+            _CIRCUIT_BREAKER.popitem(last=False)
+    return dict(record)
+
+
+def clear_circuit_breaker(profile_key: str | None = None) -> None:
+    target = current_llm_profile_key() if profile_key is None else profile_key
+    with _STATE_LOCK:
+        _CIRCUIT_BREAKER.pop(target, None)
+
+
+def clear_llm_rerank_cache(profile_id: str | None = None) -> None:
+    """Clear cached LLM rerank entries, cancel pending refreshes, and reset open circuit-breaker state."""
+    with _RERANK_CACHE_LOCK:
+        if profile_id is None:
+            _RERANK_CACHE_BY_PROFILE.clear()
+            for cancelled in _PENDING_RERANKS.values():
+                cancelled.set()
+        else:
+            scopes = {_profile_cache_scope(profile_id)}
+            if profile_id.strip() == "legacy":
+                try:
+                    scopes.add(f"db:{profile_database_path('legacy')}")
+                except Exception:
+                    pass
+            for scope in scopes:
+                _RERANK_CACHE_BY_PROFILE.pop(scope, None)
+                cancelled = _PENDING_RERANKS.get(scope)
+                if cancelled is not None:
+                    cancelled.set()
+    with _STATE_LOCK:
+        if profile_id is None:
+            _CIRCUIT_BREAKER.clear()
+        else:
+            prefix = f"{profile_id.strip()}::"
+            for key in [k for k in _CIRCUIT_BREAKER if k.startswith(prefix)]:
+                _CIRCUIT_BREAKER.pop(key, None)
+
+
+def clear_llm_rerank_state(
+    profile_key: str | None = None,
+    *,
+    clear_all: bool = False,
+) -> None:
+    """Clear cached slates and circuit-breaker state for a profile or globally."""
+    if clear_all:
+        clear_llm_rerank_cache(None)
+        with _STATE_LOCK:
+            _CIRCUIT_BREAKER.clear()
+        return
+    target_breaker = current_llm_profile_key() if profile_key is None else profile_key
+    with _STATE_LOCK:
+        _CIRCUIT_BREAKER.pop(target_breaker, None)
+    if profile_key is None:
+        active_profile = current_profile_id() or "legacy"
+        clear_llm_rerank_cache(active_profile)
+    else:
+        profile_part = profile_key.split("::", 1)[0]
+        clear_llm_rerank_cache(profile_part)
 
 
 def _parse_datetime(value: object) -> datetime | None:
@@ -79,7 +638,12 @@ def _parse_datetime(value: object) -> datetime | None:
                 except ValueError:
                     continue
             if parsed is None:
-                return None
+                from .read_dates import read_day
+
+                parsed_day = read_day(raw)
+                if parsed_day is None:
+                    return None
+                parsed = datetime.combine(parsed_day, datetime.min.time())
     else:
         return None
     return parsed.replace(tzinfo=parsed.tzinfo or UTC).astimezone(UTC)
@@ -102,9 +666,6 @@ def _safe_float(value: object) -> float | None:
     except (TypeError, ValueError, OverflowError):
         return None
     return parsed if math.isfinite(parsed) else None
-
-
-_BARE_OPEN_LIBRARY_WORK = re.compile(r"^OL\d+W$", re.IGNORECASE)
 
 
 def _normalize_ol_work_value(raw: object) -> object:
@@ -130,7 +691,9 @@ def _with_work_identity_fields(item: Mapping[str, Any]) -> dict[str, Any]:
     return projected
 
 
-def _work_match_keys(item: Mapping[str, Any], *, cid: int | None = None) -> WorkIdentityIndex:
+def _work_match_keys(
+    item: Mapping[str, Any], *, cid: int | None = None
+) -> WorkIdentityIndex:
     projected = _with_work_identity_fields(item)
     exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(projected)
     if not exact_keys and not prefix_keys:
@@ -161,7 +724,9 @@ def _parse_genres(raw_genres: object, *, limit: int = 4) -> list[str]:
     return result
 
 
-def _event_chronological_key(seq_index: int, event: Mapping[str, Any]) -> tuple[int, float, int, int]:
+def _event_chronological_key(
+    seq_index: int, event: Mapping[str, Any]
+) -> tuple[int, float, int, int]:
     occurred = _parse_datetime(event.get("occurred_at") or event.get("created_at"))
     has_ts = 1 if occurred is not None else 0
     ts = occurred.timestamp() if occurred is not None else float("-inf")
@@ -169,7 +734,9 @@ def _event_chronological_key(seq_index: int, event: Mapping[str, Any]) -> tuple[
     return (has_ts, ts, event_id, seq_index)
 
 
-def _read_recency_key(seq_index: int, read_item: Mapping[str, Any]) -> tuple[int, float, int, int]:
+def _read_recency_key(
+    seq_index: int, read_item: Mapping[str, Any]
+) -> tuple[int, float, int, int]:
     read_dt = _parse_datetime(read_item.get("read_at")) or _parse_datetime(
         read_item.get("created_at")
     )
@@ -187,8 +754,12 @@ def _resolve_active_discovery_decisions(
         return []
 
     indexed_events: list[tuple[tuple[int, float, int, int], dict[str, Any]]] = []
-    for seq_idx, raw in enumerate(filter_active_interaction_events(interaction_events)):
-        event_type = str(raw.get("event_type") or raw.get("action") or "").strip().casefold()
+    for seq_idx, raw in enumerate(
+        filter_active_interaction_events(interaction_events)
+    ):
+        event_type = (
+            str(raw.get("event_type") or raw.get("action") or "").strip().casefold()
+        )
         if event_type not in _DECISION_EVENT_TYPES:
             continue
         indexed_events.append((_event_chronological_key(seq_idx, raw), dict(raw)))
@@ -198,7 +769,9 @@ def _resolve_active_discovery_decisions(
 
     work_records: list[dict[str, Any]] = []
     for order_key, event in indexed_events:
-        event_type = str(event.get("event_type") or event.get("action") or "").strip().casefold()
+        event_type = (
+            str(event.get("event_type") or event.get("action") or "").strip().casefold()
+        )
         is_fallback = is_undo_compensation_event(event)
         cid_raw = event.get("candidate_id")
         cid = _safe_int(cid_raw, -1) if cid_raw is not None else -1
@@ -448,7 +1021,7 @@ def _build_rerank_prompt_data(
         "- Emit non-zero `delta` values only when directly supported by this profile's history, with a "
         "concise grounded reason.\n\n"
         "Return strict JSON:\n"
-        "{\"adjustments\": [{\"id\": <int>, \"delta\": <float>, \"reason\": <short string>}]}"
+        '{"adjustments": [{"id": <int>, "delta": <float>, "reason": <short string>}]}'
     )
 
     messages = [
@@ -463,6 +1036,9 @@ def _build_rerank_prompt_data(
         + len(rejected_discovery)
     )
     return messages, user_payload, evidence_count
+
+
+_DEFAULT_PROMPT_DATA_FN = _build_rerank_prompt_data
 
 
 def build_rerank_prompt(
@@ -653,49 +1229,6 @@ def apply_llm_rerank_order(
     }
 
 
-def _normalize_chat_url(url: str) -> str:
-    """Normalize an OpenAI-compatible base or chat-completions endpoint URL."""
-    cleaned = url.strip().rstrip("/")
-    if not cleaned:
-        return ""
-    if cleaned.endswith("/chat/completions"):
-        return cleaned
-    if cleaned.endswith(("/v1", "/openai")):
-        return f"{cleaned}/chat/completions"
-    return cleaned
-
-
-def is_custom_llm_endpoint(api_url: str | None) -> bool:
-    """Return whether ``api_url`` points to a non-default custom LLM endpoint."""
-    normalized = _normalize_chat_url(api_url or "")
-    if not normalized:
-        return False
-    host_default = _normalize_chat_url(settings.llm_rerank_api_url or "")
-    return normalized != host_default
-
-
-def resolve_llm_rerank_credentials(
-    api_url: str | None,
-    profile_api_key: str | None,
-) -> tuple[str, str]:
-    """Resolve ``(effective_api_url, effective_api_key)`` under one shared rule.
-
-    A non-empty profile API key always takes precedence. Otherwise, the host
-    environment key (``settings.llm_rerank_api_key``) is used only when the
-    endpoint matches ``settings.llm_rerank_api_url`` and is never forwarded to
-    a custom endpoint URL.
-    """
-    cleaned_url = (api_url or "").strip()
-    effective_url = cleaned_url or (settings.llm_rerank_api_url or "").strip()
-    own_key = (profile_api_key or "").strip()
-    if own_key:
-        return effective_url, own_key
-    if is_custom_llm_endpoint(effective_url):
-        # Custom profile URLs must never inherit default host credentials.
-        return effective_url, ""
-    return effective_url, (settings.llm_rerank_api_key or "").strip()
-
-
 def _bounded_timeout(timeout_seconds: float | None) -> float:
     raw = (
         timeout_seconds
@@ -706,16 +1239,6 @@ def _bounded_timeout(timeout_seconds: float | None) -> float:
     if parsed is None or parsed <= 0:
         parsed = MAX_LLM_TIMEOUT_SECONDS
     return max(MIN_LLM_TIMEOUT_SECONDS, min(MAX_LLM_TIMEOUT_SECONDS, parsed))
-
-
-def _profile_cache_scope(profile_id: str | None = None) -> str:
-    explicit = (profile_id or "").strip()
-    if explicit:
-        return f"profile:{explicit}"
-    active = current_profile_id()
-    if active:
-        return f"profile:{active}"
-    return f"db:{profile_database_path()}"
 
 
 def _build_cache_key(
@@ -729,6 +1252,7 @@ def _build_cache_key(
     candidates: Sequence[Mapping[str, Any]],
     reads: Sequence[Mapping[str, Any]],
     interaction_events: Sequence[Mapping[str, Any]] | None,
+    mode: str = "",
 ) -> str:
     slate_fp = [
         (
@@ -760,9 +1284,9 @@ def _build_cache_key(
         )
         for d in _resolve_active_discovery_decisions(interaction_events)
     ]
-    material = {
+    material: dict[str, Any] = {
         "profile_scope": profile_scope,
-        "url": url,
+        "url": canonical_llm_url(url) or _normalize_chat_url(url),
         "model": model,
         "top_k": int(top_k),
         "max_delta": round(float(max_delta), 4),
@@ -770,8 +1294,11 @@ def _build_cache_key(
         "slate": slate_fp,
         "reads": reads_fp,
         "feedback": active_fp,
+        "mode": effective_llm_rerank_mode(mode),
     }
-    encoded = json.dumps(material, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    encoded = json.dumps(
+        material, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    )
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
@@ -837,23 +1364,12 @@ def _cache_put(
             bucket.popitem(last=False)
 
 
-def clear_llm_rerank_cache(profile_id: str | None = None) -> None:
-    """Clear cached LLM rerank entries globally or for a single profile."""
-    with _RERANK_CACHE_LOCK:
-        if profile_id is None:
-            _RERANK_CACHE_BY_PROFILE.clear()
-            for cancelled in _PENDING_RERANKS.values():
-                cancelled.set()
-        else:
-            scope = _profile_cache_scope(profile_id)
-            _RERANK_CACHE_BY_PROFILE.pop(scope, None)
-            cancelled = _PENDING_RERANKS.get(scope)
-            if cancelled is not None:
-                cancelled.set()
-
-
 def _submit_rerank_refresh(
-    scope: str, cache_key: str, refresh: Callable[[threading.Event], None]
+    scope: str,
+    cache_key: str,
+    refresh: Callable[[threading.Event], None],
+    *,
+    api_key: str = "",
 ) -> bool:
     cancelled = threading.Event()
     with _RERANK_CACHE_LOCK:
@@ -866,23 +1382,31 @@ def _submit_rerank_refresh(
             return False
         _PENDING_RERANKS[scope] = cancelled
 
+    caller_context = contextvars.copy_context()
+
     def run() -> None:
         try:
             if not cancelled.is_set():
-                refresh(cancelled)
+                caller_context.run(refresh, cancelled)
         except Exception as exc:
-            LOGGER.warning("Background LLM reranking failed: %s", safe_error_message(exc))
+            LOGGER.warning(
+                "Background LLM reranking failed: %s",
+                sanitize_llm_error(exc, api_key=api_key),
+            )
         finally:
             with _RERANK_CACHE_LOCK:
-                _PENDING_RERANKS.pop(scope, None)
+                if _PENDING_RERANKS.get(scope) is cancelled:
+                    _PENDING_RERANKS.pop(scope, None)
 
     try:
         _BACKGROUND_RERANK_EXECUTOR.submit(run)
     except RuntimeError:
         with _RERANK_CACHE_LOCK:
-            _PENDING_RERANKS.pop(scope, None)
+            if _PENDING_RERANKS.get(scope) is cancelled:
+                _PENDING_RERANKS.pop(scope, None)
         return False
     return True
+
 
 
 def _url_origin(url: str) -> tuple[str, str, int]:
@@ -893,22 +1417,98 @@ def _url_origin(url: str) -> tuple[str, str, int]:
     return scheme, host, port
 
 
-def _validate_redirect_target(origin_url: str, status_code: int, location: str) -> str:
+def _validate_redirect_target(
+    origin_url: str,
+    status_code: int,
+    location: str,
+    allowed_hosts: set[str] | None = None,
+    *,
+    has_api_key: bool = True,
+    resolve_dns: bool = True,
+    method: str = "POST",
+) -> str:
     if not location:
         raise ValueError("LLM endpoint returned a redirect without a Location header")
     target = urljoin(origin_url, location)
     parsed = urlparse(target)
+    origin_scheme, _origin_host, _origin_port = _url_origin(origin_url)
     if (
-        parsed.scheme.lower() != "https"
+        parsed.scheme.lower() != origin_scheme
         or parsed.username
         or parsed.password
+        or "@" in parsed.netloc
         or _url_origin(target) != _url_origin(origin_url)
     ):
         raise ValueError("Cross-origin redirects are not allowed for LLM requests")
-    if status_code not in {307, 308}:
-        raise ValueError("Method-changing redirects are not allowed for LLM POST requests")
-    validate_public_url(target)
-    return target
+    verb = method.strip().upper() or "POST"
+    allowed_statuses = {301, 302, 303, 307, 308} if verb in {"GET", "HEAD"} else {307, 308}
+    if status_code not in allowed_statuses:
+        raise ValueError(
+            f"Method-changing redirects are not allowed for LLM {verb} requests"
+        )
+    _cleaned, normalized, requested_host, hosts = _validate_llm_url_structure(
+        target,
+        allowed_hosts=allowed_hosts,
+        has_api_key=has_api_key,
+        normalize_chat_path=False,
+    )
+    if resolve_dns and requested_host not in hosts:
+        validate_public_url(
+            normalized,
+            allow_http=(parsed.scheme.lower() == "http" and not has_api_key),
+        )
+    return normalized
+
+
+def _build_llm_http_request(
+    client: httpx.Client,
+    method: str,
+    target_url: str,
+    *,
+    headers: dict[str, str],
+    json_body: dict[str, Any] | None = None,
+    extensions: dict[str, str] | None = None,
+) -> Any:
+    request_kwargs: dict[str, Any] = {"headers": headers}
+    if json_body is not None:
+        request_kwargs["json"] = json_body
+    if extensions:
+        try:
+            return client.build_request(
+                method,
+                target_url,
+                extensions=extensions,
+                **request_kwargs,
+            )
+        except TypeError:
+            return client.build_request(
+                method,
+                target_url,
+                **request_kwargs,
+            )
+    return client.build_request(
+        method,
+        target_url,
+        **request_kwargs,
+    )
+
+
+def _build_llm_post_request(
+    client: httpx.Client,
+    target_url: str,
+    *,
+    headers: dict[str, str],
+    json_body: dict[str, Any],
+    extensions: dict[str, str] | None,
+) -> Any:
+    return _build_llm_http_request(
+        client,
+        "POST",
+        target_url,
+        headers=headers,
+        json_body=json_body,
+        extensions=extensions,
+    )
 
 
 def _apply_parsed_payload(
@@ -931,21 +1531,351 @@ def _apply_parsed_payload(
     return reranked, {**diag, "cached": cached}
 
 
+def _read_llm_json_response(
+    response: Any,
+    *,
+    max_bytes: int | None = None,
+    size_error: str = "LLM reranker response is too large",
+) -> Any:
+    status_code = int(getattr(response, "status_code", 200))
+    if 300 <= status_code < 400 or getattr(response, "is_redirect", False):
+        raise ValueError("Redirects are not allowed for the LLM endpoint")
+    byte_cap = settings.llm_rerank_max_bytes if max_bytes is None else int(max_bytes)
+    if status_code >= 400:
+        detail = ""
+        try:
+            error_cap = min(byte_cap, ERROR_BODY_MAX_BYTES)
+            if error_cap > 0:
+                err_raw = read_bounded_bytes_sync(
+                    response,
+                    max_bytes=error_cap,
+                    allowed_content_types=JSON_CONTENT_TYPES,
+                    allow_missing_content_type=True,
+                )
+                err_body = json.loads(err_raw) if err_raw.strip() else None
+                if isinstance(err_body, Mapping):
+                    raw_err = err_body.get("error")
+                    if isinstance(raw_err, Mapping):
+                        detail = str(raw_err.get("message") or "").strip()
+                    elif isinstance(raw_err, str):
+                        detail = raw_err.strip()
+        except Exception:
+            detail = ""
+        if detail:
+            raise ValueError(f"HTTP {status_code}: {detail}")
+        response.raise_for_status()
+    else:
+        response.raise_for_status()
+
+    return read_bounded_json_sync(
+        response,
+        max_bytes=byte_cap,
+        size_error=size_error,
+    )
+
+
+def _extract_response_content(response: Any) -> dict[str, Any]:
+    payload = _read_llm_json_response(response)
+    if not isinstance(payload, Mapping):
+        raise ValueError("LLM endpoint returned a non-JSON-object response")
+    choices = payload.get("choices")
+    if (
+        not isinstance(choices, list)
+        or not choices
+        or not isinstance(choices[0], Mapping)
+    ):
+        raise ValueError("LLM endpoint returned no completion choices")
+    message = choices[0].get("message")
+    content = message.get("content") if isinstance(message, Mapping) else None
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("LLM endpoint returned an empty completion message")
+    parsed = json.loads(content)
+    if not isinstance(parsed, Mapping):
+        raise ValueError("LLM completion content must be a JSON object")
+    return dict(parsed)
+
+
+def send_pinned_llm_json_request(
+    *,
+    method: str = "POST",
+    api_url: str,
+    api_key: str = "",
+    json_body: dict[str, Any] | None = None,
+    timeout_seconds: float | None = None,
+    allowed_hosts: set[str] | None = None,
+    max_bytes: int | None = None,
+    size_error: str = "LLM reranker response is too large",
+    normalize_chat_path: bool = True,
+    response_parser: Any | None = None,
+) -> Any:
+    """Execute one outbound LLM request under the single pinned, redirect-safe, byte-bounded transport policy."""
+    verb = method.strip().upper() or "POST"
+    key = str(api_key or "").strip()
+    has_key = bool(key)
+    target_url, host_headers, extensions = _prepare_llm_request_target(
+        api_url,
+        allowed_hosts=allowed_hosts,
+        has_api_key=has_key,
+        normalize_chat_path=normalize_chat_path,
+    )
+    current_url = (
+        canonical_llm_url(api_url) or _normalize_chat_url(api_url)
+        if normalize_chat_path
+        else _validate_llm_url_structure(
+            api_url,
+            allowed_hosts=allowed_hosts,
+            has_api_key=has_key,
+            normalize_chat_path=False,
+        )[1]
+    )
+    timeout = _bounded_timeout(timeout_seconds)
+    base_headers: dict[str, str] = {"Accept": "application/json"}
+    if key:
+        base_headers["Authorization"] = f"Bearer {key}"
+    if json_body is not None:
+        base_headers["Content-Type"] = "application/json"
+
+    pinned_ip = ""
+    logical_host = ""
+    try:
+        with httpx.Client(
+            timeout=timeout,
+            follow_redirects=False,
+            trust_env=False,
+        ) as client:
+            for _hop in range(MAX_SAME_ORIGIN_REDIRECTS + 1):
+                pinned_ip = (
+                    (urlparse(target_url).hostname or "") if host_headers else ""
+                )
+                logical_host = (
+                    (urlparse(current_url).hostname or "").lower().rstrip(".")
+                    if host_headers
+                    else ""
+                )
+                merged_headers = {**base_headers, **host_headers}
+                if verb == "POST" and json_body is not None:
+                    request = _build_llm_post_request(
+                        client,
+                        target_url,
+                        headers=merged_headers,
+                        json_body=json_body,
+                        extensions=extensions,
+                    )
+                else:
+                    request = _build_llm_http_request(
+                        client,
+                        verb,
+                        target_url,
+                        headers=merged_headers,
+                        json_body=json_body,
+                        extensions=extensions,
+                    )
+                response = client.send(request, stream=True)
+                try:
+                    status_code = int(getattr(response, "status_code", 200))
+                    if 300 <= status_code < 400:
+                        current_url = _validate_redirect_target(
+                            current_url,
+                            status_code,
+                            response.headers.get("location", "").strip(),
+                            allowed_hosts=allowed_hosts,
+                            has_api_key=has_key,
+                            resolve_dns=False,
+                            method=verb,
+                        )
+                        if _hop >= MAX_SAME_ORIGIN_REDIRECTS:
+                            raise ValueError("Too many redirects from LLM endpoint")
+                        pinned_ip = ""
+                        logical_host = ""
+                        target_url, host_headers, extensions = (
+                            _prepare_llm_request_target(
+                                current_url,
+                                allowed_hosts=allowed_hosts,
+                                has_api_key=has_key,
+                                normalize_chat_path=False,
+                            )
+                        )
+                        continue
+                    if response_parser is not None:
+                        return response_parser(response)
+                    return _read_llm_json_response(
+                        response,
+                        max_bytes=max_bytes,
+                        size_error=size_error,
+                    )
+                finally:
+                    response.close()
+            raise ValueError("Too many redirects from LLM endpoint")
+    except Exception as exc:
+        err_source: Any = (
+            sanitize_pinned_error_message(
+                exc,
+                address=pinned_ip,
+                hostname=logical_host,
+                limit=400,
+            )
+            if pinned_ip and logical_host and pinned_ip != logical_host
+            else exc
+        )
+        raise RuntimeError(sanitize_llm_error(err_source, api_key=key)) from exc
+
+
+_send_pinned_llm_request = send_pinned_llm_json_request
+
+
 def _extract_response_payload(parsed: Any) -> tuple[str, list[dict[str, Any]]]:
     if not isinstance(parsed, Mapping):
         raise ValueError("LLM response JSON must be an object")
     if "adjustments" in parsed and isinstance(parsed["adjustments"], list):
         return "adjustments", [
-            dict(entry) for entry in parsed["adjustments"] if isinstance(entry, Mapping)
+            dict(entry)
+            for entry in parsed["adjustments"]
+            if isinstance(entry, Mapping)
         ]
     rankings = parsed.get("rankings")
     if isinstance(rankings, list):
-        return "rankings", [dict(entry) for entry in rankings if isinstance(entry, Mapping)]
-    return "rankings", []
+        return "rankings", [
+            dict(entry) for entry in rankings if isinstance(entry, Mapping)
+        ]
+    raise ValueError("LLM completion JSON did not contain adjustments or rankings")
+
+
+def probe_llm_reranker(
+    *,
+    api_url: str,
+    api_key: str,
+    model: str,
+    timeout_seconds: float | None = None,
+    allowed_hosts: set[str] | None = None,
+) -> dict[str, Any]:
+    """Send a lightweight JSON probe synchronously to verify live LLM endpoint connectivity and credentials."""
+    key = str(api_key or "").strip()
+    chosen_model = str(model or "").strip()
+    if not key:
+        raise ValueError("An API key is required to test the LLM reranker")
+    if not chosen_model:
+        raise ValueError("A model is required to test the LLM reranker")
+    probe_messages = [
+        {
+            "role": "system",
+            "content": 'Connection check. Return strict JSON: {"adjustments": []}',
+        },
+        {
+            "role": "user",
+            "content": '{"candidates": []}',
+        },
+    ]
+    request_json = {
+        "model": chosen_model,
+        "temperature": 0.0,
+        "response_format": {"type": "json_object"},
+        "messages": probe_messages,
+    }
+    parsed = send_pinned_llm_json_request(
+        method="POST",
+        api_url=api_url,
+        api_key=key,
+        json_body=request_json,
+        timeout_seconds=timeout_seconds,
+        allowed_hosts=allowed_hosts,
+        response_parser=_extract_response_content,
+    )
+    try:
+        _extract_response_payload(parsed)
+    except Exception as exc:
+        raise RuntimeError(sanitize_llm_error(exc, api_key=key)) from exc
+    return {"ok": True, "checked": True, "model": chosen_model}
+
+
+def try_cached_rerank(
+    reads: Sequence[dict[str, Any]],
+    candidates: Sequence[dict[str, Any]],
+    *,
+    interaction_events: Sequence[dict[str, Any]] | None = None,
+    profile_id: str | None = None,
+    api_url: str | None = None,
+    api_key: str | None = None,
+    model: str | None = None,
+    top_k: int | None = None,
+    max_delta: float | None = None,
+    mode: str = "",
+) -> tuple[list[dict[str, Any]], dict[str, Any]] | None:
+    """Return a cached or non-network rerank result when no live HTTP call is needed."""
+    if (
+        rerank_with_llm_sync is not _DEFAULT_RERANK_SYNC_FN
+        or _build_rerank_prompt_data is not _DEFAULT_PROMPT_DATA_FN
+    ):
+        return None
+    safe_candidates = [dict(c) for c in candidates]
+    if api_key is None:
+        resolved_url, key = resolve_llm_rerank_credentials(api_url, None)
+    else:
+        resolved_url = (
+            api_url.strip()
+            if api_url is not None and api_url.strip()
+            else (settings.llm_rerank_api_url or "").strip()
+        )
+        key = api_key.strip()
+    url = canonical_llm_url(resolved_url) or _normalize_chat_url(resolved_url)
+    chosen_model = (model if model is not None else settings.llm_rerank_model).strip()
+    k = top_k if top_k is not None else settings.llm_rerank_top_k
+    delta = max_delta if max_delta is not None else settings.llm_rerank_max_delta
+
+    if not key or not url or not chosen_model or len(safe_candidates) < 2:
+        return safe_candidates, {"applied": False, "reason": "not_configured"}
+
+    try:
+        messages, _payload, evidence_count = _build_rerank_prompt_data(
+            reads,
+            safe_candidates,
+            interaction_events=interaction_events,
+            top_k=k,
+            max_delta=delta,
+        )
+    except Exception:
+        return None
+
+    if evidence_count == 0:
+        return safe_candidates, {
+            "applied": False,
+            "adjusted_count": 0,
+            "reason": "insufficient_evidence",
+        }
+
+    scope = _profile_cache_scope(profile_id)
+    cache_key = _build_cache_key(
+        profile_scope=scope,
+        url=url,
+        model=chosen_model,
+        top_k=k,
+        max_delta=delta,
+        messages=messages,
+        candidates=safe_candidates,
+        reads=reads,
+        interaction_events=interaction_events,
+        mode=mode,
+    )
+    cached_hit = _cache_get(scope, cache_key)
+    if cached_hit is None:
+        return None
+    kind, payload_items = cached_hit
+    return _apply_parsed_payload(
+        safe_candidates,
+        kind,
+        payload_items,
+        top_k=k,
+        max_delta=delta,
+        cached=True,
+    )
 
 
 def _request_rerank_payload(
-    url: str, key: str, chosen_model: str, timeout: float, messages: list[dict[str, str]]
+    url: str,
+    key: str,
+    chosen_model: str,
+    timeout: float,
+    messages: list[dict[str, str]],
+    allowed_hosts: set[str] | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
     provider_started = time.perf_counter()
     try:
@@ -955,45 +1885,16 @@ def _request_rerank_payload(
             "response_format": {"type": "json_object"},
             "messages": messages,
         }
-        headers = {
-            "Authorization": f"Bearer {key}",
-            "Content-Type": "application/json",
-        }
-
-        validate_public_url(url)
-        current_url = url
-        with httpx.Client(timeout=timeout, follow_redirects=False) as client:
-            payload: Any = None
-            for _hop in range(MAX_SAME_ORIGIN_REDIRECTS + 1):
-                request = client.build_request(
-                    "POST",
-                    current_url,
-                    headers=headers,
-                    json=request_body,
-                )
-                response = client.send(request, stream=True)
-                try:
-                    if 300 <= response.status_code < 400:
-                        current_url = _validate_redirect_target(
-                            url,
-                            response.status_code,
-                            response.headers.get("location", "").strip(),
-                        )
-                        continue
-                    response.raise_for_status()
-                    payload = read_bounded_json_sync(
-                        response,
-                        max_bytes=settings.llm_rerank_max_bytes,
-                        size_error="LLM reranker response is too large",
-                    )
-                    break
-                finally:
-                    response.close()
-            else:
-                raise ValueError("Too many redirects from LLM endpoint")
-            content = payload["choices"][0]["message"]["content"]
-            parsed = json.loads(content)
-            return _extract_response_payload(parsed)
+        parsed = send_pinned_llm_json_request(
+            method="POST",
+            api_url=url,
+            api_key=key,
+            json_body=request_body,
+            timeout_seconds=timeout,
+            allowed_hosts=allowed_hosts,
+            response_parser=_extract_response_content,
+        )
+        return _extract_response_payload(parsed)
     finally:
         PERFORMANCE_LOGGER.info(
             "bookward_llm_provider elapsed_ms=%.1f",
@@ -1013,10 +1914,15 @@ def rerank_with_llm_sync(
     top_k: int | None = None,
     max_delta: float | None = None,
     timeout_seconds: float | None = None,
+    allowed_hosts: set[str] | None = None,
+    mode: str = "",
     background_on_miss: bool = False,
+    on_background_result: Callable[[dict[str, Any], str], None] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Apply cached reranking or refresh the exact input key on a miss."""
+    """Apply cached reranking, refresh asynchronously on serving misses, or rerank synchronously."""
+    _set_last_rerank_error("")
     safe_candidates = [dict(c) for c in candidates]
+    key = ""
     try:
         if api_key is None:
             resolved_url, key = resolve_llm_rerank_credentials(api_url, None)
@@ -1027,14 +1933,19 @@ def rerank_with_llm_sync(
                 else (settings.llm_rerank_api_url or "").strip()
             )
             key = api_key.strip()
-        url = _normalize_chat_url(resolved_url)
-        chosen_model = (model if model is not None else settings.llm_rerank_model).strip()
+        chosen_model = (
+            model if model is not None else settings.llm_rerank_model
+        ).strip()
         k = top_k if top_k is not None else settings.llm_rerank_top_k
         delta = max_delta if max_delta is not None else settings.llm_rerank_max_delta
         timeout = _bounded_timeout(timeout_seconds)
 
-        if not key or not url or not chosen_model or len(safe_candidates) < 2:
+        if not key or not resolved_url or not chosen_model or len(safe_candidates) < 2:
             return safe_candidates, {"applied": False, "reason": "not_configured"}
+
+        _cleaned, url, _req_host, _hosts = _validate_llm_url_structure(
+            resolved_url, allowed_hosts=allowed_hosts, has_api_key=bool(key)
+        )
 
         messages, _payload, evidence_count = _build_rerank_prompt_data(
             reads,
@@ -1061,6 +1972,7 @@ def rerank_with_llm_sync(
             candidates=safe_candidates,
             reads=reads,
             interaction_events=interaction_events,
+            mode=mode,
         )
         cached_hit = _cache_get(scope, cache_key)
         if cached_hit is not None:
@@ -1078,32 +1990,106 @@ def rerank_with_llm_sync(
             # Keep only the prepared prompt and slate fields needed to validate the result.
             head = [
                 {"id": item.get("id"), "score": item.get("score")}
-                for item in safe_candidates[:max(0, int(k))]
+                for item in safe_candidates[: max(0, int(k))]
             ]
 
             def refresh(cancelled: threading.Event) -> None:
-                kind, payload_items = _request_rerank_payload(url, key, chosen_model, timeout, messages)
-                _, diag = _apply_parsed_payload(
-                    head, kind, payload_items, top_k=k, max_delta=delta, cached=False,
-                )
-                if diag.get("applied"):
-                    _cache_put(scope, cache_key, kind, payload_items, cancelled=cancelled)
+                _set_last_rerank_error("")
+                try:
+                    kind, payload_items = (
+                        _request_rerank_payload(
+                            resolved_url, key, chosen_model, timeout, messages
+                        )
+                        if allowed_hosts is None
+                        else _request_rerank_payload(
+                            resolved_url,
+                            key,
+                            chosen_model,
+                            timeout,
+                            messages,
+                            allowed_hosts,
+                        )
+                    )
+                    if cancelled.is_set():
+                        return
+                    _, diag = _apply_parsed_payload(
+                        head,
+                        kind,
+                        payload_items,
+                        top_k=k,
+                        max_delta=delta,
+                        cached=False,
+                    )
+                    if cancelled.is_set():
+                        return
+                    if diag.get("applied"):
+                        _cache_put(
+                            scope,
+                            cache_key,
+                            kind,
+                            payload_items,
+                            cancelled=cancelled,
+                        )
+                    if on_background_result is not None and not cancelled.is_set():
+                        on_background_result(diag, "")
+                except Exception as exc:
+                    err = sanitize_llm_error(exc, api_key=key)
+                    _set_last_rerank_error(err)
+                    if on_background_result is not None and not cancelled.is_set():
+                        try:
+                            on_background_result(
+                                {"applied": False, "reason": "fallback"}, err
+                            )
+                        except Exception as cb_exc:
+                            LOGGER.warning(
+                                "Failed to record background LLM reranker state: %s",
+                                sanitize_llm_error(cb_exc, api_key=key),
+                            )
+                    raise
 
-            queued = _submit_rerank_refresh(scope, cache_key, refresh)
+            queued = _submit_rerank_refresh(
+                scope, cache_key, refresh, api_key=key
+            )
             return safe_candidates, {
-                "applied": False, "reason": "cache_miss", "cached": False, "queued": queued,
+                "applied": False,
+                "reason": "cache_miss",
+                "cached": False,
+                "queued": queued,
             }
 
-        kind, payload_items = _request_rerank_payload(url, key, chosen_model, timeout, messages)
+        kind, payload_items = (
+            _request_rerank_payload(
+                resolved_url, key, chosen_model, timeout, messages
+            )
+            if allowed_hosts is None
+            else _request_rerank_payload(
+                resolved_url,
+                key,
+                chosen_model,
+                timeout,
+                messages,
+                allowed_hosts,
+            )
+        )
         reranked, diag = _apply_parsed_payload(
-            safe_candidates, kind, payload_items, top_k=k, max_delta=delta, cached=False,
+            safe_candidates,
+            kind,
+            payload_items,
+            top_k=k,
+            max_delta=delta,
+            cached=False,
         )
         if diag.get("applied"):
             _cache_put(scope, cache_key, kind, payload_items)
         return reranked, diag
     except Exception as exc:
-        LOGGER.warning(
-            "LLM reranker failed; falling back to base order: %s",
-            safe_error_message(exc),
-        )
-        return safe_candidates, {"applied": False, "reason": "fallback"}
+        err = sanitize_llm_error(exc, api_key=key)
+        _set_last_rerank_error(err)
+        LOGGER.warning("LLM reranker failed; falling back to base order: %s", err)
+        return [dict(c) for c in safe_candidates], {
+            "applied": False,
+            "reason": "fallback",
+        }
+
+
+_DEFAULT_RERANK_SYNC_FN = rerank_with_llm_sync

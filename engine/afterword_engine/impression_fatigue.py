@@ -17,6 +17,7 @@ from .event_reversals import (
     covering_event_active_lifecycle_sql,
     feedback_active_sql,
 )
+from .read_dates import normalized_date_sql
 
 
 def load_unacted_visible_impression_counts(
@@ -84,7 +85,7 @@ def load_unacted_visible_impression_counts(
                   WHERE e.candidate_id = c.id
                     AND e.event_type IN ('save', 'reject', 'librarr_import', 'read')
                     AND {covering_event_active_lifecycle_sql('e', 'ue', 'uf', include_source=True)}
-                    AND julianday(e.occurred_at) > COALESCE(
+                    AND julianday({normalized_date_sql("e.occurred_at")}) > COALESCE(
                         (
                             SELECT MAX(restore_day)
                             FROM (
