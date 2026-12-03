@@ -6567,10 +6567,12 @@ async def _import_csv_upload(file: UploadFile):
     try: result = import_csv(bytes(content), include_shelves=True)
     except ValueError as exc: raise HTTPException(400, safe_error_message(exc))
     enqueue_job("read_work_identities", dedupe=True)
+    shelves = result["shelves"]
     return {
         "imported": result["imported"],
         "source": result["source"],
-        "shelves": result["shelves"],
+        "shelves": shelves,
+        "shelf_items": sum(int(v) for v in shelves.values()) if isinstance(shelves, dict) else 0,
         "job_id": enqueue_job("score", dedupe=True),
     }
 

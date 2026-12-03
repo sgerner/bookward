@@ -3428,6 +3428,7 @@ def test_multi_tracker_to_read_explanations_replay_and_evidence_purge(database) 
     import hashlib
 
     from afterword_engine.main import tracked_recommendations
+    from afterword_engine.scoring import GOODREADS_TO_READ_EXPLANATION
 
     _rated_id, _unrated_id, _excluded_id, eligible_id = _create_production_shape(database)
     candidate_ids: dict[str, int] = {}
@@ -3552,6 +3553,83 @@ def test_multi_tracker_to_read_explanations_replay_and_evidence_purge(database) 
                 ).fetchone()[0]
             ).decode("utf-8")
         )
+        legacy_v2_payload = json.loads(json.dumps(compat_payload))
+        legacy_v2_payload["input_selection"].pop("to_read_candidate_sources", None)
+        legacy_v2_payload["input_selection"].pop("goodreads_to_read_candidate_ids", None)
+        legacy_v2_payload["input_selection"].pop("storygraph_to_read_candidate_ids", None)
+        legacy_v2_payload["input_selection"]["to_read_candidate_ids"] = [
+            candidate_ids["sg"]
+        ]
+        for out_item in legacy_v2_payload["candidate_outputs"]:
+            if int(out_item["candidate_id"]) == candidate_ids["sg"]:
+                out_item["explanation"][0] = GOODREADS_TO_READ_EXPLANATION
+            else:
+                out_item["on_goodreads_to_read"] = False
+                out_item["score"] = out_item["base_score"]
+                out_item["shelf_boost"] = 0.0
+                out_item["explanation"] = [
+                    r
+                    for r in out_item["explanation"]
+                    if "to-read shelf" not in r and "to-read shelves" not in r
+                ]
+        legacy_v2_raw = json.dumps(legacy_v2_payload).encode("utf-8")
+        orig_batch_meta = con.execute(
+            "SELECT read_count, candidate_count, vector_count FROM scoring_batches WHERE id=?",
+            (batch_id,),
+        ).fetchone()
+        con.execute(
+            "INSERT INTO scoring_batches("
+            "id, captured_at, schema_version, capture_status, read_count, candidate_count, vector_count, "
+            "payload_encoding, payload_bytes, payload_sha256, payload"
+            ") VALUES('legacy-v2-no-labels', '2026-03-01T00:00:00+00:00', 2, 'complete', ?, ?, ?, "
+            "'zlib-json', ?, ?, ?)",
+            (
+                int(orig_batch_meta["read_count"]),
+                int(orig_batch_meta["candidate_count"]),
+                int(orig_batch_meta["vector_count"]),
+                len(legacy_v2_raw),
+                hashlib.sha256(legacy_v2_raw).hexdigest(),
+                zlib.compress(legacy_v2_raw),
+            ),
+        )
+        con.execute(
+            "INSERT INTO scoring_batch_vectors(batch_id, entity_type, entity_id, artifact_hash) "
+            "SELECT 'legacy-v2-no-labels', entity_type, entity_id, artifact_hash "
+            "FROM scoring_batch_vectors WHERE batch_id=?",
+            (batch_id,),
+        )
+        legacy_scores_by_id = {
+            int(out_item["candidate_id"]): float(out_item["score"])
+            for out_item in legacy_v2_payload["candidate_outputs"]
+        }
+        for cand_link in con.execute(
+            "SELECT candidate_id, identity_hash, input_content_hash "
+            "FROM scoring_batch_candidates WHERE batch_id=? ORDER BY rowid",
+            (batch_id,),
+        ).fetchall():
+            cid = int(cand_link["candidate_id"])
+            con.execute(
+                "INSERT INTO scoring_batch_candidates("
+                "batch_id, candidate_id, score, identity_hash, input_content_hash"
+                ") VALUES('legacy-v2-no-labels', ?, ?, ?, ?)",
+                (
+                    cid,
+                    legacy_scores_by_id[cid],
+                    cand_link["identity_hash"],
+                    cand_link["input_content_hash"],
+                ),
+            )
+        con.execute(
+            "INSERT INTO scoring_batch_reads(batch_id, read_id) "
+            "SELECT 'legacy-v2-no-labels', read_id "
+            "FROM scoring_batch_reads WHERE batch_id=?",
+            (batch_id,),
+        )
+        loaded_legacy_v2 = load_scoring_batch(con, "legacy-v2-no-labels")
+        replayed_legacy_v2 = replay_scoring_batch(loaded_legacy_v2)
+        assert replayed_legacy_v2["verification"]["matches_archived"] is True
+        con.execute("DELETE FROM scoring_batches WHERE id='legacy-v2-no-labels'")
+
         bad_payload = json.loads(json.dumps(compat_payload))
         bad_payload["input_selection"]["to_read_candidate_sources"][
             str(candidate_ids["bw"])

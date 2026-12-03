@@ -4429,10 +4429,13 @@ def _upsert_imported_reads(
     con,
     read_rows: Iterable[ImportedReadRow],
     *,
+    extra_read_identity_rows: Iterable[dict] = (),
     extra_shelf_delete_keys: Iterable[tuple[str, str]] = (),
     extra_shelf_delete_sources: Iterable[str] = (),
 ) -> None:
     """Delete only the promoted tracker shelves and upsert imported reads."""
+    from .identity import AsymmetricIdentityLookup
+
     normalized_rows = [
         (
             title,
@@ -4445,51 +4448,133 @@ def _upsert_imported_reads(
         )
         for title, author, additional_authors, rating, read_at, isbn, source in read_rows
     ]
+    if normalized_rows:
+        con.executemany(
+            "INSERT INTO reads("
+            "title,author,additional_authors,rating,read_at,isbn,source"
+            ") VALUES(?,?,?,?,?,?,?) "
+            "ON CONFLICT(title,author) DO UPDATE SET "
+            "additional_authors=COALESCE(NULLIF(excluded.additional_authors, ''), "
+            "reads.additional_authors),"
+            "rating=COALESCE(excluded.rating,reads.rating),"
+            "read_at=COALESCE(excluded.read_at,reads.read_at),"
+            "openlibrary_work_id=CASE WHEN excluded.isbn IS NOT NULL "
+            "AND excluded.isbn IS NOT reads.isbn THEN '' ELSE reads.openlibrary_work_id END,"
+            "openlibrary_lookup_attempted_at=CASE WHEN excluded.isbn IS NOT NULL "
+            "AND excluded.isbn IS NOT reads.isbn THEN NULL "
+            "ELSE reads.openlibrary_lookup_attempted_at END,"
+            "isbn=COALESCE(excluded.isbn,reads.isbn)",
+            normalized_rows,
+        )
+
     shelf_delete_keys_by_sources: dict[tuple[str, ...], list[tuple[str, str]]] = {}
+    identity_rows_by_sources: dict[tuple[str, ...], list[dict]] = {}
+
+    def _normalize_scope(sources: Iterable[str]) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(str(source) for source in sources if source))
 
     def add_shelf_delete_key(sources: Iterable[str], key: tuple[str, str]) -> None:
-        source_scope = tuple(dict.fromkeys(str(source) for source in sources if source))
+        source_scope = _normalize_scope(sources)
         if not source_scope:
             return
         keys = shelf_delete_keys_by_sources.setdefault(source_scope, [])
         if key not in keys:
             keys.append(key)
 
+    def add_identity_row(sources: Iterable[str], row_dict: dict) -> None:
+        source_scope = _normalize_scope(sources)
+        if not source_scope:
+            return
+        identity_rows_by_sources.setdefault(source_scope, []).append(row_dict)
+
     for item in normalized_rows:
-        add_shelf_delete_key(_read_promotion_shelf_sources(item[6]), (item[0], item[1]))
+        scope = _read_promotion_shelf_sources(item[6])
+        add_shelf_delete_key(scope, (item[0], item[1]))
+        add_identity_row(
+            scope,
+            {
+                "title": item[0],
+                "author": item[1],
+                "additional_authors": item[2],
+                "isbn": item[5],
+            },
+        )
     extra_sources = tuple(extra_shelf_delete_sources)
     for key in extra_shelf_delete_keys:
         add_shelf_delete_key(extra_sources, (str(key[0]), str(key[1])))
+        add_identity_row(extra_sources, {"title": str(key[0]), "author": str(key[1])})
+    for raw_entry in extra_read_identity_rows:
+        entry_sources = (
+            _read_promotion_shelf_sources(str(raw_entry.get("source") or ""))
+            or extra_sources
+        )
+        add_identity_row(entry_sources, dict(raw_entry))
 
-    for sources, shelf_delete_keys in shelf_delete_keys_by_sources.items():
+    all_scopes = tuple(
+        dict.fromkeys((*shelf_delete_keys_by_sources.keys(), *identity_rows_by_sources.keys()))
+    )
+    if not all_scopes:
+        return
+
+    persisted_by_exact: dict[tuple[str, str], dict] = {}
+    if normalized_rows:
+        all_persisted_reads = [
+            dict(row)
+            for row in con.execute(
+                "SELECT id, title, author, additional_authors, isbn, openlibrary_work_id "
+                "FROM reads"
+            ).fetchall()
+        ]
+        read_metadata_rows = [
+            dict(row)
+            for row in con.execute(
+                "SELECT read_id, verified_work_id, identity_provider, "
+                "identity_provider_id, identity_hash "
+                "FROM read_metadata WHERE verified_work_id != ''"
+            ).fetchall()
+        ]
+        for enriched in read_identity_rows_with_current_verified_work_ids(
+            all_persisted_reads, read_metadata_rows
+        ):
+            persisted_by_exact[(enriched["title"], enriched["author"])] = enriched
+
+    for sources in all_scopes:
         # Shelf-to-read promotion intentionally preserves prior scoring batches
         # and serving runs so `attribute_read_outcomes()` can link this completed
         # read to preceding impressions while the book remains in `reads`.
         source_marks = ",".join("?" for _ in sources)
-        con.executemany(
-            "DELETE FROM goodreads_shelf_items "
-            f"WHERE source IN ({source_marks}) AND title=? AND author=?",
-            [(*sources, title, author) for title, author in shelf_delete_keys],
-        )
-    if not normalized_rows:
-        return
-    con.executemany(
-        "INSERT INTO reads("
-        "title,author,additional_authors,rating,read_at,isbn,source"
-        ") VALUES(?,?,?,?,?,?,?) "
-        "ON CONFLICT(title,author) DO UPDATE SET "
-        "additional_authors=COALESCE(NULLIF(excluded.additional_authors, ''), "
-        "reads.additional_authors),"
-        "rating=COALESCE(excluded.rating,reads.rating),"
-        "read_at=COALESCE(excluded.read_at,reads.read_at),"
-        "openlibrary_work_id=CASE WHEN excluded.isbn IS NOT NULL "
-        "AND excluded.isbn IS NOT reads.isbn THEN '' ELSE reads.openlibrary_work_id END,"
-        "openlibrary_lookup_attempted_at=CASE WHEN excluded.isbn IS NOT NULL "
-        "AND excluded.isbn IS NOT reads.isbn THEN NULL "
-        "ELSE reads.openlibrary_lookup_attempted_at END,"
-        "isbn=COALESCE(excluded.isbn,reads.isbn)",
-        normalized_rows,
-    )
+        shelf_delete_keys = shelf_delete_keys_by_sources.get(sources, ())
+        if shelf_delete_keys:
+            con.executemany(
+                "DELETE FROM goodreads_shelf_items "
+                f"WHERE source IN ({source_marks}) AND title=? AND author=?",
+                [(*sources, title, author) for title, author in shelf_delete_keys],
+            )
+        scope_identity_rows = list(identity_rows_by_sources.get(sources, ()))
+        for title, author in shelf_delete_keys:
+            enriched = persisted_by_exact.get((title, author))
+            if enriched is not None:
+                scope_identity_rows.append(enriched)
+        if not scope_identity_rows:
+            continue
+        remaining_shelves = con.execute(
+            "SELECT id, title, author, additional_authors, isbn, openlibrary_work_id "
+            f"FROM goodreads_shelf_items WHERE source IN ({source_marks})",
+            sources,
+        ).fetchall()
+        if not remaining_shelves:
+            continue
+        completed_lookup = AsymmetricIdentityLookup.from_rows(scope_identity_rows)
+        matched_ids = [
+            (int(srow["id"]),)
+            for srow in remaining_shelves
+            if completed_lookup.matches(srow)
+        ]
+        if matched_ids:
+            con.executemany(
+                "DELETE FROM goodreads_shelf_items WHERE id=?",
+                matched_ids,
+            )
 
 
 def _persist_imported_history(
@@ -4537,7 +4622,11 @@ def _persist_imported_history(
         # module during application startup.
         from .learning import attribute_read_outcomes
 
-        if read_count > 0:
+        has_shelf_rows = any(
+            batch[0] == "shelf" and bool(batch[1] if len(batch) == 2 else batch[2])
+            for batch in batch_items
+        )
+        if read_count > 0 or has_shelf_rows:
             purge_demo_reads(con)
         scoped_source: str | None = None
         scoped_clear_sources: tuple[str, ...] = ()
@@ -4616,12 +4705,17 @@ def _persist_imported_history(
             _upsert_imported_reads(
                 con,
                 read_values,
+                extra_read_identity_rows=list(parsed_reads.values()),
                 extra_shelf_delete_keys=shelf_delete_keys,
                 extra_shelf_delete_sources=_read_promotion_shelf_sources(
                     csv_source or shelf_source or resolved_shelf_source
                 ),
             )
-        purge_deleted_shelf_evidence(con, previous_shelf_rows)
+        purge_deleted_shelf_evidence(
+            con,
+            previous_shelf_rows,
+            extra_read_rows=list(parsed_reads.values()) if parsed_reads else (),
+        )
         attribute_read_outcomes(con)
         synced_shelves = {shelf: 0 for shelf in DEFAULT_GOODREADS_SHELVES}
         shelf_sources = tuple(
@@ -4644,7 +4738,12 @@ def _persist_imported_history(
         return synced_shelves
 
 
-def purge_deleted_shelf_evidence(con, previous_rows: list[dict]) -> dict[str, int] | None:
+def purge_deleted_shelf_evidence(
+    con,
+    previous_rows: list[dict],
+    *,
+    extra_read_rows: Iterable[dict] = (),
+) -> dict[str, int] | None:
     """Reconcile removed shelf rows against hidden candidates and provider-scoped shelf evidence.
 
     Handles:
@@ -4766,7 +4865,12 @@ def purge_deleted_shelf_evidence(con, previous_rows: list[dict]) -> dict[str, in
         else []
     )
     read_lookup = AsymmetricIdentityLookup.from_rows(
-        read_identity_rows_with_current_verified_work_ids(raw_reads, read_metadata_rows)
+        [
+            *read_identity_rows_with_current_verified_work_ids(
+                raw_reads, read_metadata_rows
+            ),
+            *(dict(row) for row in extra_read_rows),
+        ]
     )
     cleared_suppressed_rows = [
         row for row in previous_suppressed_candidates if not read_lookup.matches(row)

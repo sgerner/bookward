@@ -1603,7 +1603,7 @@ MIGRATIONS = [
         CREATE TABLE goodreads_shelf_items_v2 (
             id INTEGER PRIMARY KEY,
             shelf TEXT NOT NULL CHECK(shelf IN ('to-read', 'currently-reading')),
-            source TEXT NOT NULL DEFAULT 'goodreads_csv' CHECK(source IN ('goodreads_csv', 'goodreads_rss', 'legacy')),
+            source TEXT NOT NULL DEFAULT 'goodreads_csv' CHECK(source IN ('goodreads_csv', 'goodreads_rss', 'storygraph_csv', 'legacy')),
             title TEXT NOT NULL,
             author TEXT NOT NULL,
             isbn TEXT,
@@ -3111,13 +3111,32 @@ def _rebuild_goodreads_shelf_items_migration(con: sqlite3.Connection) -> None:
     extra_ddl_clause = (
         ",\n            " + ",\n            ".join(extra_ddls) if extra_ddls else ""
     )
+    existing_table_sql_row = con.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='goodreads_shelf_items'"
+    ).fetchone()
+    existing_table_sql = str(existing_table_sql_row[0] or "") if existing_table_sql_row else ""
+    is_multi_tracker_schema = (
+        "'bookwyrm_csv'" in existing_table_sql or "'did-not-finish'" in existing_table_sql
+    )
+    allowed_shelves = (
+        GOODREADS_SHELF_NAMES
+        if is_multi_tracker_schema
+        else ("to-read", "currently-reading")
+    )
+    allowed_sources = (
+        GOODREADS_SHELF_SOURCES
+        if is_multi_tracker_schema
+        else ("goodreads_csv", "goodreads_rss", "storygraph_csv", "legacy")
+    )
+    allowed_shelves_sql = ", ".join(f"'{name}'" for name in allowed_shelves)
+    allowed_sources_sql = ", ".join(f"'{name}'" for name in allowed_sources)
     con.execute("DROP TABLE IF EXISTS goodreads_shelf_items_v2")
     con.execute(
         f"""
         CREATE TABLE goodreads_shelf_items_v2 (
             id INTEGER PRIMARY KEY,
-            shelf TEXT NOT NULL CHECK(shelf IN ('to-read', 'currently-reading')),
-            source TEXT NOT NULL DEFAULT 'goodreads_csv' CHECK(source IN ('goodreads_csv', 'goodreads_rss', 'legacy')),
+            shelf TEXT NOT NULL CHECK(shelf IN ({allowed_shelves_sql})),
+            source TEXT NOT NULL DEFAULT 'goodreads_csv' CHECK(source IN ({allowed_sources_sql})),
             title TEXT NOT NULL,
             author TEXT NOT NULL,
             isbn TEXT,
@@ -3139,7 +3158,7 @@ def _rebuild_goodreads_shelf_items_migration(con: sqlite3.Connection) -> None:
     outer_select_cols = [
         "shelf",
         (
-            "CASE WHEN source IN ('goodreads_csv', 'goodreads_rss', 'legacy') THEN source ELSE 'legacy' END"
+            f"CASE WHEN source IN ({allowed_sources_sql}) THEN source ELSE 'legacy' END"
             if has_source
             else "'legacy'"
         ),

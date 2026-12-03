@@ -286,4 +286,3 @@ def test_purge_recommendation_evidence_handles_partial_in_memory_fixture_ddl():
         assert clear_res == {"runs_removed": 0, "scoring_batches_removed": 0, "vectors_removed": 0}
         assert con.execute("SELECT COUNT(*) FROM recommendation_events").fetchone()[0] == 0
         assert con.execute("SELECT COUNT(*) FROM feedback").fetchone()[0] == 1
-
