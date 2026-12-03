@@ -2386,8 +2386,22 @@ def test_bulk_feedback_records_previous_status_and_links_matching_run_impression
         )["count"] == 1
 
 
+@pytest.mark.parametrize(
+    "source",
+    [
+        "goodreads_csv",
+        "storygraph_csv",
+        "bookwyrm_csv",
+        "calibre_csv",
+        "openlibrary_csv",
+        "openreads_csv",
+        "librarything_tsv",
+    ],
+)
 @pytest.mark.parametrize("read_at", [None, "not-a-date"], ids=["missing-date", "invalid-date"])
-def test_storygraph_undated_imports_do_not_use_import_time_as_completion_time(database, read_at):
+def test_storygraph_undated_imports_do_not_use_import_time_as_completion_time(
+    database, source, read_at
+):
     recommendations, run_id = tracked_recommendations()
     candidate = recommendations[0]
     _set_candidate_exposure_time(candidate["id"], run_id, "2025-01-01T12:00:00+00:00")
@@ -2400,7 +2414,7 @@ def test_storygraph_undated_imports_do_not_use_import_time_as_completion_time(da
                 candidate["author"],
                 4.5,
                 read_at,
-                "storygraph_csv",
+                source,
                 "2099-01-02T12:00:00+00:00",
             ),
         )
@@ -3256,15 +3270,30 @@ def test_later_outcome_updates_and_later_reads_keep_outcomes_and_evidence_consis
         assert by_cid[c_reject_import]["label_kind"] == "librarr_import"
         assert diag["shortlist_intent"]["positive_impressions"] == 2
         assert diag["shortlist_intent"]["negative_impressions"] == 2
-        assert [o["candidate_id"] for o in archived["outcomes"]] == [c_reject_import]
+        assert [(o["candidate_id"], o["label_kind"]) for o in archived["outcomes"]] == [
+            (c_imported, "librarr_import"),
+            (c_reject_import, "librarr_import"),
+        ]
         assert any(e["revision"] >= 2 for e in archived["events"])
 
-        # Defer imported candidate, then LIFO unwind maybe_later -> rejected (0.5) -> imported (0.7)
+        # Defer imported candidate: explicit_feedback is retracted while decoupled librarr_import stays intact,
+        # then LIFO unwind maybe_later -> rejected (0.5) -> imported (0.7) without duplicating outcomes.
         imp_defer = client.post(
             f"/api/recommendations/{c_imported}/feedback",
             json={"action": "maybe_later"},
         ).json()["decision_id"]
-        assert {r["candidate_id"]: r for r in load_rows(database)}[c_imported]["label"] is None
+        assert (
+            row(
+                "SELECT COUNT(*) count FROM recommendation_outcomes o "
+                "JOIN recommendation_events e ON e.id = o.event_id "
+                "WHERE e.candidate_id=? AND o.label_kind='explicit_feedback'",
+                (c_imported,),
+            )["count"]
+            == 0
+        )
+        deferred_imp = {r["candidate_id"]: r for r in load_rows(database)}[c_imported]
+        assert deferred_imp["label"] == 1.0
+        assert deferred_imp["label_kind"] == "librarr_import"
         assert (
             client.post(
                 f"/api/recommendations/{c_imported}/undo",
@@ -3801,3 +3830,79 @@ def test_learning_digest_and_evaluation_share_identical_reversal_semantics(datab
         assert eval_5[cand_b_id]["label"] is None
         assert save_a > 0
 
+
+def test_fractional_midband_ratings_map_outside_three_stars_while_whole_stars_stay_unchanged():
+    import json
+    from afterword_engine.evaluation import ips_auc, ips_grade_concordance, ips_ndcg_at_k
+    from afterword_engine.interaction_personalization import _event_label
+    from afterword_engine.learning import _read_label
+    from afterword_engine.llm_reranker import build_rerank_prompt
+
+    # Whole-star outputs stay 100% unchanged across learning, personalization, and reranking.
+    assert _read_label({"rating": 1}) == (0.0, "rating_negative", 1.0)
+    assert _read_label({"rating": 2}) == (0.0, "rating_negative", 1.0)
+    assert _read_label({"rating": 3}) == (0.5, "rating_neutral", 0.25)
+    assert _read_label({"rating": 4}) == (1.0, "rating_positive", 1.0)
+    assert _read_label({"rating": 5}) == (1.0, "rating_positive", 1.0)
+
+    assert _event_label({"event_type": "read", "value": 1}) == (0.0, 1.0)
+    assert _event_label({"event_type": "read", "value": 2}) == (0.0, 0.85)
+    assert _event_label({"event_type": "read", "value": 3}) == (None, 0.0)
+    assert _event_label({"event_type": "read", "value": 4}) == (1.0, 0.85)
+    assert _event_label({"event_type": "read", "value": 5}) == (1.0, 1.0)
+
+    # All 6 non-3.0 fractional tiers in (2.0, 4.0) carry graded labels != 0.5 and polar kinds at >=3.5 / <=2.5.
+    mid_tiers = [2.25, 2.5, 2.75, 3.25, 3.5, 3.75]
+    labels_and_kinds = [_read_label({"rating": r}) for r in mid_tiers]
+    assert [kind for _, kind, _ in labels_and_kinds] == [
+        "rating_negative",
+        "rating_negative",
+        "rating_neutral",
+        "rating_neutral",
+        "rating_positive",
+        "rating_positive",
+    ]
+    graded_labels = [lbl for lbl, _, _ in labels_and_kinds]
+    assert all(lbl != 0.5 for lbl in graded_labels)
+    assert graded_labels == sorted(graded_labels)
+    assert len(set(graded_labels)) == 6
+
+    # Evaluation includes all 6 fractional tiers instead of dropping or zeroing them.
+    eval_rows = [
+        {
+            "run_id": "run-fractional-1",
+            "rank": len(mid_tiers) - idx,
+            "candidate_id": idx + 1,
+            "score": float(10 * (idx + 1)),
+            "propensity": 1.0,
+            "label": _read_label({"rating": r})[0],
+            "label_kind": _read_label({"rating": r})[1],
+            "confidence": _read_label({"rating": r})[2],
+        }
+        for idx, r in enumerate(mid_tiers)
+    ]
+    assert ips_auc(eval_rows) == 1.0
+    assert ips_grade_concordance(eval_rows) == 1.0
+    assert ips_ndcg_at_k(eval_rows, k=10) == 1.0
+
+    # Personalization and LLM reranker map >= 3.5 to positive/liked and 0 < rating <= 2.5 to negative/disliked.
+    assert _event_label({"event_type": "read", "value": 3.5})[0] == 1.0
+    assert _event_label({"event_type": "read", "value": 3.75})[0] == 1.0
+    assert _event_label({"event_type": "read", "value": 2.5})[0] == 0.0
+    assert _event_label({"event_type": "read", "value": 2.25})[0] == 0.0
+    assert _event_label({"event_type": "read", "value": 0.5}) == (0.0, 1.0)
+    assert _event_label({"event_type": "read", "value": 3.0}) == (None, 0.0)
+
+    prompt = build_rerank_prompt(
+        [
+            {"title": "Warmly Liked", "author": "Author A", "rating": 3.5},
+            {"title": "Almost Four", "author": "Author B", "rating": 3.75},
+            {"title": "True Three", "author": "Author C", "rating": 3.0},
+            {"title": "Mild Dislike", "author": "Author D", "rating": 2.5},
+            {"title": "Strong Dislike", "author": "Author E", "rating": 0.5},
+        ],
+        [{"id": 99, "title": "Candidate", "author": "Other", "score": 60.0}],
+    )
+    payload = json.loads(prompt[1]["content"])
+    assert {b["title"] for b in payload["rated_reads_liked"]} == {"Warmly Liked", "Almost Four"}
+    assert {b["title"] for b in payload["rated_reads_disliked"]} == {"Mild Dislike", "Strong Dislike"}

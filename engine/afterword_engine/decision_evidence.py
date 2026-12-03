@@ -56,7 +56,8 @@ from .evidence_archive import (
     validate_vector_artifacts,
     wrap_tracked as _wrap_tracked,
 )
-from .scoring import document
+from .identity import book_identity
+from .scoring import TO_READ_SHELF_EXPLANATIONS, document
 
 
 LOGGER = logging.getLogger(__name__)
@@ -2423,7 +2424,7 @@ def archive_recommendation_outcome(
 
 
 def _candidate_has_shelf_evidence(item: Mapping[str, Any]) -> bool:
-    """Return whether a candidate row or snapshot carries Goodreads shelf state."""
+    """Return whether a candidate row or snapshot carries reading shelf state."""
 
     if bool(item.get("on_goodreads_to_read")):
         return True
@@ -2434,7 +2435,7 @@ def _candidate_has_shelf_evidence(item: Mapping[str, Any]) -> bool:
         pass
     explanation = item.get("explanation")
     if isinstance(explanation, str):
-        if "On your Goodreads to-read shelf" not in explanation:
+        if "to-read shelf" not in explanation and "to-read shelves" not in explanation:
             return False
         try:
             explanation = json.loads(explanation)
@@ -2443,22 +2444,35 @@ def _candidate_has_shelf_evidence(item: Mapping[str, Any]) -> bool:
     return (
         isinstance(explanation, Sequence)
         and not isinstance(explanation, (str, bytes))
-        and "On your Goodreads to-read shelf" in explanation
+        and bool(TO_READ_SHELF_EXPLANATIONS.intersection(explanation))
     )
 
 
 def _batch_payload_has_any_shelf_evidence(payload: Mapping[str, Any]) -> set[int]:
-    """Return candidate IDs carrying Goodreads shelf state inside a batch payload."""
+    """Return candidate IDs carrying reading shelf state inside a batch payload."""
 
     matched_ids: set[int] = set()
     input_selection = payload.get("input_selection")
     if isinstance(input_selection, Mapping):
-        for raw_cid in input_selection.get("to_read_candidate_ids") or ():
-            if not isinstance(raw_cid, bool):
-                try:
-                    matched_ids.add(int(raw_cid))
-                except (TypeError, ValueError, OverflowError):
-                    pass
+        for manifest_key in (
+            "to_read_candidate_ids",
+            "goodreads_to_read_candidate_ids",
+            "storygraph_to_read_candidate_ids",
+        ):
+            for raw_cid in input_selection.get(manifest_key) or ():
+                if not isinstance(raw_cid, bool):
+                    try:
+                        matched_ids.add(int(raw_cid))
+                    except (TypeError, ValueError, OverflowError):
+                        pass
+        raw_sources = input_selection.get("to_read_candidate_sources")
+        if isinstance(raw_sources, Mapping):
+            for raw_cid in raw_sources:
+                if not isinstance(raw_cid, bool):
+                    try:
+                        matched_ids.add(int(raw_cid))
+                    except (TypeError, ValueError, OverflowError):
+                        pass
     for item in payload.get("candidate_outputs") or ():
         if not isinstance(item, Mapping):
             continue
@@ -2660,7 +2674,8 @@ def purge_recommendation_evidence(
             for erow in connection.execute(
                 "SELECT run_id, candidate_id, candidate_snapshot_json "
                 "FROM recommendation_evidence_exposures "
-                "WHERE candidate_snapshot_json LIKE '%Goodreads to-read shelf%' "
+                "WHERE candidate_snapshot_json LIKE '%to-read shelf%' "
+                "OR candidate_snapshot_json LIKE '%to-read shelves%' "
                 "OR candidate_snapshot_json LIKE '%shelf_boost%' "
                 "OR candidate_snapshot_json LIKE '%on_goodreads_to_read%'"
             ).fetchall():

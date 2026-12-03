@@ -42,11 +42,6 @@ LIFECYCLE_INTERACTION_EVENT_TYPES: tuple[str, ...] = (
     "librarr_import",
 )
 
-SHORTLIST_OUTCOME_LABEL_KINDS: tuple[str, ...] = (
-    "explicit_feedback",
-    "librarr_import",
-)
-
 
 def _validate_alias(alias: str) -> str:
     if not _SQL_ALIAS_RE.fullmatch(alias):
