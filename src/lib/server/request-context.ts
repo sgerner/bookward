@@ -1,6 +1,27 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 
-export type RequestContext = { sessionToken?: string; clientIp?: string; clientLabel?: string };
+export type EngineUnavailableVerificationReason = 'unreachable' | 'service_auth_mismatch';
+
+export type EngineVerificationOutcome =
+	| 'not_called'
+	| 'authenticated'
+	| 'unauthenticated'
+	| 'profile_mismatch'
+	| 'must_change_password'
+	| 'unavailable';
+
+export type EngineVerificationTracker = {
+	outcome: EngineVerificationOutcome;
+	unavailableReason?: EngineUnavailableVerificationReason;
+};
+
+export type RequestContext = {
+	sessionToken?: string;
+	clientIp?: string;
+	clientLabel?: string;
+	expectedProfileId?: string;
+	verification?: EngineVerificationTracker;
+};
 const requestContext = new AsyncLocalStorage<RequestContext>();
 const formDataByRequest = new WeakMap<Request, Promise<FormData>>();
 
@@ -162,7 +183,9 @@ export function withSessionToken<T>(
 		{
 			sessionToken,
 			clientIp: clientIp !== undefined ? clientIp : parent?.clientIp,
-			clientLabel: clientLabel !== undefined ? clientLabel : parent?.clientLabel
+			clientLabel: clientLabel !== undefined ? clientLabel : parent?.clientLabel,
+			expectedProfileId: parent?.expectedProfileId,
+			verification: parent?.verification
 		},
 		callback
 	);
@@ -203,4 +226,46 @@ export function requestFormData(request: Request): Promise<FormData> {
 
 export function hasCachedFormData(request: Request): boolean {
 	return formDataByRequest.has(request);
+}
+
+export function currentExpectedProfileId(): string | undefined {
+	return requestContext.getStore()?.expectedProfileId;
+}
+
+export function currentEngineVerification(): EngineVerificationOutcome {
+	return requestContext.getStore()?.verification?.outcome ?? 'not_called';
+}
+
+export function currentEngineUnavailableReason(): EngineUnavailableVerificationReason | undefined {
+	return requestContext.getStore()?.verification?.unavailableReason;
+}
+
+export function recordEngineVerification(
+	outcome: Exclude<EngineVerificationOutcome, 'not_called'>,
+	unavailableReason?: EngineUnavailableVerificationReason
+): void {
+	const tracker = requestContext.getStore()?.verification;
+	if (!tracker) return;
+	const previous = tracker.outcome;
+	if (
+		previous === 'unauthenticated' ||
+		previous === 'profile_mismatch' ||
+		previous === 'must_change_password'
+	) {
+		return;
+	}
+	if (previous === 'authenticated' && outcome === 'unavailable') {
+		return;
+	}
+	tracker.outcome = outcome;
+	if (outcome === 'unavailable') {
+		if (
+			unavailableReason === 'service_auth_mismatch' ||
+			tracker.unavailableReason !== 'service_auth_mismatch'
+		) {
+			tracker.unavailableReason = unavailableReason ?? 'unreachable';
+		}
+	} else {
+		tracker.unavailableReason = undefined;
+	}
 }

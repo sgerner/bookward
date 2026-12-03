@@ -17,6 +17,24 @@
 		onLoadMore: () => void;
 	} = $props();
 
+	let buttonEl: HTMLButtonElement | undefined = $state();
+	let previousError = '';
+
+	$effect(() => {
+		const currentError = error;
+		const becameErrored = Boolean(currentError) && !previousError;
+		previousError = currentError;
+		if (
+			becameErrored &&
+			buttonEl &&
+			typeof document !== 'undefined' &&
+			document.activeElement === buttonEl &&
+			typeof buttonEl.scrollIntoView === 'function'
+		) {
+			buttonEl.scrollIntoView({ block: 'nearest', behavior: 'instant' });
+		}
+	});
+
 	function handleClick(event: MouseEvent) {
 		if (loading) {
 			event.preventDefault();
@@ -38,6 +56,7 @@
 >
 	<InlineAlert message={error} />
 	<button
+		bind:this={buttonEl}
 		type="button"
 		class="btn btn-sm btn-reflow preset-tonal-secondary"
 		onclick={handleClick}

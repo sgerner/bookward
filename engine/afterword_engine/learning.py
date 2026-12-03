@@ -44,6 +44,7 @@ from .identity import (
     book_identity,
     book_rows_match_asymmetrically,
 )
+from .read_dates import normalized_date_sql
 from .run_metadata import (
     DISCOVERY_RUN_STATUSES,
     NON_DISCOVERY_ITEM_STATUSES,
@@ -543,7 +544,7 @@ def record_event_in_connection(
             "('save','reject','maybe_later','restore','read','librarr_import') "
             f"AND {event_not_undo_compensation_sql('e')} "
             f"AND {event_not_undone_feedback_sql('e', 'f')} "
-            "ORDER BY datetime(e.occurred_at) DESC, e.id DESC LIMIT 1",
+            f"ORDER BY datetime({normalized_date_sql('e.occurred_at')}) DESC, e.id DESC LIMIT 1",
             (candidate_id,),
         ).fetchone()
         if latest_lifecycle and latest_lifecycle["event_type"] == "librarr_import":

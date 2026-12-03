@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { defineConfig, type Plugin } from 'vitest/config';
+import { defineConfig, type Plugin, type TestProjectConfiguration } from 'vitest/config';
 import tailwindcss from '@tailwindcss/vite';
 import adapter from '@sveltejs/adapter-node';
 import { sveltekit } from '@sveltejs/kit/vite';
@@ -79,7 +79,15 @@ export function calibratedSkeletonThemes(): Plugin {
 	};
 }
 
-const CHROMIUM_SPEC_FILES = [
+export const RUNES_SPEC_GLOB = 'src/**/*.svelte.{test,spec}.{js,ts}';
+export const BROWSER_SPEC_GLOB = 'src/**/*.browser.{test,spec}.{js,ts}';
+export const BROWSER_RUNES_SPEC_GLOBS = [
+	'src/**/*.browser.svelte.{test,spec}.{js,ts}',
+	'src/**/*.svelte.browser.{test,spec}.{js,ts}',
+] as const;
+
+// Explicit exceptions for pre-existing headless Chromium specs that do not use `.browser.`.
+export const CHROMIUM_SPEC_FILES = [
 	'src/lib/actions/modal-focus.spec.ts',
 	'src/lib/components/BookCoverTrigger.spec.ts',
 	'src/lib/components/DiscoverLoadMoreFooter.spec.ts',
@@ -91,11 +99,107 @@ const CHROMIUM_SPEC_FILES = [
 	'src/lib/pending-focus.spec.ts',
 	'src/lib/sticky-shell-mobile-scrollport.spec.ts',
 	'src/lib/text-resize-spacing.spec.ts',
+	'src/routes/api/reading-history.spec.ts',
 	'src/routes/discover-continuation.spec.ts',
 	'src/routes/lazy-hydration.spec.ts',
 	'src/routes/page-load.spec.ts',
 	'src/routes/page-ssr.spec.ts',
-];
+] as const;
+
+const RUNES_BROWSER_CONDITIONS = ['browser'];
+const INLINE_SVELTE_DEPS = [/^svelte(?:$|\/)/];
+
+export function isSvelteRunesSpecFile(specPath: string): boolean {
+	return /\.svelte\.(?:browser\.)?(?:test|spec)\.[jt]s$/.test(specPath);
+}
+
+export function buildVitestProjects(
+	chromiumSpecFiles: readonly string[] = CHROMIUM_SPEC_FILES,
+): TestProjectConfiguration[] {
+	const chromiumServerExceptions = chromiumSpecFiles.filter(
+		(specPath) => !isSvelteRunesSpecFile(specPath),
+	);
+	const chromiumRunesExceptions = chromiumSpecFiles.filter((specPath) =>
+		isSvelteRunesSpecFile(specPath),
+	);
+
+	return [
+		{
+			extends: './vite.config.ts',
+			test: {
+				name: 'server',
+				environment: 'node',
+				hookTimeout: 10_000,
+				testTimeout: 5_000,
+				include: ['src/**/*.{test,spec}.{js,ts}'],
+				exclude: [
+					RUNES_SPEC_GLOB,
+					BROWSER_SPEC_GLOB,
+					...BROWSER_RUNES_SPEC_GLOBS,
+					...chromiumSpecFiles,
+				],
+			},
+		},
+		{
+			extends: './vite.config.ts',
+			ssr: {
+				resolve: {
+					conditions: RUNES_BROWSER_CONDITIONS,
+				},
+			},
+			test: {
+				name: 'runes',
+				environment: 'node',
+				hookTimeout: 10_000,
+				testTimeout: 5_000,
+				server: {
+					deps: {
+						inline: INLINE_SVELTE_DEPS,
+					},
+				},
+				include: [RUNES_SPEC_GLOB],
+				exclude: [...BROWSER_RUNES_SPEC_GLOBS, ...chromiumRunesExceptions],
+			},
+		},
+		{
+			extends: './vite.config.ts',
+			test: {
+				name: 'chromium',
+				environment: 'node',
+				fileParallelism: false,
+				maxWorkers: 1,
+				sequence: { groupOrder: 1 },
+				hookTimeout: 45_000,
+				testTimeout: 30_000,
+				include: [BROWSER_SPEC_GLOB, ...chromiumServerExceptions],
+				exclude: [...BROWSER_RUNES_SPEC_GLOBS],
+			},
+		},
+		{
+			extends: './vite.config.ts',
+			ssr: {
+				resolve: {
+					conditions: RUNES_BROWSER_CONDITIONS,
+				},
+			},
+			test: {
+				name: 'chromium-runes',
+				environment: 'node',
+				fileParallelism: false,
+				maxWorkers: 1,
+				sequence: { groupOrder: 2 },
+				hookTimeout: 45_000,
+				testTimeout: 30_000,
+				server: {
+					deps: {
+						inline: INLINE_SVELTE_DEPS,
+					},
+				},
+				include: [...BROWSER_RUNES_SPEC_GLOBS, ...chromiumRunesExceptions],
+			},
+		},
+	];
+}
 
 export default defineConfig({
 	plugins: [
@@ -106,36 +210,19 @@ export default defineConfig({
 				// Force runes mode for the project, except for libraries. Can be removed in svelte 6.
 				runes: ({ filename }) => filename.split(/[/\\]/).includes('node_modules') ? undefined : true
 			},
+			dynamicCompileOptions({ filename, environment }) {
+				if (
+					!filename.endsWith('.svelte') &&
+					environment.config.resolve.conditions.includes('browser')
+				) {
+					return { generate: 'client' };
+				}
+			},
 			adapter: adapter()
 		})
 	],
 	test: {
 		expect: { requireAssertions: true },
-		projects: [
-			{
-				extends: './vite.config.ts',
-				test: {
-					name: 'server',
-					environment: 'node',
-					hookTimeout: 10_000,
-					testTimeout: 5_000,
-					include: ['src/**/*.{test,spec}.{js,ts}'],
-					exclude: ['src/**/*.svelte.{test,spec}.{js,ts}', ...CHROMIUM_SPEC_FILES]
-				}
-			},
-			{
-				extends: './vite.config.ts',
-				test: {
-					name: 'chromium',
-					environment: 'node',
-					fileParallelism: false,
-					maxWorkers: 1,
-					sequence: { groupOrder: 1 },
-					hookTimeout: 45_000,
-					testTimeout: 30_000,
-					include: CHROMIUM_SPEC_FILES
-				}
-			}
-		]
+		projects: buildVitestProjects()
 	}
 });

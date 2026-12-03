@@ -1466,3 +1466,86 @@ def test_rated_read_vector_cache_stores_immutable_read_profile_without_full_rows
     assert cached_profile.neg_matrix.flags.writeable is False
     assert cached_profile.rating_values.flags.writeable is False
     assert cached_profile.read_ordinals.flags.writeable is False
+
+
+def test_reading_history_scores_additional_authors_invalidates_profile_cache_and_matches_coauthor_math(
+    database, monkeypatch
+):
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+        con.execute("DELETE FROM embeddings")
+        r1_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,additional_authors,rating,read_at,source) "
+                "VALUES('The Talisman','Stephen King','',5,'2026-02-01','goodreads_csv')"
+            ).lastrowid
+        )
+        r2_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,additional_authors,rating,read_at,source) "
+                "VALUES('Ghost Story','Peter Straub','',5,'2026-02-10','goodreads_csv')"
+            ).lastrowid
+        )
+        con.execute(
+            "INSERT INTO reads(title,author,additional_authors,rating,read_at,source) "
+            "VALUES('Baseline Book','Unrelated Writer','',2,'2026-01-15','goodreads_csv')"
+        )
+        # Seed catalog descriptions so metadata_confidence > 0 and leave-one-out author_delta affects algorithm_score.
+        source_id = int(
+            con.execute("SELECT id FROM sources WHERE is_default=1 LIMIT 1").fetchone()[0]
+        )
+        for title, author in (("The Talisman", "Stephen King"), ("Ghost Story", "Peter Straub")):
+            cid = int(
+                con.execute(
+                    "INSERT INTO candidates(source_id,title,author,description,genres,status,score,normalized_key) "
+                    "VALUES(?,?,?,?,?,'read',75.0,?)",
+                    (
+                        source_id,
+                        title,
+                        author,
+                        "Detailed literary horror novel synopsis " + ("word " * 50),
+                        '["Horror","Fiction"]',
+                        normalize_key(title, author),
+                    ),
+                ).lastrowid
+            )
+            con.execute(
+                "INSERT OR REPLACE INTO candidate_quality(candidate_id,quality_status,quality_score,metadata_confidence) "
+                "VALUES(?,?,?,?)",
+                (cid, "accepted", 0.92, 0.95),
+            )
+
+    prepare_calls = 0
+    real_prepare = main.prepare_read_profile
+
+    def counting_prepare(reads, read_vectors, **kwargs):
+        nonlocal prepare_calls
+        prepare_calls += 1
+        return real_prepare(reads, read_vectors, **kwargs)
+
+    monkeypatch.setattr(main, "prepare_read_profile", counting_prepare)
+
+    before_scores = {
+        entry["id"]: entry["algorithm_score"]
+        for entry in asyncio.run(main.reading_history_scores(offset=0, limit=20))
+    }
+    assert prepare_calls == 1
+    # Cached call without mutations reuses the prepared ReadProfile.
+    asyncio.run(main.reading_history_scores(offset=0, limit=20))
+    assert prepare_calls == 1
+
+    # Adding Peter Straub to reads.additional_authors on The Talisman invalidates _RATED_READ_VECTOR_CACHE
+    # and raises leave-one-out algorithm_score on both co-authored works.
+    with transaction() as con:
+        con.execute(
+            "UPDATE reads SET additional_authors='Peter Straub' WHERE id=?",
+            (r1_id,),
+        )
+
+    after_scores = {
+        entry["id"]: entry["algorithm_score"]
+        for entry in asyncio.run(main.reading_history_scores(offset=0, limit=20))
+    }
+    assert prepare_calls == 2
+    assert after_scores[r2_id] > before_scores[r2_id]
+    assert after_scores[r1_id] > before_scores[r1_id]

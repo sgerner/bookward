@@ -11,7 +11,9 @@ on the server, which keeps the cover enrichment path out of SSRF territory.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterable
 import hashlib
+import ipaddress
 import json
 import re
 import weakref
@@ -284,7 +286,42 @@ def is_weak_cover_url(value: object) -> bool:
     return _is_weak_parsed_cover_url(_parse_cover_url(value))
 
 
-def _safe_parsed_cover_url(parsed: httpx.URL | None, source_url: str = "") -> str:
+def _comparable_cover_host(host: str) -> str:
+    normalized = (host or "").casefold().rstrip(".")
+    if not normalized:
+        return ""
+    if normalized.startswith("www."):
+        bare = normalized[4:]
+        if "." in bare and not bare.startswith("."):
+            try:
+                ipaddress.ip_address(bare)
+            except ValueError:
+                return bare
+    return normalized
+
+
+def _iter_allowed_cover_source_urls(
+    source_url: str = "",
+    feed_url: str | Iterable[str] = "",
+):
+    if source_url:
+        yield source_url
+    if isinstance(feed_url, str):
+        if feed_url and feed_url != source_url:
+            yield feed_url
+    elif isinstance(feed_url, Iterable):
+        seen = {source_url} if source_url else set()
+        for candidate in feed_url:
+            if isinstance(candidate, str) and candidate and candidate not in seen:
+                seen.add(candidate)
+                yield candidate
+
+
+def _safe_parsed_cover_url(
+    parsed: httpx.URL | None,
+    source_url: str = "",
+    feed_url: str | Iterable[str] = "",
+) -> str:
     if (
         parsed is None
         or parsed.scheme != "https"
@@ -294,11 +331,26 @@ def _safe_parsed_cover_url(parsed: httpx.URL | None, source_url: str = "") -> st
     ):
         return ""
     host = parsed.host.casefold().rstrip(".")
+    domain, _, suffix = host.rpartition(".")
+    if not domain or not suffix or suffix.isdecimal() or suffix in {"local", "localhost"}:
+        return ""
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        return ""
     known = host in KNOWN_COVER_HOSTS or host.endswith(_KNOWN_COVER_HOST_SUFFIXES)
     if not known:
-        source = _parse_cover_url(source_url)
-        source_host = (source.host or "").casefold().rstrip(".") if source else ""
-        if host != source_host:
+        cover_host = _comparable_cover_host(host)
+        matched = False
+        for candidate_source_url in _iter_allowed_cover_source_urls(source_url, feed_url):
+            source = _parse_cover_url(candidate_source_url)
+            source_host = _comparable_cover_host(source.host or "") if source else ""
+            if source_host and cover_host == source_host:
+                matched = True
+                break
+        if not matched:
             return ""
     # Fragments are never sent to the image server and can carry misleading
     # state; remove them before serializing the URL returned to the browser.
@@ -306,7 +358,11 @@ def _safe_parsed_cover_url(parsed: httpx.URL | None, source_url: str = "") -> st
     return str(parsed.copy_with(fragment=None)) if "#" in serialized else serialized
 
 
-def safe_cover_url(value: object, source_url: str = "") -> str:
+def safe_cover_url(
+    value: object,
+    source_url: str = "",
+    feed_url: str | Iterable[str] = "",
+) -> str:
     """Return a browser-safe HTTPS cover URL or an empty string.
 
     Image URLs are not fetched by the engine, but they are still untrusted
@@ -315,14 +371,18 @@ def safe_cover_url(value: object, source_url: str = "") -> str:
     parameters are allowed because Google Books uses them for image variants.
     """
 
-    return _safe_parsed_cover_url(_parse_cover_url(value), source_url)
+    return _safe_parsed_cover_url(_parse_cover_url(value), source_url, feed_url)
 
 
-def _usable_cover_url(supplied: object, source_url: str = "") -> str:
+def _usable_cover_url(
+    supplied: object,
+    source_url: str = "",
+    feed_url: str | Iterable[str] = "",
+) -> str:
     parsed = _parse_cover_url(supplied)
     if parsed is None or _is_weak_parsed_cover_url(parsed):
         return ""
-    return _safe_parsed_cover_url(parsed, source_url)
+    return _safe_parsed_cover_url(parsed, source_url, feed_url)
 
 
 def placeholder_cover_url(title: str, author: str) -> str:
@@ -943,6 +1003,7 @@ async def resolve_book_metadata(
     prefer_catalog_synopsis: bool = False,
     google_books_api_key: str = "",
     prefer_isbn_cover: bool = False,
+    feed_url: str | Iterable[str] = "",
 ) -> dict[str, object]:
     """Resolve summary, publication date, and cover from public book catalogs.
 
@@ -954,7 +1015,7 @@ async def resolve_book_metadata(
     the same ISBN and the title and author also match.
     """
 
-    supplied_url = _usable_cover_url(supplied, source_url)
+    supplied_url = _usable_cover_url(supplied, source_url, feed_url)
     source_isbn13, source_isbn10 = isbn_parts(isbn13, isbn10)
     source_genres = _catalog_genres(genres, limit=METADATA_GENRE_LIMIT)
     result: dict[str, object] = {
@@ -1444,10 +1505,16 @@ async def resolve_openlibrary_work_metadata(
     return result
 
 
-def fallback_cover_url(title: str, author: str, supplied: object = "", source_url: str = "") -> str:
+def fallback_cover_url(
+    title: str,
+    author: str,
+    supplied: object = "",
+    source_url: str = "",
+    feed_url: str | Iterable[str] = "",
+) -> str:
     """Synchronous, network-free fallback for API responses and bootstrapping."""
 
-    return _usable_cover_url(supplied, source_url) or placeholder_cover_url(title, author)
+    return _usable_cover_url(supplied, source_url, feed_url) or placeholder_cover_url(title, author)
 
 
 async def validate_google_books_api_key(

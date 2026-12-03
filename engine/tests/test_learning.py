@@ -50,7 +50,7 @@ def test_recommendation_responses_create_ranked_run_and_impressions(database):
         (run_id,),
     )
     assert run["policy"] == "rating-neighborhood"
-    assert run["policy_version"] == "rating-kernel-recency-era-confidence-interaction-installation-slate-v2"
+    assert run["policy_version"] == "rating-kernel-recency-era-confidence-interaction-installation-slate-v3"
     assert run["candidate_count"] == len(recommendations)
     assert impressions["count"] == len(recommendations)
     assert row(
@@ -149,7 +149,7 @@ def test_confident_existing_actions_reorder_live_results_before_page_limit(datab
     assert recommendations[0]["score"] > recommendations[1]["score"]
     run = row("SELECT policy_version,metadata FROM recommendation_runs WHERE id=?", (run_id,))
     metadata = json.loads(run["metadata"])["interaction_learning"]
-    assert run["policy_version"] == "rating-kernel-recency-era-confidence-interaction-installation-slate-v2"
+    assert run["policy_version"] == "rating-kernel-recency-era-confidence-interaction-installation-slate-v3"
     assert metadata["mode"] == "confidence_gated_live"
     assert metadata["applied"] is True
     assert metadata["observed_books"] == 12
@@ -3801,6 +3801,9 @@ def test_discovery_seed_reuse_requires_caller_profile_and_exact_session(
     second_account = profiles.create_account(
         "seed-profile-two", "test-password-with-sufficient-length", role="user"
     )
+    profiles.update_password(
+        second_account["id"], "test-password-with-sufficient-length"
+    )
     second_profile_id = str(second_account["profile_id"])
     second_session, _ = profiles.create_session(second_account["id"])
     headers_p2_s1 = {"x-bookward-session": second_session}
@@ -6409,6 +6412,7 @@ def test_successive_decisions_enforce_lifo_undo_order_bulk_sorting_and_profile_i
     second_account = profiles.create_account(
         "second-reader", "test-password-with-sufficient-length", role="user"
     )
+    profiles.update_password(second_account["id"], "test-password-with-sufficient-length")
     second_session, _ = profiles.create_session(second_account["id"])
     second_headers = {"x-bookward-session": second_session}
     with profile_scope(second_account["profile_id"]):
