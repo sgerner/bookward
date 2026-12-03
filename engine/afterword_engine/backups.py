@@ -22,7 +22,6 @@ from cryptography.fernet import Fernet, InvalidToken
 
 from .config import settings
 from .database import (
-    LEGACY_SEQUENTIAL_MIGRATION_MAX,
     MIGRATIONS,
     RESTORE_EPOCH_KEY,
     TOMBSTONE_SUFFIX,
@@ -320,21 +319,25 @@ def list_backups() -> list[dict]:
         if not created_at or not path.is_file():
             continue
         try:
+            stat_result = path.stat()
+            created_iso = created_at.isoformat()
             details = {
                 "id": backup_id,
-                "created_at": created_at.isoformat(),
-                "size_bytes": path.stat().st_size,
+                "created_at": created_iso,
+                "size_bytes": stat_result.st_size,
             }
             found.append(
                 (
-                    created_at.isoformat(),
-                    path.stat().st_mtime_ns,
+                    created_iso,
+                    stat_result.st_mtime_ns,
+                    backup_id,
                     details,
                 )
             )
         except OSError:
             continue
-    return [item[2] for item in sorted(found, reverse=True)]
+    found.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    return [item[3] for item in found]
 
 
 def _set_last_error(message: str) -> None:
@@ -1746,12 +1749,8 @@ def _validate_snapshot(path: Path) -> int:
         ]
         if not versions:
             raise BackupError("This backup has no Bookward schema version.")
-        known_versions = {mig_version for mig_version, _ in MIGRATIONS}
         version = max(versions)
-        if version > MIGRATIONS[-1][0] or any(
-            item > LEGACY_SEQUENTIAL_MIGRATION_MAX and item not in known_versions
-            for item in versions
-        ):
+        if version > MIGRATIONS[-1][0]:
             raise BackupError(
                 "This backup was made by a newer Bookward version. Upgrade Bookward before restoring it."
             )

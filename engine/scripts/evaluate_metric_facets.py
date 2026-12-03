@@ -178,8 +178,8 @@ def fit_supervised_metric(
     train_stars = stars[indexes]
     if not np.isfinite(train_stars).all():
         raise ValueError("training ratings must be finite")
-    if not np.equal(train_stars, np.floor(train_stars)).all() or np.any((train_stars < 1) | (train_stars > 5)):
-        raise ValueError("training ratings must be integer stars from 1 through 5")
+    if np.any((train_stars <= 0) | (train_stars > 5)):
+        raise ValueError("training ratings must be between 0.25 and 5")
     if components not in METRIC_COMPONENTS or components > min(matrix.shape[1], len(indexes) - 1):
         raise ValueError("components must be a supported PCA size available in training")
     if not np.isfinite(ridge_alpha) or ridge_alpha <= 0:
@@ -502,10 +502,10 @@ def score_from_similarities(
     if sims.shape != (len(history),) or not np.isfinite(sims).all():
         raise ValueError("one finite similarity is required for each history row")
     ratings = np.asarray([float(row.get("rating") or 0) for row in history], dtype=np.float64)
-    if np.any((ratings < 1) | (ratings > 5)):
+    if np.any((ratings <= 0) | (ratings > 5)):
         raise ValueError("history must contain rated works only")
-    positive = ratings >= 4
-    negative = ratings <= 2
+    positive = ratings >= 3.5
+    negative = ratings <= 2.5
     positive_values = sims[positive]
     negative_values = sims[negative]
     positive_max = float(positive_values.max()) if len(positive_values) else 0.25
@@ -689,7 +689,7 @@ def _metrics(ratings: Sequence[float], scores: Sequence[float]) -> dict[str, Any
     scores = np.asarray(scores, dtype=np.float64)
     if not len(ratings) or not np.isfinite(scores).all():
         raise ValueError("Metrics require a nonempty finite score slice")
-    high, low = ratings >= 4, ratings <= 2
+    high, low = ratings >= 3.5, (ratings > 0) & (ratings <= 2.5)
     high_auc = _auc(high, scores)
     low_auc = _auc(low, -scores)
     _, top20_high_precision = tail_metrics_at_k(scores, high, k=20, lowest=False)

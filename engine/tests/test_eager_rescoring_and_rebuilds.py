@@ -11,7 +11,6 @@ import afterword_engine.embeddings as embeddings_module
 import afterword_engine.main as main_module
 from afterword_engine.config import settings
 from afterword_engine.database import (
-    LEGACY_SEQUENTIAL_MIGRATION_MAX,
     MIGRATIONS,
     SCORING_BATCH_LINEAGE_MIGRATION_VERSION,
     JobClaimError,
@@ -274,7 +273,7 @@ def test_put_settings_queues_rebuild_on_target_or_endpoint_change_and_skips_unre
     assert row("SELECT COUNT(*) AS count FROM jobs WHERE kind='rebuild_embeddings'")["count"] == 1
 
 
-def test_migration_387_and_scoring_batch_columns_preserve_immutability_and_legacy_policy_fallback(
+def test_scoring_batch_lineage_migration_and_columns_preserve_immutability_and_legacy_policy_fallback(
     tmp_path: Path, monkeypatch
 ):
     from afterword_engine import backups as backups_module
@@ -282,23 +281,22 @@ def test_migration_387_and_scoring_batch_columns_preserve_immutability_and_legac
     from afterword_engine import scoring_evidence as scoring_evidence_module
     from afterword_engine.database import _execute_migration_script
 
-    assert SCORING_BATCH_LINEAGE_MIGRATION_VERSION == 387
+    assert SCORING_BATCH_LINEAGE_MIGRATION_VERSION == 39
     migration_versions = [version for version, _ in MIGRATIONS]
-    assert 37 not in migration_versions
+    assert migration_versions == list(range(1, len(MIGRATIONS) + 1))
     assert SCORING_BATCH_LINEAGE_MIGRATION_VERSION in migration_versions
 
-    upgrade_db = tmp_path / "migration-36-to-387.db"
+    upgrade_db = tmp_path / "migration-38-to-39.db"
     monkeypatch.setattr(settings, "db", str(upgrade_db))
 
-    # Build a real database through Migration 36 (simulating pre-387 main state),
-    # plus a simulated sibling feature migration 38 to prove non-sequential coexistence.
+    # Build a real database through the preceding migration (simulating pre-39 main state).
     raw_con = sqlite3.connect(upgrade_db)
     try:
         raw_con.execute(
             "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
         )
         for version, sql in MIGRATIONS:
-            if version > LEGACY_SEQUENTIAL_MIGRATION_MAX:
+            if version >= SCORING_BATCH_LINEAGE_MIGRATION_VERSION:
                 continue
             _execute_migration_script(raw_con, sql)
             raw_con.execute("INSERT INTO schema_migrations(version) VALUES(?)", (version,))
@@ -310,7 +308,7 @@ def test_migration_387_and_scoring_batch_columns_preserve_immutability_and_legac
     finally:
         raw_con.close()
 
-    # Re-run initialize() twice to apply Migration 387 and verify idempotency + immutability.
+    # Re-run initialize() twice to apply Migration 39 and verify idempotency + immutability.
     initialize(seed_demo=False)
     initialize(seed_demo=False)
 
@@ -319,22 +317,18 @@ def test_migration_387_and_scoring_batch_columns_preserve_immutability_and_legac
         (SCORING_BATCH_LINEAGE_MIGRATION_VERSION,),
     ) == {"version": SCORING_BATCH_LINEAGE_MIGRATION_VERSION}
 
-    # Verify _validate_migrations accepts non-sequential post-36 allocations and backup validation rejects unknown versions.
-    extended_migrations = [
-        *[m for m in MIGRATIONS if m[0] <= LEGACY_SEQUENTIAL_MIGRATION_MAX],
-        (38, "SELECT 1;"),
-        (SCORING_BATCH_LINEAGE_MIGRATION_VERSION, "-- DYNAMIC_SCORING_BATCH_LINEAGE_COLUMNS"),
-    ]
-    monkeypatch.setattr(database_module, "MIGRATIONS", extended_migrations)
+    # Verify _validate_migrations enforces sequential migration versions and backup validation rejects future versions.
     database_module._validate_migrations()
-    monkeypatch.setattr(database_module, "MIGRATIONS", MIGRATIONS)
 
     bogus_backup = tmp_path / "unknown-migration-backup.db"
     src_con = sqlite3.connect(upgrade_db)
     dst_con = sqlite3.connect(bogus_backup)
     try:
         src_con.backup(dst_con)
-        dst_con.execute("INSERT INTO schema_migrations(version) VALUES(37)")
+        dst_con.execute(
+            "INSERT INTO schema_migrations(version) VALUES(?)",
+            (len(MIGRATIONS) + 1,),
+        )
         dst_con.commit()
     finally:
         src_con.close()
@@ -1507,7 +1501,7 @@ def _create_schema_36_database(db_path: Path) -> None:
             "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
         )
         for version, sql in MIGRATIONS:
-            if version > LEGACY_SEQUENTIAL_MIGRATION_MAX:
+            if version > 36:
                 continue
             _execute_migration_script(raw_con, sql)
             raw_con.execute("INSERT INTO schema_migrations(version) VALUES(?)", (version,))
@@ -1537,7 +1531,7 @@ def test_replay_across_schema_36_upgrade_preserves_batch_and_decision_evidence_a
 
     # First produce authentic scoring-batch and decision-evidence artifacts using model_v1,
     # then store them into a genuine schema-36 database (without embedding_backend/embedding_model columns).
-    staging_db = tmp_path / "staging-v387.db"
+    staging_db = tmp_path / "staging-v39.db"
     monkeypatch.setattr(settings, "db", str(staging_db))
     initialize()
 
@@ -1657,7 +1651,7 @@ def test_replay_across_schema_36_upgrade_preserves_batch_and_decision_evidence_a
         src.close()
         dst.close()
 
-    # Point runtime to upgrade_db and run initialize() to upgrade schema 36 -> 387!
+    # Point runtime to upgrade_db and run initialize() to upgrade schema 36 -> 39!
     monkeypatch.setattr(settings, "db", str(upgrade_db))
     profiles.initialize_auth()
     initialize(seed_demo=False)
