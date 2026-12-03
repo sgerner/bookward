@@ -1381,7 +1381,7 @@ def test_read_attribution_preserves_exposed_dune_with_duplicate_and_credits_late
 
     monkeypatch.setattr(learning_mod, "transaction", traced_transaction)
 
-    # Impressions are fetched in a single batched query, exact-identity 'Dune'
+    # Impressions are fetched via bounded LIMIT 1 indexed lookups, exact-identity 'Dune'
     # beats subtitle variants while remaining unaffected by unexposed 'Dune (Unabridged)',
     # equal-tier subtitle variants ('Piranesi') tie-break by latest prior exposure,
     # and 'The Dark Tower: The Gunslinger' does not falsely attribute to 'The Drawing of the Three'.
@@ -1396,10 +1396,11 @@ def test_read_attribution_preserves_exposed_dune_with_duplicate_and_credits_late
     per_candidate_queries = [
         stmt
         for stmt in sql_statements
-        if "FROM recommendation_impressions WHERE candidate_id=?" in stmt
+        if "FROM recommendation_impressions WHERE candidate_id=" in stmt
     ]
-    assert len(batch_impression_queries) == 1
-    assert per_candidate_queries == []
+    assert batch_impression_queries == []
+    assert len(per_candidate_queries) == 6
+    assert all("LIMIT 1" in stmt for stmt in per_candidate_queries)
 
     dune_event = row(
         "SELECT id,run_id,candidate_id,value FROM recommendation_events WHERE event_key=?",
@@ -2460,6 +2461,314 @@ def test_storygraph_csv_import_attributes_dated_fractional_rating_outcomes(datab
     assert outcome["label_kind"] == "rating_positive"
 
 
+def test_latest_preceding_impression_uses_composite_expression_index_and_bounds_300k_rows(
+    database, monkeypatch
+):
+    import tracemalloc
+    from contextlib import contextmanager
+    import afterword_engine.learning as learning_mod
+    from afterword_engine.database import (
+        IMPRESSION_EFFECTIVE_US_SQL,
+        IMPRESSION_PRESENTED_US_SQL,
+        connect,
+    )
+
+    with transaction() as con:
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE is_default=1 LIMIT 1"
+        ).fetchone()[0]
+        con.execute("DELETE FROM reads")
+        primary_id = con.execute(
+            "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+            "VALUES('Scale Target','Scale Author',94,'recommended',?,'scale-target-primary')",
+            (source_id,),
+        ).lastrowid
+        secondary_id = con.execute(
+            "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+            "VALUES('Scale Target: Deluxe Edition','Scale Author',95,'recommended',?,'scale-target-deluxe')",
+            (source_id,),
+        ).lastrowid
+
+        captured_preceding_sql: list[str] = []
+        captured_latest_sql: list[str] = []
+        con.set_trace_callback(captured_preceding_sql.append)
+        try:
+            learning_mod._latest_preceding_impression_before_cutoff(
+                con, primary_id, 1_800_000_000_000_000
+            )
+        finally:
+            con.set_trace_callback(None)
+        con.set_trace_callback(captured_latest_sql.append)
+        try:
+            learning_mod._find_latest_impression(con, primary_id)
+        finally:
+            con.set_trace_callback(None)
+
+        plan_preceding = [
+            " ".join(str(part) for part in item)
+            for item in con.execute(
+                f"EXPLAIN QUERY PLAN {captured_preceding_sql[0]}"
+            ).fetchall()
+        ]
+        plan_latest = [
+            " ".join(str(part) for part in item)
+            for item in con.execute(
+                f"EXPLAIN QUERY PLAN {captured_latest_sql[0]}"
+            ).fetchall()
+        ]
+        search_preceding = [
+            line for line in plan_preceding if "recommendation_impressions" in line
+        ]
+        assert len(search_preceding) == 2
+        assert all(
+            "SEARCH recommendation_impressions USING INDEX idx_recommendation_impressions_effective_time"
+            in line
+            for line in search_preceding
+        )
+        assert not any("TEMP B-TREE" in line for line in plan_preceding)
+        assert any(
+            "SEARCH recommendation_impressions USING INDEX idx_recommendation_impressions_effective_time"
+            in line
+            for line in plan_latest
+        )
+        assert not any("TEMP B-TREE" in line for line in plan_latest)
+
+        # Populate 300,000 recommendation_impressions rows across runs before, on,
+        # and after the read date using bulk SQLite CTEs so setup stays fast.
+        con.execute(
+            """
+            WITH RECURSIVE seq(n) AS (
+                SELECT 1
+                UNION ALL
+                SELECT n + 1 FROM seq WHERE n < 300000
+            )
+            INSERT INTO recommendation_runs(
+                id,
+                policy,
+                policy_version,
+                candidate_count,
+                created_at
+            )
+            SELECT
+                printf('bulk-run-%06d', n),
+                'ranked_diverse_slate',
+                '1',
+                2,
+                '2025-01-01T00:00:00Z'
+            FROM seq
+            """
+        )
+        con.execute(
+            """
+            WITH RECURSIVE seq(n) AS (
+                SELECT 1
+                UNION ALL
+                SELECT n + 1 FROM seq WHERE n < 300000
+            )
+            INSERT INTO recommendation_impressions(
+                run_id,
+                candidate_id,
+                rank,
+                score,
+                propensity,
+                presented_at,
+                visible_at
+            )
+            SELECT
+                printf('bulk-run-%06d', n),
+                CASE WHEN n % 2 = 1 THEN ?1 ELSE ?2 END,
+                1,
+                90.0,
+                1.0,
+                CASE
+                    WHEN n <= 200000 THEN strftime('%Y-%m-%dT%H:%M:%SZ', 1735689600 + n, 'unixepoch')
+                    WHEN n <= 250000 THEN '2026-03-15T12:00:00+00:00'
+                    ELSE strftime('%Y-%m-%d %H:%M:%S', 1775001600 + (n - 250000), 'unixepoch')
+                END,
+                CASE
+                    WHEN n = 199999 THEN '2026-03-14T23:59:59.750000+00:00'
+                    WHEN n = 200000 THEN '2026-03-14T23:59:59.500000Z'
+                    ELSE NULL
+                END
+            FROM seq
+            """,
+            (primary_id, secondary_id),
+        )
+
+        total_impressions = con.execute(
+            "SELECT COUNT(*) FROM recommendation_impressions"
+        ).fetchone()[0]
+        assert total_impressions >= 300_000
+
+        read_id = con.execute(
+            "INSERT INTO reads(title,author,rating,read_at,source) VALUES(?,?,?,?,?)",
+            ("Scale Target", "Scale Author", 5.0, "2026-03-15", "goodreads_csv"),
+        ).lastrowid
+
+    sql_statements: list[str] = []
+    real_transaction = learning_mod.transaction
+
+    @contextmanager
+    def traced_transaction():
+        with real_transaction() as con:
+            con.set_trace_callback(sql_statements.append)
+            try:
+                yield con
+            finally:
+                con.set_trace_callback(None)
+
+    monkeypatch.setattr(learning_mod, "transaction", traced_transaction)
+
+    tracemalloc.start()
+    try:
+        summary = attribute_read_outcomes()
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert summary["reads_attributed"] == 1
+    assert summary["outcomes_created"] == 1
+    # Peak memory during attribution stays well below the 135.72 MiB baseline from buffering 300k rows.
+    assert peak_bytes < 10 * 1024 * 1024
+
+    batch_queries = [
+        stmt
+        for stmt in sql_statements
+        if "FROM recommendation_impressions WHERE candidate_id IN" in stmt
+    ]
+    limit_queries = [
+        stmt
+        for stmt in sql_statements
+        if "FROM recommendation_impressions WHERE candidate_id=" in stmt
+    ]
+    assert batch_queries == []
+    assert len(limit_queries) == 2
+    assert all("LIMIT 1" in stmt for stmt in limit_queries)
+
+    with connect() as con:
+        event = con.execute(
+            "SELECT id,run_id,candidate_id,value FROM recommendation_events WHERE event_key=?",
+            (f"read:{read_id:08d}",),
+        ).fetchone()
+    assert (event["run_id"], event["candidate_id"], event["value"]) == (
+        "bulk-run-199999",
+        primary_id,
+        5.0,
+    )
+
+
+def test_indexed_impression_lookup_preserves_day_strictness_microseconds_offsets_and_stale_clearing(
+    database,
+):
+    with transaction() as con:
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE is_default=1 LIMIT 1"
+        ).fetchone()[0]
+        con.execute("DELETE FROM reads")
+        cand_a = con.execute(
+            "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+            "VALUES('Chrono Novel: Collector Edition','Chrono Author',88,'recommended',?,'chrono-a')",
+            (source_id,),
+        ).lastrowid
+        cand_b = con.execute(
+            "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+            "VALUES('Chrono Novel: Annotated Edition','Chrono Author',88,'recommended',?,'chrono-b')",
+            (source_id,),
+        ).lastrowid
+        micro_cand = con.execute(
+            "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+            "VALUES('Microsecond Book','Chrono Author',91,'recommended',?,'micro-book')",
+            (source_id,),
+        ).lastrowid
+
+    # +02:00 at 01:30 local on 2026-03-10 is 2026-03-09T23:30:00Z (strictly before 2026-03-10 UTC),
+    # whereas 2026-03-10T02:00:00+02:00 is 2026-03-10T00:00:00Z (same day, strictly excluded).
+    run_prev_utc = create_recommendation_run([{"id": cand_a, "score": 88}])
+    _set_candidate_exposure_time(cand_a, run_prev_utc, "2026-03-10T01:30:00+02:00")
+    run_visible_later = create_recommendation_run([{"id": cand_b, "score": 88}])
+    with transaction() as con:
+        con.execute(
+            "UPDATE recommendation_impressions SET presented_at=?, visible_at=? "
+            "WHERE run_id=? AND candidate_id=?",
+            (
+                "2026-03-09 20:00:00",
+                "2026-03-09T23:45:00Z",
+                run_visible_later,
+                cand_b,
+            ),
+        )
+    run_same_day = create_recommendation_run([{"id": cand_a, "score": 88}])
+    _set_candidate_exposure_time(cand_a, run_same_day, "2026-03-10T02:00:00+02:00")
+
+    # Microsecond precision: .123455 precedes .123456 while .123456 does not.
+    run_micro_before = create_recommendation_run([{"id": micro_cand, "score": 91}])
+    _set_candidate_exposure_time(
+        micro_cand, run_micro_before, "2026-03-10T12:00:00.123455+00:00"
+    )
+    run_micro_equal = create_recommendation_run([{"id": micro_cand, "score": 91}])
+    _set_candidate_exposure_time(
+        micro_cand, run_micro_equal, "2026-03-10T12:00:00.123456Z"
+    )
+
+    with transaction() as con:
+        chrono_read_id = con.execute(
+            "INSERT INTO reads(title,author,rating,read_at,source) VALUES(?,?,?,?,?)",
+            ("Chrono Novel", "Chrono Author", 4.0, "2026/03/10", "goodreads_csv"),
+        ).lastrowid
+        micro_read_id = con.execute(
+            "INSERT INTO reads(title,author,rating,read_at,source) VALUES(?,?,?,?,?)",
+            (
+                "Microsecond Book",
+                "Chrono Author",
+                5.0,
+                "2026-03-10T12:00:00.123456+00:00",
+                "goodreads_rss",
+            ),
+        ).lastrowid
+
+    result = attribute_read_outcomes()
+    assert result["reads_attributed"] == 2
+
+    # cand_b wins tie-break over cand_a via later visible_at (23:45Z > 23:30Z), while same-day exposure is excluded.
+    chrono_event = row(
+        "SELECT id,event_key,run_id,candidate_id FROM recommendation_events WHERE event_key=?",
+        (f"read:{chrono_read_id:08d}",),
+    )
+    assert (chrono_event["run_id"], chrono_event["candidate_id"]) == (
+        run_visible_later,
+        cand_b,
+    )
+
+    micro_event = row(
+        "SELECT id,event_key,run_id,candidate_id FROM recommendation_events WHERE event_key=?",
+        (f"read:{micro_read_id:08d}",),
+    )
+    assert (micro_event["run_id"], micro_event["candidate_id"]) == (
+        run_micro_before,
+        micro_cand,
+    )
+
+    # Moving read_at earlier than all exposures clears stale outcomes while preserving the event row.
+    with transaction() as con:
+        con.execute(
+            "UPDATE reads SET read_at='2026-03-09' WHERE id=?",
+            (chrono_read_id,),
+        )
+    attribute_read_outcomes()
+    cleared_event = row(
+        "SELECT id,run_id FROM recommendation_events WHERE event_key=?",
+        (f"read:{chrono_read_id:08d}",),
+    )
+    assert cleared_event["run_id"] is None
+    assert (
+        row(
+            "SELECT COUNT(*) count FROM recommendation_outcomes WHERE event_id=?",
+            (cleared_event["id"],),
+        )["count"]
+        == 0
+    )
+
+
 def test_unrated_rss_and_csv_syncs_preserve_attributed_rating_outcomes(database, monkeypatch):
     import afterword_engine.ingestion as ingestion_module
     from afterword_engine.ingestion import import_csv, import_goodreads_rss
@@ -2687,3 +2996,1053 @@ def test_fractional_midband_ratings_map_outside_three_stars_while_whole_stars_st
     payload = json.loads(prompt[1]["content"])
     assert {b["title"] for b in payload["rated_reads_liked"]} == {"Warmly Liked", "Almost Four"}
     assert {b["title"] for b in payload["rated_reads_disliked"]} == {"Mild Dislike", "Strong Dislike"}
+
+
+def test_sql_impression_timestamp_us_matches_python_read_time_across_formats_and_invalid_inputs():
+    import sqlite3
+    from afterword_engine.database import sql_impression_timestamp_us
+    from afterword_engine.learning import _impression_cutoff_us, _read_time
+
+    samples = [
+        None,
+        "",
+        "   ",
+        "2026-03-10",
+        "2026/03/10",
+        "  2026/03/10  ",
+        "2026-03-10 12:34:56",
+        "2026-03-10T12:34:56",
+        "2026-03-10t12:34:56",
+        "2026-03-10t12:34:56z",
+        "2026-03-10T12:34:56Z",
+        "2026-03-10 12:34:56Z",
+        "2026-03-10T12:34:56+00:00",
+        "2026-03-10T12:34:56-05:00",
+        "2026-03-10T12:34:56+05:30",
+        "2026-03-10T12:34:56+0530",
+        "2026-03-10T12:34:56-0500",
+        "2026-03-10T12:34:56+02",
+        "2026-03-10T12:34:56-07",
+        "2026-03-10T12:34:56+05:30:00",
+        "2026-03-10T12:34",
+        "2026-03-10 12:34",
+        "2026-03-10T12:34Z",
+        "2026-03-10t12:34z",
+        "2026-03-10T12:34+02:00",
+        "2026-03-10T12:34+0200",
+        "2026-03-10T12:34+02",
+        "2026-03-10T12:34+05:30:00",
+        "2026-03-10T12:34:56.5Z",
+        "2026-03-10T12:34:56.12Z",
+        "2026-03-10T12:34:56.123Z",
+        "2026-03-10T12:34:56.123456Z",
+        "2026-03-10T12:34:56.123456789Z",
+        "2026-03-10T12:34:56.123456+02:00",
+        "2026-03-10T12:34:56.123456-0400",
+        "2026-03-10T12:34:56.123456+02",
+        "2026-03-10T12:34:56.123456+05:30:00",
+        "2026-03-10T12:34:56,123456Z",
+        "2026-03-10t12:34:56,5z",
+        "2026/03/10 12:34:56.654321Z",
+        "2026/03/10T12:34:56.654321+02:00",
+        "1969-12-31",
+        "1969-12-31T23:59:59.250000Z",
+        "1970-01-01T00:30:00.250000+01:00",
+        "2024-02-29T12:00:00Z",
+        "2026-02-29T12:00:00Z",
+        "2026-04-31T00:00:00Z",
+        "2026-03-10T24:00:00Z",
+        "2026-03-10T12:34:56+24:00",
+        "2026-03-10T12:34:56+00:60",
+        "2026-03-10T12:34:56+05:30:15",
+        "2026-03-10T12:34:56.Z",
+        "2026-03-10T12:34:56.",
+        "2026-03-10T12:34:56.123xyz",
+        "2026-03-10_12:34:56Z",
+        "2026-03-10T12Z",
+        "20260310",
+        "2026-W11-2",
+        "not-a-date",
+        "2026-13-45T99:99:99Z",
+    ]
+    expr = sql_impression_timestamp_us("?1")
+    with sqlite3.connect(":memory:") as con:
+        for sample in samples:
+            sql_us = con.execute(f"SELECT {expr}", (sample,)).fetchone()[0]
+            parsed_dt, _ = _read_time(sample)
+            expected_us = (
+                None
+                if parsed_dt is None
+                else _impression_cutoff_us(parsed_dt, False)
+            )
+            assert sql_us == expected_us, (
+                f"Mismatch for {sample!r}: sql={sql_us!r}, python={expected_us!r}"
+            )
+
+
+def test_impression_tie_breaking_straddling_visible_at_and_manual_read_endpoints(
+    database,
+):
+    from afterword_engine.learning import (
+        _find_latest_impression,
+        _latest_preceding_impression,
+        _read_time,
+    )
+
+    with transaction() as con:
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE is_default=1 LIMIT 1"
+        ).fetchone()[0]
+        con.execute("DELETE FROM reads")
+        tie_cand = con.execute(
+            "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+            "VALUES('Tie Break Book','Tie Author',90,'recommended',?,'tie-break-book')",
+            (source_id,),
+        ).lastrowid
+        straddle_cand = con.execute(
+            "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+            "VALUES('Straddle Book','Tie Author',92,'recommended',?,'straddle-book')",
+            (source_id,),
+        ).lastrowid
+        sibling_a = con.execute(
+            "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+            "VALUES('Sibling Saga: Collector Edition','Tie Author',85,'recommended',?,'sibling-one')",
+            (source_id,),
+        ).lastrowid
+        sibling_b = con.execute(
+            "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+            "VALUES('Sibling Saga: Annotated Edition','Tie Author',85,'recommended',?,'sibling-two')",
+            (source_id,),
+        ).lastrowid
+
+    # 1. Same-microsecond tie-breaking across distinct ISO/offset formats must pick id DESC.
+    tie_run_1 = create_recommendation_run([{"id": tie_cand, "score": 90}])
+    tie_run_2 = create_recommendation_run([{"id": tie_cand, "score": 90}])
+    with transaction() as con:
+        con.execute(
+            "UPDATE recommendation_impressions SET presented_at=?, visible_at=? "
+            "WHERE run_id=? AND candidate_id=?",
+            ("2026-03-09T20:00:00.500000+00:00", None, tie_run_1, tie_cand),
+        )
+        con.execute(
+            "UPDATE recommendation_impressions SET presented_at=?, visible_at=? "
+            "WHERE run_id=? AND candidate_id=?",
+            ("2026-03-09 22:00:00.5+0200", "   ", tie_run_2, tie_cand),
+        )
+        latest_any = _find_latest_impression(con, tie_cand)
+        cutoff_dt, day_prec = _read_time("2026-03-10")
+        latest_prior = _latest_preceding_impression(con, tie_cand, cutoff_dt, day_prec)
+        assert latest_any["run_id"] == tie_run_2
+        assert latest_prior["run_id"] == tie_run_2
+
+    # 2. Straddling visible_at: presented_at < cutoff <= visible_at still precedes the read
+    # and outranks earlier exposures, while presented_at >= cutoff with clock-skewed
+    # visible_at < cutoff is strictly excluded.
+    straddle_older = create_recommendation_run([{"id": straddle_cand, "score": 92}])
+    straddle_winner = create_recommendation_run([{"id": straddle_cand, "score": 92}])
+    straddle_future_presented = create_recommendation_run(
+        [{"id": straddle_cand, "score": 92}]
+    )
+    with transaction() as con:
+        con.execute(
+            "UPDATE recommendation_impressions SET presented_at=?, visible_at=? "
+            "WHERE run_id=? AND candidate_id=?",
+            (
+                "2026-03-08T10:00:00Z",
+                "2026-03-08T10:05:00Z",
+                straddle_older,
+                straddle_cand,
+            ),
+        )
+        con.execute(
+            "UPDATE recommendation_impressions SET presented_at=?, visible_at=? "
+            "WHERE run_id=? AND candidate_id=?",
+            (
+                "2026-03-09T10:00:00Z",
+                "2026-03-12T09:00:00Z",
+                straddle_winner,
+                straddle_cand,
+            ),
+        )
+        con.execute(
+            "UPDATE recommendation_impressions SET presented_at=?, visible_at=? "
+            "WHERE run_id=? AND candidate_id=?",
+            (
+                "2026-03-11T10:00:00Z",
+                "2026-03-09T09:00:00Z",
+                straddle_future_presented,
+                straddle_cand,
+            ),
+        )
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        marked = client.post(
+            f"/api/recommendations/{straddle_cand}/read",
+            json={"rating": 5.0, "read_at": "2026-03-10"},
+        )
+        assert marked.status_code == 200
+
+    manual_event = row(
+        "SELECT id,run_id,candidate_id,value FROM recommendation_events "
+        "WHERE candidate_id=? AND event_type='read'",
+        (straddle_cand,),
+    )
+    assert manual_event["run_id"] == straddle_winner
+
+    # 3. Candidate-level _candidate_rank_key tie-breaking: equal tier, status, score,
+    # and effective microsecond timestamp tie-breaks by higher impression id (and whitespace
+    # visible_at falls back to presented_at identically in SQL and Python).
+    sib_run_a = create_recommendation_run([{"id": sibling_a, "score": 85}])
+    sib_run_b = create_recommendation_run([{"id": sibling_b, "score": 85}])
+    with transaction() as con:
+        con.execute(
+            "UPDATE recommendation_impressions SET presented_at=?, visible_at=? "
+            "WHERE run_id=? AND candidate_id=?",
+            ("2026-03-09T18:00:00.250000Z", "malformed-visible-at", sib_run_a, sibling_a),
+        )
+        con.execute(
+            "UPDATE recommendation_impressions SET presented_at=?, visible_at=? "
+            "WHERE run_id=? AND candidate_id=?",
+            ("2026-03-09 19:00:00.25+01:00", None, sib_run_b, sibling_b),
+        )
+        sib_read_id = con.execute(
+            "INSERT INTO reads(title,author,rating,read_at,source) VALUES(?,?,?,?,?)",
+            ("Sibling Saga", "Tie Author", 4.5, "2026-03-10", "goodreads_csv"),
+        ).lastrowid
+
+    summary = attribute_read_outcomes()
+    assert summary["reads_attributed"] >= 1
+    sib_event = row(
+        "SELECT run_id,candidate_id FROM recommendation_events WHERE event_key=?",
+        (f"read:{sib_read_id:08d}",),
+    )
+    assert (sib_event["run_id"], sib_event["candidate_id"]) == (sib_run_b, sibling_b)
+
+
+@pytest.mark.parametrize(
+    ("base_version", "pre_analyze", "insert_sibling_37"),
+    [
+        (5, False, False),
+        (20, True, False),
+        (36, False, False),
+        (36, True, False),
+        (36, True, True),
+    ],
+)
+def test_existing_profile_migration_upgrades_and_query_plans(
+    tmp_path,
+    monkeypatch,
+    base_version: int,
+    pre_analyze: bool,
+    insert_sibling_37: bool,
+):
+    import sqlite3
+    import afterword_engine.database as db_mod
+    import afterword_engine.learning as learning_mod
+    from afterword_engine.config import settings
+    from afterword_engine.database import (
+        IMPRESSION_EFFECTIVE_TIME_INDEX_MIGRATION_VERSION,
+        MIGRATIONS,
+        _execute_migration_script,
+        connect,
+        initialize,
+    )
+
+    profile_db = tmp_path / f"existing_v{base_version}_{int(pre_analyze)}_{int(insert_sibling_37)}.sqlite3"
+    monkeypatch.setattr(settings, "db", str(profile_db))
+
+    raw_con = sqlite3.connect(profile_db)
+    try:
+        raw_con.execute(
+            "CREATE TABLE schema_migrations ("
+            "version INTEGER PRIMARY KEY, "
+            "applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+        )
+        for version, script in MIGRATIONS:
+            if version > base_version:
+                break
+            _execute_migration_script(raw_con, script)
+            raw_con.execute(
+                "INSERT INTO schema_migrations(version) VALUES(?)", (version,)
+            )
+
+        source_id = raw_con.execute(
+            "INSERT INTO sources(name, url, kind, enabled) "
+            "VALUES('Legacy Feed', 'https://example.com/legacy.xml', 'rss', 1) RETURNING id"
+        ).fetchone()[0]
+        cand_ids: list[int] = []
+        for idx in range(1, 21):
+            cid = raw_con.execute(
+                "INSERT INTO candidates(source_id, title, author, status, score, normalized_key) "
+                "VALUES(?, ?, ?, 'recommended', ?, ?) RETURNING id",
+                (
+                    source_id,
+                    f"Legacy Candidate {idx}",
+                    f"Legacy Author {idx}",
+                    80.0 + idx * 0.5,
+                    f"legacy-candidate-{idx}",
+                ),
+            ).fetchone()[0]
+            cand_ids.append(int(cid))
+
+        for run_idx in range(1, 81):
+            run_id = f"legacy-run-{run_idx:04d}"
+            raw_con.execute(
+                "INSERT INTO recommendation_runs(id, policy, policy_version, candidate_count, created_at) "
+                "VALUES(?, 'ranked_diverse_slate', '1', 3, '2026-02-01T00:00:00Z')",
+                (run_id,),
+            )
+            for offset in range(3):
+                cid = cand_ids[(run_idx + offset) % len(cand_ids)]
+                pres = (
+                    f"2026-02-{(run_idx % 28) + 1:02d}T12:00:00.{run_idx:06d}+00:00"
+                    if run_idx % 2 == 0
+                    else f"2026/02/{(run_idx % 28) + 1:02d} 14:00:00.{run_idx:06d}+0200"
+                )
+                vis = (
+                    f"2026-02-{(run_idx % 28) + 1:02d}t12:10:00,{run_idx:06d}z"
+                    if run_idx % 4 == 0
+                    else None
+                )
+                raw_con.execute(
+                    "INSERT INTO recommendation_impressions("
+                    "run_id, candidate_id, rank, score, propensity, presented_at, visible_at"
+                    ") VALUES(?, ?, ?, 88.0, 1.0, ?, ?)",
+                    (run_id, cid, offset + 1, pres, vis),
+                )
+
+        target_cand = cand_ids[0]
+        raw_con.execute(
+            "INSERT INTO reads(title, author, rating, read_at, source) VALUES(?, ?, 5.0, '2026-03-01', 'goodreads_csv')",
+            ("Legacy Candidate 1", "Legacy Author 1"),
+        )
+        if pre_analyze:
+            raw_con.execute(
+                "CREATE INDEX IF NOT EXISTS idx_recommendation_impressions_effective_time "
+                "ON recommendation_impressions(candidate_id, presented_at DESC, id DESC)"
+            )
+            raw_con.execute("ANALYZE")
+        raw_con.commit()
+    finally:
+        raw_con.close()
+
+    expected_index_version = IMPRESSION_EFFECTIVE_TIME_INDEX_MIGRATION_VERSION
+    if insert_sibling_37:
+        index_sql = dict(MIGRATIONS)[IMPRESSION_EFFECTIVE_TIME_INDEX_MIGRATION_VERSION]
+        prefix = [
+            item
+            for item in MIGRATIONS
+            if item[0] < IMPRESSION_EFFECTIVE_TIME_INDEX_MIGRATION_VERSION
+        ]
+        suffix = [
+            (version + 1, script)
+            for version, script in MIGRATIONS
+            if version > IMPRESSION_EFFECTIVE_TIME_INDEX_MIGRATION_VERSION
+        ]
+        expected_index_version = IMPRESSION_EFFECTIVE_TIME_INDEX_MIGRATION_VERSION + 1
+        monkeypatch.setattr(
+            db_mod,
+            "MIGRATIONS",
+            [
+                *prefix,
+                (
+                    IMPRESSION_EFFECTIVE_TIME_INDEX_MIGRATION_VERSION,
+                    "CREATE INDEX IF NOT EXISTS idx_sibling_probe_noop ON reads(source);",
+                ),
+                (expected_index_version, index_sql),
+                *suffix,
+            ],
+        )
+
+    initialize(seed_demo=False)
+
+    with connect() as con:
+        applied_versions = [
+            int(item[0])
+            for item in con.execute(
+                "SELECT version FROM schema_migrations ORDER BY version"
+            ).fetchall()
+        ]
+        assert expected_index_version in applied_versions
+        assert applied_versions == [version for version, _ in db_mod.MIGRATIONS]
+
+        index_sql_row = con.execute(
+            "SELECT sql FROM sqlite_master "
+            "WHERE type='index' AND name='idx_recommendation_impressions_effective_time'"
+        ).fetchone()
+        assert index_sql_row is not None
+        assert "COALESCE(" in index_sql_row[0]
+
+        stat_rows = con.execute(
+            "SELECT idx, stat FROM sqlite_stat1 "
+            "WHERE tbl='recommendation_impressions' AND idx='idx_recommendation_impressions_effective_time'"
+        ).fetchall()
+        assert len(stat_rows) == 1
+
+        captured_preceding: list[str] = []
+        captured_latest: list[str] = []
+        con.set_trace_callback(captured_preceding.append)
+        try:
+            learning_mod._latest_preceding_impression_before_cutoff(
+                con, target_cand, 1_800_000_000_000_000
+            )
+        finally:
+            con.set_trace_callback(None)
+        con.set_trace_callback(captured_latest.append)
+        try:
+            learning_mod._find_latest_impression(con, target_cand)
+        finally:
+            con.set_trace_callback(None)
+
+        plan_preceding = [
+            " ".join(str(part) for part in item)
+            for item in con.execute(
+                f"EXPLAIN QUERY PLAN {captured_preceding[0]}"
+            ).fetchall()
+        ]
+        plan_latest = [
+            " ".join(str(part) for part in item)
+            for item in con.execute(
+                f"EXPLAIN QUERY PLAN {captured_latest[0]}"
+            ).fetchall()
+        ]
+        for plan in (plan_preceding, plan_latest):
+            imp_steps = [line for line in plan if "recommendation_impressions" in line]
+            assert imp_steps
+            assert all(
+                "SEARCH recommendation_impressions USING INDEX idx_recommendation_impressions_effective_time"
+                in line
+                for line in imp_steps
+            )
+            assert not any("TEMP B-TREE" in line for line in plan)
+            assert not any(
+                "idx_recommendation_impressions_candidate_time" in line
+                for line in plan
+            )
+
+    summary = attribute_read_outcomes()
+    assert summary["reads_attributed"] == 1
+    assert summary["outcomes_created"] == 1
+
+
+def test_lifespan_upgrades_existing_legacy_and_secondary_profiles_with_indexed_query_plans(
+    tmp_path,
+    monkeypatch,
+):
+    import sqlite3
+    import afterword_engine.learning as learning_mod
+    from afterword_engine import profiles
+    from afterword_engine.config import settings
+    from afterword_engine.database import (
+        IMPRESSION_EFFECTIVE_TIME_INDEX_MIGRATION_VERSION,
+        MIGRATIONS,
+        _execute_migration_script,
+        connect,
+        profile_database_path,
+    )
+    from afterword_engine.tenancy import profile_scope
+
+    legacy_db = tmp_path / "data" / "afterword.db"
+    legacy_db.parent.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(settings, "db", str(legacy_db))
+    monkeypatch.setattr(settings, "backup_dir", str(tmp_path / "backups"))
+    monkeypatch.delenv("AFTERWORD_SECRET_KEY", raising=False)
+
+    profiles.initialize_auth()
+    admin = profiles.create_first_admin("owner", "correct-horse-battery-staple-1")
+    reader = profiles.create_account("reader", "correct-horse-battery-staple-2")
+    assert admin["profile_id"] == "legacy"
+    secondary_profile_id = reader["profile_id"]
+    assert secondary_profile_id != "legacy"
+
+    pre_upgrade_version = IMPRESSION_EFFECTIVE_TIME_INDEX_MIGRATION_VERSION - 1
+
+    def _seed_pre_upgrade_profile(db_file, label: str) -> tuple[int, str]:
+        db_file.parent.mkdir(parents=True, exist_ok=True)
+        raw_con = sqlite3.connect(db_file)
+        try:
+            raw_con.execute("DROP TABLE IF EXISTS schema_migrations")
+            raw_con.execute(
+                "CREATE TABLE schema_migrations ("
+                "version INTEGER PRIMARY KEY, "
+                "applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+            )
+            for version, script in MIGRATIONS:
+                if version > pre_upgrade_version:
+                    break
+                _execute_migration_script(raw_con, script)
+                raw_con.execute(
+                    "INSERT INTO schema_migrations(version) VALUES(?)", (version,)
+                )
+            source_id = raw_con.execute(
+                "INSERT INTO sources(name, url, kind, enabled) "
+                "VALUES(?, ?, 'rss', 1) RETURNING id",
+                (f"{label} Feed", f"https://example.com/{label}.xml"),
+            ).fetchone()[0]
+            cand_id = int(
+                raw_con.execute(
+                    "INSERT INTO candidates(source_id, title, author, status, score, normalized_key) "
+                    "VALUES(?, ?, ?, 'recommended', 91.0, ?) RETURNING id",
+                    (source_id, f"{label} Book", f"{label} Author", f"{label}-book"),
+                ).fetchone()[0]
+            )
+            raw_con.execute(
+                "INSERT OR REPLACE INTO candidate_quality(candidate_id, quality_status, quality_score) "
+                "VALUES(?, 'accepted', 1.0)",
+                (cand_id,),
+            )
+            winner_run = ""
+            for idx in range(1, 41):
+                run_id = f"{label}-run-{idx:03d}"
+                raw_con.execute(
+                    "INSERT INTO recommendation_runs(id, policy, policy_version, candidate_count, created_at) "
+                    "VALUES(?, 'ranked_diverse_slate', '1', 1, '2026-02-01T00:00:00Z')",
+                    (run_id,),
+                )
+                day_num = ((idx - 1) % 28) + 1
+                presented_at = f"2026-02-{day_num:02d}T10:00:00.{idx:06d}+00:00"
+                visible_at = (
+                    f"2026/02/{day_num:02d} 12:15:00.{idx:06d}+0200"
+                    if idx == 28
+                    else None
+                )
+                if idx == 28:
+                    winner_run = run_id
+                raw_con.execute(
+                    "INSERT INTO recommendation_impressions("
+                    "run_id, candidate_id, rank, score, propensity, presented_at, visible_at"
+                    ") VALUES(?, ?, 1, 91.0, 1.0, ?, ?)",
+                    (run_id, cand_id, presented_at, visible_at),
+                )
+            raw_con.execute(
+                "INSERT INTO reads(title, author, rating, read_at, source) "
+                "VALUES(?, ?, 5.0, '2026-03-05', 'goodreads_csv')",
+                (f"{label} Book", f"{label} Author"),
+            )
+            raw_con.execute("ANALYZE")
+            raw_con.commit()
+            return cand_id, winner_run
+        finally:
+            raw_con.close()
+
+    expected_by_profile = {
+        "legacy": _seed_pre_upgrade_profile(legacy_db, "legacy"),
+        secondary_profile_id: _seed_pre_upgrade_profile(
+            profile_database_path(secondary_profile_id), "secondary"
+        ),
+    }
+
+    with TestClient(app) as client:
+        assert client.get("/api/health").status_code == 200
+
+    for pid, (target_cand, winner_run) in expected_by_profile.items():
+        with profile_scope(pid):
+            with connect() as con:
+                versions = [
+                    int(item[0])
+                    for item in con.execute(
+                        "SELECT version FROM schema_migrations ORDER BY version"
+                    ).fetchall()
+                ]
+                assert versions == list(range(1, len(MIGRATIONS) + 1))
+                stat = con.execute(
+                    "SELECT stat FROM sqlite_stat1 "
+                    "WHERE tbl='recommendation_impressions' "
+                    "AND idx='idx_recommendation_impressions_effective_time'"
+                ).fetchone()
+                assert stat is not None
+
+                captured: list[str] = []
+                con.set_trace_callback(captured.append)
+                try:
+                    found = learning_mod._latest_preceding_impression_before_cutoff(
+                        con, target_cand, 1_800_000_000_000_000
+                    )
+                finally:
+                    con.set_trace_callback(None)
+                assert found is not None
+                assert found["run_id"] == winner_run
+
+                plan = [
+                    " ".join(str(part) for part in item)
+                    for item in con.execute(
+                        f"EXPLAIN QUERY PLAN {captured[0]}"
+                    ).fetchall()
+                ]
+                imp_steps = [
+                    line for line in plan if "recommendation_impressions" in line
+                ]
+                assert imp_steps
+                assert all(
+                    "SEARCH recommendation_impressions USING INDEX idx_recommendation_impressions_effective_time"
+                    in line
+                    for line in imp_steps
+                )
+                assert not any("TEMP B-TREE" in line for line in plan)
+
+            summary = attribute_read_outcomes()
+            assert summary["reads_attributed"] == 1
+            assert summary["outcomes_created"] == 1
+            attributed_event = row(
+                "SELECT run_id, candidate_id FROM recommendation_events WHERE event_type='read'"
+            )
+            assert (attributed_event["run_id"], attributed_event["candidate_id"]) == (
+                winner_run,
+                target_cand,
+            )
+
+def test_undone_legacy_and_event_feedback_excluded_across_personalization_scoring_maintenance_and_reranker(
+    database,
+):
+    import asyncio
+    import json
+    import sqlite3
+    from afterword_engine.llm_reranker import build_rerank_prompt
+    from afterword_engine.maintenance import prune_stale_and_dismissed_embeddings
+    from afterword_engine.scoring import score_all
+
+    recommendations, run_id = tracked_recommendations()
+    undone_save_cid = recommendations[0]["id"]
+    undone_reject_cid = recommendations[1]["id"]
+    legacy_undone_save_cid = recommendations[2]["id"]
+    legacy_undone_reject_cid = recommendations[3]["id"]
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        s_dec = client.post(
+            f"/api/recommendations/{undone_save_cid}/feedback",
+            json={"action": "save", "run_id": run_id},
+        ).json()
+        assert client.post(
+            f"/api/recommendations/{undone_save_cid}/undo",
+            json={"decision_id": s_dec["decision_id"]},
+        ).status_code == 200
+
+        r_dec = client.post(
+            f"/api/recommendations/{undone_reject_cid}/feedback",
+            json={"action": "reject", "run_id": run_id},
+        ).json()
+        assert client.post(
+            f"/api/recommendations/{undone_reject_cid}/undo",
+            json={"decision_id": r_dec["decision_id"]},
+        ).status_code == 200
+
+    with transaction() as con:
+        # Legacy undone feedback rows without corresponding recommendation_events rows;
+        # mark legacy_undone_reject_cid as 'rejected' (e.g. system quality rejection) so
+        # score_all only embeds it if interaction_candidates selects it.
+        con.execute(
+            "INSERT INTO feedback(candidate_id, action, previous_status, undone_at) "
+            "VALUES(?, 'save', 'recommended', CURRENT_TIMESTAMP)",
+            (legacy_undone_save_cid,),
+        )
+        con.execute(
+            "INSERT INTO feedback(candidate_id, action, previous_status, undone_at) "
+            "VALUES(?, 'reject', 'recommended', CURRENT_TIMESTAMP)",
+            (legacy_undone_reject_cid,),
+        )
+        con.execute(
+            "UPDATE candidates SET status='rejected' WHERE id=?",
+            (legacy_undone_reject_cid,),
+        )
+        con.execute(
+            "DELETE FROM embeddings WHERE entity_type='candidate' AND entity_id=?",
+            (legacy_undone_reject_cid,),
+        )
+
+    events = load_interaction_events()
+    assert not (
+        {item["candidate_id"] for item in events}
+        & {legacy_undone_save_cid, legacy_undone_reject_cid}
+    )
+    assert {
+        (item["event_key"], item["event_type"])
+        for item in events
+        if item["candidate_id"] in {undone_save_cid, undone_reject_cid}
+    } == {
+        (f"undo-feedback:{s_dec['decision_id']}", "restore"),
+        (f"undo-feedback:{r_dec['decision_id']}", "restore"),
+    }
+
+    _, learning = personalize_recommendations([], events)
+    assert learning["observed_books"] == 0
+    _, post_undo_run_id = tracked_recommendations()
+    assert verify_decision_evidence_replay_clean(post_undo_run_id)
+
+    prompt_messages = build_rerank_prompt(
+        [],
+        [{"id": 999999, "title": "Probe Candidate", "author": "Probe Author", "score": 80.0}],
+        interaction_events=events,
+        top_k=10,
+    )
+    prompt_payload = json.loads(prompt_messages[1]["content"])
+    assert prompt_payload["recent_discovery_saved_books"] == []
+    assert prompt_payload["recent_discovery_rejected_books"] == []
+
+    # score_all must not select legacy_undone_reject_cid as an active interaction candidate
+    asyncio.run(score_all())
+    assert (
+        row(
+            "SELECT COUNT(*) count FROM embeddings WHERE entity_type='candidate' AND entity_id=?",
+            (legacy_undone_reject_cid,),
+        )["count"]
+        == 0
+    )
+
+    # maintenance.prune_stale_and_dismissed_embeddings must not retain an embedding solely due to undone feedback
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO embeddings(entity_type, entity_id, backend, model, dimensions, content_hash, vector) "
+            "SELECT 'candidate', ?, backend, model, dimensions, content_hash, vector FROM embeddings LIMIT 1",
+            (legacy_undone_reject_cid,),
+        )
+    pruned = prune_stale_and_dismissed_embeddings()
+    assert pruned["removed_dismissed"] >= 1
+    assert (
+        row(
+            "SELECT COUNT(*) count FROM embeddings WHERE entity_type='candidate' AND entity_id=?",
+            (legacy_undone_reject_cid,),
+        )["count"]
+        == 0
+    )
+
+    # Verify compatibility with audit_production_pipeline.py's minimal recommendation_events schema (no source column)
+    audit_con = sqlite3.connect(":memory:")
+    audit_con.row_factory = sqlite3.Row
+    try:
+        audit_con.executescript(
+            """
+            CREATE TABLE candidates (
+                id INTEGER PRIMARY KEY,
+                title TEXT,
+                author TEXT,
+                genres TEXT,
+                description TEXT,
+                release_date TEXT
+            );
+            CREATE TABLE feedback (
+                id INTEGER PRIMARY KEY,
+                candidate_id INTEGER,
+                action TEXT,
+                created_at TEXT,
+                previous_status TEXT,
+                undone_at TEXT
+            );
+            CREATE TABLE recommendation_events (
+                id INTEGER PRIMARY KEY,
+                event_key TEXT,
+                candidate_id INTEGER,
+                event_type TEXT,
+                value REAL,
+                occurred_at TEXT,
+                metadata TEXT
+            );
+            INSERT INTO candidates VALUES (1, 'Undone Legacy', 'Author A', '["Sci-Fi"]', 'Desc', '2026-01-01');
+            INSERT INTO candidates VALUES (2, 'Active Legacy', 'Author B', '["Sci-Fi"]', 'Desc', '2026-01-01');
+            INSERT INTO candidates VALUES (3, 'Empty Undone Legacy', 'Author C', '["Sci-Fi"]', 'Desc', '2026-01-01');
+            INSERT INTO feedback VALUES (10, 1, 'save', '2026-10-01T00:00:00Z', 'recommended', '2026-10-01T00:05:00Z');
+            INSERT INTO feedback VALUES (11, 2, 'reject', '2026-10-02T00:00:00Z', 'recommended', NULL);
+            INSERT INTO feedback VALUES (12, 3, 'save', '2026-10-03T00:00:00Z', 'recommended', '');
+            """
+        )
+        audit_events = load_interaction_events(audit_con)
+        assert [(item["candidate_id"], item["event_type"]) for item in audit_events] == [
+            (3, "save"),
+            (2, "reject"),
+        ]
+    finally:
+        audit_con.close()
+
+def verify_decision_evidence_replay_clean(target_run_id: str) -> bool:
+    from afterword_engine.decision_evidence import verify_decision_evidence_replay
+
+    with connect() as con:
+        archived = load_decision_evidence(con, target_run_id)
+    assert archived is not None
+    report = verify_decision_evidence_replay(archived)
+    return bool(report["matches_archived"])
+
+def test_consecutive_actions_on_one_book_lifo_undo_reconciles_all_consumers(database):
+    from afterword_engine.decision_evidence import verify_decision_evidence_replay
+    from afterword_engine.digest import digest_preview
+    from afterword_engine.evaluation import load_rows
+    from afterword_engine.impression_fatigue import load_unacted_visible_impression_counts
+    from afterword_engine.llm_reranker import build_rerank_prompt
+    from afterword_engine.maintenance import prune_stale_and_dismissed_embeddings
+
+    recommendations, run_id = tracked_recommendations()
+    target = recommendations[0]
+    cid = target["id"]
+    bulk_cid = recommendations[1]["id"]
+    superseded_cid = recommendations[2]["id"]
+
+    # Seed two visible exposure days on target so fatigue restoration is verified end-to-end.
+    with transaction() as con:
+        con.execute(
+            "UPDATE recommendation_impressions SET visible_at='2026-11-10T10:00:00+00:00' "
+            "WHERE run_id=? AND candidate_id=?",
+            (run_id, cid),
+        )
+        prior_run = "prior-visible-run"
+        con.execute(
+            "INSERT INTO recommendation_runs(id, policy, policy_version, candidate_count, created_at) "
+            "VALUES(?, 'default', '1', 1, '2026-11-09T10:00:00+00:00')",
+            (prior_run,),
+        )
+        con.execute(
+            "INSERT INTO recommendation_impressions(run_id, candidate_id, rank, score, propensity, presented_at, visible_at) "
+            "VALUES(?, ?, 1, 85.0, 1.0, '2026-11-09T10:00:00+00:00', '2026-11-09T10:00:00+00:00')",
+            (prior_run, cid),
+        )
+
+    fatigue_now = "2026-11-15T12:00:00+00:00"
+    from datetime import datetime
+
+    parsed_now = datetime.fromisoformat(fatigue_now)
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        # Step 1: Consecutive actions on one book: save -> reject
+        save_dec = client.post(
+            f"/api/recommendations/{cid}/feedback",
+            json={"action": "save", "run_id": run_id},
+        ).json()
+        reject_dec = client.post(
+            f"/api/recommendations/{cid}/feedback",
+            json={"action": "reject", "run_id": run_id},
+        ).json()
+        assert save_dec["status"] == "saved"
+        assert reject_dec["status"] == "rejected"
+
+        # Out-of-order undo of the older save decision must fail with 409.
+        out_of_order = client.post(
+            f"/api/recommendations/{cid}/undo",
+            json={"decision_id": save_dec["decision_id"]},
+        )
+        assert out_of_order.status_code == 409
+        assert row("SELECT status FROM candidates WHERE id=?", (cid,))["status"] == "rejected"
+
+        # Step 2: LIFO undo #1 (undo reject -> back to saved)
+        undo_reject = client.post(
+            f"/api/recommendations/{cid}/undo",
+            json={"decision_id": reject_dec["decision_id"]},
+        )
+        assert undo_reject.status_code == 200
+        assert undo_reject.json()["status"] == "saved"
+
+        # Outcome must revert to displaced explicit save (label=1.0), not stay 0.0 or vanish.
+        eval_after_first_undo = [
+            item
+            for item in load_rows(database)
+            if item["run_id"] == run_id and item["candidate_id"] == cid
+        ]
+        assert len(eval_after_first_undo) == 1
+        assert eval_after_first_undo[0]["label"] == pytest.approx(1.0)
+        assert eval_after_first_undo[0]["label_kind"] == "explicit_feedback"
+
+        # Passed archive must no longer include cid while decision_candidates reflects active save (1).
+        overview_mid = client.get("/api/overview").json()
+        assert cid not in {item["id"] for item in overview_mid["decisions"]}
+        assert overview_mid["counts"]["decision_candidates"] == 1
+        assert cid not in {item["id"] for item in digest_preview({"max_recommendations": 20})["items"]}
+
+        # Personalization and LLM reranker must reflect active save (not undone reject).
+        events_mid = load_interaction_events()
+        _, learning_mid = personalize_recommendations([], events_mid)
+        assert learning_mid["observed_books"] == 1
+        rerank_mid = json.loads(
+            build_rerank_prompt(
+                [],
+                [{"id": 999999, "title": "Probe", "author": "Probe Author", "score": 80.0}],
+                interaction_events=events_mid,
+            )[1]["content"]
+        )
+        assert [b["title"] for b in rerank_mid["recent_discovery_saved_books"]] == [target["title"]]
+        assert rerank_mid["recent_discovery_rejected_books"] == []
+        with connect() as con:
+            assert cid not in load_unacted_visible_impression_counts(
+                con, window_days=21, now=parsed_now
+            )
+
+        # Step 3: LIFO undo #2 (undo save -> back to recommended)
+        undo_save = client.post(
+            f"/api/recommendations/{cid}/undo",
+            json={"decision_id": save_dec["decision_id"]},
+        )
+        assert undo_save.status_code == 200
+        assert undo_save.json()["status"] == "recommended"
+
+        eval_after_second_undo = [
+            item
+            for item in load_rows(database)
+            if item["run_id"] == run_id and item["candidate_id"] == cid
+        ]
+        assert len(eval_after_second_undo) == 1
+        assert eval_after_second_undo[0]["label"] is None
+        assert client.get("/api/overview").json()["counts"]["decision_candidates"] == 0
+
+        assert cid in {item["id"] for item in digest_preview({"max_recommendations": 20})["items"]}
+        events_end = load_interaction_events()
+        _, learning_end = personalize_recommendations([], events_end)
+        assert learning_end["observed_books"] == 0
+        rerank_end = json.loads(
+            build_rerank_prompt(
+                [],
+                [{"id": 999999, "title": "Probe", "author": "Probe Author", "score": 80.0}],
+                interaction_events=events_end,
+            )[1]["content"]
+        )
+        assert rerank_end["recent_discovery_saved_books"] == []
+        assert rerank_end["recent_discovery_rejected_books"] == []
+        with connect() as con:
+            assert (
+                load_unacted_visible_impression_counts(con, window_days=21, now=parsed_now).get(cid)
+                == 2
+            )
+
+        # Step 4: bulk-undo on consecutive decisions for the same book succeeds in LIFO order
+        # even when caller passes decision IDs oldest-first.
+        b1 = client.post(
+            f"/api/recommendations/{bulk_cid}/feedback",
+            json={"action": "save", "run_id": run_id},
+        ).json()
+        b2 = client.post(
+            f"/api/recommendations/{bulk_cid}/feedback",
+            json={"action": "maybe_later", "run_id": run_id},
+        ).json()
+        bulk_resp = client.post(
+            "/api/recommendations/bulk-undo",
+            json={
+                "decisions": [
+                    {"id": bulk_cid, "decision_id": b1["decision_id"]},
+                    {"id": bulk_cid, "decision_id": b2["decision_id"]},
+                ]
+            },
+        )
+        assert bulk_resp.status_code == 200
+        assert bulk_resp.json()["undone"] == 2
+        assert row("SELECT status FROM candidates WHERE id=?", (bulk_cid,))["status"] == "recommended"
+
+        # Step 5: An older undo-feedback:* 'save' compensation superseded by a later undo
+        # + catalog quality dismissal does not pin candidate embeddings forever.
+        sup_save = client.post(
+            f"/api/recommendations/{superseded_cid}/feedback",
+            json={"action": "save"},
+        ).json()
+        asyncio.run(score_all())
+        assert (
+            row(
+                "SELECT COUNT(*) count FROM embeddings WHERE entity_type='candidate' AND entity_id=?",
+                (superseded_cid,),
+            )["count"]
+            == 1
+        )
+        sup_rej1 = client.post(
+            f"/api/recommendations/{superseded_cid}/feedback",
+            json={"action": "reject"},
+        ).json()
+        assert client.post(
+            f"/api/recommendations/{superseded_cid}/undo",
+            json={"decision_id": sup_rej1["decision_id"]},
+        ).status_code == 200
+        # Undo the original save too, then dismiss candidate via catalog quality:
+        # undo-feedback:{sup_rej1} ('save') was superseded by undo-feedback:{sup_save} ('restore').
+        assert client.post(
+            f"/api/recommendations/{superseded_cid}/undo",
+            json={"decision_id": sup_save["decision_id"]},
+        ).status_code == 200
+
+    with transaction() as con:
+        con.execute(
+            "UPDATE candidates SET status='rejected' WHERE id=?",
+            (superseded_cid,),
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='rejected' WHERE candidate_id=?",
+            (superseded_cid,),
+        )
+
+    pruned = prune_stale_and_dismissed_embeddings()
+    assert pruned["removed_dismissed"] >= 1
+    assert (
+        row(
+            "SELECT COUNT(*) count FROM embeddings WHERE entity_type='candidate' AND entity_id=?",
+            (superseded_cid,),
+        )["count"]
+        == 0
+    )
+    _, final_run_id = tracked_recommendations()
+    assert verify_decision_evidence_replay_clean(final_run_id)
+
+def test_undo_compensation_events_have_lowest_per_work_precedence_in_personalization_and_reranker():
+    from afterword_engine.interaction_personalization import _latest_observations
+    from afterword_engine.llm_reranker import build_rerank_prompt
+
+    synthetic_events = [
+        # Work 1: 1-star read followed by a newer synthetic undo-feedback save on the same work
+        {
+            "id": 10,
+            "event_key": "read:00000001",
+            "candidate_id": 101,
+            "title": "Disliked Work",
+            "author": "Author One",
+            "event_type": "read",
+            "value": 1.0,
+            "occurred_at": "2026-10-01T10:00:00Z",
+        },
+        {
+            "id": 25,
+            "event_key": "undo-feedback:99",
+            "candidate_id": 101,
+            "title": "Disliked Work",
+            "author": "Author One",
+            "event_type": "save",
+            "value": None,
+            "occurred_at": "2026-10-05T10:00:00Z",
+        },
+        # Work 2: Edition A active reject followed by a newer synthetic undo-feedback save on Edition B
+        {
+            "id": 12,
+            "event_key": "feedback:50",
+            "candidate_id": 201,
+            "title": "Multi Edition Novel",
+            "author": "Author Two",
+            "event_type": "reject",
+            "value": None,
+            "occurred_at": "2026-10-02T10:00:00Z",
+        },
+        {
+            "id": 30,
+            "event_key": "undo-feedback:88",
+            "candidate_id": 202,
+            "title": "Multi Edition Novel",
+            "author": "Author Two",
+            "event_type": "save",
+            "value": None,
+            "occurred_at": "2026-10-06T10:00:00Z",
+        },
+    ]
+
+    from datetime import UTC, datetime
+
+    observations = {
+        obs["candidate_id"]: obs["label"]
+        for obs in _latest_observations(
+            synthetic_events, now=datetime(2026, 10, 10, tzinfo=UTC)
+        )
+    }
+    assert observations == {
+        101: 0.0,
+        201: 0.0,
+    }
+
+    rerank_payload = json.loads(
+        build_rerank_prompt(
+            [],
+            [{"id": 999, "title": "Candidate", "author": "Writer", "score": 80.0}],
+            interaction_events=synthetic_events,
+        )[1]["content"]
+    )
+    assert [b["title"] for b in rerank_payload["rated_reads_disliked"]] == ["Disliked Work"]
+    assert [b["title"] for b in rerank_payload["recent_discovery_rejected_books"]] == [
+        "Multi Edition Novel"
+    ]
+    assert rerank_payload["recent_discovery_saved_books"] == []
