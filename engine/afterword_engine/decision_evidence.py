@@ -59,8 +59,6 @@ from .evidence_archive import (
 from .scoring import document
 from .scoring_batch_lineage import (
     active_scoring_embedding_lineage,
-    inspect_legacy_batch_policy_lineage,
-    legacy_batch_policy_lineage,
     load_batch_embedding_lineage_map,
 )
 
@@ -965,28 +963,6 @@ def _embedding_configuration(connection) -> tuple[str, str]:
     return active_scoring_embedding_lineage(connection)
 
 
-def _inspect_legacy_batch_policy_target(
-    payload_encoding: Any,
-    payload: Any,
-    payload_bytes: Any = None,
-    payload_sha256: Any = None,
-) -> tuple[str, str, bool]:
-    return inspect_legacy_batch_policy_lineage(
-        payload_encoding, payload, payload_bytes, payload_sha256
-    )
-
-
-def _legacy_batch_policy_target(
-    payload_encoding: Any,
-    payload: Any,
-    payload_bytes: Any = None,
-    payload_sha256: Any = None,
-) -> tuple[str, str]:
-    return legacy_batch_policy_lineage(
-        payload_encoding, payload, payload_bytes, payload_sha256
-    )
-
-
 def _embedding_hashes(
     connection, backend: str, model: str, candidate_ids: Sequence[int]
 ) -> dict[int, tuple[str, int]]:
@@ -1038,6 +1014,7 @@ def _base_score_provenance(
             "replayable_candidate_count": 0,
             "unlinked_candidate_count": len(by_id),
             "stale_input_candidate_count": 0,
+            "stale_embedding_model_candidate_count": 0,
             "candidates": [],
         }
         return _wrap_tracked(fallback, state) if state is not None else fallback
@@ -1046,6 +1023,7 @@ def _base_score_provenance(
     replayable_count = 0
     unlinked_count = 0
     stale_count = 0
+    stale_model_count = 0
     attempted_count = 0
     for candidate_id, item in sorted(by_id.items()):
         batch_id = item.get("score_batch_id")
@@ -1101,9 +1079,10 @@ def _base_score_provenance(
             or not batch_model
             or (batch_backend, batch_model) != (active_backend, active_model)
         ):
-            dict.__setitem__(record, "status", "embedding_model_mismatch")
-            candidates.append(record)
-            continue
+            stale_model_count += 1
+            dict.__setitem__(record, "embedding_freshness", "embedding_model_mismatch")
+            dict.__setitem__(record, "batch_embedding_backend", batch_backend)
+            dict.__setitem__(record, "batch_embedding_model", batch_model)
         replayable_count += 1
         current_hash = actual_document_hashes.get(candidate_id, "")
         matches_input = bool(current_hash) and current_hash == str(link["input_content_hash"] or "")
@@ -1137,6 +1116,7 @@ def _base_score_provenance(
         ("replayable_candidate_count", replayable_count),
         ("unlinked_candidate_count", unlinked_count),
         ("stale_input_candidate_count", stale_count),
+        ("stale_embedding_model_candidate_count", stale_model_count),
         (
             "candidates",
             _TrackedList(candidates, state=state) if state is not None else candidates,

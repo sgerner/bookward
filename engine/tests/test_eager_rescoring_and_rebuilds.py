@@ -501,7 +501,8 @@ def test_base_score_provenance_flags_cross_model_batches_including_legacy_policy
         )["base_score_provenance"]
         assert legacy_match["derivation_status"] == "complete"
 
-    # Switch active settings to ollama/qwen3 without rescoring yet -> all candidates become embedding_model_mismatch ("incomplete").
+    # Switch active settings to ollama/qwen3 without rescoring yet -> historical batches remain replayable
+    # while explicitly flagging embedding_freshness='embedding_model_mismatch'.
     with transaction() as con:
         con.execute("UPDATE settings SET value='ollama' WHERE key='embedding_backend'")
         con.execute(
@@ -520,13 +521,25 @@ def test_base_score_provenance_flags_cross_model_batches_including_legacy_policy
             discovery_slate_metadata={},
             request_context={},
         )["base_score_provenance"]
-        assert mismatch_all["derivation_status"] == "incomplete"
+        assert mismatch_all["derivation_status"] == "complete"
+        assert mismatch_all["stale_embedding_model_candidate_count"] == 2
         assert [c["status"] for c in mismatch_all["candidates"]] == [
+            "replayable",
+            "replayable",
+        ]
+        assert [c.get("embedding_freshness") for c in mismatch_all["candidates"]] == [
             "embedding_model_mismatch",
             "embedding_model_mismatch",
         ]
+        assert [
+            (c.get("batch_embedding_backend"), c.get("batch_embedding_model"))
+            for c in mismatch_all["candidates"]
+        ] == [
+            ("fastembed", "BAAI/bge-small-en-v1.5"),
+            ("fastembed", "BAAI/bge-small-en-v1.5"),
+        ]
 
-    # Rescore only second_cid under model_b while preserving first_cid's old batch link -> "partial".
+    # Rescore all under model_b, then restore first_cid's old batch link -> 1 mismatched, 1 current.
     assert asyncio.run(score_all(embedder=model_b)) == 4
     with transaction() as con:
         old_score = con.execute(
@@ -557,13 +570,15 @@ def test_base_score_provenance_flags_cross_model_batches_including_legacy_policy
             discovery_slate_metadata={},
             request_context={},
         )["base_score_provenance"]
-        assert partial_prov["derivation_status"] == "partial"
-        statuses_by_id = {
-            int(c["candidate_id"]): c["status"] for c in partial_prov["candidates"]
+        assert partial_prov["derivation_status"] == "complete"
+        assert partial_prov["stale_embedding_model_candidate_count"] == 1
+        freshness_by_id = {
+            int(c["candidate_id"]): c.get("embedding_freshness")
+            for c in partial_prov["candidates"]
         }
-        assert statuses_by_id == {
+        assert freshness_by_id == {
             first_cid: "embedding_model_mismatch",
-            second_cid: "replayable",
+            second_cid: None,
         }
 
 
@@ -1732,8 +1747,12 @@ def test_replay_across_schema_36_upgrade_preserves_batch_and_decision_evidence_a
             discovery_slate_metadata={},
             request_context={},
         )
-        assert mismatch_ev["base_score_provenance"]["derivation_status"] == "incomplete"
-        assert [c["status"] for c in mismatch_ev["base_score_provenance"]["candidates"]] == [
+        assert mismatch_ev["base_score_provenance"]["derivation_status"] == "complete"
+        assert mismatch_ev["base_score_provenance"]["stale_embedding_model_candidate_count"] == 2
+        assert [
+            c.get("embedding_freshness")
+            for c in mismatch_ev["base_score_provenance"]["candidates"]
+        ] == [
             "embedding_model_mismatch",
             "embedding_model_mismatch",
         ]
@@ -1780,6 +1799,7 @@ def test_replay_across_schema_36_upgrade_preserves_batch_and_decision_evidence_a
             request_context={},
         )
         assert post_ev["base_score_provenance"]["derivation_status"] == "complete"
+        assert post_ev["base_score_provenance"]["stale_embedding_model_candidate_count"] == 0
         # Historical pre-upgrade artifacts remain 100% replayable even after live embeddings cache pruned!
         historical_batch = load_scoring_batch(con, pre_batch_id)
         assert historical_batch is not None and historical_batch["capture_status"] == "complete"
