@@ -26,6 +26,10 @@ import {
   isQuarterStarRating,
   parseStarRating,
 } from "#lib/reading-history-ratings.js";
+import {
+  normalizeIanaTimeZone,
+  parseOptionalReadAtInput,
+} from "#lib/reading-history-dates.js";
 import { toPageBook } from "#lib/server/recommendations.js";
 import { normalizeOverviewJobs } from "#lib/overview-jobs.js";
 import { z } from "zod";
@@ -81,6 +85,8 @@ type Overview = {
     author: string;
     rating: number | null;
     read_at: string | null;
+    source?: string;
+    created_at?: string;
   }>;
   sources: Array<{
     id: number;
@@ -484,28 +490,8 @@ const optionalFormText = (data: FormData, key: string) => {
 };
 const parseReadAtDateInput = (
   raw: string,
-): { ok: true; value: string | undefined } | { ok: false; message: string } => {
-  const cleaned = raw.trim();
-  if (!cleaned) return { ok: true, value: undefined };
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(cleaned)) {
-    return { ok: false, message: "Enter a valid completion date (YYYY-MM-DD)." };
-  }
-  const [year, month, day] = cleaned.split("-").map(Number);
-  const parsed = new Date(Date.UTC(year, month - 1, day));
-  if (
-    Number.isNaN(parsed.valueOf()) ||
-    parsed.getUTCFullYear() !== year ||
-    parsed.getUTCMonth() + 1 !== month ||
-    parsed.getUTCDate() !== day
-  ) {
-    return { ok: false, message: "Enter a valid completion date (YYYY-MM-DD)." };
-  }
-  const todayUtc = new Date().toISOString().slice(0, 10);
-  if (cleaned > todayUtc) {
-    return { ok: false, message: "Completion date cannot be in the future." };
-  }
-  return { ok: true, value: cleaned };
-};
+  timezone?: unknown,
+) => parseOptionalReadAtInput(raw, timezone);
 const toPageSource = (source: Overview["sources"][number]) => ({
   ...source,
   label: source.name,
@@ -1067,7 +1053,11 @@ export const actions: Actions = {
     const historical = ["1", "true", "on"].includes(
       formText(data, "historical").toLowerCase(),
     );
-    const parsedReadAt = parseReadAtDateInput(formText(data, "read_at"));
+    const callerTimezone = normalizeIanaTimeZone(formText(data, "timezone"));
+    const parsedReadAt = parseReadAtDateInput(
+      formText(data, "read_at"),
+      callerTimezone,
+    );
     if (
       !id.success ||
       !parsedRating.ok ||
@@ -1098,6 +1088,7 @@ export const actions: Actions = {
           ...(rating === undefined ? {} : { rating }),
           ...(historical ? { historical: true } : {}),
           ...(parsedReadAt.value === undefined ? {} : { read_at: parsedReadAt.value }),
+          ...(callerTimezone ? { timezone: callerTimezone } : {}),
         }),
       });
       const delta = {
