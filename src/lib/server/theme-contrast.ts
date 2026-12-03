@@ -939,65 +939,53 @@ export function calibrateThemeTokens(
 	light['--color-surface-900-100'] = formatOklch(calibratedSurface['900']);
 	dark['--color-surface-900-100'] = formatOklch(calibratedSurface['100']);
 
-	// 5. Finalize all 7 roles: tonal (50/950 + card/code overlays), link/muted (600/400), and filled (500/contrast-500).
+	// 5. Finalize all 7 roles: tonal (50/950 + card/code overlays), full monotonic role scales
+	// (100..400, 600..900), paired text utilities (600-400, 700-300, 800-200, 900-100), and filled (500/contrast-500).
 	for (const role of THEME_COLOR_ROLES) {
 		let { c50, c950 } = roleTonalEndpoints[role];
 
+		const buildLightTonalMixes = (bg50: OklchColor) => [
+			bg50,
+			mixSrgbAlpha(bg50, roleFilled.primary.light.c500, 0.15),
+			mixSrgbAlpha(bg50, roleFilled.secondary.light.c500, 0.15),
+			mixSrgbAlpha(bg50, surface950, 0.1),
+		];
+		const buildDarkTonalMixes = (bg950: OklchColor) => [
+			bg950,
+			mixSrgbAlpha(bg950, roleFilled.primary.dark.c500, 0.15),
+			mixSrgbAlpha(bg950, roleFilled.secondary.dark.c500, 0.15),
+			mixSrgbAlpha(bg950, surface50, 0.1),
+		];
+
 		if (role !== 'surface') {
-			const lightTonalMixes = [
-				c50,
-				mixSrgbAlpha(c50, roleFilled.primary.light.c500, 0.15),
-				mixSrgbAlpha(c50, roleFilled.secondary.light.c500, 0.15),
-				mixSrgbAlpha(c50, surface950, 0.1),
-			];
 			c950 = calibrateAgainstCoreAndExtended(
 				c950,
 				[c50],
-				lightTonalMixes,
+				buildLightTonalMixes(c50),
 				TONAL_TARGET_RATIO,
 				TONAL_MIX_TARGET_RATIO,
 				'darker',
 			);
 
-			const darkTonalMixes = [
-				c950,
-				mixSrgbAlpha(c950, roleFilled.primary.dark.c500, 0.15),
-				mixSrgbAlpha(c950, roleFilled.secondary.dark.c500, 0.15),
-				mixSrgbAlpha(c950, surface50, 0.1),
-			];
 			c50 = calibrateAgainstCoreAndExtended(
 				c50,
 				[c950],
-				darkTonalMixes,
+				buildDarkTonalMixes(c950),
 				TONAL_TARGET_RATIO,
 				TONAL_MIX_TARGET_RATIO,
 				'lighter',
 			);
 
 			// Re-verify light tonal fg if c50 shifted slightly lighter.
-			const updatedLightTonalMixes = [
-				c50,
-				mixSrgbAlpha(c50, roleFilled.primary.light.c500, 0.15),
-				mixSrgbAlpha(c50, roleFilled.secondary.light.c500, 0.15),
-				mixSrgbAlpha(c50, surface950, 0.1),
-			];
 			c950 = calibrateAgainstCoreAndExtended(
 				c950,
 				[c50],
-				updatedLightTonalMixes,
+				buildLightTonalMixes(c50),
 				TONAL_TARGET_RATIO,
 				TONAL_MIX_TARGET_RATIO,
 				'darker',
 			);
-
-			light[`--color-${role}-50`] = formatOklch(c50);
-			light[`--color-${role}-950`] = formatOklch(c950);
 		}
-
-		light[`--color-${role}-50-950`] = formatOklch(c50);
-		light[`--color-${role}-950-50`] = formatOklch(c950);
-		dark[`--color-${role}-50-950`] = formatOklch(c950);
-		dark[`--color-${role}-950-50`] = formatOklch(c50);
 
 		const c600 =
 			role === 'surface'
@@ -1010,6 +998,61 @@ export function calibrateThemeTokens(
 						EXTENDED_MIX_TEXT_TARGET_RATIO,
 						'darker',
 					);
+		const step700 = Math.min(0.025, Math.max(0.004, (c600.L - c950.L) / 4));
+		const raw700 = colorOf(`--color-${role}-700`);
+		const c700 =
+			role === 'surface'
+				? calibratedSurface['700']
+				: calibrateAgainstCoreAndExtended(
+						{
+							...raw700,
+							L: Math.min(raw700.L, c600.L - step700),
+						},
+						finalLightEnvelope.core,
+						finalLightEnvelope.extended,
+						5.6,
+						EXTENDED_MIX_TEXT_TARGET_RATIO,
+						'darker',
+					);
+		const step800 = Math.min(
+			0.03,
+			Math.max(0.004, (c700.L - Math.min(c950.L, c700.L - 0.012)) / 3),
+		);
+		const raw800 = colorOf(`--color-${role}-800`);
+		const c800 =
+			role === 'surface'
+				? calibratedSurface['800']
+				: calibrateAgainstCoreAndExtended(
+						{
+							...raw800,
+							L: Math.min(raw800.L, c700.L - step800),
+						},
+						finalLightEnvelope.core,
+						finalLightEnvelope.extended,
+						7.0,
+						EXTENDED_MIX_TEXT_TARGET_RATIO,
+						'darker',
+					);
+		const step900 = Math.min(
+			0.03,
+			Math.max(0.004, (c800.L - Math.min(c950.L, c800.L - 0.008)) / 2),
+		);
+		const raw900 = colorOf(`--color-${role}-900`);
+		const c900 =
+			role === 'surface'
+				? calibratedSurface['900']
+				: calibrateAgainstCoreAndExtended(
+						{
+							...raw900,
+							L: Math.min(raw900.L, c800.L - step900),
+						},
+						finalLightEnvelope.core,
+						finalLightEnvelope.extended,
+						8.5,
+						EXTENDED_MIX_TEXT_TARGET_RATIO,
+						'darker',
+					);
+
 		const c400 =
 			role === 'surface'
 				? calibratedSurface['400']
@@ -1021,13 +1064,118 @@ export function calibrateThemeTokens(
 						EXTENDED_MIX_TEXT_TARGET_RATIO,
 						'lighter',
 					);
+		const step300 = Math.min(0.03, Math.max(0.002, (c50.L - c400.L) / 4));
+		const raw300 = colorOf(`--color-${role}-300`);
+		const c300 =
+			role === 'surface'
+				? calibratedSurface['300']
+				: calibrateAgainstCoreAndExtended(
+						{
+							...raw300,
+							L: Math.min(0.992, Math.max(raw300.L, c400.L + step300)),
+						},
+						finalDarkEnvelope.core,
+						finalDarkEnvelope.extended,
+						5.8,
+						EXTENDED_MIX_TEXT_TARGET_RATIO,
+						'lighter',
+					);
+		const step200 = Math.min(
+			0.04,
+			Math.max(0.002, (Math.max(c50.L, c300.L + 0.009) - c300.L) / 3),
+		);
+		const raw200 = colorOf(`--color-${role}-200`);
+		const c200 =
+			role === 'surface'
+				? calibratedSurface['200']
+				: calibrateAgainstCoreAndExtended(
+						{
+							...raw200,
+							L: Math.min(0.995, Math.max(raw200.L, c300.L + step200)),
+						},
+						finalDarkEnvelope.core,
+						finalDarkEnvelope.extended,
+						7.5,
+						EXTENDED_MIX_TEXT_TARGET_RATIO,
+						'lighter',
+					);
+		const step100 = Math.min(
+			0.04,
+			Math.max(0.002, (Math.max(c50.L, c200.L + 0.006) - c200.L) / 2),
+		);
+		const raw100 = colorOf(`--color-${role}-100`);
+		const c100 =
+			role === 'surface'
+				? calibratedSurface['100']
+				: calibrateAgainstCoreAndExtended(
+						{
+							...raw100,
+							L: Math.min(0.997, Math.max(raw100.L, c200.L + step100)),
+						},
+						finalDarkEnvelope.core,
+						finalDarkEnvelope.extended,
+						9.5,
+						EXTENDED_MIX_TEXT_TARGET_RATIO,
+						'lighter',
+					);
 
 		if (role !== 'surface') {
-			light[`--color-${role}-600`] = formatOklch(c600);
+			if (c950.L >= c900.L - 0.002) {
+				c950 = calibrateAgainstCoreAndExtended(
+					{ ...c950, L: Math.max(0.02, c900.L - 0.01) },
+					[c50],
+					buildLightTonalMixes(c50),
+					TONAL_TARGET_RATIO,
+					TONAL_MIX_TARGET_RATIO,
+					'darker',
+				);
+			}
+			if (c50.L <= c100.L + 0.001) {
+				c50 = calibrateAgainstCoreAndExtended(
+					{ ...c50, L: Math.min(0.999, c100.L + 0.004) },
+					[c950],
+					buildDarkTonalMixes(c950),
+					TONAL_TARGET_RATIO,
+					TONAL_MIX_TARGET_RATIO,
+					'lighter',
+				);
+				c950 = calibrateAgainstCoreAndExtended(
+					c950,
+					[c50],
+					buildLightTonalMixes(c50),
+					TONAL_TARGET_RATIO,
+					TONAL_MIX_TARGET_RATIO,
+					'darker',
+				);
+			}
+
+			light[`--color-${role}-50`] = formatOklch(c50);
+			light[`--color-${role}-100`] = formatOklch(c100);
+			light[`--color-${role}-200`] = formatOklch(c200);
+			light[`--color-${role}-300`] = formatOklch(c300);
 			light[`--color-${role}-400`] = formatOklch(c400);
+			light[`--color-${role}-600`] = formatOklch(c600);
+			light[`--color-${role}-700`] = formatOklch(c700);
+			light[`--color-${role}-800`] = formatOklch(c800);
+			light[`--color-${role}-900`] = formatOklch(c900);
+			light[`--color-${role}-950`] = formatOklch(c950);
 		}
+
+		light[`--color-${role}-50-950`] = formatOklch(c50);
+		light[`--color-${role}-950-50`] = formatOklch(c950);
+		dark[`--color-${role}-50-950`] = formatOklch(c950);
+		dark[`--color-${role}-950-50`] = formatOklch(c50);
+
 		light[`--color-${role}-600-400`] = formatOklch(c600);
 		dark[`--color-${role}-600-400`] = formatOklch(c400);
+		if (role !== 'surface') {
+			light[`--color-${role}-700-300`] = formatOklch(c700);
+			dark[`--color-${role}-700-300`] = formatOklch(c300);
+			light[`--color-${role}-800-200`] = formatOklch(c800);
+			dark[`--color-${role}-800-200`] = formatOklch(c200);
+			light[`--color-${role}-900-100`] = formatOklch(c900);
+			dark[`--color-${role}-900-100`] = formatOklch(c100);
+		}
 
 		const lightFilled = roleFilled[role].light;
 		const darkFilled = roleFilled[role].dark;

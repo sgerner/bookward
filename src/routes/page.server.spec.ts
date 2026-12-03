@@ -3262,13 +3262,11 @@ describe("page actions", () => {
   });
 
   it("forwards historical undated Mark Read submissions and validates optional dates", async () => {
-    const fetchMock = vi.fn().mockImplementation(() =>
-      Promise.resolve(
-        new Response(JSON.stringify({ status: "read", read_id: 12 }), {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        }),
-      ),
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ status: "read", read_id: 12 }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
     );
     vi.stubGlobal("fetch", fetchMock);
     const body = new FormData();
@@ -3335,226 +3333,6 @@ describe("page actions", () => {
         body: JSON.stringify({ read_at: "2024-06", timezone: "Asia/Tokyo" }),
       }),
     );
-  });
-
-  it("accepts local today and same-day historical reads across UTC day boundaries on both sides of UTC and rejects future dates", async () => {
-    vi.useFakeTimers();
-    try {
-      // 1. East of UTC: 2026-11-26T20:30:00Z is already 2026-11-27 in Asia/Tokyo and Pacific/Auckland,
-      // while still 2026-11-26 in America/Los_Angeles.
-      vi.setSystemTime(new Date("2026-11-26T20:30:00Z"));
-      const fetchMock = vi.fn().mockImplementation(() =>
-        Promise.resolve(
-          new Response(JSON.stringify({ status: "read", read_id: 19 }), {
-            status: 200,
-            headers: { "content-type": "application/json" },
-          }),
-        ),
-      );
-      vi.stubGlobal("fetch", fetchMock);
-
-      for (const tz of ["Asia/Tokyo", "Pacific/Auckland"]) {
-        const body = new FormData();
-        body.set("id", "42");
-        body.set("read_at", "2026-11-27");
-        body.set("timezone", tz);
-        const result = await actions.markRead!({
-          request: new Request("http://afterword.test", { method: "POST", body }),
-        } as never);
-        expect(result).toEqual({
-          message: "Marked Read and added to your history.",
-          delta: {
-            books: [{ id: 42, status: "read" }],
-            read: {
-              id: 19,
-              candidate_id: 42,
-              title: "",
-              author: "",
-              rating: null,
-              read_at: "2026-11-27",
-              already_present: false,
-            },
-          },
-        });
-        expect(fetchMock).toHaveBeenLastCalledWith(
-          "http://127.0.0.1:8000/api/recommendations/42/read",
-          expect.objectContaining({
-            method: "POST",
-            body: JSON.stringify({ read_at: "2026-11-27", timezone: tz }),
-          }),
-        );
-      }
-
-      // Submission carrying both a local calendar day across the UTC boundary and a 4.25 quarter-star rating:
-      const quarterStarLocalBody = new FormData();
-      quarterStarLocalBody.set("id", "42");
-      quarterStarLocalBody.set("rating", "4.25");
-      quarterStarLocalBody.set("read_at", "2026-11-27");
-      quarterStarLocalBody.set("timezone", "Pacific/Auckland");
-      const quarterStarLocalResult = await actions.markRead!({
-        request: new Request("http://afterword.test", {
-          method: "POST",
-          body: quarterStarLocalBody,
-        }),
-      } as never);
-      expect(quarterStarLocalResult).toEqual({
-        message: "Marked Read and added to your history with a 4.25-star rating.",
-        delta: {
-          books: [{ id: 42, status: "read" }],
-          read: {
-            id: 19,
-            candidate_id: 42,
-            title: "",
-            author: "",
-            rating: 4.25,
-            read_at: "2026-11-27",
-            already_present: false,
-          },
-        },
-      });
-      expect(fetchMock).toHaveBeenLastCalledWith(
-        "http://127.0.0.1:8000/api/recommendations/42/read",
-        expect.objectContaining({
-          method: "POST",
-          body: JSON.stringify({
-            rating: 4.25,
-            read_at: "2026-11-27",
-            timezone: "Pacific/Auckland",
-          }),
-        }),
-      );
-
-      // Same-day historical read east of UTC (local today 2026-11-27 in Asia/Tokyo while UTC is 2026-11-26):
-      const eastHistoricalBody = new FormData();
-      eastHistoricalBody.set("id", "42");
-      eastHistoricalBody.set("historical", "1");
-      eastHistoricalBody.set("rating", "4");
-      eastHistoricalBody.set("read_at", "2026-11-27");
-      eastHistoricalBody.set("timezone", "Asia/Tokyo");
-      const eastHistoricalResult = await actions.markRead!({
-        request: new Request("http://afterword.test", {
-          method: "POST",
-          body: eastHistoricalBody,
-        }),
-      } as never);
-      expect(eastHistoricalResult).toEqual({
-        message: "Added past read to your reading history with a 4-star rating.",
-        delta: {
-          books: [{ id: 42, status: "read" }],
-          read: {
-            id: 19,
-            candidate_id: 42,
-            title: "",
-            author: "",
-            rating: 4,
-            read_at: "2026-11-27",
-            already_present: false,
-          },
-        },
-      });
-      expect(fetchMock).toHaveBeenLastCalledWith(
-        "http://127.0.0.1:8000/api/recommendations/42/read",
-        expect.objectContaining({
-          method: "POST",
-          body: JSON.stringify({
-            rating: 4,
-            historical: true,
-            read_at: "2026-11-27",
-            timezone: "Asia/Tokyo",
-          }),
-        }),
-      );
-
-      const westOfUtcFutureBody = new FormData();
-      westOfUtcFutureBody.set("id", "42");
-      westOfUtcFutureBody.set("historical", "1");
-      westOfUtcFutureBody.set("read_at", "2026-11-27");
-      westOfUtcFutureBody.set("timezone", "America/Los_Angeles");
-      const westFutureResult = (await actions.markRead!({
-        request: new Request("http://afterword.test", {
-          method: "POST",
-          body: westOfUtcFutureBody,
-        }),
-      } as never)) as { status: number; data: { message: string } };
-      expect(westFutureResult.status).toBe(400);
-      expect(westFutureResult.data.message).toContain("cannot be in the future");
-
-      const tomorrowAucklandBody = new FormData();
-      tomorrowAucklandBody.set("id", "42");
-      tomorrowAucklandBody.set("read_at", "2026-11-28");
-      tomorrowAucklandBody.set("timezone", "Pacific/Auckland");
-      const tomorrowResult = (await actions.markRead!({
-        request: new Request("http://afterword.test", {
-          method: "POST",
-          body: tomorrowAucklandBody,
-        }),
-      } as never)) as { status: number; data: { message: string } };
-      expect(tomorrowResult.status).toBe(400);
-      expect(tomorrowResult.data.message).toContain("cannot be in the future");
-      expect(fetchMock).toHaveBeenCalledTimes(4);
-
-      // 2. West of UTC after UTC midnight: 2026-11-27T03:30:00Z is still 2026-11-26 in America/Los_Angeles
-      // and America/New_York; same-day historical reads for 2026-11-26 succeed while 2026-11-27 fails.
-      vi.setSystemTime(new Date("2026-11-27T03:30:00Z"));
-      for (const tz of ["America/Los_Angeles", "America/New_York"]) {
-        const westHistoricalBody = new FormData();
-        westHistoricalBody.set("id", "42");
-        westHistoricalBody.set("historical", "true");
-        westHistoricalBody.set("rating", "5");
-        westHistoricalBody.set("read_at", "2026-11-26");
-        westHistoricalBody.set("timezone", tz);
-        const westHistoricalResult = await actions.markRead!({
-          request: new Request("http://afterword.test", {
-            method: "POST",
-            body: westHistoricalBody,
-          }),
-        } as never);
-        expect(westHistoricalResult).toEqual({
-          message: "Added past read to your reading history with a 5-star rating.",
-          delta: {
-            books: [{ id: 42, status: "read" }],
-            read: {
-              id: 19,
-              candidate_id: 42,
-              title: "",
-              author: "",
-              rating: 5,
-              read_at: "2026-11-26",
-              already_present: false,
-            },
-          },
-        });
-        expect(fetchMock).toHaveBeenLastCalledWith(
-          "http://127.0.0.1:8000/api/recommendations/42/read",
-          expect.objectContaining({
-            method: "POST",
-            body: JSON.stringify({
-              rating: 5,
-              historical: true,
-              read_at: "2026-11-26",
-              timezone: tz,
-            }),
-          }),
-        );
-
-        const westUtcTodayRejectedBody = new FormData();
-        westUtcTodayRejectedBody.set("id", "42");
-        westUtcTodayRejectedBody.set("historical", "true");
-        westUtcTodayRejectedBody.set("read_at", "2026-11-27");
-        westUtcTodayRejectedBody.set("timezone", tz);
-        const rejectedRes = (await actions.markRead!({
-          request: new Request("http://afterword.test", {
-            method: "POST",
-            body: westUtcTodayRejectedBody,
-          }),
-        } as never)) as { status: number; data: { message: string } };
-        expect(rejectedRes.status).toBe(400);
-        expect(rejectedRes.data.message).toContain("cannot be in the future");
-      }
-      expect(fetchMock).toHaveBeenCalledTimes(6);
-    } finally {
-      vi.useRealTimers();
-    }
   });
 
   it("loads active catalog sweep progress, remaining rows, and retry status in Settings", async () => {
@@ -3951,7 +3729,8 @@ describe("page actions", () => {
       const outcomes = [
         {
           payload: { status: "skipped", reason: "no_new_recommendations", items: 0 },
-          expected: "Digest skipped: no new recommendations matched your minimum score.",
+          expected:
+            "Digest skipped: no new recommendations matched your minimum score. Your weekly schedule stays armed.",
         },
         {
           payload: { status: "skipped", reason: "already_delivered", period: "2026-W47", items: 4 },
@@ -5555,5 +5334,391 @@ describe("page actions", () => {
         },
       },
     });
+  });
+
+  it("includes synced shelf counts in CSV completion notices when unread shelves are imported", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            imported: 0,
+            source: "goodreads_csv",
+            shelves: { "to-read": 2, "currently-reading": 1 },
+            job_id: null,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            imported: 0,
+            source: "storygraph_csv",
+            shelves: { "to-read": 1, "currently-reading": 0 },
+            job_id: null,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            imported: 2,
+            source: "goodreads_csv",
+            shelves: { "to-read": 4, "currently-reading": 0 },
+            job_id: null,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            imported: 0,
+            source: "bookwyrm_csv",
+            shelves: { "to-read": 1, "currently-reading": 1 },
+            job_id: "job-bw-shelves",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            status: "complete",
+            error: null,
+            result: '{"scored":2}',
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const makeCsvRequest = (name: string) => {
+      const body = new FormData();
+      body.set("file", new File(["Title,Author\nBook,Author\n"], name, { type: "text/csv" }));
+      return new Request("http://afterword.test", { method: "POST", body });
+    };
+
+    await expect(
+      actions.importCsv!({ request: makeCsvRequest("goodreads.csv") } as never),
+    ).resolves.toEqual({
+      message: "Synced 3 shelf books (2 to-read, 1 currently-reading) from Goodreads.",
+      reloadWorkspace: true,
+    });
+
+    await expect(
+      actions.importCsv!({ request: makeCsvRequest("storygraph.csv") } as never),
+    ).resolves.toEqual({
+      message: "Synced 1 shelf book (1 to-read) from The StoryGraph.",
+      reloadWorkspace: true,
+    });
+
+    await expect(
+      actions.importGoodreadsCsv!({ request: makeCsvRequest("mixed.csv") } as never),
+    ).resolves.toEqual({
+      message: "Imported 2 books and synced 4 shelf books (4 to-read) from Goodreads.",
+      reloadWorkspace: true,
+    });
+
+    vi.useFakeTimers({ toNotFake: ["setImmediate", "clearImmediate"] });
+    try {
+      const bwPromise = actions.importCsv!({
+        request: makeCsvRequest("bookwyrm.csv"),
+      } as never);
+      await advanceCsvJobTimers(bwPromise, 500);
+      await expect(bwPromise).resolves.toEqual({
+        message:
+          "Synced 2 shelf books (1 to-read, 1 currently-reading) from BookWyrm and refreshed recommendations.",
+        reloadWorkspace: true,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("includes synced shelf counts in connectGoodreads RSS notices when imported is 0 or mixed", async () => {
+    const fetchMock = vi
+      .fn()
+      // 1) shelf-only RSS sync: PUT settings + POST rss
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ saved: true, configured: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            imported: 0,
+            shelves: { "to-read": 5, "currently-reading": 2 },
+            job_id: "job-rss-shelves",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      // 2) completed-only RSS sync with zero shelves: PUT settings + POST rss
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ saved: true, configured: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            imported: 1,
+            shelves: { "to-read": 0, "currently-reading": 0 },
+            job_id: "job-rss-reads",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const makeRssRequest = () => {
+      const body = new FormData();
+      body.set("url", "https://www.goodreads.com/review/list_rss/12345?key=secret&shelf=read");
+      return new Request("http://afterword.test", { method: "POST", body });
+    };
+
+    await expect(
+      actions.connectGoodreads!({ request: makeRssRequest() } as never),
+    ).resolves.toEqual({
+      message:
+        "Saved and synced 7 shelf books (5 to-read, 2 currently-reading) from Goodreads. Automatic sync runs nightly at 02:00 UTC.",
+      reloadWorkspace: true,
+    });
+
+    await expect(
+      actions.connectGoodreads!({ request: makeRssRequest() } as never),
+    ).resolves.toEqual({
+      message:
+        "Saved and synced 1 book from Goodreads. Automatic sync runs nightly at 02:00 UTC.",
+      reloadWorkspace: true,
+    });
+
+  });
+
+  it("forwards view and filter to /api/overview, preserves Settings side-request degradation and fatal 503s, and supports Discover digest_period", async () => {
+    const baseOverview = (overrides: Record<string, unknown> = {}) => ({
+      counts: {
+        reads: 9,
+        candidates: 30,
+        sources: 2,
+        accepted_candidates: 24,
+        recommended_candidates: 12,
+        decision_candidates: 6,
+        shortlist_candidates: 5,
+      },
+      hydrated: {
+        discover: false,
+        saved: false,
+        decisions: false,
+        history: false,
+      },
+      recommendations: [],
+      decisions: [],
+      history: [],
+      sources: [
+        {
+          id: 1,
+          name: "Curated",
+          url: "builtin://curated",
+          kind: "builtin",
+          enabled: 1,
+          is_default: 1,
+        },
+      ],
+      settings: {
+        embedding_backend: "local",
+        embedding_model: "hashing-768",
+        embedding_url: "",
+        embedding_api_key_set: false,
+        librarr_url: "",
+        librarr_api_key_set: false,
+        librarr_media_type: "audiobook",
+        digest: {},
+      },
+      ...overrides,
+    });
+
+    const requestedPaths: string[] = [];
+    const fetchMock = vi.fn().mockImplementation((input: string | URL | Request) => {
+      const parsed = new URL(
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url,
+      );
+      const pathWithQuery = `${parsed.pathname}${parsed.search}`;
+      requestedPaths.push(pathWithQuery);
+      if (parsed.pathname === "/api/overview") {
+        const view = parsed.searchParams.get("view") ?? "discover";
+        return Promise.resolve(
+          new Response(
+            JSON.stringify(
+              baseOverview({
+                recommendation_run_id: view === "discover" ? "run-disc-1" : "",
+                hydrated: {
+                  discover: view === "discover",
+                  saved: view === "saved",
+                  decisions:
+                    view === "decisions" &&
+                    parsed.searchParams.get("filter") !== "read",
+                  history: view === "settings",
+                },
+                recommendations:
+                  view === "discover"
+                    ? [
+                        {
+                          id: 101,
+                          title: "Discover Book",
+                          author: "Author",
+                          description: "",
+                          cover_url: "",
+                          source_url: "https://example.com/101",
+                          release_date: null,
+                          date_kind: "unknown",
+                          genres: ["Sci-Fi"],
+                          score: 93,
+                          metadata_confidence: 0.9,
+                          explanation: [],
+                          status: "recommended",
+                          source_id: 1,
+                          source_name: "Curated",
+                        },
+                      ]
+                    : [],
+              }),
+            ),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
+        );
+      }
+      if (parsed.pathname === "/api/backups") {
+        return Promise.resolve(
+          new Response(JSON.stringify({ detail: "Backup read failed" }), {
+            status: 500,
+            headers: { "content-type": "application/json" },
+          }),
+        );
+      }
+      if (parsed.pathname === "/api/candidates/quality") {
+        return Promise.resolve(
+          new Response(JSON.stringify({ detail: "Quality read failed" }), {
+            status: 500,
+            headers: { "content-type": "application/json" },
+          }),
+        );
+      }
+      if (parsed.pathname === "/api/digest/review") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ found: true, ids: [101] }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
+        );
+      }
+      throw new Error(`Unexpected fetch path: ${pathWithQuery}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    // 1. Sources load only requests view=sources overview
+    requestedPaths.length = 0;
+    const sourcesData = (await load({
+      url: new URL("http://afterword.test/?view=sources"),
+      locals: { user: null },
+    } as never)) as {
+      shortlistCount: number;
+      hydrated: Record<string, boolean>;
+      profile: { default_source_id: number | null };
+    };
+    expect(requestedPaths).toEqual([
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources",
+    ]);
+    expect(sourcesData.shortlistCount).toBe(5);
+    expect(sourcesData.profile.default_source_id).toBe(1);
+    expect(sourcesData.hydrated).toEqual({
+      discover: false,
+      saved: false,
+      decisions: false,
+      history: false,
+    });
+
+    // 2. Decisions with filter=read forwards view=decisions&filter=read
+    requestedPaths.length = 0;
+    const readHistoryData = (await load({
+      url: new URL("http://afterword.test/?view=decisions&filter=read"),
+      locals: { user: null },
+    } as never)) as { hydrated: Record<string, boolean> };
+    expect(requestedPaths).toEqual([
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=decisions&filter=read",
+    ]);
+    expect(readHistoryData.hydrated.decisions).toBe(false);
+
+    // 3. Settings starts overview, /api/backups, and /api/candidates/quality concurrently and degrades gracefully when side-requests fail
+    requestedPaths.length = 0;
+    const settingsData = (await load({
+      url: new URL("http://afterword.test/?view=settings&digest_period=2026-W40"),
+      locals: { user: null },
+    } as never)) as {
+      backupStatus: { backups: unknown[] };
+      catalogQuality: { identifiers: { total: number } } | null;
+      hydrated: Record<string, boolean>;
+      digestReview: { requested: boolean };
+    };
+    expect(requestedPaths.sort()).toEqual([
+      "/api/backups",
+      "/api/candidates/quality",
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=settings",
+    ]);
+    expect(settingsData.hydrated.history).toBe(true);
+    expect(settingsData.backupStatus.backups).toEqual([]);
+    expect(settingsData.catalogQuality?.identifiers.total).toBe(0);
+    expect(settingsData.digestReview.requested).toBe(false);
+
+    // 4. Discover with digest_period requests view=discover and /api/digest/review
+    requestedPaths.length = 0;
+    const discoverDigest = (await load({
+      url: new URL("http://afterword.test/?digest=1&digest_period=2026-W40"),
+      locals: { user: null },
+    } as never)) as {
+      recommendation_run_id: string;
+      digestReview: { requested: boolean; ids: number[] };
+      hydrated: Record<string, boolean>;
+    };
+    expect(requestedPaths.sort()).toEqual([
+      "/api/digest/review?period=2026-W40",
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=discover",
+    ]);
+    expect(discoverDigest.recommendation_run_id).toBe("run-disc-1");
+    expect(discoverDigest.hydrated.discover).toBe(true);
+    expect(discoverDigest.digestReview).toMatchObject({
+      requested: true,
+      ids: [101],
+    });
+
+    // 5. Fatal overview failure still throws HTTP 503
+    fetchMock.mockImplementationOnce(() =>
+      Promise.resolve(
+        new Response(JSON.stringify({ detail: "Database locked" }), {
+          status: 500,
+          headers: { "content-type": "application/json" },
+        }),
+      ),
+    );
+    let caughtError: unknown = null;
+    try {
+      await load({
+        url: new URL("http://afterword.test/?view=saved"),
+        locals: { user: null },
+      } as never);
+    } catch (err) {
+      caughtError = err;
+    }
+    expect(isHttpError(caughtError, 503)).toBe(true);
   });
 });

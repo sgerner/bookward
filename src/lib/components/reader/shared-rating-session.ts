@@ -1,6 +1,7 @@
 import { tick } from "svelte";
 import { payloadErrorMessage } from "#lib/client-errors.js";
 import {
+  applyReadingHistoryDatePatch,
   createReadingHistoryDateController,
   formatDateConfirmation,
   formatLocalIsoDate,
@@ -89,15 +90,7 @@ export function markCachedReadingHistoryDate(
 ) {
   const entry = readingHistoryCache.get(cacheKey);
   if (!entry) return;
-  entry.items = entry.items.map((item) =>
-    item.id === id
-      ? {
-          ...item,
-          read_at: patch.read_at,
-          ...(patch.source !== undefined ? { source: patch.source } : {}),
-        }
-      : item,
-  );
+  entry.items = applyReadingHistoryDatePatch(entry.items, id, patch);
   notifyCachedReadingHistoryItems(cacheKey);
 }
 
@@ -122,6 +115,7 @@ type SharedRatingSession = {
   reconcileHistoryIfChanged: (nextHistory: unknown) => void;
   setHandlers: (handlers: {
     getProfileHeaders: () => Record<string, string>;
+    getCacheKey?: () => object;
     announceSuccess: (message: string) => void;
     announceError: (message: string) => void;
     onItemRated?: (id: number, rating: number | null) => void;
@@ -140,8 +134,10 @@ export function getSharedRatingSession(sessionKey: object): SharedRatingSession 
   let overrides: Record<number, number | null> = {};
   let pendingIds = new Set<number>();
   let previousHistoryRef: unknown = null;
+  const activeRatingCacheKeys = new Map<number, object>();
   let handlers: {
     getProfileHeaders: () => Record<string, string>;
+    getCacheKey?: () => object;
     announceSuccess: (message: string) => void;
     announceError: (message: string) => void;
     onItemRated?: (id: number, rating: number | null) => void;
@@ -185,24 +181,48 @@ export function getSharedRatingSession(sessionKey: object): SharedRatingSession 
     onStateChange: (nextState) => {
       overrides = nextState.overrides;
       pendingIds = nextState.pendingIds;
+      for (const id of pendingIds) {
+        if (!activeRatingCacheKeys.has(id)) {
+          const cacheKey = handlers.getCacheKey?.();
+          if (cacheKey) activeRatingCacheKeys.set(id, cacheKey);
+        }
+      }
+      for (const id of [...activeRatingCacheKeys.keys()]) {
+        if (!pendingIds.has(id)) {
+          activeRatingCacheKeys.delete(id);
+        }
+      }
       for (const listener of stateListeners) {
         listener({ overrides, pendingIds });
       }
     },
     onItemRatingChange: (id, rating) => {
+      const cacheKey = activeRatingCacheKeys.get(id) ?? handlers.getCacheKey?.();
+      if (cacheKey) {
+        markCachedReadingHistoryRating(cacheKey, id, rating);
+      }
       handlers.onItemRated?.(id, rating);
       for (const listener of itemListeners) {
         listener(id, rating);
       }
     },
-    onCommittedSuccess: ({ title, rating }) => {
+    onCommittedSuccess: ({ id, title, rating }) => {
+      const cacheKey = activeRatingCacheKeys.get(id) ?? handlers.getCacheKey?.();
+      if (cacheKey) {
+        markCachedReadingHistoryScoreRefreshNeeded(cacheKey);
+      }
       handlers.announceSuccess(formatRatingConfirmation(title, rating));
       for (const listener of scoreRefreshListeners) {
         listener();
       }
     },
-    onRollbackError: ({ serverMutatedBeforeFailure, error }) => {
+    onRollbackError: ({ id, serverMutatedBeforeFailure, error }) => {
       if (serverMutatedBeforeFailure) {
+        const cacheKey =
+          activeRatingCacheKeys.get(id) ?? handlers.getCacheKey?.();
+        if (cacheKey) {
+          markCachedReadingHistoryScoreRefreshNeeded(cacheKey);
+        }
         for (const listener of scoreRefreshListeners) {
           listener();
         }
@@ -273,6 +293,7 @@ type SharedDateSession = {
   reconcileHistoryIfChanged: (nextHistory: unknown) => void;
   setHandlers: (handlers: {
     getProfileHeaders: () => Record<string, string>;
+    getCacheKey?: () => object;
     getBrowserTimeZone: () => string;
     refreshLocalToday: () => string;
     announceSuccess: (message: string) => void;
@@ -295,8 +316,10 @@ export function getSharedDateSession(sessionKey: object): SharedDateSession {
   let pendingIds = new Set<number>();
   let hasInitializedHistoryRef = false;
   let previousHistoryRef: unknown = null;
+  const activeDateCacheKeys = new Map<number, object>();
   let handlers: {
     getProfileHeaders: () => Record<string, string>;
+    getCacheKey?: () => object;
     getBrowserTimeZone: () => string;
     refreshLocalToday: () => string;
     announceSuccess: (message: string) => void;
@@ -327,7 +350,7 @@ export function getSharedDateSession(sessionKey: object): SharedDateSession {
         },
         body: JSON.stringify({
           read_at: nextReadAt,
-          ...(tz && nextReadAt !== null ? { timezone: tz } : {}),
+          ...(tz ? { timezone: tz } : {}),
         }),
       });
       const payload = (await response.json().catch(() => ({}))) as {
@@ -352,17 +375,37 @@ export function getSharedDateSession(sessionKey: object): SharedDateSession {
     onStateChange: (nextState) => {
       overrides = nextState.overrides;
       pendingIds = nextState.pendingIds;
+      for (const id of pendingIds) {
+        if (!activeDateCacheKeys.has(id)) {
+          const cacheKey = handlers.getCacheKey?.();
+          if (cacheKey) activeDateCacheKeys.set(id, cacheKey);
+        }
+      }
+      for (const id of [...activeDateCacheKeys.keys()]) {
+        if (!pendingIds.has(id)) {
+          activeDateCacheKeys.delete(id);
+        }
+      }
       for (const listener of stateListeners) {
         listener({ overrides, pendingIds });
       }
     },
     onItemDateChange: (id, patch) => {
+      const cacheKey = activeDateCacheKeys.get(id) ?? handlers.getCacheKey?.();
+      if (cacheKey) {
+        markCachedReadingHistoryDate(cacheKey, id, patch);
+      }
       handlers.onItemDateChanged?.(id, patch);
       for (const listener of itemListeners) {
         listener(id, patch);
       }
     },
     onCommittedSuccess: (result) => {
+      const cacheKey =
+        activeDateCacheKeys.get(result.id) ?? handlers.getCacheKey?.();
+      if (cacheKey) {
+        markCachedReadingHistoryScoreRefreshNeeded(cacheKey);
+      }
       for (const listener of committedListeners) {
         listener(result);
       }
@@ -373,8 +416,12 @@ export function getSharedDateSession(sessionKey: object): SharedDateSession {
         listener();
       }
     },
-    onRollbackError: ({ serverMutatedBeforeFailure, error }) => {
+    onRollbackError: ({ id, serverMutatedBeforeFailure, error }) => {
       if (serverMutatedBeforeFailure) {
+        const cacheKey = activeDateCacheKeys.get(id) ?? handlers.getCacheKey?.();
+        if (cacheKey) {
+          markCachedReadingHistoryScoreRefreshNeeded(cacheKey);
+        }
         for (const listener of scoreRefreshListeners) {
           listener();
         }

@@ -129,12 +129,12 @@
     reconcileReadHistoryDateFocus,
   } from "#lib/pending-focus.js";
   import {
-    READ_DATE_INPUT_VALIDATION_MESSAGE,
     applyDateOverrides,
+    applyReadingHistoryDatePatch,
     formatHistoryDate,
     formatLocalIsoDate,
     isReadDateSaveDisabled,
-    parseOptionalReadAtInput,
+    parseReadAtUpdatePayload,
     resolveBrowserTimeZone,
     toReadAtInputValue,
     type DateOverridePatch,
@@ -145,8 +145,6 @@
     getOrCreateReadingHistoryCacheEntry,
     getSharedDateSession,
     getSharedRatingSession,
-    markCachedReadingHistoryDate,
-    markCachedReadingHistoryRating,
     notifyCachedReadingHistoryItems,
   } from "./shared-rating-session.js";
 
@@ -213,7 +211,6 @@
   let readingHistorySort = $state<ReadingHistorySort>("recent");
   let expandedReadingDetails = $state<number[]>([]);
   let readDateDrafts = $state<Record<number, string>>({});
-  let readDateBadInputs = $state<Record<number, boolean>>({});
 
   const ratingSession = untrack(() => getSharedRatingSession(sessionKey));
   let historyRatingOverrides = $state<Record<number, number | null>>(
@@ -238,6 +235,7 @@
   $effect(() => {
     ratingSession.setHandlers({
       getProfileHeaders: () => profileHeaders,
+      getCacheKey: () => activeCacheKey,
       announceSuccess: announceActionSuccess,
       announceError: announceActionError,
       onItemRated: onHistoryItemRated,
@@ -247,6 +245,7 @@
   $effect(() => {
     dateSession.setHandlers({
       getProfileHeaders: () => profileHeaders,
+      getCacheKey: () => activeCacheKey,
       getBrowserTimeZone: () => browserTimeZone || resolveBrowserTimeZone(),
       refreshLocalToday: () => onRefreshToday?.() ?? formatLocalIsoDate(),
       announceSuccess: announceActionSuccess,
@@ -270,7 +269,6 @@
     readingHistory = readingHistory.map((entry) =>
       entry.id === id ? { ...entry, rating } : entry,
     );
-    markCachedReadingHistoryRating(activeCacheKey, id, rating);
   });
   const unsubscribeScoreRefresh = ratingSession.subscribeScoreRefresh(() => {
     invalidateReadingHistoryScores();
@@ -283,32 +281,18 @@
     },
   );
   const unsubscribeDateItem = dateSession.subscribeItemDate((id, patch) => {
-    readingHistory = readingHistory.map((entry) =>
-      entry.id === id
-        ? {
-            ...entry,
-            read_at: patch.read_at,
-            ...(patch.source !== undefined ? { source: patch.source } : {}),
-          }
-        : entry,
-    );
-    markCachedReadingHistoryDate(activeCacheKey, id, patch);
+    readingHistory = applyReadingHistoryDatePatch(readingHistory, id, patch);
   });
   const unsubscribeDateCommitted = dateSession.subscribeCommitted(
     ({ id, read_at: committedReadAt }) => {
       const nextDrafts = { ...readDateDrafts };
       delete nextDrafts[id];
       readDateDrafts = nextDrafts;
-      if (readDateBadInputs[id]) {
-        const nextBad = { ...readDateBadInputs };
-        delete nextBad[id];
-        readDateBadInputs = nextBad;
-      }
       if (committedReadAt === null && typeof document !== "undefined") {
         const inputEl = document.getElementById(
           `read-date-${id}`,
         ) as HTMLInputElement | null;
-        if (inputEl && (inputEl.value !== "" || inputEl.validity?.badInput)) {
+        if (inputEl && inputEl.value !== "") {
           inputEl.value = "";
         }
       }
@@ -320,22 +304,6 @@
 
   function readingSourceLabel(source: string) {
     return formatReadingSourceLabel(source);
-  }
-
-  function handleReadDateInput(itemId: number, input: HTMLInputElement) {
-    const isBadInput = Boolean(input.validity?.badInput);
-    if (Boolean(readDateBadInputs[itemId]) !== isBadInput) {
-      const nextBad = { ...readDateBadInputs };
-      if (isBadInput) nextBad[itemId] = true;
-      else delete nextBad[itemId];
-      readDateBadInputs = nextBad;
-    }
-    if (!isBadInput) {
-      readDateDrafts = {
-        ...readDateDrafts,
-        [itemId]: input.value,
-      };
-    }
   }
   function toggleReadingDetails(id: number) {
     expandedReadingDetails = expandedReadingDetails.includes(id)
@@ -542,21 +510,6 @@
     triggerElement: unknown = null,
   ) {
     if (pendingReadDateIds.has(item.id)) return;
-    if (explicitReadAt === undefined) {
-      const liveInput =
-        typeof document !== "undefined"
-          ? (document.getElementById(
-              `read-date-${item.id}`,
-            ) as HTMLInputElement | null)
-          : null;
-      if (readDateBadInputs[item.id] || liveInput?.validity?.badInput) {
-        if (!readDateBadInputs[item.id]) {
-          readDateBadInputs = { ...readDateBadInputs, [item.id]: true };
-        }
-        announceActionError(READ_DATE_INPUT_VALIDATION_MESSAGE);
-        return;
-      }
-    }
     const savedInput = toReadAtInputValue(item.read_at);
     const hasDraft = Object.prototype.hasOwnProperty.call(
       readDateDrafts,
@@ -574,12 +527,12 @@
     const parsedReadAt =
       rawDraft === null || rawDraft === ""
         ? ({ ok: true, value: null } as const)
-        : parseOptionalReadAtInput(rawDraft, timeZone);
+        : parseReadAtUpdatePayload(rawDraft, timeZone);
     if (!parsedReadAt.ok) {
       announceActionError(parsedReadAt.message);
       return;
     }
-    const nextReadAt = parsedReadAt.value ?? null;
+    const nextReadAt = parsedReadAt.value;
     const doc = typeof document !== "undefined" ? document : null;
     const focusTargetKind = captureReadHistoryDateFocus(doc, item.id);
     const updatePromise = dateSession.controller.update(
@@ -624,7 +577,6 @@
       activeScoreBundle = getOrCreateScoreBundle(entry);
       readingHistory = entry.items;
       readDateDrafts = {};
-      readDateBadInputs = {};
       readingHistoryState = entry.state === "loading" ? "idle" : entry.state;
       readingHistoryError = entry.error;
       detachScoreHost = activeScoreBundle.attach(mountedScoreHost);
@@ -779,16 +731,10 @@
                 onfocus={() => onRefreshToday?.()}
                 oninput={(event) =>
                   !pendingReadDateIds.has(item.id) &&
-                  handleReadDateInput(
-                    item.id,
-                    event.currentTarget as HTMLInputElement,
-                  )}
-                onchange={(event) =>
-                  !pendingReadDateIds.has(item.id) &&
-                  handleReadDateInput(
-                    item.id,
-                    event.currentTarget as HTMLInputElement,
-                  )}
+                  (readDateDrafts = {
+                    ...readDateDrafts,
+                    [item.id]: (event.currentTarget as HTMLInputElement).value,
+                  })}
               />
               <button
                 type="button"
@@ -798,7 +744,6 @@
                 disabled={isReadDateSaveDisabled({
                   savedReadAt: item.read_at,
                   draftValue: readDateDrafts[item.id],
-                  badInput: Boolean(readDateBadInputs[item.id]),
                   pending: false,
                 }) && !pendingReadDateIds.has(item.id)}
                 aria-disabled={pendingReadDateIds.has(item.id)}

@@ -697,15 +697,21 @@ def _latest_preceding_impression(con, candidate_id: int, read_time: datetime, da
     )
 
 
-def _read_label(read: dict[str, Any]):
-    rating = read.get("rating")
-    if rating is None:
-        return 0.75, "completed_unrated", 0.4
+def _normalized_read_rating(raw_rating: Any) -> float | None:
+    if raw_rating is None or isinstance(raw_rating, bool):
+        return None
     try:
-        rating = float(rating)
+        rating = float(raw_rating)
     except (TypeError, ValueError):
-        return 0.75, "completed_unrated", 0.4
+        return None
     if not math.isfinite(rating) or rating <= 0 or rating > 5:
+        return None
+    return rating
+
+
+def _read_label(read: dict[str, Any]):
+    rating = _normalized_read_rating(read.get("rating"))
+    if rating is None:
         return 0.75, "completed_unrated", 0.4
     if rating >= 4:
         return 1.0, "rating_positive", 1.0
@@ -839,16 +845,13 @@ def _attribute_read_outcomes_in_connection(con) -> dict[str, int]:
             "read_source": str(read.get("source") or "unknown")[:32],
             "time_precision": "day" if day_precision else "timestamp",
         }
-        read_value = float(read["rating"]) if read.get("rating") is not None else None
+        read_value = _normalized_read_rating(read.get("rating"))
         occurred_at = read.get("read_at") or read.get("created_at") or utc_now()
 
         # Candidate foreign keys cascade on delete, so any surviving read event
         # points to a live catalog candidate that this read no longer matches.
         if not matched_by_id:
             for existing_event in existing_events:
-                event_meta = dict(metadata)
-                if _event_marked_historical(existing_event.get("metadata")):
-                    event_meta["historical"] = True
                 record_event_in_connection(
                     con,
                     event_key=str(existing_event["event_key"]),
@@ -857,7 +860,7 @@ def _attribute_read_outcomes_in_connection(con) -> dict[str, int]:
                     run_id=None,
                     value=read_value,
                     source="read_import",
-                    metadata=event_meta,
+                    metadata=metadata,
                     occurred_at=occurred_at,
                     clear_read_outcome=True,
                 )
@@ -1019,8 +1022,7 @@ def sync_read_rating_in_connection(con, read: dict[str, Any]) -> dict[str, int]:
     """Synchronize read telemetry and attributed outcomes after an inline rating edit."""
 
     read_id = int(read["id"])
-    rating_raw = read.get("rating")
-    rating_value = _validate_value(float(rating_raw) if rating_raw is not None else None)
+    rating_value = _validate_value(_normalized_read_rating(read.get("rating")))
     label, label_kind, confidence = _read_label(read)
 
     existing_events = [
@@ -1306,18 +1308,21 @@ def reconcile_read_outcomes_in_connection(
     if read_time is None and source_name not in HISTORICAL_READ_SOURCES:
         read_time, day_precision = _read_time(read_row.get("created_at"))
 
+    existing_outcomes = con.execute(
+        f"SELECT id,impression_id,event_id FROM recommendation_outcomes "
+        f"WHERE read_id=? AND label_kind IN ({label_placeholders})",
+        (read_id, *READ_OUTCOME_LABEL_KINDS),
+    ).fetchall()
     was_historical_triage = bool(existing_meta.get("historical") is True)
-    skip_attribution = force_historical or was_historical_triage
+    skip_attribution = force_historical or (
+        was_historical_triage and not read_at_updated and not existing_outcomes
+    )
 
     impression = None
     if read_time is not None and not skip_attribution:
         impression = _latest_preceding_impression(con, candidate_id, read_time, day_precision)
 
-    rating_value = (
-        _validate_value(float(read_row["rating"]))
-        if read_row.get("rating") is not None
-        else None
-    )
+    rating_value = _validate_value(_normalized_read_rating(read_row.get("rating")))
     label, label_kind, confidence = _read_label(read_row)
     metadata: dict[str, Any] = {
         "read_source": str(read_row.get("source") or "unknown")[:32],

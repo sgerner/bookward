@@ -477,16 +477,30 @@ export function deriveRecentReads<
   limit = 12,
 ): T[] {
   const hasDateOverrides = Object.keys(dateOverrides).length > 0;
-  if (!hasDateOverrides) {
+  if (!hasDateOverrides && loadedHistory.length === 0) {
     return serverHistory.slice(0, limit).map((item) => {
       const rating = effectiveBookRating(item.id, item.rating, ratingOverrides);
       return rating === item.rating ? item : { ...item, rating };
     });
   }
 
+  const loadedById = new Map(loadedHistory.map((entry) => [entry.id, entry]));
   const mergedById = new Map<number, T>();
   for (const item of serverHistory) {
-    mergedById.set(item.id, item);
+    const loaded = loadedById.get(item.id);
+    if (!loaded) {
+      mergedById.set(item.id, item);
+      continue;
+    }
+    mergedById.set(item.id, {
+      ...item,
+      rating: loaded.rating,
+      read_at: loaded.read_at,
+      ...("source" in item || loaded.source !== undefined
+        ? { source: loaded.source }
+        : {}),
+      created_at: loaded.created_at || item.created_at,
+    } as T);
   }
   for (const entry of loadedHistory) {
     if (!mergedById.has(entry.id)) {

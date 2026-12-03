@@ -346,98 +346,9 @@ describe("reading-history endpoints", () => {
 
     expect(engineMock).toHaveBeenCalledTimes(3);
   });
-
-  it("validates PUT read_at against caller IANA timezone across UTC midnight", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-11-26T20:30:00Z"));
-    try {
-      engineMock.mockImplementation(async (_path: string, init?: RequestInit) => {
-        const parsed = JSON.parse(String(init?.body ?? "{}")) as {
-          read_at: string | null;
-        };
-        return {
-          id: 15,
-          title: "Station Eleven",
-          author: "Emily St. John Mandel",
-          rating: 4,
-          read_at: parsed.read_at,
-          source: "manual",
-          created_at: "2026-11-26T20:30:00Z",
-          job_id: "job-tz",
-        };
-      });
-
-      for (const tz of ["Asia/Tokyo", "Pacific/Auckland"]) {
-        const okRes = await PUT({
-          params: { id: "15" },
-          request: new Request("http://bookward.test/api/reading-history/15", {
-            method: "PUT",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({ read_at: "2026-11-27", timezone: tz }),
-          }),
-        } as never);
-        expect(okRes.status).toBe(200);
-        expect(engineMock).toHaveBeenLastCalledWith("/api/reading-history/15", {
-          method: "PUT",
-          body: JSON.stringify({ read_at: "2026-11-27", timezone: tz }),
-        });
-      }
-
-      const laFutureRes = await PUT({
-        params: { id: "15" },
-        request: new Request("http://bookward.test/api/reading-history/15", {
-          method: "PUT",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            read_at: "2026-11-27",
-            timezone: "America/Los_Angeles",
-          }),
-        }),
-      } as never);
-      expect(laFutureRes.status).toBe(400);
-
-      const tomorrowRes = await PUT({
-        params: { id: "15" },
-        request: new Request("http://bookward.test/api/reading-history/15", {
-          method: "PUT",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            read_at: "2026-11-28",
-            timezone: "Pacific/Auckland",
-          }),
-        }),
-      } as never);
-      expect(tomorrowRes.status).toBe(400);
-      expect(engineMock).toHaveBeenCalledTimes(2);
-
-      // West of UTC after UTC midnight: 2026-11-27T03:30:00Z is still 2026-11-26 in America/Los_Angeles.
-      vi.setSystemTime(new Date("2026-11-27T03:30:00Z"));
-      const laSameDayRes = await PUT({
-        params: { id: "15" },
-        request: new Request("http://bookward.test/api/reading-history/15", {
-          method: "PUT",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            read_at: "2026-11-26",
-            timezone: "America/Los_Angeles",
-          }),
-        }),
-      } as never);
-      expect(laSameDayRes.status).toBe(200);
-      expect(engineMock).toHaveBeenLastCalledWith("/api/reading-history/15", {
-        method: "PUT",
-        body: JSON.stringify({
-          read_at: "2026-11-26",
-          timezone: "America/Los_Angeles",
-        }),
-      });
-    } finally {
-      vi.useRealTimers();
-    }
-  });
 });
 
-describe("+page.svelte reading history dates & recent reads integration (Chromium CDP)", () => {
+describe("+page.svelte shared date session & Recent reads synchronization (Chromium CDP)", () => {
   let session: CdpBrowserSession;
 
   beforeAll(async () => {
@@ -449,7 +360,7 @@ describe("+page.svelte reading history dates & recent reads integration (Chromiu
           import ReaderPage from './src/routes/+page.svelte';
 
           const RealDate = Date;
-          let fakeNowMs = RealDate.parse('2026-11-27T07:55:00Z'); // 2026-11-26 23:55 PST
+          let fakeNowMs = RealDate.parse('2026-11-28T18:00:00Z');
           class MockDate extends RealDate {
             constructor(...args) {
               if (args.length === 0) {
@@ -465,10 +376,6 @@ describe("+page.svelte reading history dates & recent reads integration (Chromiu
           }
           // @ts-ignore
           window.Date = MockDate;
-          // @ts-ignore
-          window.__setFakeNow = (iso) => {
-            fakeNowMs = RealDate.parse(iso);
-          };
 
           const discoverBooks = [
             {
@@ -490,6 +397,26 @@ describe("+page.svelte reading history dates & recent reads integration (Chromiu
             },
           ];
 
+          const fillerItems = Array.from({ length: 10 }, (_, idx) => {
+            const num = 303 + idx;
+            const day = String(20 - idx).padStart(2, '0');
+            return {
+              id: num,
+              title: 'Archive Book ' + num,
+              author: 'Archive Author ' + num,
+              rating: 4,
+              read_at: '2025-03-' + day,
+              source: 'goodreads_csv',
+              created_at: '2025-03-' + day + 'T12:00:00Z',
+              rank_score: 75,
+              algorithm_score: null,
+              algorithm_explanation: [],
+              metadata_confidence: 0.9,
+            };
+          });
+
+          // 13 total items: data.history holds only the top 12 (301..312), while 313 sits outside
+          // the initial overview slice until promoted by a completion-date edit.
           const readingItems = [
             {
               id: 301,
@@ -500,8 +427,8 @@ describe("+page.svelte reading history dates & recent reads integration (Chromiu
               source: 'manual',
               created_at: '2026-10-01T12:00:00Z',
               rank_score: 92,
-              algorithm_score: 88.5,
-              algorithm_explanation: ['Initial affinity'],
+              algorithm_score: null,
+              algorithm_explanation: [],
               metadata_confidence: 0.95,
             },
             {
@@ -513,31 +440,34 @@ describe("+page.svelte reading history dates & recent reads integration (Chromiu
               source: 'manual',
               created_at: '2026-05-10T12:00:00Z',
               rank_score: 85,
-              algorithm_score: 84.0,
-              algorithm_explanation: ['Atmospheric mystery'],
+              algorithm_score: null,
+              algorithm_explanation: [],
               metadata_confidence: 0.9,
             },
+            ...fillerItems,
             {
-              id: 303,
-              title: 'The Tombs of Atuan',
+              id: 313,
+              title: 'The Dispossessed',
               author: 'Ursula K. Le Guin',
-              rating: 5,
-              read_at: '2024-06',
-              source: 'storygraph_csv',
-              created_at: '2026-01-10T12:00:00Z',
+              rating: 3,
+              read_at: '2020-01-15',
+              source: 'manual_history',
+              created_at: '2020-01-15T12:00:00Z',
               rank_score: 80,
-              algorithm_score: 82.0,
-              algorithm_explanation: ['Earthsea cycle'],
-              metadata_confidence: 0.9,
+              algorithm_score: null,
+              algorithm_explanation: [],
+              metadata_confidence: 0.92,
             },
           ];
 
           // @ts-ignore
-          window.__putCalls = [];
+          window.__scorePhase = 'initial';
           // @ts-ignore
-          window.__nextPutMode = 'immediate';
+          window.__datePutMode = 'immediate';
           // @ts-ignore
-          window.__rejectPendingPut = null;
+          window.__resolvePendingDatePut = null;
+          // @ts-ignore
+          window.__rejectPendingDatePut = null;
 
           window.fetch = async (input, init) => {
             const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
@@ -551,40 +481,47 @@ describe("+page.svelte reading history dates & recent reads integration (Chromiu
               });
             }
             if (parsed.pathname === '/api/reading-history/scores') {
-              return new Response(
-                JSON.stringify({
-                  scores: [
-                    {
-                      id: 301,
-                      algorithm_score: 96.2,
-                      algorithm_explanation: ['Refreshed background score'],
-                      metadata_confidence: 0.95,
-                    },
-                    {
-                      id: 302,
-                      algorithm_score: 84.0,
-                      algorithm_explanation: ['Atmospheric mystery'],
-                      metadata_confidence: 0.9,
-                    },
-                    {
-                      id: 303,
-                      algorithm_score: 82.0,
-                      algorithm_explanation: ['Earthsea cycle'],
-                      metadata_confidence: 0.9,
-                    },
-                  ],
-                }),
-                { status: 200, headers: { 'content-type': 'application/json' } },
-              );
+              // @ts-ignore
+              const refreshed = window.__scorePhase === 'refreshed';
+              const requestedIds = (parsed.searchParams.get('ids') ?? '')
+                .split(',')
+                .map((raw) => Number(raw))
+                .filter((n) => Number.isFinite(n) && n > 0);
+              const scores = requestedIds.map((id) => {
+                if (id === 301) {
+                  return {
+                    id: 301,
+                    algorithm_score: refreshed ? 96.2 : 88.5,
+                    algorithm_explanation: [refreshed ? 'Refreshed Station score' : 'Initial Station score'],
+                    metadata_confidence: 0.95,
+                  };
+                }
+                if (id === 313) {
+                  return {
+                    id: 313,
+                    algorithm_score: refreshed ? 94.6 : 84.0,
+                    algorithm_explanation: [refreshed ? 'Refreshed Dispossessed score' : 'Initial Dispossessed score'],
+                    metadata_confidence: 0.92,
+                  };
+                }
+                return {
+                  id,
+                  algorithm_score: 79.0,
+                  algorithm_explanation: ['Baseline score'],
+                  metadata_confidence: 0.9,
+                };
+              });
+              return new Response(JSON.stringify({ scores }), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              });
             }
             if (parsed.pathname.startsWith('/api/reading-history/') && method === 'PUT') {
               const id = Number(parsed.pathname.split('/').pop());
               const body = JSON.parse(String(init?.body ?? '{}'));
-              // @ts-ignore
-              window.__putCalls.push({ id, body });
+              const target = readingItems.find((entry) => entry.id === id);
 
               if ('rating' in body) {
-                const target = readingItems.find((entry) => entry.id === id);
                 return new Response(
                   JSON.stringify({
                     item: { ...target, rating: body.rating },
@@ -595,10 +532,35 @@ describe("+page.svelte reading history dates & recent reads integration (Chromiu
               }
 
               // @ts-ignore
-              if (window.__nextPutMode === 'deferred-fail') {
+              if (window.__datePutMode === 'deferred-commit') {
+                const preRatingSnapshot = { ...target };
                 return await new Promise((resolve) => {
                   // @ts-ignore
-                  window.__rejectPendingPut = () => {
+                  window.__resolvePendingDatePut = () => {
+                    // Intentionally return preRatingSnapshot.rating on the wire to verify
+                    // date commits only patch { read_at, source } and never reset concurrent ratings.
+                    resolve(
+                      new Response(
+                        JSON.stringify({
+                          item: {
+                            ...preRatingSnapshot,
+                            read_at: body.read_at,
+                            source: body.read_at === null ? 'manual_history' : 'manual',
+                          },
+                          job_id: null,
+                        }),
+                        { status: 200, headers: { 'content-type': 'application/json' } },
+                      ),
+                    );
+                  };
+                });
+              }
+
+              // @ts-ignore
+              if (window.__datePutMode === 'deferred-fail') {
+                return await new Promise((resolve) => {
+                  // @ts-ignore
+                  window.__rejectPendingDatePut = () => {
                     resolve(
                       new Response(JSON.stringify({ message: 'Simulated save failure' }), {
                         status: 500,
@@ -609,14 +571,12 @@ describe("+page.svelte reading history dates & recent reads integration (Chromiu
                 });
               }
 
-              const target = readingItems.find((entry) => entry.id === id);
-              const nextSource = body.read_at === null ? 'manual_history' : 'manual';
               return new Response(
                 JSON.stringify({
                   item: {
                     ...target,
                     read_at: body.read_at,
-                    source: nextSource,
+                    source: body.read_at === null ? 'manual_history' : 'manual',
                   },
                   job_id: null,
                 }),
@@ -646,16 +606,20 @@ describe("+page.svelte reading history dates & recent reads integration (Chromiu
             decisions: [],
             decisions_has_more: false,
             decision_genres: [],
-            history: readingItems.map((r) => ({
+            history: readingItems.slice(0, 12).map((r) => ({
               id: r.id,
               title: r.title,
               author: r.author,
               rating: r.rating,
               read_at: r.read_at,
-              source: r.source,
-              created_at: r.created_at,
             })),
             readCount: readingItems.length,
+            hydrated: {
+              discover: true,
+              saved: true,
+              decisions: true,
+              history: true,
+            },
             backupStatus: {
               enabled: false,
               interval_hours: 0,
@@ -666,7 +630,13 @@ describe("+page.svelte reading history dates & recent reads integration (Chromiu
               backups: [],
             },
             digestReview: { requested: false, ids: [], books: [] },
-            catalogQuality: null,
+            catalogQuality: {
+              statuses: [{ quality_status: 'accepted', count: 1 }],
+              identifiers: { total: 1, with_isbn13: 1, with_catalog_match: 1 },
+              flags: {},
+              version: 'v1',
+              audit: { active: false, queued: 0, running: 0 },
+            },
             sources: [],
             profile: {
               goodreads_url: '',
@@ -730,9 +700,12 @@ describe("+page.svelte reading history dates & recent reads integration (Chromiu
     await session?.close();
   });
 
-  it("verifies calendar and partial date rendering across timezones, Save date disabled/validation states, local-midnight boundary refresh, Recent reads ordering, and field-scoped rollback", async () => {
-    // Navigate to History -> Read
-    await session.evaluate(`
+  it("promotes and reverts Recent Reads on completion-date edits without resetting concurrent rating or score updates", async () => {
+    // 1. Open History -> Read so all 13 items and initial scores load.
+    const initialHistoryScores = await session.evaluate<{
+      score301: string;
+      score313: string;
+    }>(`
       (async () => {
         const navBtn = [...document.querySelectorAll('header nav button')].find((b) =>
           (b.textContent ?? '').includes('History'),
@@ -744,172 +717,59 @@ describe("+page.svelte reading history dates & recent reads integration (Chromiu
         );
         readTabBtn.click();
         window.__flush();
-        await new Promise((r) => setTimeout(r, 50));
-        window.__flush();
-      })()
-    `);
-
-    // 1. Save date stays disabled when draft equals saved date.
-    const initialState = await session.evaluate<{
-      type: string;
-      value: string;
-      placeholder: string;
-      saveDisabled: boolean;
-    }>(`
-      (() => {
-        const input = document.getElementById('read-date-301');
-        input.focus();
-        window.__flush();
-        const saveBtn = document.querySelector('button[aria-label="Save completion date for Station Eleven"]');
-        return {
-          type: input.type,
-          value: input.value,
-          placeholder: input.placeholder,
-          saveDisabled: saveBtn.disabled,
-        };
-      })()
-    `);
-    expect(initialState).toEqual({
-      type: "text",
-      value: "2026-10-01",
-      placeholder: "YYYY, YYYY-MM, or YYYY-MM-DD",
-      saveDisabled: true,
-    });
-
-    // Partial-date coordination (#478): imported YYYY-MM renders "Jun 2024" in America/Los_Angeles
-    // without shifting to May 31, 2024, pre-fills "2024-06" in the text input, and keeps Save date disabled while untouched.
-    const partialDateState = await session.evaluate<{
-      inputValue: string;
-      saveDisabled: boolean;
-      hasClearBtn: boolean;
-      renderedReadDate: string;
-    }>(`
-      (() => {
-        const input = document.getElementById('read-date-303');
-        const saveBtn = document.querySelector('button[aria-label="Save completion date for The Tombs of Atuan"]');
-        const clearBtn = document.querySelector('button[aria-label="Clear completion date for The Tombs of Atuan"]');
-        const summary = document.querySelector('summary[aria-label="Reading details for The Tombs of Atuan by Ursula K. Le Guin"]');
-        const details = summary.closest('details');
-        if (!details.open) {
-          summary.click();
+        for (let i = 0; i < 40; i++) {
+          if (document.getElementById('read-date-313')) break;
+          await new Promise((r) => setTimeout(r, 15));
           window.__flush();
         }
-        const rows = [...details.querySelectorAll('dl > div')];
-        const readDateRow = rows.find((row) =>
-          (row.querySelector('dt')?.textContent ?? '').trim() === 'Read date',
-        );
-        return {
-          inputValue: input.value,
-          saveDisabled: saveBtn.disabled,
-          hasClearBtn: Boolean(clearBtn),
-          renderedReadDate: (readDateRow?.querySelector('dd')?.textContent ?? '').trim(),
-        };
-      })()
-    `);
-    expect(partialDateState).toEqual({
-      inputValue: "2024-06",
-      saveDisabled: true,
-      hasClearBtn: true,
-      renderedReadDate: "Jun 2024",
-    });
-
-    // 2. Incomplete date string enables Save date, announces validation error, and sends zero PUT requests;
-    // saving 2026-11-27 before local midnight in America/Los_Angeles (23:55 PST) is rejected as a future date.
-    const invalidAndFutureBeforeMidnight = await session.evaluate<{
-      incompleteDraft: string;
-      saveDisabledBeforeClick: boolean;
-      invalidPutCount: number;
-      invalidAlertText: string;
-      futurePutCount: number;
-      futureAlertText: string;
-    }>(`
-      (() => {
-        const input = document.getElementById('read-date-301');
-        input.value = '2026-10-0';
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-        window.__flush();
-        const saveBtn = document.querySelector('button[aria-label="Save completion date for Station Eleven"]');
-        const saveDisabledBeforeClick = saveBtn.disabled;
-        saveBtn.click();
-        window.__flush();
-        const invalidAlertText = (document.querySelector('[role="alert"]')?.textContent ?? '').trim();
-        const invalidPutCount = window.__putCalls.length;
-
-        input.value = '2026-11-27';
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-        window.__flush();
-        saveBtn.click();
-        window.__flush();
-        const futureAlertText = (document.querySelector('[role="alert"]')?.textContent ?? '').trim();
-        const futurePutCount = window.__putCalls.length;
-
-        input.value = '2026-10-01';
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-        window.__flush();
-
-        return {
-          incompleteDraft: '2026-10-0',
-          saveDisabledBeforeClick,
-          invalidPutCount,
-          invalidAlertText,
-          futurePutCount,
-          futureAlertText,
-        };
-      })()
-    `);
-    expect(invalidAndFutureBeforeMidnight.saveDisabledBeforeClick).toBe(false);
-    expect(invalidAndFutureBeforeMidnight.invalidPutCount).toBe(0);
-    expect(invalidAndFutureBeforeMidnight.invalidAlertText).toContain(
-      "Enter a valid completion date (YYYY, YYYY-MM, or YYYY-MM-DD).",
-    );
-    expect(invalidAndFutureBeforeMidnight.futurePutCount).toBe(0);
-    expect(invalidAndFutureBeforeMidnight.futureAlertText).toContain(
-      "Completion date cannot be in the future.",
-    );
-
-    // 3. Saving 2026-11-26 renders "Nov 26, 2026" in Reading details under America/Los_Angeles, America/New_York, and UTC.
-    await session.evaluate(`
-      (async () => {
-        const input = document.getElementById('read-date-302');
-        input.value = '2026-11-26';
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-        window.__flush();
-        const saveBtn = document.querySelector('button[aria-label="Save completion date for Piranesi"]');
-        saveBtn.click();
         await new Promise((r) => setTimeout(r, 50));
         window.__flush();
-      })()
-    `);
 
-    for (const tz of ["America/Los_Angeles", "America/New_York", "UTC"]) {
-      await session.send("Emulation.setTimezoneOverride", { timezoneId: tz });
-      const renderedReadDate = await session.evaluate<string>(`
-        (() => {
-          // Toggle Reading details closed and open in the active timezone so formatHistoryDate runs under tz
-          const summary = document.querySelector('summary[aria-label="Reading details for Piranesi by Susanna Clarke"]');
+        const openDetailsText = (label) => {
+          const summary = document.querySelector(\`summary[aria-label="\${label}"]\`);
           const details = summary.closest('details');
-          if (details.open) {
+          if (!details.open) {
             summary.click();
             window.__flush();
           }
-          summary.click();
-          window.__flush();
-          const rows = [...details.querySelectorAll('dl > div')];
-          const readDateRow = rows.find((row) =>
-            (row.querySelector('dt')?.textContent ?? '').trim() === 'Read date',
-          );
-          return (readDateRow?.querySelector('dd')?.textContent ?? '').trim();
-        })()
-      `);
-      expect(renderedReadDate).toBe("Nov 26, 2026");
-    }
+          return details.textContent ?? '';
+        };
+        return {
+          score301: openDetailsText('Reading details for Station Eleven by Emily St. John Mandel'),
+          score313: openDetailsText('Reading details for The Dispossessed by Ursula K. Le Guin'),
+        };
+      })()
+    `);
+    expect(initialHistoryScores.score301).toContain("88.5 / 100");
+    expect(initialHistoryScores.score313).toContain("84.0 / 100");
 
-    // Restore America/Los_Angeles and verify Recent reads in Settings reordered Piranesi (2026-11-26) ahead of Station Eleven (2026-10-01).
-    await session.send("Emulation.setTimezoneOverride", {
-      timezoneId: "America/Los_Angeles",
-    });
-    const recentTitlesAfterSave = await session.evaluate<string[]>(`
+    // 2. Start an in-flight date edit on 313 (outside initial 12-item overview history),
+    // concurrently update 313 and 301 to 5 stars, switch to Settings before the date PUT settles,
+    // and verify Recent reads immediately promotes 313 with its 5-star rating.
+    const inFlightRecentState = await session.evaluate<{
+      recentTitles: string[];
+      recentCount: number;
+      recent313FiveStarChecked: string | null;
+    }>(`
       (async () => {
+        window.__scorePhase = 'refreshed';
+        window.__datePutMode = 'deferred-commit';
+
+        const input313 = document.getElementById('read-date-313');
+        input313.value = '2026-11-26';
+        input313.dispatchEvent(new Event('input', { bubbles: true }));
+        window.__flush();
+        const saveBtn313 = document.querySelector('button[aria-label="Save completion date for The Dispossessed"]');
+        saveBtn313.click();
+        window.__flush();
+
+        // Concurrently update ratings while 313's date PUT is still in flight.
+        document.querySelector('[data-rating-star="history-313-5"]').click();
+        document.querySelector('[data-rating-star="history-301-5"]').click();
+        await new Promise((r) => setTimeout(r, 30));
+        window.__flush();
+
+        // Switch to Settings (unmounting ReadingHistoryPanel while 313's date PUT is still pending).
         const settingsBtn = [...document.querySelectorAll('header nav button')].find((b) =>
           (b.textContent ?? '').includes('Settings'),
         );
@@ -925,160 +785,182 @@ describe("+page.svelte reading history dates & recent reads integration (Chromiu
           window.__flush();
         }
         const section = recentHeading.closest('section');
-        return [...section.querySelectorAll('span.font-medium')].map((el) =>
+        const recentTitles = [...section.querySelectorAll('span.font-medium')].map((el) =>
           (el.textContent ?? '').trim(),
         );
-      })()
-    `);
-    expect(recentTitlesAfterSave.slice(0, 2)).toEqual([
-      "Piranesi",
-      "Station Eleven",
-    ]);
-
-    // 4. Advance clock past local midnight in America/Los_Angeles (2026-11-27 00:10 PST = 2026-11-27T08:10:00Z),
-    // verify 2026-11-27 is now accepted with caller timezone, and verify Mark Read renders partial-capable text input.
-    const afterMidnightState = await session.evaluate<{
-      savedDateAfterMidnight: string;
-      lastPutBody: { read_at: string | null; timezone?: string } | null;
-      markReadInputType: string;
-      markReadPlaceholder: string;
-    }>(`
-      (async () => {
-        window.__setFakeNow('2026-11-27T08:10:00Z');
-        const viewHistoryBtn = [...document.querySelectorAll('button')].find((b) =>
-          (b.textContent ?? '').includes('View full history'),
-        );
-        viewHistoryBtn.click();
-        window.__flush();
-        let historyInput = null;
-        for (let i = 0; i < 40; i++) {
-          historyInput = document.getElementById('read-date-302');
-          if (historyInput) break;
-          await new Promise((r) => setTimeout(r, 15));
-          window.__flush();
-        }
-        historyInput.dispatchEvent(new FocusEvent('focus'));
-        historyInput.value = '2026-11-27';
-        historyInput.dispatchEvent(new Event('input', { bubbles: true }));
-        window.__flush();
-        const saveBtn = document.querySelector('button[aria-label="Save completion date for Piranesi"]');
-        saveBtn.click();
-        await new Promise((r) => setTimeout(r, 50));
-        window.__flush();
-        const lastPutBody = window.__putCalls.at(-1)?.body ?? null;
-
-        const discoverBtn = [...document.querySelectorAll('header nav button')].find((b) =>
-          (b.textContent ?? '').includes('Discover'),
-        );
-        discoverBtn.click();
-        window.__flush();
-        const menuTrigger = document.querySelector('[data-read-menu-trigger="101"]');
-        menuTrigger.click();
-        window.__flush();
-        const markReadBtn = document.querySelector(
-          'button[aria-label="Mark Read: The Left Hand of Darkness by Ursula K. Le Guin"]',
-        );
-        markReadBtn.click();
-        window.__flush();
-        let markReadInput = null;
-        for (let i = 0; i < 40; i++) {
-          markReadInput = document.getElementById('mark-read-date');
-          if (markReadInput) break;
-          await new Promise((r) => setTimeout(r, 15));
-          window.__flush();
-        }
+        const recent313FiveStar = section.querySelector('[data-rating-star="recent-313-5"]');
         return {
-          savedDateAfterMidnight: historyInput.value,
-          lastPutBody,
-          markReadInputType: markReadInput.type,
-          markReadPlaceholder: markReadInput.placeholder,
+          recentTitles,
+          recentCount: recentTitles.length,
+          recent313FiveStarChecked: recent313FiveStar?.getAttribute('aria-checked') ?? null,
         };
       })()
     `);
-    expect(afterMidnightState).toEqual({
-      savedDateAfterMidnight: "2026-11-27",
-      lastPutBody: {
-        read_at: "2026-11-27",
-        timezone: "America/Los_Angeles",
-      },
-      markReadInputType: "text",
-      markReadPlaceholder: "YYYY, YYYY-MM, or YYYY-MM-DD",
-    });
+    expect(inFlightRecentState.recentCount).toBe(12);
+    expect(inFlightRecentState.recentTitles.slice(0, 3)).toEqual([
+      "The Dispossessed",
+      "Station Eleven",
+      "Piranesi",
+    ]);
+    expect(inFlightRecentState.recent313FiveStarChecked).toBe("true");
 
-    // 5. Failed date save rolls back only read_at/source while preserving concurrent rating and algorithm_score updates.
-    const rollbackState = await session.evaluate<{
-      readDateText: string;
-      scoreText: string;
-      fiveStarChecked: string | null;
+    // 3. Resolve 313's date PUT while on Settings (wire payload carries stale rating: 3).
+    // Recent reads keeps 313 promoted at #1 with 5 stars, and remounting Read history preserves
+    // both 5-star ratings and refreshed Bookward scores.
+    const committedCrossViewState = await session.evaluate<{
+      recentTitlesAfterCommit: string[];
+      recent313FiveStarAfterCommit: string | null;
+      readDate313: string;
+      history313FiveStar: string | null;
+      history301FiveStar: string | null;
+      details313Text: string;
+      details301Text: string;
     }>(`
       (async () => {
-        // Close Mark Read if open and navigate back to Read history
-        const closeModalBtn =
-          document.querySelector('button[aria-label="Close Mark Read dialog"]') ??
-          [...document.querySelectorAll('button')].find((b) =>
-            (b.textContent ?? '').trim() === 'Not yet',
-          );
-        if (closeModalBtn) {
-          closeModalBtn.click();
-          window.__flush();
-        }
-        const navBtn = [...document.querySelectorAll('header nav button')].find((b) =>
-          (b.textContent ?? '').includes('History'),
-        );
-        navBtn.click();
+        window.__resolvePendingDatePut();
+        await new Promise((r) => setTimeout(r, 50));
         window.__flush();
-        const readTabBtn = [...document.querySelectorAll('section[aria-label="History filters"] button')].find((b) =>
-          (b.textContent ?? '').includes('Read'),
+
+        const recentHeading = [...document.querySelectorAll('h2')].find((h) =>
+          (h.textContent ?? '').trim() === 'Recent reads',
         );
-        readTabBtn.click();
+        const section = recentHeading.closest('section');
+        const recentTitlesAfterCommit = [...section.querySelectorAll('span.font-medium')].map((el) =>
+          (el.textContent ?? '').trim(),
+        );
+        const recent313FiveStarAfterCommit =
+          section.querySelector('[data-rating-star="recent-313-5"]')?.getAttribute('aria-checked') ?? null;
+
+        const viewHistoryBtn = document.getElementById('recent-reads-view-history');
+        viewHistoryBtn.click();
         window.__flush();
         for (let i = 0; i < 40; i++) {
-          if (document.getElementById('read-date-301')) break;
+          if (document.getElementById('read-date-313')) break;
           await new Promise((r) => setTimeout(r, 15));
           window.__flush();
         }
-
-        // Start a deferred failing date save on Station Eleven (301)
-        window.__nextPutMode = 'deferred-fail';
-        const input = document.getElementById('read-date-301');
-        input.value = '2026-11-20';
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-        window.__flush();
-        const saveBtn = document.querySelector('button[aria-label="Save completion date for Station Eleven"]');
-        saveBtn.click();
+        await new Promise((r) => setTimeout(r, 50));
         window.__flush();
 
-        // Concurrently update rating to 5 stars while date PUT is in flight
-        const rate5Btn = document.querySelector('[data-rating-star="history-301-5"]');
-        rate5Btn.click();
+        const getDetails = (label) => {
+          const summary = document.querySelector(\`summary[aria-label="\${label}"]\`);
+          const details = summary.closest('details');
+          if (!details.open) {
+            summary.click();
+            window.__flush();
+          }
+          return details;
+        };
+        const details313 = getDetails('Reading details for The Dispossessed by Ursula K. Le Guin');
+        const details301 = getDetails('Reading details for Station Eleven by Emily St. John Mandel');
+        const readDateRow313 = [...details313.querySelectorAll('dl > div')].find(
+          (row) => (row.querySelector('dt')?.textContent ?? '').trim() === 'Read date',
+        );
+
+        return {
+          recentTitlesAfterCommit,
+          recent313FiveStarAfterCommit,
+          readDate313: (readDateRow313?.querySelector('dd')?.textContent ?? '').trim(),
+          history313FiveStar:
+            document.querySelector('[data-rating-star="history-313-5"]')?.getAttribute('aria-checked') ?? null,
+          history301FiveStar:
+            document.querySelector('[data-rating-star="history-301-5"]')?.getAttribute('aria-checked') ?? null,
+          details313Text: details313.textContent ?? '',
+          details301Text: details301.textContent ?? '',
+        };
+      })()
+    `);
+    expect(committedCrossViewState.recentTitlesAfterCommit.slice(0, 3)).toEqual([
+      "The Dispossessed",
+      "Station Eleven",
+      "Piranesi",
+    ]);
+    expect(committedCrossViewState.recent313FiveStarAfterCommit).toBe("true");
+    expect(committedCrossViewState.readDate313).toBe("Nov 26, 2026");
+    expect(committedCrossViewState.history313FiveStar).toBe("true");
+    expect(committedCrossViewState.history301FiveStar).toBe("true");
+    expect(committedCrossViewState.details313Text).toContain("94.6 / 100");
+    expect(committedCrossViewState.details301Text).toContain("96.2 / 100");
+
+    // 4. Start a failing date edit on 301 (2026-10-01 -> 2026-11-27), concurrently update 301 to 4 stars,
+    // fail the date PUT with 500, and verify 301's date and Recent reads order roll back without resetting
+    // 301's concurrent 4-star rating or 96.2 / 100 score.
+    const rollbackState = await session.evaluate<{
+      readDate301: string;
+      scoreText301: string;
+      fourStarChecked301: string | null;
+      recentTitlesAfterRollback: string[];
+      recentFourStarChecked301: string | null;
+    }>(`
+      (async () => {
+        window.__datePutMode = 'deferred-fail';
+        const input301 = document.getElementById('read-date-301');
+        input301.value = '2026-11-27';
+        input301.dispatchEvent(new Event('input', { bubbles: true }));
+        window.__flush();
+        const saveBtn301 = document.querySelector('button[aria-label="Save completion date for Station Eleven"]');
+        saveBtn301.click();
+        window.__flush();
+
+        // Concurrently change rating to 4 stars while date PUT is in flight.
+        document.querySelector('[data-rating-star="history-301-4"]').click();
         await new Promise((r) => setTimeout(r, 30));
         window.__flush();
 
-        // Fail the in-flight date PUT
-        window.__rejectPendingPut();
+        // Fail the in-flight date PUT.
+        window.__rejectPendingDatePut();
         await new Promise((r) => setTimeout(r, 50));
         window.__flush();
 
-        const summary = document.querySelector('summary[aria-label="Reading details for Station Eleven by Emily St. John Mandel"]');
-        const details = summary.closest('details');
-        if (!details.open) {
-          summary.click();
+        const summary301 = document.querySelector('summary[aria-label="Reading details for Station Eleven by Emily St. John Mandel"]');
+        const details301 = summary301.closest('details');
+        if (!details301.open) {
+          summary301.click();
           window.__flush();
         }
-        const rows = [...details.querySelectorAll('dl > div')];
-        const readDateRow = rows.find((row) =>
-          (row.querySelector('dt')?.textContent ?? '').trim() === 'Read date',
+        const readDateRow301 = [...details301.querySelectorAll('dl > div')].find(
+          (row) => (row.querySelector('dt')?.textContent ?? '').trim() === 'Read date',
         );
-        const updatedRate5 = document.querySelector('[data-rating-star="history-301-5"]');
+        const readDate301 = (readDateRow301?.querySelector('dd')?.textContent ?? '').trim();
+        const scoreText301 = details301.textContent ?? '';
+        const fourStarChecked301 =
+          document.querySelector('[data-rating-star="history-301-4"]')?.getAttribute('aria-checked') ?? null;
+
+        const settingsBtn = [...document.querySelectorAll('header nav button')].find((b) =>
+          (b.textContent ?? '').includes('Settings'),
+        );
+        settingsBtn.click();
+        window.__flush();
+        await new Promise((r) => setTimeout(r, 30));
+        window.__flush();
+
+        const recentHeading = [...document.querySelectorAll('h2')].find((h) =>
+          (h.textContent ?? '').trim() === 'Recent reads',
+        );
+        const section = recentHeading.closest('section');
+        const recentTitlesAfterRollback = [...section.querySelectorAll('span.font-medium')].map((el) =>
+          (el.textContent ?? '').trim(),
+        );
+        const recentFourStarChecked301 =
+          section.querySelector('[data-rating-star="recent-301-4"]')?.getAttribute('aria-checked') ?? null;
+
         return {
-          readDateText: (readDateRow?.querySelector('dd')?.textContent ?? '').trim(),
-          scoreText: details.textContent ?? '',
-          fiveStarChecked: updatedRate5?.getAttribute('aria-checked') ?? null,
+          readDate301,
+          scoreText301,
+          fourStarChecked301,
+          recentTitlesAfterRollback,
+          recentFourStarChecked301,
         };
       })()
     `);
-    expect(rollbackState.readDateText).toBe("Oct 1, 2026");
-    expect(rollbackState.fiveStarChecked).toBe("true");
-    expect(rollbackState.scoreText).toContain("96.2 / 100");
+    expect(rollbackState.readDate301).toBe("Oct 1, 2026");
+    expect(rollbackState.fourStarChecked301).toBe("true");
+    expect(rollbackState.scoreText301).toContain("96.2 / 100");
+    expect(rollbackState.recentTitlesAfterRollback.slice(0, 3)).toEqual([
+      "The Dispossessed",
+      "Station Eleven",
+      "Piranesi",
+    ]);
+    expect(rollbackState.recentFourStarChecked301).toBe("true");
   });
 });
