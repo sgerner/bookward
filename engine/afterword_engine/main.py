@@ -6199,7 +6199,7 @@ async def import_librarr(candidate_id: int, payload: LibrarrImportIn | None = Bo
             validate_candidate_run_id(con, candidate_id, run_id)
         except ValueError as exc:
             raise HTTPException(400, safe_error_message(exc)) from exc
-    if candidate["status"] not in {"saved", "imported", "read"}:
+    if candidate["status"] not in {"recommended", "saved", "imported", "read"}:
         raise HTTPException(409, "Shortlist this book before importing it")
     config = private_settings()
     raw_librarr_url = str(config.get("librarr_url") or "").strip()
@@ -6221,18 +6221,26 @@ async def import_librarr(candidate_id: int, payload: LibrarrImportIn | None = Bo
         raise HTTPException(400, safe_error_message(exc)) from exc
     allowed = {host.strip().lower() for host in settings.librarr_allowed_hosts.split(",") if host.strip()}
     with transaction() as con:
+        current_before = con.execute(
+            "SELECT status FROM candidates WHERE id=?",
+            (candidate_id,),
+        ).fetchone()
+        if not current_before:
+            raise HTTPException(404, "Recommendation not found")
+        claimed_status = str(current_before["status"])
+        if claimed_status not in {"recommended", "saved", "imported", "read"}:
+            raise HTTPException(409, "Shortlist this book before importing it")
         attempt = con.execute(
             "SELECT status,remote_id FROM librarr_imports WHERE idempotency_key=?",
             (key,),
         ).fetchone()
         if attempt and attempt["status"] == "complete":
-            current = con.execute("SELECT status FROM candidates WHERE id=?", (candidate_id,)).fetchone()
-            current_status = str(current["status"]) if current else str(candidate["status"])
-            if current_status in {"saved", "imported"}:
+            current_status = claimed_status
+            if current_status in {"recommended", "saved", "imported"}:
                 if current_status != "imported":
                     con.execute(
                         "UPDATE candidates SET status='imported',updated_at=CURRENT_TIMESTAMP "
-                        "WHERE id=? AND status IN ('saved','imported')",
+                        "WHERE id=? AND status IN ('recommended','saved','imported')",
                         (candidate_id,),
                     )
                 current_status = "imported"
@@ -6248,7 +6256,7 @@ async def import_librarr(candidate_id: int, payload: LibrarrImportIn | None = Bo
                 "remote_id": attempt["remote_id"],
                 "duplicate": True,
             }
-        if candidate["status"] not in {"saved", "imported"}:
+        if claimed_status not in {"recommended", "saved", "imported"}:
             raise HTTPException(409, "Shortlist this book before importing it")
         try:
             validate_service_url(raw_librarr_url, allowed)
@@ -6287,6 +6295,11 @@ async def import_librarr(candidate_id: int, payload: LibrarrImportIn | None = Bo
             except ValueError:
                 data = {}
         remote_id = str(data.get("id", "imported"))
+        eligible_completion_statuses = (
+            ("recommended", "saved", "imported")
+            if claimed_status == "recommended"
+            else ("saved", "imported")
+        )
         with transaction() as con:
             con.execute(
                 "INSERT INTO librarr_imports(candidate_id,idempotency_key,status,remote_id,error) "
@@ -6298,12 +6311,13 @@ async def import_librarr(candidate_id: int, payload: LibrarrImportIn | None = Bo
             )
             current = con.execute("SELECT status FROM candidates WHERE id=?", (candidate_id,)).fetchone()
             current_status = str(current["status"]) if current else "imported"
-            if current_status in {"saved", "imported"}:
+            if current_status in eligible_completion_statuses:
                 if current_status != "imported":
+                    placeholders = ",".join("?" for _ in eligible_completion_statuses)
                     con.execute(
-                        "UPDATE candidates SET status='imported',updated_at=CURRENT_TIMESTAMP "
-                        "WHERE id=? AND status IN ('saved','imported')",
-                        (candidate_id,),
+                        f"UPDATE candidates SET status='imported',updated_at=CURRENT_TIMESTAMP "
+                        f"WHERE id=? AND status IN ({placeholders})",
+                        (candidate_id, *eligible_completion_statuses),
                     )
                 current_status = "imported"
                 _record_librarr_import_in_connection(con, candidate_id, run_id=run_id)

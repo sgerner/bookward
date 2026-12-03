@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+	createLibrarrWaitlistSubmit,
 	createMarkReadSubmit,
 	createPendingActionSubmit,
 	createSourceEditSubmit,
@@ -1189,5 +1190,132 @@ describe('Undo decision form enhancement', () => {
 			'pending:false',
 			'onFinally:true:true:handoff-31'
 		]);
+	});
+
+	it('updates client state in memory, forwards fresh and duplicate messages, and rolls back on failure in createLibrarrWaitlistSubmit', async () => {
+		const pendingCalls: Array<[string, boolean]> = [];
+		const errors: string[] = [];
+		const messages: string[] = [];
+		const commit = vi.fn();
+		const rollback = vi.fn();
+		const onSuccess = vi.fn();
+		let currentlyPending = false;
+
+		const submit = createLibrarrWaitlistSubmit({
+			bookId: 42,
+			isPending: (key) => key === 'import-42' && currentlyPending,
+			setError: (msg) => errors.push(msg),
+			setMessage: (msg) => messages.push(msg),
+			setPending: (key, pending) => {
+				currentlyPending = pending;
+				pendingCalls.push([key, pending]);
+			},
+			startOptimistic: () => ({ commit, rollback }),
+			onSuccess
+		});
+
+		const formData = new FormData();
+		formData.set('id', '42');
+		formData.set('media_type', 'ebook');
+
+		const updateSuccess = vi.fn().mockResolvedValue(undefined);
+		const runFirst = submit({
+			action: new URL('http://bookward.test/?/importLibrar'),
+			formData,
+			formElement: {} as HTMLFormElement,
+			submitter: null,
+			cancel: vi.fn(),
+			controller: new AbortController()
+		} as never);
+
+		// Duplicate click while in flight cancels immediately.
+		const cancelDuplicate = vi.fn();
+		const blockedWhilePending = submit({
+			action: new URL('http://bookward.test/?/importLibrar'),
+			formData,
+			formElement: {} as HTMLFormElement,
+			submitter: null,
+			cancel: cancelDuplicate,
+			controller: new AbortController()
+		} as never);
+		expect(blockedWhilePending).toBeUndefined();
+		expect(cancelDuplicate).toHaveBeenCalledTimes(1);
+
+		await (runFirst as (arg: unknown) => Promise<void>)({
+			update: updateSuccess,
+			result: {
+				type: 'success',
+				status: 200,
+				data: {
+					message: 'Book added to the Librarr wishlist.',
+					delta: { books: [{ id: 42, status: 'imported' }] }
+				}
+			}
+		});
+
+		expect(updateSuccess).toHaveBeenCalledWith({
+			reset: false,
+			navigate: false,
+			invalidateAll: false
+		});
+		expect(messages).toEqual(['', 'Book added to the Librarr wishlist.']);
+		expect(onSuccess).toHaveBeenCalledWith(
+			{
+				message: 'Book added to the Librarr wishlist.',
+				delta: { books: [{ id: 42, status: 'imported' }] }
+			},
+			formData
+		);
+		expect(commit).toHaveBeenCalledTimes(1);
+		expect(rollback).not.toHaveBeenCalled();
+
+		// Duplicate server response forwards the non-deceptive duplicate status message.
+		const updateDuplicate = vi.fn().mockResolvedValue(undefined);
+		const runDuplicate = submit({
+			action: new URL('http://bookward.test/?/importLibrar'),
+			formData,
+			formElement: {} as HTMLFormElement,
+			submitter: null,
+			cancel: vi.fn(),
+			controller: new AbortController()
+		} as never);
+		await (runDuplicate as (arg: unknown) => Promise<void>)({
+			update: updateDuplicate,
+			result: {
+				type: 'success',
+				status: 200,
+				data: {
+					message: 'Book is already on the Librarr wishlist for this format.',
+					delta: { books: [{ id: 42, status: 'imported' }] }
+				}
+			}
+		});
+		expect(messages.slice(-2)).toEqual([
+			'',
+			'Book is already on the Librarr wishlist for this format.'
+		]);
+
+		// Failure rolls back optimistic state without calling update() or reloading workspace.
+		const updateFailure = vi.fn();
+		const runFailure = submit({
+			action: new URL('http://bookward.test/?/importLibrar'),
+			formData,
+			formElement: {} as HTMLFormElement,
+			submitter: null,
+			cancel: vi.fn(),
+			controller: new AbortController()
+		} as never);
+		await (runFailure as (arg: unknown) => Promise<void>)({
+			update: updateFailure,
+			result: {
+				type: 'failure',
+				status: 502,
+				data: { message: 'Librarr request failed: upstream unavailable', error: true }
+			}
+		});
+		expect(rollback).toHaveBeenCalledTimes(1);
+		expect(updateFailure).not.toHaveBeenCalled();
+		expect(errors.at(-1)).toBe('Librarr request failed: upstream unavailable');
+		expect(pendingCalls.at(-1)).toEqual(['import-42', false]);
 	});
 });

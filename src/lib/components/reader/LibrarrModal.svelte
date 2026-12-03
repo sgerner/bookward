@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { enhance, type SubmitFunction } from "$app/forms";
   import { onDestroy, untrack } from "svelte";
   import { fade, fly } from "svelte/transition";
   import {
@@ -11,6 +12,7 @@
     X,
   } from "@lucide/svelte";
   import ModalDialog from "#lib/components/ModalDialog.svelte";
+  import ProfileField from "#lib/components/ProfileField.svelte";
   import StatusRegion from "#lib/components/StatusRegion.svelte";
   import type { FocusTarget } from "#lib/actions/modal-focus.js";
   import { payloadErrorMessage } from "#lib/client-errors.js";
@@ -25,6 +27,7 @@
     type LibrarrResult,
   } from "#lib/librarr-stream.js";
   import { formatLibrarrSearchStatus } from "#lib/live-status.js";
+  import { createLibrarrWaitlistSubmit } from "#lib/reader-form-actions.js";
   import type { MediaType } from "./types.js";
 
   let {
@@ -34,8 +37,11 @@
     configuredMediaType,
     opener = undefined,
     resolveLibrarrFallback = undefined,
+    profileId = undefined,
     profileHeaders,
     getRunId,
+    isPending = undefined,
+    submitLibrarrWaitlist = undefined,
     recordBookEvent,
     announceActionSuccess,
     onBookImported,
@@ -49,8 +55,17 @@
     configuredMediaType: MediaType;
     opener?: Element | null;
     resolveLibrarrFallback?: () => FocusTarget[];
+    profileId?: string;
     profileHeaders: Record<string, string>;
     getRunId: (bookId: number) => string;
+    isPending?: (key: string) => boolean;
+    submitLibrarrWaitlist?: (
+      bookId: number,
+      callbacks: {
+        setError: (message: string) => void;
+        setMessage: (message: string) => void;
+      },
+    ) => SubmitFunction;
     recordBookEvent: (
       candidateId: number,
       eventType: "librarr_search" | "librarr_import",
@@ -77,12 +92,65 @@
     "idle",
   );
   let librarrSearchError = $state("");
+  let librarrWaitlistError = $state("");
   let librarrSearchMessage = $state("");
+  let librarrSearchMessageSeq = $state(0);
+  let localWaitlistPending = $state(false);
   let librarrAddingKey = $state<string | null>(null);
   let librarrBulkAdding = $state(false);
   let librarrAdded = $state<Set<string>>(new Set());
   let librarrSearchAbortController: AbortController | null = null;
   let handledSearchTrigger = -1;
+
+  function setLibrarrModalMessage(next: string) {
+    if (next.trim()) {
+      librarrSearchMessageSeq += 1;
+    }
+    librarrSearchMessage = next;
+  }
+
+  const waitlistFormatLabel = $derived(
+    librarrMediaType === "ebook" ? "ebook" : "audiobook",
+  );
+  const waitlistPending = $derived(
+    book
+      ? isPending
+        ? isPending(`import-${book.id}`)
+        : localWaitlistPending
+      : false,
+  );
+  const waitlistDisabled = $derived(
+    waitlistPending || librarrAddingKey !== null || librarrBulkAdding,
+  );
+
+  function buildWaitlistSubmit(bookId: number): SubmitFunction {
+    const callbacks = {
+      setError: (message: string) => {
+        librarrWaitlistError = message;
+      },
+      setMessage: (message: string) => {
+        setLibrarrModalMessage(message);
+      },
+    };
+    if (submitLibrarrWaitlist) {
+      return submitLibrarrWaitlist(bookId, callbacks);
+    }
+    return createLibrarrWaitlistSubmit<{
+      delta?: { books?: Array<{ id?: unknown; status?: unknown }> };
+    }>({
+      bookId,
+      isPending: () => localWaitlistPending,
+      setError: callbacks.setError,
+      setMessage: callbacks.setMessage,
+      setPending: (_key, pending) => {
+        localWaitlistPending = pending;
+      },
+      onSuccess: (responseData) => {
+        const updated = responseData?.delta?.books?.[0];
+        onBookImported?.(updated ?? { id: bookId, status: "imported" });
+      },
+    });
+  }
 
   function abortActiveSearch() {
     librarrSearchAbortController?.abort();
@@ -213,7 +281,8 @@
     librarrAdded = new Set();
     librarrSearchState = action.state;
     librarrSearchError = "";
-    librarrSearchMessage = "";
+    librarrWaitlistError = "";
+    setLibrarrModalMessage("");
   }
 
   async function searchLibrarr() {
@@ -222,6 +291,7 @@
     if (query.length < 2) {
       librarrSearchState = "error";
       librarrSearchError = "Enter at least two characters.";
+      librarrWaitlistError = "";
       return;
     }
     const searchedMediaType = librarrMediaType;
@@ -232,7 +302,8 @@
     librarrAdded = new Set();
     librarrSearchState = "searching";
     librarrSearchError = "";
-    librarrSearchMessage = "";
+    librarrWaitlistError = "";
+    setLibrarrModalMessage("");
     try {
       const params = new URLSearchParams({
         q: query,
@@ -313,12 +384,14 @@
     const identity = resultIdentity(result);
     if (
       librarrAdded.has(identity) ||
+      waitlistPending ||
       (closeAfter && (librarrAddingKey !== null || librarrBulkAdding))
     ) return;
     librarrAddingKey = identity;
     librarrAdded = new Set([...librarrAdded, identity]);
     librarrSearchError = "";
-    librarrSearchMessage = "";
+    librarrWaitlistError = "";
+    setLibrarrModalMessage("");
     try {
       const runId = book ? getRunId(book.id) : "";
       const response = await fetch("/api/librarr/download", {
@@ -342,7 +415,7 @@
         throw new Error(payloadErrorMessage(payload, "Librarr could not add that book."));
       onBookImported?.(payload.candidate);
       if (book) recordBookEvent(book.id, "librarr_import", { result_index: index });
-      librarrSearchMessage = `${resultTitle(result)} added to Librarr.`;
+      setLibrarrModalMessage(`${resultTitle(result)} added to Librarr.`);
       if (closeAfter) {
         announceActionSuccess(`${resultTitle(result)} added to Librarr.`);
         closeModal();
@@ -365,13 +438,15 @@
   async function addHighConfidenceLibrarrResults() {
     if (
       !highConfidenceLibrarrResults.length ||
+      waitlistPending ||
       librarrAddingKey !== null ||
       librarrBulkAdding
     )
       return;
     librarrBulkAdding = true;
     librarrSearchError = "";
-    librarrSearchMessage = "";
+    librarrWaitlistError = "";
+    setLibrarrModalMessage("");
     let added = 0;
     let failed = 0;
     for (const item of highConfidenceLibrarrResults) {
@@ -381,9 +456,11 @@
     }
     librarrBulkAdding = false;
     if (failed) {
-      librarrSearchMessage = added
-        ? `${added} high-confidence match${added === 1 ? "" : "es"} added.`
-        : "No high-confidence matches were added.";
+      setLibrarrModalMessage(
+        added
+          ? `${added} high-confidence match${added === 1 ? "" : "es"} added.`
+          : "No high-confidence matches were added.",
+      );
       librarrSearchError = `${failed} match${failed === 1 ? "" : "es"} could not be added. Review the remaining results and try again.`;
     } else if (added) {
       announceActionSuccess(
@@ -412,7 +489,8 @@
       librarrResults = [];
       librarrSearchState = "idle";
       librarrSearchError = "";
-      librarrSearchMessage = "";
+      librarrWaitlistError = "";
+      setLibrarrModalMessage("");
       librarrAdded = new Set();
       void searchLibrarr();
     });
@@ -497,14 +575,16 @@
       />
       <StatusRegion
         message={librarrSearchMessage}
+        contextKey={`librarr-msg-${librarrSearchMessageSeq}`}
         immediate
+        announceOnMount
       />
       {#if librarrSearchMessage}<div
           in:fly={{ y: -8, duration: motionDuration(180) }}
           class="mt-4 flex items-center gap-2 preset-tonal-success p-3 text-sm"
         >
-          <Check size={16} aria-hidden="true" />
-          {librarrSearchMessage}
+          <Check size={16} class="shrink-0" aria-hidden="true" />
+          <span class="text-reflow">{librarrSearchMessage}</span>
         </div>{/if}
       {#if librarrSearchError}<div
           in:fly={{ y: -8, duration: motionDuration(180) }}
@@ -524,6 +604,14 @@
               <RefreshCw size={14} /> Retry
             </button>
           {/if}
+        </div>{/if}
+      {#if librarrWaitlistError}<div
+          in:fly={{ y: -8, duration: motionDuration(180) }}
+          class="mt-4 flex items-start gap-2 preset-tonal-error p-3 text-sm"
+          role="alert"
+        >
+          <CircleQuestionMark size={16} class="mt-0.5 shrink-0" />
+          <span class="text-reflow">{librarrWaitlistError}</span>
         </div>{/if}
       {#if librarrSearchState === "searching" && librarrResults.length === 0}
         <div
@@ -546,15 +634,68 @@
           in:fade={{ duration: motionDuration(160) }}
           class="grid min-h-48 place-items-center text-center text-sm text-surface-700-300"
         >
-          <div>
+          <div class="min-w-0 max-w-full">
             <BookOpen size={24} class="mx-auto mb-3 text-primary-500" />
-            <p>No {librarrSearchedMediaType} results found.</p>
-            <p class="mt-1">Try a title, author, or a shorter search.</p>
+            <p class="text-reflow">No {librarrSearchedMediaType} results found.</p>
+            <p class="text-reflow mt-1">Try a title, author, or a shorter search.</p>
+            {#if book}
+              <form
+                method="POST"
+                action="?/importLibrar"
+                class="mt-4 flex min-w-0 max-w-full justify-center"
+                use:enhance={buildWaitlistSubmit(book.id)}
+              >
+                <ProfileField {profileId} />
+                <input type="hidden" name="id" value={book.id} />
+                <input type="hidden" name="run_id" value={getRunId(book.id)} />
+                <input type="hidden" name="media_type" value={librarrMediaType} />
+                <button
+                  type="submit"
+                  class="btn btn-sm btn-reflow min-h-11 preset-filled-primary-500"
+                  aria-label={`Add ${waitlistFormatLabel} to waitlist: ${book.title} by ${book.author}`}
+                  aria-disabled={waitlistDisabled}
+                  aria-busy={waitlistPending}
+                  >{#if waitlistPending}<RefreshCw
+                      size={15}
+                      class="animate-spin"
+                    />{:else}<Library size={15} />{/if} Add {waitlistFormatLabel} to waitlist</button
+                >
+              </form>
+            {/if}
           </div>
         </div>
       {/if}
       {#if librarrResults.length}
         {#if highConfidenceLibrarrResults.length > 1}<div class="mt-5 flex flex-wrap items-center justify-between gap-3 border border-primary-500/30 preset-tonal-primary p-3 text-sm"><span><strong>{highConfidenceLibrarrResults.length} high-confidence matches</strong><span class="ml-1 text-surface-700-300">(Librarr score ≥ 90)</span></span><button type="button" class="btn btn-sm btn-reflow min-h-11 preset-filled-primary-500" onclick={() => void addHighConfidenceLibrarrResults()} aria-disabled={librarrAddingKey !== null || librarrBulkAdding} aria-busy={librarrBulkAdding}>{#if librarrBulkAdding}<RefreshCw size={14} class="animate-spin" /> Adding…{:else}<Library size={14} /> Add high-confidence matches{/if}</button></div>{/if}
+        {#if book}<div
+            class="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-surface-200-800/80 preset-tonal-surface p-3 text-sm"
+          >
+            <span class="text-reflow text-surface-700-300"
+              >Don’t see the right {waitlistFormatLabel} edition?</span
+            >
+            <form
+              method="POST"
+              action="?/importLibrar"
+              class="min-w-0 max-w-full"
+              use:enhance={buildWaitlistSubmit(book.id)}
+            >
+              <ProfileField {profileId} />
+              <input type="hidden" name="id" value={book.id} />
+              <input type="hidden" name="run_id" value={getRunId(book.id)} />
+              <input type="hidden" name="media_type" value={librarrMediaType} />
+              <button
+                type="submit"
+                class="btn btn-sm btn-reflow min-h-11 preset-tonal-primary"
+                aria-label={`Add ${waitlistFormatLabel} to waitlist: ${book.title} by ${book.author}`}
+                aria-disabled={waitlistDisabled}
+                aria-busy={waitlistPending}
+                >{#if waitlistPending}<RefreshCw
+                    size={15}
+                    class="animate-spin"
+                  />{:else}<Library size={15} />{/if} Add {waitlistFormatLabel} to waitlist</button
+              >
+            </form>
+          </div>{/if}
         <div class="mt-5 space-y-3">
           {#each librarrResults as result, index (resultKey(result, index))}
             {@const cover = resultCover(result)}
