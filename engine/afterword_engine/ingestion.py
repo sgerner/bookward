@@ -4311,7 +4311,7 @@ def _csv_shelf_persistence_scope(
         or not re.search(r"\bsource\s+in\s*\(", lowered)
     ):
         return source, (source,)
-    return "goodreads_csv", ("goodreads_csv", "legacy")
+    return "goodreads_csv", ()
 
 
 def _upsert_goodreads_shelf_items(
@@ -4649,6 +4649,7 @@ def purge_deleted_shelf_evidence(con, previous_rows: list[dict]) -> None:
     if not previous_rows:
         return
     from .identity import AsymmetricIdentityLookup
+    from .scoring import to_read_shelf_provider
 
     remaining_rows = [
         dict(row)
@@ -4663,16 +4664,41 @@ def purge_deleted_shelf_evidence(con, previous_rows: list[dict]) -> None:
         for row in remaining_rows
         if row.get("shelf") in {"currently-reading", "did-not-finish"}
     )
+    remaining_to_read_by_provider: dict[str, list[dict]] = {}
+    for row in remaining_rows:
+        if row.get("shelf") == "to-read":
+            provider = to_read_shelf_provider(row.get("source"))
+            remaining_to_read_by_provider.setdefault(provider, []).append(row)
+    remaining_to_read_provider_lookups = {
+        provider: AsymmetricIdentityLookup.from_rows(items)
+        for provider, items in remaining_to_read_by_provider.items()
+    }
     previous_suppressed_candidates = [
         row
         for row in previous_rows
         if row.get("shelf") in {"currently-reading", "did-not-finish"}
         and not remaining_suppressed_lookup.matches(row)
     ]
+    removed_to_read_provider_rows = [
+        row
+        for row in previous_rows
+        if row.get("shelf") == "to-read"
+        and (
+            to_read_shelf_provider(row.get("source"))
+            not in remaining_to_read_provider_lookups
+            or not remaining_to_read_provider_lookups[
+                to_read_shelf_provider(row.get("source"))
+            ].matches(row)
+        )
+    ]
     removed_rows = [
         row for row in previous_rows if not remaining_lookup.matches(row)
     ]
-    if not previous_suppressed_candidates and not removed_rows:
+    if (
+        not previous_suppressed_candidates
+        and not removed_rows
+        and not removed_to_read_provider_rows
+    ):
         return
     raw_reads = [
         dict(row)
@@ -4691,32 +4717,33 @@ def purge_deleted_shelf_evidence(con, previous_rows: list[dict]) -> None:
     read_lookup = AsymmetricIdentityLookup.from_rows(
         read_identity_rows_with_current_verified_work_ids(raw_reads, read_metadata_rows)
     )
+    should_rescore = False
+    available_quality_cols = {
+        str(col[1])
+        for col in con.execute("PRAGMA table_info(candidate_quality)").fetchall()
+    }
+    ol_expr = (
+        "q.openlibrary_work_id"
+        if "openlibrary_work_id" in available_quality_cols
+        else "''"
+    )
+    provider_id_expr = (
+        "q.provider_id" if "provider_id" in available_quality_cols else "''"
+    )
+    verified_expr = (
+        "COALESCE(q.isbn_verified, 0)"
+        if "isbn_verified" in available_quality_cols
+        else "0"
+    )
+    version_expr = (
+        "q.audit_version" if "audit_version" in available_quality_cols else "''"
+    )
     cleared_suppressed_rows = [
         row for row in previous_suppressed_candidates if not read_lookup.matches(row)
     ]
     if cleared_suppressed_rows:
         cleared_suppressed_lookup = AsymmetricIdentityLookup.from_rows(
             cleared_suppressed_rows
-        )
-        available_quality_cols = {
-            str(col[1])
-            for col in con.execute("PRAGMA table_info(candidate_quality)").fetchall()
-        }
-        ol_expr = (
-            "q.openlibrary_work_id"
-            if "openlibrary_work_id" in available_quality_cols
-            else "''"
-        )
-        provider_id_expr = (
-            "q.provider_id" if "provider_id" in available_quality_cols else "''"
-        )
-        verified_expr = (
-            "COALESCE(q.isbn_verified, 0)"
-            if "isbn_verified" in available_quality_cols
-            else "0"
-        )
-        version_expr = (
-            "q.audit_version" if "audit_version" in available_quality_cols else "''"
         )
         hidden_candidates = [
             dict(crow)
@@ -4740,7 +4767,7 @@ def purge_deleted_shelf_evidence(con, previous_rows: list[dict]) -> None:
         ]
         if unhide_ids:
             marks = ",".join("?" for _ in unhide_ids)
-            con.execute(
+            updated_hidden = con.execute(
                 f"""
                 UPDATE candidates
                 SET status='new', score=0, explanation='[]', score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP
@@ -4768,9 +4795,38 @@ def purge_deleted_shelf_evidence(con, previous_rows: list[dict]) -> None:
                   )
                 """,
                 unhide_ids,
-            )
-    if not removed_rows:
-        return
+            ).rowcount
+            if updated_hidden > 0:
+                should_rescore = True
+    partial_to_read_rows = [
+        row
+        for row in removed_to_read_provider_rows
+        if remaining_lookup.matches(row) and not read_lookup.matches(row)
+    ]
+    if partial_to_read_rows:
+        from .decision_evidence import _refresh_candidate_shelf_explanations
+
+        partial_lookup = AsymmetricIdentityLookup.from_rows(partial_to_read_rows)
+        live_candidates = [
+            dict(crow)
+            for crow in con.execute(
+                f"SELECT c.id, c.title, c.author, c.source_url, c.score_batch_id, "
+                "c.isbn13, c.isbn10, c.explanation, "
+                f"{ol_expr} AS quality_openlibrary_work_id, "
+                "q.work_id AS quality_work_id, q.provider AS quality_provider, "
+                f"{provider_id_expr} AS quality_provider_id, "
+                "q.isbn13 AS quality_isbn13, q.isbn10 AS quality_isbn10, "
+                f"{verified_expr} AS quality_isbn_verified, "
+                "q.quality_status AS quality_status, "
+                f"{version_expr} AS quality_audit_version "
+                "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id"
+            ).fetchall()
+        ]
+        matched_partial = [
+            cdict for cdict in live_candidates if partial_lookup.matches(cdict)
+        ]
+        if _refresh_candidate_shelf_explanations(con, matched_partial):
+            should_rescore = True
     # Intentional: books promoted from shelves into `reads` remain part
     # of the user's library and retain prior batches/runs so read-outcome
     # attribution and score provenance stay intact (erased via `read_ids`
@@ -4781,7 +4837,16 @@ def purge_deleted_shelf_evidence(con, previous_rows: list[dict]) -> None:
     if deleted_shelf_rows:
         from .decision_evidence import purge_recommendation_evidence
 
-        purge_recommendation_evidence(con, shelf_items=deleted_shelf_rows)
+        purge_recommendation_evidence(
+            con,
+            shelf_items=deleted_shelf_rows,
+            preserve_runs=True,
+        )
+        should_rescore = True
+    if should_rescore:
+        from .decision_evidence import _schedule_rescore_if_needed
+
+        _schedule_rescore_if_needed(con)
 
 
 def _apply_goodreads_shelves(

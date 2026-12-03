@@ -66,8 +66,9 @@ CANDIDATE_FIELDS = (
     "id", "title", "author", "description", "genres", "status", "score",
     "source_id", "source_name", "source_weight", "source_url", "isbn13", "isbn10",
     "quality_status", "quality_score", "catalog_confidence", "quality_work_id",
-    "quality_provider", "quality_provider_id", "quality_isbn13", "quality_isbn10", "score_batch_id",
-    "first_publication_year", "publication_work_id",
+    "quality_openlibrary_work_id", "quality_provider", "quality_provider_id",
+    "quality_isbn13", "quality_isbn10", "quality_isbn_verified", "quality_audit_version",
+    "score_batch_id", "first_publication_year", "publication_work_id",
 )
 
 

@@ -57,7 +57,12 @@ from .evidence_archive import (
     wrap_tracked as _wrap_tracked,
 )
 from .identity import book_identity
-from .scoring import TO_READ_SHELF_EXPLANATIONS, document
+from .scoring import (
+    TO_READ_SHELF_EXPLANATIONS,
+    document,
+    format_to_read_shelf_explanation,
+    to_read_shelf_provider,
+)
 
 
 LOGGER = logging.getLogger(__name__)
@@ -86,10 +91,13 @@ MAX_ARCHIVED_OUTCOMES_PER_RUN = 2_000
 
 POOL_FIELDS = (
     "id", "title", "author", "description", "genres", "score", "explanation",
-    "status", "source_id", "source_name", "source_weight", "catalog_confidence",
-    "quality_score", "quality_status", "quality_work_id", "quality_provider", "quality_provider_id",
-    "quality_isbn13", "quality_isbn10", "score_batch_id", "metadata_confidence", "release_date",
-    "date_kind", "propensity", "first_publication_year", "publication_work_id", "publication_era",
+    "status", "source_id", "source_name", "source_weight",
+    "isbn13", "isbn10", "catalog_confidence",
+    "quality_score", "quality_status", "quality_work_id", "quality_openlibrary_work_id",
+    "quality_provider", "quality_provider_id", "quality_isbn13", "quality_isbn10",
+    "quality_isbn_verified", "quality_audit_version", "score_batch_id",
+    "metadata_confidence", "release_date", "date_kind", "propensity",
+    "first_publication_year", "publication_work_id", "publication_era",
     "fatigue_penalty",
 )
 STAGE_DELTA_FIELDS = (
@@ -2406,6 +2414,126 @@ def _batch_payload_has_any_shelf_evidence(payload: Mapping[str, Any]) -> set[int
     return matched_ids
 
 
+def _archive_snapshot_identity_row(item: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Treat catalog-derived ISBNs on legacy unannotated snapshots as unverified."""
+
+    if item.get("quality_isbn_verified") is None and item.get("isbn_verified") is None:
+        return {**item, "quality_isbn_verified": 0, "quality_audit_version": ""}
+    return item
+
+
+def _refresh_candidate_shelf_explanations(
+    connection,
+    matched_candidates: Sequence[Mapping[str, Any]],
+) -> bool:
+    """Clear or refresh stale to-read shelf explanations on live candidate rows."""
+
+    evidenced = [cdict for cdict in matched_candidates if _candidate_has_shelf_evidence(cdict)]
+    if not evidenced:
+        return False
+    from .identity import AsymmetricIdentityLookup
+
+    has_shelf_table = (
+        connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='goodreads_shelf_items'"
+        ).fetchone()
+        is not None
+    )
+    provider_rows: dict[str, list[dict[str, Any]]] = {}
+    if has_shelf_table:
+        shelf_cols = {
+            str(col[1])
+            for col in connection.execute("PRAGMA table_info(goodreads_shelf_items)").fetchall()
+        }
+        source_expr = "source" if "source" in shelf_cols else "'goodreads_csv' AS source"
+        add_authors_expr = (
+            "additional_authors"
+            if "additional_authors" in shelf_cols
+            else "'' AS additional_authors"
+        )
+        ol_shelf_expr = (
+            "openlibrary_work_id"
+            if "openlibrary_work_id" in shelf_cols
+            else "'' AS openlibrary_work_id"
+        )
+        for srow in connection.execute(
+            f"SELECT {source_expr}, title, author, {add_authors_expr}, isbn, {ol_shelf_expr} "
+            "FROM goodreads_shelf_items WHERE shelf='to-read'"
+        ).fetchall():
+            sdict = dict(srow)
+            provider = to_read_shelf_provider(sdict.get("source"))
+            provider_rows.setdefault(provider, []).append(sdict)
+    provider_lookups = {
+        provider: AsymmetricIdentityLookup.from_rows(items)
+        for provider, items in provider_rows.items()
+    }
+    changed = False
+    for cdict in evidenced:
+        raw_explanation = cdict.get("explanation")
+        parsed_explanation: list[Any] | None = None
+        if isinstance(raw_explanation, str):
+            try:
+                decoded = json.loads(raw_explanation)
+                if isinstance(decoded, list):
+                    parsed_explanation = decoded
+            except (TypeError, ValueError):
+                parsed_explanation = None
+        elif isinstance(raw_explanation, list):
+            parsed_explanation = list(raw_explanation)
+        if parsed_explanation is None:
+            continue
+        remaining_providers = [
+            provider
+            for provider, lookup in provider_lookups.items()
+            if lookup.matches(cdict)
+        ]
+        replacement = (
+            format_to_read_shelf_explanation(remaining_providers)
+            if remaining_providers
+            else None
+        )
+        updated_explanation: list[Any] = []
+        inserted_replacement = False
+        for entry in parsed_explanation:
+            if entry in TO_READ_SHELF_EXPLANATIONS:
+                if replacement is not None and not inserted_replacement:
+                    updated_explanation.append(replacement)
+                    inserted_replacement = True
+                continue
+            updated_explanation.append(entry)
+        if updated_explanation != parsed_explanation:
+            connection.execute(
+                "UPDATE candidates SET explanation=?, score_batch_id=NULL WHERE id=?",
+                (json.dumps(updated_explanation), int(cdict["id"])),
+            )
+            changed = True
+    return changed
+
+
+def _schedule_rescore_if_needed(connection) -> None:
+    """Queue a deduped background score job when scorable candidates exist."""
+
+    has_jobs_table = (
+        connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='jobs'"
+        ).fetchone()
+        is not None
+    )
+    if not has_jobs_table:
+        return
+    has_candidates = (
+        connection.execute(
+            "SELECT 1 FROM candidates WHERE status IN ('new', 'recommended', 'maybe_later') LIMIT 1"
+        ).fetchone()
+        is not None
+    )
+    if not has_candidates:
+        return
+    from .jobs import enqueue_job
+
+    enqueue_job("score", dedupe=True, connection=connection)
+
+
 def purge_recommendation_evidence(
     connection,
     *,
@@ -2415,7 +2543,7 @@ def purge_recommendation_evidence(
     shelf_items: Iterable[Mapping[str, Any]] = (),
     clear_scoring_batches: bool = False,
     clear_all_evidence: bool = False,
-    preserve_runs: bool = False,
+    preserve_runs: bool | None = None,
 ) -> dict[str, int]:
     """Explicitly erase archived and live evidence for selected identities.
 
@@ -2425,21 +2553,37 @@ def purge_recommendation_evidence(
     Read purge removes every scoring batch whose captured history included a
     read ID, every pre-promotion scoring batch that recorded a Goodreads shelf
     boost for that read's identity, and every served run with an attributed
-    outcome for that read. `shelf_items` removes scoring batches and serving
-    runs that recorded Goodreads shelf boosts or shelf-derived explanations for
-    deleted shelf items without deleting user feedback rows. `clear_scoring_batches=True`
-    removes every scorer batch, including one without candidate or read-reference
-    rows. Whole-profile history reset should use `clear_all_evidence=True` to
-    also remove run snapshots, archived events/outcomes/exposures, and live
-    `recommendation_events` while preserving user `feedback` curation rows.
-    Callers delete live library/profile rows (and `feedback`, if shortlist or
-    dismissed curation is also being reset) in the same outer transaction.
+    outcome for that read. `shelf_items` removes scoring batches, run replay
+    snapshots, and shelf-boosted exposure snapshots that recorded shelf boosts
+    or shelf-derived explanations for deleted shelf items while preserving
+    served `recommendation_runs`, impressions, outcomes, events, and user
+    feedback rows (unless `preserve_runs=False` is explicitly passed).
+    `clear_scoring_batches=True` removes every scorer batch, including one
+    without candidate or read-reference rows. Whole-profile history reset
+    should use `clear_all_evidence=True` to also remove run snapshots, archived
+    events/outcomes/exposures, and live `recommendation_events` while
+    preserving user `feedback` curation rows. Callers delete live
+    library/profile rows (and `feedback`, if shortlist or dismissed curation is
+    also being reset) in the same outer transaction.
     """
 
     candidates = sorted({int(item) for item in candidate_ids if int(item) > 0})
     reads = sorted({int(item) for item in read_ids if int(item) > 0})
-    selected_runs = {str(item) for item in run_ids if item}
+    explicit_runs = {str(item) for item in run_ids if item}
+    selected_runs = set(explicit_runs)
     shelf_rows = [dict(item) for item in shelf_items if isinstance(item, Mapping)]
+    should_preserve_runs = (
+        (
+            bool(shelf_rows)
+            and not candidates
+            and not reads
+            and not explicit_runs
+            and not clear_scoring_batches
+            and not clear_all_evidence
+        )
+        if preserve_runs is None
+        else bool(preserve_runs)
+    )
     if (
         not candidates
         and not reads
@@ -2520,12 +2664,15 @@ def purge_recommendation_evidence(
             selected_runs.update(str(row["run_id"]) for row in rows if row["run_id"])
 
     scoring_batch_ids: set[str] = set()
+    tainted_shelf_exposures: set[tuple[str, int]] = set()
+    shelf_explanation_cleared = False
     if shelf_rows and not clear_all_evidence:
         from .identity import AsymmetricIdentityLookup
 
         shelf_lookup = AsymmetricIdentityLookup.from_rows(shelf_rows)
         if shelf_lookup:
             live_matched_shelf_cids: set[int] = set()
+            live_matched_shelf_candidates: list[dict[str, Any]] = []
             quality_cols = {
                 str(col[1])
                 for col in connection.execute("PRAGMA table_info(candidate_quality)").fetchall()
@@ -2560,8 +2707,12 @@ def purge_recommendation_evidence(
                 cdict = dict(crow)
                 if shelf_lookup.matches(cdict):
                     live_matched_shelf_cids.add(int(cdict["id"]))
+                    live_matched_shelf_candidates.append(cdict)
                     if cdict.get("score_batch_id") and _candidate_has_shelf_evidence(cdict):
                         scoring_batch_ids.add(str(cdict["score_batch_id"]))
+            shelf_explanation_cleared = _refresh_candidate_shelf_explanations(
+                connection, live_matched_shelf_candidates
+            )
             for brow in connection.execute(
                 "SELECT id, payload_encoding, payload FROM scoring_batches "
                 "WHERE capture_status='complete'"
@@ -2584,7 +2735,8 @@ def purge_recommendation_evidence(
                         continue
                     cid = int(cinput["id"])
                     if cid in boosted_ids and (
-                        cid in live_matched_shelf_cids or shelf_lookup.matches(cinput)
+                        cid in live_matched_shelf_cids
+                        or shelf_lookup.matches(_archive_snapshot_identity_row(cinput))
                     ):
                         scoring_batch_ids.add(bid)
                         live_matched_shelf_cids.add(cid)
@@ -2598,7 +2750,7 @@ def purge_recommendation_evidence(
                 "OR candidate_snapshot_json LIKE '%on_goodreads_to_read%'"
             ).fetchall():
                 rid = str(erow["run_id"] or "")
-                if not rid or rid in selected_runs:
+                if not rid:
                     continue
                 try:
                     esnap = json.loads(erow["candidate_snapshot_json"] or "{}")
@@ -2612,8 +2764,12 @@ def purge_recommendation_evidence(
                     if raw_cid is not None and not isinstance(raw_cid, bool)
                     else None
                 )
-                if (cid is not None and cid in live_matched_shelf_cids) or shelf_lookup.matches(esnap):
+                if (cid is not None and cid in live_matched_shelf_cids) or shelf_lookup.matches(
+                    _archive_snapshot_identity_row(esnap)
+                ):
                     selected_runs.add(rid)
+                    if cid is not None:
+                        tainted_shelf_exposures.add((rid, cid))
             for rrow in connection.execute(
                 "SELECT run_id, payload_encoding, payload FROM recommendation_run_evidence "
                 "WHERE capture_status='complete'"
@@ -2636,7 +2792,9 @@ def purge_recommendation_evidence(
                         if not isinstance(pitem, Mapping) or not _candidate_has_shelf_evidence(pitem):
                             continue
                         cid = _candidate_id(pitem) or _profile_candidate_id(pitem)
-                        if (cid is not None and cid in live_matched_shelf_cids) or shelf_lookup.matches(pitem):
+                        if (
+                            cid is not None and cid in live_matched_shelf_cids
+                        ) or shelf_lookup.matches(_archive_snapshot_identity_row(pitem)):
                             matched_in_run = True
                             break
                     if matched_in_run:
@@ -2708,7 +2866,9 @@ def purge_recommendation_evidence(
                             and cinput.get("id") is not None
                             and not isinstance(cinput.get("id"), bool)
                             and int(cinput["id"]) in boosted_ids
-                            and purged_read_lookup.matches(cinput)
+                            and purged_read_lookup.matches(
+                                _archive_snapshot_identity_row(cinput)
+                            )
                         ):
                             scoring_batch_ids.add(bid)
                             break
@@ -2758,7 +2918,7 @@ def purge_recommendation_evidence(
     run_list = sorted(selected_runs)
     removed_runs = 0
     if run_list:
-        if preserve_runs:
+        if should_preserve_runs:
             for start in range(0, len(run_list), 400):
                 batch = run_list[start : start + 400]
                 run_marks = ",".join("?" for _ in batch)
@@ -2797,10 +2957,11 @@ def purge_recommendation_evidence(
                         batch,
                     ).fetchone()["count"]
                 )
-                # Existing run_id links use ON DELETE SET NULL, so remove those mutable
-                # event rows explicitly before deleting the parent run.
+                # Detach mutable first-party events for unrelated candidates to NULL
+                # before deleting the parent run; target candidate_ids, read_ids, and
+                # clear_all_evidence remove their own recommendation_events below.
                 connection.execute(
-                    f"DELETE FROM recommendation_events WHERE run_id IN ({run_marks})",
+                    f"UPDATE recommendation_events SET run_id=NULL WHERE run_id IN ({run_marks})",
                     batch,
                 )
                 connection.execute(
@@ -2823,6 +2984,11 @@ def purge_recommendation_evidence(
                     "WHERE o2.event_key=recommendation_evidence_events.event_key)",
                     key_batch,
                 )
+    if should_preserve_runs and tainted_shelf_exposures:
+        connection.executemany(
+            "DELETE FROM recommendation_evidence_exposures WHERE run_id=? AND candidate_id=?",
+            sorted(tainted_shelf_exposures),
+        )
     if candidates:
         connection.execute(
             f"DELETE FROM recommendation_events WHERE candidate_id IN ({marks})",
@@ -2883,6 +3049,13 @@ def purge_recommendation_evidence(
         "AND NOT EXISTS (SELECT 1 FROM scoring_batch_vectors s "
         "WHERE s.artifact_hash=recommendation_evidence_vectors.artifact_hash)"
     ).rowcount
+    if shelf_rows and not clear_all_evidence and (
+        removed_scoring_batches > 0
+        or removed_runs > 0
+        or bool(tainted_shelf_exposures)
+        or shelf_explanation_cleared
+    ):
+        _schedule_rescore_if_needed(connection)
     return {
         "runs_removed": removed_runs,
         "scoring_batches_removed": removed_scoring_batches,
