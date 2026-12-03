@@ -508,6 +508,24 @@ const updateSourceLifecycle = async (
     return fail(engineStatus(error), { message: message(error) });
   }
 };
+type SyncedShelves = Partial<Record<"to-read" | "currently-reading", number>>;
+
+function formatSyncedShelvesSummary(shelves?: SyncedShelves | null): string | null {
+  if (!shelves) return null;
+  const toRead = Math.max(0, Math.trunc(Number(shelves["to-read"] ?? 0) || 0));
+  const currentlyReading = Math.max(
+    0,
+    Math.trunc(Number(shelves["currently-reading"] ?? 0) || 0),
+  );
+  const total = toRead + currentlyReading;
+  if (total === 0) return null;
+  const parts: string[] = [];
+  if (toRead > 0) parts.push(`${toRead} to-read`);
+  if (currentlyReading > 0) parts.push(`${currentlyReading} currently-reading`);
+  const shelfNoun = total === 1 ? "shelf book" : "shelf books";
+  return `${total} ${shelfNoun} (${parts.join(", ")})`;
+}
+
 async function handleCsvImport(request: Request) {
   let incoming: FormData;
   try {
@@ -529,6 +547,7 @@ async function handleCsvImport(request: Request) {
     const result = await engine<{
       imported: number;
       source?: string;
+      shelves?: SyncedShelves;
       job_id?: string | null;
     }>(
       "/api/import/csv",
@@ -536,11 +555,17 @@ async function handleCsvImport(request: Request) {
     );
     const provider = formatReadingSourceProvider(result.source);
     const noun = result.imported === 1 ? "book" : "books";
+    const shelfSummary = formatSyncedShelvesSummary(result.shelves);
+    const importSummary = shelfSummary
+      ? result.imported === 0
+        ? `Synced ${shelfSummary} from ${provider}`
+        : `Imported ${result.imported} ${noun} and synced ${shelfSummary} from ${provider}`
+      : `Imported ${result.imported} ${noun} from ${provider}`;
     if (result.job_id) {
       const job = await waitForJob(result.job_id, 20);
       if (job.status === "complete") {
         return {
-          message: `Imported ${result.imported} ${noun} from ${provider} and refreshed recommendations.`,
+          message: `${importSummary} and refreshed recommendations.`,
           reloadWorkspace: true,
         };
       }
@@ -548,16 +573,16 @@ async function handleCsvImport(request: Request) {
         return fail(502, {
           message:
             job.error ||
-            `Imported ${result.imported} ${noun} from ${provider}, but recommendation refresh failed.`,
+            `${importSummary}, but recommendation refresh failed.`,
         });
       }
       return {
-        message: `Imported ${result.imported} ${noun} from ${provider}. Recommendation refresh is still running (${result.job_id.slice(0, 8)}).`,
+        message: `${importSummary}. Recommendation refresh is still running (${result.job_id.slice(0, 8)}).`,
         reloadWorkspace: true,
       };
     }
     return {
-      message: `Imported ${result.imported} ${noun} from ${provider}.`,
+      message: `${importSummary}.`,
       reloadWorkspace: true,
     };
   } catch (error) {
@@ -1814,12 +1839,29 @@ export const actions: Actions = {
       return fail(engineStatus(error), { message: message(error) });
     }
     try {
-      const result = await engine<{ imported: number }>(
-        "/api/import/goodreads/rss",
-        { method: "POST", body: JSON.stringify({ url: url.data }) },
-      );
+      const result = await engine<{
+        imported: number;
+        shelves?: SyncedShelves;
+      }>("/api/import/goodreads/rss", {
+        method: "POST",
+        body: JSON.stringify({ url: url.data }),
+      });
+      const noun = result.imported === 1 ? "book" : "books";
+      const shelfSummary = formatSyncedShelvesSummary(result.shelves);
+      if (shelfSummary) {
+        if (result.imported === 0) {
+          return {
+            message: `Saved and synced ${shelfSummary} from Goodreads. Automatic sync runs nightly at 02:00 UTC.`,
+            reloadWorkspace: true,
+          };
+        }
+        return {
+          message: `Saved and synced ${result.imported} ${noun} and ${shelfSummary} from Goodreads. Automatic sync runs nightly at 02:00 UTC.`,
+          reloadWorkspace: true,
+        };
+      }
       return {
-        message: `Saved and synced ${result.imported} books from Goodreads. Automatic sync runs nightly at 02:00 UTC.`,
+        message: `Saved and synced ${result.imported} ${noun} from Goodreads. Automatic sync runs nightly at 02:00 UTC.`,
         reloadWorkspace: true,
       };
     } catch (error) {
