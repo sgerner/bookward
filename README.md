@@ -41,7 +41,7 @@ Choose the feeds that shape your recommendations. A permanent source can refresh
 
 - **Your data stays with you.** Bookward is self-hosted, uses SQLite, and does not ask for Goodreads or StoryGraph credentials. The default Docker binding is localhost.
 - **Recommendations are explainable.** Each book includes a match score, source, and plain-language reasons instead of an unexplained ranking.
-- **You control the inputs.** Import your Goodreads or The StoryGraph history, keep or disable the bundled upcoming-book sample, and add public lists from publishers, booksellers, newsletters, or other trusted sources.
+- **You control the inputs.** Import your history from Goodreads, The StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing, keep or disable the bundled upcoming-book sample, and add public lists from publishers, booksellers, newsletters, or other trusted sources.
 - **Discovery stays focused.** Shortlist recommendations, mark books Read to add them to your history, or find them in Librarr. Bookward does not track reading progress.
 - **Automation is optional and gentle.** Scheduled source refreshes and weekly Discord or email digests are off until you choose them. Delivery is recorded and retryable.
 - **It is comfortable to use.** The responsive interface includes keyboard-friendly controls, a skip-to-content link, accessible labels, light/dark/system modes, and reduced-motion support.
@@ -50,7 +50,7 @@ Choose the feeds that shape your recommendations. A permanent source can refresh
 
 ### For readers
 
-- Import a complete Goodreads or The StoryGraph CSV export (up to 10 MB or 20,000 books), including fractional ratings and read dates.
+- Import a complete CSV or TSV export (up to 10 MB or 20,000 books) from Goodreads, The StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing, including fractional ratings, read dates, and unread shelves.
 - Refresh recent Goodreads reads through a public read-shelf RSS feed.
 - Combine reading history with author, subject, and text-similarity signals.
 - Review recommendations in Discover, then shortlist, pass, or set one aside for later. Undo a recent choice, or revisit passed and deferred books from Past decisions. Mark a shortlisted book Read to add it to your history, with an optional rating.
@@ -112,7 +112,7 @@ Keep the engine port private; the versioned web proxy is the intended external A
 
 Bookward ranks books that it can find through your enabled sources; it does not invent titles or search every book in print. The ranking process is:
 
-1. **Build a candidate pool.** The bundled demo list, public feeds, and one-time imports provide books to consider. Goodreads and StoryGraph CSV exports and Goodreads RSS imports describe what you have read and how you rated it.
+1. **Build a candidate pool.** The bundled demo list, public feeds, and one-time imports provide books to consider. CSV and TSV exports (Goodreads, The StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, and LibraryThing) and Goodreads RSS imports describe what you have read and how you rated it.
 2. **Fill in available details.** The engine checks catalog sources for descriptions, subjects, publication dates, and covers. It prefers a synopsis over an opening sentence, checks returned identifiers, and combines useful fields from verified records. Rated reads with valid ISBNs also receive a separate metadata cache. It removes books it recognizes as already read or already shortlisted from the recommendation feed.
 3. **Compare book text.** The engine turns each book's title, author, description, and available subjects into a numeric representation called an *embedding*. For the default local provider, similar representations mainly reflect shared words and two-word phrases. Optional model-based providers can also match related wording. Read documents retain their existing title/author, stored genres and description template; the separate enriched-read metadata cache is not injected into those documents. Candidate documents use their available description and up to eight normalized subjects. Representations are cached and refreshed when source text changes.
    Before reuse, the engine also checks that a matching cache entry decodes to its declared, finite float32 vector shape. Each scoring pass carries the validated read-vector dimension into its separate candidate-vector lookup, so cached or newly generated candidates with a different dimension are rejected before cache writes. Forced rebuilds apply the same cross-set check before replacing the active vectors.
@@ -154,7 +154,7 @@ The default hashing provider runs on the Bookward engine host. If you choose a r
 ## How the app fits together
 
 ~~~
-Goodreads / StoryGraph CSV / RSS + trusted public lists
+CSV / TSV exports + Goodreads RSS + trusted public lists
                     |
                     v
           FastAPI engine + SQLite
@@ -231,7 +231,7 @@ On a new install, open `/login` and choose a username and password for the first
 
 ### 4. Make it yours
 
-1. Open **Settings** and import a full Goodreads or StoryGraph CSV export. RSS is useful for incremental Goodreads refreshes, but a CSV export is the way to bring in your complete history.
+1. Open **Settings** and import a full CSV or TSV export from Goodreads, The StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing. RSS is useful for incremental Goodreads refreshes, but a full file export is the way to bring in your complete history.
 2. Open **Sources** and keep only the public lists you trust. Add your own permanent feeds or one-time imports when you find a good list.
 3. Review the explanation on each recommendation, then shortlist the books you want to keep.
 4. Optionally connect Librarr under **Settings** and choose ebook or audiobook as the default waitlist format.
@@ -302,7 +302,7 @@ Copy `.env.example` to `.env` for Docker, or export variables in the shell for a
 | `AFTERWORD_PUBLIC_URL` | Base URL included in Discord and email digest links. |
 | `BIND_ADDRESS` | Host interface for the Docker web port; keep `127.0.0.1` unless you have a secured deployment. |
 | `ADDRESS_HEADER` / `XFF_DEPTH` | Optional reverse-proxy client IP header (such as `x-forwarded-for`) and trusted proxy hop count for the web container (`ENGINE_SERVICE_SECRET` is required when `ADDRESS_HEADER` is set). Leave `ADDRESS_HEADER` blank for direct socket detection. In the default configuration (no `ADDRESS_HEADER` and no `ENGINE_SERVICE_SECRET`), **everyone shares ONE lockout bucket** (ten bad passwords for an account lock that account for everyone for 15 minutes, repeatably). |
-| `BODY_SIZE_LIMIT` | Maximum HTTP request body accepted by the Node web server; defaults to `12M` so Goodreads or StoryGraph CSV exports up to 10 MB (20,000 books) can upload. |
+| `BODY_SIZE_LIMIT` | Maximum HTTP request body accepted by the Node web server; defaults to `12M` so CSV and TSV library exports up to 10 MB (20,000 books) can upload. |
 | `AFTERWORD_AUTH_USERNAME` / `AFTERWORD_AUTH_PASSWORD` | Optional one-time bootstrap credentials for the first administrator, or compatibility migration from existing Basic authentication. |
 | `ENGINE_SERVICE_SECRET` | Private credential shared by the web and engine containers; required for the engine to accept forwarded client IPs and required when `ADDRESS_HEADER` is configured. When unset, all requests through the web container share one lockout bucket. |
 | `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` | Optional OpenID Connect provider configuration. |
@@ -404,13 +404,13 @@ The UI intentionally shows a retryable 503 page when the engine is unavailable. 
 
 The default local embedder is intentionally small and predictable. FastEmbed, Ollama, and remote providers may download a model or take longer during their first indexing pass. Check **Settings** and the engine terminal for progress.
 
-### CSV or Goodreads import is incomplete
+### CSV, TSV, or Goodreads import is incomplete
 
-Use a full Goodreads or StoryGraph CSV export for historical data. The Goodreads RSS feed is designed for incremental refreshes of recent reads, not for reconstructing an entire library.
+Use a full CSV or TSV export from Goodreads, The StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing for historical data. The Goodreads RSS feed is designed for incremental refreshes of recent reads, not for reconstructing an entire library.
 
-Goodreads CSV imports also store `Additional Authors` on completed reads and `to-read` / `currently-reading` shelf items for co-author matching. Upgrading an existing database adds empty `additional_authors` columns without a backfill, so previously imported reads and shelves match no secondary co-authors until you re-import your Goodreads CSV export (Goodreads RSS feeds only include the primary author). Because `candidates` has no `additional_authors` column, structured co-author matching is read/shelf-side only: a read with `additional_authors` hides a candidate credited to that co-author, whereas a single-author read only matches a co-authored candidate when both contributors appear in `candidates.author` or the records share a valid ISBN or verified work ID. Partial contributor overlap requires an exact/genre-edition title match (intentionally matching co-credited editions of the same title while requiring the full contributor set to match before applying omitted-subtitle prefix matching).
+Goodreads, The StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, and LibraryThing exports also store secondary co-authors on completed reads and `to-read` / `currently-reading` shelf items for co-author matching. Upgrading an existing database adds empty `additional_authors` columns without a backfill, so previously imported reads and shelves match no secondary co-authors until you re-import your library export (Goodreads RSS feeds only include the primary author). Because `candidates` has no `additional_authors` column, structured co-author matching is read/shelf-side only: a read with `additional_authors` hides a candidate credited to that co-author, whereas a single-author read only matches a co-authored candidate when both contributors appear in `candidates.author` or the records share a valid ISBN or verified work ID. Partial contributor overlap requires an exact/genre-edition title match (intentionally matching co-credited editions of the same title while requiring the full contributor set to match before applying omitted-subtitle prefix matching).
 
-Goodreads CSV, StoryGraph CSV, and manual historical imports contribute time-based read outcomes only when they include a valid completion date. Their import time is not treated as the date the book was read; current manual read marks still use their creation time when no date is supplied.
+CSV and TSV historical imports (Goodreads, StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, and LibraryThing) and manual historical imports contribute time-based read outcomes only when they include a valid completion date. Their import time is not treated as the date the book was read; current manual read marks still use their creation time when no date is supplied.
 
 ### Librarr works in Docker but not locally (or vice versa)
 

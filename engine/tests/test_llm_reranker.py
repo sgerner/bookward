@@ -3997,7 +3997,7 @@ def test_single_credential_and_outbound_target_policy_blank_url_and_relative_red
     ]
 
 
-def test_migration_37_upgrades_legacy_llm_rerank_profiles_idempotently(
+def test_migration_38_upgrades_legacy_llm_rerank_profiles_idempotently(
     tmp_path: Path, monkeypatch
 ) -> None:
     import sqlite3
@@ -4007,12 +4007,12 @@ def test_migration_37_upgrades_legacy_llm_rerank_profiles_idempotently(
 
     monkeypatch.delenv("AFTERWORD_SECRET_KEY", raising=False)
 
-    def _seed_pre37_db(db_path: Path, rows_to_insert: list[tuple[str, str, int]]) -> None:
+    def _seed_pre38_db(db_path: Path, rows_to_insert: list[tuple[str, str, int]]) -> None:
         monkeypatch.setattr(settings, "db", str(db_path))
         initialize(seed_demo=False)
         con = sqlite3.connect(db_path)
         try:
-            con.execute("DELETE FROM schema_migrations WHERE version >= 37")
+            con.execute("DELETE FROM schema_migrations WHERE version >= 38")
             con.execute("DELETE FROM settings WHERE key LIKE 'llm_rerank_%'")
             for key, value, secret in rows_to_insert:
                 con.execute(
@@ -4042,14 +4042,14 @@ def test_migration_37_upgrades_legacy_llm_rerank_profiles_idempotently(
         finally:
             con.close()
 
-    assert any(v == 37 for v, _ in MIGRATIONS)
+    assert any(v == 38 for v, _ in MIGRATIONS)
 
     # Case A: Legacy cloud profile with sealed key -> mode='cloud', ciphertext untouched
     db_a = tmp_path / "mig_cloud.db"
     monkeypatch.setattr(settings, "db", str(db_a))
     initialize(seed_demo=False)
     sealed_cloud = seal("sk-legacy-cloud")
-    _seed_pre37_db(
+    _seed_pre38_db(
         db_a,
         [
             ("llm_rerank_enabled", "1", 0),
@@ -4063,7 +4063,7 @@ def test_migration_37_upgrades_legacy_llm_rerank_profiles_idempotently(
     rows_a1, versions_a = _read_db_settings(db_a)
     initialize(seed_demo=False)
     rows_a2, _ = _read_db_settings(db_a)
-    assert 37 in versions_a
+    assert 38 in versions_a
     assert rows_a1 == rows_a2
     assert rows_a1["llm_rerank_mode"] == ("cloud", 0)
     assert rows_a1["llm_rerank_api_key"] == (sealed_cloud, 1)
@@ -4071,7 +4071,7 @@ def test_migration_37_upgrades_legacy_llm_rerank_profiles_idempotently(
 
     # Case B: Legacy native Ollama profile with blank URL and no key -> mode='ollama', default URL populated
     db_b = tmp_path / "mig_ollama.db"
-    _seed_pre37_db(
+    _seed_pre38_db(
         db_b,
         [
             ("llm_rerank_enabled", "1", 0),
@@ -4087,7 +4087,7 @@ def test_migration_37_upgrades_legacy_llm_rerank_profiles_idempotently(
 
     # Case C: Legacy cleartext HTTP local OpenAI-compatible server -> mode='openai-compatible'
     db_c = tmp_path / "mig_vllm.db"
-    _seed_pre37_db(
+    _seed_pre38_db(
         db_c,
         [
             ("llm_rerank_enabled", "1", 0),
@@ -4103,7 +4103,7 @@ def test_migration_37_upgrades_legacy_llm_rerank_profiles_idempotently(
 
     # Case D: Case/whitespace mode normalization
     db_d = tmp_path / "mig_case.db"
-    _seed_pre37_db(
+    _seed_pre38_db(
         db_d,
         [
             ("llm_rerank_mode", "  OLLAMA  ", 0),
@@ -4121,7 +4121,7 @@ def test_migration_37_upgrades_legacy_llm_rerank_profiles_idempotently(
     monkeypatch.setattr(settings, "db", str(db_e))
     initialize(seed_demo=False)
     sealed_local = seal("sk-local-unbound")
-    _seed_pre37_db(
+    _seed_pre38_db(
         db_e,
         [
             ("llm_rerank_provider", "ollama", 0),
@@ -4140,7 +4140,7 @@ def test_migration_37_upgrades_legacy_llm_rerank_profiles_idempotently(
     monkeypatch.setattr(settings, "db", str(db_f))
     initialize(seed_demo=False)
     sealed_quarantine = seal("sk-quarantined")
-    _seed_pre37_db(
+    _seed_pre38_db(
         db_f,
         [
             ("llm_rerank_mode", "corrupted-mode", 0),

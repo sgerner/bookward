@@ -546,4 +546,165 @@ describe('reader-form-actions enhancers and reload policy', () => {
 			'finally:true:42'
 		]);
 	});
+
+	it('cancels duplicate submissions across all enhancers while pending and recovers pending state after failure so retries succeed', async () => {
+		const pendingKeys = new Set<string>();
+		const setPending = (key: string, pending: boolean) => {
+			if (pending) pendingKeys.add(key);
+			else pendingKeys.delete(key);
+		};
+		const isPending = (key: string) => pendingKeys.has(key);
+
+		// 1. createMarkReadSubmit: blocks repeated activation while in flight, recovers after failure, and succeeds on retry
+		const markReadErrors: string[] = [];
+		const markReadSuccess = vi.fn();
+		const markReadSubmit = createMarkReadSubmit({
+			bookId: 77,
+			isPending,
+			setError: (msg) => markReadErrors.push(msg),
+			setPending,
+			startOptimistic: () => ({}),
+			onSuccess: markReadSuccess
+		});
+
+		const inFlightMarkRead = markReadSubmit({
+			formData: new FormData(),
+			submitter: null
+		} as never);
+		expect(pendingKeys.has('shortlist-read-77')).toBe(true);
+
+		const cancelMarkReadDup = vi.fn();
+		expect(
+			markReadSubmit({
+				formData: new FormData(),
+				submitter: null,
+				cancel: cancelMarkReadDup
+			} as never)
+		).toBeUndefined();
+		expect(cancelMarkReadDup).toHaveBeenCalledTimes(1);
+
+		await (inFlightMarkRead as (arg: unknown) => Promise<void>)({
+			update: vi.fn(),
+			result: { type: 'failure', status: 500, data: { message: 'Database locked' } }
+		});
+		expect(pendingKeys.has('shortlist-read-77')).toBe(false);
+		expect(markReadErrors.at(-1)).toBe('Database locked');
+
+		// Retry after failure succeeds cleanly
+		const retryMarkRead = markReadSubmit({
+			formData: new FormData(),
+			submitter: null
+		} as never);
+		await (retryMarkRead as (arg: unknown) => Promise<void>)({
+			update: vi.fn().mockResolvedValue(undefined),
+			result: { type: 'success', status: 200, data: { message: 'Marked Read.' } }
+		});
+		expect(pendingKeys.has('shortlist-read-77')).toBe(false);
+		expect(markReadSuccess).toHaveBeenCalledTimes(1);
+
+		// 2. createUndoDecisionSubmit: blocks duplicate activation while pending and recovers after error
+		const undoSubmit = createUndoDecisionSubmit({
+			key: 'undo-77',
+			isPending,
+			setPending,
+			startOptimistic: () => ({}),
+			clearUndoKey: () => {},
+			announceError: () => {}
+		});
+		const inFlightUndo = undoSubmit({ formData: new FormData(), submitter: null } as never);
+		expect(pendingKeys.has('undo-77')).toBe(true);
+		const cancelUndoDup = vi.fn();
+		expect(
+			undoSubmit({ formData: new FormData(), submitter: null, cancel: cancelUndoDup } as never)
+		).toBeUndefined();
+		expect(cancelUndoDup).toHaveBeenCalledTimes(1);
+		await (inFlightUndo as (arg: unknown) => Promise<void>)({
+			update: vi.fn(),
+			result: { type: 'error', error: new Error('Offline') }
+		});
+		expect(pendingKeys.has('undo-77')).toBe(false);
+
+		// 3. createPendingActionSubmit: blocks duplicate activation, recovers after thrown update(), and allows retry
+		const syncSuccess = vi.fn();
+		const syncSubmit = createPendingActionSubmit({
+			key: 'sync',
+			isPending,
+			setPending,
+			announceError: () => {},
+			onSuccess: syncSuccess
+		});
+		const inFlightSync = syncSubmit({
+			action: new URL('http://bookward.test/?/runSync'),
+			formData: new FormData(),
+			submitter: null
+		} as never);
+		expect(pendingKeys.has('sync')).toBe(true);
+
+		const cancelPending = vi.fn();
+		expect(
+			syncSubmit({
+				action: new URL('http://bookward.test/?/runSync'),
+				formData: new FormData(),
+				submitter: null,
+				cancel: cancelPending
+			} as never)
+		).toBeUndefined();
+		expect(cancelPending).toHaveBeenCalledTimes(1);
+
+		await (inFlightSync as (arg: unknown) => Promise<void>)({
+			update: vi.fn().mockRejectedValue(new Error('Invalidate failed')),
+			result: { type: 'success', status: 200, data: { reloadWorkspace: true } }
+		});
+		expect(pendingKeys.has('sync')).toBe(false);
+		expect(syncSuccess).not.toHaveBeenCalled();
+
+		const retrySync = syncSubmit({
+			action: new URL('http://bookward.test/?/runSync'),
+			formData: new FormData(),
+			submitter: null
+		} as never);
+		await (retrySync as (arg: unknown) => Promise<void>)({
+			update: vi.fn().mockResolvedValue(undefined),
+			result: { type: 'success', status: 200, data: { reloadWorkspace: true } }
+		});
+		expect(pendingKeys.has('sync')).toBe(false);
+		expect(syncSuccess).toHaveBeenCalledTimes(1);
+
+		// 4. createSourceEditSubmit: blocks aria-disabled="true" or isPending duplicate submits and recovers after error
+		const ariaDisabledSubmitter = {
+			getAttribute: (name: string) => (name === 'aria-disabled' ? 'true' : null)
+		} as unknown as HTMLElement;
+		const cancelEdit = vi.fn();
+		const editSubmit = createSourceEditSubmit({
+			sourceId: 5,
+			isPending,
+			setPending,
+			saveDraft: () => {},
+			clearDraft: () => {},
+			setOpen: () => {},
+			announceError: () => {}
+		});
+		expect(
+			editSubmit({
+				formData: new FormData(),
+				submitter: ariaDisabledSubmitter,
+				cancel: cancelEdit
+			} as never)
+		).toBeUndefined();
+		expect(cancelEdit).toHaveBeenCalledTimes(1);
+		expect(pendingKeys.has('edit-source-5')).toBe(false);
+
+		const inFlightEdit = editSubmit({ formData: new FormData(), submitter: null } as never);
+		expect(pendingKeys.has('edit-source-5')).toBe(true);
+		const cancelEditInFlight = vi.fn();
+		expect(
+			editSubmit({ formData: new FormData(), submitter: null, cancel: cancelEditInFlight } as never)
+		).toBeUndefined();
+		expect(cancelEditInFlight).toHaveBeenCalledTimes(1);
+		await (inFlightEdit as (arg: unknown) => Promise<void>)({
+			update: vi.fn(),
+			result: { type: 'error', error: new Error('Feed check timed out') }
+		});
+		expect(pendingKeys.has('edit-source-5')).toBe(false);
+	});
 });

@@ -180,7 +180,7 @@
         <button
           type="submit"
           class="btn btn-reflow min-h-11 preset-filled-primary-500"
-          disabled={isPending(`shortlist-read-${book.id}`)}
+          aria-disabled={isPending(`shortlist-read-${book.id}`)}
           aria-busy={isPending(`shortlist-read-${book.id}`)}
         >
           {#if isPending(`shortlist-read-${book.id}`)}<RefreshCw size={16} class="animate-spin" /> Saving…{:else}<Check size={16} /> Mark Read{/if}
