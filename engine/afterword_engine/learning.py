@@ -709,15 +709,21 @@ def _latest_preceding_impression(con, candidate_id: int, read_time: datetime, da
     )
 
 
-def _read_label(read: dict[str, Any]):
-    rating = read.get("rating")
-    if rating is None:
-        return 0.75, "completed_unrated", 0.4
+def _normalized_read_rating(raw_rating: Any) -> float | None:
+    if raw_rating is None or isinstance(raw_rating, bool):
+        return None
     try:
-        rating = float(rating)
+        rating = float(raw_rating)
     except (TypeError, ValueError):
-        return 0.75, "completed_unrated", 0.4
+        return None
     if not math.isfinite(rating) or rating <= 0 or rating > 5:
+        return None
+    return rating
+
+
+def _read_label(read: dict[str, Any]):
+    rating = _normalized_read_rating(read.get("rating"))
+    if rating is None:
         return 0.75, "completed_unrated", 0.4
     if rating >= 4:
         return 1.0, "rating_positive", 1.0
@@ -851,7 +857,7 @@ def _attribute_read_outcomes_in_connection(con) -> dict[str, int]:
             "read_source": str(read.get("source") or "unknown")[:32],
             "time_precision": "day" if day_precision else "timestamp",
         }
-        read_value = float(read["rating"]) if read.get("rating") is not None else None
+        read_value = _normalized_read_rating(read.get("rating"))
         occurred_at = read.get("read_at") or read.get("created_at") or utc_now()
 
         # Candidate foreign keys cascade on delete, so any surviving read event
@@ -1028,8 +1034,7 @@ def sync_read_rating_in_connection(con, read: dict[str, Any]) -> dict[str, int]:
     """Synchronize read telemetry and attributed outcomes after an inline rating edit."""
 
     read_id = int(read["id"])
-    rating_raw = read.get("rating")
-    rating_value = _validate_value(float(rating_raw) if rating_raw is not None else None)
+    rating_value = _validate_value(_normalized_read_rating(read.get("rating")))
     label, label_kind, confidence = _read_label(read)
 
     existing_events = [
@@ -1329,11 +1334,7 @@ def reconcile_read_outcomes_in_connection(
     if read_time is not None and not skip_attribution:
         impression = _latest_preceding_impression(con, candidate_id, read_time, day_precision)
 
-    rating_value = (
-        _validate_value(float(read_row["rating"]))
-        if read_row.get("rating") is not None
-        else None
-    )
+    rating_value = _validate_value(_normalized_read_rating(read_row.get("rating")))
     label, label_kind, confidence = _read_label(read_row)
     metadata: dict[str, Any] = {
         "read_source": str(read_row.get("source") or "unknown")[:32],
