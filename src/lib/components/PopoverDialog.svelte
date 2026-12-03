@@ -91,6 +91,7 @@
 		triggerLabel,
 		triggerTitle,
 		triggerClass = 'btn btn-icon min-h-11 min-w-11 preset-tonal-surface',
+		triggerCardAction,
 		dialogLabel,
 		dialogLabelledby,
 		panelClass = '',
@@ -104,6 +105,7 @@
 		triggerLabel?: string;
 		triggerTitle?: string;
 		triggerClass?: string;
+		triggerCardAction?: string;
 		dialogLabel?: string;
 		dialogLabelledby?: string;
 		panelClass?: string;
@@ -247,6 +249,7 @@
 		class={triggerClass}
 		aria-label={triggerLabel}
 		title={triggerTitle}
+		data-card-action={triggerCardAction}
 		aria-haspopup="dialog"
 		aria-expanded={open}
 		aria-controls={resolvedPanelId}
