@@ -1084,6 +1084,10 @@ describe('SwitchControl real Svelte 5 client DOM interactions', () => {
 						let derivedOverride = $state<boolean | null>(null);
 						const derivedChecked = $derived(derivedOverride ?? false);
 						let disabledChecked = $state(false);
+						let busyChecked = $state(true);
+						let busyPending = $state(false);
+						let submitBusy = $state(false);
+						let submitCount = $state(0);
 						let toggleEvents = $state<boolean[]>([]);
 					</script>
 
@@ -1126,6 +1130,36 @@ describe('SwitchControl real Svelte 5 client DOM interactions', () => {
 							onToggle={(next) => toggleEvents.push(next)}
 						/>
 						<output id="disabled-state">{String(disabledChecked)}</output>
+					</div>
+
+					<div id="busy-row">
+						<SwitchControl
+							id="busy-button-switch"
+							ariaLabel="Busy toggle switch"
+							busy={busyPending}
+							bind:checked={busyChecked}
+						/>
+						<form
+							id="busy-submit-form"
+							onsubmit={(event) => {
+								event.preventDefault();
+								if (submitBusy) return;
+								submitCount += 1;
+								submitBusy = true;
+							}}
+						>
+							<SwitchControl
+								id="busy-submit-switch"
+								type="submit"
+								tone="primary"
+								checked={true}
+								busy={submitBusy}
+								ariaLabel="Toggle Bookward demo books"
+							/>
+						</form>
+						<button id="set-busy-btn" type="button" onclick={() => (busyPending = !busyPending)}>Toggle busy</button>
+						<button id="clear-submit-busy-btn" type="button" onclick={() => (submitBusy = false)}>Clear submit busy</button>
+						<output id="busy-state">{String(busyChecked)}:{submitCount}:{String(submitBusy)}</output>
 					</div>
 				`,
 				'src/lib/components/__virtual_switch_entry.ts': `
@@ -1249,6 +1283,122 @@ describe('SwitchControl real Svelte 5 client DOM interactions', () => {
 			stateText: 'false',
 			toggleLog: 'false:true,false',
 		});
+
+		// Verify busy={true} preserves keyboard focus, exposes aria-busy + aria-disabled without native disabled, and blocks duplicate clicks/submits
+		const busyResult = await session.evaluate<{
+			busyButtonFocused: boolean;
+			busyButtonDisabled: boolean;
+			busyButtonAriaDisabled: string | null;
+			busyButtonAriaBusy: string | null;
+			busyCheckedAfterWhileBusy: string | null;
+			submitSwitchFocusedAfterFirstSubmit: boolean;
+			submitSwitchDisabled: boolean;
+			submitSwitchAriaDisabled: string | null;
+			submitSwitchAriaBusy: string | null;
+			busyStateOutput: string;
+		}>(`
+			(() => {
+				const busyBtn = document.getElementById('busy-button-switch');
+				const setBusyBtn = document.getElementById('set-busy-btn');
+				setBusyBtn.click();
+				window.__flush();
+				busyBtn.focus();
+				busyBtn.click();
+				window.__flush();
+				const busyButtonFocused = document.activeElement === busyBtn;
+				const busyButtonDisabled = busyBtn.disabled;
+				const busyButtonAriaDisabled = busyBtn.getAttribute('aria-disabled');
+				const busyButtonAriaBusy = busyBtn.getAttribute('aria-busy');
+				const busyCheckedAfterWhileBusy = busyBtn.getAttribute('aria-checked');
+
+				const submitSwitch = document.getElementById('busy-submit-switch');
+				submitSwitch.focus();
+				submitSwitch.click();
+				window.__flush();
+				const submitSwitchFocusedAfterFirstSubmit = document.activeElement === submitSwitch;
+				const submitSwitchDisabled = submitSwitch.disabled;
+				const submitSwitchAriaDisabled = submitSwitch.getAttribute('aria-disabled');
+				const submitSwitchAriaBusy = submitSwitch.getAttribute('aria-busy');
+				// Attempt duplicate click while submitBusy is true
+				submitSwitch.click();
+				window.__flush();
+				return {
+					busyButtonFocused,
+					busyButtonDisabled,
+					busyButtonAriaDisabled,
+					busyButtonAriaBusy,
+					busyCheckedAfterWhileBusy,
+					submitSwitchFocusedAfterFirstSubmit,
+					submitSwitchDisabled,
+					submitSwitchAriaDisabled,
+					submitSwitchAriaBusy,
+					busyStateOutput: document.getElementById('busy-state').textContent ?? '',
+				};
+			})()
+		`);
+		expect(busyResult).toEqual({
+			busyButtonFocused: true,
+			busyButtonDisabled: false,
+			busyButtonAriaDisabled: 'true',
+			busyButtonAriaBusy: 'true',
+			busyCheckedAfterWhileBusy: 'true',
+			submitSwitchFocusedAfterFirstSubmit: true,
+			submitSwitchDisabled: false,
+			submitSwitchAriaDisabled: 'true',
+			submitSwitchAriaBusy: 'true',
+			busyStateOutput: 'true:1:true',
+		});
+
+		// Verify real keyboard Space/Enter activation, repeated press suppression while busy, and recovery after busy clears
+		await session.evaluate(`
+			(() => {
+				document.getElementById('clear-submit-busy-btn').click();
+				window.__flush();
+				document.getElementById('busy-submit-switch').focus();
+			})()
+		`);
+		await session.pressKey(' ');
+		// Repeated Space and Enter while submitBusy is true must be suppressed while retaining focus
+		await session.pressKey(' ');
+		await session.pressKey('Enter');
+
+		const keyboardWhileBusy = await session.evaluate<{
+			focused: boolean;
+			focusVisible: boolean;
+			busyStateOutput: string;
+		}>(`
+			(() => {
+				window.__flush();
+				const submitSwitch = document.getElementById('busy-submit-switch');
+				return {
+					focused: document.activeElement === submitSwitch,
+					focusVisible: submitSwitch.matches(':focus-visible'),
+					busyStateOutput: document.getElementById('busy-state').textContent ?? '',
+				};
+			})()
+		`);
+		expect(keyboardWhileBusy).toEqual({
+			focused: true,
+			focusVisible: true,
+			busyStateOutput: 'true:2:true',
+		});
+
+		// Recover from pending failure (submitBusy -> false) while keeping keyboard focus on the switch, then retry via Enter
+		await session.evaluate(`
+			(() => {
+				document.getElementById('clear-submit-busy-btn').click();
+				window.__flush();
+				document.getElementById('busy-submit-switch').focus();
+			})()
+		`);
+		await session.pressKey('Enter');
+		const afterRetry = await session.evaluate<string>(`
+			(() => {
+				window.__flush();
+				return document.getElementById('busy-state').textContent ?? '';
+			})()
+		`);
+		expect(afterRetry).toBe('true:3:true');
 	});
 });
 
