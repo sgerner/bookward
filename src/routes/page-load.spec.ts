@@ -236,6 +236,8 @@ describe("universal +page.ts view preloading and SSR form rendering", () => {
     expect(body).toContain(">Settings.</h1>");
     expect(body).toContain("Backup &amp; recovery");
     expect(body).toContain('id="librarr-settings"');
+    expect(body).toContain('action="?/configureLlmRerank"');
+    expect(body).toContain("Ollama · local native");
     expect(body).toContain('action="?/configureDigest"');
     expect(body).toContain('action="?/createApiToken"');
     expect(body).toContain('name="__profile_id" value="profile-ssr-42"');
@@ -385,6 +387,8 @@ describe("universal +page.ts view preloading and SSR form rendering", () => {
       "src/lib/librarr-stream.ts",
       "src/lib/api-token-clipboard.ts",
       "src/lib/digest-ui.ts",
+      "src/lib/llm-rerank.ts",
+      "src/lib/llm-rerank-ui.ts",
       "src/lib/source-health.ts",
       "src/lib/models-catalog.ts",
     ];

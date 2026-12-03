@@ -1,3 +1,13 @@
+export type BackupSnapshot = {
+  id: string;
+  created_at: string;
+  size_bytes: number;
+  trigger?: "scheduled" | "manual" | "safety" | "unknown" | string | null;
+  reads_count?: number | null;
+  shortlist_count?: number | null;
+  sources_count?: number | null;
+};
+
 export type BackupStatus = {
   enabled: boolean;
   interval_hours: number;
@@ -7,7 +17,7 @@ export type BackupStatus = {
   last_success_at: string | null;
   last_error: string | null;
   next_backup_at: string | null;
-  backups: Array<{ id: string; created_at: string; size_bytes: number }>;
+  backups: Array<BackupSnapshot>;
   retention_enabled?: boolean;
   evidence_rotation_enabled?: boolean;
   database_size_bytes?: number;
