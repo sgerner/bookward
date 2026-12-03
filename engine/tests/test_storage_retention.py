@@ -1290,15 +1290,14 @@ def test_is_storage_retention_enabled_and_rotation_fail_closed_and_log(
     assert any("failing closed" in rec.message for rec in caplog.records)
 
 
-def test_conservative_defaults_and_decoupled_rotation_and_retention_controls(
+def test_defaults_and_decoupled_rotation_and_retention_controls(
     database, monkeypatch
 ):
-    # Fresh Settings defaults are conservative (False) unless opted in.
     fresh_defaults = Settings(_env_file=None)
     assert fresh_defaults.retention_enabled is False
-    assert fresh_defaults.evidence_rotation_enabled is False
+    assert fresh_defaults.evidence_rotation_enabled is True
     assert is_storage_retention_enabled() is False
-    assert is_evidence_rotation_enabled() is False
+    assert is_evidence_rotation_enabled() is True
 
     now = datetime(2026, 11, 21, 19, 0, tzinfo=UTC)
     old_sql = (now - timedelta(days=60)).strftime("%Y-%m-%d %H:%M:%S")
@@ -1312,14 +1311,14 @@ def test_conservative_defaults_and_decoupled_rotation_and_retention_controls(
         )
     run_1 = _build_complete_run(rec_id, 1)
 
-    # 1. Conservative default: neither scheduled retention nor evidence rotation deletes anything.
+    # Below the watermark, neither policy deletes anything.
     assert backups.maintenance_is_due(now) is False
     default_maint = run_storage_maintenance(now=now)
     assert default_maint["skipped"] is True
     assert default_maint["reason"] == "retention_disabled"
     with transaction() as con:
         rot = rotate_recommendation_evidence_if_needed(
-            con, incoming_bytes=10_000_000, max_bytes=1024
+            con
         )
         assert rot["rotated_runs"] == 0
         assert load_decision_evidence(con, run_1)["capture_status"] == "complete"
@@ -1328,7 +1327,7 @@ def test_conservative_defaults_and_decoupled_rotation_and_retention_controls(
     with TestClient(app, headers=authenticated_headers()) as client:
         initial_status = client.get("/api/backups").json()
         assert initial_status["retention_enabled"] is False
-        assert initial_status["evidence_rotation_enabled"] is False
+        assert initial_status["evidence_rotation_enabled"] is True
 
         # 2. Enabling evidence rotation does NOT enable scheduled table retention.
         rot_on = client.post("/api/backups/evidence-rotation", json={"enabled": True})
@@ -1467,5 +1466,5 @@ def test_side_effect_free_backups_and_compaction_only_recovery(
         assert status["retention_enabled"] is True
         assert status["auto_vacuum_mode"] == "incremental"
         assert status["live_size_bytes"] == payload["after_bytes"]
-        assert status["evidence_quota_bytes"] == 512 * 1024 * 1024
+        assert status["evidence_quota_bytes"] == 2 * 1024 * 1024 * 1024
         assert status["evidence_status"] == "healthy"

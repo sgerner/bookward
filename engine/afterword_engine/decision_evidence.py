@@ -74,7 +74,7 @@ MAX_PROFILE_ITEMS = 5_000
 MAX_VECTOR_COUNT = 6_000
 MAX_VECTOR_BYTES = 32 * 1024 * 1024
 MAX_EVIDENCE_JSON_BYTES = 8 * 1024 * 1024
-MAX_STORED_EVIDENCE_BYTES = 512 * 1024 * 1024
+MAX_STORED_EVIDENCE_BYTES = 2 * 1024 * 1024 * 1024
 EVIDENCE_HIGH_WATERMARK_RATIO = 0.80
 EVIDENCE_LOW_WATERMARK_RATIO = 0.65
 EVIDENCE_ROTATION_ENABLED_KEY = "evidence_rotation_enabled"
@@ -632,7 +632,7 @@ def _read_bool_setting_fail_closed(
 
 
 def is_evidence_rotation_enabled(connection=None) -> bool:
-    """Return whether 512 MiB replay-evidence watermark rotation is enabled."""
+    """Return whether 2 GiB replay-evidence watermark rotation is enabled."""
 
     return _read_bool_setting_fail_closed(
         EVIDENCE_ROTATION_ENABLED_KEY,

@@ -440,7 +440,7 @@ def test_capture_caps_and_storage_quota_fail_open_with_explicit_incomplete_marke
     with transaction() as con:
         con.execute(
             "UPDATE recommendation_evidence_budget SET used_bytes=? WHERE id=1",
-            (512 * 1024 * 1024,),
+            (2 * 1024 * 1024 * 1024,),
         )
         candidate = dict(candidate)
         candidate["id"] = int(candidate["id"])

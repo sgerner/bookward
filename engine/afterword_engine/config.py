@@ -6,11 +6,9 @@ class Settings(BaseSettings):
     backup_dir: str = ""
     backup_interval_hours: int = 24
     backup_retention_count: int = 7
-    # Scheduled background row retention and 512 MiB replay-evidence watermark
-    # rotation are opt-in by default; operators can enable them globally via env
-    # or per profile in Settings -> Backup & recovery.
+    # Evidence rotation protects the replay budget independently of scheduled retention.
     retention_enabled: bool = False
-    evidence_rotation_enabled: bool = False
+    evidence_rotation_enabled: bool = True
     embedding_backend: str = "local"
     embedding_model: str = "hashing-768"
     embedding_url: str = "http://ollama:11434"
