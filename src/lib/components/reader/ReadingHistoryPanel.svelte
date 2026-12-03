@@ -114,7 +114,7 @@
 
 <script lang="ts">
   import { onDestroy, tick, untrack } from "svelte";
-  import { ArrowRight, BookOpen, ChevronDown, RefreshCw } from "@lucide/svelte";
+  import { ArrowRight, BookOpen, ChevronDown, RefreshCw, Trash } from "@lucide/svelte";
   import InlineAlert from "#lib/components/InlineAlert.svelte";
   import LabeledSelect from "#lib/components/LabeledSelect.svelte";
   import StarRating from "#lib/components/StarRating.svelte";
@@ -139,11 +139,13 @@
   } from "#lib/reading-history-dates.js";
   import { applyRatingOverrides } from "#lib/reading-history-ratings.js";
   import { formatReadingSourceLabel } from "#lib/reading-sources.js";
+  import RemoveReadModal from "./RemoveReadModal.svelte";
   import {
     getOrCreateReadingHistoryCacheEntry,
     getSharedRatingSession,
     markCachedReadingHistoryRating,
   } from "./shared-rating-session.js";
+  import type { RemoveReadBookItem } from "./types.js";
 
   let {
     cacheKey,
@@ -161,6 +163,7 @@
     announceActionError,
     onHistoryItemRated,
     onHistoryItemDateChanged,
+    onRequestRemoveRead,
   }: {
     cacheKey: object;
     sessionKey: object;
@@ -177,6 +180,13 @@
     announceActionError: (message: string) => void;
     onHistoryItemRated?: (id: number, rating: number | null) => void;
     onHistoryItemDateChanged?: (id: number, patch: DateOverridePatch) => void;
+    onRequestRemoveRead?: (request: {
+      item: RemoveReadBookItem;
+      surface: "history";
+      listIds: number[];
+      opener: HTMLElement;
+      modalComponent: typeof RemoveReadModal;
+    }) => void;
   } = $props();
 
   const initialCache = untrack(() =>
@@ -247,6 +257,25 @@
       entry.id === id ? { ...entry, rating } : entry,
     );
     markCachedReadingHistoryRating(activeCacheKey, id, rating);
+  });
+  const unsubscribeRemoved = ratingSession.subscribeItemRemoved((deletedId) => {
+    const beforeLen = readingHistory.length;
+    readingHistory = readingHistory.filter((entry) => entry.id !== deletedId);
+    if (expandedReadingDetails.includes(deletedId)) {
+      expandedReadingDetails = expandedReadingDetails.filter(
+        (id) => id !== deletedId,
+      );
+    }
+    if (deletedId in readDateDrafts) {
+      const nextDrafts = { ...readDateDrafts };
+      delete nextDrafts[deletedId];
+      readDateDrafts = nextDrafts;
+    }
+    if (readingHistory.length !== beforeLen) {
+      immediate = true;
+      syncCacheSnapshot();
+      invalidateReadingHistoryScores();
+    }
   });
   const unsubscribeScoreRefresh = ratingSession.subscribeScoreRefresh(() => {
     invalidateReadingHistoryScores();
@@ -360,6 +389,7 @@
     detachScoreHost();
     unsubscribeState();
     unsubscribeItem();
+    unsubscribeRemoved();
     unsubscribeScoreRefresh();
   });
 
@@ -751,6 +781,31 @@
               <p class="text-[11px] leading-4 text-surface-600-400">
                 Synced from Goodreads RSS — future feed syncs may overwrite changes if Goodreads differs.
               </p>
+            {/if}
+            {#if onRequestRemoveRead}
+              <div class="flex flex-wrap items-center justify-end pt-0.5">
+                <button
+                  type="button"
+                  data-remove-read-trigger={`history-${item.id}`}
+                  class="btn btn-xs btn-reflow min-h-9 preset-tonal-error"
+                  aria-label={`Remove from read: ${item.title} by ${item.author}`}
+                  onclick={(event) =>
+                    onRequestRemoveRead({
+                      item: {
+                        id: item.id,
+                        title: item.title,
+                        author: item.author,
+                        source: item.source,
+                      },
+                      surface: "history",
+                      listIds: visibleReadingHistory.map((entry) => entry.id),
+                      opener: event.currentTarget,
+                      modalComponent: RemoveReadModal,
+                    })}
+                >
+                  <Trash size={13} /> Remove from read
+                </button>
+              </div>
             {/if}
           </div>
           <details

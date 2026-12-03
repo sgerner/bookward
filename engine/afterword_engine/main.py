@@ -141,7 +141,11 @@ from .digest import (
     validate_digest_channel_credentials,
     validate_digest_config,
 )
-from .decision_evidence import retract_recommendation_outcome_evidence
+from .decision_evidence import (
+    archive_recommendation_event,
+    purge_recommendation_evidence,
+    retract_recommendation_outcome_evidence,
+)
 from .event_reversals import (
     SHORTLIST_OUTCOME_LABEL_KINDS,
     active_rejected_candidate_sql,
@@ -216,6 +220,7 @@ from .identity import (
     WorkIdentityIndex,
     _is_unknown_author_row,
     _split_title_match_keys,
+    book_author_identity_key,
     book_identity,
     book_identity_match_index,
     book_openlibrary_work_id,
@@ -2824,6 +2829,12 @@ class ReadingHistoryRatingIn(BaseModel):
 
 UpdateReadIn = ReadingHistoryRatingIn
 
+ReadingHistoryDeleteTarget = Literal["discover", "shortlist"]
+
+
+class ReadingHistoryDeleteIn(BaseModel):
+    target_status: ReadingHistoryDeleteTarget = "discover"
+
 
 class TelemetryEventIn(BaseModel):
     event_key: str = Field(min_length=8, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$")
@@ -4603,6 +4614,759 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
         "read_at": updated.get("read_at"),
         "source": updated.get("source") or "",
         "created_at": updated.get("created_at"),
+        "job_id": job_id,
+    }
+
+
+def _evict_profile_rated_read_vector_cache() -> None:
+    try:
+        tenant_key = (
+            current_profile_id() or "legacy",
+            str(profile_database_path().resolve()),
+        )
+    except Exception:
+        return
+    stale_keys = [
+        key
+        for key in list(_RATED_READ_VECTOR_CACHE)
+        if isinstance(key, tuple) and len(key) >= 1 and key[0] == tenant_key
+    ]
+    for key in stale_keys:
+        _RATED_READ_VECTOR_CACHE.pop(key, None)
+
+
+_AUTHOR_HISTORY_REASONS = frozenset(
+    {
+        "You rated a book by this author highly",
+        "This author has mixed ratings in your reading history",
+        "Reduced: you rated a book by this author poorly",
+        "Reduced: you rated books by this author poorly",
+    }
+)
+
+
+def _scrub_deleted_read_explanations_in_connection(
+    con,
+    deleted_read: dict[str, Any],
+    remaining_reads: Sequence[dict[str, Any]],
+) -> None:
+    deleted_title = str(deleted_read.get("title") or "").strip()
+    deleted_author_key = book_author_identity_key(str(deleted_read.get("author") or ""))
+    remaining_rated = [
+        item
+        for item in remaining_reads
+        if item.get("rating") is not None and 1 <= float(item["rating"]) <= 5
+    ]
+
+    stale_exact_reasons: set[str] = set()
+    if deleted_title:
+        has_same_positive_title = any(
+            str(item.get("title") or "").strip() == deleted_title
+            and float(item["rating"]) >= 4
+            for item in remaining_rated
+        )
+        has_same_negative_title = any(
+            str(item.get("title") or "").strip() == deleted_title
+            and float(item["rating"]) <= 2
+            for item in remaining_rated
+        )
+        if not has_same_positive_title:
+            stale_exact_reasons.add(f"Closest highly rated title: {deleted_title}")
+        if not has_same_negative_title:
+            stale_exact_reasons.add(f"Reduced: similar to a 1–2★ book — {deleted_title}")
+
+    scrub_author = bool(deleted_author_key) and not any(
+        book_author_identity_key(str(item.get("author") or "")) == deleted_author_key
+        for item in remaining_rated
+    )
+
+    if stale_exact_reasons and deleted_title:
+        for crow in con.execute(
+            "SELECT id, explanation FROM candidates WHERE explanation LIKE ?",
+            (f"%{deleted_title}%",),
+        ).fetchall():
+            try:
+                parsed = json.loads(crow["explanation"] or "[]")
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(parsed, list):
+                continue
+            filtered = [item for item in parsed if item not in stale_exact_reasons]
+            if filtered != parsed:
+                con.execute(
+                    "UPDATE candidates SET explanation=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    (json.dumps(filtered), int(crow["id"])),
+                )
+
+    if scrub_author:
+        for crow in con.execute(
+            "SELECT id, author, explanation FROM candidates "
+            "WHERE explanation != '[]' AND explanation LIKE '%author%'"
+        ).fetchall():
+            if book_author_identity_key(str(crow["author"] or "")) != deleted_author_key:
+                continue
+            try:
+                parsed = json.loads(crow["explanation"] or "[]")
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(parsed, list):
+                continue
+            filtered = [item for item in parsed if item not in _AUTHOR_HISTORY_REASONS]
+            if filtered != parsed:
+                con.execute(
+                    "UPDATE candidates SET explanation=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    (json.dumps(filtered), int(crow["id"])),
+                )
+
+
+def _retract_negative_explicit_feedback_outcomes(
+    con,
+    candidate_id: int,
+    *,
+    event_type: str,
+    source: str = "ui",
+) -> None:
+    now = datetime.now(UTC).isoformat()
+    con.execute(
+        "DELETE FROM recommendation_outcomes "
+        "WHERE label_kind='explicit_feedback' AND label < 0.5 AND ("
+        "event_id IN (SELECT id FROM recommendation_events WHERE candidate_id=?) "
+        "OR impression_id IN (SELECT id FROM recommendation_impressions WHERE candidate_id=?))",
+        (int(candidate_id), int(candidate_id)),
+    )
+    active_keys = [
+        str(item["event_key"])
+        for item in con.execute(
+            "SELECT DISTINCT o.event_key FROM recommendation_evidence_outcomes o "
+            "WHERE o.candidate_id=? AND o.label_kind='explicit_feedback' AND o.label < 0.5 "
+            "AND o.event_revision=MAX("
+            "COALESCE((SELECT MAX(o2.event_revision) FROM recommendation_evidence_outcomes o2 "
+            "WHERE o2.event_key=o.event_key),0),"
+            "COALESCE((SELECT MAX(e.revision) FROM recommendation_evidence_events e "
+            "WHERE e.event_key=o.event_key),0)"
+            ") ORDER BY o.id",
+            (int(candidate_id),),
+        ).fetchall()
+    ]
+    for key in active_keys:
+        archive_recommendation_event(
+            con,
+            event_key=key,
+            run_id=None,
+            candidate_id=int(candidate_id),
+            event_type=event_type,
+            value=None,
+            source=source,
+            occurred_at=now,
+        )
+
+
+def _candidate_was_actively_imported(
+    con,
+    candidate: Mapping[str, Any],
+    *,
+    excluded_event_ids: set[int],
+    excluded_event_keys: set[str] | None = None,
+) -> bool:
+    cid = int(candidate["id"])
+    if str(candidate.get("status") or "") == "imported":
+        return True
+    excl_clause = ""
+    params: list[Any] = [cid]
+    if excluded_event_ids:
+        ordered_excl = sorted(excluded_event_ids)
+        excl_marks = ",".join("?" for _ in ordered_excl)
+        excl_clause += f" AND e.id NOT IN ({excl_marks})"
+        params.extend(ordered_excl)
+    if excluded_event_keys:
+        ordered_keys = sorted(excluded_event_keys)
+        key_marks = ",".join("?" for _ in ordered_keys)
+        excl_clause += f" AND e.event_key NOT IN ({key_marks})"
+        params.extend(ordered_keys)
+    latest_event = con.execute(
+        "SELECT e.event_type "
+        "FROM recommendation_events e "
+        "WHERE e.candidate_id=? "
+        "AND e.event_type IN ('save','reject','maybe_later','restore','librarr_import')"
+        f"{excl_clause} "
+        f"AND {event_not_undo_compensation_sql('e', include_source=True)} "
+        f"AND {event_not_undone_feedback_sql('e', 'f')} "
+        "ORDER BY datetime(e.occurred_at) DESC, e.id DESC LIMIT 1",
+        params,
+    ).fetchone()
+    if latest_event is not None:
+        return str(latest_event["event_type"]) == "librarr_import"
+    latest_feedback = con.execute(
+        f"SELECT action FROM feedback WHERE candidate_id=? "
+        f"AND {feedback_active_sql('feedback')} "
+        "ORDER BY id DESC LIMIT 1",
+        (cid,),
+    ).fetchone()
+    if latest_feedback is not None:
+        return False
+    latest_undo_comp = con.execute(
+        "SELECT e.event_type "
+        "FROM recommendation_events e "
+        "WHERE e.candidate_id=? "
+        f"AND NOT {event_not_undo_compensation_sql('e', include_source=True)}"
+        f"{excl_clause} "
+        "ORDER BY datetime(e.occurred_at) DESC, e.id DESC LIMIT 1",
+        params,
+    ).fetchone()
+    if latest_undo_comp is not None:
+        return str(latest_undo_comp["event_type"]) == "librarr_import"
+    return (
+        con.execute(
+            "SELECT 1 FROM librarr_imports WHERE candidate_id=? AND status='complete' LIMIT 1",
+            (cid,),
+        ).fetchone()
+        is not None
+    )
+
+
+def _resolve_shortlist_save_provenance(
+    con,
+    candidate_id: int,
+) -> tuple[bool, str | None, float | None, str | None, float | None, int | None]:
+    """Resolve prior saved run_id and explicit_feedback outcome provenance after read purge."""
+    cid = int(candidate_id)
+    prior_event = con.execute(
+        "SELECT e.id, e.event_key, e.run_id, e.event_type "
+        "FROM recommendation_events e "
+        "WHERE e.candidate_id=? "
+        "AND e.event_type IN ('save','reject','maybe_later','restore') "
+        f"AND {event_not_undo_compensation_sql('e', include_source=True)} "
+        f"AND {event_not_undone_feedback_sql('e', 'f')} "
+        "ORDER BY datetime(e.occurred_at) DESC, e.id DESC LIMIT 1",
+        (cid,),
+    ).fetchone()
+    latest_active_fb = con.execute(
+        f"SELECT id, action FROM feedback WHERE candidate_id=? "
+        f"AND {feedback_active_sql('feedback')} "
+        "ORDER BY id DESC LIMIT 1",
+        (cid,),
+    ).fetchone()
+    latest_undo_comp = (
+        con.execute(
+            "SELECT e.id, e.event_key, e.run_id, e.event_type "
+            "FROM recommendation_events e "
+            "WHERE e.candidate_id=? "
+            f"AND NOT {event_not_undo_compensation_sql('e', include_source=True)} "
+            "ORDER BY datetime(e.occurred_at) DESC, e.id DESC LIMIT 1",
+            (cid,),
+        ).fetchone()
+        if prior_event is None and latest_active_fb is None
+        else None
+    )
+    prior_was_saved = (
+        str(prior_event["event_type"]) == "save"
+        and (
+            latest_active_fb is None
+            or str(latest_active_fb["action"]) == "save"
+        )
+        if prior_event is not None
+        else (
+            str(latest_active_fb["action"]) == "save"
+            if latest_active_fb is not None
+            else (
+                latest_undo_comp is not None
+                and str(latest_undo_comp["event_type"]) == "save"
+            )
+        )
+    )
+    if not prior_was_saved:
+        return False, None, 1.0, "explicit_feedback", 0.5, None
+
+    source_event = prior_event if prior_event is not None else latest_undo_comp
+    prior_run_id = (
+        str(source_event["run_id"])
+        if source_event is not None and source_event["run_id"]
+        else None
+    )
+    if prior_run_id and _run_impression(con, prior_run_id, cid) is None:
+        prior_run_id = None
+
+    archived_prior = (
+        con.execute(
+            "SELECT run_id, confidence "
+            "FROM recommendation_evidence_outcomes "
+            "WHERE event_key=? AND label_kind='explicit_feedback' "
+            "ORDER BY event_revision DESC, id DESC LIMIT 1",
+            (str(source_event["event_key"]),),
+        ).fetchone()
+        if source_event is not None and source_event["event_key"]
+        else None
+    )
+    if (
+        prior_run_id is None
+        and archived_prior is not None
+        and archived_prior["run_id"]
+        and _run_impression(con, str(archived_prior["run_id"]), cid) is not None
+    ):
+        prior_run_id = str(archived_prior["run_id"])
+
+    live_prior_outcome = con.execute(
+        "SELECT o.id, o.impression_id, o.confidence, i.run_id "
+        "FROM recommendation_outcomes o "
+        "LEFT JOIN recommendation_impressions i ON i.id=o.impression_id "
+        "WHERE o.label_kind='explicit_feedback' AND o.label >= 0.5 AND ("
+        "    o.event_id IN (SELECT id FROM recommendation_events WHERE candidate_id=?) "
+        "    OR i.candidate_id=?"
+        ") ORDER BY o.id DESC LIMIT 1",
+        (cid, cid),
+    ).fetchone()
+    if (
+        source_event is None
+        and prior_run_id is None
+        and live_prior_outcome is not None
+        and live_prior_outcome["run_id"]
+        and float(live_prior_outcome["confidence"] or 0.0) > 0.5
+        and _run_impression(con, str(live_prior_outcome["run_id"]), cid) is not None
+    ):
+        prior_run_id = str(live_prior_outcome["run_id"])
+
+    if live_prior_outcome is not None:
+        expected_unlinked_conf = 0.8 if prior_run_id else 0.5
+        latest_imp = _find_latest_impression(con, cid, prior_run_id)
+        rebind_outcome_id: int | None = None
+        if live_prior_outcome["impression_id"] is not None and (
+            latest_imp is None
+            or int(latest_imp["id"]) != int(live_prior_outcome["impression_id"])
+            or abs(float(live_prior_outcome["confidence"]) - expected_unlinked_conf)
+            > 1e-9
+        ):
+            rebind_outcome_id = int(live_prior_outcome["id"])
+        return True, prior_run_id, None, None, None, rebind_outcome_id
+
+    if (
+        archived_prior is not None
+        and prior_run_id == str(archived_prior["run_id"])
+    ):
+        restored_confidence = float(archived_prior["confidence"])
+    else:
+        restored_confidence = 0.8 if prior_run_id else 0.5
+    return True, prior_run_id, 1.0, "explicit_feedback", restored_confidence, None
+
+
+@app.delete("/api/reading-history/{read_id}")
+def delete_reading_history_entry(
+    read_id: int,
+    payload: Annotated[ReadingHistoryDeleteIn | None, Body()] = None,
+    target_status: Annotated[ReadingHistoryDeleteTarget | None, Query()] = None,
+):
+    """Delete one read entry, purge its per-read evidence/outcomes, and restore unmatched candidates."""
+    if read_id <= 0:
+        raise HTTPException(404, "Read entry not found")
+    has_payload = isinstance(payload, ReadingHistoryDeleteIn)
+    payload_has_target = has_payload and "target_status" in payload.model_fields_set
+    if (
+        target_status is not None
+        and payload_has_target
+        and payload.target_status != target_status
+    ):
+        raise HTTPException(
+            400,
+            "Conflicting target_status values in query and request body",
+        )
+    effective_target: ReadingHistoryDeleteTarget = (
+        target_status
+        if target_status is not None
+        else (payload.target_status if has_payload else "discover")
+    )
+
+    updated_candidate_ids: list[int] = []
+    restored_candidates: list[dict[str, Any]] = []
+    still_suppressed_by_other_read = False
+
+    with transaction() as con:
+        existing_row = con.execute(
+            "SELECT * FROM reads WHERE id=?",
+            (read_id,),
+        ).fetchone()
+        if not existing_row:
+            raise HTTPException(404, "Read entry not found")
+        deleted_read = dict(existing_row)
+
+        target_meta_rows = [
+            dict(item)
+            for item in con.execute(
+                "SELECT read_id, verified_work_id, identity_provider, identity_provider_id, identity_hash "
+                "FROM read_metadata WHERE read_id=? AND verified_work_id != ''",
+                (read_id,),
+            ).fetchall()
+        ]
+        deleted_index = ReadIdentityIndex.from_reads(
+            read_identity_rows_with_current_verified_work_ids(
+                [deleted_read],
+                target_meta_rows,
+            )
+        )
+
+        remaining_reads = [
+            dict(item)
+            for item in con.execute(
+                "SELECT * FROM reads WHERE id != ?",
+                (read_id,),
+            ).fetchall()
+        ]
+        remaining_meta_rows = [
+            dict(item)
+            for item in con.execute(
+                "SELECT read_id, verified_work_id, identity_provider, identity_provider_id, identity_hash "
+                "FROM read_metadata WHERE read_id != ? AND verified_work_id != ''",
+                (read_id,),
+            ).fetchall()
+        ]
+        remaining_index = ReadIdentityIndex.from_reads(
+            read_identity_rows_with_current_verified_work_ids(
+                remaining_reads,
+                remaining_meta_rows,
+            )
+        )
+
+        exact_key = f"read:{read_id:08d}"
+        prefix_glob = f"read:{read_id:08d}:*"
+        manual_glob = f"manual-read:*:{read_id:08d}"
+        attr_glob = f"attribution:read:{read_id:08d}:*"
+
+        deleted_event_ids: set[int] = set()
+        deleted_event_keys: set[str] = set()
+        deleted_linked_candidate_ids: set[int] = set()
+
+        for erow in con.execute(
+            "SELECT id, event_key, candidate_id FROM recommendation_events "
+            "WHERE event_key=? OR event_key GLOB ? "
+            "OR event_key GLOB ? "
+            "OR event_key GLOB ? "
+            "OR id IN (SELECT event_id FROM recommendation_outcomes WHERE read_id=? AND event_id IS NOT NULL)",
+            (exact_key, prefix_glob, manual_glob, attr_glob, read_id),
+        ).fetchall():
+            deleted_event_ids.add(int(erow["id"]))
+            if erow["event_key"]:
+                deleted_event_keys.add(str(erow["event_key"]))
+            if erow["candidate_id"] is not None:
+                deleted_linked_candidate_ids.add(int(erow["candidate_id"]))
+
+        for arow in con.execute(
+            "SELECT DISTINCT event_key FROM recommendation_evidence_events "
+            "WHERE event_key=? OR event_key GLOB ? "
+            "OR event_key GLOB ? "
+            "OR event_key GLOB ? "
+            "UNION "
+            "SELECT DISTINCT event_key FROM recommendation_evidence_outcomes "
+            "WHERE event_key=? OR event_key GLOB ? "
+            "OR event_key GLOB ? "
+            "OR event_key GLOB ?",
+            (
+                exact_key,
+                prefix_glob,
+                manual_glob,
+                attr_glob,
+                exact_key,
+                prefix_glob,
+                manual_glob,
+                attr_glob,
+            ),
+        ).fetchall():
+            if arow["event_key"]:
+                deleted_event_keys.add(str(arow["event_key"]))
+
+        remaining_linked_candidate_ids = {
+            int(erow["candidate_id"])
+            for erow in con.execute(
+                "SELECT id, candidate_id FROM recommendation_events WHERE event_type='read'"
+            ).fetchall()
+            if int(erow["id"]) not in deleted_event_ids
+            and erow["candidate_id"] is not None
+        }
+
+        projection = _candidate_quality_identity_projection(con)
+        read_candidates = [
+            dict(item)
+            for item in con.execute(
+                f"SELECT c.*, {projection}, "
+                "COALESCE(s.enabled, 0) AS source_enabled "
+                "FROM candidates c "
+                "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+                "LEFT JOIN sources s ON s.id=c.source_id "
+                "WHERE c.status='read' "
+                "ORDER BY c.id"
+            ).fetchall()
+        ]
+        unmatched_candidates: list[dict[str, Any]] = []
+        for cand in read_candidates:
+            cid = int(cand["id"])
+            matched_deleted = cid in deleted_linked_candidate_ids or deleted_index.matches(cand)
+            if not matched_deleted:
+                continue
+            matched_remaining = cid in remaining_linked_candidate_ids or remaining_index.matches(cand)
+            if matched_remaining:
+                still_suppressed_by_other_read = True
+            else:
+                unmatched_candidates.append(cand)
+
+        already_shortlisted_candidates: list[dict[str, Any]] = []
+        if effective_target == "shortlist" and not unmatched_candidates:
+            catalog_candidates = [
+                dict(item)
+                for item in con.execute(
+                    f"SELECT c.*, {projection}, "
+                    "COALESCE(s.enabled, 0) AS source_enabled "
+                    "FROM candidates c "
+                    "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+                    "LEFT JOIN sources s ON s.id=c.source_id "
+                    "WHERE c.status IN ('saved', 'imported', 'recommended', 'maybe_later', 'new', 'rejected') "
+                    "ORDER BY CASE c.status "
+                    "WHEN 'saved' THEN 0 WHEN 'imported' THEN 0 "
+                    "WHEN 'recommended' THEN 1 WHEN 'maybe_later' THEN 2 "
+                    "WHEN 'new' THEN 3 ELSE 4 END, c.score DESC, c.id DESC"
+                ).fetchall()
+            ]
+            eligible_catalog_sources = resolve_eligible_candidate_sources(
+                [
+                    cand
+                    for cand in catalog_candidates
+                    if cand["status"] not in {"saved", "imported"}
+                ],
+                con=con,
+            )
+            best_promotable: dict[str, Any] | None = None
+            fallback_promotable: dict[str, Any] | None = None
+            for cand in catalog_candidates:
+                cid = int(cand["id"])
+                if not (cid in deleted_linked_candidate_ids or deleted_index.matches(cand)):
+                    continue
+                if cid in remaining_linked_candidate_ids or remaining_index.matches(cand):
+                    still_suppressed_by_other_read = True
+                    continue
+                if cand["status"] in {"saved", "imported"}:
+                    already_shortlisted_candidates.append(
+                        {"id": cid, "status": str(cand["status"])}
+                    )
+                    continue
+                if (
+                    best_promotable is None
+                    and cid in eligible_catalog_sources
+                    and str(cand.get("quality_status") or "pending") == "accepted"
+                ):
+                    best_promotable = cand
+                elif fallback_promotable is None:
+                    fallback_promotable = cand
+            if not already_shortlisted_candidates:
+                chosen = best_promotable if best_promotable is not None else fallback_promotable
+                if chosen is not None:
+                    unmatched_candidates.append(chosen)
+
+        if not still_suppressed_by_other_read and any(
+            remaining_index.matches(rem) for rem in [deleted_read]
+        ):
+            still_suppressed_by_other_read = True
+
+        imported_candidate_ids: set[int] = set()
+        if effective_target == "shortlist" and unmatched_candidates:
+            imported_candidate_ids = {
+                int(item["id"])
+                for item in unmatched_candidates
+                if _candidate_was_actively_imported(
+                    con,
+                    item,
+                    excluded_event_ids=deleted_event_ids,
+                    excluded_event_keys=deleted_event_keys,
+                )
+            }
+
+        # Purge per-read scoring batches, run evidence payloads, and read outcomes
+        # BEFORE deleting from reads while preserving shared recommendation_runs and
+        # sibling/prior candidate impressions and outcomes.
+        purge_recommendation_evidence(con, read_ids=[read_id], preserve_runs=True)
+
+        con.execute("DELETE FROM recommendation_outcomes WHERE read_id=?", (read_id,))
+        if deleted_event_ids:
+            ordered_eids = sorted(deleted_event_ids)
+            eid_marks = ",".join("?" for _ in ordered_eids)
+            con.execute(
+                f"DELETE FROM recommendation_outcomes WHERE event_id IN ({eid_marks})",
+                ordered_eids,
+            )
+            con.execute(
+                f"DELETE FROM recommendation_events WHERE id IN ({eid_marks})",
+                ordered_eids,
+            )
+        if deleted_event_keys:
+            ordered_keys = sorted(deleted_event_keys)
+            key_marks = ",".join("?" for _ in ordered_keys)
+            con.execute(
+                f"DELETE FROM recommendation_evidence_outcomes WHERE event_key IN ({key_marks})",
+                ordered_keys,
+            )
+            con.execute(
+                f"DELETE FROM recommendation_evidence_events WHERE event_key IN ({key_marks})",
+                ordered_keys,
+            )
+
+        _scrub_deleted_read_explanations_in_connection(con, deleted_read, remaining_reads)
+
+        # ON DELETE CASCADE and AFTER DELETE triggers clean association_evidence,
+        # read_metadata, metadata_field_provenance, and read embeddings.
+        con.execute("DELETE FROM reads WHERE id=?", (read_id,))
+
+        restored_candidates.extend(already_shortlisted_candidates)
+        for cand in unmatched_candidates:
+            cid = int(cand["id"])
+            if effective_target == "shortlist":
+                if cid in imported_candidate_ids:
+                    next_status = "imported"
+                    con.execute(
+                        "UPDATE candidates SET status='imported', score_batch_id=NULL, "
+                        "updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                        (cid,),
+                    )
+                    _retract_negative_explicit_feedback_outcomes(
+                        con,
+                        cid,
+                        event_type="librarr_import",
+                        source="librarr",
+                    )
+                    prior_import = con.execute(
+                        "SELECT e.id, e.event_key, e.run_id FROM recommendation_events e "
+                        "WHERE e.candidate_id=? AND e.event_type='librarr_import' "
+                        f"AND {event_not_undo_compensation_sql('e', include_source=True)} "
+                        f"AND {event_not_undone_feedback_sql('e', 'f')} "
+                        "ORDER BY datetime(e.occurred_at) DESC, e.id DESC LIMIT 1",
+                        (cid,),
+                    ).fetchone()
+                    if prior_import is None:
+                        prior_import = con.execute(
+                            "SELECT e.id, e.event_key, e.run_id FROM recommendation_events e "
+                            "WHERE e.candidate_id=? AND e.event_type='librarr_import' "
+                            f"AND NOT {event_not_undo_compensation_sql('e', include_source=True)} "
+                            "ORDER BY datetime(e.occurred_at) DESC, e.id DESC LIMIT 1",
+                            (cid,),
+                        ).fetchone()
+                    import_run_id: str | None = None
+                    if prior_import is not None:
+                        if prior_import["run_id"]:
+                            candidate_import_run = str(prior_import["run_id"])
+                            if _run_impression(con, candidate_import_run, cid) is not None:
+                                import_run_id = candidate_import_run
+                        if import_run_id is None and prior_import["event_key"]:
+                            archived_import = con.execute(
+                                "SELECT run_id FROM recommendation_evidence_outcomes "
+                                "WHERE event_key=? AND label_kind='librarr_import' "
+                                "ORDER BY event_revision DESC, id DESC LIMIT 1",
+                                (str(prior_import["event_key"]),),
+                            ).fetchone()
+                            if (
+                                archived_import is not None
+                                and archived_import["run_id"]
+                                and _run_impression(
+                                    con, str(archived_import["run_id"]), cid
+                                )
+                                is not None
+                            ):
+                                import_run_id = str(archived_import["run_id"])
+                    _record_librarr_import_in_connection(
+                        con,
+                        cid,
+                        run_id=import_run_id,
+                    )
+                else:
+                    next_status = "saved"
+                    con.execute(
+                        "UPDATE candidates SET status='saved', score_batch_id=NULL, "
+                        "updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                        (cid,),
+                    )
+                    _retract_negative_explicit_feedback_outcomes(
+                        con,
+                        cid,
+                        event_type="save",
+                        source="ui",
+                    )
+                    (
+                        prior_was_saved,
+                        save_run_id,
+                        save_label,
+                        save_label_kind,
+                        save_confidence,
+                        rebind_outcome_id,
+                    ) = _resolve_shortlist_save_provenance(con, cid)
+                    if not prior_was_saved:
+                        _clear_explicit_feedback_outcomes(
+                            con,
+                            cid,
+                            event_type="save",
+                            source="ui",
+                        )
+                    feedback_id = int(
+                        con.execute(
+                            "INSERT INTO feedback(candidate_id,action,previous_status) VALUES(?,?,?)",
+                            (cid, "save", "read"),
+                        ).lastrowid
+                    )
+                    saved_event = record_event_in_connection(
+                        con,
+                        event_key=f"feedback:{feedback_id}",
+                        candidate_id=cid,
+                        event_type="save",
+                        run_id=save_run_id,
+                        source="ui",
+                        label=save_label,
+                        label_kind=save_label_kind,
+                        confidence=save_confidence,
+                    )
+                    if rebind_outcome_id is not None:
+                        con.execute(
+                            "UPDATE recommendation_outcomes SET event_id=? WHERE id=?",
+                            (int(saved_event["id"]), rebind_outcome_id),
+                        )
+            else:
+                if _is_candidate_restorable(cand, con=con):
+                    next_status = "recommended"
+                    con.execute(
+                        "UPDATE candidates SET status='recommended', score_batch_id=NULL, "
+                        "updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                        (cid,),
+                    )
+                else:
+                    next_status = "new"
+                    con.execute(
+                        "UPDATE candidates SET status='new', score=0, explanation='[]', "
+                        "score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                        (cid,),
+                    )
+                _clear_explicit_feedback_outcomes(
+                    con,
+                    cid,
+                    event_type="restore",
+                    source="ui",
+                )
+                feedback_id = int(
+                    con.execute(
+                        "INSERT INTO feedback(candidate_id,action,previous_status) VALUES(?,?,?)",
+                        (cid, "restore", "read"),
+                    ).lastrowid
+                )
+                record_event_in_connection(
+                    con,
+                    event_key=f"feedback:{feedback_id}",
+                    candidate_id=cid,
+                    event_type="restore",
+                    source="ui",
+                )
+            updated_candidate_ids.append(cid)
+            restored_candidates.append({"id": cid, "status": next_status})
+
+    _evict_profile_rated_read_vector_cache()
+    clear_llm_rerank_cache(current_profile_id() or "legacy")
+    job_id = enqueue_followup_job("score")
+    return {
+        "deleted_id": read_id,
+        "id": read_id,
+        "target_status": effective_target,
+        "updated_candidate_ids": updated_candidate_ids,
+        "restored_candidates": restored_candidates,
+        "still_suppressed_by_other_read": still_suppressed_by_other_read,
         "job_id": job_id,
     }
 
@@ -8517,6 +9281,7 @@ def api_root():
             "overview": "GET /api/v1/overview",
             "reading_history": "GET /api/v1/reading-history",
             "reading_history_rating": "PUT /api/v1/reading-history/{id}",
+            "reading_history_delete": "DELETE /api/v1/reading-history/{id}",
             "recommendations": "GET /api/v1/recommendations",
             "feedback": "POST /api/v1/recommendations/{id}/feedback",
             "undo": "POST /api/v1/recommendations/{id}/undo",
@@ -8554,6 +9319,19 @@ def api_reading_history():
 @api_v1.put("/reading-history/{read_id}")
 def api_update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn):
     return update_reading_history_rating(read_id, payload)
+
+
+@api_v1.delete("/reading-history/{read_id}")
+def api_delete_reading_history_entry(
+    read_id: int,
+    payload: Annotated[ReadingHistoryDeleteIn | None, Body()] = None,
+    target_status: Annotated[ReadingHistoryDeleteTarget | None, Query()] = None,
+):
+    return delete_reading_history_entry(
+        read_id,
+        payload=payload,
+        target_status=target_status,
+    )
 
 
 @api_v1.get("/settings")

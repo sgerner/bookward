@@ -51,12 +51,27 @@ export function markCachedReadingHistoryScoreRefreshNeeded(cacheKey: object) {
   entry.needsScoreRefresh = true;
 }
 
+export function removeCachedReadingHistoryItem(cacheKey: object, id: number) {
+  const entry = readingHistoryCache.get(cacheKey);
+  if (!entry) return;
+  const beforeLen = entry.items.length;
+  entry.items = entry.items.filter((item) => item.id !== id);
+  if (
+    entry.items.length !== beforeLen &&
+    entry.state === "ready" &&
+    !entry.isPanelMounted
+  ) {
+    entry.needsScoreRefresh = true;
+  }
+}
+
 type RatingListener = (state: {
   overrides: Record<number, number | null>;
   pendingIds: Set<number>;
 }) => void;
 
 type ItemRatingListener = (id: number, rating: number | null) => void;
+type ItemRemovedListener = (id: number) => void;
 type ScoreRefreshListener = () => void;
 
 type SharedRatingSession = {
@@ -64,6 +79,7 @@ type SharedRatingSession = {
   getOverrides: () => Record<number, number | null>;
   getPendingIds: () => Set<number>;
   reconcileHistoryIfChanged: (nextHistory: unknown) => void;
+  notifyItemRemoved: (id: number) => void;
   setHandlers: (handlers: {
     getProfileHeaders: () => Record<string, string>;
     announceSuccess: (message: string) => void;
@@ -72,6 +88,7 @@ type SharedRatingSession = {
   }) => void;
   subscribeState: (listener: RatingListener) => () => void;
   subscribeItemRating: (listener: ItemRatingListener) => () => void;
+  subscribeItemRemoved: (listener: ItemRemovedListener) => () => void;
   subscribeScoreRefresh: (listener: ScoreRefreshListener) => () => void;
 };
 
@@ -97,6 +114,7 @@ export function getSharedRatingSession(sessionKey: object): SharedRatingSession 
 
   const stateListeners = new Set<RatingListener>();
   const itemListeners = new Set<ItemRatingListener>();
+  const itemRemovedListeners = new Set<ItemRemovedListener>();
   const scoreRefreshListeners = new Set<ScoreRefreshListener>();
 
   const controller = createReadingHistoryRatingController({
@@ -169,6 +187,19 @@ export function getSharedRatingSession(sessionKey: object): SharedRatingSession 
       previousHistoryRef = nextHistory;
       controller.reconcileServerHistory();
     },
+    notifyItemRemoved: (id) => {
+      if (id in overrides) {
+        const nextOverrides = { ...overrides };
+        delete nextOverrides[id];
+        overrides = nextOverrides;
+        for (const listener of stateListeners) {
+          listener({ overrides, pendingIds });
+        }
+      }
+      for (const listener of itemRemovedListeners) {
+        listener(id);
+      }
+    },
     setHandlers: (nextHandlers) => {
       handlers = nextHandlers;
     },
@@ -183,6 +214,12 @@ export function getSharedRatingSession(sessionKey: object): SharedRatingSession 
       itemListeners.add(listener);
       return () => {
         itemListeners.delete(listener);
+      };
+    },
+    subscribeItemRemoved: (listener) => {
+      itemRemovedListeners.add(listener);
+      return () => {
+        itemRemovedListeners.delete(listener);
       };
     },
     subscribeScoreRefresh: (listener) => {

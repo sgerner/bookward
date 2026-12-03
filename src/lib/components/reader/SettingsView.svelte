@@ -59,6 +59,7 @@
   import { formatLlmCatalogStatus } from "#lib/live-status.js";
   import type { DecisionFilter, View } from "#lib/page-state.js";
   import { applyRatingOverrides } from "#lib/reading-history-ratings.js";
+  import RemoveReadModal from "./RemoveReadModal.svelte";
   import {
     getSharedRatingSession,
     markCachedReadingHistoryRating,
@@ -70,6 +71,7 @@
     PageHistoryItem,
     PageProfile,
     ReaderPageData,
+    RemoveReadBookItem,
     SetPendingFn,
   } from "./types.js";
 
@@ -107,6 +109,7 @@
     announceActionSuccess,
     announceActionError,
     onHistoryItemRated,
+    onRequestRemoveRead,
     onCatalogAuditCompleted,
     restoreFenced = false,
     restoreFenceDetail = "",
@@ -140,6 +143,13 @@
     announceActionSuccess: (message: string) => void;
     announceActionError: (message: string) => void;
     onHistoryItemRated?: (id: number, rating: number | null) => void;
+    onRequestRemoveRead?: (request: {
+      item: RemoveReadBookItem;
+      surface: "recent";
+      listIds: number[];
+      opener: HTMLElement;
+      modalComponent: typeof RemoveReadModal;
+    }) => void;
     onCatalogAuditCompleted: () => Promise<void> | void;
     restoreFenced?: boolean;
     restoreFenceDetail?: string;
@@ -2241,6 +2251,7 @@
     {/if}
   </section>
   <section
+    aria-label="Recent reads"
     in:fly={{
       y: 12,
       duration: motionDuration(300),
@@ -2300,7 +2311,7 @@
                 rating={item.rating}
                 class="shrink-0 text-xs font-semibold text-primary-600-400"
               />{/if}
-            <div class="min-w-0 basis-full">
+            <div class="flex min-w-0 basis-full flex-wrap items-center justify-between gap-2">
               <StarRating
                 value={item.rating}
                 label={`Rating for ${item.title}`}
@@ -2309,6 +2320,29 @@
                 onchange={(nextRating, trigger, clearedViaButton) =>
                   void ratingSession.controller.update(item, nextRating, "recent", trigger, clearedViaButton)}
               />
+              {#if onRequestRemoveRead}
+                <button
+                  type="button"
+                  data-remove-read-trigger={`recent-${item.id}`}
+                  class="btn btn-xs btn-reflow min-h-9 preset-tonal-error"
+                  aria-label={`Remove from read: ${item.title} by ${item.author}`}
+                  onclick={(event) =>
+                    onRequestRemoveRead({
+                      item: {
+                        id: item.id,
+                        title: item.title,
+                        author: item.author,
+                        source: "source" in item && typeof item.source === "string" ? item.source : undefined,
+                      },
+                      surface: "recent",
+                      listIds: recentReads.map((entry) => entry.id),
+                      opener: event.currentTarget,
+                      modalComponent: RemoveReadModal,
+                    })}
+                >
+                  <Trash size={13} /> Remove from read
+                </button>
+              {/if}
             </div>
           </div>{/each}
       </div>{:else}<p
