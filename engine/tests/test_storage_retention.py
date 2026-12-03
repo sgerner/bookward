@@ -20,7 +20,13 @@ import afterword_engine.decision_evidence as decision_evidence_module
 import afterword_engine.ingestion as ingestion_module
 import afterword_engine.main as main_module
 from afterword_engine.config import Settings, settings
-from afterword_engine.database import MIGRATIONS, connect, initialize, transaction
+from afterword_engine.database import (
+    MIGRATIONS,
+    SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION,
+    connect,
+    initialize,
+    transaction,
+)
 from afterword_engine.decision_evidence import (
     build_decision_evidence,
     is_evidence_rotation_enabled,
@@ -348,6 +354,303 @@ def test_migration_35_upgrades_pre_35_database_idempotently(tmp_path: Path, monk
         }
         assert "idx_recommendation_events_candidate_time" in index_names
         assert "idx_recommendation_events_candidate_type_time" in index_names
+
+
+def test_migration_37_backfills_shelf_evidence_matches_idempotently(tmp_path: Path, monkeypatch):
+    import zlib
+    from afterword_engine.database import _LEGACY_PERSONAL_TABLES
+    from afterword_engine.decision_evidence import purge_recommendation_evidence
+    from afterword_engine.main import tracked_recommendations
+
+    assert SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION in dict(MIGRATIONS)
+    assert MIGRATIONS[-1][0] >= SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION
+    assert _LEGACY_PERSONAL_TABLES.index("recommendation_exposure_shelf_matches") < _LEGACY_PERSONAL_TABLES.index(
+        "recommendation_runs"
+    )
+    assert _LEGACY_PERSONAL_TABLES.index("recommendation_run_shelf_matches") < _LEGACY_PERSONAL_TABLES.index(
+        "recommendation_runs"
+    )
+    assert _LEGACY_PERSONAL_TABLES.index("scoring_batch_shelf_matches") < _LEGACY_PERSONAL_TABLES.index(
+        "scoring_batches"
+    )
+
+    db_path = tmp_path / "upgrade-m37.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    monkeypatch.setattr(settings, "backup_dir", "")
+
+    pre_37 = [
+        item for item in MIGRATIONS if item[0] < SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION
+    ]
+    monkeypatch.setattr("afterword_engine.database.MIGRATIONS", pre_37)
+    initialize(seed_demo=False)
+
+    embedder = _DeterministicEmbedder()
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO reads(title, author, rating, read_at, source) "
+            "VALUES('Anchor Read', 'Anchor Author', 5, '2026-01-10', 'test')"
+        )
+        cur = con.execute(
+            "INSERT INTO sources(name, url, kind, enabled, weight) "
+            "VALUES('Pre37 Feed', 'https://example.test/pre37.xml', 'rss', 1, 1.0)"
+        )
+        source_id = int(cur.lastrowid)
+        clean_cid = int(
+            con.execute(
+                "INSERT INTO candidates(source_id, normalized_key, title, author, description, genres, status) "
+                "VALUES(?, 'clean-pre37::author', 'Clean Pre37 Book', 'Clean Author', 'Speculative', '[\"Fiction\"]', 'new')",
+                (source_id,),
+            ).lastrowid
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted', quality_score=0.95, metadata_confidence=1.0 "
+            "WHERE candidate_id=?",
+            (clean_cid,),
+        )
+
+    assert asyncio.run(score_all(embedder=embedder)) == 1
+    with connect() as con:
+        _, clean_run_id = tracked_recommendations(
+            status="recommended", limit=10, offset=0, connection=con
+        )
+        clean_batch_id = str(
+            con.execute("SELECT score_batch_id FROM candidates WHERE id=?", (clean_cid,)).fetchone()[0]
+        )
+
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='saved' WHERE id=?", (clean_cid,))
+        shelf_cid = int(
+            con.execute(
+                "INSERT INTO candidates(source_id, normalized_key, title, author, description, genres, status) "
+                "VALUES(?, 'shelf-pre37::author', 'Pre37 Shelf Target: Extended Edition', 'Shelf Writer', 'Speculative', '[\"Fiction\"]', 'new')",
+                (source_id,),
+            ).lastrowid
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted', quality_score=0.95, "
+            "metadata_confidence=1.0, isbn13='9780316769488' WHERE candidate_id=?",
+            (shelf_cid,),
+        )
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author, isbn) "
+            "VALUES('to-read', 'goodreads_rss', 'Pre37 Shelf Target: Extended Edition', 'Shelf Writer', '9780316769488')"
+        )
+        con.execute(
+            "INSERT INTO scoring_batches(id, schema_version, capture_status, reason, captured_at) "
+            "VALUES('pre37-incomplete-batch', 1, 'incomplete', 'budget', '2026-10-01T00:00:00Z')"
+        )
+        con.execute(
+            "INSERT INTO recommendation_runs(id, policy, policy_version, candidate_count) "
+            "VALUES('pre37-incomplete-run', 'p', 'v1', 0)"
+        )
+        con.execute(
+            "INSERT INTO recommendation_run_evidence(run_id, schema_version, capture_status, reason, captured_at) "
+            "VALUES('pre37-incomplete-run', 2, 'incomplete', 'budget', '2026-10-01T00:00:00Z')"
+        )
+
+    assert asyncio.run(score_all(embedder=embedder)) == 1
+    with connect() as con:
+        _, shelf_run_id = tracked_recommendations(
+            status="recommended", limit=10, offset=0, connection=con
+        )
+        shelf_batch_id = str(
+            con.execute("SELECT score_batch_id FROM candidates WHERE id=?", (shelf_cid,)).fetchone()[0]
+        )
+        existing_pre_tables = {
+            str(r[0])
+            for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        assert "scoring_batch_shelf_matches" not in existing_pre_tables
+        assert "recommendation_run_shelf_matches" not in existing_pre_tables
+        assert "recommendation_exposure_shelf_matches" not in existing_pre_tables
+        budget_before = int(
+            con.execute("SELECT used_bytes FROM recommendation_evidence_budget WHERE id=1").fetchone()[0]
+        )
+        assert budget_before > 0
+
+    monkeypatch.undo()
+    monkeypatch.setattr(settings, "db", str(db_path))
+    monkeypatch.setattr(settings, "backup_dir", "")
+    initialize(seed_demo=False)
+    initialize(seed_demo=False)
+
+    with connect() as con:
+        versions = [
+            int(row[0])
+            for row in con.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()
+        ]
+        assert versions == [version for version, _ in MIGRATIONS]
+        budget_after = int(
+            con.execute("SELECT used_bytes FROM recommendation_evidence_budget WHERE id=1").fetchone()[0]
+        )
+        assert budget_after == budget_before
+
+        for table in (
+            "scoring_batches",
+            "recommendation_run_evidence",
+            "recommendation_evidence_exposures",
+        ):
+            unindexed = con.execute(
+                f"SELECT COUNT(*) FROM {table} WHERE shelf_evidence_indexed != 1"
+            ).fetchone()[0]
+            assert unindexed == 0
+
+        assert (
+            con.execute(
+                "SELECT COUNT(*) FROM scoring_batch_shelf_matches WHERE batch_id=?",
+                (shelf_batch_id,),
+            ).fetchone()[0]
+            > 0
+        )
+        assert (
+            con.execute(
+                "SELECT COUNT(*) FROM scoring_batch_shelf_matches WHERE batch_id=?",
+                (clean_batch_id,),
+            ).fetchone()[0]
+            == 0
+        )
+        assert (
+            con.execute(
+                "SELECT COUNT(*) FROM recommendation_run_shelf_matches WHERE run_id=?",
+                (shelf_run_id,),
+            ).fetchone()[0]
+            > 0
+        )
+        assert (
+            con.execute(
+                "SELECT COUNT(*) FROM recommendation_run_shelf_matches WHERE run_id=?",
+                (clean_run_id,),
+            ).fetchone()[0]
+            == 0
+        )
+        assert (
+            con.execute(
+                "SELECT COUNT(*) FROM recommendation_exposure_shelf_matches WHERE run_id=?",
+                (shelf_run_id,),
+            ).fetchone()[0]
+            > 0
+        )
+        assert (
+            con.execute(
+                "SELECT COUNT(*) FROM recommendation_exposure_shelf_matches WHERE run_id=?",
+                (clean_run_id,),
+            ).fetchone()[0]
+            == 0
+        )
+
+        # Verify parent and child immutability triggers remain active after backfill.
+        for update_sql, params in (
+            ("UPDATE scoring_batches SET reason='mutated' WHERE id=?", (shelf_batch_id,)),
+            ("UPDATE recommendation_run_evidence SET reason='mutated' WHERE run_id=?", (shelf_run_id,)),
+            ("UPDATE recommendation_evidence_exposures SET score=0.0 WHERE run_id=?", (shelf_run_id,)),
+            ("UPDATE scoring_batch_shelf_matches SET candidate_id=0 WHERE batch_id=?", (shelf_batch_id,)),
+            ("UPDATE recommendation_run_shelf_matches SET run_id=run_id WHERE run_id=?", (shelf_run_id,)),
+            ("UPDATE recommendation_exposure_shelf_matches SET run_id=run_id WHERE run_id=?", (shelf_run_id,)),
+        ):
+            with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+                con.execute(update_sql, params)
+
+        # Verify query plans use WITHOUT ROWID PRIMARY KEY (both unscoped and provider-scoped)
+        # and partial unindexed indexes.
+        assert {
+            str(r[0])
+            for r in con.execute(
+                "SELECT DISTINCT shelf_provider FROM scoring_batch_shelf_matches WHERE batch_id=?",
+                (shelf_batch_id,),
+            ).fetchall()
+        } == {"goodreads"}
+        for match_table, col in (
+            ("scoring_batch_shelf_matches", "batch_id, candidate_id"),
+            ("recommendation_run_shelf_matches", "run_id"),
+            ("recommendation_exposure_shelf_matches", "run_id"),
+        ):
+            for provider_clause in ("", " AND shelf_provider IN ('goodreads', 'any')"):
+                plan = " | ".join(
+                    str(r["detail"])
+                    for r in con.execute(
+                        f"EXPLAIN QUERY PLAN SELECT {col} FROM {match_table} "
+                        f"WHERE key_kind='exact' AND match_key IN ('a', 'b'){provider_clause}"
+                    ).fetchall()
+                )
+                assert "PRIMARY KEY" in plan
+                assert "SCAN" not in plan
+
+        for fallback_sql, idx_name in (
+            (
+                "SELECT id, payload_encoding, payload FROM scoring_batches "
+                "WHERE shelf_evidence_indexed=0 AND capture_status='complete'",
+                "idx_scoring_batches_shelf_unindexed",
+            ),
+            (
+                "SELECT run_id, payload_encoding, payload FROM recommendation_run_evidence "
+                "WHERE shelf_evidence_indexed=0 AND capture_status='complete'",
+                "idx_recommendation_run_evidence_shelf_unindexed",
+            ),
+            (
+                "SELECT run_id, candidate_id, candidate_snapshot_json "
+                "FROM recommendation_evidence_exposures WHERE shelf_evidence_indexed=0",
+                "idx_recommendation_evidence_exposures_shelf_unindexed",
+            ),
+        ):
+            fallback_plan = " | ".join(
+                str(r["detail"])
+                for r in con.execute(f"EXPLAIN QUERY PLAN {fallback_sql}").fetchall()
+            )
+            assert idx_name in fallback_plan
+
+    monkeypatch.setattr(
+        zlib,
+        "decompress",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("zlib.decompress must not be called on indexed shelf purge")
+        ),
+    )
+    with transaction() as con:
+        con.execute("DELETE FROM goodreads_shelf_items")
+        con.execute("DELETE FROM candidates WHERE id=?", (shelf_cid,))
+        purged = purge_recommendation_evidence(
+            con,
+            shelf_items=[{"title": "Pre37 Shelf Target", "author": "Shelf Writer"}],
+        )
+        assert purged["scoring_batches_removed"] == 1
+        assert purged["runs_removed"] == 1
+        assert (
+            con.execute("SELECT 1 FROM scoring_batches WHERE id=?", (shelf_batch_id,)).fetchone()
+            is None
+        )
+        assert (
+            con.execute("SELECT 1 FROM recommendation_runs WHERE id=?", (shelf_run_id,)).fetchone()
+            is None
+        )
+        assert (
+            con.execute(
+                "SELECT COUNT(*) FROM scoring_batch_shelf_matches WHERE batch_id=?",
+                (shelf_batch_id,),
+            ).fetchone()[0]
+            == 0
+        )
+        assert (
+            con.execute(
+                "SELECT COUNT(*) FROM recommendation_run_shelf_matches WHERE run_id=?",
+                (shelf_run_id,),
+            ).fetchone()[0]
+            == 0
+        )
+        assert (
+            con.execute(
+                "SELECT COUNT(*) FROM recommendation_exposure_shelf_matches WHERE run_id=?",
+                (shelf_run_id,),
+            ).fetchone()[0]
+            == 0
+        )
+        assert (
+            con.execute("SELECT 1 FROM scoring_batches WHERE id=?", (clean_batch_id,)).fetchone()
+            is not None
+        )
+        assert (
+            con.execute("SELECT 1 FROM recommendation_runs WHERE id=?", (clean_run_id,)).fetchone()
+            is not None
+        )
 
 
 def test_evidence_watermark_rotation_evicts_unattributed_and_protects_outcomes(
