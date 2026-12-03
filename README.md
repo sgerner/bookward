@@ -299,6 +299,7 @@ Copy `.env.example` to `.env` for Docker, or export variables in the shell for a
 | `PROTOCOL_HEADER` / `HOST_HEADER` | Optional reverse-proxy header names (such as `x-forwarded-proto` and `x-forwarded-host`) read at runtime when `ORIGIN` is blank. Must **only** be set behind a proxy that strips/overwrites client-supplied copies without direct port access (otherwise a client could send `x-forwarded-proto: http` and make login/OIDC cookies lose `Secure`). Untrusted `X-Forwarded-*` headers are stripped unless configured here. |
 | `AFTERWORD_PUBLIC_URL` | Base URL included in Discord and email digest links. |
 | `BIND_ADDRESS` | Host interface for the Docker web port; keep `127.0.0.1` unless you have a secured deployment. |
+| `HOST_PORT` | Host TCP port mapped to container port `3000` in Docker Compose; defaults to `3000`. Update `ORIGIN` and `AFTERWORD_PUBLIC_URL` to match when changing it for direct HTTP access. |
 | `ADDRESS_HEADER` / `XFF_DEPTH` | Optional reverse-proxy client IP header (such as `x-forwarded-for`) and trusted proxy hop count for the web container (`ENGINE_SERVICE_SECRET` is required when `ADDRESS_HEADER` is set). Leave `ADDRESS_HEADER` blank for direct socket detection. In the default configuration (no `ADDRESS_HEADER` and no `ENGINE_SERVICE_SECRET`), **everyone shares ONE lockout bucket** (ten bad passwords for an account lock that account for everyone for 15 minutes, repeatably). |
 | `BODY_SIZE_LIMIT` | Maximum HTTP request body accepted by the Node web server; defaults to `12M` so CSV and TSV library exports up to 10 MB (20,000 books) can upload. |
 | `AFTERWORD_AUTH_USERNAME` / `AFTERWORD_AUTH_PASSWORD` | Optional one-time bootstrap credentials for the first administrator, or compatibility migration from existing Basic authentication. |
@@ -345,14 +346,21 @@ uv run --project engine python scripts/community_smoke.py
 # (omit BOOKWARD_SMOKE_FULL_STACK=1 for lightweight external/mock smoke checks)
 docker compose --profile ollama -f compose.yaml config --quiet
 docker compose --profile ollama -f compose.yaml -f compose.gpu.yaml config --quiet
-ORIGIN=http://127.0.0.1:3000 ADDRESS_HEADER=x-forwarded-for XFF_DEPTH=1 \
+SMOKE_PORT="${SMOKE_PORT:-13000}"
+BIND_ADDRESS=127.0.0.1 HOST_PORT="$SMOKE_PORT" \
+  ORIGIN="http://127.0.0.1:$SMOKE_PORT" \
+  AFTERWORD_PUBLIC_URL="http://127.0.0.1:$SMOKE_PORT" \
+  PROTOCOL_HEADER= HOST_HEADER= \
+  ADDRESS_HEADER=x-forwarded-for XFF_DEPTH=1 \
+  OIDC_AUTO_LOGIN=false AFTERWORD_AUTH_PASSWORD= OIDC_ISSUER= \
+  EMBEDDING_BACKEND=local EMBEDDING_MODEL=hashing-768 \
   BACKUP_INTERVAL_HOURS=0 SOURCE_SYNC_INTERVAL_HOURS=0 \
   ENGINE_SERVICE_SECRET="$(openssl rand -hex 32)" \
-  docker compose -p bookward-smoke up --build -d --wait
-BOOKWARD_SMOKE_URL=http://127.0.0.1:3000 BOOKWARD_SMOKE_FULL_STACK=1 \
+  docker compose --env-file /dev/null -p bookward-smoke up --build -d --wait
+BOOKWARD_SMOKE_URL="http://127.0.0.1:$SMOKE_PORT" BOOKWARD_SMOKE_FULL_STACK=1 \
   uv run --project engine python scripts/community_smoke.py
-test "$(docker compose -p bookward-smoke logs engine 2>&1 | grep -c 'Rate-limited login password verification')" -eq 2
-docker compose -p bookward-smoke down -v
+test "$(docker compose --env-file /dev/null -p bookward-smoke logs engine 2>&1 | grep -c 'Rate-limited login password verification')" -eq 2
+docker compose --env-file /dev/null -p bookward-smoke down -v
 ~~~
 
 The frontend suite covers Svelte/type checks, Node unit tests, and real headless Chrome/Chromium DOM tests (set `CHROME_BIN` to use a specific browser binary when Chrome or Chromium is not at a standard OS path, on `PATH`, or in `~/.cache/ms-playwright`); `npm run check` fails on Svelte warnings (compiler, accessibility, and CSS).
