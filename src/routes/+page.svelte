@@ -75,6 +75,11 @@
     type FocusTarget,
   } from "#lib/actions/modal-focus.js";
   import {
+    isDocumentFocusLost,
+    reconcilePendingFocusAfterUpdate,
+    resolvePendingActionFallback,
+  } from "#lib/pending-focus.js";
+  import {
     formatRecommendationStatus,
     formatUndoBannerStatus,
     type EmptyDiscoverState,
@@ -1227,12 +1232,7 @@
   let librarrFocusSnapshot: CardFocusSnapshot | null = null;
 
   function isFocusLost(): boolean {
-    if (typeof document === "undefined") return false;
-    const active = document.activeElement;
-    if (!active || active === document.body || active === document.documentElement) {
-      return true;
-    }
-    return !isFocusableTarget(active);
+    return typeof document !== "undefined" && isDocumentFocusLost(document);
   }
 
   function getActiveBookCards(): HTMLElement[] {
@@ -1607,6 +1607,7 @@
     let capturedEpoch = discoverSession.getEpoch();
     return createUndoDecisionSubmit<ActionResponseData, UndoFocusState>({
       key,
+      isPending,
       setPending: withPending,
       startOptimistic: optimisticUndoDecision,
       clearUndoKey: (undoKey) => notifications.clearUndoKey(undoKey),
@@ -1685,6 +1686,7 @@
       : undefined;
     return createMarkReadSubmit<ActionResponseData>({
       bookId,
+      isPending,
       setError: (message) => {
         if (discoverSession.getEpoch() !== expectedEpoch) return;
         markReadError = message;
@@ -1701,16 +1703,28 @@
     });
   }
 
-  const submitLogout: SubmitFunction = createLogoutSubmit({
-    setPending: (pending) => withPending("logout", pending),
-    closeMenu: () => {
-      profileMenuOpen = false;
-    },
-    announceError: announceActionError,
-  });
+  function submitLogout(
+    closePopover?: (restoreFocus?: boolean) => void,
+  ): SubmitFunction {
+    return createLogoutSubmit({
+      isPending: () => isPending("logout"),
+      setPending: (pending) => withPending("logout", pending),
+      closeMenu: (options) => {
+        if (closePopover) {
+          closePopover(options?.restoreFocus ?? false);
+        } else {
+          profileMenuOpen = false;
+        }
+      },
+      announceError: announceActionError,
+    });
+  }
 
   type PendingFocusState = {
     expectedEpoch: number;
+    doc: Document | undefined;
+    hadFocus: boolean;
+    formElement: HTMLFormElement | undefined;
     cardSnapshot: CardFocusSnapshot | null;
     optimisticFocusTarget: HTMLElement | null;
   };
@@ -1721,6 +1735,8 @@
     let capturedEpoch = discoverSession.getEpoch();
     return createPendingActionSubmit<ActionResponseData, PendingFocusState>({
       key,
+      isPending,
+      shouldCancel: () => isBlockedByPendingAction(key),
       setPending: withPending,
       startOptimistic: optimistic,
       announceError: announceActionError,
@@ -1730,11 +1746,13 @@
           activeReloadSeq = discoverSession.beginReload();
         }
       },
-      onBeforeOptimistic: ({ submitter }) => {
+      onBeforeOptimistic: ({ submitter, formElement }) => {
         capturedEpoch = discoverSession.getEpoch();
         if (key.startsWith("catalog-audit-")) {
           catalogPollerControls?.abortInFlight();
         }
+        const doc = formElement?.ownerDocument;
+        const hadFocus = Boolean(submitter && doc?.activeElement === submitter);
         const triageKeyMatch = TRIAGE_KEY_PATTERN.exec(key);
         const isBulkTriage = key === "shortlist-bulk";
         const keyAction = triageKeyMatch?.[1] ?? (isBulkTriage ? "save" : null);
@@ -1752,6 +1770,9 @@
             : null;
         return {
           expectedEpoch: capturedEpoch,
+          doc,
+          hadFocus,
+          formElement,
           cardSnapshot,
           optimisticFocusTarget: null,
         };
@@ -1847,23 +1868,32 @@
       },
       onFinally: async ({ failed, submitter, state }) => {
         const snapshot = state.cardSnapshot;
-        if (!snapshot) return;
-        await tick();
-        if (failed) {
-          if (
-            isFocusLost() ||
-            (state.optimisticFocusTarget !== null &&
-              typeof document !== "undefined" &&
-              document.activeElement === state.optimisticFocusTarget)
-          ) {
-            resolveFocusTarget([
-              submitter,
-              ...resolveCardHandoffTargets(snapshot),
-            ])?.focus({ preventScroll: true });
+        if (snapshot) {
+          await tick();
+          if (failed) {
+            if (
+              isFocusLost() ||
+              (state.optimisticFocusTarget !== null &&
+                typeof document !== "undefined" &&
+                document.activeElement === state.optimisticFocusTarget)
+            ) {
+              resolveFocusTarget([
+                submitter,
+                ...resolveCardHandoffTargets(snapshot),
+              ])?.focus({ preventScroll: true });
+            }
+          } else if (isFocusLost()) {
+            resolveFocusTarget(resolveCardHandoffTargets(snapshot))?.focus({
+              preventScroll: true,
+            });
           }
-        } else if (isFocusLost()) {
-          resolveFocusTarget(resolveCardHandoffTargets(snapshot))?.focus({
-            preventScroll: true,
+        } else if (state.hadFocus) {
+          await tick();
+          reconcilePendingFocusAfterUpdate({
+            doc: state.doc,
+            submitter,
+            hadFocus: state.hadFocus,
+            fallback: resolvePendingActionFallback(key, state.formElement),
           });
         }
       },
@@ -1876,6 +1906,13 @@
 
   function isPending(key: string) {
     return pendingActions.has(key);
+  }
+
+  function isBlockedByPendingAction(key: string) {
+    return (
+      (key === "catalog-audit-incremental" || key === "catalog-audit-full") &&
+      (isPending("catalog-audit-incremental") || isPending("catalog-audit-full"))
+    );
   }
 
   function handleSourceEditSuccess(responseData?: ActionResponseData) {
@@ -2292,6 +2329,7 @@
   }
 
   function retryDiscover() {
+    if (discoverSessionStarting || discoverLoading) return;
     void discoverSession.retry();
   }
 
@@ -3314,7 +3352,7 @@
           {#snippet trigger()}
             <CircleUserRound size={19} strokeWidth={1.8} aria-hidden="true" />
           {/snippet}
-          {#snippet children()}
+          {#snippet children({ close })}
             <div class="border-b border-surface-300-700/40 px-2 pb-3">
               <p class="text-reflow text-sm font-semibold text-surface-950-50">{data.user?.display_name || data.user?.username || "Account"}</p>
               {#if data.user?.role}<p class="mt-0.5 text-xs capitalize text-surface-700-300">{data.user.role}</p>{/if}
@@ -3327,7 +3365,7 @@
             <LogoutMenuForm
               profileId={data.user?.profile_id}
               pending={isPending("logout")}
-              onSubmit={submitLogout}
+              onSubmit={submitLogout(close)}
             />
           {/snippet}
         </PopoverDialog>
@@ -3403,7 +3441,7 @@
                         type="submit"
                         class="btn btn-sm min-h-9 preset-tonal-primary"
                         data-undo-button={undoBanner.key}
-                        disabled={isPending(undoBanner.key)}
+                        aria-disabled={isPending(undoBanner.key)}
                         aria-busy={isPending(undoBanner.key)}
                         aria-label={`Undo ${undoBanner.undo_label ?? "this decision"}`}
                       >
@@ -3598,7 +3636,7 @@
                   <ProfileField profileId={data.user?.profile_id} />
                   {#if selectedDigestRunId}<input type="hidden" name="run_id" value={selectedDigestRunId} />{/if}
                   {#each [...selectedDigestIds] as id (id)}<input type="hidden" name="ids" value={id} />{/each}
-                  <button type="submit" class="btn btn-sm btn-reflow min-h-10 preset-filled-secondary-500" disabled={isPending("shortlist-bulk")} aria-busy={isPending("shortlist-bulk")}>
+                  <button type="submit" class="btn btn-sm btn-reflow min-h-10 preset-filled-secondary-500" aria-disabled={isPending("shortlist-bulk")} aria-busy={isPending("shortlist-bulk")}>
                     {#if isPending("shortlist-bulk")}<RefreshCw size={15} class="animate-spin" />{:else}<Bookmark size={15} />{/if} Add {selectedDigestCount} to shortlist
                   </button>
                 </form>
@@ -3800,7 +3838,7 @@
                       {#if book.status === "saved"}
                         <form in:fly={{ y: 8, duration: motionDuration(180) }} method="POST" action="?/importLibrar" use:enhance={setPending(`import-${book.id}`, optimisticImport)}>
                           <ProfileField profileId={data.user?.profile_id} />
-                          <input type="hidden" name="id" value={book.id} /><input type="hidden" name="run_id" value={book.recommendation_run_id ?? ""} /><button type="submit" data-card-action="import" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" aria-label={`Add ${configuredLibrarrMediaType === "ebook" ? "ebook" : "audiobook"} to waitlist: ${book.title} by ${book.author}`} disabled={isPending(`import-${book.id}`)} aria-busy={isPending(`import-${book.id}`)}>{#if isPending(`import-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<Library size={15} />{/if} Add {configuredLibrarrMediaType === "ebook" ? "ebook" : "audiobook"} to waitlist</button>
+                          <input type="hidden" name="id" value={book.id} /><input type="hidden" name="run_id" value={book.recommendation_run_id ?? ""} /><button type="submit" data-card-action="import" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" aria-label={`Add ${configuredLibrarrMediaType === "ebook" ? "ebook" : "audiobook"} to waitlist: ${book.title} by ${book.author}`} aria-disabled={isPending(`import-${book.id}`)} aria-busy={isPending(`import-${book.id}`)}>{#if isPending(`import-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<Library size={15} />{/if} Add {configuredLibrarrMediaType === "ebook" ? "ebook" : "audiobook"} to waitlist</button>
                         </form>
                       {/if}
                     {:else if book.status === "saved"}
@@ -3822,7 +3860,7 @@
                   {:else if book.status === "maybe_later"}
                     <form in:fly={{ y: 8, duration: motionDuration(180) }} method="POST" action="?/decide" use:enhance={setPending(`save-${book.id}`, optimisticDecision)}>
                       <ProfileField profileId={data.user?.profile_id} />
-                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="saved" /><input type="hidden" name="run_id" value={book.recommendation_run_id ?? ""} /><button type="submit" data-card-action="save" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" aria-label={`Shortlist: ${book.title} by ${book.author}`} disabled={isPending(`save-${book.id}`)} aria-busy={isPending(`save-${book.id}`)}>{#if isPending(`save-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<Bookmark size={15} />{/if} Shortlist</button>
+                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="saved" /><input type="hidden" name="run_id" value={book.recommendation_run_id ?? ""} /><button type="submit" data-card-action="save" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" aria-label={`Shortlist: ${book.title} by ${book.author}`} aria-disabled={isPending(`save-${book.id}`)} aria-busy={isPending(`save-${book.id}`)}>{#if isPending(`save-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<Bookmark size={15} />{/if} Shortlist</button>
                     </form>
                     <button
                       in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(1, 20) }}
@@ -3835,11 +3873,11 @@
                     >{#if markReadChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Check size={15} />{/if} Mark Read</button>
                     <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(2, 20) }} method="POST" action="?/decide" use:enhance={setPending(`pass-${book.id}`, optimisticDecision)}>
                       <ProfileField profileId={data.user?.profile_id} />
-                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="rejected" /><input type="hidden" name="run_id" value={book.recommendation_run_id ?? ""} /><button type="submit" data-card-action="pass" class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface" aria-label={`Pass on ${book.title}`} disabled={isPending(`pass-${book.id}`)} aria-busy={isPending(`pass-${book.id}`)}>{#if isPending(`pass-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ThumbsDown size={15} />{/if} Pass</button>
+                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="rejected" /><input type="hidden" name="run_id" value={book.recommendation_run_id ?? ""} /><button type="submit" data-card-action="pass" class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface" aria-label={`Pass on ${book.title}`} aria-disabled={isPending(`pass-${book.id}`)} aria-busy={isPending(`pass-${book.id}`)}>{#if isPending(`pass-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ThumbsDown size={15} />{/if} Pass</button>
                     </form>
                     <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(3, 20) }} method="POST" action="?/decide" use:enhance={setPending(`restore-${book.id}`, optimisticDecision)}>
                       <ProfileField profileId={data.user?.profile_id} />
-                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="recommended" /><input type="hidden" name="run_id" value={book.recommendation_run_id ?? ""} /><button type="submit" data-card-action="restore" class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface" aria-label={`Return to Discover: ${book.title}`} disabled={!isBookRestorable(book) || isPending(`restore-${book.id}`)} aria-busy={isPending(`restore-${book.id}`)}>{#if isPending(`restore-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ArrowRight size={15} />{/if} Return to Discover</button>
+                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="recommended" /><input type="hidden" name="run_id" value={book.recommendation_run_id ?? ""} /><button type="submit" data-card-action="restore" class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface" aria-label={`Return to Discover: ${book.title}`} disabled={!isBookRestorable(book)} aria-disabled={isPending(`restore-${book.id}`)} aria-busy={isPending(`restore-${book.id}`)}>{#if isPending(`restore-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ArrowRight size={15} />{/if} Return to Discover</button>
                     </form>
                     {#if !isBookRestorable(book)}
                       <p class="w-full text-xs leading-5 text-surface-700-300">
@@ -3852,7 +3890,7 @@
                     {#if !isBookRestorable(book)}
                       <form in:fly={{ y: 8, duration: motionDuration(180) }} method="POST" action="?/decide" use:enhance={setPending(`save-${book.id}`, optimisticDecision)}>
                         <ProfileField profileId={data.user?.profile_id} />
-                        <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="saved" /><input type="hidden" name="run_id" value={book.recommendation_run_id ?? ""} /><button type="submit" data-card-action="save" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" aria-label={`Shortlist: ${book.title} by ${book.author}`} disabled={isPending(`save-${book.id}`)} aria-busy={isPending(`save-${book.id}`)}>{#if isPending(`save-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<Bookmark size={15} />{/if} Shortlist</button>
+                        <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="saved" /><input type="hidden" name="run_id" value={book.recommendation_run_id ?? ""} /><button type="submit" data-card-action="save" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" aria-label={`Shortlist: ${book.title} by ${book.author}`} aria-disabled={isPending(`save-${book.id}`)} aria-busy={isPending(`save-${book.id}`)}>{#if isPending(`save-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<Bookmark size={15} />{/if} Shortlist</button>
                       </form>
                       <button
                         in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(1, 20) }}
@@ -3866,7 +3904,7 @@
                     {/if}
                     <form in:fly={{ y: 8, duration: motionDuration(180) }} method="POST" action="?/decide" use:enhance={setPending(`restore-${book.id}`, optimisticDecision)}>
                       <ProfileField profileId={data.user?.profile_id} />
-                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="recommended" /><input type="hidden" name="run_id" value={book.recommendation_run_id ?? ""} /><button type="submit" data-card-action="restore" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" aria-label={`Return to Discover: ${book.title}`} disabled={!isBookRestorable(book) || isPending(`restore-${book.id}`)} aria-busy={isPending(`restore-${book.id}`)}>{#if isPending(`restore-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ArrowRight size={15} />{/if} Return to Discover</button>
+                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="recommended" /><input type="hidden" name="run_id" value={book.recommendation_run_id ?? ""} /><button type="submit" data-card-action="restore" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" aria-label={`Return to Discover: ${book.title}`} disabled={!isBookRestorable(book)} aria-disabled={isPending(`restore-${book.id}`)} aria-busy={isPending(`restore-${book.id}`)}>{#if isPending(`restore-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ArrowRight size={15} />{/if} Return to Discover</button>
                     </form>
                     {#if !isBookRestorable(book)}
                       <p class="w-full text-xs leading-5 text-surface-700-300">
@@ -3909,7 +3947,23 @@
               </div>
             {:else if viewLoadError}<div class="card col-span-full flex min-h-48 flex-col items-center justify-center gap-3 preset-tonal-surface p-8 text-center">
                 <InlineAlert message={viewLoadError} />
-                <button type="button" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" onclick={() => (view === "decisions" ? reloadQueriedDecisions() : retryDiscover())} disabled={view === "discover" && (discoverSessionStarting || discoverLoading)} aria-busy={view === "discover" && (discoverSessionStarting || discoverLoading)}><RefreshCw size={14} class={view === "discover" && (discoverSessionStarting || discoverLoading) ? "animate-spin" : ""} aria-hidden="true" /> Try again</button>
+                <button
+                  type="button"
+                  class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500"
+                  onclick={(event) => {
+                    if (
+                      (view === "discover" && (discoverSessionStarting || discoverLoading)) ||
+                      (view === "decisions" && decisionsLoading)
+                    ) {
+                      event.preventDefault();
+                      return;
+                    }
+                    if (view === "decisions") reloadQueriedDecisions();
+                    else retryDiscover();
+                  }}
+                  aria-disabled={view === "discover" ? discoverSessionStarting || discoverLoading : view === "decisions" ? decisionsLoading : false}
+                  aria-busy={view === "discover" ? discoverSessionStarting || discoverLoading : view === "decisions" ? decisionsLoading : false}
+                ><RefreshCw size={14} class={(view === "discover" && (discoverSessionStarting || discoverLoading)) || (view === "decisions" && decisionsLoading) ? "animate-spin" : ""} aria-hidden="true" /> Try again</button>
               </div>
             {:else}<div in:scale={{ duration: motionDuration(260) }} class="card col-span-full flex min-h-72 flex-col items-center justify-center gap-4 border-dashed preset-tonal-surface p-8 text-center">
                 <span class="grid size-14 place-items-center rounded-full preset-tonal-primary">
@@ -3921,7 +3975,7 @@
                 </span>
                 <div>
                   <h2 class="text-reflow text-lg font-semibold text-surface-950-50">{view === "saved" && shortlistTotalCount === 0 ? "Your shortlist is empty" : view === "saved" && viewHasFilter ? "No shortlist books match these filters" : viewHasFilter ? "No books match these filters" : view === "decisions" && decisionFilter === "maybe_later" ? "No deferred books" : view === "decisions" && decisionFilter === "rejected" ? "No passed books" : view === "decisions" ? "No past decisions" : digestRequested ? "No unread digest picks left" : digestVisible ? "No digest picks yet" : emptyDiscoverState === "preparing_score" ? "Preparing recommendations" : emptyDiscoverState === "preparing_scan" ? (hasPriorDiscoverActivity ? "Scanning your feeds" : "Scanning starter feeds") : emptyDiscoverState === "cold_start" ? "Set up your recommendations" : "You are all caught up"}</h2>
-                  <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{view === "saved" && shortlistTotalCount === 0 ? "Shortlist a recommendation when one catches your eye." : view === "saved" && viewHasFilter ? "Change the shortlist search or genre filter to see your saved books." : viewHasFilter ? "Change the search or genre filter to see more books." : view === "decisions" && decisionFilter === "maybe_later" ? "Books you set aside with Maybe later never expire and stay hidden from Discover and weekly digests until you return or act on them." : view === "decisions" && decisionFilter === "rejected" ? "Books you pass on will appear here." : view === "decisions" ? "Books you pass on or set aside for later will appear here." : digestRequested ? "You have already acted on the books from this digest, or open View all to browse Discover." : digestVisible ? "The next digest will appear here when a new book clears your match threshold." : emptyDiscoverState === "preparing_score" ? (hasPriorDiscoverActivity ? "Bookward is scoring your catalog books in the background. Recommendations will appear here automatically." : "Bookward is scoring your catalog books to starter rankings in the background. Import reading history in Settings anytime for personalized matches.") : emptyDiscoverState === "preparing_scan" ? (hasPriorDiscoverActivity ? "Bookward is scanning your enabled book feeds and auditing new candidates in the background. Picks will appear here automatically." : "Bookward is scanning starter book feeds in the background. Import a Goodreads or StoryGraph CSV or add a Goodreads shelf feed in Settings to personalize rankings.") : emptyDiscoverState === "cold_start" ? "Import a Goodreads or StoryGraph CSV export or connect a Goodreads shelf feed in Settings to personalize rankings, or manage your book feeds in Sources." : "Refresh your sources or check back when your next set of books is ready."}</p>
+                  <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{view === "saved" && shortlistTotalCount === 0 ? "Shortlist a recommendation when one catches your eye." : view === "saved" && viewHasFilter ? "Change the shortlist search or genre filter to see your saved books." : viewHasFilter ? "Change the search or genre filter to see more books." : view === "decisions" && decisionFilter === "maybe_later" ? "Books you set aside with Maybe later never expire and stay hidden from Discover and weekly digests until you return or act on them." : view === "decisions" && decisionFilter === "rejected" ? "Books you pass on will appear here." : view === "decisions" ? "Books you pass on or set aside for later will appear here." : digestRequested ? "You have already acted on the books from this digest, or open View all to browse Discover." : digestVisible ? "The next digest will appear here when a new book clears your match threshold." : emptyDiscoverState === "preparing_score" ? (hasPriorDiscoverActivity ? "Bookward is scoring your catalog books in the background. Recommendations will appear here automatically." : "Bookward is scoring your catalog books to starter rankings in the background. Import reading history in Settings anytime for personalized matches.") : emptyDiscoverState === "preparing_scan" ? (hasPriorDiscoverActivity ? "Bookward is scanning your enabled book feeds and auditing new candidates in the background. Picks will appear here automatically." : "Bookward is scanning starter book feeds in the background. Import a CSV or TSV library export or add a Goodreads shelf feed in Settings to personalize rankings.") : emptyDiscoverState === "cold_start" ? "Import a CSV or TSV library export or connect a Goodreads shelf feed in Settings to personalize rankings, or manage your book feeds in Sources." : "Refresh your sources or check back when your next set of books is ready."}</p>
                 </div>
                 {#if view === "saved" && shortlistTotalCount === 0}<button in:fly={{ y: 8, duration: motionDuration(220) }} type="button" class="btn btn-reflow preset-filled-primary-500" onclick={() => go("discover")}>Browse recommendations <ArrowRight size={16} /></button>{/if}
                 {#if view === "discover" && !viewHasFilter && !digestVisible && !effectiveDiscoverHasMore && !discoverLoadError}
@@ -3936,7 +3990,7 @@
                       {#if !isPreparingDiscover}
                         <form method="POST" action="?/runSync" use:enhance={setPending("sync")}>
                           <ProfileField profileId={data.user?.profile_id} />
-                          <button type="submit" class="btn btn-reflow min-h-11 preset-tonal-surface" disabled={isPending("sync")} aria-busy={isPending("sync")}>
+                          <button type="submit" class="btn btn-reflow min-h-11 preset-tonal-surface" aria-disabled={isPending("sync")} aria-busy={isPending("sync")}>
                             {#if isPending("sync")}<RefreshCw size={15} class="animate-spin" />{:else}<RefreshCw size={15} />{/if} Scan feeds
                           </button>
                         </form>
@@ -3949,7 +4003,7 @@
                   {:else}
                     <form method="POST" action="?/runSync" use:enhance={setPending("sync")}>
                       <ProfileField profileId={data.user?.profile_id} />
-                      <button type="submit" class="btn btn-reflow preset-filled-primary-500" disabled={isPending("sync")} aria-busy={isPending("sync")}>
+                      <button type="submit" class="btn btn-reflow preset-filled-primary-500" aria-disabled={isPending("sync")} aria-busy={isPending("sync")}>
                         {#if isPending("sync")}<RefreshCw size={15} class="animate-spin" />{:else}<RefreshCw size={15} />{/if} Refresh recommendations
                       </button>
                     </form>
@@ -3970,8 +4024,14 @@
               <button
                 type="button"
                 class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary"
-                onclick={retryDiscover}
-                disabled={discoverSessionStarting || discoverLoading}
+                onclick={(event) => {
+                  if (discoverSessionStarting || discoverLoading) {
+                    event.preventDefault();
+                    return;
+                  }
+                  retryDiscover();
+                }}
+                aria-disabled={discoverSessionStarting || discoverLoading}
                 aria-busy={discoverSessionStarting || discoverLoading}
               >
                 <RefreshCw
@@ -3985,7 +4045,7 @@
           {/if}
           {#if view === "decisions" && decisionFilter !== "read" && decisionsHasMore}<div class="col-span-full flex flex-col items-center gap-2 pt-1">
               <InlineAlert message={decisionsLoadError} />
-              <button type="button" class="btn btn-sm btn-reflow preset-tonal-secondary" onclick={loadMoreDecisions} disabled={decisionsLoading} aria-busy={decisionsLoading}>
+              <button type="button" class="btn btn-sm btn-reflow preset-tonal-secondary" onclick={loadMoreDecisions} aria-disabled={decisionsLoading} aria-busy={decisionsLoading}>
                 {#if decisionsLoading}<RefreshCw size={14} class="animate-spin" />{:else if decisionsLoadError}<RefreshCw size={14} />{:else}<ArrowRight size={14} />{/if} {decisionsLoadError ? "Try again" : "Load more decisions"}
               </button>
             </div>{/if}

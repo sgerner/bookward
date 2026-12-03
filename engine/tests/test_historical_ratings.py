@@ -136,3 +136,22 @@ def test_whole_day_split_keeps_boundary_day_together():
     records = [(read_time(date), {"id": i}, None) for i, date in enumerate(dates)]
     _, cuts = historical.whole_day_cuts(records)
     assert cuts == [13, 17]
+
+
+def test_fractional_and_sub_one_star_ratings_clamp_dcg_gains_and_map_polar_cohorts():
+    ratings = np.array([0.25, 0.5, 0.75, 2.25, 2.5, 3.0, 3.5, 3.75, 4.75], dtype=float)
+    scores = np.array([5, 10, 15, 25, 30, 50, 75, 80, 95], dtype=float)
+
+    raw = historical.raw_ranking_metrics(ratings, scores)
+    assert raw["graded_ndcg_at_20"] == 1.0
+    assert raw["high_4_or_5_count"] == 3  # 3.5, 3.75, 4.75
+    assert raw["low_1_or_2_count"] == 5  # 0.25, 0.5, 0.75, 2.25, 2.5
+    assert raw["auc_high_vs_low_excluding_neutral"] == 1.0
+
+    # Putting sub-1-star dislikes at the top must never exceed [0, 1] or produce negative gains.
+    reversed_raw = historical.raw_ranking_metrics(ratings, scores[::-1])
+    assert 0.0 <= reversed_raw["graded_ndcg_at_20"] <= 1.0
+
+    calibrated = historical.metrics(ratings, scores / 20.0)
+    assert 0.0 <= calibrated["graded_ndcg_at_20"] <= 1.0
+    assert calibrated["auc_four_or_five_stars"] == 1.0

@@ -1,9 +1,15 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ENGINE_UNAVAILABLE_MESSAGE } from "#lib/server/engine.js";
+import {
+  ENGINE_UNAVAILABLE_MESSAGE,
+  SERVICE_AUTH_MISMATCH_CODE,
+  SERVICE_AUTH_MISMATCH_MESSAGE,
+  resetServiceAuthWarningState,
+} from "#lib/server/engine.js";
 import { withRequestContext } from "#lib/server/request-context.js";
 import { GET } from "./opml/+server";
 
 afterEach(() => {
+  resetServiceAuthWarningState();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
@@ -79,5 +85,41 @@ describe("browser OPML export endpoint", () => {
       detail: ENGINE_UNAVAILABLE_MESSAGE,
       message: ENGINE_UNAVAILABLE_MESSAGE,
     });
+  });
+
+  it("trims ENGINE_SERVICE_SECRET and maps upstream 403 service_auth_mismatch to HTTP 503", async () => {
+    const secret = ["opml", "service", "secret"].join("-");
+    vi.stubEnv("ENGINE_SERVICE_SECRET", `  ${secret}  `);
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          detail: "Engine service authentication mismatch.",
+          code: SERVICE_AUTH_MISMATCH_CODE,
+        }),
+        {
+          status: 403,
+          headers: {
+            "content-type": "application/json",
+            "x-bookward-error-code": SERVICE_AUTH_MISMATCH_CODE,
+          },
+        },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const response = await GET({} as never);
+    expect(response.status).toBe(503);
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    await expect(response.json()).resolves.toEqual({
+      detail: SERVICE_AUTH_MISMATCH_MESSAGE,
+      message: SERVICE_AUTH_MISMATCH_MESSAGE,
+      code: SERVICE_AUTH_MISMATCH_CODE,
+    });
+
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(new Headers(init.headers).get("x-bookward-service")).toBe(secret);
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    expect(warnSpy.mock.calls[0]?.[0]).not.toContain(secret);
   });
 });
