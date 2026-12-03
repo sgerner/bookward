@@ -75,6 +75,7 @@
     scrollIntoStickyShellView,
     stickyShell,
     stickyShellToast,
+    syncStickyShell,
   } from "#lib/sticky-shell.js";
   import {
     isFocusableTarget,
@@ -3025,22 +3026,92 @@
     focusSnapshot?: CardFocusSnapshot | null;
   };
 
-  async function reconcilePostPaginationFocus(options?: PagedLoadOptions) {
+  type PostPaginationFocusContext = PagedLoadOptions & {
+    priorActive?: Element | null;
+    hadFocusBeforeLoad?: boolean;
+    priorCardCount?: number;
+  };
+
+  function capturePostPaginationFocusContext(
+    options?: PagedLoadOptions,
+  ): PostPaginationFocusContext {
+    const priorActive =
+      typeof document !== "undefined" && document.activeElement instanceof Element
+        ? document.activeElement
+        : null;
+    const hadFocusBeforeLoad =
+      typeof document !== "undefined" && !isDocumentFocusLost(document, priorActive);
+    return {
+      ...options,
+      priorActive,
+      hadFocusBeforeLoad,
+      priorCardCount: getActiveBookCards().length,
+    };
+  }
+
+  function ensurePaginationFocusVisible(target: HTMLElement | null | undefined) {
+    if (!target || typeof window === "undefined") return;
+    const rect = target.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const viewportHeight = window.innerHeight || 0;
+    if (viewportHeight <= 0) return;
+    const rootStyle =
+      typeof getComputedStyle === "function"
+        ? getComputedStyle(document.documentElement)
+        : null;
+    const clearTop = Math.max(
+      0,
+      Number.parseFloat(rootStyle?.scrollPaddingTop ?? "0") || 0,
+    );
+    const clearBottom = Math.max(
+      clearTop,
+      viewportHeight -
+        Math.max(0, Number.parseFloat(rootStyle?.scrollPaddingBottom ?? "0") || 0),
+    );
+    if (rect.top < clearTop || rect.bottom > clearBottom) {
+      target.scrollIntoView({ behavior: "instant", block: "nearest" });
+      syncStickyShell(target);
+    }
+  }
+
+  async function reconcilePostPaginationFocus(context?: PostPaginationFocusContext) {
     if (typeof document === "undefined") return;
     await tick();
-    const autoRefill = Boolean(options?.autoRefill);
-    const snapshot = options?.focusSnapshot ?? null;
     const activeEl = document.activeElement;
+    if (
+      activeEl instanceof HTMLElement &&
+      activeEl.closest("[data-pagination-footer]") &&
+      isFocusableTarget(activeEl)
+    ) {
+      ensurePaginationFocusVisible(activeEl);
+    }
+    const autoRefill = Boolean(context?.autoRefill);
+    const priorActive = context?.priorActive ?? null;
+    if (
+      !autoRefill &&
+      (!context?.hadFocusBeforeLoad || !priorActive || isFocusableTarget(priorActive))
+    ) {
+      return;
+    }
+    const snapshot =
+      context?.focusSnapshot ??
+      (context?.priorCardCount != null
+        ? { bookId: null, cardIndex: context.priorCardCount, action: null }
+        : null);
     const parkedOnHeading =
       autoRefill &&
       activeEl instanceof HTMLElement &&
       activeEl.hasAttribute("data-view-heading");
     if (!isFocusLost() && !parkedOnHeading) return;
-    resolveFocusTarget(
+    const nextTarget = resolveFocusTarget(
       resolveCardHandoffTargets(snapshot, {
         preferPrimaryAction: !snapshot?.action || snapshot.action === "read-menu",
       }),
-    )?.focus({ preventScroll: true });
+    );
+    if (nextTarget) {
+      nextTarget.focus({ preventScroll: true });
+      ensurePaginationFocusVisible(nextTarget);
+    }
   }
 
   async function loadMoreDiscover(options?: PagedLoadOptions) {
@@ -3062,6 +3133,7 @@
     const expectedFilterKey = activeDiscoverFilterKey;
     const capturedProfileId = data.user?.profile_id ?? "";
     const offset = filteredMode ? filteredDiscoverOffset : unfilteredDiscoverOffset;
+    const focusContext = capturePostPaginationFocusContext(options);
     const outcome = await runPagedRecommendationsRequest<PageBook>({
       query: {
         status: "recommended",
@@ -3120,7 +3192,7 @@
       },
     });
     if (outcome.status === "ready" || outcome.status === "error") {
-      await reconcilePostPaginationFocus(options);
+      await reconcilePostPaginationFocus(focusContext);
     }
   }
 
@@ -3199,6 +3271,7 @@
     const capturedProfileId = data.user?.profile_id ?? "";
     const apiStatus = activeDecisionApiStatus;
     const offset = queriedMode ? queriedDecisionOffset : unfilteredDecisionOffset;
+    const focusContext = capturePostPaginationFocusContext(options);
     const outcome = await runPagedRecommendationsRequest<PageBook>({
       query: {
         status: apiStatus,
@@ -3252,7 +3325,7 @@
       },
     });
     if (outcome.status === "ready" || outcome.status === "error") {
-      await reconcilePostPaginationFocus(options);
+      await reconcilePostPaginationFocus(focusContext);
     }
   }
 
@@ -4913,7 +4986,7 @@
               onLoadMore={() => loadMoreDiscover()}
             />
           {/if}
-          {#if viewHasMoreDecisions}<div class="col-span-full flex flex-col items-center gap-2 pt-1">
+          {#if viewHasMoreDecisions}<div data-pagination-footer class="col-span-full flex flex-col items-center gap-2 pt-1">
               <InlineAlert message={decisionsLoadError} />
               <button type="button" class="btn btn-sm btn-reflow preset-tonal-secondary" onclick={() => loadMoreDecisions()} aria-disabled={decisionsLoading} aria-busy={decisionsLoading}>
                 {#if decisionsLoading}<RefreshCw size={14} class="animate-spin" />{:else if decisionsLoadError}<RefreshCw size={14} />{:else}<ArrowRight size={14} />{/if} {decisionsLoadError ? "Try again" : "Load more decisions"}
