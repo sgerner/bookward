@@ -1,6 +1,7 @@
 <script lang="ts">
 	import FormField from '#lib/components/FormField.svelte';
 	import InlineAlert from '#lib/components/InlineAlert.svelte';
+	import LogoutMenuForm from '#lib/components/LogoutMenuForm.svelte';
 	import PasswordActionAlert from '#lib/components/PasswordActionAlert.svelte';
 	import ProfileField from '#lib/components/ProfileField.svelte';
 	import {
@@ -17,11 +18,20 @@
 		resolveEnrollAlert,
 		resolveLinkAlert
 	} from '#lib/oidc-account-state.js';
+	import { createLogoutSubmit } from '#lib/reader-form-actions.js';
 	import type { ActionData, PageData } from './$types';
 
-	type AccountPageData = Omit<PageData, 'sessions' | 'staleProfile'> & {
+	type AccountPageData = Omit<
+		PageData,
+		'sessions' | 'recentAuthVerified' | 'next' | 'staleProfile' | 'methods'
+	> & {
 		sessions?: PageData['sessions'];
+		recentAuthVerified?: PageData['recentAuthVerified'];
+		next?: PageData['next'];
 		staleProfile?: boolean;
+		methods: Omit<PageData['methods'], 'recent_auth_verified'> & {
+			recent_auth_verified?: boolean;
+		};
 	};
 	let { data, form: serverForm }: { data: AccountPageData; form: ActionData } = $props();
 	let hookForm = $state<{ base: ActionData; state: NonNullable<StructuredFormState> } | null>(null);
@@ -57,20 +67,54 @@
 	);
 	const localLoginReady = $derived(Boolean(data.methods.password_enabled && hasLocalUsername));
 	const enrollmentVerified = $derived(Boolean(data.enrollmentVerified ?? data.methods.enrollment_verified));
+	const reauthConfirmed = $derived(Boolean(formSuccessBanner(form, 'confirmReauth')));
+	const recentAuthVerified = $derived(
+		reauthConfirmed ||
+			Boolean(data.recentAuthVerified ?? data.methods.recent_auth_verified ?? enrollmentVerified)
+	);
+	const needsSsoLinkStepUp = $derived(
+		!reauthConfirmed &&
+			(Boolean(data.reauthenticationRequired) ||
+				data.recentAuthVerified === false ||
+				data.methods.recent_auth_verified === false ||
+				Boolean(form?.formId === 'confirmReauth' && form?.error))
+	);
 	const canUnlinkSso = $derived(localLoginReady || data.methods.oidc_identities.length > 1);
+
+	let logoutPending = $state(false);
+	let logoutError = $state('');
+	const submitLogout = createLogoutSubmit({
+		isPending: () => logoutPending,
+		setPending: (pending) => {
+			logoutPending = pending;
+			if (pending) logoutError = '';
+		},
+		closeMenu: () => {},
+		announceError: (message) => {
+			logoutError = message;
+		}
+	});
 
 	const linkAlert = $derived(resolveLinkAlert(data.linkError));
 	const enrollAlert = $derived(resolveEnrollAlert(data.enrollError));
+	const forcedNextContext = $derived(
+		data.forcePasswordChange && data.next && data.next !== '/'
+			? `/account?${new URLSearchParams({ next: data.next })}`
+			: undefined
+	);
 	const enrollOidcHref = $derived(
 		buildAccountOidcStartHref('enroll', data.user.profile_id, {
-			forcePasswordChange: data.forcePasswordChange
+			forcePasswordChange: data.forcePasswordChange,
+			next: forcedNextContext
 		})
 	);
 	const linkOidcHref = $derived(
 		buildAccountOidcStartHref('link', data.user.profile_id, {
-			forcePasswordChange: data.forcePasswordChange
+			forcePasswordChange: data.forcePasswordChange,
+			next: forcedNextContext
 		})
 	);
+	const stepUpEnrollOidcHref = $derived(buildAccountOidcStartHref('enroll', data.user.profile_id));
 
 	const deleteAccountEnhanceOptions: EnhanceValidatedFormOptions = {
 		...accountEnhanceOptions,
@@ -94,12 +138,37 @@
 
 <a href="#main-content" class="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-50 focus:btn focus:preset-filled-primary-500">Skip to content</a>
 <main id="main-content" tabindex="-1" class="mx-auto max-w-3xl px-4 py-10 sm:px-6">
-	<a href="/" class="inline-flex min-h-11 items-center text-primary-600-400">← Bookward</a>
+	<div class="flex flex-wrap items-center justify-between gap-3">
+		{#if !data.forcePasswordChange}
+			<a href="/" class="inline-flex min-h-11 items-center text-primary-600-400">← Bookward</a>
+		{/if}
+		<div class={data.forcePasswordChange ? 'ml-auto' : ''}>
+			<LogoutMenuForm
+				inline
+				profileId={data.user?.profile_id}
+				pending={logoutPending}
+				onSubmit={submitLogout}
+			/>
+		</div>
+	</div>
+	{#if logoutError}
+		<InlineAlert tone="error" class="mt-4" message={logoutError} />
+	{/if}
 	<h1 class="mt-6 text-3xl font-semibold">Account</h1>
 	<p class="mt-2 text-surface-700-300">Signed in as <strong>{activeDisplayName}</strong>. Your recommendations and reading lists are private to this profile.</p>
-	{#if data.forcePasswordChange}<InlineAlert tone="warning" class="mt-5" message="Set a personal password before continuing. Your administrator supplied a temporary password for this first sign-in." />{/if}
-	{#if data.reauthenticationRequired}
-		<InlineAlert tone="warning" class="mt-5" message="For security, sign out and sign back in before linking single sign-on." />
+	{#if data.forcePasswordChange}
+		<InlineAlert tone="warning" class="mt-5" message="Set a personal password before continuing. Your administrator supplied a temporary password for this first sign-in." />
+	{/if}
+	{#if data.reauthenticationRequired && !reauthConfirmed}
+		<InlineAlert
+			tone="warning"
+			class="mt-5"
+			message={data.forcePasswordChange
+				? 'Update your temporary password below before linking single sign-on.'
+				: localLoginReady
+					? 'Confirm your password below before linking single sign-on.'
+					: 'Confirm with single sign-on below before linking another login method.'}
+		/>
 	{:else if data.staleProfile}
 		<InlineAlert tone="warning" class="mt-5" message="This page belonged to a different profile. Reload or review the active profile below before linking single sign-on." />
 	{:else if linkAlert}
@@ -110,11 +179,15 @@
 		<p class="mt-5 rounded-xl p-4 text-sm preset-tonal-success" role="status">Single sign-on is linked to this profile.</p>
 	{:else if data.enrollConfirmed && !localLoginReady}
 		<p class="mt-5 rounded-xl p-4 text-sm preset-tonal-success" role="status">Single sign-on confirmed. Choose your local credentials within 10 minutes.</p>
+	{:else if data.enrollConfirmed}
+		<p class="mt-5 rounded-xl p-4 text-sm preset-tonal-success" role="status">Single sign-on confirmed for the next 10 minutes.</p>
 	{/if}
 	<section class="mt-8 rounded-2xl border border-surface-300-700 p-6" aria-labelledby="account-password-heading">
 		<h2 id="account-password-heading" class="text-xl font-semibold">Password</h2>
 		<p class="mt-1 text-sm text-surface-700-300">
-			{#if localLoginReady}
+			{#if data.forcePasswordChange}
+				Choose a personal password to continue to Bookward.
+			{:else if localLoginReady}
 				Change your local password.
 			{:else if hasLocalUsername}
 				Set a local password as another way to sign in.
@@ -128,6 +201,9 @@
 		{#if localLoginReady || enrollmentVerified}
 			<form method="POST" action="?/changePassword" use:enhanceValidatedForm={accountEnhanceOptions} class="mt-5 grid gap-4">
 				<ProfileField profileId={data.user?.profile_id} />
+				{#if data.forcePasswordChange}
+					<input type="hidden" name="next" value={data.next ?? '/'} />
+				{/if}
 				{#if !hasLocalUsername}
 					<FormField
 						id="account-username"
@@ -187,6 +263,7 @@
 			</div>
 		{/if}
 	</section>
+	{#if !data.forcePasswordChange}
 	<section class="mt-6 rounded-2xl border border-surface-300-700 p-6" aria-labelledby="account-sso-heading">
 		<h2 id="account-sso-heading" class="text-xl font-semibold">Single sign-on</h2>
 		<p class="mt-1 text-sm text-surface-700-300">Link your provider once. Future SSO sign-ins open this profile automatically.</p>
@@ -195,6 +272,9 @@
 		{/if}
 		{#if formErrorBanner(form, 'unlink')}
 			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-error" role="alert">{formErrorBanner(form, 'unlink')}</p>
+		{/if}
+		{#if formSuccessBanner(form, 'confirmReauth')}
+			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, 'confirmReauth')}</p>
 		{/if}
 		{#if data.methods.oidc_identities.length}
 			<div class="mt-4 grid gap-3">
@@ -227,8 +307,37 @@
 			</div>
 		{/if}
 		{#if data.oidcEnabled}
-			<a class="btn btn-reflow preset-tonal-primary mt-5" href={linkOidcHref}>Link SSO identity</a>
-			<p class="mt-2 text-xs text-surface-700-300">Linking requires a sign-in within the last 10 minutes. Sign out and back in if asked to confirm.</p>
+			{#if localLoginReady && needsSsoLinkStepUp}
+				<form method="POST" action="?/confirmReauth" use:enhanceValidatedForm={accountEnhanceOptions} class="mt-5 grid gap-4">
+					<ProfileField profileId={data.user?.profile_id} />
+					<p class="text-sm text-surface-700-300">Confirm your password to link single sign-on for the next 10 minutes.</p>
+					<FormField
+						id="confirm-reauth-current-password"
+						label="Current password"
+						srLabel="to confirm your identity"
+						error={fieldError(form, 'confirmReauth', 'current_password')}
+					>
+						{#snippet children(field)}
+							<input {...field} class="input" type="password" name="current_password" autocomplete="current-password" required />
+						{/snippet}
+					</FormField>
+					<PasswordActionAlert {form} formId="confirmReauth" />
+					<div class="flex flex-wrap items-center gap-3">
+						<button class="btn btn-reflow preset-tonal-primary" type="submit">Confirm password</button>
+						{#if data.methods.oidc_identities.length > 0}
+							<a class="btn btn-reflow preset-tonal-surface" href={stepUpEnrollOidcHref}>Confirm with SSO</a>
+						{/if}
+					</div>
+				</form>
+			{:else if !localLoginReady && !recentAuthVerified && data.methods.oidc_identities.length > 0}
+				<div class="mt-5 grid justify-items-start gap-2">
+					<p class="text-xs text-surface-700-300">Confirm with single sign-on within 10 minutes before linking another login method.</p>
+					<a class="btn btn-reflow preset-tonal-primary" href={stepUpEnrollOidcHref}>Confirm with SSO</a>
+				</div>
+			{:else}
+				<a class="btn btn-reflow preset-tonal-primary mt-5" href={linkOidcHref}>Link SSO identity</a>
+				<p class="mt-2 text-xs text-surface-700-300">Recent authentication is active for 10 minutes when linking single sign-on.</p>
+			{/if}
 		{/if}
 	</section>
 	<section class="mt-6 rounded-2xl border border-surface-300-700 p-6" aria-labelledby="account-sessions-heading">
@@ -330,8 +439,15 @@
 						<input {...field} class="input" type="password" name="current_password" autocomplete="current-password" required />
 					{/snippet}
 				</FormField>
+			{:else if recentAuthVerified}
+				<p class="text-xs text-surface-700-300">Single sign-on confirmed for the next 10 minutes.</p>
 			{:else}
-				<p class="text-xs text-surface-700-300">Resetting history requires a sign-in within the last 10 minutes. Sign out and back in if asked to confirm.</p>
+				<div class="grid justify-items-start gap-2">
+					<p class="text-xs text-surface-700-300">Confirm with single sign-on within 10 minutes before resetting your reading history.</p>
+					{#if data.oidcEnabled}
+						<a class="btn btn-sm btn-reflow preset-tonal-primary" href={stepUpEnrollOidcHref}>Confirm with SSO</a>
+					{/if}
+				</div>
 			{/if}
 			<FormField
 				id="reset-history-confirm"
@@ -369,8 +485,15 @@
 						<input {...field} class="input" type="password" name="current_password" autocomplete="current-password" required />
 					{/snippet}
 				</FormField>
+			{:else if recentAuthVerified}
+				<p class="text-xs text-surface-700-300">Single sign-on confirmed for the next 10 minutes.</p>
 			{:else}
-				<p class="text-xs text-surface-700-300">Deleting an SSO-only account requires a sign-in within the last 10 minutes. Sign out and back in if asked to confirm.</p>
+				<div class="grid justify-items-start gap-2">
+					<p class="text-xs text-surface-700-300">Confirm with single sign-on within 10 minutes before deleting this account.</p>
+					{#if data.oidcEnabled}
+						<a class="btn btn-sm btn-reflow preset-tonal-primary" href={stepUpEnrollOidcHref}>Confirm with SSO</a>
+					{/if}
+				</div>
 			{/if}
 			<FormField
 				id="delete-account-confirm"
@@ -388,4 +511,5 @@
 		</form>
 	</section>
 	{#if data.user.role === 'admin'}<a class="btn btn-reflow preset-tonal-surface mt-6" href="/admin">Manage accounts</a>{/if}
+	{/if}
 </main>

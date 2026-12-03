@@ -1751,12 +1751,18 @@ def test_read_attribution_matches_canonical_variants_and_tie_breaks_candidates(d
             )
             return int(cand_id)
 
-        # 1a. Unshown exact title/author beats shown loose subtitle variant (no false-positive attribution)
+        # 1a. Shown subtitle edition beats unshown exact duplicate; when both are shown, exact identity tie-breaks
         exact_unimpressed = add_cand(
             "Project Hail Mary", "Andy Weir", key="phm-exact", score=60.0
         )
         loose_subtitle_impressed = add_cand(
             "Project Hail Mary: A Novel", "Andy Weir", key="phm-subtitle", score=99.0
+        )
+        exact_both_impressed = add_cand(
+            "Dune", "Frank Herbert", key="dune-exact", score=60.0
+        )
+        loose_both_impressed = add_cand(
+            "Dune: Deluxe Edition", "Frank Herbert", key="dune-subtitle", score=99.0
         )
         # 1b. Unshown exact ISBN beats shown loose work-ID sibling
         isbn_exact_unimpressed = add_cand(
@@ -1825,6 +1831,8 @@ def test_read_attribution_matches_canonical_variants_and_tie_breaks_candidates(d
 
     impressed_ids = [
         loose_subtitle_impressed,
+        exact_both_impressed,
+        loose_both_impressed,
         loose_work_impressed,
         subtitle_only_cand,
         article_cand,
@@ -1847,6 +1855,7 @@ def test_read_attribution_matches_canonical_variants_and_tie_breaks_candidates(d
             "INSERT INTO reads(title,author,rating,read_at,isbn,source) VALUES(?,?,?,?,?,?)",
             [
                 ("Project Hail Mary", "Andy Weir", 5, "2025-03-05", None, "goodreads_csv"),
+                ("Dune", "Frank Herbert", 5, "2025-03-05", None, "goodreads_csv"),
                 ("Unrelated Reader Title", "Other Credit", 5, "2025-03-05", "9780140449136", "goodreads_csv"),
                 ("The Dispossessed", "Ursula K. Le Guin", 5, "2025-03-05", None, "goodreads_csv"),
                 ("Left Hand of Darkness", "Ursula K. Le Guin", 5, "2025-03-05", None, "goodreads_csv"),
@@ -1874,7 +1883,7 @@ def test_read_attribution_matches_canonical_variants_and_tie_breaks_candidates(d
         )
 
     summary = attribute_read_outcomes()
-    assert summary["outcomes_created"] == 5
+    assert summary["outcomes_created"] == 7
     attributed_candidates = {
         int(item["candidate_id"])
         for item in [
@@ -1885,13 +1894,16 @@ def test_read_attribution_matches_canonical_variants_and_tie_breaks_candidates(d
         ]
     }
     assert attributed_candidates == {
+        loose_subtitle_impressed,
+        exact_both_impressed,
         subtitle_only_cand,
         article_cand,
         numeric_cand,
         isbn_higher,
         work_cand,
     }
-    assert loose_subtitle_impressed not in attributed_candidates
+    assert exact_unimpressed not in attributed_candidates
+    assert loose_both_impressed not in attributed_candidates
     assert loose_work_impressed not in attributed_candidates
 
 

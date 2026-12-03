@@ -38,10 +38,12 @@ export const GET: RequestHandler = async ({ url, cookies, locals }) => {
 		if (intent === 'login') throw redirect(303, loginOidcErrorLocation('sso', next));
 		throw redirect(
 			303,
-			accountLocationWithContext(
-				intent === 'enroll' ? { enroll_error: 'unavailable' } : { link_error: 'unavailable' },
-				accountContext
-			)
+			intent === 'enroll' && accountContext.enrollTarget === '/admin' && !accountContext.forcePasswordChange
+				? '/admin?enroll_error=unavailable'
+				: accountLocationWithContext(
+						intent === 'enroll' ? { enroll_error: 'unavailable' } : { link_error: 'unavailable' },
+						accountContext
+					)
 		);
 	}
 	persistOidcStartCookies({

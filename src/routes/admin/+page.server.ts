@@ -57,7 +57,33 @@ const failure = (
 	});
 };
 
-export const load: PageServerLoad = async ({ locals }) => {
+export type AdminEnrollErrorCode =
+	| '1'
+	| 'no_identity'
+	| 'mismatch'
+	| 'stale_auth'
+	| 'expired'
+	| 'rate_limited'
+	| 'unavailable';
+
+const ADMIN_ENROLL_ERROR_CODES = new Set<AdminEnrollErrorCode>([
+	'1',
+	'no_identity',
+	'mismatch',
+	'stale_auth',
+	'expired',
+	'rate_limited',
+	'unavailable'
+]);
+
+function parseAdminEnrollError(raw: string | null): AdminEnrollErrorCode | false {
+	if (!raw) return false;
+	return ADMIN_ENROLL_ERROR_CODES.has(raw as AdminEnrollErrorCode)
+		? (raw as AdminEnrollErrorCode)
+		: '1';
+}
+
+export const load: PageServerLoad = async ({ locals, url }) => {
 	if (locals?.engineUnavailable) {
 		throwEngineUnavailable(locals.engineUnavailableReason);
 	}
@@ -68,7 +94,11 @@ export const load: PageServerLoad = async ({ locals }) => {
 		unattached_fenced_profiles?: UnattachedFencedProfile[];
 	};
 	let rawIdentityBackup: IdentityBackupStatus | null;
-	let methods: { password_enabled: boolean };
+	let methods: {
+		password_enabled: boolean;
+		enrollment_verified?: boolean;
+		recent_auth_verified?: boolean;
+	};
 	try {
 		[result, rawIdentityBackup, methods] = await Promise.all([
 			engine<{
@@ -76,7 +106,11 @@ export const load: PageServerLoad = async ({ locals }) => {
 				unattached_fenced_profiles?: UnattachedFencedProfile[];
 			}>('/admin/accounts'),
 			engine<IdentityBackupStatus>('/admin/auth-backups').catch(() => null),
-			engine<{ password_enabled: boolean }>('/auth/identities').catch(() => ({
+			engine<{
+				password_enabled: boolean;
+				enrollment_verified?: boolean;
+				recent_auth_verified?: boolean;
+			}>('/auth/identities').catch(() => ({
 				password_enabled: true
 			}))
 		]);
@@ -104,12 +138,18 @@ export const load: PageServerLoad = async ({ locals }) => {
 				Boolean(item?.profile_id && item.has_restore_journal)
 			)
 		: [];
+	const enrollmentVerified = Boolean(methods.enrollment_verified);
+	const recentAuthVerified = Boolean(methods.recent_auth_verified ?? enrollmentVerified);
 	return {
 		accounts,
 		...(unattached_fenced_profiles.length > 0 ? { unattached_fenced_profiles } : {}),
 		current_user_id: locals.user.id,
 		identityBackup,
-		password_enabled: methods.password_enabled
+		password_enabled: methods.password_enabled,
+		enrollment_verified: enrollmentVerified,
+		recent_auth_verified: recentAuthVerified,
+		enrollConfirmed: url?.searchParams.get('enroll') === '1',
+		enrollError: parseAdminEnrollError(url?.searchParams.get('enroll_error') ?? null)
 	};
 };
 
@@ -315,5 +355,23 @@ export const actions: Actions = {
 			formId: 'deleteAccount',
 			message: `Account ${deletedLabel} deleted.`
 		};
+	},
+	createAuthBackup: async ({ setHeaders }) => {
+		try {
+			const result = await engine<{
+				backup: { id: string; created_at: string; size_bytes: number };
+			}>(
+				'/admin/auth-backups/create',
+				{ method: 'POST', body: '{}' },
+				10 * 60_000
+			);
+			return {
+				formId: 'createAuthBackup',
+				backupId: result.backup.id,
+				message: `Account registry snapshot ${result.backup.id} created.`
+			};
+		} catch (error) {
+			return failure('createAuthBackup', error, setHeaders);
+		}
 	}
 };

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -18,7 +19,7 @@ import secrets
 import threading
 import time
 from typing import Any
-from urllib.parse import quote, urljoin, urlparse, urlsplit, urlunsplit
+from urllib.parse import quote, unquote, urljoin, urlparse, urlsplit, urlunsplit
 
 import httpx
 
@@ -41,6 +42,7 @@ from .identity import (
     book_row_exact_and_prefix_match_keys,
 )
 from .security import (
+    redact_url,
     resolve_public_target,
     safe_error_message,
     sanitize_pinned_error_message,
@@ -52,6 +54,8 @@ LOGGER = logging.getLogger(__name__)
 PERFORMANCE_LOGGER = logging.getLogger("uvicorn.error.bookward.performance")
 
 LLM_RERANK_MODES: tuple[str, ...] = ("cloud", "ollama", "openai-compatible")
+DEFAULT_OLLAMA_URL = "http://ollama:11434"
+DEFAULT_CLOUD_LLM_URL = "https://api.openai.com/v1/chat/completions"
 
 MAX_LLM_TIMEOUT_SECONDS = 25.0
 MIN_LLM_TIMEOUT_SECONDS = 0.001
@@ -69,6 +73,10 @@ _SAFE_LLM_PATH_RE = re.compile(r"^/[A-Za-z0-9._~:/=-]*$")
 _SAFE_LLM_QUERY_RE = re.compile(r"^[A-Za-z0-9._~:/?@!$&'()*+,;=%-]*$")
 _BEARER_TOKEN_RE = re.compile(r"(?i)\bBearer\s+[^\s'\"<>]+")
 _BARE_OPEN_LIBRARY_WORK = re.compile(r"^OL\d+W$", re.IGNORECASE)
+_THINK_TAG_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNORECASE)
+_CODE_FENCE_RE = re.compile(
+    r"```(?:json)?\s*(.*?)```", flags=re.DOTALL | re.IGNORECASE
+)
 
 _DECISION_EVENT_TYPES = frozenset(
     {"save", "reject", "librarr_import", "maybe_later", "restore", "undo", "read"}
@@ -118,7 +126,7 @@ def _profile_cache_scope(profile_id: str | None = None) -> str:
 
 
 def normalize_llm_rerank_mode(
-    value: str | None,
+    value: object,
     *,
     allow_blank: bool = True,
 ) -> str:
@@ -136,12 +144,30 @@ def normalize_llm_rerank_mode(
     return cleaned
 
 
-def effective_llm_rerank_mode(value: str | None) -> str:
+def effective_llm_rerank_mode(value: object) -> str:
     """Return the canonical active connector mode, mapping unset/blank values to ``'cloud'``."""
     try:
         return normalize_llm_rerank_mode(value, allow_blank=False)
     except ValueError:
         return "cloud"
+
+
+def read_stored_llm_rerank_mode(
+    value: object,
+    *,
+    fallback: str = "cloud",
+) -> tuple[str, bool]:
+    """Read a stored or configured mode against ``LLM_RERANK_MODES``, returning ``(mode, valid)``."""
+    default_mode = normalize_llm_rerank_mode(fallback, allow_blank=False)
+    if value is None:
+        return default_mode, True
+    raw = str(value).strip()
+    if not raw:
+        return default_mode, True
+    try:
+        return normalize_llm_rerank_mode(raw, allow_blank=False), True
+    except ValueError:
+        return default_mode, False
 
 
 def llm_rerank_allowed_hosts(raw: str | None = None) -> set[str]:
@@ -165,6 +191,44 @@ def _format_host_for_authority(host: str) -> str:
     return f"[{host}]" if parsed_ip.version == 6 else host
 
 
+def _looks_like_local_runtime_host(host: str) -> bool:
+    cleaned = str(host or "").strip().lower().strip("[]").rstrip(".")
+    if not cleaned:
+        return False
+    try:
+        addr = ipaddress.ip_address(cleaned)
+        if addr.is_link_local or addr.is_multicast or addr.is_unspecified:
+            return False
+        return bool(addr.is_loopback or addr.is_private)
+    except ValueError:
+        pass
+    if cleaned == "localhost" or cleaned.endswith(
+        (".localhost", ".local", ".internal", ".lan", ".home.arpa")
+    ):
+        return True
+    return "." not in cleaned
+
+
+def _normalize_ollama_base_url(url: str) -> str:
+    """Normalize an Ollama server URL to its base origin without trailing API paths."""
+    cleaned = url.strip().rstrip("/")
+    if not cleaned:
+        return ""
+    for suffix in (
+        "/api/chat",
+        "/api/tags",
+        "/api/generate",
+        "/v1/chat/completions",
+        "/v1/models",
+        "/api",
+        "/v1",
+    ):
+        if cleaned.endswith(suffix):
+            cleaned = cleaned[: -len(suffix)].rstrip("/")
+            break
+    return cleaned
+
+
 def _normalize_chat_url(url: str) -> str:
     """Normalize an OpenAI-compatible base or chat-completions endpoint URL."""
     cleaned = url.strip()
@@ -177,6 +241,8 @@ def _normalize_chat_url(url: str) -> str:
             pass
         elif norm_path.endswith(("/v1", "/openai")):
             norm_path = f"{norm_path}/chat/completions"
+        elif parts.scheme in {"http", "https"} and parts.netloc and norm_path == "":
+            norm_path = "/v1/chat/completions"
         return urlunsplit((parts.scheme, parts.netloc, norm_path, parts.query, ""))
     cleaned = cleaned.rstrip("/")
     if not cleaned:
@@ -185,81 +251,158 @@ def _normalize_chat_url(url: str) -> str:
         return cleaned
     if cleaned.endswith(("/v1", "/openai")):
         return f"{cleaned}/chat/completions"
+    parsed = urlparse(cleaned)
+    if parsed.scheme in {"http", "https"} and parsed.netloc and parsed.path in {"", "/"}:
+        return f"{cleaned}/v1/chat/completions"
     return cleaned
 
 
-def normalized_llm_origin(url: str) -> str:
-    """Return canonical scheme://host[:non_default_port] for credential-reuse checks."""
-    cleaned = _normalize_chat_url(str(url or "").strip())
+def _normalize_openai_models_url(url: str) -> str:
+    """Normalize an OpenAI-compatible base or chat URL to its models discovery endpoint."""
+    raw = url.strip()
+    if not raw:
+        return ""
+    if "?" in raw or "#" in raw:
+        parts = urlsplit(raw)
+        raw = urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+    cleaned = raw.rstrip("/")
     if not cleaned:
         return ""
-    parsed = urlparse(cleaned)
+    if cleaned.endswith("/models"):
+        return cleaned
+    if cleaned.endswith("/chat/completions"):
+        return f"{cleaned[: -len('/chat/completions')]}/models"
+    if cleaned.endswith(("/v1", "/openai")):
+        return f"{cleaned}/models"
+    return f"{cleaned}/v1/models"
+
+
+def canonical_llm_endpoint_key(
+    url: str, mode: str = ""
+) -> tuple[str, str, int, str] | None:
+    """Return normalized ``(scheme, host, port, canonical_path_and_query)`` for endpoint matching."""
+    raw = str(url or "").strip()
+    if not raw:
+        return None
+    try:
+        adapter = get_llm_reranker_adapter(mode, allow_blank=True)
+        _cleaned, normalized, _req_host, _hosts = _validate_llm_url_structure(
+            raw,
+            has_api_key=False,
+            normalize_chat_path=True,
+            mode=mode,
+            endpoint=adapter.canonical_endpoint,
+        )
+    except ValueError:
+        return None
+    parsed = urlparse(normalized)
     scheme = parsed.scheme.lower()
     host = (parsed.hostname or "").lower().rstrip(".")
-    if scheme not in {"http", "https"} or not host:
+    port = (
+        parsed.port
+        if parsed.port is not None
+        else (443 if scheme == "https" else 80)
+    )
+    if adapter.canonical_endpoint == "base":
+        canonical_path = (parsed.path or "").rstrip("/")
+    else:
+        base_path = parsed.path or "/v1/chat/completions"
+        canonical_path = f"{base_path}?{parsed.query}" if parsed.query else base_path
+    return (scheme, host, int(port), canonical_path)
+
+
+def normalized_llm_origin(url: str, mode: str = "") -> str:
+    """Return canonical scheme://host[:non_default_port] for credential-reuse checks."""
+    key = canonical_llm_endpoint_key(url, mode)
+    if key is None:
         return ""
-    if parsed.username or parsed.password or "@" in parsed.netloc:
-        return ""
-    if ":" in host:
-        try:
-            ipaddress.ip_address(host)
-        except ValueError:
-            return ""
+    scheme, host, port, _path = key
     default_port = 443 if scheme == "https" else 80
-    try:
-        port = parsed.port
-    except ValueError:
-        return ""
-    if port is not None and not (1 <= port <= 65535):
-        return ""
     formatted_host = _format_host_for_authority(host)
-    port_suffix = f":{port}" if port is not None and port != default_port else ""
+    port_suffix = f":{port}" if port != default_port else ""
     return f"{scheme}://{formatted_host}{port_suffix}"
 
 
-def canonical_llm_url(url: str) -> str:
-    """Return canonical scheme://host[:non_default_port]/normalized-chat-path[?query]."""
-    origin = normalized_llm_origin(url)
-    if not origin:
+def canonical_llm_url(url: str, mode: str = "") -> str:
+    """Return canonical scheme://host[:non_default_port]/normalized-path[?query]."""
+    key = canonical_llm_endpoint_key(url, mode)
+    if key is None:
         return ""
-    normalized = _normalize_chat_url(str(url or "").strip())
-    parsed = urlparse(normalized)
-    path = parsed.path or "/"
-    query_suffix = f"?{parsed.query}" if parsed.query else ""
-    return f"{origin}{path}{query_suffix}"
+    scheme, host, port, canonical_path = key
+    default_port = 443 if scheme == "https" else 80
+    formatted_host = _format_host_for_authority(host)
+    port_suffix = f":{port}" if port != default_port else ""
+    return f"{scheme}://{formatted_host}{port_suffix}{canonical_path}"
 
 
-def is_custom_llm_endpoint(api_url: str | None) -> bool:
+def is_custom_llm_endpoint(
+    api_url: str | None,
+    *,
+    mode: str | None = None,
+) -> bool:
     """Return whether ``api_url`` points to a non-default custom LLM endpoint."""
     raw = str(api_url or "").strip()
     if not raw:
         return False
-    canonical_target = canonical_llm_url(raw)
-    canonical_default = canonical_llm_url(settings.llm_rerank_api_url or "")
-    if canonical_target and canonical_default:
-        return canonical_target != canonical_default
-    return _normalize_chat_url(raw) != _normalize_chat_url(
-        settings.llm_rerank_api_url or ""
+    target_mode, target_valid = read_stored_llm_rerank_mode(
+        mode if (mode is not None and str(mode).strip()) else settings.llm_rerank_mode,
+        fallback="cloud",
     )
+    default_mode, default_valid = read_stored_llm_rerank_mode(
+        settings.llm_rerank_mode,
+        fallback="cloud",
+    )
+    if not target_valid or not default_valid or target_mode != default_mode:
+        return True
+    default_adapter = get_llm_reranker_adapter(default_mode)
+    default_url = default_adapter.resolve_default_url(
+        (settings.llm_rerank_api_url or "").strip(),
+        allow_cloud_default_replacement=True,
+    )
+    canonical_target = canonical_llm_url(raw, target_mode)
+    canonical_default = canonical_llm_url(default_url, default_mode)
+    if not canonical_target or not canonical_default:
+        return True
+    return canonical_target != canonical_default
 
 
 def resolve_llm_rerank_credentials(
     api_url: str | None,
     profile_api_key: str | None,
+    *,
+    mode: str | None = None,
+    has_profile_key_row: bool = False,
+    mode_valid: bool = True,
 ) -> tuple[str, str]:
     """Resolve ``(effective_api_url, effective_api_key)`` under one shared rule.
 
-    A non-empty profile API key always takes precedence. Otherwise, the host
-    environment key (``settings.llm_rerank_api_key``) is used only when the
-    endpoint matches ``settings.llm_rerank_api_url`` and is never forwarded to
-    a custom endpoint URL.
+    A non-empty profile API key (or explicit empty profile override row) takes
+    precedence when ``mode_valid`` holds. Otherwise, the host environment key
+    (``settings.llm_rerank_api_key``) is used only when the mode and endpoint
+    match ``settings.llm_rerank_api_url`` and is never forwarded to a custom
+    endpoint URL.
     """
+    target_mode, target_valid = read_stored_llm_rerank_mode(
+        mode if (mode is not None and str(mode).strip()) else settings.llm_rerank_mode,
+        fallback="cloud",
+    )
+    adapter = get_llm_reranker_adapter(target_mode)
     cleaned_url = (api_url or "").strip()
-    effective_url = cleaned_url or (settings.llm_rerank_api_url or "").strip()
+    if cleaned_url:
+        effective_url = cleaned_url
+    else:
+        effective_url = adapter.resolve_default_url(
+            (settings.llm_rerank_api_url or "").strip(),
+            allow_cloud_default_replacement=True,
+        )
+    if not mode_valid or not target_valid:
+        return effective_url, ""
     own_key = (profile_api_key or "").strip()
     if own_key:
         return effective_url, own_key
-    if is_custom_llm_endpoint(effective_url):
+    if has_profile_key_row:
+        return effective_url, ""
+    if is_custom_llm_endpoint(effective_url, mode=target_mode):
         # Custom profile URLs must never inherit default host credentials.
         return effective_url, ""
     return effective_url, (settings.llm_rerank_api_key or "").strip()
@@ -271,16 +414,25 @@ def _validate_llm_url_structure(
     *,
     has_api_key: bool = True,
     normalize_chat_path: bool = True,
+    mode: str = "",
+    endpoint: str = "chat",
 ) -> tuple[str, str, str, set[str]]:
+    if endpoint not in {"chat", "models", "base", "exact"}:
+        raise ValueError("Unsupported LLM endpoint target")
+    adapter = get_llm_reranker_adapter(mode, allow_blank=True)
     cleaned = str(url or "").strip()
     if not cleaned:
         raise ValueError("LLM API URL is required")
+    if "\\" in cleaned or any(ord(ch) < 33 or ord(ch) == 127 for ch in cleaned):
+        raise ValueError("LLM API URL contains invalid characters")
     parsed = urlparse(cleaned)
     scheme = parsed.scheme.lower()
     if scheme not in {"http", "https"}:
         raise ValueError("LLM API URL must use HTTP or HTTPS")
-    if parsed.username or parsed.password or "@" in parsed.netloc:
+    if parsed.username or parsed.password or parsed.params or "@" in parsed.netloc:
         raise ValueError("LLM API URL cannot contain credentials")
+    if not adapter.allows_query_and_fragment and (parsed.query or parsed.fragment):
+        raise ValueError("Ollama URL cannot contain query parameters or fragments")
     try:
         port = parsed.port
     except ValueError as exc:
@@ -295,8 +447,18 @@ def _validate_llm_url_structure(
             ipaddress.ip_address(requested_host)
         except ValueError as exc:
             raise ValueError("LLM API URL must include a hostname") from exc
-    hosts = llm_rerank_allowed_hosts() if allowed_hosts is None else allowed_hosts
-    if scheme == "http" and has_api_key and requested_host not in hosts:
+    raw_hosts = llm_rerank_allowed_hosts() if allowed_hosts is None else {
+        host.strip().lower().strip("[]").rstrip(".")
+        for host in allowed_hosts
+        if host and host.strip()
+    }
+    hosts = raw_hosts if adapter.allows_allowlisted_hosts else set()
+    effective_has_key = adapter.requires_api_key or bool(has_api_key)
+    if scheme == "http" and effective_has_key and requested_host not in hosts:
+        if adapter.mode == "cloud":
+            raise ValueError(
+                "LLM API URL must use HTTPS in cloud mode; switch to Ollama or OpenAI-compatible mode for local HTTP servers"
+            )
         raise ValueError(
             "LLM API URL must use HTTPS when an API key is configured unless the host is allowlisted"
         )
@@ -304,22 +466,40 @@ def _validate_llm_url_structure(
     port_suffix = f":{port}" if port is not None and port != default_port else ""
     authority = f"{_format_host_for_authority(requested_host)}{port_suffix}"
     parts = urlsplit(cleaned)
-    if normalize_chat_path:
-        norm_path = parts.path.rstrip("/")
-        if norm_path.endswith("/chat/completions"):
-            pass
-        elif norm_path.endswith(("/v1", "/openai")):
-            norm_path = f"{norm_path}/chat/completions"
-    else:
-        norm_path = parts.path or "/"
+    raw_path = parts.path or ""
+    unquoted_path = unquote(raw_path)
+    check_raw = raw_path or "/"
+    if (
+        "%" in raw_path
+        or "\\" in unquoted_path
+        or any(seg in {".", ".."} for seg in check_raw.split("/"))
+        or any(seg in {".", ".."} for seg in unquoted_path.split("/"))
+        or not _SAFE_LLM_PATH_RE.fullmatch(check_raw)
+    ):
+        raise ValueError("LLM API URL contains an invalid path")
+    if parts.query and (
+        "://" in parts.query.lower()
+        or "%2f" in parts.query.lower()
+        or "%5c" in parts.query.lower()
+        or not _SAFE_LLM_QUERY_RE.fullmatch(parts.query)
+    ):
+        raise ValueError("LLM API URL contains invalid query characters")
+
+    resolved_endpoint = endpoint if normalize_chat_path else "exact"
+    norm_path, query_suffix = adapter.resolve_endpoint_path(
+        scheme=scheme,
+        authority=authority,
+        raw_path=raw_path,
+        raw_query=parts.query,
+        endpoint=resolved_endpoint,
+    )
     check_path = norm_path or "/"
     if any(seg in {".", ".."} for seg in check_path.split("/")) or not _SAFE_LLM_PATH_RE.fullmatch(
         check_path
     ):
         raise ValueError("LLM API URL contains an invalid path")
-    if parts.query and not _SAFE_LLM_QUERY_RE.fullmatch(parts.query):
-        raise ValueError("LLM API URL contains invalid query characters")
-    normalized = urlunsplit((scheme, authority, norm_path, parts.query, ""))
+    query_val = query_suffix[1:] if query_suffix.startswith("?") else query_suffix
+    normalized = urlunsplit((scheme, authority, norm_path, query_val, ""))
     return cleaned, normalized, requested_host, hosts
 
 
@@ -327,18 +507,38 @@ def validate_llm_api_url(
     url: str,
     allowed_hosts: set[str] | None = None,
     *,
+    mode: str = "",
+    endpoint: str = "chat",
     has_api_key: bool = True,
+    resolve_dns: bool = True,
 ) -> str:
-    """Validate an LLM endpoint URL against SSRF and HTTPS guards and normalize its chat path."""
+    """Validate an LLM endpoint URL against SSRF and HTTPS guards and normalize its target path."""
+    adapter = get_llm_reranker_adapter(mode, allow_blank=True)
+    effective_has_key = adapter.requires_api_key or bool(has_api_key)
     _cleaned, normalized, requested_host, hosts = _validate_llm_url_structure(
-        url, allowed_hosts=allowed_hosts, has_api_key=has_api_key
+        url,
+        allowed_hosts=allowed_hosts,
+        has_api_key=effective_has_key,
+        mode=mode,
+        endpoint=endpoint,
     )
     parsed = urlparse(normalized)
-    if requested_host not in hosts:
-        validate_public_url(
-            normalized,
-            allow_http=(parsed.scheme == "http" and not has_api_key),
-        )
+    if resolve_dns and requested_host not in hosts:
+        try:
+            validate_public_url(
+                normalized,
+                allow_http=(parsed.scheme == "http" and not effective_has_key),
+            )
+        except ValueError as exc:
+            if (
+                adapter.allows_allowlisted_hosts
+                and adapter.mode in {"ollama", "openai-compatible"}
+                and _looks_like_local_runtime_host(requested_host)
+            ):
+                raise ValueError(
+                    f"{exc}; add trusted local runtime hosts to LLM_RERANK_ALLOWED_HOSTS"
+                ) from exc
+            raise
     return normalized
 
 
@@ -346,15 +546,21 @@ def _prepare_llm_request_target(
     url: str,
     allowed_hosts: set[str] | None = None,
     *,
+    mode: str = "",
+    endpoint: str = "chat",
     has_api_key: bool = True,
     normalize_chat_path: bool = True,
 ) -> tuple[str, dict[str, str], dict[str, str] | None]:
     """Validate and pin an outbound LLM endpoint URL against SSRF, cleartext credential use, and DNS rebinding."""
+    adapter = get_llm_reranker_adapter(mode, allow_blank=True)
+    effective_has_key = adapter.requires_api_key or bool(has_api_key)
     _cleaned, normalized, requested_host, hosts = _validate_llm_url_structure(
         url,
         allowed_hosts=allowed_hosts,
-        has_api_key=has_api_key,
+        has_api_key=effective_has_key,
         normalize_chat_path=normalize_chat_path,
+        mode=mode,
+        endpoint=endpoint,
     )
     parsed = urlparse(normalized)
     if parsed.scheme == "https":
@@ -398,13 +604,13 @@ def _prepare_llm_request_target(
             None,
         )
 
-    if scheme == "http" and has_api_key:
+    if scheme == "http" and effective_has_key:
         raise ValueError(
             "LLM API URL must use HTTPS when an API key is configured unless the host is allowlisted"
         )
 
     _, address, resolved_host = resolve_public_target(
-        normalized, allow_http=(scheme == "http" and not has_api_key)
+        normalized, allow_http=(scheme == "http" and not effective_has_key)
     )
     try:
         ipaddress.ip_address(resolved_host)
@@ -474,7 +680,8 @@ def _config_fingerprint(
     non_secret_payload = json.dumps(
         {
             "mode": normalized_mode,
-            "url": canonical_llm_url(api_url) or _normalize_chat_url(api_url),
+            "url": canonical_llm_url(api_url, normalized_mode)
+            or _normalize_chat_url(api_url),
             "model": model.strip(),
             "top_k": int(top_k),
             "max_delta": round(float(max_delta), 4),
@@ -630,6 +837,18 @@ def _parse_datetime(value: object) -> datetime | None:
         try:
             parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
         except ValueError:
+            if len(raw) == 4 and raw.isdigit():
+                year = int(raw)
+                return datetime(year, 1, 1, tzinfo=UTC) if 1000 <= year <= 9999 else None
+            if len(raw) == 7 and raw[4] in ("-", "/"):
+                try:
+                    year = int(raw[:4])
+                    month = int(raw[5:])
+                except ValueError:
+                    return None
+                if 1000 <= year <= 9999 and 1 <= month <= 12:
+                    return datetime(year, month, 1, tzinfo=UTC)
+                return None
             parsed = None
             for fmt in ("%Y/%m/%d", "%Y-%m-%d %H:%M:%S"):
                 try:
@@ -691,9 +910,7 @@ def _with_work_identity_fields(item: Mapping[str, Any]) -> dict[str, Any]:
     return projected
 
 
-def _work_match_keys(
-    item: Mapping[str, Any], *, cid: int | None = None
-) -> WorkIdentityIndex:
+def _work_match_keys(item: Mapping[str, Any], *, cid: int | None = None) -> WorkIdentityIndex:
     projected = _with_work_identity_fields(item)
     exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(projected)
     if not exact_keys and not prefix_keys:
@@ -724,19 +941,76 @@ def _parse_genres(raw_genres: object, *, limit: int = 4) -> list[str]:
     return result
 
 
-def _event_chronological_key(
-    seq_index: int, event: Mapping[str, Any]
-) -> tuple[int, float, int, int]:
-    occurred = _parse_datetime(event.get("occurred_at") or event.get("created_at"))
+_DAY_ONLY_DATE_RE = re.compile(r"^\d{4}[-/]\d{2}[-/]\d{2}$")
+_PARTIAL_DATE_RE = re.compile(r"^\d{4}(?:[-/](?:0[1-9]|1[0-2]))?$")
+
+
+def _extract_read_event_metadata(raw_metadata: object) -> tuple[str | None, str | None]:
+    if not raw_metadata:
+        return None, None
+    parsed: Any = raw_metadata
+    if isinstance(raw_metadata, str):
+        text = raw_metadata.strip()
+        if not text or ("rated_at" not in text and "time_precision" not in text):
+            return None, None
+        try:
+            parsed = json.loads(text)
+        except Exception:
+            return None, None
+    if not isinstance(parsed, Mapping):
+        return None, None
+    rated_raw = parsed.get("rated_at")
+    rated_at = str(rated_raw).strip() if isinstance(rated_raw, str) and rated_raw.strip() else None
+    precision_raw = parsed.get("time_precision")
+    precision = (
+        str(precision_raw).strip().casefold()
+        if isinstance(precision_raw, str) and precision_raw.strip()
+        else None
+    )
+    return rated_at, precision
+
+
+def _is_day_precision_timestamp(raw_occurred: object, time_precision: str | None) -> bool:
+    if isinstance(raw_occurred, str) and _PARTIAL_DATE_RE.match(raw_occurred.strip()):
+        return False
+    if time_precision in {"year", "month"}:
+        return False
+    if time_precision == "day":
+        return True
+    if time_precision == "timestamp":
+        return False
+    if isinstance(raw_occurred, date) and not isinstance(raw_occurred, datetime):
+        return True
+    if isinstance(raw_occurred, str):
+        return bool(_DAY_ONLY_DATE_RE.match(raw_occurred.strip()))
+    return False
+
+
+def _effective_event_datetime(event: Mapping[str, Any]) -> datetime | None:
+    event_type = str(event.get("event_type") or event.get("action") or "").strip().casefold()
+    raw_occurred = event.get("occurred_at") or event.get("created_at")
+    if event_type != "read":
+        return _parse_datetime(raw_occurred)
+    rated_at_str, time_precision = _extract_read_event_metadata(event.get("metadata"))
+    if rated_at_str:
+        rated_dt = _parse_datetime(rated_at_str)
+        if rated_dt is not None:
+            return rated_dt
+    occurred = _parse_datetime(raw_occurred)
+    if occurred is not None and _is_day_precision_timestamp(event.get("occurred_at"), time_precision):
+        return occurred.replace(hour=23, minute=59, second=59, microsecond=999999)
+    return occurred
+
+
+def _event_chronological_key(seq_index: int, event: Mapping[str, Any]) -> tuple[int, float, int, int]:
+    occurred = _effective_event_datetime(event)
     has_ts = 1 if occurred is not None else 0
     ts = occurred.timestamp() if occurred is not None else float("-inf")
     event_id = normalize_event_order_id(event.get("id"))
     return (has_ts, ts, event_id, seq_index)
 
 
-def _read_recency_key(
-    seq_index: int, read_item: Mapping[str, Any]
-) -> tuple[int, float, int, int]:
+def _read_recency_key(seq_index: int, read_item: Mapping[str, Any]) -> tuple[int, float, int, int]:
     read_dt = _parse_datetime(read_item.get("read_at")) or _parse_datetime(
         read_item.get("created_at")
     )
@@ -754,12 +1028,8 @@ def _resolve_active_discovery_decisions(
         return []
 
     indexed_events: list[tuple[tuple[int, float, int, int], dict[str, Any]]] = []
-    for seq_idx, raw in enumerate(
-        filter_active_interaction_events(interaction_events)
-    ):
-        event_type = (
-            str(raw.get("event_type") or raw.get("action") or "").strip().casefold()
-        )
+    for seq_idx, raw in enumerate(filter_active_interaction_events(interaction_events)):
+        event_type = str(raw.get("event_type") or raw.get("action") or "").strip().casefold()
         if event_type not in _DECISION_EVENT_TYPES:
             continue
         indexed_events.append((_event_chronological_key(seq_idx, raw), dict(raw)))
@@ -769,9 +1039,7 @@ def _resolve_active_discovery_decisions(
 
     work_records: list[dict[str, Any]] = []
     for order_key, event in indexed_events:
-        event_type = (
-            str(event.get("event_type") or event.get("action") or "").strip().casefold()
-        )
+        event_type = str(event.get("event_type") or event.get("action") or "").strip().casefold()
         is_fallback = is_undo_compensation_event(event)
         cid_raw = event.get("candidate_id")
         cid = _safe_int(cid_raw, -1) if cid_raw is not None else -1
@@ -1241,6 +1509,661 @@ def _bounded_timeout(timeout_seconds: float | None) -> float:
     return max(MIN_LLM_TIMEOUT_SECONDS, min(MAX_LLM_TIMEOUT_SECONDS, parsed))
 
 
+def _dedupe_discovered_models(raw_items: list[Any]) -> list[dict[str, str]]:
+    seen: set[str] = set()
+    discovered: list[dict[str, str]] = []
+    for entry in raw_items:
+        if isinstance(entry, str):
+            model_id = entry.strip()
+            model_name = model_id
+        elif isinstance(entry, Mapping):
+            model_id = str(
+                entry.get("id") or entry.get("model") or entry.get("name") or ""
+            ).strip()
+            model_name = str(entry.get("name") or model_id).strip()
+        else:
+            continue
+        if not model_id or model_id in seen:
+            continue
+        seen.add(model_id)
+        discovered.append({"id": model_id, "name": model_name or model_id})
+    discovered.sort(key=lambda item: item["name"].casefold())
+    return discovered
+
+
+class LLMRerankerProviderAdapter(ABC):
+    """Provider adapter encapsulating wire-protocol and policy traits for an LLM reranker mode."""
+
+    mode: str = ""
+    default_provider_id: str = ""
+    default_api_url: str = ""
+    requires_api_key: bool = False
+    allows_allowlisted_hosts: bool = True
+    allows_query_and_fragment: bool = True
+    uses_models_dev_catalog: bool = False
+    supports_local_model_discovery: bool = False
+    canonical_endpoint: str = "chat"
+
+    def resolve_default_url(
+        self,
+        raw_url: str,
+        *,
+        allow_cloud_default_replacement: bool = False,
+    ) -> str:
+        return raw_url.strip()
+
+    def resolve_provider_id(self, raw_provider: str) -> str:
+        cleaned = raw_provider.strip()
+        return cleaned or self.default_provider_id
+
+    @abstractmethod
+    def resolve_endpoint_path(
+        self,
+        *,
+        scheme: str,
+        authority: str,
+        raw_path: str,
+        raw_query: str,
+        endpoint: str,
+    ) -> tuple[str, str]:
+        """Return ``(endpoint_path, query_suffix)`` for ``chat``, ``models``, ``base``, or ``exact``."""
+
+    @abstractmethod
+    def build_chat_request_bodies(
+        self,
+        *,
+        model: str,
+        messages: list[dict[str, str]],
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Return ``(strict_json_body, plain_fallback_body)`` for this provider's chat endpoint."""
+
+    @abstractmethod
+    def extract_completion_text(self, payload: Any) -> str:
+        """Extract completion text from a parsed JSON response envelope."""
+
+    @abstractmethod
+    def parse_models_payload(self, payload: Any) -> list[dict[str, str]]:
+        """Parse discovered models from a local model-list JSON payload."""
+
+
+class _OpenAIWireRerankerAdapter(LLMRerankerProviderAdapter):
+    """Shared OpenAI ``/v1/chat/completions`` and ``/v1/models`` wire adapter."""
+
+    allows_query_and_fragment = True
+    canonical_endpoint = "chat"
+
+    def resolve_endpoint_path(
+        self,
+        *,
+        scheme: str,
+        authority: str,
+        raw_path: str,
+        raw_query: str,
+        endpoint: str,
+    ) -> tuple[str, str]:
+        sanitized_url = f"{scheme}://{authority}{raw_path}"
+        query_suffix = ""
+        if endpoint == "models":
+            endpoint_path = urlparse(_normalize_openai_models_url(sanitized_url)).path
+        elif endpoint == "exact":
+            endpoint_path = raw_path or "/"
+            if raw_query:
+                query_suffix = f"?{raw_query}"
+        else:
+            endpoint_path = urlparse(_normalize_chat_url(sanitized_url)).path
+            if raw_query and endpoint != "base":
+                query_suffix = f"?{raw_query}"
+        return endpoint_path, query_suffix
+
+    def build_chat_request_bodies(
+        self,
+        *,
+        model: str,
+        messages: list[dict[str, str]],
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        strict_body: dict[str, Any] = {
+            "model": model,
+            "temperature": 0.0,
+            "response_format": {"type": "json_object"},
+            "messages": messages,
+        }
+        plain_body: dict[str, Any] = {
+            "model": model,
+            "temperature": 0.0,
+            "messages": messages,
+        }
+        return strict_body, plain_body
+
+    def extract_completion_text(self, payload: Any) -> str:
+        if not isinstance(payload, Mapping):
+            raise ValueError("LLM endpoint returned a non-JSON-object response")
+        choices = payload.get("choices")
+        if isinstance(choices, list) and choices:
+            first = choices[0]
+            if isinstance(first, Mapping):
+                msg = first.get("message")
+                if isinstance(msg, Mapping):
+                    content = msg.get("content")
+                    if isinstance(content, str) and content.strip():
+                        return content
+                    if isinstance(content, list):
+                        parts = [
+                            str(part.get("text") or "")
+                            for part in content
+                            if isinstance(part, Mapping)
+                            and isinstance(part.get("text"), str)
+                        ]
+                        joined = "".join(parts)
+                        if joined.strip():
+                            return joined
+        raise ValueError("LLM endpoint returned no completion choices")
+
+    def parse_models_payload(self, payload: Any) -> list[dict[str, str]]:
+        if not isinstance(payload, Mapping):
+            raise ValueError("Model discovery endpoint returned an invalid JSON payload")
+        raw_items = (
+            payload.get("data")
+            if isinstance(payload.get("data"), list)
+            else payload.get("models")
+        )
+        if not isinstance(raw_items, list):
+            raise ValueError("Model discovery endpoint did not return a model list")
+        return _dedupe_discovered_models(raw_items)
+
+
+class CloudRerankerAdapter(_OpenAIWireRerankerAdapter):
+    """Cloud catalog (models.dev) OpenAI-compatible HTTPS reranker adapter."""
+
+    mode = "cloud"
+    default_provider_id = ""
+    default_api_url = DEFAULT_CLOUD_LLM_URL
+    requires_api_key = True
+    allows_allowlisted_hosts = False
+    uses_models_dev_catalog = True
+    supports_local_model_discovery = False
+
+    def resolve_provider_id(self, raw_provider: str) -> str:
+        cleaned = raw_provider.strip()
+        if cleaned.lower() in {"ollama", "openai-compatible"}:
+            return ""
+        return cleaned
+
+    def parse_models_payload(self, payload: Any) -> list[dict[str, str]]:
+        raise ValueError(
+            "Local model discovery is supported for ollama and openai-compatible modes"
+        )
+
+
+class OpenAICompatibleRerankerAdapter(_OpenAIWireRerankerAdapter):
+    """Self-hosted or custom OpenAI-compatible (vLLM, LM Studio, llama.cpp, etc.) adapter."""
+
+    mode = "openai-compatible"
+    default_provider_id = "openai-compatible"
+    default_api_url = ""
+    requires_api_key = False
+    allows_allowlisted_hosts = True
+    uses_models_dev_catalog = False
+    supports_local_model_discovery = True
+
+
+class OllamaRerankerAdapter(LLMRerankerProviderAdapter):
+    """Native local Ollama ``/api/chat`` and ``/api/tags`` reranker adapter."""
+
+    mode = "ollama"
+    default_provider_id = "ollama"
+    default_api_url = DEFAULT_OLLAMA_URL
+    requires_api_key = False
+    allows_allowlisted_hosts = True
+    allows_query_and_fragment = False
+    uses_models_dev_catalog = False
+    supports_local_model_discovery = True
+    canonical_endpoint = "base"
+
+    def resolve_default_url(
+        self,
+        raw_url: str,
+        *,
+        allow_cloud_default_replacement: bool = False,
+    ) -> str:
+        cleaned = raw_url.strip()
+        if not cleaned or (
+            allow_cloud_default_replacement and cleaned == DEFAULT_CLOUD_LLM_URL
+        ):
+            return DEFAULT_OLLAMA_URL
+        return cleaned
+
+    def resolve_endpoint_path(
+        self,
+        *,
+        scheme: str,
+        authority: str,
+        raw_path: str,
+        raw_query: str,
+        endpoint: str,
+    ) -> tuple[str, str]:
+        if endpoint == "exact":
+            return (raw_path if raw_path and raw_path != "/" else "/api/chat"), ""
+        base_path = urlparse(
+            _normalize_ollama_base_url(f"{scheme}://{authority}{raw_path.rstrip('/')}")
+        ).path.rstrip("/")
+        if endpoint == "base":
+            return base_path, ""
+        suffix = "/api/tags" if endpoint == "models" else "/api/chat"
+        endpoint_path = f"{base_path}{suffix}" if base_path else suffix
+        return endpoint_path, ""
+
+    def build_chat_request_bodies(
+        self,
+        *,
+        model: str,
+        messages: list[dict[str, str]],
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        strict_body: dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "stream": False,
+            "format": "json",
+            "options": {"temperature": 0.0},
+        }
+        plain_body: dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "stream": False,
+            "options": {"temperature": 0.0},
+        }
+        return strict_body, plain_body
+
+    def extract_completion_text(self, payload: Any) -> str:
+        if not isinstance(payload, Mapping):
+            raise ValueError("LLM endpoint returned a non-JSON-object response")
+        message = payload.get("message")
+        if isinstance(message, Mapping) and isinstance(message.get("content"), str):
+            return message["content"]
+        if isinstance(payload.get("response"), str):
+            return payload["response"]
+        choices = payload.get("choices")
+        if isinstance(choices, list) and choices:
+            first = choices[0]
+            if isinstance(first, Mapping):
+                msg = first.get("message")
+                if isinstance(msg, Mapping) and isinstance(msg.get("content"), str):
+                    return msg["content"]
+        raise ValueError("LLM endpoint response did not include message content")
+
+    def parse_models_payload(self, payload: Any) -> list[dict[str, str]]:
+        if not isinstance(payload, Mapping):
+            raise ValueError("Model discovery endpoint returned an invalid JSON payload")
+        raw_items = payload.get("models")
+        if not isinstance(raw_items, list):
+            raise ValueError("Model discovery endpoint did not return a model list")
+        return _dedupe_discovered_models(raw_items)
+
+
+LLM_RERANK_ADAPTERS: dict[str, LLMRerankerProviderAdapter] = {
+    "cloud": CloudRerankerAdapter(),
+    "ollama": OllamaRerankerAdapter(),
+    "openai-compatible": OpenAICompatibleRerankerAdapter(),
+}
+_GENERIC_OPENAI_ADAPTER = LLM_RERANK_ADAPTERS["openai-compatible"]
+
+
+def get_llm_reranker_adapter(
+    mode: object = "cloud",
+    *,
+    allow_blank: bool = False,
+) -> LLMRerankerProviderAdapter:
+    """Return the provider adapter for ``mode``."""
+    resolved_mode = normalize_llm_rerank_mode(mode, allow_blank=allow_blank)
+    if not resolved_mode:
+        return _GENERIC_OPENAI_ADAPTER
+    return LLM_RERANK_ADAPTERS[resolved_mode]
+
+
+_LEGACY_OPENAI_COMPATIBLE_PROVIDERS = frozenset(
+    {
+        "openai-compatible",
+        "openai_compatible",
+        "vllm",
+        "lmstudio",
+        "llamacpp",
+        "llama.cpp",
+        "localai",
+        "local",
+    }
+)
+_LEGACY_LLM_SETTING_KEYS = (
+    "llm_rerank_enabled",
+    "llm_rerank_mode",
+    "llm_rerank_provider",
+    "llm_rerank_api_url",
+    "llm_rerank_model",
+    "llm_rerank_api_key",
+)
+
+
+def infer_legacy_llm_rerank_mode(
+    stored: Mapping[str, Any],
+    *,
+    fallback: str = "cloud",
+) -> tuple[str, bool]:
+    """Infer ``(mode, valid)`` from stored settings, supporting pre-mode legacy profiles."""
+    raw_mode = str(stored.get("llm_rerank_mode") or "").strip()
+    if raw_mode:
+        return read_stored_llm_rerank_mode(raw_mode, fallback=fallback)
+
+    has_any_legacy_setting = any(
+        key in stored and str(stored.get(key) or "").strip() != ""
+        for key in _LEGACY_LLM_SETTING_KEYS
+        if key != "llm_rerank_mode"
+    )
+    if not has_any_legacy_setting:
+        return read_stored_llm_rerank_mode(None, fallback=fallback)
+
+    raw_provider = str(stored.get("llm_rerank_provider") or "").strip().lower()
+    if raw_provider == "ollama":
+        return "ollama", True
+    if raw_provider in _LEGACY_OPENAI_COMPATIBLE_PROVIDERS:
+        return "openai-compatible", True
+
+    raw_url = str(stored.get("llm_rerank_api_url") or "").strip()
+    if raw_url:
+        parsed = urlparse(raw_url)
+        scheme = (parsed.scheme or "").lower()
+        host = (parsed.hostname or "").lower().rstrip(".")
+        path = (parsed.path or "").rstrip("/")
+        try:
+            port = parsed.port
+        except ValueError:
+            port = None
+        if (
+            path.endswith(("/api/chat", "/api/tags", "/api/generate"))
+            or path == "/api"
+            or (
+                (host == "ollama" or port == 11434)
+                and not path.endswith(
+                    ("/v1", "/openai", "/chat/completions", "/models")
+                )
+            )
+        ):
+            return "ollama", True
+        if scheme == "http":
+            return "openai-compatible", True
+
+    return read_stored_llm_rerank_mode(None, fallback=fallback)
+
+
+def migrate_llm_rerank_settings_rows(
+    raw_rows: Mapping[str, str],
+) -> dict[str, str]:
+    """Compute idempotent non-secret SQLite settings updates for legacy LLM reranker rows.
+
+    Stored secret keys are never decrypted or rebound to a different origin or
+    out of a corrupted mode: if an unrecognized non-blank mode has a stored key,
+    it remains quarantined so runtime reads fail closed until explicitly cleared
+    or replaced.
+    """
+    if not raw_rows:
+        return {}
+
+    has_stored_key = bool(str(raw_rows.get("llm_rerank_api_key") or "").strip())
+    raw_mode = str(raw_rows.get("llm_rerank_mode") or "").strip()
+    raw_provider = str(raw_rows.get("llm_rerank_provider") or "").strip()
+    raw_url = str(raw_rows.get("llm_rerank_api_url") or "").strip()
+
+    updates: dict[str, str] = {}
+    if raw_mode:
+        norm_mode, valid = read_stored_llm_rerank_mode(raw_mode, fallback="cloud")
+        if not valid:
+            if has_stored_key:
+                return {}
+            target_mode, _ = infer_legacy_llm_rerank_mode(
+                {**raw_rows, "llm_rerank_mode": ""}, fallback="cloud"
+            )
+            updates["llm_rerank_mode"] = target_mode
+        else:
+            target_mode = norm_mode
+            if raw_rows.get("llm_rerank_mode") != target_mode:
+                updates["llm_rerank_mode"] = target_mode
+    else:
+        has_legacy_fields = any(
+            key in raw_rows and str(raw_rows.get(key) or "").strip() != ""
+            for key in _LEGACY_LLM_SETTING_KEYS
+            if key != "llm_rerank_mode"
+        )
+        if not has_legacy_fields and "llm_rerank_mode" not in raw_rows:
+            return {}
+        target_mode, _ = infer_legacy_llm_rerank_mode(raw_rows, fallback="cloud")
+        updates["llm_rerank_mode"] = target_mode
+
+    adapter = get_llm_reranker_adapter(target_mode)
+    resolved_provider = adapter.resolve_provider_id(raw_provider)
+    if resolved_provider != raw_provider and (
+        resolved_provider or raw_provider.lower() in {"ollama", "openai-compatible"}
+    ):
+        updates["llm_rerank_provider"] = resolved_provider
+
+    if target_mode == "ollama" and not raw_url and not has_stored_key:
+        updates["llm_rerank_api_url"] = DEFAULT_OLLAMA_URL
+
+    return updates
+
+
+def check_llm_rerank_offline_compatibility(
+    *,
+    mode: object = "cloud",
+    api_url: str | None = None,
+    api_key: str | None = None,
+    allowed_hosts: set[str] | None = None,
+) -> dict[str, Any]:
+    """Evaluate whether an LLM reranker configuration can operate 100% offline.
+
+    All reason and message fields use fixed static descriptions rather than
+    propagating exception strings.
+    """
+    resolved_mode = normalize_llm_rerank_mode(mode, allow_blank=False)
+    adapter = get_llm_reranker_adapter(resolved_mode)
+    raw_url = adapter.resolve_default_url(str(api_url or ""))
+    has_key = bool(str(api_key or "").strip())
+
+    if adapter.uses_models_dev_catalog:
+        parsed_raw = urlparse(raw_url) if raw_url else None
+        raw_host = (
+            (parsed_raw.hostname or "").lower().rstrip(".") if parsed_raw else ""
+        )
+        raw_scheme = (parsed_raw.scheme or "").lower() if parsed_raw else ""
+        if raw_url and (
+            raw_scheme == "http" or _looks_like_local_runtime_host(raw_host)
+        ):
+            return {
+                "offline_compatible": False,
+                "compatible": False,
+                "mode": resolved_mode,
+                "api_url": redact_url(raw_url),
+                "uses_models_dev_catalog": True,
+                "host_allowlisted": False,
+                "requires_api_key": True,
+                "reason": "cloud_mode_local_target",
+                "message": (
+                    "Cloud mode requires a public HTTPS endpoint and API key; "
+                    "switch to Ollama or OpenAI-compatible mode for local or offline servers."
+                ),
+            }
+        return {
+            "offline_compatible": False,
+            "compatible": True,
+            "mode": resolved_mode,
+            "api_url": redact_url(raw_url) if raw_url else adapter.default_api_url,
+            "uses_models_dev_catalog": True,
+            "host_allowlisted": False,
+            "requires_api_key": True,
+            "reason": "cloud_mode_requires_internet",
+            "message": (
+                "Cloud mode requires outbound internet connectivity; "
+                "switch to Ollama or OpenAI-compatible mode for offline operation."
+            ),
+        }
+
+    if not raw_url:
+        return {
+            "offline_compatible": False,
+            "compatible": False,
+            "mode": resolved_mode,
+            "api_url": "",
+            "uses_models_dev_catalog": False,
+            "host_allowlisted": False,
+            "requires_api_key": False,
+            "reason": "missing_api_url",
+            "message": "Enter a local server URL to use offline LLM reranking.",
+        }
+
+    try:
+        _cleaned, normalized, requested_host, hosts = _validate_llm_url_structure(
+            raw_url,
+            allowed_hosts=allowed_hosts,
+            has_api_key=has_key,
+            mode=resolved_mode,
+            endpoint="chat",
+        )
+    except ValueError:
+        parsed_err = urlparse(raw_url)
+        err_scheme = (parsed_err.scheme or "").lower()
+        if parsed_err.username is not None or parsed_err.password is not None:
+            invalid_msg = "LLM API URL cannot contain embedded credentials."
+        elif err_scheme == "http" and has_key:
+            invalid_msg = "LLM API URL must use HTTPS when an API key is configured unless the host is allowlisted."
+        elif resolved_mode == "ollama" and (parsed_err.query or parsed_err.fragment):
+            invalid_msg = "Ollama URL cannot contain query parameters or fragments."
+        else:
+            invalid_msg = "Invalid LLM API URL."
+        return {
+            "offline_compatible": False,
+            "compatible": False,
+            "mode": resolved_mode,
+            "api_url": redact_url(raw_url),
+            "uses_models_dev_catalog": False,
+            "host_allowlisted": False,
+            "requires_api_key": False,
+            "reason": "invalid_api_url",
+            "message": invalid_msg,
+        }
+
+    if requested_host in hosts:
+        return {
+            "offline_compatible": True,
+            "compatible": True,
+            "mode": resolved_mode,
+            "api_url": normalized,
+            "uses_models_dev_catalog": False,
+            "host_allowlisted": True,
+            "requires_api_key": False,
+            "reason": "allowlisted_local_host",
+            "message": (
+                "Local endpoint host is allowlisted for offline operation "
+                "without external DNS or models.dev requests."
+            ),
+        }
+
+    try:
+        ip_lit = ipaddress.ip_address(requested_host)
+    except ValueError:
+        ip_lit = None
+
+    if ip_lit is not None and (
+        ip_lit.is_link_local or ip_lit.is_multicast or ip_lit.is_unspecified
+    ):
+        return {
+            "offline_compatible": False,
+            "compatible": False,
+            "mode": resolved_mode,
+            "api_url": normalized,
+            "uses_models_dev_catalog": False,
+            "host_allowlisted": False,
+            "requires_api_key": False,
+            "reason": "disallowed_address",
+            "message": "Link-local, multicast, and unspecified addresses are not permitted.",
+        }
+
+    if _looks_like_local_runtime_host(requested_host):
+        return {
+            "offline_compatible": False,
+            "compatible": False,
+            "mode": resolved_mode,
+            "api_url": normalized,
+            "uses_models_dev_catalog": False,
+            "host_allowlisted": False,
+            "requires_api_key": False,
+            "reason": "host_not_allowlisted",
+            "message": (
+                "Local host is not in LLM_RERANK_ALLOWED_HOSTS; "
+                "add trusted local runtime hosts to LLM_RERANK_ALLOWED_HOSTS for offline local use."
+            ),
+        }
+
+    return {
+        "offline_compatible": False,
+        "compatible": True,
+        "mode": resolved_mode,
+        "api_url": normalized,
+        "uses_models_dev_catalog": False,
+        "host_allowlisted": False,
+        "requires_api_key": False,
+        "reason": "public_endpoint_requires_network",
+        "message": (
+            "Endpoint relies on public DNS/network routing "
+            "and is not allowlisted for offline local operation."
+        ),
+    }
+
+
+def extract_llm_json(content: str) -> dict[str, Any]:
+    """Parse strict JSON or extract a JSON object when local models omit strict schema flags."""
+    text = str(content or "").strip()
+    if not text:
+        raise ValueError("LLM endpoint returned an empty completion message")
+
+    candidates_to_parse = [text]
+    stripped_think = _THINK_TAG_RE.sub("", text).strip()
+    if stripped_think and stripped_think != text:
+        candidates_to_parse.append(stripped_think)
+
+    for candidate in list(candidates_to_parse):
+        for match in _CODE_FENCE_RE.finditer(candidate):
+            fenced = match.group(1).strip()
+            if fenced:
+                candidates_to_parse.append(fenced)
+
+    for candidate in candidates_to_parse:
+        try:
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict):
+                return parsed
+        except (TypeError, ValueError):
+            continue
+
+    scan_target = stripped_think or text
+    decoder = json.JSONDecoder()
+    fallback_dict: dict[str, Any] | None = None
+    pos = 0
+    while True:
+        brace = scan_target.find("{", pos)
+        if brace == -1:
+            break
+        try:
+            obj, _ = decoder.raw_decode(scan_target, brace)
+            if isinstance(obj, dict):
+                if "adjustments" in obj or "rankings" in obj:
+                    return obj
+                if fallback_dict is None:
+                    fallback_dict = obj
+        except ValueError:
+            pass
+        pos = brace + 1
+
+    if fallback_dict is not None:
+        return fallback_dict
+    raise ValueError("LLM response did not contain a valid JSON object")
+
+
 def _build_cache_key(
     *,
     profile_scope: str,
@@ -1284,9 +2207,10 @@ def _build_cache_key(
         )
         for d in _resolve_active_discovery_decisions(interaction_events)
     ]
+    eff_mode = effective_llm_rerank_mode(mode)
     material: dict[str, Any] = {
         "profile_scope": profile_scope,
-        "url": canonical_llm_url(url) or _normalize_chat_url(url),
+        "url": canonical_llm_url(url, eff_mode) or _normalize_chat_url(url),
         "model": model,
         "top_k": int(top_k),
         "max_delta": round(float(max_delta), 4),
@@ -1294,7 +2218,7 @@ def _build_cache_key(
         "slate": slate_fp,
         "reads": reads_fp,
         "feedback": active_fp,
-        "mode": effective_llm_rerank_mode(mode),
+        "mode": eff_mode,
     }
     encoded = json.dumps(
         material, sort_keys=True, separators=(",", ":"), ensure_ascii=False
@@ -1408,7 +2332,6 @@ def _submit_rerank_refresh(
     return True
 
 
-
 def _url_origin(url: str) -> tuple[str, str, int]:
     parsed = urlparse(url)
     scheme = (parsed.scheme or "").lower()
@@ -1426,6 +2349,7 @@ def _validate_redirect_target(
     has_api_key: bool = True,
     resolve_dns: bool = True,
     method: str = "POST",
+    mode: str = "",
 ) -> str:
     if not location:
         raise ValueError("LLM endpoint returned a redirect without a Location header")
@@ -1446,16 +2370,20 @@ def _validate_redirect_target(
         raise ValueError(
             f"Method-changing redirects are not allowed for LLM {verb} requests"
         )
+    adapter = get_llm_reranker_adapter(mode, allow_blank=True)
+    effective_has_key = adapter.requires_api_key or bool(has_api_key)
     _cleaned, normalized, requested_host, hosts = _validate_llm_url_structure(
         target,
         allowed_hosts=allowed_hosts,
-        has_api_key=has_api_key,
+        has_api_key=effective_has_key,
         normalize_chat_path=False,
+        mode=mode,
+        endpoint="exact",
     )
     if resolve_dns and requested_host not in hosts:
         validate_public_url(
             normalized,
-            allow_http=(parsed.scheme.lower() == "http" and not has_api_key),
+            allow_http=(parsed.scheme.lower() == "http" and not effective_has_key),
         )
     return normalized
 
@@ -1574,25 +2502,11 @@ def _read_llm_json_response(
     )
 
 
-def _extract_response_content(response: Any) -> dict[str, Any]:
+def _extract_response_content(response: Any, *, mode: str = "") -> dict[str, Any]:
     payload = _read_llm_json_response(response)
-    if not isinstance(payload, Mapping):
-        raise ValueError("LLM endpoint returned a non-JSON-object response")
-    choices = payload.get("choices")
-    if (
-        not isinstance(choices, list)
-        or not choices
-        or not isinstance(choices[0], Mapping)
-    ):
-        raise ValueError("LLM endpoint returned no completion choices")
-    message = choices[0].get("message")
-    content = message.get("content") if isinstance(message, Mapping) else None
-    if not isinstance(content, str) or not content.strip():
-        raise ValueError("LLM endpoint returned an empty completion message")
-    parsed = json.loads(content)
-    if not isinstance(parsed, Mapping):
-        raise ValueError("LLM completion content must be a JSON object")
-    return dict(parsed)
+    adapter = get_llm_reranker_adapter(mode, allow_blank=True)
+    content = adapter.extract_completion_text(payload)
+    return extract_llm_json(content)
 
 
 def send_pinned_llm_json_request(
@@ -1601,33 +2515,40 @@ def send_pinned_llm_json_request(
     api_url: str,
     api_key: str = "",
     json_body: dict[str, Any] | None = None,
+    fallback_json_body: dict[str, Any] | None = None,
     timeout_seconds: float | None = None,
     allowed_hosts: set[str] | None = None,
     max_bytes: int | None = None,
     size_error: str = "LLM reranker response is too large",
     normalize_chat_path: bool = True,
+    mode: str = "",
+    endpoint: str = "chat",
+    max_redirects: int = MAX_SAME_ORIGIN_REDIRECTS,
     response_parser: Any | None = None,
 ) -> Any:
     """Execute one outbound LLM request under the single pinned, redirect-safe, byte-bounded transport policy."""
     verb = method.strip().upper() or "POST"
     key = str(api_key or "").strip()
-    has_key = bool(key)
-    target_url, host_headers, extensions = _prepare_llm_request_target(
+    adapter = get_llm_reranker_adapter(mode, allow_blank=True)
+    has_key = adapter.requires_api_key or bool(key)
+    initial_target_url, initial_host_headers, initial_extensions = (
+        _prepare_llm_request_target(
+            api_url,
+            allowed_hosts=allowed_hosts,
+            mode=mode,
+            endpoint=endpoint,
+            has_api_key=has_key,
+            normalize_chat_path=normalize_chat_path,
+        )
+    )
+    initial_current_url = _validate_llm_url_structure(
         api_url,
         allowed_hosts=allowed_hosts,
         has_api_key=has_key,
         normalize_chat_path=normalize_chat_path,
-    )
-    current_url = (
-        canonical_llm_url(api_url) or _normalize_chat_url(api_url)
-        if normalize_chat_path
-        else _validate_llm_url_structure(
-            api_url,
-            allowed_hosts=allowed_hosts,
-            has_api_key=has_key,
-            normalize_chat_path=False,
-        )[1]
-    )
+        mode=mode,
+        endpoint=endpoint,
+    )[1]
     timeout = _bounded_timeout(timeout_seconds)
     base_headers: dict[str, str] = {"Accept": "application/json"}
     if key:
@@ -1637,75 +2558,102 @@ def send_pinned_llm_json_request(
 
     pinned_ip = ""
     logical_host = ""
+    bodies: list[tuple[dict[str, Any] | None, bool]] = [
+        (json_body, fallback_json_body is not None)
+    ]
+    if fallback_json_body is not None:
+        bodies.append((fallback_json_body, False))
+
     try:
         with httpx.Client(
             timeout=timeout,
             follow_redirects=False,
             trust_env=False,
         ) as client:
-            for _hop in range(MAX_SAME_ORIGIN_REDIRECTS + 1):
-                pinned_ip = (
-                    (urlparse(target_url).hostname or "") if host_headers else ""
-                )
-                logical_host = (
-                    (urlparse(current_url).hostname or "").lower().rstrip(".")
-                    if host_headers
-                    else ""
-                )
-                merged_headers = {**base_headers, **host_headers}
-                if verb == "POST" and json_body is not None:
-                    request = _build_llm_post_request(
-                        client,
-                        target_url,
-                        headers=merged_headers,
-                        json_body=json_body,
-                        extensions=extensions,
+            for active_body, can_fallback in bodies:
+                target_url = initial_target_url
+                host_headers = initial_host_headers
+                extensions = initial_extensions
+                current_url = initial_current_url
+                schema_rejected = False
+                for _hop in range(max(0, max_redirects) + 1):
+                    pinned_ip = (
+                        (urlparse(target_url).hostname or "") if host_headers else ""
                     )
-                else:
-                    request = _build_llm_http_request(
-                        client,
-                        verb,
-                        target_url,
-                        headers=merged_headers,
-                        json_body=json_body,
-                        extensions=extensions,
+                    logical_host = (
+                        (urlparse(current_url).hostname or "").lower().rstrip(".")
+                        if host_headers
+                        else ""
                     )
-                response = client.send(request, stream=True)
-                try:
-                    status_code = int(getattr(response, "status_code", 200))
-                    if 300 <= status_code < 400:
-                        current_url = _validate_redirect_target(
-                            current_url,
-                            status_code,
-                            response.headers.get("location", "").strip(),
-                            allowed_hosts=allowed_hosts,
-                            has_api_key=has_key,
-                            resolve_dns=False,
-                            method=verb,
+                    merged_headers = {**base_headers, **host_headers}
+                    if verb == "POST" and active_body is not None:
+                        request = _build_llm_post_request(
+                            client,
+                            target_url,
+                            headers=merged_headers,
+                            json_body=active_body,
+                            extensions=extensions,
                         )
-                        if _hop >= MAX_SAME_ORIGIN_REDIRECTS:
-                            raise ValueError("Too many redirects from LLM endpoint")
-                        pinned_ip = ""
-                        logical_host = ""
-                        target_url, host_headers, extensions = (
-                            _prepare_llm_request_target(
+                    else:
+                        request = _build_llm_http_request(
+                            client,
+                            verb,
+                            target_url,
+                            headers=merged_headers,
+                            json_body=active_body,
+                            extensions=extensions,
+                        )
+                    response = client.send(request, stream=True)
+                    try:
+                        status_code = int(getattr(response, "status_code", 200))
+                        if 300 <= status_code < 400 or getattr(
+                            response, "is_redirect", False
+                        ):
+                            if max_redirects <= 0:
+                                raise ValueError(
+                                    "Redirects are not allowed for the LLM endpoint"
+                                )
+                            current_url = _validate_redirect_target(
                                 current_url,
+                                status_code,
+                                response.headers.get("location", "").strip(),
                                 allowed_hosts=allowed_hosts,
                                 has_api_key=has_key,
-                                normalize_chat_path=False,
+                                resolve_dns=False,
+                                method=verb,
+                                mode=mode,
                             )
+                            if _hop >= max_redirects:
+                                raise ValueError("Too many redirects from LLM endpoint")
+                            pinned_ip = ""
+                            logical_host = ""
+                            target_url, host_headers, extensions = (
+                                _prepare_llm_request_target(
+                                    current_url,
+                                    allowed_hosts=allowed_hosts,
+                                    mode=mode,
+                                    endpoint="exact",
+                                    has_api_key=has_key,
+                                    normalize_chat_path=False,
+                                )
+                            )
+                            continue
+                        if can_fallback and status_code in {400, 422}:
+                            schema_rejected = True
+                            break
+                        if response_parser is not None:
+                            return response_parser(response)
+                        return _read_llm_json_response(
+                            response,
+                            max_bytes=max_bytes,
+                            size_error=size_error,
                         )
-                        continue
-                    if response_parser is not None:
-                        return response_parser(response)
-                    return _read_llm_json_response(
-                        response,
-                        max_bytes=max_bytes,
-                        size_error=size_error,
-                    )
-                finally:
-                    response.close()
-            raise ValueError("Too many redirects from LLM endpoint")
+                    finally:
+                        response.close()
+                if schema_rejected:
+                    continue
+                raise ValueError("Too many redirects from LLM endpoint")
+            raise ValueError("LLM request failed")
     except Exception as exc:
         err_source: Any = (
             sanitize_pinned_error_message(
@@ -1743,15 +2691,22 @@ def _extract_response_payload(parsed: Any) -> tuple[str, list[dict[str, Any]]]:
 def probe_llm_reranker(
     *,
     api_url: str,
-    api_key: str,
+    api_key: str = "",
     model: str,
+    mode: str = "",
     timeout_seconds: float | None = None,
     allowed_hosts: set[str] | None = None,
 ) -> dict[str, Any]:
     """Send a lightweight JSON probe synchronously to verify live LLM endpoint connectivity and credentials."""
+    resolved_mode = normalize_llm_rerank_mode(mode, allow_blank=True)
+    adapter = get_llm_reranker_adapter(resolved_mode, allow_blank=True)
+    requires_key = (
+        True if not resolved_mode else adapter.requires_api_key
+    )
     key = str(api_key or "").strip()
     chosen_model = str(model or "").strip()
-    if not key:
+    raw_url = adapter.resolve_default_url(str(api_url or ""))
+    if requires_key and not key:
         raise ValueError("An API key is required to test the LLM reranker")
     if not chosen_model:
         raise ValueError("A model is required to test the LLM reranker")
@@ -1765,26 +2720,92 @@ def probe_llm_reranker(
             "content": '{"candidates": []}',
         },
     ]
-    request_json = {
-        "model": chosen_model,
-        "temperature": 0.0,
-        "response_format": {"type": "json_object"},
-        "messages": probe_messages,
-    }
+    strict_body, plain_body = adapter.build_chat_request_bodies(
+        model=chosen_model, messages=probe_messages
+    )
     parsed = send_pinned_llm_json_request(
         method="POST",
-        api_url=api_url,
+        api_url=raw_url,
         api_key=key,
-        json_body=request_json,
+        json_body=strict_body,
+        fallback_json_body=plain_body if resolved_mode in {"ollama", "openai-compatible"} else None,
         timeout_seconds=timeout_seconds,
         allowed_hosts=allowed_hosts,
-        response_parser=_extract_response_content,
+        mode=resolved_mode,
+        endpoint="chat",
+        response_parser=lambda resp: _extract_response_content(resp, mode=resolved_mode),
     )
     try:
         _extract_response_payload(parsed)
     except Exception as exc:
         raise RuntimeError(sanitize_llm_error(exc, api_key=key)) from exc
     return {"ok": True, "checked": True, "model": chosen_model}
+
+
+verify_llm_reranker = probe_llm_reranker
+
+
+def discover_local_llm_models(
+    *,
+    mode: str,
+    api_url: str,
+    api_key: str = "",
+    timeout_seconds: float = 10.0,
+    allowed_hosts: set[str] | None = None,
+) -> list[dict[str, str]]:
+    """Discover installed models synchronously from a validated, IP-pinned Ollama or OpenAI-compatible server."""
+    adapter = get_llm_reranker_adapter(mode, allow_blank=False)
+    if not adapter.supports_local_model_discovery:
+        raise ValueError(
+            "Local model discovery is supported for ollama and openai-compatible modes"
+        )
+    raw_url = adapter.resolve_default_url(api_url)
+    if not raw_url:
+        raise ValueError("Enter an endpoint URL to load models")
+    key = str(api_key or "").strip()
+    payload = send_pinned_llm_json_request(
+        method="GET",
+        api_url=raw_url,
+        api_key=key,
+        json_body=None,
+        timeout_seconds=timeout_seconds,
+        allowed_hosts=allowed_hosts,
+        mode=adapter.mode,
+        endpoint="models",
+        max_redirects=0,
+        size_error="LLM model discovery response is too large",
+    )
+    try:
+        return adapter.parse_models_payload(payload)
+    except Exception as exc:
+        raise RuntimeError(sanitize_llm_error(exc, api_key=key)) from exc
+
+
+def _resolve_rerank_target(
+    *,
+    mode: str | None,
+    api_url: str | None,
+    api_key: str | None,
+) -> tuple[str, LLMRerankerProviderAdapter, str, str]:
+    raw_mode = mode if (mode is not None and str(mode).strip()) else settings.llm_rerank_mode
+    norm_mode = normalize_llm_rerank_mode(raw_mode, allow_blank=True)
+    eff_mode = effective_llm_rerank_mode(norm_mode)
+    adapter = get_llm_reranker_adapter(eff_mode)
+    if api_url is not None and api_url.strip():
+        candidate_url = api_url.strip()
+    else:
+        candidate_url = adapter.resolve_default_url(
+            (settings.llm_rerank_api_url or "").strip(),
+            allow_cloud_default_replacement=(api_url is None),
+        )
+    if api_key is None:
+        resolved_url, key = resolve_llm_rerank_credentials(
+            candidate_url, None, mode=norm_mode
+        )
+    else:
+        resolved_url = candidate_url
+        key = api_key.strip()
+    return norm_mode, adapter, resolved_url, key
 
 
 def try_cached_rerank(
@@ -1807,21 +2828,23 @@ def try_cached_rerank(
     ):
         return None
     safe_candidates = [dict(c) for c in candidates]
-    if api_key is None:
-        resolved_url, key = resolve_llm_rerank_credentials(api_url, None)
-    else:
-        resolved_url = (
-            api_url.strip()
-            if api_url is not None and api_url.strip()
-            else (settings.llm_rerank_api_url or "").strip()
+    try:
+        norm_mode, adapter, resolved_url, key = _resolve_rerank_target(
+            mode=mode, api_url=api_url, api_key=api_key
         )
-        key = api_key.strip()
-    url = canonical_llm_url(resolved_url) or _normalize_chat_url(resolved_url)
+    except ValueError:
+        return safe_candidates, {"applied": False, "reason": "not_configured"}
+    url = canonical_llm_url(resolved_url, norm_mode) or _normalize_chat_url(resolved_url)
     chosen_model = (model if model is not None else settings.llm_rerank_model).strip()
     k = top_k if top_k is not None else settings.llm_rerank_top_k
     delta = max_delta if max_delta is not None else settings.llm_rerank_max_delta
 
-    if not key or not url or not chosen_model or len(safe_candidates) < 2:
+    if (
+        (adapter.requires_api_key and not key)
+        or not url
+        or not chosen_model
+        or len(safe_candidates) < 2
+    ):
         return safe_candidates, {"applied": False, "reason": "not_configured"}
 
     try:
@@ -1853,7 +2876,7 @@ def try_cached_rerank(
         candidates=safe_candidates,
         reads=reads,
         interaction_events=interaction_events,
-        mode=mode,
+        mode=norm_mode,
     )
     cached_hit = _cache_get(scope, cache_key)
     if cached_hit is None:
@@ -1876,23 +2899,30 @@ def _request_rerank_payload(
     timeout: float,
     messages: list[dict[str, str]],
     allowed_hosts: set[str] | None = None,
+    mode: str = "",
 ) -> tuple[str, list[dict[str, Any]]]:
     provider_started = time.perf_counter()
     try:
-        request_body = {
-            "model": chosen_model,
-            "temperature": 0.0,
-            "response_format": {"type": "json_object"},
-            "messages": messages,
-        }
+        resolved_mode = normalize_llm_rerank_mode(mode, allow_blank=True)
+        adapter = get_llm_reranker_adapter(resolved_mode, allow_blank=True)
+        strict_body, plain_body = adapter.build_chat_request_bodies(
+            model=chosen_model, messages=messages
+        )
         parsed = send_pinned_llm_json_request(
             method="POST",
             api_url=url,
             api_key=key,
-            json_body=request_body,
+            json_body=strict_body,
+            fallback_json_body=(
+                plain_body if resolved_mode in {"ollama", "openai-compatible"} else None
+            ),
             timeout_seconds=timeout,
             allowed_hosts=allowed_hosts,
-            response_parser=_extract_response_content,
+            mode=resolved_mode,
+            endpoint="chat",
+            response_parser=lambda resp: _extract_response_content(
+                resp, mode=resolved_mode
+            ),
         )
         return _extract_response_payload(parsed)
     finally:
@@ -1924,15 +2954,14 @@ def rerank_with_llm_sync(
     safe_candidates = [dict(c) for c in candidates]
     key = ""
     try:
-        if api_key is None:
-            resolved_url, key = resolve_llm_rerank_credentials(api_url, None)
-        else:
-            resolved_url = (
-                api_url.strip()
-                if api_url is not None and api_url.strip()
-                else (settings.llm_rerank_api_url or "").strip()
+        try:
+            norm_mode, adapter, resolved_url, key = _resolve_rerank_target(
+                mode=mode, api_url=api_url, api_key=api_key
             )
-            key = api_key.strip()
+        except ValueError as exc:
+            LOGGER.warning("Invalid LLM reranker mode; falling back to base order: %s", exc)
+            return safe_candidates, {"applied": False, "reason": "not_configured"}
+
         chosen_model = (
             model if model is not None else settings.llm_rerank_model
         ).strip()
@@ -1940,11 +2969,20 @@ def rerank_with_llm_sync(
         delta = max_delta if max_delta is not None else settings.llm_rerank_max_delta
         timeout = _bounded_timeout(timeout_seconds)
 
-        if not key or not resolved_url or not chosen_model or len(safe_candidates) < 2:
+        if (
+            (adapter.requires_api_key and not key)
+            or not resolved_url
+            or not chosen_model
+            or len(safe_candidates) < 2
+        ):
             return safe_candidates, {"applied": False, "reason": "not_configured"}
 
         _cleaned, url, _req_host, _hosts = _validate_llm_url_structure(
-            resolved_url, allowed_hosts=allowed_hosts, has_api_key=bool(key)
+            resolved_url,
+            allowed_hosts=allowed_hosts,
+            has_api_key=(adapter.requires_api_key or bool(key)),
+            mode=norm_mode,
+            endpoint="chat",
         )
 
         messages, _payload, evidence_count = _build_rerank_prompt_data(
@@ -1972,7 +3010,7 @@ def rerank_with_llm_sync(
             candidates=safe_candidates,
             reads=reads,
             interaction_events=interaction_events,
-            mode=mode,
+            mode=norm_mode,
         )
         cached_hit = _cache_get(scope, cache_key)
         if cached_hit is not None:
@@ -1986,6 +3024,30 @@ def rerank_with_llm_sync(
                 cached=True,
             )
 
+        def call_provider() -> tuple[str, list[dict[str, Any]]]:
+            if norm_mode:
+                return _request_rerank_payload(
+                    resolved_url,
+                    key,
+                    chosen_model,
+                    timeout,
+                    messages,
+                    allowed_hosts,
+                    norm_mode,
+                )
+            if allowed_hosts is None:
+                return _request_rerank_payload(
+                    resolved_url, key, chosen_model, timeout, messages
+                )
+            return _request_rerank_payload(
+                resolved_url,
+                key,
+                chosen_model,
+                timeout,
+                messages,
+                allowed_hosts,
+            )
+
         if background_on_miss:
             # Keep only the prepared prompt and slate fields needed to validate the result.
             head = [
@@ -1996,20 +3058,7 @@ def rerank_with_llm_sync(
             def refresh(cancelled: threading.Event) -> None:
                 _set_last_rerank_error("")
                 try:
-                    kind, payload_items = (
-                        _request_rerank_payload(
-                            resolved_url, key, chosen_model, timeout, messages
-                        )
-                        if allowed_hosts is None
-                        else _request_rerank_payload(
-                            resolved_url,
-                            key,
-                            chosen_model,
-                            timeout,
-                            messages,
-                            allowed_hosts,
-                        )
-                    )
+                    kind, payload_items = call_provider()
                     if cancelled.is_set():
                         return
                     _, diag = _apply_parsed_payload(
@@ -2057,20 +3106,7 @@ def rerank_with_llm_sync(
                 "queued": queued,
             }
 
-        kind, payload_items = (
-            _request_rerank_payload(
-                resolved_url, key, chosen_model, timeout, messages
-            )
-            if allowed_hosts is None
-            else _request_rerank_payload(
-                resolved_url,
-                key,
-                chosen_model,
-                timeout,
-                messages,
-                allowed_hosts,
-            )
-        )
+        kind, payload_items = call_provider()
         reranked, diag = _apply_parsed_payload(
             safe_candidates,
             kind,

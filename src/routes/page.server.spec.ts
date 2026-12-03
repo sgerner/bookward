@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { isHttpError } from "@sveltejs/kit";
+import { isHttpError, isRedirect } from "@sveltejs/kit";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { actions, load } from "./+page.server";
 
@@ -375,6 +375,39 @@ describe("page actions", () => {
       );
     }
     expect(warnSpy).not.toHaveBeenCalled();
+  });
+
+  it("clears the session cookie and redirects to /login instead of throwing 503 when overview returns 401", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ detail: "Authentication required" }), {
+        status: 401,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const deleteCookie = vi.fn();
+
+    let thrown: unknown;
+    try {
+      await load({
+        url: new URL("http://afterword.test/?view=history"),
+        request: new Request("http://afterword.test/?view=history"),
+        cookies: { delete: deleteCookie },
+        locals: { user: { id: "deleted-user", profile_id: "deleted-profile" } },
+      } as never);
+    } catch (error) {
+      thrown = error;
+    }
+
+    expect(isRedirect(thrown)).toBe(true);
+    if (isRedirect(thrown)) {
+      expect(thrown.status).toBe(303);
+      expect(thrown.location).toBe("/login?next=%2F%3Fview%3Dhistory");
+    }
+    expect(deleteCookie).toHaveBeenCalledWith(
+      "bookward_session",
+      expect.objectContaining({ path: "/", httpOnly: true, sameSite: "lax" }),
+    );
   });
 
   it("marks a recommended book as read with whole, quarter-star, or cleared blank rating and no device session", async () => {
@@ -3100,7 +3133,7 @@ describe("page actions", () => {
       reclaimable_bytes: 2 * 1024 * 1024,
       auto_vacuum_mode: "incremental",
       evidence_used_bytes: 64 * 1024 * 1024,
-      evidence_quota_bytes: 512 * 1024 * 1024,
+      evidence_quota_bytes: 2 * 1024 * 1024 * 1024,
       evidence_status: "healthy",
     };
     let compactCalls = 0;
@@ -6551,6 +6584,92 @@ describe("page actions", () => {
     expect(isHttpError(caughtError, 503)).toBe(true);
   });
 
+  it("formats createBackup timestamps for humans and forwards backupStatus deltas on createBackup and restoreBackup", async () => {
+    const createdStatus = {
+      enabled: true,
+      interval_hours: 24,
+      retention_count: 7,
+      last_success_at: "2026-11-28T20:15:00+00:00",
+      last_error: null,
+      next_backup_at: "2026-11-29T20:15:00+00:00",
+      backups: [
+        {
+          id: "bookward-20261128T201500Z-1234abcd",
+          created_at: "2026-11-28T20:15:00+00:00",
+          size_bytes: 524288,
+          trigger: "manual",
+          reads_count: 10,
+          shortlist_count: 3,
+          sources_count: 2,
+        },
+      ],
+    };
+    const restoredStatus = {
+      ...createdStatus,
+      backups: [
+        {
+          id: "bookward-20261128T201600Z-5678ef01",
+          created_at: "2026-11-28T20:16:00+00:00",
+          size_bytes: 530432,
+          trigger: "safety",
+          reads_count: 11,
+          shortlist_count: 3,
+          sources_count: 2,
+        },
+        ...createdStatus.backups,
+      ],
+    };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            backup: createdStatus.backups[0],
+            status: createdStatus,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            restored_backup: "bookward-20261128T201500Z-1234abcd",
+            safety_backup: restoredStatus.backups[0],
+            status: restoredStatus,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const created = (await actions.createBackup!({} as never)) as {
+      message: string;
+      delta?: { backupStatus: typeof createdStatus };
+    };
+    expect(created.message).toBe("Backup created (Nov 28, 2026, 8:15 PM UTC).");
+    expect(created.message).not.toContain("2026-11-28T20:15:00");
+    expect(created.delta).toEqual({ backupStatus: createdStatus });
+
+    const restoreBody = new FormData();
+    restoreBody.set("backupId", "bookward-20261128T201500Z-1234abcd");
+    restoreBody.set("confirm", "RESTORE");
+    const restored = (await actions.restoreBackup!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: restoreBody,
+      }),
+    } as never)) as {
+      message: string;
+      reloadWorkspace?: boolean;
+      delta?: { backupStatus: typeof restoredStatus };
+    };
+    expect(restored.message).toBe(
+      "Database restored. A safety backup of the previous database was created first.",
+    );
+    expect(restored.reloadWorkspace).toBe(true);
+    expect(restored.delta).toEqual({ backupStatus: restoredStatus });
+  });
+
   it("scopes recommendation_run_id to recommended items and keeps digest=1 without digest_period free of digest review fetches", async () => {
     const overview = {
       recommendation_run_id: "run-discover-9000",
@@ -6647,5 +6766,379 @@ describe("page actions", () => {
         recommendation_run_id: "",
       },
     ]);
+  });
+
+  it("maps engine source_filter_eligible onto decisions and forwards candidate_eligibility deltas on source filter edits and toggles", async () => {
+    const overview = {
+      counts: { reads: 2, candidates: 2, sources: 1, decision_candidates: 2 },
+      recommendation_run_id: "run-unicode-1",
+      recommendations: [],
+      decisions: [
+        {
+          id: 507,
+          title: "Schatten der Straße",
+          author: "Clara Weiss",
+          description: "A Berlin noir novel.",
+          cover_url: "https://covers.example/507.jpg",
+          source_url: "https://books.example/507",
+          release_date: "2026-04-01",
+          date_kind: "published",
+          genres: ["Historische Straße"],
+          score: 92,
+          metadata_confidence: 0.94,
+          explanation: ["From Berliner Literatur"],
+          status: "rejected",
+          source_id: 7,
+          source_name: "Berliner Literatur",
+          source_enabled: true,
+          source_filter_eligible: true,
+          quality_status: "accepted",
+        },
+        {
+          id: 508,
+          title: "Filtered Out",
+          author: "Max Graf",
+          description: "Excluded genre.",
+          cover_url: "https://covers.example/508.jpg",
+          source_url: "https://books.example/508",
+          release_date: "2026-04-02",
+          date_kind: "published",
+          genres: ["Krimi"],
+          score: 80,
+          metadata_confidence: 0.9,
+          explanation: ["From Berliner Literatur"],
+          status: "rejected",
+          source_id: 7,
+          source_name: "Berliner Literatur",
+          source_enabled: true,
+          source_filter_eligible: false,
+          quality_status: "accepted",
+        },
+      ],
+      history: [],
+      sources: [],
+      settings: {
+        embedding_backend: "local",
+        embedding_model: "hashing-768",
+        embedding_url: "",
+        embedding_api_key_set: false,
+        librarr_url: "",
+        librarr_api_key_set: false,
+        librarr_media_type: "audiobook",
+        digest: {},
+      },
+    };
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(overview), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ count: 1, raw_count: 2 }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 7,
+            job_id: "job-filter-1",
+            candidate_eligibility: [
+              {
+                id: 507,
+                source_id: 7,
+                source_name: "Berliner Literatur",
+                source_enabled: true,
+                source_filter_eligible: false,
+                quality_status: "accepted",
+                explanation: ["From Berliner Literatur", "Matches your reading taste"],
+              },
+              {
+                id: 508,
+                source_id: 7,
+                source_name: "Berliner Literatur",
+                source_enabled: true,
+                source_filter_eligible: true,
+                quality_status: "accepted",
+                explanation: ["From Berliner Literatur"],
+              },
+            ],
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 8,
+            enabled: 1,
+            demoted_candidates: 0,
+            affected_recommended: 0,
+            purged_demo: 0,
+            candidate_eligibility: [
+              {
+                id: 507,
+                source_id: 8,
+                source_name: "Zweite Quelle",
+                source_enabled: true,
+                source_filter_eligible: true,
+                quality_status: "accepted",
+                explanation: ["From Zweite Quelle"],
+              },
+            ],
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const loaded = (await load({
+      url: new URL("http://afterword.test/?view=decisions"),
+      locals: { user: null },
+    } as never)) as {
+      decisions: Array<{ id: number; source_filter_eligible?: boolean }>;
+    };
+    expect(
+      loaded.decisions.map((item) => ({
+        id: item.id,
+        source_filter_eligible: item.source_filter_eligible,
+      })),
+    ).toEqual([
+      { id: 507, source_filter_eligible: true },
+      { id: 508, source_filter_eligible: false },
+    ]);
+
+    const filterBody = new FormData();
+    filterBody.set("id", "7");
+    filterBody.set("url", "https://books.example/berlin.xml");
+    filterBody.set("currentUrl", "https://books.example/berlin.xml");
+    filterBody.set("includeGenres", "Krimi");
+    filterBody.set("excludeGenres", "STRASSE");
+    const filterResult = (await actions.configureSourceFilters!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: filterBody,
+      }),
+    } as never)) as {
+      delta?: { candidateEligibility?: unknown };
+    };
+    expect(filterResult.delta?.candidateEligibility).toEqual([
+      {
+        id: 507,
+        source_id: 7,
+        source_name: "Berliner Literatur",
+        source_enabled: true,
+        source_filter_eligible: false,
+        quality_status: "accepted",
+        explanation: ["From Berliner Literatur", "Matches your reading taste"],
+        reason: "From Berliner Literatur · Matches your reading taste",
+      },
+      {
+        id: 508,
+        source_id: 7,
+        source_name: "Berliner Literatur",
+        source_enabled: true,
+        source_filter_eligible: true,
+        quality_status: "accepted",
+        explanation: ["From Berliner Literatur"],
+        reason: "From Berliner Literatur",
+      },
+    ]);
+
+    const toggleBody = new FormData();
+    toggleBody.set("id", "8");
+    const toggleResult = (await actions.toggleSource!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: toggleBody,
+      }),
+    } as never)) as {
+      delta?: { candidateEligibility?: unknown };
+    };
+    expect(toggleResult.delta?.candidateEligibility).toEqual([
+      {
+        id: 507,
+        source_id: 8,
+        source_name: "Zweite Quelle",
+        source_enabled: true,
+        source_filter_eligible: true,
+        quality_status: "accepted",
+        explanation: ["From Zweite Quelle"],
+        reason: "From Zweite Quelle",
+      },
+    ]);
+  });
+
+  it("saves and tests keyless Ollama and OpenAI-compatible reranker modes", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            saved: true,
+            checked: true,
+            llm_rerank: {
+              enabled: true,
+              mode: "ollama",
+              provider: "ollama",
+              api_url: "http://ollama:11434",
+              model: "qwen2.5:7b",
+              api_key_set: false,
+              last_status: "succeeded",
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ ok: true, model: "qwen2.5:7b" }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ saved: true, checked: true }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            detail: "Private, loopback, and link-local addresses are not allowed",
+          }),
+          { status: 400, headers: { "content-type": "application/json" } },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const ollamaBody = new FormData();
+    ollamaBody.set("enabled", "on");
+    ollamaBody.set("mode", "ollama");
+    ollamaBody.set("apiUrl", "");
+    ollamaBody.set("model", "qwen2.5:7b");
+    await expect(
+      actions.configureLlmRerank!({
+        request: new Request("http://afterword.test", {
+          method: "POST",
+          body: ollamaBody,
+        }),
+      } as never),
+    ).resolves.toEqual({
+      message: "LLM reranker settings saved and verified.",
+      delta: {
+        profile: {
+          llm_rerank: {
+            enabled: true,
+            mode: "ollama",
+            provider: "ollama",
+            api_url: "http://ollama:11434",
+            model: "qwen2.5:7b",
+            api_key_set: false,
+            last_status: "succeeded",
+            last_error: "",
+            last_attempt_at: "",
+            last_success_at: "",
+            cooldown_until: "",
+          },
+        },
+      },
+    });
+    expect(
+      JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body)),
+    ).toEqual({
+      enabled: true,
+      mode: "ollama",
+      provider: "",
+      api_url: "http://ollama:11434",
+      model: "qwen2.5:7b",
+      api_key: null,
+      clear_api_key: false,
+    });
+
+    const ollamaTestBody = new FormData();
+    ollamaTestBody.set("mode", "ollama");
+    ollamaTestBody.set("apiUrl", "");
+    ollamaTestBody.set("model", "qwen2.5:7b");
+    await expect(
+      actions.testLlmRerank!({
+        request: new Request("http://afterword.test", {
+          method: "POST",
+          body: ollamaTestBody,
+        }),
+      } as never),
+    ).resolves.toEqual({
+      message: "LLM connection verified (qwen2.5:7b).",
+    });
+
+    const oaBody = new FormData();
+    oaBody.set("enabled", "on");
+    oaBody.set("mode", "openai-compatible");
+    oaBody.set("apiUrl", "http://vllm:8000/v1");
+    oaBody.set("model", "Qwen/Qwen2.5-7B-Instruct");
+    await expect(
+      actions.configureLlmRerank!({
+        request: new Request("http://afterword.test", {
+          method: "POST",
+          body: oaBody,
+        }),
+      } as never),
+    ).resolves.toEqual({
+      message: "LLM reranker settings saved and verified.",
+      delta: {
+        profile: {
+          llm_rerank: {
+            enabled: true,
+            mode: "openai-compatible",
+            provider: "openai-compatible",
+            api_url: "http://vllm:8000/v1",
+            model: "Qwen/Qwen2.5-7B-Instruct",
+            api_key_set: false,
+            last_status: "succeeded",
+            last_error: "",
+            last_attempt_at: "",
+            last_success_at: "",
+            cooldown_until: "",
+          },
+        },
+      },
+    });
+
+    const blockedBody = new FormData();
+    blockedBody.set("enabled", "on");
+    blockedBody.set("mode", "openai-compatible");
+    blockedBody.set("apiUrl", "http://127.0.0.1:8000/v1");
+    blockedBody.set("model", "Qwen/Qwen2.5-7B-Instruct");
+    const blocked = (await actions.configureLlmRerank!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: blockedBody,
+      }),
+    } as never)) as { status: number; data: { message: string } };
+    expect(blocked.status).toBe(400);
+    expect(blocked.data.message).toContain("Private, loopback");
+
+    const invalidModeBody = new FormData();
+    invalidModeBody.set("mode", "unsupported-mode");
+    const invalidMode = (await actions.configureLlmRerank!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: invalidModeBody,
+      }),
+    } as never)) as { status: number; data: { message: string } };
+    expect(invalidMode.status).toBe(400);
+    expect(invalidMode.data.message).toBe("Choose a valid LLM reranker mode.");
+    expect(fetchMock).toHaveBeenCalledTimes(4);
   });
 });

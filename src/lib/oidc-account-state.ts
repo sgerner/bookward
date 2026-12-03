@@ -39,7 +39,7 @@ export function parseEnrollError(raw: string | null): EnrollErrorCode | false {
 export function buildAccountOidcStartHref(
 	intent: 'link' | 'enroll',
 	profileId: string,
-	options: { forcePasswordChange?: boolean } = {}
+	options: { forcePasswordChange?: boolean; next?: string } = {}
 ): string {
 	const query = new URLSearchParams({
 		intent,
@@ -47,6 +47,9 @@ export function buildAccountOidcStartHref(
 	});
 	if (options.forcePasswordChange) {
 		query.set('force_password_change', '1');
+	}
+	if (options.next) {
+		query.set('next', options.next);
 	}
 	return `/auth/oidc/start?${query}`;
 }

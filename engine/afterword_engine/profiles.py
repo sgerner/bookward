@@ -30,6 +30,7 @@ from cryptography.hazmat.primitives.hmac import HMAC
 from .api_tokens import (
     TOKEN_MAX_LENGTH,
     TOKEN_PREFIX,
+    fallback_api_token_hashes,
     generate_api_token,
     hash_api_token,
     legacy_hash_api_token,
@@ -1464,11 +1465,17 @@ def _prepare_local_authentication(
                 )
             raise LoginRateLimitError(retry_after)
         found = con.execute(
-            "SELECT * FROM accounts WHERE normalized_username=? AND status='active' AND has_local_username=1",
+            "SELECT a.* FROM accounts a JOIN profiles p ON p.id=a.profile_id "
+            "WHERE a.normalized_username=? AND a.status='active' AND p.status='active' AND a.has_local_username=1",
             (normalized,),
         ).fetchone()
         con.commit()
-    return normalized, bucket_specs, stored_remote, stored_session, (dict(found) if found else None)
+    from .database import is_profile_tombstoned
+
+    row_dict = dict(found) if found else None
+    if row_dict is not None and is_profile_tombstoned(str(row_dict["profile_id"])):
+        row_dict = None
+    return normalized, bucket_specs, stored_remote, stored_session, row_dict
 
 
 def _verify_local_password_sync(found: dict | None, password: str) -> tuple[bool, str | None]:
@@ -1522,11 +1529,18 @@ def _finalize_local_authentication(
 
         current_found = None
         if valid and found is not None:
+            from .database import is_profile_tombstoned
+
             current_found = con.execute(
-                "SELECT * FROM accounts WHERE id=? AND status='active'",
+                "SELECT a.* FROM accounts a JOIN profiles p ON p.id=a.profile_id "
+                "WHERE a.id=? AND a.status='active' AND p.status='active'",
                 (found["id"],),
             ).fetchone()
-            if not current_found or current_found["auth_version"] != found["auth_version"]:
+            if (
+                not current_found
+                or current_found["auth_version"] != found["auth_version"]
+                or is_profile_tombstoned(str(current_found["profile_id"]))
+            ):
                 valid = False
 
         if valid and current_found is not None:
@@ -1667,6 +1681,7 @@ def create_session(
     client_address: str = "",
     ip_prefix: str = "",
 ) -> tuple[str, dict]:
+    from .database import is_profile_tombstoned
     raw = secrets.token_urlsafe(48)
     session_id = uuid.uuid4().hex
     safe_label = parse_client_label(client_label)
@@ -1683,7 +1698,7 @@ def create_session(
             "WHERE a.id=? AND a.status='active' AND p.status='active'",
             (account_id,),
         ).fetchone()
-        if not found:
+        if not found or is_profile_tombstoned(str(found["profile_id"])):
             raise LookupError("Account is unavailable.")
         con.execute(
             "INSERT INTO auth_sessions("
@@ -1710,6 +1725,8 @@ def create_session(
 def resolve_session(raw: str | None):
     if not raw or len(raw) > 256:
         return None
+    from .database import is_profile_tombstoned
+
     digest = hashlib.sha256(raw.encode()).hexdigest()
     query = (
         "SELECT a.*,s.token_hash,s.session_id,s.created_at session_created_at,s.last_seen_at,s.idle_expires_at,"
@@ -1722,6 +1739,8 @@ def resolve_session(raw: str | None):
         while True:
             found = con.execute(query, (digest,)).fetchone()
             if not found or found["auth_version"] != found["session_auth_version"]:
+                return None
+            if is_profile_tombstoned(str(found["profile_id"])):
                 return None
             now = utc_now()
             if now.isoformat() >= min(found["idle_expires_at"], found["absolute_expires_at"]):
@@ -1762,10 +1781,12 @@ def _session_timestamp_active(raw_expiry: str | None, now: datetime) -> bool:
 
 
 def list_account_sessions(account_id: str, *, current_token_hash: str | None = None) -> list[dict]:
+    from .database import is_profile_tombstoned
+
     now = utc_now()
     with auth_connect() as con:
         rows = con.execute(
-            "SELECT s.token_hash,s.session_id,s.created_at,s.last_seen_at,"
+            "SELECT a.profile_id,s.token_hash,s.session_id,s.created_at,s.last_seen_at,"
             "s.idle_expires_at,s.absolute_expires_at,s.client_label,s.auth_method,s.ip_prefix "
             "FROM auth_sessions s "
             "JOIN accounts a ON a.id=s.account_id "
@@ -1775,6 +1796,8 @@ def list_account_sessions(account_id: str, *, current_token_hash: str | None = N
             "ORDER BY s.last_seen_at DESC,s.created_at DESC",
             (account_id,),
         ).fetchall()
+    if rows and is_profile_tombstoned(str(rows[0]["profile_id"])):
+        return []
     active: list[dict] = []
     for item in rows:
         if not item["session_id"]:
@@ -1951,6 +1974,7 @@ def delete_account(
     *,
     actor_account_id: str | None = None,
     require_active_admin_actor: bool = False,
+    allow_sole_admin_erasure: bool = False,
 ) -> dict:
     """Erase an account, its sessions/tokens, personal database, keys, and backups."""
 
@@ -1970,7 +1994,7 @@ def delete_account(
             con.rollback()
             raise LookupError("Account not found.")
         target_id = str(target["id"]).replace("\r", "").replace("\n", "")
-        if target["role"] == "admin":
+        if target["role"] == "admin" and not allow_sole_admin_erasure:
             remaining_active_admins = con.execute(
                 "SELECT COUNT(*) FROM accounts WHERE role='admin' AND status='active' AND id!=?",
                 (target_id,),
@@ -2128,10 +2152,10 @@ def delete_account(
 
 
 def recover_incomplete_account_erasures() -> int:
-    """Finish any account deletions interrupted after Phase 1 session revocation."""
+    """Finish any account deletions interrupted after Phase 1 or restored from snapshots."""
 
     from . import backups
-    from .database import is_profile_tombstoned
+    from .database import erase_profile_database, is_profile_tombstoned
 
     path = auth_path()
     if not path.is_file():
@@ -2141,10 +2165,16 @@ def recover_incomplete_account_erasures() -> int:
         candidates = [
             (str(row["id"]), str(row["profile_id"]))
             for row in con.execute(
-                "SELECT id,profile_id FROM accounts WHERE status='disabled'"
+                "SELECT id,profile_id FROM accounts WHERE status IN ('active','disabled')"
             )
         ]
         candidate_id_set = {account_id for account_id, _ in candidates}
+        candidate_profile_set = {profile_id for _, profile_id in candidates}
+        orphan_profiles = [
+            str(row["id"])
+            for row in con.execute("SELECT id FROM profiles WHERE id!='legacy'")
+            if str(row["id"]) not in candidate_profile_set
+        ]
         meta_keys = [
             str(row["key"])
             for row in con.execute(
@@ -2170,12 +2200,30 @@ def recover_incomplete_account_erasures() -> int:
         if account_id not in pending_account_ids and not is_profile_tombstoned(profile_id):
             continue
         try:
-            delete_account(account_id)
+            delete_account(account_id, allow_sole_admin_erasure=True)
             completed += 1
         except LookupError:
             continue
         except Exception:
             LOGGER.warning("Could not finish an incomplete profile deletion")
+    for profile_id in orphan_profiles:
+        if not is_profile_tombstoned(profile_id):
+            continue
+        try:
+            erase_profile_database(profile_id)
+            backups.purge_profile_backups(profile_id)
+            with backups._AUTH_BACKUP_LOCK, backups._profile_backup_lock(path):
+                with auth_connect() as con:
+                    con.execute("PRAGMA secure_delete=ON")
+                    con.execute("BEGIN IMMEDIATE")
+                    con.execute("DELETE FROM api_tokens WHERE profile_id=?", (profile_id,))
+                    con.execute("DELETE FROM profiles WHERE id=?", (profile_id,))
+                    con.commit()
+                _vacuum_auth_registry()
+                invalidate_auth_caches(profile_id=profile_id)
+            completed += 1
+        except Exception:
+            LOGGER.warning("Could not finish cleanup of tombstoned profile row")
     return completed
 
 
@@ -2244,6 +2292,8 @@ class OidcIdentityResolution:
 
 
 def resolve_oidc_identity(issuer: str, subject: str) -> OidcIdentityResolution:
+    from .database import is_profile_tombstoned
+
     with auth_connect() as con:
         found = con.execute(
             "SELECT a.*, p.status AS profile_status FROM oidc_identities i "
@@ -2254,7 +2304,11 @@ def resolve_oidc_identity(issuer: str, subject: str) -> OidcIdentityResolution:
         ).fetchone()
         if not found:
             return OidcIdentityResolution(status="unlinked", account=None)
-        if found["status"] != "active" or found["profile_status"] != "active":
+        if (
+            found["status"] != "active"
+            or found["profile_status"] != "active"
+            or is_profile_tombstoned(str(found["profile_id"]))
+        ):
             return OidcIdentityResolution(status="disabled", account=None)
         return OidcIdentityResolution(status="active", account=_account(found))
 
@@ -2265,6 +2319,8 @@ def account_for_oidc_identity(issuer: str, subject: str):
 
 
 def create_oidc_account(issuer: str, subject: str, email: str = "", display_name: str = ""):
+    from .database import is_profile_tombstoned
+
     profile_id = uuid.uuid4().hex
     account_id = uuid.uuid4().hex
     display = (display_name.strip() or email.strip() or "SSO user")[:160]
@@ -2278,7 +2334,11 @@ def create_oidc_account(issuer: str, subject: str, email: str = "", display_name
         ).fetchone()
         if existing:
             con.rollback()
-            if existing["status"] != "active" or existing["profile_status"] != "active":
+            if (
+                existing["status"] != "active"
+                or existing["profile_status"] != "active"
+                or is_profile_tombstoned(str(existing["profile_id"]))
+            ):
                 raise PermissionError("This account is disabled.")
             return _account(existing)
         con.execute("INSERT INTO profiles(id,display_name) VALUES(?,?)", (profile_id, display))
@@ -2418,12 +2478,24 @@ def authenticate_api_token(token: str):
                 )
             invalidate_auth_caches(cache_key=cache_key)
             legacy_candidate = legacy_hash_api_token(token)
-            if con.execute(_ACTIVE_TOKEN_QUERY, (legacy_candidate,)).fetchone() is None:
+            has_legacy = (
+                con.execute(_ACTIVE_TOKEN_QUERY, (legacy_candidate,)).fetchone()
+                is not None
+            )
+            has_active_prefix = (
+                con.execute(
+                    "SELECT 1 FROM api_tokens WHERE token_prefix=? AND revoked_at IS NULL LIMIT 1",
+                    (token_prefix(token),),
+                ).fetchone()
+                is not None
+            )
+            if not has_legacy and not has_active_prefix:
                 return None
             current_hash = None
 
     current_hash = hash_api_token(token)
     legacy_hash = legacy_hash_api_token(token)
+    should_check_fallback = False
 
     with auth_connect() as con:
         found = con.execute(_ACTIVE_TOKEN_QUERY, (current_hash,)).fetchone()
@@ -2437,6 +2509,42 @@ def authenticate_api_token(token: str):
             else:
                 # A concurrent legacy upgrade may have committed between the two
                 # lookups, so look for the upgraded hash once more before failing.
+                found = con.execute(_ACTIVE_TOKEN_QUERY, (current_hash,)).fetchone()
+                if found is None:
+                    should_check_fallback = (
+                        con.execute(
+                            "SELECT 1 FROM api_tokens WHERE token_prefix=? AND revoked_at IS NULL LIMIT 1",
+                            (token_prefix(token),),
+                        ).fetchone()
+                        is not None
+                    )
+                    if not should_check_fallback:
+                        return None
+        if found is not None:
+            return _complete_api_token_auth(
+                con,
+                found=found,
+                cache_key=cache_key,
+                resolved_hash=current_hash,
+                expected_hash=expected_hash,
+                needs_upgrade=needs_upgrade,
+            )
+
+    fallback_hashes = fallback_api_token_hashes(token)
+    if not fallback_hashes:
+        return None
+    with auth_connect() as con:
+        found = con.execute(_ACTIVE_TOKEN_QUERY, (current_hash,)).fetchone()
+        expected_hash = current_hash
+        needs_upgrade = False
+        if found is None:
+            for candidate_hash in fallback_hashes:
+                found = con.execute(_ACTIVE_TOKEN_QUERY, (candidate_hash,)).fetchone()
+                if found is not None:
+                    expected_hash = candidate_hash
+                    needs_upgrade = candidate_hash != current_hash
+                    break
+            if found is None:
                 found = con.execute(_ACTIVE_TOKEN_QUERY, (current_hash,)).fetchone()
                 if found is None:
                     return None
@@ -2459,6 +2567,15 @@ def _complete_api_token_auth(
     expected_hash: str,
     needs_upgrade: bool,
 ) -> dict | None:
+    from .database import is_profile_tombstoned
+
+    if is_profile_tombstoned(str(found["profile_id"])):
+        invalidate_auth_caches(
+            cache_key=cache_key,
+            token_id=int(found["id"]),
+            profile_id=found["profile_id"],
+        )
+        return None
     con.execute("BEGIN IMMEDIATE")
     if needs_upgrade:
         updated = con.execute(
@@ -2526,7 +2643,9 @@ def _complete_api_token_auth(
 
 def migrate_legacy_api_tokens(legacy_rows: list[dict]):
     with auth_connect() as con:
+        con.execute("BEGIN IMMEDIATE")
         if con.execute("SELECT 1 FROM auth_meta WHERE key='legacy_api_tokens_migrated'").fetchone():
+            con.rollback()
             return
         for token in legacy_rows:
             con.execute(
@@ -2537,7 +2656,11 @@ def migrate_legacy_api_tokens(legacy_rows: list[dict]):
                     token["token_hash"], token["created_at"], token["last_used_at"], token["revoked_at"],
                 ),
             )
-        con.execute("INSERT INTO auth_meta(key,value) VALUES('legacy_api_tokens_migrated','1')")
+        con.execute(
+            "INSERT INTO auth_meta(key,value) VALUES('legacy_api_tokens_migrated','1') "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+        )
+        con.commit()
 
 
 def account_count() -> int:
@@ -2552,7 +2675,9 @@ def profile_ids(active_only: bool = True) -> list[str]:
 
 
 def profiles_journal_summary(*, include_recovery_hold: bool = False) -> list[dict]:
+    from .backups import _profile_id_from_profiles_entry
     from .database import is_profile_tombstoned
+    from .tenancy import profile_database_path
 
     rows: list[dict] = []
     seen_ids: set[str] = set()
@@ -2603,4 +2728,43 @@ def profiles_journal_summary(*, include_recovery_hold: bool = False) -> list[dic
         if include_recovery_hold:
             legacy_entry["has_recovery_hold"] = _safe_has_recovery_hold("legacy")
         rows.insert(0, legacy_entry)
+        seen_ids.add("legacy")
+    profiles_dir = Path(settings.db).parent / "profiles"
+    if profiles_dir.is_dir() and not profiles_dir.is_symlink():
+        unattached_ids: set[str] = set()
+        try:
+            for entry in profiles_dir.iterdir():
+                if entry.is_symlink() or not entry.is_file():
+                    continue
+                pid = _profile_id_from_profiles_entry(entry.name)
+                if pid and pid not in seen_ids:
+                    unattached_ids.add(pid)
+        except OSError:
+            pass
+        for pid in sorted(unattached_ids):
+            try:
+                if is_profile_tombstoned(pid):
+                    continue
+            except ValueError:
+                continue
+            has_journal = _safe_has_restore_journal(pid)
+            if not has_journal and not profile_database_path(pid).is_file():
+                continue
+            seen_ids.add(pid)
+            rows.append(
+                {
+                    "profile_id": pid,
+                    "profile_display_name": "",
+                    "profile_status": "unattached",
+                    "account_id": None,
+                    "username": None,
+                    "account_display_name": None,
+                    "account_status": None,
+                    "has_restore_journal": has_journal,
+                }
+            )
+    if include_recovery_hold:
+        for entry in rows:
+            if "has_recovery_hold" not in entry:
+                entry["has_recovery_hold"] = _safe_has_recovery_hold(entry["profile_id"])
     return rows

@@ -6,6 +6,10 @@ import {
   type CatalogQuality,
 } from "#lib/catalog-quality.js";
 import {
+  SESSION_COOKIE,
+  sessionCookieDeleteOptions,
+} from "#lib/server/cookies.js";
+import {
   EngineError,
   GOODREADS_CSV_LIMIT_MESSAGE,
   GOODREADS_CSV_MAX_BYTES,
@@ -25,6 +29,7 @@ import {
 import {
   readDecisionFilter,
   readView,
+  type CandidateEligibilityPatch,
   type HydratedOverviewSlices,
 } from "#lib/page-state.js";
 import {
@@ -43,6 +48,10 @@ import {
 import { toPageBook } from "#lib/server/recommendations.js";
 import { z } from "zod";
 import { fallbackBackupStatus, type BackupStatus } from "#lib/backup-status.js";
+import {
+  INVALID_LLM_RERANK_MODE_MESSAGE,
+  parseLlmRerankMode,
+} from "#lib/llm-rerank.js";
 
 type SourceFilters = {
   include_genres: string[];
@@ -225,6 +234,7 @@ export const load: PageServerLoad = async ({
   request,
   isDataRequest,
   locals,
+  cookies,
 }) => {
   if (locals?.engineUnavailable) {
     throwEngineUnavailable(locals.engineUnavailableReason);
@@ -308,6 +318,11 @@ export const load: PageServerLoad = async ({
   try {
     overview = await engine<Overview>(overviewPath);
   } catch (error) {
+    if (error instanceof EngineError && error.status === 401) {
+      cookies?.delete(SESSION_COOKIE, sessionCookieDeleteOptions(url));
+      const next = `${url.pathname}${url.search}`;
+      throw redirect(303, `/login?next=${encodeURIComponent(next)}`);
+    }
     if (
       error instanceof EngineError &&
       error.status === 503 &&
@@ -544,6 +559,53 @@ const toPageSource = (source: Overview["sources"][number]) => ({
   label: source.name,
   is_custom: source.is_custom ?? source.kind === "web",
 });
+type EngineCandidateEligibilityItem = {
+  id?: unknown;
+  source_id?: unknown;
+  source_name?: unknown;
+  source_enabled?: unknown;
+  source_filter_eligible?: unknown;
+  quality_status?: unknown;
+  explanation?: unknown;
+};
+const toCandidateEligibilityDelta = (
+  raw: unknown,
+): CandidateEligibilityPatch[] | undefined => {
+  if (!Array.isArray(raw)) return undefined;
+  const patches: CandidateEligibilityPatch[] = [];
+  for (const entry of raw as EngineCandidateEligibilityItem[]) {
+    const id = Number(entry?.id);
+    if (!Number.isInteger(id) || id <= 0) continue;
+    const explanation = Array.isArray(entry?.explanation)
+      ? entry.explanation.filter((item): item is string => typeof item === "string")
+      : undefined;
+    patches.push({
+      id,
+      ...(entry?.source_id === null || typeof entry?.source_id === "number"
+        ? { source_id: entry.source_id }
+        : {}),
+      ...(entry?.source_name === null || typeof entry?.source_name === "string"
+        ? { source_name: entry.source_name }
+        : {}),
+      ...(typeof entry?.source_enabled === "boolean"
+        ? { source_enabled: entry.source_enabled }
+        : {}),
+      ...(typeof entry?.source_filter_eligible === "boolean"
+        ? { source_filter_eligible: entry.source_filter_eligible }
+        : {}),
+      ...(entry?.quality_status === null || typeof entry?.quality_status === "string"
+        ? { quality_status: entry.quality_status }
+        : {}),
+      ...(explanation
+        ? {
+            explanation,
+            reason: explanation.join(" · "),
+          }
+        : {}),
+    });
+  }
+  return patches;
+};
 const updateSourceLifecycle = async (
   rawId: FormDataEntryValue | null,
   rawLifecycle: FormDataEntryValue | null,
@@ -555,26 +617,33 @@ const updateSourceLifecycle = async (
   try {
     const updated = await engine<{
       source?: Overview["sources"][number] | null;
+      candidate_eligibility?: unknown;
     }>(`/api/sources/${id.data}`, {
       method: "PUT",
       body: JSON.stringify({ lifecycle: lifecycle.data }),
     });
+    const candidateEligibility = toCandidateEligibilityDelta(
+      updated?.candidate_eligibility,
+    );
     return {
       message:
         lifecycle.data === "one_time"
           ? "Source changed to a one-time import."
           : "Source restored to a permanent feed.",
-      delta: updated?.source
-        ? { sourceUpsert: toPageSource(updated.source) }
-        : {
-            sourcePatch: {
-              id: id.data,
-              lifecycle: lifecycle.data,
-              ...(lifecycle.data === "one_time"
-                ? { last_scanned_at: null, last_attempted_at: null }
-                : {}),
-            },
-          },
+      delta: {
+        ...(updated?.source
+          ? { sourceUpsert: toPageSource(updated.source) }
+          : {
+              sourcePatch: {
+                id: id.data,
+                lifecycle: lifecycle.data,
+                ...(lifecycle.data === "one_time"
+                  ? { last_scanned_at: null, last_attempted_at: null }
+                  : {}),
+              },
+            }),
+        ...(candidateEligibility ? { candidateEligibility } : {}),
+      },
     };
   } catch (error) {
     return fail(engineStatus(error), { message: message(error) });
@@ -755,6 +824,18 @@ async function handleOpmlImport(request: Request) {
     return fail(engineStatus(error), { message: message(error) });
   }
 }
+const backupNoticeFormatter = new Intl.DateTimeFormat("en", {
+  dateStyle: "medium",
+  timeStyle: "short",
+  timeZone: "UTC",
+});
+
+function formatBackupNoticeTimestamp(value: string): string {
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.valueOf())) return "just now";
+  return `${backupNoticeFormatter.format(parsed)} UTC`;
+}
+
 export const actions: Actions = {
   createBackup: async ({ request }) => {
     const data = request ? await request.formData().catch(() => new FormData()) : new FormData();
@@ -776,7 +857,7 @@ export const actions: Actions = {
         10 * 60_000,
       );
       return {
-        message: `Backup created at ${result.backup.created_at}.`,
+        message: `Backup created (${formatBackupNoticeTimestamp(result.backup.created_at)}).`,
         ...(result.status && typeof result.status === "object"
           ? {
               delta: {
@@ -908,10 +989,15 @@ export const actions: Actions = {
       const result = await engine<{
         restored_backup?: string;
         safety_backup?: { id?: string } | null;
-      }>(`/api/backups/${encodeURIComponent(id.data)}/restore`, {
-        method: "POST",
-        body: "{}",
-      }, 10 * 60_000);
+        status?: Partial<BackupStatus>;
+      }>(
+        `/api/backups/${encodeURIComponent(id.data)}/restore`,
+        {
+          method: "POST",
+          body: "{}",
+        },
+        10 * 60_000,
+      );
       const recoveredWithoutSafetySnapshot =
         Boolean(result?.restored_backup) &&
         result?.safety_backup?.id === result?.restored_backup;
@@ -920,6 +1006,9 @@ export const actions: Actions = {
           ? "Database restored from snapshot and recovery mode cleared."
           : "Database restored. A safety backup of the previous database was created first.",
         reloadWorkspace: true,
+        ...(result?.status && typeof result.status === "object"
+          ? { delta: { backupStatus: result.status } }
+          : {}),
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
@@ -1469,10 +1558,14 @@ export const actions: Actions = {
           });
         const updated = await engine<{
           source?: Overview["sources"][number] | null;
+          candidate_eligibility?: unknown;
         }>(`/api/sources/${id.data}`, {
           method: "PUT",
           body: JSON.stringify({ name: label.data, url: resolvedUrl, ...(submittedFilters ? { filters: submittedFilters } : {}) }),
         });
+        const candidateEligibility = toCandidateEligibilityDelta(
+          updated?.candidate_eligibility,
+        );
         const resolvedUrlChanged =
           resolvedComparable !== comparableSourceUrl(current.url);
         const provenanceNote = resolvedUrlChanged
@@ -1499,21 +1592,27 @@ export const actions: Actions = {
                   ...(submittedFilters ? { filters: submittedFilters } : {}),
                   ...(resolvedUrlChanged ? { last_scanned_at: null, last_attempted_at: null } : {}),
                 }),
+            ...(candidateEligibility ? { candidateEligibility } : {}),
           },
         };
       }
       const updated = await engine<{
         source?: Overview["sources"][number] | null;
+        candidate_eligibility?: unknown;
       }>(`/api/sources/${id.data}`, {
         method: "PUT",
         body: JSON.stringify({ name: label.data, ...(submittedFilters ? { filters: submittedFilters } : {}) }),
       });
+      const candidateEligibility = toCandidateEligibilityDelta(
+        updated?.candidate_eligibility,
+      );
       return {
         message: "Source updated.",
         delta: {
           sourceUpsert: updated?.source
             ? toPageSource(updated.source)
             : toPageSource({ ...current, name: label.data, ...(submittedFilters ? { filters: submittedFilters } : {}) }),
+          ...(candidateEligibility ? { candidateEligibility } : {}),
         },
       };
     } catch (error) {
@@ -1660,6 +1759,7 @@ export const actions: Actions = {
       const updated = await engine<{
         job_id?: string | number | null;
         source?: Overview["sources"][number] | null;
+        candidate_eligibility?: unknown;
       }>(
         `/api/sources/${id.data}`,
         {
@@ -1667,17 +1767,23 @@ export const actions: Actions = {
           body: JSON.stringify(updatePayload),
         },
       );
-      const sourceDelta = updated?.source
-        ? { sourceUpsert: toPageSource(updated.source) }
-        : {
-            sourcePatch: {
-              id: id.data,
-              filters,
-              ...(updatePayload.url ? { url: updatePayload.url } : {}),
-              last_scanned_at: null,
-              last_attempted_at: null,
-            },
-          };
+      const candidateEligibility = toCandidateEligibilityDelta(
+        updated?.candidate_eligibility,
+      );
+      const sourceDelta = {
+        ...(updated?.source
+          ? { sourceUpsert: toPageSource(updated.source) }
+          : {
+              sourcePatch: {
+                id: id.data,
+                filters,
+                ...(updatePayload.url ? { url: updatePayload.url } : {}),
+                last_scanned_at: null,
+                last_attempted_at: null,
+              },
+            }),
+        ...(candidateEligibility ? { candidateEligibility } : {}),
+      };
       const scanSuffix =
         !("job_id" in updated) || Boolean(updated.job_id)
           ? "; a fresh scan is queued."
@@ -1749,6 +1855,7 @@ export const actions: Actions = {
       const updated = await engine<{
         job_id?: string | number | null;
         source?: Overview["sources"][number] | null;
+        candidate_eligibility?: unknown;
       }>(
         `/api/sources/${id.data}`,
         {
@@ -1756,15 +1863,21 @@ export const actions: Actions = {
           body: JSON.stringify({ lifecycle: "permanent" }),
         },
       );
+      const candidateEligibility = toCandidateEligibilityDelta(
+        updated?.candidate_eligibility,
+      );
       const scanSuffix =
         !("job_id" in updated) || Boolean(updated.job_id)
           ? "; a fresh scan is queued."
           : ".";
       return {
         message: `Source changed to a permanent feed${scanSuffix}`,
-        delta: updated?.source
-          ? { sourceUpsert: toPageSource(updated.source) }
-          : { sourcePatch: { id: id.data, lifecycle: "permanent" as const } },
+        delta: {
+          ...(updated?.source
+            ? { sourceUpsert: toPageSource(updated.source) }
+            : { sourcePatch: { id: id.data, lifecycle: "permanent" as const } }),
+          ...(candidateEligibility ? { candidateEligibility } : {}),
+        },
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
@@ -1781,10 +1894,14 @@ export const actions: Actions = {
         affected_recommended?: number;
         purged_demo?: number;
         source?: Overview["sources"][number] | null;
+        candidate_eligibility?: unknown;
       }>(`/api/sources/${id.data}/toggle`, {
         method: "PUT",
         body: "{}",
       });
+      const candidateEligibility = toCandidateEligibilityDelta(
+        toggled?.candidate_eligibility,
+      );
       const hasEnabled = typeof toggled?.enabled === "number";
       const enabledNum = hasEnabled ? Number(Boolean(toggled.enabled)) : undefined;
       const reloadWorkspace = hasEnabled
@@ -1796,7 +1913,7 @@ export const actions: Actions = {
       return {
         message: "Source preference updated.",
         ...(reloadWorkspace !== undefined ? { reloadWorkspace } : {}),
-        ...(hasEnabled || toggled?.source
+        ...(hasEnabled || toggled?.source || candidateEligibility
           ? {
               delta: {
                 ...(toggled?.source && !toggled.source.is_default
@@ -1816,6 +1933,7 @@ export const actions: Actions = {
                       },
                     }
                   : {}),
+                ...(candidateEligibility ? { candidateEligibility } : {}),
               },
             }
           : {}),
@@ -1868,10 +1986,14 @@ export const actions: Actions = {
         demoted_candidates?: number;
         affected_recommended?: number;
         purged_demo?: number;
+        candidate_eligibility?: unknown;
       }>("/api/sources/default/toggle", {
         method: "PUT",
         body: "{}",
       });
+      const candidateEligibility = toCandidateEligibilityDelta(
+        toggled?.candidate_eligibility,
+      );
       const hasEnabled = typeof toggled?.enabled === "number";
       const enabledNum = hasEnabled ? Number(Boolean(toggled.enabled)) : undefined;
       const reloadWorkspace = hasEnabled
@@ -1883,18 +2005,23 @@ export const actions: Actions = {
       return {
         message: "Upcoming-book source updated.",
         ...(reloadWorkspace !== undefined ? { reloadWorkspace } : {}),
-        ...(enabledNum !== undefined
+        ...(enabledNum !== undefined || candidateEligibility
           ? {
               delta: {
-                profile: { default_source_enabled: enabledNum },
-                sourceToggle: {
-                  id: toggled?.id ?? 0,
-                  enabled: enabledNum,
-                  isDefault: true,
-                  demotedCandidates: toggled?.demoted_candidates ?? 0,
-                  affectedRecommended: toggled?.affected_recommended ?? 0,
-                  purgedDemo: toggled?.purged_demo ?? 0,
-                },
+                ...(enabledNum !== undefined
+                  ? {
+                      profile: { default_source_enabled: enabledNum },
+                      sourceToggle: {
+                        id: toggled?.id ?? 0,
+                        enabled: enabledNum,
+                        isDefault: true,
+                        demotedCandidates: toggled?.demoted_candidates ?? 0,
+                        affectedRecommended: toggled?.affected_recommended ?? 0,
+                        purgedDemo: toggled?.purged_demo ?? 0,
+                      },
+                    }
+                  : {}),
+                ...(candidateEligibility ? { candidateEligibility } : {}),
               },
             }
           : {}),
@@ -2263,8 +2390,17 @@ export const actions: Actions = {
     const data = await request.formData();
     const enabled = data.get("enabled") === "on";
     const rawMode = data.get("mode");
+    const trimmedMode = rawMode !== null ? String(rawMode).trim() : "";
+    const parsedMode = trimmedMode ? parseLlmRerankMode(trimmedMode) : null;
+    if (trimmedMode && !parsedMode) {
+      return fail(400, {
+        message: INVALID_LLM_RERANK_MODE_MESSAGE,
+      });
+    }
     const provider = String(data.get("provider") || "").trim();
-    const apiUrl = String(data.get("apiUrl") || "").trim();
+    const rawApiUrl = String(data.get("apiUrl") || "").trim();
+    const apiUrl =
+      parsedMode === "ollama" && !rawApiUrl ? "http://ollama:11434" : rawApiUrl;
     const model = String(data.get("model") || "").trim();
     const apiKey = String(data.get("apiKey") || "").trim();
     const clearApiKey = data.get("clearApiKey") === "on";
@@ -2282,7 +2418,7 @@ export const actions: Actions = {
         method: "PUT",
         body: JSON.stringify({
           enabled,
-          ...(rawMode !== null ? { mode: String(rawMode).trim() } : {}),
+          ...(rawMode !== null ? { mode: parsedMode ?? "" } : {}),
           provider,
           api_url: apiUrl,
           model,
@@ -2290,6 +2426,11 @@ export const actions: Actions = {
           clear_api_key: clearApiKey,
         }),
       });
+      const fallbackProvider =
+        provider ||
+        (parsedMode === "ollama" || parsedMode === "openai-compatible"
+          ? parsedMode
+          : "");
       return {
         message: response?.checked
           ? "LLM reranker settings saved and verified."
@@ -2298,8 +2439,8 @@ export const actions: Actions = {
           profile: {
             llm_rerank: toProfileLlmRerank(response?.llm_rerank, {
               enabled,
-              mode: rawMode !== null ? String(rawMode).trim() : "",
-              provider,
+              mode: parsedMode ?? "",
+              provider: fallbackProvider,
               api_url: apiUrl,
               model,
               api_key_set: clearApiKey ? false : Boolean(apiKey),
@@ -2315,8 +2456,17 @@ export const actions: Actions = {
   testLlmRerank: async ({ request }) => {
     const data = await request.formData();
     const rawMode = data.get("mode");
+    const trimmedMode = rawMode !== null ? String(rawMode).trim() : "";
+    const parsedMode = trimmedMode ? parseLlmRerankMode(trimmedMode) : null;
+    if (trimmedMode && !parsedMode) {
+      return fail(400, {
+        message: INVALID_LLM_RERANK_MODE_MESSAGE,
+      });
+    }
     const provider = String(data.get("provider") || "").trim();
-    const apiUrl = String(data.get("apiUrl") || "").trim();
+    const rawApiUrl = String(data.get("apiUrl") || "").trim();
+    const apiUrl =
+      parsedMode === "ollama" && !rawApiUrl ? "http://ollama:11434" : rawApiUrl;
     const model = String(data.get("model") || "").trim();
     const apiKey = String(data.get("apiKey") || "").trim();
     const clearApiKey = data.get("clearApiKey") === "on";
@@ -2333,7 +2483,7 @@ export const actions: Actions = {
       }>("/api/settings/llm-rerank/test", {
         method: "POST",
         body: JSON.stringify({
-          ...(rawMode !== null ? { mode: String(rawMode).trim() } : {}),
+          ...(rawMode !== null ? { mode: parsedMode ?? "" } : {}),
           provider,
           api_url: apiUrl,
           model,

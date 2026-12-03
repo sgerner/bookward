@@ -193,4 +193,90 @@ describe('OIDC account state and recovery helpers', () => {
 			)
 		).toBe('/account?link_error=conflict&force_password_change=1#account-sso');
 	});
+
+	it('preserves /admin enroll return paths while converting mid-flow or active forced-password sessions to /account with next=/admin', async () => {
+		const { forcedPasswordLocation, safePostPasswordChangeTarget } = await import(
+			'#lib/server/safe-next.js'
+		);
+		const { accountReturnPathFromUrl } = await import('#lib/server/oidc-recovery.js');
+
+		expect(forcedPasswordLocation('/account?link_error=expired')).toBe(
+			'/account?link_error=expired&force_password_change=1'
+		);
+		expect(forcedPasswordLocation('/account?enroll_error=expired&next=%2Fadmin')).toBe(
+			'/account?enroll_error=expired&next=%2Fadmin&force_password_change=1'
+		);
+		expect(forcedPasswordLocation('/login?next=%2Fadmin')).toBe('/account?force_password_change=1');
+		expect(safePostPasswordChangeTarget('/api/recommendations')).toBe('/');
+		expect(safePostPasswordChangeTarget('/auth/oidc/start?intent=link')).toBe('/');
+		expect(safePostPasswordChangeTarget('/admin')).toBe('/admin');
+
+		const adminEnrollUrl = new URL(
+			'https://bookward.test/auth/oidc/start?intent=enroll&profile_id=admin-p&next=%2Fadmin'
+		);
+		expect(accountReturnPathFromUrl(adminEnrollUrl, false)).toBe('/admin');
+		expect(accountReturnPathFromUrl(adminEnrollUrl, true)).toBe(
+			'/account?force_password_change=1&next=%2Fadmin'
+		);
+
+		const jar = new Map<string, string>();
+		const cookies = {
+			get: vi.fn((name: string) => jar.get(name)),
+			set: vi.fn((name: string, val: string) => {
+				jar.set(name, val);
+			}),
+			delete: vi.fn((name: string) => {
+				jar.delete(name);
+			})
+		};
+
+		persistOidcStartCookies({
+			cookies,
+			url: adminEnrollUrl,
+			csrf: 'admin-csrf',
+			intent: 'enroll',
+			next: '/',
+			context: accountContextFromStartUrl(adminEnrollUrl, false)
+		});
+		expect(jar.get(OIDC_NEXT_COOKIE)).toBe('/admin');
+		expect(jar.has(OIDC_ACCOUNT_CONTEXT_COOKIE)).toBe(false);
+
+		// If the session expired before callback, session_required routes to /login?next=%2Fadmin.
+		const expiredAdminConsumed = consumeOidcCallbackCookies({
+			cookies: {
+				get: (name: string) => jar.get(name),
+				delete: vi.fn()
+			},
+			url: new URL('https://bookward.test/auth/oidc/callback'),
+			mustChangePassword: undefined
+		});
+		expect(expiredAdminConsumed.context).toEqual({
+			forcePasswordChange: false,
+			enrollTarget: '/admin'
+		});
+		expect(
+			accountOidcCallbackErrorLocation(
+				'enroll',
+				new EngineError('Authentication required', 401, undefined, undefined, 'session_required'),
+				{ hasAuthenticatedSession: false, context: expiredAdminConsumed.context }
+			)
+		).toBe('/login?next=%2Fadmin');
+
+		// If must_change_password became true mid-flow, callback routes directly to /account with force_password_change=1&next=%2Fadmin.
+		const forcedAdminConsumed = consumeOidcCallbackCookies({
+			cookies,
+			url: new URL('https://bookward.test/auth/oidc/callback'),
+			mustChangePassword: true
+		});
+		expect(forcedAdminConsumed.context).toEqual({
+			forcePasswordChange: true,
+			returnPath: '/account?force_password_change=1&next=%2Fadmin'
+		});
+		expect(accountOidcCallbackExpiredLocation('enroll', forcedAdminConsumed.context)).toBe(
+			'/account?enroll_error=expired&force_password_change=1&next=%2Fadmin'
+		);
+		expect(
+			accountOidcCallbackSuccessLocation('enroll_verified', forcedAdminConsumed.context)
+		).toBe('/account?enroll=1&force_password_change=1&next=%2Fadmin');
+	});
 });

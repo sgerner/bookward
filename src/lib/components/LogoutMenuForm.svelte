@@ -6,10 +6,12 @@
 	let {
 		profileId,
 		pending = false,
+		inline = false,
 		onSubmit
 	}: {
 		profileId?: string | null;
 		pending?: boolean;
+		inline?: boolean;
 		onSubmit: SubmitFunction;
 	} = $props();
 </script>
@@ -18,11 +20,13 @@
 	method="POST"
 	action="/auth/logout"
 	use:enhance={onSubmit}
-	class="border-t border-surface-300-700/40 pt-2"
+	class={inline ? 'inline-flex shrink-0' : 'border-t border-surface-300-700/40 pt-2'}
 >
 	<ProfileField {profileId} />
 	<button
-		class="flex min-h-11 w-full cursor-pointer items-center gap-3 rounded-container px-3 text-left text-sm text-surface-800-200 hover:preset-tonal-surface aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
+		class={inline
+			? 'btn btn-sm btn-reflow min-h-11 cursor-pointer items-center gap-2 preset-tonal-surface aria-disabled:cursor-not-allowed aria-disabled:opacity-50'
+			: 'flex min-h-11 w-full cursor-pointer items-center gap-3 rounded-container px-3 text-left text-sm text-surface-800-200 hover:preset-tonal-surface aria-disabled:cursor-not-allowed aria-disabled:opacity-50'}
 		type="submit"
 		data-pending-trigger
 		aria-disabled={pending}
