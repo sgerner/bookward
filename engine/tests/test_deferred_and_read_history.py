@@ -1393,6 +1393,7 @@ def test_delete_reading_history_move_to_shortlist_multi_edition_suppression_and_
             ).lastrowid
         )
     bob = profiles.create_account("bob-reader", "bob-password-with-enough-length")
+    profiles.update_password(bob["id"], "bob-password-with-enough-length")
     with profile_scope(bob["profile_id"]):
         initialize(seed_demo=False)
     bob_session, _ = profiles.create_session(bob["id"])
