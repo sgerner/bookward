@@ -169,7 +169,7 @@ describe('admin identity backup recovery hold', () => {
 				form: null
 			}
 		});
-		expect(rendered.body).toContain('Recovery hold · backups paused');
+		expect(rendered.body).toContain('Scheduled identity-registry snapshots and retention pruning are paused');
 		expect(rendered.body).toContain(
 			'Recovery hold active — scheduled identity backups are paused'
 		);
@@ -201,7 +201,7 @@ describe('admin identity backup recovery hold', () => {
 				form: null
 			}
 		});
-		expect(unreadableRendered.body).toContain('Recovery hold · backups paused');
+		expect(unreadableRendered.body).toContain('Scheduled identity-registry snapshots and retention pruning are paused');
 		expect(unreadableRendered.body).toContain(
 			'Scheduled identity backups paused — recovery hold status could not be read'
 		);
