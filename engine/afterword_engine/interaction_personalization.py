@@ -31,7 +31,7 @@ from .event_reversals import (
 from .identity import (
     book_identity,
     book_row_author_display_map,
-    book_row_author_identity_keys,
+    book_row_author_identity_keys_readonly,
 )
 from .ranking import is_caveat_explanation
 from .scoring import document
@@ -464,7 +464,7 @@ def _book_features(
         if normalized_author:
             keys.add(f"author:{normalized_author}")
     else:
-        for normalized_author in sorted(book_row_author_identity_keys(item)):
+        for normalized_author in book_row_author_identity_keys_readonly(item):
             keys.add(f"author:{normalized_author}")
 
     for subject in normalize_subjects(item.get("genres"), limit=12):

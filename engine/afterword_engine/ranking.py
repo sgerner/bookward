@@ -8,11 +8,11 @@ from typing import Any
 import numpy as np
 
 from .identity import (
+    _author_identity_keys_readonly,
     _clean_author_display,
     book_author_display_map,
-    book_author_identity_keys,
     book_identity,
-    book_row_author_identity_keys,
+    book_row_author_identity_keys_readonly,
 )
 from .read_dates import read_day as _read_day
 from .subjects import normalize_subjects, resolve_subject_label, subject_display_map
@@ -52,7 +52,7 @@ def _normalize_feature_token(
         return f"subject {display_subject}" if display_subject else stripped
     if stripped.startswith("author "):
         raw_author = stripped[len("author "):].strip()
-        raw_keys = book_author_identity_keys(raw_author)
+        raw_keys = _author_identity_keys_readonly(raw_author)
         if len(raw_keys) == 1:
             raw_key = next(iter(raw_keys))
             if raw_key in author_labels:
@@ -318,7 +318,7 @@ def rank_candidates(
             ).append(index)
     else:
         for index, (item, _) in enumerate(all_ratings):
-            for author_key in book_row_author_identity_keys(item):
+            for author_key in book_row_author_identity_keys_readonly(item):
                 author_history_indices.setdefault(author_key, []).append(index)
     era_fit = None
     # History diagnostics deliberately omit this fitted feature: fitting its
@@ -385,7 +385,7 @@ def rank_candidates(
                     if index != excluded_index
                 ]
             else:
-                candidate_authors = book_row_author_identity_keys(candidate)
+                candidate_authors = book_row_author_identity_keys_readonly(candidate)
                 matched_indices = sorted(
                     {
                         index

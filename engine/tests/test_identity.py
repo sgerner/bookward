@@ -1865,3 +1865,26 @@ def test_single_pass_per_row_parsing_across_serving_digest_scoring_and_quality(
     row_parse_calls = 0
     assert asyncio.run(score_all(embedder=FakeEmbedder())) == 2
     assert row_parse_calls == 6
+
+
+def test_book_row_author_identity_keys_readonly_reuses_normalized_identity_cache():
+    from afterword_engine import identity as identity_mod
+
+    identity_mod._cached_book_author_identity_keys.cache_clear()
+    sample = {
+        "author": "N. K. Jemisin (Goodreads Author)",
+        "additional_authors": "Mac Walters, Jr.",
+    }
+
+    readonly_first = identity_mod.book_row_author_identity_keys_readonly(sample)
+    readonly_second = identity_mod.book_row_author_identity_keys_readonly(sample)
+    assert isinstance(readonly_first, frozenset)
+    assert readonly_first is readonly_second
+    assert readonly_first == frozenset({"nk jemisin", "mac walters"})
+    assert identity_mod._cached_book_author_identity_keys.cache_info().hits >= 1
+
+    mutable_copy = identity_mod.book_row_author_identity_keys(sample)
+    assert isinstance(mutable_copy, set)
+    assert mutable_copy == {"nk jemisin", "mac walters"}
+    mutable_copy.add("mutated")
+    assert "mutated" not in identity_mod.book_row_author_identity_keys_readonly(sample)

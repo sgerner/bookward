@@ -744,6 +744,15 @@ def book_row_author_display_map(item) -> dict[str, str]:
     )
 
 
+def book_row_author_identity_keys_readonly(item) -> frozenset[str] | set[str]:
+    """Return read-only normalized contributor keys for a book row from the bounded cache."""
+
+    return _author_identity_keys_readonly(
+        _row_value(item, "author"),
+        _row_value(item, "additional_authors"),
+    )
+
+
 def book_row_author_identity_keys(item) -> set[str]:
     """Return normalized contributor keys for a read, shelf, or candidate row.
 
@@ -755,10 +764,7 @@ def book_row_author_identity_keys(item) -> set[str]:
     ``candidates.author`` or the rows match by ISBN or verified work ID.
     """
 
-    return book_author_identity_keys(
-        _row_value(item, "author"),
-        _row_value(item, "additional_authors"),
-    )
+    return set(book_row_author_identity_keys_readonly(item))
 
 
 def _is_explicit_genre_or_edition_subtitle(subtitle: str) -> bool:
