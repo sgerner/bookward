@@ -44,6 +44,10 @@ export type ActionResponseData = {
   message?: string;
   delta?: ActionDeltaPayload;
   reloadWorkspace?: boolean;
+  job_id?: string;
+  job_ids?: string[] | Record<string, string | null>;
+  source_id?: number;
+  pending?: boolean;
 };
 
 export type MediaType = "ebook" | "audiobook";
@@ -52,6 +56,10 @@ export type FormState =
   | {
       message?: string;
       error?: boolean;
+      pending?: boolean;
+      job_id?: string;
+      job_ids?: string[];
+      source_id?: number;
       status?: string;
       token?: string;
       id?: number;

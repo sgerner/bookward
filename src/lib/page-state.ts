@@ -883,20 +883,6 @@ export function applyReadingHistoryScores<
   });
 }
 
-export function countActiveCycleReadingHistoryScores<T extends { id: number }>(
-  items: readonly T[],
-  activeCycleScores: ReadonlyMap<number, ReadingHistoryScorePatch>,
-): number {
-  if (activeCycleScores.size === 0 || items.length === 0) return 0;
-  let count = 0;
-  for (const item of items) {
-    if (activeCycleScores.has(item.id)) {
-      count += 1;
-    }
-  }
-  return count;
-}
-
 export function clearReadingHistoryScores<
   T extends {
     algorithm_score: number | null;
@@ -1317,7 +1303,6 @@ export function sortReadingHistory<
   items: readonly T[],
   sort: ReadingHistorySort,
   scoresPending = false,
-  activeScoredIds?: ReadonlySet<number> | null,
 ): T[] {
   const hasReadDate = (item: T) => Boolean(item.read_at && item.read_at.trim());
   const timestamps = new Map<number, number>();
@@ -1352,38 +1337,23 @@ export function sortReadingHistory<
       : readTimestamp(right) - readTimestamp(left);
     return delta || left.title.localeCompare(right.title);
   };
-  const hasPartialActiveCycle = Boolean(
-    scoresPending && activeScoredIds && activeScoredIds.size > 0,
-  );
-  const effectiveScore = (item: T): number | null => {
-    if (hasPartialActiveCycle && !activeScoredIds!.has(item.id)) {
-      return null;
-    }
-    return typeof item.algorithm_score === "number" &&
-      Number.isFinite(item.algorithm_score)
-      ? item.algorithm_score
-      : null;
-  };
 
   return [...items].sort((left, right) => {
     if (sort === "oldest") {
       return compareDatedChronology(left, right, true);
     }
     if (sort === "score_high" || sort === "score_low") {
-      if (scoresPending && !hasPartialActiveCycle) {
+      if (scoresPending) {
         return compareDatedChronology(left, right, false);
       }
-      const leftScore = effectiveScore(left);
-      const rightScore = effectiveScore(right);
-      if (scoresPending && leftScore === null && rightScore === null) {
-        return compareDatedChronology(left, right, false);
+      if (left.algorithm_score === null) {
+        return right.algorithm_score === null ? left.title.localeCompare(right.title) : 1;
       }
-      if (leftScore === null) {
-        return rightScore === null ? left.title.localeCompare(right.title) : 1;
-      }
-      if (rightScore === null) return -1;
+      if (right.algorithm_score === null) return -1;
       const scoreOrder =
-        sort === "score_high" ? rightScore - leftScore : leftScore - rightScore;
+        sort === "score_high"
+          ? right.algorithm_score - left.algorithm_score
+          : left.algorithm_score - right.algorithm_score;
       return scoreOrder || left.title.localeCompare(right.title);
     }
     if (sort === "rating_high") {
@@ -1394,264 +1364,6 @@ export function sortReadingHistory<
     }
     return compareDatedChronology(left, right, false);
   });
-}
-
-export type JobStatusSnapshot = {
-  id: string;
-  kind?: string;
-  status: string;
-  error?: string | null;
-};
-
-export type ScoreJobPollResponse = {
-  ok: boolean;
-  status: number;
-  job?: JobStatusSnapshot;
-  message?: string;
-};
-
-export type ScoreJobMutationHandle = {
-  commit: (jobId: string | null | undefined) => void;
-  cancel: () => void;
-};
-
-export type ScoreJobFenceControllerOptions = {
-  fetchJob: (jobId: string, signal: AbortSignal) => Promise<ScoreJobPollResponse>;
-  refreshDiscover: () => Promise<void>;
-  pollIntervalMs?: number;
-  maxPollDurationMs?: number;
-  sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
-  now?: () => number;
-};
-
-const DEFAULT_SCORE_JOB_POLL_INTERVAL_MS = 250;
-const DEFAULT_SCORE_JOB_MAX_POLL_DURATION_MS = 60_000;
-
-function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
-  if (signal.aborted) return Promise.resolve();
-  return new Promise<void>((resolve) => {
-    const onAbort = () => {
-      clearTimeout(timer);
-      resolve();
-    };
-    const timer = setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
-}
-
-export function createScoreJobFenceController(
-  options: ScoreJobFenceControllerOptions,
-) {
-  const pollIntervalMs =
-    options.pollIntervalMs ?? DEFAULT_SCORE_JOB_POLL_INTERVAL_MS;
-  const maxPollDurationMs =
-    options.maxPollDurationMs ?? DEFAULT_SCORE_JOB_MAX_POLL_DURATION_MS;
-  const sleepFn = options.sleep ?? abortableSleep;
-  const nowFn = options.now ?? (() => Date.now());
-
-  let resetEpoch = 0;
-  let pollGeneration = 0;
-  let activeMutationCount = 0;
-  let dirtyRefresh = false;
-  let activeJobId: string | null = null;
-  let pollAbortController: AbortController | null = null;
-  let activeTask: Promise<void> | null = null;
-  let activeTaskGeneration = 0;
-  let gatePromise: Promise<void> | null = null;
-  let gateResolve: (() => void) | null = null;
-
-  function ensureGate(): void {
-    if (!gatePromise) {
-      gatePromise = new Promise<void>((resolve) => {
-        gateResolve = resolve;
-      });
-    }
-  }
-
-  function resolveGateIfSettled(): void {
-    if (activeMutationCount === 0 && activeTask === null && !dirtyRefresh) {
-      const resolve = gateResolve;
-      gatePromise = null;
-      gateResolve = null;
-      resolve?.();
-    }
-  }
-
-  function runCycle(generation: number, jobId: string | null): Promise<void> {
-    pollAbortController?.abort();
-    const controller = new AbortController();
-    pollAbortController = controller;
-    activeJobId = jobId;
-    activeTaskGeneration = generation;
-    let cycleDone = false;
-
-    const task = (async () => {
-      let abortedBySessionBoundary = false;
-      try {
-        if (jobId) {
-          const startedAt = nowFn();
-          while (!controller.signal.aborted && generation === pollGeneration) {
-            if (nowFn() - startedAt > maxPollDurationMs) {
-              break;
-            }
-            let response: ScoreJobPollResponse;
-            try {
-              response = await options.fetchJob(jobId, controller.signal);
-            } catch {
-              if (controller.signal.aborted || generation !== pollGeneration) {
-                return;
-              }
-              await sleepFn(pollIntervalMs, controller.signal);
-              continue;
-            }
-            if (controller.signal.aborted || generation !== pollGeneration) {
-              return;
-            }
-            if (!response.ok) {
-              if (
-                response.status === 401 ||
-                response.status === 403 ||
-                response.status === 409
-              ) {
-                abortedBySessionBoundary = true;
-                dirtyRefresh = false;
-                break;
-              }
-              if (response.status === 400 || response.status === 404) {
-                break;
-              }
-              await sleepFn(pollIntervalMs, controller.signal);
-              continue;
-            }
-            const status = String(response.job?.status ?? "")
-              .trim()
-              .toLowerCase();
-            if (
-              status === "complete" ||
-              status === "completed" ||
-              status === "failed"
-            ) {
-              break;
-            }
-            await sleepFn(pollIntervalMs, controller.signal);
-          }
-        }
-
-        if (
-          abortedBySessionBoundary ||
-          controller.signal.aborted ||
-          generation !== pollGeneration
-        ) {
-          return;
-        }
-        if (activeMutationCount > 0) {
-          // A newer inline edit is still in flight; keep dirtyRefresh armed for its commit/cancel.
-          return;
-        }
-        if (dirtyRefresh) {
-          dirtyRefresh = false;
-          await options.refreshDiscover();
-        }
-      } catch {
-        // Swallow refresh rejections so background polling never triggers unhandled rejections.
-      } finally {
-        cycleDone = true;
-        if (pollAbortController === controller) {
-          pollAbortController = null;
-          activeJobId = null;
-        }
-        if (activeTaskGeneration === generation) {
-          activeTask = null;
-        }
-        resolveGateIfSettled();
-      }
-    })();
-
-    if (!cycleDone) {
-      activeTask = task;
-    }
-    return task;
-  }
-
-  function trackJob(jobId: string | null | undefined): Promise<void> {
-    dirtyRefresh = true;
-    ensureGate();
-    const generation = ++pollGeneration;
-    const normalized =
-      typeof jobId === "string" && jobId.trim().length > 0
-        ? jobId.trim()
-        : null;
-    return runCycle(generation, normalized);
-  }
-
-  function beginMutation(): ScoreJobMutationHandle {
-    const mutationEpoch = resetEpoch;
-    activeMutationCount += 1;
-    ensureGate();
-    let settled = false;
-    return {
-      commit(jobId) {
-        if (settled || mutationEpoch !== resetEpoch) return;
-        settled = true;
-        activeMutationCount = Math.max(0, activeMutationCount - 1);
-        void trackJob(jobId);
-      },
-      cancel() {
-        if (settled || mutationEpoch !== resetEpoch) return;
-        settled = true;
-        activeMutationCount = Math.max(0, activeMutationCount - 1);
-        if (activeMutationCount === 0 && activeTask === null && dirtyRefresh) {
-          void trackJob(null);
-        } else {
-          resolveGateIfSettled();
-        }
-      },
-    };
-  }
-
-  function needsDiscoverRefresh(): boolean {
-    return activeMutationCount > 0 || activeTask !== null || dirtyRefresh;
-  }
-
-  function flushDiscoverRefresh(): Promise<void> {
-    if (!needsDiscoverRefresh()) return Promise.resolve();
-    if (activeMutationCount === 0 && activeTask === null && dirtyRefresh) {
-      return trackJob(null);
-    }
-    return gatePromise ?? Promise.resolve();
-  }
-
-  function getActiveJobId(): string | null {
-    return activeJobId;
-  }
-
-  function reset(): void {
-    resetEpoch += 1;
-    pollGeneration += 1;
-    activeMutationCount = 0;
-    dirtyRefresh = false;
-    activeJobId = null;
-    pollAbortController?.abort();
-    pollAbortController = null;
-    activeTask = null;
-    activeTaskGeneration = 0;
-    const resolve = gateResolve;
-    gatePromise = null;
-    gateResolve = null;
-    resolve?.();
-  }
-
-  return {
-    beginMutation,
-    trackJob,
-    needsDiscoverRefresh,
-    flushDiscoverRefresh,
-    getActiveJobId,
-    reset,
-  };
 }
 
 export type BookStatusDelta = {

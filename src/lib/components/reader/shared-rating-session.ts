@@ -1,6 +1,5 @@
 import { tick } from "svelte";
 import { payloadErrorMessage } from "#lib/client-errors.js";
-import type { ScoreJobMutationHandle } from "#lib/page-state.js";
 import {
   createReadingHistoryRatingController,
   formatRatingConfirmation,
@@ -12,6 +11,7 @@ export type CachedReadingHistoryEntry = {
   state: "idle" | "loading" | "ready" | "error";
   error: string;
   needsScoreRefresh: boolean;
+  appliedScoreRefreshVersion: number;
   isPanelMounted: boolean;
 };
 
@@ -27,6 +27,7 @@ export function getOrCreateReadingHistoryCacheEntry(
       state: "idle",
       error: "",
       needsScoreRefresh: false,
+      appliedScoreRefreshVersion: 0,
       isPanelMounted: false,
     };
     readingHistoryCache.set(cacheKey, entry);
@@ -97,7 +98,15 @@ type SharedRatingSessionHandlers = {
   announceSuccess: (message: string) => void;
   announceError: (message: string) => void;
   onItemRated?: (id: number, rating: number | null) => void;
-  beginScoreMutation?: () => ScoreJobMutationHandle;
+  beginScoreMutation?: (actionKey: string) => {
+    seq: number;
+    finish: () => void;
+  };
+  onScoreJobQueued?: (
+    actionKey: string,
+    payload: unknown,
+    trackedSeq?: number,
+  ) => void;
   getReadingHistoryCacheKey?: () => object;
 };
 
@@ -135,7 +144,7 @@ export function getSharedRatingSession(sessionKey: object): SharedRatingSession 
 
   const controller = createReadingHistoryRatingController({
     saveRating: async (id, nextRating) => {
-      const mutation = handlers.beginScoreMutation?.();
+      const mutationFence = handlers.beginScoreMutation?.("history-rating");
       try {
         const response = await fetch(`/api/reading-history/${id}`, {
           method: "PUT",
@@ -165,15 +174,18 @@ export function getSharedRatingSession(sessionKey: object): SharedRatingSession 
             : nextRating;
         const savedSource = payload.item?.source;
         const jobId = payload.job_id ?? null;
-        mutation?.commit(jobId);
+        handlers.onScoreJobQueued?.(
+          "history-rating",
+          payload,
+          mutationFence?.seq,
+        );
         return {
           rating: savedRating,
           ...(savedSource ? { source: savedSource } : {}),
           job_id: jobId,
         };
-      } catch (error) {
-        mutation?.cancel();
-        throw error;
+      } finally {
+        mutationFence?.finish();
       }
     },
     onStateChange: (nextState) => {

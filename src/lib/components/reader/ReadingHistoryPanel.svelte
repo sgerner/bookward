@@ -123,7 +123,6 @@
   import {
     isScoreReadingHistorySort,
     sortReadingHistory,
-    type ScoreJobMutationHandle,
   } from "#lib/page-state.js";
   import {
     captureReadHistoryDateFocus,
@@ -165,7 +164,9 @@
     announceActionError,
     onHistoryItemRated,
     onHistoryItemDateChanged,
+    scoreRefreshVersion = 0,
     beginScoreMutation,
+    onScoreJobQueued,
   }: {
     cacheKey: object;
     sessionKey: object;
@@ -182,7 +183,16 @@
     announceActionError: (message: string) => void;
     onHistoryItemRated?: (id: number, rating: number | null) => void;
     onHistoryItemDateChanged?: (id: number, patch: DateOverridePatch) => void;
-    beginScoreMutation?: () => ScoreJobMutationHandle;
+    scoreRefreshVersion?: number;
+    beginScoreMutation?: (actionKey: string) => {
+      seq: number;
+      finish: () => void;
+    };
+    onScoreJobQueued?: (
+      actionKey: string,
+      payload: unknown,
+      trackedSeq?: number,
+    ) => void;
   } = $props();
 
   const initialCache = untrack(() =>
@@ -236,6 +246,7 @@
       announceError: announceActionError,
       onItemRated: onHistoryItemRated,
       beginScoreMutation,
+      onScoreJobQueued,
       getReadingHistoryCacheKey: () => activeCacheKey,
     });
   });
@@ -430,6 +441,9 @@
       immediate = true;
       readingHistoryState = "ready";
       syncCacheSnapshot();
+      const loadedEntry = getOrCreateReadingHistoryCacheEntry(activeCacheKey);
+      loadedEntry.appliedScoreRefreshVersion = untrack(() => scoreRefreshVersion);
+      loadedEntry.needsScoreRefresh = false;
       if (scoreGeneration === controller.getGeneration()) {
         void controller.onHistoryLoaded(syncedItems, scoreGeneration);
       } else {
@@ -452,6 +466,7 @@
   function invalidateReadingHistoryScores() {
     const entry = getOrCreateReadingHistoryCacheEntry(activeCacheKey);
     entry.needsScoreRefresh = false;
+    entry.appliedScoreRefreshVersion = untrack(() => scoreRefreshVersion);
     void activeScoreBundle.controller.invalidate();
   }
 
@@ -492,7 +507,7 @@
     });
     onHistoryItemDateChanged?.(item.id, { read_at: nextReadAt });
     syncCacheSnapshot();
-    const mutation = beginScoreMutation?.();
+    const mutationFence = beginScoreMutation?.("history-date");
     if (focusTargetKind) {
       ensureReadHistoryItemVisible(item.id);
       void tick().then(() => {
@@ -523,6 +538,7 @@
           payloadErrorMessage(payload, "Completion date could not be saved."),
         );
       }
+      onScoreJobQueued?.("history-date", payload, mutationFence?.seq);
       const committed = payload.item;
       const committedReadAt =
         committed && "read_at" in committed
@@ -560,9 +576,7 @@
             : `Updated completion date for "${item.title}" to ${nextReadAt}.`,
         );
       }
-      mutation?.commit(payload.job_id ?? null);
     } catch (error) {
-      mutation?.cancel();
       markCachedReadingHistoryDate(
         targetCacheKey,
         item.id,
@@ -589,6 +603,7 @@
         );
       }
     } finally {
+      mutationFence?.finish();
       if (!isDestroyed) {
         const donePending = new Set(pendingReadDateIds);
         donePending.delete(item.id);
@@ -608,6 +623,7 @@
 
   $effect(() => {
     const nextCacheKey = cacheKey;
+    const currentRefreshVersion = scoreRefreshVersion;
     if (nextCacheKey !== activeCacheKey) {
       detachScoreHost();
       activeScoreBundle.controller.reset();
@@ -628,8 +644,12 @@
 
     if (readingHistoryState === "ready") {
       const entry = getOrCreateReadingHistoryCacheEntry(activeCacheKey);
-      if (entry.needsScoreRefresh) {
+      if (
+        entry.needsScoreRefresh ||
+        entry.appliedScoreRefreshVersion !== currentRefreshVersion
+      ) {
         entry.needsScoreRefresh = false;
+        entry.appliedScoreRefreshVersion = currentRefreshVersion;
         void activeScoreBundle.controller.invalidate();
       }
     }

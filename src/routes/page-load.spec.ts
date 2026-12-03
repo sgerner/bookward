@@ -587,9 +587,27 @@ describe("lazy view/modal client interactions and focus restoration", () => {
           (window as unknown as { __scoreQueries: string[] }).__scoreQueries = [];
           (window as unknown as { __historyPuts: string[] }).__historyPuts = [];
           (window as unknown as { __jobPolls: string[] }).__jobPolls = [];
+          (window as unknown as { __overviewFetches: string[] }).__overviewFetches = [];
           window.fetch = async (input, init) => {
             const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
             const parsed = new URL(rawUrl, 'http://bookward.test');
+            if (parsed.pathname === '/api/overview') {
+              (window as unknown as { __overviewFetches: string[] }).__overviewFetches.push(
+                parsed.search,
+              );
+              return new Response(
+                JSON.stringify({
+                  books: [],
+                  recommendations_has_more: false,
+                  recommendation_genres: [],
+                  readCount: 1,
+                  priorDecisionCount: 0,
+                  shortlistCount: 1,
+                  preparation: { active: false, scanning: false, scoring: false },
+                }),
+                { status: 200, headers: { 'content-type': 'application/json' } },
+              );
+            }
             if (parsed.pathname === '/api/reading-history') {
               const headers = new Headers(init?.headers);
               (window as unknown as { __historyFetches: string[] }).__historyFetches.push(
@@ -652,7 +670,10 @@ describe("lazy view/modal client interactions and focus restoration", () => {
               (window as unknown as { __historyPuts: string[] }).__historyPuts.push(
                 (headers.get('x-bookward-profile') ?? 'none') + ':' + kind,
               );
-              const jobId = kind === 'date' ? 'job-lazy-date-13' : 'job-lazy-rating-13';
+              const jobId =
+                kind === 'date'
+                  ? '00000000-0000-4000-8000-000000000014'
+                  : '00000000-0000-4000-8000-000000000013';
               return new Response(
                 JSON.stringify({
                   item: {
@@ -855,6 +876,7 @@ describe("lazy view/modal client interactions and focus restoration", () => {
       persistedSourceLabelAfterRemount: string | null;
       historyPuts: string[];
       jobPolls: string[];
+      overviewFetchesWhileOffDiscover: string[];
     }>(`(async () => {
       const findPiranesiCard = () =>
         Array.from(document.querySelectorAll('section[aria-label="Read books"] article')).find(
@@ -878,12 +900,12 @@ describe("lazy view/modal client interactions and focus restoration", () => {
       fiveStarBtn.click();
       window.__flush();
 
-      for (let i = 0; i < 40 && window.__jobPolls.length < 1; i++) {
-        await new Promise((r) => setTimeout(r, 15));
+      for (let i = 0; i < 80 && window.__jobPolls.length < 1; i++) {
+        await new Promise((r) => setTimeout(r, 30));
       }
       const promotedSourceLabel = getImportedFromText(findPiranesiCard());
 
-      // 2. Inline completion-date save also commits job_id to scoreJobFence
+      // 2. Inline completion-date save also commits job_id to shared jobTracker
       const dateInput = document.getElementById('read-date-13');
       dateInput.value = '2026-01-12';
       dateInput.dispatchEvent(new Event('input', { bubbles: true }));
@@ -891,8 +913,8 @@ describe("lazy view/modal client interactions and focus restoration", () => {
       const saveDateBtn = document.querySelector('button[aria-label="Save completion date for Piranesi"]');
       saveDateBtn.click();
 
-      for (let i = 0; i < 40 && window.__jobPolls.length < 2; i++) {
-        await new Promise((r) => setTimeout(r, 15));
+      for (let i = 0; i < 80 && window.__jobPolls.length < 2; i++) {
+        await new Promise((r) => setTimeout(r, 30));
       }
 
       // 3. Unmount and remount ReadingHistoryPanel -> cached source remains promoted without re-fetching /api/reading-history
@@ -919,6 +941,7 @@ describe("lazy view/modal client interactions and focus restoration", () => {
         persistedSourceLabelAfterRemount,
         historyPuts: window.__historyPuts,
         jobPolls: window.__jobPolls,
+        overviewFetchesWhileOffDiscover: window.__overviewFetches,
       };
     })()`);
 
@@ -928,9 +951,10 @@ describe("lazy view/modal client interactions and focus restoration", () => {
       persistedSourceLabelAfterRemount: "Past read added in Bookward",
       historyPuts: ["profile-b:rating", "profile-b:date"],
       jobPolls: [
-        "profile-b:job-lazy-rating-13",
-        "profile-b:job-lazy-date-13",
+        "profile-b:00000000-0000-4000-8000-000000000013",
+        "profile-b:00000000-0000-4000-8000-000000000014",
       ],
+      overviewFetchesWhileOffDiscover: [],
     });
   });
 });

@@ -1083,6 +1083,9 @@ export const actions: Actions = {
         source?: string;
         created_at?: string;
         already_present?: boolean;
+        job_id?: string | number | null;
+        read_work_identities_job_id?: string | number | null;
+        read_metadata_job_id?: string | number | null;
       }>(`/api/recommendations/${id.data}/read`, {
         method: "POST",
         body: JSON.stringify({
@@ -1092,6 +1095,28 @@ export const actions: Actions = {
           ...(callerTimezone ? { timezone: callerTimezone } : {}),
         }),
       });
+      const normalizeQueuedJobId = (value: unknown): string | null => {
+        if (typeof value === "string") {
+          const trimmed = value.trim();
+          return trimmed ? trimmed : null;
+        }
+        if (typeof value === "number" && Number.isFinite(value)) {
+          return String(value);
+        }
+        return null;
+      };
+      const primaryJobId = normalizeQueuedJobId(result?.job_id);
+      const allJobIds: string[] = [];
+      for (const rawId of [
+        result?.job_id,
+        result?.read_work_identities_job_id,
+        result?.read_metadata_job_id,
+      ]) {
+        const normalized = normalizeQueuedJobId(rawId);
+        if (normalized && !allJobIds.includes(normalized)) {
+          allJobIds.push(normalized);
+        }
+      }
       const delta = {
         books: [{ id: id.data, status: "read" }],
         ...(typeof result?.read_id === "number"
@@ -1117,19 +1142,18 @@ export const actions: Actions = {
             }
           : {}),
       };
-      if (historical) {
-        return {
-          message: rating === undefined
-            ? "Added past read to your reading history."
-            : `Added past read to your reading history with a ${rating}-star rating.`,
-          delta,
-        };
-      }
-      return {
-        message: rating === undefined
+      const messageText = historical
+        ? rating === undefined
+          ? "Added past read to your reading history."
+          : `Added past read to your reading history with a ${rating}-star rating.`
+        : rating === undefined
           ? "Marked Read and added to your history."
-          : `Marked Read and added to your history with a ${rating}-star rating.`,
+          : `Marked Read and added to your history with a ${rating}-star rating.`;
+      return {
+        message: messageText,
         delta,
+        ...(primaryJobId ? { job_id: primaryJobId } : {}),
+        ...(allJobIds.length > (primaryJobId ? 1 : 0) ? { job_ids: allJobIds } : {}),
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });

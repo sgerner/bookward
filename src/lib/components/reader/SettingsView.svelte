@@ -57,11 +57,7 @@
     visibleDigestDeliveries,
   } from "#lib/digest-ui.js";
   import { formatLlmCatalogStatus } from "#lib/live-status.js";
-  import type {
-    DecisionFilter,
-    ScoreJobMutationHandle,
-    View,
-  } from "#lib/page-state.js";
+  import type { DecisionFilter, View } from "#lib/page-state.js";
   import { applyRatingOverrides } from "#lib/reading-history-ratings.js";
   import {
     getSharedRatingSession,
@@ -113,6 +109,7 @@
     announceActionError,
     onHistoryItemRated,
     beginScoreMutation,
+    onScoreJobQueued,
     onCatalogAuditCompleted,
     restoreFenced = false,
     restoreFenceDetail = "",
@@ -146,7 +143,15 @@
     announceActionSuccess: (message: string) => void;
     announceActionError: (message: string) => void;
     onHistoryItemRated?: (id: number, rating: number | null) => void;
-    beginScoreMutation?: () => ScoreJobMutationHandle;
+    beginScoreMutation?: (actionKey: string) => {
+      seq: number;
+      finish: () => void;
+    };
+    onScoreJobQueued?: (
+      actionKey: string,
+      payload: unknown,
+      trackedSeq?: number,
+    ) => void;
     onCatalogAuditCompleted: () => Promise<void> | void;
     restoreFenced?: boolean;
     restoreFenceDetail?: string;
@@ -171,6 +176,7 @@
       announceError: announceActionError,
       onItemRated: onHistoryItemRated,
       beginScoreMutation,
+      onScoreJobQueued,
       getReadingHistoryCacheKey: () => readingHistoryCacheKey,
     });
   });
