@@ -1,5 +1,6 @@
 """Pure, bounded vectorized recommendation ranking over precomputed read profiles."""
 
+import math
 import re
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -405,6 +406,7 @@ def rank_candidates_with_profile(
     neg_matrix = read_profile.neg_matrix
     pos_count = int(pos_matrix.shape[0])
     neg_count = int(neg_matrix.shape[0])
+    negative_history_indices = read_profile.negative_history_indices
     non_negative_history_indices = read_profile.non_negative_history_indices
     pos_col_by_idx = read_profile.positive_column_by_history_index
     neg_col_by_idx = read_profile.negative_column_by_history_index
@@ -641,8 +643,8 @@ def rank_candidates_with_profile(
             source_reasons: list[str] = []
             caveat_reasons: list[str] = []
 
-            if any(rating >= 4 for rating in author_ratings):
-                if any(rating <= 2 for rating in author_ratings):
+            if any(rating >= 3.5 for rating in author_ratings):
+                if any(rating <= 2.5 for rating in author_ratings):
                     caveat_reasons.append(
                         "This author has mixed ratings in your reading history"
                     )
@@ -650,7 +652,7 @@ def rank_candidates_with_profile(
                     positive_reasons.append("You rated a book by this author highly")
             elif (
                 author_ratings
-                and all(rating <= 2 for rating in author_ratings)
+                and all(rating <= 2.5 for rating in author_ratings)
                 and author_delta < 0
             ):
                 caveat_reasons.append(
@@ -677,7 +679,7 @@ def rank_candidates_with_profile(
                         unmasked_all = np.concatenate(
                             (row_all[:excluded_index], row_all[excluded_index + 1 :])
                         )
-                        if rating_values[excluded_index] > 2:
+                        if rating_values[excluded_index] > 2.5:
                             excl_pos = int(
                                 np.searchsorted(
                                     non_negative_history_indices, excluded_index
@@ -715,8 +717,17 @@ def rank_candidates_with_profile(
                     negative_max
                     > baseline_similarity + _NEGATIVE_EXPLANATION_MEDIAN_MARGIN
                 ):
+                    nearest_history_idx = int(
+                        negative_history_indices[negative_nearest_col]
+                    )
+                    nearest_rating = float(rating_values[nearest_history_idx])
+                    negative_label = (
+                        "1–2★"
+                        if 1.0 <= nearest_rating <= 2.0 and nearest_rating.is_integer()
+                        else f"{nearest_rating:g}★"
+                    )
                     caveat_reasons.append(
-                        f"Reduced: similar to a 1–2★ book — {negative_titles[negative_nearest_col]}"
+                        f"Reduced: similar to a {negative_label} book — {negative_titles[negative_nearest_col]}"
                     )
 
             if era_adjustment:

@@ -182,7 +182,7 @@ def _rating(row: Mapping[str, Any]) -> float | None:
         value = float(row.get("rating"))
     except (TypeError, ValueError):
         return None
-    return value if math.isfinite(value) and 1.0 <= value <= 5.0 else None
+    return value if math.isfinite(value) and 0.0 < value <= 5.0 else None
 
 
 def _row_day(row: Mapping[str, Any]) -> date | None:

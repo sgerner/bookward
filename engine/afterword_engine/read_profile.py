@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+import math
 from types import MappingProxyType
 from typing import Any
 
@@ -113,13 +114,13 @@ class ReadProfile:
         rating_sum = float(rating_values.sum())
         read_ordinals = _freeze_array(self.read_ordinals[idx])
         positive_history_indices = _freeze_array(
-            np.flatnonzero(rating_values >= 4).astype(np.int64, copy=False)
+            np.flatnonzero(rating_values >= 3.5).astype(np.int64, copy=False)
         )
         negative_history_indices = _freeze_array(
-            np.flatnonzero((rating_values > 0) & (rating_values <= 2)).astype(np.int64, copy=False)
+            np.flatnonzero((rating_values > 0) & (rating_values <= 2.5)).astype(np.int64, copy=False)
         )
         non_negative_history_indices = _freeze_array(
-            np.flatnonzero(rating_values > 2).astype(np.int64, copy=False)
+            np.flatnonzero(rating_values > 2.5).astype(np.int64, copy=False)
         )
         pos_matrix = (
             _freeze_array(all_matrix[positive_history_indices])
@@ -231,6 +232,17 @@ def empty_read_profile(
         history_rows=() if retain_full_rows else None,
         history_read_ids=(),
     )
+
+
+def _valid_read_rating(read: Mapping[str, Any]) -> float | None:
+    raw = read.get("rating")
+    if isinstance(raw, (bool, np.bool_)):
+        return None
+    try:
+        rating_val = float(raw or 0)
+    except (TypeError, ValueError):
+        return None
+    return rating_val if math.isfinite(rating_val) and 0 < rating_val <= 5 else None
 
 
 def _duplicate_read_sort_key(read: Mapping[str, Any]) -> tuple[int, int, Any]:
@@ -348,8 +360,8 @@ def prepare_read_profile(
         str, tuple[tuple[int, int, Any], Any, float, float, str, str, Mapping[str, Any], int]
     ] = {}
     for row_index, read in enumerate(resolved_reads):
-        rating = float(read.get("rating") or 0)
-        if not 1 <= rating <= 5:
+        rating = _valid_read_rating(read)
+        if rating is None:
             continue
         title = read.get("title", "")
         author = read.get("author", "")
@@ -393,13 +405,13 @@ def prepare_read_profile(
         np.fromiter((entry[3] for entry in history), dtype=np.float64, count=size)
     )
     positive_history_indices = _freeze_array(
-        np.flatnonzero(rating_values >= 4).astype(np.int64, copy=False)
+        np.flatnonzero(rating_values >= 3.5).astype(np.int64, copy=False)
     )
     negative_history_indices = _freeze_array(
-        np.flatnonzero((rating_values > 0) & (rating_values <= 2)).astype(np.int64, copy=False)
+        np.flatnonzero((rating_values > 0) & (rating_values <= 2.5)).astype(np.int64, copy=False)
     )
     non_negative_history_indices = _freeze_array(
-        np.flatnonzero(rating_values > 2).astype(np.int64, copy=False)
+        np.flatnonzero(rating_values > 2.5).astype(np.int64, copy=False)
     )
     pos_matrix = (
         _freeze_array(all_matrix[positive_history_indices])
@@ -477,7 +489,7 @@ def rehydrate_read_profile_rows(
     by_id_and_identity: dict[tuple[Any, str], Mapping[str, Any]] = {}
     unique: dict[str, tuple[tuple[int, int, Any], Mapping[str, Any]]] = {}
     for read in reads:
-        if not 1 <= float(read.get("rating") or 0) <= 5:
+        if _valid_read_rating(read) is None:
             continue
         identity = book_identity(read.get("title", ""), read.get("author", ""))
         if identity not in profile.history_index_by_identity:

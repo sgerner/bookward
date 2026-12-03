@@ -6,6 +6,7 @@ import ast
 import asyncio
 import inspect
 import json
+import math
 from collections.abc import Mapping, Sequence
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -77,7 +78,14 @@ def _reference_rank_candidates(
 
     unique: dict[str, tuple[Mapping[str, Any], np.ndarray]] = {}
     for read, vector in zip(reads, read_matrix):
-        if not 1 <= float(read.get("rating") or 0) <= 5:
+        raw_rating = read.get("rating")
+        if isinstance(raw_rating, (bool, np.bool_)):
+            continue
+        try:
+            rating_val = float(raw_rating or 0)
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(rating_val) and 0 < rating_val <= 5):
             continue
         ident = book_identity(read.get("title", ""), read.get("author", ""))
         prev = unique.get(ident)
@@ -89,12 +97,12 @@ def _reference_rank_candidates(
         key=lambda pair: 0 if pair[0].get("id", 0) is None else pair[0].get("id", 0),
     )
     positives = [
-        (item, vec) for item, vec in history if float(item.get("rating") or 0) >= 4
+        (item, vec) for item, vec in history if float(item.get("rating") or 0) >= 3.5
     ]
     negatives = [
         (item, vec)
         for item, vec in history
-        if 0 < float(item.get("rating") or 0) <= 2
+        if 0 < float(item.get("rating") or 0) <= 2.5
     ]
     rating_values = np.asarray(
         [float(item.get("rating") or 0) for item, _ in history], dtype=np.float64
@@ -133,7 +141,7 @@ def _reference_rank_candidates(
         [
             idx
             for idx, (item, _) in enumerate(history)
-            if float(item.get("rating") or 0) >= 4
+            if float(item.get("rating") or 0) >= 3.5
         ],
         dtype=np.int64,
     )
@@ -141,7 +149,7 @@ def _reference_rank_candidates(
         [
             idx
             for idx, (item, _) in enumerate(history)
-            if 0 < float(item.get("rating") or 0) <= 2
+            if 0 < float(item.get("rating") or 0) <= 2.5
         ],
         dtype=np.int64,
     )
@@ -322,8 +330,8 @@ def _reference_rank_candidates(
         source_reasons: list[str] = []
         caveat_reasons: list[str] = []
 
-        if any(r >= 4 for r in author_ratings):
-            if any(r <= 2 for r in author_ratings):
+        if any(r >= 3.5 for r in author_ratings):
+            if any(r <= 2.5 for r in author_ratings):
                 caveat_reasons.append(
                     "This author has mixed ratings in your reading history"
                 )
@@ -331,7 +339,7 @@ def _reference_rank_candidates(
                 positive_reasons.append("You rated a book by this author highly")
         elif (
             author_ratings
-            and all(r <= 2 for r in author_ratings)
+            and all(r <= 2.5 for r in author_ratings)
             and author_delta < 0
         ):
             caveat_reasons.append(
@@ -353,7 +361,7 @@ def _reference_rank_candidates(
             [
                 all_sim[0, int(idx)]
                 for idx in profile_indices
-                if float(history[int(idx)][0].get("rating") or 0) > 2
+                if float(history[int(idx)][0].get("rating") or 0) > 2.5
             ],
             dtype=np.float32,
         )
@@ -375,8 +383,15 @@ def _reference_rank_candidates(
             and (negative_max >= actual_positive_max or score < 50.0)
         ):
             nearest = negative_columns[int(np.argmax(negative_values))]
+            nearest_read = negatives[nearest][0]
+            nearest_rating = float(nearest_read.get("rating") or 0)
+            negative_label = (
+                "1–2★"
+                if 1.0 <= nearest_rating <= 2.0 and nearest_rating.is_integer()
+                else f"{nearest_rating:g}★"
+            )
             caveat_reasons.append(
-                f"Reduced: similar to a 1–2★ book — {negatives[nearest][0].get('title', 'a low-rated book')}"
+                f"Reduced: similar to a {negative_label} book — {nearest_read.get('title', 'a low-rated book')}"
             )
 
         if era_adjustment:
@@ -1304,3 +1319,83 @@ def test_scoring_batch_and_historical_replay_parity_including_empty_cohorts_and_
         hist_scores[2:],
         np.asarray([row["score"] for row in expected_day1], dtype=np.float64),
     )
+
+
+def test_quarter_star_fractional_ratings_parity_and_explanations():
+    reads = [
+        {"id": 1, "title": "Quarter Star Dislike", "author": "Author Q1", "rating": 0.25, "read_at": "2024-01-10"},
+        {"id": 2, "title": "Two Half Dislike", "author": "Author Mixed", "rating": 2.5, "read_at": "2024-02-10"},
+        {"id": 3, "title": "Three Quarter Neutral", "author": "Author N", "rating": 3.25, "read_at": "2024-03-10"},
+        {"id": 4, "title": "Three Half Positive", "author": "Author Mixed", "rating": 3.5, "read_at": "2024-04-10"},
+        {"id": 5, "title": "Four Three Quarter Favorite", "author": "Author P", "rating": 4.75, "read_at": "2024-05-10"},
+        {"id": 6, "title": "Integer Dislike", "author": "Author Int", "rating": 2, "read_at": "2024-06-10"},
+    ]
+    read_vecs = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        [0.6, 0.0, 0.0, 0.8],
+        [-1.0, 0.0, 0.0, 0.0],
+    ]
+    candidates = [
+        {"id": 101, "title": "Near Quarter Dislike", "author": "New A", "source_name": "Feed"},
+        {"id": 102, "title": "Near Two Half Dislike", "author": "Author Mixed", "source_name": "Feed"},
+        {"id": 103, "title": "Near Three Half Positive", "author": "Author P", "source_name": "Feed"},
+        {"id": 104, "title": "Near Integer Dislike", "author": "New B", "source_name": "Feed"},
+        {"id": 105, "title": "Two Half Dislike", "author": "Author Mixed", "source_name": "Feed"},
+    ]
+    cand_vecs = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        [-1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+    ]
+
+    full_profile = prepare_read_profile(reads, read_vecs, retain_full_rows=True)
+    slim_profile = prepare_read_profile(reads, read_vecs, retain_full_rows=False)
+    rehydrated = rehydrate_read_profile_rows(slim_profile, reads)
+    assert rehydrated.history_rows == full_profile.history_rows
+    assert list(full_profile.positive_history_indices) == [3, 4]  # 3.5 and 4.75
+    assert list(full_profile.negative_history_indices) == [0, 1, 5]  # 0.25, 2.5, 2
+    assert list(full_profile.non_negative_history_indices) == [2, 3, 4]  # > 2.5
+
+    for exclude in (False, True):
+        expected = _reference_rank_candidates(
+            reads,
+            read_vecs,
+            candidates,
+            cand_vecs,
+            exclude_candidate_identity=exclude,
+            publication_era=False,
+        )
+        got_full = rank_candidates_with_profile(
+            full_profile,
+            candidates,
+            cand_vecs,
+            exclude_candidate_identity=exclude,
+            publication_era=False,
+        )
+        got_slim = rank_candidates_with_profile(
+            slim_profile,
+            candidates,
+            cand_vecs,
+            exclude_candidate_identity=exclude,
+            publication_era=False,
+        )
+        assert got_full == expected
+        assert got_slim == expected
+
+    by_id = {item["id"]: item for item in rank_candidates_with_profile(slim_profile, candidates, cand_vecs, publication_era=False)}
+    assert "Reduced: similar to a 0.25★ book — Quarter Star Dislike" in by_id[101]["explanation"]
+    assert "Reduced: similar to a 2.5★ book — Two Half Dislike" in by_id[102]["explanation"]
+    assert "This author has mixed ratings in your reading history" in by_id[102]["explanation"]
+    assert "Closest highly rated title: Three Half Positive" in by_id[103]["explanation"]
+    assert "Reduced: similar to a 1–2★ book — Integer Dislike" in by_id[104]["explanation"]
+
+    sub = full_profile.subset([0, 1, 2, 3, 4])
+    expected_sub = _reference_rank_candidates(
+        reads[:5], read_vecs[:5], candidates, cand_vecs, publication_era=False
+    )
+    assert rank_candidates_with_profile(sub, candidates, cand_vecs, publication_era=False) == expected_sub

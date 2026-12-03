@@ -16,6 +16,14 @@
 		resetKey?: string | number;
 		onLoadMore: () => void;
 	} = $props();
+
+	function handleClick(event: MouseEvent) {
+		if (loading) {
+			event.preventDefault();
+			return;
+		}
+		onLoadMore();
+	}
 </script>
 
 <div
@@ -32,8 +40,8 @@
 	<button
 		type="button"
 		class="btn btn-sm btn-reflow preset-tonal-secondary"
-		onclick={onLoadMore}
-		disabled={loading}
+		onclick={handleClick}
+		aria-disabled={loading}
 		aria-busy={loading}
 	>
 		{#if loading}
