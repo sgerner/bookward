@@ -3530,7 +3530,8 @@ def test_existing_profile_migration_upgrades_and_query_plans(
                 "SELECT version FROM schema_migrations ORDER BY version"
             ).fetchall()
         ]
-        assert applied_versions == list(range(1, expected_index_version + 1))
+        assert expected_index_version in applied_versions
+        assert applied_versions == list(range(1, db_mod.MIGRATIONS[-1][0] + 1))
 
         index_sql_row = con.execute(
             "SELECT sql FROM sqlite_master "
