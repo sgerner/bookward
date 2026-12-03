@@ -15,9 +15,10 @@ import uuid
 import weakref
 from collections import OrderedDict
 from collections.abc import Iterable, Mapping, Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta, timezone
 from typing import Annotated, Any, Literal
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from contextlib import asynccontextmanager
 import httpx
 import numpy as np
@@ -2691,6 +2692,7 @@ class MarkReadIn(BaseModel):
     rating: int | float | None = None
     historical: bool = False
     read_at: str | None = Field(default=None, max_length=64)
+    timezone: str | None = Field(default=None, max_length=64)
     session_id: str | None = Field(
         default=None,
         min_length=8,
@@ -2707,6 +2709,7 @@ class MarkReadIn(BaseModel):
 class ReadingHistoryRatingIn(BaseModel):
     rating: int | float | None = None
     read_at: str | None = Field(default=None, max_length=64)
+    timezone: str | None = Field(default=None, max_length=64)
 
     @field_validator("rating", mode="before")
     @classmethod
@@ -3523,17 +3526,55 @@ def _complete_tracked_recommendations(
     return recommendations, run_id
 
 
+_NORMALIZED_READ_AT_SQL = (
+    "CASE "
+    "WHEN TRIM(read_at) GLOB '[0-9][0-9][0-9][0-9]' THEN TRIM(read_at) || '-01-01' "
+    "WHEN replace(TRIM(read_at), '/', '-') GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]' "
+    "THEN replace(TRIM(read_at), '/', '-') || '-01' "
+    "ELSE replace(TRIM(read_at), '/', '-') END"
+)
+
 READS_RECENT_ORDER_SQL = (
     "CASE WHEN read_at IS NULL OR TRIM(read_at)='' THEN 1 ELSE 0 END ASC, "
     "CASE WHEN read_at IS NULL OR TRIM(read_at)='' "
     "THEN COALESCE(julianday(created_at), 0) "
-    "ELSE COALESCE(julianday(replace(read_at, '/', '-')), 0) END DESC, "
-    "COALESCE(NULLIF(TRIM(read_at), ''), created_at) DESC, "
+    f"ELSE COALESCE(julianday({_NORMALIZED_READ_AT_SQL}), 0) END DESC, "
+    f"COALESCE(NULLIF({_NORMALIZED_READ_AT_SQL}, ''), created_at) DESC, "
     "id DESC"
 )
 
 
-def _normalize_read_at_input(raw_value: str | None) -> str | None:
+_IANA_TIMEZONE_RE = re.compile(r"^[A-Za-z0-9_+.-]+(?:/[A-Za-z0-9_+.-]+)*$")
+_MAX_LOCAL_DATE_TZ = timezone(timedelta(hours=14))
+
+
+def _max_allowed_read_day(
+    timezone_name: str | None = None,
+    *,
+    now_utc: datetime | None = None,
+) -> date:
+    current_utc = now_utc or datetime.now(UTC)
+    if timezone_name:
+        cleaned_tz = timezone_name.strip()
+        if (
+            cleaned_tz
+            and len(cleaned_tz) <= 64
+            and ".." not in cleaned_tz
+            and _IANA_TIMEZONE_RE.fullmatch(cleaned_tz)
+        ):
+            try:
+                return current_utc.astimezone(ZoneInfo(cleaned_tz)).date()
+            except (ZoneInfoNotFoundError, ValueError, OSError):
+                pass
+    return current_utc.astimezone(_MAX_LOCAL_DATE_TZ).date()
+
+
+def _normalize_read_at_input(
+    raw_value: str | None,
+    timezone_name: str | None = None,
+    *,
+    now_utc: datetime | None = None,
+) -> str | None:
     if raw_value is None:
         return None
     cleaned = raw_value.strip()
@@ -3541,13 +3582,22 @@ def _normalize_read_at_input(raw_value: str | None) -> str | None:
         return None
     parsed_day = read_day(cleaned)
     if parsed_day is None:
-        raise HTTPException(400, "Enter a valid completion date (YYYY-MM-DD)")
-    now_utc = datetime.now(UTC)
-    if parsed_day > now_utc.date():
+        raise HTTPException(
+            400,
+            "Enter a valid completion date (YYYY, YYYY-MM, or YYYY-MM-DD)",
+        )
+    current_utc = now_utc or datetime.now(UTC)
+    max_day = _max_allowed_read_day(timezone_name, now_utc=current_utc)
+    if parsed_day > max_day:
         raise HTTPException(400, "Completion date cannot be in the future")
+    if re.fullmatch(r"\d{4}", cleaned):
+        return cleaned
+    month_match = re.fullmatch(r"(\d{4})[-/](0[1-9]|1[0-2])", cleaned)
+    if month_match:
+        return f"{month_match.group(1)}-{month_match.group(2)}"
     parsed_dt, day_precision = _read_time(cleaned)
     if parsed_dt is not None and not day_precision:
-        if parsed_dt > now_utc + timedelta(minutes=5):
+        if parsed_dt > current_utc + timedelta(minutes=5):
             raise HTTPException(400, "Completion date cannot be in the future")
         return parsed_dt.isoformat()
     return parsed_day.isoformat()
@@ -3955,7 +4005,9 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
     rating_updated = "rating" in payload.model_fields_set
     read_at_updated = "read_at" in payload.model_fields_set
     normalized_read_at = (
-        _normalize_read_at_input(payload.read_at) if read_at_updated else None
+        _normalize_read_at_input(payload.read_at, payload.timezone)
+        if read_at_updated
+        else None
     )
     with transaction() as con:
         existing = con.execute(
@@ -5293,7 +5345,7 @@ def undo_feedback(candidate_id: int, payload: UndoFeedbackIn):
 @app.post("/api/recommendations/{candidate_id}/read")
 def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
     normalized_read_at = (
-        _normalize_read_at_input(payload.read_at)
+        _normalize_read_at_input(payload.read_at, payload.timezone)
         if "read_at" in payload.model_fields_set
         else None
     )

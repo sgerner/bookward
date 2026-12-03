@@ -1,10 +1,25 @@
 """Date parsing and sync-window cutoffs shared by reading-history signals."""
 
+import re
 from datetime import UTC, date, datetime, timedelta
 from email.utils import parsedate_to_datetime
 
 GOODREADS_RSS_SYNC_HOUR_UTC = 2
 GOODREADS_RSS_SYNC_WINDOW = timedelta(hours=6)
+
+_YEAR_ONLY_RE = re.compile(r"^(\d{4})$")
+_YEAR_MONTH_RE = re.compile(r"^(\d{4})[-/](0[1-9]|1[0-2])$")
+
+
+def _normalized_read_at_tie(raw_read_at: str) -> str:
+    if not raw_read_at:
+        return ""
+    if _YEAR_ONLY_RE.fullmatch(raw_read_at):
+        return f"{raw_read_at}-01-01"
+    normalized = raw_read_at.replace("/", "-")
+    if _YEAR_MONTH_RE.fullmatch(normalized):
+        return f"{normalized}-01"
+    return normalized
 
 
 def _parse_read_datetime(value: object) -> datetime | None:
@@ -16,6 +31,19 @@ def _parse_read_datetime(value: object) -> datetime | None:
         value = value.strip()
         if not value:
             return None
+        year_match = _YEAR_ONLY_RE.fullmatch(value)
+        if year_match:
+            year = int(year_match.group(1))
+            return datetime(year, 1, 1, tzinfo=UTC) if 1000 <= year <= 9999 else None
+        month_match = _YEAR_MONTH_RE.fullmatch(value)
+        if month_match:
+            year = int(month_match.group(1))
+            month = int(month_match.group(2))
+            return (
+                datetime(year, month, 1, tzinfo=UTC)
+                if 1000 <= year <= 9999
+                else None
+            )
         try:
             parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
         except ValueError:
@@ -60,7 +88,7 @@ def read_recency_key(
         else _parse_read_datetime(raw_created_at)
     )
     timestamp = parsed.timestamp() if parsed is not None else 0.0
-    raw_tie = raw_read_at or raw_created_at
+    raw_tie = _normalized_read_at_tie(raw_read_at) or raw_created_at
     try:
         row_id = int(item.get("id") or fallback_order)
     except (TypeError, ValueError):

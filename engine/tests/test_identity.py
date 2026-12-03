@@ -2620,3 +2620,42 @@ def test_multi_tracker_variant_import_and_fractional_sub_one_ratings_reconcile_a
         ("goodreads_rss", "currently-reading", "Piranesi"),
         ("storygraph_csv", "to-read", "Piranesi"),
     ]
+
+    # Partial year and year-month completion dates (#478) preserve precision and recency ordering.
+    from afterword_engine.read_dates import read_recency_key
+
+    assert read_recency_key({"id": 1, "read_at": "2024"}) < read_recency_key(
+        {"id": 2, "read_at": "2024/06"}
+    )
+    assert read_recency_key({"id": 2, "read_at": "2024/06"})[:3] == read_recency_key(
+        {"id": 2, "read_at": "2024-06-01"}
+    )[:3]
+
+    partial_older_csv = (
+        "title,author_text,shelf_name,rating,finish_dates\n"
+        "Piranesi: A Novel,Susanna Clarke,read,2.0,2026-02\n"
+    ).encode("utf-8")
+    assert import_csv(partial_older_csv) == {"imported": 1, "source": "bookwyrm_csv"}
+    with transaction() as con:
+        older_state = dict(
+            con.execute(
+                "SELECT rating, read_at FROM reads WHERE id=?",
+                (piranesi_read_id,),
+            ).fetchone()
+        )
+    assert older_state == {"rating": 4.25, "read_at": "2026-03-15"}
+
+    partial_newer_csv = (
+        "title,author_text,shelf_name,rating,finish_dates\n"
+        "Piranesi: A Novel,Susanna Clarke,read,4.75,2026/06\n"
+    ).encode("utf-8")
+    assert import_csv(partial_newer_csv) == {"imported": 1, "source": "bookwyrm_csv"}
+    with transaction() as con:
+        newer_state = dict(
+            con.execute(
+                "SELECT rating, read_at FROM reads WHERE id=?",
+                (piranesi_read_id,),
+            ).fetchone()
+        )
+    assert newer_state == {"rating": 4.75, "read_at": "2026/06"}
+

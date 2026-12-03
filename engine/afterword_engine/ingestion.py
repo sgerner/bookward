@@ -471,6 +471,13 @@ def _read_date_value(value):
     raw = str(value or "").strip()
     if not raw:
         return None
+    if re.fullmatch(r"\d{4}", raw):
+        year = int(raw)
+        return raw if 1000 <= year <= 9999 else None
+    month_match = re.fullmatch(r"(\d{4})[-/](0[1-9]|1[0-2])", raw)
+    if month_match:
+        year = int(month_match.group(1))
+        return raw if 1000 <= year <= 9999 else None
     try:
         datetime.fromisoformat(raw.replace("Z", "+00:00"))
         return raw
