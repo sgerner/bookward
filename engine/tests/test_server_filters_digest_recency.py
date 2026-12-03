@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 
@@ -33,6 +34,7 @@ def _seed_candidate(
     source_id: int = 1,
 ) -> int:
     key = normalize_key(title, author)
+    work_num = int.from_bytes(hashlib.sha256(key.encode("utf-8")).digest()[:6], "big") + 100000
     cursor = con.execute(
         """
         INSERT INTO candidates (
@@ -50,7 +52,7 @@ def _seed_candidate(
             "2026-10-01",
             "day",
             json.dumps(genres),
-            f"https://openlibrary.org/works/OL{abs(hash(key)) % 900000 + 100000}W",
+            f"https://openlibrary.org/works/OL{work_num}W",
             score,
             json.dumps(["Strong thematic alignment"]),
             status,
@@ -595,6 +597,221 @@ def test_filtered_recommendations_diversify_after_filtering_preserve_pagination_
         status="recommended", limit=8, offset=0, search="galactic armada"
     )
     assert [item["id"] for item in searched] == [item["id"] for item in top_eight]
+
+
+def test_filtered_slate_maintains_stable_rank_and_diversity_with_mixed_coauthor_identities(
+    database, monkeypatch
+):
+    from afterword_engine.identity import book_row_author_identity_keys
+    from afterword_engine.main import tracked_recommendations
+
+    monkeypatch.setattr(settings, "exploration_enabled", False)
+
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM candidate_quality")
+
+        # Higher-scoring Cyber Noir books by A. B. Meridian should not consume
+        # Meridian's 2-book cap inside the Space Opera filtered slate.
+        n1 = _seed_candidate(
+            con,
+            title="Noir Prologue 1",
+            author="A. B. Meridian",
+            score=99.5,
+            genres=["Cyber Noir"],
+            description="Rain-slicked neon investigation.",
+        )
+        n2 = _seed_candidate(
+            con,
+            title="Noir Prologue 2",
+            author="A.B. Meridian & V. K. Cipher",
+            score=99.0,
+            genres=["Cyber Noir"],
+            description="Rain-slicked neon investigation.",
+        )
+
+        # Space Opera pool with mixed co-author spellings, secondary co-author
+        # saturation ("cd relay" reaches 2 books via m2 + r1), and tied scores.
+        m1 = _seed_candidate(
+            con,
+            title="Meridian Drift 1",
+            author="A. B. Meridian (Goodreads Author)",
+            score=98.0,
+            genres=["Space Opera"],
+            description="Deep fleet expedition across uncharted relays.",
+        )
+        m2 = _seed_candidate(
+            con,
+            title="Relay Horizon",
+            author="C. D. Relay & A.B. Meridian",
+            score=97.5,
+            genres=["Space Opera"],
+            description="Deep fleet expedition across uncharted relays.",
+        )
+        r1 = _seed_candidate(
+            con,
+            title="Relay Solo Command",
+            author="C.D. Relay (Author)",
+            score=97.0,
+            genres=["Space Opera"],
+            description="Deep fleet expedition across uncharted relays.",
+        )
+        lead_1 = _seed_candidate(
+            con,
+            title="Anchor Station",
+            author="U. V. Anchor",
+            score=96.8,
+            genres=["Space Opera"],
+            description="Deep fleet expedition across uncharted relays.",
+        )
+        lead_2 = _seed_candidate(
+            con,
+            title="Harbor Array",
+            author="W. X. Harbor",
+            score=96.6,
+            genres=["Space Opera"],
+            description="Deep fleet expedition across uncharted relays.",
+        )
+        lead_3 = _seed_candidate(
+            con,
+            title="Citadel Ring",
+            author="Y. Z. Citadel",
+            score=96.4,
+            genres=["Space Opera"],
+            description="Deep fleet expedition across uncharted relays.",
+        )
+        # Slot 7 (index 6): 3rd book for "ab meridian" -> swaps out of top-8.
+        m3 = _seed_candidate(
+            con,
+            title="Meridian Beacon",
+            author="A. B. Meridian, Jr. with E. F. Beacon",
+            score=96.2,
+            genres=["Space Opera"],
+            description="Deep fleet expedition across uncharted relays.",
+        )
+        # Slot 8 (index 7): 3rd book for "cd relay" -> must NOT be chosen to
+        # replace m3, and must itself swap out when slot 8 is evaluated.
+        r2 = _seed_candidate(
+            con,
+            title="Relay Prism Accord",
+            author="G. H. Prism & C. D. Relay",
+            score=96.0,
+            genres=["Space Opera"],
+            description="Deep fleet expedition across uncharted relays.",
+        )
+        # Tied-score eligible replacements to verify deterministic rank order.
+        tie_a = _seed_candidate(
+            con,
+            title="Independent Starlane Alpha",
+            author="H. J. Solis",
+            score=95.0,
+            genres=["Space Opera"],
+            description="Deep fleet expedition across uncharted relays.",
+        )
+        tie_b = _seed_candidate(
+            con,
+            title="Independent Starlane Beta",
+            author="K. L. Vance & M. N. Tor",
+            score=95.0,
+            genres=["Space Opera"],
+            description="Deep fleet expedition across uncharted relays.",
+        )
+        tail_1 = _seed_candidate(
+            con,
+            title="Independent Starlane Gamma",
+            author="P. Q. Arden",
+            score=94.5,
+            genres=["Space Opera"],
+            description="Deep fleet expedition across uncharted relays.",
+        )
+
+    all_ids = [
+        n1,
+        n2,
+        m1,
+        m2,
+        r1,
+        lead_1,
+        lead_2,
+        lead_3,
+        m3,
+        r2,
+        tie_a,
+        tie_b,
+        tail_1,
+    ]
+    vectors = {cid: [0.0] * len(all_ids) for cid in all_ids}
+    for pos, cid in enumerate(all_ids):
+        vectors[cid][pos] = 1.0
+    monkeypatch.setattr(
+        "afterword_engine.main.load_cached_candidate_vectors",
+        lambda items, connection=None: vectors,
+    )
+
+    first_full, _ = tracked_recommendations(
+        status="recommended", limit=20, offset=0, genre="Space Opera"
+    )
+    second_full, _ = tracked_recommendations(
+        status="recommended", limit=20, offset=0, genre="Space Opera"
+    )
+    full_ids = [item["id"] for item in first_full]
+    assert full_ids == [item["id"] for item in second_full]
+    assert len(full_ids) == 11
+
+    # Meridian's first two Space Opera books stay at #1 and #2 despite n1/n2 in Cyber Noir;
+    # m3 and r2 at indices 6 and 7 swap out for tie_b and tie_a (recommendation_list breaks
+    # tied scores by id DESC, and diversify_discovery_slate preserves that input order)
+    # without promoting r2 (saturated "cd relay") into slot 7.
+    assert full_ids[:8] == [m1, m2, r1, lead_1, lead_2, lead_3, tie_b, tie_a]
+    assert full_ids[8:] == [m3, r2, tail_1]
+
+    top_eight = first_full[:8]
+    contributor_counts: dict[str, int] = {}
+    for item in top_eight:
+        for key in book_row_author_identity_keys(item):
+            contributor_counts[key] = contributor_counts.get(key, 0) + 1
+    assert contributor_counts["ab meridian"] == 2
+    assert contributor_counts["cd relay"] == 2
+    assert all(count <= 2 for count in contributor_counts.values())
+
+    # Paginated filtered slates preserve exact rank stability and contiguous impression positions.
+    page_1, run_1 = tracked_recommendations(
+        status="recommended", limit=4, offset=0, genre="Space Opera"
+    )
+    page_2, run_2 = tracked_recommendations(
+        status="recommended", limit=4, offset=4, genre="Space Opera"
+    )
+    page_3, run_3 = tracked_recommendations(
+        status="recommended", limit=4, offset=8, genre="Space Opera"
+    )
+    paged_ids = [item["id"] for item in [*page_1, *page_2, *page_3]]
+    assert paged_ids == full_ids
+
+    with transaction() as con:
+        ranks_1 = [
+            r["rank"]
+            for r in con.execute(
+                "SELECT rank FROM recommendation_impressions WHERE run_id=? ORDER BY rank",
+                (run_1,),
+            ).fetchall()
+        ]
+        ranks_2 = [
+            r["rank"]
+            for r in con.execute(
+                "SELECT rank FROM recommendation_impressions WHERE run_id=? ORDER BY rank",
+                (run_2,),
+            ).fetchall()
+        ]
+        ranks_3 = [
+            r["rank"]
+            for r in con.execute(
+                "SELECT rank FROM recommendation_impressions WHERE run_id=? ORDER BY rank",
+                (run_3,),
+            ).fetchall()
+        ]
+    assert ranks_1 == [1, 2, 3, 4]
+    assert ranks_2 == [1, 2, 3, 4]
+    assert ranks_3 == [1, 2, 3]
 
 
 def test_rescored_additional_authors_candidates_update_weekly_digest_preview(database):

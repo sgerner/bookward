@@ -2964,6 +2964,7 @@ def _format_recommendation_item(
         _parse_json_list(formatted.get("explanation")),
         genres=formatted["genres"],
         author=formatted.get("author"),
+        additional_authors=formatted.get("additional_authors"),
         release_date=formatted.get("release_date"),
     )
     if format_urls:
@@ -3283,6 +3284,110 @@ def _prepare_tracked_recommendations(
     }
 
 
+def _rank_and_filter_discovery_pool(
+    ranked: Sequence[Mapping[str, Any]],
+    *,
+    status: str | None,
+    is_filtered: bool,
+    search: str | None,
+    genre: str | None,
+    cached_vectors: Mapping[int, Any],
+    learning_metadata: Mapping[str, Any],
+    pool_summary: dict[str, Any] | None = None,
+    llm_active: bool = False,
+    llm_cfg: Mapping[str, Any] | None = None,
+    read_rows: Sequence[dict[str, Any]] = (),
+    llm_events: Sequence[dict[str, Any]] = (),
+    profile_id: str = "legacy",
+) -> dict[str, Any]:
+    performance_logger = logging.getLogger("uvicorn.error.bookward.performance")
+    next_learning_metadata = dict(learning_metadata)
+    llm_rerank_output: dict[str, Any] | None = None
+    final_pool: list[dict[str, Any]] | None = None
+    recommended = [
+        dict(item) for item in ranked if item.get("status") == "recommended"
+    ]
+    non_recommended = [
+        dict(item) for item in ranked if item.get("status") != "recommended"
+    ]
+    if recommended and not is_filtered and llm_active and llm_cfg:
+        unreranked_recommended = [dict(item) for item in recommended]
+        rerank_fn = (
+            rerank_with_llm_sync
+            if rerank_with_llm_sync is not _default_rerank_with_llm_sync
+            else llm_reranker.rerank_with_llm_sync
+        )
+        rerank_started = time.perf_counter()
+        try:
+            recommended, llm_diag = rerank_fn(
+                read_rows,
+                recommended,
+                interaction_events=llm_events,
+                profile_id=profile_id,
+                api_url=llm_cfg["api_url"],
+                api_key=llm_cfg["api_key"],
+                model=llm_cfg["model"],
+                background_on_miss=True,
+            )
+        except Exception as exc:
+            LOGGER.warning(
+                "LLM reranker failed; preserving personalized slate: %s",
+                safe_error_message(exc),
+            )
+            recommended = unreranked_recommended
+            llm_diag = {"applied": False, "reason": "fallback"}
+        llm_rerank_output = llm_diag
+        cached = llm_diag.get("cached")
+        performance_logger.info(
+            "bookward_llm_rerank elapsed_ms=%.1f cache=%s",
+            (time.perf_counter() - rerank_started) * 1000,
+            "hit" if cached is True else "miss" if cached is False else "unavailable",
+        )
+        next_learning_metadata["llm_rerank"] = {
+            key: value
+            for key, value in llm_diag.items()
+            if key not in {"adjustments", "rankings"}
+        }
+    if pool_summary is not None:
+        pool_summary["recommended_total"] = len(recommended)
+        pool_summary["recommendation_genres"] = _distinct_genres(recommended)
+    if is_filtered:
+        recommended = [
+            item
+            for item in recommended
+            if _matches_recommendation_filter(item, search=search, genre=genre)
+        ]
+        non_recommended = [
+            item
+            for item in non_recommended
+            if _matches_recommendation_filter(item, search=search, genre=genre)
+        ]
+    # Apply bounded anti-redundancy swaps after filtering and any LLM score adjustments.
+    if recommended:
+        diversified, discovery_metadata = diversify_discovery_slate(
+            recommended, cached_vectors
+        )
+        recommended = diversified
+    else:
+        discovery_metadata = empty_discovery_slate_diagnostics(
+            "no_recommended_candidates"
+        )
+    ranked_pool = recommended + non_recommended
+    if not is_filtered:
+        final_pool = _project_stage_pool(
+            recommended if status == "recommended" else ranked_pool
+        )
+    return {
+        "recommended": recommended,
+        "non_recommended": non_recommended,
+        "ranked": ranked_pool,
+        "final_pool": final_pool,
+        "llm_rerank_output": llm_rerank_output,
+        "learning_metadata": next_learning_metadata,
+        "discovery_metadata": discovery_metadata,
+    }
+
+
 def _complete_tracked_recommendations(
     prepared: dict[str, Any],
     *,
@@ -3315,85 +3420,36 @@ def _complete_tracked_recommendations(
 
     if can_personalize and not prepared["fallback_triggered"] and ranked is not None:
         try:
-            if pool_summary is not None:
-                all_recommended = [
-                    item for item in ranked if item.get("status") == "recommended"
-                ]
-                pool_summary["recommended_total"] = len(all_recommended)
-                pool_summary["recommendation_genres"] = _distinct_genres(all_recommended)
-            if is_filtered:
-                ranked = [
-                    item
-                    for item in ranked
-                    if _matches_recommendation_filter(item, search=search, genre=genre)
-                ]
-            recommended = [
-                item for item in ranked if item.get("status") == "recommended"
-            ]
-            if recommended:
-                if not is_filtered and prepared["llm_active"]:
-                    llm_cfg = prepared["llm_cfg"]
-                    unreranked_recommended = [dict(item) for item in recommended]
-                    rerank_fn = (
-                        rerank_with_llm_sync
-                        if rerank_with_llm_sync is not _default_rerank_with_llm_sync
-                        else llm_reranker.rerank_with_llm_sync
-                    )
-                    rerank_started = time.perf_counter()
-                    try:
-                        recommended, llm_diag = rerank_fn(
-                            prepared["read_rows"],
-                            recommended,
-                            interaction_events=prepared["llm_events"],
-                            profile_id=prepared["profile_id"],
-                            api_url=llm_cfg["api_url"],
-                            api_key=llm_cfg["api_key"],
-                            model=llm_cfg["model"],
-                            background_on_miss=True,
-                        )
-                    except Exception as exc:
-                        LOGGER.warning(
-                            "LLM reranker failed; preserving personalized slate: %s",
-                            safe_error_message(exc),
-                        )
-                        recommended = unreranked_recommended
-                        llm_diag = {"applied": False, "reason": "fallback"}
-                    llm_rerank_output = llm_diag
-                    cached = llm_diag.get("cached")
-                    performance_logger.info(
-                        "bookward_llm_rerank elapsed_ms=%.1f cache=%s",
-                        (time.perf_counter() - rerank_started) * 1000,
-                        "hit" if cached is True else "miss" if cached is False else "unavailable",
-                    )
-                    learning_metadata["llm_rerank"] = {
-                        key: value
-                        for key, value in llm_diag.items()
-                        if key not in {"adjustments", "rankings"}
-                    }
-                # Apply bounded anti-redundancy swaps after filtering and any LLM score adjustments.
-                diversified, discovery_metadata = diversify_discovery_slate(
-                    recommended, cached_vectors
-                )
-                ranked = diversified + [
-                    item for item in ranked if item.get("status") != "recommended"
-                ]
-            else:
-                discovery_metadata = empty_discovery_slate_diagnostics(
-                    "no_recommended_candidates"
-                )
-            if not is_filtered:
-                final_pool = _project_stage_pool(ranked)
+            stage_result = _rank_and_filter_discovery_pool(
+                ranked,
+                status=status,
+                is_filtered=is_filtered,
+                search=search,
+                genre=genre,
+                cached_vectors=cached_vectors,
+                learning_metadata=learning_metadata,
+                pool_summary=pool_summary,
+                llm_active=bool(prepared["llm_active"]),
+                llm_cfg=llm_cfg,
+                read_rows=prepared["read_rows"],
+                llm_events=prepared["llm_events"],
+                profile_id=prepared["profile_id"],
+            )
+            recommended = stage_result["recommended"]
+            non_recommended = stage_result["non_recommended"]
+            ranked = stage_result["ranked"]
+            final_pool = stage_result["final_pool"]
+            llm_rerank_output = stage_result["llm_rerank_output"]
+            learning_metadata = stage_result["learning_metadata"]
+            discovery_metadata = stage_result["discovery_metadata"]
             if recommended_limit is not None and status is None and offset == 0:
-                recommended_out = [
-                    item for item in ranked if item.get("status") == "recommended"
-                ]
                 remaining = [
                     item
-                    for item in ranked
+                    for item in non_recommended
                     if item.get("status") in {"saved", "imported", "new"}
                 ]
                 recommendations = (
-                    recommended_out[: max(0, int(recommended_limit))] + remaining
+                    recommended[: max(0, int(recommended_limit))] + remaining
                 )
             else:
                 start = max(0, int(offset))
