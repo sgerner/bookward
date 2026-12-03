@@ -285,10 +285,16 @@ EMBEDDING_DEFAULT_MODELS = {
 
 
 def resolve_embedding_target(backend=None, model=None) -> tuple[str, str]:
-    resolved_backend = str(backend or settings.embedding_backend).strip() or "local"
-    raw_model = str(model or "").strip()
+    resolved_backend = (
+        str(settings.embedding_backend if backend is None else backend).strip()
+        or str(settings.embedding_backend).strip()
+        or "local"
+    )
+    raw_model = str(settings.embedding_model if model is None else model).strip()
     if resolved_backend == "local":
-        return "local", "hashing-768"
+        if not raw_model or raw_model in EMBEDDING_DEFAULT_MODELS.values():
+            return "local", "hashing-768"
+        return "local", raw_model
     resolved_model = (
         EMBEDDING_DEFAULT_MODELS.get(resolved_backend, "")
         if not raw_model or raw_model == "hashing-768"

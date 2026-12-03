@@ -518,8 +518,37 @@ def test_facet_vocabulary_is_training_only_and_unknown_pairs_fall_back():
 def test_invalid_facet_weight_and_metric_inputs_fail_closed():
     with pytest.raises(ValueError, match=r"\[0, 1\]"):
         evaluator.blend_facet_similarity(np.eye(2), np.eye(2), np.eye(2, dtype=bool), 1.1)
-    with pytest.raises(ValueError, match="integer stars"):
-        evaluator.fit_supervised_metric(np.eye(9), [1, 2, 3, 4, 5, 1, 4.5, 3, 4], np.arange(8), components=4)
+    for bad_stars in (
+        [0.0, 2, 3, 4, 5, 1, 2, 3, 4],
+        [-0.25, 2, 3, 4, 5, 1, 2, 3, 4],
+        [1, 2, 3, 4, 5.25, 1, 2, 3, 4],
+    ):
+        with pytest.raises(ValueError, match="between 0.25 and 5"):
+            evaluator.fit_supervised_metric(np.eye(9), bad_stars, np.arange(8), components=4)
+
+
+def test_fit_supervised_metric_supports_quarter_star_vectors_and_preserves_ranker_parity():
+    rng = np.random.default_rng(20261128)
+    vectors = rng.normal(size=(24, 12)).astype(np.float32)
+    quarter_stars = [0.25 * ((i % 20) + 1) for i in range(24)]
+    fitted = evaluator.fit_supervised_metric(vectors, quarter_stars, np.arange(20), components=4)
+    direction = fitted["direction"]
+    assert direction.shape == (12,)
+    assert np.isclose(np.linalg.norm(direction), 1.0)
+
+    # Verify score_from_similarities matches rank_candidates on fractional + sub-1-star profiles.
+    from afterword_engine.ranking import rank_candidates
+
+    unit_vectors = vectors[:6] / np.linalg.norm(vectors[:6], axis=1, keepdims=True)
+    history = [
+        {"id": idx + 1, "title": f"Read {idx}", "author": f"Author {idx % 2}", "rating": r, "read_at": f"2025-01-0{idx + 1}"}
+        for idx, r in enumerate([0.25, 0.5, 0.75, 2.25, 3.75])
+    ]
+    candidate = {"id": 99, "title": "Target", "author": "Author 0", "source_weight": 1.0}
+    ranked_score = rank_candidates(history, unit_vectors[:5], [candidate], unit_vectors[5:6])[0]["score"]
+    sims = unit_vectors[:5] @ unit_vectors[5]
+    facet_score = evaluator.score_from_similarities(history, candidate, sims)
+    assert facet_score == ranked_score
 
 
 def test_preregistration_grid_is_small_fixed_and_aggregate_safe():
