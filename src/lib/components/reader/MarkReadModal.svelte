@@ -16,7 +16,7 @@
     opener = undefined,
     resolveMarkReadFallback = undefined,
     profileId = undefined,
-    todayIsoDate,
+    onRefreshToday,
     isPending,
     submitMarkRead,
     motionDuration,
@@ -28,7 +28,7 @@
     opener?: Element | null;
     resolveMarkReadFallback?: FocusTarget | readonly FocusTarget[];
     profileId?: string;
-    todayIsoDate: string;
+    onRefreshToday?: () => string;
     isPending: (key: string) => boolean;
     submitMarkRead: (bookId: number) => SubmitFunction;
     motionDuration: (duration: number) => number;
@@ -146,11 +146,12 @@
             <input
               id="mark-read-date"
               type="text"
+              name="read_at"
               inputmode="numeric"
               autocomplete="off"
               placeholder="YYYY, YYYY-MM, or YYYY-MM-DD"
-              name="read_at"
-              data-max-date={todayIsoDate}
+              aria-describedby="mark-read-date-hint"
+              onfocus={() => onRefreshToday?.()}
               bind:value={markReadDate}
               class="input min-h-10 w-auto min-w-[11rem] preset-tonal-surface"
             />
@@ -162,6 +163,9 @@
               >Clear date</button>
             {/if}
           </div>
+          <p id="mark-read-date-hint" class="mt-1 text-xs text-surface-600-400">
+            Enter a year, month, or exact day. Future dates are not allowed.
+          </p>
         </div>
 
         <MarkReadErrorAlert

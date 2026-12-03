@@ -1,10 +1,13 @@
 import type { RequestHandler } from "./$types";
-import { parseCompletionDateInput } from "#lib/reading-history-dates.js";
 import {
   RATING_VALIDATION_MESSAGE,
   parseReadingHistoryId,
   parseStarRating,
 } from "#lib/reading-history-ratings.js";
+import {
+  normalizeIanaTimeZone,
+  parseReadAtUpdatePayload,
+} from "#lib/reading-history-dates.js";
 import { engine, engineStatus } from "#lib/server/engine.js";
 
 type ReadingHistoryRatingResponse = {
@@ -17,10 +20,6 @@ type ReadingHistoryRatingResponse = {
   created_at: string;
   job_id: string | null;
 };
-
-function parseReadAtUpdate(raw: unknown): { ok: true; value: string | null } | { ok: false; message: string } {
-  return parseCompletionDateInput(raw, { allowNull: true });
-}
 
 const updateErrorMessage = (error: unknown) =>
   error instanceof Error ? error.message : "Reading history could not be saved.";
@@ -42,13 +41,18 @@ export const PUT: RequestHandler = async ({ params, request }) => {
   }
 
   const record = body as Record<string, unknown>;
+  const timezone = normalizeIanaTimeZone(record.timezone);
   const hasRating = Object.prototype.hasOwnProperty.call(record, "rating");
   const hasReadAt = Object.prototype.hasOwnProperty.call(record, "read_at");
   if (!hasRating && !hasReadAt) {
     return Response.json({ message: RATING_VALIDATION_MESSAGE }, { status: 400 });
   }
 
-  const payload: { rating?: number | null; read_at?: string | null } = {};
+  const payload: {
+    rating?: number | null;
+    read_at?: string | null;
+    timezone?: string;
+  } = {};
   if (hasRating) {
     const parsedRating = parseStarRating(record.rating);
     if (!parsedRating.ok) {
@@ -57,12 +61,13 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     payload.rating = parsedRating.value;
   }
   if (hasReadAt) {
-    const parsedReadAt = parseReadAtUpdate(record.read_at);
+    const parsedReadAt = parseReadAtUpdatePayload(record.read_at, timezone);
     if (!parsedReadAt.ok) {
       return Response.json({ message: parsedReadAt.message }, { status: 400 });
     }
     payload.read_at = parsedReadAt.value;
   }
+  if (timezone) payload.timezone = timezone;
 
   try {
     const updated = await engine<ReadingHistoryRatingResponse>(

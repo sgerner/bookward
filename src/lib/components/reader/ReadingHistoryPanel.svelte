@@ -129,9 +129,13 @@
     reconcileReadHistoryDateFocus,
   } from "#lib/pending-focus.js";
   import {
-    formatHistoryDate as formatCompletionHistoryDate,
-    parseCompletionDateInput,
-    toDateInputValue as toCompletionDateInputValue,
+    applyReadingHistoryDatePatch,
+    formatHistoryDate,
+    isReadDateSaveDisabled,
+    parseReadAtUpdatePayload,
+    resolveBrowserTimeZone,
+    toReadAtInputValue,
+    type DateOverridePatch,
   } from "#lib/reading-history-dates.js";
   import { applyRatingOverrides } from "#lib/reading-history-ratings.js";
   import { formatReadingSourceLabel } from "#lib/reading-sources.js";
@@ -150,11 +154,13 @@
     visibleCount = $bindable(30),
     statusMessage = $bindable(""),
     immediate = $bindable(false),
-    todayIsoDate,
+    browserTimeZone = "",
+    onRefreshToday,
     profileHeaders,
     announceActionSuccess,
     announceActionError,
     onHistoryItemRated,
+    onHistoryItemDateChanged,
   }: {
     cacheKey: object;
     sessionKey: object;
@@ -164,11 +170,13 @@
     visibleCount?: number;
     statusMessage?: string;
     immediate?: boolean;
-    todayIsoDate: string;
+    browserTimeZone?: string;
+    onRefreshToday?: () => string;
     profileHeaders: Record<string, string>;
     announceActionSuccess: (message: string) => void;
     announceActionError: (message: string) => void;
     onHistoryItemRated?: (id: number, rating: number | null) => void;
+    onHistoryItemDateChanged?: (id: number, patch: DateOverridePatch) => void;
   } = $props();
 
   const initialCache = untrack(() =>
@@ -246,14 +254,6 @@
 
   function readingSourceLabel(source: string) {
     return formatReadingSourceLabel(source);
-  }
-
-  function toDateInputValue(value: string | null): string {
-    return toCompletionDateInputValue(value);
-  }
-
-  function formatHistoryDate(value: string | null) {
-    return formatCompletionHistoryDate(value);
   }
 
   function toggleReadingDetails(id: number) {
@@ -450,26 +450,27 @@
     const rawDraft =
       explicitReadAt !== undefined
         ? explicitReadAt
-        : (readDateDrafts[item.id] ?? toDateInputValue(item.read_at)).trim();
-    const parsedDate = parseCompletionDateInput(rawDraft, {
-      allowNull: true,
-      allowEmpty: true,
-      nowUtcIsoDate: todayIsoDate,
-    });
-    if (!parsedDate.ok) {
-      announceActionError(parsedDate.message);
+        : (readDateDrafts[item.id] ?? toReadAtInputValue(item.read_at)).trim();
+    onRefreshToday?.();
+    const timeZone = resolveBrowserTimeZone() || browserTimeZone;
+    const parsedReadAt =
+      rawDraft === null || rawDraft === ""
+        ? ({ ok: true, value: null } as const)
+        : parseReadAtUpdatePayload(rawDraft, timeZone);
+    if (!parsedReadAt.ok) {
+      announceActionError(parsedReadAt.message);
       return;
     }
-    const nextReadAt = parsedDate.value;
+    const nextReadAt = parsedReadAt.value;
     const doc = typeof document !== "undefined" ? document : null;
     const focusTargetKind = captureReadHistoryDateFocus(doc, item.id);
     const snapshot = { ...item };
     const nextPending = new Set(pendingReadDateIds);
     nextPending.add(item.id);
     pendingReadDateIds = nextPending;
-    readingHistory = readingHistory.map((entry) =>
-      entry.id === item.id ? { ...entry, read_at: nextReadAt } : entry,
-    );
+    readingHistory = applyReadingHistoryDatePatch(readingHistory, item.id, {
+      read_at: nextReadAt,
+    });
     syncCacheSnapshot();
     if (focusTargetKind) {
       ensureReadHistoryItemVisible(item.id);
@@ -485,7 +486,10 @@
       const response = await fetch(`/api/reading-history/${item.id}`, {
         method: "PUT",
         headers: { "content-type": "application/json", ...profileHeaders },
-        body: JSON.stringify({ read_at: nextReadAt }),
+        body: JSON.stringify({
+          read_at: nextReadAt,
+          ...(timeZone ? { timezone: timeZone } : {}),
+        }),
       });
       const payload = (await response.json().catch(() => ({}))) as {
         item?: Partial<ReadingHistoryItem> & { id: number };
@@ -498,18 +502,20 @@
         );
       }
       const committed = payload.item;
-      readingHistory = readingHistory.map((entry) =>
-        entry.id === item.id
-          ? {
-              ...entry,
-              read_at:
-                committed && "read_at" in committed
-                  ? (committed.read_at ?? null)
-                  : nextReadAt,
-              ...(committed?.source ? { source: committed.source } : {}),
-            }
-          : entry,
+      const committedReadAt =
+        committed && "read_at" in committed
+          ? (committed.read_at ?? null)
+          : nextReadAt;
+      const committedSource = committed?.source ?? item.source;
+      readingHistory = applyReadingHistoryDatePatch(
+        readingHistory,
+        item.id,
+        { read_at: committedReadAt, source: committedSource },
       );
+      onHistoryItemDateChanged?.(item.id, {
+        read_at: committedReadAt,
+        source: committedSource,
+      });
       syncCacheSnapshot();
       const nextDrafts = { ...readDateDrafts };
       delete nextDrafts[item.id];
@@ -521,8 +527,10 @@
       );
       invalidateReadingHistoryScores();
     } catch (error) {
-      readingHistory = readingHistory.map((entry) =>
-        entry.id === item.id ? snapshot : entry,
+      readingHistory = applyReadingHistoryDatePatch(
+        readingHistory,
+        item.id,
+        { read_at: snapshot.read_at, source: snapshot.source },
       );
       syncCacheSnapshot();
       announceActionError(
@@ -702,7 +710,8 @@
                 inputmode="numeric"
                 autocomplete="off"
                 placeholder="YYYY, YYYY-MM, or YYYY-MM-DD"
-                value={readDateDrafts[item.id] ?? toDateInputValue(item.read_at)}
+                aria-describedby={`read-date-hint-${item.id}`}
+                value={readDateDrafts[item.id] ?? toReadAtInputValue(item.read_at)}
                 readonly={pendingReadDateIds.has(item.id)}
                 aria-disabled={pendingReadDateIds.has(item.id)}
                 aria-busy={pendingReadDateIds.has(item.id)}
@@ -717,7 +726,11 @@
                 class="btn btn-xs btn-reflow min-h-9 preset-tonal-secondary"
                 aria-label={`Save completion date for ${item.title}`}
                 data-save-read-date={item.id}
-                aria-disabled={pendingReadDateIds.has(item.id)}
+                disabled={isReadDateSaveDisabled({
+                  savedReadAt: item.read_at,
+                  draftValue: readDateDrafts[item.id],
+                  pending: pendingReadDateIds.has(item.id),
+                })}
                 onclick={() => void saveReadHistoryDate(item)}
               >Save date</button>
               {#if item.read_at}
@@ -731,6 +744,9 @@
                 >Clear date</button>
               {/if}
             </div>
+            <p id={`read-date-hint-${item.id}`} class="mt-1 text-[11px] leading-4 text-surface-600-400">
+              Enter a year, month, or exact day.
+            </p>
             {#if item.source === "goodreads_rss"}
               <p class="text-[11px] leading-4 text-surface-600-400">
                 Synced from Goodreads RSS — future feed syncs may overwrite changes if Goodreads differs.
