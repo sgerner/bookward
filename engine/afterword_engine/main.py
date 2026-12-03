@@ -135,6 +135,12 @@ from .digest import (
     validate_digest_config,
 )
 from .decision_evidence import retract_recommendation_outcome_evidence
+from .event_reversals import (
+    active_rejected_candidate_sql,
+    event_not_undo_compensation_sql,
+    event_not_undone_feedback_sql,
+    feedback_active_sql,
+)
 from .learning import (
     EVENT_TYPES,
     HISTORICAL_READ_SOURCES,
@@ -192,12 +198,14 @@ from .llm_reranker import (
 rerank_with_llm_sync = _default_rerank_with_llm_sync
 from .identity import (
     ReadIdentityIndex,
+    WorkIdentityIndex,
     book_identity,
     book_identity_match_index,
     book_openlibrary_work_id,
     book_row_exact_and_prefix_match_keys,
     derive_series_label,
 )
+from .quality import active_decision_identity_index
 from .isbn import isbn_parts
 from .subjects import normalize_subjects
 from . import profiles as identity_store
@@ -3059,12 +3067,15 @@ def _prepare_tracked_recommendations(
     connection=None,
     recommended_limit: int | None = None,
     identity_context=None,
+    decision_index: WorkIdentityIndex | None = None,
     include_imported: bool = False,
     private: dict | None = None,
     projected_reads=None,
     pool_summary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     ranking_at = datetime.now(UTC)
+    if decision_index is None and status not in {"decisions", "rejected", "maybe_later"}:
+        decision_index = active_decision_identity_index(connection)
     is_filtered = bool((search and search.strip()) or (genre and genre.strip()))
     base_pool = personalized_pool = None
     ranked = None
@@ -3113,6 +3124,7 @@ def _prepare_tracked_recommendations(
                 limit=None,
                 offset=0,
                 identity_context=identity_context,
+                decision_index=decision_index,
                 include_imported=include_imported,
                 format_urls=False,
             )
@@ -3203,6 +3215,7 @@ def _prepare_tracked_recommendations(
                     statuses=("recommended",),
                     limit=None,
                     identity_context=identity_context,
+                    decision_index=decision_index,
                 )
                 pool_summary["recommended_total"] = len(fallback_recommended)
                 pool_summary["recommendation_genres"] = _distinct_genres(fallback_recommended)
@@ -3215,6 +3228,7 @@ def _prepare_tracked_recommendations(
                 genre=genre,
                 recommended_limit=recommended_limit,
                 identity_context=identity_context,
+                decision_index=decision_index,
                 include_imported=include_imported,
             )
             learning_metadata = {
@@ -3241,6 +3255,7 @@ def _prepare_tracked_recommendations(
             genre=genre,
             recommended_limit=recommended_limit,
             identity_context=identity_context,
+            decision_index=decision_index,
             include_imported=include_imported,
         )
 
@@ -3254,6 +3269,7 @@ def _prepare_tracked_recommendations(
         "pool_summary": pool_summary,
         "recommended_limit": recommended_limit,
         "identity_context": identity_context,
+        "decision_index": decision_index,
         "include_imported": include_imported,
         "ranking_at": ranking_at,
         "can_personalize": can_personalize,
@@ -3410,6 +3426,7 @@ def _complete_tracked_recommendations(
                     statuses=("recommended",),
                     limit=None,
                     identity_context=prepared["identity_context"],
+                    decision_index=prepared.get("decision_index"),
                 )
                 pool_summary["recommended_total"] = len(fallback_recommended)
                 pool_summary["recommendation_genres"] = _distinct_genres(fallback_recommended)
@@ -3422,6 +3439,7 @@ def _complete_tracked_recommendations(
                 genre=genre,
                 recommended_limit=recommended_limit,
                 identity_context=prepared["identity_context"],
+                decision_index=prepared.get("decision_index"),
                 include_imported=prepared["include_imported"],
             )
             learning_metadata = {
@@ -3602,10 +3620,7 @@ def _decision_archive_query(
     """Build the ordered active-decision query shared by the archive readers."""
     archive_terms = []
     if "rejected" in statuses:
-        archive_terms.append(
-            "(c.status='rejected' AND EXISTS(SELECT 1 FROM feedback f "
-            "WHERE f.candidate_id=c.id AND f.action='reject' AND f.undone_at IS NULL))"
-        )
+        archive_terms.append(active_rejected_candidate_sql("c", "f"))
     if "maybe_later" in statuses:
         archive_terms.append("c.status='maybe_later'")
     clauses = ["(" + " OR ".join(archive_terms) + ")"]
@@ -3618,12 +3633,12 @@ def _decision_archive_query(
         params.extend(candidate_ids)
 
     decision_select = (
-        ",COALESCE((SELECT f.created_at FROM feedback f "
-        "WHERE f.candidate_id=c.id AND f.undone_at IS NULL "
+        f",COALESCE((SELECT f.created_at FROM feedback f "
+        f"WHERE f.candidate_id=c.id AND {feedback_active_sql('f')} "
         "AND f.action=CASE c.status WHEN 'rejected' THEN 'reject' ELSE 'maybe_later' END "
         "ORDER BY f.id DESC LIMIT 1),c.updated_at,c.created_at) active_decision_at"
-        ",COALESCE((SELECT f.id FROM feedback f "
-        "WHERE f.candidate_id=c.id AND f.undone_at IS NULL "
+        f",COALESCE((SELECT f.id FROM feedback f "
+        f"WHERE f.candidate_id=c.id AND {feedback_active_sql('f')} "
         "AND f.action=CASE c.status WHEN 'rejected' THEN 'reject' ELSE 'maybe_later' END "
         "ORDER BY f.id DESC LIMIT 1),0) active_decision_id"
     )
@@ -3640,12 +3655,23 @@ def _decision_archive_query(
     return query, params
 
 
-def _overview_decision_archive(connection, *, limit: int, identity_context):
+def _overview_decision_archive(
+    connection,
+    *,
+    limit: int,
+    identity_context,
+    accepted_decision_keys: (
+        dict[int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]] | None
+    ) = None,
+):
     """Read the archive summary and page from one SQLite snapshot."""
     connection.execute("SAVEPOINT overview_decision_archive")
     try:
         return _overview_decision_archive_in_snapshot(
-            connection, limit=limit, identity_context=identity_context
+            connection,
+            limit=limit,
+            identity_context=identity_context,
+            accepted_decision_keys=accepted_decision_keys,
         )
     except Exception:
         connection.execute("ROLLBACK TO overview_decision_archive")
@@ -3655,10 +3681,16 @@ def _overview_decision_archive(connection, *, limit: int, identity_context):
 
 
 def _overview_decision_archive_in_snapshot(
-    connection, *, limit: int, identity_context
+    connection,
+    *,
+    limit: int,
+    identity_context,
+    accepted_decision_keys: (
+        dict[int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]] | None
+    ) = None,
 ):
     """Summarize the full archive while materializing full rows only for its page."""
-    read_identity_index, shortlisted_keys = identity_context
+    read_identity_index, shortlisted_index = identity_context
     quality_identity = _candidate_quality_identity_projection(connection)
     scan_fields = (
         "c.id,c.title,c.author,c.source_url,c.isbn10,c.isbn13,c.genres,"
@@ -3677,9 +3709,14 @@ def _overview_decision_archive_in_snapshot(
     while batch := cursor.fetchmany(256):
         for item in batch:
             exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(item)
+            if (
+                accepted_decision_keys is not None
+                and str(item["quality_status"] or "").strip().casefold() == "accepted"
+            ):
+                accepted_decision_keys[int(item["id"])] = (exact_keys, prefix_keys)
             if read_identity_index.matches(
                 item, candidate_keys=(exact_keys, prefix_keys)
-            ) or (exact_keys | prefix_keys) & shortlisted_keys:
+            ) or shortlisted_index.matches_keys(exact_keys, prefix_keys):
                 continue
 
             visible_count += 1
@@ -3755,19 +3792,11 @@ def overview_payload(
             """
         ).fetchone()["count"]
         counts["decision_candidates"] = connection.execute(
-            """
+            f"""
             SELECT COUNT(*) count
             FROM candidates c
             WHERE c.status IN ('saved', 'imported', 'maybe_later')
-               OR (
-                   c.status = 'rejected'
-                   AND EXISTS (
-                       SELECT 1 FROM feedback f
-                       WHERE f.candidate_id = c.id
-                         AND f.action = 'reject'
-                         AND f.undone_at IS NULL
-                   )
-               )
+               OR {active_rejected_candidate_sql('c', 'f')}
             """
         ).fetchone()["count"]
         prep_row = connection.execute(
@@ -3799,12 +3828,25 @@ def overview_payload(
         }
         read_index, projected_reads = _load_recommendation_read_context(connection)
         identity_context = _recommendation_identity_context(connection, read_index=read_index)
+        accepted_decision_keys: dict[
+            int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
+        ] = {}
+        decisions, decisions_has_more, decision_genres = _overview_decision_archive(
+            connection,
+            limit=decision_limit,
+            identity_context=identity_context,
+            accepted_decision_keys=accepted_decision_keys,
+        )
+        decision_index = active_decision_identity_index(
+            connection, precomputed_keys=accepted_decision_keys
+        )
         private = private_settings(connection)
         prepared = _prepare_tracked_recommendations(
             connection=connection,
             limit=recommendation_limit or 100,
             recommended_limit=recommendation_limit,
             identity_context=identity_context,
+            decision_index=decision_index,
             include_imported=True,
             private=private,
             projected_reads=projected_reads,
@@ -3816,9 +3858,6 @@ def overview_payload(
             recommendations, run_id = _complete_tracked_recommendations(
                 prepared, connection=connection
             )
-        decisions, decisions_has_more, decision_genres = _overview_decision_archive(
-            connection, limit=decision_limit, identity_context=identity_context
-        )
         sources_list = [
             _serialize_source(item)
             for item in connection.execute(
@@ -4392,8 +4431,8 @@ def _recommendation_identity_context(connection=None, *, read_index=None):
         "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
         "WHERE c.status IN ('saved','imported')"
     )
-    shortlisted_keys = book_identity_match_index(shortlist_rows)
-    return read_index, shortlisted_keys
+    shortlisted_index = book_identity_match_index(shortlist_rows)
+    return read_index, shortlisted_index
 
 
 def _recommendation_rows(
@@ -4405,6 +4444,7 @@ def _recommendation_rows(
     search: str | None = None,
     genre: str | None = None,
     identity_context=None,
+    decision_index: WorkIdentityIndex | None = None,
     include_imported: bool = False,
 ):
     decision_statuses = {"rejected", "maybe_later"}
@@ -4475,10 +4515,12 @@ def _recommendation_rows(
     )
     if identity_context is None:
         identity_context = _recommendation_identity_context(connection)
-    read_identity_index, shortlisted_keys = identity_context
+    read_identity_index, shortlisted_index = identity_context
+    if not is_decision_archive and decision_index is None:
+        decision_index = active_decision_identity_index(connection)
     has_filters = bool((search and search.strip()) or (genre and genre.strip()))
     visible = []
-    seen_recommendation_keys = set()
+    seen_recommendations = WorkIdentityIndex()
     for item in result:
         item.pop("active_decision_at", None)
         item.pop("active_decision_id", None)
@@ -4496,15 +4538,23 @@ def _recommendation_rows(
                 continue
             item = apply_eligible_source_attribution(item, eligible_source)
         exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(item)
-        if read_identity_index.matches(item, candidate_keys=(exact_keys, prefix_keys)):
+        if (
+            read_identity_index.matches(
+                item, candidate_keys=(exact_keys, prefix_keys)
+            )
+            or shortlisted_index.matches_keys(exact_keys, prefix_keys)
+        ):
             continue
-        keys = exact_keys | prefix_keys
-        if keys & shortlisted_keys:
+        if not is_decision_archive and decision_index.matches_keys(
+            exact_keys, prefix_keys
+        ):
             continue
-        if item["status"] == "recommended" and keys & seen_recommendation_keys:
+        if item["status"] == "recommended" and seen_recommendations.matches_keys(
+            exact_keys, prefix_keys
+        ):
             continue
         if item["status"] == "recommended":
-            seen_recommendation_keys.update(keys)
+            seen_recommendations.add_keys(exact_keys, prefix_keys)
         visible.append(item)
     if has_filters:
         visible = [
@@ -4544,6 +4594,7 @@ def recommendation_list(
     genre: str | None = None,
     recommended_limit: int | None = None,
     identity_context=None,
+    decision_index: WorkIdentityIndex | None = None,
     include_imported: bool = False,
     format_urls: bool = True,
 ):
@@ -4551,6 +4602,8 @@ def recommendation_list(
     if identity_context is None:
         identity_context = _recommendation_identity_context(connection)
     if recommended_limit is not None and status is None and offset == 0:
+        if decision_index is None:
+            decision_index = active_decision_identity_index(connection)
         result = _recommendation_rows(
             connection,
             statuses=("recommended",),
@@ -4558,6 +4611,7 @@ def recommendation_list(
             search=search,
             genre=genre,
             identity_context=identity_context,
+            decision_index=decision_index,
         )
         result.extend(
             _recommendation_rows(
@@ -4567,6 +4621,7 @@ def recommendation_list(
                 search=search,
                 genre=genre,
                 identity_context=identity_context,
+                decision_index=decision_index,
                 include_imported=effective_include_imported,
             )
         )
@@ -4586,6 +4641,7 @@ def recommendation_list(
             search=search,
             genre=genre,
             identity_context=identity_context,
+            decision_index=decision_index,
             include_imported=effective_include_imported,
         )
     provenance_series_map = _load_candidate_provenance_series_tags(
@@ -4991,12 +5047,13 @@ def _undo_feedback_in_connection(con, candidate_id: int, decision_id: int):
         or decision["previous_status"] == "read"
     ):
         raise HTTPException(404, "Undo is no longer available")
-    if decision["undone_at"]:
+    if str(decision["undone_at"] or "").strip():
         raise HTTPException(409, "This decision has already been undone")
     if decision["action"] not in {"save", "reject", "maybe_later", "restore"}:
         raise HTTPException(404, "Undo is no longer available")
     latest = con.execute(
-        "SELECT id FROM feedback WHERE candidate_id=? "
+        f"SELECT id FROM feedback WHERE candidate_id=? "
+        f"AND {feedback_active_sql('feedback')} "
         "ORDER BY id DESC LIMIT 1",
         (candidate_id,),
     ).fetchone()
@@ -5074,16 +5131,8 @@ def _undo_feedback_in_connection(con, candidate_id: int, decision_id: int):
             "FROM recommendation_events e "
             "WHERE e.candidate_id=? "
             "AND e.event_type IN ('save','reject','maybe_later','restore') "
-            "AND e.event_key NOT GLOB 'undo-feedback:*' "
-            "AND NOT EXISTS ("
-            "    SELECT 1 FROM feedback f "
-            "    WHERE f.id = CASE "
-            "        WHEN e.event_key GLOB 'feedback:*' "
-            "        THEN CAST(substr(e.event_key, 10) AS INTEGER) "
-            "    END "
-            "    AND e.event_key = 'feedback:' || f.id "
-            "    AND NULLIF(f.undone_at, '') IS NOT NULL"
-            ") "
+            f"AND {event_not_undo_compensation_sql('e')} "
+            f"AND {event_not_undone_feedback_sql('e', 'f')} "
             "ORDER BY datetime(e.occurred_at) DESC, e.id DESC LIMIT 1",
             (candidate_id,),
         ).fetchone()
@@ -5136,11 +5185,11 @@ def _undo_feedback_in_connection(con, candidate_id: int, decision_id: int):
                 undo_run_id = undone_run_id or prior_run_id
     elif compensation == "librarr_import" and undo_run_id is None:
         prior_import = con.execute(
-            "SELECT run_id FROM recommendation_events "
-            "WHERE candidate_id=? AND event_type='librarr_import' "
-            "AND event_key NOT GLOB 'undo-feedback:*' "
-            "AND run_id IS NOT NULL "
-            "ORDER BY datetime(occurred_at) DESC, id DESC LIMIT 1",
+            "SELECT e.run_id FROM recommendation_events e "
+            "WHERE e.candidate_id=? AND e.event_type='librarr_import' "
+            f"AND {event_not_undo_compensation_sql('e')} "
+            "AND e.run_id IS NOT NULL "
+            "ORDER BY datetime(e.occurred_at) DESC, e.id DESC LIMIT 1",
             (candidate_id,),
         ).fetchone()
         if prior_import and prior_import["run_id"]:
@@ -5349,10 +5398,23 @@ def bulk_feedback(payload: BulkFeedbackIn):
 
 @app.post("/api/recommendations/bulk-undo")
 def bulk_undo_feedback(payload: BulkUndoFeedbackIn):
-    items = list(dict.fromkeys((item.id, item.decision_id) for item in payload.decisions))
+    deduped = list(dict.fromkeys((item.id, item.decision_id) for item in payload.decisions))
+    by_candidate: dict[int, list[int]] = {}
+    for candidate_id, decision_id in deduped:
+        by_candidate.setdefault(candidate_id, []).append(decision_id)
+    for candidate_decisions in by_candidate.values():
+        candidate_decisions.sort(reverse=True)
+    ordered_items: list[tuple[int, int]] = []
+    seen_candidates: set[int] = set()
+    for candidate_id, _decision_id in deduped:
+        if candidate_id in seen_candidates:
+            continue
+        seen_candidates.add(candidate_id)
+        for sorted_decision_id in by_candidate[candidate_id]:
+            ordered_items.append((candidate_id, sorted_decision_id))
     restored = []
     with transaction() as con:
-        for candidate_id, decision_id in items:
+        for candidate_id, decision_id in ordered_items:
             restored.append(_undo_feedback_in_connection(con, candidate_id, decision_id))
     return {"undone": len(restored), "items": restored}
 
@@ -6801,21 +6863,26 @@ def digest_review(period: str = Query(min_length=8, max_length=8)):
                 for item in raw_delivery_rows
                 if int(item["id"]) in eligible_delivery_sources
             }
-            read_identity_index, shortlisted_keys = _recommendation_identity_context(
-                connection
+            read_identity_index, shortlisted_index = (
+                _recommendation_identity_context(connection)
             )
-            seen_keys = set()
+            decision_index = active_decision_identity_index(connection)
+            seen_candidates = WorkIdentityIndex()
             for candidate_id in ids:
                 candidate = candidate_rows.get(candidate_id)
                 if not candidate:
                     continue
                 exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(candidate)
-                if read_identity_index.matches(candidate, candidate_keys=(exact_keys, prefix_keys)):
+                if (
+                    read_identity_index.matches(
+                        candidate, candidate_keys=(exact_keys, prefix_keys)
+                    )
+                    or shortlisted_index.matches_keys(exact_keys, prefix_keys)
+                    or decision_index.matches_keys(exact_keys, prefix_keys)
+                    or seen_candidates.matches_keys(exact_keys, prefix_keys)
+                ):
                     continue
-                keys = exact_keys | prefix_keys
-                if keys & shortlisted_keys or keys & seen_keys:
-                    continue
-                seen_keys.update(keys)
+                seen_candidates.add_keys(exact_keys, prefix_keys)
                 items.append(_format_recommendation_item(candidate))
     return {"period": period, "ids": ids, "found": True, "items": items}
 

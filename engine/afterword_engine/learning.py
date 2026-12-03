@@ -24,6 +24,10 @@ from .database import (
     IMPRESSION_PRESENTED_US_SQL,
     transaction,
 )
+from .event_reversals import (
+    event_not_undo_compensation_sql,
+    event_not_undone_feedback_sql,
+)
 from .decision_evidence import (
     POLICY,
     POLICY_VERSION,
@@ -370,12 +374,18 @@ def record_event_in_connection(
     read_changed = False
     effective_run_id = run_id
     active_import = None
-    if not existing and event_type == "librarr_import":
+    if (
+        not existing
+        and event_type == "librarr_import"
+        and not event_key.startswith("undo-feedback:")
+    ):
         latest_lifecycle = con.execute(
-            "SELECT id,event_key,run_id,event_type FROM recommendation_events "
-            "WHERE candidate_id=? AND event_type IN "
+            "SELECT e.id,e.event_key,e.run_id,e.event_type FROM recommendation_events e "
+            "WHERE e.candidate_id=? AND e.event_type IN "
             "('save','reject','maybe_later','restore','read','librarr_import') "
-            "ORDER BY datetime(occurred_at) DESC, id DESC LIMIT 1",
+            f"AND {event_not_undo_compensation_sql('e')} "
+            f"AND {event_not_undone_feedback_sql('e', 'f')} "
+            "ORDER BY datetime(e.occurred_at) DESC, e.id DESC LIMIT 1",
             (candidate_id,),
         ).fetchone()
         if latest_lifecycle and latest_lifecycle["event_type"] == "librarr_import":
@@ -537,6 +547,7 @@ def record_event_in_connection(
         )
     if (
         archived_revision is not None
+        and effective_run_id is not None
         and impression is not None
         and label is not None
         and (read_changed or outcome_status in {"created", "updated"})

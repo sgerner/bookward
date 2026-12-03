@@ -12,6 +12,35 @@ export function isTerminalUndoErrorStatus(status: number | undefined): boolean {
 	return status === 404 || status === 409;
 }
 
+export function parseUndoFormIds(formData: FormData): number[] {
+	const ids = new Set<number>();
+	for (const value of formData.getAll('id')) {
+		const id = Number(value);
+		if (Number.isInteger(id) && id > 0) {
+			ids.add(id);
+		}
+	}
+	const rawDecisions = formData.get('decisions');
+	if (typeof rawDecisions === 'string' && rawDecisions.trim()) {
+		try {
+			const parsed: unknown = JSON.parse(rawDecisions);
+			if (Array.isArray(parsed)) {
+				for (const entry of parsed) {
+					if (entry && typeof entry === 'object' && 'id' in entry) {
+						const id = Number((entry as { id: unknown }).id);
+						if (Number.isInteger(id) && id > 0) {
+							ids.add(id);
+						}
+					}
+				}
+			}
+		} catch {
+			// Fall back to explicit id fields when JSON is malformed.
+		}
+	}
+	return [...ids];
+}
+
 const FULL_RELOAD_PENDING_KEYS = new Set([
 	'sync',
 	'csv-import',
@@ -209,15 +238,7 @@ export function createUndoDecisionSubmit<
 			cancel?.();
 			return;
 		}
-		const ids = [
-			...new Set(
-				formData
-					.getAll('id')
-					.map((value) => Number(value))
-					.filter((id) => Number.isInteger(id))
-			)
-		];
-
+		const ids = parseUndoFormIds(formData);
 		const state = options.onBeforeOptimistic?.({
 			formData,
 			submitter: resolvedSubmitter,
