@@ -191,9 +191,6 @@ export async function runReadingHistoryScoreIdBatches(params: {
     }
     buffered = nextBuffer;
     cursor += batchIds.length;
-    if (params.isCurrent && !params.isCurrent()) {
-      return { status: "stale" };
-    }
     params.onBatch?.({
       requestedIds: batchIds,
       scores: response.scores,
@@ -209,22 +206,6 @@ export async function runReadingHistoryScoreIdBatches(params: {
     status: "ready",
     buffered,
   };
-}
-
-export function shouldResetReadingHistoryAfterAction(
-  key: string,
-  reloadedWorkspace = true,
-): boolean {
-  return (
-    key.startsWith("read-") ||
-    key.startsWith("shortlist-read-") ||
-    (key === "goodreads-rss" && reloadedWorkspace) ||
-    key === "csv-import" ||
-    key === "goodreads-csv" ||
-    key === "restore-backup" ||
-    key === "embeddings" ||
-    key === "rebuild-embeddings"
-  );
 }
 
 const VALID_VIEWS = new Set<View>([
@@ -571,8 +552,22 @@ export function reconcileBookMutation<T extends { id: number; status: string }>(
   );
 
   const inServerSlice =
-    serverBooks.some((book) => book.id === id) ||
-    serverDecisions.some((book) => book.id === id);
+    nextStatus === "recommended"
+      ? serverBooks.some(
+          (book) => book.id === id && book.status === "recommended",
+        )
+      : nextStatus === "rejected" || nextStatus === "maybe_later"
+        ? serverDecisions.some(
+            (book) => book.id === id && book.status === nextStatus,
+          )
+        : nextStatus === "saved" || nextStatus === "imported"
+          ? serverBooks.some(
+              (book) =>
+                book.id === id &&
+                (book.status === "saved" || book.status === "imported"),
+            )
+          : serverBooks.some((book) => book.id === id) ||
+            serverDecisions.some((book) => book.id === id);
   if (inServerSlice || !snapshot) {
     return reconciled;
   }
@@ -769,7 +764,6 @@ export async function runPagedRecommendationsRequest<T>(params: {
     }
   }
 }
-
 export function applyReadingHistoryScores<
   T extends {
     id: number;
@@ -969,18 +963,6 @@ export function createReadingHistoryScoreController<
 
   function reset(): void {
     nextGeneration();
-  }
-
-  function cancelInFlight(): boolean {
-    if (!activeTask && state !== "loading") {
-      return false;
-    }
-    generation += 1;
-    activeTask = null;
-    state = "idle";
-    error = "";
-    emit();
-    return true;
   }
 
   function getGeneration(): number {
@@ -1207,7 +1189,6 @@ export function createReadingHistoryScoreController<
     getState,
     nextGeneration,
     reset,
-    cancelInFlight,
     onHistoryLoaded,
     sync,
     invalidate,
@@ -1436,7 +1417,7 @@ export function applyBookStatusDeltas<
     const updatedBook: T =
       known.status === nextStatus ? known : { ...known, status: nextStatus };
 
-    if (nextStatus === "read") {
+    if (nextStatus === "read" || nextStatus === "new") {
       nextDetachedBooks.delete(id);
       continue;
     }

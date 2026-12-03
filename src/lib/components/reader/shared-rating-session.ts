@@ -16,12 +16,6 @@ export type CachedReadingHistoryEntry = {
 
 const readingHistoryCache = new WeakMap<object, CachedReadingHistoryEntry>();
 
-export function getReadingHistoryCacheEntry(
-  cacheKey: object,
-): CachedReadingHistoryEntry | undefined {
-  return readingHistoryCache.get(cacheKey);
-}
-
 export function getOrCreateReadingHistoryCacheEntry(
   cacheKey: object,
 ): CachedReadingHistoryEntry {

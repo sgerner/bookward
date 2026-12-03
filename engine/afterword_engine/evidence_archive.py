@@ -376,6 +376,29 @@ def query_embedding_cache_rows(
     return found
 
 
+def _copy_vector_provenance(
+    descriptor: dict[str, Any], artifact: Mapping[str, Any]
+) -> None:
+    source_hash_status = artifact.get("source_hash_status")
+    if source_hash_status in {"cache_mismatch", "cache_row_missing"}:
+        descriptor["source_hash_status"] = source_hash_status
+        if source_hash_status == "cache_mismatch":
+            stored_hash = artifact.get("stored_cache_content_hash")
+            descriptor["stored_cache_content_hash"] = (
+                stored_hash if isinstance(stored_hash, str) else ""
+            )
+
+    dimension_status = artifact.get("dimension_status")
+    if dimension_status in {"cache_mismatch", "cache_row_missing"}:
+        descriptor["dimension_status"] = dimension_status
+        if dimension_status == "cache_mismatch":
+            try:
+                stored_dimensions = int(artifact.get("stored_cache_dimensions") or 0)
+            except (TypeError, ValueError, OverflowError):
+                stored_dimensions = 0
+            descriptor["stored_cache_dimensions"] = stored_dimensions
+
+
 def build_vector_artifacts(
     connection,
     *,
@@ -493,15 +516,13 @@ def strip_vector_manifest(
         "artifact_hash",
         "vector_sha256",
     )
-    items = [
-        TrackedDict(
-            ((key, item[key]) for key in manifest_keys if key in item),
-            state=state,
+    items = []
+    for item in artifacts:
+        descriptor = {key: item[key] for key in manifest_keys if key in item}
+        _copy_vector_provenance(descriptor, item)
+        items.append(
+            TrackedDict(descriptor, state=state) if state is not None else descriptor
         )
-        if state is not None
-        else {key: item[key] for key in manifest_keys if key in item}
-        for item in artifacts
-    ]
     return TrackedList(items, state=state) if state is not None else items
 
 
@@ -586,6 +607,7 @@ def validate_vector_artifacts(
             "artifact_hash": artifact_hash,
             "vector_sha256": vector_sha256,
         }
+        _copy_vector_provenance(descriptor, artifact)
         unique_vector_bytes.setdefault(artifact_hash, len(raw))
         vector_records.append((descriptor, raw, artifact_hash))
         manifest.append(descriptor)
@@ -760,7 +782,23 @@ def load_verified_vectors(
             or expected_vector_sha256 != descriptor.get("vector_sha256")
         ):
             raise ValueError(f"{label_cap} vector checksum does not match")
-        vectors.append({**descriptor, "vector_bytes": raw})
+        loaded_hash_status = str(descriptor.get("source_hash_status") or "cache_match")
+        loaded_dim_status = str(
+            descriptor.get("dimension_status")
+            or (
+                "cache_row_missing"
+                if loaded_hash_status == "cache_row_missing"
+                else "cache_match"
+            )
+        )
+        vectors.append(
+            {
+                "source_hash_status": loaded_hash_status,
+                "dimension_status": loaded_dim_status,
+                **descriptor,
+                "vector_bytes": raw,
+            }
+        )
     if len(vectors) != int(expected_count):
         raise ValueError(f"{label_cap} vector count does not match")
     return vectors

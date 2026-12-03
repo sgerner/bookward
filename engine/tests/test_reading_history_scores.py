@@ -77,7 +77,7 @@ def test_100_read_profile_scores_in_single_pass_with_single_rated_read_scan_and_
             self._inner = inner
 
         def execute(self, sql: str, parameters=()):
-            if "FROM reads WHERE rating BETWEEN 1 AND 5" in sql:
+            if "FROM reads WHERE rating > 0 AND rating <= 5" in sql:
                 rated_read_queries.append(sql)
             return self._inner.execute(sql, parameters)
 
@@ -109,7 +109,7 @@ def test_100_read_profile_scores_in_single_pass_with_single_rated_read_scan_and_
         rated_reads = [
             dict(row)
             for row in con.execute(
-                "SELECT * FROM reads WHERE rating BETWEEN 1 AND 5 ORDER BY id"
+                "SELECT * FROM reads WHERE rating > 0 AND rating <= 5 ORDER BY id"
             ).fetchall()
         ]
     embedder = get_embedder("local", "local-hash-v1", "", "")
@@ -520,7 +520,8 @@ def test_reading_history_attributes_rank_score_only_to_bounded_impressions_with_
             (coauthor_cand_id,),
         )
 
-        # 5. Verified work ID projected from read_metadata matches served candidate edition.
+        # 5. Verified work ID projected from read_metadata matches served candidate edition,
+        #    while quarantined candidate sharing that work_id with a higher score is ignored.
         work_read_id = int(
             con.execute(
                 "INSERT INTO reads(title,author,isbn,rating,read_at,source) "
@@ -567,8 +568,39 @@ def test_reading_history_attributes_rank_score_only_to_bounded_impressions_with_
             "VALUES('run-2',?,1,91.3,1.0,'2026-02-02T10:00:00Z')",
             (work_cand_id,),
         )
+        quarantined_work_cand_id = int(
+            con.execute(
+                "INSERT INTO candidates(source_id,title,author,status,score,normalized_key) "
+                "VALUES(?,?,?,?,?,?)",
+                (
+                    source_id,
+                    "Unrelated Quarantined Clone",
+                    "Wrong Author",
+                    "recommended",
+                    99.9,
+                    normalize_key("Unrelated Quarantined Clone", "Wrong Author"),
+                ),
+            ).lastrowid
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO candidate_quality(candidate_id,quality_status,quality_score,work_id,provider,provider_id) "
+            "VALUES(?,?,?,?,?,?)",
+            (
+                quarantined_work_cand_id,
+                "quarantine",
+                0.15,
+                "/works/OL14872900W",
+                "openlibrary",
+                "/works/OL14872900W",
+            ),
+        )
+        con.execute(
+            "INSERT INTO recommendation_impressions(run_id,candidate_id,rank,score,propensity,presented_at) "
+            "VALUES('run-2',?,2,99.9,1.0,'2026-02-05T10:00:00Z')",
+            (quarantined_work_cand_id,),
+        )
 
-    impression_queries: list[str] = []
+    impression_queries: list[tuple[str, tuple[object, ...]]] = []
     real_connect = main.connect
 
     class ImpressionAuditConnection:
@@ -577,7 +609,7 @@ def test_reading_history_attributes_rank_score_only_to_bounded_impressions_with_
 
         def execute(self, sql: str, parameters=()):
             if "FROM recommendation_impressions" in sql and "EXISTS" not in sql:
-                impression_queries.append(sql)
+                impression_queries.append((sql, tuple(parameters)))
             return self._inner.execute(sql, parameters)
 
         def __enter__(self):
@@ -614,7 +646,28 @@ def test_reading_history_attributes_rank_score_only_to_bounded_impressions_with_
         assert v1_response.json() == payload
 
     assert len(impression_queries) == 6
-    assert all("WHERE candidate_id=?" in sql and "LIMIT 1" in sql for sql in impression_queries)
+    assert all(
+        "WHERE candidate_id=?1" in sql and "LIMIT 1" in sql
+        for sql, _params in impression_queries
+    )
+    with real_connect() as con:
+        sample_sql, sample_params = impression_queries[0]
+        plan_lines = [
+            " ".join(str(part) for part in item)
+            for item in con.execute(
+                f"EXPLAIN QUERY PLAN {sample_sql}", sample_params
+            ).fetchall()
+        ]
+    impression_plan_steps = [
+        line for line in plan_lines if "recommendation_impressions" in line
+    ]
+    assert len(impression_plan_steps) == 2
+    assert all(
+        "SEARCH recommendation_impressions USING INDEX idx_recommendation_impressions_effective_time"
+        in line
+        for line in impression_plan_steps
+    )
+    assert not any("TEMP B-TREE" in line for line in plan_lines)
 
     expected_keys = {
         "id",
@@ -638,6 +691,176 @@ def test_reading_history_attributes_rank_score_only_to_bounded_impressions_with_
         "The Fifth Season": pytest.approx(74.2),
         "Good Omens: A Novel": pytest.approx(88.6),
         "The Shadow of the Torturer": pytest.approx(91.3),
+    }
+
+
+def test_reading_history_completion_cutoffs_visibility_semantics_and_later_impressions(
+    database,
+):
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM sources")
+        source_id = int(
+            con.execute(
+                "INSERT INTO sources(name,kind,url,weight,enabled) "
+                "VALUES('Cutoff Feed','rss','https://example.com/cutoff.xml',1.0,1)"
+            ).lastrowid
+        )
+        for idx in range(1, 13):
+            con.execute(
+                "INSERT INTO recommendation_runs(id,policy,policy_version,candidate_count,created_at) "
+                "VALUES(?,'discover','v1',1,'2026-01-15T10:00:00Z')",
+                (f"cutoff-run-{idx:02d}",),
+            )
+
+        def add_candidate(title: str, author: str, score: float = 80.0) -> int:
+            cid = int(
+                con.execute(
+                    "INSERT INTO candidates(source_id,title,author,status,score,normalized_key) "
+                    "VALUES(?,?,?,'recommended',?,?)",
+                    (source_id, title, author, score, normalize_key(title, author)),
+                ).lastrowid
+            )
+            con.execute(
+                "INSERT OR REPLACE INTO candidate_quality(candidate_id,quality_status,quality_score) "
+                "VALUES(?,'accepted',0.95)",
+                (cid,),
+            )
+            return cid
+
+        # 1. Dated historical read (2026-02-01) followed ONLY by same-day and later impressions -> None.
+        later_only_cid = add_candidate("Historical Before Exposure", "Susanna Clarke", 86.4)
+        con.execute(
+            "INSERT INTO reads(title,author,rating,read_at,source,created_at) "
+            "VALUES('Historical Before Exposure','Susanna Clarke',5,'2026-02-01','goodreads_csv','2026-02-10T12:00:00Z')"
+        )
+        con.execute(
+            "INSERT INTO recommendation_impressions(run_id,candidate_id,rank,score,propensity,presented_at,visible_at) "
+            "VALUES('cutoff-run-01',?,1,86.4,1.0,'2026-02-01T00:00:00Z','2026-02-01T08:00:00Z'),"
+            "('cutoff-run-02',?,1,91.0,1.0,'2026-02-05T10:00:00Z','2026-01-30T09:00:00Z')",
+            (later_only_cid, later_only_cid),
+        )
+
+        # 2. Undated historical reads (manual_history & goodreads_csv) followed by later or earlier
+        #    impressions must never treat created_at as completion time -> None.
+        undated_manual_cid = add_candidate("Undated Manual History", "Kazuo Ishiguro", 82.1)
+        con.execute(
+            "INSERT INTO reads(title,author,rating,read_at,source,created_at) "
+            "VALUES('Undated Manual History','Kazuo Ishiguro',4,NULL,'manual_history','2026-02-20T12:00:00Z')"
+        )
+        con.execute(
+            "INSERT INTO recommendation_impressions(run_id,candidate_id,rank,score,propensity,presented_at) "
+            "VALUES('cutoff-run-03',?,1,82.1,1.0,'2026-02-01T10:00:00Z'),"
+            "('cutoff-run-04',?,1,84.5,1.0,'2026-02-25T10:00:00Z')",
+            (undated_manual_cid, undated_manual_cid),
+        )
+
+        undated_csv_cid = add_candidate("Undated CSV Import", "Liu Cixin", 80.5)
+        con.execute(
+            "INSERT INTO reads(title,author,rating,read_at,source,created_at) "
+            "VALUES('Undated CSV Import','Liu Cixin',5,'   ','goodreads_csv','2026-02-20T12:00:00Z')"
+        )
+        con.execute(
+            "INSERT INTO recommendation_impressions(run_id,candidate_id,rank,score,propensity,presented_at) "
+            "VALUES('cutoff-run-05',?,1,80.5,1.0,'2026-02-01T10:00:00Z')",
+            (undated_csv_cid,),
+        )
+
+        # 3. Historical read with BOTH an earlier preceding impression (79.4) and later/same-day
+        #    impressions (95.1 on read date, 97.8 after read date) -> returns pre-read 79.4.
+        pre_and_post_cid = add_candidate("Read Between Runs", "Adrian Tchaikovsky", 97.8)
+        con.execute(
+            "INSERT INTO reads(title,author,rating,read_at,source,created_at) "
+            "VALUES('Read Between Runs','Adrian Tchaikovsky',5,'2026/02/01','storygraph_csv','2026-02-15T12:00:00Z')"
+        )
+        con.execute(
+            "INSERT INTO recommendation_impressions(run_id,candidate_id,rank,score,propensity,presented_at,visible_at) "
+            "VALUES('cutoff-run-06',?,1,79.4,1.0,'2026-01-20T10:00:00Z',NULL),"
+            "('cutoff-run-07',?,1,95.1,1.0,'2026-02-01T01:00:00+01:00',NULL),"
+            "('cutoff-run-08',?,1,97.8,1.0,'2026-02-10T10:00:00Z','2026-02-10T10:05:00Z')",
+            (pre_and_post_cid, pre_and_post_cid, pre_and_post_cid),
+        )
+
+        # 4. Straddling visible_at (presented_at < cutoff <= visible_at) remains eligible and
+        #    outranks an earlier exposure, while presented_at >= cutoff with clock-skewed
+        #    visible_at < cutoff is excluded.
+        straddle_cid = add_candidate("Straddling Viewport Flush", "Ted Chiang", 89.2)
+        con.execute(
+            "INSERT INTO reads(title,author,rating,read_at,source) "
+            "VALUES('Straddling Viewport Flush','Ted Chiang',5,'2026-02-10T12:00:00Z','goodreads_rss')"
+        )
+        con.execute(
+            "INSERT INTO recommendation_impressions(run_id,candidate_id,rank,score,propensity,presented_at,visible_at) "
+            "VALUES('cutoff-run-09',?,1,71.0,1.0,'2026-02-08T10:00:00Z','2026-02-08T10:05:00Z'),"
+            "('cutoff-run-10',?,1,89.2,1.0,'2026-02-09T10:00:00Z','2026-02-10T12:05:00Z'),"
+            "('cutoff-run-11',?,1,99.0,1.0,'2026-02-10T12:00:00Z','2026-02-09T23:00:00Z')",
+            (straddle_cid, straddle_cid, straddle_cid),
+        )
+
+        # 5. Multiple matching editions with identical effective UTC microsecond timestamps
+        #    (malformed/blank visible_at falling back to presented_at across offsets) tie-break by id DESC.
+        edition_a_cid = add_candidate("Sibling Saga: Collector Edition", "Robin Hobb", 76.5)
+        edition_b_cid = add_candidate("Sibling Saga: Annotated Edition", "Robin Hobb", 84.7)
+        con.execute(
+            "INSERT INTO reads(title,author,rating,read_at,source) "
+            "VALUES('Sibling Saga','Robin Hobb',5,'2026-02-12','goodreads_csv')"
+        )
+        con.execute(
+            "INSERT INTO recommendation_impressions(run_id,candidate_id,rank,score,propensity,presented_at,visible_at) "
+            "VALUES('cutoff-run-09',?,1,76.5,1.0,'2026-02-09T18:00:00.250000Z','not-a-timestamp'),"
+            "('cutoff-run-10',?,1,84.7,1.0,'2026-02-09 19:00:00.25+01:00','   ')",
+            (edition_a_cid, edition_b_cid),
+        )
+
+        # 6. Explicit "Already read" triage candidate exposed before AND after triage -> None.
+        triage_cid = add_candidate("Triaged Already Read", "Ann Leckie", 88.0)
+        con.execute(
+            "INSERT INTO recommendation_impressions(run_id,candidate_id,rank,score,propensity,presented_at) "
+            "VALUES('cutoff-run-01',?,1,88.0,1.0,'2026-01-15T10:00:00Z')",
+            (triage_cid,),
+        )
+
+    with TestClient(main.app) as client:
+        headers = authenticated_headers()
+        triage_resp = client.post(
+            f"/api/recommendations/{triage_cid}/read",
+            json={"rating": 4, "read_at": "2026-02-05", "historical": True},
+            headers=headers,
+        )
+        assert triage_resp.status_code == 200
+
+        with transaction() as con:
+            con.execute(
+                "INSERT INTO recommendation_impressions(run_id,candidate_id,rank,score,propensity,presented_at) "
+                "VALUES('cutoff-run-12',?,1,93.3,1.0,'2026-02-20T10:00:00Z')",
+                (triage_cid,),
+            )
+
+        response = client.get("/api/reading-history", headers=headers)
+        assert response.status_code == 200
+        payload = response.json()
+
+        token_resp = client.post(
+            "/api/tokens", json={"name": "cutoff-history-test"}, headers=headers
+        )
+        assert token_resp.status_code == 200
+        v1_response = client.get(
+            "/api/v1/reading-history",
+            headers={"Authorization": f"Bearer {token_resp.json()['token']}"},
+        )
+        assert v1_response.status_code == 200
+        assert v1_response.json() == payload
+
+    by_title = {entry["title"]: entry["rank_score"] for entry in payload}
+    assert by_title == {
+        "Historical Before Exposure": None,
+        "Undated Manual History": None,
+        "Undated CSV Import": None,
+        "Read Between Runs": pytest.approx(79.4),
+        "Straddling Viewport Flush": pytest.approx(89.2),
+        "Sibling Saga": pytest.approx(84.7),
+        "Triaged Already Read": None,
     }
 
 

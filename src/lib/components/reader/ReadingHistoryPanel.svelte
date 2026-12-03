@@ -7,17 +7,8 @@
     type ReadingHistoryScorePatch,
     type ReadingHistorySort,
   } from "#lib/page-state.js";
-  import {
-    getReadingHistoryCacheEntry,
-    type CachedReadingHistoryEntry,
-  } from "./shared-rating-session.js";
+  import type { CachedReadingHistoryEntry } from "./shared-rating-session.js";
   import type { ReadingHistoryItem } from "./types.js";
-
-  export type ReadingHistoryScoreControls = {
-    cancelInFlight: () => boolean;
-    reset: () => void;
-    syncIfReady: () => void;
-  };
 
   type MountedScoreHost = {
     getItems: () => readonly ReadingHistoryItem[];
@@ -119,31 +110,10 @@
     scoreBundles.set(entry, bundle);
     return bundle;
   }
-
-  function lookupScoreControls(
-    cacheKey: object,
-  ): ReadingHistoryScoreControls | null {
-    const entry = getReadingHistoryCacheEntry(cacheKey);
-    if (!entry) return null;
-    const bundle = scoreBundles.get(entry);
-    if (!bundle) return null;
-    return {
-      cancelInFlight: () => bundle.controller.cancelInFlight(),
-      reset: () => bundle.controller.reset(),
-      syncIfReady: () => {
-        if (
-          entry.state === "ready" &&
-          bundle.controller.getState().state !== "ready"
-        ) {
-          void bundle.controller.sync();
-        }
-      },
-    };
-  }
 </script>
 
 <script lang="ts">
-  import { onDestroy, untrack } from "svelte";
+  import { onDestroy, tick, untrack } from "svelte";
   import { ArrowRight, BookOpen, ChevronDown, RefreshCw } from "@lucide/svelte";
   import InlineAlert from "#lib/components/InlineAlert.svelte";
   import LabeledSelect from "#lib/components/LabeledSelect.svelte";
@@ -154,6 +124,10 @@
     isScoreReadingHistorySort,
     sortReadingHistory,
   } from "#lib/page-state.js";
+  import {
+    captureReadHistoryDateFocus,
+    reconcileReadHistoryDateFocus,
+  } from "#lib/pending-focus.js";
   import { applyRatingOverrides } from "#lib/reading-history-ratings.js";
   import { formatReadingSourceLabel } from "#lib/reading-sources.js";
   import {
@@ -176,7 +150,6 @@
     announceActionSuccess,
     announceActionError,
     onHistoryItemRated,
-    onRegisterScoreControls,
   }: {
     cacheKey: object;
     sessionKey: object;
@@ -191,14 +164,7 @@
     announceActionSuccess: (message: string) => void;
     announceActionError: (message: string) => void;
     onHistoryItemRated?: (id: number, rating: number | null) => void;
-    onRegisterScoreControls?: (
-      lookup: (cacheKey: object) => ReadingHistoryScoreControls | null,
-    ) => void;
   } = $props();
-
-  untrack(() => {
-    onRegisterScoreControls?.(lookupScoreControls);
-  });
 
   const initialCache = untrack(() =>
     getOrCreateReadingHistoryCacheEntry(cacheKey),
@@ -476,6 +442,11 @@
     void activeScoreBundle.controller.invalidate();
   }
 
+  function ensureReadHistoryItemVisible(itemId: number) {
+    const sortedIndex = filteredReadingHistory.findIndex((entry) => entry.id === itemId);
+    if (sortedIndex >= visibleCount) visibleCount = sortedIndex + 1;
+  }
+
   async function saveReadHistoryDate(
     item: ReadingHistoryItem,
     explicitReadAt?: string | null,
@@ -496,6 +467,8 @@
         return;
       }
     }
+    const doc = typeof document !== "undefined" ? document : null;
+    const focusTargetKind = captureReadHistoryDateFocus(doc, item.id);
     const snapshot = { ...item };
     const nextPending = new Set(pendingReadDateIds);
     nextPending.add(item.id);
@@ -504,6 +477,16 @@
       entry.id === item.id ? { ...entry, read_at: nextReadAt } : entry,
     );
     syncCacheSnapshot();
+    if (focusTargetKind) {
+      ensureReadHistoryItemVisible(item.id);
+      void tick().then(() => {
+        reconcileReadHistoryDateFocus({
+          doc,
+          itemId: item.id,
+          targetKind: focusTargetKind,
+        });
+      });
+    }
     try {
       const response = await fetch(`/api/reading-history/${item.id}`, {
         method: "PUT",
@@ -557,6 +540,15 @@
       const donePending = new Set(pendingReadDateIds);
       donePending.delete(item.id);
       pendingReadDateIds = donePending;
+      if (focusTargetKind) {
+        ensureReadHistoryItemVisible(item.id);
+        await tick();
+        reconcileReadHistoryDateFocus({
+          doc,
+          itemId: item.id,
+          targetKind: focusTargetKind,
+        });
+      }
     }
   }
 
@@ -715,8 +707,10 @@
                 type="date"
                 max={todayIsoDate}
                 value={readDateDrafts[item.id] ?? toDateInputValue(item.read_at)}
-                disabled={pendingReadDateIds.has(item.id)}
-                oninput={(event) =>
+                readonly={pendingReadDateIds.has(item.id)}
+                aria-disabled={pendingReadDateIds.has(item.id)}
+                aria-busy={pendingReadDateIds.has(item.id)}
+                oninput={(event) => !pendingReadDateIds.has(item.id) &&
                   (readDateDrafts = {
                     ...readDateDrafts,
                     [item.id]: (event.currentTarget as HTMLInputElement).value,
@@ -726,7 +720,8 @@
                 type="button"
                 class="btn btn-xs btn-reflow min-h-9 preset-tonal-secondary"
                 aria-label={`Save completion date for ${item.title}`}
-                disabled={pendingReadDateIds.has(item.id)}
+                data-save-read-date={item.id}
+                aria-disabled={pendingReadDateIds.has(item.id)}
                 onclick={() => void saveReadHistoryDate(item)}
               >Save date</button>
               {#if item.read_at}
@@ -734,7 +729,8 @@
                   type="button"
                   class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
                   aria-label={`Clear completion date for ${item.title}`}
-                  disabled={pendingReadDateIds.has(item.id)}
+                  data-clear-read-date={item.id}
+                  aria-disabled={pendingReadDateIds.has(item.id)}
                   onclick={() => void saveReadHistoryDate(item, null)}
                 >Clear date</button>
               {/if}
@@ -800,7 +796,7 @@
       <span class="grid size-12 place-items-center rounded-full preset-tonal-primary"><BookOpen size={22} /></span>
       <div>
         <h2 class="font-semibold text-surface-950-50">{decisionsSearch || readingHistoryRatingFilter !== "all" || readingHistorySourceFilter !== "all" ? "No read books match these filters" : "No read books yet"}</h2>
-        <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{decisionsSearch || readingHistoryRatingFilter !== "all" || readingHistorySourceFilter !== "all" ? "Change the search, rating, or source filter to see more books." : "Import a Goodreads or StoryGraph CSV, or a Goodreads read-shelf feed, in Settings to see your reading history here."}</p>
+        <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{decisionsSearch || readingHistoryRatingFilter !== "all" || readingHistorySourceFilter !== "all" ? "Change the search, rating, or source filter to see more books." : "Import a Goodreads, StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing export in Settings, or add a Goodreads read-shelf feed, to see your reading history here."}</p>
       </div>
     </div>
   {/if}

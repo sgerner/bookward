@@ -21,7 +21,6 @@ import {
   runPagedRecommendationsRequest,
   runReadingHistoryScoreIdBatches,
   shouldReloadForSourceToggle,
-  shouldResetReadingHistoryAfterAction,
   sortReadingHistory,
   type DecisionFilter,
   type ReadingHistoryScoreControllerState,
@@ -505,6 +504,285 @@ describe("paged card reconciliation past item 24", () => {
       book(26, "recommended"),
     ]);
   });
+
+  it("reconciles filtered Discover Librarr acquisitions and Shortlist Undo via applyBookStatusDeltas and reconcileBookMutation", () => {
+    const serverBooks = [book(1, "recommended")];
+    const additionalDiscoverBooks = [
+      book(25, "recommended"),
+      book(26, "recommended"),
+    ];
+    const filteredDiscoverBooks = [
+      book(1, "recommended"),
+      book(25, "recommended"),
+      book(99, "recommended"),
+    ];
+
+    const applied = applyBookStatusDeltas(
+      {
+        serverBooks,
+        serverDecisions: [],
+        digestReviewBooks: [],
+        additionalDiscoverBooks,
+        additionalDecisionBooks: [],
+        filteredDiscoverBooks,
+        queriedDecisionBooks: [],
+        detachedBooks: new Map<number, TestBook>(),
+      },
+      [{ id: 99, status: "imported" }],
+    );
+    expect(
+      applied.filteredDiscoverBooks
+        .filter((item) => item.status === "recommended")
+        .map((item) => item.id),
+    ).toEqual([1, 25]);
+    expect(applied.filteredDiscoverOffset).toBe(2);
+    expect(applied.detachedBooks.get(99)).toEqual(book(99, "imported"));
+
+    // Once server overview refreshes with the newly imported shortlist card,
+    // additionalDiscoverBooks drops any stale Discover entry while Shortlist shows it as imported.
+    const refreshedServerBooks = [...serverBooks, book(99, "imported")];
+    const reconciled = reconcileBookMutation({
+      serverBooks: refreshedServerBooks,
+      serverDecisions: [],
+      additionalDiscoverBooks: [...additionalDiscoverBooks, book(99, "recommended")],
+      additionalDecisionBooks: [],
+      id: 99,
+      nextStatus: "imported",
+      snapshot: book(99, "recommended"),
+    });
+    expect(reconciled.additionalDiscoverBooks.map((item) => item.id)).toEqual([
+      25,
+      26,
+    ]);
+    const merged = mergeLoadedBooks(
+      refreshedServerBooks,
+      [],
+      reconciled.additionalDiscoverBooks,
+      reconciled.additionalDecisionBooks,
+    );
+    expect(merged.find((item) => item.id === 99)).toEqual(
+      book(99, "imported"),
+    );
+
+    // Status-aware inServerSlice check: if serverDecisions still carries a stale 'rejected' row
+    // while Undo restores 'recommended', reconcileBookMutation preserves the restored 'recommended' snapshot;
+    // when Undo restores 'saved', additionalDiscoverBooks stays clean while applyBookStatusDeltas patches Shortlist.
+    const restoredDiscover = reconcileBookMutation({
+      serverBooks: [book(1, "recommended")],
+      serverDecisions: [book(99, "rejected")],
+      additionalDiscoverBooks: [],
+      additionalDecisionBooks: [],
+      id: 99,
+      nextStatus: "recommended",
+      snapshot: book(99, "recommended"),
+    });
+    expect(restoredDiscover.additionalDiscoverBooks).toEqual([
+      book(99, "recommended"),
+    ]);
+    const restoredShortlist = reconcileBookMutation({
+      serverBooks: [book(1, "recommended")],
+      serverDecisions: [],
+      additionalDiscoverBooks: [book(99, "recommended")],
+      additionalDecisionBooks: [],
+      id: 99,
+      nextStatus: "saved",
+      snapshot: book(99, "saved"),
+    });
+    expect(restoredShortlist.additionalDiscoverBooks).toEqual([]);
+  });
+
+  it("keeps dormant 'new' Shortlist removals out of Discover, History, and detached slices, then restores on Undo", () => {
+    const reconciled = reconcileBookMutation({
+      serverBooks: [book(1, "recommended")],
+      serverDecisions: [],
+      additionalDiscoverBooks: [book(42, "saved")],
+      additionalDecisionBooks: [],
+      id: 42,
+      nextStatus: "new",
+      snapshot: book(42, "saved"),
+    });
+    expect(reconciled.additionalDiscoverBooks).toEqual([]);
+    expect(reconciled.additionalDecisionBooks).toEqual([]);
+
+    const afterRemove = applyBookStatusDeltas(
+      {
+        serverBooks: [book(1, "recommended")],
+        serverDecisions: [],
+        digestReviewBooks: [],
+        additionalDiscoverBooks: [],
+        additionalDecisionBooks: [],
+        filteredDiscoverBooks: [book(1, "recommended")],
+        queriedDecisionBooks: [book(200, "maybe_later")],
+        detachedBooks: new Map<number, TestBook>([[42, book(42, "imported")]]),
+      },
+      [{ id: 42, status: "new" }],
+      {
+        queriedDecisionApiStatus: "decisions",
+        hasLoadedQueriedDecisions: true,
+      },
+    );
+    expect(afterRemove.detachedBooks.has(42)).toBe(false);
+    expect(afterRemove.filteredDiscoverBooks).toEqual([book(1, "recommended")]);
+    expect(afterRemove.queriedDecisionBooks).toEqual([book(200, "maybe_later")]);
+
+    const afterUndo = applyBookStatusDeltas(
+      afterRemove,
+      [{ id: 42, status: "imported" }],
+      {
+        fallbackSnapshots: new Map([[42, book(42, "imported")]]),
+      },
+    );
+    expect(afterUndo.detachedBooks.get(42)).toEqual(book(42, "imported"));
+  });
+
+  it("restores a paged History card past item 24 to its exact index when undoing Return to Discover", () => {
+    const serverBooks = Array.from({ length: 24 }, (_, idx) =>
+      book(idx + 1, "recommended"),
+    );
+    const serverDecisions = Array.from({ length: 24 }, (_, idx) =>
+      book(101 + idx, "rejected"),
+    );
+    const additionalDecisions = [
+      book(125, "rejected"),
+      book(126, "maybe_later"),
+      book(127, "rejected"),
+    ];
+
+    // Step 1: Return paged History card #126 (index 1 in additionalDecisionBooks) to Discover.
+    // Suppose #126 scored into top-24 serverBooks as "recommended" after server refresh.
+    const serverBooksAfterRestore = [
+      book(126, "recommended"),
+      ...serverBooks.slice(0, 23),
+    ];
+    const afterRestoreToDiscover = reconcileBookMutation({
+      serverBooks: serverBooksAfterRestore,
+      serverDecisions,
+      additionalDiscoverBooks: [],
+      additionalDecisionBooks: additionalDecisions,
+      id: 126,
+      nextStatus: "recommended",
+      snapshot: book(126, "maybe_later"),
+    });
+    expect(
+      afterRestoreToDiscover.additionalDecisionBooks.map((item) => item.id),
+    ).toEqual([125, 127]);
+
+    // Step 2: Undo "Return to Discover" restores #126 back to "maybe_later" at index 1
+    // in additionalDecisionBooks, even if serverDecisions only holds the newest 24 items
+    // or if called before serverBooks drops #126.
+    const afterUndoWhileStaleServerBooks = reconcileBookMutation({
+      serverBooks: serverBooksAfterRestore,
+      serverDecisions,
+      additionalDiscoverBooks: afterRestoreToDiscover.additionalDiscoverBooks,
+      additionalDecisionBooks: afterRestoreToDiscover.additionalDecisionBooks,
+      id: 126,
+      nextStatus: "maybe_later",
+      snapshot: book(126, "maybe_later"),
+      restoreDecisionIndex: 1,
+    });
+    expect(afterUndoWhileStaleServerBooks.additionalDecisionBooks).toEqual([
+      book(125, "rejected"),
+      book(126, "maybe_later"),
+      book(127, "rejected"),
+    ]);
+
+    const afterUndoRefreshed = reconcileBookMutation({
+      serverBooks,
+      serverDecisions,
+      additionalDiscoverBooks: afterRestoreToDiscover.additionalDiscoverBooks,
+      additionalDecisionBooks: afterRestoreToDiscover.additionalDecisionBooks,
+      id: 126,
+      nextStatus: "maybe_later",
+      snapshot: book(126, "maybe_later"),
+      restoreDecisionIndex: 1,
+    });
+    expect(afterUndoRefreshed.additionalDecisionBooks).toEqual([
+      book(125, "rejected"),
+      book(126, "maybe_later"),
+      book(127, "rejected"),
+    ]);
+  });
+
+  it("reconciles consecutive actions and LIFO Undo transitions on a single paged book without duplicates", () => {
+    const serverBooks = Array.from({ length: 24 }, (_, idx) =>
+      book(idx + 1, "recommended"),
+    );
+    const serverDecisions = Array.from({ length: 24 }, (_, idx) =>
+      book(101 + idx, "rejected"),
+    );
+
+    // Book #25 starts on page 2 of Discover: recommended -> saved -> rejected -> Undo(saved) -> Undo(recommended)
+    const initialDiscover = [book(25, "recommended"), book(26, "recommended")];
+
+    // Step 1: Shortlist Book #25 -> removed from paged Discover slice while shortlist holds Book #25 as 'saved'
+    const serverBooksWithSaved = [...serverBooks, book(25, "saved")];
+    const afterSave = reconcileBookMutation({
+      serverBooks: serverBooksWithSaved,
+      serverDecisions,
+      additionalDiscoverBooks: initialDiscover,
+      additionalDecisionBooks: [],
+      id: 25,
+      nextStatus: "saved",
+      snapshot: book(25, "recommended"),
+    });
+    expect(afterSave.additionalDiscoverBooks).toEqual([
+      book(26, "recommended"),
+    ]);
+    expect(
+      mergeLoadedBooks(
+        serverBooksWithSaved,
+        serverDecisions,
+        afterSave.additionalDiscoverBooks,
+        afterSave.additionalDecisionBooks,
+        {},
+      ).filter((item) => item.id === 25),
+    ).toEqual([book(25, "saved")]);
+
+    // Step 2: Pass on Book #25 -> moves into paged History decisions slice without duplicating
+    const afterReject = reconcileBookMutation({
+      serverBooks,
+      serverDecisions,
+      additionalDiscoverBooks: afterSave.additionalDiscoverBooks,
+      additionalDecisionBooks: afterSave.additionalDecisionBooks,
+      id: 25,
+      nextStatus: "rejected",
+      snapshot: book(25, "saved"),
+    });
+    expect(afterReject.additionalDiscoverBooks).toEqual([book(26, "recommended")]);
+    expect(afterReject.additionalDecisionBooks).toEqual([book(25, "rejected")]);
+
+    // Step 3: LIFO Undo #1 (rejected -> saved) -> leaves History decisions slice and returns to Shortlist
+    const afterUndoRejectToSaved = reconcileBookMutation({
+      serverBooks: serverBooksWithSaved,
+      serverDecisions,
+      additionalDiscoverBooks: afterReject.additionalDiscoverBooks,
+      additionalDecisionBooks: afterReject.additionalDecisionBooks,
+      id: 25,
+      nextStatus: "saved",
+      snapshot: book(25, "saved"),
+    });
+    expect(afterUndoRejectToSaved.additionalDecisionBooks).toEqual([]);
+    expect(afterUndoRejectToSaved.additionalDiscoverBooks).toEqual([
+      book(26, "recommended"),
+    ]);
+
+    // Step 4: LIFO Undo #2 (saved -> recommended at index 0 of paged Discover)
+    const afterUndoSaveToRecommended = reconcileBookMutation({
+      serverBooks,
+      serverDecisions,
+      additionalDiscoverBooks: afterUndoRejectToSaved.additionalDiscoverBooks,
+      additionalDecisionBooks: afterUndoRejectToSaved.additionalDecisionBooks,
+      id: 25,
+      nextStatus: "recommended",
+      snapshot: book(25, "recommended"),
+      restoreDiscoverIndex: 0,
+    });
+    expect(afterUndoSaveToRecommended.additionalDiscoverBooks).toEqual([
+      book(25, "recommended"),
+      book(26, "recommended"),
+    ]);
+    expect(afterUndoSaveToRecommended.additionalDecisionBooks).toEqual([]);
+  });
 });
 
 describe("batched reading-history score buffering and sorting", () => {
@@ -633,60 +911,6 @@ describe("batched reading-history score buffering and sorting", () => {
     expect(
       sortReadingHistory(items, "score_high", true).map((item) => item.id),
     ).toEqual([12, 11, 10, 13]);
-  });
-
-  it("resets cached reading history after embedding configuration and rebuild actions", () => {
-    expect(shouldResetReadingHistoryAfterAction("embeddings", false)).toBe(true);
-    expect(shouldResetReadingHistoryAfterAction("rebuild-embeddings")).toBe(true);
-    expect(shouldResetReadingHistoryAfterAction("read-42", false)).toBe(true);
-    expect(shouldResetReadingHistoryAfterAction("shortlist-read-7", false)).toBe(true);
-    expect(shouldResetReadingHistoryAfterAction("goodreads-rss", true)).toBe(true);
-    expect(shouldResetReadingHistoryAfterAction("goodreads-rss", false)).toBe(false);
-    expect(shouldResetReadingHistoryAfterAction("csv-import")).toBe(true);
-    expect(shouldResetReadingHistoryAfterAction("goodreads-csv")).toBe(true);
-    expect(shouldResetReadingHistoryAfterAction("restore-backup")).toBe(true);
-
-    expect(shouldResetReadingHistoryAfterAction("sync")).toBe(false);
-    expect(shouldResetReadingHistoryAfterAction("source")).toBe(false);
-    expect(shouldResetReadingHistoryAfterAction("save-42")).toBe(false);
-  });
-
-  it("cancels in-flight score ID batches via readingHistoryGeneration when embedding actions submit", async () => {
-    let readingHistoryGeneration = 1;
-    let bufferedReadingHistoryScores = new Map<number, ReadingHistoryScorePatch>();
-    const requestedBatches: number[][] = [];
-
-    const activeGeneration = readingHistoryGeneration;
-    const outcome = await runReadingHistoryScoreIdBatches({
-      ids: Array.from({ length: 400 }, (_, idx) => idx + 1),
-      initialBuffer: bufferedReadingHistoryScores,
-      isCurrent: () => activeGeneration === readingHistoryGeneration,
-      fetchBatch: async (ids) => {
-        requestedBatches.push([...ids]);
-        // Simulate embedding form submit bumping readingHistoryGeneration while batch 0 is in flight.
-        readingHistoryGeneration += 1;
-        return {
-          ok: true,
-          status: 200,
-          scores: [
-            {
-              id: 1,
-              algorithm_score: 91.5,
-              algorithm_explanation: ["Stale model score"],
-              metadata_confidence: 1,
-            },
-          ],
-        };
-      },
-      onBatch: ({ buffered }) => {
-        bufferedReadingHistoryScores = buffered;
-      },
-    });
-
-    expect(outcome).toEqual({ status: "stale" });
-    expect(requestedBatches).toHaveLength(1);
-    expect(requestedBatches[0]).toHaveLength(200);
-    expect(bufferedReadingHistoryScores.size).toBe(0);
   });
 });
 
@@ -1833,93 +2057,5 @@ describe("on-demand reading-history score controller and ID batching", () => {
     expect(scoreState.scoredCount).toBe(450);
     expect(requestedBatches.map((b) => b.length)).toEqual([200, 200, 200, 50]);
     expect(items.every((item) => item.algorithm_score !== null)).toBe(true);
-  });
-
-  it("cancels in-flight ID score batches when embedding actions submit, resumes on rollback, and resets on success", async () => {
-    let items = makeReadItems(260);
-    const sort: ReadingHistorySort = "score_high";
-    const requestedBatches: number[][] = [];
-    let holdSecondBatch = true;
-    let resolveSecondBatch:
-      | ((res: {
-          ok: boolean;
-          status: number;
-          scores: ReadingHistoryScorePatch[];
-        }) => void)
-      | null = null;
-    let scoreState: ReadingHistoryScoreControllerState = {
-      state: "idle",
-      error: "",
-      scoredCount: 0,
-      bufferedCount: 0,
-      attemptedIds: new Set(),
-    };
-
-    const controller = createReadingHistoryScoreController<MockReadItem>({
-      getItems: () => items,
-      setItems: (next) => {
-        items = next;
-      },
-      getContext: () => ({
-        isOpen: true,
-        ready: true,
-        sort,
-        visibleItems: items.slice(0, 30),
-        matchingItems: items,
-      }),
-      fetchBatch: async (ids) => {
-        requestedBatches.push([...ids]);
-        if (requestedBatches.length === 2 && holdSecondBatch) {
-          holdSecondBatch = false;
-          return await new Promise((resolve) => {
-            resolveSecondBatch = resolve;
-          });
-        }
-        return {
-          ok: true,
-          status: 200,
-          scores: ids.map((id) => makeScorePatch(id)),
-        };
-      },
-      onStateChange: (next) => {
-        scoreState = next;
-      },
-    });
-
-    const loadTask = controller.onHistoryLoaded(items);
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(resolveSecondBatch).not.toBeNull();
-    expect(scoreState.state).toBe("loading");
-    expect(scoreState.scoredCount).toBe(200);
-
-    // Submitting embeddings / rebuild-embeddings cancels the in-flight batch immediately.
-    expect(controller.cancelInFlight()).toBe(true);
-    expect(scoreState.state).toBe("idle");
-    resolveSecondBatch!({
-      ok: true,
-      status: 200,
-      scores: items.slice(200).map((item) => ({
-        id: item.id,
-        algorithm_score: 2.2,
-        algorithm_explanation: ["Stale model batch"],
-        metadata_confidence: 1,
-      })),
-    });
-    await loadTask;
-    expect(items.some((item) => item.algorithm_score === 2.2)).toBe(false);
-    expect(scoreState.scoredCount).toBe(200);
-
-    // Rollback resumes only the remaining 60 unscored IDs without re-fetching the first 200.
-    await controller.sync();
-    expect(requestedBatches.map((b) => b.length)).toEqual([200, 60, 60]);
-    expect(scoreState.state).toBe("ready");
-    expect(items.every((item) => item.algorithm_score !== null)).toBe(true);
-
-    // No-op when nothing is in flight, and reset() clears controller state on action success.
-    expect(controller.cancelInFlight()).toBe(false);
-    controller.reset();
-    expect(scoreState.state).toBe("idle");
-    expect(scoreState.scoredCount).toBe(0);
   });
 });
