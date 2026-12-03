@@ -7,24 +7,26 @@ import {
 	readdirSync,
 	readFileSync,
 	rmSync,
+	statSync,
 	symlinkSync,
 	writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, relative, sep } from 'node:path';
+import { dirname, join, posix, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
 import type { TestProjectInlineConfiguration } from 'vitest/config';
-import {
-	buildVitestProjects,
-	discoverChromiumSpecFiles,
-	isSvelteRunesSpecFile,
-} from '../../vite.config';
+import { buildVitestProjects, CHROMIUM_SPEC_FILES } from '../../vite.config';
 
 const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const VITEST_CLI_PATH = join(REPO_ROOT, 'node_modules/vitest/vitest.mjs');
 const EXACT_SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 const SPEC_SUFFIXES = ['.spec.ts', '.spec.js', '.test.ts', '.test.js'] as const;
+const BROWSER_HARNESS_TARGETS = new Set([
+	join(REPO_ROOT, 'src/lib/test-chrome.ts'),
+	join(REPO_ROOT, 'src/lib/components/svelte-dom-test-harness.ts'),
+]);
 
 function toPosix(filePath: string): string {
 	return sep === '/' ? filePath : filePath.split(sep).join('/');
@@ -51,19 +53,6 @@ function collectRepoSpecFiles(rootDir: string): string[] {
 	return found.sort();
 }
 
-function matchesProjectPattern(specRelPath: string, pattern: string): boolean {
-	if (pattern === 'src/**/*.{test,spec}.{js,ts}') {
-		return (
-			specRelPath.startsWith('src/') &&
-			SPEC_SUFFIXES.some((suffix) => specRelPath.endsWith(suffix))
-		);
-	}
-	if (pattern === 'src/**/*.svelte.{test,spec}.{js,ts}') {
-		return specRelPath.startsWith('src/') && isSvelteRunesSpecFile(specRelPath);
-	}
-	return specRelPath === pattern;
-}
-
 function matchingProjectNamesForSpec(
 	specRelPath: string,
 	projects: readonly TestProjectInlineConfiguration[],
@@ -72,14 +61,123 @@ function matchingProjectNamesForSpec(
 	for (const project of projects) {
 		const include = project.test?.include ?? [];
 		const exclude = project.test?.exclude ?? [];
-		const isIncluded = include.some((pattern) => matchesProjectPattern(specRelPath, pattern));
-		const isExcluded = exclude.some((pattern) => matchesProjectPattern(specRelPath, pattern));
+		const isIncluded = include.some((pattern) => posix.matchesGlob(specRelPath, pattern));
+		const isExcluded = exclude.some((pattern) => posix.matchesGlob(specRelPath, pattern));
 		if (isIncluded && !isExcluded) {
 			const name = project.test?.name;
 			matched.push(typeof name === 'string' ? name : (name?.label ?? 'unnamed'));
 		}
 	}
 	return matched;
+}
+
+function parseRuntimeModuleSpecifiers(filePath: string): string[] {
+	const sourceFile = ts.createSourceFile(
+		filePath,
+		readFileSync(filePath, 'utf8'),
+		ts.ScriptTarget.Latest,
+		false,
+		ts.ScriptKind.TS,
+	);
+	const specifiers: string[] = [];
+	const visit = (node: ts.Node): void => {
+		if (ts.isImportDeclaration(node) && ts.isStringLiteralLike(node.moduleSpecifier)) {
+			const clause = node.importClause;
+			if (clause?.isTypeOnly) return;
+			const onlyTypeNamed =
+				!clause?.name &&
+				clause?.namedBindings !== undefined &&
+				ts.isNamedImports(clause.namedBindings) &&
+				clause.namedBindings.elements.length > 0 &&
+				clause.namedBindings.elements.every((el) => el.isTypeOnly);
+			if (!onlyTypeNamed) {
+				specifiers.push(node.moduleSpecifier.text);
+			}
+			return;
+		}
+		if (
+			ts.isExportDeclaration(node) &&
+			!node.isTypeOnly &&
+			node.moduleSpecifier &&
+			ts.isStringLiteralLike(node.moduleSpecifier)
+		) {
+			const onlyTypeNamed =
+				node.exportClause !== undefined &&
+				ts.isNamedExports(node.exportClause) &&
+				node.exportClause.elements.length > 0 &&
+				node.exportClause.elements.every((el) => el.isTypeOnly);
+			if (!onlyTypeNamed) {
+				specifiers.push(node.moduleSpecifier.text);
+			}
+			return;
+		}
+		if (
+			ts.isCallExpression(node) &&
+			node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+			node.arguments.length >= 1 &&
+			ts.isStringLiteralLike(node.arguments[0])
+		) {
+			specifiers.push(node.arguments[0].text);
+		}
+		ts.forEachChild(node, visit);
+	};
+	visit(sourceFile);
+	return specifiers;
+}
+
+function resolveRepoModule(specifier: string, importerAbsPath: string): string | null {
+	const srcDir = join(REPO_ROOT, 'src');
+	let basePath: string;
+	if (specifier === '#lib') {
+		basePath = join(srcDir, 'lib/index');
+	} else if (specifier.startsWith('#lib/')) {
+		basePath = resolve(srcDir, 'lib', specifier.slice('#lib/'.length));
+	} else if (specifier.startsWith('./') || specifier.startsWith('../')) {
+		basePath = resolve(dirname(importerAbsPath), specifier);
+	} else {
+		return null;
+	}
+	const candidates = [
+		basePath,
+		...(basePath.endsWith('.js') ? [`${basePath.slice(0, -3)}.ts`] : []),
+		`${basePath}.ts`,
+		`${basePath}.js`,
+		join(basePath, 'index.ts'),
+		join(basePath, 'index.js'),
+	];
+	for (const candidate of candidates) {
+		if (
+			candidate.startsWith(`${srcDir}${sep}`) &&
+			existsSync(candidate) &&
+			statSync(candidate).isFile()
+		) {
+			return candidate;
+		}
+	}
+	return null;
+}
+
+function importsBrowserHarness(
+	entryAbsPath: string,
+	memo = new Map<string, boolean>(),
+	visiting = new Set<string>(),
+): boolean {
+	if (BROWSER_HARNESS_TARGETS.has(entryAbsPath)) return true;
+	const cached = memo.get(entryAbsPath);
+	if (cached !== undefined) return cached;
+	if (visiting.has(entryAbsPath) || entryAbsPath.endsWith('.svelte')) return false;
+	visiting.add(entryAbsPath);
+	let reachesHarness = false;
+	for (const specifier of parseRuntimeModuleSpecifiers(entryAbsPath)) {
+		const resolved = resolveRepoModule(specifier, entryAbsPath);
+		if (resolved && importsBrowserHarness(resolved, memo, visiting)) {
+			reachesHarness = true;
+			break;
+		}
+	}
+	visiting.delete(entryAbsPath);
+	memo.set(entryAbsPath, reachesHarness);
+	return reachesHarness;
 }
 
 function writeFiles(rootDir: string, files: Record<string, string>): void {
@@ -176,132 +274,68 @@ describe('Vitest project routing and dependency pinning', () => {
 		}
 	});
 
-	it('routes every spec file in src/ to exactly one Vitest project and ignores fixture strings in guardrail tests', () => {
-		const repoSpecFiles = collectRepoSpecFiles(REPO_ROOT);
-		expect(repoSpecFiles.length).toBeGreaterThan(50);
-
-		const discoveredChromium = discoverChromiumSpecFiles(REPO_ROOT);
-		expect(discoveredChromium.length).toBeGreaterThanOrEqual(13);
-		expect(discoveredChromium).toEqual([...discoveredChromium].sort());
-		expect(new Set(discoveredChromium).size).toBe(discoveredChromium.length);
-
-		for (const chromiumSpec of discoveredChromium) {
+	it('routes every repo spec and naming-convention/exception pattern to exactly one project and keeps browser harness specs out of parallel Node projects', () => {
+		expect(CHROMIUM_SPEC_FILES).toEqual([...CHROMIUM_SPEC_FILES].sort());
+		expect(new Set(CHROMIUM_SPEC_FILES).size).toBe(CHROMIUM_SPEC_FILES.length);
+		for (const exceptionPath of CHROMIUM_SPEC_FILES) {
 			expect(
-				existsSync(join(REPO_ROOT, chromiumSpec)),
-				`discovered Chromium spec should exist: ${chromiumSpec}`,
+				existsSync(join(REPO_ROOT, exceptionPath)),
+				`CHROMIUM_SPEC_FILES entry must exist: ${exceptionPath}`,
 			).toBe(true);
 		}
 
-		expect(discoveredChromium).toEqual(
-			expect.arrayContaining([
-				'src/lib/actions/modal-focus.spec.ts',
-				'src/lib/components/aria-primitives.spec.ts',
-				'src/lib/form-accessibility.spec.ts',
-				'src/lib/motion.spec.ts',
-				'src/routes/page-load.spec.ts',
-			]),
-		);
-		expect(discoveredChromium).not.toContain('src/lib/vitest-projects.spec.ts');
+		const repoSpecFiles = collectRepoSpecFiles(REPO_ROOT);
+		expect(repoSpecFiles.length).toBeGreaterThan(50);
 
-		const projects = buildVitestProjects(
-			discoveredChromium,
-		) as TestProjectInlineConfiguration[];
+		const projects = buildVitestProjects() as TestProjectInlineConfiguration[];
+		const harnessMemo = new Map<string, boolean>();
+
 		for (const specRelPath of repoSpecFiles) {
 			const matchedProjects = matchingProjectNamesForSpec(specRelPath, projects);
 			expect(
 				matchedProjects,
 				`${specRelPath} must match exactly one Vitest project`,
 			).toHaveLength(1);
+
+			if (importsBrowserHarness(join(REPO_ROOT, specRelPath), harnessMemo)) {
+				expect(
+					['chromium', 'chromium-runes'],
+					`${specRelPath} imports the browser harness; name it *.browser.{spec,test}.ts or list it in CHROMIUM_SPEC_FILES`,
+				).toContain(matchedProjects[0]);
+			}
 		}
+
 		expect(matchingProjectNamesForSpec('src/lib/vitest-projects.spec.ts', projects)).toEqual([
 			'server',
 		]);
-	});
 
-	it('discovers direct, transitive, #lib, re-export, dynamic, and cyclic browser imports while ignoring comments, strings, regexes, and type-only imports', () => {
-		const fixtureDir = mkdtempSync(join(tmpdir(), 'bookward-discover-specs-'));
-		try {
-			writeFiles(fixtureDir, {
-				'src/lib/test-chrome.ts': `export function spawnIsolatedChrome() {}\nexport type ChromeOpts = { bin?: string };\n`,
-				'src/lib/components/svelte-dom-test-harness.ts': `import { spawnIsolatedChrome } from '../test-chrome';\nexport class CdpBrowserSession { run() { return spawnIsolatedChrome(); } }\n`,
-				'src/lib/index.ts': `export { CdpBrowserSession } from './components/svelte-dom-test-harness.js';\n`,
-				'src/lib/helpers/hop-b.ts': `export * from '#lib/test-chrome.js';\n`,
-				'src/lib/helpers/hop-a.svelte.ts': `import { spawnIsolatedChrome } from './hop-b';\nexport const launch = () => spawnIsolatedChrome();\n`,
-				'src/lib/helpers/cycle-1.ts': `import { step2 } from './cycle-2';\nexport const step1 = () => step2();\n`,
-				'src/lib/helpers/cycle-2.ts': `import { step1 } from './cycle-1';\nimport { CdpBrowserSession } from '../components/svelte-dom-test-harness';\nexport const step2 = () => ({ step1, CdpBrowserSession });\n`,
-				'src/lib/helpers/type-only-helper.ts': `export type { ChromeOpts } from '../test-chrome';\nexport const pureValue = 42;\n`,
-				'src/lib/direct-chrome.spec.ts': `import { spawnIsolatedChrome } from './test-chrome';\nspawnIsolatedChrome();\n`,
-				'src/lib/transitive-hop.spec.ts': `import { launch } from './helpers/hop-a.svelte';\nlaunch();\n`,
-				'src/lib/barrel-import.spec.ts': `import { CdpBrowserSession } from '#lib';\nnew CdpBrowserSession();\n`,
-				'src/lib/dynamic-import.spec.ts': `const load = () => import('#lib/components/svelte-dom-test-harness.js');\nvoid load;\n`,
-				'src/lib/cyclic-browser.svelte.spec.ts': `import { step1 } from './helpers/cycle-1.js';\nvoid step1;\n`,
-				'src/lib/pure-runes.svelte.spec.ts': `const count = $state(1);\nvoid count;\n`,
-				'src/lib/guardrail-ignore.spec.ts': [
-					`// import { spawnIsolatedChrome } from './test-chrome';`,
-					`/* import { CdpBrowserSession } from '#lib/components/svelte-dom-test-harness.js'; */`,
-					`import type { ChromeOpts } from './test-chrome';`,
-					`import { type ChromeOpts as Opts } from '#lib/test-chrome.js';`,
-					`import { pureValue } from './helpers/type-only-helper';`,
-					`type HarnessModule = typeof import('./components/svelte-dom-test-harness');`,
-					`type InlineOpts = import('./test-chrome').ChromeOpts;`,
-					`const literalSingle = "import { spawnIsolatedChrome } from './test-chrome';";`,
-					`const literalTemplate = \`import { CdpBrowserSession } from '\${String('#lib')}/components/svelte-dom-test-harness.js';\`;`,
-					`const matcher = /import\\s+\\{\\s*spawnIsolatedChrome\\s*\\}\\s+from\\s+['"]#lib\\/test-chrome['"]/g;`,
-					`if (pureValue > 0) /import \\{ CdpBrowserSession \\} from '#lib\\/components\\/svelte-dom-test-harness\\.js'/.test(literalSingle);`,
-					`void [pureValue, literalSingle, literalTemplate, matcher];`,
-					`export type { Opts, HarnessModule, InlineOpts };`,
-				].join('\n'),
-			});
+		const withRunesException = buildVitestProjects([
+			...CHROMIUM_SPEC_FILES,
+			'src/lib/legacy-dom.svelte.spec.ts',
+		]) as TestProjectInlineConfiguration[];
 
-			const discovered = discoverChromiumSpecFiles(fixtureDir);
-			expect(discovered).toEqual([
-				'src/lib/barrel-import.spec.ts',
-				'src/lib/cyclic-browser.svelte.spec.ts',
-				'src/lib/direct-chrome.spec.ts',
-				'src/lib/dynamic-import.spec.ts',
-				'src/lib/transitive-hop.spec.ts',
-			]);
-
-			const allProjects = buildVitestProjects(discovered) as TestProjectInlineConfiguration[];
-			expect(allProjects.map((p) => p.test?.name)).toEqual([
-				'server',
-				'runes',
-				'chromium',
-				'chromium-runes',
-			]);
+		const conventionSamples: ReadonlyArray<[string, string]> = [
+			['src/server.spec.ts', 'server'],
+			['src/lib/unit.test.js', 'server'],
+			['src/lib/counter.svelte.spec.ts', 'runes'],
+			['src/lib/counter.svelte.test.js', 'runes'],
+			['src/lib/dialog.browser.spec.ts', 'chromium'],
+			['src/lib/dialog.browser.test.js', 'chromium'],
+			['src/lib/motion.spec.ts', 'chromium'],
+			['src/lib/reactive.browser.svelte.spec.ts', 'chromium-runes'],
+			['src/lib/reactive.svelte.browser.spec.ts', 'chromium-runes'],
+			['src/lib/legacy-dom.svelte.spec.ts', 'chromium-runes'],
+		];
+		for (const [samplePath, expectedProject] of conventionSamples) {
 			expect(
-				matchingProjectNamesForSpec('src/lib/guardrail-ignore.spec.ts', allProjects),
-			).toEqual(['server']);
-			expect(
-				matchingProjectNamesForSpec('src/lib/pure-runes.svelte.spec.ts', allProjects),
-			).toEqual(['runes']);
-			expect(
-				matchingProjectNamesForSpec('src/lib/cyclic-browser.svelte.spec.ts', allProjects),
-			).toEqual(['chromium-runes']);
-			expect(
-				matchingProjectNamesForSpec('src/lib/transitive-hop.spec.ts', allProjects),
-			).toEqual(['chromium']);
-
-			const emptyBrowserProjects = buildVitestProjects(
-				[],
-			) as TestProjectInlineConfiguration[];
-			expect(emptyBrowserProjects.map((p) => p.test?.name)).toEqual(['server', 'runes']);
-
-			const runesOnlyBrowserProjects = buildVitestProjects([
-				'src/lib/cyclic-browser.svelte.spec.ts',
-			]) as TestProjectInlineConfiguration[];
-			expect(runesOnlyBrowserProjects.map((p) => p.test?.name)).toEqual([
-				'server',
-				'runes',
-				'chromium-runes',
-			]);
-		} finally {
-			rmSync(fixtureDir, { recursive: true, force: true });
+				matchingProjectNamesForSpec(samplePath, withRunesException),
+				`routing for ${samplePath}`,
+			).toEqual([expectedProject]);
 		}
 	});
 
 	it(
-		'compiles .svelte.{js,ts} and .svelte.spec.ts with client runes reactivity ($effect and flushSync) while keeping .svelte SSR working',
+		'executes each spec across server, runes, chromium, and chromium-runes exactly once with client $effect reactivity and .svelte SSR',
 		{ timeout: 45_000 },
 		() => {
 			const workspace = createIsolatedVitestWorkspace({
@@ -316,6 +350,14 @@ describe('Vitest project routing and dependency pinning', () => {
 					`\t\tincrement() { value += 1; },`,
 					`\t};`,
 					`}`,
+				].join('\n'),
+				'src/lib/plain.spec.ts': [
+					`import { describe, expect, it } from 'vitest';`,
+					`describe('server project', () => {`,
+					`\tit('runs standard unit specs once', () => {`,
+					`\t\texpect(2 + 2).toBe(4);`,
+					`\t});`,
+					`});`,
 				].join('\n'),
 				'src/lib/counter.svelte.spec.ts': [
 					`import { flushSync } from 'svelte';`,
@@ -347,15 +389,31 @@ describe('Vitest project routing and dependency pinning', () => {
 					`\t});`,
 					`});`,
 				].join('\n'),
-				'src/lib/browser-helper.ts': `import { CdpBrowserSession } from '#lib/components/svelte-dom-test-harness.js';\nexport const createSession = () => new CdpBrowserSession();\n`,
-				'src/lib/browser-reactivity.svelte.spec.ts': [
+				'src/lib/session.browser.spec.ts': [
+					`import { describe, expect, it } from 'vitest';`,
+					`import { CdpBrowserSession } from '#lib/components/svelte-dom-test-harness.js';`,
+					`describe('chromium naming convention', () => {`,
+					`\tit('routes *.browser.spec.ts to chromium', () => {`,
+					`\t\texpect(new CdpBrowserSession().binary).toBe('/stub/chrome');`,
+					`\t});`,
+					`});`,
+				].join('\n'),
+				'src/lib/motion.spec.ts': [
+					`import { describe, expect, it } from 'vitest';`,
+					`import { resolveChromeBinary } from './test-chrome.js';`,
+					`describe('chromium explicit exception', () => {`,
+					`\tit('routes CHROMIUM_SPEC_FILES entries once', () => {`,
+					`\t\texpect(resolveChromeBinary()).toBe('/stub/chrome');`,
+					`\t});`,
+					`});`,
+				].join('\n'),
+				'src/lib/browser-reactivity.browser.svelte.spec.ts': [
 					`import { flushSync } from 'svelte';`,
 					`import { describe, expect, it } from 'vitest';`,
-					`import { createSession } from './browser-helper.js';`,
-					`describe('chromium-runes project routing and reactivity', () => {`,
-					`\tit('executes transitive browser .svelte.spec.ts with client $effect reactivity', () => {`,
-					`\t\tconst session = createSession();`,
-					`\t\texpect(session.binary).toBe('/stub/chrome');`,
+					`import { CdpBrowserSession } from '#lib/components/svelte-dom-test-harness.js';`,
+					`describe('chromium-runes naming convention and reactivity', () => {`,
+					`\tit('executes *.browser.svelte.spec.ts with client $effect reactivity', () => {`,
+					`\t\texpect(new CdpBrowserSession().binary).toBe('/stub/chrome');`,
 					`\t\tlet count = $state(10);`,
 					`\t\tconst log: number[] = [];`,
 					`\t\tconst stop = $effect.root(() => {`,
@@ -391,12 +449,16 @@ describe('Vitest project routing and dependency pinning', () => {
 					testResults: Array<{ name: string; status: string }>;
 				};
 				expect(report.success).toBe(true);
-				expect(report.numPassedTests).toBe(2);
+				expect(report.numPassedTests).toBe(5);
+				expect(report.testResults).toHaveLength(5);
 				expect(
 					report.testResults.map((suite) => toPosix(relative(workspace, suite.name))).sort(),
 				).toEqual([
-					'src/lib/browser-reactivity.svelte.spec.ts',
+					'src/lib/browser-reactivity.browser.svelte.spec.ts',
 					'src/lib/counter.svelte.spec.ts',
+					'src/lib/motion.spec.ts',
+					'src/lib/plain.spec.ts',
+					'src/lib/session.browser.spec.ts',
 				]);
 			} finally {
 				rmSync(workspace, { recursive: true, force: true });
@@ -432,10 +494,10 @@ describe('Vitest project routing and dependency pinning', () => {
 			}
 
 			const chromiumFailWorkspace = createIsolatedVitestWorkspace({
-				'src/lib/broken-browser.spec.ts': [
+				'src/lib/broken.browser.spec.ts': [
 					`import { describe, expect, it } from 'vitest';`,
 					`import { resolveChromeBinary } from '#lib/test-chrome.js';`,
-					`describe('failing discovered chromium spec', () => {`,
+					`describe('failing browser convention spec', () => {`,
 					`\tit('fails the suite with a non-zero exit code', () => {`,
 					`\t\texpect(resolveChromeBinary()).toBe('/wrong/chrome');`,
 					`\t});`,
@@ -446,7 +508,7 @@ describe('Vitest project routing and dependency pinning', () => {
 				const chromiumFailure = runVitestInWorkspace(chromiumFailWorkspace);
 				expect(chromiumFailure.status).not.toBe(0);
 				expect(`${chromiumFailure.stdout}\n${chromiumFailure.stderr}`).toContain(
-					'broken-browser.spec.ts',
+					'broken.browser.spec.ts',
 				);
 			} finally {
 				rmSync(chromiumFailWorkspace, { recursive: true, force: true });
