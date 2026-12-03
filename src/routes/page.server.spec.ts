@@ -3440,6 +3440,30 @@ describe("page actions", () => {
     expect(futureResult.status).toBe(400);
     expect(futureResult.data.message).toContain("cannot be in the future");
     expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ status: "read", read_id: 13, read_at: "2024-06" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    const partialBody = new FormData();
+    partialBody.set("id", "42");
+    partialBody.set("read_at", "2024/06");
+    partialBody.set("timezone", "Asia/Tokyo");
+    const partialResult = await actions.markRead!({
+      request: new Request("http://afterword.test", { method: "POST", body: partialBody }),
+    } as never);
+    expect(partialResult).toMatchObject({
+      delta: { read: { id: 13, read_at: "2024-06" } },
+    });
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      "http://127.0.0.1:8000/api/recommendations/42/read",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ read_at: "2024-06", timezone: "Asia/Tokyo" }),
+      }),
+    );
   });
   it("loads active catalog sweep progress, remaining rows, and retry status in Settings", async () => {
     const overview = {
