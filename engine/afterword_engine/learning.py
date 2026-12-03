@@ -44,6 +44,7 @@ from .identity import (
     book_identity,
     book_row_exact_and_prefix_match_keys,
 )
+from .read_dates import normalized_date_sql
 
 
 LOGGER = logging.getLogger(__name__)
@@ -143,9 +144,11 @@ def create_recommendation_run(
     session_id: str = "",
     status: str | None = None,
     limit: int | None = None,
+    surface: str | None = None,
     ranking_metadata: dict[str, Any] | None = None,
     discovery_slate_metadata: dict[str, Any] | None = None,
     decision_evidence: dict[str, Any] | None = None,
+    candidate_match_keys: Mapping[int, Any] | None = None,
 ) -> str:
     """Persist a ranked response and return its opaque run identifier.
 
@@ -155,9 +158,16 @@ def create_recommendation_run(
 
     if session_id:
         _validate_identifier(session_id, "session identifier")
+    if surface is not None:
+        if not isinstance(surface, str) or not re.fullmatch(
+            r"[A-Za-z][A-Za-z0-9_.:-]{0,31}", surface
+        ):
+            raise ValueError("Invalid recommendation surface")
     items = list(recommendations)
     run_id = str(uuid.uuid4())
-    metadata = {"status": status or "all"}
+    metadata: dict[str, Any] = {"status": status or "all"}
+    if surface:
+        metadata["surface"] = surface
     if limit is not None:
         metadata["limit"] = int(limit)
     if ranking_metadata:
@@ -191,6 +201,11 @@ def create_recommendation_run(
                 "VALUES(?,?,?,?,?,?)",
                 (run_id, int(item["id"]), rank, float(item.get("score") or 0), propensity, now),
             )
+        shared_match_keys: dict[int, Any] = (
+            dict(candidate_match_keys)
+            if isinstance(candidate_match_keys, Mapping)
+            else {}
+        )
         try:
             con.execute("SAVEPOINT archive_served_exposures")
             precomputed_identities = (
@@ -204,6 +219,7 @@ def create_recommendation_run(
                 recommendations=items,
                 presented_at=now,
                 identity_hashes=precomputed_identities,
+                candidate_match_keys=shared_match_keys,
             )
             con.execute("RELEASE SAVEPOINT archive_served_exposures")
         except Exception:
@@ -213,7 +229,12 @@ def create_recommendation_run(
         if decision_evidence is not None:
             try:
                 con.execute("SAVEPOINT persist_decision_evidence")
-                persist_run_evidence(con, run_id=run_id, evidence=decision_evidence)
+                persist_run_evidence(
+                    con,
+                    run_id=run_id,
+                    evidence=decision_evidence,
+                    candidate_match_keys=shared_match_keys,
+                )
                 con.execute("RELEASE SAVEPOINT persist_decision_evidence")
             except Exception:
                 con.execute("ROLLBACK TO SAVEPOINT persist_decision_evidence")
@@ -247,6 +268,10 @@ def _values_equal(left: Any, right: float | None) -> bool:
 def validate_candidate_run_id(con, candidate_id: int | None, run_id: str | None) -> str | None:
     if run_id is None:
         return None
+    if isinstance(run_id, str):
+        run_id = run_id.strip()
+        if not run_id:
+            return None
     _validate_identifier(run_id, "recommendation run")
     if candidate_id is None or int(candidate_id) <= 0 or not _candidate_exists(con, int(candidate_id)):
         raise ValueError("Recommendation not found")
@@ -281,8 +306,9 @@ def _existing_event_matches(
 
 
 def _find_latest_impression(con, candidate_id: int, run_id: str | None = None):
-    if run_id:
-        return _run_impression(con, run_id, candidate_id)
+    normalized_run_id = run_id.strip() if isinstance(run_id, str) else run_id
+    if normalized_run_id:
+        return _run_impression(con, normalized_run_id, candidate_id)
     return con.execute(
         "SELECT id,run_id,rank,score,propensity,presented_at,visible_at "
         "FROM recommendation_impressions WHERE candidate_id=?1 "
@@ -357,6 +383,8 @@ def record_event_in_connection(
     candidate_id = int(candidate_id)
     if candidate_id <= 0 or not _candidate_exists(con, candidate_id):
         raise ValueError("Recommendation not found")
+    if isinstance(run_id, str):
+        run_id = run_id.strip() or None
     if run_id is not None:
         _validate_identifier(run_id, "recommendation run")
         if _run_impression(con, run_id, candidate_id) is None:
@@ -385,7 +413,7 @@ def record_event_in_connection(
             "('save','reject','maybe_later','restore','read','librarr_import') "
             f"AND {event_not_undo_compensation_sql('e')} "
             f"AND {event_not_undone_feedback_sql('e', 'f')} "
-            "ORDER BY datetime(e.occurred_at) DESC, e.id DESC LIMIT 1",
+            f"ORDER BY datetime({normalized_date_sql('e.occurred_at')}) DESC, e.id DESC LIMIT 1",
             (candidate_id,),
         ).fetchone()
         if latest_lifecycle and latest_lifecycle["event_type"] == "librarr_import":
@@ -527,23 +555,15 @@ def record_event_in_connection(
             occurred_at=timestamp,
         )
     elif active_import is not None and outcome_status in {"created", "updated"}:
-        rev_row = con.execute(
-            "SELECT MAX(revision) revision FROM recommendation_evidence_events WHERE event_key=?",
-            (event_key,),
-        ).fetchone()
-        archived_revision = (
-            int(rev_row["revision"])
-            if rev_row and rev_row["revision"] is not None
-            else archive_recommendation_event(
-                con,
-                event_key=event_key,
-                run_id=effective_run_id,
-                candidate_id=candidate_id,
-                event_type=event_type,
-                value=value,
-                source=source,
-                occurred_at=timestamp,
-            )
+        archived_revision = archive_recommendation_event(
+            con,
+            event_key=event_key,
+            run_id=effective_run_id,
+            candidate_id=candidate_id,
+            event_type=event_type,
+            value=value,
+            source=source,
+            occurred_at=timestamp,
         )
     if (
         archived_revision is not None
@@ -1021,6 +1041,28 @@ def _event_rated_at(raw_metadata: Any) -> str | None:
     return None
 
 
+def _read_event_key_for_candidate(
+    read_id: int,
+    candidate_id: int,
+    existing_events: Iterable[Mapping[str, Any]],
+) -> str:
+    manual_event_key = f"manual-read:{candidate_id}:{read_id:08d}"
+    default_event_key = f"read:{read_id:08d}"
+    existing_list = list(existing_events)
+    existing_by_key = {str(item["event_key"]): item for item in existing_list}
+    if manual_event_key in existing_by_key:
+        return manual_event_key
+    for item in existing_list:
+        if int(item["candidate_id"]) == int(candidate_id):
+            return str(item["event_key"])
+    if (
+        default_event_key not in existing_by_key
+        or int(existing_by_key[default_event_key]["candidate_id"]) == int(candidate_id)
+    ):
+        return default_event_key
+    return f"read:{read_id:08d}:{candidate_id}"
+
+
 def _enrich_single_read_identity_row(con, read_row: Mapping[str, Any]) -> dict[str, Any]:
     from .ingestion import read_identity_rows_with_current_verified_work_ids
 
@@ -1178,19 +1220,19 @@ def sync_read_rating_in_connection(
 
     events_updated = outcomes_created = outcomes_updated = 0
     if existing_events:
-        any_linked_or_attributed = False
         historical_triage = any(
             _event_marked_historical(ev.get("metadata")) for ev in existing_events
         )
+        valid_events: list[dict[str, Any]] = []
+        resolved_impressions: dict[int, Any] = {}
+        any_prelinked = False
         for ev in existing_events:
             event_id = int(ev["id"])
-            event_key = str(ev["event_key"])
             candidate_id = int(ev["candidate_id"])
             if not _candidate_exists(con, candidate_id):
                 continue
+            valid_events.append(ev)
             run_id = str(ev["run_id"]) if ev.get("run_id") is not None else None
-            if run_id is not None:
-                any_linked_or_attributed = True
             impression = (
                 _run_impression(con, run_id, candidate_id)
                 if run_id is not None
@@ -1205,17 +1247,35 @@ def sync_read_rating_in_connection(
                     "ORDER BY o.id DESC LIMIT 1",
                     (event_id, read_id),
                 ).fetchone()
-            if (
-                impression is None
-                and run_id is None
-                and not historical_triage
-                and read_time is not None
-            ):
-                impression = _latest_preceding_impression(
-                    con, candidate_id, read_time, day_precision
+            if run_id is not None or impression is not None:
+                any_prelinked = True
+            resolved_impressions[event_id] = impression
+
+        fallback_best: tuple[dict[str, Any], Any] | None = None
+        if not any_prelinked and not historical_triage and read_time is not None:
+            best_cand, best_imp = select_best_candidate_for_read_in_connection(
+                con,
+                read,
+                read_time=read_time,
+                day_precision=day_precision,
+            )
+            if best_cand is not None and best_imp is not None:
+                best_cid = int(best_cand["id"])
+                matching_ev = next(
+                    (ev for ev in valid_events if int(ev["candidate_id"]) == best_cid),
+                    None,
                 )
-            if impression is not None:
-                any_linked_or_attributed = True
+                if matching_ev is not None:
+                    resolved_impressions[int(matching_ev["id"])] = best_imp
+                else:
+                    fallback_best = (best_cand, best_imp)
+
+        for ev in valid_events:
+            event_id = int(ev["id"])
+            event_key = str(ev["event_key"])
+            candidate_id = int(ev["candidate_id"])
+            run_id = str(ev["run_id"]) if ev.get("run_id") is not None else None
+            impression = resolved_impressions.get(event_id)
             existing_value = ev.get("value")
             value_changed = (existing_value is None) != (rating_value is None) or (
                 existing_value is not None
@@ -1315,60 +1375,52 @@ def sync_read_rating_in_connection(
                             confidence=float(confidence),
                             attributed_at=outcome_at,
                         )
-        if not any_linked_or_attributed and not historical_triage and read_time is not None:
-            best_cand, best_imp = select_best_candidate_for_read_in_connection(
-                con,
-                read,
-                read_time=read_time,
-                day_precision=day_precision,
-            )
-            existing_cids = {int(ev["candidate_id"]) for ev in existing_events}
-            if (
-                best_cand is not None
-                and best_imp is not None
-                and int(best_cand["id"]) not in existing_cids
-            ):
-                fallback_meta: dict[str, Any] = {
-                    "read_source": str(read.get("source") or "unknown")[:32],
-                    "time_precision": "day" if day_precision else "timestamp",
-                }
-                saved_rated_at = (
-                    None
-                    if rating_value is None
-                    else (
-                        effective_rated_at
-                        or next(
-                            (
-                                ts
-                                for ev in existing_events
-                                if (ts := _event_rated_at(ev.get("metadata")))
-                            ),
-                            None,
-                        )
+        if fallback_best is not None:
+            best_cand, best_imp = fallback_best
+            fallback_meta: dict[str, Any] = {
+                "read_source": str(read.get("source") or "unknown")[:32],
+                "time_precision": "day" if day_precision else "timestamp",
+            }
+            saved_rated_at = (
+                None
+                if rating_value is None
+                else (
+                    effective_rated_at
+                    or next(
+                        (
+                            ts
+                            for ev in existing_events
+                            if (ts := _event_rated_at(ev.get("metadata")))
+                        ),
+                        None,
                     )
                 )
-                if saved_rated_at:
-                    fallback_meta["rated_at"] = saved_rated_at
-                result = record_event_in_connection(
-                    con,
-                    event_key=f"read:{read_id:08d}",
-                    candidate_id=int(best_cand["id"]),
-                    event_type="read",
-                    run_id=str(best_imp["run_id"]),
-                    value=rating_value,
-                    source="read_import",
-                    metadata=fallback_meta,
-                    occurred_at=read.get("read_at") or read.get("created_at") or utc_now(),
-                    label=label,
-                    label_kind=label_kind,
-                    confidence=confidence,
-                    read_id=read_id,
-                )
-                events_updated += 1
-                if result["outcome"] == "created":
-                    outcomes_created += 1
-                elif result["outcome"] == "updated":
-                    outcomes_updated += 1
+            )
+            if saved_rated_at:
+                fallback_meta["rated_at"] = saved_rated_at
+            best_cid = int(best_cand["id"])
+            result = record_event_in_connection(
+                con,
+                event_key=_read_event_key_for_candidate(
+                    read_id, best_cid, existing_events
+                ),
+                candidate_id=best_cid,
+                event_type="read",
+                run_id=str(best_imp["run_id"]),
+                value=rating_value,
+                source="read_import",
+                metadata=fallback_meta,
+                occurred_at=read.get("read_at") or read.get("created_at") or utc_now(),
+                label=label,
+                label_kind=label_kind,
+                confidence=confidence,
+                read_id=read_id,
+            )
+            events_updated += 1
+            if result["outcome"] == "created":
+                outcomes_created += 1
+            elif result["outcome"] == "updated":
+                outcomes_updated += 1
         return {
             "events_updated": events_updated,
             "outcomes_created": outcomes_created,
@@ -1531,13 +1583,16 @@ def reconcile_read_outcomes_in_connection(
     impression = None
     if candidate_id is not None and read_time is not None and not skip_attribution:
         impression = _latest_preceding_impression(con, candidate_id, read_time, day_precision)
-        if impression is None:
+        is_manual_read_choice = chosen is not None and str(chosen["event_key"]).startswith(
+            "manual-read:"
+        )
+        if impression is None or (read_at_updated and not is_manual_read_choice):
             best_cand, best_imp = select_best_candidate_for_read_in_connection(
                 con,
                 read_row,
                 read_time=read_time,
                 day_precision=day_precision,
-                preferred_candidate_id=candidate_id,
+                preferred_candidate_id=candidate_id if impression is None else None,
             )
             if (
                 best_cand is not None
@@ -1555,10 +1610,8 @@ def reconcile_read_outcomes_in_connection(
                 )
                 chosen = matching_existing
                 candidate_id = best_cid
-                event_key = (
-                    str(matching_existing["event_key"])
-                    if matching_existing is not None
-                    else f"read:{read_id:08d}"
+                event_key = _read_event_key_for_candidate(
+                    read_id, best_cid, existing_events
                 )
                 event_source = (
                     str(matching_existing["source"] or "read_import")
@@ -1575,7 +1628,9 @@ def reconcile_read_outcomes_in_connection(
         )
         if best_cand is not None:
             candidate_id = int(best_cand["id"])
-            event_key = f"read:{read_id:08d}"
+            event_key = _read_event_key_for_candidate(
+                read_id, candidate_id, existing_events
+            )
             event_source = "read_import"
             impression = best_imp
     if candidate_id is None or event_key is None:
@@ -1675,10 +1730,20 @@ def reconcile_read_outcomes_in_connection(
         other_id = int(other_event["id"])
         if event_id is not None and other_id == event_id:
             continue
-        if other_event.get("run_id") is not None:
+        other_value_changed = not _values_equal(other_event.get("value"), rating_value)
+        other_run_changed = other_event.get("run_id") is not None
+        other_meta_changed = other_event.get("metadata") != encoded_metadata
+        other_occurred_changed = other_event.get("occurred_at") != occurred_at
+        if (
+            other_value_changed
+            or other_run_changed
+            or other_meta_changed
+            or other_occurred_changed
+        ):
             con.execute(
-                "UPDATE recommendation_events SET run_id=NULL,value=?,occurred_at=? WHERE id=?",
-                (rating_value, occurred_at, other_id),
+                "UPDATE recommendation_events "
+                "SET run_id=NULL,value=?,metadata=?,occurred_at=? WHERE id=?",
+                (rating_value, encoded_metadata, occurred_at, other_id),
             )
         archive_recommendation_event(
             con,

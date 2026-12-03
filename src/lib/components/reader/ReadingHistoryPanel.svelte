@@ -161,8 +161,6 @@
     announceActionError,
     onHistoryItemRated,
     onHistoryItemDateChanged,
-    onHistoryEditCommitted,
-    onRegisterHistoryScoreRefresher,
   }: {
     cacheKey: object;
     sessionKey: object;
@@ -179,10 +177,6 @@
     announceActionError: (message: string) => void;
     onHistoryItemRated?: (id: number, rating: number | null) => void;
     onHistoryItemDateChanged?: (id: number, patch: DateOverridePatch) => void;
-    onHistoryEditCommitted?: (jobId: string | null) => void;
-    onRegisterHistoryScoreRefresher?: (
-      refresher: (() => Promise<void>) | null,
-    ) => void;
   } = $props();
 
   const initialCache = untrack(() =>
@@ -235,15 +229,7 @@
       announceSuccess: announceActionSuccess,
       announceError: announceActionError,
       onItemRated: onHistoryItemRated,
-      onHistoryEditCommitted,
     });
-  });
-
-  $effect(() => {
-    onRegisterHistoryScoreRefresher?.(invalidateReadingHistoryScores);
-    return () => {
-      onRegisterHistoryScoreRefresher?.(null);
-    };
   });
 
   $effect(() => {
@@ -445,13 +431,10 @@
     }
   }
 
-  function invalidateReadingHistoryScores(): Promise<void> {
+  function invalidateReadingHistoryScores() {
     const entry = getOrCreateReadingHistoryCacheEntry(activeCacheKey);
     entry.needsScoreRefresh = false;
-    if (readingHistoryState !== "ready") {
-      return Promise.resolve();
-    }
-    return activeScoreBundle.controller.invalidate();
+    void activeScoreBundle.controller.invalidate();
   }
 
   function ensureReadHistoryItemVisible(itemId: number) {
@@ -510,7 +493,6 @@
       });
       const payload = (await response.json().catch(() => ({}))) as {
         item?: Partial<ReadingHistoryItem> & { id: number };
-        job_id?: string | null;
         message?: string;
         detail?: string;
       };
@@ -543,15 +525,7 @@
           ? `Cleared completion date for "${item.title}".`
           : `Updated completion date for "${item.title}" to ${nextReadAt}.`,
       );
-      const jobId =
-        typeof payload.job_id === "string" && payload.job_id
-          ? payload.job_id
-          : null;
-      if (onHistoryEditCommitted) {
-        onHistoryEditCommitted(jobId);
-      } else {
-        void invalidateReadingHistoryScores();
-      }
+      invalidateReadingHistoryScores();
     } catch (error) {
       readingHistory = applyReadingHistoryDatePatch(
         readingHistory,

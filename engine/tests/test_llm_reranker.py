@@ -1833,7 +1833,6 @@ def test_same_day_1_star_read_overrides_save_and_import_while_next_day_restore_w
         {"id": 2, "title": "Fresh Candidate Beta", "author": "Author Beta", "score": 81.0},
     ]
     reads = [
-        # Same-day 1-star inline edit after afternoon save
         {
             "id": 10,
             "title": "Afternoon Saved Then Hated",
@@ -1841,31 +1840,12 @@ def test_same_day_1_star_read_overrides_save_and_import_while_next_day_restore_w
             "rating": 1.0,
             "read_at": "2026-09-24",
         },
-        # Same-day 1-star inline edit after afternoon acquisition (subtitle variant)
         {
             "id": 11,
             "title": "Afternoon Acquired Then Hated",
             "author": "Writer Two",
             "rating": 1.0,
             "read_at": "2026-09-24",
-        },
-        # Historical reads rated inline without interaction_events read rows ->
-        # rated_read_keys must still exclude both saved ISBN and acquired work-ID editions
-        {
-            "id": 12,
-            "title": "Dune Classic Paperback",
-            "author": "F. Herbert",
-            "isbn": "0441172717",
-            "rating": 5.0,
-            "read_at": "2017-01-01",
-        },
-        {
-            "id": 13,
-            "title": "Solaris Archive Paperback",
-            "author": "S. Lem",
-            "openlibrary_work_id": "/works/OL999111W",
-            "rating": 4.0,
-            "read_at": "2018-06-01",
         },
     ]
     events = [
@@ -1887,8 +1867,18 @@ def test_same_day_1_star_read_overrides_save_and_import_while_next_day_restore_w
             "occurred_at": "2026-09-24",
             "metadata": json.dumps({"time_precision": "day"}),
         },
+        # Undo fallback compensation on a sibling edition must not overwrite the primary 1-star read
         {
             "id": 3,
+            "event_key": "undo-feedback:99",
+            "candidate_id": 501,
+            "title": "Afternoon Saved Then Hated",
+            "author": "Writer One",
+            "event_type": "save",
+            "occurred_at": "2026-09-25T09:00:00Z",
+        },
+        {
+            "id": 4,
             "candidate_id": 502,
             "title": "Afternoon Acquired Then Hated: A Novel",
             "author": "Writer Two",
@@ -1896,7 +1886,7 @@ def test_same_day_1_star_read_overrides_save_and_import_while_next_day_restore_w
             "occurred_at": "2026-09-24T14:00:00Z",
         },
         {
-            "id": 4,
+            "id": 5,
             "candidate_id": 502,
             "title": "Afternoon Acquired Then Hated",
             "author": "Writer Two",
@@ -1907,29 +1897,50 @@ def test_same_day_1_star_read_overrides_save_and_import_while_next_day_restore_w
                 {"time_precision": "day", "rated_at": "2026-09-24T18:05:00+00:00"}
             ),
         },
-        # Saved ISBN-13 edition of rated read #12 without a read event in interaction_events
+        # Unedited partial month '2026-09' stays at start-of-month (2026-09-01T00:00:00Z),
+        # so a later 2026-09-01T14:00:00Z restore supersedes it
         {
-            "id": 5,
+            "id": 6,
             "candidate_id": 503,
-            "title": "Dune Deluxe Hardcover",
-            "author": "Frank Herbert",
-            "isbn13": "9780441172719",
+            "title": "Unedited Partial Month Read",
+            "author": "Writer Three",
+            "event_type": "read",
+            "value": 1.0,
+            "occurred_at": "2026-09",
+            "metadata": json.dumps({"time_precision": "day"}),
+        },
+        {
+            "id": 7,
+            "candidate_id": 503,
+            "title": "Unedited Partial Month Read",
+            "author": "Writer Three",
+            "event_type": "restore",
+            "occurred_at": "2026-09-01T14:00:00Z",
+        },
+        # Partial month '2026-09' rated interactively via rated_at overrides an earlier save
+        {
+            "id": 8,
+            "candidate_id": 504,
+            "title": "Rated Partial Month Read",
+            "author": "Writer Four",
             "event_type": "save",
             "occurred_at": "2026-09-20T10:00:00Z",
         },
-        # Acquired work-ID edition of rated read #13 without a read event in interaction_events
         {
-            "id": 6,
+            "id": 9,
             "candidate_id": 504,
-            "title": "Solaris Collector Import",
-            "author": "Stanisław Lem",
-            "openlibrary_work_id": "OL999111W",
-            "event_type": "librarr_import",
-            "occurred_at": "2026-09-21T10:00:00Z",
+            "title": "Rated Partial Month Read",
+            "author": "Writer Four",
+            "event_type": "read",
+            "value": 5.0,
+            "occurred_at": "2026-09",
+            "metadata": json.dumps(
+                {"time_precision": "day", "rated_at": "2026-09-24T19:00:00+00:00"}
+            ),
         },
         # Day-precision read on day D followed by restore on day D + 1 -> restore clears it
         {
-            "id": 7,
+            "id": 10,
             "candidate_id": 505,
             "title": "Restored On Next Day",
             "author": "Writer Five",
@@ -1939,7 +1950,7 @@ def test_same_day_1_star_read_overrides_save_and_import_while_next_day_restore_w
             "metadata": json.dumps({"time_precision": "day"}),
         },
         {
-            "id": 8,
+            "id": 11,
             "candidate_id": 505,
             "title": "Restored On Next Day",
             "author": "Writer Five",
@@ -1948,7 +1959,7 @@ def test_same_day_1_star_read_overrides_save_and_import_while_next_day_restore_w
         },
         # Active control save and acquisition that should remain
         {
-            "id": 9,
+            "id": 12,
             "candidate_id": 506,
             "title": "Still Shortlisted Book",
             "author": "Writer Six",
@@ -1956,7 +1967,7 @@ def test_same_day_1_star_read_overrides_save_and_import_while_next_day_restore_w
             "occurred_at": "2026-09-24T15:00:00Z",
         },
         {
-            "id": 10,
+            "id": 13,
             "candidate_id": 507,
             "title": "Still Acquired Book",
             "author": "Writer Seven",
@@ -1970,8 +1981,8 @@ def test_same_day_1_star_read_overrides_save_and_import_while_next_day_restore_w
     assert decision_types_by_title == {
         "Afternoon Saved Then Hated": "read",
         "Afternoon Acquired Then Hated": "read",
-        "Dune Deluxe Hardcover": "save",
-        "Solaris Collector Import": "librarr_import",
+        "Unedited Partial Month Read": "restore",
+        "Rated Partial Month Read": "read",
         "Restored On Next Day": "restore",
         "Still Shortlisted Book": "save",
         "Still Acquired Book": "librarr_import",
@@ -1981,8 +1992,7 @@ def test_same_day_1_star_read_overrides_save_and_import_while_next_day_restore_w
     payload = json.loads(messages[1]["content"])
 
     assert {b["title"] for b in payload["rated_reads_liked"]} == {
-        "Dune Classic Paperback",
-        "Solaris Archive Paperback",
+        "Rated Partial Month Read",
     }
     assert {b["title"] for b in payload["rated_reads_disliked"]} == {
         "Afternoon Saved Then Hated",

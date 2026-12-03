@@ -69,7 +69,6 @@ type SharedRatingSession = {
     announceSuccess: (message: string) => void;
     announceError: (message: string) => void;
     onItemRated?: (id: number, rating: number | null) => void;
-    onHistoryEditCommitted?: (jobId: string | null) => void;
   }) => void;
   subscribeState: (listener: RatingListener) => () => void;
   subscribeItemRating: (listener: ItemRatingListener) => () => void;
@@ -85,13 +84,11 @@ export function getSharedRatingSession(sessionKey: object): SharedRatingSession 
   let overrides: Record<number, number | null> = {};
   let pendingIds = new Set<number>();
   let previousHistoryRef: unknown = null;
-  let latestRatingJobId: string | null = null;
   let handlers: {
     getProfileHeaders: () => Record<string, string>;
     announceSuccess: (message: string) => void;
     announceError: (message: string) => void;
     onItemRated?: (id: number, rating: number | null) => void;
-    onHistoryEditCommitted?: (jobId: string | null) => void;
   } = {
     getProfileHeaders: () => ({} as Record<string, string>),
     announceSuccess: (_message: string) => {},
@@ -114,7 +111,6 @@ export function getSharedRatingSession(sessionKey: object): SharedRatingSession 
       });
       const payload = (await response.json().catch(() => ({}))) as {
         item?: { rating?: number | null };
-        job_id?: string | null;
         message?: string;
         detail?: string;
       };
@@ -126,10 +122,6 @@ export function getSharedRatingSession(sessionKey: object): SharedRatingSession 
           ),
         );
       }
-      latestRatingJobId =
-        typeof payload.job_id === "string" && payload.job_id
-          ? payload.job_id
-          : null;
       return payload.item && "rating" in payload.item
         ? (payload.item.rating ?? null)
         : nextRating;
@@ -149,26 +141,14 @@ export function getSharedRatingSession(sessionKey: object): SharedRatingSession 
     },
     onCommittedSuccess: ({ title, rating }) => {
       handlers.announceSuccess(formatRatingConfirmation(title, rating));
-      const jobId = latestRatingJobId;
-      latestRatingJobId = null;
-      if (handlers.onHistoryEditCommitted) {
-        handlers.onHistoryEditCommitted(jobId);
-      } else {
-        for (const listener of scoreRefreshListeners) {
-          listener();
-        }
+      for (const listener of scoreRefreshListeners) {
+        listener();
       }
     },
     onRollbackError: ({ serverMutatedBeforeFailure, error }) => {
-      const jobId = latestRatingJobId;
-      latestRatingJobId = null;
       if (serverMutatedBeforeFailure) {
-        if (handlers.onHistoryEditCommitted) {
-          handlers.onHistoryEditCommitted(jobId);
-        } else {
-          for (const listener of scoreRefreshListeners) {
-            listener();
-          }
+        for (const listener of scoreRefreshListeners) {
+          listener();
         }
       }
       handlers.announceError(

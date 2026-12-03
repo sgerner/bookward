@@ -128,6 +128,8 @@ def load_interaction_events(
     profile across browsers and devices.
     """
     values: tuple[Any, ...] = (max(1, min(MAX_INTERACTION_EVENTS, int(limit))),)
+    from .read_dates import normalized_date_sql
+
     query = f"""
         SELECT id,event_key,candidate_id,event_type,value,occurred_at,title,author,genres,description,release_date,metadata
         FROM (
@@ -152,18 +154,10 @@ def load_interaction_events(
         )
         ORDER BY COALESCE(
             CASE
-                WHEN metadata IS NOT NULL AND json_valid(metadata)
+                WHEN event_type='read' AND metadata IS NOT NULL AND json_valid(metadata)
                 THEN datetime(json_extract(metadata, '$.rated_at'))
             END,
-            datetime(
-                CASE
-                    WHEN TRIM(occurred_at) GLOB '[0-9][0-9][0-9][0-9]'
-                    THEN TRIM(occurred_at) || '-01-01'
-                    WHEN replace(TRIM(occurred_at), '/', '-') GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]'
-                    THEN replace(TRIM(occurred_at), '/', '-') || '-01'
-                    ELSE replace(TRIM(occurred_at), '/', '-')
-                END
-            )
+            datetime({normalized_date_sql('occurred_at')})
         ) DESC,id DESC
         LIMIT ?
     """
@@ -392,7 +386,12 @@ def _parse_datetime(value: object) -> datetime | None:
                 try:
                     parsed = datetime.strptime(raw, "%Y-%m-%d %H:%M:%S")
                 except ValueError:
-                    return None
+                    from .read_dates import read_day
+
+                    parsed_day = read_day(value)
+                    if parsed_day is None:
+                        return None
+                    parsed = datetime.combine(parsed_day, datetime.min.time())
     else:
         return None
     return parsed.replace(tzinfo=parsed.tzinfo or UTC).astimezone(UTC)
@@ -403,6 +402,7 @@ _ELIGIBLE_EVENT_TYPES = frozenset(
 )
 _UNSET = object()
 _DAY_ONLY_DATE_RE = re.compile(r"^\d{4}[-/]\d{2}[-/]\d{2}$")
+_PARTIAL_DATE_RE = re.compile(r"^\d{4}(?:[-/](?:0[1-9]|1[0-2]))?$")
 
 
 def _extract_read_event_metadata(raw_metadata: object) -> tuple[str | None, str | None]:
@@ -431,6 +431,10 @@ def _extract_read_event_metadata(raw_metadata: object) -> tuple[str | None, str 
 
 
 def _is_day_precision_timestamp(raw_occurred: object, time_precision: str | None) -> bool:
+    if isinstance(raw_occurred, str) and _PARTIAL_DATE_RE.match(raw_occurred.strip()):
+        return False
+    if time_precision in {"year", "month"}:
+        return False
     if time_precision == "day":
         return True
     if time_precision == "timestamp":

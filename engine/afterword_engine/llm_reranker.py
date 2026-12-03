@@ -91,7 +91,12 @@ def _parse_datetime(value: object) -> datetime | None:
                 except ValueError:
                     continue
             if parsed is None:
-                return None
+                from .read_dates import read_day
+
+                parsed_day = read_day(raw)
+                if parsed_day is None:
+                    return None
+                parsed = datetime.combine(parsed_day, datetime.min.time())
     else:
         return None
     return parsed.replace(tzinfo=parsed.tzinfo or UTC).astimezone(UTC)
@@ -174,6 +179,7 @@ def _parse_genres(raw_genres: object, *, limit: int = 4) -> list[str]:
 
 
 _DAY_ONLY_DATE_RE = re.compile(r"^\d{4}[-/]\d{2}[-/]\d{2}$")
+_PARTIAL_DATE_RE = re.compile(r"^\d{4}(?:[-/](?:0[1-9]|1[0-2]))?$")
 
 
 def _extract_read_event_metadata(raw_metadata: object) -> tuple[str | None, str | None]:
@@ -202,6 +208,10 @@ def _extract_read_event_metadata(raw_metadata: object) -> tuple[str | None, str 
 
 
 def _is_day_precision_timestamp(raw_occurred: object, time_precision: str | None) -> bool:
+    if isinstance(raw_occurred, str) and _PARTIAL_DATE_RE.match(raw_occurred.strip()):
+        return False
+    if time_precision in {"year", "month"}:
+        return False
     if time_precision == "day":
         return True
     if time_precision == "timestamp":
@@ -410,7 +420,6 @@ def _build_rerank_prompt_data(
     )
 
     seen_reads = WorkIdentityIndex()
-    rated_reads = WorkIdentityIndex()
     liked: list[dict[str, Any]] = []
     disliked: list[dict[str, Any]] = []
     for _recency, r in ordered_reads:
@@ -428,9 +437,8 @@ def _build_rerank_prompt_data(
             continue
         seen_reads.update(r_keys)
         rating = _safe_float(r.get("rating"))
-        if rating is None or rating <= 0.0:
+        if rating is None:
             continue
-        rated_reads.update(r_keys)
         author = " ".join(str(r.get("author") or "").split())[:100].strip()
         entry = {"title": title, "author": author, "rating": rating}
         if rating >= 3.5 and len(liked) < cap_items:
@@ -457,9 +465,8 @@ def _build_rerank_prompt_data(
             continue
         if event_type == "read":
             rating = decision["value"]
-            if rating is not None and rating > 0.0 and not seen_reads.matches_index(decision["keys"]):
+            if rating is not None and not seen_reads.matches_index(decision["keys"]):
                 seen_reads.update(decision["keys"])
-                rated_reads.update(decision["keys"])
                 read_entry = {"title": title, "author": author, "rating": rating}
                 if rating >= 3.5 and len(liked) < cap_items:
                     liked.append(read_entry)
@@ -473,13 +480,9 @@ def _build_rerank_prompt_data(
             "genres": decision["genres"],
         }
         if event_type == "save":
-            if rated_reads.matches_index(decision["keys"]):
-                continue
             if len(saved_discovery) < cap_items:
                 saved_discovery.append(item_info)
         elif event_type == "librarr_import":
-            if rated_reads.matches_index(decision["keys"]):
-                continue
             if len(acquired_discovery) < cap_items:
                 acquired_discovery.append(item_info)
         elif event_type == "reject":

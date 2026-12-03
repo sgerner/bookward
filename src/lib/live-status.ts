@@ -187,6 +187,7 @@ export type RecommendationStatusInput = {
   digestVisible: boolean;
   digestRequested?: boolean;
   discoverHasMore: boolean;
+  decisionsHasMore?: boolean;
   hydrating?: boolean;
   loading?: boolean;
   hasError?: boolean;
@@ -204,6 +205,7 @@ export function formatRecommendationStatus({
   digestVisible,
   digestRequested = false,
   discoverHasMore,
+  decisionsHasMore = false,
   hydrating = false,
   loading = false,
   hasError = false,
@@ -216,12 +218,30 @@ export function formatRecommendationStatus({
     return "Loading recommendations…";
   }
   if (loading) {
-    return view === "decisions"
-      ? "Loading past decisions…"
-      : "Searching recommendations…";
+    if (view === "decisions") return "Loading past decisions…";
+    return hasActiveFilter
+      ? "Searching recommendations…"
+      : "Loading recommendations…";
   }
 
   if (matchedCount === 0) {
+    if (view === "discover" && !digestRequested && discoverHasMore) {
+      return hasActiveFilter
+        ? "More matching recommendations are available."
+        : "More recommendations are available.";
+    }
+    if (view === "decisions" && decisionFilter !== "read" && decisionsHasMore) {
+      if (hasActiveFilter) {
+        return "More matching past decisions are available.";
+      }
+      if (decisionFilter === "maybe_later") {
+        return "More deferred books are available.";
+      }
+      if (decisionFilter === "rejected") {
+        return "More passed books are available.";
+      }
+      return "More past decisions are available.";
+    }
     if (view === "saved" && shortlistTotalCount === 0) {
       return "Your shortlist is empty.";
     }
@@ -254,6 +274,12 @@ export function formatRecommendationStatus({
       return "No recommendations yet. Import reading history in Settings or manage sources to get started.";
     }
     return "You are all caught up.";
+  }
+
+  if (view === "discover" && visibleCount === 0) {
+    return hasActiveFilter
+      ? "More matching recommendations are available."
+      : "More recommendations are available.";
   }
 
   if (view === "saved") {

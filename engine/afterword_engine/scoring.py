@@ -15,6 +15,7 @@ from .identity import (
     ReadIdentityIndex,
     book_row_exact_and_prefix_match_keys,
 )
+from .read_dates import normalized_date_sql
 from .subjects import normalize_subjects
 SCORING_BATCH_SIZE = 256
 LOGGER = logging.getLogger(__name__)
@@ -392,6 +393,9 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
     candidate_keys_by_id: dict[
         int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
     ] = {}
+    batch_index_keys_by_id: dict[
+        int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
+    ] = {}
     eligible_candidates = []
     for item in candidates:
         eligible_source = eligible_sources.get(int(item["id"]))
@@ -404,51 +408,26 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
             *candidate_keys
         ):
             continue
-        candidate_keys_by_id[int(item["id"])] = candidate_keys
-        eligible_candidates.append(
-            apply_eligible_source_attribution(dict(item), eligible_source)
-        )
+        cid = int(item["id"])
+        candidate_keys_by_id[cid] = candidate_keys
+        attributed_item = apply_eligible_source_attribution(dict(item), eligible_source)
+        if attributed_item.get("source_url") == item.get("source_url") or "/works/ol" not in (
+            str(attributed_item.get("source_url") or "") + str(item.get("source_url") or "")
+        ).casefold():
+            batch_index_keys_by_id[cid] = candidate_keys
+        eligible_candidates.append(attributed_item)
     candidates = eligible_candidates
-    shortlist_candidates = rows(
-        "SELECT c.*, COALESCE(s.name, '') source_name, COALESCE(s.weight, 1.0) source_weight, "
-        "q.openlibrary_work_id quality_openlibrary_work_id,"
-        "q.work_id quality_work_id,q.provider quality_provider,"
-        "q.provider_id AS quality_provider_id,"
-        "q.isbn13 quality_isbn13,q.isbn10 quality_isbn10,"
-        "COALESCE(q.isbn_verified,0) quality_isbn_verified,"
-        "q.quality_status quality_status,q.audit_version quality_audit_version,"
-        "CASE WHEN q.quality_score>0 THEN q.quality_score "
-        "WHEN q.quality_status='accepted' OR q.candidate_id IS NULL THEN 0.85 ELSE 0 END AS catalog_confidence "
-        "FROM candidates c LEFT JOIN sources s ON s.id=c.source_id "
-        "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
-        "WHERE c.status IN ('saved','imported')"
-    )
-    eligible_shortlist = []
-    for item in shortlist_candidates:
-        shortlist_keys = book_row_exact_and_prefix_match_keys(item)
-        if read_identity_index.matches(item, candidate_keys=shortlist_keys):
-            continue
-        candidate_keys_by_id[int(item["id"])] = shortlist_keys
-        eligible_shortlist.append(item)
-    shortlist_candidates = eligible_shortlist
-    if not candidates and not shortlist_candidates:
-        return 0
+    if not candidates: return 0
     from .event_reversals import event_active_embedding_signal_sql, feedback_active_sql
-    normalized_occurred_sql = (
-        "CASE "
-        "WHEN TRIM(occurred_at) GLOB '[0-9][0-9][0-9][0-9]' THEN TRIM(occurred_at) || '-01-01' "
-        "WHEN replace(TRIM(occurred_at), '/', '-') GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]' "
-        "THEN replace(TRIM(occurred_at), '/', '-') || '-01' "
-        "ELSE replace(TRIM(occurred_at), '/', '-') END"
-    )
+
     interaction_candidates = rows(
         f"""SELECT DISTINCT c.* FROM candidates c WHERE c.id IN (
             SELECT candidate_id FROM (
                 SELECT e.candidate_id,
                        COALESCE(
                            CASE
-                               WHEN e.metadata IS NOT NULL AND json_valid(e.metadata)
-                               THEN json_extract(e.metadata, '$.rated_at')
+                               WHEN e.event_type='read' AND e.metadata IS NOT NULL AND json_valid(e.metadata)
+                               THEN datetime(json_extract(e.metadata, '$.rated_at'))
                            END,
                            e.occurred_at
                        ) AS occurred_at
@@ -463,17 +442,16 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
                     SELECT 1 FROM recommendation_events e
                     WHERE e.event_key='feedback:' || f.id
                   )
-            ) ORDER BY datetime({normalized_occurred_sql}) DESC LIMIT 5000
+            ) ORDER BY datetime({normalized_date_sql('occurred_at')}) DESC LIMIT 5000
         ) ORDER BY c.id"""
     )
-    scored_targets = [*candidates, *shortlist_candidates]
-    candidate_items_by_id = {int(item["id"]): item for item in scored_targets}
+    candidate_items_by_id = {int(item["id"]): item for item in candidates}
     for item in interaction_candidates:
         candidate_items_by_id.setdefault(int(item["id"]), item)
     candidate_items = list(candidate_items_by_id.values())
     from .publication_year_metadata import attach_publication_years
     with connect() as con:
-        attach_publication_years(con, reads, scored_targets)
+        attach_publication_years(con, reads, candidates)
     embedder = embedder or get_embedder(backend, model, url, api_key)
     read_vectors = await cached_vectors(embedder,"read",reads)
     all_candidate_vectors = await cached_vectors(
@@ -487,7 +465,6 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
         for item, vector in zip(candidate_items, all_candidate_vectors)
     }
     candidate_vectors = [vectors_by_id[int(item["id"])] for item in candidates]
-    shortlist_vectors = [vectors_by_id[int(item["id"])] for item in shortlist_candidates]
     with connect() as con:
         shelf_rows = con.execute(
             "SELECT shelf, source, title, author, additional_authors, isbn, openlibrary_work_id "
@@ -505,23 +482,10 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
     to_read_lookup = AsymmetricIdentityLookup.from_rows(to_read_rows)
 
     read_profile = prepare_read_profile(reads, read_vectors)
-    ranked = (
-        rank_candidates_with_profile(
-            read_profile,
-            candidates,
-            candidate_vectors,
-        )
-        if candidates
-        else []
-    )
-    ranked_shortlist = (
-        rank_candidates_with_profile(
-            read_profile,
-            shortlist_candidates,
-            shortlist_vectors,
-        )
-        if shortlist_candidates
-        else []
+    ranked = rank_candidates_with_profile(
+        read_profile,
+        candidates,
+        candidate_vectors,
     )
     candidate_inputs_by_id = {int(item["id"]): item for item in candidates}
     batch_id = uuid.uuid4().hex
@@ -584,48 +548,6 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
                 cid = int(candidate["id"])
                 to_read_written_ids.append(cid)
                 to_read_written_sources[cid] = matched_providers
-        for shortlist_item in ranked_shortlist:
-            shortlist_keys = candidate_keys_by_id.get(int(shortlist_item["id"]))
-            if shortlist_keys is None:
-                shortlist_keys = book_row_exact_and_prefix_match_keys(shortlist_item)
-            base_score = float(shortlist_item["score"])
-            matched_to_read_rows = to_read_lookup.matching_rows(
-                shortlist_item, candidate_keys=shortlist_keys
-            )
-            if matched_to_read_rows:
-                matched_providers = sorted(
-                    {
-                        to_read_shelf_provider(srow.get("source"))
-                        for srow in matched_to_read_rows
-                    }
-                )
-                shelf_explanation = format_to_read_shelf_explanation(matched_providers)
-                shortlist_item["score"] = round(min(100.0, base_score + 10.0), 1)
-                explanation = [
-                    item
-                    for item in (shortlist_item.get("explanation") or [])
-                    if item not in TO_READ_SHELF_EXPLANATIONS
-                ]
-                explanation.insert(0, shelf_explanation)
-                shortlist_item["explanation"] = explanation
-            encoded_shortlist_explanation = json.dumps(shortlist_item["explanation"])
-            cursor = con.execute(
-                "UPDATE candidates SET score=?, explanation=?, "
-                "score_batch_id=CASE WHEN score IS ? AND explanation IS ? THEN score_batch_id ELSE NULL END, "
-                "updated_at=CURRENT_TIMESTAMP WHERE id=? AND status IN ('saved','imported')",
-                (
-                    shortlist_item["score"],
-                    encoded_shortlist_explanation,
-                    shortlist_item["score"],
-                    encoded_shortlist_explanation,
-                    shortlist_item["id"],
-                ),
-            )
-            if cursor.rowcount == 1 and shortlist_item.get("quality_status") is not None:
-                con.execute(
-                    "UPDATE candidate_quality SET metadata_confidence=?,updated_at=CURRENT_TIMESTAMP WHERE candidate_id=?",
-                    (shortlist_item["metadata_confidence"], shortlist_item["id"]),
-                )
         if written:
             written_ids = {int(item["id"]) for item in written}
             written_inputs = [
@@ -694,7 +616,10 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
                     to_read_candidate_sources=to_read_written_sources,
                 )
                 capture_status = persist_scoring_batch(
-                    con, batch_id=batch_id, evidence=evidence
+                    con,
+                    batch_id=batch_id,
+                    evidence=evidence,
+                    candidate_match_keys=batch_index_keys_by_id,
                 )
                 if capture_status in {"complete", "incomplete"}:
                     marks = ",".join("?" for _ in written_ids)

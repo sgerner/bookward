@@ -1292,6 +1292,28 @@ def test_same_day_read_end_of_day_override_and_next_day_restore():
             "author": "Author Three",
             "genres": ["Solar myth"],
         },
+        # Partial YYYY-MM read without rated_at stays at 2026-09-01T00:00:00Z (not promoted to end-of-day)
+        {
+            "id": 7,
+            "candidate_id": 40,
+            "event_type": "read",
+            "value": 1.0,
+            "occurred_at": "2026-09",
+            "metadata": json.dumps({"read_source": "goodreads_csv", "time_precision": "day"}),
+            "title": "Partial Month Read",
+            "author": "Author Four",
+            "genres": ["Solar myth"],
+        },
+        {
+            "id": 8,
+            "candidate_id": 40,
+            "event_type": "restore",
+            "value": None,
+            "occurred_at": "2026-09-01T14:00:00+00:00",
+            "title": "Partial Month Read",
+            "author": "Author Four",
+            "genres": ["Solar myth"],
+        },
     ]
 
     observations = _latest_observations(
@@ -1303,6 +1325,14 @@ def test_same_day_read_end_of_day_override_and_next_day_restore():
     assert by_candidate[10]["label"] == 0.0
     assert by_candidate[20]["label"] == 0.0
     assert 30 not in by_candidate
+    assert 40 not in by_candidate
+    assert ip._effective_event_datetime(
+        {
+            "event_type": "read",
+            "occurred_at": "2026",
+            "metadata": json.dumps({"read_source": "goodreads_csv", "time_precision": "day"}),
+        }
+    ) == datetime(2026, 1, 1, 0, 0, tzinfo=UTC)
 
 
 def test_rated_at_preserves_2017_and_2018_inline_edits_while_unedited_imports_decay():

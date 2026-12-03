@@ -1807,7 +1807,7 @@ def test_single_pass_per_row_parsing_across_serving_digest_scoring_and_quality(
         _dedupe_and_hide(con)
     assert row_parse_calls == 6
 
-    # score_all: 2 reads + 2 eligible candidates + 2 shortlist candidates + 2 shelf items = 8 row parses (candidates & shortlist reused across read + shelf checks)
+    # score_all: 2 reads + 2 eligible candidates + 2 shelf items = 6 row parses (candidates reused across read + 2 shelf checks)
     class FakeEmbedder:
         name, model = "test", "single-pass-score"
 
@@ -1816,4 +1816,4 @@ def test_single_pass_per_row_parsing_across_serving_digest_scoring_and_quality(
 
     row_parse_calls = 0
     assert asyncio.run(score_all(embedder=FakeEmbedder())) == 2
-    assert row_parse_calls == 8
+    assert row_parse_calls == 6

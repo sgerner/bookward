@@ -107,7 +107,6 @@
     announceActionSuccess,
     announceActionError,
     onHistoryItemRated,
-    onHistoryEditCommitted,
     onCatalogAuditCompleted,
     restoreFenced = false,
     restoreFenceDetail = "",
@@ -141,7 +140,6 @@
     announceActionSuccess: (message: string) => void;
     announceActionError: (message: string) => void;
     onHistoryItemRated?: (id: number, rating: number | null) => void;
-    onHistoryEditCommitted?: (jobId: string | null) => void;
     onCatalogAuditCompleted: () => Promise<void> | void;
     restoreFenced?: boolean;
     restoreFenceDetail?: string;
@@ -165,12 +163,6 @@
       announceSuccess: announceActionSuccess,
       announceError: announceActionError,
       onItemRated: onHistoryItemRated,
-      onHistoryEditCommitted: onHistoryEditCommitted
-        ? (jobId) => {
-            markCachedReadingHistoryScoreRefreshNeeded(readingHistoryCacheKey);
-            onHistoryEditCommitted(jobId);
-          }
-        : undefined,
     });
   });
 
@@ -1173,11 +1165,11 @@
         </h2>
       </div>
       <span class="badge shrink-0 preset-tonal-surface"
-        >Read-shelf history</span
+        >History &amp; shelf priors</span
       >
     </div>
     <p class="mt-1 text-sm leading-6 text-surface-700-300">
-      Import completed books, ratings, read dates, and unread shelves from Goodreads, The StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing exports. Bookward detects the format automatically.
+      Import completed books, ratings, and read dates from Goodreads, The StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing exports, and sync <code>to-read</code> boosts and <code>currently-reading</code> shelf priors outside Read History and Shortlist. Bookward detects the format automatically.
     </p>
     <label
       class="mt-5 block min-w-0 text-sm font-medium text-surface-800-200"

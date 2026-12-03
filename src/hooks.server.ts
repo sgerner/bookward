@@ -316,11 +316,7 @@ export const handle: Handle = async ({ event, resolve }) => {
 			return withSecurityHeaders(response);
 		}
 		const user = lookup.user;
-		const boundProfile =
-			event.request.headers.has('x-bookward-profile') ||
-			path.startsWith('/api/jobs/') ||
-			mutation ||
-			sessionBoundOidcStart;
+		const boundProfile = event.request.headers.has('x-bookward-profile') || mutation || sessionBoundOidcStart;
 		if (boundProfile) {
 			let expected = '';
 			try {
