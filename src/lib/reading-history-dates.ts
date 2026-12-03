@@ -1,4 +1,9 @@
-import type { ParsedValue } from "#lib/reading-history-ratings.js";
+import {
+  effectiveBookRating,
+  type FocusDocumentLike,
+  type FocusableElementLike,
+  type ParsedValue,
+} from "#lib/reading-history-ratings.js";
 
 export const READ_DATE_INPUT_VALIDATION_MESSAGE =
   "Enter a valid completion date (YYYY, YYYY-MM, or YYYY-MM-DD).";
@@ -9,6 +14,9 @@ export const FUTURE_READ_DATE_MESSAGE =
 
 const IANA_TIMEZONE_PATTERN = /^[A-Za-z0-9_+.-]+(?:\/[A-Za-z0-9_+.-]+)*$/;
 const MAX_LOCAL_OFFSET_MS = 14 * 60 * 60 * 1000;
+
+const hasOwn = (record: object, key: PropertyKey): boolean =>
+  Object.prototype.hasOwnProperty.call(record, key);
 
 export function formatLocalIsoDate(now: Date = new Date()): string {
   const year = String(now.getFullYear()).padStart(4, "0");
@@ -303,6 +311,16 @@ export function isReadDateSaveDisabled(params: {
   return current === saved;
 }
 
+export function formatDateConfirmation(
+  title: string,
+  readAt: string | null,
+): string {
+  if (readAt === null) {
+    return `Cleared completion date for "${title}".`;
+  }
+  return `Updated completion date for "${title}" to ${readAt}.`;
+}
+
 export type DateOverridePatch = {
   read_at: string | null;
   source?: string;
@@ -320,6 +338,48 @@ export function applyReadingHistoryDatePatch<
         }
       : item,
   );
+}
+
+export function effectiveBookDatePatch(
+  id: number,
+  serverReadAt: string | null | undefined,
+  serverSource: string | undefined,
+  overrides: Record<number, DateOverridePatch>,
+): { read_at: string | null; source: string } {
+  if (hasOwn(overrides, id)) {
+    const patch = overrides[id];
+    return {
+      read_at: patch.read_at,
+      source: patch.source ?? serverSource ?? "",
+    };
+  }
+  return {
+    read_at: serverReadAt ?? null,
+    source: serverSource ?? "",
+  };
+}
+
+export function applyDateOverrides<
+  T extends { id: number; read_at: string | null; source?: string },
+>(items: readonly T[], overrides: Record<number, DateOverridePatch>): T[] {
+  return items.map((item) => {
+    if (!hasOwn(overrides, item.id)) return item;
+    const next = effectiveBookDatePatch(
+      item.id,
+      item.read_at,
+      item.source,
+      overrides,
+    );
+    const sameReadAt = next.read_at === item.read_at;
+    const sameSource =
+      item.source === undefined || next.source === item.source;
+    if (sameReadAt && sameSource) return item;
+    return {
+      ...item,
+      read_at: next.read_at,
+      ...(item.source !== undefined ? { source: next.source } : {}),
+    };
+  });
 }
 
 function normalizeRecentReadAtKey(raw: string): string {
@@ -389,4 +449,370 @@ export function compareRecentReadsOrder<
   }
 
   return right.id - left.id;
+}
+
+export function deriveRecentReads<
+  T extends {
+    id: number;
+    title: string;
+    author: string;
+    rating: number | null;
+    read_at?: string | null;
+    source?: string;
+    created_at?: string;
+  },
+>(
+  serverHistory: readonly T[],
+  loadedHistory: ReadonlyArray<{
+    id: number;
+    title: string;
+    author: string;
+    rating: number | null;
+    read_at: string | null;
+    source: string;
+    created_at: string;
+  }>,
+  dateOverrides: Record<number, DateOverridePatch>,
+  ratingOverrides: Record<number, number | null>,
+  limit = 12,
+): T[] {
+  const hasDateOverrides = Object.keys(dateOverrides).length > 0;
+  if (!hasDateOverrides && loadedHistory.length === 0) {
+    return serverHistory.slice(0, limit).map((item) => {
+      const rating = effectiveBookRating(item.id, item.rating, ratingOverrides);
+      return rating === item.rating ? item : { ...item, rating };
+    });
+  }
+
+  const loadedById = new Map(loadedHistory.map((entry) => [entry.id, entry]));
+  const mergedById = new Map<number, T>();
+  for (const item of serverHistory) {
+    const loaded = loadedById.get(item.id);
+    if (!loaded) {
+      mergedById.set(item.id, item);
+      continue;
+    }
+    mergedById.set(item.id, {
+      ...item,
+      rating: loaded.rating,
+      read_at: loaded.read_at,
+      ...("source" in item || loaded.source !== undefined
+        ? { source: loaded.source }
+        : {}),
+      created_at: loaded.created_at || item.created_at,
+    } as T);
+  }
+  for (const entry of loadedHistory) {
+    if (!mergedById.has(entry.id)) {
+      mergedById.set(entry.id, {
+        id: entry.id,
+        title: entry.title,
+        author: entry.author,
+        rating: entry.rating,
+        read_at: entry.read_at,
+        source: entry.source,
+        created_at: entry.created_at,
+      } as T);
+    }
+  }
+
+  const resolved = [...mergedById.values()].map((item) => {
+    const rating = effectiveBookRating(item.id, item.rating, ratingOverrides);
+    const datePatch = effectiveBookDatePatch(
+      item.id,
+      item.read_at,
+      item.source,
+      dateOverrides,
+    );
+    const sameRating = rating === item.rating;
+    const sameReadAt = datePatch.read_at === (item.read_at ?? null);
+    const sameSource =
+      item.source === undefined || datePatch.source === item.source;
+    if (sameRating && sameReadAt && sameSource) {
+      return item;
+    }
+    return {
+      ...item,
+      rating,
+      read_at: datePatch.read_at,
+      ...(item.source !== undefined ? { source: datePatch.source } : {}),
+    };
+  });
+
+  return resolved.sort(compareRecentReadsOrder).slice(0, limit);
+}
+
+export type DateSaveResult = {
+  read_at: string | null;
+  source?: string;
+};
+
+export type DateSaveFn = (
+  id: number,
+  readAt: string | null,
+) => Promise<DateSaveResult>;
+
+export type DateControllerState = {
+  overrides: Record<number, DateOverridePatch>;
+  committed: Record<number, DateOverridePatch>;
+  pendingIds: Set<number>;
+};
+
+export type ReadingHistoryDateControllerOptions = {
+  saveDate: DateSaveFn;
+  onStateChange?: (state: DateControllerState) => void;
+  onItemDateChange?: (id: number, patch: DateOverridePatch) => void;
+  onCommittedSuccess?: (result: {
+    id: number;
+    title: string;
+    read_at: string | null;
+    source?: string;
+  }) => void;
+  onRollbackError?: (result: {
+    id: number;
+    title: string;
+    revertedPatch: DateOverridePatch;
+    serverMutatedBeforeFailure: boolean;
+    error: unknown;
+  }) => void;
+  afterDomUpdate?: () => Promise<void>;
+  doc?: FocusDocumentLike | null;
+};
+
+export function createReadingHistoryDateController(
+  options: ReadingHistoryDateControllerOptions,
+) {
+  let overrides: Record<number, DateOverridePatch> = {};
+  let committed: Record<number, DateOverridePatch> = {};
+  let pendingIds = new Set<number>();
+  const inFlightIds = new Set<number>();
+  const inFlightPromises = new Map<number, Promise<void>>();
+  const queuedById = new Map<
+    number,
+    { title: string; readAt: string | null }
+  >();
+
+  const emitState = () => {
+    options.onStateChange?.({
+      overrides,
+      committed,
+      pendingIds,
+    });
+  };
+
+  function getState(): DateControllerState {
+    return { overrides, committed, pendingIds };
+  }
+
+  function reconcileServerHistory(): void {
+    if (pendingIds.size === 0) {
+      committed = {};
+      overrides = {};
+      emitState();
+      return;
+    }
+    const nextCommitted: Record<number, DateOverridePatch> = {};
+    const nextOverrides: Record<number, DateOverridePatch> = {};
+    for (const id of pendingIds) {
+      if (hasOwn(committed, id)) {
+        nextCommitted[id] = committed[id];
+      }
+      if (hasOwn(overrides, id)) {
+        nextOverrides[id] = overrides[id];
+      }
+    }
+    committed = nextCommitted;
+    overrides = nextOverrides;
+    emitState();
+  }
+
+  function update(
+    item: {
+      id: number;
+      title: string;
+      read_at: string | null;
+      source?: string;
+    },
+    nextReadAt: string | null,
+    triggerElement: unknown = null,
+    clearedViaButton = false,
+  ): Promise<void> {
+    const currentPatch = effectiveBookDatePatch(
+      item.id,
+      item.read_at,
+      item.source,
+      overrides,
+    );
+    if (!inFlightIds.has(item.id) && currentPatch.read_at === nextReadAt) {
+      return Promise.resolve();
+    }
+    if (
+      inFlightIds.has(item.id) &&
+      currentPatch.read_at === nextReadAt &&
+      (!queuedById.has(item.id) ||
+        queuedById.get(item.id)?.readAt === nextReadAt)
+    ) {
+      return inFlightPromises.get(item.id) ?? Promise.resolve();
+    }
+
+    const resolvedDoc =
+      options.doc !== undefined
+        ? options.doc
+        : typeof document !== "undefined"
+          ? (document as unknown as FocusDocumentLike)
+          : null;
+    const hadFocus = Boolean(
+      resolvedDoc &&
+        triggerElement != null &&
+        resolvedDoc.activeElement === triggerElement,
+    );
+
+    if (!hasOwn(committed, item.id)) {
+      committed = {
+        ...committed,
+        [item.id]: {
+          read_at: currentPatch.read_at,
+          ...(item.source !== undefined ? { source: currentPatch.source } : {}),
+        },
+      };
+    }
+
+    const optimisticSource =
+      nextReadAt === null && currentPatch.source === "manual"
+        ? "manual_history"
+        : currentPatch.source;
+    const optimisticPatch: DateOverridePatch = {
+      read_at: nextReadAt,
+      ...(optimisticSource ? { source: optimisticSource } : {}),
+    };
+
+    overrides = { ...overrides, [item.id]: optimisticPatch };
+    if (!pendingIds.has(item.id)) {
+      pendingIds = new Set([...pendingIds, item.id]);
+    }
+    emitState();
+    options.onItemDateChange?.(item.id, optimisticPatch);
+
+    if (hadFocus && clearedViaButton && resolvedDoc) {
+      const flush = options.afterDomUpdate ?? (() => Promise.resolve());
+      void flush().then(() => {
+        const active = resolvedDoc.activeElement as
+          | FocusableElementLike
+          | null
+          | undefined;
+        const lostFocus =
+          !active ||
+          (resolvedDoc.body !== undefined && active === resolvedDoc.body) ||
+          active.isConnected === false;
+        if (lostFocus) {
+          resolvedDoc.querySelector(`#read-date-${item.id}`)?.focus();
+        }
+      });
+    }
+
+    if (inFlightIds.has(item.id)) {
+      queuedById.set(item.id, { title: item.title, readAt: nextReadAt });
+      return inFlightPromises.get(item.id) ?? Promise.resolve();
+    }
+
+    inFlightIds.add(item.id);
+    const runPromise = (async () => {
+      let targetTitle = item.title;
+      let targetReadAt: string | null = nextReadAt;
+      let mutatedOnServerInRun = false;
+
+      try {
+        while (true) {
+          try {
+            const saved = await options.saveDate(item.id, targetReadAt);
+            const committedPatch: DateOverridePatch = {
+              read_at: saved.read_at,
+              ...(saved.source !== undefined
+                ? { source: saved.source }
+                : committed[item.id]?.source !== undefined
+                  ? { source: committed[item.id].source }
+                  : {}),
+            };
+            committed = { ...committed, [item.id]: committedPatch };
+            mutatedOnServerInRun = true;
+
+            const queued = queuedById.get(item.id);
+            if (queued !== undefined) {
+              queuedById.delete(item.id);
+              if (queued.readAt === committedPatch.read_at) {
+                overrides = { ...overrides, [item.id]: committedPatch };
+                emitState();
+                options.onItemDateChange?.(item.id, committedPatch);
+                options.onCommittedSuccess?.({
+                  id: item.id,
+                  title: queued.title,
+                  read_at: committedPatch.read_at,
+                  source: committedPatch.source,
+                });
+                break;
+              }
+              targetTitle = queued.title;
+              targetReadAt = queued.readAt;
+              continue;
+            }
+
+            overrides = { ...overrides, [item.id]: committedPatch };
+            emitState();
+            options.onItemDateChange?.(item.id, committedPatch);
+            options.onCommittedSuccess?.({
+              id: item.id,
+              title: targetTitle,
+              read_at: committedPatch.read_at,
+              source: committedPatch.source,
+            });
+            break;
+          } catch (error) {
+            const queued = queuedById.get(item.id);
+            if (queued !== undefined) {
+              queuedById.delete(item.id);
+              targetTitle = queued.title;
+              targetReadAt = queued.readAt;
+              continue;
+            }
+
+            const revertedPatch: DateOverridePatch = hasOwn(committed, item.id)
+              ? committed[item.id]
+              : {
+                  read_at: item.read_at,
+                  ...(item.source !== undefined ? { source: item.source } : {}),
+                };
+            overrides = { ...overrides, [item.id]: revertedPatch };
+            emitState();
+            options.onItemDateChange?.(item.id, revertedPatch);
+            options.onRollbackError?.({
+              id: item.id,
+              title: targetTitle,
+              revertedPatch,
+              serverMutatedBeforeFailure: mutatedOnServerInRun,
+              error,
+            });
+            break;
+          }
+        }
+      } finally {
+        inFlightIds.delete(item.id);
+        inFlightPromises.delete(item.id);
+        if (pendingIds.has(item.id)) {
+          const nextPending = new Set(pendingIds);
+          nextPending.delete(item.id);
+          pendingIds = nextPending;
+        }
+        emitState();
+      }
+    })();
+
+    inFlightPromises.set(item.id, runPromise);
+    return runPromise;
+  }
+
+  return {
+    getState,
+    reconcileServerHistory,
+    update,
+  };
 }

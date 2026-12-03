@@ -12,9 +12,17 @@
 		type EnhanceValidatedFormOptions,
 		type StructuredFormState
 	} from '#lib/form-errors.js';
+	import {
+		buildAccountOidcStartHref,
+		resolveEnrollAlert,
+		resolveLinkAlert
+	} from '#lib/oidc-account-state.js';
 	import type { ActionData, PageData } from './$types';
 
-	type AccountPageData = Omit<PageData, 'sessions'> & { sessions?: PageData['sessions'] };
+	type AccountPageData = Omit<PageData, 'sessions' | 'staleProfile'> & {
+		sessions?: PageData['sessions'];
+		staleProfile?: boolean;
+	};
 	let { data, form: serverForm }: { data: AccountPageData; form: ActionData } = $props();
 	let hookForm = $state<{ base: ActionData; state: NonNullable<StructuredFormState> } | null>(null);
 	const form = $derived(hookForm && hookForm.base === serverForm ? hookForm.state : serverForm);
@@ -51,96 +59,18 @@
 	const enrollmentVerified = $derived(Boolean(data.enrollmentVerified ?? data.methods.enrollment_verified));
 	const canUnlinkSso = $derived(localLoginReady || data.methods.oidc_identities.length > 1);
 
-	function resolveLinkAlert(
-		reason: PageData['linkError'] | boolean | undefined
-	): { message: string; tone: 'error' | 'warning' } | null {
-		if (!reason) return null;
-		switch (reason) {
-			case 'conflict':
-				return {
-					tone: 'error',
-					message:
-						'This single sign-on identity is already linked to another Bookward account. Sign in with a different provider account.'
-				};
-			case 'expired':
-				return {
-					tone: 'error',
-					message:
-						'The single sign-on link attempt expired or could not be verified. Select Link SSO identity to try again.'
-				};
-			case 'rate_limited':
-				return {
-					tone: 'warning',
-					message:
-						'Too many single sign-on attempts are in progress. Wait a moment before linking again.'
-				};
-			case 'unavailable':
-				return {
-					tone: 'error',
-					message:
-						'Single sign-on is temporarily unavailable because the provider could not be reached or returned an invalid response. Try linking again shortly.'
-				};
-			default:
-				return {
-					tone: 'error',
-					message:
-						'Single sign-on could not verify that identity for linking. Try again from this page.'
-				};
-		}
-	}
-
-	function resolveEnrollAlert(
-		reason: PageData['enrollError'] | boolean | undefined
-	): { message: string; tone: 'error' | 'warning' } | null {
-		if (!reason) return null;
-		switch (reason) {
-			case 'mismatch':
-				return {
-					tone: 'error',
-					message:
-						'That single sign-on identity is not linked to this account. Confirm using an SSO identity already connected below.'
-				};
-			case 'no_identity':
-				return {
-					tone: 'error',
-					message:
-						'Link a single sign-on identity to this account before confirming enrollment with SSO.'
-				};
-			case 'stale_auth':
-				return {
-					tone: 'error',
-					message:
-						'The SSO provider did not confirm a fresh sign-in (missing or older authentication time). Sign in again at your provider when prompted.'
-				};
-			case 'expired':
-				return {
-					tone: 'error',
-					message:
-						'The single sign-on confirmation expired or could not be verified. Select Confirm with SSO to try again.'
-				};
-			case 'rate_limited':
-				return {
-					tone: 'warning',
-					message:
-						'Too many single sign-on attempts are in progress. Wait a moment before confirming again.'
-				};
-			case 'unavailable':
-				return {
-					tone: 'error',
-					message:
-						'Single sign-on confirmation is temporarily unavailable because the provider could not be reached or returned an invalid response. Try again shortly.'
-				};
-			default:
-				return {
-					tone: 'error',
-					message:
-						'Single sign-on could not be confirmed. Complete a fresh sign-in with your connected SSO account and try again.'
-				};
-		}
-	}
-
 	const linkAlert = $derived(resolveLinkAlert(data.linkError));
 	const enrollAlert = $derived(resolveEnrollAlert(data.enrollError));
+	const enrollOidcHref = $derived(
+		buildAccountOidcStartHref('enroll', data.user.profile_id, {
+			forcePasswordChange: data.forcePasswordChange
+		})
+	);
+	const linkOidcHref = $derived(
+		buildAccountOidcStartHref('link', data.user.profile_id, {
+			forcePasswordChange: data.forcePasswordChange
+		})
+	);
 
 	const deleteAccountEnhanceOptions: EnhanceValidatedFormOptions = {
 		...accountEnhanceOptions,
@@ -170,6 +100,8 @@
 	{#if data.forcePasswordChange}<InlineAlert tone="warning" class="mt-5" message="Set a personal password before continuing. Your administrator supplied a temporary password for this first sign-in." />{/if}
 	{#if data.reauthenticationRequired}
 		<InlineAlert tone="warning" class="mt-5" message="For security, sign out and sign back in before linking single sign-on." />
+	{:else if data.staleProfile}
+		<InlineAlert tone="warning" class="mt-5" message="This page belonged to a different profile. Reload or review the active profile below before linking single sign-on." />
 	{:else if linkAlert}
 		<InlineAlert tone={linkAlert.tone} class="mt-5" message={linkAlert.message} />
 	{:else if enrollAlert}
@@ -248,7 +180,7 @@
 				<PasswordActionAlert {form} formId="changePassword" class="w-full" />
 				<p class="text-sm text-surface-700-300">Confirm your single sign-on identity in a fresh sign-in before adding local credentials.</p>
 				{#if data.oidcEnabled}
-					<a class="btn btn-reflow preset-filled-primary-500" href="/auth/oidc/start?intent=enroll&amp;profile_id={encodeURIComponent(data.user.profile_id)}">Confirm with SSO</a>
+					<a class="btn btn-reflow preset-filled-primary-500" href={enrollOidcHref}>Confirm with SSO</a>
 				{:else}
 					<p class="text-xs text-surface-700-300">Single sign-on must be configured to confirm enrollment.</p>
 				{/if}
@@ -295,7 +227,7 @@
 			</div>
 		{/if}
 		{#if data.oidcEnabled}
-			<a class="btn btn-reflow preset-tonal-primary mt-5" href="/auth/oidc/start?intent=link&amp;profile_id={encodeURIComponent(data.user.profile_id)}">Link SSO identity</a>
+			<a class="btn btn-reflow preset-tonal-primary mt-5" href={linkOidcHref}>Link SSO identity</a>
 			<p class="mt-2 text-xs text-surface-700-300">Linking requires a sign-in within the last 10 minutes. Sign out and back in if asked to confirm.</p>
 		{/if}
 	</section>

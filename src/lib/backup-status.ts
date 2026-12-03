@@ -2,6 +2,8 @@ export type BackupStatus = {
   enabled: boolean;
   interval_hours: number;
   retention_count: number;
+  recovery_hold?: boolean;
+  recovery_hold_at?: string | null;
   last_success_at: string | null;
   last_error: string | null;
   next_backup_at: string | null;
@@ -28,6 +30,8 @@ export const fallbackBackupStatus: BackupStatus = {
   enabled: false,
   interval_hours: 0,
   retention_count: 0,
+  recovery_hold: false,
+  recovery_hold_at: null,
   last_success_at: null,
   last_error: null,
   next_backup_at: null,
@@ -41,9 +45,9 @@ export const fallbackBackupStatus: BackupStatus = {
   backup_total_size_bytes: 0,
   auto_vacuum_mode: "incremental",
   evidence_used_bytes: 0,
-  evidence_quota_bytes: 512 * 1024 * 1024,
-  evidence_high_watermark_bytes: Math.floor(512 * 1024 * 1024 * 0.8),
-  evidence_low_watermark_bytes: Math.floor(512 * 1024 * 1024 * 0.65),
+  evidence_quota_bytes: 2 * 1024 * 1024 * 1024,
+  evidence_high_watermark_bytes: Math.floor(2 * 1024 * 1024 * 1024 * 0.8),
+  evidence_low_watermark_bytes: Math.floor(2 * 1024 * 1024 * 1024 * 0.65),
   evidence_usage_ratio: 0,
   evidence_status: "healthy",
   evidence_complete_runs: 0,

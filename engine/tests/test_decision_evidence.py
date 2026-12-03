@@ -440,7 +440,7 @@ def test_capture_caps_and_storage_quota_fail_open_with_explicit_incomplete_marke
     with transaction() as con:
         con.execute(
             "UPDATE recommendation_evidence_budget SET used_bytes=? WHERE id=1",
-            (512 * 1024 * 1024,),
+            (2 * 1024 * 1024 * 1024,),
         )
         candidate = dict(candidate)
         candidate["id"] = int(candidate["id"])
@@ -1842,6 +1842,71 @@ def test_llm_rerank_precedes_discovery_slate_diversification_in_replay(
     assert [item["id"] for item in replayed["pools"]["served"]] == [
         item["id"] for item in served
     ]
+
+
+def test_decision_evidence_replay_matches_archived_for_v3_and_legacy_v2_contributor_policies(
+    database,
+):
+    from afterword_engine.decision_evidence import POLICY_VERSION
+    from afterword_engine.discovery_slate import POLICY_VERSION as SLATE_POLICY_VERSION
+
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM candidate_quality")
+        c1 = _candidate(con, "Excession", "Iain M. Banks", score=88.0)
+        c2 = _candidate(con, "Use of Weapons", "Iain M Banks (Goodreads Author)", score=87.0)
+        c3 = _candidate(con, "Surface Detail", "Iain M. Banks & Coauthor", score=86.0)
+        alt = _candidate(con, "Ancillary Justice", "Ann Leckie", score=85.2)
+
+    with connect() as con:
+        served_v3, run_id_v3 = tracked_recommendations(
+            status="recommended", limit=10, offset=0, connection=con
+        )
+        record_v3 = load_decision_evidence(con, run_id_v3)
+
+    assert record_v3["decision"]["policy"]["version"] == POLICY_VERSION
+    assert (
+        record_v3["decision"]["policy"]["discovery_slate"]["policy_version"]
+        == SLATE_POLICY_VERSION
+    )
+    # v3 contributor keys recognize all 3 Iain M. Banks variants and swap Ann Leckie into rank 3.
+    assert [item["id"] for item in served_v3] == [
+        c1["id"],
+        c2["id"],
+        alt["id"],
+        c3["id"],
+    ]
+    verify_v3 = verify_decision_evidence_replay(record_v3)
+    assert verify_v3["matches_archived"] is True
+    assert verify_v3["max_score_drift"] == 0.0
+
+    # Construct a legacy v2 decision archive where unsplit raw casefold keys did NOT swap c3.
+    legacy_decision = json.loads(
+        json.dumps(
+            {
+                k: v
+                for k, v in record_v3["decision"].items()
+                if k != "vectors" and not k.startswith("_")
+            }
+        )
+    )
+    legacy_decision["policy"]["version"] = (
+        "rating-kernel-recency-era-confidence-interaction-installation-slate-v2"
+    )
+    legacy_decision["policy"]["discovery_slate"] = {
+        **legacy_decision["policy"]["discovery_slate"],
+        "policy_version": "discovery-slate-v1",
+        "applied": False,
+        "author_repeat_swaps": 0,
+        "swaps": [],
+    }
+    legacy_pool = legacy_decision["pools"]["personalized"]
+    legacy_decision["pools"]["final"] = json.loads(json.dumps(legacy_pool))
+    legacy_decision["vectors"] = record_v3["decision"]["vectors"]
+
+    verify_legacy = verify_decision_evidence_replay(legacy_decision)
+    assert verify_legacy["matches_archived"] is True
+    assert verify_legacy["max_score_drift"] == 0.0
 
 
 def test_undo_feedback_archiving_unlinked_revisions_replay_parity_and_scoped_purge(

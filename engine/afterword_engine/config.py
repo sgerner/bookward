@@ -6,7 +6,7 @@ class Settings(BaseSettings):
     backup_dir: str = ""
     backup_interval_hours: int = 24
     backup_retention_count: int = 7
-    # Scheduled background row retention and 512 MiB replay-evidence watermark
+    # Scheduled background row retention and 2 GiB replay-evidence watermark
     # rotation are opt-in by default; operators can enable them globally via env
     # or per profile in Settings -> Backup & recovery.
     retention_enabled: bool = False
@@ -54,6 +54,7 @@ class Settings(BaseSettings):
     llm_rerank_api_url: str = "https://api.openai.com/v1/chat/completions"
     llm_rerank_api_key: str = ""
     llm_rerank_model: str = "gpt-4o-mini"
+    llm_rerank_allowed_hosts: str = ""
     llm_rerank_top_k: int = 24
     llm_rerank_timeout_seconds: float = 25.0
     llm_rerank_max_delta: float = 1.2

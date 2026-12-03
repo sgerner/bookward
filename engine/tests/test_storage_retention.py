@@ -1769,5 +1769,5 @@ def test_side_effect_free_backups_and_compaction_only_recovery(
         assert status["retention_enabled"] is True
         assert status["auto_vacuum_mode"] == "incremental"
         assert status["live_size_bytes"] == payload["after_bytes"]
-        assert status["evidence_quota_bytes"] == 512 * 1024 * 1024
+        assert status["evidence_quota_bytes"] == 2 * 1024 * 1024 * 1024
         assert status["evidence_status"] == "healthy"

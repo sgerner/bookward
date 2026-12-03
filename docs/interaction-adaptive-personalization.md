@@ -53,10 +53,12 @@ The engine combines two kinds of evidence across the current profile's action
 history:
 
 1. **Explicit metadata preferences.** It compares save/positive-rating rates
-   for an author's books or normalized subjects against the profile's other
-   interacted books. Both sides need at least six effective distinct books and
-   4.5 total reliability/recency weight. The feature is used only when the two
-   95% Wilson intervals do not overlap.
+   for each normalized contributor on a book (splitting co-authors, collapsing
+   spaced initials, and stripping role notes and generational suffixes while
+   ignoring placeholder author labels) or normalized subjects against the
+   profile's other interacted books. Both sides need at least six effective
+   distinct books and 4.5 total reliability/recency weight. The feature is used
+   only when the two 95% Wilson intervals do not overlap.
 2. **Semantic neighbors.** The engine compares each recommendation's existing
    content vector with vectors for interacted books. Similarities below 0.45
    are excluded; qualifying neighbor weights are multiplied by cosine

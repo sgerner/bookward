@@ -56,6 +56,74 @@ describe('account page loader', () => {
 			} as never)
 		).rejects.toMatchObject({ status: 503 });
 	});
+
+	it('preserves forcePasswordChange and staleProfile recovery state when returning from failed OIDC links', async () => {
+		await expect(
+			load({
+				locals: { engineUnavailable: true },
+				url: new URL('https://bookward.test/account?link_error=1')
+			} as never)
+		).rejects.toMatchObject({ status: 503 });
+
+		engine
+			.mockResolvedValueOnce({
+				password_enabled: true,
+				has_local_username: true,
+				enrollment_verified: false,
+				oidc_identities: []
+			})
+			.mockResolvedValueOnce({ oidc_enabled: true })
+			.mockResolvedValueOnce({ sessions: [] });
+
+		const staleLoaded = await load({
+			locals: {
+				user: {
+					id: 'alice',
+					profile_id: 'alice-profile',
+					username: 'alice',
+					display_name: 'Alice',
+					role: 'user',
+					must_change_password: false
+				}
+			},
+			url: new URL('https://bookward.test/account?stale_profile=1')
+		} as never);
+
+		expect(staleLoaded).toMatchObject({
+			staleProfile: true,
+			linkError: false
+		});
+
+		engine
+			.mockResolvedValueOnce({
+				password_enabled: true,
+				has_local_username: true,
+				enrollment_verified: false,
+				oidc_identities: []
+			})
+			.mockResolvedValueOnce({ oidc_enabled: true })
+			.mockResolvedValueOnce({ sessions: [] });
+
+		const forcedLoaded = await load({
+			locals: {
+				user: {
+					id: 'alice',
+					profile_id: 'alice-profile',
+					username: 'alice',
+					display_name: 'Alice',
+					role: 'user',
+					must_change_password: true
+				}
+			},
+			url: new URL('https://bookward.test/account?link_error=conflict')
+		} as never);
+
+		expect(forcedLoaded).toMatchObject({
+			forcePasswordChange: true,
+			linkError: 'conflict',
+			staleProfile: false
+		});
+	});
 });
 
 const makeLongInput = () => randomUUID();
