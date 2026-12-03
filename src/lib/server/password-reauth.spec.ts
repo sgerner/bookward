@@ -258,6 +258,31 @@ describe('password-reauth helper', () => {
 			});
 			assertNoCredentialEcho(nonErrorOutcome.failure, wrongCandidate);
 		}
+
+		const busyHeaders = vi.fn();
+		const busyOutcome = await runPasswordConfirmedAction({
+			event: { setHeaders: busyHeaders },
+			form,
+			formId: 'changePassword',
+			fallbackMessage: 'Password could not be updated.',
+			execute: async () => {
+				throw new EngineError('Password verification is busy. Try again shortly.', 503, 1);
+			}
+		});
+		expect(busyHeaders).toHaveBeenCalledWith({ 'retry-after': '1' });
+		expect(busyOutcome.ok).toBe(false);
+		if (!busyOutcome.ok) {
+			expect(busyOutcome.failure).toEqual({
+				status: 503,
+				data: {
+					formId: 'changePassword',
+					message: 'Password verification is busy. Try again shortly.',
+					error: true,
+					fieldErrors: {}
+				}
+			});
+			assertNoCredentialEcho(busyOutcome.failure, wrongCandidate);
+		}
 	});
 
 	it('keeps non-field error codes (profile_mismatch, must_change_password, service_auth_mismatch, restore_fence) as form-level banners and forwards code', async () => {

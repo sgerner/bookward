@@ -1,13 +1,13 @@
 <script lang="ts">
 	import FormField from '#lib/components/FormField.svelte';
 	import InlineAlert from '#lib/components/InlineAlert.svelte';
+	import PasswordActionAlert from '#lib/components/PasswordActionAlert.svelte';
 	import ProfileField from '#lib/components/ProfileField.svelte';
 	import {
 		StickyFormValues,
 		fieldError,
 		formErrorBanner,
 		formSuccessBanner,
-		isRateLimitedForm,
 		type StructuredFormState
 	} from '#lib/form-errors.js';
 	import {
@@ -42,9 +42,6 @@
 	const otherSessionsCount = $derived(
 		activeSessions.filter((session) => !session.is_current).length
 	);
-	const changePasswordRateLimited = $derived(isRateLimitedForm(activeForm, 'changePassword'));
-	const resetHistoryRateLimited = $derived(isRateLimitedForm(activeForm, 'resetHistory'));
-	const deleteAccountRateLimited = $derived(isRateLimitedForm(activeForm, 'deleteAccount'));
 
 	const hasLocalUsername = $derived(
 		data.methods.has_local_username ??
@@ -179,30 +176,12 @@
 						<input {...field} class="input" type="password" name="new_password" autocomplete="new-password" minlength="12" maxlength="1024" required />
 					{/snippet}
 				</FormField>
-				{#if formErrorBanner(activeForm, 'changePassword')}
-					<p
-						class="rounded-xl p-3 text-sm {changePasswordRateLimited
-							? 'preset-tonal-warning'
-							: 'preset-tonal-error'}"
-						role="alert"
-					>
-						{formErrorBanner(activeForm, 'changePassword')}
-					</p>
-				{/if}
+				<PasswordActionAlert form={activeForm} formId="changePassword" />
 				<button class="btn btn-reflow preset-filled-primary-500 justify-self-start" type="submit">Update password</button>
 			</form>
 		{:else}
 			<div class="mt-4 grid justify-items-start gap-3">
-				{#if formErrorBanner(activeForm, 'changePassword')}
-					<p
-						class="w-full rounded-xl p-3 text-sm {changePasswordRateLimited
-							? 'preset-tonal-warning'
-							: 'preset-tonal-error'}"
-						role="alert"
-					>
-						{formErrorBanner(activeForm, 'changePassword')}
-					</p>
-				{/if}
+				<PasswordActionAlert form={activeForm} formId="changePassword" class="w-full" />
 				<p class="text-sm text-surface-700-300">Confirm your single sign-on identity in a fresh sign-in before adding local credentials.</p>
 				{#if data.oidcEnabled}
 					<a class="btn btn-reflow preset-filled-primary-500" href={enrollOidcHref}>Confirm with SSO</a>
@@ -369,16 +348,7 @@
 					<input {...field} class="input" name="confirm" autocomplete="off" pattern="RESET" title="Type RESET in uppercase to confirm." required />
 				{/snippet}
 			</FormField>
-			{#if formErrorBanner(activeForm, 'resetHistory')}
-				<p
-					class="rounded-xl p-3 text-sm {resetHistoryRateLimited
-						? 'preset-tonal-warning'
-						: 'preset-tonal-error'}"
-					role="alert"
-				>
-					{formErrorBanner(activeForm, 'resetHistory')}
-				</p>
-			{/if}
+			<PasswordActionAlert form={activeForm} formId="resetHistory" />
 			<button class="btn btn-reflow preset-tonal-error justify-self-start" type="submit">Reset reading history</button>
 		</form>
 	</section>
@@ -417,16 +387,7 @@
 					<input {...field} class="input" name="confirm" autocomplete="off" pattern="DELETE" title="Type DELETE in uppercase to confirm." required />
 				{/snippet}
 			</FormField>
-			{#if formErrorBanner(activeForm, 'deleteAccount')}
-				<p
-					class="rounded-xl p-3 text-sm {deleteAccountRateLimited
-						? 'preset-tonal-warning'
-						: 'preset-tonal-error'}"
-					role="alert"
-				>
-					{formErrorBanner(activeForm, 'deleteAccount')}
-				</p>
-			{/if}
+			<PasswordActionAlert form={activeForm} formId="deleteAccount" />
 			<button class="btn btn-reflow preset-filled-error-500 justify-self-start" type="submit">Delete account</button>
 		</form>
 	</section>

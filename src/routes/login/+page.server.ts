@@ -130,6 +130,9 @@ export const actions: Actions = {
 					values: { username: cleanUsername }
 				});
 			}
+			if (error instanceof EngineError && error.retryAfterSeconds !== undefined) {
+				setHeaders?.({ 'retry-after': String(error.retryAfterSeconds) });
+			}
 			return formFail(
 				error instanceof EngineError ? error.status : 503,
 				'login',
@@ -143,7 +146,7 @@ export const actions: Actions = {
 		throw redirect(303, safeNext(form.get('next')));
 	},
 	setup: async (event) => {
-		const { request, cookies, url } = event;
+		const { request, cookies, url, setHeaders } = event;
 		const form = await request.formData();
 		const username = String(form.get('username') || '');
 		const cleanUsername = username.trim();
@@ -177,6 +180,9 @@ export const actions: Actions = {
 				})
 			);
 		} catch (error) {
+			if (error instanceof EngineError && error.retryAfterSeconds !== undefined) {
+				setHeaders?.({ 'retry-after': String(error.retryAfterSeconds) });
+			}
 			const status = error instanceof EngineError ? error.status : 503;
 			const code = error instanceof EngineError ? error.code : undefined;
 			const msg = error instanceof Error ? error.message : 'Account setup is unavailable.';

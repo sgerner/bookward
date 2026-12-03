@@ -1,5 +1,8 @@
 import { fail, type ActionFailure } from '@sveltejs/kit';
-import { formatWaitDuration } from '#lib/lockout-ui.js';
+import {
+	DEFAULT_LOCKOUT_RETRY_AFTER_SECONDS,
+	formatPasswordLockoutMessage
+} from '#lib/lockout-ui.js';
 import { EngineError } from '#lib/server/engine.js';
 import {
 	currentClientIp,
@@ -11,7 +14,7 @@ import {
 } from '#lib/server/request-context.js';
 
 export const CURRENT_PASSWORD_REQUIRED_MESSAGE = 'Enter your current password.';
-export const DEFAULT_LOCKOUT_RETRY_AFTER_SECONDS = 900;
+export { DEFAULT_LOCKOUT_RETRY_AFTER_SECONDS, formatPasswordLockoutMessage };
 
 export const NON_FIELD_ACTION_ERROR_CODES = new Set([
 	'profile_mismatch',
@@ -149,7 +152,7 @@ export async function runPasswordConfirmedAction<T>(
 				ok: false,
 				failure: fail(429, {
 					formId,
-					message: `Too many password attempts. Wait ${formatWaitDuration(retryAfterSeconds)} before trying again.`,
+					message: formatPasswordLockoutMessage(retryAfterSeconds),
 					error: true as const,
 					...(code ? { code } : {}),
 					fieldErrors: {},
@@ -161,6 +164,9 @@ export async function runPasswordConfirmedAction<T>(
 		}
 
 		onError?.(error);
+		if (error instanceof EngineError && error.retryAfterSeconds !== undefined) {
+			event.setHeaders?.({ 'retry-after': String(error.retryAfterSeconds) });
+		}
 		const status = error instanceof EngineError ? error.status : 503;
 		const code = error instanceof EngineError ? error.code : undefined;
 		const message = error instanceof Error ? error.message : fallbackMessage;
