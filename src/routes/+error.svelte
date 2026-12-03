@@ -8,10 +8,16 @@
 
   const DEFAULT_UNAVAILABLE_MESSAGE = "Bookward's recommendation engine is unavailable.";
   const isRestoreFence = $derived(isRestoreFenceMessage(page.error?.message));
+  const isServiceAuthMismatch = $derived(
+    page.status === 503 && page.error?.code === 'service_auth_mismatch'
+  );
 
   const errorMessage = $derived.by(() => {
     if (isRestoreFence) {
       return page.error?.message ?? '';
+    }
+    if (isServiceAuthMismatch) {
+      return 'Bookward is temporarily unavailable due to a server configuration mismatch. Please try again in a moment.';
     }
     const upstream = page.error?.message?.trim();
     if (page.status === 503) {
@@ -42,10 +48,10 @@
     <p class="text-surface-700-300 leading-relaxed">{errorMessage}</p>
     <div class="flex flex-wrap gap-3">
       <a class="btn btn-reflow preset-filled-primary-500 min-h-11" href={isRestoreFence || page.status === 413 ? '/?view=settings' : '/'}>{isRestoreFence ? 'Open Settings recovery' : page.status === 404 ? 'Go to Bookward' : page.status === 413 ? 'Back to Settings' : 'Try again'}<ArrowRight size={16} /></a>
-      {#if page.status >= 500 && !isRestoreFence}
+      {#if page.status >= 500 && !isRestoreFence && !isServiceAuthMismatch}
         <a class="btn btn-reflow preset-tonal-surface min-h-11" href="/?view=settings">Open Settings</a>
       {/if}
     </div>
-    {#if page.status === 503 && !isRestoreFence}<details class="text-sm text-surface-700-300"><summary class="cursor-pointer py-2">Server administrator?</summary><p class="pt-2">Check that the recommendation service is running and reachable from the web server.</p></details>{/if}
+    {#if page.status === 503 && !isRestoreFence}<details class="text-sm text-surface-700-300"><summary class="cursor-pointer py-2">Server administrator?</summary>{#if isServiceAuthMismatch}<p class="pt-2 leading-relaxed">Verify that <code class="break-words font-mono">ENGINE_SERVICE_SECRET</code> on the web server matches <code class="break-words font-mono">AFTERWORD_SERVICE_SECRET</code> on the recommendation engine, then restart the updated container.</p>{:else}<p class="pt-2">Check that the recommendation service is running and reachable from the web server.</p>{/if}</details>{/if}
   </div>
 </main>

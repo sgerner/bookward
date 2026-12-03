@@ -6,7 +6,6 @@ import {
   type CatalogQuality,
 } from "#lib/catalog-quality.js";
 import {
-  ENGINE_UNAVAILABLE_MESSAGE,
   EngineError,
   GOODREADS_CSV_LIMIT_MESSAGE,
   GOODREADS_CSV_MAX_BYTES,
@@ -15,6 +14,8 @@ import {
   engine,
   engineStatus,
   isPayloadTooLarge,
+  isServiceAuthMismatch,
+  throwEngineUnavailable,
 } from "#lib/server/engine.js";
 import {
   RESTORE_FENCE_DETAIL,
@@ -178,7 +179,7 @@ const distinctGenres = (items: Array<{ genres: string[] }>) => {
 
 export const load: PageServerLoad = async ({ url, locals }) => {
   if (locals?.engineUnavailable) {
-    throw httpError(503, "Bookward's recommendation engine is unavailable.");
+    throwEngineUnavailable(locals.engineUnavailableReason);
   }
   const overviewRequest = engine<Overview>(
     "/api/overview?recommendation_limit=24&decision_limit=24",
@@ -300,10 +301,13 @@ export const load: PageServerLoad = async ({ url, locals }) => {
         },
       };
     }
+    if (isServiceAuthMismatch(error)) {
+      throwEngineUnavailable(error);
+    }
     if (error instanceof EngineError) {
       throw httpError(error.status, error.message);
     }
-    throw httpError(503, ENGINE_UNAVAILABLE_MESSAGE);
+    throwEngineUnavailable(error);
   }
   const [backupStatus, rawCatalogQuality] = await Promise.all([
     backupStatusRequest,
