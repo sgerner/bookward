@@ -482,12 +482,8 @@ def record_event_in_connection(
         if (
             active_import is not None
             and con.execute(
-                "SELECT 1 FROM recommendation_outcomes o "
-                "LEFT JOIN recommendation_events e ON e.id=o.event_id "
-                "LEFT JOIN recommendation_impressions i ON i.id=o.impression_id "
-                "WHERE o.label_kind='librarr_import' "
-                "AND (o.event_id=? OR e.candidate_id=? OR i.candidate_id=?) LIMIT 1",
-                (event_id, candidate_id, candidate_id),
+                "SELECT 1 FROM recommendation_outcomes WHERE event_id=? LIMIT 1",
+                (event_id,),
             ).fetchone()
             is not None
         ):
@@ -530,11 +526,6 @@ def record_event_in_connection(
             ).rowcount
         outcome_status = "none"
     archived_revision: int | None = None
-    fallback_archive_run_id = (
-        str(impression["run_id"])
-        if not effective_run_id and impression is not None
-        else None
-    )
     if (
         not duplicate
         or read_changed
@@ -544,7 +535,6 @@ def record_event_in_connection(
             con,
             event_key=event_key,
             run_id=effective_run_id,
-            fallback_run_id=fallback_archive_run_id,
             candidate_id=candidate_id,
             event_type=event_type,
             value=value,
@@ -556,7 +546,6 @@ def record_event_in_connection(
             con,
             event_key=event_key,
             run_id=effective_run_id,
-            fallback_run_id=fallback_archive_run_id,
             candidate_id=candidate_id,
             event_type=event_type,
             value=value,
@@ -565,7 +554,7 @@ def record_event_in_connection(
         )
     if (
         archived_revision is not None
-        and (effective_run_id is not None or fallback_archive_run_id is not None)
+        and effective_run_id is not None
         and impression is not None
         and label is not None
         and (read_changed or outcome_status in {"created", "updated"})

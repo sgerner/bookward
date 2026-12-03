@@ -999,14 +999,16 @@ def test_two_runs_same_book_repeated_librarr_handoff_undo_and_archive_purge(data
             (target_id,),
         ) == [{"run_id": run_1, "label_kind": "librarr_import"}]
 
-        # Perform a Librarr handoff on second_id without explicit run_id (fallback to Run 2),
-        # then defer and undo to verify fallback librarr_import run resolution and archive parity.
+        # Perform a Run 2 Librarr handoff on second_id (Discover direct download) and an
+        # unlinked Librarr handoff on cand_ids[2] (fallback to Run 2), then defer and undo both.
+        third_id = cand_ids[2]
         second_handoff = client.post(
             "/api/librarr/download",
             json={
                 "media_type": "audiobook",
                 "result": {"id": "rel-multi-second", "title": "Multi-Run Orbit 2"},
                 "candidate_id": second_id,
+                "run_id": run_2,
             },
         )
         assert second_handoff.status_code == 200
@@ -1028,6 +1030,38 @@ def test_two_runs_same_book_repeated_librarr_handoff_undo_and_archive_purge(data
             "SELECT event_type, run_id, source FROM recommendation_events WHERE event_key=?",
             (f"undo-feedback:{defer_2_decision}",),
         ) == {"event_type": "librarr_import", "run_id": run_2, "source": "ui_undo"}
+
+        third_handoff = client.post(
+            "/api/librarr/download",
+            json={
+                "media_type": "audiobook",
+                "result": {"id": "rel-multi-third", "title": "Multi-Run Orbit 3"},
+                "candidate_id": third_id,
+            },
+        )
+        assert third_handoff.status_code == 200
+        defer_3 = client.post(
+            f"/api/recommendations/{third_id}/feedback",
+            json={"action": "maybe_later"},
+        )
+        assert defer_3.status_code == 200
+        defer_3_decision = defer_3.json()["decision_id"]
+        undo_3 = client.post(
+            f"/api/recommendations/{third_id}/undo",
+            json={"decision_id": defer_3_decision},
+        )
+        assert undo_3.status_code == 200
+        assert undo_3.json() == {"id": third_id, "status": "imported"}
+        assert row(
+            "SELECT event_type, run_id, source FROM recommendation_events WHERE event_key=?",
+            (f"undo-feedback:{defer_3_decision}",),
+        ) == {"event_type": "librarr_import", "run_id": None, "source": "ui_undo"}
+        assert rows(
+            "SELECT i.run_id, o.label_kind, o.confidence FROM recommendation_outcomes o "
+            "JOIN recommendation_impressions i ON i.id=o.impression_id "
+            "WHERE i.candidate_id=?",
+            (third_id,),
+        ) == [{"run_id": run_2, "label_kind": "librarr_import", "confidence": 0.7}]
 
         with connect() as con:
             bundle_1 = load_decision_evidence(con, run_1)
@@ -1063,8 +1097,8 @@ def test_two_runs_same_book_repeated_librarr_handoff_undo_and_archive_purge(data
             ] == [(second_id, "librarr_import", 1.0)]
 
         # Save + unlinked restore on second_id, then purge Run 2: once no run references
-        # target_id or second_id, orphaned unlinked retraction/undo evidence rows are swept
-        # cleanly and late undo will not fabricate an outcome.
+        # target_id, second_id, or third_id, orphaned unlinked retraction/undo evidence rows
+        # are swept cleanly and late undo will not fabricate an outcome.
         save_before_purge = client.post(
             f"/api/recommendations/{second_id}/feedback",
             json={"action": "save", "run_id": run_2},
@@ -1084,15 +1118,15 @@ def test_two_runs_same_book_repeated_librarr_handoff_undo_and_archive_purge(data
 
         assert (
             row(
-                "SELECT COUNT(*) count FROM recommendation_evidence_events WHERE candidate_id IN (?, ?)",
-                (target_id, second_id),
+                "SELECT COUNT(*) count FROM recommendation_evidence_events WHERE candidate_id IN (?, ?, ?)",
+                (target_id, second_id, third_id),
             )["count"]
             == 0
         )
         assert (
             row(
-                "SELECT COUNT(*) count FROM recommendation_evidence_outcomes WHERE candidate_id IN (?, ?)",
-                (target_id, second_id),
+                "SELECT COUNT(*) count FROM recommendation_evidence_outcomes WHERE candidate_id IN (?, ?, ?)",
+                (target_id, second_id, third_id),
             )["count"]
             == 0
         )

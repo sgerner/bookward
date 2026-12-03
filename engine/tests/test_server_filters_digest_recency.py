@@ -537,7 +537,7 @@ def test_digest_review_mints_personalized_run_and_replays_evidence(database):
 
         for view_param in (None, "discover"):
             for flag_name in ("track_recommendations", "track_impressions"):
-                overview_params: dict[str, Any] = {
+                overview_params: dict[str, object] = {
                     "recommendation_limit": 24,
                     "decision_limit": 24,
                     flag_name: "false",
