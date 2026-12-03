@@ -1155,6 +1155,10 @@ describe('+page.svelte and layout.css narrowed pending-focus guardrails', () => 
 			'isPending("nyt-key")',
 			'isPending("librarything-key")',
 			'isPending("digest-settings")',
+			'digestPreviewLoading',
+			'isPending(`digest-test-${channel}`)',
+			'isPending("digest-run")',
+			'isPending(`digest-retry-${delivery.channel}`)',
 			'librarrAddingKey !== null || librarrBulkAdding'
 		]) {
 			expect(hasNativeDisabledExpr(transientExpr), `${transientExpr} must use aria-disabled`).toBe(
