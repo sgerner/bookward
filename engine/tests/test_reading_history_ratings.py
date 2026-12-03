@@ -1500,3 +1500,59 @@ def test_migration_34_repairs_stored_zero_ratings_updates_outcomes_preserves_met
 
     initialize(seed_demo=False)
     assert rows("SELECT id FROM jobs WHERE kind='score'") == []
+
+
+def test_score_all_refreshes_shortlist_multi_tracker_to_read_shelf_explanations(database):
+    with transaction() as con:
+        source_id = con.execute("SELECT id FROM sources LIMIT 1").fetchone()[0]
+        con.execute("UPDATE sources SET enabled=1 WHERE id=?", (source_id,))
+        con.execute(
+            "INSERT INTO reads(title,author,rating,read_at,source) "
+            "VALUES('The Left Hand of Darkness','Ursula K. Le Guin',5,'2026-01-10','goodreads_csv')"
+        )
+        saved_id = int(
+            con.execute(
+                "INSERT INTO candidates(title,author,score,status,source_id,normalized_key,explanation,score_batch_id) "
+                "VALUES('The Dispossessed','Ursula K. Le Guin',50.0,'saved',?,'shortlist-sg',"
+                "'[\"On your Goodreads to-read shelf\"]','prior-batch')",
+                (source_id,),
+            ).lastrowid
+        )
+        imported_id = int(
+            con.execute(
+                "INSERT INTO candidates(title,author,score,status,source_id,normalized_key,explanation) "
+                "VALUES('Always Coming Home','Ursula K. Le Guin',50.0,'imported',?,'shortlist-combo','[]')",
+                (source_id,),
+            ).lastrowid
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO candidate_quality(candidate_id,quality_status,quality_score) "
+            "VALUES(?,'accepted',1.0),(?,'accepted',1.0)",
+            (saved_id, imported_id),
+        )
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf,source,title,author) VALUES"
+            "('to-read','storygraph_csv','The Dispossessed','Ursula K. Le Guin'),"
+            "('to-read','goodreads_csv','Always Coming Home','Ursula K. Le Guin'),"
+            "('to-read','storygraph_csv','Always Coming Home','Ursula K. Le Guin')"
+        )
+
+    asyncio.run(score_all())
+
+    saved_row = row("SELECT status,explanation,score_batch_id FROM candidates WHERE id=?", (saved_id,))
+    imported_row = row("SELECT status,explanation FROM candidates WHERE id=?", (imported_id,))
+    assert saved_row["status"] == "saved"
+    assert json.loads(saved_row["explanation"])[0] == "On your StoryGraph to-read shelf"
+    assert "On your Goodreads to-read shelf" not in json.loads(saved_row["explanation"])
+    assert saved_row["score_batch_id"] is None
+
+    assert imported_row["status"] == "imported"
+    assert (
+        json.loads(imported_row["explanation"])[0]
+        == "On your Goodreads and StoryGraph to-read shelves"
+    )
+    batch_shortlist = rows(
+        "SELECT candidate_id FROM scoring_batch_candidates WHERE candidate_id IN (?,?)",
+        (saved_id, imported_id),
+    )
+    assert batch_shortlist == []
