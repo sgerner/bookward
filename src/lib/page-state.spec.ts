@@ -26,6 +26,7 @@ import {
   runPagedRecommendationsRequest,
   runReadingHistoryScoreIdBatches,
   shouldNavigateForWorkspaceReload,
+  shouldRefillDrainedSlice,
   shouldReloadForSourceToggle,
   sortReadingHistory,
   splitOverviewBooks,
@@ -2313,5 +2314,149 @@ describe("scoped overview hydration, shortlist delta counts, and active-view rel
         targetUrl: targetSettings,
       }),
     ).toBe(false);
+  });
+
+  it("refills drained slices only when committed items are zero, hasMore is true, loading is idle, and no load error exists", () => {
+    expect(
+      shouldRefillDrainedSlice({
+        loadedCount: 0,
+        visibleCount: 0,
+        hasMore: true,
+        loading: false,
+      }),
+    ).toBe(true);
+
+    // Non-zero committed items (e.g., optimistic override hid last card before server action committed) blocks refill.
+    expect(
+      shouldRefillDrainedSlice({
+        loadedCount: 1,
+        visibleCount: 0,
+        hasMore: true,
+        loading: false,
+      }),
+    ).toBe(false);
+
+    // Non-zero visible items (e.g., optimistic undo restored a card) or uncommitted overrides block refill.
+    expect(
+      shouldRefillDrainedSlice({
+        loadedCount: 0,
+        visibleCount: 1,
+        hasMore: true,
+        loading: false,
+      }),
+    ).toBe(false);
+    expect(
+      shouldRefillDrainedSlice({
+        loadedCount: 0,
+        visibleCount: 0,
+        hasMore: true,
+        loading: false,
+        hasUncommittedOverrides: true,
+      }),
+    ).toBe(false);
+
+    // Exhausted server pagination, active/pending loading, unhydrated slices, and non-empty load errors block refill.
+    expect(
+      shouldRefillDrainedSlice({
+        loadedCount: 0,
+        hasMore: false,
+        loading: false,
+      }),
+    ).toBe(false);
+    expect(
+      shouldRefillDrainedSlice({
+        loadedCount: 0,
+        hasMore: true,
+        loading: true,
+      }),
+    ).toBe(false);
+    expect(
+      shouldRefillDrainedSlice({
+        loadedCount: 0,
+        hasMore: true,
+        loading: false,
+        pending: true,
+      }),
+    ).toBe(false);
+    expect(
+      shouldRefillDrainedSlice({
+        loadedCount: 0,
+        hasMore: true,
+        loading: false,
+        hydrated: false,
+      }),
+    ).toBe(false);
+    expect(
+      shouldRefillDrainedSlice({
+        loadedCount: 0,
+        hasMore: true,
+        loading: false,
+        loadError: "Recommendations could not be loaded.",
+      }),
+    ).toBe(false);
+    expect(
+      shouldRefillDrainedSlice({
+        loadedCount: 0,
+        hasMore: true,
+        loading: false,
+        loadError: "   ",
+      }),
+    ).toBe(true);
+
+    // Draining Discover and History slices via applyBookStatusDeltas recomputes post-triage offsets to 0 before refill.
+    const initialSlices = {
+      serverBooks: [book(1, "recommended"), book(2, "recommended")],
+      serverShortlistBooks: [] as TestBook[],
+      serverDecisions: [book(10, "maybe_later")],
+      digestReviewBooks: [] as TestBook[],
+      additionalDiscoverBooks: [] as TestBook[],
+      additionalDecisionBooks: [] as TestBook[],
+      filteredDiscoverBooks: [book(2, "recommended")],
+      queriedDecisionBooks: [book(10, "maybe_later")],
+      detachedBooks: new Map<number, TestBook>(),
+    };
+
+    const afterFirstDiscoverTriage = applyBookStatusDeltas(
+      initialSlices,
+      [{ id: 1, status: "saved" }],
+      { queriedDecisionApiStatus: "maybe_later", hasLoadedQueriedDecisions: true },
+    );
+    expect(afterFirstDiscoverTriage.unfilteredDiscoverOffset).toBe(1);
+    expect(
+      shouldRefillDrainedSlice({
+        loadedCount: afterFirstDiscoverTriage.unfilteredDiscoverOffset,
+        hasMore: true,
+        loading: false,
+      }),
+    ).toBe(false);
+
+    const afterDrainingDiscover = applyBookStatusDeltas(
+      afterFirstDiscoverTriage,
+      [{ id: 2, status: "rejected" }],
+      { queriedDecisionApiStatus: "maybe_later", hasLoadedQueriedDecisions: true },
+    );
+    expect(afterDrainingDiscover.unfilteredDiscoverOffset).toBe(0);
+    expect(afterDrainingDiscover.filteredDiscoverOffset).toBe(0);
+    expect(
+      shouldRefillDrainedSlice({
+        loadedCount: afterDrainingDiscover.unfilteredDiscoverOffset,
+        hasMore: true,
+        loading: false,
+      }),
+    ).toBe(true);
+
+    const afterDrainingMaybeLater = applyBookStatusDeltas(
+      afterDrainingDiscover,
+      [{ id: 10, status: "recommended" }],
+      { queriedDecisionApiStatus: "maybe_later", hasLoadedQueriedDecisions: true },
+    );
+    expect(afterDrainingMaybeLater.queriedDecisionOffset).toBe(0);
+    expect(
+      shouldRefillDrainedSlice({
+        loadedCount: afterDrainingMaybeLater.queriedDecisionOffset,
+        hasMore: true,
+        loading: false,
+      }),
+    ).toBe(true);
   });
 });
