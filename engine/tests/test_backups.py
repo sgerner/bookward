@@ -4367,15 +4367,16 @@ def test_recovery_retention_preserves_all_snapshots_and_sidecars_until_explicit_
 
     asyncio.run(run_one_scheduler_cycle())
 
-    # Under retention=1: Alice keeps only the newly scheduled snapshot + its sidecar;
-    # auth-registry keeps only the newly scheduled auth snapshot; disabled_acct prunes expired snapshots.
+    # Normal retention keeps the scheduled snapshot and the independent safety copy.
     with profile_scope(alice["profile_id"]):
-        post_release_alice = backups.list_backups()
-        assert len(post_release_alice) == 1
-        kept_alice_id = post_release_alice[0]["id"]
+        post_release_alice = {item["trigger"]: item["id"] for item in backups.list_backups()}
+        assert set(post_release_alice) == {"scheduled", "safety"}
+        assert post_release_alice["safety"] == alice_safety_id
+        kept_alice_id = post_release_alice["scheduled"]
         assert kept_alice_id not in expected_alice_after_manual
         assert (alice_bdir / f"{kept_alice_id}.secret.key").is_file()
-        for old_id in expected_alice_after_manual:
+        assert (alice_bdir / f"{alice_safety_id}.secret.key").is_file()
+        for old_id in expected_alice_after_manual - {alice_safety_id}:
             assert not (alice_bdir / f"{old_id}.sqlite3").exists()
             assert not (alice_bdir / f"{old_id}.secret.key").exists()
     with profile_scope(disabled_acct["profile_id"]):
