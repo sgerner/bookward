@@ -1516,13 +1516,31 @@ def test_csv_and_rss_imports_transition_shortlisted_variants_and_merge_reads_wit
 
     # Runtime shortlist filtering immediately hides decoupled Open Library work-ID matches,
     # while keeping unverified v6 catalog ISBNs, sequels, omnibuses, and solo adaptations.
-    shortlist_ids = {item["id"] for item in main.recommendation_list(status="saved")}
-    assert shortlist_ids == {
+    expected_visible_shortlist = {
         saved_unverified_v6_isbn,
         sequel_saved,
         omnibus_saved,
         solo_adaptation_saved,
     }
+    shortlist_ids = {item["id"] for item in main.recommendation_list(status="saved")}
+    assert shortlist_ids == expected_visible_shortlist
+
+    from auth_helpers import authenticated_headers
+    from fastapi.testclient import TestClient
+
+    client = TestClient(main.app)
+    headers = authenticated_headers()
+    saved_res = client.get("/api/overview?view=saved", headers=headers)
+    assert saved_res.status_code == 200
+    saved_overview = saved_res.json()
+    assert {item["id"] for item in saved_overview["recommendations"]} == expected_visible_shortlist
+    assert saved_overview["counts"]["shortlist_candidates"] == len(expected_visible_shortlist)
+    for scoped_query in ("", "?view=discover", "?view=decisions", "?view=settings", "?view=sources"):
+        scoped_res = client.get(f"/api/overview{scoped_query}", headers=headers)
+        assert scoped_res.status_code == 200
+        assert scoped_res.json()["counts"]["shortlist_candidates"] == len(
+            expected_visible_shortlist
+        )
 
 
 def test_mark_recommendation_read_transitions_sibling_shortlist_editions_and_merges_variant_read(
@@ -2658,4 +2676,91 @@ def test_multi_tracker_variant_import_and_fractional_sub_one_ratings_reconcile_a
             ).fetchone()
         )
     assert newer_state == {"rating": 4.75, "read_at": "2026/06"}
+
+
+def test_read_profile_variant_deduplication_rehydration_subset_and_leave_one_out():
+    from afterword_engine.ranking import rank_candidates, rank_candidates_with_profile
+    from afterword_engine.read_profile import (
+        prepare_read_profile,
+        rehydrate_read_profile_rows,
+    )
+    from identity_fixtures import COAUTHOR_FIXTURES, clone_fixture
+
+    time_war = COAUTHOR_FIXTURES["time_war"]
+    reads = [
+        clone_fixture(
+            time_war["structured_read"],
+            id=1,
+            rating=2.0,
+            read_at="2024-02-01T09:00:00Z",
+        ),
+        clone_fixture(
+            time_war["subtitled_ampersand_edition"],
+            id=2,
+            rating=5.0,
+            read_at="2024-02-01T18:30:00Z",
+        ),
+        {
+            "id": 3,
+            "title": "Three Parts Dead",
+            "author": "Max Gladstone",
+            "rating": 4.5,
+            "read_at": "2025-01-10",
+        },
+    ]
+    read_vecs = [
+        [1.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+    ]
+    slim_profile = prepare_read_profile(reads, read_vecs, retain_full_rows=False)
+    assert slim_profile.size == 2
+    assert slim_profile.history_read_ids == (2, 3)
+
+    rehydrated = rehydrate_read_profile_rows(slim_profile, reads)
+    assert [row["id"] for row in (rehydrated.history_rows or ())] == [2, 3]
+
+    candidates = [
+        clone_fixture(time_war["comma_unabridged_edition"], id=101),
+        {
+            "id": 102,
+            "title": "Two Serpents Rise",
+            "author": "Max Gladstone",
+        },
+    ]
+    cand_vecs = [
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+    ]
+    ranked_slim = rank_candidates_with_profile(
+        slim_profile,
+        candidates,
+        cand_vecs,
+        exclude_candidate_identity=True,
+        publication_era=False,
+    )
+    ranked_wrapper = rank_candidates(
+        reads,
+        read_vecs,
+        candidates,
+        cand_vecs,
+        exclude_candidate_identity=True,
+        publication_era=False,
+    )
+    assert ranked_slim == ranked_wrapper
+    # Comma unabridged edition excludes the collapsed subtitled ampersand variant at id=2
+    assert (
+        "Closest highly rated title: This Is How You Lose the Time War: The Letters of Red and Blue"
+        not in ranked_slim[0]["explanation"]
+    )
+
+    sub_profile = slim_profile.subset([0], retain_full_rows=False)
+    ranked_sub = rank_candidates_with_profile(
+        sub_profile,
+        [candidates[0]],
+        [cand_vecs[0]],
+        exclude_candidate_identity=True,
+        publication_era=False,
+    )
+    assert ranked_sub[0]["score"] == 54.0
 

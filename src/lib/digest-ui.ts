@@ -1,3 +1,14 @@
+export type DigestDeliverySummary = {
+  id: string | number;
+  period_key?: string;
+  channel: "discord" | "email";
+  status: "pending" | "sent" | "failed";
+  error: string | null;
+  created_at?: string;
+  updated_at?: string | null;
+  sent_at?: string | null;
+};
+
 export type SavedDigestSettings = {
   enabled: boolean;
   channels: Array<"discord" | "email">;
@@ -16,6 +27,11 @@ export type SavedDigestSettings = {
   smtp_security: "none" | "starttls" | "ssl";
   smtp_username_set: boolean;
   smtp_password_set: boolean;
+  last_delivery?: DigestDeliverySummary | null;
+  channel_deliveries?: {
+    discord?: DigestDeliverySummary | null;
+    email?: DigestDeliverySummary | null;
+  } | null;
 };
 
 export type DigestFormDraft = {
@@ -45,6 +61,39 @@ function normalizeUrl(value: string): string {
   return value.trim().replace(/\/+$/, "");
 }
 
+function isValidEmailAddress(value: string): boolean {
+  const trimmed = String(value ?? "").trim();
+  if (!trimmed || /[\r\n]/.test(trimmed)) return false;
+  const angleMatch = trimmed.match(/<([^<>]+)>$/);
+  const address = (angleMatch ? angleMatch[1] : trimmed).trim();
+  const atIndex = address.indexOf("@");
+  if (atIndex <= 0 || atIndex === address.length - 1) return false;
+  if (address.indexOf("@", atIndex + 1) !== -1) return false;
+  return !/\s/.test(address);
+}
+
+export function hasSavedDigestChannelCredentials(
+  saved: SavedDigestSettings,
+  channel: "discord" | "email",
+): boolean {
+  if (channel === "discord") {
+    return Boolean(saved.discord_webhook_set);
+  }
+  const port = Number(saved.smtp_port);
+  const validPort = Number.isInteger(port) && port >= 1 && port <= 65535;
+  const validSecurity =
+    saved.smtp_security === "none" ||
+    saved.smtp_security === "starttls" ||
+    saved.smtp_security === "ssl";
+  return (
+    validPort &&
+    validSecurity &&
+    isValidEmailAddress(saved.email_to) &&
+    isValidEmailAddress(saved.email_from) &&
+    String(saved.smtp_host ?? "").trim() !== ""
+  );
+}
+
 export function hasUnsavedDigestChanges(
   saved: SavedDigestSettings,
   draft: DigestFormDraft,
@@ -63,7 +112,7 @@ export function hasUnsavedDigestChanges(
   const maxBooks = draft.maximumBooks.trim();
   if (!maxBooks || Number(maxBooks) !== Number(saved.maximum_books)) return true;
   if (normalizeUrl(draft.appUrl) !== normalizeUrl(String(saved.app_url ?? ""))) return true;
-  if (draft.discord && (draft.discordWebhook.trim() !== "" || draft.clearDiscord)) {
+  if (draft.discordWebhook.trim() !== "" || draft.clearDiscord) {
     return true;
   }
   if (draft.emailTo.trim() !== String(saved.email_to ?? "").trim()) return true;
@@ -73,10 +122,9 @@ export function hasUnsavedDigestChanges(
   if (!port || Number(port) !== Number(saved.smtp_port)) return true;
   if (draft.smtpSecurity !== saved.smtp_security) return true;
   if (
-    draft.email &&
-    (draft.smtpUsername.trim() !== "" ||
-      draft.smtpPassword !== "" ||
-      draft.clearSmtpCredentials)
+    draft.smtpUsername.trim() !== "" ||
+    draft.smtpPassword !== "" ||
+    draft.clearSmtpCredentials
   ) {
     return true;
   }
@@ -89,9 +137,24 @@ export function shouldShowDigestTestButton(
   channel: "discord" | "email",
 ): boolean {
   const savedChannels = Array.isArray(saved.channels) ? saved.channels : [];
-  return channel === "discord"
-    ? savedChannels.includes("discord") || draft.discord
-    : savedChannels.includes("email") || draft.email;
+  if (channel === "discord") {
+    return (
+      hasSavedDigestChannelCredentials(saved, "discord") ||
+      savedChannels.includes("discord") ||
+      draft.discord ||
+      draft.discordWebhook.trim() !== ""
+    );
+  }
+  return (
+    hasSavedDigestChannelCredentials(saved, "email") ||
+    savedChannels.includes("email") ||
+    draft.email ||
+    draft.emailTo.trim() !== "" ||
+    draft.emailFrom.trim() !== "" ||
+    draft.smtpHost.trim() !== "" ||
+    draft.smtpUsername.trim() !== "" ||
+    draft.smtpPassword !== ""
+  );
 }
 
 export function canTestDigestChannel(
@@ -99,12 +162,10 @@ export function canTestDigestChannel(
   draft: DigestFormDraft,
   channel: "discord" | "email",
 ): boolean {
-  const savedChannels = Array.isArray(saved.channels) ? saved.channels : [];
-  const active =
-    channel === "discord"
-      ? savedChannels.includes("discord") && draft.discord
-      : savedChannels.includes("email") && draft.email;
-  return active && !hasUnsavedDigestChanges(saved, draft);
+  return (
+    hasSavedDigestChannelCredentials(saved, channel) &&
+    !hasUnsavedDigestChanges(saved, draft)
+  );
 }
 
 export function canRunDigestNow(
@@ -117,4 +178,26 @@ export function canRunDigestNow(
     (draft.discord || draft.email) &&
     !hasUnsavedDigestChanges(saved, draft)
   );
+}
+
+export function visibleDigestDeliveries(
+  saved: Pick<SavedDigestSettings, "last_delivery" | "channel_deliveries">,
+): DigestDeliverySummary[] {
+  if (saved.channel_deliveries && typeof saved.channel_deliveries === "object") {
+    const entries: DigestDeliverySummary[] = [];
+    for (const channel of ["discord", "email"] as const) {
+      const delivery = saved.channel_deliveries[channel];
+      if (delivery && !String(delivery.period_key ?? "").startsWith("test-")) {
+        entries.push(delivery);
+      }
+    }
+    return entries;
+  }
+  if (
+    saved.last_delivery &&
+    !String(saved.last_delivery.period_key ?? "").startsWith("test-")
+  ) {
+    return [saved.last_delivery];
+  }
+  return [];
 }

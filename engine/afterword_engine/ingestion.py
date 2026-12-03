@@ -62,6 +62,7 @@ from .identity import (
     candidate_quality_identity_projection,
     read_metadata_identity_hash,
 )
+from .tenancy import profile_database_path
 from .http_bounds import (
     JSON_CONTENT_TYPES,
     SOURCE_CONTENT_TYPES,
@@ -2306,7 +2307,12 @@ def _parse_row_rating(rating_raw: str, *, source: str, row_number: int, title: s
     return rating
 
 
-def import_csv(content: bytes, *, connection=None) -> dict[str, int | str]:
+def import_csv(
+    content: bytes,
+    *,
+    connection=None,
+    include_shelves: bool = False,
+) -> dict[str, int | str | dict[str, int]]:
     if len(content) > 10_000_000: raise ValueError("CSV is larger than 10 MB")
     try:
         text = content.decode("utf-8-sig", errors="strict")
@@ -2640,7 +2646,7 @@ def import_csv(content: bytes, *, connection=None) -> dict[str, int | str]:
         raise ValueError("CSV is malformed") from exc
     count = len(parsed_reads)
     has_shelf_rows = bool(shelf_rows)
-    _persist_imported_history(
+    synced_shelves = _persist_imported_history(
         [("shelf", shelf_rows)] if shelf_rows else (),
         read_count=count,
         csv_source=source,
@@ -2649,6 +2655,8 @@ def import_csv(content: bytes, *, connection=None) -> dict[str, int | str]:
         raw_read_keys=raw_read_keys,
         connection=connection,
     )
+    if include_shelves:
+        return {"imported": count, "source": source, "shelves": synced_shelves}
     return {"imported": count, "source": source}
 
 
@@ -4749,7 +4757,7 @@ def _persist_imported_history(
     parsed_reads: dict[tuple[str, ...], dict] | None = None,
     raw_read_keys: Iterable[tuple[str, str]] = (),
     connection=None,
-) -> None:
+) -> dict[str, int]:
     """Persist ordered shelf/read import batches and attribute read outcomes atomically."""
     batch_items = []
     for batch in batches:
@@ -4874,6 +4882,25 @@ def _persist_imported_history(
             )
         purge_deleted_shelf_evidence(con, previous_shelf_rows)
         attribute_read_outcomes(con)
+        synced_shelves = {shelf: 0 for shelf in DEFAULT_GOODREADS_SHELVES}
+        shelf_sources = tuple(
+            dict.fromkeys(
+                resolved_shelf_source if len(batch) == 2 else str(batch[1])
+                for batch in batch_items
+                if batch[0] == "shelf" and (batch[1] if len(batch) == 2 else batch[2])
+            )
+        )
+        if shelf_sources:
+            marks = ",".join("?" for _ in shelf_sources)
+            for srow in con.execute(
+                "SELECT shelf, COUNT(*) AS total FROM goodreads_shelf_items "
+                f"WHERE source IN ({marks}) GROUP BY shelf",
+                shelf_sources,
+            ).fetchall():
+                shelf_name = str(srow["shelf"])
+                if shelf_name in synced_shelves:
+                    synced_shelves[shelf_name] = int(srow["total"])
+        return synced_shelves
 
 
 def purge_deleted_shelf_evidence(con, previous_rows: list[dict]) -> None:
@@ -6239,6 +6266,8 @@ async def enrich_book_metadata(items):
     lookup_cache = {}
     google_books_api_key = (
         await asyncio.to_thread(private_setting, "association_google_books_api_key", "")
+        if profile_database_path().exists()
+        else ""
     ).strip()
 
     async with metadata_client() as client:
@@ -7511,7 +7540,7 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
 
 
 def _load_stored_preview_candidates(possible_keys: list[str]) -> dict[str, dict]:
-    if not possible_keys:
+    if not possible_keys or not profile_database_path().exists():
         return {}
     try:
         return _load_stored_scan_candidates(possible_keys)

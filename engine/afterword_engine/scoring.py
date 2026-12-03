@@ -8,10 +8,12 @@ import numpy as np
 
 from .database import fenced_async, rows, transaction, connect
 from .embeddings import get_embedder, content_hash, vector_blob
-from .ranking import rank_candidates
+from .ranking import rank_candidates, rank_candidates_with_profile
+from .read_profile import prepare_read_profile
 from .identity import (
     AsymmetricIdentityLookup,
     ReadIdentityIndex,
+    book_openlibrary_work_id,
     book_row_exact_and_prefix_match_keys,
 )
 from .subjects import normalize_subjects
@@ -467,23 +469,34 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
     currently_reading_lookup = AsymmetricIdentityLookup.from_rows(currently_reading_rows)
     to_read_lookup = AsymmetricIdentityLookup.from_rows(to_read_rows)
 
+    projected_by_id = {
+        int(projected_row["id"]): (projected_row, row_keys)
+        for projected_row, row_keys in zip(read_identity_history, read_history_keys)
+    }
     reads_for_ranking: list[dict] = []
     read_keys_for_ranking: list[tuple[set[tuple[str, ...]], set[tuple[str, ...]]]] = []
-    for projected_row, row_keys in zip(read_identity_history, read_history_keys):
-        rating_val = projected_row.get("rating")
-        if (
-            isinstance(rating_val, (int, float))
-            and not isinstance(rating_val, bool)
-            and 0 < rating_val <= 5
-        ):
-            reads_for_ranking.append(projected_row)
-            read_keys_for_ranking.append(row_keys)
-    ranked = rank_candidates(
+    for read_item in reads:
+        projected_row, row_keys = projected_by_id[int(read_item["id"])]
+        ranking_row = {**projected_row, **read_item}
+        pub_work_id = book_openlibrary_work_id(
+            {"publication_work_id": read_item.get("publication_work_id")}
+        )
+        if pub_work_id and ("work", "openlibrary", pub_work_id) not in row_keys[0]:
+            row_keys = (
+                {*row_keys[0], ("work", "openlibrary", pub_work_id)},
+                row_keys[1],
+            )
+        reads_for_ranking.append(ranking_row)
+        read_keys_for_ranking.append(row_keys)
+    read_profile = prepare_read_profile(
         reads_for_ranking,
         read_vectors,
+        read_keys=read_keys_for_ranking,
+    )
+    ranked = rank_candidates_with_profile(
+        read_profile,
         candidates,
         candidate_vectors,
-        read_keys=read_keys_for_ranking,
     )
     candidate_inputs_by_id = {int(item["id"]): item for item in candidates}
     batch_id = uuid.uuid4().hex

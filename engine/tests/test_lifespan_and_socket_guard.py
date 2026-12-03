@@ -189,6 +189,18 @@ def test_lifespan_starts_and_stops_workers_schedulers_and_queues_backfills_when_
 def test_socket_guard_blocks_unmocked_external_socket_and_httpx_immediately(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(settings, "db", str(tmp_path / "guard-quality.db"))
+    initialize(seed_demo=False)
+    with transaction() as con:
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE url='builtin://upcoming'"
+        ).fetchone()[0]
+        con.execute(
+            "INSERT INTO candidates(title,author,source_url,source_id,status,normalized_key) "
+            "VALUES('Unmocked Candidate','Real Author','https://example.com/book',?,'new','unmocked-candidate')",
+            (source_id,),
+        )
+
     started = time.monotonic()
 
     with pytest.raises(ExternalSocketBlockedError, match="93.184.216.34:443"):
@@ -211,17 +223,6 @@ def test_socket_guard_blocks_unmocked_external_socket_and_httpx_immediately(
         asyncio.run(run_async_request())
 
     # Even provider callers wrapped in `except Exception:` fail immediately.
-    monkeypatch.setattr(settings, "db", str(tmp_path / "guard-quality.db"))
-    initialize(seed_demo=False)
-    with transaction() as con:
-        source_id = con.execute(
-            "SELECT id FROM sources WHERE url='builtin://upcoming'"
-        ).fetchone()[0]
-        con.execute(
-            "INSERT INTO candidates(title,author,source_url,source_id,status,normalized_key) "
-            "VALUES('Unmocked Candidate','Real Author','https://example.com/book',?,'new','unmocked-candidate')",
-            (source_id,),
-        )
     with pytest.raises(ExternalSocketBlockedError, match="openlibrary.org:443"):
         asyncio.run(audit_candidates(only_pending=False))
 
