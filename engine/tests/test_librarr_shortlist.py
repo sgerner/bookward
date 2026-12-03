@@ -518,9 +518,9 @@ def test_wishlist_retry_idempotency_by_book_and_media_format_and_concurrent_rest
     from afterword_engine.librarr import wishlist_idempotency_key
 
     _configure_librarr()
+    _, run_id = tracked_recommendations(include_imported=True)
     with transaction() as con:
         con.execute("UPDATE candidates SET status='saved' WHERE id IN (1, 2)")
-    _, run_id = tracked_recommendations(include_imported=True)
 
     primary_calls: list[dict] = []
     secondary_calls: list[dict] = []

@@ -1386,6 +1386,9 @@ def _reconstruct_impression_outcomes(
                 continue
             ev_type = str(ev.get("event_type") or "")
             if _is_undo_compensation_event(ev):
+                if ev_type in {"restore", "maybe_later"}:
+                    active_explicit = None
+                    continue
                 if ev_type not in {"save", "reject"} or active_explicit is not None:
                     continue
                 stored = item.get("outcome")

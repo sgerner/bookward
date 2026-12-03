@@ -648,6 +648,155 @@ describe("paged card reconciliation past item 24", () => {
     );
     expect(afterUndo.detachedBooks.get(42)).toEqual(book(42, "imported"));
   });
+
+  it("restores a paged History card past item 24 to its exact index when undoing Return to Discover", () => {
+    const serverBooks = Array.from({ length: 24 }, (_, idx) =>
+      book(idx + 1, "recommended"),
+    );
+    const serverDecisions = Array.from({ length: 24 }, (_, idx) =>
+      book(101 + idx, "rejected"),
+    );
+    const additionalDecisions = [
+      book(125, "rejected"),
+      book(126, "maybe_later"),
+      book(127, "rejected"),
+    ];
+
+    // Step 1: Return paged History card #126 (index 1 in additionalDecisionBooks) to Discover.
+    // Suppose #126 scored into top-24 serverBooks as "recommended" after server refresh.
+    const serverBooksAfterRestore = [
+      book(126, "recommended"),
+      ...serverBooks.slice(0, 23),
+    ];
+    const afterRestoreToDiscover = reconcileBookMutation({
+      serverBooks: serverBooksAfterRestore,
+      serverDecisions,
+      additionalDiscoverBooks: [],
+      additionalDecisionBooks: additionalDecisions,
+      id: 126,
+      nextStatus: "recommended",
+      snapshot: book(126, "maybe_later"),
+    });
+    expect(
+      afterRestoreToDiscover.additionalDecisionBooks.map((item) => item.id),
+    ).toEqual([125, 127]);
+
+    // Step 2: Undo "Return to Discover" restores #126 back to "maybe_later" at index 1
+    // in additionalDecisionBooks, even if serverDecisions only holds the newest 24 items
+    // or if called before serverBooks drops #126.
+    const afterUndoWhileStaleServerBooks = reconcileBookMutation({
+      serverBooks: serverBooksAfterRestore,
+      serverDecisions,
+      additionalDiscoverBooks: afterRestoreToDiscover.additionalDiscoverBooks,
+      additionalDecisionBooks: afterRestoreToDiscover.additionalDecisionBooks,
+      id: 126,
+      nextStatus: "maybe_later",
+      snapshot: book(126, "maybe_later"),
+      restoreDecisionIndex: 1,
+    });
+    expect(afterUndoWhileStaleServerBooks.additionalDecisionBooks).toEqual([
+      book(125, "rejected"),
+      book(126, "maybe_later"),
+      book(127, "rejected"),
+    ]);
+
+    const afterUndoRefreshed = reconcileBookMutation({
+      serverBooks,
+      serverDecisions,
+      additionalDiscoverBooks: afterRestoreToDiscover.additionalDiscoverBooks,
+      additionalDecisionBooks: afterRestoreToDiscover.additionalDecisionBooks,
+      id: 126,
+      nextStatus: "maybe_later",
+      snapshot: book(126, "maybe_later"),
+      restoreDecisionIndex: 1,
+    });
+    expect(afterUndoRefreshed.additionalDecisionBooks).toEqual([
+      book(125, "rejected"),
+      book(126, "maybe_later"),
+      book(127, "rejected"),
+    ]);
+  });
+
+  it("reconciles consecutive actions and LIFO Undo transitions on a single paged book without duplicates", () => {
+    const serverBooks = Array.from({ length: 24 }, (_, idx) =>
+      book(idx + 1, "recommended"),
+    );
+    const serverDecisions = Array.from({ length: 24 }, (_, idx) =>
+      book(101 + idx, "rejected"),
+    );
+
+    // Book #25 starts on page 2 of Discover: recommended -> saved -> rejected -> Undo(saved) -> Undo(recommended)
+    const initialDiscover = [book(25, "recommended"), book(26, "recommended")];
+
+    // Step 1: Shortlist Book #25 -> removed from paged Discover slice while shortlist holds Book #25 as 'saved'
+    const serverBooksWithSaved = [...serverBooks, book(25, "saved")];
+    const afterSave = reconcileBookMutation({
+      serverBooks: serverBooksWithSaved,
+      serverDecisions,
+      additionalDiscoverBooks: initialDiscover,
+      additionalDecisionBooks: [],
+      id: 25,
+      nextStatus: "saved",
+      snapshot: book(25, "recommended"),
+    });
+    expect(afterSave.additionalDiscoverBooks).toEqual([
+      book(26, "recommended"),
+    ]);
+    expect(
+      mergeLoadedBooks(
+        serverBooksWithSaved,
+        serverDecisions,
+        afterSave.additionalDiscoverBooks,
+        afterSave.additionalDecisionBooks,
+        {},
+      ).filter((item) => item.id === 25),
+    ).toEqual([book(25, "saved")]);
+
+    // Step 2: Pass on Book #25 -> moves into paged History decisions slice without duplicating
+    const afterReject = reconcileBookMutation({
+      serverBooks,
+      serverDecisions,
+      additionalDiscoverBooks: afterSave.additionalDiscoverBooks,
+      additionalDecisionBooks: afterSave.additionalDecisionBooks,
+      id: 25,
+      nextStatus: "rejected",
+      snapshot: book(25, "saved"),
+    });
+    expect(afterReject.additionalDiscoverBooks).toEqual([book(26, "recommended")]);
+    expect(afterReject.additionalDecisionBooks).toEqual([book(25, "rejected")]);
+
+    // Step 3: LIFO Undo #1 (rejected -> saved) -> leaves History decisions slice and returns to Shortlist
+    const afterUndoRejectToSaved = reconcileBookMutation({
+      serverBooks: serverBooksWithSaved,
+      serverDecisions,
+      additionalDiscoverBooks: afterReject.additionalDiscoverBooks,
+      additionalDecisionBooks: afterReject.additionalDecisionBooks,
+      id: 25,
+      nextStatus: "saved",
+      snapshot: book(25, "saved"),
+    });
+    expect(afterUndoRejectToSaved.additionalDecisionBooks).toEqual([]);
+    expect(afterUndoRejectToSaved.additionalDiscoverBooks).toEqual([
+      book(26, "recommended"),
+    ]);
+
+    // Step 4: LIFO Undo #2 (saved -> recommended at index 0 of paged Discover)
+    const afterUndoSaveToRecommended = reconcileBookMutation({
+      serverBooks,
+      serverDecisions,
+      additionalDiscoverBooks: afterUndoRejectToSaved.additionalDiscoverBooks,
+      additionalDecisionBooks: afterUndoRejectToSaved.additionalDecisionBooks,
+      id: 25,
+      nextStatus: "recommended",
+      snapshot: book(25, "recommended"),
+      restoreDiscoverIndex: 0,
+    });
+    expect(afterUndoSaveToRecommended.additionalDiscoverBooks).toEqual([
+      book(25, "recommended"),
+      book(26, "recommended"),
+    ]);
+    expect(afterUndoSaveToRecommended.additionalDecisionBooks).toEqual([]);
+  });
 });
 
 describe("batched reading-history score buffering and sorting", () => {
