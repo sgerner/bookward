@@ -5498,5 +5498,225 @@ describe("page actions", () => {
         "Saved and synced 1 book from Goodreads. Automatic sync runs nightly at 02:00 UTC.",
       reloadWorkspace: true,
     });
+
+  it("forwards view and filter to /api/overview, preserves Settings side-request degradation and fatal 503s, and supports Discover digest_period", async () => {
+    const baseOverview = (overrides: Record<string, unknown> = {}) => ({
+      counts: {
+        reads: 9,
+        candidates: 30,
+        sources: 2,
+        accepted_candidates: 24,
+        recommended_candidates: 12,
+        decision_candidates: 6,
+        shortlist_candidates: 5,
+      },
+      hydrated: {
+        discover: false,
+        saved: false,
+        decisions: false,
+        history: false,
+      },
+      recommendations: [],
+      decisions: [],
+      history: [],
+      sources: [
+        {
+          id: 1,
+          name: "Curated",
+          url: "builtin://curated",
+          kind: "builtin",
+          enabled: 1,
+          is_default: 1,
+        },
+      ],
+      settings: {
+        embedding_backend: "local",
+        embedding_model: "hashing-768",
+        embedding_url: "",
+        embedding_api_key_set: false,
+        librarr_url: "",
+        librarr_api_key_set: false,
+        librarr_media_type: "audiobook",
+        digest: {},
+      },
+      ...overrides,
+    });
+
+    const requestedPaths: string[] = [];
+    const fetchMock = vi.fn().mockImplementation((input: string | URL | Request) => {
+      const parsed = new URL(
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url,
+      );
+      const pathWithQuery = `${parsed.pathname}${parsed.search}`;
+      requestedPaths.push(pathWithQuery);
+      if (parsed.pathname === "/api/overview") {
+        const view = parsed.searchParams.get("view") ?? "discover";
+        return Promise.resolve(
+          new Response(
+            JSON.stringify(
+              baseOverview({
+                recommendation_run_id: view === "discover" ? "run-disc-1" : "",
+                hydrated: {
+                  discover: view === "discover",
+                  saved: view === "saved",
+                  decisions:
+                    view === "decisions" &&
+                    parsed.searchParams.get("filter") !== "read",
+                  history: view === "settings",
+                },
+                recommendations:
+                  view === "discover"
+                    ? [
+                        {
+                          id: 101,
+                          title: "Discover Book",
+                          author: "Author",
+                          description: "",
+                          cover_url: "",
+                          source_url: "https://example.com/101",
+                          release_date: null,
+                          date_kind: "unknown",
+                          genres: ["Sci-Fi"],
+                          score: 93,
+                          metadata_confidence: 0.9,
+                          explanation: [],
+                          status: "recommended",
+                          source_id: 1,
+                          source_name: "Curated",
+                        },
+                      ]
+                    : [],
+              }),
+            ),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
+        );
+      }
+      if (parsed.pathname === "/api/backups") {
+        return Promise.resolve(
+          new Response(JSON.stringify({ detail: "Backup read failed" }), {
+            status: 500,
+            headers: { "content-type": "application/json" },
+          }),
+        );
+      }
+      if (parsed.pathname === "/api/candidates/quality") {
+        return Promise.resolve(
+          new Response(JSON.stringify({ detail: "Quality read failed" }), {
+            status: 500,
+            headers: { "content-type": "application/json" },
+          }),
+        );
+      }
+      if (parsed.pathname === "/api/digest/review") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ found: true, ids: [101] }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
+        );
+      }
+      throw new Error(`Unexpected fetch path: ${pathWithQuery}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    // 1. Sources load only requests view=sources overview
+    requestedPaths.length = 0;
+    const sourcesData = (await load({
+      url: new URL("http://afterword.test/?view=sources"),
+      locals: { user: null },
+    } as never)) as {
+      shortlistCount: number;
+      hydrated: Record<string, boolean>;
+      profile: { default_source_id: number | null };
+    };
+    expect(requestedPaths).toEqual([
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources",
+    ]);
+    expect(sourcesData.shortlistCount).toBe(5);
+    expect(sourcesData.profile.default_source_id).toBe(1);
+    expect(sourcesData.hydrated).toEqual({
+      discover: false,
+      saved: false,
+      decisions: false,
+      history: false,
+    });
+
+    // 2. Decisions with filter=read forwards view=decisions&filter=read
+    requestedPaths.length = 0;
+    const readHistoryData = (await load({
+      url: new URL("http://afterword.test/?view=decisions&filter=read"),
+      locals: { user: null },
+    } as never)) as { hydrated: Record<string, boolean> };
+    expect(requestedPaths).toEqual([
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=decisions&filter=read",
+    ]);
+    expect(readHistoryData.hydrated.decisions).toBe(false);
+
+    // 3. Settings starts overview, /api/backups, and /api/candidates/quality concurrently and degrades gracefully when side-requests fail
+    requestedPaths.length = 0;
+    const settingsData = (await load({
+      url: new URL("http://afterword.test/?view=settings&digest_period=2026-W40"),
+      locals: { user: null },
+    } as never)) as {
+      backupStatus: { backups: unknown[] };
+      catalogQuality: { identifiers: { total: number } } | null;
+      hydrated: Record<string, boolean>;
+      digestReview: { requested: boolean };
+    };
+    expect(requestedPaths.sort()).toEqual([
+      "/api/backups",
+      "/api/candidates/quality",
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=settings",
+    ]);
+    expect(settingsData.hydrated.history).toBe(true);
+    expect(settingsData.backupStatus.backups).toEqual([]);
+    expect(settingsData.catalogQuality?.identifiers.total).toBe(0);
+    expect(settingsData.digestReview.requested).toBe(false);
+
+    // 4. Discover with digest_period requests view=discover and /api/digest/review
+    requestedPaths.length = 0;
+    const discoverDigest = (await load({
+      url: new URL("http://afterword.test/?digest=1&digest_period=2026-W40"),
+      locals: { user: null },
+    } as never)) as {
+      recommendation_run_id: string;
+      digestReview: { requested: boolean; ids: number[] };
+      hydrated: Record<string, boolean>;
+    };
+    expect(requestedPaths.sort()).toEqual([
+      "/api/digest/review?period=2026-W40",
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=discover",
+    ]);
+    expect(discoverDigest.recommendation_run_id).toBe("run-disc-1");
+    expect(discoverDigest.hydrated.discover).toBe(true);
+    expect(discoverDigest.digestReview).toMatchObject({
+      requested: true,
+      ids: [101],
+    });
+
+    // 5. Fatal overview failure still throws HTTP 503
+    fetchMock.mockImplementationOnce(() =>
+      Promise.resolve(
+        new Response(JSON.stringify({ detail: "Database locked" }), {
+          status: 500,
+          headers: { "content-type": "application/json" },
+        }),
+      ),
+    );
+    let caughtError: unknown = null;
+    try {
+      await load({
+        url: new URL("http://afterword.test/?view=saved"),
+        locals: { user: null },
+      } as never);
+    } catch (err) {
+      caughtError = err;
+    }
+    expect(isHttpError(caughtError, 503)).toBe(true);
   });
 });
