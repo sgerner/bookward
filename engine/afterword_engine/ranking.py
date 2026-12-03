@@ -131,7 +131,7 @@ def normalize_explanation_items(
     """Rewrite stale stored jargon and order positive reasons ahead of source and caveats."""
     if not isinstance(explanation, list):
         return []
-    subject_labels = subject_display_map(genres, limit=8) if genres is not None else {}
+    subject_labels: dict[str, str] | None = None
     candidate_author = str(author or "").strip()
     year_hint = first_publication_year if first_publication_year is not None else release_date
 
@@ -161,6 +161,10 @@ def normalize_explanation_items(
 
         paren_match = _PAREN_DETAILS_RE.match(item)
         if paren_match:
+            if subject_labels is None:
+                subject_labels = (
+                    subject_display_map(genres, limit=8) if genres is not None else {}
+                )
             prefix, raw_details, suffix = paren_match.groups()
             normalized_tokens = [
                 _normalize_feature_token(

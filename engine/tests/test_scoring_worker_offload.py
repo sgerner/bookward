@@ -979,9 +979,11 @@ def test_cancelled_started_write_threads_do_not_publish_and_drain_before_requeue
         real_persist_scores = scoring._persist_scores_stage
         real_persist_batch = scoring_evidence.persist_scoring_batch
 
-        def gated_persist_batch(con, *, batch_id: str, evidence):
+        def gated_persist_batch(con, *, batch_id: str, evidence, **kwargs):
             observed_write_tids.append(threading.get_ident())
-            status = real_persist_batch(con, batch_id=batch_id, evidence=evidence)
+            status = real_persist_batch(
+                con, batch_id=batch_id, evidence=evidence, **kwargs
+            )
             in_tx_started.set()
             release_in_tx.wait(timeout=5.0)
             return status

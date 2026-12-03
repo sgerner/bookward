@@ -10,10 +10,28 @@ on sourceless fixtures.
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+import sqlite3
+from collections.abc import Iterable, Mapping
+from datetime import UTC, date, datetime
 from typing import Any
 
 _SQL_ALIAS_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+type EventRowLike = Mapping[str, Any] | sqlite3.Row
+
+
+def _row_get(item: EventRowLike, key: str, default: Any = None) -> Any:
+    if isinstance(item, Mapping):
+        return item.get(key, default)
+    if isinstance(item, sqlite3.Row):
+        return item[key] if key in item.keys() else default
+    return default
+
+
+def _coerce_row_dict(item: object) -> dict[str, Any] | None:
+    if isinstance(item, (Mapping, sqlite3.Row)):
+        return dict(item)
+    return None
 
 LIFECYCLE_INTERACTION_EVENT_TYPES: tuple[str, ...] = (
     "save",
@@ -21,6 +39,11 @@ LIFECYCLE_INTERACTION_EVENT_TYPES: tuple[str, ...] = (
     "maybe_later",
     "restore",
     "read",
+    "librarr_import",
+)
+
+SHORTLIST_OUTCOME_LABEL_KINDS: tuple[str, ...] = (
+    "explicit_feedback",
     "librarr_import",
 )
 
@@ -165,13 +188,13 @@ def active_rejected_candidate_sql(
     )
 
 
-def is_undo_compensation_event(event: Mapping[str, Any]) -> bool:
+def is_undo_compensation_event(event: EventRowLike) -> bool:
     """Return True when `event` is a synthetic Undo compensation fallback."""
-    if str(event.get("event_key") or "").startswith("undo-feedback:"):
+    if str(_row_get(event, "event_key") or "").startswith("undo-feedback:"):
         return True
-    if str(event.get("source") or "").strip().casefold() == "ui_undo":
+    if str(_row_get(event, "source") or "").strip().casefold() == "ui_undo":
         return True
-    raw_id = event.get("id")
+    raw_id = _row_get(event, "id")
     if raw_id is not None and not isinstance(raw_id, bool):
         try:
             return int(raw_id) < 0
@@ -189,3 +212,202 @@ def normalize_event_order_id(raw_id: object) -> int:
     except (TypeError, ValueError, OverflowError):
         return 0
     return -event_id if event_id < 0 else event_id
+
+
+def is_feedback_undone(item: EventRowLike) -> bool:
+    """Return True when a feedback or event row carries a non-empty undo marker."""
+    if bool(_row_get(item, "undone")):
+        return True
+    return bool(str(_row_get(item, "undone_at") or "").strip())
+
+
+def parse_prefixed_event_id(event_key: object, prefix: str) -> int | None:
+    """Parse a canonical non-negative integer suffix from `<prefix><id>`."""
+    raw = str(event_key or "")
+    if not raw.startswith(prefix):
+        return None
+    suffix = raw[len(prefix) :]
+    if not suffix:
+        return None
+    try:
+        parsed = int(suffix)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if parsed < 0 or raw != f"{prefix}{parsed}":
+        return None
+    return parsed
+
+
+def parse_feedback_event_id(event_key: object) -> int | None:
+    """Return the integer feedback decision ID for `feedback:<id>`, or None."""
+    return parse_prefixed_event_id(event_key, "feedback:")
+
+
+def parse_undo_feedback_event_id(event_key: object) -> int | None:
+    """Return the integer feedback decision ID for `undo-feedback:<id>`, or None."""
+    return parse_prefixed_event_id(event_key, "undo-feedback:")
+
+
+def _collect_undone_decision_ids(
+    events: Iterable[EventRowLike],
+    feedback_rows: Iterable[EventRowLike] | None = None,
+) -> set[int]:
+    undone_ids: set[int] = set()
+    if feedback_rows is not None:
+        for fb in feedback_rows:
+            if not isinstance(fb, (Mapping, sqlite3.Row)) or not is_feedback_undone(fb):
+                continue
+            raw_id = _row_get(fb, "id")
+            if raw_id is None or isinstance(raw_id, bool):
+                continue
+            try:
+                undone_ids.add(int(raw_id))
+            except (TypeError, ValueError, OverflowError):
+                continue
+    for ev in events:
+        target_id = parse_undo_feedback_event_id(_row_get(ev, "event_key"))
+        if target_id is not None:
+            undone_ids.add(target_id)
+    return undone_ids
+
+
+def filter_active_interaction_events(
+    events: Iterable[EventRowLike],
+    feedback_rows: Iterable[EventRowLike] | None = None,
+) -> list[dict[str, Any]]:
+    """Exclude undone feedback events from an in-memory interaction sequence.
+
+    Preserves synthetic `undo-feedback:*` fallback rows (including `restore` and
+    `maybe_later`) so per-work reducers in personalization and LLM reranking can
+    unwind multi-step LIFO compensations while still letting un-undone primary
+    events take precedence.
+    """
+    materialized = [
+        coerced for item in events if (coerced := _coerce_row_dict(item)) is not None
+    ]
+    if not materialized:
+        return []
+    undone_ids = _collect_undone_decision_ids(materialized, feedback_rows)
+    active: list[dict[str, Any]] = []
+    for item in materialized:
+        if is_feedback_undone(item):
+            continue
+        fb_id = parse_feedback_event_id(item.get("event_key"))
+        if fb_id is not None and fb_id in undone_ids:
+            continue
+        active.append(item)
+    return active
+
+
+def _parse_event_timestamp(value: object) -> datetime | None:
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, date):
+        parsed = datetime.combine(value, datetime.min.time())
+    elif isinstance(value, str) and value.strip():
+        raw = value.strip()
+        try:
+            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            try:
+                parsed = datetime.strptime(raw, "%Y/%m/%d")
+            except ValueError:
+                try:
+                    parsed = datetime.strptime(raw, "%Y-%m-%d %H:%M:%S")
+                except ValueError:
+                    return None
+    else:
+        return None
+    return parsed.replace(tzinfo=parsed.tzinfo or UTC).astimezone(UTC)
+
+
+def filter_active_embedding_signal_events(
+    events: Iterable[EventRowLike],
+    feedback_rows: Iterable[EventRowLike] | None = None,
+) -> list[dict[str, Any]]:
+    """Mirror `event_active_embedding_signal_sql` on exported event tables.
+
+    Excludes undone `feedback:{id}` rows, excludes synthetic `undo-feedback:*`
+    rows whose compensation type carries no preference signal (`restore`,
+    `maybe_later`), and excludes synthetic `undo-feedback:*` rows superseded by
+    a newer non-undone lifecycle event on the same candidate or redundant with
+    an already-active primary lifecycle row on that candidate.
+    """
+    active_events = filter_active_interaction_events(events, feedback_rows)
+    if not active_events:
+        return []
+
+    lifecycle_set = frozenset(LIFECYCLE_INTERACTION_EVENT_TYPES)
+    primary_candidates: set[int] = set()
+    if feedback_rows is not None:
+        for fb in feedback_rows:
+            if not isinstance(fb, (Mapping, sqlite3.Row)) or is_feedback_undone(fb):
+                continue
+            action = str(_row_get(fb, "action") or "").strip().casefold()
+            if action not in {"save", "reject", "maybe_later", "restore"}:
+                continue
+            raw_cid = _row_get(fb, "candidate_id")
+            if raw_cid is not None and not isinstance(raw_cid, bool):
+                try:
+                    cid = int(raw_cid)
+                    if cid > 0:
+                        primary_candidates.add(cid)
+                except (TypeError, ValueError, OverflowError):
+                    pass
+
+    lifecycle_by_cid: dict[int, list[tuple[int, datetime | None, int]]] = {}
+    for idx, ev in enumerate(active_events):
+        ev_type = str(ev.get("event_type") or ev.get("action") or "").strip().casefold()
+        if ev_type not in lifecycle_set:
+            continue
+        raw_cid = ev.get("candidate_id")
+        if raw_cid is None or isinstance(raw_cid, bool):
+            continue
+        try:
+            cid = int(raw_cid)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if cid <= 0:
+            continue
+        if not is_undo_compensation_event(ev):
+            primary_candidates.add(cid)
+        ev_id = normalize_event_order_id(ev.get("id"))
+        ev_dt = _parse_event_timestamp(ev.get("occurred_at") or ev.get("created_at"))
+        lifecycle_by_cid.setdefault(cid, []).append((ev_id, ev_dt, idx))
+
+    result: list[dict[str, Any]] = []
+    for idx, ev in enumerate(active_events):
+        if is_undo_compensation_event(ev):
+            ev_type = str(ev.get("event_type") or ev.get("action") or "").strip().casefold()
+            if ev_type in {"restore", "maybe_later"}:
+                continue
+            raw_cid = ev.get("candidate_id")
+            cid = 0
+            if raw_cid is not None and not isinstance(raw_cid, bool):
+                try:
+                    cid = int(raw_cid)
+                except (TypeError, ValueError, OverflowError):
+                    cid = 0
+            if cid > 0:
+                if cid in primary_candidates:
+                    continue
+                ev_id = normalize_event_order_id(ev.get("id"))
+                ev_dt = _parse_event_timestamp(ev.get("occurred_at") or ev.get("created_at"))
+                superseded = False
+                for other_id, other_dt, other_idx in lifecycle_by_cid.get(cid, ()):
+                    if other_idx == idx:
+                        continue
+                    if ev_id > 0 and other_id > 0:
+                        if other_id > ev_id:
+                            superseded = True
+                            break
+                    elif ev_dt is not None and other_dt is not None and other_dt > ev_dt:
+                        superseded = True
+                        break
+                    elif ev_id == 0 and other_id == 0 and ev_dt == other_dt and other_idx > idx:
+                        superseded = True
+                        break
+                if superseded:
+                    continue
+        result.append(ev)
+    return result

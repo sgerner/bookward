@@ -587,6 +587,9 @@ def _load_scoring_inputs_stage():
     candidate_keys_by_id: dict[
         int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
     ] = {}
+    batch_index_keys_by_id: dict[
+        int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
+    ] = {}
     eligible_candidates = []
     for idx, item in enumerate(candidates):
         if idx and idx % 128 == 0:
@@ -601,10 +604,14 @@ def _load_scoring_inputs_stage():
             *candidate_keys
         ):
             continue
-        candidate_keys_by_id[int(item["id"])] = candidate_keys
-        eligible_candidates.append(
-            apply_eligible_source_attribution(dict(item), eligible_source)
-        )
+        cid = int(item["id"])
+        candidate_keys_by_id[cid] = candidate_keys
+        attributed_item = apply_eligible_source_attribution(dict(item), eligible_source)
+        if attributed_item.get("source_url") == item.get("source_url") or "/works/ol" not in (
+            str(attributed_item.get("source_url") or "") + str(item.get("source_url") or "")
+        ).casefold():
+            batch_index_keys_by_id[cid] = candidate_keys
+        eligible_candidates.append(attributed_item)
     candidates = eligible_candidates
     if not candidates:
         return None
@@ -657,6 +664,7 @@ def _load_scoring_inputs_stage():
         candidates,
         candidate_items,
         candidate_keys_by_id,
+        batch_index_keys_by_id,
         to_read_lookup,
         currently_reading_lookup,
     )
@@ -894,6 +902,7 @@ def _persist_scores_stage(
     all_candidate_vectors=None,
     backend_name: str,
     model_name: str,
+    batch_index_keys_by_id=None,
 ) -> None:
     verify_restore_fence(for_write=True)
     verify_active_job_claim()
@@ -984,7 +993,10 @@ def _persist_scores_stage(
                     )
                 verify_active_job_claim()
                 capture_status = persist_scoring_batch(
-                    con, batch_id=batch_id, evidence=evidence
+                    con,
+                    batch_id=batch_id,
+                    evidence=evidence,
+                    candidate_match_keys=batch_index_keys_by_id,
                 )
                 if capture_status in {"complete", "incomplete"}:
                     marks = ",".join("?" for _ in written_ids)
@@ -1019,6 +1031,7 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
         candidates,
         candidate_items,
         candidate_keys_by_id,
+        batch_index_keys_by_id,
         to_read_lookup,
         currently_reading_lookup,
     ) = loaded
@@ -1109,6 +1122,7 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
         all_candidate_vectors=all_candidate_vectors,
         backend_name=embedder.name,
         model_name=embedder.model,
+        batch_index_keys_by_id=batch_index_keys_by_id,
     )
     return len(candidates)
 
