@@ -87,6 +87,10 @@
     history,
     backupStatus = $bindable<BackupStatus | null>(null),
     catalogQuality = $bindable<CatalogQuality>(EMPTY_CATALOG_QUALITY),
+    hasLoadedCatalogQuality = $bindable<boolean>(false),
+    historyHydrated = true,
+    historyHydrationError = "",
+    onRetryHistoryHydration,
     activeView,
     sessionKey,
     readingHistoryCacheKey,
@@ -116,6 +120,10 @@
     history: PageHistoryItem[];
     backupStatus?: BackupStatus | null;
     catalogQuality?: CatalogQuality;
+    hasLoadedCatalogQuality?: boolean;
+    historyHydrated?: boolean;
+    historyHydrationError?: string;
+    onRetryHistoryHydration?: () => void;
     activeView: View;
     sessionKey: object;
     readingHistoryCacheKey: object;
@@ -159,7 +167,7 @@
   });
 
   $effect(() => {
-    ratingSession.reconcileHistoryIfChanged(data.history);
+    ratingSession.reconcileHistoryIfChanged(history);
   });
 
   const unsubscribeState = ratingSession.subscribeState(
@@ -328,17 +336,29 @@
   }
 
   $effect(() => {
-    if (activeView !== "settings" || data.backupStatus) return;
-    backupStatus = null;
+    if (activeView !== "settings") return;
+    if (untrack(() => backupStatus) !== null) return;
+    const capturedProfileId = data.user?.profile_id ?? "";
+    const headers = profileHeaders;
     const controller = new AbortController();
-    void fetch("/api/backups", { headers: profileHeaders, signal: controller.signal })
+    void fetch("/api/backups", { headers, signal: controller.signal })
       .then(async (response) => {
         if (!response.ok) throw new Error("Backup status unavailable");
         const status: BackupStatus = await response.json();
-        if (!controller.signal.aborted) backupStatus = status;
+        if (
+          !controller.signal.aborted &&
+          (data.user?.profile_id ?? "") === capturedProfileId
+        ) {
+          backupStatus = status;
+        }
       })
       .catch(() => {
-        if (!controller.signal.aborted) backupStatus = fallbackBackupStatus;
+        if (
+          !controller.signal.aborted &&
+          (data.user?.profile_id ?? "") === capturedProfileId
+        ) {
+          backupStatus = fallbackBackupStatus;
+        }
       });
     return () => controller.abort();
   });
@@ -347,7 +367,9 @@
   let initialCatalogQualityAbortController: AbortController | null = null;
 
   $effect(() => {
-    if (activeView !== "settings" || data.catalogQuality || restoreFenced) return;
+    if (activeView !== "settings" || restoreFenced) return;
+    if (untrack(() => hasLoadedCatalogQuality || Boolean(data.catalogQuality))) return;
+    const capturedProfileId = data.user?.profile_id ?? "";
     const headers = profileHeaders;
     const controller = new AbortController();
     initialCatalogQualityAbortController = controller;
@@ -355,7 +377,13 @@
       .then(async (response) => {
         if (!response.ok) return;
         const quality = normalizeCatalogQuality(await response.json());
-        if (!controller.signal.aborted) catalogQuality = quality;
+        if (
+          !controller.signal.aborted &&
+          (data.user?.profile_id ?? "") === capturedProfileId
+        ) {
+          catalogQuality = quality;
+          hasLoadedCatalogQuality = true;
+        }
       })
       .catch(() => {
         // Settings remains usable if catalog status is temporarily unavailable.
@@ -2287,7 +2315,25 @@
       <h2 class="text-reflow flex-1 text-lg font-semibold text-surface-950-50">Recent reads</h2>
       <button id="recent-reads-view-history" type="button" class="btn btn-sm btn-reflow min-h-9 preset-tonal-secondary" onclick={() => go("decisions", "read")}>View full history <ArrowRight size={14} /></button>
     </div>
-    {#if recentReads.length}<div
+    {#if !historyHydrated && !restoreFenced}
+      {#if historyHydrationError}
+        <div class="flex min-h-28 flex-col items-center justify-center gap-3 preset-tonal-surface p-6 text-center">
+          <InlineAlert message={historyHydrationError} size="sm" />
+          <button
+            type="button"
+            class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500"
+            onclick={() => onRetryHistoryHydration?.()}
+          ><RefreshCw size={14} /> Try again</button>
+        </div>
+      {:else}
+        <div
+          class="flex min-h-28 items-center justify-center gap-3 preset-tonal-surface p-6 text-sm text-surface-700-300"
+          aria-busy="true"
+        >
+          <RefreshCw size={17} class="animate-spin" />Loading recent reads…
+        </div>
+      {/if}
+    {:else if recentReads.length}<div
         class="grid min-w-0 gap-2 sm:grid-cols-2 lg:grid-cols-3"
       >
         {#each recentReads as item (item.id)}<div
