@@ -17,6 +17,7 @@ jobs:
   release-ref:
     name: Validate release tag
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Require a version tag for publishing
         env:

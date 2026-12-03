@@ -93,6 +93,7 @@ const CHROMIUM_SPEC_FILES = [
 	'src/lib/text-resize-spacing.spec.ts',
 	'src/routes/lazy-hydration.spec.ts',
 	'src/routes/page-load.spec.ts',
+	'src/routes/page-ssr.spec.ts',
 ];
 
 export default defineConfig({

@@ -328,9 +328,14 @@ export function resolveNeededHydrationTarget(params: {
   decisionFilter: DecisionFilter;
   hydrated: HydratedOverviewSlices;
   restoreFenced?: boolean;
+  digestRequested?: boolean;
 }): HydrationTarget | null {
   if (params.restoreFenced) return null;
-  if (params.activeView === "discover" && !params.hydrated.discover) {
+  if (
+    params.activeView === "discover" &&
+    !params.digestRequested &&
+    !params.hydrated.discover
+  ) {
     return "discover";
   }
   if (params.activeView === "saved" && !params.hydrated.saved) {
@@ -2076,6 +2081,48 @@ export function applyReadHistoryDelta<
     history: nextHistory,
     readCount: nextReadCount,
   };
+}
+
+export type DrainedSliceRefillInput = {
+  loadedCount: number;
+  visibleCount?: number;
+  hasMore: boolean;
+  loading: boolean;
+  pending?: boolean;
+  loadError?: string | null;
+  hydrated?: boolean;
+  hasUncommittedOverrides?: boolean;
+};
+
+export function shouldRefillDrainedSlice({
+  loadedCount,
+  visibleCount = loadedCount,
+  hasMore,
+  loading,
+  pending = false,
+  loadError = "",
+  hydrated = true,
+  hasUncommittedOverrides = false,
+}: DrainedSliceRefillInput): boolean {
+  if (!hydrated || hasUncommittedOverrides) return false;
+  if (loadedCount > 0 || visibleCount > 0) return false;
+  if (!hasMore) return false;
+  if (loading || pending) return false;
+  if (Boolean(loadError?.trim())) return false;
+  return true;
+}
+
+export function shouldResetReadingHistoryAfterAction(action: string, reloadedWorkspace: boolean) {
+  return (
+    action.startsWith("read-") ||
+    action.startsWith("shortlist-read-") ||
+    (action === "goodreads-rss" && reloadedWorkspace) ||
+    action === "csv-import" ||
+    action === "goodreads-csv" ||
+    action === "restore-backup" ||
+    action === "embeddings" ||
+    action === "rebuild-embeddings"
+  );
 }
 
 export function shouldReloadForSourceToggle<
