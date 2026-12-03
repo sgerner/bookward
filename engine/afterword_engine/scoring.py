@@ -323,7 +323,7 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
         for row in read_history
         if isinstance(row.get("rating"), (int, float))
         and not isinstance(row.get("rating"), bool)
-        and 1 <= row["rating"] <= 5
+        and 0 < row["rating"] <= 5
     ]
     read_metadata_rows = rows(
         "SELECT read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash "

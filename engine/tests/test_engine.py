@@ -7463,3 +7463,258 @@ def test_jsonld_entity_genres_deduplicate_with_catalog_and_suffixed_audiobooks_s
     ]
     filtered_bio = ingestion.filter_source_items(enriched, {"include_genres": "Biography"})
     assert [item["title"] for item in filtered_bio] == ["Greenlights (Unabridged)"]
+
+
+def test_lossless_arbitrary_imported_fractional_ratings_and_zero_conflict_preservation(database):
+    from afterword_engine.main import reading_history_scores
+
+    client = TestClient(app, headers=authenticated_headers())
+
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM goodreads_shelf_items")
+        con.execute(
+            "INSERT INTO reads(title, author, rating, read_at, source) VALUES(?, ?, ?, ?, ?)",
+            ("Manual Rated Classic", "Walter M. Miller, Jr.", 5, "2024-01-10", "manual"),
+        )
+        con.execute(
+            "INSERT INTO reads(title, author, rating, read_at, source) VALUES(?, ?, ?, ?, ?)",
+            ("Updated Rating Book", "Robert Jordan", 2, "2024-01-11", "manual"),
+        )
+        source_id = con.execute("SELECT id FROM sources WHERE is_default=1 LIMIT 1").fetchone()[0]
+        existing_cid = con.execute(
+            "INSERT INTO candidates(title,author,genres,description,score,status,source_id,normalized_key) "
+            "VALUES('Arbitrary Decimal Import','Writer Two','[\"fiction\"]','Imported decimal work.',50,'saved',?,?)",
+            (source_id, "arbitrary decimal import::writer two"),
+        ).lastrowid
+        new_cid = con.execute(
+            "INSERT INTO candidates(title,author,genres,description,score,status,source_id,normalized_key) "
+            "VALUES('Fresh Candidate','Writer Three','[\"fiction\"]','Unread candidate.',50,'saved',?,?)",
+            (source_id, "fresh candidate::writer three"),
+        ).lastrowid
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.95,metadata_confidence=1.0 "
+            "WHERE candidate_id IN (?,?)",
+            (existing_cid, new_cid),
+        )
+
+    # Arbitrary valid imported fractional values in (0, 5] (including <0.25 and non-quarter decimals)
+    # are ingested losslessly, while 0 maps to None and preserves existing ratings on conflict.
+    payload = (
+        "Title,Authors,Read Status,Last Date Read,Star Rating\n"
+        '"Manual Rated Classic","Walter M. Miller, Jr.",read,2024/02/05,0\n'
+        '"Updated Rating Book","Robert Jordan",read,2024/02/06,3.75\n'
+        '"Tiny Star","Writer One",read,2024/03/01,0.1\n'
+        '"Arbitrary Decimal Import","Writer Two",read,2024/03/05,3.33\n'
+        '"Goodreads Custom Decimal","Writer Four",read,2024/03/08,4.3\n'
+    ).encode("utf-8")
+
+    assert import_csv(payload) == {"imported": 5, "source": "storygraph_csv"}
+
+    imported_rows = {
+        item["title"]: item
+        for item in rows("SELECT id, title, rating, read_at FROM reads ORDER BY id")
+    }
+    assert imported_rows["Manual Rated Classic"]["rating"] == 5.0
+    assert imported_rows["Updated Rating Book"]["rating"] == 3.75
+    assert imported_rows["Tiny Star"]["rating"] == pytest.approx(0.1)
+    assert imported_rows["Arbitrary Decimal Import"]["rating"] == pytest.approx(3.33)
+    assert imported_rows["Goodreads Custom Decimal"]["rating"] == pytest.approx(4.3)
+
+    # GET /api/reading-history and date-only PUT preserve arbitrary imported fractional values losslessly.
+    arb_id = int(imported_rows["Arbitrary Decimal Import"]["id"])
+    history_items = {item["id"]: item for item in client.get("/api/reading-history").json()}
+    assert history_items[arb_id]["rating"] == pytest.approx(3.33)
+
+    date_only = client.put(
+        f"/api/reading-history/{arb_id}",
+        json={"read_at": "2024-04-01"},
+    )
+    assert date_only.status_code == 200
+    assert date_only.json()["rating"] == pytest.approx(3.33)
+    assert date_only.json()["read_at"] == "2024-04-01"
+
+    # Unrated Mark Read on an already-present imported read preserves 3.33, while explicit rating=None clears it.
+    preserved_mark = client.post(f"/api/recommendations/{existing_cid}/read", json={})
+    assert preserved_mark.status_code == 200
+    assert preserved_mark.json()["already_present"] is True
+    assert preserved_mark.json()["rating"] == pytest.approx(3.33)
+
+    # Interactive Mark Read and history PUT both accept 0.25 steps and reject non-quarter decimals.
+    for invalid_step in (0.1, 3.33, 4.3, 0, 5.25):
+        assert client.post(f"/api/recommendations/{new_cid}/read", json={"rating": invalid_step}).status_code == 422
+        assert client.put(f"/api/reading-history/{arb_id}", json={"rating": invalid_step}).status_code == 422
+    assert client.post(f"/api/recommendations/{new_cid}/read", json={"rating": ""}).status_code == 400
+
+    quarter_mark = client.post(f"/api/recommendations/{new_cid}/read", json={"rating": 4.25})
+    assert quarter_mark.status_code == 200
+    assert quarter_mark.json()["rating"] == 4.25
+
+    # Scoring and reading_history_scores include arbitrary imported fractional reads in (0, 5].
+    asyncio.run(score_all())
+    scored_history = asyncio.run(reading_history_scores(offset=0, limit=20))
+    assert len(scored_history) == 6
+    assert all(entry["algorithm_score"] is not None for entry in scored_history)
+
+    # Out-of-bounds CSV ratings (<0 or >5) still fail closed and roll back.
+    for bad_csv_rating in ("-0.25", "5.5"):
+        bad_csv = (
+            "Title,Authors,Read Status,Star Rating\n"
+            f"Out Of Range,Writer Five,read,{bad_csv_rating}\n"
+        ).encode("utf-8")
+        with pytest.raises(ValueError, match="CSV row 2.*Out Of Range.*No books were imported"):
+            import_csv(bad_csv)
+
+
+def test_sub_one_star_storygraph_dislikes_enter_scoring_era_history_scores_and_replay_with_whole_star_parity(
+    database,
+):
+    from pathlib import Path
+    import sys
+    from afterword_engine.embeddings import content_hash, get_embedder
+    from afterword_engine.main import _rated_publication_years, reading_history_scores
+    from afterword_engine.publication_era_signal import _rating as era_rating
+    from afterword_engine.ranking import rank_candidates
+    from afterword_engine.scoring import document, score_all
+
+    scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import evaluate_ranking
+
+    # 1. Whole-star parity check: rank_candidates produces identical scores and 1-2★ explanation.
+    whole_reads = [
+        {"id": 1, "title": "Loved Space Opera", "author": "Star Author", "rating": 5, "read_at": "2025-01-01"},
+        {"id": 2, "title": "Disliked Noir", "author": "Noir Author", "rating": 1, "read_at": "2025-01-02"},
+        {"id": 3, "title": "Neutral Mystery", "author": "Mid Author", "rating": 3, "read_at": "2025-01-03"},
+    ]
+    read_vecs = [
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+    ]
+    cand = [{"id": 10, "title": "Another Noir", "author": "Other Writer", "source_weight": 1.0}]
+    cand_vecs = [[0.0, 0.98, 0.02]]
+    whole_ranked = rank_candidates(whole_reads, read_vecs, cand, cand_vecs)[0]
+    assert "Reduced: similar to a 1–2★ book — Disliked Noir" in whole_ranked["explanation"]
+
+    # Grounded <1★ neighbor explanation for sub-1-star negative neighbors.
+    sub_reads = [
+        whole_reads[0],
+        {**whole_reads[1], "rating": 0.5},
+        whole_reads[2],
+    ]
+    sub_ranked = rank_candidates(sub_reads, read_vecs, cand, cand_vecs)[0]
+    assert "Reduced: similar to a 0.5★ book — Disliked Noir" in sub_ranked["explanation"]
+    assert all("1–2★" not in reason for reason in sub_ranked["explanation"])
+
+    # Verify >30-point disliked-author score inflation is removed when 0.25, 0.5, 0.75 dislikes are retained.
+    anchor_reads = [
+        {"id": 1, "title": "Early Hit", "author": "Disliked Author", "rating": 4.5, "read_at": "2025-01-01"},
+        *[
+            {"id": i, "title": f"Loved Sci-Fi {i}", "author": f"Great Author {i}", "rating": 5.0, "read_at": f"2025-01-0{i}"}
+            for i in range(2, 6)
+        ],
+    ]
+    sub_one_dislikes = [
+        {"id": 10 + i, "title": f"Bad Sci-Fi {i}", "author": "Disliked Author", "rating": r, "read_at": f"2025-02-0{i + 1}"}
+        for i, r in enumerate([0.25, 0.5, 0.75])
+    ]
+    same_topic_vecs = [[0.6, 0.8, 0.0], *([[1.0, 0.0, 0.0]] * 4)]
+    dislike_vecs = [[0.0, 1.0, 0.0]] * len(sub_one_dislikes)
+    inflated_cand = [{"id": 77, "title": "Next Book", "author": "Disliked Author", "source_weight": 1.0}]
+    inflated_without_sub_one = rank_candidates(anchor_reads, same_topic_vecs, inflated_cand, [[0.0, 1.0, 0.0]])[0]["score"]
+    corrected_with_sub_one = rank_candidates(
+        anchor_reads + sub_one_dislikes,
+        same_topic_vecs + dislike_vecs,
+        inflated_cand,
+        [[0.0, 1.0, 0.0]],
+    )[0]["score"]
+    assert inflated_without_sub_one - corrected_with_sub_one > 30.0
+
+    # 2. End-to-end StoryGraph import of 0.25, 0.5, 0.75 dislikes penalizes the disliked author in score_all.
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+        con.execute("DELETE FROM candidates")
+        source_id = con.execute("SELECT id FROM sources WHERE is_default=1 LIMIT 1").fetchone()[0]
+        cid = con.execute(
+            "INSERT INTO candidates(title,author,genres,description,score,status,source_id,normalized_key) "
+            "VALUES('New Flop','Disliked Author','[\"fiction\"]','Another book by the disliked author.',50,'recommended',?,?)",
+            (source_id, "new flop::disliked author"),
+        ).lastrowid
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.95,metadata_confidence=1.0 "
+            "WHERE candidate_id=?",
+            (cid,),
+        )
+
+    baseline_csv = (
+        "Title,Authors,Read Status,Last Date Read,Star Rating\n"
+        "Loved Anchor 1,Beloved Writer A,read,2025/01/01,5.0\n"
+        "Loved Anchor 2,Beloved Writer B,read,2025/01/02,5.0\n"
+        "Loved Anchor 3,Beloved Writer C,read,2025/01/03,4.75\n"
+        "Loved Anchor 4,Beloved Writer D,read,2025/01/04,5.0\n"
+        "Loved Anchor 5,Beloved Writer E,read,2025/01/05,4.75\n"
+    ).encode("utf-8")
+    import_csv(baseline_csv)
+    asyncio.run(score_all())
+    unpenalized_score = row("SELECT score FROM candidates WHERE id=?", (cid,))["score"]
+
+    dislikes_csv = (
+        "Title,Authors,Read Status,Last Date Read,Star Rating\n"
+        "New Flop Prequel,Disliked Author,read,2025/02/01,0.25\n"
+        "Another Flop by Author,Disliked Author,read,2025/02/02,0.5\n"
+        "Third Flop by Author,Disliked Author,read,2025/02/03,0.75\n"
+    ).encode("utf-8")
+    assert import_csv(dislikes_csv) == {"imported": 3, "source": "storygraph_csv"}
+
+    # All 3 sub-1-star dislikes are included in era signal, _rated_publication_years, score_all, and reading_history_scores.
+    all_reads = rows("SELECT * FROM reads ORDER BY id")
+    assert [era_rating(r) for r in all_reads] == [5.0, 5.0, 4.75, 5.0, 4.75, 0.25, 0.5, 0.75]
+    assert len(_rated_publication_years()) == 8
+
+    asyncio.run(score_all())
+    penalized = row("SELECT score, explanation FROM candidates WHERE id=?", (cid,))
+    assert penalized["score"] < unpenalized_score - 12.0
+    assert "Reduced: you rated books by this author poorly" in penalized["explanation"]
+
+    history_scores = asyncio.run(reading_history_scores(offset=0, limit=20))
+    assert len(history_scores) == 8
+    assert all(entry["algorithm_score"] is not None for entry in history_scores)
+
+    # Verify evaluate_ranking.prepare retains 0.25, 0.5, and 0.75 reads without dropping them as unrated.
+    embedder = get_embedder("local", "local-hash-v1", "", "")
+    synth_reads = []
+    synth_embeddings = []
+    vec_bytes = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32).tobytes()
+    for idx in range(1, 105):
+        rating_val = [0.25, 0.5, 0.75, 4.5][idx % 4]
+        item = {
+            "id": idx,
+            "title": f"Chrono Book {idx}",
+            "author": f"Chrono Author {idx}",
+            "rating": rating_val,
+            "read_at": f"2024-{(idx % 12) + 1:02d}-{(idx % 28) + 1:02d}",
+            "genres": "[]",
+            "description": "",
+        }
+        synth_reads.append(item)
+        synth_embeddings.append(
+            {
+                "entity_type": "read",
+                "entity_id": idx,
+                "backend": embedder.name,
+                "model": embedder.model,
+                "dimensions": 4,
+                "content_hash": content_hash(document(item)),
+                "vector": vec_bytes,
+            }
+        )
+    prepared_records, _, excluded = evaluate_ranking.prepare(
+        {"reads": synth_reads, "read_metadata": [], "embeddings": synth_embeddings},
+        embedder.name,
+        embedder.model,
+    )
+    assert excluded["unrated"] == 0
+    assert len(prepared_records) == 104
