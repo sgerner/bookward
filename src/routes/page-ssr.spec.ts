@@ -425,7 +425,7 @@ describe("+page.svelte URL state & Read history initial render", () => {
     expect(shouldResetReadingHistoryAfterAction("restore-backup", true)).toBe(true);
     expect(shouldResetReadingHistoryAfterAction("restore-backup", false)).toBe(true);
     expect(pageSource).toMatch(
-      /if\s*\(\s*actionKey\s*===\s*"sync"\s*\|\|\s*actionKey\s*===\s*"restore-backup"\s*\)\s*\{\s*resetClientPagination\(\);/s,
+      /if\s*\(\s*\(\s*actionKey\s*===\s*"sync"\s*&&\s*reloadedWorkspace\s*\)\s*\|\|\s*actionKey\s*===\s*"restore-backup"\s*\)\s*\{\s*resetClientPagination\(\);/s,
     );
     expect(pageSource).toMatch(
       /if\s*\(\s*shouldResetReadingHistoryAfterAction\(\s*actionKey\s*,\s*reloadedWorkspace\s*\)\s*\)\s*\{\s*resetReadingHistory\(\);/s,
