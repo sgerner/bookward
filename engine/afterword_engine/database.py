@@ -4473,11 +4473,21 @@ def reset_profile_history(
                         """
                         SELECT 1
                         FROM candidates c
-                        JOIN candidate_quality q ON q.candidate_id=c.id
-                        JOIN sources s ON s.id=c.source_id
-                        WHERE c.status='new'
-                          AND q.quality_status='accepted'
-                          AND s.enabled=1
+                        LEFT JOIN candidate_quality q ON q.candidate_id=c.id
+                        LEFT JOIN sources s ON s.id=c.source_id
+                        WHERE c.status IN ('saved','imported')
+                           OR (
+                               c.status='new'
+                               AND q.quality_status='accepted'
+                               AND (
+                                   COALESCE(s.enabled, 0)=1
+                                   OR EXISTS (
+                                       SELECT 1 FROM candidate_sources cs
+                                       JOIN sources s2 ON s2.id=cs.source_id
+                                       WHERE cs.candidate_id=c.id AND s2.enabled=1
+                                   )
+                               )
+                           )
                         LIMIT 1
                         """
                     ).fetchone()

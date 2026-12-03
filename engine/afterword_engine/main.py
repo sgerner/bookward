@@ -79,7 +79,6 @@ from .rebuild_scheduling import (
 )
 from .maintenance import set_storage_retention_enabled
 from .embeddings import (
-    EMBEDDING_TARGET_GENERATION_KEY,
     EmbeddingTargetFence,
     EmbeddingTargetSupersededError,
     embedding_allowed_hosts,
@@ -87,7 +86,6 @@ from .embeddings import (
     embedding_target_fence_scope,
     get_embedder,
     resolve_embedding_target,
-    resolve_embedding_target_spec,
     verify_embedding_target_fence,
 )
 from .covers import canonical_book_source_url, fallback_cover_url, validate_google_books_api_key
@@ -6051,7 +6049,7 @@ def undo_feedback(candidate_id: int, payload: UndoFeedbackIn):
     needs_rescore = False
     with transaction() as con:
         restored = _undo_feedback_in_connection(con, candidate_id, payload.decision_id)
-        if restored["status"] in {"recommended", "new"}:
+        if restored["status"] in {"recommended", "new", "saved", "imported"}:
             needs_rescore = _candidates_need_rescore(con, [candidate_id])
     if needs_rescore:
         schedule_eager_rescore_if_needed()
@@ -6286,7 +6284,7 @@ def bulk_undo_feedback(payload: BulkUndoFeedbackIn):
         returning_ids = [
             int(item["id"])
             for item in restored
-            if item["status"] in {"recommended", "new"}
+            if item["status"] in {"recommended", "new", "saved", "imported"}
         ]
         if returning_ids:
             needs_rescore = _candidates_need_rescore(con, returning_ids)
@@ -8240,9 +8238,6 @@ async def update_settings(payload: EngineSettings, request: Request):
             if not merged[key] and not clear_flags[key]:
                 merged[key] = stored.get(key, "")
         return base, merged
-
-    def _resolved_target_spec(cfg: dict) -> tuple[str, str, str]:
-        return resolve_embedding_target_spec(cfg)
 
     current = await asyncio.to_thread(private_settings)
     current_values, values = _merge_settings(current)

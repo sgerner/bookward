@@ -2205,3 +2205,95 @@ def test_module_separation_job_claim_cancellation_fencing_and_405_vector_ownersh
         with pytest.raises(RestoreEpochError):
             with main_module.fenced_write_transaction(check_embedding_target=True):
                 pass
+
+
+def test_reset_profile_history_and_undo_to_shortlist_queue_eager_rescore(
+    database, tmp_path: Path, monkeypatch
+):
+    import secrets
+    from afterword_engine import profiles
+    from afterword_engine.database import profile_scope, reset_profile_history
+
+    monkeypatch.setattr(settings, "backup_dir", str(tmp_path / "backups"))
+
+    # 1) Verify undo_feedback and bulk_undo_feedback back to 'saved' queue score when active model lineage changed.
+    headers = authenticated_headers()
+    model_a = _DeterministicModelEmbedder("fastembed", "model-a", [0.8, 0.3, 0.1])
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO settings(key,value,secret) VALUES('embedding_backend','fastembed',0) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+        )
+        con.execute(
+            "INSERT INTO settings(key,value,secret) VALUES('embedding_model','model-a',0) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+        )
+    assert asyncio.run(score_all(embedder=model_a)) >= 2
+    cids = [int(r["id"]) for r in rows("SELECT id FROM candidates ORDER BY id LIMIT 2")]
+    cid, cid2 = cids[0], cids[1]
+    client = TestClient(app, headers=headers)
+    assert client.post(f"/api/recommendations/{cid}/feedback", json={"action": "save"}).status_code == 200
+    assert client.post(f"/api/recommendations/{cid2}/feedback", json={"action": "save"}).status_code == 200
+    rej = client.post(f"/api/recommendations/{cid}/feedback", json={"action": "reject"}).json()
+    bulk_rej = client.post(
+        "/api/recommendations/bulk-feedback",
+        json={"ids": [cid2], "action": "reject"},
+    ).json()
+    with transaction() as con:
+        con.execute("UPDATE settings SET value='ollama' WHERE key='embedding_backend'")
+        con.execute("UPDATE settings SET value='model-b' WHERE key='embedding_model'")
+        con.execute("DELETE FROM jobs")
+    undone = client.post(
+        f"/api/recommendations/{cid}/undo",
+        json={"decision_id": rej["decision_id"]},
+    )
+    assert undone.status_code == 200
+    assert undone.json()["status"] == "saved"
+    assert row("SELECT COUNT(*) AS count FROM jobs WHERE kind='score' AND status='queued'")["count"] == 1
+    with transaction() as con:
+        con.execute("DELETE FROM jobs")
+    bulk_undone = client.post(
+        "/api/recommendations/bulk-undo",
+        json={"decisions": bulk_rej["decisions"]},
+    )
+    assert bulk_undone.status_code == 200
+    assert bulk_undone.json()["items"] == [{"id": cid2, "status": "saved"}]
+    assert row("SELECT COUNT(*) AS count FROM jobs WHERE kind='score' AND status='queued'")["count"] == 1
+
+    # 2) Verify reset_profile_history queues score when only shortlist ('saved'/'imported') books exist.
+    reader = profiles.create_account("shortlist-reset-reader", secrets.token_urlsafe(16))
+    with profile_scope(reader["profile_id"]):
+        initialize(seed_demo=False)
+        with transaction() as con:
+            con.execute("UPDATE sources SET enabled=0")
+            con.execute(
+                "INSERT INTO sources(name, url, kind, enabled) "
+                "VALUES('CSV Import', 'https://afterword.local/csv-import', 'builtin', 0)"
+            )
+            csv_source_id = int(
+                con.execute(
+                    "SELECT id FROM sources WHERE url='https://afterword.local/csv-import'"
+                ).fetchone()["id"]
+            )
+            con.execute(
+                "INSERT INTO candidates(title, author, source_url, description, genres, source_id, status, score, normalized_key) "
+                "VALUES('Shortlist Only Book', 'Ada Example', 'https://books.example/shortlist-only', 'Space opera.', '[\"science fiction\"]', ?, 'imported', 0.77, 'shortlist only book ada example')",
+                (csv_source_id,),
+            )
+            imported_cid = int(
+                con.execute(
+                    "SELECT id FROM candidates WHERE normalized_key='shortlist only book ada example'"
+                ).fetchone()["id"]
+            )
+
+        summary = reset_profile_history(reader["profile_id"])
+        assert summary["score_job_id"] is not None
+        queued = row(
+            "SELECT kind, status FROM jobs WHERE id=?",
+            (summary["score_job_id"],),
+        )
+        assert queued == {"kind": "score", "status": "queued"}
+        assert row("SELECT status, score FROM candidates WHERE id=?", (imported_cid,)) == {
+            "status": "imported",
+            "score": 0.0,
+        }
