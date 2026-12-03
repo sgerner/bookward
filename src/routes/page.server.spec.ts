@@ -3729,7 +3729,8 @@ describe("page actions", () => {
       const outcomes = [
         {
           payload: { status: "skipped", reason: "no_new_recommendations", items: 0 },
-          expected: "Digest skipped: no new recommendations matched your minimum score.",
+          expected:
+            "Digest skipped: no new recommendations matched your minimum score. Your weekly schedule stays armed.",
         },
         {
           payload: { status: "skipped", reason: "already_delivered", period: "2026-W47", items: 4 },

@@ -37,10 +37,14 @@ const hasControlCharacters = (value: string) =>
 const failure = (
 	formId: string,
 	error: unknown,
+	setHeaders?: (headers: Record<string, string>) => void,
 	fieldErrors: Record<string, string> = {},
 	values?: Record<string, string>
-) =>
-	fail(error instanceof EngineError ? error.status : 503, {
+) => {
+	if (error instanceof EngineError && error.retryAfterSeconds !== undefined) {
+		setHeaders?.({ 'retry-after': String(error.retryAfterSeconds) });
+	}
+	return fail(error instanceof EngineError ? error.status : 503, {
 		formId,
 		message: error instanceof Error ? error.message : 'Account operation failed.',
 		error: true as const,
@@ -48,6 +52,7 @@ const failure = (
 		...(values ? { values } : {}),
 		...(error instanceof EngineError && error.code ? { code: error.code } : {})
 	});
+};
 
 export const load: PageServerLoad = async ({ locals }) => {
 	if (locals?.engineUnavailable) {
@@ -103,7 +108,7 @@ export const load: PageServerLoad = async ({ locals }) => {
 };
 
 export const actions: Actions = {
-	create: async ({ request }) => {
+	create: async ({ request, setHeaders }) => {
 		const form = await request.formData();
 		const username = String(form.get('username') || '').trim();
 		const display_name = String(form.get('display_name') || '').trim();
@@ -149,10 +154,10 @@ export const actions: Actions = {
 						: status === 400 && /role/i.test(msg)
 							? { role: msg }
 							: {};
-			return failure('create', error, mappedFieldErrors, values);
+			return failure('create', error, setHeaders, mappedFieldErrors, values);
 		}
 	},
-	setStatus: async ({ request }) => {
+	setStatus: async ({ request, setHeaders }) => {
 		const form = await request.formData();
 		const account_id = String(form.get('account_id') || '').trim();
 		const status = form.get('status') === 'active' ? 'active' : 'disabled';
@@ -168,9 +173,9 @@ export const actions: Actions = {
 		try {
 			await engine(`/admin/accounts/${encodeURIComponent(account_id)}/status`, { method: 'PUT', body: JSON.stringify({ status }) });
 			return { formId, message: status === 'active' ? 'Account enabled.' : 'Account disabled.' };
-		} catch (error) { return failure(formId, error); }
+		} catch (error) { return failure(formId, error, setHeaders); }
 	},
-	resetPassword: async ({ request }) => {
+	resetPassword: async ({ request, setHeaders }) => {
 		const form = await request.formData();
 		const account_id = String(form.get('account_id') || '').trim();
 		const password = String(form.get('password') || '');
@@ -200,10 +205,10 @@ export const actions: Actions = {
 				error instanceof EngineError && error.status === 400 && /password/i.test(msg)
 					? { password: msg }
 					: {};
-			return failure(formId, error, mappedFieldErrors);
+			return failure(formId, error, setHeaders, mappedFieldErrors);
 		}
 	},
-	unlock: async ({ request }) => {
+	unlock: async ({ request, setHeaders }) => {
 		const form = await request.formData();
 		const account_id = String(form.get('account_id') || '').trim();
 		const formId = account_id ? `unlock-${account_id}` : 'unlock';
@@ -240,7 +245,7 @@ export const actions: Actions = {
 						: `Sign-in lockouts cleared for ${label}.`
 			};
 		} catch (error) {
-			return failure(formId, error);
+			return failure(formId, error, setHeaders);
 		}
 	},
 	deleteAccount: async (event) => {
@@ -305,7 +310,7 @@ export const actions: Actions = {
 			message: `Account ${deletedLabel} deleted.`
 		};
 	},
-	createAuthBackup: async () => {
+	createAuthBackup: async ({ setHeaders }) => {
 		try {
 			const result = await engine<{
 				backup: { id: string; created_at: string; size_bytes: number };
@@ -320,7 +325,7 @@ export const actions: Actions = {
 				message: `Account registry snapshot ${result.backup.id} created.`
 			};
 		} catch (error) {
-			return failure('createAuthBackup', error);
+			return failure('createAuthBackup', error, setHeaders);
 		}
 	}
 };
