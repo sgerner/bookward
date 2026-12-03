@@ -167,6 +167,147 @@ def _validate_engine_dependabot_groups(pyproject: dict, dependabot: dict) -> lis
     return errors
 
 
+EXPECTED_SEMVER_UPDATE_TYPES = (
+    "version-update:semver-major",
+    "version-update:semver-minor",
+    "version-update:semver-patch",
+)
+
+
+def _has_docker_registry_prefix(reference: str) -> bool:
+    if "/" not in reference:
+        return False
+    first_segment = reference.split("/", 1)[0]
+    return "." in first_segment or ":" in first_segment or first_segment == "localhost"
+
+
+def _validate_docker_dependabot_config(dependabot: dict) -> list[str]:
+    errors: list[str] = []
+
+    docker_updates = [
+        entry
+        for entry in dependabot.get("updates", [])
+        if isinstance(entry, dict) and entry.get("package-ecosystem") == "docker"
+    ]
+    if len(docker_updates) != 1:
+        return [f"Expected exactly one docker Dependabot rule, found {len(docker_updates)}"]
+
+    docker_entry = docker_updates[0]
+    if docker_entry.get("directories") != ["/", "/engine"]:
+        errors.append(
+            "docker.directories must be ['/', '/engine'], "
+            f"got {docker_entry.get('directories')!r}"
+        )
+    schedule = docker_entry.get("schedule")
+    if not isinstance(schedule, dict) or schedule.get("interval") != "weekly":
+        errors.append(
+            f"docker.schedule.interval must be 'weekly', got {schedule!r}"
+        )
+
+    groups = docker_entry.get("groups")
+    if not isinstance(groups, dict) or "containers" not in groups:
+        errors.append("docker.groups must define 'containers'")
+    else:
+        for group_name, group_cfg in groups.items():
+            if not isinstance(group_cfg, dict):
+                errors.append(f"docker.groups.{group_name} must be a mapping")
+                continue
+            for field in ("patterns", "exclude-patterns"):
+                values = group_cfg.get(field, [])
+                if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
+                    errors.append(f"docker.groups.{group_name}.{field} must be a list of strings")
+                    continue
+                for val in values:
+                    if _has_docker_registry_prefix(val):
+                        errors.append(
+                            f"docker.groups.{group_name}.{field} entry {val!r} must omit "
+                            "registry host prefixes such as 'ghcr.io/'"
+                        )
+
+        containers_group = groups.get("containers")
+        if isinstance(containers_group, dict):
+            if containers_group.get("patterns") != ["*"]:
+                errors.append(
+                    "docker.groups.containers.patterns must be ['*'], "
+                    f"got {containers_group.get('patterns')!r}"
+                )
+            if containers_group.get("exclude-patterns") != ["astral-sh/uv"]:
+                errors.append(
+                    "docker.groups.containers.exclude-patterns must be ['astral-sh/uv'], "
+                    f"got {containers_group.get('exclude-patterns')!r}"
+                )
+
+    ignore_entries = docker_entry.get("ignore")
+    if not isinstance(ignore_entries, list):
+        errors.append("docker.ignore must be a list")
+        return errors
+
+    ignore_by_dep: dict[str, dict] = {}
+    for idx, item in enumerate(ignore_entries):
+        if not isinstance(item, dict):
+            errors.append(f"docker.ignore[{idx}] must be a mapping")
+            continue
+        allowed_keys = {"dependency-name", "versions", "update-types"}
+        unknown_keys = sorted(set(item) - allowed_keys)
+        if unknown_keys:
+            errors.append(f"docker.ignore[{idx}] contains unsupported keys: {unknown_keys}")
+        dep_name = item.get("dependency-name")
+        if not isinstance(dep_name, str) or not dep_name.strip():
+            errors.append(f"docker.ignore[{idx}].dependency-name must be a non-empty string")
+            continue
+        if _has_docker_registry_prefix(dep_name):
+            errors.append(
+                f"docker.ignore dependency-name {dep_name!r} must omit "
+                "registry host prefixes such as 'ghcr.io/'"
+            )
+        if dep_name in ignore_by_dep:
+            errors.append(f"Duplicate docker.ignore entry for {dep_name!r}")
+            continue
+        ignore_by_dep[dep_name] = item
+
+    for runtime_image, expected_versions in (
+        ("node", [">=25.0.0"]),
+        ("python", [">=3.13.0"]),
+    ):
+        rule = ignore_by_dep.get(runtime_image)
+        if rule is None:
+            errors.append(f"docker.ignore missing {runtime_image!r} major-version bound")
+            continue
+        if rule.get("versions") != expected_versions:
+            errors.append(
+                f"docker.ignore[{runtime_image!r}].versions must be {expected_versions!r}, "
+                f"got {rule.get('versions')!r}"
+            )
+        if "update-types" in rule:
+            errors.append(
+                f"docker.ignore[{runtime_image!r}] must not ignore update-types so minor/patch/digest updates proceed"
+            )
+
+    uv_rule = ignore_by_dep.get("astral-sh/uv")
+    if uv_rule is None:
+        errors.append("docker.ignore missing 'astral-sh/uv' semver update-types rule")
+    else:
+        if "versions" in uv_rule:
+            errors.append(
+                "docker.ignore['astral-sh/uv'] must use update-types instead of versions so same-version digest rebuilds still proceed"
+            )
+        raw_update_types = uv_rule.get("update-types")
+        if not isinstance(raw_update_types, list) or not all(
+            isinstance(t, str) for t in raw_update_types
+        ):
+            errors.append("docker.ignore['astral-sh/uv'].update-types must be a list of strings")
+        else:
+            if len(raw_update_types) != len(set(raw_update_types)):
+                errors.append("docker.ignore['astral-sh/uv'].update-types must not contain duplicates")
+            if set(raw_update_types) != set(EXPECTED_SEMVER_UPDATE_TYPES):
+                errors.append(
+                    "docker.ignore['astral-sh/uv'].update-types must ignore "
+                    f"{list(EXPECTED_SEMVER_UPDATE_TYPES)!r}, got {raw_update_types!r}"
+                )
+
+    return errors
+
+
 def _validate_engine_overrides(
     pyproject: dict,
     uv_lock: dict,
@@ -509,41 +650,57 @@ def test_codeql_workflow_analyzes_actions_js_ts_and_python_with_isolated_categor
     }
 
 
-def test_ci_setup_uv_steps_match_dockerfile_pin_and_pyproject_bounds():
-    ci = _load_workflow(CI_WORKFLOW_PATH)
+def _validate_uv_pin_parity(
+    *,
+    ci: dict,
+    dockerfile_text: str,
+    pyproject: dict,
+    agents_doc: str,
+) -> list[str]:
+    errors: list[str] = []
 
     dockerfile_lines = [
         line.strip()
-        for line in ENGINE_DOCKERFILE_PATH.read_text(encoding="utf-8").splitlines()
+        for line in dockerfile_text.splitlines()
         if line.strip() and not line.strip().startswith("#")
     ]
-    assert dockerfile_lines, "engine/Dockerfile must not be empty"
+    if not dockerfile_lines:
+        return ["engine/Dockerfile must not be empty"]
+
     export_from_match = re.fullmatch(
         r"FROM\s+ghcr\.io/astral-sh/uv:(\d+\.\d+\.\d+)-python3\.12-[^\s@]+@sha256:[0-9a-f]{64}\s+AS\s+export",
         dockerfile_lines[0],
     )
-    assert export_from_match is not None, (
-        "Expected digest-pinned ghcr.io/astral-sh/uv export stage on line 1, "
-        f"got: {dockerfile_lines[0]!r}"
-    )
+    if export_from_match is None:
+        return [
+            "Expected digest-pinned ghcr.io/astral-sh/uv export stage on line 1, "
+            f"got: {dockerfile_lines[0]!r}"
+        ]
+
     dockerfile_uv_version = export_from_match.group(1)
     pinned_version = Version(dockerfile_uv_version)
 
-    pyproject = tomllib.loads(ENGINE_PYPROJECT_PATH.read_text(encoding="utf-8"))
     required_version_raw = pyproject.get("tool", {}).get("uv", {}).get("required-version")
-    assert isinstance(required_version_raw, str) and required_version_raw.strip(), (
-        "engine/pyproject.toml must define [tool.uv].required-version"
-    )
-    assert required_version_raw == f"~={pinned_version.major}.{pinned_version.minor}.0"
-
-    required_spec = SpecifierSet(required_version_raw)
-    assert pinned_version in required_spec
-    assert Version(f"{pinned_version.major}.{pinned_version.minor}.0") in required_spec
-    assert Version(f"{pinned_version.major}.{pinned_version.minor + 1}.0") not in required_spec
+    if not isinstance(required_version_raw, str) or not required_version_raw.strip():
+        errors.append("engine/pyproject.toml must define [tool.uv].required-version")
+    else:
+        expected_required = f"~={pinned_version.major}.{pinned_version.minor}.0"
+        if required_version_raw != expected_required:
+            errors.append(
+                f"engine/pyproject.toml [tool.uv].required-version ({required_version_raw!r}) "
+                f"must equal {expected_required!r}"
+            )
+        required_spec = SpecifierSet(required_version_raw)
+        if pinned_version not in required_spec:
+            errors.append(f"Pinned uv {pinned_version} not in {required_version_raw}")
+        if Version(f"{pinned_version.major}.{pinned_version.minor}.0") not in required_spec:
+            errors.append(f"Base minor uv not in {required_version_raw}")
+        if Version(f"{pinned_version.major}.{pinned_version.minor + 1}.0") in required_spec:
+            errors.append(f"Next minor uv unexpectedly allowed by {required_version_raw}")
 
     setup_uv_jobs: dict[str, list[dict]] = {}
     uv_cli_jobs: set[str] = set()
-    for job_id, job in ci["jobs"].items():
+    for job_id, job in ci.get("jobs", {}).items():
         steps = job.get("steps", [])
         matches = [
             step
@@ -555,56 +712,112 @@ def test_ci_setup_uv_steps_match_dockerfile_pin_and_pyproject_bounds():
         if any(re.search(r"(?:^|\s)uv\s+", step.get("run", "")) for step in steps):
             uv_cli_jobs.add(job_id)
 
-    assert set(setup_uv_jobs) == {"engine", "smoke"}
-    assert uv_cli_jobs == set(setup_uv_jobs)
+    if set(setup_uv_jobs) != {"engine", "smoke"}:
+        errors.append(f"Expected setup-uv in {{'engine', 'smoke'}}, got {sorted(setup_uv_jobs)}")
+    if uv_cli_jobs != set(setup_uv_jobs):
+        errors.append(
+            f"uv CLI jobs ({sorted(uv_cli_jobs)}) != setup-uv jobs ({sorted(setup_uv_jobs)})"
+        )
 
     checksum_values: set[str | None] = set()
     for job_id, steps in setup_uv_jobs.items():
-        assert len(steps) == 1
+        if len(steps) != 1:
+            errors.append(f"jobs.{job_id} must define exactly one setup-uv step, got {len(steps)}")
+            continue
         step = steps[0]
-        assert re.fullmatch(r"astral-sh/setup-uv@[0-9a-f]{40}", step["uses"]), (
-            f"jobs.{job_id} setup-uv action must be pinned to a full commit SHA: {step['uses']!r}"
-        )
+        if not re.fullmatch(r"astral-sh/setup-uv@[0-9a-f]{40}", str(step.get("uses", ""))):
+            errors.append(
+                f"jobs.{job_id} setup-uv action must be pinned to a full commit SHA: {step.get('uses')!r}"
+            )
 
         step_with = step.get("with")
-        assert isinstance(step_with, dict), f"jobs.{job_id} setup-uv step missing 'with' inputs"
-        assert step_with.get("version") == dockerfile_uv_version
+        if not isinstance(step_with, dict):
+            errors.append(f"jobs.{job_id} setup-uv step missing 'with' inputs")
+            continue
+        if step_with.get("version") != dockerfile_uv_version:
+            errors.append(
+                f"jobs.{job_id} setup-uv version ({step_with.get('version')!r}) "
+                f"!= engine/Dockerfile uv version ({dockerfile_uv_version!r})"
+            )
         step_checksum = step_with.get("checksum")
-        if step_checksum is not None:
-            assert isinstance(step_checksum, str) and re.fullmatch(
-                r"[0-9a-f]{64}", step_checksum
-            ), f"jobs.{job_id} setup-uv checksum must be a 64-char hex SHA-256: {step_checksum!r}"
+        if step_checksum is not None and not (
+            isinstance(step_checksum, str) and re.fullmatch(r"[0-9a-f]{64}", step_checksum)
+        ):
+            errors.append(
+                f"jobs.{job_id} setup-uv checksum must be a 64-char hex SHA-256: {step_checksum!r}"
+            )
         checksum_values.add(step_checksum)
-        assert step_with.get("working-directory") == "engine"
-        assert step_with.get("require-checksums") is True
-        assert step_with.get("enable-cache") is True
-        assert step_with.get("prune-cache") is True
+        if step_with.get("working-directory") != "engine":
+            errors.append(
+                f"jobs.{job_id} setup-uv working-directory must be 'engine', got {step_with.get('working-directory')!r}"
+            )
+        if step_with.get("require-checksums") is not True:
+            errors.append(f"jobs.{job_id} setup-uv require-checksums must be True")
+        if step_with.get("enable-cache") is not True:
+            errors.append(f"jobs.{job_id} setup-uv enable-cache must be True")
+        if step_with.get("prune-cache") is not True:
+            errors.append(f"jobs.{job_id} setup-uv prune-cache must be True")
 
-        working_dir = REPO_ROOT / step_with["working-directory"]
-        assert (working_dir / "pyproject.toml").is_file()
+        working_dir = REPO_ROOT / str(step_with.get("working-directory", ""))
+        if not (working_dir / "pyproject.toml").is_file():
+            errors.append(f"jobs.{job_id} setup-uv working-directory missing pyproject.toml")
 
         cache_glob = step_with.get("cache-dependency-glob")
-        assert cache_glob == "uv.lock"
-        resolved_lockfiles = sorted(working_dir.glob(cache_glob))
-        assert resolved_lockfiles == [REPO_ROOT / "engine" / "uv.lock"]
+        if cache_glob != "uv.lock":
+            errors.append(
+                f"jobs.{job_id} setup-uv cache-dependency-glob must be 'uv.lock', got {cache_glob!r}"
+            )
+        else:
+            resolved_lockfiles = sorted(working_dir.glob(cache_glob))
+            if resolved_lockfiles != [REPO_ROOT / "engine" / "uv.lock"]:
+                errors.append(
+                    f"jobs.{job_id} setup-uv cache-dependency-glob resolved {resolved_lockfiles!r}"
+                )
 
-    assert len(checksum_values) == 1, (
-        f"setup-uv checksum inputs drifted across jobs: {sorted(str(v) for v in checksum_values)}"
-    )
+    if len(checksum_values) != 1:
+        errors.append(
+            f"setup-uv checksum inputs drifted across jobs: {sorted(str(v) for v in checksum_values)}"
+        )
 
-    agents_doc = AGENTS_DOC_PATH.read_text(encoding="utf-8")
     section_match = re.search(
         r"^## Engine dependencies and lockfiles\n(.*?)(?=^## |\Z)",
         agents_doc,
         flags=re.MULTILINE | re.DOTALL,
     )
-    assert section_match is not None, "AGENTS.md missing '## Engine dependencies and lockfiles' section"
-    lockfile_section = section_match.group(1)
-    assert "required-version" in lockfile_section
-    assert required_version_raw in lockfile_section
-    assert dockerfile_uv_version in lockfile_section
-    assert ".github/workflows/ci.yml" in lockfile_section
-    assert "engine/Dockerfile" in lockfile_section
+    if section_match is None:
+        errors.append("AGENTS.md missing '## Engine dependencies and lockfiles' section")
+    else:
+        lockfile_section = section_match.group(1)
+        for expected_snippet in (
+            "required-version",
+            str(required_version_raw or ""),
+            dockerfile_uv_version,
+            ".github/workflows/ci.yml",
+            "engine/Dockerfile",
+        ):
+            if expected_snippet and expected_snippet not in lockfile_section:
+                errors.append(
+                    f"AGENTS.md lockfile section missing {expected_snippet!r}"
+                )
+
+    return errors
+
+
+def test_ci_setup_uv_steps_match_dockerfile_pin_and_pyproject_bounds():
+    ci = _load_workflow(CI_WORKFLOW_PATH)
+    dockerfile_text = ENGINE_DOCKERFILE_PATH.read_text(encoding="utf-8")
+    pyproject = tomllib.loads(ENGINE_PYPROJECT_PATH.read_text(encoding="utf-8"))
+    agents_doc = AGENTS_DOC_PATH.read_text(encoding="utf-8")
+
+    assert (
+        _validate_uv_pin_parity(
+            ci=ci,
+            dockerfile_text=dockerfile_text,
+            pyproject=pyproject,
+            agents_doc=agents_doc,
+        )
+        == []
+    )
 
 
 def test_ci_workflow_engine_compiles_all_python_trees_and_verifies_clis():
@@ -714,6 +927,140 @@ def test_dependabot_routes_all_non_runtime_engine_packages_to_engine_tooling():
     )
     assert "hatchling" in uv_entry["groups"]["engine-runtime"]["exclude-patterns"]
     assert "hatchling" in uv_entry["groups"]["engine-tooling"]["patterns"]
+
+
+def test_dependabot_isolates_uv_docker_updates_without_registry_prefix_and_preserves_parity_guardrails():
+    dependabot = _load_workflow(DEPENDABOT_CONFIG_PATH)
+    assert _validate_docker_dependabot_config(dependabot) == []
+
+    actions_updates = [
+        entry
+        for entry in dependabot["updates"]
+        if entry.get("package-ecosystem") == "github-actions" and entry.get("directory") == "/"
+    ]
+    assert len(actions_updates) == 1
+    assert actions_updates[0].get("schedule") == {"interval": "weekly"}
+    assert actions_updates[0].get("groups") == {"actions": {"patterns": ["*"]}}
+
+    # Reject registry-prefixed patterns or ignore entries such as ghcr.io/astral-sh/uv.
+    registry_prefixed = yaml.safe_load(DEPENDABOT_CONFIG_PATH.read_text(encoding="utf-8"))
+    for entry in registry_prefixed["updates"]:
+        if entry.get("package-ecosystem") == "docker":
+            entry["groups"]["containers"]["exclude-patterns"] = ["ghcr.io/astral-sh/uv"]
+            for ignore_item in entry["ignore"]:
+                if ignore_item.get("dependency-name") == "astral-sh/uv":
+                    ignore_item["dependency-name"] = "ghcr.io/astral-sh/uv"
+    prefixed_errors = _validate_docker_dependabot_config(registry_prefixed)
+    assert any(
+        "docker.groups.containers.exclude-patterns" in err and "ghcr.io/" in err
+        for err in prefixed_errors
+    )
+    assert any(
+        "docker.ignore dependency-name 'ghcr.io/astral-sh/uv'" in err
+        for err in prefixed_errors
+    )
+
+    # Reject missing semver update-types or missing containers exclusion on astral-sh/uv.
+    unisolated = yaml.safe_load(DEPENDABOT_CONFIG_PATH.read_text(encoding="utf-8"))
+    for entry in unisolated["updates"]:
+        if entry.get("package-ecosystem") == "docker":
+            entry["groups"]["containers"].pop("exclude-patterns", None)
+            for ignore_item in entry["ignore"]:
+                if ignore_item.get("dependency-name") == "astral-sh/uv":
+                    ignore_item["update-types"] = [
+                        "version-update:semver-major",
+                        "version-update:semver-minor",
+                    ]
+    unisolated_errors = _validate_docker_dependabot_config(unisolated)
+    assert any("exclude-patterns must be ['astral-sh/uv']" in err for err in unisolated_errors)
+    assert any("version-update:semver-patch" in err for err in unisolated_errors)
+
+    # Reject versions-based ignore on astral-sh/uv so same-version digest rebuilds stay enabled.
+    versions_blocked = yaml.safe_load(DEPENDABOT_CONFIG_PATH.read_text(encoding="utf-8"))
+    for entry in versions_blocked["updates"]:
+        if entry.get("package-ecosystem") == "docker":
+            for ignore_item in entry["ignore"]:
+                if ignore_item.get("dependency-name") == "astral-sh/uv":
+                    ignore_item["versions"] = [">=0.0.0"]
+    assert any(
+        "same-version digest rebuilds" in err
+        for err in _validate_docker_dependabot_config(versions_blocked)
+    )
+
+    # Verify same-version SHA-256 digest rebuilds of engine/Dockerfile line 1 and rotated
+    # 40-hex setup-uv commit SHAs pass, while unaligned uv semver bumps or mutable tags fail.
+    ci_raw = CI_WORKFLOW_PATH.read_text(encoding="utf-8")
+    dockerfile_raw = ENGINE_DOCKERFILE_PATH.read_text(encoding="utf-8")
+    pyproject = _load_toml(ENGINE_PYPROJECT_PATH)
+    agents_doc = AGENTS_DOC_PATH.read_text(encoding="utf-8")
+
+    alt_digest = "b" * 64 if f"@sha256:{'a' * 64}" in dockerfile_raw else "a" * 64
+    rebuilt_digest_dockerfile = re.sub(
+        r"(FROM\s+ghcr\.io/astral-sh/uv:\d+\.\d+\.\d+-python3\.12-[^\s@]+@sha256:)[0-9a-f]{64}",
+        rf"\g<1>{alt_digest}",
+        dockerfile_raw,
+        count=1,
+    )
+    assert rebuilt_digest_dockerfile != dockerfile_raw
+    assert (
+        _validate_uv_pin_parity(
+            ci=_load_workflow(CI_WORKFLOW_PATH),
+            dockerfile_text=rebuilt_digest_dockerfile,
+            pyproject=pyproject,
+            agents_doc=agents_doc,
+        )
+        == []
+    )
+
+    drifted_uv_dockerfile = re.sub(
+        r"(FROM\s+ghcr\.io/astral-sh/uv:\d+\.\d+\.)(\d+)(-python3\.12-)",
+        lambda m: f"{m.group(1)}{int(m.group(2)) + 1}{m.group(3)}",
+        dockerfile_raw,
+        count=1,
+    )
+    assert drifted_uv_dockerfile != dockerfile_raw
+    drifted_uv_errors = _validate_uv_pin_parity(
+        ci=_load_workflow(CI_WORKFLOW_PATH),
+        dockerfile_text=drifted_uv_dockerfile,
+        pyproject=pyproject,
+        agents_doc=agents_doc,
+    )
+    assert any("!= engine/Dockerfile uv version" in err for err in drifted_uv_errors)
+    assert any("AGENTS.md lockfile section missing" in err for err in drifted_uv_errors)
+
+    alt_action_sha = "b" * 40 if f"astral-sh/setup-uv@{'a' * 40}" in ci_raw else "a" * 40
+    rotated_ci_raw = re.sub(
+        r"astral-sh/setup-uv@[0-9a-f]{40}",
+        f"astral-sh/setup-uv@{alt_action_sha}",
+        ci_raw,
+    )
+    assert rotated_ci_raw != ci_raw
+    assert (
+        _validate_uv_pin_parity(
+            ci=yaml.safe_load(rotated_ci_raw),
+            dockerfile_text=dockerfile_raw,
+            pyproject=pyproject,
+            agents_doc=agents_doc,
+        )
+        == []
+    )
+
+    tag_ci_raw = re.sub(
+        r"astral-sh/setup-uv@[0-9a-f]{40}",
+        "astral-sh/setup-uv@v10.4.0",
+        ci_raw,
+    )
+    assert tag_ci_raw != ci_raw
+    tag_ci_errors = _validate_uv_pin_parity(
+        ci=yaml.safe_load(tag_ci_raw),
+        dockerfile_text=dockerfile_raw,
+        pyproject=pyproject,
+        agents_doc=agents_doc,
+    )
+    assert any(
+        "setup-uv action must be pinned to a full commit SHA" in err
+        for err in tag_ci_errors
+    )
 
 
 def test_engine_manifests_contain_zero_exact_or_satisfied_overrides():
