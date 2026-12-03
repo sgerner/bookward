@@ -1,4 +1,8 @@
 import { payloadErrorMessage } from "./client-errors.js";
+import {
+  parseCalendarDateParts,
+  parsePartialCalendarDate,
+} from "./reading-history-dates.js";
 
 export type View = "discover" | "saved" | "decisions" | "sources" | "settings";
 export type DecisionFilter = "all" | "maybe_later" | "rejected" | "read";
@@ -1231,7 +1235,20 @@ export function sortReadingHistory<
     const cached = timestamps.get(item.id);
     if (cached !== undefined) return cached;
     const raw = hasReadDate(item) ? item.read_at! : item.created_at;
-    const timestamp = Date.parse(raw);
+    const partial = parsePartialCalendarDate(raw);
+    const normalizedPartial = partial
+      ? partial.kind === "year"
+        ? Date.UTC(partial.year, 0, 1)
+        : Date.UTC(partial.year, partial.month - 1, 1)
+      : null;
+    const normalizedDate = raw.includes("T") || raw.includes(" ")
+      ? null
+      : parseCalendarDateParts(raw.replace(/\//g, "-"));
+    const timestamp =
+      normalizedPartial ??
+      (normalizedDate
+        ? Date.UTC(normalizedDate.year, normalizedDate.month - 1, normalizedDate.day)
+        : Date.parse(raw));
     const normalized = Number.isFinite(timestamp) ? timestamp : 0;
     timestamps.set(item.id, normalized);
     return normalized;

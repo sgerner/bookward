@@ -915,6 +915,32 @@ describe("batched reading-history score buffering and sorting", () => {
     ).toEqual([12, 11, 10, 13]);
   });
 
+  it("sorts partial read dates by the start of their represented period", () => {
+    const items = ["2024", "2024-06", "2024-06-15", "2024-05-31"].map(
+      (read_at, index) => ({
+        id: index + 1,
+        title: `Read ${read_at}`,
+        rating: null,
+        read_at,
+        created_at: "2026-01-01T00:00:00Z",
+        algorithm_score: null,
+      }),
+    );
+
+    expect(sortReadingHistory(items, "recent").map((item) => item.id)).toEqual([
+      3,
+      2,
+      4,
+      1,
+    ]);
+    expect(sortReadingHistory(items, "oldest").map((item) => item.id)).toEqual([
+      1,
+      4,
+      2,
+      3,
+    ]);
+  });
+
   it("applies each 200-book batch immediately, sorts partial batches accurately on error, and counts only active-cycle scores", async () => {
     let readingHistory = Array.from({ length: 260 }, (_, idx) => ({
       id: idx + 1,
