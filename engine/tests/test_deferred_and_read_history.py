@@ -1070,3 +1070,334 @@ def test_profile_local_undo_isolates_consecutive_book_decisions_across_profiles(
         if not str(item.get("event_key") or "").startswith("undo-feedback:")
     ]
     assert (owner_cid, "reject") in owner_events
+
+
+def test_decision_archive_attribution_and_restoration_guardrails_across_single_and_bulk_actions(database):
+    headers = authenticated_headers()
+    with transaction() as con:
+        disabled_primary_id = int(
+            con.execute(
+                "INSERT INTO sources(name,url,kind,enabled,is_default,weight,filters) "
+                "VALUES(?,?,?,?,0,?,?)",
+                (
+                    "Paused Primary Feed",
+                    "https://93.184.216.34/paused-primary.xml",
+                    "rss",
+                    0,
+                    1.0,
+                    json.dumps({"include_genres": [], "exclude_genres": []}),
+                ),
+            ).lastrowid
+        )
+        filtered_active_id = int(
+            con.execute(
+                "INSERT INTO sources(name,url,kind,enabled,is_default,weight,filters) "
+                "VALUES(?,?,?,?,0,?,?)",
+                (
+                    "Filtered Sci-Fi Feed",
+                    "https://93.184.216.34/filtered-scifi.xml",
+                    "rss",
+                    1,
+                    1.2,
+                    json.dumps(
+                        {
+                            "include_genres": ["Science Fiction"],
+                            "exclude_genres": ["Horror"],
+                        }
+                    ),
+                ),
+            ).lastrowid
+        )
+        eligible_secondary_id = int(
+            con.execute(
+                "INSERT INTO sources(name,url,kind,enabled,is_default,weight,filters) "
+                "VALUES(?,?,?,?,0,?,?)",
+                (
+                    "Eligible Speculative Feed",
+                    "https://93.184.216.34/eligible-speculative.xml",
+                    "rss",
+                    1,
+                    1.1,
+                    json.dumps(
+                        {
+                            "include_genres": ["Speculative"],
+                            "exclude_genres": [],
+                        }
+                    ),
+                ),
+            ).lastrowid
+        )
+
+        unaudited_passed_id = _insert_accepted_candidate(
+            con,
+            title="Unaudited Passed Book",
+            source_id=eligible_secondary_id,
+        )
+        con.execute(
+            "UPDATE candidates SET genres=? WHERE id=?",
+            (json.dumps(["Speculative Fiction"]), unaudited_passed_id),
+        )
+
+        filtered_single_id = _insert_accepted_candidate(
+            con,
+            title="Filtered Single Source Book",
+            source_id=filtered_active_id,
+        )
+        con.execute(
+            "UPDATE candidates SET genres=? WHERE id=?",
+            (json.dumps(["Science Fiction", "Cosmic Horror"]), filtered_single_id),
+        )
+
+        shared_restorable_id = _insert_accepted_candidate(
+            con,
+            title="Shared Secondary Eligible Book",
+            source_id=disabled_primary_id,
+            explanation=["From Paused Primary Feed", "Matches your high ratings"],
+        )
+        con.execute(
+            "UPDATE candidates SET genres=? WHERE id=?",
+            (json.dumps(["Speculative Fiction"]), shared_restorable_id),
+        )
+        con.executemany(
+            "INSERT OR IGNORE INTO candidate_sources(candidate_id,source_id,source_url) VALUES(?,?,?)",
+            [
+                (
+                    shared_restorable_id,
+                    disabled_primary_id,
+                    "https://93.184.216.34/paused-primary/shared-1",
+                ),
+                (
+                    shared_restorable_id,
+                    eligible_secondary_id,
+                    "https://93.184.216.34/eligible-speculative/shared-1",
+                ),
+            ],
+        )
+
+        shared_filtered_id = _insert_accepted_candidate(
+            con,
+            title="Shared Secondary Filtered Book",
+            source_id=disabled_primary_id,
+            explanation=["From Paused Primary Feed"],
+        )
+        con.execute(
+            "UPDATE candidates SET genres=? WHERE id=?",
+            (json.dumps(["Historical Romance"]), shared_filtered_id),
+        )
+        con.executemany(
+            "INSERT OR IGNORE INTO candidate_sources(candidate_id,source_id,source_url) VALUES(?,?,?)",
+            [
+                (
+                    shared_filtered_id,
+                    disabled_primary_id,
+                    "https://93.184.216.34/paused-primary/shared-2",
+                ),
+                (
+                    shared_filtered_id,
+                    filtered_active_id,
+                    "https://93.184.216.34/filtered-scifi/shared-2",
+                ),
+            ],
+        )
+
+    client = TestClient(app, headers=headers)
+    assert (
+        client.post(
+            f"/api/recommendations/{unaudited_passed_id}/feedback",
+            json={"action": "reject"},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            f"/api/recommendations/{filtered_single_id}/feedback",
+            json={"action": "maybe_later"},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            f"/api/recommendations/{shared_restorable_id}/feedback",
+            json={"action": "reject"},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            f"/api/recommendations/{shared_filtered_id}/feedback",
+            json={"action": "maybe_later"},
+        ).status_code
+        == 200
+    )
+
+    # Remove candidate_quality row so LEFT JOIN produces NULL quality_status.
+    with transaction() as con:
+        con.execute(
+            "DELETE FROM candidate_quality WHERE candidate_id=?",
+            (unaudited_passed_id,),
+        )
+
+    overview_decisions = {
+        item["id"]: item for item in client.get("/api/overview").json()["decisions"]
+    }
+    scoped_decisions = {
+        item["id"]: item
+        for item in client.get("/api/overview?view=decisions&filter=all").json()[
+            "decisions"
+        ]
+    }
+    list_decisions = {
+        item["id"]: item
+        for item in client.get(
+            "/api/recommendations?status=decisions&limit=24&offset=0"
+        ).json()
+    }
+    rejected_list = {
+        item["id"]: item
+        for item in client.get(
+            "/api/recommendations?status=rejected&limit=24&offset=0"
+        ).json()
+    }
+    maybe_later_list = {
+        item["id"]: item
+        for item in client.get(
+            "/api/recommendations?status=maybe_later&limit=24&offset=0"
+        ).json()
+    }
+
+    for payload_map in (overview_decisions, scoped_decisions, list_decisions):
+        assert {
+            unaudited_passed_id,
+            filtered_single_id,
+            shared_restorable_id,
+            shared_filtered_id,
+        }.issubset(payload_map)
+
+        # Null quality_status coalesces to "pending" instead of None.
+        assert payload_map[unaudited_passed_id]["quality_status"] == "pending"
+        assert payload_map[unaudited_passed_id]["source_id"] == eligible_secondary_id
+        assert payload_map[unaudited_passed_id]["source_enabled"] is True
+
+        # Filtered single-source book remains visible in archive with its enabled source.
+        assert payload_map[filtered_single_id]["source_id"] == filtered_active_id
+        assert payload_map[filtered_single_id]["source_enabled"] is True
+        assert payload_map[filtered_single_id]["quality_status"] == "accepted"
+
+        # Shared book with eligible secondary source attributes to that active source.
+        assert payload_map[shared_restorable_id]["source_id"] == eligible_secondary_id
+        assert (
+            payload_map[shared_restorable_id]["source_name"]
+            == "Eligible Speculative Feed"
+        )
+        assert payload_map[shared_restorable_id]["source_enabled"] is True
+        assert (
+            "From Eligible Speculative Feed"
+            in payload_map[shared_restorable_id]["explanation"]
+        )
+
+        # Shared book blocked by filters still attributes to the enabled candidate_sources row.
+        assert payload_map[shared_filtered_id]["source_id"] == filtered_active_id
+        assert (
+            payload_map[shared_filtered_id]["source_name"] == "Filtered Sci-Fi Feed"
+        )
+        assert payload_map[shared_filtered_id]["source_enabled"] is True
+        assert (
+            "From Filtered Sci-Fi Feed"
+            in payload_map[shared_filtered_id]["explanation"]
+        )
+
+    assert rejected_list[unaudited_passed_id]["quality_status"] == "pending"
+    assert rejected_list[shared_restorable_id]["source_id"] == eligible_secondary_id
+    assert maybe_later_list[filtered_single_id]["source_id"] == filtered_active_id
+    assert maybe_later_list[shared_filtered_id]["source_id"] == filtered_active_id
+    assert maybe_later_list[shared_filtered_id]["source_enabled"] is True
+
+    # Single and bulk restore reject unaudited and genre-filtered archive rows with HTTP 409.
+    unaudited_restore = client.post(
+        f"/api/recommendations/{unaudited_passed_id}/feedback",
+        json={"action": "restore"},
+    )
+    assert unaudited_restore.status_code == 409
+    assert "catalog quality checks" in unaudited_restore.json()["detail"]
+
+    filtered_restore = client.post(
+        f"/api/recommendations/{filtered_single_id}/feedback",
+        json={"action": "restore"},
+    )
+    assert filtered_restore.status_code == 409
+    assert (
+        "Filtered Sci-Fi Feed filters exclude its genres"
+        in filtered_restore.json()["detail"]
+    )
+
+    shared_filtered_restore = client.post(
+        f"/api/recommendations/{shared_filtered_id}/feedback",
+        json={"action": "restore"},
+    )
+    assert shared_filtered_restore.status_code == 409
+    assert (
+        "Filtered Sci-Fi Feed filters exclude its genres"
+        in shared_filtered_restore.json()["detail"]
+    )
+
+    for blocked_id in (unaudited_passed_id, filtered_single_id, shared_filtered_id):
+        bulk_blocked = client.post(
+            "/api/recommendations/bulk-feedback",
+            json={"action": "restore", "ids": [shared_restorable_id, blocked_id]},
+        )
+        assert bulk_blocked.status_code == 409
+        assert (
+            row("SELECT status FROM candidates WHERE id=?", (shared_restorable_id,))[
+                "status"
+            ]
+            == "rejected"
+        )
+
+    # Shared book with secondary eligible source restores cleanly via bulk_feedback and single feedback.
+    bulk_restored = client.post(
+        "/api/recommendations/bulk-feedback",
+        json={"action": "restore", "ids": [shared_restorable_id]},
+    )
+    assert bulk_restored.status_code == 200
+    assert bulk_restored.json()["status"] == "recommended"
+    assert (
+        row("SELECT status FROM candidates WHERE id=?", (shared_restorable_id,))[
+            "status"
+        ]
+        == "recommended"
+    )
+    undo_shared_restore = client.post(
+        f"/api/recommendations/{shared_restorable_id}/undo",
+        json={"decision_id": bulk_restored.json()["decisions"][0]["decision_id"]},
+    )
+    assert undo_shared_restore.status_code == 200
+    assert undo_shared_restore.json()["status"] == "rejected"
+    assert (
+        client.post(
+            f"/api/recommendations/{shared_restorable_id}/feedback",
+            json={"action": "restore"},
+        ).status_code
+        == 200
+    )
+
+    # Passed and deferred books remain directly actionable via save, bulk save, and read in one step.
+    direct_save = client.post(
+        f"/api/recommendations/{unaudited_passed_id}/feedback",
+        json={"action": "save"},
+    )
+    assert direct_save.status_code == 200
+    assert direct_save.json()["status"] == "saved"
+
+    bulk_save = client.post(
+        "/api/recommendations/bulk-feedback",
+        json={"action": "save", "ids": [shared_filtered_id]},
+    )
+    assert bulk_save.status_code == 200
+    assert bulk_save.json()["status"] == "saved"
+
+    direct_read = client.post(
+        f"/api/recommendations/{filtered_single_id}/read",
+        json={"rating": 4, "read_at": "2026-06-01"},
+    )
+    assert direct_read.status_code == 200
+    assert direct_read.json()["status"] == "read"
