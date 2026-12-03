@@ -32,6 +32,7 @@ export type PasswordReauthFailureData = {
 	error: true;
 	fieldErrors: Record<string, string>;
 	values?: Record<string, string>;
+	code?: string;
 	rateLimited?: true;
 	retryAfterSeconds?: number;
 };
@@ -154,7 +155,8 @@ export async function runPasswordConfirmedAction<T>(
 				message,
 				error: true as const,
 				fieldErrors: mappedFieldErrors,
-				...(values ? { values } : {})
+				...(values ? { values } : {}),
+				...(error instanceof EngineError && error.code ? { code: error.code } : {})
 			})
 		};
 	}

@@ -25,7 +25,7 @@ import numpy as np
 
 from .config import settings
 from .database import connect, upsert_setting
-from .embeddings import content_hash
+from .embeddings import content_hash, resolve_embedding_target
 from .evidence_archive import (
     EvidenceLimitError as _EvidenceLimitError,
     MAX_FIELD_BYTES,
@@ -981,10 +981,12 @@ def _embedding_configuration(connection) -> tuple[str, str]:
             "SELECT key,value FROM settings WHERE key IN ('embedding_backend','embedding_model')"
         ).fetchall()
     }
-    backend = _safe_identifier(
-        configured.get("embedding_backend", settings.embedding_backend)
+    resolved_backend, resolved_model = resolve_embedding_target(
+        configured.get("embedding_backend", settings.embedding_backend),
+        configured.get("embedding_model", settings.embedding_model),
     )
-    model = _safe_identifier(configured.get("embedding_model", settings.embedding_model))
+    backend = _safe_identifier(resolved_backend)
+    model = _safe_identifier(resolved_model)
     return backend, model
 
 
