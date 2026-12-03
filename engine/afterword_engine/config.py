@@ -51,6 +51,7 @@ class Settings(BaseSettings):
     impression_fatigue_penalty_per_day: float = 0.75
     impression_fatigue_max_penalty: float = 4.5
     llm_rerank_enabled: bool = False
+    llm_rerank_mode: str = ""
     llm_rerank_api_url: str = "https://api.openai.com/v1/chat/completions"
     llm_rerank_api_key: str = ""
     llm_rerank_model: str = "gpt-4o-mini"

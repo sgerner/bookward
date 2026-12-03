@@ -6661,4 +6661,166 @@ describe("page actions", () => {
       },
     ]);
   });
+
+  it("saves and tests keyless Ollama and OpenAI-compatible reranker modes", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            saved: true,
+            checked: true,
+            llm_rerank: {
+              enabled: true,
+              mode: "ollama",
+              provider: "ollama",
+              api_url: "http://ollama:11434",
+              model: "qwen2.5:7b",
+              api_key_set: false,
+              last_status: "succeeded",
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ ok: true, model: "qwen2.5:7b" }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ saved: true, checked: true }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            detail: "Private, loopback, and link-local addresses are not allowed",
+          }),
+          { status: 400, headers: { "content-type": "application/json" } },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const ollamaBody = new FormData();
+    ollamaBody.set("enabled", "on");
+    ollamaBody.set("mode", "ollama");
+    ollamaBody.set("apiUrl", "");
+    ollamaBody.set("model", "qwen2.5:7b");
+    await expect(
+      actions.configureLlmRerank!({
+        request: new Request("http://afterword.test", {
+          method: "POST",
+          body: ollamaBody,
+        }),
+      } as never),
+    ).resolves.toEqual({
+      message: "LLM reranker settings saved and verified.",
+      delta: {
+        profile: {
+          llm_rerank: {
+            enabled: true,
+            mode: "ollama",
+            provider: "ollama",
+            api_url: "http://ollama:11434",
+            model: "qwen2.5:7b",
+            api_key_set: false,
+            last_status: "succeeded",
+            last_error: "",
+            last_attempt_at: "",
+            last_success_at: "",
+            cooldown_until: "",
+          },
+        },
+      },
+    });
+    expect(
+      JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body)),
+    ).toEqual({
+      enabled: true,
+      mode: "ollama",
+      provider: "",
+      api_url: "http://ollama:11434",
+      model: "qwen2.5:7b",
+      api_key: null,
+      clear_api_key: false,
+    });
+
+    const ollamaTestBody = new FormData();
+    ollamaTestBody.set("mode", "ollama");
+    ollamaTestBody.set("apiUrl", "");
+    ollamaTestBody.set("model", "qwen2.5:7b");
+    await expect(
+      actions.testLlmRerank!({
+        request: new Request("http://afterword.test", {
+          method: "POST",
+          body: ollamaTestBody,
+        }),
+      } as never),
+    ).resolves.toEqual({
+      message: "LLM connection verified (qwen2.5:7b).",
+    });
+
+    const oaBody = new FormData();
+    oaBody.set("enabled", "on");
+    oaBody.set("mode", "openai-compatible");
+    oaBody.set("apiUrl", "http://vllm:8000/v1");
+    oaBody.set("model", "Qwen/Qwen2.5-7B-Instruct");
+    await expect(
+      actions.configureLlmRerank!({
+        request: new Request("http://afterword.test", {
+          method: "POST",
+          body: oaBody,
+        }),
+      } as never),
+    ).resolves.toEqual({
+      message: "LLM reranker settings saved and verified.",
+      delta: {
+        profile: {
+          llm_rerank: {
+            enabled: true,
+            mode: "openai-compatible",
+            provider: "openai-compatible",
+            api_url: "http://vllm:8000/v1",
+            model: "Qwen/Qwen2.5-7B-Instruct",
+            api_key_set: false,
+            last_status: "succeeded",
+            last_error: "",
+            last_attempt_at: "",
+            last_success_at: "",
+            cooldown_until: "",
+          },
+        },
+      },
+    });
+
+    const blockedBody = new FormData();
+    blockedBody.set("enabled", "on");
+    blockedBody.set("mode", "openai-compatible");
+    blockedBody.set("apiUrl", "http://127.0.0.1:8000/v1");
+    blockedBody.set("model", "Qwen/Qwen2.5-7B-Instruct");
+    const blocked = (await actions.configureLlmRerank!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: blockedBody,
+      }),
+    } as never)) as { status: number; data: { message: string } };
+    expect(blocked.status).toBe(400);
+    expect(blocked.data.message).toContain("Private, loopback");
+
+    const invalidModeBody = new FormData();
+    invalidModeBody.set("mode", "unsupported-mode");
+    const invalidMode = (await actions.configureLlmRerank!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: invalidModeBody,
+      }),
+    } as never)) as { status: number; data: { message: string } };
+    expect(invalidMode.status).toBe(400);
+    expect(invalidMode.data.message).toBe("Choose a valid LLM reranker mode.");
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+  });
 });

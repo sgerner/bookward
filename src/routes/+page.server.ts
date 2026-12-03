@@ -48,6 +48,10 @@ import {
 import { toPageBook } from "#lib/server/recommendations.js";
 import { z } from "zod";
 import { fallbackBackupStatus, type BackupStatus } from "#lib/backup-status.js";
+import {
+  INVALID_LLM_RERANK_MODE_MESSAGE,
+  parseLlmRerankMode,
+} from "#lib/llm-rerank.js";
 
 type SourceFilters = {
   include_genres: string[];
@@ -2351,8 +2355,17 @@ export const actions: Actions = {
     const data = await request.formData();
     const enabled = data.get("enabled") === "on";
     const rawMode = data.get("mode");
+    const trimmedMode = rawMode !== null ? String(rawMode).trim() : "";
+    const parsedMode = trimmedMode ? parseLlmRerankMode(trimmedMode) : null;
+    if (trimmedMode && !parsedMode) {
+      return fail(400, {
+        message: INVALID_LLM_RERANK_MODE_MESSAGE,
+      });
+    }
     const provider = String(data.get("provider") || "").trim();
-    const apiUrl = String(data.get("apiUrl") || "").trim();
+    const rawApiUrl = String(data.get("apiUrl") || "").trim();
+    const apiUrl =
+      parsedMode === "ollama" && !rawApiUrl ? "http://ollama:11434" : rawApiUrl;
     const model = String(data.get("model") || "").trim();
     const apiKey = String(data.get("apiKey") || "").trim();
     const clearApiKey = data.get("clearApiKey") === "on";
@@ -2370,7 +2383,7 @@ export const actions: Actions = {
         method: "PUT",
         body: JSON.stringify({
           enabled,
-          ...(rawMode !== null ? { mode: String(rawMode).trim() } : {}),
+          ...(rawMode !== null ? { mode: parsedMode ?? "" } : {}),
           provider,
           api_url: apiUrl,
           model,
@@ -2378,6 +2391,11 @@ export const actions: Actions = {
           clear_api_key: clearApiKey,
         }),
       });
+      const fallbackProvider =
+        provider ||
+        (parsedMode === "ollama" || parsedMode === "openai-compatible"
+          ? parsedMode
+          : "");
       return {
         message: response?.checked
           ? "LLM reranker settings saved and verified."
@@ -2386,8 +2404,8 @@ export const actions: Actions = {
           profile: {
             llm_rerank: toProfileLlmRerank(response?.llm_rerank, {
               enabled,
-              mode: rawMode !== null ? String(rawMode).trim() : "",
-              provider,
+              mode: parsedMode ?? "",
+              provider: fallbackProvider,
               api_url: apiUrl,
               model,
               api_key_set: clearApiKey ? false : Boolean(apiKey),
@@ -2403,8 +2421,17 @@ export const actions: Actions = {
   testLlmRerank: async ({ request }) => {
     const data = await request.formData();
     const rawMode = data.get("mode");
+    const trimmedMode = rawMode !== null ? String(rawMode).trim() : "";
+    const parsedMode = trimmedMode ? parseLlmRerankMode(trimmedMode) : null;
+    if (trimmedMode && !parsedMode) {
+      return fail(400, {
+        message: INVALID_LLM_RERANK_MODE_MESSAGE,
+      });
+    }
     const provider = String(data.get("provider") || "").trim();
-    const apiUrl = String(data.get("apiUrl") || "").trim();
+    const rawApiUrl = String(data.get("apiUrl") || "").trim();
+    const apiUrl =
+      parsedMode === "ollama" && !rawApiUrl ? "http://ollama:11434" : rawApiUrl;
     const model = String(data.get("model") || "").trim();
     const apiKey = String(data.get("apiKey") || "").trim();
     const clearApiKey = data.get("clearApiKey") === "on";
@@ -2421,7 +2448,7 @@ export const actions: Actions = {
       }>("/api/settings/llm-rerank/test", {
         method: "POST",
         body: JSON.stringify({
-          ...(rawMode !== null ? { mode: String(rawMode).trim() } : {}),
+          ...(rawMode !== null ? { mode: parsedMode ?? "" } : {}),
           provider,
           api_url: apiUrl,
           model,

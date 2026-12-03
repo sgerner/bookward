@@ -3109,12 +3109,35 @@ class LLMRerankSettingsIn(BaseModel):
     model: str = Field(default="", max_length=200)
     clear_api_key: bool = False
 
-    def validate_values(self):
-        if self.mode is not None:
-            llm_reranker.normalize_llm_rerank_mode(self.mode, allow_blank=True)
-        url = self.api_url.strip()
+    def validate_values(
+        self,
+        *,
+        mode_override: str | None = None,
+        has_api_key: bool | None = None,
+    ):
+        raw_mode = self.mode if mode_override is None else mode_override
+        norm_mode = (
+            llm_reranker.normalize_llm_rerank_mode(raw_mode, allow_blank=True)
+            if raw_mode is not None
+            else ""
+        )
+        adapter = llm_reranker.get_llm_reranker_adapter(norm_mode, allow_blank=True)
+        url = adapter.resolve_default_url(self.api_url) if norm_mode else self.api_url.strip()
+        effective_has_key = (
+            True
+            if has_api_key is None and not norm_mode
+            else (
+                adapter.requires_api_key
+                or bool(has_api_key)
+                or (not self.clear_api_key and bool((self.api_key or "").strip()))
+            )
+        )
         if url:
-            llm_reranker.validate_llm_api_url(url, has_api_key=True)
+            llm_reranker.validate_llm_api_url(
+                url,
+                mode=norm_mode,
+                has_api_key=effective_has_key,
+            )
         if self.enabled and (not url or not self.model.strip()):
             raise ValueError("LLM reranking requires both an API URL and a model")
 
@@ -3126,13 +3149,47 @@ class LLMRerankTestIn(BaseModel):
     api_key: str | None = Field(default=None, max_length=500)
     model: str = Field(default="", max_length=200)
     clear_api_key: bool = False
+    use_saved_key: bool | None = None
 
-    def validate_values(self):
-        if self.mode is not None:
-            llm_reranker.normalize_llm_rerank_mode(self.mode, allow_blank=True)
+    def validate_values(
+        self,
+        *,
+        mode_override: str | None = None,
+        has_api_key: bool | None = None,
+    ):
+        raw_mode = self.mode if mode_override is None else mode_override
+        norm_mode = (
+            llm_reranker.normalize_llm_rerank_mode(raw_mode, allow_blank=True)
+            if raw_mode is not None
+            else ""
+        )
+        adapter = llm_reranker.get_llm_reranker_adapter(norm_mode, allow_blank=True)
         url = self.api_url.strip()
+        effective_has_key = (
+            True
+            if has_api_key is None and not norm_mode
+            else (
+                adapter.requires_api_key
+                or bool(has_api_key)
+                or (not self.clear_api_key and bool((self.api_key or "").strip()))
+            )
+        )
         if url:
-            llm_reranker.validate_llm_api_url(url, has_api_key=True)
+            llm_reranker.validate_llm_api_url(
+                url,
+                mode=norm_mode,
+                has_api_key=effective_has_key,
+            )
+
+
+class LLMModelsDiscoverIn(BaseModel):
+    mode: str | None = Field(default=None, max_length=40)
+    api_url: str = Field(default="", max_length=500)
+    api_key: str | None = Field(default=None, max_length=500)
+    use_saved_key: bool = False
+
+    def validate_values(self) -> None:
+        llm_reranker.normalize_llm_rerank_mode(self.mode or "ollama")
 
 
 def _persist_llm_rerank_status(
@@ -3547,7 +3604,20 @@ def _prepare_tracked_recommendations(
                         "top_k": settings.llm_rerank_top_k,
                         "max_delta": settings.llm_rerank_max_delta,
                     }
-                    if llm_cfg["enabled"] and str(llm_cfg["api_key"]).strip():
+                    llm_adapter = llm_reranker.get_llm_reranker_adapter(
+                        llm_reranker.effective_llm_rerank_mode(llm_cfg.get("mode", ""))
+                    )
+                    llm_ready = (
+                        llm_cfg["enabled"]
+                        and llm_cfg.get("mode_valid", True)
+                        and bool(str(llm_cfg["api_url"]).strip())
+                        and bool(str(llm_cfg["model"]).strip())
+                        and (
+                            bool(str(llm_cfg["api_key"]).strip())
+                            or not llm_adapter.requires_api_key
+                        )
+                    )
+                    if llm_ready:
                         skip_zero_head = (
                             top_k <= 0
                             or (
@@ -9078,6 +9148,34 @@ async def update_google_books_settings(payload: GoogleBooksKeyIn):
     }
 
 
+def _resolve_profile_stored_mode(private: Mapping[str, Any]) -> tuple[str, bool]:
+    if "llm_rerank_mode" in private:
+        raw_mode = str(private.get("llm_rerank_mode") or "").strip()
+        if not raw_mode:
+            return "", True
+        return llm_reranker.read_stored_llm_rerank_mode(
+            raw_mode, fallback="cloud"
+        )
+    has_any_llm_row = any(
+        key in private and str(private.get(key) or "").strip() != ""
+        for key in (
+            "llm_rerank_enabled",
+            "llm_rerank_provider",
+            "llm_rerank_api_url",
+            "llm_rerank_model",
+            "llm_rerank_api_key",
+        )
+    )
+    if has_any_llm_row:
+        return llm_reranker.infer_legacy_llm_rerank_mode(private, fallback="cloud")
+    env_mode_raw = str(settings.llm_rerank_mode or "").strip()
+    if env_mode_raw:
+        return llm_reranker.read_stored_llm_rerank_mode(
+            env_mode_raw, fallback="cloud"
+        )
+    return "", True
+
+
 def _saved_llm_target_matches(
     current: dict,
     *,
@@ -9093,28 +9191,42 @@ def _saved_llm_target_matches(
     Likewise, saving with reranking disabled and a blank URL passes `target_url=""`,
     which returns False and drops any stored key instead of leaving an unbound secret.
     """
-    saved_url = (
-        current["llm_rerank_api_url"].strip()
-        if "llm_rerank_api_url" in current
-        else settings.llm_rerank_api_url.strip()
-    )
-    saved_provider = current.get("llm_rerank_provider", "").strip().lower()
-    saved_mode = llm_reranker.effective_llm_rerank_mode(
-        current.get("llm_rerank_mode", "")
-    )
-    req_provider = saved_provider if provider is None else provider.strip().lower()
+    saved_mode_raw, saved_mode_valid = _resolve_profile_stored_mode(current)
+    if not saved_mode_valid:
+        return False
+    saved_mode = llm_reranker.effective_llm_rerank_mode(saved_mode_raw)
+    saved_adapter = llm_reranker.get_llm_reranker_adapter(saved_mode)
+    stored_key = current.get("llm_rerank_api_key", "").strip()
+    if "llm_rerank_api_url" in current:
+        saved_url = current["llm_rerank_api_url"].strip()
+        if not saved_url and not stored_key and saved_mode == "ollama":
+            saved_url = saved_adapter.resolve_default_url("")
+    else:
+        saved_url = saved_adapter.resolve_default_url(
+            settings.llm_rerank_api_url.strip(),
+            allow_cloud_default_replacement=True,
+        )
+    saved_provider = saved_adapter.resolve_provider_id(
+        current.get("llm_rerank_provider", "")
+    ).lower()
     req_mode = (
         saved_mode
         if mode is None
         else llm_reranker.effective_llm_rerank_mode(mode)
     )
-    saved_origin = llm_reranker.normalized_llm_origin(saved_url)
-    target_origin = llm_reranker.normalized_llm_origin(target_url)
+    req_adapter = llm_reranker.get_llm_reranker_adapter(req_mode)
+    req_provider = (
+        saved_provider
+        if provider is None
+        else req_adapter.resolve_provider_id(provider).lower()
+    )
+    saved_origin = llm_reranker.normalized_llm_origin(saved_url, saved_mode)
+    target_origin = llm_reranker.normalized_llm_origin(target_url, req_mode)
     return (
         bool(target_origin)
         and target_origin == saved_origin
-        and llm_reranker.canonical_llm_url(target_url)
-        == llm_reranker.canonical_llm_url(saved_url)
+        and llm_reranker.canonical_llm_url(target_url, req_mode)
+        == llm_reranker.canonical_llm_url(saved_url, saved_mode)
         and req_provider == saved_provider
         and req_mode == saved_mode
     )
@@ -9125,38 +9237,110 @@ def get_llm_rerank_settings():
     return safe_llm_rerank_settings()
 
 
+@app.get("/api/settings/llm-rerank/compatibility")
+def get_llm_rerank_compatibility(
+    mode: str | None = None,
+    api_url: str | None = None,
+):
+    current = private_settings()
+    effective = effective_llm_rerank_settings(private=current)
+    fallback_mode = llm_reranker.effective_llm_rerank_mode(effective.get("mode", ""))
+    raw_mode = fallback_mode if mode is None else (mode.strip() or fallback_mode)
+    try:
+        resolved_mode = llm_reranker.normalize_llm_rerank_mode(
+            raw_mode, allow_blank=False
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            400,
+            "Unsupported LLM reranker mode; expected cloud, ollama, or openai-compatible",
+        ) from exc
+    target_url = (
+        effective["api_url"]
+        if api_url is None
+        else api_url.strip()
+    )
+    same_target = (mode is None and api_url is None) or _saved_llm_target_matches(
+        current,
+        target_url=target_url,
+        provider=None,
+        mode=resolved_mode,
+    )
+    target_key = effective["api_key"] if same_target else ""
+    return llm_reranker.check_llm_rerank_offline_compatibility(
+        mode=resolved_mode,
+        api_url=target_url,
+        api_key=target_key,
+    )
+
+
 @app.put("/api/settings/llm-rerank")
 def update_llm_rerank_settings(payload: LLMRerankSettingsIn):
     current = private_settings()
     current_effective = effective_llm_rerank_settings(private=current)
+    stored_mode_raw, stored_mode_valid = _resolve_profile_stored_mode(current)
     stored_key = current.get("llm_rerank_api_key", "").strip()
     env_key = settings.llm_rerank_api_key.strip()
     provided_key = "" if payload.clear_api_key else (payload.api_key or "").strip()
     saved_mode = current_effective.get("mode", "")
+    provider_hint = payload.provider.strip().lower()
     try:
-        effective_mode = (
-            saved_mode
-            if payload.mode is None
-            else llm_reranker.normalize_llm_rerank_mode(
+        if payload.mode is None:
+            if provider_hint in {"ollama", "openai-compatible"}:
+                effective_mode = provider_hint
+            else:
+                effective_mode = saved_mode
+        else:
+            norm_payload_mode = llm_reranker.normalize_llm_rerank_mode(
                 payload.mode, allow_blank=True
             )
-        )
+            if not norm_payload_mode and provider_hint in {
+                "ollama",
+                "openai-compatible",
+            }:
+                effective_mode = provider_hint
+            else:
+                effective_mode = norm_payload_mode
     except ValueError as exc:
         raise HTTPException(
             400, llm_reranker.sanitize_llm_error(exc, api_key=provided_key)
         ) from exc
-    req_url = payload.api_url.strip()
-    if provided_key and not req_url:
+
+    active_mode = llm_reranker.effective_llm_rerank_mode(effective_mode)
+    adapter = llm_reranker.get_llm_reranker_adapter(active_mode)
+    raw_req_url = payload.api_url.strip()
+    if provided_key and not raw_req_url and effective_mode != "ollama":
         raise HTTPException(
             400, "LLM API URL is required when providing an API key"
         )
-    effective_url = req_url or settings.llm_rerank_api_url
+    req_url = (
+        adapter.resolve_default_url(raw_req_url)
+        if effective_mode == "ollama" and (payload.enabled or provided_key)
+        else raw_req_url
+    )
+    effective_url = req_url or adapter.resolve_default_url(
+        settings.llm_rerank_api_url,
+        allow_cloud_default_replacement=(effective_mode == "ollama"),
+    )
     effective_model = payload.model.strip() or settings.llm_rerank_model
+
+    if (
+        not stored_mode_valid
+        and stored_key
+        and not payload.clear_api_key
+        and not provided_key
+        and (payload.enabled or bool(raw_req_url))
+    ):
+        raise HTTPException(
+            400,
+            "Stored LLM API key is quarantined due to an unrecognized mode; provide a new API key or clear the saved key",
+        )
+
     same_saved_target = _saved_llm_target_matches(
         current,
         target_url=req_url if (not payload.enabled and not req_url) else effective_url,
         provider=payload.provider,
-        mode=payload.mode,
+        mode=effective_mode if payload.mode is not None or provider_hint in {"ollama", "openai-compatible"} else None,
     )
 
     if payload.clear_api_key:
@@ -9168,16 +9352,32 @@ def update_llm_rerank_settings(payload: LLMRerankSettingsIn):
     elif same_saved_target:
         profile_api_key = stored_key
         _, effective_key = resolve_llm_rerank_credentials(
-            effective_url, profile_api_key
+            effective_url,
+            profile_api_key,
+            mode=effective_mode,
+            has_profile_key_row=("llm_rerank_api_key" in current),
+            mode_valid=stored_mode_valid,
         )
     else:
         profile_api_key = ""
         effective_key = ""
 
+    has_key_for_url = (
+        (not effective_mode or adapter.requires_api_key)
+        if not effective_mode
+        else (adapter.requires_api_key or bool(effective_key or provided_key))
+    )
     try:
-        payload.validate_values()
+        payload.validate_values(
+            mode_override=effective_mode,
+            has_api_key=bool(effective_key or provided_key),
+        )
         if payload.enabled and effective_url:
-            llm_reranker.validate_llm_api_url(effective_url, has_api_key=True)
+            llm_reranker.validate_llm_api_url(
+                effective_url,
+                mode=effective_mode,
+                has_api_key=has_key_for_url,
+            )
     except ValueError as exc:
         raise HTTPException(
             400,
@@ -9192,26 +9392,36 @@ def update_llm_rerank_settings(payload: LLMRerankSettingsIn):
                 400,
                 "Provide a new API key when changing the LLM API URL, provider, or mode",
             )
-        if is_custom_llm_endpoint(effective_url):
+        if adapter.requires_api_key:
+            if is_custom_llm_endpoint(effective_url, mode=active_mode):
+                raise HTTPException(
+                    400,
+                    "A profile API key is required for custom LLM endpoint URLs",
+                )
+            if not same_saved_target and not payload.clear_api_key and env_key:
+                raise HTTPException(
+                    400,
+                    "Provide a new API key when changing the LLM API URL, provider, or mode",
+                )
             raise HTTPException(
-                400, "A profile API key is required for custom LLM endpoint URLs"
+                400, "An API key is required when LLM reranking is enabled"
             )
-        if not same_saved_target and not payload.clear_api_key and env_key:
-            raise HTTPException(
-                400,
-                "Provide a new API key when changing the LLM API URL, provider, or mode",
-            )
-        raise HTTPException(400, "An API key is required when LLM reranking is enabled")
 
+    resolved_provider = adapter.resolve_provider_id(payload.provider)
     llm_changed = (
         not current_effective["enabled"]
-        or llm_reranker.canonical_llm_url(effective_url)
-        != llm_reranker.canonical_llm_url(current_effective["api_url"])
+        or llm_reranker.canonical_llm_url(effective_url, active_mode)
+        != llm_reranker.canonical_llm_url(
+            current_effective["api_url"],
+            llm_reranker.effective_llm_rerank_mode(
+                current_effective.get("mode", "")
+            ),
+        )
         or effective_model != current_effective["model"]
         or effective_key != current_effective["api_key"]
-        or payload.provider.strip().lower()
+        or resolved_provider.lower()
         != current_effective.get("provider", "").strip().lower()
-        or llm_reranker.effective_llm_rerank_mode(effective_mode)
+        or active_mode
         != llm_reranker.effective_llm_rerank_mode(
             current_effective.get("mode", "")
         )
@@ -9223,6 +9433,7 @@ def update_llm_rerank_settings(payload: LLMRerankSettingsIn):
                 api_url=effective_url,
                 api_key=effective_key,
                 model=effective_model,
+                mode=effective_mode,
             )
             checked = True
         except ValueError as exc:
@@ -9233,14 +9444,25 @@ def update_llm_rerank_settings(payload: LLMRerankSettingsIn):
             err = llm_reranker.sanitize_llm_error(exc, api_key=effective_key)
             raise HTTPException(502, f"LLM connection check failed: {err}") from exc
 
+    compat = llm_reranker.check_llm_rerank_offline_compatibility(
+        mode=active_mode,
+        api_url=effective_url,
+        api_key=effective_key,
+    )
+    persist_key_row = (
+        payload.clear_api_key
+        or bool(provided_key)
+        or "llm_rerank_api_key" in current
+    )
     values = {
         "llm_rerank_enabled": "1" if payload.enabled else "0",
         "llm_rerank_mode": effective_mode,
-        "llm_rerank_provider": payload.provider.strip(),
+        "llm_rerank_provider": resolved_provider,
         "llm_rerank_api_url": req_url,
         "llm_rerank_model": payload.model.strip(),
-        "llm_rerank_api_key": profile_api_key,
     }
+    if persist_key_row:
+        values["llm_rerank_api_key"] = profile_api_key
     now_iso = datetime.now(UTC).isoformat(timespec="seconds")
     status_updates: dict[str, str] = {}
     if checked:
@@ -9265,62 +9487,153 @@ def update_llm_rerank_settings(payload: LLMRerankSettingsIn):
         "saved": True,
         "checked": checked,
         "llm_rerank": safe_llm_rerank_settings(),
+        "health": {
+            "ok": True,
+            "checked": checked,
+            "mode": active_mode,
+            "model": effective_model,
+            "offline_compatible": compat["offline_compatible"],
+        },
     }
 
 
-@app.post("/api/settings/llm-rerank/test")
-def test_llm_rerank_settings(payload: LLMRerankTestIn = LLMRerankTestIn()):
+def _run_test_llm_rerank_settings(
+    payload: LLMRerankTestIn,
+    *,
+    default_use_saved_key: bool | None = None,
+    default_missing_mode: str | None = None,
+):
     current = private_settings()
     current_effective = effective_llm_rerank_settings(private=current)
+    _stored_mode_raw, stored_mode_valid = _resolve_profile_stored_mode(current)
+    stored_key = current.get("llm_rerank_api_key", "").strip()
+    env_key = settings.llm_rerank_api_key.strip()
+    provided_key = "" if payload.clear_api_key else (payload.api_key or "").strip()
+    effective_use_saved_key = (
+        payload.use_saved_key
+        if "use_saved_key" in payload.model_fields_set
+        else default_use_saved_key
+    )
+
+    try:
+        if payload.mode is None:
+            llm_mode = (
+                default_missing_mode
+                if default_missing_mode is not None
+                else current_effective.get("mode", "")
+            )
+        else:
+            llm_mode = llm_reranker.normalize_llm_rerank_mode(
+                payload.mode, allow_blank=True
+            )
+            if not llm_mode and default_missing_mode is not None:
+                llm_mode = default_missing_mode
+    except ValueError as exc:
+        raise HTTPException(
+            400, llm_reranker.sanitize_llm_error(exc, api_key=provided_key)
+        ) from exc
+
+    active_mode = llm_reranker.effective_llm_rerank_mode(llm_mode)
+    adapter = llm_reranker.get_llm_reranker_adapter(active_mode)
     saved_url = (
         current["llm_rerank_api_url"].strip()
         if "llm_rerank_api_url" in current
         else settings.llm_rerank_api_url.strip()
     )
-    api_url = payload.api_url.strip() or saved_url
-    model = payload.model.strip() or current_effective["model"]
-    stored_key = current.get("llm_rerank_api_key", "").strip()
-    env_key = settings.llm_rerank_api_key.strip()
-    provided_key = "" if payload.clear_api_key else (payload.api_key or "").strip()
-    try:
-        payload.validate_values()
-        llm_mode = (
-            current_effective.get("mode", "")
-            if payload.mode is None
-            else llm_reranker.normalize_llm_rerank_mode(
-                payload.mode, allow_blank=True
-            )
-        )
-    except ValueError as exc:
-        raise HTTPException(
-            400, llm_reranker.sanitize_llm_error(exc, api_key=provided_key)
-        ) from exc
+    req_url = payload.api_url.strip()
+    if req_url:
+        api_url = req_url
+    elif llm_mode == "ollama":
+        if (
+            llm_reranker.effective_llm_rerank_mode(current_effective.get("mode", ""))
+            == "ollama"
+            and saved_url
+        ):
+            api_url = saved_url
+        else:
+            api_url = adapter.resolve_default_url("")
+    elif (
+        payload.mode is None
+        or active_mode
+        == llm_reranker.effective_llm_rerank_mode(current_effective.get("mode", ""))
+    ):
+        api_url = saved_url
+    else:
+        api_url = adapter.resolve_default_url("")
+
+    model = payload.model.strip() or (
+        current_effective["model"] if default_missing_mode is None else ""
+    )
     same_saved_target = _saved_llm_target_matches(
         current,
         target_url=api_url,
         provider=payload.provider,
-        mode=payload.mode,
+        mode=llm_mode if payload.mode is not None or default_missing_mode is not None else None,
     )
 
     if payload.clear_api_key:
         api_key = ""
     elif provided_key:
         api_key = provided_key
+    elif effective_use_saved_key is False:
+        api_key = ""
+    elif effective_use_saved_key is True:
+        if not same_saved_target:
+            raise HTTPException(
+                400,
+                "Provide an API key when testing a different LLM API URL, provider, or mode",
+            )
+        _, api_key = resolve_llm_rerank_credentials(
+            api_url,
+            stored_key,
+            mode=llm_mode,
+            has_profile_key_row=("llm_rerank_api_key" in current),
+            mode_valid=stored_mode_valid,
+        )
+        if not api_key:
+            raise HTTPException(
+                400, "No saved API key is available for this LLM endpoint"
+            )
     elif same_saved_target:
-        _, api_key = resolve_llm_rerank_credentials(api_url, stored_key)
+        _, api_key = resolve_llm_rerank_credentials(
+            api_url,
+            stored_key,
+            mode=llm_mode,
+            has_profile_key_row=("llm_rerank_api_key" in current),
+            mode_valid=stored_mode_valid,
+        )
     else:
         api_key = ""
 
+    has_key_for_url = (
+        True
+        if not llm_mode
+        else (adapter.requires_api_key or bool(api_key or provided_key))
+    )
     try:
+        payload.validate_values(
+            mode_override=llm_mode,
+            has_api_key=bool(api_key or provided_key),
+        )
         if not api_url or not model:
             raise ValueError("Testing LLM reranking requires both an API URL and a model")
-        normalized_url = llm_reranker.validate_llm_api_url(api_url, has_api_key=True)
+        normalized_url = llm_reranker.validate_llm_api_url(
+            api_url,
+            mode=llm_mode,
+            has_api_key=has_key_for_url,
+        )
         if not api_key:
-            if not same_saved_target and not payload.clear_api_key and (stored_key or env_key):
+            if (
+                effective_use_saved_key is not False
+                and not same_saved_target
+                and not payload.clear_api_key
+                and (stored_key or env_key)
+            ):
                 raise ValueError(
                     "Provide an API key when testing a different LLM API URL, provider, or mode"
                 )
-            raise ValueError("An API key is required to test the LLM reranker")
+            if not llm_mode or adapter.requires_api_key:
+                raise ValueError("An API key is required to test the LLM reranker")
     except ValueError as exc:
         raise HTTPException(
             400, llm_reranker.sanitize_llm_error(exc, api_key=api_key or provided_key)
@@ -9328,8 +9641,13 @@ def test_llm_rerank_settings(payload: LLMRerankTestIn = LLMRerankTestIn()):
 
     matches_saved = (
         same_saved_target
-        and llm_reranker.canonical_llm_url(normalized_url)
-        == llm_reranker.canonical_llm_url(current_effective["api_url"])
+        and llm_reranker.canonical_llm_url(normalized_url, active_mode)
+        == llm_reranker.canonical_llm_url(
+            current_effective["api_url"],
+            llm_reranker.effective_llm_rerank_mode(
+                current_effective.get("mode", "")
+            ),
+        )
         and model == current_effective["model"]
         and api_key == current_effective["api_key"]
     )
@@ -9339,7 +9657,12 @@ def test_llm_rerank_settings(payload: LLMRerankTestIn = LLMRerankTestIn()):
             api_url=normalized_url,
             api_key=api_key,
             model=model,
+            mode=llm_mode,
         )
+    except ValueError as exc:
+        raise HTTPException(
+            400, llm_reranker.sanitize_llm_error(exc, api_key=api_key)
+        ) from exc
     except Exception as exc:
         err = llm_reranker.sanitize_llm_error(exc, api_key=api_key)
         if matches_saved:
@@ -9358,10 +9681,31 @@ def test_llm_rerank_settings(payload: LLMRerankTestIn = LLMRerankTestIn()):
     if matches_saved:
         _persist_llm_rerank_status(status="succeeded", error="")
         llm_reranker.clear_circuit_breaker(profile_key)
+    compat = llm_reranker.check_llm_rerank_offline_compatibility(
+        mode=active_mode,
+        api_url=normalized_url,
+        api_key=api_key,
+    )
     return {
         **result,
+        "mode": active_mode,
+        "offline_compatible": compat["offline_compatible"],
         "llm_rerank": safe_llm_rerank_settings(),
     }
+
+
+@app.post("/api/settings/llm-rerank/test")
+def test_llm_rerank_settings(payload: LLMRerankTestIn = LLMRerankTestIn()):
+    return _run_test_llm_rerank_settings(payload, default_use_saved_key=None)
+
+
+@app.post("/api/llm/test")
+def test_llm_endpoint_alias(payload: LLMRerankTestIn = LLMRerankTestIn()):
+    return _run_test_llm_rerank_settings(
+        payload,
+        default_use_saved_key=False,
+        default_missing_mode="ollama",
+    )
 
 
 _MODELS_DEV_CACHE: dict[str, object] = {"expires_at": 0.0, "providers": []}
@@ -9421,17 +9765,101 @@ def _normalize_models_dev_catalog(raw: dict) -> list[dict]:
     return providers
 
 
-@app.get("/api/llm/models")
-async def llm_models_catalog():
-    """Return the cached models.dev provider catalog for the Settings picker.
+async def _resolve_llm_models_response(
+    *,
+    mode: str,
+    api_url: str = "",
+    api_key: str = "",
+    use_saved_key: bool = False,
+) -> dict[str, Any]:
+    try:
+        adapter = llm_reranker.get_llm_reranker_adapter(
+            mode or "cloud", allow_blank=False
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            400,
+            "Unsupported LLM reranker mode; expected cloud, ollama, or openai-compatible",
+        ) from exc
+    resolved_mode = adapter.mode
 
-    Refreshes connect directly with ``follow_redirects=False`` and
-    ``trust_env=False`` (matching public source and catalog fetches so ambient
-    ``HTTP_PROXY``/``HTTPS_PROXY``/``ALL_PROXY`` and ``SSL_CERT_*`` variables
-    are ignored). Deployments that require an outbound HTTP proxy receive HTTP
-    502 here and should configure the LLM reranker endpoint URL and model ID
-    directly in Settings.
-    """
+    if adapter.supports_local_model_discovery:
+        current = private_settings()
+        existing = effective_llm_rerank_settings(private=current)
+        _stored_mode_raw, stored_mode_valid = _resolve_profile_stored_mode(current)
+        stored_key = current.get("llm_rerank_api_key", "").strip()
+        target_url = api_url.strip()
+        if not target_url:
+            if (
+                llm_reranker.effective_llm_rerank_mode(existing.get("mode", ""))
+                == resolved_mode
+                and existing["api_url"].strip()
+            ):
+                target_url = existing["api_url"].strip()
+            else:
+                target_url = adapter.resolve_default_url("")
+
+        supplied_key = api_key.strip()
+        if supplied_key:
+            resolved_key = supplied_key
+        elif use_saved_key:
+            same_target = _saved_llm_target_matches(
+                current,
+                target_url=target_url,
+                provider=None,
+                mode=resolved_mode,
+            )
+            if not same_target:
+                raise HTTPException(
+                    400,
+                    "Saved LLM API key can only be reused when the mode and endpoint origin match the saved settings",
+                )
+            _, resolved_key = resolve_llm_rerank_credentials(
+                target_url,
+                stored_key,
+                mode=resolved_mode,
+                has_profile_key_row=("llm_rerank_api_key" in current),
+                mode_valid=stored_mode_valid,
+            )
+            if not resolved_key:
+                raise HTTPException(
+                    400, "No saved API key is available for this LLM endpoint"
+                )
+        else:
+            resolved_key = ""
+
+        compat = llm_reranker.check_llm_rerank_offline_compatibility(
+            mode=resolved_mode,
+            api_url=target_url,
+            api_key=resolved_key,
+        )
+        try:
+            models = await asyncio.to_thread(
+                llm_reranker.discover_local_llm_models,
+                mode=resolved_mode,
+                api_url=target_url,
+                api_key=resolved_key,
+            )
+        except ResponseBoundsError as exc:
+            raise HTTPException(
+                502,
+                f"Unable to fetch models from {resolved_mode} endpoint: {llm_reranker.sanitize_llm_error(exc, api_key=resolved_key)}",
+            ) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                400, llm_reranker.sanitize_llm_error(exc, api_key=resolved_key)
+            ) from exc
+        except Exception as exc:
+            raise HTTPException(
+                502,
+                f"Unable to fetch models from {resolved_mode} endpoint: {llm_reranker.sanitize_llm_error(exc, api_key=resolved_key)}",
+            ) from exc
+        return {
+            "mode": resolved_mode,
+            "api_url": target_url,
+            "offline_compatible": compat["offline_compatible"],
+            "models": models,
+        }
 
     now = time.monotonic()
     cached = _MODELS_DEV_CACHE.get("providers") or []
@@ -9462,6 +9890,39 @@ async def llm_models_catalog():
         raise HTTPException(
             502, f"Unable to fetch models.dev catalog: {safe_error_message(exc)}"
         ) from exc
+
+
+@app.get("/api/llm/models")
+async def llm_models_catalog(
+    mode: str = "cloud",
+    api_url: str = "",
+):
+    """Return discovered local LLM models or the cached models.dev provider catalog.
+
+    Refreshes connect directly with ``follow_redirects=False`` and
+    ``trust_env=False`` (matching public source and catalog fetches so ambient
+    ``HTTP_PROXY``/``HTTPS_PROXY``/``ALL_PROXY`` and ``SSL_CERT_*`` variables
+    are ignored). Deployments that require an outbound HTTP proxy receive HTTP
+    502 here and should configure the LLM reranker endpoint URL and model ID
+    directly in Settings.
+    """
+
+    return await _resolve_llm_models_response(
+        mode=mode,
+        api_url=api_url,
+        use_saved_key=False,
+    )
+
+
+@app.post("/api/llm/models")
+async def discover_llm_models(payload: LLMModelsDiscoverIn):
+    raw_mode = "cloud" if payload.mode is None else (payload.mode.strip() or "cloud")
+    return await _resolve_llm_models_response(
+        mode=raw_mode,
+        api_url=payload.api_url,
+        api_key=(payload.api_key or "").strip(),
+        use_saved_key=payload.use_saved_key,
+    )
 
 
 def _validate_source_update_guardrails(source: dict[str, Any] | sqlite3.Row, payload: SourceUpdateIn):
@@ -10076,20 +10537,22 @@ def effective_llm_rerank_settings(connection=None, private=None) -> dict:
         if "llm_rerank_enabled" in private
         else bool(settings.llm_rerank_enabled)
     )
+    normalized_mode, mode_valid = _resolve_profile_stored_mode(private)
+    active_mode = llm_reranker.effective_llm_rerank_mode(normalized_mode)
+    adapter = llm_reranker.get_llm_reranker_adapter(active_mode)
     api_url, api_key = resolve_llm_rerank_credentials(
         private.get("llm_rerank_api_url"),
         private.get("llm_rerank_api_key"),
+        mode=normalized_mode,
+        has_profile_key_row=("llm_rerank_api_key" in private),
+        mode_valid=mode_valid,
     )
-    try:
-        normalized_mode = llm_reranker.normalize_llm_rerank_mode(
-            private.get("llm_rerank_mode", ""), allow_blank=True
-        )
-    except ValueError:
-        normalized_mode = ""
+    provider = adapter.resolve_provider_id(private.get("llm_rerank_provider", ""))
     return {
-        "enabled": enabled,
-        "provider": private.get("llm_rerank_provider", ""),
+        "enabled": enabled and mode_valid,
+        "provider": provider,
         "mode": normalized_mode,
+        "mode_valid": mode_valid,
         "api_url": api_url,
         "api_key": api_key,
         "model": private.get("llm_rerank_model") or settings.llm_rerank_model,
@@ -10100,6 +10563,12 @@ def safe_llm_rerank_settings(connection=None, private=None) -> dict:
     if private is None:
         private = private_settings(connection)
     effective = effective_llm_rerank_settings(connection, private)
+    active_mode = llm_reranker.effective_llm_rerank_mode(effective.get("mode", ""))
+    compat = llm_reranker.check_llm_rerank_offline_compatibility(
+        mode=active_mode,
+        api_url=effective["api_url"],
+        api_key=effective["api_key"],
+    )
     circuit = llm_reranker.get_circuit_breaker_state(
         llm_reranker.current_llm_profile_key(),
         api_url=effective["api_url"],
@@ -10114,6 +10583,7 @@ def safe_llm_rerank_settings(connection=None, private=None) -> dict:
         "api_url": effective["api_url"],
         "model": effective["model"],
         "api_key_set": bool(effective["api_key"]),
+        "offline_compatible": compat["offline_compatible"],
         "last_status": private.get("llm_rerank_last_status", ""),
         "last_error": private.get("llm_rerank_last_error", ""),
         "last_attempt_at": private.get("llm_rerank_last_attempt_at", ""),
