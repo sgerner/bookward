@@ -7,6 +7,7 @@ const READING_SOURCE_LABELS: Record<string, string> = {
   openreads_csv: "OpenReads CSV export",
   librarything_tsv: "LibraryThing TSV export",
   goodreads_rss: "Goodreads read shelf RSS",
+  bookwyrm_rss: "BookWyrm RSS",
   manual: "Added in Bookward",
   manual_history: "Past read added in Bookward",
   demo: "Demo data",
@@ -14,8 +15,10 @@ const READING_SOURCE_LABELS: Record<string, string> = {
 
 const READING_SOURCE_PROVIDERS: Record<string, string> = {
   goodreads_csv: "Goodreads",
+  goodreads_rss: "Goodreads",
   storygraph_csv: "The StoryGraph",
   bookwyrm_csv: "BookWyrm",
+  bookwyrm_rss: "BookWyrm",
   calibre_csv: "Calibre",
   openlibrary_csv: "Open Library",
   openreads_csv: "OpenReads",

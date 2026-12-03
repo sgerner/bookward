@@ -32,6 +32,7 @@ describe('reader-form-actions enhancers and reload policy', () => {
 			'sync',
 			'csv-import',
 			'goodreads-csv',
+			'bookwyrm-rss',
 			'rebuild-embeddings',
 			'restore-backup'
 		]) {
@@ -42,6 +43,7 @@ describe('reader-form-actions enhancers and reload policy', () => {
 				})
 			).toBe(true);
 		}
+		expect(shouldResetPendingForm('bookwyrm-rss')).toBe(true);
 
 		for (const deltaOnlyKey of [
 			'shortlist-save-7',

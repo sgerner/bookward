@@ -70,6 +70,7 @@ from .isbn import canonical_isbn, isbn_parts, isbn_parts_from_source
 from .read_dates import read_day
 from .security import (
     BLOCKED_HOSTS,
+    parse_public_target,
     redact_url,
     resolve_public_target,
     sanitize_pinned_error_message,
@@ -2139,7 +2140,10 @@ def _merge_csv_read_entry(existing: dict, incoming: dict) -> None:
     existing["read_at"] = merged_read_at
     if incoming.get("additional_authors"):
         existing["additional_authors"] = incoming["additional_authors"]
-    if not existing.get("isbn") and incoming.get("isbn"):
+    if incoming.get("allow_isbn_update") and incoming.get("isbn"):
+        existing["isbn"] = incoming["isbn"]
+        existing["allow_isbn_update"] = True
+    elif not existing.get("isbn") and incoming.get("isbn"):
         existing["isbn"] = incoming["isbn"]
 
 
@@ -4114,6 +4118,106 @@ def validate_goodreads_rss_url(url: str) -> str:
     return str(parsed.copy_set_param("shelf", "read"))
 
 
+_BOOKWYRM_PERSONAL_SUBROUTES = frozenset(
+    {"books", "shelf", "rss", "rss-reviews", "rss-quotes", "rss-comments"}
+)
+
+
+def reject_personal_shelf_source_url(url: str) -> None:
+    """Reject personal Goodreads and BookWyrm shelf/activity URLs on Discovery Sources."""
+    raw = str(url or "").strip()
+    if not raw:
+        return
+    try:
+        parsed = httpx.URL(raw)
+    except (TypeError, httpx.InvalidURL):
+        return
+    host = (parsed.host or "").lower().rstrip(".")
+    path = parsed.path or ""
+    if host == "goodreads.com" or host.endswith(".goodreads.com"):
+        lowered_path = path.casefold()
+        if (
+            lowered_path == "/review/list_rss"
+            or lowered_path.startswith("/review/list_rss/")
+            or lowered_path == "/review/list"
+            or lowered_path.startswith("/review/list/")
+        ):
+            raise ValueError(
+                "Personal Goodreads shelf URLs belong in Settings. "
+                "Use Goodreads RSS or CSV import in Settings instead of Sources."
+            )
+    segments = [seg for seg in path.split("/") if seg]
+    if (
+        len(segments) >= 3
+        and segments[0].casefold() == "user"
+        and segments[1] not in {".", ".."}
+        and segments[2].casefold() in _BOOKWYRM_PERSONAL_SUBROUTES
+    ):
+        raise ValueError(
+            "Personal BookWyrm shelf and review feeds belong in Settings. "
+            "Use BookWyrm RSS or CSV import in Settings instead of Sources."
+        )
+
+
+def _parse_bookwyrm_rss_url(url: str) -> tuple[str, str]:
+    raw = str(url or "").strip()
+    if not raw or len(raw) > 2048:
+        raise ValueError(
+            "Use a BookWyrm read-shelf RSS URL (/user/<name>/books/read/rss) "
+            "or reviews RSS URL (/user/<name>/rss-reviews)"
+        )
+    parse_public_target(raw, allow_http=False)
+    try:
+        parsed = httpx.URL(raw)
+    except (TypeError, httpx.InvalidURL) as exc:
+        raise ValueError(
+            "Use a BookWyrm read-shelf RSS URL (/user/<name>/books/read/rss) "
+            "or reviews RSS URL (/user/<name>/rss-reviews)"
+        ) from exc
+    host = (parsed.host or "").lower().rstrip(".")
+    if (
+        parsed.username
+        or parsed.password
+        or parsed.fragment
+        or host == "goodreads.com"
+        or host.endswith(".goodreads.com")
+    ):
+        raise ValueError(
+            "Use a BookWyrm read-shelf RSS URL (/user/<name>/books/read/rss) "
+            "or reviews RSS URL (/user/<name>/rss-reviews)"
+        )
+    segments = [seg.strip() for seg in (parsed.path or "").split("/") if seg.strip()]
+    if (
+        len(segments) == 5
+        and segments[0].casefold() == "user"
+        and segments[1] not in {"", ".", ".."}
+        and segments[2].casefold() in {"books", "shelf"}
+        and segments[4].casefold() == "rss"
+    ):
+        if segments[3].casefold() != "read":
+            raise ValueError(
+                "Use the BookWyrm read shelf (/user/<name>/books/read/rss) "
+                "or reviews feed (/user/<name>/rss-reviews)"
+            )
+        return str(parsed), "read"
+    if (
+        len(segments) == 3
+        and segments[0].casefold() == "user"
+        and segments[1] not in {"", ".", ".."}
+        and segments[2].casefold() == "rss-reviews"
+    ):
+        return str(parsed), "reviews"
+    raise ValueError(
+        "Use a BookWyrm read-shelf RSS URL (/user/<name>/books/read/rss) "
+        "or reviews RSS URL (/user/<name>/rss-reviews)"
+    )
+
+
+def validate_bookwyrm_rss_url(url: str) -> str:
+    validated, _kind = _parse_bookwyrm_rss_url(url)
+    return validated
+
+
 def goodreads_shelf_rss_url(read_rss_url: str, shelf: str) -> str:
     """Derive a Goodreads ``to-read`` or ``currently-reading`` RSS URL from the read-shelf URL."""
     if shelf not in {"to-read", "currently-reading"}:
@@ -4151,7 +4255,7 @@ def _parse_goodreads_shelf_rows(shelf: str, content: bytes) -> list[GoodreadsShe
         ).strip()[:300]
         if not title:
             continue
-        isbn = str(entry.get("isbn13") or entry.get("isbn") or "").strip('="')[:32] or None
+        isbn = _goodreads_isbn(entry.get("isbn13"), entry.get("isbn"))
         shelf_rows.append(
             (
                 shelf,
@@ -4363,8 +4467,10 @@ def _reconcile_csv_read_rows(
     con,
     parsed_reads: dict[tuple[str, ...], dict],
     raw_read_keys: Iterable[tuple[str, str]],
+    *,
+    shelf_rows: Iterable[dict] = (),
 ) -> tuple[list[ImportedReadRow], list[tuple[str, str]]]:
-    """Reconcile parsed CSV read entries against existing ``reads`` rows and shelf delete keys."""
+    """Reconcile parsed read entries against existing ``reads`` rows and shelf delete keys."""
     if not parsed_reads:
         return [], []
     existing_by_work: dict[tuple[str, ...], dict] = {}
@@ -4392,11 +4498,14 @@ def _reconcile_csv_read_rows(
             target_title = matched["title"]
             target_author = matched["author"]
             existing_isbn = matched.get("isbn")
-            target_isbn = (
-                existing_isbn
-                if any(isbn_parts(existing_isbn))
-                else entry["isbn"]
-            )
+            if entry.get("allow_isbn_update") and entry.get("isbn"):
+                target_isbn = entry["isbn"]
+            else:
+                target_isbn = (
+                    existing_isbn
+                    if any(isbn_parts(existing_isbn))
+                    else entry["isbn"]
+                )
             if (target_title, target_author) not in seen_delete_keys:
                 seen_delete_keys.add((target_title, target_author))
                 shelf_delete_keys.append((target_title, target_author))
@@ -4415,6 +4524,24 @@ def _reconcile_csv_read_rows(
                 entry["source"],
             )
         )
+    for srow in shelf_rows:
+        shelf_title = str(srow.get("title") or "")
+        shelf_author = str(srow.get("author") or "")
+        if not shelf_title or (shelf_title, shelf_author) in seen_delete_keys:
+            continue
+        matched_entry = parsed_reads.get(_csv_read_work_key(shelf_title, shelf_author))
+        if matched_entry is None:
+            continue
+        if (
+            matched_entry.get("source") not in {"goodreads_rss", "bookwyrm_rss"}
+            and (shelf_title, shelf_author)
+            != (matched_entry["title"], matched_entry["author"])
+            and (shelf_title.casefold(), shelf_author.casefold())
+            == (matched_entry["title"].casefold(), matched_entry["author"].casefold())
+        ):
+            continue
+        seen_delete_keys.add((shelf_title, shelf_author))
+        shelf_delete_keys.append((shelf_title, shelf_author))
     return read_values, shelf_delete_keys
 
 
@@ -4422,6 +4549,8 @@ def _read_promotion_shelf_sources(source: str) -> tuple[str, ...]:
     """Return tracker scopes whose shelf rows a completed read may promote."""
     if source in {"goodreads_csv", "goodreads_rss", "legacy"}:
         return ("goodreads_csv", "goodreads_rss", "legacy")
+    if source in {"bookwyrm_csv", "bookwyrm_rss"}:
+        return ("bookwyrm_csv",)
     return (source,) if source else ()
 
 
@@ -4612,6 +4741,7 @@ def _persist_imported_history(
                 con,
                 parsed_reads,
                 raw_read_keys,
+                shelf_rows=previous_shelf_rows,
             )
             _upsert_imported_reads(
                 con,
@@ -4840,9 +4970,34 @@ async def import_goodreads_shelves(
     return _apply_goodreads_shelves(fetched_shelves, shelves=shelves)
 
 
+def _explicit_goodreads_isbn13(raw_value: object) -> str | None:
+    cleaned = str(raw_value or "").strip().strip('="').strip()
+    if not cleaned or not _STORYGRAPH_ISBN_CANDIDATE_RE.fullmatch(cleaned):
+        return None
+    digits = re.sub(r"[^0-9Xx]", "", cleaned)
+    if len(digits) != 13:
+        return None
+    return canonical_isbn(cleaned) or None
+
+
+def _parse_rss_star_rating(raw_rating: object) -> float | None:
+    try:
+        rating = (
+            float(raw_rating)
+            if raw_rating is not None and str(raw_rating).strip() != ""
+            else None
+        )
+    except (TypeError, ValueError):
+        return None
+    if rating is not None and (not math.isfinite(rating) or not 0 < rating <= 5):
+        return None
+    return rating
+
+
 def _apply_goodreads_read_rss(content: bytes, *, connection=None) -> int:
     feed = feedparser.parse(content)
-    read_rows: list[ImportedReadRow] = []
+    parsed_reads: dict[tuple[str, ...], dict] = {}
+    raw_read_keys: list[tuple[str, str]] = []
     for entry in feed.entries[:500]:
         title = str(entry.get("title", "")).strip()[:500]
         author = str(
@@ -4850,24 +5005,34 @@ def _apply_goodreads_read_rss(content: bytes, *, connection=None) -> int:
         ).strip()[:300]
         if not title:
             continue
-        raw_rating = entry.get("user_rating")
-        try:
-            rating = (
-                float(raw_rating)
-                if raw_rating is not None and str(raw_rating).strip() != ""
-                else None
-            )
-        except (TypeError, ValueError):
-            rating = None
-        if rating is not None and (not math.isfinite(rating) or not 0 < rating <= 5):
-            rating = None
+        rating = _parse_rss_star_rating(entry.get("user_rating"))
         read_at = _read_date_value(entry.get("user_read_at"))
-        isbn = str(entry.get("isbn13") or entry.get("isbn") or "").strip('="')[:32] or None
-        read_rows.append((title, author, "", rating, read_at, isbn, "goodreads_rss"))
-    count = len(read_rows)
+        explicit_isbn13 = _explicit_goodreads_isbn13(entry.get("isbn13"))
+        isbn = explicit_isbn13 or _goodreads_isbn(
+            entry.get("isbn13"), entry.get("isbn")
+        )
+        raw_read_keys.append((title, author))
+        work_key = _csv_read_work_key(title, author)
+        row_entry = {
+            "title": title,
+            "author": author,
+            "additional_authors": "",
+            "rating": rating,
+            "read_at": read_at,
+            "isbn": isbn,
+            "source": "goodreads_rss",
+            "allow_isbn_update": bool(explicit_isbn13),
+        }
+        if work_key in parsed_reads:
+            _merge_csv_read_entry(parsed_reads[work_key], row_entry)
+        else:
+            parsed_reads[work_key] = row_entry
+    count = len(parsed_reads)
     _persist_imported_history(
-        [("read", read_rows)] if read_rows else (),
         read_count=count,
+        shelf_source="goodreads_rss",
+        parsed_reads=parsed_reads,
+        raw_read_keys=raw_read_keys,
         connection=connection,
     )
     return count
@@ -4877,6 +5042,342 @@ async def import_goodreads_rss(url: str, client: httpx.AsyncClient | None = None
     url = validate_goodreads_rss_url(url)
     content, _ = await fetch_bytes(url, allow_goodreads_http=True, client=client)
     return _apply_goodreads_read_rss(content)
+
+
+_BOOKWYRM_EDITION_HEADER_RE = re.compile(
+    r"^[‘'\"“](?P<title>.+)[’'\"”]\s+by\s*(?P<author>.*)$"
+)
+_BOOKWYRM_LABELED_ISBN_RE = re.compile(
+    r"\bISBN(?:\s*[-:]?\s*(13|10))?\s*:\s*([^\r\n<,;]+)",
+    re.IGNORECASE,
+)
+_BOOKWYRM_RATED_REVIEW_TITLE_RE = re.compile(
+    r"^Review\s+of\s+[“\"‘'](?P<title>.+)[”\"’']\s*\(\s*(?P<rating>\d+(?:\.\d+)?)\s*stars?\s*\)(?:\s*:\s*.*)?$",
+    re.IGNORECASE,
+)
+_BOOKWYRM_UNRATED_REVIEW_TITLE_RE = re.compile(
+    r"^Review\s+of\s+[“\"‘'](?P<title>.+?)[”\"’'](?:\s*:\s*.+)?$",
+    re.IGNORECASE,
+)
+_BOOKWYRM_REVIEWED_BY_TITLE_RE = re.compile(
+    r"^.+?\s+reviewed\s+[“\"‘']?(?P<title>.+?)[”\"’']?\s+by\s+(?P<author>.+?)(?:\s*\(\s*(?P<rating>\d+(?:\.\d+)?)\s*stars?\s*\))?\s*$",
+    re.IGNORECASE,
+)
+_BOOKWYRM_RATED_COLON_RE = re.compile(
+    r"^(?:.+?\s+)?rated\s+[“\"‘']?(?P<title>.+?)[”\"’']?\s*:\s*(?P<rating>\d+(?:\.\d+)?)\s*stars?(?:\b.*)?$",
+    re.IGNORECASE,
+)
+_BOOKWYRM_RATED_QUOTED_RE = re.compile(
+    r"^(?:.+?\s+)?rated\s+[“\"‘'](?P<title>.+?)[”\"’']\s+(?P<rating>\d+(?:\.\d+)?)\s*stars?(?:\b.*)?$",
+    re.IGNORECASE,
+)
+
+
+def _extract_bookwyrm_isbn(entry, summary_text: str) -> str | None:
+    direct = _extract_canonical_isbn(
+        entry.get("isbn13"),
+        entry.get("isbn_13"),
+        entry.get("isbn"),
+        entry.get("isbn10"),
+        entry.get("isbn_10"),
+    )
+    if direct:
+        return direct
+    if not summary_text:
+        return None
+    prefer_13: list[str] = []
+    other_candidates: list[str] = []
+    for match in _BOOKWYRM_LABELED_ISBN_RE.finditer(summary_text):
+        kind = (match.group(1) or "").strip()
+        raw_val = (match.group(2) or "").strip()
+        if not raw_val:
+            continue
+        if kind == "13":
+            prefer_13.append(raw_val)
+        else:
+            other_candidates.append(raw_val)
+    return _extract_canonical_isbn(*prefer_13, *other_candidates)
+
+
+def _parse_bookwyrm_rss_entry(
+    entry,
+    *,
+    feed_kind: str,
+) -> dict | None:
+    raw_title = " ".join(html.unescape(str(entry.get("title") or "")).split()).strip()
+    raw_summary = str(entry.get("summary") or entry.get("description") or "")
+    soup = BeautifulSoup(raw_summary, "html.parser") if "<" in raw_summary else None
+    summary_text = (
+        soup.get_text("\n") if soup is not None else html.unescape(raw_summary)
+    )
+    summary_lines = [
+        " ".join(line.split()).strip()
+        for line in summary_text.splitlines()
+        if line.strip()
+    ]
+
+    explicit_title = str(entry.get("book_title") or "").strip()
+    explicit_author = str(
+        entry.get("author_name") or entry.get("book_author_name") or ""
+    ).strip()
+
+    book_title = explicit_title
+    raw_author = explicit_author
+    rating = _parse_rss_star_rating(
+        entry.get("user_rating") if entry.get("user_rating") is not None else entry.get("rating")
+    )
+
+    if not book_title and raw_title:
+        rated_review = _BOOKWYRM_RATED_REVIEW_TITLE_RE.match(raw_title)
+        if rated_review:
+            book_title = rated_review.group("title").strip()
+            if rating is None:
+                rating = _parse_rss_star_rating(rated_review.group("rating"))
+        else:
+            unrated_review = _BOOKWYRM_UNRATED_REVIEW_TITLE_RE.match(raw_title)
+            if unrated_review:
+                book_title = unrated_review.group("title").strip()
+            else:
+                rated_colon = _BOOKWYRM_RATED_COLON_RE.match(raw_title)
+                if rated_colon:
+                    book_title = rated_colon.group("title").strip()
+                    if rating is None:
+                        rating = _parse_rss_star_rating(rated_colon.group("rating"))
+                else:
+                    rated_quoted = _BOOKWYRM_RATED_QUOTED_RE.match(raw_title)
+                    if rated_quoted:
+                        book_title = rated_quoted.group("title").strip()
+                        if rating is None:
+                            rating = _parse_rss_star_rating(rated_quoted.group("rating"))
+                    else:
+                        reviewed_by = _BOOKWYRM_REVIEWED_BY_TITLE_RE.match(raw_title)
+                        if reviewed_by:
+                            book_title = reviewed_by.group("title").strip()
+                            if not raw_author:
+                                raw_author = reviewed_by.group("author").strip()
+                            if rating is None and reviewed_by.group("rating"):
+                                rating = _parse_rss_star_rating(reviewed_by.group("rating"))
+
+    edition_header = (
+        _BOOKWYRM_EDITION_HEADER_RE.match(summary_lines[0])
+        if summary_lines
+        else None
+    )
+    if edition_header is not None:
+        header_title = edition_header.group("title").strip()
+        header_author = edition_header.group("author").strip()
+        if not book_title:
+            if (
+                not raw_title
+                or raw_title == header_title
+                or (header_author and raw_title == f"{header_author}: {header_title}")
+            ):
+                book_title = header_title
+                if not raw_author:
+                    raw_author = header_author
+        elif not raw_author and header_author and (
+            book_catalog_title_identity_key(header_title)
+            == book_catalog_title_identity_key(book_title)
+        ):
+            raw_author = header_author
+
+    if not book_title and summary_lines:
+        for line in summary_lines[:2]:
+            for pattern in (_BOOKWYRM_RATED_COLON_RE, _BOOKWYRM_RATED_QUOTED_RE):
+                matched_line = pattern.match(line)
+                if matched_line:
+                    book_title = matched_line.group("title").strip()
+                    if rating is None:
+                        rating = _parse_rss_star_rating(matched_line.group("rating"))
+                    break
+            if book_title:
+                break
+
+    if not book_title and raw_title and feed_kind != "reviews":
+        if raw_author:
+            prefix = f"{raw_author}: "
+            book_title = (
+                raw_title[len(prefix) :].strip()
+                if raw_title.startswith(prefix)
+                else raw_title
+            )
+        elif ": " in raw_title:
+            raw_author, book_title = (part.strip() for part in raw_title.split(": ", 1))
+        else:
+            book_title = raw_title
+    elif not book_title and raw_title:
+        book_title = raw_title
+
+    if not raw_author and soup is not None:
+        author_link = soup.find("a", href=re.compile(r"(?:^|/)author/\d+(?:[/?#]|$)"))
+        if author_link is not None:
+            raw_author = " ".join(author_link.get_text(" ").split()).strip()
+
+    if rating is None and soup is not None:
+        rating_meta = soup.find("meta", attrs={"itemprop": "ratingValue"})
+        if rating_meta is not None:
+            rating = _parse_rss_star_rating(rating_meta.get("content"))
+
+    if rating is None and summary_lines:
+        for line in summary_lines[:2]:
+            for pattern in (_BOOKWYRM_RATED_COLON_RE, _BOOKWYRM_RATED_QUOTED_RE):
+                matched_rating = pattern.match(line)
+                if matched_rating:
+                    rating = _parse_rss_star_rating(matched_rating.group("rating"))
+                    break
+            if rating is not None:
+                break
+
+    book_title = book_title.strip()[:500]
+    if not book_title:
+        return None
+
+    if raw_author:
+        author, additional_authors = _split_author_contributors(raw_author)
+        author = (author or "Unknown author").strip()[:300]
+        additional_authors = (additional_authors or "").strip()[:500]
+    else:
+        author = ""
+        additional_authors = ""
+
+    read_at = (
+        _read_date_value(entry.get("user_read_at"))
+        or _read_date_value(entry.get("read_at"))
+        or _read_date_value(entry.get("finished_at"))
+        or _read_date_value(entry.get("published"))
+        or _read_date_value(entry.get("updated"))
+    )
+    isbn = _extract_bookwyrm_isbn(entry, summary_text)
+    return {
+        "title": book_title,
+        "author": author,
+        "additional_authors": additional_authors,
+        "rating": rating,
+        "read_at": read_at,
+        "isbn": isbn,
+        "source": "bookwyrm_rss",
+    }
+
+
+def _resolve_bookwyrm_missing_authors(
+    con,
+    entries: list[dict],
+) -> None:
+    if not any(not item.get("author") for item in entries):
+        return
+    authors_by_title_key: dict[str, list[tuple[str, str]]] = {}
+
+    def record_candidate(title: str, author: str, additional_authors: str = "") -> None:
+        title_key = book_catalog_title_identity_key(title)
+        author_key = book_author_identity_key(author)
+        if not title_key or not author_key:
+            return
+        bucket = authors_by_title_key.setdefault(title_key, [])
+        if all(book_author_identity_key(existing[0]) != author_key for existing in bucket):
+            bucket.append((author, additional_authors))
+
+    for item in entries:
+        if item.get("author"):
+            record_candidate(
+                item["title"],
+                item["author"],
+                item.get("additional_authors", ""),
+            )
+    for r in con.execute(
+        "SELECT title, author, additional_authors FROM reads ORDER BY id"
+    ).fetchall():
+        record_candidate(str(r[0] or ""), str(r[1] or ""), str(r[2] or ""))
+    for s in con.execute(
+        "SELECT title, author, additional_authors FROM goodreads_shelf_items "
+        "WHERE source='bookwyrm_csv'"
+    ).fetchall():
+        record_candidate(str(s[0] or ""), str(s[1] or ""), str(s[2] or ""))
+
+    for item in entries:
+        if item.get("author"):
+            continue
+        title_key = book_catalog_title_identity_key(item["title"])
+        matches = authors_by_title_key.get(title_key, [])
+        if len(matches) == 1:
+            item["author"] = matches[0][0]
+            if not item.get("additional_authors") and matches[0][1]:
+                item["additional_authors"] = matches[0][1]
+        else:
+            item["author"] = "Unknown author"
+
+
+def _apply_bookwyrm_rss(
+    content: bytes,
+    *,
+    feed_kind: str = "auto",
+    connection=None,
+) -> int:
+    stripped = content.lstrip()[:256].lower()
+    feed = feedparser.parse(content, sanitize_html=False)
+    if (
+        not feed.entries
+        and (
+            stripped.startswith(b"<!doctype html")
+            or stripped.startswith(b"<html")
+            or (
+                feed.bozo
+                and b"<rss" not in stripped
+                and b"<feed" not in stripped
+                and b"<?xml" not in stripped
+            )
+        )
+    ):
+        raise ValueError("URL did not return a valid BookWyrm RSS feed")
+
+    raw_entries: list[dict] = []
+    for entry in feed.entries[:500]:
+        parsed_entry = _parse_bookwyrm_rss_entry(entry, feed_kind=feed_kind)
+        if parsed_entry is not None:
+            raw_entries.append(parsed_entry)
+
+    context = nullcontext(connection) if connection is not None else transaction()
+    with context as con:
+        _resolve_bookwyrm_missing_authors(con, raw_entries)
+        parsed_reads: dict[tuple[str, ...], dict] = {}
+        raw_read_keys: list[tuple[str, str]] = []
+        for row_entry in raw_entries:
+            author = row_entry["author"] or "Unknown author"
+            row_entry["author"] = author
+            raw_read_keys.append((row_entry["title"], author))
+            work_key = _csv_read_work_key(row_entry["title"], author)
+            if work_key in parsed_reads:
+                _merge_csv_read_entry(parsed_reads[work_key], row_entry)
+            else:
+                parsed_reads[work_key] = row_entry
+        count = len(parsed_reads)
+        _persist_imported_history(
+            read_count=count,
+            shelf_source="bookwyrm_rss",
+            parsed_reads=parsed_reads,
+            raw_read_keys=raw_read_keys,
+            connection=con,
+        )
+    return count
+
+
+async def import_bookwyrm_rss(url: str, client: httpx.AsyncClient | None = None) -> int:
+    validated_url, feed_kind = _parse_bookwyrm_rss_url(url)
+    fetch_params = inspect.signature(fetch_bytes).parameters
+    accepts_kwargs = any(
+        param.kind == inspect.Parameter.VAR_KEYWORD
+        for param in fetch_params.values()
+    )
+    kwargs: dict[str, object] = {"allow_goodreads_http": False, "client": client}
+    if "return_url" in fetch_params or accepts_kwargs:
+        kwargs["return_url"] = True
+    fetched = await fetch_bytes(validated_url, **kwargs)
+    if isinstance(fetched, tuple) and len(fetched) == 3:
+        content, _content_type, final_url = fetched
+        if str(final_url) != validated_url:
+            _, feed_kind = _parse_bookwyrm_rss_url(str(final_url))
+    else:
+        content, _content_type = fetched
+    return _apply_bookwyrm_rss(content, feed_kind=feed_kind)
 
 
 def _schema_type_matches(value, *wanted):
@@ -7290,6 +7791,7 @@ def _load_stored_preview_candidates(possible_keys: list[str]) -> dict[str, dict]
 
 
 async def preview_source(url, filters=None):
+    reject_personal_shelf_source_url(str(url))
     params = inspect.signature(_fetch_and_parse_source).parameters
     if "include_resolved_url" in params:
         content_type, items, resolved_url = await _fetch_and_parse_source(
@@ -7298,6 +7800,7 @@ async def preview_source(url, filters=None):
     else:
         content_type, items = await _fetch_and_parse_source(url)
         resolved_url = url
+    reject_personal_shelf_source_url(str(resolved_url))
 
     configured_filters = normalize_source_filters(filters)
     has_genre_filters = bool(

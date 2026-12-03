@@ -2307,6 +2307,7 @@
           actionKey.startsWith("read-") ||
           actionKey.startsWith("shortlist-read-") ||
           (reloadedWorkspace && actionKey === "goodreads-rss") ||
+          actionKey === "bookwyrm-rss" ||
           actionKey === "csv-import" ||
           actionKey === "goodreads-csv" ||
           actionKey === "restore-backup"

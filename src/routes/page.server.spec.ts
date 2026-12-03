@@ -5501,6 +5501,82 @@ describe("page actions", () => {
 
   });
 
+  it("imports BookWyrm RSS feeds on demand, waits for rescoring, and propagates Sources personal shelf 400 notices", async () => {
+    const fetchMock = vi
+      .fn()
+      // 1) BookWyrm RSS import + completed score job
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            imported: 3,
+            source: "bookwyrm_rss",
+            job_id: "job-bw-score-1",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ id: "job-bw-score-1", status: "complete" }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      // 2) Adding personal BookWyrm shelf URL on Sources -> HTTP 400 with Settings notice
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            detail:
+              "Personal BookWyrm shelf and review feeds belong in Settings. Use BookWyrm RSS or CSV import in Settings instead of Sources.",
+          }),
+          { status: 400, headers: { "content-type": "application/json" } },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const invalidBody = new FormData();
+    invalidBody.set("url", "not-a-url");
+    const invalidRes = await actions.importBookwyrmRss!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: invalidBody,
+      }),
+    } as never);
+    expect(invalidRes).toMatchObject({
+      status: 400,
+      data: { message: "Enter a valid BookWyrm RSS URL." },
+    });
+
+    const validBody = new FormData();
+    validBody.set("url", "https://bookwyrm.social/user/alice/books/read/rss");
+    await expect(
+      actions.importBookwyrmRss!({
+        request: new Request("http://afterword.test", {
+          method: "POST",
+          body: validBody,
+        }),
+      } as never),
+    ).resolves.toEqual({
+      message: "Imported 3 books from BookWyrm and refreshed recommendations.",
+      reloadWorkspace: true,
+    });
+
+    const sourceBody = new FormData();
+    sourceBody.set("label", "Alice Read Shelf");
+    sourceBody.set("url", "https://bookwyrm.social/user/alice/books/read/rss");
+    const sourceRejected = await actions.source!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: sourceBody,
+      }),
+    } as never);
+    expect(sourceRejected).toMatchObject({
+      status: 400,
+      data: {
+        message: expect.stringContaining("Settings"),
+      },
+    });
+  });
+
   it("forwards view and filter to /api/overview, preserves Settings side-request degradation and fatal 503s, and supports Discover digest_period", async () => {
     const baseOverview = (overrides: Record<string, unknown> = {}) => ({
       counts: {

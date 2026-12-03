@@ -49,6 +49,7 @@ const FULL_RELOAD_PENDING_KEYS = new Set([
 	'sync',
 	'csv-import',
 	'goodreads-csv',
+	'bookwyrm-rss',
 	'rebuild-embeddings',
 	'restore-backup'
 ]);
@@ -58,6 +59,7 @@ const RESET_ON_SUCCESS_PENDING_KEYS = new Set([
 	'create-api-token',
 	'csv-import',
 	'goodreads-csv',
+	'bookwyrm-rss',
 	'restore-backup'
 ]);
 

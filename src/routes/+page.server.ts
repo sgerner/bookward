@@ -1884,6 +1884,53 @@ export const actions: Actions = {
       return fail(engineStatus(error), { message: message(error) });
     }
   },
+  importBookwyrmRss: async ({ request }) => {
+    const formData = await request.formData();
+    const rawUrl = formData.get("url");
+    if (typeof rawUrl !== "string")
+      return fail(400, { message: "Enter a valid BookWyrm RSS URL." });
+    const url = urlSchema.safeParse(rawUrl.trim());
+    if (!url.success)
+      return fail(400, { message: "Enter a valid BookWyrm RSS URL." });
+    try {
+      const result = await engine<{
+        imported: number;
+        source?: string;
+        job_id?: string | null;
+      }>("/api/import/bookwyrm/rss", {
+        method: "POST",
+        body: JSON.stringify({ url: url.data }),
+      });
+      const noun = result.imported === 1 ? "book" : "books";
+      const importSummary = `Imported ${result.imported} ${noun} from BookWyrm`;
+      if (result.job_id) {
+        const job = await waitForJob(result.job_id, 20);
+        if (job.status === "complete") {
+          return {
+            message: `${importSummary} and refreshed recommendations.`,
+            reloadWorkspace: true,
+          };
+        }
+        if (job.status === "failed") {
+          return fail(502, {
+            message:
+              job.error ||
+              `${importSummary}, but recommendation refresh failed.`,
+          });
+        }
+        return {
+          message: `${importSummary}. Recommendation refresh is still running (${result.job_id.slice(0, 8)}).`,
+          reloadWorkspace: true,
+        };
+      }
+      return {
+        message: `${importSummary}.`,
+        reloadWorkspace: true,
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
   importCsv: async ({ request }) => {
     return handleCsvImport(request);
   },

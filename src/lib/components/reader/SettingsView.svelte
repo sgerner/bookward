@@ -1138,12 +1138,65 @@
     {/if}
   </form>
   <form
-    id="csv-import-settings"
+    id="bookwyrm-rss-settings"
     tabindex="-1"
     in:fly={{
       y: 12,
       duration: motionDuration(300),
       delay: motionDelay(1),
+    }}
+    class="card scroll-mt-4 preset-tonal-surface p-5 sm:p-6"
+    method="POST"
+    action="?/importBookwyrmRss"
+    use:enhance={setPending("bookwyrm-rss")}
+  >
+    <ProfileField profileId={data.user?.profile_id} />
+    <div class="mb-5 flex flex-wrap items-center justify-between gap-3">
+      <div class="flex min-w-0 flex-wrap items-center gap-3">
+        <span
+          class="grid size-10 shrink-0 place-items-center preset-tonal-secondary"
+          ><BookOpen size={19} /></span
+        >
+        <h2
+          class="text-reflow text-lg font-semibold text-surface-950-50"
+        >
+          BookWyrm RSS
+        </h2>
+      </div>
+      <span class="badge shrink-0 preset-tonal-surface"
+        >On-demand</span
+      >
+    </div>
+    <p class="mt-1 text-sm leading-6 text-surface-700-300">
+      Import completed books and ratings on demand from a public BookWyrm read-shelf (<code class="break-all text-xs">/user/…/books/read/rss</code>) or reviews (<code class="break-all text-xs">/user/…/rss-reviews</code>) feed.
+    </p>
+    <label
+      class="mt-5 block min-w-0 text-sm font-medium text-surface-800-200"
+      >Public BookWyrm RSS URL<input
+        class="input mt-2"
+        name="url"
+        type="url"
+        placeholder="https://bookwyrm.social/user/…/books/read/rss"
+        required
+      /></label
+    ><button
+      class="btn btn-reflow mt-5 min-h-11 w-full preset-filled-secondary-500"
+      type="submit"
+      aria-disabled={isPending("bookwyrm-rss")}
+      aria-busy={isPending("bookwyrm-rss")}
+      >{#if isPending("bookwyrm-rss")}<RefreshCw
+          size={16}
+          class="animate-spin"
+        />{:else}<RefreshCw size={16} />{/if} Import BookWyrm RSS</button
+    >
+  </form>
+  <form
+    id="csv-import-settings"
+    tabindex="-1"
+    in:fly={{
+      y: 12,
+      duration: motionDuration(300),
+      delay: motionDelay(2),
     }}
     class="card scroll-mt-4 preset-tonal-surface p-5 sm:p-6"
     method="POST"
