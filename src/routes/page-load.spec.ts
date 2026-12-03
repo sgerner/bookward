@@ -387,6 +387,7 @@ describe("universal +page.ts view preloading and SSR form rendering", () => {
       "src/lib/api-token-clipboard.ts",
       "src/lib/digest-ui.ts",
       "src/lib/llm-rerank.ts",
+      "src/lib/llm-rerank-ui.ts",
       "src/lib/source-health.ts",
       "src/lib/models-catalog.ts",
     ];

@@ -18,11 +18,6 @@ import {
 } from "#lib/server/engine.js";
 import { formatReadingSourceProvider } from "#lib/reading-sources.js";
 import {
-  INVALID_LLM_RERANK_MODE_MESSAGE,
-  type LlmRerankMode,
-  parseLlmRerankMode,
-} from "#lib/llm-rerank.js";
-import {
   RESTORE_FENCE_DETAIL,
   isRestoreFenceMessage,
 } from "#lib/restore-fence.js";
@@ -47,6 +42,10 @@ import {
 import { toPageBook } from "#lib/server/recommendations.js";
 import { z } from "zod";
 import { fallbackBackupStatus, type BackupStatus } from "#lib/backup-status.js";
+import {
+  INVALID_LLM_RERANK_MODE_MESSAGE,
+  parseLlmRerankMode,
+} from "#lib/llm-rerank.js";
 
 type SourceFilters = {
   include_genres: string[];
@@ -137,11 +136,16 @@ type Overview = {
     digest: DigestSettings;
     llm_rerank?: {
       enabled: boolean;
-      mode?: LlmRerankMode;
+      mode?: string;
       provider: string;
       api_url: string;
       model: string;
       api_key_set: boolean;
+      last_status?: string;
+      last_error?: string;
+      last_attempt_at?: string;
+      last_success_at?: string;
+      cooldown_until?: string;
     };
     api_tokens: Array<{
       id: number;
@@ -190,6 +194,34 @@ type DigestSettings = {
     email: DigestDelivery | null;
   };
 };
+
+const toProfileLlmRerank = (
+  raw: Overview["settings"]["llm_rerank"] | undefined,
+  fallback?: {
+    enabled?: boolean;
+    mode?: string;
+    provider?: string;
+    api_url?: string;
+    model?: string;
+    api_key_set?: boolean;
+    last_status?: string;
+  },
+) => ({
+  enabled: raw?.enabled ?? fallback?.enabled ?? false,
+  mode: raw?.mode ?? fallback?.mode ?? "",
+  provider: raw?.provider ?? fallback?.provider ?? "",
+  api_url:
+    raw?.api_url ??
+    fallback?.api_url ??
+    "https://api.openai.com/v1/chat/completions",
+  model: raw?.model ?? fallback?.model ?? "gpt-4o-mini",
+  api_key_set: raw?.api_key_set ?? fallback?.api_key_set ?? false,
+  last_status: raw?.last_status ?? fallback?.last_status ?? "",
+  last_error: raw?.last_error ?? "",
+  last_attempt_at: raw?.last_attempt_at ?? "",
+  last_success_at: raw?.last_success_at ?? "",
+  cooldown_until: raw?.cooldown_until ?? "",
+});
 
 export const load: PageServerLoad = async ({ url, locals }) => {
   if (locals?.engineUnavailable) {
@@ -319,14 +351,7 @@ export const load: PageServerLoad = async ({ url, locals }) => {
           google_books_api_key_set: false,
           source_sync_interval_hours: 24,
           digest: defaultDigest,
-          llm_rerank: {
-            enabled: false,
-            mode: "cloud" as LlmRerankMode,
-            provider: "",
-            api_url: "",
-            model: "",
-            api_key_set: false,
-          },
+          llm_rerank: toProfileLlmRerank(undefined),
           api_tokens: [],
         },
       };
@@ -412,16 +437,7 @@ export const load: PageServerLoad = async ({ url, locals }) => {
       librar_url: overview.settings.librarr_url,
       librar_connected: overview.settings.librarr_api_key_set ? 1 : 0,
       ...overview.settings,
-      ...(overview.settings.llm_rerank
-        ? {
-            llm_rerank: {
-              ...overview.settings.llm_rerank,
-              mode:
-                parseLlmRerankMode(overview.settings.llm_rerank.mode, "cloud") ??
-                "cloud",
-            },
-          }
-        : {}),
+      llm_rerank: toProfileLlmRerank(overview.settings.llm_rerank),
       source_sync_interval_hours: overview.settings.source_sync_interval_hours ?? 24,
       digest: overview.settings.digest,
       // Keep the UI compatible while an already-running engine is being
@@ -2176,8 +2192,10 @@ export const actions: Actions = {
   configureLlmRerank: async ({ request }) => {
     const data = await request.formData();
     const enabled = data.get("enabled") === "on";
-    const mode = parseLlmRerankMode(data.get("mode"), "cloud");
-    if (!mode) {
+    const rawMode = data.get("mode");
+    const trimmedMode = rawMode !== null ? String(rawMode).trim() : "";
+    const parsedMode = trimmedMode ? parseLlmRerankMode(trimmedMode) : null;
+    if (trimmedMode && !parsedMode) {
       return fail(400, {
         message: INVALID_LLM_RERANK_MODE_MESSAGE,
       });
@@ -2185,7 +2203,7 @@ export const actions: Actions = {
     const provider = String(data.get("provider") || "").trim();
     const rawApiUrl = String(data.get("apiUrl") || "").trim();
     const apiUrl =
-      mode === "ollama" && !rawApiUrl ? "http://ollama:11434" : rawApiUrl;
+      parsedMode === "ollama" && !rawApiUrl ? "http://ollama:11434" : rawApiUrl;
     const model = String(data.get("model") || "").trim();
     const apiKey = String(data.get("apiKey") || "").trim();
     const clearApiKey = data.get("clearApiKey") === "on";
@@ -2195,13 +2213,80 @@ export const actions: Actions = {
       });
     }
     try {
-      const saved = await engine<{
+      const response = await engine<{
+        saved?: boolean;
+        checked?: boolean;
         llm_rerank?: Overview["settings"]["llm_rerank"];
       }>("/api/settings/llm-rerank", {
         method: "PUT",
         body: JSON.stringify({
           enabled,
-          mode,
+          ...(rawMode !== null ? { mode: parsedMode ?? "" } : {}),
+          provider,
+          api_url: apiUrl,
+          model,
+          api_key: apiKey || null,
+          clear_api_key: clearApiKey,
+        }),
+      });
+      const fallbackProvider =
+        provider ||
+        (parsedMode === "ollama" || parsedMode === "openai-compatible"
+          ? parsedMode
+          : "");
+      return {
+        message: response?.checked
+          ? "LLM reranker settings saved and verified."
+          : "LLM reranker settings saved.",
+        delta: {
+          profile: {
+            llm_rerank: toProfileLlmRerank(response?.llm_rerank, {
+              enabled,
+              mode: parsedMode ?? "",
+              provider: fallbackProvider,
+              api_url: apiUrl,
+              model,
+              api_key_set: clearApiKey ? false : Boolean(apiKey),
+              last_status: response?.checked ? "succeeded" : "",
+            }),
+          },
+        },
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
+  testLlmRerank: async ({ request }) => {
+    const data = await request.formData();
+    const rawMode = data.get("mode");
+    const trimmedMode = rawMode !== null ? String(rawMode).trim() : "";
+    const parsedMode = trimmedMode ? parseLlmRerankMode(trimmedMode) : null;
+    if (trimmedMode && !parsedMode) {
+      return fail(400, {
+        message: INVALID_LLM_RERANK_MODE_MESSAGE,
+      });
+    }
+    const provider = String(data.get("provider") || "").trim();
+    const rawApiUrl = String(data.get("apiUrl") || "").trim();
+    const apiUrl =
+      parsedMode === "ollama" && !rawApiUrl ? "http://ollama:11434" : rawApiUrl;
+    const model = String(data.get("model") || "").trim();
+    const apiKey = String(data.get("apiKey") || "").trim();
+    const clearApiKey = data.get("clearApiKey") === "on";
+    if (!apiUrl || !model) {
+      return fail(400, {
+        message: "Select or enter both an LLM API URL and model.",
+      });
+    }
+    try {
+      const result = await engine<{
+        ok: boolean;
+        model?: string;
+        llm_rerank?: Overview["settings"]["llm_rerank"];
+      }>("/api/settings/llm-rerank/test", {
+        method: "POST",
+        body: JSON.stringify({
+          ...(rawMode !== null ? { mode: parsedMode ?? "" } : {}),
           provider,
           api_url: apiUrl,
           model,
@@ -2210,27 +2295,16 @@ export const actions: Actions = {
         }),
       });
       return {
-        message: enabled
-          ? "LLM reranker verified and saved."
-          : "LLM reranker settings saved.",
-        delta: {
-          profile: {
-            llm_rerank: saved?.llm_rerank ?? {
-              enabled,
-              mode,
-              provider:
-                provider ||
-                (mode === "ollama"
-                  ? "ollama"
-                  : mode === "openai-compatible"
-                    ? "openai-compatible"
-                    : ""),
-              api_url: apiUrl,
-              model,
-              api_key_set: clearApiKey ? false : Boolean(apiKey),
-            },
-          },
-        },
+        message: `LLM connection verified (${result.model || model}).`,
+        ...(result.llm_rerank
+          ? {
+              delta: {
+                profile: {
+                  llm_rerank: toProfileLlmRerank(result.llm_rerank),
+                },
+              },
+            }
+          : {}),
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });

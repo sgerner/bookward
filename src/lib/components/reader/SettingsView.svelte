@@ -56,13 +56,19 @@
     shouldShowDigestTestButton,
     visibleDigestDeliveries,
   } from "#lib/digest-ui.js";
-  import { formatLlmCatalogStatus } from "#lib/live-status.js";
+  import {
+    applyLlmRerankFormOverrides,
+    llmCardStatus,
+    resetLlmRerankOverrides,
+    selectLlmCatalogProvider,
+  } from "#lib/llm-rerank-ui.js";
   import {
     checkLlmRerankOfflineCompatibility,
     normalizedLlmEndpointKey,
     parseLlmRerankMode,
     type LlmRerankMode,
   } from "#lib/llm-rerank.js";
+  import { formatLlmCatalogStatus } from "#lib/live-status.js";
   import type { DecisionFilter, View } from "#lib/page-state.js";
   import { applyRatingOverrides } from "#lib/reading-history-ratings.js";
   import {
@@ -79,13 +85,17 @@
     SetPendingFn,
   } from "./types.js";
 
-  type LlmModelItem = { id: string; name: string };
+  type LlmModelItem = {
+    id: string;
+    name: string;
+  };
+
   type LlmCatalogProvider = {
     id: string;
     name: string;
     api: string;
     npm: string;
-    models: LlmModelItem[];
+    models: Array<LlmModelItem>;
   };
 
   let {
@@ -256,17 +266,20 @@
   let llmModelOverride = $state<string | null>(null);
   let llmApiKeyDraft = $state("");
   let llmClearApiKey = $state(false);
-  let llmTesting = $state(false);
-  let llmTestStatus = $state<{ ok: boolean; message: string } | null>(null);
 
   const llmRerank = $derived(
     profile.llm_rerank ?? {
       enabled: false,
-      mode: "cloud" as LlmRerankMode,
+      mode: "",
       provider: "",
       api_url: "https://api.openai.com/v1/chat/completions",
       model: "gpt-4o-mini",
       api_key_set: false,
+      last_status: "",
+      last_error: "",
+      last_attempt_at: "",
+      last_success_at: "",
+      cooldown_until: "",
     },
   );
   const llmEnabled = $derived(llmEnabledOverride ?? llmRerank.enabled);
@@ -294,7 +307,8 @@
   );
   const canReuseSavedLlmKey = $derived.by(() => {
     if (!llmRerank.api_key_set || llmClearApiKey) return false;
-    const savedMode = (llmRerank.mode ?? "cloud") as LlmRerankMode;
+    const savedMode =
+      parseLlmRerankMode(llmRerank.mode, "cloud") ?? "cloud";
     if (llmMode !== savedMode) return false;
     const targetEndpoint = normalizedLlmEndpointKey(effectiveLlmApiUrl, llmMode);
     const savedEndpoint = normalizedLlmEndpointKey(
@@ -303,13 +317,19 @@
     );
     return Boolean(targetEndpoint && targetEndpoint === savedEndpoint);
   });
+  const llmStatus = $derived(
+    llmCardStatus({
+      enabled: llmEnabled,
+      last_status: llmRerank.last_status,
+      last_error: llmRerank.last_error,
+    }),
+  );
   const filteredLocalLlmModels = $derived.by(() => {
     const q = llmLocalModelSearch.trim().toLowerCase();
     if (!q) return llmLocalModels;
     return llmLocalModels.filter(
       (m) =>
-        m.name.toLowerCase().includes(q) ||
-        m.id.toLowerCase().includes(q),
+        m.name.toLowerCase().includes(q) || m.id.toLowerCase().includes(q),
     );
   });
 
@@ -381,8 +401,8 @@
     llmLocalModelSearch = "";
     llmActiveFilter = "none";
     llmCatalogError = "";
-    llmTestStatus = null;
-    const savedMode = (llmRerank.mode ?? "cloud") as LlmRerankMode;
+    const savedMode =
+      parseLlmRerankMode(llmRerank.mode, "cloud") ?? "cloud";
     if (nextMode === "ollama") {
       llmProviderOverride = "ollama";
       if (savedMode === "ollama" && llmRerank.api_url) {
@@ -458,7 +478,6 @@
     if (llmLocalModelsLoading) return;
     llmLocalModelsLoading = true;
     llmLocalModelsError = "";
-    llmTestStatus = null;
     try {
       const typedKey = llmApiKeyDraft.trim();
       const targetUrl = effectiveLlmApiUrl;
@@ -516,65 +535,17 @@
     }
   }
 
-  async function testLlmConnection() {
-    if (llmTesting || isPending("llm-rerank")) return;
-    llmTesting = true;
-    llmTestStatus = null;
-    try {
-      const typedKey = llmApiKeyDraft.trim();
-      const targetUrl = effectiveLlmApiUrl;
-      const response = await fetch("/api/llm/test", {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          ...(data.user?.profile_id ? profileHeaders : {}),
-        },
-        body: JSON.stringify({
-          mode: llmMode,
-          api_url: targetUrl,
-          model: llmModel.trim(),
-          api_key: typedKey,
-          use_saved_key: !typedKey && canReuseSavedLlmKey,
-        }),
-      });
-      const body = await response.json().catch(() => ({}));
-      if (!response.ok) {
-        llmTestStatus = {
-          ok: false,
-          message: payloadErrorMessage(body, "Connection check failed."),
-        };
-        return;
-      }
-      const latency =
-        typeof body?.latency_ms === "number" ? ` (${body.latency_ms} ms)` : "";
-      llmTestStatus = {
-        ok: true,
-        message: `Connected and verified JSON response from ${body?.model || llmModel}${latency}.`,
-      };
-    } catch (error) {
-      llmTestStatus = {
-        ok: false,
-        message:
-          error instanceof Error ? error.message : "Connection check failed.",
-      };
-    } finally {
-      llmTesting = false;
-    }
-  }
-
   function handleLlmProviderChange(providerId: string) {
-    llmProviderOverride = providerId;
+    const selection = selectLlmCatalogProvider(providerId, llmCatalogProviders);
+    llmProviderOverride = selection.provider;
     llmModelSearch = "";
     llmActiveFilter = "none";
     llmCatalogImmediate = true;
-    llmTestStatus = null;
-    const match = llmCatalogProviders.find((p) => p.id === providerId);
-    if (!match) return;
-    if (match.api) {
-      llmApiUrlOverride = match.api;
+    if (selection.apiUrl !== null) {
+      llmApiUrlOverride = selection.apiUrl;
     }
-    if (match.models.length > 0) {
-      llmModelOverride = match.models[0].id;
+    if (selection.model !== null) {
+      llmModelOverride = selection.model;
     }
   }
 
@@ -934,21 +905,29 @@
     };
   }
 
-  function optimisticLlmRerank() {
-    llmTestStatus = null;
+  function optimisticLlmRerank(formData: FormData) {
+    const next = applyLlmRerankFormOverrides(formData);
+    const nextMode = parseLlmRerankMode(formData.get("mode"));
+    llmEnabledOverride = next.enabled;
+    llmModeOverride = nextMode;
+    llmProviderOverride = next.provider;
+    llmApiUrlOverride = next.apiUrl;
+    llmModelOverride = next.model;
+    const clear = () => {
+      const reset = resetLlmRerankOverrides();
+      llmEnabledOverride = reset.enabled;
+      llmModeOverride = null;
+      llmProviderOverride = reset.provider;
+      llmApiUrlOverride = reset.apiUrl;
+      llmModelOverride = reset.model;
+    };
     return {
       commit: () => {
-        llmEnabledOverride = null;
-        llmModeOverride = null;
-        llmProviderOverride = null;
-        llmApiUrlOverride = null;
-        llmModelOverride = null;
+        clear();
         llmApiKeyDraft = "";
         llmClearApiKey = false;
       },
-      rollback: () => {
-        // Keep form drafts intact so the user can adjust fields on error.
-      },
+      rollback: clear,
     };
   }
 
@@ -1949,10 +1928,12 @@
         </h2>
       </div>
       <div class="flex flex-wrap items-center gap-2">
-        <span class="badge preset-tonal-surface">{llmModeLabel}</span>
+        <span class="badge shrink-0 preset-tonal-surface">{llmModeLabel}</span>
         <span
-          class={`badge ${llmEnabled ? "preset-tonal-success" : "preset-tonal-surface"}`}
-          >{llmEnabled ? "Enabled" : "Disabled"}</span
+          class={`badge shrink-0 ${llmStatus.badgeClass}`}
+          >{#if llmStatus.degraded}<TriangleAlert
+              size={13}
+            /> {/if}{llmStatus.label}</span
         >
       </div>
     </div>
@@ -1966,6 +1947,19 @@
         >models.dev</a
       >.
     </p>
+    {#if llmRerank.last_success_at && !llmStatus.degraded}
+      <p class="mt-2 break-words text-xs text-surface-600-400">
+        Last verified (UTC): {llmRerank.last_success_at}
+      </p>
+    {/if}
+    {#if llmRerank.last_status === "failed" || llmRerank.last_error}
+      <p
+        class="mt-3 break-words border-l-2 border-error-500 preset-tonal-error p-3 text-sm leading-6"
+        role="alert"
+      >
+        LLM reranking failed{#if llmRerank.last_attempt_at} on <time datetime={llmRerank.last_attempt_at}>{llmRerank.last_attempt_at}</time> UTC{/if}: {llmRerank.last_error || "Check the endpoint URL, model, and API key."}{#if llmRerank.cooldown_until} Serving base rankings until <time datetime={llmRerank.cooldown_until}>{llmRerank.cooldown_until}</time> UTC.{/if}
+      </p>
+    {/if}
     <form
       class="mt-4 min-w-0 space-y-4"
       method="POST"
@@ -1991,9 +1985,7 @@
                 .value as LlmRerankMode,
             )}
         >
-          <option
-            value="ollama"
-            selected={llmMode === "ollama"}
+          <option value="ollama" selected={llmMode === "ollama"}
             >Ollama · local native</option
           >
           <option
@@ -2001,9 +1993,7 @@
             selected={llmMode === "openai-compatible"}
             >OpenAI-compatible · local or custom</option
           >
-          <option
-            value="cloud"
-            selected={llmMode === "cloud"}
+          <option value="cloud" selected={llmMode === "cloud"}
             >Cloud catalog · models.dev</option
           >
         </select></label
@@ -2015,12 +2005,10 @@
           type="checkbox"
           name="enabled"
           checked={llmEnabled}
-          onchange={(event) => {
-            llmEnabledOverride = (
+          onchange={(event) =>
+            (llmEnabledOverride = (
               event.currentTarget as HTMLInputElement
-            ).checked;
-            llmTestStatus = null;
-          }}
+            ).checked)}
         />
         Enable LLM reranking</label
       >
@@ -2034,12 +2022,10 @@
           name="apiUrl"
           type="url"
           value={llmApiUrl}
-          oninput={(event) => {
-            llmApiUrlOverride = (
+          oninput={(event) =>
+            (llmApiUrlOverride = (
               event.currentTarget as HTMLInputElement
-            ).value;
-            llmTestStatus = null;
-          }}
+            ).value)}
           placeholder={llmMode === "ollama"
             ? "http://ollama:11434"
             : llmMode === "openai-compatible"
@@ -2102,7 +2088,6 @@
                     llmModelOverride = (
                       event.currentTarget as HTMLSelectElement
                     ).value;
-                    llmTestStatus = null;
                   }}
                 >
                   <option value="">Choose discovered model…</option>
@@ -2195,7 +2180,6 @@
                       llmModelOverride = (
                         event.currentTarget as HTMLSelectElement
                       ).value;
-                      llmTestStatus = null;
                     }}
                   >
                     <option value="">Choose model…</option>
@@ -2216,12 +2200,10 @@
           class="input mt-2"
           name="model"
           value={llmModel}
-          oninput={(event) => {
-            llmModelOverride = (
+          oninput={(event) =>
+            (llmModelOverride = (
               event.currentTarget as HTMLInputElement
-            ).value;
-            llmTestStatus = null;
-          }}
+            ).value)}
           placeholder={llmMode === "ollama"
             ? "qwen2.5:7b"
             : llmMode === "openai-compatible"
@@ -2235,16 +2217,13 @@
           name="apiKey"
           type="password"
           bind:value={llmApiKeyDraft}
-          oninput={() => {
-            llmTestStatus = null;
-          }}
-          placeholder={llmRerank.api_key_set
+          placeholder={llmRerank.api_key_set && !llmClearApiKey
             ? canReuseSavedLlmKey
               ? "Already configured · leave blank to keep"
-              : "Mode or endpoint changed · enter a new key or clear saved key"
+              : "Enter new API key for updated endpoint"
             : llmMode === "cloud"
               ? "sk-…"
-              : "Optional · leave blank for keyless local servers"}
+              : "Leave blank when local server requires no key"}
         /></label
       >
       {#if llmRerank.api_key_set}
@@ -2255,44 +2234,31 @@
             type="checkbox"
             name="clearApiKey"
             bind:checked={llmClearApiKey}
-            onchange={() => {
-              llmTestStatus = null;
-            }}
           />
           Clear saved LLM API key</label
         >
       {/if}
-      <StatusRegion
-        message={llmTestStatus?.ok ? llmTestStatus.message : ""}
-        immediate
-        paused={activeView !== "settings"}
-        class={llmTestStatus?.ok ? "text-xs text-success-700-300" : "sr-only"}
-      />
-      {#if llmTestStatus && !llmTestStatus.ok}
-        <InlineAlert message={llmTestStatus.message} size="sm" />
-      {/if}
-      <div class="grid gap-3 sm:grid-cols-2">
+      <div class="grid gap-2 sm:grid-cols-2">
         <button
           class="btn btn-reflow min-h-11 w-full preset-tonal-secondary"
-          type="button"
-          onclick={() => void testLlmConnection()}
-          aria-disabled={llmTesting || isPending("llm-rerank")}
-          aria-busy={llmTesting}
-          >{#if llmTesting}<RefreshCw
+          type="submit"
+          formaction="?/testLlmRerank"
+          aria-disabled={isPending("llm-rerank") || isPending("llm-rerank-test")}
+          aria-busy={isPending("llm-rerank-test")}
+          >{#if isPending("llm-rerank-test")}<RefreshCw
               size={16}
               class="animate-spin"
-            />{:else}<Sparkles size={16} />{/if} Test connection</button
+            />{:else}<Send size={16} />{/if} Test connection</button
         >
         <button
           class="btn btn-reflow min-h-11 w-full preset-filled-primary-500"
           type="submit"
-          aria-disabled={isPending("llm-rerank")}
+          aria-disabled={isPending("llm-rerank") || isPending("llm-rerank-test")}
           aria-busy={isPending("llm-rerank")}
           >{#if isPending("llm-rerank")}<RefreshCw
               size={16}
               class="animate-spin"
-            />{:else}<Check size={16} />{/if}
-          {llmEnabled ? "Save and test reranker" : "Save LLM reranker"}</button
+            />{:else}<Check size={16} />{/if} Save LLM reranker</button
         >
       </div>
     </form>

@@ -59,6 +59,7 @@ describe('reader-form-actions enhancers and reload policy', () => {
 			'embeddings',
 			'google-books',
 			'llm-rerank',
+			'llm-rerank-test',
 			'create-api-token',
 			'revoke-api-token-4',
 			'digest-settings',
@@ -374,6 +375,61 @@ describe('reader-form-actions enhancers and reload policy', () => {
 			navigate: false,
 			invalidateAll: true
 		});
+
+		// testLlmRerank uses llm-rerank-test pending key, skips startOptimistic, and preserves unsaved password inputs.
+		pendingCalls.length = 0;
+		const llmOptimistic = vi.fn();
+		const llmOnSuccess = vi.fn();
+		const llmPasswordInput = { value: 'sk-unsaved-draft' };
+		const llmClearCheckbox = { checked: true };
+		const llmFormElement = {
+			querySelectorAll: (selector: string) => {
+				if (selector === 'input[type="password"]') return [llmPasswordInput];
+				if (selector.includes('input[type="checkbox"]')) return [llmClearCheckbox];
+				return [];
+			}
+		} as unknown as HTMLFormElement;
+		const llmSubmit = createPendingActionSubmit({
+			key: 'llm-rerank',
+			setPending: (key, val) => pendingCalls.push([key, val]),
+			startOptimistic: llmOptimistic,
+			announceError,
+			onSuccess: llmOnSuccess
+		});
+		const llmTestUpdate = vi.fn().mockResolvedValue(undefined);
+		const llmTestCallback = llmSubmit({
+			action: new URL('http://bookward.test/?/testLlmRerank'),
+			formData: new FormData(),
+			formElement: llmFormElement,
+			submitter: null
+		} as never);
+		expect(pendingCalls).toEqual([['llm-rerank-test', true]]);
+		expect(llmOptimistic).not.toHaveBeenCalled();
+		await (llmTestCallback as (arg: unknown) => Promise<void>)({
+			update: llmTestUpdate,
+			result: {
+				type: 'success',
+				status: 200,
+				data: { message: 'LLM connection verified (gpt-4o-mini).' }
+			}
+		});
+		expect(llmTestUpdate).toHaveBeenCalledWith({
+			reset: false,
+			navigate: false,
+			invalidateAll: false
+		});
+		expect(llmPasswordInput.value).toBe('sk-unsaved-draft');
+		expect(llmClearCheckbox.checked).toBe(true);
+		expect(llmOnSuccess).toHaveBeenCalledWith(
+			expect.objectContaining({
+				key: 'llm-rerank-test',
+				reloadedWorkspace: false
+			})
+		);
+		expect(pendingCalls).toEqual([
+			['llm-rerank-test', true],
+			['llm-rerank-test', false]
+		]);
 	});
 
 	it('preserves draft and open panel on createSourceEditSubmit failure and applies delta without reload on success', async () => {
@@ -743,6 +799,45 @@ describe('reader-form-actions enhancers and reload policy', () => {
 		});
 		expect(pendingKeys.has('sync')).toBe(false);
 		expect(syncSuccess).toHaveBeenCalledTimes(1);
+
+		// 3b. llm-rerank / llm-rerank-test mutually block duplicate submissions while either action is pending
+		const llmSubmit = createPendingActionSubmit({
+			key: 'llm-rerank',
+			isPending,
+			setPending,
+			announceError: () => {}
+		});
+		const inFlightLlmTest = llmSubmit({
+			action: new URL('http://bookward.test/?/testLlmRerank'),
+			formData: new FormData(),
+			submitter: null
+		} as never);
+		expect(pendingKeys.has('llm-rerank-test')).toBe(true);
+		const cancelDupTest = vi.fn();
+		expect(
+			llmSubmit({
+				action: new URL('http://bookward.test/?/testLlmRerank'),
+				formData: new FormData(),
+				submitter: null,
+				cancel: cancelDupTest
+			} as never)
+		).toBeUndefined();
+		expect(cancelDupTest).toHaveBeenCalledTimes(1);
+		const cancelConcurrentSave = vi.fn();
+		expect(
+			llmSubmit({
+				action: new URL('http://bookward.test/?/configureLlmRerank'),
+				formData: new FormData(),
+				submitter: null,
+				cancel: cancelConcurrentSave
+			} as never)
+		).toBeUndefined();
+		expect(cancelConcurrentSave).toHaveBeenCalledTimes(1);
+		await (inFlightLlmTest as (arg: unknown) => Promise<void>)({
+			update: vi.fn().mockResolvedValue(undefined),
+			result: { type: 'success', status: 200, data: { message: 'Verified.' } }
+		});
+		expect(pendingKeys.has('llm-rerank-test')).toBe(false);
 
 		// 4. createSourceEditSubmit: blocks aria-disabled="true" or isPending duplicate submits and recovers after error
 		const ariaDisabledSubmitter = {
