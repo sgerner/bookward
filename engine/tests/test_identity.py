@@ -2528,3 +2528,95 @@ def test_single_pass_per_row_parsing_across_serving_digest_scoring_and_quality(
     row_parse_calls = 0
     assert asyncio.run(score_all(embedder=FakeEmbedder())) == 2
     assert row_parse_calls == 6
+
+
+def test_multi_tracker_variant_import_and_fractional_sub_one_ratings_reconcile_and_score(
+    database,
+):
+    from afterword_engine.ingestion import import_csv
+
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='rejected'")
+        con.execute("DELETE FROM reads")
+        con.execute("DELETE FROM goodreads_shelf_items")
+        piranesi_read_id = con.execute(
+            "INSERT INTO reads(title, author, rating, read_at, source) "
+            "VALUES('Piranesi', 'Susanna Clarke', 0.5, '2026-01-10', 'goodreads_csv')"
+        ).lastrowid
+        con.executemany(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author) VALUES(?, ?, 'Piranesi', 'Susanna Clarke')",
+            [
+                ("to-read", "bookwyrm_csv"),
+                ("to-read", "storygraph_csv"),
+                ("currently-reading", "goodreads_rss"),
+            ],
+        )
+
+    shortlist_variant_cid = add_candidate(
+        "Piranesi (Unabridged)",
+        "Susanna Clarke",
+        status="saved",
+        score=89,
+    )
+    eligible_cid = add_candidate(
+        "The Starless Sea",
+        "Erin Morgenstern",
+        status="new",
+        score=0,
+    )
+    with transaction() as con:
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted' WHERE candidate_id=?",
+            (eligible_cid,),
+        )
+
+    class FractionalEmbedder:
+        name, model = "test", "fractional-sub-one"
+
+        async def embed(self, texts):
+            return [[1.0, 0.25] for _ in texts]
+
+    # Sub-1.0 fractional ratings (0.5★) stay aligned between `reads` and `reads_for_ranking`.
+    assert asyncio.run(score_all(embedder=FractionalEmbedder())) == 1
+
+    bookwyrm_variant_csv = (
+        "title,author_text,shelf_name,rating,finish_dates\n"
+        "Piranesi (Unabridged),Susanna Clarke,read,4.25,2026-03-15\n"
+    ).encode("utf-8")
+    assert import_csv(bookwyrm_variant_csv) == {
+        "imported": 1,
+        "source": "bookwyrm_csv",
+    }
+
+    with transaction() as con:
+        all_reads = [
+            dict(row)
+            for row in con.execute(
+                "SELECT id, title, author, rating, read_at FROM reads"
+            ).fetchall()
+        ]
+        shortlist_status = con.execute(
+            "SELECT status FROM candidates WHERE id=?",
+            (shortlist_variant_cid,),
+        ).fetchone()["status"]
+        remaining_shelves = [
+            (row["source"], row["shelf"], row["title"])
+            for row in con.execute(
+                "SELECT source, shelf, title FROM goodreads_shelf_items ORDER BY source"
+            ).fetchall()
+        ]
+
+    assert all_reads == [
+        {
+            "id": piranesi_read_id,
+            "title": "Piranesi",
+            "author": "Susanna Clarke",
+            "rating": 4.25,
+            "read_at": "2026-03-15",
+        }
+    ]
+    assert shortlist_status == "read"
+    assert remaining_shelves == [
+        ("goodreads_rss", "currently-reading", "Piranesi"),
+        ("storygraph_csv", "to-read", "Piranesi"),
+    ]

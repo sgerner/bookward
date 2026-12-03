@@ -28,9 +28,12 @@ import {
   resolveChromeBinary,
   spawnIsolatedChrome,
 } from "../test-chrome";
-import { modalFocus, resolveFocusTarget } from "./modal-focus";
+import { isFocusableTarget, modalFocus, resolveFocusTarget } from "./modal-focus";
 
 class FakeElement {
+  tagName = "BUTTON";
+  open?: boolean;
+  parentElement: FakeElement | null = null;
   tabIndex = 0;
   isConnected = true;
   visibility = "visible";
@@ -260,6 +263,38 @@ describe("modalFocus", () => {
     handle.destroy();
     expect(preImportTrigger.focus).toHaveBeenCalledWith({ preventScroll: true });
     expect(fakeDocument.activeElement).toBe(preImportTrigger);
+  });
+
+  it("skips controls inside closed details while allowing the summary and open details", () => {
+    const details = new FakeElement();
+    details.tagName = "DETAILS";
+    details.open = false;
+    const summary = new FakeElement();
+    summary.tagName = "SUMMARY";
+    summary.parentElement = details;
+    const form = new FakeElement();
+    form.tagName = "FORM";
+    form.parentElement = details;
+    const save = new FakeElement();
+    save.parentElement = form;
+
+    expect(isFocusableTarget(save as unknown as Element)).toBe(false);
+    expect(isFocusableTarget(summary as unknown as Element)).toBe(true);
+    expect(
+      resolveFocusTarget([
+        save as unknown as HTMLElement,
+        summary as unknown as HTMLElement,
+      ]),
+    ).toBe(summary);
+
+    details.open = true;
+    expect(isFocusableTarget(save as unknown as Element)).toBe(true);
+    expect(
+      resolveFocusTarget([
+        save as unknown as HTMLElement,
+        summary as unknown as HTMLElement,
+      ]),
+    ).toBe(save);
   });
 
   it("resolves fallback targets and honors explicit opener and restoreFocus options", () => {
@@ -945,6 +980,38 @@ describe.skipIf(shouldSkipLocalBrowserSuite)(
     })()`);
     expect(afterInertOutro.activeId).toBe("next-action");
     expect(afterInertOutro.overflow).toBe("auto");
+  });
+
+  it("skips closed-details controls when resolving targets in Chromium", async () => {
+    await browser.setHtml(
+      `<!doctype html>
+      <html><body>
+        <details id="source-details">
+          <summary id="source-summary">Edit source</summary>
+          <form><button id="save-source-btn" type="submit">Save source</button></form>
+        </details>
+      </body></html>`,
+      bundleScript,
+    );
+
+    const result = await browser.evaluate<{
+      closedResolvedId: string;
+      openResolvedId: string;
+    }>(`(() => {
+      const details = document.getElementById("source-details");
+      const summary = document.getElementById("source-summary");
+      const save = document.getElementById("save-source-btn");
+      const closed = window.__modalFocusTest.resolveFocusTarget([save, summary]);
+      details.open = true;
+      const opened = window.__modalFocusTest.resolveFocusTarget([save, summary]);
+      return {
+        closedResolvedId: closed?.id ?? "",
+        openResolvedId: opened?.id ?? "",
+      };
+    })()`);
+
+    expect(result.closedResolvedId).toBe("source-summary");
+    expect(result.openResolvedId).toBe("save-source-btn");
   });
 
   it("restores fallback focus after native <dialog> showModal() and close() when opener is detached or body, and respects restoreFocus: false", async () => {

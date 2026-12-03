@@ -40,7 +40,22 @@ describe('SwitchControl contrast and submit semantics', () => {
 		});
 		expect(enabledSubmit.body).not.toMatch(DISABLED_BUTTON_ATTR);
 		expect(enabledSubmit.body).toContain('aria-busy="false"');
+		expect(enabledSubmit.body).not.toContain('aria-disabled=');
 		expect(enabledSubmit.body).toContain('switch-thumb-idle-dot');
+
+		const busyOnlySubmit = render(SwitchControl, {
+			props: {
+				type: 'submit',
+				tone: 'primary',
+				checked: true,
+				ariaLabel: 'Toggle Bookward demo books',
+				disabled: false,
+				busy: true,
+			},
+		});
+		expect(busyOnlySubmit.body).not.toMatch(DISABLED_BUTTON_ATTR);
+		expect(busyOnlySubmit.body).toContain('aria-busy="true"');
+		expect(busyOnlySubmit.body).toContain('aria-disabled="true"');
 	});
 
 	it('infers contrast tone from activeClass when tone prop is omitted', () => {

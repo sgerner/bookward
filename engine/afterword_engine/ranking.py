@@ -1,5 +1,6 @@
 """Pure, bounded recommendation ranking from read and candidate embeddings."""
 
+import math
 import re
 from collections.abc import Sequence
 from typing import Any
@@ -275,7 +276,11 @@ def rank_candidates(
         ]
     ] = []
     for position, (read, vector) in enumerate(zip(reads, read_matrix)):
-        if not 1 <= float(read.get("rating") or 0) <= 5:
+        try:
+            rating_val = float(read.get("rating") or 0)
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(rating_val) and 0 < rating_val <= 5):
             continue
         rk = read_keys[position] if read_keys is not None else None
         rated_pairs.append(
@@ -298,8 +303,8 @@ def rank_candidates(
     # Ignore unrated/out-of-range values and resolve similarity ties by read id.
     kept_entries.sort(key=lambda entry: entry[0].get("id", 0))
     history = [(item, vector) for item, vector, _rk in kept_entries]
-    positives = [(item, vector) for item, vector in history if float(item.get("rating") or 0) >= 4]
-    negatives = [(item, vector) for item, vector in history if 0 < float(item.get("rating") or 0) <= 2]
+    positives = [(item, vector) for item, vector in history if float(item.get("rating") or 0) >= 3.5]
+    negatives = [(item, vector) for item, vector in history if 0 < float(item.get("rating") or 0) <= 2.5]
     all_ratings = history
     rating_values = np.asarray([float(item.get("rating") or 0) for item, _ in all_ratings], dtype=np.float64)
     read_ordinals = np.asarray([day.toordinal() if (day := _read_day(item.get("read_at"))) else np.nan
@@ -315,11 +320,11 @@ def rank_candidates(
     all_history_indices = np.arange(len(all_ratings), dtype=np.int64)
     positive_history_indices = np.asarray([
         index for index, (item, _) in enumerate(all_ratings)
-        if float(item.get("rating") or 0) >= 4
+        if float(item.get("rating") or 0) >= 3.5
     ], dtype=np.int64)
     negative_history_indices = np.asarray([
         index for index, (item, _) in enumerate(all_ratings)
-        if 0 < float(item.get("rating") or 0) <= 2
+        if 0 < float(item.get("rating") or 0) <= 2.5
     ], dtype=np.int64)
     all_positive_columns = np.arange(len(positives), dtype=np.int64)
     all_negative_columns = np.arange(len(negatives), dtype=np.int64)
@@ -477,14 +482,14 @@ def rank_candidates(
             source_reasons: list[str] = []
             caveat_reasons: list[str] = []
 
-            if any(rating >= 4 for rating in author_ratings):
-                if any(rating <= 2 for rating in author_ratings):
+            if any(rating >= 3.5 for rating in author_ratings):
+                if any(rating <= 2.5 for rating in author_ratings):
                     caveat_reasons.append("This author has mixed ratings in your reading history")
                 else:
                     positive_reasons.append("You rated a book by this author highly")
             elif (
                 author_ratings
-                and all(rating <= 2 for rating in author_ratings)
+                and all(rating <= 2.5 for rating in author_ratings)
                 and author_delta < 0
             ):
                 caveat_reasons.append(
@@ -504,7 +509,7 @@ def rank_candidates(
                 [
                     all_sim[offset, int(index)]
                     for index in profile_indices
-                    if float(all_ratings[int(index)][0].get("rating") or 0) > 2
+                    if float(all_ratings[int(index)][0].get("rating") or 0) > 2.5
                 ],
                 dtype=np.float32,
             )
@@ -526,8 +531,15 @@ def rank_candidates(
                 and (negative_max >= actual_positive_max or score < 50.0)
             ):
                 nearest = negative_columns[int(np.argmax(negative_values))]
+                nearest_read = negatives[nearest][0]
+                nearest_rating = float(nearest_read.get("rating") or 0)
+                negative_label = (
+                    "1–2★"
+                    if 1.0 <= nearest_rating <= 2.0 and nearest_rating.is_integer()
+                    else f"{nearest_rating:g}★"
+                )
                 caveat_reasons.append(
-                    f"Reduced: similar to a 1–2★ book — {negatives[nearest][0].get('title', 'a low-rated book')}"
+                    f"Reduced: similar to a {negative_label} book — {nearest_read.get('title', 'a low-rated book')}"
                 )
 
             if era_adjustment:

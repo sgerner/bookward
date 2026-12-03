@@ -2,9 +2,9 @@
 
 Bookward is for book discovery. A recommendation can be shortlisted, passed on, or set aside for later. The shortlist has no reading-progress shelves or status filters.
 
-Use **Mark Read** on a shortlisted book — or import completed reads via Goodreads CSV, StoryGraph CSV, or Goodreads RSS — to add it to the account's read history, with an optional one-to-five-star rating. Any matching `saved` or `imported` edition leaves the shortlist and transitions to `read`, appearing under **Read** in history.
+Use **Mark Read** on a shortlisted book — or import completed reads via a supported reading-tracker CSV/TSV export or Goodreads RSS — to add it to the account's read history, with an optional rating up to five stars. Any matching `saved` or `imported` edition leaves the shortlist and transitions to `read`, appearing under **Read** in history.
 
-A successful Librarr download or waitlist handoff keeps an unread book on the shortlist as `imported` (with the **Added to Librarr** badge) until you mark it Read or remove it. Shortlisted `imported` cards hide duplicate waitlist prompts while keeping **Find in Librarr** (when Librarr is connected, so you can grab another format or replacement file), **Mark Read**, and **Remove** (which returns the book to Discover as a neutral `restore` decision with **Undo** support, without adding a false read).
+A successful Librarr download or waitlist handoff keeps an unread book on the shortlist as `imported` (with the **Added to Librarr** badge) until you mark it Read or remove it. Shortlisted `imported` cards hide duplicate waitlist prompts while keeping **Find in Librarr** (when Librarr is connected, so you can grab another format or replacement file), **Mark Read**, and **Remove** (which returns eligible books to Discover—or holds books from paused sources, excluded source genres, or unaccepted catalog checks in dormant `new` status until eligible again—as a neutral `restore` decision with **Undo** support, leaving completed Librarr format handoffs intact and without adding a false read).
 
 The v22 SQLite migration removes the obsolete `reading_progress` table and its Up next, Reading, and Finished records. Read history is stored separately in `reads` and remains intact.
 
