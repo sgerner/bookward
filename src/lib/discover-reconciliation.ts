@@ -89,7 +89,7 @@ export function overlayDigestRunIds<T extends ReconcilableBook>(
       return clearNonRecommendedRunId(book);
     }
     const freshRunId = runByBookId.get(book.id);
-    return freshRunId && freshRunId !== book.recommendation_run_id
+    return !book.recommendation_run_id && freshRunId
       ? { ...book, recommendation_run_id: freshRunId }
       : book;
   });
@@ -288,6 +288,7 @@ export function mergeDiscoverPaginationSlice<T extends ReconcilableBook>(params:
   discoverVisibleCount: number;
   priorFilteredCount: number;
   pageSize: number;
+  visibleBooksCount?: number;
   excludedIds?: Iterable<number>;
 }): {
   additionalDiscoverBooks: T[];
@@ -307,6 +308,7 @@ export function mergeDiscoverPaginationSlice<T extends ReconcilableBook>(params:
     discoverVisibleCount,
     priorFilteredCount,
     pageSize,
+    visibleBooksCount,
     excludedIds,
   } = params;
   const seenIds = new Set<number>();
@@ -341,10 +343,13 @@ export function mergeDiscoverPaginationSlice<T extends ReconcilableBook>(params:
     additionalDiscoverBooks: nextAdditional,
     unfilteredDiscoverOffset: liveOffset,
     unfilteredDiscoverHasMore: hasMore,
-    discoverVisibleCount: Math.max(
-      discoverVisibleCount + pageSize,
-      priorFilteredCount + newItems.length,
-    ),
+    discoverVisibleCount:
+      visibleBooksCount !== undefined
+        ? Math.max(pageSize, visibleBooksCount + pageSize)
+        : Math.max(
+            discoverVisibleCount + pageSize,
+            priorFilteredCount + newItems.length,
+          ),
   };
 }
 
@@ -401,6 +406,7 @@ export type DiscoverSessionSlices<T extends ReconcilableBook> = {
   filteredDiscoverLoadedKey: string;
   discoverVisibleCount: number;
   discoverViewCount: number;
+  discoverVisibleBooksCount?: number;
   activeRunIdOverride: string | null;
   discoverSessionInitializedOverride: boolean;
   discoverLoading: boolean;
@@ -1135,9 +1141,11 @@ export function createDiscoverSessionController<
     }
     if (slices.discoverVisibleCount < slices.discoverViewCount) {
       retryMode = "none";
+      const baseVisible =
+        slices.discoverVisibleBooksCount ?? slices.discoverVisibleCount;
       options.applyState({
         discoverVisibleCount: Math.min(
-          slices.discoverVisibleCount + pageSize,
+          Math.max(pageSize, baseVisible + pageSize),
           slices.discoverViewCount,
         ),
         discoverLoadError: "",
@@ -1284,7 +1292,13 @@ export function createDiscoverSessionController<
             filteredDiscoverOffset: countDistinctRecommended(finalFiltered),
             filteredDiscoverHasMore: result.hasMore,
             discoverRunRetryMode: "none",
-            discoverVisibleCount: latestSlices.discoverVisibleCount + pageSize,
+            discoverVisibleCount:
+              latestSlices.discoverVisibleBooksCount !== undefined
+                ? Math.max(
+                    pageSize,
+                    latestSlices.discoverVisibleBooksCount + pageSize,
+                  )
+                : latestSlices.discoverVisibleCount + pageSize,
             ...(latestCtx.activeView === "discover"
               ? { recommendationsImmediate: true }
               : {}),
@@ -1303,6 +1317,7 @@ export function createDiscoverSessionController<
           discoverVisibleCount: latestSlices.discoverVisibleCount,
           priorFilteredCount: latestSlices.discoverViewCount,
           pageSize,
+          visibleBooksCount: latestSlices.discoverVisibleBooksCount,
           excludedIds,
         });
 

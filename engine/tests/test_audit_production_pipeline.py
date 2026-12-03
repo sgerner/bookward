@@ -244,3 +244,45 @@ def test_score_eligible_candidates_matches_live_score_all_asymmetric_and_metadat
     with audit._fixture_connection(snapshot) as con:
         eligible_ids = {row["id"] for row in audit._score_eligible_candidates(con)}
     assert eligible_ids == {10, 13}
+
+
+def test_purge_recommendation_evidence_handles_partial_in_memory_fixture_ddl():
+    from afterword_engine.decision_evidence import purge_recommendation_evidence
+
+    snapshot = fixture_snapshot()
+    snapshot["feedback"] = [{"id": 1, "candidate_id": 10, "action": "save"}]
+    with audit._fixture_connection(snapshot) as con:
+        con.execute(
+            "INSERT INTO recommendation_events("
+            "id, event_key, candidate_id, event_type, value, occurred_at"
+            ") VALUES(1, 'read:00000001:cand:10', 10, 'save', 1.0, '2026-10-02T00:00:00Z')"
+        )
+        con.execute(
+            "INSERT INTO recommendation_events("
+            "id, event_key, candidate_id, event_type, value, occurred_at"
+            ") VALUES(2, 'vis:11', 11, 'visible', 0.0, '2026-10-02T00:00:00Z')"
+        )
+        shelf_res = purge_recommendation_evidence(
+            con,
+            shelf_items=[{"title": "Better match", "author": "Three"}],
+        )
+        assert shelf_res["runs_removed"] == 0
+        assert shelf_res["scoring_batches_removed"] == 0
+
+        read_res = purge_recommendation_evidence(con, read_ids=[1])
+        assert read_res == {"runs_removed": 0, "scoring_batches_removed": 0, "vectors_removed": 0}
+        assert con.execute("SELECT COUNT(*) FROM recommendation_events").fetchone()[0] == 1
+
+        cand_res = purge_recommendation_evidence(con, candidate_ids=[11])
+        assert cand_res == {"runs_removed": 0, "scoring_batches_removed": 0, "vectors_removed": 0}
+        assert con.execute("SELECT COUNT(*) FROM recommendation_events").fetchone()[0] == 0
+
+        con.execute(
+            "INSERT INTO recommendation_events("
+            "id, event_key, candidate_id, event_type, value, occurred_at"
+            ") VALUES(3, 'vis:10', 10, 'visible', 0.0, '2026-10-02T00:00:00Z')"
+        )
+        clear_res = purge_recommendation_evidence(con, clear_all_evidence=True)
+        assert clear_res == {"runs_removed": 0, "scoring_batches_removed": 0, "vectors_removed": 0}
+        assert con.execute("SELECT COUNT(*) FROM recommendation_events").fetchone()[0] == 0
+        assert con.execute("SELECT COUNT(*) FROM feedback").fetchone()[0] == 1

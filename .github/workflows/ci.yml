@@ -336,6 +336,40 @@ jobs:
             -v "$PWD/scripts/community_smoke.py:/tmp/community_smoke.py:ro" \
             bookward-engine:ci \
             python /tmp/community_smoke.py
+          docker exec -i bookward-smoke-engine python - <<'PY'
+          import os
+          from pathlib import Path
+          from afterword_engine import backups, profiles
+          from afterword_engine.config import settings
+          from afterword_engine.tenancy import profile_scope
+
+          assert os.environ.get("AFTERWORD_BACKUP_DIR") == "/backups"
+          assert settings.backup_dir == "/backups"
+          assert backups.backup_directory() == Path("/backups")
+          assert backups.auth_backup_directory() == Path("/backups/auth-registry")
+
+          active_profiles = profiles.profile_ids(active_only=True)
+          assert "legacy" in active_profiles, active_profiles
+          secondary_profiles = [pid for pid in active_profiles if pid != "legacy"]
+          assert secondary_profiles, active_profiles
+
+          with profile_scope("legacy"):
+              assert backups.backup_directory() == Path("/backups")
+              legacy_snapshot = backups.create_backup()
+              assert (Path("/backups") / f"{legacy_snapshot['id']}.sqlite3").is_file()
+              assert (Path("/backups") / f"{legacy_snapshot['id']}.secret.key").is_file()
+
+          secondary_id = secondary_profiles[0]
+          with profile_scope(secondary_id):
+              assert backups.backup_directory() == Path("/backups") / secondary_id
+              secondary_snapshot = backups.create_backup()
+              assert (Path("/backups") / secondary_id / f"{secondary_snapshot['id']}.sqlite3").is_file()
+              assert (Path("/backups") / secondary_id / f"{secondary_snapshot['id']}.secret.key").is_file()
+
+          auth_snapshot = backups.create_auth_backup()
+          assert (Path("/backups/auth-registry") / f"{auth_snapshot['id']}.sqlite3").is_file()
+          assert not Path("/data/backups").exists()
+          PY
           lockout_warnings=$(docker logs bookward-smoke-engine 2>&1 | grep -c "Rate-limited login password verification" || true)
           if [[ "$lockout_warnings" -ne 2 ]]; then
             echo "Expected 2 lockout warnings in engine logs, got $lockout_warnings" >&2

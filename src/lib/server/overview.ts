@@ -92,6 +92,7 @@ export function buildEngineOverviewPath(
     recommendationLimit?: number;
     decisionLimit?: number;
     trackImpressions?: boolean;
+    trackRecommendations?: boolean;
   } = {},
 ): string {
   const params = new URLSearchParams({
@@ -106,6 +107,9 @@ export function buildEngineOverviewPath(
   }
   if (options.trackImpressions === false) {
     params.set("track_impressions", "false");
+  }
+  if (options.trackRecommendations === false) {
+    params.set("track_recommendations", "false");
   }
   return `/api/overview?${params.toString()}`;
 }
