@@ -157,6 +157,74 @@ describe("+page.svelte URL state & Read history initial render", () => {
     expect(body).toContain('aria-label="Search shortlist"');
   });
 
+  it("renders Weekly digest preview action, off-schedule channel controls, and per-channel delivery statuses", async () => {
+    mockPage.url = new URL("http://bookward.test/?view=settings");
+    mockPage.shallow = null;
+
+    const rawData = createPageData();
+    rawData.profile.digest = {
+      ...rawData.profile.digest,
+      channels: ["discord"],
+      discord_webhook_set: true,
+      email_to: "reader@example.com",
+      email_from: "bookward@example.com",
+      smtp_host: "smtp.example.com",
+      last_period: "2026-W47",
+      last_delivery: {
+        id: "deliv-email-1",
+        period_key: "2026-W47",
+        channel: "email",
+        status: "failed",
+        error: "SMTP timeout",
+        updated_at: "2026-11-28 09:00:00",
+      },
+      channel_deliveries: {
+        discord: {
+          id: "deliv-discord-1",
+          period_key: "2026-W47",
+          channel: "discord",
+          status: "sent",
+          error: null,
+          updated_at: "2026-11-28 08:59:00",
+        },
+        email: {
+          id: "deliv-email-1",
+          period_key: "2026-W47",
+          channel: "email",
+          status: "failed",
+          error: "SMTP timeout",
+          updated_at: "2026-11-28 09:00:00",
+        },
+      },
+    } as never;
+
+    const data = await load({
+      url: mockPage.url,
+      data: rawData as never,
+    } as never);
+
+    const { body } = render(Page, {
+      props: {
+        data: data as never,
+        form: null,
+      },
+    });
+
+    expect(body).toContain("Preview matching books");
+    expect(body).toContain("SMTP saved · off schedule");
+    expect(body).toContain("Edit SMTP settings");
+    expect(body).toContain("Send discord test");
+    expect(body).toContain("Send email test");
+    expect(body).toContain("Discord weekly delivery");
+    expect(body).toContain("Email weekly delivery");
+    expect(body).toContain("(2026-W47)");
+    expect(body).toContain("<strong>sent</strong>");
+    expect(body).toContain("<strong>failed</strong>");
+    expect(body).toContain("SMTP timeout");
+    expect(body).toContain('value="deliv-email-1"');
+    expect(body).toContain('aria-label="Retry email delivery"');
+  });
+
   it("renders personalized Digest Review picks beyond Discover's first page on ?view=discover&digest=1&digest_period=...", async () => {
     mockPage.url = new URL(
       "http://bookward.test/?view=discover&digest=1&digest_period=2026-W39",
@@ -211,6 +279,7 @@ describe("+page.svelte URL state & Read history initial render", () => {
         },
       ] as never,
     };
+
     const data = await load({
       url: mockPage.url,
       data: rawData as never,
@@ -524,7 +593,6 @@ describe("+page.svelte URL state & Read history initial render", () => {
     },
     30_000,
   );
-
   it("renders Librarr disconnect and embedding key clear controls only when configured and restores Set up Librarr when disconnected", async () => {
     mockPage.url = new URL("http://bookward.test/?view=settings");
     mockPage.shallow = null;
