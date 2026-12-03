@@ -64,12 +64,16 @@
   } from "#lib/llm-rerank-ui.js";
   import { formatLlmCatalogStatus } from "#lib/live-status.js";
   import type { DecisionFilter, View } from "#lib/page-state.js";
-  import { applyRatingOverrides } from "#lib/reading-history-ratings.js";
   import RemoveReadModal from "./RemoveReadModal.svelte";
   import {
+    deriveRecentReads,
+    type DateOverridePatch,
+  } from "#lib/reading-history-dates.js";
+  import {
+    getOrCreateReadingHistoryCacheEntry,
+    getSharedDateSession,
     getSharedRatingSession,
-    markCachedReadingHistoryRating,
-    markCachedReadingHistoryScoreRefreshNeeded,
+    subscribeCachedReadingHistoryItems,
   } from "./shared-rating-session.js";
   import type {
     MediaType,
@@ -78,6 +82,7 @@
     PageProfile,
     ReaderPageData,
     RemoveReadBookItem,
+    ReadingHistoryItem,
     SetPendingFn,
   } from "./types.js";
 
@@ -173,9 +178,18 @@
   );
   let pendingRatingIds = $state(ratingSession.getPendingIds());
 
+  const dateSession = untrack(() => getSharedDateSession(sessionKey));
+  let historyDateOverrides = $state<Record<number, DateOverridePatch>>(
+    dateSession.getOverrides(),
+  );
+  let cachedReadingHistoryItems = $state<ReadingHistoryItem[]>(
+    untrack(() => getOrCreateReadingHistoryCacheEntry(readingHistoryCacheKey).items),
+  );
+
   $effect(() => {
     ratingSession.setHandlers({
       getProfileHeaders: () => profileHeaders,
+      getCacheKey: () => readingHistoryCacheKey,
       announceSuccess: announceActionSuccess,
       announceError: announceActionError,
       onItemRated: onHistoryItemRated,
@@ -184,7 +198,14 @@
 
   $effect(() => {
     ratingSession.reconcileHistoryIfChanged(history);
+    dateSession.reconcileHistoryIfChanged(history);
   });
+
+  $effect(() =>
+    subscribeCachedReadingHistoryItems(readingHistoryCacheKey, (items) => {
+      cachedReadingHistoryItems = items;
+    }),
+  );
 
   const unsubscribeState = ratingSession.subscribeState(
     ({ overrides, pendingIds }) => {
@@ -192,24 +213,25 @@
       pendingRatingIds = pendingIds;
     },
   );
-  const unsubscribeItem = ratingSession.subscribeItemRating((id, rating) => {
-    markCachedReadingHistoryRating(readingHistoryCacheKey, id, rating);
-  });
-  const unsubscribeScoreRefresh = ratingSession.subscribeScoreRefresh(() => {
-    markCachedReadingHistoryScoreRefreshNeeded(readingHistoryCacheKey);
+  const unsubscribeDateState = dateSession.subscribeState(({ overrides }) => {
+    historyDateOverrides = overrides;
   });
 
   onDestroy(() => {
     unsubscribeState();
-    unsubscribeItem();
-    unsubscribeScoreRefresh();
+    unsubscribeDateState();
     initialCatalogQualityAbortController?.abort();
     digestPreviewAbortController?.abort();
     catalogQualityPoller.stop();
   });
 
   const recentReads = $derived(
-    applyRatingOverrides(history, historyRatingOverrides),
+    deriveRecentReads(
+      history,
+      cachedReadingHistoryItems,
+      historyDateOverrides,
+      historyRatingOverrides,
+    ),
   );
 
   let embeddingBackendOverride = $state<string | null>(null);

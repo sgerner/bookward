@@ -129,8 +129,10 @@
     reconcileReadHistoryDateFocus,
   } from "#lib/pending-focus.js";
   import {
+    applyDateOverrides,
     applyReadingHistoryDatePatch,
     formatHistoryDate,
+    formatLocalIsoDate,
     isReadDateSaveDisabled,
     parseReadAtUpdatePayload,
     resolveBrowserTimeZone,
@@ -142,8 +144,9 @@
   import RemoveReadModal from "./RemoveReadModal.svelte";
   import {
     getOrCreateReadingHistoryCacheEntry,
+    getSharedDateSession,
     getSharedRatingSession,
-    markCachedReadingHistoryRating,
+    notifyCachedReadingHistoryItems,
   } from "./shared-rating-session.js";
   import type { RemoveReadBookItem } from "./types.js";
 
@@ -218,7 +221,6 @@
   let readingHistorySort = $state<ReadingHistorySort>("recent");
   let expandedReadingDetails = $state<number[]>([]);
   let readDateDrafts = $state<Record<number, string>>({});
-  let pendingReadDateIds = $state(new Set<number>());
 
   const ratingSession = untrack(() => getSharedRatingSession(sessionKey));
   let historyRatingOverrides = $state<Record<number, number | null>>(
@@ -226,16 +228,24 @@
   );
   let pendingRatingIds = $state(ratingSession.getPendingIds());
 
+  const dateSession = untrack(() => getSharedDateSession(sessionKey));
+  let historyDateOverrides = $state<Record<number, DateOverridePatch>>(
+    dateSession.getOverrides(),
+  );
+  let pendingReadDateIds = $state(dateSession.getPendingIds());
+
   function syncCacheSnapshot() {
     const entry = getOrCreateReadingHistoryCacheEntry(activeCacheKey);
     entry.items = readingHistory;
     entry.state = readingHistoryState === "loading" ? "idle" : readingHistoryState;
     entry.error = readingHistoryError;
+    notifyCachedReadingHistoryItems(activeCacheKey);
   }
 
   $effect(() => {
     ratingSession.setHandlers({
       getProfileHeaders: () => profileHeaders,
+      getCacheKey: () => activeCacheKey,
       announceSuccess: announceActionSuccess,
       announceError: announceActionError,
       onItemRated: onHistoryItemRated,
@@ -243,7 +253,20 @@
   });
 
   $effect(() => {
+    dateSession.setHandlers({
+      getProfileHeaders: () => profileHeaders,
+      getCacheKey: () => activeCacheKey,
+      getBrowserTimeZone: () => browserTimeZone || resolveBrowserTimeZone(),
+      refreshLocalToday: () => onRefreshToday?.() ?? formatLocalIsoDate(),
+      announceSuccess: announceActionSuccess,
+      announceError: announceActionError,
+      onItemDateChanged: onHistoryItemDateChanged,
+    });
+  });
+
+  $effect(() => {
     ratingSession.reconcileHistoryIfChanged(serverHistory);
+    dateSession.reconcileHistoryIfChanged(serverHistory);
   });
 
   const unsubscribeState = ratingSession.subscribeState(
@@ -256,7 +279,6 @@
     readingHistory = readingHistory.map((entry) =>
       entry.id === id ? { ...entry, rating } : entry,
     );
-    markCachedReadingHistoryRating(activeCacheKey, id, rating);
   });
   const unsubscribeRemoved = ratingSession.subscribeItemRemoved((deletedId) => {
     const beforeLen = readingHistory.length;
@@ -281,10 +303,37 @@
     invalidateReadingHistoryScores();
   });
 
+  const unsubscribeDateState = dateSession.subscribeState(
+    ({ overrides, pendingIds }) => {
+      historyDateOverrides = overrides;
+      pendingReadDateIds = pendingIds;
+    },
+  );
+  const unsubscribeDateItem = dateSession.subscribeItemDate((id, patch) => {
+    readingHistory = applyReadingHistoryDatePatch(readingHistory, id, patch);
+  });
+  const unsubscribeDateCommitted = dateSession.subscribeCommitted(
+    ({ id, read_at: committedReadAt }) => {
+      const nextDrafts = { ...readDateDrafts };
+      delete nextDrafts[id];
+      readDateDrafts = nextDrafts;
+      if (committedReadAt === null && typeof document !== "undefined") {
+        const inputEl = document.getElementById(
+          `read-date-${id}`,
+        ) as HTMLInputElement | null;
+        if (inputEl && inputEl.value !== "") {
+          inputEl.value = "";
+        }
+      }
+    },
+  );
+  const unsubscribeDateScoreRefresh = dateSession.subscribeScoreRefresh(() => {
+    invalidateReadingHistoryScores();
+  });
+
   function readingSourceLabel(source: string) {
     return formatReadingSourceLabel(source);
   }
-
   function toggleReadingDetails(id: number) {
     expandedReadingDetails = expandedReadingDetails.includes(id)
       ? expandedReadingDetails.filter((itemId) => itemId !== id)
@@ -292,7 +341,10 @@
   }
 
   const synchronizedReadingHistory = $derived(
-    applyRatingOverrides(readingHistory, historyRatingOverrides),
+    applyDateOverrides(
+      applyRatingOverrides(readingHistory, historyRatingOverrides),
+      historyDateOverrides,
+    ),
   );
 
   const matchingReadingHistory = $derived.by(() => {
@@ -340,9 +392,12 @@
   );
 
   const readingHistorySources = $derived(
-    [...new Set(readingHistory.map((item) => item.source).filter(Boolean))].sort(
-      (left, right) =>
-        readingSourceLabel(left).localeCompare(readingSourceLabel(right)),
+    [
+      ...new Set(
+        synchronizedReadingHistory.map((item) => item.source).filter(Boolean),
+      ),
+    ].sort((left, right) =>
+      readingSourceLabel(left).localeCompare(readingSourceLabel(right)),
     ),
   );
 
@@ -391,6 +446,10 @@
     unsubscribeItem();
     unsubscribeRemoved();
     unsubscribeScoreRefresh();
+    unsubscribeDateState();
+    unsubscribeDateItem();
+    unsubscribeDateCommitted();
+    unsubscribeDateScoreRefresh();
   });
 
   const computedStatusMessage = $derived(
@@ -434,9 +493,12 @@
           payloadErrorMessage(payload, "Reading history could not be loaded."),
         );
       }
-      const syncedItems = applyRatingOverrides(
-        payload.items,
-        untrack(() => historyRatingOverrides),
+      const syncedItems = applyDateOverrides(
+        applyRatingOverrides(
+          payload.items,
+          untrack(() => historyRatingOverrides),
+        ),
+        untrack(() => historyDateOverrides),
       );
       readingHistory = syncedItems;
       immediate = true;
@@ -475,12 +537,21 @@
   async function saveReadHistoryDate(
     item: ReadingHistoryItem,
     explicitReadAt?: string | null,
+    triggerElement: unknown = null,
   ) {
     if (pendingReadDateIds.has(item.id)) return;
+    const savedInput = toReadAtInputValue(item.read_at);
+    const hasDraft = Object.prototype.hasOwnProperty.call(
+      readDateDrafts,
+      item.id,
+    );
     const rawDraft =
       explicitReadAt !== undefined
         ? explicitReadAt
-        : (readDateDrafts[item.id] ?? toReadAtInputValue(item.read_at)).trim();
+        : (hasDraft ? readDateDrafts[item.id] : savedInput).trim();
+    if (explicitReadAt === undefined && rawDraft === savedInput) {
+      return;
+    }
     onRefreshToday?.();
     const timeZone = resolveBrowserTimeZone() || browserTimeZone;
     const parsedReadAt =
@@ -494,14 +565,12 @@
     const nextReadAt = parsedReadAt.value;
     const doc = typeof document !== "undefined" ? document : null;
     const focusTargetKind = captureReadHistoryDateFocus(doc, item.id);
-    const snapshot = { ...item };
-    const nextPending = new Set(pendingReadDateIds);
-    nextPending.add(item.id);
-    pendingReadDateIds = nextPending;
-    readingHistory = applyReadingHistoryDatePatch(readingHistory, item.id, {
-      read_at: nextReadAt,
-    });
-    syncCacheSnapshot();
+    const updatePromise = dateSession.controller.update(
+      item,
+      nextReadAt,
+      triggerElement,
+      explicitReadAt === null,
+    );
     if (focusTargetKind) {
       ensureReadHistoryItemVisible(item.id);
       void tick().then(() => {
@@ -513,65 +582,8 @@
       });
     }
     try {
-      const response = await fetch(`/api/reading-history/${item.id}`, {
-        method: "PUT",
-        headers: { "content-type": "application/json", ...profileHeaders },
-        body: JSON.stringify({
-          read_at: nextReadAt,
-          ...(timeZone ? { timezone: timeZone } : {}),
-        }),
-      });
-      const payload = (await response.json().catch(() => ({}))) as {
-        item?: Partial<ReadingHistoryItem> & { id: number };
-        message?: string;
-        detail?: string;
-      };
-      if (!response.ok) {
-        throw new Error(
-          payloadErrorMessage(payload, "Completion date could not be saved."),
-        );
-      }
-      const committed = payload.item;
-      const committedReadAt =
-        committed && "read_at" in committed
-          ? (committed.read_at ?? null)
-          : nextReadAt;
-      const committedSource = committed?.source ?? item.source;
-      readingHistory = applyReadingHistoryDatePatch(
-        readingHistory,
-        item.id,
-        { read_at: committedReadAt, source: committedSource },
-      );
-      onHistoryItemDateChanged?.(item.id, {
-        read_at: committedReadAt,
-        source: committedSource,
-      });
-      syncCacheSnapshot();
-      const nextDrafts = { ...readDateDrafts };
-      delete nextDrafts[item.id];
-      readDateDrafts = nextDrafts;
-      announceActionSuccess(
-        nextReadAt === null
-          ? `Cleared completion date for "${item.title}".`
-          : `Updated completion date for "${item.title}" to ${nextReadAt}.`,
-      );
-      invalidateReadingHistoryScores();
-    } catch (error) {
-      readingHistory = applyReadingHistoryDatePatch(
-        readingHistory,
-        item.id,
-        { read_at: snapshot.read_at, source: snapshot.source },
-      );
-      syncCacheSnapshot();
-      announceActionError(
-        error instanceof Error
-          ? error.message
-          : "Completion date could not be saved. Your change was reverted.",
-      );
+      await updatePromise;
     } finally {
-      const donePending = new Set(pendingReadDateIds);
-      donePending.delete(item.id);
-      pendingReadDateIds = donePending;
       if (focusTargetKind) {
         ensureReadHistoryItemVisible(item.id);
         await tick();
@@ -594,6 +606,7 @@
       const entry = getOrCreateReadingHistoryCacheEntry(nextCacheKey);
       activeScoreBundle = getOrCreateScoreBundle(entry);
       readingHistory = entry.items;
+      readDateDrafts = {};
       readingHistoryState = entry.state === "loading" ? "idle" : entry.state;
       readingHistoryError = entry.error;
       detachScoreHost = activeScoreBundle.attach(mountedScoreHost);
@@ -745,7 +758,9 @@
                 readonly={pendingReadDateIds.has(item.id)}
                 aria-disabled={pendingReadDateIds.has(item.id)}
                 aria-busy={pendingReadDateIds.has(item.id)}
-                oninput={(event) => !pendingReadDateIds.has(item.id) &&
+                onfocus={() => onRefreshToday?.()}
+                oninput={(event) =>
+                  !pendingReadDateIds.has(item.id) &&
                   (readDateDrafts = {
                     ...readDateDrafts,
                     [item.id]: (event.currentTarget as HTMLInputElement).value,
@@ -759,8 +774,10 @@
                 disabled={isReadDateSaveDisabled({
                   savedReadAt: item.read_at,
                   draftValue: readDateDrafts[item.id],
-                  pending: pendingReadDateIds.has(item.id),
-                })}
+                  pending: false,
+                }) && !pendingReadDateIds.has(item.id)}
+                aria-disabled={pendingReadDateIds.has(item.id)}
+                aria-busy={pendingReadDateIds.has(item.id)}
                 onclick={() => void saveReadHistoryDate(item)}
               >Save date</button>
               {#if item.read_at}
@@ -770,7 +787,9 @@
                   aria-label={`Clear completion date for ${item.title}`}
                   data-clear-read-date={item.id}
                   aria-disabled={pendingReadDateIds.has(item.id)}
-                  onclick={() => void saveReadHistoryDate(item, null)}
+                  aria-busy={pendingReadDateIds.has(item.id)}
+                  onclick={(event) =>
+                    void saveReadHistoryDate(item, null, event.currentTarget)}
                 >Clear date</button>
               {/if}
             </div>

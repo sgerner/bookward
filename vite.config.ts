@@ -99,6 +99,7 @@ export const CHROMIUM_SPEC_FILES = [
 	'src/lib/pending-focus.spec.ts',
 	'src/lib/sticky-shell-mobile-scrollport.spec.ts',
 	'src/lib/text-resize-spacing.spec.ts',
+	'src/routes/api/reading-history.spec.ts',
 	'src/routes/lazy-hydration.spec.ts',
 	'src/routes/page-load.spec.ts',
 	'src/routes/page-ssr.spec.ts',
