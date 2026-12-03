@@ -4642,7 +4642,7 @@ def _candidate_was_actively_imported(
         "WHERE e.candidate_id=? "
         "AND e.event_type IN ('save','reject','maybe_later','restore','librarr_import')"
         f"{excl_clause} "
-        f"AND {event_not_undo_compensation_sql('e')} "
+        f"AND {event_not_undo_compensation_sql('e', include_source=True)} "
         f"AND {event_not_undone_feedback_sql('e', 'f')} "
         "ORDER BY datetime(e.occurred_at) DESC, e.id DESC LIMIT 1",
         params,
@@ -4661,7 +4661,7 @@ def _candidate_was_actively_imported(
         "SELECT e.event_type "
         "FROM recommendation_events e "
         "WHERE e.candidate_id=? "
-        "AND COALESCE(e.event_key, '') GLOB 'undo-feedback:*'"
+        f"AND NOT {event_not_undo_compensation_sql('e', include_source=True)}"
         f"{excl_clause} "
         "ORDER BY datetime(e.occurred_at) DESC, e.id DESC LIMIT 1",
         params,
@@ -4688,7 +4688,7 @@ def _resolve_shortlist_save_provenance(
         "FROM recommendation_events e "
         "WHERE e.candidate_id=? "
         "AND e.event_type IN ('save','reject','maybe_later','restore') "
-        f"AND {event_not_undo_compensation_sql('e')} "
+        f"AND {event_not_undo_compensation_sql('e', include_source=True)} "
         f"AND {event_not_undone_feedback_sql('e', 'f')} "
         "ORDER BY datetime(e.occurred_at) DESC, e.id DESC LIMIT 1",
         (cid,),
@@ -4704,7 +4704,7 @@ def _resolve_shortlist_save_provenance(
             "SELECT e.id, e.event_key, e.run_id, e.event_type "
             "FROM recommendation_events e "
             "WHERE e.candidate_id=? "
-            "AND COALESCE(e.event_key, '') GLOB 'undo-feedback:*' "
+            f"AND NOT {event_not_undo_compensation_sql('e', include_source=True)} "
             "ORDER BY datetime(e.occurred_at) DESC, e.id DESC LIMIT 1",
             (cid,),
         ).fetchone()
@@ -5081,18 +5081,43 @@ def delete_reading_history_entry(
                         source="librarr",
                     )
                     prior_import = con.execute(
-                        "SELECT e.run_id FROM recommendation_events e "
+                        "SELECT e.id, e.event_key, e.run_id FROM recommendation_events e "
                         "WHERE e.candidate_id=? AND e.event_type='librarr_import' "
-                        f"AND {event_not_undo_compensation_sql('e')} "
-                        "AND e.run_id IS NOT NULL "
+                        f"AND {event_not_undo_compensation_sql('e', include_source=True)} "
+                        f"AND {event_not_undone_feedback_sql('e', 'f')} "
                         "ORDER BY datetime(e.occurred_at) DESC, e.id DESC LIMIT 1",
                         (cid,),
                     ).fetchone()
+                    if prior_import is None:
+                        prior_import = con.execute(
+                            "SELECT e.id, e.event_key, e.run_id FROM recommendation_events e "
+                            "WHERE e.candidate_id=? AND e.event_type='librarr_import' "
+                            f"AND NOT {event_not_undo_compensation_sql('e', include_source=True)} "
+                            "ORDER BY datetime(e.occurred_at) DESC, e.id DESC LIMIT 1",
+                            (cid,),
+                        ).fetchone()
                     import_run_id: str | None = None
-                    if prior_import and prior_import["run_id"]:
-                        candidate_import_run = str(prior_import["run_id"])
-                        if _run_impression(con, candidate_import_run, cid) is not None:
-                            import_run_id = candidate_import_run
+                    if prior_import is not None:
+                        if prior_import["run_id"]:
+                            candidate_import_run = str(prior_import["run_id"])
+                            if _run_impression(con, candidate_import_run, cid) is not None:
+                                import_run_id = candidate_import_run
+                        if import_run_id is None and prior_import["event_key"]:
+                            archived_import = con.execute(
+                                "SELECT run_id FROM recommendation_evidence_outcomes "
+                                "WHERE event_key=? AND label_kind='librarr_import' "
+                                "ORDER BY event_revision DESC, id DESC LIMIT 1",
+                                (str(prior_import["event_key"]),),
+                            ).fetchone()
+                            if (
+                                archived_import is not None
+                                and archived_import["run_id"]
+                                and _run_impression(
+                                    con, str(archived_import["run_id"]), cid
+                                )
+                                is not None
+                            ):
+                                import_run_id = str(archived_import["run_id"])
                     _record_librarr_import_in_connection(
                         con,
                         cid,

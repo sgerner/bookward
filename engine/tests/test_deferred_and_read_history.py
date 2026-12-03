@@ -1531,12 +1531,13 @@ def test_delete_reading_history_coordinates_shared_runs_exact_candidate_states_a
     )
     assert sib_fb.status_code == 200
 
-    # 2. discover_saved_cid (#426 + #400 coordination):
+    # 2. discover_saved_cid (#426 + #400 + #481 coordination):
     # save (0.8) + librarr_imports (complete + pending/failed history) + 0.7 librarr_import outcome
     # -> mark read -> delete("discover"):
     # - Restores exact candidate state status='recommended', score=86.0, scrubbed explanation, score_batch_id=None
-    # - Retracts explicit_feedback save and purges read outcome while preserving librarr_imports rows
-    #   and the 0.7-confidence librarr_import outcome (#426)
+    # - Retracts explicit_feedback save and purges read outcome while preserving librarr_imports rows,
+    #   the 0.7-confidence librarr_import row in recommendation_outcomes (#426), and point-in-time
+    #   outcomes before the restore cutoff, while clearing active shortlist/import state at cutoff=None (#481)
     # - Records non-undoable restore feedback (previous_status='read'), excludes from Passed (#400),
     #   and leaves neutral latest observation in interaction_personalization.
     disc_fb = client.post(
@@ -1545,6 +1546,11 @@ def test_delete_reading_history_coordinates_shared_runs_exact_candidate_states_a
     )
     assert disc_fb.status_code == 200
     with transaction() as con:
+        con.execute(
+            "UPDATE recommendation_events SET occurred_at='2026-03-02T10:00:00+00:00' "
+            "WHERE candidate_id=? AND event_type='save'",
+            (discover_saved_cid,),
+        )
         con.execute(
             "INSERT INTO librarr_imports(candidate_id,idempotency_key,status,remote_id) "
             "VALUES(?,'imp-disc-complete','complete','rem-disc-1'),"
@@ -1556,6 +1562,11 @@ def test_delete_reading_history_coordinates_shared_runs_exact_candidate_states_a
             (discover_saved_cid,),
         )
         _record_librarr_import_in_connection(con, discover_saved_cid, run_id=shared_run_id)
+        con.execute(
+            "UPDATE recommendation_events SET occurred_at='2026-03-03T10:00:00+00:00' "
+            "WHERE candidate_id=? AND event_type='librarr_import'",
+            (discover_saved_cid,),
+        )
     disc_read_id = int(
         client.post(
             f"/api/recommendations/{discover_saved_cid}/read",
@@ -2104,7 +2115,18 @@ def test_delete_reading_history_coordinates_shared_runs_exact_candidate_states_a
         eval_by_cid[discover_saved_cid]["label_kind"],
         eval_by_cid[discover_saved_cid]["label"],
         eval_by_cid[discover_saved_cid]["confidence"],
-    ) == ("librarr_import", 1.0, 0.7)
+    ) == (None, None, None)
+    disc_before_restore = _censor_row(
+        eval_by_cid[discover_saved_cid],
+        datetime(2026, 3, 4, tzinfo=UTC),
+    )
+    assert {
+        (item["label_kind"], item["label"], item["confidence"])
+        for item in disc_before_restore["observed_outcomes"]
+    } == {
+        ("explicit_feedback", 1.0, 0.8),
+        ("librarr_import", 1.0, 0.7),
+    }
     assert (
         eval_by_cid[shortlist_saved_cid]["label_kind"],
         eval_by_cid[shortlist_saved_cid]["label"],
