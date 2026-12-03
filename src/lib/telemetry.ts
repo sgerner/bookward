@@ -126,3 +126,60 @@ export function createTelemetryClient(options: TelemetryOptions = {}) {
 }
 
 export type TelemetryClient = ReturnType<typeof createTelemetryClient>;
+
+import { onceVisible } from "./actions/once-visible.js";
+
+export type VisibilityTrackingOptions = {
+  candidateId: number;
+  enabled?: boolean;
+  onVisible: (candidateId: number) => void;
+};
+
+export function observeRecommendationVisibility(
+  node: HTMLElement,
+  initialDetail: VisibilityTrackingOptions,
+) {
+  let detail = initialDetail;
+  let sent = false;
+  let subscription: ReturnType<typeof onceVisible> | undefined;
+
+  const markVisible = () => {
+    if (sent || detail.enabled === false) return;
+    sent = true;
+    subscription = undefined;
+    detail.onVisible(detail.candidateId);
+  };
+
+  function startObserving() {
+    if (sent || detail.enabled === false || subscription) return;
+    subscription = onceVisible(node, markVisible);
+  }
+
+  function stopObserving() {
+    if (!subscription) return;
+    const active = subscription;
+    subscription = undefined;
+    active.destroy();
+  }
+
+  startObserving();
+
+  return {
+    update(nextDetail: VisibilityTrackingOptions) {
+      const candidateChanged = nextDetail.candidateId !== detail.candidateId;
+      detail = nextDetail;
+      if (candidateChanged) {
+        sent = false;
+        stopObserving();
+      }
+      if (detail.enabled === false) {
+        stopObserving();
+      } else {
+        startObserving();
+      }
+    },
+    destroy() {
+      stopObserving();
+    },
+  };
+}

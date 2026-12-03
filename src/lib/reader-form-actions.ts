@@ -134,6 +134,7 @@ export function createMarkReadSubmit<TData = Record<string, unknown>>(options: {
 	startOptimistic: (formData: FormData) => OptimisticChange | void;
 	onSuccess: (data?: TData, formData?: FormData) => void;
 	onSuccessResult?: (data: Record<string, unknown> | undefined) => void;
+	getView?: () => string;
 }): SubmitFunction {
 	const key = `shortlist-read-${options.bookId}`;
 	return ({ formData, formElement, submitter, cancel }) => {
@@ -157,6 +158,10 @@ export function createMarkReadSubmit<TData = Record<string, unknown>>(options: {
 		) {
 			cancel?.();
 			return;
+		}
+		const view = options.getView?.();
+		if (view && !formData.has('view')) {
+			formData.set('view', view);
 		}
 		const doc =
 			formElement?.ownerDocument ??
@@ -332,6 +337,7 @@ export function createUndoDecisionSubmit<
 	clearUndoKey: (key: string) => void;
 	clearUndoSnapshots?: (ids: number[]) => void;
 	announceError: (message: string) => void;
+	getView?: () => string;
 	onSuccess?: (data?: TData, formData?: FormData) => void;
 	onFailure?: (params: {
 		status: number;
@@ -362,6 +368,10 @@ export function createUndoDecisionSubmit<
 		) {
 			cancel?.();
 			return;
+		}
+		const view = options.getView?.();
+		if (view && !formData.has('view')) {
+			formData.set('view', view);
 		}
 		const ids = parseUndoFormIds(formData);
 		const state = options.onBeforeOptimistic?.({
@@ -457,6 +467,8 @@ export function createPendingActionSubmit<
 		context: { action: URL; submitter: HTMLElement | null }
 	) => OptimisticChange | void;
 	announceError: (message: string) => void;
+	getView?: () => string;
+	refreshWorkspace?: () => Promise<void>;
 	shouldReloadSourceToggle?: (resultData?: Record<string, unknown>, formData?: FormData) => boolean;
 	reloadWorkspace?: () => Promise<void>;
 	onSuccess?: (params: {
@@ -504,6 +516,10 @@ export function createPendingActionSubmit<
 		) {
 			cancel?.();
 			return;
+		}
+		const view = options.getView?.();
+		if (view && !formData.has('view')) {
+			formData.set('view', view);
 		}
 		applySubmitterFormData(formData, resolvedSubmitter);
 		const state = options.onBeforeOptimistic?.({
@@ -553,8 +569,9 @@ export function createPendingActionSubmit<
 						})
 					: false;
 				const resetForm = succeeded && shouldResetPendingForm(pendingKey);
-				if (reloadWorkspace && options.reloadWorkspace) {
-					await options.reloadWorkspace();
+				const workspaceReloader = options.reloadWorkspace ?? options.refreshWorkspace;
+				if (reloadWorkspace && workspaceReloader) {
+					await workspaceReloader();
 					await update({
 						reset: resetForm,
 						navigate: false,

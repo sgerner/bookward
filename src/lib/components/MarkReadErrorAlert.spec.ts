@@ -95,4 +95,39 @@ describe('MarkReadErrorAlert and createMarkReadSubmit', () => {
 		expect(rollback).not.toHaveBeenCalled();
 		expect(errors).toEqual(['']);
 	});
+
+	it('propagates active view while keeping delta-only non-invalidating update on success', async () => {
+		const update = vi.fn().mockResolvedValue(undefined);
+		const onSuccess = vi.fn();
+		const action = new URL('http://afterword.test/?/markRead');
+		const formData = new FormData();
+
+		const submit = createMarkReadSubmit({
+			bookId: 9,
+			getView: () => 'saved',
+			setError: () => {},
+			setPending: () => {},
+			startOptimistic: () => {},
+			onSuccess
+		});
+
+		const callback = submit({
+			action,
+			formData,
+			submitter: null
+		} as never);
+		expect(action.search).toBe('?/markRead');
+		expect(formData.get('view')).toBe('saved');
+
+		await (callback as (arg: unknown) => Promise<void>)({
+			update,
+			result: { type: 'success', status: 200, data: { message: 'Marked Read.' } }
+		});
+		expect(update).toHaveBeenCalledWith({
+			reset: false,
+			navigate: false,
+			invalidateAll: false
+		});
+		expect(onSuccess).toHaveBeenCalledWith({ message: 'Marked Read.' }, formData);
+	});
 });

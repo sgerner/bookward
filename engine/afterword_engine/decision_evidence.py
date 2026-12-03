@@ -62,6 +62,7 @@ from .scoring import (
     format_to_read_shelf_explanation,
     to_read_shelf_provider,
 )
+from .run_metadata import is_discovery_exposure_item
 from .shelf_evidence_index import (
     ANY_SHELF_PROVIDER,
     archive_snapshot_identity_row,
@@ -362,6 +363,7 @@ def _runtime_source_lineage() -> dict[str, Any]:
         "subjects.py",
         "identity.py",
         "ingestion.py",
+        "run_metadata.py",
         "learning.py",
         "evidence_archive.py",
         "decision_evidence.py",
@@ -1639,12 +1641,17 @@ def archive_served_exposures(
     run_id: str,
     recommendations: Iterable[Mapping[str, Any]],
     presented_at: str,
+    offset: int = 0,
     identity_hashes: Mapping[int, str] | None = None,
     candidate_match_keys: dict[int, Any] | Mapping[int, Any] | None = None,
 ) -> int:
     """Copy actual returned slots into the cleanup-independent evidence tables."""
 
-    items = list(recommendations)
+    if isinstance(offset, bool) or int(offset) < 0:
+        raise ValueError("Exposure offset must be a non-negative integer")
+    items = [
+        item for item in recommendations if is_discovery_exposure_item(item)
+    ]
     if len(items) > MAX_EXPOSURES_PER_RUN:
         LOGGER.warning("Recommendation evidence exposure cap exceeded")
         return 0
@@ -1657,7 +1664,7 @@ def archive_served_exposures(
         and _sqlite_table_exists(connection, "recommendation_exposure_shelf_matches")
     )
     archived = 0
-    for rank, item in enumerate(items, 1):
+    for rank, item in enumerate(items, int(offset) + 1):
         try:
             candidate_id = _candidate_id(item)
             if candidate_id is None:
