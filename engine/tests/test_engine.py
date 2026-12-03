@@ -71,8 +71,8 @@ from afterword_engine.main import (
 from afterword_engine.digest import digest_is_due, digest_preview, send_digest, validate_digest_config
 
 @pytest.fixture()
-def database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(settings, "db", str(tmp_path / "test.db"))
+def database(tmp_path: Path):
+    settings.db = str(tmp_path / "test.db")
     initialize()
     profiles.initialize_auth()
     return settings.db
@@ -102,8 +102,8 @@ def _assert_retired_llm_removed():
     ) is None
 
 
-def test_database_files_are_owner_only(tmp_path, monkeypatch):
-    monkeypatch.setattr(settings, "db", str(tmp_path / "private.db"))
+def test_database_files_are_owner_only(tmp_path):
+    settings.db = str(tmp_path / "private.db")
     Path(settings.db).touch(mode=0o644)
     Path(settings.db).chmod(0o644)
 
@@ -830,7 +830,6 @@ def test_discover_feed_urls_resolves_relative_links_deduplicates_and_deprioritiz
 
 @respx.mock
 def test_preview_source_autodiscovers_atom_after_redirect_and_prioritizes_populated_feed(
-    database,
     monkeypatch,
 ):
     monkeypatch.setattr(
@@ -916,7 +915,6 @@ def test_preview_source_autodiscovers_atom_after_redirect_and_prioritizes_popula
 
 @respx.mock
 def test_autodiscovery_enforces_ssrf_caps_fetches_and_keeps_direct_html_single_fetch(
-    database,
     monkeypatch,
 ):
     def fake_getaddrinfo(host, port, *args, **kwargs):
@@ -3686,7 +3684,7 @@ def test_book_metadata_lookup_supplies_summary_and_year():
 
 
 @respx.mock
-def test_metadata_enrichment_reuses_duplicate_provider_lookups(database):
+def test_metadata_enrichment_reuses_duplicate_provider_lookups():
     route = respx.get(OPEN_LIBRARY_SEARCH).mock(
         return_value=httpx.Response(
             200,

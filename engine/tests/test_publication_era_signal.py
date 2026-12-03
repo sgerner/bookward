@@ -216,3 +216,44 @@ def test_supported_date_formats_always_normalize_to_utc_days():
         assert result == expected
         assert type(result) is date
     assert _day_value('2022-01-01garbage') is None
+
+
+def test_fit_publication_era_signal_parses_row_days_and_ratings_once_per_row(monkeypatch):
+    import afterword_engine.publication_era_signal as era_mod
+
+    rows, vectors = _history(era_effect=True, count=150)
+    # Include an unrated row to confirm unrated rows skip date parsing altogether.
+    rows.append(
+        {
+            "id": 999,
+            "author": "unrated-author",
+            "rating": None,
+            "read_at": "2023-05-01",
+            "first_publication_year": 1980,
+            "baseline_score": 50.0,
+        }
+    )
+    vectors.append([1.0, 1.0])
+
+    day_calls = 0
+    rating_calls = 0
+    real_row_day = era_mod._row_day
+    real_rating = era_mod._rating
+
+    def counting_row_day(row):
+        nonlocal day_calls
+        day_calls += 1
+        return real_row_day(row)
+
+    def counting_rating(row):
+        nonlocal rating_calls
+        rating_calls += 1
+        return real_rating(row)
+
+    monkeypatch.setattr(era_mod, "_row_day", counting_row_day)
+    monkeypatch.setattr(era_mod, "_rating", counting_rating)
+
+    fit = fit_publication_era_signal(rows, vectors, _baseline)
+    assert fit.activated
+    assert rating_calls == len(rows)
+    assert day_calls == len(rows) - 1

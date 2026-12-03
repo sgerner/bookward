@@ -925,7 +925,10 @@ describe("triage focus handoff and Undo StatusRegion in headless Chromium", () =
         if (el.hasAttribute('data-undo-button')) {
           return 'undo:' + el.getAttribute('data-undo-button');
         }
-        if (el.hasAttribute('data-read-menu-trigger')) {
+        if (
+          el.hasAttribute('data-read-menu-trigger') ||
+          (el.getAttribute('aria-controls') || '').startsWith('read-menu-panel-')
+        ) {
           return cardPart + 'read-menu-trigger';
         }
         if (el.hasAttribute('data-card-action')) {
@@ -935,7 +938,7 @@ describe("triage focus handoff and Undo StatusRegion in headless Chromium", () =
       };
 
       // Locate the pre-mounted Undo StatusRegion right after the transient notice node inside #main-content
-      const mainLiveRegions = Array.from(document.querySelectorAll('#main-content > [role="status"], #main-content > [role="alert"]'));
+      const mainLiveRegions = Array.from(document.querySelectorAll('#main-content [role="status"], #main-content [role="alert"]'));
       const undoLiveRegion = mainLiveRegions[1];
       const undoMutations = [];
       const observer = new MutationObserver(() => {
@@ -980,12 +983,12 @@ describe("triage focus handoff and Undo StatusRegion in headless Chromium", () =
       await wait(15);
       const afterSuccessUndoFocus = describeFocus();
 
-      // 5. Discover More options -> Mark Read cancel -> restores [data-read-menu-trigger="102"]
-      const menuTrigger102 = document.querySelector('[data-read-menu-trigger="102"]');
+      // 5. Discover More options -> Mark Read cancel -> restores More options trigger on Book 102
+      const menuTrigger102 = document.querySelector('button[aria-controls="read-menu-panel-102"]');
       menuTrigger102.focus();
       menuTrigger102.click();
-      await waitFor(() => Boolean(document.querySelector('[data-read-menu-root="102"] button:not([data-read-menu-trigger])')));
-      const popoverMarkReadBtn = document.querySelector('[data-read-menu-root="102"] button:not([data-read-menu-trigger])');
+      await waitFor(() => Boolean(document.querySelector('#read-menu-panel-102:not([hidden]) button')));
+      const popoverMarkReadBtn = document.querySelector('#read-menu-panel-102:not([hidden]) button');
       popoverMarkReadBtn.focus();
       popoverMarkReadBtn.click();
       await waitFor(() => Boolean(document.querySelector('dialog [data-modal-initial-focus]')));
@@ -997,8 +1000,8 @@ describe("triage focus handoff and Undo StatusRegion in headless Chromium", () =
       // 6. Discover More options -> Mark Read submit -> hands focus to primary action on Book 103
       const menuTriggerAgain = document.activeElement;
       menuTriggerAgain.click();
-      await waitFor(() => Boolean(document.querySelector('[data-read-menu-root="102"] button:not([data-read-menu-trigger])')));
-      const popoverMarkReadAgain = document.querySelector('[data-read-menu-root="102"] button:not([data-read-menu-trigger])');
+      await waitFor(() => Boolean(document.querySelector('#read-menu-panel-102:not([hidden]) button')));
+      const popoverMarkReadAgain = document.querySelector('#read-menu-panel-102:not([hidden]) button');
       popoverMarkReadAgain.focus();
       popoverMarkReadAgain.click();
       await waitFor(() => Boolean(document.querySelector('dialog form button[type="submit"]')));

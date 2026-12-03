@@ -1623,13 +1623,16 @@ describe("rejected lazy chunk imports across Reading History, Librarr, and view 
       window.__flush();
 
       window.__armChunkFailure('MarkReadModal', { count: 1, delayMs: 10 });
-      const menuTrigger = document.querySelector('button[data-read-menu-trigger="601"]');
+      const menuTrigger = document.querySelector('button[aria-controls="read-menu-panel-601"]');
       menuTrigger.focus();
       menuTrigger.click();
       window.__flush();
 
+      for (let i = 0; i < 30 && !document.querySelector('#read-menu-panel-601:not([hidden]) button[aria-label^="Mark Read:"]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
       const menuMarkReadBtn = document.querySelector(
-        '[data-read-menu-root="601"] button[aria-label^="Mark Read:"]',
+        '#read-menu-panel-601:not([hidden]) button[aria-label^="Mark Read:"]',
       );
       menuMarkReadBtn.focus();
       menuMarkReadBtn.click();
