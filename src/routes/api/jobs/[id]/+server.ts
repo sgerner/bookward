@@ -4,6 +4,7 @@ import { SESSION_COOKIE } from '#lib/server/cookies.js';
 import {
 	engine,
 	engineStatus,
+	isServiceAuthMismatch,
 	sanitizeJobError,
 	sanitizeJobResult
 } from '#lib/server/engine.js';
@@ -130,7 +131,11 @@ export const GET: RequestHandler = async ({ params, cookies, request, locals }) 
 		const status = engineStatus(error);
 		const detail = error instanceof Error ? error.message : 'Job status could not be loaded.';
 		return Response.json(
-			{ detail, message: detail },
+			{
+				detail,
+				message: detail,
+				...(isServiceAuthMismatch(error) ? { code: error.code } : {})
+			},
 			{ status, headers: NO_STORE_HEADERS }
 		);
 	}

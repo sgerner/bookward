@@ -1,6 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SESSION_COOKIE } from '#lib/server/cookies.js';
-import { EngineError } from '#lib/server/engine.js';
+import {
+	EngineError,
+	SERVICE_AUTH_MISMATCH_CODE,
+	SERVICE_AUTH_MISMATCH_MESSAGE
+} from '#lib/server/engine.js';
 
 const { engineMock } = vi.hoisted(() => ({ engineMock: vi.fn() }));
 
@@ -151,8 +155,18 @@ describe('GET /api/jobs/[id]', () => {
 		expect(JSON.stringify(body)).not.toContain('secret-lease');
 	});
 
-	it('forwards upstream EngineError status codes cleanly', async () => {
-		engineMock.mockRejectedValueOnce(new EngineError('Job not found', 404));
+	it('forwards upstream EngineError status codes cleanly and preserves service_auth_mismatch codes', async () => {
+		engineMock
+			.mockRejectedValueOnce(new EngineError('Job not found', 404))
+			.mockRejectedValueOnce(
+				new EngineError(
+					SERVICE_AUTH_MISMATCH_MESSAGE,
+					503,
+					undefined,
+					true,
+					SERVICE_AUTH_MISMATCH_CODE
+				)
+			);
 
 		const response = await GET({
 			params: { id: VALID_UUID },
@@ -165,6 +179,20 @@ describe('GET /api/jobs/[id]', () => {
 		expect(await response.json()).toEqual({
 			detail: 'Job not found',
 			message: 'Job not found'
+		});
+
+		const mismatchResponse = await GET({
+			params: { id: VALID_UUID },
+			cookies: makeCookies('session-1'),
+			request: new Request(`http://bookward.test/api/jobs/${VALID_UUID}`),
+			locals: { user: { user_id: 'u1' } }
+		} as never);
+
+		expect(mismatchResponse.status).toBe(503);
+		expect(await mismatchResponse.json()).toEqual({
+			detail: SERVICE_AUTH_MISMATCH_MESSAGE,
+			message: SERVICE_AUTH_MISMATCH_MESSAGE,
+			code: SERVICE_AUTH_MISMATCH_CODE
 		});
 	});
 
