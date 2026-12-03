@@ -328,9 +328,14 @@ export function resolveNeededHydrationTarget(params: {
   decisionFilter: DecisionFilter;
   hydrated: HydratedOverviewSlices;
   restoreFenced?: boolean;
+  digestRequested?: boolean;
 }): HydrationTarget | null {
   if (params.restoreFenced) return null;
-  if (params.activeView === "discover" && !params.hydrated.discover) {
+  if (
+    params.activeView === "discover" &&
+    !params.digestRequested &&
+    !params.hydrated.discover
+  ) {
     return "discover";
   }
   if (params.activeView === "saved" && !params.hydrated.saved) {

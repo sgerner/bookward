@@ -589,9 +589,16 @@
         book.genres.some((item) => item.trim().toLowerCase() === genre))
     );
   }
+  function normalizeBookProvenance(book: PageBook): PageBook {
+    return book.status === "recommended" || !book.recommendation_run_id
+      ? book
+      : { ...book, recommendation_run_id: "" };
+  }
   function withStatusOverride(book: PageBook): PageBook {
     const status = bookStatusOverrides[book.id];
-    return status === undefined ? book : { ...book, status };
+    return normalizeBookProvenance(
+      status === undefined ? book : { ...book, status },
+    );
   }
   function sourceEnabled(source: { id: number; enabled: number }) {
     return sourceEnabledOverrides[source.id] ?? Boolean(source.enabled);
@@ -628,19 +635,45 @@
   );
   const allBooks = $derived.by(() => {
     const byId = new Map<number, PageBook>();
-    for (const book of [
-      ...workspaceDiscoverBooks,
-      ...workspaceShortlistBooks,
-      ...(workspaceDigestBooks ?? []),
-      ...workspaceDecisions,
-      ...additionalDiscoverBooks,
-      ...filteredDiscoverBooks,
-      ...additionalDecisionBooks,
-      ...queriedDecisionBooks,
-      ...detachedBooks.values(),
-    ]) {
-      if (!byId.has(book.id)) {
-        byId.set(book.id, withStatusOverride(book));
+    const orderedSlices = digestRequested
+      ? [
+          ...(workspaceDigestBooks ?? []),
+          ...workspaceDiscoverBooks,
+          ...workspaceShortlistBooks,
+          ...additionalDiscoverBooks,
+          ...filteredDiscoverBooks,
+          ...workspaceDecisions,
+          ...additionalDecisionBooks,
+          ...queriedDecisionBooks,
+          ...detachedBooks.values(),
+        ]
+      : [
+          ...workspaceDiscoverBooks,
+          ...workspaceShortlistBooks,
+          ...additionalDiscoverBooks,
+          ...filteredDiscoverBooks,
+          ...(workspaceDigestBooks ?? []),
+          ...workspaceDecisions,
+          ...additionalDecisionBooks,
+          ...queriedDecisionBooks,
+          ...detachedBooks.values(),
+        ];
+    for (const raw of orderedSlices) {
+      const book = withStatusOverride(raw);
+      const existing = byId.get(book.id);
+      if (!existing) {
+        byId.set(book.id, book);
+      } else if (
+        digestRequested &&
+        existing.status === "recommended" &&
+        !existing.recommendation_run_id &&
+        book.status === "recommended" &&
+        book.recommendation_run_id
+      ) {
+        byId.set(book.id, {
+          ...existing,
+          recommendation_run_id: book.recommendation_run_id,
+        });
       }
     }
     for (const [id, snap] of undoBookSnapshots) {
@@ -940,18 +973,45 @@
       rawGenre.trim()
     );
   }
-  const selectedDigestCount = $derived(selectedDigestIds.size);
-  const selectedDigestRunId = $derived.by(() => {
-    if (!selectedDigestIds.size) return "";
-    const booksById = new Map(allBooks.map((book) => [book.id, book]));
-    let sharedRunId = "";
-    for (const id of selectedDigestIds) {
-      const runId = booksById.get(id)?.recommendation_run_id?.trim() ?? "";
-      if (runId.length < 8) return "";
-      if (!sharedRunId) sharedRunId = runId;
-      else if (sharedRunId !== runId) return "";
+  function resolveActiveSurfaceBook(candidateId: number): PageBook | undefined {
+    if (activeView === "discover") {
+      const activeList = digestRequested ? activeDigestReviewBooks : discoverViewBooks;
+      return (
+        activeList.find((book) => book.id === candidateId) ??
+        (digestRequested
+          ? undefined
+          : unfilteredDiscoverBooks.find((book) => book.id === candidateId)) ??
+        allBooks.find((book) => book.id === candidateId)
+      );
     }
-    return sharedRunId;
+    if (activeView === "saved") {
+      return (
+        savedBooks.find((book) => book.id === candidateId) ??
+        allBooks.find((book) => book.id === candidateId)
+      );
+    }
+    if (activeView === "decisions") {
+      return (
+        decisionBooks.find((book) => book.id === candidateId) ??
+        allBooks.find((book) => book.id === candidateId)
+      );
+    }
+    return allBooks.find((book) => book.id === candidateId);
+  }
+  const selectedDigestCount = $derived(selectedDigestIds.size);
+  const selectedDigestEntries = $derived.by(() => {
+    if (!selectedDigestIds.size) return [] as Array<{ id: number; runId: string }>;
+    const activeList = digestRequested ? activeDigestReviewBooks : discoverViewBooks;
+    const activeById = new Map(activeList.map((book) => [book.id, book]));
+    const fallbackById = new Map(allBooks.map((book) => [book.id, book]));
+    return [...selectedDigestIds].map((id) => {
+      const book = activeById.get(id) ?? fallbackById.get(id);
+      const runId =
+        book?.status === "recommended"
+          ? (book.recommendation_run_id?.trim() ?? "")
+          : "";
+      return { id, runId: runId.length >= 8 ? runId : "" };
+    });
   });
   const defaultSourceEnabled = $derived(
     defaultSourceEnabledOverride ?? Boolean(workspaceProfile.default_source_enabled),
@@ -3218,9 +3278,10 @@
   }
 
   function getBookRunId(bookId: number) {
-    return String(
-      allBooks.find((book) => book.id === bookId)?.recommendation_run_id || "",
-    ).trim();
+    const targetBook = resolveActiveSurfaceBook(bookId);
+    return activeView === "discover" && targetBook?.status === "recommended"
+      ? String(targetBook.recommendation_run_id || "").trim()
+      : "";
   }
 
 
@@ -3359,10 +3420,20 @@
 
   function recordBookEvent(
     candidateId: number,
-    eventType: "visible" | "detail_open" | "source_open" | "librarr_search" | "librarr_import",
+    eventType: "visible" | "detail_open" | "source_open" | "librarr_search",
     metadata: Record<string, unknown> = {},
   ) {
-    const runId = String(allBooks.find((book) => book.id === candidateId)?.recommendation_run_id || "");
+    const book = resolveActiveSurfaceBook(candidateId);
+    if (
+      eventType === "visible" &&
+      (activeView !== "discover" || book?.status !== "recommended")
+    ) {
+      return;
+    }
+    const runId =
+      activeView === "discover" && book?.status === "recommended"
+        ? String(book.recommendation_run_id || "").trim()
+        : "";
     telemetry.enqueue({
       candidate_id: candidateId,
       event_type: eventType,
@@ -3396,6 +3467,7 @@
       decisionFilter,
       hydrated: hydratedSlices,
       restoreFenced,
+      digestRequested,
     }),
   );
 
@@ -3793,7 +3865,7 @@
   });
 
   $effect(() => {
-    if (!hydratedSlices.discover) return;
+    if (!digestRequested && !hydratedSlices.discover) return;
     const selected = discoverGenre.trim().toLowerCase();
     if (selected && !discoverGenres.some((genre) => genre.toLowerCase() === selected)) {
       discoverGenre = "";
@@ -4304,7 +4376,7 @@
         {@const viewHasFilter = Boolean(viewSearch.trim() || viewGenre.trim())}
         {@const viewSliceHydrated =
           view === "discover"
-            ? hydratedSlices.discover
+            ? digestRequested || hydratedSlices.discover
             : view === "saved"
               ? hydratedSlices.saved
               : decisionFilter === "read" || hydratedSlices.decisions}
@@ -4449,8 +4521,7 @@
               {#if selectedDigestCount > 0}
                 <form method="POST" action="?/shortlistBulk" use:enhance={setPendingDigestBulk()}>
                   <ProfileField profileId={data.user?.profile_id} />
-                  {#if selectedDigestRunId}<input type="hidden" name="run_id" value={selectedDigestRunId} />{/if}
-                  {#each [...selectedDigestIds] as id (id)}<input type="hidden" name="ids" value={id} />{/each}
+                  {#each selectedDigestEntries as entry (entry.id)}<input type="hidden" name="ids" value={entry.id} />{#if entry.runId}<input type="hidden" name="run_ids" value={`${entry.id}:${entry.runId}`} />{/if}{/each}
                   <button type="submit" class="btn btn-sm btn-reflow min-h-10 preset-filled-secondary-500" aria-disabled={isPending("shortlist-bulk")} aria-busy={isPending("shortlist-bulk")}>
                     {#if isPending("shortlist-bulk")}<RefreshCw size={15} class="animate-spin" />{:else}<Bookmark size={15} />{/if} Add {selectedDigestCount} to shortlist
                   </button>
