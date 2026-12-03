@@ -3786,7 +3786,6 @@ describe("page actions", () => {
           JSON.stringify({
             imported: item.imported,
             source: item.source,
-            job_id: `job-${item.source}`,
           }),
           {
             status: 200,
@@ -3815,6 +3814,81 @@ describe("page actions", () => {
     }
   });
 
+  async function advanceCsvJobTimers<T>(pending: T | Promise<T>, ms: number): Promise<T> {
+    const promise = Promise.resolve(pending);
+    let settled = false;
+    promise.then(
+      () => {
+        settled = true;
+      },
+      () => {
+        settled = true;
+      },
+    );
+    while (!settled && vi.getTimerCount() === 0) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    if (!settled) await vi.advanceTimersByTimeAsync(ms);
+    return promise;
+  }
+
+  it("reports CSV import completion and recommendation refresh status", async () => {
+    vi.useFakeTimers({ toNotFake: ["setImmediate", "clearImmediate"] });
+    try {
+      const body = new FormData();
+      body.set(
+        "file",
+        new File(["Title,Authors\nPiranesi,Susanna Clarke\n"], "storygraph.csv", {
+          type: "text/csv",
+        }),
+      );
+      const request = () =>
+        actions.importCsv!({
+          request: new Request("http://afterword.test", { method: "POST", body }),
+        } as never);
+      const response = (value: unknown) =>
+        new Response(JSON.stringify(value), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(
+          response({ imported: 3, source: "storygraph_csv", job_id: "job-sg-complete" }),
+        )
+        .mockResolvedValueOnce(
+          response({ status: "complete", error: null, result: '{"scored":3}' }),
+        );
+      vi.stubGlobal("fetch", fetchMock);
+
+      const completePromise = request();
+      await advanceCsvJobTimers(completePromise, 500);
+      await expect(completePromise).resolves.toEqual({
+        message: "Imported 3 books from The StoryGraph and refreshed recommendations.",
+        reloadWorkspace: true,
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+
+      fetchMock.mockReset();
+      fetchMock
+        .mockResolvedValueOnce(
+          response({ imported: 1, source: "goodreads_csv", job_id: "job-gr-failed" }),
+        )
+        .mockResolvedValueOnce(
+          response({ status: "failed", error: "Scoring failed.", result: null }),
+        );
+      const failedPromise = request();
+      await advanceCsvJobTimers(failedPromise, 500);
+      await expect(failedPromise).resolves.toMatchObject({
+        status: 502,
+        data: { message: "Scoring failed.", error: true },
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("retains importGoodreadsCsv compatibility and surfaces 400 format errors clearly", async () => {
     const unsupportedDetail =
       "CSV or TSV must match Goodreads, The StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing export format";
@@ -3822,7 +3896,7 @@ describe("page actions", () => {
       .fn()
       .mockResolvedValueOnce(
         new Response(
-          JSON.stringify({ imported: 1, source: "goodreads_csv", job_id: "job-gr" }),
+          JSON.stringify({ imported: 1, source: "goodreads_csv", job_id: null }),
           {
             status: 200,
             headers: { "content-type": "application/json" },

@@ -534,12 +534,36 @@ async function handleCsvImport(request: Request) {
   const body = new FormData();
   body.set("file", file, file.name);
   try {
-    const result = await engine<{ imported: number; source?: string }>(
+    const result = await engine<{
+      imported: number;
+      source?: string;
+      job_id?: string | null;
+    }>(
       "/api/import/csv",
       { method: "POST", body },
     );
     const provider = formatReadingSourceProvider(result.source);
     const noun = result.imported === 1 ? "book" : "books";
+    if (result.job_id) {
+      const job = await waitForJob(result.job_id, 20);
+      if (job.status === "complete") {
+        return {
+          message: `Imported ${result.imported} ${noun} from ${provider} and refreshed recommendations.`,
+          reloadWorkspace: true,
+        };
+      }
+      if (job.status === "failed") {
+        return fail(502, {
+          message:
+            job.error ||
+            `Imported ${result.imported} ${noun} from ${provider}, but recommendation refresh failed.`,
+        });
+      }
+      return {
+        message: `Imported ${result.imported} ${noun} from ${provider}. Recommendation refresh is still running (${result.job_id.slice(0, 8)}).`,
+        reloadWorkspace: true,
+      };
+    }
     return {
       message: `Imported ${result.imported} ${noun} from ${provider}.`,
       reloadWorkspace: true,
