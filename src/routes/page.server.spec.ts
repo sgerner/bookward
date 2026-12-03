@@ -2998,6 +2998,129 @@ describe("page actions", () => {
     );
   });
 
+  it("announces adaptive shortlist removal and exposes status 'new' when a removed book cannot return to Discover", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ id: 12, status: "new", decision_id: 88 }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const body = new FormData();
+    body.set("id", "12");
+    body.set("status", "recommended");
+    body.set("run_id", "run-shortlist-2");
+    const result = await actions.decide!({
+      request: new Request("http://afterword.test", { method: "POST", body }),
+    } as never);
+
+    expect(result).toEqual({
+      message: "Removed from your shortlist.",
+      status: "new",
+      undo_id: 88,
+      id: 12,
+      undo_label: "removing this book from your shortlist",
+      delta: {
+        books: [{ id: 12, status: "new" }],
+      },
+    });
+  });
+
+  it("announces when a shortlisted book is already on the Librarr wishlist for the configured format", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          id: 12,
+          status: "imported",
+          remote_id: "remote-12",
+          duplicate: true,
+        }),
+        {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const body = new FormData();
+    body.set("id", "12");
+    body.set("media_type", "ebook");
+    const result = await actions.importLibrar!({
+      request: new Request("http://afterword.test", { method: "POST", body }),
+    } as never);
+
+    expect(result).toEqual({
+      message: "Book is already on the Librarr wishlist for this format.",
+      delta: {
+        books: [{ id: 12, status: "imported" }],
+      },
+    });
+    expect(JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body))).toEqual({
+      media_type: "ebook",
+    });
+  });
+
+  it("returns undone_items alongside delta when undoDecision restores shortlist saved/imported statuses", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 12, status: "imported" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            undone: 2,
+            items: [
+              { id: 7, status: "saved" },
+              { id: 8, status: "imported" },
+            ],
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const singleBody = new FormData();
+    singleBody.append("id", "12");
+    singleBody.append("decision_id", "88");
+    const singleResult = await actions.undoDecision!({
+      request: new Request("http://afterword.test", { method: "POST", body: singleBody }),
+    } as never);
+    expect(singleResult).toEqual({
+      message: "Decision undone.",
+      delta: { books: [{ id: 12, status: "imported" }] },
+      undone_items: [{ id: 12, status: "imported" }],
+    });
+
+    const bulkBody = new FormData();
+    bulkBody.append("id", "7");
+    bulkBody.append("decision_id", "21");
+    bulkBody.append("id", "8");
+    bulkBody.append("decision_id", "22");
+    const bulkResult = await actions.undoDecision!({
+      request: new Request("http://afterword.test", { method: "POST", body: bulkBody }),
+    } as never);
+    expect(bulkResult).toEqual({
+      message: "Decisions undone.",
+      delta: {
+        books: [
+          { id: 7, status: "saved" },
+          { id: 8, status: "imported" },
+        ],
+      },
+      undone_items: [
+        { id: 7, status: "saved" },
+        { id: 8, status: "imported" },
+      ],
+    });
+  });
+
   it("forwards a shared run_id and returns batch undo tokens for shortlistBulk", async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       new Response(

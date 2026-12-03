@@ -7,6 +7,7 @@
   import { flip } from "svelte/animate";
   import { fade, fly, scale } from "svelte/transition";
   import { onceVisible } from "#lib/actions/once-visible.js";
+
   import {
     ArrowRight,
     Bell,
@@ -125,6 +126,7 @@
     icon: typeof Compass;
     shortLabel: string;
   };
+
 
   let { data, form } = $props();
   type PageBook = (typeof data.books)[number];
@@ -537,6 +539,11 @@
     ]) {
       if (!byId.has(book.id)) {
         byId.set(book.id, withStatusOverride(book));
+      }
+    }
+    for (const [id, snap] of undoBookSnapshots) {
+      if (!byId.has(id) && bookStatusOverrides[id] !== undefined) {
+        byId.set(id, withStatusOverride(snap.book));
       }
     }
     return [...byId.values()];
@@ -1559,16 +1566,13 @@
       setPending: withPending,
       startOptimistic: optimisticUndoDecision,
       clearUndoKey: (undoKey) => notifications.clearUndoKey(undoKey),
+      clearUndoSnapshots: (ids) => {
+        for (const id of ids) {
+          undoBookSnapshots.delete(id);
+        }
+      },
       announceError: announceActionError,
-      onBeforeOptimistic: ({ formData }) => {
-        const restoredIds = [
-          ...new Set(
-            formData
-              .getAll("id")
-              .map((value) => Number(value))
-              .filter((id) => Number.isInteger(id)),
-          ),
-        ];
+      onBeforeOptimistic: ({ ids: restoredIds }) => {
         const preUndoSnapshot =
           restoredIds
             .map((id) => captureCardFocusSnapshot(undefined, id))
@@ -1606,7 +1610,9 @@
             resolveFocusTarget([
               submitter,
               `[data-undo-button="${key}"]`,
-              "[data-view-heading]",
+              ...resolveCardHandoffTargets(state.preUndoSnapshot, {
+                preferPrimaryAction: true,
+              }),
             ])?.focus({ preventScroll: true });
           }
         } else if (isFocusLost()) {
@@ -1856,7 +1862,15 @@
           ? "imported"
           : undefined;
     if (candidateId !== undefined && candidateStatus) {
-      commitBookStatusDeltas([{ id: candidateId, status: candidateStatus }]);
+      const existingBook = allBooks.find((book) => book.id === candidateId);
+      if (candidateStatus === "imported") {
+        notifications.clearUndoForBook(candidateId);
+        undoBookSnapshots.delete(candidateId);
+      }
+      commitBookStatusDeltas(
+        [{ id: candidateId, status: candidateStatus }],
+        existingBook ? new Map([[candidateId, existingBook]]) : undefined,
+      );
     }
   }
 
@@ -1869,15 +1883,22 @@
     const decisionIndex = additionalDecisionBooks.findIndex((item) => item.id === id);
     const book = allBooks.find((item) => item.id === id);
     if (!book) return;
-    if (recordUndo && ["saved", "rejected", "maybe_later"].includes(status)) {
+    const previousUndoSnapshot = undoBookSnapshots.get(id);
+    let mutatedUndoSnapshot = false;
+    if (
+      recordUndo &&
+      ["saved", "rejected", "maybe_later", "recommended", "new"].includes(status) &&
+      book.status !== "read"
+    ) {
       undoBookSnapshots.set(id, {
         book: { ...book },
         previousStatus: book.status,
         discoverIndex,
         decisionIndex,
       });
-    } else if (status === "recommended" || status === "read") {
-      undoBookSnapshots.delete(id);
+      mutatedUndoSnapshot = true;
+    } else if (status === "read") {
+      mutatedUndoSnapshot = undoBookSnapshots.delete(id);
     }
     const snapshot = { ...book };
     const previous = bookStatusOverrides[id];
@@ -1891,7 +1912,13 @@
         );
       },
       rollback: () => {
-        if (recordUndo) undoBookSnapshots.delete(id);
+        if (mutatedUndoSnapshot) {
+          if (previousUndoSnapshot !== undefined) {
+            undoBookSnapshots.set(id, previousUndoSnapshot);
+          } else {
+            undoBookSnapshots.delete(id);
+          }
+        }
         if (bookStatusOverrides[id] !== status) return;
         const next = { ...bookStatusOverrides };
         if (previous === undefined) delete next[id];
@@ -1904,9 +1931,21 @@
   function optimisticDecision(formData: FormData) {
     const id = Number(formData.get("id"));
     const status = String(formData.get("status") ?? "");
-    return Number.isInteger(id) && ["saved", "rejected", "maybe_later", "recommended"].includes(status)
-      ? optimisticBookStatus(id, status, true)
-      : undefined;
+    if (
+      !Number.isInteger(id) ||
+      !["saved", "rejected", "maybe_later", "recommended"].includes(status)
+    ) {
+      return undefined;
+    }
+    const existing = allBooks.find((item) => item.id === id);
+    const targetStatus =
+      status === "recommended" &&
+      existing &&
+      (existing.status === "saved" || existing.status === "imported") &&
+      !isBookRestorable(existing)
+        ? "new"
+        : status;
+    return optimisticBookStatus(id, targetStatus, true);
   }
 
   function optimisticUndoDecision(formData: FormData): OptimisticChange | void {
@@ -1976,9 +2015,20 @@
     };
   }
 
-  function optimisticImport(formData: FormData) {
+
+  function optimisticImport(formData: FormData): OptimisticChange | undefined {
+
     const id = Number(formData.get("id"));
-    return Number.isInteger(id) ? optimisticBookStatus(id, "imported") : undefined;
+    if (!Number.isInteger(id)) return undefined;
+    const change = optimisticBookStatus(id, "imported");
+    return {
+      commit: () => {
+        notifications.clearUndoForBook(id);
+        undoBookSnapshots.delete(id);
+        change?.commit?.();
+      },
+      rollback: () => change?.rollback?.(),
+    };
   }
 
   function optimisticShortlistBulk(formData: FormData) {
@@ -2360,6 +2410,7 @@
     ).trim();
   }
 
+
   function openLibrarrSearch(
     book: {
       id: number;
@@ -2368,6 +2419,7 @@
     },
     options: { preserveOpener?: boolean } = {},
   ) {
+
     if (!librarrConnected) return;
     if (!options.preserveOpener) {
       const activeBeforeOpen =
@@ -2801,6 +2853,7 @@
       decisionsGenre = "";
     }
   });
+
 
   $effect(() => {
     if (restoreFenced) {
@@ -3577,8 +3630,8 @@
                     {#if !isBookRestorable(book)}
                       <p class="w-full text-xs leading-5 text-surface-700-300">
                         {!isBookSourceEnabled(book)
-                          ? "Re-enable this book’s source to return it to Discover, or shortlist or mark it read directly."
-                          : "This book no longer meets Discover metadata quality checks, so it can only be shortlisted or marked read."}
+                          ? "Re-enable this book’s source in Sources to return it to Discover. You can still shortlist it—and remove it later—or mark it read."
+                          : "This book has not passed Discover catalog quality checks, so it stays off Discover. You can still shortlist it—and remove it later—or mark it read."}
                       </p>
                     {/if}
                   {:else if book.status === "rejected"}
@@ -3604,8 +3657,8 @@
                     {#if !isBookRestorable(book)}
                       <p class="w-full text-xs leading-5 text-surface-700-300">
                         {!isBookSourceEnabled(book)
-                          ? "Re-enable this book’s source to return it to Discover, or shortlist or mark it read directly."
-                          : "This book no longer meets Discover metadata quality checks, so it can only be shortlisted or marked read."}
+                          ? "Re-enable this book’s source in Sources to return it to Discover. You can still shortlist it—and remove it later—or mark it read."
+                          : "This book has not passed Discover catalog quality checks, so it stays off Discover. You can still shortlist it—and remove it later—or mark it read."}
                       </p>
                     {/if}
                   {/if}
