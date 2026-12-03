@@ -12,6 +12,7 @@ import {
 	conciseFieldErrorToast,
 	enhanceValidatedForm,
 	fieldError,
+	focusFirstInvalidControl,
 	formErrorBanner,
 	formSuccessBanner,
 	formValue,
@@ -84,8 +85,71 @@ describe('form-errors utilities', () => {
 		expect(formValue(single, 'setup', 'username')).toBeUndefined();
 	});
 
-	it('progressively sets noValidate on mount, focuses invalid controls on failure, and restores noValidate on destroy', async () => {
-		let capturedSubmit: ((input: unknown) => (outcome: unknown) => Promise<void>) | undefined;
+	it('focuses first aria-invalid control on field errors and preserves submitter focus on banner-only errors', () => {
+		const focusSpy = vi.fn();
+		const ancestorDetails = {
+			open: false,
+			parentElement: null
+		};
+		const invalidInput = {
+			closest: vi.fn(() => ancestorDetails),
+			focus: focusSpy
+		} as unknown as HTMLElement;
+
+		const formWithInvalid = {
+			querySelector: vi.fn((selector: string) =>
+				selector.includes('aria-invalid="true"') ? invalidInput : null
+			)
+		} as unknown as HTMLFormElement;
+
+		expect(focusFirstInvalidControl(formWithInvalid)).toBe(true);
+		expect(ancestorDetails.open).toBe(true);
+		expect(focusSpy).toHaveBeenCalledTimes(1);
+
+		// Banner-only error (e.g. HTTP 429 rate-limit lockout): no [aria-invalid="true"], keep/restore submitter focus
+		const alertDetails = { open: false, parentElement: null };
+		const alertBanner = {
+			closest: vi.fn(() => alertDetails)
+		} as unknown as HTMLElement;
+		const submitFocus = vi.fn();
+		const submitter = {
+			isConnected: true,
+			hasAttribute: vi.fn(() => false),
+			focus: submitFocus
+		} as unknown as HTMLElement;
+		const fakeBody = {} as HTMLElement;
+		const bannerDoc = {
+			body: fakeBody,
+			documentElement: {} as HTMLElement,
+			activeElement: fakeBody as Element | null
+		};
+		const formWithBanner = {
+			ownerDocument: bannerDoc,
+			querySelector: vi.fn((selector: string) => {
+				if (selector === '[role="alert"]') return alertBanner;
+				return null;
+			})
+		} as unknown as HTMLFormElement;
+
+		expect(focusFirstInvalidControl(formWithBanner, submitter)).toBe(false);
+		expect(alertDetails.open).toBe(true);
+		expect(submitFocus).toHaveBeenCalledWith({ preventScroll: true });
+
+		// Respect user-initiated focus move to another connected control while request was in flight
+		submitFocus.mockClear();
+		const otherControl = {
+			isConnected: true,
+			hasAttribute: vi.fn(() => false)
+		} as unknown as Element;
+		bannerDoc.activeElement = otherControl;
+		expect(focusFirstInvalidControl(formWithBanner, submitter)).toBe(false);
+		expect(submitFocus).not.toHaveBeenCalled();
+	});
+
+	it('progressively sets noValidate on mount, focuses invalid controls on failure, cancels duplicate submits, and restores noValidate on destroy', async () => {
+		let capturedSubmit:
+			| ((input: unknown) => ((outcome: unknown) => Promise<void>) | undefined)
+			| undefined;
 		const destroySpy = vi.fn();
 		enhanceMock.mockImplementationOnce((_formEl, submitFn) => {
 			capturedSubmit = submitFn;
@@ -121,11 +185,24 @@ describe('form-errors utilities', () => {
 		expect(formElement.noValidate).toBe(true);
 		expect(capturedSubmit).toBeTypeOf('function');
 
+		const cancelDuplicate = vi.fn();
+		const busySubmitter = {
+			getAttribute: (attr: string) => (attr === 'aria-disabled' ? 'true' : null)
+		} as unknown as HTMLElement;
+		expect(capturedSubmit!({ formElement, submitter: busySubmitter, cancel: cancelDuplicate })).toBeUndefined();
+		expect(cancelDuplicate).toHaveBeenCalledTimes(1);
+		expect(events).toEqual([]);
+
 		const updateFailure = vi.fn().mockImplementation(async (opts) => {
 			events.push(`update:reset=${String(opts?.reset)}`);
 		});
-		const handleFailure = capturedSubmit!({ formElement });
+		const handleFailure = capturedSubmit!({ formElement })!;
 		expect(events).toEqual(['start']);
+
+		// While the first submit is in flight, repeated activation on the same form cancels via per-form pending state
+		const cancelInFlight = vi.fn();
+		expect(capturedSubmit!({ formElement, cancel: cancelInFlight })).toBeUndefined();
+		expect(cancelInFlight).toHaveBeenCalledTimes(1);
 
 		await handleFailure({
 			result: { type: 'failure', status: 400, data: { error: true } },
@@ -136,16 +213,59 @@ describe('form-errors utilities', () => {
 		expect(detailsParent.open).toBe(true);
 		expect(focusSpy).toHaveBeenCalledTimes(1);
 
+		// Hook-level result.type === 'error' coordinates with #382 setFormError without calling update(), and recovers pending state
+		const setFormError = vi.fn();
 		const nextFinish = vi.fn();
-		action.update({ onFinish: nextFinish });
+		action.update({
+			formId: 'resetPassword-1',
+			setFormError,
+			onFinish: nextFinish
+		});
+		const hookErrorUpdate = vi.fn();
+		const handleHookError = capturedSubmit!({
+			formElement,
+			action: new URL('http://bookward.test/admin?/resetPassword')
+		})!;
+		await handleHookError({
+			result: { type: 'error', status: 403, error: { message: 'CSRF origin mismatch.' } },
+			update: hookErrorUpdate
+		});
+		expect(hookErrorUpdate).not.toHaveBeenCalled();
+		expect(setFormError).toHaveBeenCalledWith({
+			formId: 'resetPassword-1',
+			error: true,
+			message: 'CSRF origin mismatch.',
+			fieldErrors: {}
+		});
+		expect(nextFinish).toHaveBeenCalledTimes(1);
+
+		// Thrown update() error reports via setFormError and still resets pending state so retry succeeds
+		const thrownUpdate = vi.fn().mockRejectedValue(new Error('Client navigation failed.'));
+		const handleThrown = capturedSubmit!({
+			formElement,
+			action: new URL('http://bookward.test/admin?/resetPassword')
+		})!;
+		await handleThrown({
+			result: { type: 'success', status: 200 },
+			update: thrownUpdate
+		});
+		expect(setFormError).toHaveBeenLastCalledWith({
+			formId: 'resetPassword-1',
+			error: true,
+			message: 'Client navigation failed.',
+			fieldErrors: {}
+		});
+		expect(nextFinish).toHaveBeenCalledTimes(2);
+
+		// Retry after failure succeeds cleanly
 		const updateSuccess = vi.fn().mockResolvedValue(undefined);
-		const handleSuccess = capturedSubmit!({ formElement });
+		const handleSuccess = capturedSubmit!({ formElement })!;
 		await handleSuccess({
 			result: { type: 'success', status: 200 },
 			update: updateSuccess
 		});
 		expect(updateSuccess).toHaveBeenCalledWith({ reset: true });
-		expect(nextFinish).toHaveBeenCalledTimes(1);
+		expect(nextFinish).toHaveBeenCalledTimes(3);
 
 		action.destroy();
 		expect(destroySpy).toHaveBeenCalledTimes(1);
