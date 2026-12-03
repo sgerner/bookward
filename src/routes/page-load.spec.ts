@@ -1,0 +1,2069 @@
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { svelte } from "@sveltejs/vite-plugin-svelte";
+import { build, type Plugin, type Rollup } from "vite";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { render } from "svelte/server";
+import {
+  CdpBrowserSession,
+  compileSvelteClientBundle,
+} from "#lib/components/svelte-dom-test-harness.js";
+
+const { mockPage } = vi.hoisted(() => ({
+  mockPage: {
+    url: new URL("http://bookward.test/"),
+    shallow: null as { url: URL } | null,
+  },
+}));
+
+vi.mock("$app/state", () => ({
+  page: mockPage,
+}));
+
+vi.mock("$app/navigation", () => ({
+  goto: vi.fn(),
+  refreshAll: vi.fn(),
+}));
+
+vi.mock("$app/forms", () => ({
+  enhance: vi.fn(),
+}));
+
+import Page from "./+page.svelte";
+import { load } from "./+page.js";
+import SourcesView from "#lib/components/reader/SourcesView.svelte";
+import SettingsView from "#lib/components/reader/SettingsView.svelte";
+
+const createServerData = () => ({
+  user: {
+    user_id: "user-1",
+    profile_id: "profile-ssr-42",
+    username: "reader",
+    display_name: "Reader",
+    role: "admin",
+  },
+  recommendation_run_id: "run-1",
+  books: [],
+  recommendations_has_more: false,
+  recommendation_genres: [],
+  decisions: [],
+  decisions_has_more: false,
+  decision_genres: [],
+  history: [],
+  readCount: 4,
+  backupStatus: {
+    enabled: false,
+    interval_hours: 24,
+    retention_count: 14,
+    last_success_at: null,
+    last_error: null,
+    next_backup_at: null,
+    backups: [],
+  },
+  digestReview: { requested: false, ids: [], books: [] },
+  sources: [
+    {
+      id: 7,
+      label: "Speculative Review",
+      url: "https://example.org/feed.xml",
+      kind: "web",
+      lifecycle: "permanent",
+      enabled: 1,
+      is_custom: 1,
+      last_scanned_at: "2026-06-01T10:00:00Z",
+      last_status: "ok",
+      filters: { include_genres: [], exclude_genres: [] },
+    },
+  ],
+  profile: {
+    goodreads_url: "",
+    goodreads_rss_last_sync_at: "",
+    goodreads_rss_last_status: "",
+    goodreads_rss_last_attempt_at: "",
+    goodreads_rss_last_error: "",
+    default_source_enabled: 1,
+    librar_url: "",
+    librar_connected: 0,
+    embedding_backend: "local",
+    embedding_model: "local-hash-v1",
+    embedding_url: "",
+    embedding_api_key_set: false,
+    nyt_api_key_set: false,
+    librarr_url: "",
+    librarr_api_key_set: false,
+    librarr_media_type: "audiobook",
+    source_sync_interval_hours: 24,
+    digest: {
+      enabled: false,
+      channels: [] as Array<"discord" | "email">,
+      day: 5,
+      time: "14:00",
+      timezone: "UTC",
+      minimum_score: 60,
+      maximum_books: 5,
+      only_new: true,
+      app_url: "",
+      discord_webhook_set: false,
+      email_to: "",
+      email_from: "",
+      smtp_host: "",
+      smtp_port: 587,
+      smtp_security: "starttls",
+      smtp_username_set: false,
+      smtp_password_set: false,
+      last_period: "",
+      last_delivery: null,
+    },
+    associations: {
+      openlibrary_enabled: false,
+      openlibrary_contact: "",
+      librarything_enabled: false,
+      librarything_api_key_set: false,
+      google_books_api_key_set: false,
+    },
+    llm_rerank: {
+      enabled: false,
+      provider: "",
+      api_url: "",
+      api_key_set: false,
+      model: "",
+    },
+    api_tokens: [],
+  },
+});
+
+async function runLoad(
+  path: string,
+  overrides: Record<string, unknown> = {},
+) {
+  const result = await load({
+    url: new URL(path),
+    data: { ...createServerData(), ...overrides },
+  } as never);
+  if (!result) throw new Error("Expected PageLoad to return data");
+  return result as {
+    initialSourcesView: unknown;
+    initialSettingsView: unknown;
+    [key: string]: unknown;
+  };
+}
+
+describe("universal +page.ts view preloading and SSR form rendering", () => {
+  it("returns null view components on /, ?view=saved, and ?view=decisions", async () => {
+    for (const path of [
+      "http://bookward.test/",
+      "http://bookward.test/?view=saved",
+      "http://bookward.test/?view=decisions",
+      "http://bookward.test/?view=decisions&filter=read",
+    ]) {
+      const resolved = await runLoad(path);
+      expect(resolved.initialSourcesView).toBeNull();
+      expect(resolved.initialSettingsView).toBeNull();
+    }
+  });
+
+  it("preloads SourcesView on ?view=sources and SSR-renders full forms with __profile_id", async () => {
+    const url = new URL("http://bookward.test/?view=sources");
+    mockPage.url = url;
+    mockPage.shallow = null;
+
+    const resolved = await runLoad(url.href);
+    expect(resolved.initialSourcesView).toBe(SourcesView);
+    expect(resolved.initialSettingsView).toBeNull();
+
+    const { body } = render(Page, {
+      props: {
+        data: resolved as never,
+        form: null,
+      },
+    });
+    expect(body).toContain("Choose your sources.");
+    expect(body).toContain("Speculative Review");
+    expect(body).toContain('action="?/source"');
+    expect(body).toContain('action="?/configureSourceSchedule"');
+    expect(body).toContain('name="__profile_id" value="profile-ssr-42"');
+
+    const { body: zeroMatchBody } = render(Page, {
+      props: {
+        data: resolved as never,
+        form: {
+          error: true,
+          message: "0 of 6 books in this feed matched these filters.",
+          editSource: {
+            id: 7,
+            label: "Speculative Review Edited",
+            url: "https://example.org/new-feed.xml",
+          },
+          editZeroMatchConfirm: {
+            id: 7,
+            rawCount: 6,
+          },
+          sourceZeroMatchConfirm: {
+            label: "Cyberpunk Feed",
+            url: "https://cyberpunk.example/rss.xml",
+            lifecycle: "one_time",
+            includeGenres: "cyberpunk",
+            excludeGenres: "romance",
+            rawCount: 8,
+          },
+        } as never,
+      },
+    });
+    expect(zeroMatchBody).toContain("Confirm &amp; save zero-match source");
+    expect(zeroMatchBody).toContain("0 of 6 books in this feed matched the active genre filters.");
+    expect(zeroMatchBody).toContain("Confirm &amp; add zero-match source");
+    expect(zeroMatchBody).toContain('value="Cyberpunk Feed"');
+    expect(zeroMatchBody).toContain('value="https://cyberpunk.example/rss.xml"');
+    expect(zeroMatchBody).toContain('value="cyberpunk"');
+    expect(zeroMatchBody).toContain('value="romance"');
+  });
+
+  it("preloads SettingsView on ?view=settings and SSR-renders full Settings cards with __profile_id", async () => {
+    const url = new URL("http://bookward.test/?view=settings");
+    mockPage.url = url;
+    mockPage.shallow = null;
+
+    const resolved = await runLoad(url.href);
+    expect(resolved.initialSettingsView).toBe(SettingsView);
+    expect(resolved.initialSourcesView).toBeNull();
+
+    const { body } = render(Page, {
+      props: {
+        data: resolved as never,
+        form: null,
+      },
+    });
+    expect(body).toContain(">Settings.</h1>");
+    expect(body).toContain("Backup &amp; recovery");
+    expect(body).toContain('id="librarr-settings"');
+    expect(body).toContain('action="?/configureDigest"');
+    expect(body).toContain('action="?/createApiToken"');
+    expect(body).toContain('name="__profile_id" value="profile-ssr-42"');
+  });
+
+  it("preloads SettingsView when restoreFenced is active even on / or ?view=sources", async () => {
+    for (const path of [
+      "http://bookward.test/",
+      "http://bookward.test/?view=sources",
+    ]) {
+      const resolved = await runLoad(path, {
+        restoreFenced: true,
+        restoreFenceDetail: "Interrupted restore requires recovery.",
+      });
+      expect(resolved.initialSettingsView).toBe(SettingsView);
+      expect(resolved.initialSourcesView).toBeNull();
+    }
+  });
+
+  it("excludes inactive views, modals, and their helpers from the initial / static JS closure", async () => {
+    const rootDir = process.cwd();
+    const sveltekitShims: Record<string, string> = {
+      "$app/state":
+        "export const page = { url: new URL('http://bookward.test/'), shallow: null };",
+      "$app/navigation":
+        "export async function refreshAll() {} export async function goto() {}",
+      "$app/forms":
+        "export function enhance() { return { destroy() {} }; } export async function applyAction() {} export function deserialize(t) { return JSON.parse(t); }",
+    };
+
+    const shimPlugin: Plugin = {
+      name: "bookward-static-closure-shims",
+      enforce: "pre",
+      resolveId(source) {
+        if (source in sveltekitShims) return `\0closure-shim:${source}`;
+        if (source.endsWith(".svg")) return "\0closure-shim:svg";
+        if (source.endsWith(".css") || source.includes(".css?")) {
+          return "\0closure-shim:css";
+        }
+        return null;
+      },
+      load(id) {
+        if (id.startsWith("\0closure-shim:$app/")) {
+          return sveltekitShims[id.slice("\0closure-shim:".length)];
+        }
+        if (id === "\0closure-shim:svg") return "export default '/mock.svg';";
+        if (id === "\0closure-shim:css") return "export default '';";
+        return null;
+      },
+    };
+
+    const buildResult = await build({
+      root: rootDir,
+      configFile: false,
+      logLevel: "silent",
+      plugins: [
+        shimPlugin,
+        ...(svelte({
+          compilerOptions: {
+            dev: false,
+            runes: ({ filename }) =>
+              filename.split(/[/\\]/).includes("node_modules") ? undefined : true,
+          },
+        }) as Plugin[]),
+      ],
+      resolve: {
+        conditions: ["browser", "import", "module", "default"],
+      },
+      build: {
+        write: false,
+        minify: false,
+        target: "esnext",
+        rollupOptions: {
+          preserveEntrySignatures: "strict",
+          input: {
+            layout: join(rootDir, "src/routes/+layout.svelte"),
+            pageLoad: join(rootDir, "src/routes/+page.ts"),
+            page: join(rootDir, "src/routes/+page.svelte"),
+          },
+          output: {
+            format: "es",
+          },
+        },
+      },
+    });
+
+    const outputs = Array.isArray(buildResult) ? buildResult : [buildResult];
+    const chunksByFile = new Map<string, Rollup.OutputChunk>();
+    for (const out of outputs) {
+      if (!("output" in out)) continue;
+      for (const item of (out as Rollup.RollupOutput).output) {
+        if (item.type === "chunk") {
+          chunksByFile.set(item.fileName, item);
+        }
+      }
+    }
+
+    const entryChunks = [...chunksByFile.values()].filter((chunk) => chunk.isEntry);
+    expect(entryChunks.map((chunk) => chunk.name).sort()).toEqual([
+      "layout",
+      "page",
+      "pageLoad",
+    ]);
+
+    const staticChunkNames = new Set<string>();
+    const walkStaticChunks = (fileName: string) => {
+      if (staticChunkNames.has(fileName)) return;
+      const chunk = chunksByFile.get(fileName);
+      if (!chunk) return;
+      staticChunkNames.add(fileName);
+      for (const imported of chunk.imports) {
+        walkStaticChunks(imported);
+      }
+    };
+    for (const entry of entryChunks) {
+      walkStaticChunks(entry.fileName);
+    }
+
+    const staticModuleIds = [...staticChunkNames].flatMap(
+      (fileName) => chunksByFile.get(fileName)?.moduleIds ?? [],
+    );
+    const dynamicModuleIds = [...chunksByFile.values()]
+      .filter((chunk) => !staticChunkNames.has(chunk.fileName))
+      .flatMap((chunk) => chunk.moduleIds);
+
+    const lazySurfacePaths = [
+      "src/lib/components/reader/SourcesView.svelte",
+      "src/lib/components/reader/SettingsView.svelte",
+      "src/lib/components/reader/ReadingHistoryPanel.svelte",
+      "src/lib/components/reader/MarkReadModal.svelte",
+      "src/lib/components/reader/LibrarrModal.svelte",
+    ];
+    for (const surface of lazySurfacePaths) {
+      expect(
+        dynamicModuleIds.some((id) => id.endsWith(surface)),
+        `${surface} should be emitted in a dynamically imported chunk`,
+      ).toBe(true);
+      expect(
+        staticModuleIds.some((id) => id.endsWith(surface)),
+        `${surface} must not be included in the initial / static closure`,
+      ).toBe(false);
+    }
+
+    const lazyHelperPaths = [
+      "src/lib/components/ModalDialog.svelte",
+      "src/lib/components/reader/RemoveReadModal.svelte",
+      "src/lib/librarr-stream.ts",
+      "src/lib/api-token-clipboard.ts",
+      "src/lib/digest-ui.ts",
+      "src/lib/source-health.ts",
+      "src/lib/models-catalog.ts",
+    ];
+    for (const helper of lazyHelperPaths) {
+      expect(
+        staticModuleIds.some((id) => id.endsWith(helper)),
+        `${helper} must not be included in the initial / static closure`,
+      ).toBe(false);
+    }
+    expect(
+      dynamicModuleIds.some((id) =>
+        id.endsWith("src/lib/components/reader/RemoveReadModal.svelte"),
+      ),
+      "RemoveReadModal.svelte should be emitted in a dynamically imported chunk",
+    ).toBe(true);
+
+    expect(
+      staticModuleIds.some((id) => id.endsWith("src/routes/+page.svelte")),
+    ).toBe(true);
+    const combinedInMemoryStaticJs = [...staticChunkNames]
+      .map((fileName) => chunksByFile.get(fileName)?.code ?? "")
+      .join("\n");
+    expect(combinedInMemoryStaticJs).toContain("Browse recommendations");
+    expect(combinedInMemoryStaticJs).not.toContain("Choose your sources.");
+    expect(combinedInMemoryStaticJs).not.toContain("Backup & recovery");
+    expect(combinedInMemoryStaticJs).not.toContain("mark-read-title");
+    expect(combinedInMemoryStaticJs).not.toContain("remove-read-title");
+    expect(combinedInMemoryStaticJs).not.toContain("librarr-search-title");
+    expect(combinedInMemoryStaticJs).not.toContain("/api/reading-history/scores");
+    expect(combinedInMemoryStaticJs).not.toContain("Could not load models.dev catalog.");
+
+    const clientDir = join(rootDir, ".svelte-kit/output/client");
+    const manifestPath = join(clientDir, ".vite/manifest.json");
+    if (!existsSync(manifestPath)) return;
+
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as Record<
+      string,
+      {
+        file: string;
+        isEntry?: boolean;
+        imports?: string[];
+        dynamicImports?: string[];
+      }
+    >;
+
+    const node2Key = Object.keys(manifest).find((key) => key.includes("nodes/2"));
+    expect(node2Key).toBeDefined();
+    const node2 = manifest[node2Key!];
+    expect(node2.dynamicImports ?? []).toEqual(
+      expect.arrayContaining(lazySurfacePaths),
+    );
+
+    const staticKeys = new Set<string>();
+    const staticFiles = new Set<string>();
+    const walkStatic = (key: string) => {
+      if (staticKeys.has(key) || !(key in manifest)) return;
+      staticKeys.add(key);
+      const entry = manifest[key];
+      if (entry.file?.endsWith(".js")) staticFiles.add(entry.file);
+      for (const imported of entry.imports ?? []) walkStatic(imported);
+    };
+
+    for (const key of Object.keys(manifest)) {
+      if (
+        manifest[key].isEntry ||
+        key.includes("nodes/0") ||
+        key.includes("nodes/2")
+      ) {
+        walkStatic(key);
+      }
+    }
+
+    const combinedStaticJs = [...staticFiles]
+      .map((rel) => readFileSync(join(clientDir, rel), "utf8"))
+      .join("\n");
+
+    expect(combinedStaticJs).not.toContain("Choose your sources.");
+    expect(combinedStaticJs).not.toContain("Backup & recovery");
+    expect(combinedStaticJs).not.toContain("mark-read-title");
+    expect(combinedStaticJs).not.toContain("remove-read-title");
+    expect(combinedStaticJs).not.toContain("librarr-search-title");
+    expect(combinedStaticJs).not.toContain("/api/reading-history/scores");
+    expect(combinedStaticJs).not.toContain("Could not load models.dev catalog.");
+  });
+});
+
+describe("lazy view/modal client interactions and focus restoration", () => {
+  let session: CdpBrowserSession;
+
+  beforeAll(async () => {
+    const bundle = await compileSvelteClientBundle({
+      entryFile: "src/routes/__virtual_lazy_entry.ts",
+      files: {
+        "src/routes/__virtual_LazyHost.svelte": `
+          <script lang="ts">
+            import ReaderPage from './+page.svelte';
+
+            let profileId = $state('profile-a');
+            let librarrConnected = $state(0);
+            let goodreadsUrl = $state('');
+            let readCount = $state(1);
+            let recentHistory = $state<Array<Record<string, unknown>>>([]);
+            let extraBooks = $state<Array<Record<string, unknown>>>([]);
+
+            const savedBook = {
+              id: 501,
+              title: 'The Dispossessed',
+              author: 'Ursula K. Le Guin',
+              synopsis: 'Two twin worlds.',
+              cover_url: '',
+              source_url: '',
+              published_on: '1974-05-01',
+              published_kind: 'published',
+              genres: ['Science Fiction'],
+              score: 94,
+              metadata_confidence: 0.95,
+              reason: 'Matches speculative classics.',
+              status: 'saved',
+              source: 'Bookward Curated',
+              recommendation_run_id: 'run-lazy',
+            };
+
+            const data = $derived({
+              user: {
+                id: 1,
+                username: 'reader',
+                display_name: 'Reader',
+                role: 'admin',
+                profile_id: profileId,
+                must_change_password: false,
+                auth_methods: ['password'],
+              },
+              recommendation_run_id: 'run-lazy',
+              books: [savedBook, ...extraBooks],
+              recommendations_has_more: false,
+              recommendation_genres: ['Science Fiction'],
+              decisions: [],
+              decisions_has_more: false,
+              decision_genres: [],
+              history: recentHistory,
+              readCount,
+              backupStatus: {
+                enabled: false,
+                interval_hours: 24,
+                retention_count: 7,
+                last_success_at: null,
+                last_error: null,
+                next_backup_at: null,
+                backups: [],
+              },
+              digestReview: { requested: false, ids: [], books: [] },
+              sources: [],
+              profile: {
+                goodreads_url: goodreadsUrl,
+                goodreads_rss_last_sync_at: '',
+                goodreads_rss_last_status: '',
+                goodreads_rss_last_attempt_at: '',
+                goodreads_rss_last_error: '',
+                default_source_enabled: 1,
+                librar_url: librarrConnected ? 'http://librarr.local' : '',
+                librar_connected: librarrConnected,
+                embedding_backend: 'local',
+                embedding_model: 'local-hash-v1',
+                embedding_url: '',
+                embedding_api_key_set: false,
+                librarr_url: librarrConnected ? 'http://librarr.local' : '',
+                librarr_api_key_set: Boolean(librarrConnected),
+                librarr_media_type: 'ebook',
+                source_sync_interval_hours: 24,
+                digest: {
+                  enabled: false,
+                  channels: [],
+                  day: 1,
+                  time: '08:00',
+                  timezone: 'UTC',
+                  minimum_score: 75,
+                  maximum_books: 5,
+                  only_new: true,
+                  app_url: 'http://bookward.test',
+                  discord_webhook_set: false,
+                  email_to: '',
+                  email_from: '',
+                  smtp_host: '',
+                  smtp_port: 587,
+                  smtp_security: 'starttls',
+                  smtp_username_set: false,
+                  smtp_password_set: false,
+                  last_period: '',
+                  last_delivery: null,
+                },
+                api_tokens: [],
+              },
+              initialSourcesView: null,
+              initialSettingsView: null,
+            });
+
+            export function connectLibrarr() {
+              librarrConnected = 1;
+            }
+
+            export function switchProfile(nextId: string) {
+              profileId = nextId;
+            }
+
+            export function prepareRemoveReadScenario() {
+              profileId = 'profile-remove-read';
+              goodreadsUrl = 'https://www.goodreads.com/review/list_rss/42?shelf=read';
+              readCount = 2;
+              recentHistory = [
+                {
+                  id: 11,
+                  title: 'Dune',
+                  author: 'Frank Herbert',
+                  rating: 5,
+                  read_at: '2026-01-15',
+                  source: 'manual',
+                  created_at: '2026-01-15T00:00:00Z',
+                },
+                {
+                  id: 12,
+                  title: 'Left Hand of Darkness',
+                  author: 'Ursula K. Le Guin',
+                  rating: null,
+                  read_at: '2026-01-10',
+                  source: 'manual',
+                  created_at: '2026-01-10T00:00:00Z',
+                },
+              ];
+              extraBooks = [
+                {
+                  id: 711,
+                  title: 'Dune',
+                  author: 'Frank Herbert',
+                  synopsis: 'Desert planet Arrakis.',
+                  cover_url: '',
+                  source_url: '',
+                  published_on: '1965-08-01',
+                  published_kind: 'published',
+                  genres: ['Science Fiction'],
+                  score: 90,
+                  metadata_confidence: 0.95,
+                  reason: 'Classic sci-fi.',
+                  status: 'read',
+                  source: 'Bookward Curated',
+                  recommendation_run_id: 'run-lazy',
+                },
+              ];
+            }
+
+            export function setGoodreadsUrl(nextUrl: string) {
+              goodreadsUrl = nextUrl;
+            }
+          </script>
+
+          <ReaderPage {data} form={null} />
+        `,
+        "src/routes/__virtual_lazy_entry.ts": `
+          import { flushSync, mount } from 'svelte';
+          import LazyHost from './__virtual_LazyHost.svelte';
+
+          const w = window as unknown as {
+            __historyFetches: string[];
+            __scoreQueries: string[];
+            __deleteRequests: Array<{ id: number; body: unknown }>;
+            __failNextDeleteMessage: string | null;
+          };
+          w.__historyFetches = [];
+          w.__scoreQueries = [];
+          w.__deleteRequests = [];
+          w.__failNextDeleteMessage = null;
+          let removedIds = new Set<number>();
+
+          window.fetch = async (input, init) => {
+            const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+            const parsed = new URL(rawUrl, 'http://bookward.test');
+            const method = (init?.method ?? 'GET').toUpperCase();
+            if (parsed.pathname === '/api/reading-history' && method === 'GET') {
+              const headers = new Headers(init?.headers);
+              w.__historyFetches.push(headers.get('x-bookward-profile') ?? 'none');
+              const baseItems = [
+                {
+                  id: 11,
+                  title: 'Dune',
+                  author: 'Frank Herbert',
+                  rating: 5,
+                  read_at: '2026-01-15',
+                  source: 'manual',
+                  created_at: '2026-01-15T00:00:00Z',
+                  rank_score: 90,
+                  algorithm_score: 90,
+                  algorithm_explanation: ['Classic sci-fi'],
+                  metadata_confidence: 0.95,
+                },
+                {
+                  id: 12,
+                  title: 'Left Hand of Darkness',
+                  author: 'Ursula K. Le Guin',
+                  rating: null,
+                  read_at: '2026-01-10',
+                  source: 'manual',
+                  created_at: '2026-01-10T00:00:00Z',
+                  rank_score: null,
+                  algorithm_score: null,
+                  algorithm_explanation: [],
+                  metadata_confidence: null,
+                },
+              ].filter((entry) => !removedIds.has(entry.id));
+              return new Response(
+                JSON.stringify({ items: baseItems }),
+                { status: 200, headers: { 'content-type': 'application/json' } },
+              );
+            }
+            const deleteMatch = parsed.pathname.match(/^\\/api\\/reading-history\\/(\\d+)$/);
+            if (deleteMatch && method === 'DELETE') {
+              const id = Number(deleteMatch[1]);
+              const body = init?.body ? JSON.parse(String(init.body)) : {};
+              w.__deleteRequests.push({ id, body });
+              if (w.__failNextDeleteMessage) {
+                const msg = w.__failNextDeleteMessage;
+                w.__failNextDeleteMessage = null;
+                return new Response(JSON.stringify({ detail: msg }), {
+                  status: 500,
+                  headers: { 'content-type': 'application/json' },
+                });
+              }
+              removedIds.add(id);
+              const restoredStatus = body.target_status === 'shortlist' ? 'saved' : 'recommended';
+              return new Response(
+                JSON.stringify({
+                  deleted_id: id,
+                  id,
+                  target_status: body.target_status ?? 'discover',
+                  updated_candidate_ids: [700 + id],
+                  restored_candidates: [{ id: 700 + id, status: restoredStatus }],
+                  still_suppressed_by_other_read: false,
+                  job_id: 1,
+                }),
+                { status: 200, headers: { 'content-type': 'application/json' } },
+              );
+            }
+            if (parsed.pathname === '/api/reading-history/scores') {
+              const headers = new Headers(init?.headers);
+              (window as unknown as { __scoreQueries: string[] }).__scoreQueries.push(
+                (headers.get('x-bookward-profile') ?? 'none') + ':' + parsed.search,
+              );
+              return new Response(
+                JSON.stringify({
+                  scores: [
+                    {
+                      id: 12,
+                      algorithm_score: null,
+                      algorithm_explanation: [],
+                      metadata_confidence: 0.8,
+                    },
+                  ],
+                }),
+                {
+                  status: 200,
+                  headers: { 'content-type': 'application/json' },
+                },
+              );
+            }
+            if (parsed.pathname === '/api/librarr/search') {
+              return new Response(JSON.stringify({ results: [] }), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              });
+            }
+            if (parsed.pathname === '/api/librarr/search/stream') {
+              return new Response('Not found', { status: 404 });
+            }
+            return new Response(JSON.stringify({ ok: true }), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            });
+          };
+
+          const host = mount(LazyHost, { target: document.getElementById('app')! });
+          (window as unknown as { __host: typeof host; __flush: typeof flushSync }).__host = host;
+          (window as unknown as { __flush: typeof flushSync }).__flush = flushSync;
+        `,
+      },
+    });
+    session = await CdpBrowserSession.launch({ width: 1280, height: 900 });
+    await session.loadBundle(bundle);
+  }, 45_000);
+
+  afterAll(async () => {
+    await session?.close();
+  });
+
+  it("awaits SettingsView in goToLibrarrSettings, restores async LibrarrModal opener focus, and invalidates reading-history cache on profile switch", async () => {
+    // 1. Navigate to Shortlist and click "Set up Librarr" -> awaits SettingsView and focuses #librarr-settings input
+    const librarrSetupFocus = await session.evaluate<{
+      hasLibrarrForm: boolean;
+      focusedId: string | null;
+    }>(`(async () => {
+      const shortlistBtn = Array.from(document.querySelectorAll('header nav button')).find(
+        (b) => b.textContent?.includes('Shortlist'),
+      );
+      shortlistBtn.click();
+      window.__flush();
+
+      const setupBtn = Array.from(document.querySelectorAll('button')).find(
+        (b) => b.textContent?.includes('Set up Librarr'),
+      );
+      setupBtn.click();
+      for (let i = 0; i < 30 && !document.getElementById('librarr-settings'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      await new Promise((r) => setTimeout(r, 20));
+      return {
+        hasLibrarrForm: Boolean(document.getElementById('librarr-settings')),
+        focusedId: document.activeElement?.id ?? null,
+      };
+    })()`);
+    expect(librarrSetupFocus).toEqual({
+      hasLibrarrForm: true,
+      focusedId: "librarr-settings",
+    });
+
+    // 2. Enable Librarr, open LibrarrModal from Shortlist, close it, and verify focus returns to exact opener button
+    const librarrModalFocus = await session.evaluate<{
+      openedModal: boolean;
+      restoredAriaLabel: string | null;
+    }>(`(async () => {
+      window.__host.connectLibrarr();
+      window.__flush();
+
+      const shortlistBtn = Array.from(document.querySelectorAll('header nav button')).find(
+        (b) => b.textContent?.includes('Shortlist'),
+      );
+      shortlistBtn.click();
+      window.__flush();
+
+      const findBtn = document.querySelector('button[aria-label^="Find in Librarr:"]');
+      findBtn.focus();
+      findBtn.click();
+      for (let i = 0; i < 30 && !document.querySelector('dialog[open][aria-labelledby="librarr-search-title"]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      const dialog = document.querySelector('dialog[open][aria-labelledby="librarr-search-title"]');
+      const openedModal = Boolean(dialog && dialog.matches(':modal'));
+      dialog.querySelector('button[aria-label="Close Librarr search"]').click();
+      for (let i = 0; i < 20 && document.querySelector('dialog[open][aria-labelledby="librarr-search-title"]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      return {
+        openedModal,
+        restoredAriaLabel: document.activeElement?.getAttribute('aria-label') ?? null,
+      };
+    })()`);
+    expect(librarrModalFocus).toEqual({
+      openedModal: true,
+      restoredAriaLabel: "Find in Librarr: The Dispossessed by Ursula K. Le Guin",
+    });
+
+    // 3. Open Reading History (fetches once for profile-a + ?ids=12 only), switch away & back (cached, no re-fetch), then switch profile-b (re-fetches!)
+    const historyTelemetry = await session.evaluate<{
+      historyFetches: string[];
+      scoreQueries: string[];
+    }>(`(async () => {
+      const clickNav = (label) => {
+        const btn = Array.from(document.querySelectorAll('header nav button')).find(
+          (b) => b.textContent?.includes(label),
+        );
+        btn.click();
+        window.__flush();
+      };
+
+      clickNav('History');
+      const readChip = Array.from(document.querySelectorAll('section[aria-label="History filters"] button')).find(
+        (b) => b.textContent?.includes('Read'),
+      );
+      readChip.click();
+      for (let i = 0; i < 30 && (!document.querySelector('section[aria-label="Read books"] article') || window.__scoreQueries.length < 1); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+
+      // Navigate away and back to History -> Read: cache should prevent duplicate fetch & duplicate ?ids=12 score fetch for profile-a
+      clickNav('Shortlist');
+      clickNav('History');
+      const readChipAgain = Array.from(document.querySelectorAll('section[aria-label="History filters"] button')).find(
+        (b) => b.textContent?.includes('Read'),
+      );
+      readChipAgain.click();
+      window.__flush();
+      await new Promise((r) => setTimeout(r, 30));
+
+      // Switch profile -> cacheKey resets -> triggers fresh fetch + fresh ?ids=12 score fetch for profile-b
+      window.__host.switchProfile('profile-b');
+      window.__flush();
+      for (let i = 0; i < 30 && (window.__historyFetches.length < 2 || window.__scoreQueries.length < 2); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      return {
+        historyFetches: window.__historyFetches,
+        scoreQueries: window.__scoreQueries,
+      };
+    })()`);
+    expect(historyTelemetry).toEqual({
+      historyFetches: ["profile-a", "profile-b"],
+      scoreQueries: ["profile-a:?ids=12", "profile-b:?ids=12"],
+    });
+  });
+
+  it("keeps RemoveReadModal focused on deletion choices, preserves state and focus on failure, and restores focus across History and Settings", async () => {
+    const openAndCancelResult = await session.evaluate<{
+      isModal: boolean;
+      titleText: string | null;
+      radioValues: string[];
+      initialFocusOption: string | null;
+      hasGoodreadsWarning: boolean;
+      hasArticleInsideDialog: boolean;
+      restoredTriggerOnCancel: string | null;
+    }>(`(async () => {
+      window.__host.prepareRemoveReadScenario();
+      window.__flush();
+
+      const clickNav = (label) => {
+        const btn = Array.from(document.querySelectorAll('header nav button')).find(
+          (b) => b.textContent?.includes(label),
+        );
+        btn.click();
+        window.__flush();
+      };
+
+      clickNav('History');
+      const readChip = Array.from(document.querySelectorAll('section[aria-label="History filters"] button')).find(
+        (b) => b.textContent?.includes('Read'),
+      );
+      if (readChip?.getAttribute('aria-pressed') !== 'true') {
+        readChip.click();
+        window.__flush();
+      }
+      for (let i = 0; i < 30 && !document.querySelector('[data-remove-read-trigger="history-11"]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+
+      const trigger11 = document.querySelector('[data-remove-read-trigger="history-11"]');
+      trigger11.focus();
+      trigger11.click();
+      window.__flush();
+
+      for (let i = 0; i < 30 && !document.querySelector('dialog#remove-read-dialog[open]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      await new Promise((r) => setTimeout(r, 20));
+
+      const dialog = document.querySelector('dialog#remove-read-dialog[open]');
+      const isModal = Boolean(dialog && dialog.matches(':modal'));
+      const titleText = dialog?.querySelector('#remove-read-title')?.textContent?.trim() ?? null;
+      const radioValues = Array.from(dialog?.querySelectorAll('[role="radio"]') ?? []).map(
+        (el) => el.getAttribute('data-remove-read-option') ?? '',
+      );
+      const initialFocusOption = document.activeElement?.getAttribute('data-remove-read-option') ?? null;
+      const hasGoodreadsWarning = Boolean(dialog?.querySelector('[data-goodreads-sync-warning]'));
+      const hasArticleInsideDialog = Boolean(dialog?.querySelector('article'));
+
+      const cancelBtn = Array.from(dialog?.querySelectorAll('button') ?? []).find(
+        (b) => b.textContent?.trim() === 'Cancel',
+      );
+      cancelBtn.click();
+      window.__flush();
+      for (let i = 0; i < 20 && document.querySelector('dialog#remove-read-dialog[open]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+
+      return {
+        isModal,
+        titleText,
+        radioValues,
+        initialFocusOption,
+        hasGoodreadsWarning,
+        hasArticleInsideDialog,
+        restoredTriggerOnCancel: document.activeElement?.getAttribute('data-remove-read-trigger') ?? null,
+      };
+    })()`);
+
+    expect(openAndCancelResult).toEqual({
+      isModal: true,
+      titleText: "Remove from read",
+      radioValues: ["discover", "shortlist"],
+      initialFocusOption: "discover",
+      hasGoodreadsWarning: true,
+      hasArticleInsideDialog: false,
+      restoredTriggerOnCancel: "history-11",
+    });
+
+    const failureRollbackResult = await session.evaluate<{
+      hasGoodreadsWarning: boolean;
+      dialogStillOpen: boolean;
+      alertText: string | null;
+      focusInsideDialog: boolean;
+      activeCardTriggers: string[];
+      readChipText: string | null;
+    }>(`(async () => {
+      window.__host.setGoodreadsUrl('');
+      window.__flush();
+      window.__failNextDeleteMessage = 'Database write failed during read removal.';
+
+      const trigger11 = document.querySelector('[data-remove-read-trigger="history-11"]');
+      trigger11.focus();
+      trigger11.click();
+      window.__flush();
+      for (let i = 0; i < 20 && !document.querySelector('dialog#remove-read-dialog[open]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+
+      const dialog = document.querySelector('dialog#remove-read-dialog[open]');
+      const hasGoodreadsWarning = Boolean(dialog?.querySelector('[data-goodreads-sync-warning]'));
+      const shortlistRadio = dialog.querySelector('[data-remove-read-option="shortlist"]');
+      shortlistRadio.click();
+      window.__flush();
+
+      const submitBtn = dialog.querySelector('[data-remove-read-submit]');
+      submitBtn.focus();
+      submitBtn.click();
+
+      for (let i = 0; i < 30 && !dialog.querySelector('[role="alert"]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      await new Promise((r) => setTimeout(r, 20));
+
+      const activeCardTriggers = Array.from(
+        document.querySelectorAll('section[aria-label="Read books"] [data-remove-read-trigger]'),
+      )
+        .filter((el) => !el.closest('[inert]'))
+        .map((el) => el.getAttribute('data-remove-read-trigger') ?? '');
+      const readChip = Array.from(document.querySelectorAll('section[aria-label="History filters"] button')).find(
+        (b) => b.textContent?.includes('Read'),
+      );
+
+      return {
+        hasGoodreadsWarning,
+        dialogStillOpen: Boolean(document.querySelector('dialog#remove-read-dialog[open]')),
+        alertText: dialog.querySelector('[role="alert"]')?.textContent?.trim() ?? null,
+        focusInsideDialog: Boolean(dialog.contains(document.activeElement)),
+        activeCardTriggers,
+        readChipText: readChip?.textContent?.replace(/\\s+/g, ' ').trim() ?? null,
+      };
+    })()`);
+
+    expect(failureRollbackResult).toEqual({
+      hasGoodreadsWarning: false,
+      dialogStillOpen: true,
+      alertText: "Database write failed during read removal.",
+      focusInsideDialog: true,
+      activeCardTriggers: ["history-11", "history-12"],
+      readChipText: "Read (2)",
+    });
+
+    const confirmShortlistResult = await session.evaluate<{
+      dialogClosed: boolean;
+      deleteRequests: Array<{ id: number; body: unknown }>;
+      activeCardTriggers: string[];
+      focusedTrigger: string | null;
+      readChipText: string | null;
+      shortlistBadge: string | null;
+    }>(`(async () => {
+      const dialog = document.querySelector('dialog#remove-read-dialog[open]');
+      dialog.querySelector('[data-remove-read-submit]').click();
+
+      for (let i = 0; i < 30 && document.querySelector('dialog#remove-read-dialog[open]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      await new Promise((r) => setTimeout(r, 30));
+
+      const activeCardTriggers = Array.from(
+        document.querySelectorAll('section[aria-label="Read books"] [data-remove-read-trigger]'),
+      )
+        .filter((el) => !el.closest('[inert]'))
+        .map((el) => el.getAttribute('data-remove-read-trigger') ?? '');
+      const readChip = Array.from(document.querySelectorAll('section[aria-label="History filters"] button')).find(
+        (b) => b.textContent?.includes('Read'),
+      );
+      const shortlistNav = Array.from(document.querySelectorAll('header nav button')).find(
+        (b) => b.textContent?.includes('Shortlist'),
+      );
+
+      return {
+        dialogClosed: !document.querySelector('dialog#remove-read-dialog[open]'),
+        deleteRequests: window.__deleteRequests,
+        activeCardTriggers,
+        focusedTrigger: document.activeElement?.getAttribute('data-remove-read-trigger') ?? null,
+        readChipText: readChip?.textContent?.replace(/\\s+/g, ' ').trim() ?? null,
+        shortlistBadge: shortlistNav?.querySelector('.badge')?.textContent?.trim() ?? null,
+      };
+    })()`);
+
+    expect(confirmShortlistResult).toEqual({
+      dialogClosed: true,
+      deleteRequests: [
+        { id: 11, body: { target_status: "shortlist" } },
+        { id: 11, body: { target_status: "shortlist" } },
+      ],
+      activeCardTriggers: ["history-12"],
+      focusedTrigger: "history-12",
+      readChipText: "Read (1)",
+      shortlistBadge: "2",
+    });
+
+    const confirmRecentDiscoverResult = await session.evaluate<{
+      lastDeleteRequest: { id: number; body: unknown };
+      focusedId: string | null;
+      activeRecentTriggers: string[];
+    }>(`(async () => {
+      const settingsBtn = Array.from(document.querySelectorAll('header nav button')).find(
+        (b) => b.textContent?.includes('Settings'),
+      );
+      settingsBtn.click();
+      window.__flush();
+
+      for (let i = 0; i < 30 && !document.querySelector('[data-remove-read-trigger="recent-12"]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+
+      const recentTrigger = document.querySelector('[data-remove-read-trigger="recent-12"]');
+      recentTrigger.focus();
+      recentTrigger.click();
+      window.__flush();
+
+      for (let i = 0; i < 20 && !document.querySelector('dialog#remove-read-dialog[open]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+
+      const dialog = document.querySelector('dialog#remove-read-dialog[open]');
+      dialog.querySelector('[data-remove-read-submit]').click();
+
+      for (let i = 0; i < 30 && document.querySelector('dialog#remove-read-dialog[open]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      await new Promise((r) => setTimeout(r, 30));
+
+      const activeRecentTriggers = Array.from(
+        document.querySelectorAll('[aria-label="Recent reads"] [data-remove-read-trigger]'),
+      )
+        .filter((el) => !el.closest('[inert]'))
+        .map((el) => el.getAttribute('data-remove-read-trigger') ?? '');
+
+      return {
+        lastDeleteRequest: window.__deleteRequests[window.__deleteRequests.length - 1],
+        focusedId: document.activeElement?.id ?? null,
+        activeRecentTriggers,
+      };
+    })()`);
+
+    expect(confirmRecentDiscoverResult).toEqual({
+      lastDeleteRequest: { id: 12, body: { target_status: "discover" } },
+      focusedId: "recent-reads-view-history",
+      activeRecentTriggers: [],
+    });
+  });
+});
+
+describe("rejected lazy chunk imports across Reading History, Librarr, and view boundaries", () => {
+  let session: CdpBrowserSession;
+
+  beforeAll(async () => {
+    const chunkFaultPlugin: Plugin = {
+      name: "bookward-lazy-chunk-fault-injector",
+      enforce: "post",
+      transform(code, id) {
+        if (!id.endsWith("src/routes/+page.svelte")) return null;
+        const rewritten = code.replace(
+          /import\(\s*(['"])#lib\/components\/reader\/([A-Za-z0-9_]+)\.svelte\1\s*\)/g,
+          (_match, quote: string, chunkName: string) =>
+            `(typeof window !== "undefined" && typeof window.__loadReaderChunk === "function" ? window.__loadReaderChunk(${quote}${chunkName}${quote}, () => import(${quote}#lib/components/reader/${chunkName}.svelte${quote})) : import(${quote}#lib/components/reader/${chunkName}.svelte${quote}))`,
+        );
+        return rewritten === code ? null : { code: rewritten, map: null };
+      },
+    };
+
+    const bundle = await compileSvelteClientBundle({
+      entryFile: "src/routes/__virtual_chunk_fault_entry.ts",
+      plugins: [chunkFaultPlugin],
+      files: {
+        "src/routes/__virtual_ChunkFaultHost.svelte": `
+          <script lang="ts">
+            import ReaderPage from './+page.svelte';
+
+            let {
+              initialLibrarrConnected = 0,
+              showNotice = false,
+              coldStart = false,
+            }: {
+              initialLibrarrConnected?: number;
+              showNotice?: boolean;
+              coldStart?: boolean;
+            } = $props();
+
+            let librarrConnected = $derived(initialLibrarrConnected);
+
+            const discoverBook = {
+              id: 601,
+              title: 'Ancillary Justice',
+              author: 'Ann Leckie',
+              synopsis: 'A warship AI in a human body.',
+              cover_url: '',
+              source_url: '',
+              published_on: '2013-10-01',
+              published_kind: 'published',
+              genres: ['Science Fiction'],
+              score: 96,
+              metadata_confidence: 0.97,
+              reason: 'Matches space opera favorites.',
+              status: 'recommended',
+              source: 'Bookward Curated',
+              recommendation_run_id: 'run-fault',
+            };
+
+            const savedBook = {
+              id: 501,
+              title: 'The Dispossessed',
+              author: 'Ursula K. Le Guin',
+              synopsis: 'Two twin worlds.',
+              cover_url: '',
+              source_url: '',
+              published_on: '1974-05-01',
+              published_kind: 'published',
+              genres: ['Science Fiction'],
+              score: 94,
+              metadata_confidence: 0.95,
+              reason: 'Matches speculative classics.',
+              status: 'saved',
+              source: 'Bookward Curated',
+              recommendation_run_id: 'run-fault',
+            };
+
+            const data = $derived({
+              user: {
+                id: 1,
+                username: 'reader',
+                display_name: 'Reader',
+                role: 'admin',
+                profile_id: 'profile-fault',
+                must_change_password: false,
+                auth_methods: ['password'],
+              },
+              recommendation_run_id: 'run-fault',
+              books: coldStart ? [] : [discoverBook, savedBook],
+              recommendations_has_more: false,
+              recommendation_genres: ['Science Fiction'],
+              decisions: [],
+              decisions_has_more: false,
+              decision_genres: [],
+              history: coldStart
+                ? []
+                : [
+                    {
+                      id: 11,
+                      title: 'Dune',
+                      author: 'Frank Herbert',
+                      rating: 5,
+                      read_at: '2026-01-15',
+                      source: 'manual',
+                    },
+                  ],
+              readCount: coldStart ? 0 : 1,
+              backupStatus: {
+                enabled: false,
+                interval_hours: 24,
+                retention_count: 7,
+                last_success_at: null,
+                last_error: null,
+                next_backup_at: null,
+                backups: [],
+              },
+              digestReview: { requested: false, ids: [], books: [] },
+              sources: [
+                {
+                  id: 7,
+                  label: 'Speculative Review',
+                  url: 'https://example.org/feed.xml',
+                  kind: 'web',
+                  lifecycle: 'permanent',
+                  enabled: 1,
+                  is_custom: 1,
+                  last_scanned_at: '2026-06-01T10:00:00Z',
+                  last_status: 'ok',
+                  filters: { include_genres: [], exclude_genres: [] },
+                },
+              ],
+              profile: {
+                goodreads_url: '',
+                goodreads_rss_last_sync_at: '',
+                goodreads_rss_last_status: '',
+                goodreads_rss_last_attempt_at: '',
+                goodreads_rss_last_error: '',
+                default_source_enabled: 1,
+                librar_url: librarrConnected ? 'http://librarr.local' : '',
+                librar_connected: librarrConnected,
+                embedding_backend: 'local',
+                embedding_model: 'local-hash-v1',
+                embedding_url: '',
+                embedding_api_key_set: false,
+                librarr_url: librarrConnected ? 'http://librarr.local' : '',
+                librarr_api_key_set: Boolean(librarrConnected),
+                librarr_media_type: 'ebook',
+                source_sync_interval_hours: 24,
+                digest: {
+                  enabled: false,
+                  channels: [],
+                  day: 1,
+                  time: '08:00',
+                  timezone: 'UTC',
+                  minimum_score: 75,
+                  maximum_books: 5,
+                  only_new: true,
+                  app_url: 'http://bookward.test',
+                  discord_webhook_set: false,
+                  email_to: '',
+                  email_from: '',
+                  smtp_host: '',
+                  smtp_port: 587,
+                  smtp_security: 'starttls',
+                  smtp_username_set: false,
+                  smtp_password_set: false,
+                  last_period: '',
+                  last_delivery: null,
+                },
+                api_tokens: [],
+              },
+              initialSourcesView: null,
+              initialSettingsView: null,
+            });
+
+            const form = $derived(
+              showNotice ? { message: 'Preferences updated.' } : null,
+            );
+          </script>
+
+          <ReaderPage {data} {form} />
+        `,
+        "src/routes/__virtual_chunk_fault_entry.ts": `
+          import { flushSync, mount, unmount } from 'svelte';
+          import { page } from '$app/state';
+          import ChunkFaultHost from './__virtual_ChunkFaultHost.svelte';
+
+          type FaultRule = {
+            remainingFailures: number;
+            delayMs: number;
+            blurOnStart: boolean;
+          };
+
+          const faultRules = new Map<string, FaultRule>();
+          const chunkAttempts: Record<string, number> = {};
+          const unhandledRejections: string[] = [];
+
+          window.addEventListener('unhandledrejection', (event) => {
+            unhandledRejections.push(
+              event.reason instanceof Error
+                ? event.reason.message
+                : String(event.reason),
+            );
+          });
+
+          window.fetch = async (input) => {
+            const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+            const parsed = new URL(rawUrl, 'http://bookward.test');
+            if (parsed.pathname === '/api/reading-history') {
+              return new Response(
+                JSON.stringify({
+                  items: [
+                    {
+                      id: 11,
+                      title: 'Dune',
+                      author: 'Frank Herbert',
+                      rating: 5,
+                      read_at: '2026-01-15',
+                      source: 'manual',
+                      created_at: '2026-01-15T00:00:00Z',
+                      rank_score: 90,
+                      algorithm_score: 90,
+                      algorithm_explanation: ['Classic sci-fi'],
+                      metadata_confidence: 0.95,
+                    },
+                  ],
+                }),
+                { status: 200, headers: { 'content-type': 'application/json' } },
+              );
+            }
+            if (parsed.pathname === '/api/librarr/search') {
+              return new Response(JSON.stringify({ results: [] }), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              });
+            }
+            if (parsed.pathname === '/api/librarr/search/stream') {
+              return new Response('Not found', { status: 404 });
+            }
+            return new Response(JSON.stringify({ ok: true }), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            });
+          };
+
+          let currentInstance: Record<string, unknown> | null = null;
+
+          function remount(
+            url: string,
+            props: {
+              initialLibrarrConnected?: number;
+              showNotice?: boolean;
+              coldStart?: boolean;
+            } = {},
+          ) {
+            const target = document.getElementById('app')!;
+            if (currentInstance) {
+              unmount(currentInstance);
+              currentInstance = null;
+            }
+            target.innerHTML = '';
+            const resolved = new URL(url, 'http://bookward.test');
+            window.history.replaceState({}, '', resolved);
+            page.url = resolved;
+            currentInstance = mount(ChunkFaultHost, { target, props });
+            flushSync();
+          }
+
+          Object.assign(window, {
+            __flush: flushSync,
+            __remount: remount,
+            __chunkAttempts: chunkAttempts,
+            __unhandledRejections: unhandledRejections,
+            __armChunkFailure: (
+              name: string,
+              options: { count?: number; delayMs?: number; blurOnStart?: boolean } = {},
+            ) => {
+              faultRules.set(name, {
+                remainingFailures: options.count ?? 1,
+                delayMs: options.delayMs ?? 10,
+                blurOnStart: Boolean(options.blurOnStart),
+              });
+            },
+            __clearChunkFailures: () => {
+              faultRules.clear();
+            },
+            __resetTelemetry: () => {
+              faultRules.clear();
+              for (const key of Object.keys(chunkAttempts)) {
+                delete chunkAttempts[key];
+              }
+              unhandledRejections.length = 0;
+            },
+            __loadReaderChunk: async (name: string, loader: () => Promise<unknown>) => {
+              chunkAttempts[name] = (chunkAttempts[name] ?? 0) + 1;
+              const rule = faultRules.get(name);
+              if (rule && rule.remainingFailures > 0) {
+                rule.remainingFailures -= 1;
+                if (rule.blurOnStart && document.activeElement instanceof HTMLElement) {
+                  document.activeElement.blur();
+                }
+                if (rule.delayMs > 0) {
+                  await new Promise((resolve) => setTimeout(resolve, rule.delayMs));
+                }
+                throw new TypeError(\`Failed to fetch dynamically imported module: \${name}\`);
+              }
+              return loader();
+            },
+          });
+
+          remount('http://bookward.test/');
+        `,
+      },
+    });
+    session = await CdpBrowserSession.launch({ width: 1280, height: 900 });
+    await session.loadBundle(bundle);
+  }, 45_000);
+
+  afterAll(async () => {
+    await session?.close();
+  });
+
+  it("handles rejected ReadingHistoryPanel imports and recovers via accessible retry across URL, chip, Settings link, and popstate entry points", async () => {
+    // Entry point 1: Direct URL ?view=decisions&filter=read
+    const directUrlOutcome = await session.evaluate<{
+      attemptsAfterFailure: number;
+      unhandled: string[];
+      ariaBusy: string | null;
+      alertText: string | null;
+      politeStatusText: string | null;
+      hasRetryButton: boolean;
+      recoveredBookTitles: string[];
+      attemptsAfterRetry: number;
+    }>(`(async () => {
+      window.__resetTelemetry();
+      window.__armChunkFailure('ReadingHistoryPanel', { count: 1, delayMs: 10 });
+      window.__remount('http://bookward.test/?view=decisions&filter=read');
+
+      for (let i = 0; i < 30 && !document.querySelector('section[aria-label="Read books"] [role="alert"]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      // Wait extra ticks to verify the reactive $effect does not loop infinitely on failure
+      await new Promise((r) => setTimeout(r, 40));
+
+      const section = document.querySelector('section[aria-label="Read books"]');
+      const alertEl = section?.querySelector('[role="alert"]');
+      const retryBtn = Array.from(section?.querySelectorAll('button') ?? []).find((b) =>
+        b.textContent?.includes('Try again'),
+      );
+      const politeRegions = Array.from(document.querySelectorAll('[role="status"]')).map(
+        (el) => el.textContent?.trim() ?? '',
+      );
+      const attemptsAfterFailure = window.__chunkAttempts.ReadingHistoryPanel ?? 0;
+      const ariaBusy = section?.getAttribute('aria-busy') ?? null;
+      const alertText = alertEl?.textContent?.trim() ?? null;
+      const hasRetryButton = Boolean(retryBtn);
+      if (retryBtn) retryBtn.id = 'test-reading-history-retry';
+
+      return {
+        attemptsAfterFailure,
+        unhandled: [...window.__unhandledRejections],
+        ariaBusy,
+        alertText,
+        politeStatusText: politeRegions.find((t) => t.includes('Loading your read books')) ?? null,
+        hasRetryButton,
+        recoveredBookTitles: [],
+        attemptsAfterRetry: 0,
+      };
+    })()`);
+
+    const readingHistoryRetryAx = await session.getAxSummary("#test-reading-history-retry");
+    expect(readingHistoryRetryAx.role).toBe("button");
+    expect(readingHistoryRetryAx.name).toContain("Try again");
+
+    const directUrlRetryOutcome = await session.evaluate<{
+      unhandled: string[];
+      recoveredBookTitles: string[];
+      attemptsAfterRetry: number;
+    }>(`(async () => {
+      document.getElementById('test-reading-history-retry')?.click();
+      for (let i = 0; i < 30 && !document.querySelector('section[aria-label="Read books"] article'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      await new Promise((r) => setTimeout(r, 20));
+
+      const recoveredBookTitles = Array.from(
+        document.querySelectorAll('section[aria-label="Read books"] article h2'),
+      ).map((h) => h.textContent?.trim() ?? '');
+
+      return {
+        unhandled: [...window.__unhandledRejections],
+        recoveredBookTitles,
+        attemptsAfterRetry: window.__chunkAttempts.ReadingHistoryPanel ?? 0,
+      };
+    })()`);
+
+    expect({
+      ...directUrlOutcome,
+      ...directUrlRetryOutcome,
+    }).toEqual({
+      attemptsAfterFailure: 1,
+      unhandled: [],
+      ariaBusy: null,
+      alertText: "Reading history could not be loaded.",
+      politeStatusText: null,
+      hasRetryButton: true,
+      recoveredBookTitles: ["Dune"],
+      attemptsAfterRetry: 2,
+    });
+
+    // Entry point 2: History -> Read (1) filter chip
+    const filterChipOutcome = await session.evaluate<{
+      unhandled: string[];
+      alertText: string | null;
+      retryRole: string | null;
+      recoveredCount: number;
+    }>(`(async () => {
+      window.__resetTelemetry();
+      window.__remount('http://bookward.test/?view=decisions');
+      window.__armChunkFailure('ReadingHistoryPanel', { count: 1, delayMs: 10 });
+
+      const readChip = Array.from(
+        document.querySelectorAll('section[aria-label="History filters"] button'),
+      ).find((b) => b.textContent?.includes('Read'));
+      readChip.click();
+      window.__flush();
+
+      for (let i = 0; i < 30 && !document.querySelector('section[aria-label="Read books"] [role="alert"]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      await new Promise((r) => setTimeout(r, 25));
+
+      const section = document.querySelector('section[aria-label="Read books"]');
+      const alertText = section?.querySelector('[role="alert"]')?.textContent?.trim() ?? null;
+      const retryBtn = Array.from(section?.querySelectorAll('button') ?? []).find((b) =>
+        b.textContent?.includes('Try again'),
+      );
+      const retryRole = retryBtn?.tagName === 'BUTTON' ? 'button' : null;
+
+      retryBtn?.click();
+      for (let i = 0; i < 30 && !document.querySelector('section[aria-label="Read books"] article'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+
+      return {
+        unhandled: [...window.__unhandledRejections],
+        alertText,
+        retryRole,
+        recoveredCount: document.querySelectorAll('section[aria-label="Read books"] article').length,
+      };
+    })()`);
+
+    expect(filterChipOutcome).toEqual({
+      unhandled: [],
+      alertText: "Reading history could not be loaded.",
+      retryRole: "button",
+      recoveredCount: 1,
+    });
+
+    // Entry point 3: Settings -> View full history (#recent-reads-view-history)
+    const settingsLinkOutcome = await session.evaluate<{
+      unhandled: string[];
+      alertText: string | null;
+      recoveredCount: number;
+    }>(`(async () => {
+      window.__resetTelemetry();
+      window.__remount('http://bookward.test/?view=settings');
+      for (let i = 0; i < 30 && !document.getElementById('recent-reads-view-history'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+
+      window.__armChunkFailure('ReadingHistoryPanel', { count: 1, delayMs: 10 });
+      document.getElementById('recent-reads-view-history').click();
+      window.__flush();
+
+      for (let i = 0; i < 30 && !document.querySelector('section[aria-label="Read books"] [role="alert"]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      await new Promise((r) => setTimeout(r, 25));
+
+      const section = document.querySelector('section[aria-label="Read books"]');
+      const alertText = section?.querySelector('[role="alert"]')?.textContent?.trim() ?? null;
+      const retryBtn = Array.from(section?.querySelectorAll('button') ?? []).find((b) =>
+        b.textContent?.includes('Try again'),
+      );
+
+      retryBtn?.click();
+      for (let i = 0; i < 30 && !document.querySelector('section[aria-label="Read books"] article'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+
+      return {
+        unhandled: [...window.__unhandledRejections],
+        alertText,
+        recoveredCount: document.querySelectorAll('section[aria-label="Read books"] article').length,
+      };
+    })()`);
+
+    expect(settingsLinkOutcome).toEqual({
+      unhandled: [],
+      alertText: "Reading history could not be loaded.",
+      recoveredCount: 1,
+    });
+
+    // Entry point 4: Browser popstate into ?view=decisions&filter=read
+    const popstateOutcome = await session.evaluate<{
+      unhandled: string[];
+      alertText: string | null;
+      recoveredCount: number;
+    }>(`(async () => {
+      window.__resetTelemetry();
+      window.__remount('http://bookward.test/');
+      window.__armChunkFailure('ReadingHistoryPanel', { count: 1, delayMs: 10 });
+
+      const nextUrl = new URL('http://bookward.test/?view=decisions&filter=read');
+      window.history.pushState({}, '', nextUrl);
+      window.dispatchEvent(new PopStateEvent('popstate'));
+      window.__flush();
+
+      for (let i = 0; i < 30 && !document.querySelector('section[aria-label="Read books"] [role="alert"]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      await new Promise((r) => setTimeout(r, 25));
+
+      const section = document.querySelector('section[aria-label="Read books"]');
+      const alertText = section?.querySelector('[role="alert"]')?.textContent?.trim() ?? null;
+      const retryBtn = Array.from(section?.querySelectorAll('button') ?? []).find((b) =>
+        b.textContent?.includes('Try again'),
+      );
+
+      retryBtn?.click();
+      for (let i = 0; i < 30 && !document.querySelector('section[aria-label="Read books"] article'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+
+      return {
+        unhandled: [...window.__unhandledRejections],
+        alertText,
+        recoveredCount: document.querySelectorAll('section[aria-label="Read books"] article').length,
+      };
+    })()`);
+
+    expect(popstateOutcome).toEqual({
+      unhandled: [],
+      alertText: "Reading history could not be loaded.",
+      recoveredCount: 1,
+    });
+  });
+
+  it("handles rejected Librarr imports across Discover, Shortlist, and Set up Librarr entry points with trigger focus restoration and accessible retry", async () => {
+    // Entry point 1: Discover -> Find in Librarr (with blur during chunk load + consecutive retry failure + successful retry)
+    const discoverLibrarrOutcome = await session.evaluate<{
+      dialogMountedOnFailure: boolean;
+      noticeInertOnFailure: boolean;
+      restoredFocusFirstFailure: string | null;
+      alertText: string | null;
+    }>(`(async () => {
+      window.__resetTelemetry();
+      window.__remount('http://bookward.test/', {
+        initialLibrarrConnected: 1,
+        showNotice: true,
+      });
+      window.__armChunkFailure('LibrarrModal', {
+        count: 2,
+        delayMs: 15,
+        blurOnStart: true,
+      });
+
+      const discoverCard = document.querySelector('article[data-book-card="601"]');
+      const findBtn = discoverCard.querySelector('button[data-card-action="librarr"]');
+      findBtn.focus();
+      findBtn.click();
+
+      for (let i = 0; i < 30 && !discoverCard.querySelector('[role="alert"]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      await new Promise((r) => setTimeout(r, 25));
+
+      const dialogMountedOnFailure = Boolean(
+        document.querySelector('dialog[open][aria-labelledby="librarr-search-title"]'),
+      );
+      const noticeGroup = document.querySelector('[aria-label="Action success notification"]');
+      const noticeInertOnFailure = Boolean(noticeGroup?.closest('[inert]'));
+      const restoredFocusFirstFailure = document.activeElement?.getAttribute('aria-label') ?? null;
+      const alertText = discoverCard.querySelector('[role="alert"]')?.textContent?.trim() ?? null;
+      const firstRetryBtn = Array.from(discoverCard.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('Try again'),
+      );
+      if (firstRetryBtn) firstRetryBtn.id = 'test-librarr-retry';
+
+      return {
+        dialogMountedOnFailure,
+        noticeInertOnFailure,
+        restoredFocusFirstFailure,
+        alertText,
+      };
+    })()`);
+
+    const librarrRetryAx = await session.getAxSummary("#test-librarr-retry");
+    expect(librarrRetryAx.role).toBe("button");
+    expect(librarrRetryAx.name).toContain("Try again");
+
+    const discoverLibrarrRetryOutcome = await session.evaluate<{
+      unhandled: string[];
+      restoredFocusSecondFailure: string | null;
+      openedOnRetry: boolean;
+      alertClearedOnOpen: boolean;
+      restoredFocusAfterClose: string | null;
+    }>(`(async () => {
+      const discoverCard = document.querySelector('article[data-book-card="601"]');
+      const findBtn = discoverCard.querySelector('button[data-card-action="librarr"]');
+
+      // Trigger first retry while second failure is still armed -> focus must return to the Librarr trigger again
+      const firstRetryBtn = document.getElementById('test-librarr-retry');
+      firstRetryBtn.focus();
+      firstRetryBtn.click();
+
+      for (let i = 0; i < 30 && (window.__chunkAttempts.LibrarrModal ?? 0) < 2; i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      for (let i = 0; i < 30 && document.activeElement !== findBtn; i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      await new Promise((r) => setTimeout(r, 20));
+      const restoredFocusSecondFailure = document.activeElement?.getAttribute('aria-label') ?? null;
+
+      // Trigger second retry -> succeeds, mounts dialog, and closing restores focus to original Librarr trigger
+      const secondRetryBtn = Array.from(discoverCard.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('Try again'),
+      );
+      secondRetryBtn.focus();
+      secondRetryBtn.click();
+
+      for (let i = 0; i < 30 && !document.querySelector('dialog[open][aria-labelledby="librarr-search-title"]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      const dialog = document.querySelector('dialog[open][aria-labelledby="librarr-search-title"]');
+      const openedOnRetry = Boolean(dialog && dialog.matches(':modal'));
+      const alertClearedOnOpen = !discoverCard.querySelector('[role="alert"]');
+
+      dialog.querySelector('button[aria-label="Close Librarr search"]').click();
+      for (let i = 0; i < 20 && document.querySelector('dialog[open][aria-labelledby="librarr-search-title"]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+
+      return {
+        unhandled: [...window.__unhandledRejections],
+        restoredFocusSecondFailure,
+        openedOnRetry,
+        alertClearedOnOpen,
+        restoredFocusAfterClose: document.activeElement?.getAttribute('aria-label') ?? null,
+      };
+    })()`);
+
+    expect({
+      ...discoverLibrarrOutcome,
+      ...discoverLibrarrRetryOutcome,
+    }).toEqual({
+      unhandled: [],
+      dialogMountedOnFailure: false,
+      noticeInertOnFailure: false,
+      restoredFocusFirstFailure: "Find in Librarr: Ancillary Justice by Ann Leckie",
+      alertText: "Librarr search could not be loaded.",
+      restoredFocusSecondFailure: "Find in Librarr: Ancillary Justice by Ann Leckie",
+      openedOnRetry: true,
+      alertClearedOnOpen: true,
+      restoredFocusAfterClose: "Find in Librarr: Ancillary Justice by Ann Leckie",
+    });
+
+    // Entry point 2: Shortlist -> Find in Librarr
+    const shortlistLibrarrOutcome = await session.evaluate<{
+      unhandled: string[];
+      restoredFocusOnFailure: string | null;
+      alertText: string | null;
+      openedOnRetry: boolean;
+      restoredFocusAfterClose: string | null;
+    }>(`(async () => {
+      window.__resetTelemetry();
+      window.__remount('http://bookward.test/?view=saved', {
+        initialLibrarrConnected: 1,
+      });
+      window.__armChunkFailure('LibrarrModal', {
+        count: 1,
+        delayMs: 15,
+        blurOnStart: true,
+      });
+
+      const shortlistCard = document.querySelector('article[data-book-card="501"]');
+      const findBtn = shortlistCard.querySelector('button[data-card-action="librarr"]');
+      findBtn.focus();
+      findBtn.click();
+
+      for (let i = 0; i < 30 && !shortlistCard.querySelector('[role="alert"]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      await new Promise((r) => setTimeout(r, 25));
+
+      const restoredFocusOnFailure = document.activeElement?.getAttribute('aria-label') ?? null;
+      const alertText = shortlistCard.querySelector('[role="alert"]')?.textContent?.trim() ?? null;
+      const retryBtn = Array.from(shortlistCard.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('Try again'),
+      );
+      retryBtn.click();
+
+      for (let i = 0; i < 30 && !document.querySelector('dialog[open][aria-labelledby="librarr-search-title"]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      const dialog = document.querySelector('dialog[open][aria-labelledby="librarr-search-title"]');
+      const openedOnRetry = Boolean(dialog && dialog.matches(':modal'));
+
+      dialog.querySelector('button[aria-label="Close Librarr search"]').click();
+      for (let i = 0; i < 20 && document.querySelector('dialog[open][aria-labelledby="librarr-search-title"]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+
+      return {
+        unhandled: [...window.__unhandledRejections],
+        restoredFocusOnFailure,
+        alertText,
+        openedOnRetry,
+        restoredFocusAfterClose: document.activeElement?.getAttribute('aria-label') ?? null,
+      };
+    })()`);
+
+    expect(shortlistLibrarrOutcome).toEqual({
+      unhandled: [],
+      restoredFocusOnFailure: "Find in Librarr: The Dispossessed by Ursula K. Le Guin",
+      alertText: "Librarr search could not be loaded.",
+      openedOnRetry: true,
+      restoredFocusAfterClose: "Find in Librarr: The Dispossessed by Ursula K. Le Guin",
+    });
+
+    // Entry point 3: Shortlist -> Set up Librarr (goToLibrarrSettings when SettingsView chunk rejects)
+    const setupLibrarrOutcome = await session.evaluate<{
+      unhandled: string[];
+      hasSettingsViewWrapper: boolean;
+      headingText: string | null;
+      alertText: string | null;
+      focusedIdAfterRetry: string | null;
+    }>(`(async () => {
+      window.__resetTelemetry();
+      window.__remount('http://bookward.test/?view=saved', {
+        initialLibrarrConnected: 0,
+      });
+      window.__armChunkFailure('SettingsView', { count: 1, delayMs: 15 });
+
+      const setupBtn = document.querySelector('button[data-card-action="librarr-setup"]');
+      setupBtn.focus();
+      setupBtn.click();
+      window.__flush();
+
+      for (let i = 0; i < 30 && !document.querySelector('[data-view="settings"] [role="alert"]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      await new Promise((r) => setTimeout(r, 25));
+
+      const settingsWrapper = document.querySelector('[data-view="settings"]');
+      const headingText = settingsWrapper?.querySelector('h1[data-view-heading]')?.textContent?.trim() ?? null;
+      const alertText = settingsWrapper?.querySelector('[role="alert"]')?.textContent?.trim() ?? null;
+      const retryBtn = Array.from(settingsWrapper?.querySelectorAll('button') ?? []).find((b) =>
+        b.textContent?.includes('Try again'),
+      );
+
+      retryBtn?.click();
+      for (let i = 0; i < 30 && !document.getElementById('librarr-settings'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      await new Promise((r) => setTimeout(r, 20));
+
+      return {
+        unhandled: [...window.__unhandledRejections],
+        hasSettingsViewWrapper: Boolean(settingsWrapper),
+        headingText,
+        alertText,
+        focusedIdAfterRetry: document.activeElement?.id ?? null,
+      };
+    })()`);
+
+    expect(setupLibrarrOutcome).toEqual({
+      unhandled: [],
+      hasSettingsViewWrapper: true,
+      headingText: "Settings.",
+      alertText: "Settings could not be loaded.",
+      focusedIdAfterRetry: "librarr-settings",
+    });
+  });
+
+  it("handles rejected SourcesView and MarkReadModal chunk imports with coordinated view/card retry and focus restoration", async () => {
+    const sourcesAndMarkReadOutcome = await session.evaluate<{
+      unhandled: string[];
+      sourcesAlertText: string | null;
+      sourcesRecoveredHeading: string | null;
+      markReadRestoredMenuTrigger: boolean;
+      markReadAlertText: string | null;
+      markReadOpenedOnRetry: boolean;
+    }>(`(async () => {
+      window.__resetTelemetry();
+      window.__remount('http://bookward.test/');
+      window.__armChunkFailure('SourcesView', { count: 1, delayMs: 10 });
+
+      const sourcesNavBtn = Array.from(document.querySelectorAll('header nav button')).find(
+        (b) => b.textContent?.includes('Sources'),
+      );
+      sourcesNavBtn.click();
+      window.__flush();
+
+      for (let i = 0; i < 30 && !document.querySelector('[data-view="sources"] [role="alert"]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      await new Promise((r) => setTimeout(r, 20));
+
+      const sourcesWrapper = document.querySelector('[data-view="sources"]');
+      const sourcesAlertText = sourcesWrapper?.querySelector('[role="alert"]')?.textContent?.trim() ?? null;
+      const sourcesRetryBtn = Array.from(sourcesWrapper?.querySelectorAll('button') ?? []).find(
+        (b) => b.textContent?.includes('Try again'),
+      );
+      sourcesRetryBtn?.click();
+
+      for (let i = 0; i < 30 && !document.body.textContent?.includes('Speculative Review'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      const sourcesRecoveredHeading =
+        document.querySelector('[data-view="sources"] h1[data-view-heading]')?.textContent?.trim() ?? null;
+
+      // Return to Discover, open card overflow menu, and trigger Mark Read while MarkReadModal chunk fails
+      const discoverNavBtn = Array.from(document.querySelectorAll('header nav button')).find(
+        (b) => b.textContent?.includes('Discover'),
+      );
+      discoverNavBtn.click();
+      window.__flush();
+
+      window.__armChunkFailure('MarkReadModal', { count: 1, delayMs: 10 });
+      const menuTrigger = document.querySelector('button[data-read-menu-trigger="601"]');
+      menuTrigger.focus();
+      menuTrigger.click();
+      window.__flush();
+
+      const menuMarkReadBtn = document.querySelector(
+        '[data-read-menu-root="601"] button[aria-label^="Mark Read:"]',
+      );
+      menuMarkReadBtn.focus();
+      menuMarkReadBtn.click();
+
+      const discoverCard = document.querySelector('article[data-book-card="601"]');
+      for (let i = 0; i < 30 && !discoverCard.querySelector('[role="alert"]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      await new Promise((r) => setTimeout(r, 20));
+
+      const markReadRestoredMenuTrigger = document.activeElement === menuTrigger;
+      const markReadAlertText = discoverCard.querySelector('[role="alert"]')?.textContent?.trim() ?? null;
+      const markReadRetryBtn = Array.from(discoverCard.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('Try again'),
+      );
+      markReadRetryBtn.click();
+
+      for (let i = 0; i < 30 && !document.querySelector('dialog[open][aria-labelledby="mark-read-title"]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      const markReadOpenedOnRetry = Boolean(
+        document.querySelector('dialog[open][aria-labelledby="mark-read-title"]'),
+      );
+
+      return {
+        unhandled: [...window.__unhandledRejections],
+        sourcesAlertText,
+        sourcesRecoveredHeading,
+        markReadRestoredMenuTrigger,
+        markReadAlertText,
+        markReadOpenedOnRetry,
+      };
+    })()`);
+
+      expect(sourcesAndMarkReadOutcome).toEqual({
+      unhandled: [],
+      sourcesAlertText: "Sources could not be loaded.",
+      sourcesRecoveredHeading: "Choose your sources.",
+      markReadRestoredMenuTrigger: true,
+      markReadAlertText: "Mark Read dialog could not be loaded.",
+      markReadOpenedOnRetry: true,
+    });
+
+    // Cold-start Discover -> "Import reading history" (goToCsvImportSettings when SettingsView chunk rejects)
+    const csvImportHandoffOutcome = await session.evaluate<{
+      unhandled: string[];
+      alertText: string | null;
+      focusedIdAfterRetry: string | null;
+    }>(`(async () => {
+      window.__resetTelemetry();
+      window.__remount('http://bookward.test/', { coldStart: true });
+      window.__armChunkFailure('SettingsView', { count: 1, delayMs: 15 });
+
+      const importBtn = Array.from(document.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('Import reading history'),
+      );
+      importBtn.focus();
+      importBtn.click();
+      window.__flush();
+
+      for (let i = 0; i < 30 && !document.querySelector('[data-view="settings"] [role="alert"]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      await new Promise((r) => setTimeout(r, 20));
+
+      const settingsWrapper = document.querySelector('[data-view="settings"]');
+      const alertText = settingsWrapper?.querySelector('[role="alert"]')?.textContent?.trim() ?? null;
+      const retryBtn = Array.from(settingsWrapper?.querySelectorAll('button') ?? []).find((b) =>
+        b.textContent?.includes('Try again'),
+      );
+      retryBtn?.click();
+
+      for (let i = 0; i < 30 && !document.getElementById('csv-import-settings'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      await new Promise((r) => setTimeout(r, 20));
+
+      return {
+        unhandled: [...window.__unhandledRejections],
+        alertText,
+        focusedIdAfterRetry: document.activeElement?.id ?? null,
+      };
+    })()`);
+
+    expect(csvImportHandoffOutcome).toEqual({
+      unhandled: [],
+      alertText: "Settings could not be loaded.",
+      focusedIdAfterRetry: "csv-import-settings",
+    });
+  });
+});

@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   DELETE_TARGET_VALIDATION_MESSAGE,
+  buildReadDeletionFocusTargets,
   formatReadRemovalConfirmation,
   parseReadingHistoryDeleteTarget,
   preserveFocusAfterReadDeletion,
@@ -42,7 +43,7 @@ describe("reading-history-delete helpers", () => {
     ).toBe(true);
   });
 
-  it("formats assistive confirmation announcements for Discover, Shortlist, and multi-edition suppression", () => {
+  it("formats assistive confirmation announcements for Discover, Shortlist, dormant candidates, and multi-edition suppression", () => {
     expect(
       formatReadRemovalConfirmation({
         title: "Piranesi",
@@ -50,6 +51,14 @@ describe("reading-history-delete helpers", () => {
         restoredCandidates: [{ id: 7, status: "recommended" }],
       }),
     ).toBe('Removed "Piranesi" from read history and returned it to Discover.');
+
+    expect(
+      formatReadRemovalConfirmation({
+        title: "Piranesi",
+        targetStatus: "discover",
+        restoredCandidates: [{ id: 7, status: "new" }],
+      }),
+    ).toBe('Removed "Piranesi" from read history.');
 
     expect(
       formatReadRemovalConfirmation({
@@ -97,29 +106,50 @@ describe("reading-history-delete helpers", () => {
     );
   });
 
-  it("restores focus to the next card trigger or section fallback after deletion", () => {
+  it("builds ordered focus fallback selectors excluding deletedId and skips inert fading cards", () => {
+    const historyTargets = buildReadDeletionFocusTargets({
+      surface: "history",
+      nextFocusId: 42,
+      deletedId: 41,
+    });
+    expect(historyTargets[0]).toBe('[data-remove-read-trigger="history-42"]');
+    expect(historyTargets[1]).toBe(
+      '[data-remove-read-trigger^="history-"]:not([data-remove-read-trigger="history-41"])',
+    );
+    expect(historyTargets).toContain("#reading-history-rating-filter");
+
     const focusSpy = vi.fn();
+    const inertFocusSpy = vi.fn();
     const fakeRoot = {
-      querySelector: vi.fn((selector: string) =>
-        selector === '[data-remove-read-trigger="history-42"]'
-          ? ({ focus: focusSpy } as unknown as HTMLElement)
-          : null,
-      ),
+      querySelector: vi.fn((selector: string) => {
+        if (selector === '[data-remove-read-trigger="history-42"]') {
+          return { focus: inertFocusSpy, inert: true } as unknown as HTMLElement;
+        }
+        if (
+          selector ===
+          '[data-remove-read-trigger^="history-"]:not([data-remove-read-trigger="history-41"])'
+        ) {
+          return { focus: focusSpy } as unknown as HTMLElement;
+        }
+        return null;
+      }),
     } as unknown as ParentNode;
 
     expect(
       preserveFocusAfterReadDeletion({
         surface: "history",
         nextFocusId: 42,
+        deletedId: 41,
         root: fakeRoot,
       }),
     ).toBe(true);
+    expect(inertFocusSpy).not.toHaveBeenCalled();
     expect(focusSpy).toHaveBeenCalledWith({ preventScroll: true });
 
     const fallbackFocusSpy = vi.fn();
     const emptyHistoryRoot = {
       querySelector: vi.fn((selector: string) =>
-        selector === '[aria-label="Filter history"] button[aria-pressed="true"]'
+        selector === "#reading-history-rating-filter"
           ? ({ focus: fallbackFocusSpy } as unknown as HTMLElement)
           : null,
       ),
@@ -129,6 +159,7 @@ describe("reading-history-delete helpers", () => {
       preserveFocusAfterReadDeletion({
         surface: "history",
         nextFocusId: null,
+        deletedId: 41,
         root: emptyHistoryRoot,
       }),
     ).toBe(true);
@@ -147,6 +178,7 @@ describe("reading-history-delete helpers", () => {
       preserveFocusAfterReadDeletion({
         surface: "recent",
         nextFocusId: null,
+        deletedId: 9,
         root: emptyRecentRoot,
       }),
     ).toBe(true);

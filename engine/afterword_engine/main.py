@@ -103,6 +103,7 @@ from .opml import (
     OPMLTooLargeError,
     export_sources_opml,
     import_opml_sources,
+    shutdown_opml_resolver,
 )
 from .jobs import enqueue_job, worker_loop
 from .scoring import cached_vectors, rebuild_all_embeddings, score_all, _vector_dimensions
@@ -130,6 +131,7 @@ from .digest import (
     validate_digest_config,
 )
 from .decision_evidence import (
+    archive_recommendation_event,
     purge_recommendation_evidence,
     retract_recommendation_outcome_evidence,
 )
@@ -143,6 +145,7 @@ from .learning import (
     record_events,
     sync_read_rating_in_connection,
     validate_candidate_run_id,
+    _find_latest_impression,
     _impression_precedes,
     _read_label,
     _read_time,
@@ -1498,7 +1501,10 @@ async def lifespan(app):
                 # from serving. Its worker retries initialization with backoff.
                 LOGGER.exception("Could not initialize profile %s during startup", profile_id)
     if not settings.enable_background_loops:
-        yield
+        try:
+            yield
+        finally:
+            shutdown_opml_resolver()
         return
     stop = asyncio.Event()
     worker = asyncio.create_task(worker_loop(handle_job, stop))
@@ -1534,6 +1540,7 @@ async def lifespan(app):
     try:
         yield
     finally:
+        shutdown_opml_resolver()
         stop.set()
         try:
             done, pending = await asyncio.wait(
@@ -3208,6 +3215,7 @@ def _complete_tracked_recommendations(
                             api_url=llm_cfg["api_url"],
                             api_key=llm_cfg["api_key"],
                             model=llm_cfg["model"],
+                            background_on_miss=True,
                         )
                     except Exception as exc:
                         LOGGER.warning(
@@ -3947,6 +3955,119 @@ def _scrub_deleted_read_explanations_in_connection(
                 )
 
 
+def _retract_negative_explicit_feedback_outcomes(
+    con,
+    candidate_id: int,
+    *,
+    event_type: str,
+    source: str = "ui",
+) -> None:
+    now = datetime.now(UTC).isoformat()
+    con.execute(
+        "DELETE FROM recommendation_outcomes "
+        "WHERE label_kind='explicit_feedback' AND label < 0.5 AND ("
+        "event_id IN (SELECT id FROM recommendation_events WHERE candidate_id=?) "
+        "OR impression_id IN (SELECT id FROM recommendation_impressions WHERE candidate_id=?))",
+        (int(candidate_id), int(candidate_id)),
+    )
+    active_keys = [
+        str(item["event_key"])
+        for item in con.execute(
+            "SELECT DISTINCT o.event_key FROM recommendation_evidence_outcomes o "
+            "WHERE o.candidate_id=? AND o.label_kind='explicit_feedback' AND o.label < 0.5 "
+            "AND o.event_revision=MAX("
+            "COALESCE((SELECT MAX(o2.event_revision) FROM recommendation_evidence_outcomes o2 "
+            "WHERE o2.event_key=o.event_key),0),"
+            "COALESCE((SELECT MAX(e.revision) FROM recommendation_evidence_events e "
+            "WHERE e.event_key=o.event_key),0)"
+            ") ORDER BY o.id",
+            (int(candidate_id),),
+        ).fetchall()
+    ]
+    for key in active_keys:
+        archive_recommendation_event(
+            con,
+            event_key=key,
+            run_id=None,
+            candidate_id=int(candidate_id),
+            event_type=event_type,
+            value=None,
+            source=source,
+            occurred_at=now,
+        )
+
+
+def _candidate_was_actively_imported(
+    con,
+    candidate: Mapping[str, Any],
+    *,
+    excluded_event_ids: set[int],
+    excluded_event_keys: set[str] | None = None,
+) -> bool:
+    cid = int(candidate["id"])
+    if str(candidate.get("status") or "") == "imported":
+        return True
+    excl_clause = ""
+    params: list[Any] = [cid]
+    if excluded_event_ids:
+        ordered_excl = sorted(excluded_event_ids)
+        excl_marks = ",".join("?" for _ in ordered_excl)
+        excl_clause += f" AND e.id NOT IN ({excl_marks})"
+        params.extend(ordered_excl)
+    if excluded_event_keys:
+        ordered_keys = sorted(excluded_event_keys)
+        key_marks = ",".join("?" for _ in ordered_keys)
+        excl_clause += f" AND e.event_key NOT IN ({key_marks})"
+        params.extend(ordered_keys)
+    latest_event = con.execute(
+        "SELECT e.event_type "
+        "FROM recommendation_events e "
+        "WHERE e.candidate_id=? "
+        "AND e.event_type IN ('save','reject','maybe_later','restore','librarr_import')"
+        f"{excl_clause} "
+        "AND COALESCE(e.event_key, '') NOT GLOB 'undo-feedback:*' "
+        "AND NOT EXISTS ("
+        "    SELECT 1 FROM feedback f "
+        "    WHERE f.id = CASE "
+        "        WHEN e.event_key GLOB 'feedback:*' "
+        "        THEN CAST(substr(e.event_key, 10) AS INTEGER) "
+        "    END "
+        "    AND e.event_key = 'feedback:' || f.id "
+        "    AND NULLIF(f.undone_at, '') IS NOT NULL"
+        ") "
+        "ORDER BY datetime(e.occurred_at) DESC, e.id DESC LIMIT 1",
+        params,
+    ).fetchone()
+    if latest_event is not None:
+        return str(latest_event["event_type"]) == "librarr_import"
+    latest_feedback = con.execute(
+        "SELECT action FROM feedback "
+        "WHERE candidate_id=? AND NULLIF(undone_at, '') IS NULL "
+        "ORDER BY id DESC LIMIT 1",
+        (cid,),
+    ).fetchone()
+    if latest_feedback is not None:
+        return False
+    latest_undo_comp = con.execute(
+        "SELECT e.event_type "
+        "FROM recommendation_events e "
+        "WHERE e.candidate_id=? "
+        "AND COALESCE(e.event_key, '') GLOB 'undo-feedback:*'"
+        f"{excl_clause} "
+        "ORDER BY datetime(e.occurred_at) DESC, e.id DESC LIMIT 1",
+        params,
+    ).fetchone()
+    if latest_undo_comp is not None:
+        return str(latest_undo_comp["event_type"]) == "librarr_import"
+    return (
+        con.execute(
+            "SELECT 1 FROM librarr_imports WHERE candidate_id=? AND status='complete' LIMIT 1",
+            (cid,),
+        ).fetchone()
+        is not None
+    )
+
+
 @app.delete("/api/reading-history/{read_id}")
 def delete_reading_history_entry(
     read_id: int,
@@ -4104,6 +4225,7 @@ def delete_reading_history_entry(
             else:
                 unmatched_candidates.append(cand)
 
+        already_shortlisted_candidates: list[dict[str, Any]] = []
         if effective_target == "shortlist" and not unmatched_candidates:
             catalog_candidates = [
                 dict(item)
@@ -4113,10 +4235,11 @@ def delete_reading_history_entry(
                     "FROM candidates c "
                     "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
                     "LEFT JOIN sources s ON s.id=c.source_id "
-                    "WHERE c.status IN ('saved', 'imported', 'recommended', 'new') "
+                    "WHERE c.status IN ('saved', 'imported', 'recommended', 'maybe_later', 'new', 'rejected') "
                     "ORDER BY CASE c.status "
                     "WHEN 'saved' THEN 0 WHEN 'imported' THEN 0 "
-                    "WHEN 'recommended' THEN 1 ELSE 2 END, c.score DESC, c.id DESC"
+                    "WHEN 'recommended' THEN 1 WHEN 'maybe_later' THEN 2 "
+                    "WHEN 'new' THEN 3 ELSE 4 END, c.score DESC, c.id DESC"
                 ).fetchall()
             ]
             eligible_catalog_sources = resolve_eligible_candidate_sources(
@@ -4127,8 +4250,8 @@ def delete_reading_history_entry(
                 ],
                 con=con,
             )
-            already_shortlisted = False
             best_promotable: dict[str, Any] | None = None
+            fallback_promotable: dict[str, Any] | None = None
             for cand in catalog_candidates:
                 cid = int(cand["id"])
                 if not (cid in deleted_linked_candidate_ids or deleted_index.matches(cand)):
@@ -4137,16 +4260,22 @@ def delete_reading_history_entry(
                     still_suppressed_by_other_read = True
                     continue
                 if cand["status"] in {"saved", "imported"}:
-                    already_shortlisted = True
-                    break
+                    already_shortlisted_candidates.append(
+                        {"id": cid, "status": str(cand["status"])}
+                    )
+                    continue
                 if (
                     best_promotable is None
                     and cid in eligible_catalog_sources
                     and str(cand.get("quality_status") or "pending") == "accepted"
                 ):
                     best_promotable = cand
-            if not already_shortlisted and best_promotable is not None:
-                unmatched_candidates.append(best_promotable)
+                elif fallback_promotable is None:
+                    fallback_promotable = cand
+            if not already_shortlisted_candidates:
+                chosen = best_promotable if best_promotable is not None else fallback_promotable
+                if chosen is not None:
+                    unmatched_candidates.append(chosen)
 
         if not still_suppressed_by_other_read and any(
             remaining_index.matches(rem) for rem in [deleted_read]
@@ -4155,27 +4284,21 @@ def delete_reading_history_entry(
 
         imported_candidate_ids: set[int] = set()
         if effective_target == "shortlist" and unmatched_candidates:
-            target_cids = [int(item["id"]) for item in unmatched_candidates]
-            cid_marks = ",".join("?" for _ in target_cids)
             imported_candidate_ids = {
-                int(item["candidate_id"])
-                for item in con.execute(
-                    f"SELECT candidate_id FROM librarr_imports "
-                    f"WHERE candidate_id IN ({cid_marks}) AND status='complete' "
-                    f"UNION "
-                    f"SELECT candidate_id FROM recommendation_events "
-                    f"WHERE candidate_id IN ({cid_marks}) AND event_type='librarr_import' "
-                    f"UNION "
-                    f"SELECT candidate_id FROM recommendation_evidence_events "
-                    f"WHERE candidate_id IN ({cid_marks}) AND event_type='librarr_import'",
-                    (*target_cids, *target_cids, *target_cids),
-                ).fetchall()
-                if item["candidate_id"] is not None
+                int(item["id"])
+                for item in unmatched_candidates
+                if _candidate_was_actively_imported(
+                    con,
+                    item,
+                    excluded_event_ids=deleted_event_ids,
+                    excluded_event_keys=deleted_event_keys,
+                )
             }
 
-        # Purge per-read scoring batches, run evidence, and outcomes BEFORE deleting from reads
-        # so scoring_batch_reads rows are deleted via scoring_batches cascade without UPDATEs.
-        purge_recommendation_evidence(con, read_ids=[read_id])
+        # Purge per-read scoring batches, run evidence payloads, and read outcomes
+        # BEFORE deleting from reads while preserving shared recommendation_runs and
+        # sibling/prior candidate impressions and outcomes.
+        purge_recommendation_evidence(con, read_ids=[read_id], preserve_runs=True)
 
         con.execute("DELETE FROM recommendation_outcomes WHERE read_id=?", (read_id,))
         if deleted_event_ids:
@@ -4212,31 +4335,99 @@ def delete_reading_history_entry(
             if effective_target == "discover" and unmatched_candidates
             else {}
         )
+        restored_candidates.extend(already_shortlisted_candidates)
         for cand in unmatched_candidates:
             cid = int(cand["id"])
-            previous_status = str(cand["status"])
             if effective_target == "shortlist":
-                next_status = "imported" if cid in imported_candidate_ids else "saved"
-                con.execute(
-                    "UPDATE candidates SET status=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                    (next_status, cid),
-                )
-                feedback_id = int(
+                if cid in imported_candidate_ids:
+                    next_status = "imported"
                     con.execute(
-                        "INSERT INTO feedback(candidate_id,action,previous_status) VALUES(?,?,?)",
-                        (cid, "save", previous_status),
-                    ).lastrowid
-                )
-                record_event_in_connection(
-                    con,
-                    event_key=f"feedback:{feedback_id}",
-                    candidate_id=cid,
-                    event_type="save",
-                    source="ui",
-                    label=1.0,
-                    label_kind="explicit_feedback",
-                    confidence=0.5,
-                )
+                        "UPDATE candidates SET status='imported', score_batch_id=NULL, "
+                        "updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                        (cid,),
+                    )
+                    _retract_negative_explicit_feedback_outcomes(
+                        con,
+                        cid,
+                        event_type="librarr_import",
+                        source="librarr",
+                    )
+                    impression = _find_latest_impression(
+                        con,
+                        candidate_id=cid,
+                        run_id=None,
+                    )
+                    has_librarr_outcome = (
+                        impression is not None
+                        and con.execute(
+                            "SELECT 1 FROM recommendation_outcomes "
+                            "WHERE impression_id=? AND label_kind='librarr_import' LIMIT 1",
+                            (int(impression["id"]),),
+                        ).fetchone()
+                        is not None
+                    )
+                    next_seq = int(
+                        con.execute(
+                            "SELECT COALESCE(MAX(id), 0) + 1 FROM recommendation_events"
+                        ).fetchone()[0]
+                    )
+                    record_event_in_connection(
+                        con,
+                        event_key=f"librarr-import:{cid}:{next_seq:08d}",
+                        candidate_id=cid,
+                        event_type="librarr_import",
+                        run_id=str(impression["run_id"]) if impression is not None else None,
+                        source="librarr",
+                        label=None if has_librarr_outcome else 1.0,
+                        label_kind=None if has_librarr_outcome else "librarr_import",
+                        confidence=None if has_librarr_outcome else 0.7,
+                    )
+                else:
+                    next_status = "saved"
+                    con.execute(
+                        "UPDATE candidates SET status='saved', score_batch_id=NULL, "
+                        "updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                        (cid,),
+                    )
+                    _retract_negative_explicit_feedback_outcomes(
+                        con,
+                        cid,
+                        event_type="save",
+                        source="ui",
+                    )
+                    has_positive_save_outcome = (
+                        con.execute(
+                            "SELECT 1 FROM recommendation_outcomes o "
+                            "JOIN recommendation_impressions i ON i.id=o.impression_id "
+                            "WHERE i.candidate_id=? AND o.label_kind='explicit_feedback' "
+                            "AND o.label >= 0.5 LIMIT 1",
+                            (cid,),
+                        ).fetchone()
+                        is not None
+                    )
+                    if not has_positive_save_outcome:
+                        _clear_explicit_feedback_outcomes(
+                            con,
+                            cid,
+                            event_type="save",
+                            source="ui",
+                        )
+                    feedback_id = int(
+                        con.execute(
+                            "INSERT INTO feedback(candidate_id,action,previous_status) VALUES(?,?,?)",
+                            (cid, "save", "read"),
+                        ).lastrowid
+                    )
+                    record_event_in_connection(
+                        con,
+                        event_key=f"feedback:{feedback_id}",
+                        candidate_id=cid,
+                        event_type="save",
+                        source="ui",
+                        label=None if has_positive_save_outcome else 1.0,
+                        label_kind=None if has_positive_save_outcome else "explicit_feedback",
+                        confidence=0.5,
+                    )
             else:
                 if (
                     cid in eligible_discover_sources
@@ -4255,6 +4446,25 @@ def delete_reading_history_entry(
                         "score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=?",
                         (cid,),
                     )
+                _clear_explicit_feedback_outcomes(
+                    con,
+                    cid,
+                    event_type="restore",
+                    source="ui",
+                )
+                feedback_id = int(
+                    con.execute(
+                        "INSERT INTO feedback(candidate_id,action,previous_status) VALUES(?,?,?)",
+                        (cid, "restore", "read"),
+                    ).lastrowid
+                )
+                record_event_in_connection(
+                    con,
+                    event_key=f"feedback:{feedback_id}",
+                    candidate_id=cid,
+                    event_type="restore",
+                    source="ui",
+                )
             updated_candidate_ids.append(cid)
             restored_candidates.append({"id": cid, "status": next_status})
 

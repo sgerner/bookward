@@ -963,7 +963,13 @@ def test_delete_reading_history_purges_per_read_evidence_outcomes_metadata_and_r
     assert row("SELECT * FROM reads WHERE id=?", (target_read_id,)) is None
     assert row("SELECT COUNT(*) count FROM scoring_batch_reads WHERE read_id=?", (target_read_id,))["count"] == 0
     assert row("SELECT COUNT(*) count FROM recommendation_outcomes WHERE read_id=?", (target_read_id,))["count"] == 0
-    assert row("SELECT COUNT(*) count FROM recommendation_outcomes WHERE read_id IS NULL AND label_kind != 'explicit_feedback'")["count"] == 0
+    assert (
+        row(
+            "SELECT COUNT(*) count FROM recommendation_outcomes "
+            "WHERE read_id IS NULL AND label_kind NOT IN ('explicit_feedback','librarr_import')"
+        )["count"]
+        == 0
+    )
     assert (
         row(
             "SELECT COUNT(*) count FROM recommendation_events WHERE event_key LIKE ?",
@@ -1001,7 +1007,8 @@ def test_delete_reading_history_purges_per_read_evidence_outcomes_metadata_and_r
         )["count"]
         == 0
     )
-    assert row("SELECT COUNT(*) count FROM recommendation_runs WHERE id=?", (target_run_id,))["count"] == 0
+    assert row("SELECT COUNT(*) count FROM recommendation_run_evidence WHERE run_id=?", (target_run_id,))["count"] == 0
+    assert row("SELECT COUNT(*) count FROM recommendation_runs WHERE id=?", (target_run_id,))["count"] == 1
 
     # Stale explanation strings citing only the deleted read/author are scrubbed immediately.
     scrubbed_expl = json.loads(
@@ -1320,3 +1327,752 @@ def test_delete_reading_history_move_to_shortlist_multi_edition_suppression_and_
     assert bob_client.delete(f"/api/reading-history/{owner_secret_read_id}").status_code == 404
     assert unauth_client.delete(f"/api/v1/reading-history/{owner_secret_read_id}", headers=bob_v1_headers).status_code == 404
     assert row("SELECT title FROM reads WHERE id=?", (owner_secret_read_id,))["title"] == "Owner Private Read"
+
+
+def test_delete_reading_history_coordinates_shared_runs_exact_candidate_states_and_librarr(database):
+    from datetime import UTC, datetime
+    from afterword_engine.interaction_personalization import (
+        _latest_observations,
+        load_interaction_events,
+    )
+    from afterword_engine.learning import create_recommendation_run, record_events
+    from afterword_engine.main import _record_librarr_import_in_connection
+
+    headers = authenticated_headers()
+    client = TestClient(app, headers=headers)
+
+    with transaction() as con:
+        disabled_src_id = int(
+            con.execute(
+                "INSERT INTO sources(name,url,kind,enabled,filters) "
+                "VALUES('Disabled Archive Source','https://example.test/disabled-archive','rss',0,'{}')"
+            ).lastrowid
+        )
+        sibling_shortlisted_cid = _insert_accepted_candidate(
+            con,
+            title="Sibling Slate Keeper",
+            author="Slate Author One",
+            score=93.0,
+            status="recommended",
+        )
+        discover_saved_cid = _insert_accepted_candidate(
+            con,
+            title="Return To Discover After Save And Import",
+            author="Slate Author Two",
+            score=86.0,
+            status="recommended",
+            explanation=["Matches your space opera history", "From Default"],
+        )
+        discover_dormant_cid = _insert_accepted_candidate(
+            con,
+            title="Return To Dormant New On Paused Source",
+            author="Slate Author Dormant",
+            score=79.5,
+            status="recommended",
+            source_id=disabled_src_id,
+            explanation=["Paused source match"],
+        )
+        shortlist_saved_cid = _insert_accepted_candidate(
+            con,
+            title="Keep High Confidence Save",
+            author="Slate Author Three",
+            score=88.0,
+            status="recommended",
+            explanation=["Strong prose match"],
+        )
+        shortlist_imported_cid = _insert_accepted_candidate(
+            con,
+            title="Keep Librarr Import Outcome",
+            author="Slate Author Four",
+            score=90.0,
+            status="recommended",
+            explanation=["Award shortlist match"],
+        )
+        retracted_import_cid = _insert_accepted_candidate(
+            con,
+            title="Restored After Import Then Re-Saved",
+            author="Slate Author Five",
+            score=84.5,
+            status="recommended",
+        )
+        rejected_then_read_cid = _insert_accepted_candidate(
+            con,
+            title="Rejected Before Reading",
+            author="Slate Author Six",
+            score=81.0,
+            status="recommended",
+        )
+        csv_maybe_later_cid = _insert_accepted_candidate(
+            con,
+            title="Deferred Disabled Source Book",
+            author="Catalog Author Seven",
+            score=76.0,
+            status="maybe_later",
+            source_id=disabled_src_id,
+            quality_status="pending",
+        )
+        csv_already_saved_cid = _insert_accepted_candidate(
+            con,
+            title="Already Shortlisted Catalog Book",
+            author="Catalog Author Eight",
+            score=85.0,
+            status="saved",
+        )
+
+    slate_ids = [
+        sibling_shortlisted_cid,
+        discover_saved_cid,
+        shortlist_saved_cid,
+        shortlist_imported_cid,
+        retracted_import_cid,
+        rejected_then_read_cid,
+    ]
+    slate_rows = [
+        dict(row("SELECT * FROM candidates WHERE id=?", (cid,)))
+        for cid in slate_ids
+    ]
+    shared_run_id = create_recommendation_run(
+        slate_rows,
+        session_id="session-shared-slate",
+    )
+    assert shared_run_id is not None
+    record_events(
+        [
+            {
+                "event_key": f"vis-shared-{cid}",
+                "run_id": shared_run_id,
+                "candidate_id": cid,
+                "event_type": "visible",
+                "occurred_at": "2026-03-01T10:00:00+00:00",
+            }
+            for cid in slate_ids
+        ]
+    )
+
+    # 1. Sibling book on the shared run is shortlisted (0.8 explicit_feedback outcome).
+    sib_fb = client.post(
+        f"/api/recommendations/{sibling_shortlisted_cid}/feedback",
+        json={"action": "save", "run_id": shared_run_id},
+    )
+    assert sib_fb.status_code == 200
+
+    # 2. discover_saved_cid (#426 + #400 coordination):
+    # save (0.8) + librarr_imports (complete + pending/failed history) + 0.7 librarr_import outcome
+    # -> mark read -> delete("discover"):
+    # - Restores exact candidate state status='recommended', score=86.0, scrubbed explanation, score_batch_id=None
+    # - Retracts explicit_feedback save and purges read outcome while preserving librarr_imports rows
+    #   and the 0.7-confidence librarr_import outcome (#426)
+    # - Records non-undoable restore feedback (previous_status='read'), excludes from Passed (#400),
+    #   and leaves neutral latest observation in interaction_personalization.
+    disc_fb = client.post(
+        f"/api/recommendations/{discover_saved_cid}/feedback",
+        json={"action": "save", "run_id": shared_run_id},
+    )
+    assert disc_fb.status_code == 200
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO librarr_imports(candidate_id,idempotency_key,status,remote_id) "
+            "VALUES(?,'imp-disc-complete','complete','rem-disc-1'),"
+            "(?,'imp-disc-failed','failed','')",
+            (discover_saved_cid, discover_saved_cid),
+        )
+        con.execute(
+            "UPDATE candidates SET status='imported' WHERE id=?",
+            (discover_saved_cid,),
+        )
+        _record_librarr_import_in_connection(con, discover_saved_cid, run_id=shared_run_id)
+    disc_read_id = int(
+        client.post(
+            f"/api/recommendations/{discover_saved_cid}/read",
+            json={"rating": 5},
+        ).json()["read_id"]
+    )
+    del_disc = client.delete(f"/api/reading-history/{disc_read_id}")
+    assert del_disc.status_code == 200
+    assert del_disc.json()["restored_candidates"] == [
+        {"id": discover_saved_cid, "status": "recommended"}
+    ]
+
+    disc_cand_after = row(
+        "SELECT status,score,explanation,score_batch_id FROM candidates WHERE id=?",
+        (discover_saved_cid,),
+    )
+    assert disc_cand_after["status"] == "recommended"
+    assert disc_cand_after["score"] == 86.0
+    assert json.loads(disc_cand_after["explanation"]) == [
+        "Matches your space opera history",
+        "From Default",
+    ]
+    assert disc_cand_after["score_batch_id"] is None
+
+    # #426: librarr_imports rows and 0.7 librarr_import outcome remain intact, while explicit_feedback & read outcomes are gone.
+    assert (
+        row(
+            "SELECT COUNT(*) count FROM librarr_imports WHERE candidate_id=?",
+            (discover_saved_cid,),
+        )["count"]
+        == 2
+    )
+    disc_outcomes = rows(
+        "SELECT ro.label,ro.label_kind,ro.confidence FROM recommendation_outcomes ro "
+        "JOIN recommendation_impressions ri ON ri.id=ro.impression_id "
+        "WHERE ri.candidate_id=?",
+        (discover_saved_cid,),
+    )
+    assert len(disc_outcomes) == 1
+    assert disc_outcomes[0]["label"] == 1.0
+    assert disc_outcomes[0]["label_kind"] == "librarr_import"
+    assert disc_outcomes[0]["confidence"] == 0.7
+
+    disc_latest_fb = row(
+        "SELECT id,action,previous_status FROM feedback WHERE candidate_id=? ORDER BY id DESC LIMIT 1",
+        (discover_saved_cid,),
+    )
+    assert disc_latest_fb["action"] == "restore"
+    assert disc_latest_fb["previous_status"] == "read"
+    assert (
+        client.post(
+            f"/api/recommendations/{discover_saved_cid}/undo",
+            json={"decision_id": int(disc_latest_fb["id"])},
+        ).status_code
+        == 404
+    )
+    decisions_ids = {
+        item["id"] for item in client.get("/api/recommendations?status=decisions").json()
+    }
+    assert discover_saved_cid not in decisions_ids
+
+    active_obs_ids = {
+        obs["candidate_id"]
+        for obs in _latest_observations(
+            load_interaction_events(),
+            now=datetime.now(UTC),
+        )
+    }
+    assert discover_saved_cid not in active_obs_ids
+    assert sibling_shortlisted_cid in active_obs_ids
+
+    # 2b. Dormant Discover restoration (paused source) resets candidate to exact status='new', score=0, explanation='[]', score_batch_id=None.
+    dormant_read_id = int(
+        client.post(
+            f"/api/recommendations/{discover_dormant_cid}/read",
+            json={"rating": 4},
+        ).json()["read_id"]
+    )
+    del_dormant = client.delete(f"/api/reading-history/{dormant_read_id}")
+    assert del_dormant.status_code == 200
+    assert del_dormant.json()["restored_candidates"] == [
+        {"id": discover_dormant_cid, "status": "new"}
+    ]
+    dormant_after = row(
+        "SELECT status,score,explanation,score_batch_id FROM candidates WHERE id=?",
+        (discover_dormant_cid,),
+    )
+    assert dormant_after["status"] == "new"
+    assert dormant_after["score"] == 0
+    assert dormant_after["explanation"] == "[]"
+    assert dormant_after["score_batch_id"] is None
+
+    # Shared run, impressions, and sibling 0.8 explicit_feedback outcome remain intact!
+    assert row("SELECT COUNT(*) count FROM recommendation_runs WHERE id=?", (shared_run_id,))["count"] == 1
+    assert (
+        row(
+            "SELECT COUNT(*) count FROM recommendation_impressions WHERE run_id=? AND candidate_id=?",
+            (shared_run_id, sibling_shortlisted_cid),
+        )["count"]
+        == 1
+    )
+    sib_outcome = row(
+        "SELECT ro.label,ro.label_kind,ro.confidence FROM recommendation_outcomes ro "
+        "JOIN recommendation_impressions ri ON ri.id=ro.impression_id "
+        "WHERE ri.run_id=? AND ri.candidate_id=?",
+        (shared_run_id, sibling_shortlisted_cid),
+    )
+    assert sib_outcome is not None
+    assert sib_outcome["label"] == 1.0
+    assert sib_outcome["label_kind"] == "explicit_feedback"
+    assert sib_outcome["confidence"] == 0.8
+
+    # 3. shortlist_saved_cid: shortlisted on Discover (0.8 confidence) -> read -> delete("shortlist")
+    # preserves 0.8 confidence outcome without duplicating a 0.5 row and blocks undo.
+    save_fb = client.post(
+        f"/api/recommendations/{shortlist_saved_cid}/feedback",
+        json={"action": "save", "run_id": shared_run_id},
+    )
+    assert save_fb.status_code == 200
+    pre_read_decision_id = int(save_fb.json()["decision_id"])
+    shortlist_saved_read_id = int(
+        client.post(
+            f"/api/recommendations/{shortlist_saved_cid}/read",
+            json={"rating": 4},
+        ).json()["read_id"]
+    )
+    del_shortlist_saved = client.request(
+        "DELETE",
+        f"/api/reading-history/{shortlist_saved_read_id}",
+        json={"target_status": "shortlist"},
+    )
+    assert del_shortlist_saved.status_code == 200
+    assert del_shortlist_saved.json()["restored_candidates"] == [
+        {"id": shortlist_saved_cid, "status": "saved"}
+    ]
+    saved_cand_after = row(
+        "SELECT status,score,explanation,score_batch_id FROM candidates WHERE id=?",
+        (shortlist_saved_cid,),
+    )
+    assert saved_cand_after["status"] == "saved"
+    assert saved_cand_after["score"] == 88.0
+    assert json.loads(saved_cand_after["explanation"]) == ["Strong prose match"]
+    assert saved_cand_after["score_batch_id"] is None
+    saved_outcomes = rows(
+        "SELECT ro.label,ro.label_kind,ro.confidence FROM recommendation_outcomes ro "
+        "JOIN recommendation_impressions ri ON ri.id=ro.impression_id "
+        "WHERE ri.candidate_id=?",
+        (shortlist_saved_cid,),
+    )
+    assert len(saved_outcomes) == 1
+    assert saved_outcomes[0]["label"] == 1.0
+    assert saved_outcomes[0]["label_kind"] == "explicit_feedback"
+    assert saved_outcomes[0]["confidence"] == 0.8
+    assert (
+        client.post(
+            f"/api/recommendations/{shortlist_saved_cid}/undo",
+            json={"decision_id": pre_read_decision_id},
+        ).status_code
+        == 409
+    )
+
+    # 4. shortlist_imported_cid (#397): imported (0.7 librarr_import outcome) -> read -> delete("shortlist")
+    # restores status='imported', score=90.0, explanation, score_batch_id=None and preserves 0.7 librarr_import
+    # outcome without creating a synthetic explicit_feedback save outcome!
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO librarr_imports(candidate_id,idempotency_key,status,remote_id) "
+            "VALUES(?,'imp-keep-1','complete','rem-keep-1')",
+            (shortlist_imported_cid,),
+        )
+        con.execute(
+            "UPDATE candidates SET status='imported' WHERE id=?",
+            (shortlist_imported_cid,),
+        )
+        _record_librarr_import_in_connection(
+            con, shortlist_imported_cid, run_id=shared_run_id
+        )
+    shortlist_imported_read_id = int(
+        client.post(
+            f"/api/recommendations/{shortlist_imported_cid}/read",
+            json={"rating": 5},
+        ).json()["read_id"]
+    )
+    del_shortlist_imp = client.request(
+        "DELETE",
+        f"/api/reading-history/{shortlist_imported_read_id}",
+        json={"target_status": "shortlist"},
+    )
+    assert del_shortlist_imp.status_code == 200
+    assert del_shortlist_imp.json()["restored_candidates"] == [
+        {"id": shortlist_imported_cid, "status": "imported"}
+    ]
+    imp_cand_after = row(
+        "SELECT status,score,explanation,score_batch_id FROM candidates WHERE id=?",
+        (shortlist_imported_cid,),
+    )
+    assert imp_cand_after["status"] == "imported"
+    assert imp_cand_after["score"] == 90.0
+    assert json.loads(imp_cand_after["explanation"]) == ["Award shortlist match"]
+    assert imp_cand_after["score_batch_id"] is None
+    imp_outcomes = rows(
+        "SELECT ro.label,ro.label_kind,ro.confidence FROM recommendation_outcomes ro "
+        "JOIN recommendation_impressions ri ON ri.id=ro.impression_id "
+        "WHERE ri.candidate_id=?",
+        (shortlist_imported_cid,),
+    )
+    assert len(imp_outcomes) == 1
+    assert imp_outcomes[0]["label"] == 1.0
+    assert imp_outcomes[0]["label_kind"] == "librarr_import"
+    assert imp_outcomes[0]["confidence"] == 0.7
+    assert (
+        row(
+            "SELECT COUNT(*) count FROM recommendation_events WHERE event_key LIKE ?",
+            (f"%{shortlist_imported_read_id:08d}%",),
+        )["count"]
+        == 0
+    )
+
+    # 4b. Undone shortlist restore (#397 / #400 undo-feedback:* compensation) before Mark Read
+    # still restores status='imported' and preserves 0.7 librarr_import outcome on Move to Shortlist.
+    assert (
+        client.post(
+            f"/api/recommendations/{shortlist_imported_cid}/feedback",
+            json={"action": "restore"},
+        ).status_code
+        == 200
+    )
+    restore_fb = row(
+        "SELECT id FROM feedback WHERE candidate_id=? ORDER BY id DESC LIMIT 1",
+        (shortlist_imported_cid,),
+    )
+    assert (
+        client.post(
+            f"/api/recommendations/{shortlist_imported_cid}/undo",
+            json={"decision_id": int(restore_fb["id"])},
+        ).status_code
+        == 200
+    )
+    undone_imp_read_id = int(
+        client.post(
+            f"/api/recommendations/{shortlist_imported_cid}/read",
+            json={"rating": 4},
+        ).json()["read_id"]
+    )
+    del_undone_imp = client.request(
+        "DELETE",
+        f"/api/reading-history/{undone_imp_read_id}",
+        json={"target_status": "shortlist"},
+    )
+    assert del_undone_imp.status_code == 200
+    assert del_undone_imp.json()["restored_candidates"] == [
+        {"id": shortlist_imported_cid, "status": "imported"}
+    ]
+    assert row("SELECT status FROM candidates WHERE id=?", (shortlist_imported_cid,))["status"] == "imported"
+
+    # 5. Candidate whose earlier Librarr import was followed by 'restore' and re-'save' before reading
+    # moves to 'saved' (not stale 'imported') while preserving both #426's 0.7 librarr_import outcome and 0.8 save!
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO librarr_imports(candidate_id,idempotency_key,status,remote_id) "
+            "VALUES(?,'imp-restored-1','complete','rem-restored-1')",
+            (retracted_import_cid,),
+        )
+        _record_librarr_import_in_connection(
+            con, retracted_import_cid, run_id=shared_run_id
+        )
+    assert (
+        client.post(
+            f"/api/recommendations/{retracted_import_cid}/feedback",
+            json={"action": "restore"},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            f"/api/recommendations/{retracted_import_cid}/feedback",
+            json={"action": "save", "run_id": shared_run_id},
+        ).status_code
+        == 200
+    )
+    retracted_read_id = int(
+        client.post(
+            f"/api/recommendations/{retracted_import_cid}/read",
+            json={"rating": 3},
+        ).json()["read_id"]
+    )
+    del_retracted = client.request(
+        "DELETE",
+        f"/api/reading-history/{retracted_read_id}",
+        json={"target_status": "shortlist"},
+    )
+    assert del_retracted.status_code == 200
+    assert del_retracted.json()["restored_candidates"] == [
+        {"id": retracted_import_cid, "status": "saved"}
+    ]
+    assert row("SELECT status FROM candidates WHERE id=?", (retracted_import_cid,))["status"] == "saved"
+    retracted_outcomes = rows(
+        "SELECT ro.label,ro.label_kind,ro.confidence FROM recommendation_outcomes ro "
+        "JOIN recommendation_impressions ri ON ri.id=ro.impression_id "
+        "WHERE ri.candidate_id=? ORDER BY ro.confidence DESC",
+        (retracted_import_cid,),
+    )
+    assert [(o["label_kind"], o["confidence"]) for o in retracted_outcomes] == [
+        ("explicit_feedback", 0.8),
+        ("librarr_import", 0.7),
+    ]
+
+    # 6. Candidate rejected (0.0 explicit_feedback) before reading has its negative outcome retracted
+    # and replaced by a positive 1.0 (0.5 confidence) explicit_feedback save outcome on Move to Shortlist,
+    # and does not appear in Passed (#400).
+    assert (
+        client.post(
+            f"/api/recommendations/{rejected_then_read_cid}/feedback",
+            json={"action": "reject", "run_id": shared_run_id},
+        ).status_code
+        == 200
+    )
+    rej_read_id = int(
+        client.post(
+            f"/api/recommendations/{rejected_then_read_cid}/read",
+            json={"rating": 2},
+        ).json()["read_id"]
+    )
+    del_rej = client.request(
+        "DELETE",
+        f"/api/reading-history/{rej_read_id}",
+        json={"target_status": "shortlist"},
+    )
+    assert del_rej.status_code == 200
+    assert del_rej.json()["restored_candidates"] == [
+        {"id": rejected_then_read_cid, "status": "saved"}
+    ]
+    rej_outcomes_after = rows(
+        "SELECT ro.label,ro.label_kind,ro.confidence FROM recommendation_outcomes ro "
+        "JOIN recommendation_impressions ri ON ri.id=ro.impression_id "
+        "WHERE ri.candidate_id=?",
+        (rejected_then_read_cid,),
+    )
+    assert len(rej_outcomes_after) == 1
+    assert rej_outcomes_after[0]["label"] == 1.0
+    assert rej_outcomes_after[0]["label_kind"] == "explicit_feedback"
+    assert rej_outcomes_after[0]["confidence"] == 0.5
+    assert rejected_then_read_cid not in {
+        item["id"] for item in client.get("/api/recommendations?status=decisions").json()
+    }
+
+    # Verify evaluation.load_rows sees the exact reconciled primary outcome for every choice on shared_run_id.
+    from afterword_engine.database import profile_database_path
+    from afterword_engine.evaluation import load_rows
+
+    eval_by_cid = {
+        int(item["candidate_id"]): item
+        for item in load_rows(profile_database_path())
+        if item["run_id"] == shared_run_id
+    }
+    assert (
+        eval_by_cid[sibling_shortlisted_cid]["label_kind"],
+        eval_by_cid[sibling_shortlisted_cid]["label"],
+        eval_by_cid[sibling_shortlisted_cid]["confidence"],
+    ) == ("explicit_feedback", 1.0, 0.8)
+    assert (
+        eval_by_cid[discover_saved_cid]["label_kind"],
+        eval_by_cid[discover_saved_cid]["label"],
+        eval_by_cid[discover_saved_cid]["confidence"],
+    ) == ("librarr_import", 1.0, 0.7)
+    assert (
+        eval_by_cid[shortlist_saved_cid]["label_kind"],
+        eval_by_cid[shortlist_saved_cid]["label"],
+        eval_by_cid[shortlist_saved_cid]["confidence"],
+    ) == ("explicit_feedback", 1.0, 0.8)
+    assert (
+        eval_by_cid[shortlist_imported_cid]["label_kind"],
+        eval_by_cid[shortlist_imported_cid]["label"],
+        eval_by_cid[shortlist_imported_cid]["confidence"],
+    ) == ("librarr_import", 1.0, 0.7)
+    assert (
+        eval_by_cid[retracted_import_cid]["label_kind"],
+        eval_by_cid[retracted_import_cid]["label"],
+        eval_by_cid[retracted_import_cid]["confidence"],
+    ) == ("explicit_feedback", 1.0, 0.8)
+    assert (
+        eval_by_cid[rejected_then_read_cid]["label_kind"],
+        eval_by_cid[rejected_then_read_cid]["label"],
+        eval_by_cid[rejected_then_read_cid]["confidence"],
+    ) == ("explicit_feedback", 1.0, 0.5)
+
+    # 7. CSV reads with no status='read' candidate promote non-eligible maybe_later catalog rows
+    # (recording non-undoable previous_status='read' and removing from Passed) and surface already-shortlisted rows.
+    with transaction() as con:
+        csv_read_promote = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,source) "
+                "VALUES('Deferred Disabled Source Book','Catalog Author Seven',4,'goodreads_csv')"
+            ).lastrowid
+        )
+        csv_read_already_saved = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,source) "
+                "VALUES('Already Shortlisted Catalog Book','Catalog Author Eight',4,'goodreads_csv')"
+            ).lastrowid
+        )
+        fb_before_already = int(
+            con.execute(
+                "SELECT COUNT(*) count FROM feedback WHERE candidate_id=?",
+                (csv_already_saved_cid,),
+            ).fetchone()["count"]
+        )
+
+    res_promote = client.request(
+        "DELETE",
+        f"/api/reading-history/{csv_read_promote}",
+        json={"target_status": "shortlist"},
+    )
+    assert res_promote.status_code == 200
+    assert res_promote.json()["restored_candidates"] == [
+        {"id": csv_maybe_later_cid, "status": "saved"}
+    ]
+    assert row("SELECT status,score,score_batch_id FROM candidates WHERE id=?", (csv_maybe_later_cid,))["status"] == "saved"
+    promoted_fb = row(
+        "SELECT id,action,previous_status FROM feedback WHERE candidate_id=? ORDER BY id DESC LIMIT 1",
+        (csv_maybe_later_cid,),
+    )
+    assert promoted_fb["action"] == "save"
+    assert promoted_fb["previous_status"] == "read"
+    assert (
+        client.post(
+            f"/api/recommendations/{csv_maybe_later_cid}/undo",
+            json={"decision_id": int(promoted_fb["id"])},
+        ).status_code
+        == 404
+    )
+    assert csv_maybe_later_cid not in {
+        item["id"] for item in client.get("/api/recommendations?status=decisions").json()
+    }
+
+    res_already = client.request(
+        "DELETE",
+        f"/api/reading-history/{csv_read_already_saved}",
+        json={"target_status": "shortlist"},
+    )
+    assert res_already.status_code == 200
+    assert res_already.json()["restored_candidates"] == [
+        {"id": csv_already_saved_cid, "status": "saved"}
+    ]
+    assert (
+        row(
+            "SELECT COUNT(*) count FROM feedback WHERE candidate_id=?",
+            (csv_already_saved_cid,),
+        )["count"]
+        == fb_before_already
+    )
+
+
+def test_delete_reading_history_rolls_back_read_outcomes_evidence_and_candidates_on_failure(
+    database, monkeypatch
+):
+    import afterword_engine.main as engine_main
+    from afterword_engine.ingestion import read_metadata_identity_hash
+    from afterword_engine.learning import create_recommendation_run, record_events
+
+    headers = authenticated_headers()
+    client = TestClient(app, headers=headers)
+
+    with transaction() as con:
+        con.execute("UPDATE settings SET value='local' WHERE key='embedding_backend'")
+        con.execute("UPDATE settings SET value='hashing-768' WHERE key='embedding_model'")
+        rollback_cid = _insert_accepted_candidate(
+            con,
+            title="Atomic Rollback Verification Book",
+            author="Transactional Author",
+            score=91.5,
+            status="recommended",
+            explanation=["Matches your recent favorites"],
+        )
+        _insert_accepted_candidate(
+            con,
+            title="Scorable Companion Candidate",
+            author="Companion Author",
+            score=80.0,
+            status="recommended",
+        )
+
+    cand_row = dict(row("SELECT * FROM candidates WHERE id=?", (rollback_cid,)))
+    run_id = create_recommendation_run(
+        [cand_row], session_id="session-rollback"
+    )
+    assert run_id is not None
+    record_events(
+        [
+            {
+                "event_key": f"vis-rollback-{rollback_cid}",
+                "run_id": run_id,
+                "candidate_id": rollback_cid,
+                "event_type": "visible",
+            }
+        ]
+    )
+    assert (
+        client.post(
+            f"/api/recommendations/{rollback_cid}/feedback",
+            json={"action": "save", "run_id": run_id},
+        ).status_code
+        == 200
+    )
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO librarr_imports(candidate_id,idempotency_key,status,remote_id) "
+            "VALUES(?,'imp-rollback-1','complete','rem-rollback-1')",
+            (rollback_cid,),
+        )
+    read_id = int(
+        client.post(
+            f"/api/recommendations/{rollback_cid}/read",
+            json={"rating": 5},
+        ).json()["read_id"]
+    )
+    asyncio.run(score_all(backend="local", model="hashing-768"))
+
+    with transaction() as con:
+        rdict = dict(con.execute("SELECT * FROM reads WHERE id=?", (read_id,)).fetchone())
+        con.execute(
+            "INSERT OR REPLACE INTO read_metadata"
+            "(read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash,description) "
+            "VALUES(?,'/works/OL88888W','openlibrary','/works/OL88888W',?,'Summary')",
+            (read_id, read_metadata_identity_hash(rdict)),
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO metadata_field_provenance"
+            "(entity_type,entity_id,field,provider,provider_id,confidence) "
+            "VALUES('read',?,'description','openlibrary','/works/OL88888W',0.9)",
+            (read_id,),
+        )
+        con.execute("DELETE FROM jobs")
+
+    def snapshot_db():
+        return {
+            "reads": rows("SELECT * FROM reads ORDER BY id"),
+            "read_metadata": rows("SELECT * FROM read_metadata ORDER BY read_id"),
+            "provenance": rows(
+                "SELECT * FROM metadata_field_provenance WHERE entity_type='read' ORDER BY entity_id,field"
+            ),
+            "embeddings": rows(
+                "SELECT entity_id,dimensions,content_hash FROM embeddings WHERE entity_type='read' ORDER BY entity_id"
+            ),
+            "scoring_batches": rows("SELECT id FROM scoring_batches ORDER BY id"),
+            "scoring_batch_reads": rows(
+                "SELECT batch_id,read_id FROM scoring_batch_reads ORDER BY batch_id,read_id"
+            ),
+            "runs": rows("SELECT id FROM recommendation_runs ORDER BY id"),
+            "run_evidence": rows("SELECT run_id FROM recommendation_run_evidence ORDER BY run_id"),
+            "outcomes": rows(
+                "SELECT id,impression_id,event_id,read_id,label,label_kind,confidence FROM recommendation_outcomes ORDER BY id"
+            ),
+            "events": rows(
+                "SELECT id,event_key,run_id,candidate_id,event_type,value FROM recommendation_events ORDER BY id"
+            ),
+            "evidence_outcomes": rows(
+                "SELECT id,event_key,event_revision,label,label_kind,confidence FROM recommendation_evidence_outcomes ORDER BY id"
+            ),
+            "evidence_events": rows(
+                "SELECT id,event_key,revision,event_type FROM recommendation_evidence_events ORDER BY id"
+            ),
+            "feedback": rows(
+                "SELECT id,candidate_id,action,previous_status,undone_at FROM feedback ORDER BY id"
+            ),
+            "librarr_imports": rows(
+                "SELECT id,candidate_id,idempotency_key,status,remote_id FROM librarr_imports ORDER BY id"
+            ),
+            "candidates": rows(
+                "SELECT id,status,score,explanation,score_batch_id FROM candidates WHERE id=?",
+                (rollback_cid,),
+            ),
+            "jobs": rows("SELECT id,kind,status FROM jobs ORDER BY id"),
+        }
+
+    before = snapshot_db()
+    assert len(before["reads"]) == 1
+    assert len(before["scoring_batch_reads"]) >= 1
+    assert len(before["outcomes"]) == 2  # explicit_feedback save + rated_read_positive
+
+    def fail_late_in_transaction(*args, **kwargs):
+        raise RuntimeError("simulated late failure after read and evidence deletion")
+
+    monkeypatch.setattr(engine_main, "record_event_in_connection", fail_late_in_transaction)
+    err_client = TestClient(app, headers=headers, raise_server_exceptions=False)
+
+    for choice in ("discover", "shortlist"):
+        failed = err_client.request(
+            "DELETE",
+            f"/api/reading-history/{read_id}",
+            json={"target_status": choice},
+        )
+        assert failed.status_code == 500
+        assert snapshot_db() == before
+
