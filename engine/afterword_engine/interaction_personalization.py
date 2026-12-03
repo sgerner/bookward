@@ -21,7 +21,7 @@ import numpy as np
 
 from .config import settings
 from .database import rows
-from .embeddings import content_hash
+from .embeddings import content_hash, resolve_embedding_target
 from .identity import book_identity
 from .scoring import document
 from .subjects import (
@@ -179,9 +179,14 @@ class _CachedCandidateVectorMap(dict[int, np.ndarray]):
 
 
 def load_cached_candidate_vectors(items, connection=None) -> dict[int, np.ndarray]:
-    """Load current-model vectors only when their content hashes still match."""
+    """Load valid current-model vectors, retaining same-model fallbacks when text hashes lag."""
 
     item_by_id = {int(item["id"]): item for item in items if item.get("id") is not None}
+    item_by_id = {
+        item_id: item
+        for item_id, item in item_by_id.items()
+        if item.get("candidate_id") is None or int(item["candidate_id"]) == item_id
+    }
     if not item_by_id:
         return _CachedCandidateVectorMap()
     if connection is not None:
@@ -198,17 +203,22 @@ def load_cached_candidate_vectors(items, connection=None) -> dict[int, np.ndarra
                 "SELECT key,value FROM settings WHERE key IN ('embedding_backend','embedding_model')"
             )
         }
-    backend = str(configured.get("embedding_backend", settings.embedding_backend))
-    model = str(configured.get("embedding_model", settings.embedding_model))
     hashes = {item_id: content_hash(document(item)) for item_id, item in item_by_id.items()}
-    embedding_rows: dict[int, tuple[str, int]] = {}
-    result = _CachedCandidateVectorMap(
-        embedding_backend=backend,
-        embedding_model=model,
-        document_hashes=hashes,
-        embedding_rows=embedding_rows,
-        queried_ids=frozenset(item_by_id),
+    backend, model = resolve_embedding_target(
+        configured.get("embedding_backend", settings.embedding_backend),
+        configured.get("embedding_model", settings.embedding_model),
     )
+    if not backend or not model:
+        return _CachedCandidateVectorMap(
+            embedding_backend=backend,
+            embedding_model=model,
+            document_hashes=hashes,
+            embedding_rows={},
+            queried_ids=frozenset(item_by_id),
+        )
+    embedding_rows: dict[int, tuple[str, int]] = {}
+    fresh: dict[int, np.ndarray] = {}
+    fallback: dict[int, np.ndarray] = {}
     item_ids = list(item_by_id)
     has_dimensions_column = True
     for start in range(0, len(item_ids), 500):
@@ -263,13 +273,72 @@ def load_cached_candidate_vectors(items, connection=None) -> dict[int, np.ndarra
                     if isinstance(raw_vector, (bytes, bytearray, memoryview))
                     else 0
                 )
+            stored_hash = str(item["content_hash"] or "").strip()
             embedding_rows[item_id] = (str(item["content_hash"] or ""), stored_dims)
-            if item["content_hash"] != hashes.get(item_id):
+            if not stored_hash:
                 continue
-            vector = np.frombuffer(raw_vector, dtype=np.float32)
-            if vector.size and np.isfinite(vector).all() and np.linalg.norm(vector) > 0:
-                result[item_id] = vector
-    return result
+            raw = bytes(raw_vector or b"")
+            if not raw or len(raw) % np.dtype(np.float32).itemsize:
+                continue
+            vector = np.frombuffer(raw, dtype=np.float32).copy()
+            vec_dims = int(vector.size)
+            if (
+                vec_dims <= 0
+                or vec_dims > 8192
+                or (has_dimensions_column and stored_dims != vec_dims)
+            ):
+                continue
+            if np.isfinite(vector).all() and np.linalg.norm(vector) > 0:
+                if stored_hash == hashes.get(item_id):
+                    fresh[item_id] = vector
+                else:
+                    fallback[item_id] = vector
+    if fresh:
+        fresh_dims = {int(vec.size) for vec in fresh.values()}
+        if len(fresh_dims) != 1:
+            selected = {}
+        elif not fallback:
+            selected = fresh
+        else:
+            expected_dim = next(iter(fresh_dims))
+            compatible_fallback = {
+                item_id: vec
+                for item_id, vec in fallback.items()
+                if int(vec.size) == expected_dim
+            }
+            selected = {**compatible_fallback, **fresh}
+    elif fallback:
+        fallback_dims = {int(vec.size) for vec in fallback.values()}
+        if len(fallback_dims) != 1:
+            selected = {}
+        elif has_dimensions_column:
+            expected_dim = next(iter(fallback_dims))
+            dim_query = (
+                "SELECT DISTINCT dimensions FROM embeddings "
+                "WHERE entity_type IN ('read','candidate') "
+                "AND backend=? AND model=? AND dimensions > 0 LIMIT 2"
+            )
+            model_dims = {
+                int(row["dimensions"])
+                for row in (
+                    connection.execute(dim_query, (backend, model)).fetchall()
+                    if connection is not None
+                    else rows(dim_query, (backend, model))
+                )
+            }
+            selected = fallback if model_dims == {expected_dim} else {}
+        else:
+            selected = fallback
+    else:
+        selected = {}
+    return _CachedCandidateVectorMap(
+        selected,
+        embedding_backend=backend,
+        embedding_model=model,
+        document_hashes=hashes,
+        embedding_rows=embedding_rows,
+        queried_ids=frozenset(item_by_id),
+    )
 
 
 def _parse_datetime(value: object) -> datetime | None:
@@ -340,12 +409,20 @@ def _event_label(event: dict[str, Any]) -> tuple[float | None, float]:
             rating = float(event.get("value"))
         except (TypeError, ValueError):
             return None, 0.0
-        if not math.isfinite(rating):
+        if not math.isfinite(rating) or rating <= 0:
             return None, 0.0
-        if rating >= 4:
-            return 1.0, 1.0 if rating >= 5 else 0.85
-        if 0 < rating <= 2:
-            return 0.0, 1.0 if rating <= 1 else 0.85
+        if rating >= 3.5:
+            if rating >= 5:
+                return 1.0, 1.0
+            if rating >= 4:
+                return 1.0, 0.85
+            return 1.0, 0.7
+        if rating <= 2.5:
+            if rating <= 1:
+                return 0.0, 1.0
+            if rating <= 2:
+                return 0.0, 0.85
+            return 0.0, 0.7
     # Three-star and unrated reads are neutral. Opens, searches, and missing
     # actions are not satisfaction labels.
     return None, 0.0
