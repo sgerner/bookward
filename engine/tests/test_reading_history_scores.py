@@ -1432,3 +1432,37 @@ def test_reading_history_and_scores_respect_decoupled_work_id_and_verified_isbn(
     assert score_by_id[edition_read_id]["algorithm_score"] > 50.0
     assert score_by_id[unverified_isbn_read_id]["metadata_confidence"] == 0.0
     assert score_by_id[unverified_isbn_read_id]["algorithm_score"] == pytest.approx(50.0)
+
+
+def test_rated_read_vector_cache_stores_immutable_read_profile_without_full_rows(
+    database, monkeypatch
+):
+    from afterword_engine.read_profile import ReadProfile
+
+    _seed_reads(240)
+    prepare_calls = 0
+    real_prepare = main.prepare_read_profile
+
+    def counting_prepare(reads, read_vectors, *, retain_full_rows=True):
+        nonlocal prepare_calls
+        prepare_calls += 1
+        return real_prepare(reads, read_vectors, retain_full_rows=retain_full_rows)
+
+    monkeypatch.setattr(main, "prepare_read_profile", counting_prepare)
+
+    first = asyncio.run(main.reading_history_scores(offset=0, limit=200))
+    second = asyncio.run(main.reading_history_scores(offset=200, limit=200))
+    assert len(first) == 200
+    assert len(second) == 40
+    assert prepare_calls == 1
+    assert len(main._RATED_READ_VECTOR_CACHE) == 1
+
+    cached_profile = next(iter(main._RATED_READ_VECTOR_CACHE.values()))
+    assert isinstance(cached_profile, ReadProfile)
+    assert cached_profile.size == 240
+    assert cached_profile.history_rows is None
+    assert cached_profile.all_matrix.flags.writeable is False
+    assert cached_profile.pos_matrix.flags.writeable is False
+    assert cached_profile.neg_matrix.flags.writeable is False
+    assert cached_profile.rating_values.flags.writeable is False
+    assert cached_profile.read_ordinals.flags.writeable is False
