@@ -479,12 +479,33 @@ def test_put_reading_history_updates_and_clears_fields_reconciles_outcomes_and_v
     assert marked.status_code == 200
     read_id = marked.json()["read_id"]
 
-    # Repeat mark_read updates rating and reconciles without failing immutable event checks.
+    # Repeat mark_read updates rating (including quarter-star steps and explicit null clear)
+    # and rejects blank/unsupported steps consistently with PUT /api/reading-history.
+    assert client.post(f"/api/recommendations/{cid}/read", json={"rating": ""}).status_code == 400
+    for invalid_mark_rating in (True, 3.3, 0.1, 0, 6):
+        assert client.post(f"/api/recommendations/{cid}/read", json={"rating": invalid_mark_rating}).status_code == 422
+
+    quarter_marked = client.post(
+        f"/api/recommendations/{cid}/read",
+        json={"rating": 4.25},
+    )
+    assert quarter_marked.status_code == 200
+    assert quarter_marked.json()["rating"] == 4.25
+    assert quarter_marked.json()["already_present"] is True
+
+    cleared_via_mark = client.post(
+        f"/api/recommendations/{cid}/read",
+        json={"rating": None},
+    )
+    assert cleared_via_mark.status_code == 200
+    assert cleared_via_mark.json()["rating"] is None
+
     remarked = client.post(
         f"/api/recommendations/{cid}/read",
         json={"rating": 4},
     )
     assert remarked.status_code == 200
+    assert remarked.json()["rating"] == 4
     assert remarked.json()["already_present"] is True
 
     # PATCH and DELETE are not exposed on reading-history entries.
@@ -498,6 +519,7 @@ def test_put_reading_history_updates_and_clears_fields_reconciles_outcomes_and_v
     assert client.put(f"/api/reading-history/{read_id}", json={"read_at": ""}).status_code == 400
     assert client.put(f"/api/reading-history/{read_id}", json={"rating": True}).status_code == 422
     assert client.put(f"/api/reading-history/{read_id}", json={"rating": 3.3}).status_code == 422
+    assert client.put(f"/api/reading-history/{read_id}", json={"rating": 0.1}).status_code == 422
     assert client.put(f"/api/reading-history/{read_id}", json={"rating": 0}).status_code == 422
     assert client.put(f"/api/reading-history/{read_id}", json={"rating": 6}).status_code == 422
     assert client.put("/api/reading-history/0", json={"rating": 4}).status_code == 404
@@ -505,6 +527,13 @@ def test_put_reading_history_updates_and_clears_fields_reconciles_outcomes_and_v
 
     outcome = row("SELECT label,label_kind FROM recommendation_outcomes WHERE read_id=?", (read_id,))
     assert outcome["label"] == 1.0
+    assert outcome["label_kind"] == "rating_positive"
+
+    quarter = client.put(f"/api/reading-history/{read_id}", json={"rating": 3.5})
+    assert quarter.status_code == 200
+    assert quarter.json()["rating"] == 3.5
+    outcome = row("SELECT label,label_kind FROM recommendation_outcomes WHERE read_id=?", (read_id,))
+    assert outcome["label"] == 0.75
     assert outcome["label_kind"] == "rating_positive"
 
     with transaction() as con:
@@ -774,110 +803,661 @@ def test_reconciling_read_in_multi_book_slate_preserves_other_slate_events_outco
     ]
 
 
-def test_quarter_star_ratings_sub_one_star_dislikes_and_partial_completion_dates(database):
+def test_passed_archive_requires_newest_non_undone_reject_and_excludes_quality_rejections(database):
+    headers = authenticated_headers()
+    with transaction() as con:
+        restored_then_quality_rejected = _insert_accepted_candidate(
+            con, title="Restored Then Quality Rejected"
+        )
+        restored_then_undone = _insert_accepted_candidate(
+            con, title="Restored Then Restore Undone"
+        )
+        reject_undone_then_quality_rejected = _insert_accepted_candidate(
+            con, title="Reject Undone Then Quality Rejected"
+        )
+        active_passed = _insert_accepted_candidate(
+            con, title="Active Reader Pass"
+        )
+
+    client = TestClient(app, headers=headers)
+    token = client.post("/api/settings/api-tokens", json={"name": "Archive Audit"}).json()["token"]
+    v1_headers = {"Authorization": f"Bearer {token}"}
+
+    # 1. Reader passes, restores to Discover, then catalog quality rejects the candidate.
+    assert client.post(
+        f"/api/recommendations/{restored_then_quality_rejected}/feedback",
+        json={"action": "reject"},
+    ).status_code == 200
+    assert client.post(
+        f"/api/recommendations/{restored_then_quality_rejected}/feedback",
+        json={"action": "restore"},
+    ).status_code == 200
+    with transaction() as con:
+        con.execute(
+            "UPDATE candidates SET status='rejected', score=0, explanation='[]' WHERE id=?",
+            (restored_then_quality_rejected,),
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='rejected' WHERE candidate_id=?",
+            (restored_then_quality_rejected,),
+        )
+
+    # 2. Reader passes, restores to Discover, then undoes the restore -> back to active Passed.
+    assert client.post(
+        f"/api/recommendations/{restored_then_undone}/feedback",
+        json={"action": "reject"},
+    ).status_code == 200
+    restore_resp = client.post(
+        f"/api/recommendations/{restored_then_undone}/feedback",
+        json={"action": "restore"},
+    )
+    assert restore_resp.status_code == 200
+    assert client.post(
+        f"/api/recommendations/{restored_then_undone}/undo",
+        json={"decision_id": restore_resp.json()["decision_id"]},
+    ).status_code == 200
+
+    # 3. Reader passes, undoes the pass, then catalog quality rejects the candidate.
+    reject_resp = client.post(
+        f"/api/recommendations/{reject_undone_then_quality_rejected}/feedback",
+        json={"action": "reject"},
+    )
+    assert reject_resp.status_code == 200
+    assert client.post(
+        f"/api/recommendations/{reject_undone_then_quality_rejected}/undo",
+        json={"decision_id": reject_resp.json()["decision_id"]},
+    ).status_code == 200
+    with transaction() as con:
+        con.execute(
+            "UPDATE candidates SET status='rejected', score=0, explanation='[]' WHERE id=?",
+            (reject_undone_then_quality_rejected,),
+        )
+
+    # 4. Control: active reader pass.
+    assert client.post(
+        f"/api/recommendations/{active_passed}/feedback",
+        json={"action": "reject"},
+    ).status_code == 200
+
+    overview = client.get("/api/overview").json()
+    overview_decision_ids = {item["id"] for item in overview["decisions"]}
+    decisions_ids = {
+        item["id"]
+        for item in client.get("/api/recommendations?status=decisions&limit=24&offset=0").json()
+    }
+    rejected_ids = {
+        item["id"]
+        for item in client.get("/api/recommendations?status=rejected&limit=24&offset=0").json()
+    }
+    v1_rejected_ids = {
+        item["id"]
+        for item in client.get(
+            "/api/v1/recommendations?status=rejected&limit=24&offset=0",
+            headers=v1_headers,
+        ).json()
+    }
+
+    expected_passed = {restored_then_undone, active_passed}
+    assert overview["counts"]["decision_candidates"] == len(decisions_ids)
+    for actual in (overview_decision_ids, decisions_ids, rejected_ids, v1_rejected_ids):
+        assert expected_passed.issubset(actual)
+        assert restored_then_quality_rejected not in actual
+        assert reject_undone_then_quality_rejected not in actual
+
+
+def test_profile_local_undo_isolates_consecutive_book_decisions_across_profiles(database):
+    from afterword_engine.interaction_personalization import load_interaction_events
+
+    owner_headers = authenticated_headers()
+    owner_client = TestClient(app, headers=owner_headers)
+
+    alice = profiles.create_account("alice-undo", "alice-password-with-enough-length")
+    with profile_scope(alice["profile_id"]):
+        initialize(seed_demo=False)
+    alice_session, _ = profiles.create_session(alice["id"])
+    alice_client = TestClient(app, headers={"x-bookward-session": alice_session})
+
+    visible_iso = "2026-11-10T10:00:00+00:00"
+    now_dt = datetime(2026, 11, 15, 12, 0, tzinfo=UTC)
+
+    with transaction() as con:
+        owner_cid = _insert_accepted_candidate(con, title="Shared Candidate Slot Owner")
+        owner_extra_cid = _insert_accepted_candidate(con, title="Owner Extra Book")
+        owner_run = _insert_run_and_impression(con, owner_cid, visible_at=visible_iso)
+
+    with profile_scope(alice["profile_id"]):
+        with transaction() as con:
+            alice_cid = _insert_accepted_candidate(con, title="Shared Candidate Slot Alice")
+            alice_run = _insert_run_and_impression(con, alice_cid, visible_at=visible_iso)
+
+    # Both isolated SQLite profile DBs assign candidate id=1 and decision_ids 1 & 2.
+    assert owner_cid == alice_cid == 1
+
+    owner_save = owner_client.post(
+        f"/api/recommendations/{owner_cid}/feedback",
+        json={"action": "save", "run_id": owner_run},
+    ).json()
+    owner_reject = owner_client.post(
+        f"/api/recommendations/{owner_cid}/feedback",
+        json={"action": "reject", "run_id": owner_run},
+    ).json()
+    owner_extra_dec = owner_client.post(
+        f"/api/recommendations/{owner_extra_cid}/feedback",
+        json={"action": "save"},
+    ).json()
+
+    alice_save = alice_client.post(
+        f"/api/recommendations/{alice_cid}/feedback",
+        json={"action": "save", "run_id": alice_run},
+    ).json()
+    alice_reject = alice_client.post(
+        f"/api/recommendations/{alice_cid}/feedback",
+        json={"action": "reject", "run_id": alice_run},
+    ).json()
+
+    assert (owner_save["decision_id"], owner_reject["decision_id"]) == (
+        alice_save["decision_id"],
+        alice_reject["decision_id"],
+    )
+
+    # Alice cannot undo an Owner-only decision ID.
+    assert (
+        alice_client.post(
+            f"/api/recommendations/{owner_extra_cid}/undo",
+            json={"decision_id": owner_extra_dec["decision_id"]},
+        ).status_code
+        == 404
+    )
+
+    # Alice LIFO-undoes her reject -> saved, then undoes her save -> recommended.
+    alice_undo_1 = alice_client.post(
+        f"/api/recommendations/{alice_cid}/undo",
+        json={"decision_id": alice_reject["decision_id"]},
+    )
+    assert alice_undo_1.status_code == 200
+    assert alice_undo_1.json()["status"] == "saved"
+    alice_overview_mid = alice_client.get("/api/overview").json()
+    assert alice_overview_mid["decisions"] == []
+    assert alice_overview_mid["counts"]["decision_candidates"] == 1
+
+    alice_undo_2 = alice_client.post(
+        f"/api/recommendations/{alice_cid}/undo",
+        json={"decision_id": alice_save["decision_id"]},
+    )
+    assert alice_undo_2.status_code == 200
+    assert alice_undo_2.json()["status"] == "recommended"
+    assert alice_client.get("/api/overview").json()["counts"]["decision_candidates"] == 0
+
+    # Verify Alice's profile state is fully unwound back to recommended + unacted impression.
+    with profile_scope(alice["profile_id"]):
+        assert row("SELECT status FROM candidates WHERE id=?", (alice_cid,))["status"] == "recommended"
+        assert row("SELECT COUNT(*) count FROM recommendation_outcomes")["count"] == 0
+        with transaction() as con:
+            assert load_unacted_visible_impression_counts(con, window_days=21, now=now_dt) == {
+                alice_cid: 1
+            }
+
+    # Verify Owner's profile state was completely untouched by Alice's same-ID undo operations.
+    assert row("SELECT status FROM candidates WHERE id=?", (owner_cid,))["status"] == "rejected"
+    assert row("SELECT status FROM candidates WHERE id=?", (owner_extra_cid,))["status"] == "saved"
+    assert (
+        row("SELECT undone_at FROM feedback WHERE id=?", (owner_reject["decision_id"],))["undone_at"]
+        is None
+    )
+    assert (
+        row("SELECT COUNT(*) count FROM recommendation_outcomes")["count"] == 2
+    )
+    owner_outcome = row(
+        "SELECT ro.label, ro.label_kind FROM recommendation_outcomes ro "
+        "JOIN recommendation_impressions ri ON ri.id = ro.impression_id "
+        "WHERE ri.run_id=? AND ri.candidate_id=? "
+        "ORDER BY ro.id DESC LIMIT 1",
+        (owner_run, owner_cid),
+    )
+    assert owner_outcome == {"label": 0.0, "label_kind": "explicit_feedback"}
+    owner_overview = owner_client.get("/api/overview").json()
+    assert owner_cid in {item["id"] for item in owner_overview["decisions"]}
+    assert owner_overview["counts"]["decision_candidates"] == 2
+    owner_events = [
+        (item["candidate_id"], item["event_type"])
+        for item in load_interaction_events()
+        if not str(item.get("event_key") or "").startswith("undo-feedback:")
+    ]
+    assert (owner_cid, "reject") in owner_events
+
+
+def test_partial_completion_dates_validation_sorting_and_preserved_imported_fractional_ratings(
+    database,
+):
+    from afterword_engine.database import connect
     from afterword_engine.ingestion import import_csv
-    from afterword_engine.publication_era_signal import fit_publication_era_signal
-    from afterword_engine.read_dates import read_day
+    from afterword_engine.read_dates import normalized_date_sql, read_day
 
     headers = authenticated_headers()
     client = TestClient(app, headers=headers)
 
-    # Partial completion date parsing in read_dates.py
+    # Partial completion date parsing and SQL normalization in read_dates.py
     assert str(read_day("2024")) == "2024-01-01"
     assert str(read_day("2024-05")) == "2024-05-01"
     assert str(read_day("2024/05")) == "2024-05-01"
     assert str(read_day("2024-05-19")) == "2024-05-19"
+    assert read_day("2024-13") is None
+    assert read_day("2024-00") is None
 
-    # CSV import preserves partial dates and sub-1-star ratings
+    with connect() as con:
+        sql_expr = normalized_date_sql(":val")
+        assert con.execute(f"SELECT {sql_expr}", {"val": "2024"}).fetchone()[0] == "2024-01-01"
+        assert con.execute(f"SELECT {sql_expr}", {"val": "2024/05"}).fetchone()[0] == "2024-05-01"
+        assert con.execute(f"SELECT {sql_expr}", {"val": "2024-05"}).fetchone()[0] == "2024-05-01"
+        assert con.execute(f"SELECT {sql_expr}", {"val": "2024-05-19"}).fetchone()[0] == "2024-05-19"
+
+    # CSV import preserves partial dates (including StoryGraph partial-date ranges) and fractional ratings
     sg_csv = (
         "Title,Authors,Read Status,Last Date Read,Dates Read,Star Rating\n"
-        "Harsh Dislike Novel,Disliked Author,read,,2023/01-2023/04,0.25\n"
+        "Month Range Novel,Range Author,read,,2023/01-2023/04,0.25\n"
         "Year Only Read,Positive Author,read,2022,,4.75\n"
     ).encode("utf-8")
     assert import_csv(sg_csv) == {"imported": 2, "source": "storygraph_csv"}
-
     with transaction() as con:
-        dislike_cand_id = _insert_accepted_candidate(
-            con,
-            title="Another Harsh Dislike Spin-off",
-            author="Disliked Author",
-            score=50.0,
-        )
-        neutral_cand_id = _insert_accepted_candidate(
-            con,
-            title="Positive Sequel",
-            author="Positive Author",
-            score=50.0,
+        non_quarter_id = int(
+            con.execute(
+                "INSERT INTO reads(title, author, rating, read_at, source) "
+                "VALUES('Non Quarter Imported', 'Tenth Writer', 4.3, '2021', 'calibre_csv')"
+            ).lastrowid
         )
         mark_cand_id = _insert_accepted_candidate(
             con,
-            title="Mark Read Quarter Star Candidate",
+            title="Mark Read Partial Date Candidate",
             author="Reader Test",
             score=60.0,
         )
 
-    # Sub-1-star (0.25) acts as strong negative signal in score_all and ranking
-    asyncio.run(score_all("local", "hashing-768"))
-    dislike_scored = row("SELECT score, explanation FROM candidates WHERE id=?", (dislike_cand_id,))
-    positive_scored = row("SELECT score, explanation FROM candidates WHERE id=?", (neutral_cand_id,))
-    assert dislike_scored["score"] < positive_scored["score"]
-
-    # Sub-1-star also participates in publication era signal dated/rated history rows
-    era_reads = [
-        {"id": 1, "rating": 0.25, "read_at": "2024-01-01", "first_publication_year": 1975, "author": "Era A"},
-        {"id": 2, "rating": 0.5, "read_at": "2024-01-02", "first_publication_year": 1976, "author": "Era B"},
-        {"id": 3, "rating": 0.75, "read_at": "2024-01-03", "first_publication_year": 1977, "author": "Era C"},
-        {"id": 4, "rating": 0.0, "read_at": "2024-01-04", "first_publication_year": 1978, "author": "Era D"},
-    ]
-    era_fit = fit_publication_era_signal(
-        era_reads,
-        [[0.0], [0.0], [0.0], [0.0]],
-        lambda _h, _hv, q, _qv: [50.0 for _ in q],
-    )
-    assert era_fit.diagnostics["dated_rated_history_rows"] == 3
-
-    # Mark Read accepts quarter-star ratings and partial completion dates, rejecting invalid ones
-    bad_rating_resp = client.post(
-        f"/api/recommendations/{mark_cand_id}/read",
-        json={"rating": 3.3, "read_at": "2024-05"},
-    )
-    assert bad_rating_resp.status_code == 422
+    # Interactive endpoints enforce quarter-star validation (0.25..5.0 or None) while accepting partial dates
+    for bad_rating in (0, 0.1, 3.3, 4.15, 6):
+        bad_resp = client.post(
+            f"/api/recommendations/{mark_cand_id}/read",
+            json={"rating": bad_rating, "read_at": "2024-05"},
+        )
+        assert bad_resp.status_code == 422
 
     future_year = datetime.now(UTC).year + 2
-    bad_date_resp = client.post(
-        f"/api/recommendations/{mark_cand_id}/read",
-        json={"rating": 0.75, "read_at": str(future_year)},
+    assert (
+        client.post(
+            f"/api/recommendations/{mark_cand_id}/read",
+            json={"rating": 4, "read_at": str(future_year)},
+        ).status_code
+        == 400
     )
-    assert bad_date_resp.status_code == 400
+    assert (
+        client.post(
+            f"/api/recommendations/{mark_cand_id}/read",
+            json={"rating": 4, "read_at": "2024-13"},
+        ).status_code
+        in (400, 422)
+    )
 
     ok_mark_resp = client.post(
         f"/api/recommendations/{mark_cand_id}/read",
-        json={"rating": 0.75, "read_at": "2024/05"},
+        json={"rating": 4.25, "read_at": "2024/05"},
     )
     assert ok_mark_resp.status_code == 200
-    marked_read = row("SELECT id, rating, read_at FROM reads WHERE title='Mark Read Quarter Star Candidate'")
-    assert marked_read["rating"] == 0.75
+    marked_read = row(
+        "SELECT id, rating, read_at FROM reads WHERE title='Mark Read Partial Date Candidate'"
+    )
+    assert marked_read["rating"] == 4.25
     assert marked_read["read_at"] == "2024-05"
 
-    # Reading history PUT accepts 0.25..5.0 steps, null Clear rating, and YYYY / YYYY-MM / YYYY-MM-DD
+    # Date-only PUT updates read_at while preserving quarter-star and non-quarter imported fractional ratings
+    year_only_row = row("SELECT id, rating, read_at FROM reads WHERE title='Year Only Read'")
+    range_row = row("SELECT id, rating, read_at FROM reads WHERE title='Month Range Novel'")
+    assert year_only_row["rating"] == 4.75
+    assert range_row["rating"] == 0.25
+    assert range_row["read_at"] == "2023/04"
+
+    preserved_high = client.put(
+        f"/api/reading-history/{year_only_row['id']}",
+        json={"read_at": "2022/11"},
+    )
+    assert preserved_high.status_code == 200
+    assert preserved_high.json()["rating"] == 4.75
+    assert preserved_high.json()["read_at"] == "2022-11"
+
+    preserved_sub_one = client.put(
+        f"/api/reading-history/{range_row['id']}",
+        json={"read_at": "2023"},
+    )
+    assert preserved_sub_one.status_code == 200
+    assert preserved_sub_one.json()["rating"] == 0.25
+    assert preserved_sub_one.json()["read_at"] == "2023"
+
+    preserved_non_quarter = client.put(
+        f"/api/reading-history/{non_quarter_id}",
+        json={"read_at": "2021/09"},
+    )
+    assert preserved_non_quarter.status_code == 200
+    assert preserved_non_quarter.json()["rating"] == 4.3
+    assert preserved_non_quarter.json()["read_at"] == "2021-09"
+
+    # Reading history PUT rejects non-quarter rating payloads and future partial dates
     read_id = marked_read["id"]
     assert client.put(f"/api/reading-history/{read_id}", json={"rating": 0}).status_code == 422
-    assert client.put(f"/api/reading-history/{read_id}", json={"rating": 4.1}).status_code == 422
-    assert client.put(f"/api/reading-history/{read_id}", json={"read_at": f"{future_year}-01"}).status_code == 400
+    assert client.put(f"/api/reading-history/{read_id}", json={"rating": 3.3}).status_code == 422
+    assert (
+        client.put(f"/api/reading-history/{read_id}", json={"read_at": f"{future_year}-01"}).status_code
+        == 400
+    )
 
-    resp_year = client.put(f"/api/reading-history/{read_id}", json={"rating": 4.25, "read_at": "2021"})
+    resp_year = client.put(f"/api/reading-history/{read_id}", json={"rating": 0.75, "read_at": "2021"})
     assert resp_year.status_code == 200
-    assert resp_year.json()["rating"] == 4.25
+    assert resp_year.json()["rating"] == 0.75
     assert resp_year.json()["read_at"] == "2021"
 
-    resp_clear = client.put(f"/api/reading-history/{read_id}", json={"rating": None, "read_at": "2024-06"})
+    resp_clear = client.put(
+        f"/api/reading-history/{read_id}", json={"rating": None, "read_at": "2024-06"}
+    )
     assert resp_clear.status_code == 200
     assert resp_clear.json()["rating"] is None
     assert resp_clear.json()["read_at"] == "2024-06"
 
-    # Verify READS_RECENT_ORDER_SQL orders 2024-06 ahead of 2023/04 ahead of 2022
+    # Verify READS_RECENT_ORDER_SQL orders 2024-06 ahead of 2023 ahead of 2022-11 ahead of 2021-09
     history_items = client.get("/api/reading-history?limit=10").json()
     titles_in_order = [item["title"] for item in history_items]
-    assert titles_in_order.index("Mark Read Quarter Star Candidate") < titles_in_order.index("Harsh Dislike Novel")
-    assert titles_in_order.index("Harsh Dislike Novel") < titles_in_order.index("Year Only Read")
+    assert titles_in_order.index("Mark Read Partial Date Candidate") < titles_in_order.index(
+        "Month Range Novel"
+    )
+    assert titles_in_order.index("Month Range Novel") < titles_in_order.index("Year Only Read")
+    assert titles_in_order.index("Year Only Read") < titles_in_order.index("Non Quarter Imported")
+
+
+def test_year_only_and_month_only_dates_against_historical_outcome_attribution(database):
+    import sys
+
+    scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import audit_pipeline_history
+
+    from afterword_engine.database import connect
+    from afterword_engine.decision_evidence import build_decision_evidence
+    from afterword_engine.embeddings import content_hash, vector_blob
+    from afterword_engine.impression_fatigue import load_unacted_visible_impression_counts
+    from afterword_engine.ingestion import import_csv, import_goodreads_csv
+    from afterword_engine.interaction_personalization import (
+        _parse_datetime,
+        load_interaction_events,
+    )
+    from afterword_engine.llm_reranker import _parse_datetime as _reranker_parse_datetime
+    from afterword_engine.maintenance import prune_stale_and_dismissed_embeddings
+    from afterword_engine.scoring import document
+
+    headers = authenticated_headers()
+    client = TestClient(app, headers=headers)
+
+    exposure_specs = [
+        # (key, title, author, exposure_timestamp)
+        ("year_pre", "Year Pre Exposure", "Author Y1", "2023-12-31T23:59:59Z"),
+        ("year_jan1", "Year Jan1 Boundary", "Author Y2", "2024-01-01T00:00:00Z"),
+        ("year_mid", "Year Mid Period", "Author Y3", "2024-06-15T12:00:00Z"),
+        ("month_pre", "Month Pre Exposure", "Author M1", "2024-04-30T23:59:59Z"),
+        ("month_day1", "Month First Day Boundary", "Author M2", "2024-05-01T00:00:00Z"),
+        ("month_mid", "Month Mid Period", "Author M3", "2024-05-15T18:30:00Z"),
+        ("month_post", "Month Post Period", "Author M4", "2024-06-01T00:00:00Z"),
+        ("post_year_pre", "Manual Year Pre Exposure", "Author P1", "2023-11-10T10:00:00Z"),
+        ("post_year_mid", "Manual Year Mid Period", "Author P2", "2024-03-10T10:00:00Z"),
+        ("post_hist_pre", "Manual Historical Pre Exposure", "Author P3", "2023-11-10T10:00:00Z"),
+        ("tracker_mid", "BookWyrm Partial Mid Period", "Author B1", "2024-05-10T09:00:00Z"),
+        ("editable", "Editable Partial Date Book", "Author E1", "2024-06-15T12:00:00Z"),
+    ]
+
+    cids: dict[str, int] = {}
+    run_ids: dict[str, str] = {}
+    with transaction() as con:
+        for idx, (key, title, author, _ts) in enumerate(exposure_specs):
+            cid = _insert_accepted_candidate(con, title=title, author=author, score=90.0 - idx)
+            cids[key] = cid
+            cand = dict(con.execute("SELECT * FROM candidates WHERE id=?", (cid,)).fetchone())
+            cand["genres"] = ["Literary fiction"]
+            cand["explanation"] = ["Initial match"]
+            cand["source_name"] = "Default"
+            cand["source_weight"] = 0.5
+            cand["quality_status"] = "accepted"
+            cand["quality_score"] = 0.88
+            cand["metadata_confidence"] = 0.85
+            vec = [1.0, 0.2, 0.1, 0.0]
+            con.execute(
+                "INSERT OR REPLACE INTO embeddings(entity_type,entity_id,backend,model,vector,dimensions,content_hash) "
+                "VALUES('candidate',?,'local','hashing-768',?,?,?)",
+                (cid, vector_blob(vec), len(vec), content_hash(document(cand))),
+            )
+
+    for key, title, author, exposure_ts in exposure_specs:
+        cid = cids[key]
+        with connect() as con:
+            cand = dict(con.execute("SELECT * FROM candidates WHERE id=?", (cid,)).fetchone())
+            cand["genres"] = ["Literary fiction"]
+            cand["explanation"] = ["Initial match"]
+            cand["source_name"] = "Default"
+            cand["source_weight"] = 0.5
+            cand["quality_status"] = "accepted"
+            cand["quality_score"] = 0.88
+            cand["metadata_confidence"] = 0.85
+            evidence = build_decision_evidence(
+                con,
+                base_pool=[cand],
+                personalized_pool=[cand],
+                final_pool=[cand],
+                interaction_events=[],
+                cached_vectors={cid: [1.0, 0.2, 0.1, 0.0]},
+                ranking_metadata={"mode": "live"},
+                discovery_slate_metadata={"applied": False},
+                request_context={"status": "recommended", "limit": 24, "offset": 0},
+            )
+        rid = create_recommendation_run([cand], decision_evidence=evidence)
+        run_ids[key] = rid
+        with transaction() as con:
+            con.execute(
+                "UPDATE recommendation_runs SET created_at=? WHERE id=?",
+                (exposure_ts, rid),
+            )
+            con.execute(
+                "UPDATE recommendation_impressions SET presented_at=?, visible_at=? WHERE run_id=?",
+                (exposure_ts, exposure_ts, rid),
+            )
+
+    # 1. Historical CSV imports with year-only ("2024") and month-only ("2024/05", "2024-05") dates:
+    #    Only impressions strictly before the start of the ambiguous partial period attribute!
+    gr_csv = (
+        "Title,Author,My Rating,Date Read,Date Added,Exclusive Shelf,ISBN13\n"
+        "Year Pre Exposure,Author Y1,5,2024,2024/01/02,read,\n"
+        "Year Jan1 Boundary,Author Y2,5,2024,2024/01/02,read,\n"
+        "Month First Day Boundary,Author M2,2,2024/05,2024/05/02,read,\n"
+        "Month Post Period,Author M4,4,2024/05,2024/05/02,read,\n"
+    ).encode("utf-8")
+    assert import_goodreads_csv(gr_csv) == 4
+
+    sg_csv = (
+        "Title,Authors,Read Status,Last Date Read,Dates Read,Star Rating\n"
+        "Year Mid Period,Author Y3,read,2024,,4.5\n"
+        "Month Pre Exposure,Author M1,read,,2024/05/01-2024/05,4.75\n"
+        "Month Mid Period,Author M3,read,2024-05,,1.0\n"
+    ).encode("utf-8")
+    assert import_csv(sg_csv) == {"imported": 3, "source": "storygraph_csv"}
+
+    def outcome_for_candidate(cid: int):
+        return row(
+            "SELECT ro.label, ro.label_kind, ri.run_id, re.occurred_at "
+            "FROM recommendation_outcomes ro "
+            "JOIN recommendation_impressions ri ON ri.id = ro.impression_id "
+            "JOIN recommendation_events re ON re.id = ro.event_id "
+            "WHERE ri.candidate_id = ?",
+            (cid,),
+        )
+
+    year_pre_outcome = outcome_for_candidate(cids["year_pre"])
+    assert year_pre_outcome is not None
+    assert year_pre_outcome["label"] == 1.0
+    assert year_pre_outcome["label_kind"] == "rating_positive"
+    assert year_pre_outcome["run_id"] == run_ids["year_pre"]
+    assert year_pre_outcome["occurred_at"] == "2024"
+
+    assert outcome_for_candidate(cids["year_jan1"]) is None
+    assert outcome_for_candidate(cids["year_mid"]) is None
+
+    month_pre_outcome = outcome_for_candidate(cids["month_pre"])
+    assert month_pre_outcome is not None
+    assert month_pre_outcome["label"] == 1.0
+    assert month_pre_outcome["label_kind"] == "rating_positive"
+    assert month_pre_outcome["run_id"] == run_ids["month_pre"]
+    assert month_pre_outcome["occurred_at"] == "2024/05"
+
+    assert outcome_for_candidate(cids["month_day1"]) is None
+    assert outcome_for_candidate(cids["month_mid"]) is None
+    assert outcome_for_candidate(cids["month_post"]) is None
+
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO reads(title, author, rating, read_at, source) "
+            "VALUES('BookWyrm Partial Mid Period', 'Author B1', 5.0, '2024-05', 'bookwyrm_csv')"
+        )
+    assert attribute_read_outcomes()["reads_attributed"] == 0
+    assert outcome_for_candidate(cids["tracker_mid"]) is None
+
+    # 2. Interactive POST /api/recommendations/{id}/read with partial dates:
+    #    - historical=False attributes strictly prior impressions and skips ambiguous in-period impressions.
+    #    - historical=True (manual_history) never attributes even when impression preceded the partial period.
+    resp_p1 = client.post(
+        f"/api/recommendations/{cids['post_year_pre']}/read",
+        json={"rating": 5, "read_at": "2024", "historical": False},
+    )
+    assert resp_p1.status_code == 200
+    assert outcome_for_candidate(cids["post_year_pre"]) is not None
+
+    resp_p2 = client.post(
+        f"/api/recommendations/{cids['post_year_mid']}/read",
+        json={"rating": 5, "read_at": "2024", "historical": False},
+    )
+    assert resp_p2.status_code == 200
+    assert outcome_for_candidate(cids["post_year_mid"]) is None
+    p2_event = row(
+        "SELECT run_id, occurred_at FROM recommendation_events WHERE candidate_id=? AND event_type='read'",
+        (cids["post_year_mid"],),
+    )
+    assert p2_event is not None and p2_event["run_id"] is None and p2_event["occurred_at"] == "2024"
+
+    resp_p3 = client.post(
+        f"/api/recommendations/{cids['post_hist_pre']}/read",
+        json={"rating": 5, "read_at": "2024/05", "historical": True},
+    )
+    assert resp_p3.status_code == 200
+    assert outcome_for_candidate(cids["post_hist_pre"]) is None
+    assert (
+        row("SELECT source FROM reads WHERE id=?", (resp_p3.json()["read_id"],))["source"]
+        == "manual_history"
+    )
+
+    # 3. Mutable PUT /api/reading-history/{id}: full date -> year-only / month-only retraction -> later month re-attribution.
+    resp_e1 = client.post(
+        f"/api/recommendations/{cids['editable']}/read",
+        json={"rating": 5, "read_at": "2024-08-20", "historical": False},
+    )
+    assert resp_e1.status_code == 200
+    editable_read_id = resp_e1.json()["read_id"]
+    assert outcome_for_candidate(cids["editable"]) is not None
+    evidence_outcomes_initial = row(
+        "SELECT COUNT(*) count FROM recommendation_evidence_outcomes WHERE candidate_id=?",
+        (cids["editable"],),
+    )["count"]
+    assert evidence_outcomes_initial == 1
+
+    # Narrowing read_at from 2024-08-20 to ambiguous year "2024" retracts the 2024-06-15 exposure outcome!
+    assert (
+        client.put(f"/api/reading-history/{editable_read_id}", json={"read_at": "2024"}).status_code
+        == 200
+    )
+    assert outcome_for_candidate(cids["editable"]) is None
+    latest_ev_event = row(
+        "SELECT run_id, occurred_at FROM recommendation_evidence_events "
+        "WHERE candidate_id=? ORDER BY id DESC LIMIT 1",
+        (cids["editable"],),
+    )
+    assert latest_ev_event["run_id"] is None
+    assert latest_ev_event["occurred_at"] == "2024"
+
+    # Month "2024-06" still encompasses 2024-06-15, so it remains unattributed.
+    assert (
+        client.put(
+            f"/api/reading-history/{editable_read_id}", json={"read_at": "2024-06"}
+        ).status_code
+        == 200
+    )
+    assert outcome_for_candidate(cids["editable"]) is None
+
+    # Moving read_at to "2024-07" (start 2024-07-01 > 2024-06-15) re-attributes the exposure!
+    assert (
+        client.put(
+            f"/api/reading-history/{editable_read_id}", json={"read_at": "2024-07"}
+        ).status_code
+        == 200
+    )
+    reattributed = outcome_for_candidate(cids["editable"])
+    assert reattributed is not None
+    assert reattributed["label"] == 1.0
+    assert reattributed["occurred_at"] == "2024-07"
+    assert (
+        row(
+            "SELECT COUNT(*) count FROM recommendation_evidence_outcomes WHERE candidate_id=?",
+            (cids["editable"],),
+        )["count"]
+        > evidence_outcomes_initial
+    )
+
+    # 4. Downstream consumers handle partial occurred_at cleanly (personalization, fatigue, retention, pipeline audit).
+    with connect() as con:
+        events = load_interaction_events(con)
+        partial_events = [
+            ev
+            for ev in events
+            if ev.get("occurred_at") in {"2024", "2024/05", "2024-05", "2024-07"}
+        ]
+        assert len(partial_events) >= 4
+        assert all(_parse_datetime(ev.get("occurred_at")) is not None for ev in partial_events)
+        assert all(
+            _reranker_parse_datetime(ev.get("occurred_at")) is not None
+            for ev in partial_events
+        )
+        occurred_order = [ev.get("occurred_at") for ev in partial_events]
+        assert occurred_order.index("2024-07") < occurred_order.index("2024/05")
+        assert occurred_order.index("2024/05") < occurred_order.index("2024")
+
+        fatigue_counts = load_unacted_visible_impression_counts(
+            con,
+            window_days=3650,
+            now=datetime(2024, 8, 1, tzinfo=UTC),
+        )
+        assert cids["editable"] not in fatigue_counts
+
+        export_tables = {
+            table: [dict(r) for r in con.execute(f"SELECT * FROM {table}").fetchall()]
+            for table in (
+                "recommendation_runs",
+                "recommendation_impressions",
+                "recommendation_events",
+                "recommendation_outcomes",
+                "reads",
+                "feedback",
+                "candidates",
+                "candidate_quality",
+                "settings",
+            )
+        }
+
+    prune_stats = prune_stale_and_dismissed_embeddings()
+    assert prune_stats["removed_dismissed"] >= 0
+
+    audit_report = audit_pipeline_history.build_report(export_tables)
+    chronology_counts = audit_report["outcome_telemetry"]["event_vs_presentation_time"]
+    assert chronology_counts.get("day_strictly_after", 0) == 4
+    assert chronology_counts.get("missing_or_invalid_time", 0) == 0
+    assert chronology_counts.get("same_utc_day", 0) == 0
+    assert chronology_counts.get("day_before", 0) == 0
 

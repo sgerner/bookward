@@ -285,6 +285,117 @@ def test_goodreads_imports_delete_matching_items_from_both_shelves_using_title_a
         ("to-read", "project hail mary", "Andy Weir"),
     ]
 
+    # Cross-shelf RSS moves preserve ISBN, added_at, additional_authors, and work ID
+    # when moving from currently-reading to to-read (per-shelf delete+upsert order),
+    # and subsequent read promotion clears the moved RSS shelf item.
+    con = sqlite3.connect(db_path)
+    try:
+        con.execute(
+            "INSERT INTO goodreads_shelf_items("
+            "shelf, source, title, author, additional_authors, isbn, openlibrary_work_id, added_at"
+            ") VALUES(?, 'goodreads_rss', ?, ?, ?, ?, ?, ?)",
+            (
+                "currently-reading",
+                "Hyperion",
+                "Dan Simmons",
+                "Coauthor Keep",
+                "9780553283686",
+                "/works/OL1963268W",
+                "2026/01/05",
+            ),
+        )
+        con.execute(
+            "INSERT INTO goodreads_shelf_items("
+            "shelf, source, title, author, isbn, added_at"
+            ") VALUES('to-read', 'goodreads_rss', 'Neuromancer', 'William Gibson', '9780441569595', '2026/01/06')"
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    moved_to_read_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title>Hyperion</title>
+        <author_name>Dan Simmons</author_name>
+      </item>
+    </channel></rss>"""
+    moved_reading_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title>Neuromancer</title>
+        <author_name>William Gibson</author_name>
+      </item>
+    </channel></rss>"""
+
+    async def fake_move_fetch_bytes(url: str, **kwargs):
+        if "shelf=to-read" in url:
+            return moved_to_read_xml, "application/rss+xml"
+        if "shelf=currently-reading" in url:
+            return moved_reading_xml, "application/rss+xml"
+        raise AssertionError(f"Unexpected url: {url}")
+
+    monkeypatch.setattr(ingestion, "fetch_bytes", fake_move_fetch_bytes)
+    assert asyncio.run(
+        import_goodreads_shelves("https://www.goodreads.com/review/list_rss/12345?key=secret&shelf=read")
+    ) == {"to-read": 1, "currently-reading": 1}
+
+    con = sqlite3.connect(db_path)
+    try:
+        moved_rss_rows = con.execute(
+            "SELECT shelf, title, additional_authors, isbn, openlibrary_work_id, added_at "
+            "FROM goodreads_shelf_items WHERE source='goodreads_rss' ORDER BY title"
+        ).fetchall()
+    finally:
+        con.close()
+
+    assert moved_rss_rows == [
+        (
+            "to-read",
+            "Hyperion",
+            "Coauthor Keep",
+            "9780553283686",
+            "/works/OL1963268W",
+            "2026/01/05",
+        ),
+        ("currently-reading", "Neuromancer", "", None, None, None),
+    ]
+
+    promote_hyperion_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title>Hyperion</title>
+        <author_name>Dan Simmons</author_name>
+        <user_rating>5</user_rating>
+        <user_read_at>2026/03/20</user_read_at>
+      </item>
+    </channel></rss>"""
+
+    async def fake_promote_hyperion_fetch(url: str, **kwargs):
+        return promote_hyperion_xml, "application/rss+xml"
+
+    monkeypatch.setattr(ingestion, "fetch_bytes", fake_promote_hyperion_fetch)
+    assert (
+        asyncio.run(
+            import_goodreads_rss("https://www.goodreads.com/review/list_rss/12345?key=secret&shelf=read")
+        )
+        == 1
+    )
+
+    con = sqlite3.connect(db_path)
+    try:
+        after_rss_promotion = con.execute(
+            "SELECT shelf, source, title FROM goodreads_shelf_items ORDER BY source, title"
+        ).fetchall()
+    finally:
+        con.close()
+
+    assert after_rss_promotion == [
+        ("to-read", "goodreads_csv", "Dune"),
+        ("to-read", "goodreads_csv", "project hail mary"),
+        ("currently-reading", "goodreads_rss", "Neuromancer"),
+    ]
+
 
 def test_import_goodreads_shelves_shares_client_fetches_concurrently_and_writes_in_order(
     tmp_path: Path, monkeypatch
@@ -541,6 +652,86 @@ def test_import_goodreads_csv_stores_and_updates_additional_authors_preserving_m
     assert "On your Goodreads to-read shelf" in scored[0][2]
     assert scored[1][1] == "hidden"
 
+    # RSS read sync (which carries no additional_authors) preserves CSV co-authors
+    # and cached read_metadata when ISBN matches or is omitted, then clears
+    # openlibrary_work_id and read_metadata when a non-null ISBN changes.
+    rss_url = "https://www.goodreads.com/review/list_rss/12345?key=secret&shelf=read"
+    rss_same_isbn = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title>Good Omens</title>
+        <author_name>Neil Gaiman</author_name>
+        <user_rating>4</user_rating>
+        <user_read_at>2025/05/02</user_read_at>
+        <isbn13>9780060853983</isbn13>
+      </item>
+    </channel></rss>"""
+
+    async def fake_rss_same_isbn(url: str, **kwargs):
+        return rss_same_isbn, "application/rss+xml"
+
+    monkeypatch.setattr(ingestion, "fetch_bytes", fake_rss_same_isbn)
+    assert asyncio.run(import_goodreads_rss(rss_url)) == 1
+
+    con = sqlite3.connect(db_path)
+    try:
+        after_same_isbn_read = con.execute(
+            "SELECT additional_authors, rating, isbn, openlibrary_work_id FROM reads WHERE title='Good Omens'"
+        ).fetchone()
+        after_same_isbn_meta = con.execute(
+            "SELECT verified_work_id, description FROM read_metadata"
+        ).fetchall()
+    finally:
+        con.close()
+
+    assert after_same_isbn_read == (
+        "Terry Pratchett",
+        4.0,
+        "9780060853983",
+        "/works/OL262458W",
+    )
+    assert after_same_isbn_meta == [
+        ("/works/OL262458W", "Cached synopsis that must survive additional_authors updates.")
+    ]
+
+    rss_changed_isbn = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title>Good Omens</title>
+        <author_name>Neil Gaiman</author_name>
+        <user_rating>5</user_rating>
+        <user_read_at>2025/05/03</user_read_at>
+        <isbn13>9780060853976</isbn13>
+      </item>
+    </channel></rss>"""
+
+    async def fake_rss_changed_isbn(url: str, **kwargs):
+        return rss_changed_isbn, "application/rss+xml"
+
+    monkeypatch.setattr(ingestion, "fetch_bytes", fake_rss_changed_isbn)
+    assert asyncio.run(import_goodreads_rss(rss_url)) == 1
+
+    con = sqlite3.connect(db_path)
+    try:
+        after_changed_isbn_read = con.execute(
+            "SELECT additional_authors, rating, isbn, openlibrary_work_id, openlibrary_lookup_attempted_at "
+            "FROM reads WHERE title='Good Omens'"
+        ).fetchone()
+        after_changed_isbn_meta = con.execute(
+            "SELECT verified_work_id, description FROM read_metadata"
+        ).fetchall()
+    finally:
+        con.close()
+
+    assert after_changed_isbn_read == (
+        "Terry Pratchett",
+        5.0,
+        "9780060853976",
+        "",
+        None,
+    )
+    assert after_changed_isbn_meta == []
+
 
 def test_import_storygraph_csv_populates_shelves_skips_dnf_and_clears_completed_reads(
     tmp_path: Path, monkeypatch
@@ -555,8 +746,7 @@ def test_import_storygraph_csv_populates_shelves_skips_dnf_and_clears_completed_
         "Title,Authors,Contributors,ISBN/UID,Format,Read Status,Date Added,Last Date Read,Dates Read,Star Rating\n"
         'Project Hail Mary,Andy Weir,,9780593135204,hardcover,to-read,2026/01/10,,,\n'
         'Piranesi,"Susanna Clarke, Coauthor",,b4f901a2-7c4d-4f1b-9a2e-1234567890ab,digital,currently-reading,2026/02/01,,,\n'
-        'Paused Odyssey,"Homer, Emily Wilson (Translator)",,9780393089059,hardcover,paused,2026/02/05,,,\n'
-        'Abandoned Tome,Some Writer,"Second Writer, Cover Artist (Illustrator)",9780306406157,paperback,did-not-finish,2026/02/10,2026/02/15,2026/02/10-2026/02/15,1.5\n'
+        'Abandoned Tome,Some Writer,,9780306406157,paperback,did-not-finish,2026/02/10,2026/02/15,2026/02/10-2026/02/15,1.5\n'
         'The Martian,Andy Weir,,0553418025,paperback,read,2025/04/01,2025/05/01,2025/04/20-2025/05/01,4.75\n'
     ).encode("utf-8")
 
@@ -569,7 +759,7 @@ def test_import_storygraph_csv_populates_shelves_skips_dnf_and_clears_completed_
             "SELECT title, author, rating, read_at, isbn, source FROM reads"
         ).fetchall()
         shelves = con.execute(
-            "SELECT shelf, source, title, author, additional_authors, isbn FROM goodreads_shelf_items ORDER BY shelf, title"
+            "SELECT shelf, title, author, isbn FROM goodreads_shelf_items ORDER BY shelf"
         ).fetchall()
         shortlist_count = con.execute(
             "SELECT COUNT(*) FROM candidates WHERE status='saved'"
@@ -581,10 +771,8 @@ def test_import_storygraph_csv_populates_shelves_skips_dnf_and_clears_completed_
         ("The Martian", "Andy Weir", 4.75, "2025/05/01", "9780553418026", "storygraph_csv")
     ]
     assert shelves == [
-        ("currently-reading", "storygraph_csv", "Paused Odyssey", "Homer", "", "9780393089059"),
-        ("currently-reading", "storygraph_csv", "Piranesi", "Susanna Clarke", "Coauthor", None),
-        ("did-not-finish", "storygraph_csv", "Abandoned Tome", "Some Writer", "Second Writer", "9780306406157"),
-        ("to-read", "storygraph_csv", "Project Hail Mary", "Andy Weir", "", "9780593135204"),
+        ("currently-reading", "Piranesi", "Susanna Clarke", None),
+        ("to-read", "Project Hail Mary", "Andy Weir", "9780593135204"),
     ]
     assert shortlist_count == 0
 
@@ -597,17 +785,43 @@ def test_import_storygraph_csv_populates_shelves_skips_dnf_and_clears_completed_
     con = sqlite3.connect(db_path)
     try:
         remaining_shelves = con.execute(
-            "SELECT shelf, title, author FROM goodreads_shelf_items ORDER BY shelf, title"
+            "SELECT shelf, title, author FROM goodreads_shelf_items"
         ).fetchall()
     finally:
         con.close()
 
-    # Followup StoryGraph CSV with only completed reads keeps unfinished shelves and clears completed Project Hail Mary.
     assert remaining_shelves == [
-        ("currently-reading", "Paused Odyssey", "Homer"),
         ("currently-reading", "Piranesi", "Susanna Clarke"),
-        ("did-not-finish", "Abandoned Tome", "Some Writer"),
     ]
+
+
+def test_import_storygraph_csv_keeps_author_contributors_and_filters_other_roles(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from afterword_engine.ingestion import import_csv
+
+    db_path = tmp_path / "storygraph_contributors.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=False)
+
+    csv_data = (
+        "Title,Authors,Contributors,ISBN/UID,Read Status\n"
+        'Collaboration,"Primary Writer (Author), Secondary Writer",'
+        '"Third Writer (Co-Author), Cover Artist (Illustrator), Secondary Writer (Author)",'
+        "9780306406157,to-read\n"
+    ).encode("utf-8")
+
+    assert import_csv(csv_data) == {"imported": 0, "source": "storygraph_csv"}
+
+    con = sqlite3.connect(db_path)
+    try:
+        shelves = con.execute(
+            "SELECT author, additional_authors FROM goodreads_shelf_items WHERE title='Collaboration'"
+        ).fetchall()
+    finally:
+        con.close()
+
+    assert shelves == [("Primary Writer", "Secondary Writer, Third Writer")]
 
 
 def test_import_goodreads_csv_accepts_completed_custom_shelves_and_skips_abandoned_or_unrated(
@@ -1594,425 +1808,177 @@ def test_source_scoped_shelf_deletes_purge_only_removed_source_evidence(
         ("goodreads_rss", "RSS Removed Boosted"),
     ]
 
+    # 6) Moving an RSS item across shelves (to-read -> currently-reading -> to-read)
+    #    retains its shelf presence and does NOT purge `rss_batch_3`.
+    reading_rss_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title>RSS Removed Boosted</title>
+        <author_name>Author RSS</author_name>
+      </item>
+    </channel></rss>"""
 
-def test_migration_37_preserves_sources_custom_columns_and_supports_storygraph_dnf(
-    tmp_path: Path, monkeypatch
-) -> None:
-    from afterword_engine.database import MIGRATIONS, _execute_migration_script, connect
+    async def rss_moved_to_reading(url: str, **kwargs):
+        if "shelf=currently-reading" in url:
+            return reading_rss_xml, "application/xml"
+        return empty_xml, "application/xml"
 
-    db_path = tmp_path / "migration_37.db"
-    monkeypatch.setattr(settings, "db", str(db_path))
-
-    con = sqlite3.connect(db_path)
-    try:
-        con.execute(
-            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
-        )
-        for version, sql in MIGRATIONS:
-            if version >= 37:
-                break
-            _execute_migration_script(con, sql)
-            con.execute("INSERT INTO schema_migrations(version) VALUES(?)", (version,))
-
-        con.execute(
-            "ALTER TABLE goodreads_shelf_items ADD COLUMN custom_note TEXT NOT NULL DEFAULT 'keep-me'"
-        )
-        con.execute(
-            "CREATE INDEX idx_custom_shelf_note ON goodreads_shelf_items(custom_note)"
-        )
-        con.execute(
-            "INSERT INTO goodreads_shelf_items(shelf, source, title, author, custom_note) "
-            "VALUES('to-read', 'goodreads_csv', 'GR CSV Book', 'Author A', 'csv-note')"
-        )
-        con.execute(
-            "INSERT INTO goodreads_shelf_items(shelf, source, title, author, custom_note) "
-            "VALUES('currently-reading', 'goodreads_rss', 'GR RSS Book', 'Author B', 'rss-note')"
-        )
-        con.execute(
-            "INSERT INTO goodreads_shelf_items(shelf, source, title, author, custom_note) "
-            "VALUES('to-read', 'legacy', 'Legacy Book', 'Author C', 'legacy-note')"
-        )
-        with pytest.raises(sqlite3.IntegrityError):
-            con.execute(
-                "INSERT INTO goodreads_shelf_items(shelf, source, title, author) "
-                "VALUES('did-not-finish', 'storygraph_csv', 'DNF Book', 'Author D')"
-            )
-        con.commit()
-    finally:
-        con.close()
-
-    initialize(seed_demo=False)
-    initialize(seed_demo=False)
-
-    with connect() as con:
-        applied_37 = con.execute(
-            "SELECT version FROM schema_migrations WHERE version = 37"
-        ).fetchone()
-        preserved = [
-            tuple(r)
-            for r in con.execute(
-                "SELECT source, shelf, title, custom_note FROM goodreads_shelf_items ORDER BY source"
-            ).fetchall()
-        ]
-        index_names = {
-            r[1] for r in con.execute("PRAGMA index_list(goodreads_shelf_items)").fetchall()
-        }
-        con.execute(
-            "INSERT INTO goodreads_shelf_items(shelf, source, title, author) "
-            "VALUES('did-not-finish', 'storygraph_csv', 'DNF Book', 'Author D')"
-        )
-        con.commit()
-
-    assert applied_37 is not None and applied_37[0] == 37
-    assert preserved == [
-        ("goodreads_csv", "to-read", "GR CSV Book", "csv-note"),
-        ("goodreads_rss", "currently-reading", "GR RSS Book", "rss-note"),
-        ("legacy", "to-read", "Legacy Book", "legacy-note"),
-    ]
-    assert "idx_custom_shelf_note" in index_names
-
-
-def test_fresh_init_and_upgrades_from_v33_and_v34_run_migrations_once_and_preserve_both_effects(
-    tmp_path: Path, monkeypatch
-) -> None:
-    import afterword_engine.database as db_module
-    from afterword_engine.database import MIGRATIONS, _execute_migration_script, connect
-
-    expected_versions = list(range(1, len(MIGRATIONS) + 1))
-    assert MIGRATIONS[-1][0] == 37
-
-    # 1. Fresh initialization (and repeated initialize) runs 1..37 once each.
-    fresh_db = tmp_path / "fresh_v37.db"
-    monkeypatch.setattr(settings, "db", str(fresh_db))
-    executed_fresh: list[str] = []
-    orig_exec = db_module._execute_migration_script
-
-    def tracking_exec_fresh(con, script):
-        executed_fresh.append(script.strip().splitlines()[0] if script.strip() else "")
-        return orig_exec(con, script)
-
-    monkeypatch.setattr(db_module, "_execute_migration_script", tracking_exec_fresh)
-    initialize(seed_demo=False)
-    assert len(executed_fresh) == len(MIGRATIONS)
-    initialize(seed_demo=False)
-    assert len(executed_fresh) == len(MIGRATIONS)
-    monkeypatch.setattr(db_module, "_execute_migration_script", orig_exec)
-
-    with connect() as con:
-        versions = [
-            r[0] for r in con.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()
-        ]
-        con.execute(
-            "INSERT INTO goodreads_shelf_items(shelf, source, title, author) "
-            "VALUES('did-not-finish', 'storygraph_csv', 'Fresh DNF', 'Author F')"
-        )
-        con.commit()
-    assert versions == expected_versions
-
-    # 2. Upgrade from version 33: runs 34, 35, 36, and 37 once each; both zero-rating repair (#359)
-    #    and source-scoped StoryGraph shelf rebuild (#411) survive.
-    v33_db = tmp_path / "upgrade_from_v33.db"
-    monkeypatch.setattr(settings, "db", str(v33_db))
-    con = sqlite3.connect(v33_db)
-    try:
-        con.execute(
-            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
-        )
-        for version, sql in MIGRATIONS:
-            if version > 33:
-                break
-            orig_exec(con, sql)
-            con.execute("INSERT INTO schema_migrations(version) VALUES(?)", (version,))
-        con.execute(
-            "INSERT INTO sources(id, name, url, kind, enabled) VALUES(101, 'Feed', 'https://example.com/rss', 'rss', 1)"
-        )
-        con.execute(
-            "INSERT INTO candidates(id, source_id, title, author, status, normalized_key) "
-            "VALUES(301, 101, 'Zero Rated Book', 'Author Z', 'read', 'zero-rated::author-z')"
-        )
-        con.execute(
-            "INSERT INTO reads(id, title, author, rating, source) "
-            "VALUES(401, 'Zero Rated Book', 'Author Z', 0.0, 'goodreads_rss')"
-        )
-        con.execute(
-            "INSERT INTO recommendation_events(event_key, candidate_id, event_type, value, source) "
-            "VALUES('read:00000401', 301, 'read', 0.0, 'read_import')"
-        )
-        con.execute(
-            "INSERT INTO goodreads_shelf_items(shelf, source, title, author) "
-            "VALUES('to-read', 'goodreads_csv', 'V33 Goodreads Book', 'Author G')"
-        )
-        con.commit()
-    finally:
-        con.close()
-
-    executed_v33: list[str] = []
-
-    def tracking_exec_v33(con, script):
-        executed_v33.append(script.strip().splitlines()[0] if script.strip() else "")
-        return orig_exec(con, script)
-
-    monkeypatch.setattr(db_module, "_execute_migration_script", tracking_exec_v33)
-    initialize(seed_demo=False)
-    assert len(executed_v33) == 4
-    initialize(seed_demo=False)
-    assert len(executed_v33) == 4
-    monkeypatch.setattr(db_module, "_execute_migration_script", orig_exec)
-
-    with connect() as con:
-        versions_v33 = [
-            r[0] for r in con.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()
-        ]
-        repaired_rating = con.execute("SELECT rating FROM reads WHERE id=401").fetchone()[0]
-        repaired_event_val = con.execute(
-            "SELECT value FROM recommendation_events WHERE event_key='read:00000401'"
-        ).fetchone()[0]
-        queued_rescore = con.execute(
-            "SELECT COUNT(*) FROM jobs WHERE kind='score' AND status='queued'"
-        ).fetchone()[0]
-        con.execute(
-            "INSERT INTO goodreads_shelf_items(shelf, source, title, author) "
-            "VALUES('did-not-finish', 'storygraph_csv', 'V33 DNF Book', 'Author S')"
-        )
-        con.commit()
-        shelves_v33 = [
-            (r["source"], r["shelf"], r["title"])
-            for r in con.execute(
-                "SELECT source, shelf, title FROM goodreads_shelf_items ORDER BY source, title"
-            ).fetchall()
-        ]
-    assert versions_v33 == expected_versions
-    assert repaired_rating is None
-    assert repaired_event_val is None
-    assert queued_rescore == 1
-    assert shelves_v33 == [
-        ("goodreads_csv", "to-read", "V33 Goodreads Book"),
-        ("storygraph_csv", "did-not-finish", "V33 DNF Book"),
-    ]
-
-    # 3. Upgrade from landed version 34: runs 35, 36, and 37 once each while preserving repaired v34 state
-    #    and sub-1-star ratings (e.g. 0.25★).
-    v34_db = tmp_path / "upgrade_from_v34.db"
-    monkeypatch.setattr(settings, "db", str(v34_db))
-    con = sqlite3.connect(v34_db)
-    try:
-        con.execute(
-            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
-        )
-        for version, sql in MIGRATIONS:
-            if version > 33:
-                break
-            orig_exec(con, sql)
-            con.execute("INSERT INTO schema_migrations(version) VALUES(?)", (version,))
-        con.execute(
-            "INSERT INTO reads(id, title, author, rating, source) "
-            "VALUES(501, 'Legacy Zero Read', 'Author L', 0.0, 'goodreads_rss')"
-        )
-        con.execute(
-            "INSERT INTO reads(id, title, author, rating, source) "
-            "VALUES(502, 'Quarter Star Dislike', 'Author Q', 0.25, 'storygraph_csv')"
-        )
-        con.execute(
-            "INSERT INTO goodreads_shelf_items(shelf, source, title, author) "
-            "VALUES('currently-reading', 'goodreads_rss', 'V34 RSS Book', 'Author R')"
-        )
-        # Apply Migration 34 directly to simulate a database already on landed v34.
-        orig_exec(con, dict(MIGRATIONS)[34])
-        con.execute("INSERT INTO schema_migrations(version) VALUES(34)")
-        con.commit()
-    finally:
-        con.close()
-
-    executed_v34: list[str] = []
-
-    def tracking_exec_v34(con, script):
-        executed_v34.append(script.strip().splitlines()[0] if script.strip() else "")
-        return orig_exec(con, script)
-
-    monkeypatch.setattr(db_module, "_execute_migration_script", tracking_exec_v34)
-    initialize(seed_demo=False)
-    assert len(executed_v34) == 3
-    initialize(seed_demo=False)
-    assert len(executed_v34) == 3
-    monkeypatch.setattr(db_module, "_execute_migration_script", orig_exec)
-
-    with connect() as con:
-        versions_v34 = [
-            r[0] for r in con.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()
-        ]
-        read_ratings_v34 = {
-            r["id"]: r["rating"]
-            for r in con.execute("SELECT id, rating FROM reads ORDER BY id").fetchall()
-        }
-        con.execute(
-            "INSERT INTO goodreads_shelf_items(shelf, source, title, author) "
-            "VALUES('did-not-finish', 'storygraph_csv', 'V34 DNF Book', 'Author D')"
-        )
-        con.commit()
-        shelves_v34 = [
-            (r["source"], r["shelf"], r["title"])
-            for r in con.execute(
-                "SELECT source, shelf, title FROM goodreads_shelf_items ORDER BY source, title"
-            ).fetchall()
-        ]
-    assert versions_v34 == expected_versions
-    assert read_ratings_v34 == {501: None, 502: 0.25}
-    assert shelves_v34 == [
-        ("goodreads_rss", "currently-reading", "V34 RSS Book"),
-        ("storygraph_csv", "did-not-finish", "V34 DNF Book"),
-    ]
-
-
-def test_storygraph_and_goodreads_shelves_coexist_with_provider_reasons_dnf_suppression_and_coauthor_matching(
-    tmp_path: Path, monkeypatch
-) -> None:
-    import json
-    from afterword_engine.database import connect, transaction
-    from afterword_engine.ingestion import import_csv
-    from afterword_engine.learning import attribute_read_outcomes
-    from afterword_engine.scoring_evidence import load_scoring_batch, verify_scoring_batch_replay
-
-    db_path = tmp_path / "dual_shelves.db"
-    monkeypatch.setattr(settings, "db", str(db_path))
-    initialize(seed_demo=False)
-
-    goodreads_csv = (
-        "Title,Author,Additional Authors,My Rating,Date Read,Date Added,Exclusive Shelf,ISBN13\n"
-        "Anchor Read,Anchor Author,,5,2025/05/01,2025/04/01,read,\n"
-        "Goodreads Only Book,Author One,,0,,2026/01/10,to-read,\n"
-        "Shared Shelf Book,Author Two,,0,,2026/01/12,to-read,\n"
-    ).encode("utf-8")
-    assert import_csv(goodreads_csv) == {"imported": 1, "source": "goodreads_csv"}
-
-    storygraph_csv = (
-        "Title,Authors,Contributors,ISBN/UID,Read Status,Date Added,Last Date Read,Star Rating\n"
-        'StoryGraph Only Book,"Primary Coauthor, Secondary Coauthor",,,to-read,2026/02/01,,\n'
-        "Shared Shelf Book,Author Two,,,to-read,2026/02/02,,\n"
-        "Abandoned DNF Book,Author Three,,,did-not-finish,2026/02/03,2026/02/10,1.0\n"
-        "Paused Book,Author Four,,,paused,2026/02/04,,\n"
-        'Coauthored Completed,"First Writer",Second Writer,,read,2026/01/01,2026/02/15,4.25\n'
-    ).encode("utf-8")
-    assert import_csv(storygraph_csv) == {"imported": 1, "source": "storygraph_csv"}
-
-    with transaction() as con:
-        src_id = con.execute("SELECT id FROM sources LIMIT 1").fetchone()[0]
-        # Candidate 1: Goodreads-only to-read
-        # Candidate 2: StoryGraph-only to-read (matched via secondary coauthor!)
-        # Candidate 3: Shared Goodreads + StoryGraph to-read
-        # Candidate 4: StoryGraph did-not-finish (must be hidden)
-        # Candidate 5: StoryGraph paused (must be hidden)
-        # Candidate 6: Coauthored Completed read matched via Contributors secondary co-author (must be hidden)
-        candidates_seed = [
-            (201, "Goodreads Only Book", "Author One"),
-            (202, "StoryGraph Only Book", "Secondary Coauthor"),
-            (203, "Shared Shelf Book", "Author Two"),
-            (204, "Abandoned DNF Book", "Author Three"),
-            (205, "Paused Book", "Author Four"),
-            (206, "Coauthored Completed", "Second Writer"),
-        ]
-        for cid, title, author in candidates_seed:
-            con.execute(
-                "INSERT INTO candidates(id, title, author, description, genres, status, source_id, normalized_key) "
-                "VALUES(?,?,?,'Desc','[\"Fiction\"]','new',?,?)",
-                (cid, title, author, src_id, f"{title.lower()}::{author.lower()}"),
-            )
-
-        con.execute(
-            "UPDATE candidate_quality SET quality_status='accepted', quality_score=0.88 "
-            "WHERE candidate_id BETWEEN 201 AND 206"
-        )
-
-    # Ensure DNF/paused rows never create read outcome attributions.
-    assert attribute_read_outcomes()["reads_attributed"] == 0
-
-    scored_count = asyncio.run(score_all("local", "hashing-768"))
-    # Candidate 206 is excluded up-front by ReadIdentityIndex via additional_authors, leaving 5 candidates processed.
-    assert scored_count == 5
-
-    with connect() as con:
-        cand_rows = {
-            r["id"]: (r["status"], json.loads(r["explanation"]), r["score_batch_id"])
-            for r in con.execute(
-                "SELECT id, status, explanation, score_batch_id FROM candidates WHERE id BETWEEN 201 AND 206"
-            ).fetchall()
-        }
-        batch_id = cand_rows[201][2]
-        assert batch_id is not None
-        loaded_batch = load_scoring_batch(con, batch_id)
-        assert loaded_batch is not None
-        replay = verify_scoring_batch_replay(loaded_batch)
-
-    assert cand_rows[201][0] == "recommended"
-    assert "On your Goodreads to-read shelf" in cand_rows[201][1]
-    assert cand_rows[202][0] == "recommended"
-    assert "On your StoryGraph to-read shelf" in cand_rows[202][1]
-    assert cand_rows[203][0] == "recommended"
-    assert "On your Goodreads and StoryGraph to-read shelves" in cand_rows[203][1]
-    assert cand_rows[204][0] == "hidden"
-    assert cand_rows[205][0] == "hidden"
-    assert cand_rows[206][0] == "new"
-    assert replay["matches_archived"] is True
-
-    # Seed hidden candidates testing PR #301 decoupled openlibrary_work_id & unverified v6 ISBNs:
-    # - 207 matches Abandoned DNF Book's work ID via decoupled quality_openlibrary_work_id -> unhidden to 'new'
-    # - 208 has an unverified v6 work-bag ISBN colliding with Abandoned DNF Book -> stays 'hidden'
-    with transaction() as con:
-        src_id = con.execute("SELECT id FROM sources LIMIT 1").fetchone()[0]
-        con.execute(
-            "UPDATE goodreads_shelf_items SET openlibrary_work_id='/works/OL904W', isbn='9780307474278' "
-            "WHERE source='storygraph_csv' AND title='Abandoned DNF Book'"
-        )
-        con.execute(
-            "INSERT INTO candidates(id, title, author, description, genres, status, source_id, normalized_key) "
-            "VALUES(207, 'Translated DNF Edition', 'Different Credit', 'Desc', '[\"Fiction\"]', 'hidden', ?, 'dnf-ol-207')",
-            (src_id,),
-        )
-        con.execute(
-            "UPDATE candidate_quality SET quality_status='accepted', provider='google_books', "
-            "work_id='gb-vol-207', openlibrary_work_id='/works/OL904W', isbn_verified=0, "
-            "audit_version='candidate-quality-v6' WHERE candidate_id=207"
-        )
-        con.execute(
-            "INSERT INTO candidates(id, title, author, description, genres, status, source_id, normalized_key) "
-            "VALUES(208, 'Unrelated Box Set', 'Other Writer', 'Desc', '[\"Fiction\"]', 'hidden', ?, 'unrelated-208')",
-            (src_id,),
-        )
-        con.execute(
-            "UPDATE candidate_quality SET quality_status='accepted', provider='openlibrary', "
-            "work_id='/works/OL999W', openlibrary_work_id='/works/OL999W', isbn13='9780307474278', "
-            "isbn_verified=0, audit_version='candidate-quality-v6' WHERE candidate_id=208"
-        )
-
-    # Re-importing StoryGraph CSV preserves Goodreads shelves while updating StoryGraph shelves.
-    storygraph_csv_2 = (
-        "Title,Authors,Read Status,Date Added\n"
-        "StoryGraph Only Book,Secondary Coauthor,to-read,2026/02/01\n"
-    ).encode("utf-8")
-    assert import_csv(storygraph_csv_2) == {"imported": 0, "source": "storygraph_csv"}
-    with connect() as con:
-        shelves_after = [
-            (r["source"], r["shelf"], r["title"])
-            for r in con.execute(
-                "SELECT source, shelf, title FROM goodreads_shelf_items ORDER BY source, title"
-            ).fetchall()
-        ]
-        statuses_after = {
-            r["id"]: r["status"]
-            for r in con.execute(
-                "SELECT id, status FROM candidates WHERE id IN (204, 205, 207, 208)"
-            ).fetchall()
-        }
-    assert shelves_after == [
-        ("goodreads_csv", "to-read", "Goodreads Only Book"),
-        ("goodreads_csv", "to-read", "Shared Shelf Book"),
-        ("storygraph_csv", "to-read", "StoryGraph Only Book"),
-    ]
-    assert statuses_after == {
-        204: "new",
-        205: "new",
-        207: "new",
-        208: "hidden",
+    monkeypatch.setattr("afterword_engine.ingestion.fetch_bytes", rss_moved_to_reading)
+    assert asyncio.run(import_goodreads_shelves(rss_url)) == {
+        "to-read": 0,
+        "currently-reading": 1,
     }
+    monkeypatch.setattr("afterword_engine.ingestion.fetch_bytes", rss_with_item)
+    assert asyncio.run(import_goodreads_shelves(rss_url)) == {
+        "to-read": 1,
+        "currently-reading": 0,
+    }
+    with connect() as con:
+        assert (
+            con.execute(
+                "SELECT 1 FROM scoring_batches WHERE id=?", (rss_batch_3,)
+            ).fetchone()
+            is not None
+        )
+
+    # 7) Promoting the RSS shelf item into `reads` deletes the shelf row and keeps
+    #    `rss_batch_3` intact across subsequent empty RSS shelf syncs for outcome attribution.
+    promoted_rss_read_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title>RSS Removed Boosted</title>
+        <author_name>Author RSS</author_name>
+        <user_rating>5</user_rating>
+        <user_read_at>2026/03/25</user_read_at>
+      </item>
+    </channel></rss>"""
+
+    async def rss_promote_and_empty_shelves(url: str, **kwargs):
+        if "shelf=read" in url:
+            return promoted_rss_read_xml, "application/xml"
+        return empty_xml, "application/xml"
+
+    monkeypatch.setattr("afterword_engine.ingestion.fetch_bytes", rss_promote_and_empty_shelves)
+    assert asyncio.run(import_goodreads_rss(rss_url)) == 1
+    assert asyncio.run(import_goodreads_shelves(rss_url)) == {
+        "to-read": 0,
+        "currently-reading": 0,
+    }
+    with connect() as con:
+        assert (
+            con.execute(
+                "SELECT 1 FROM scoring_batches WHERE id=?", (rss_batch_3,)
+            ).fetchone()
+            is not None
+        )
+        final_shelves = [
+            tuple(row)
+            for row in con.execute(
+                "SELECT source, title FROM goodreads_shelf_items ORDER BY source, title"
+            ).fetchall()
+        ]
+    assert final_shelves == [("goodreads_csv", "CSV Kept Boosted")]
+
+
+def test_shelf_and_history_helpers_short_circuit_empty_filters_and_preserve_demo_on_zero_reads(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import afterword_engine.learning as learning_module
+    from afterword_engine.database import connect, transaction
+
+    db_path = tmp_path / "helper_edge_cases.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=True)
+
+    with connect() as con:
+        executed_sql: list[str] = []
+        con.set_trace_callback(executed_sql.append)
+        try:
+            assert ingestion._snapshot_goodreads_shelf_items(con, sources=()) == []
+            assert (
+                ingestion._snapshot_goodreads_shelf_items(
+                    con, sources=("goodreads_rss",), shelves=()
+                )
+                == []
+            )
+            assert ingestion.clear_goodreads_shelf_items(con, sources=()) == []
+            assert (
+                ingestion.clear_goodreads_shelf_items(
+                    con, sources=("goodreads_rss",), shelves=()
+                )
+                == []
+            )
+        finally:
+            con.set_trace_callback(None)
+        assert executed_sql == []
+
+    with transaction() as con:
+        ingestion._upsert_goodreads_shelf_items(
+            con,
+            [
+                (
+                    "to-read",
+                    "Shared Shelf Book",
+                    "Primary Author",
+                    "Coauthor One",
+                    "9780140449136",
+                    "2026/01/10",
+                )
+            ],
+            source="goodreads_csv",
+        )
+        ingestion._upsert_goodreads_shelf_items(
+            con,
+            [("currently-reading", "Shared Shelf Book", "Primary Author", None, None)],
+            source="goodreads_csv",
+        )
+        merged_shelf = tuple(
+            con.execute(
+                "SELECT shelf, additional_authors, isbn, added_at "
+                "FROM goodreads_shelf_items WHERE source='goodreads_csv' AND title='Shared Shelf Book'"
+            ).fetchone()
+        )
+    assert merged_shelf == (
+        "currently-reading",
+        "Coauthor One",
+        "9780140449136",
+        "2026/01/10",
+    )
+
+    attribution_calls = 0
+    original_attribute = learning_module.attribute_read_outcomes
+
+    def counting_attribute(con=None):
+        nonlocal attribution_calls
+        attribution_calls += 1
+        return original_attribute(con)
+
+    monkeypatch.setattr(learning_module, "attribute_read_outcomes", counting_attribute)
+
+    shelf_only_csv = (
+        "Title,Author,My Rating,Date Read,Date Added,Exclusive Shelf,ISBN13\n"
+        "Queue Only,Queue Author,0,,2026/02/01,to-read,\n"
+    ).encode("utf-8")
+    assert import_goodreads_csv(shelf_only_csv) == 0
+
+    empty_rss_xml = b"""<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel></channel></rss>"""
+
+    async def fake_empty_rss(url: str, **kwargs):
+        return empty_rss_xml, "application/rss+xml"
+
+    monkeypatch.setattr(ingestion, "fetch_bytes", fake_empty_rss)
+    assert (
+        asyncio.run(
+            import_goodreads_rss("https://www.goodreads.com/review/list_rss/12345?key=secret&shelf=read")
+        )
+        == 0
+    )
+    assert attribution_calls == 2
+    with connect() as con:
+        demo_count = con.execute(
+            "SELECT COUNT(*) FROM reads WHERE source='demo'"
+        ).fetchone()[0]
+    assert demo_count > 0
 
 
 def test_unrated_rss_and_csv_syncs_normalize_zero_and_preserve_existing_and_fractional_ratings(
@@ -2225,3 +2191,1850 @@ def test_purge_deleted_shelf_evidence_does_not_collide_with_remaining_or_read_se
             ).fetchone()
             is not None
         )
+
+
+def test_source_scoped_shelf_replacement_and_import_provenance(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from afterword_engine.database import connect, transaction
+    from afterword_engine.ingestion import import_csv
+    from afterword_engine.main import GoodreadsRSSSettingsIn, update_goodreads_rss_settings
+
+    db_path = tmp_path / "source_scoped_provenance.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=True)
+
+    rss_url = "https://www.goodreads.com/review/list_rss/12345?key=secret&shelf=read"
+    with transaction() as con:
+        demo_book = dict(
+            con.execute("SELECT title, author FROM reads WHERE source='demo' LIMIT 1").fetchone()
+        )
+        con.execute(
+            "INSERT INTO reads(title, author, rating, read_at, source) "
+            "VALUES('Manual Provenance Book', 'Manual Author', 4.0, '2025/01/10', 'manual')"
+        )
+        con.executemany(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author, isbn, added_at) "
+            "VALUES(?, ?, ?, ?, ?, ?)",
+            [
+                ("to-read", "legacy", "Legacy Queued", "Legacy Author", "9780140449136", "2024/05/01"),
+                ("to-read", "goodreads_csv", "CSV Old Queued", "CSV Author", "9780306406157", "2025/01/01"),
+                ("currently-reading", "goodreads_rss", "RSS Active Book", "RSS Author", "9780593135204", "2026/01/05"),
+            ],
+        )
+
+    goodreads_csv = (
+        "Title,Author,Additional Authors,My Rating,Date Read,Date Added,Exclusive Shelf,ISBN13\n"
+        f"{demo_book['title']},{demo_book['author']},,5,2025/03/01,2025/02/20,read,\n"
+        "Manual Provenance Book,Manual Author,Coauthor Credit,5,2025/01/12,2025/01/01,read,\n"
+        "Goodreads Provenance Book,GR Author,,4,2025/04/10,2025/04/01,read,=\"9780441172719\"\n"
+        "CSV Replacement Queued,CSV Author,,0,,2026/02/01,to-read,\n"
+    ).encode("utf-8")
+    assert import_csv(goodreads_csv) == {"imported": 3, "source": "goodreads_csv"}
+
+    storygraph_csv = (
+        "Title,Authors,ISBN/UID,Read Status,Last Date Read,Star Rating\n"
+        "StoryGraph Provenance Book,SG Author,9780553418026,read,2025/06/15,4.5\n"
+        "\"Goodreads Provenance Book (Chronicles, #1)\",GR Author,,read,2025/04/15,\n"
+    ).encode("utf-8")
+    assert import_csv(storygraph_csv) == {"imported": 2, "source": "storygraph_csv"}
+
+    rss_read_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title>RSS Provenance Book</title>
+        <author_name>RSS Reader</author_name>
+        <user_rating>3</user_rating>
+        <user_read_at>2025/07/20</user_read_at>
+      </item>
+      <item>
+        <title>StoryGraph Provenance Book</title>
+        <author_name>SG Author</author_name>
+        <user_rating>0</user_rating>
+        <user_read_at>2025/06/15</user_read_at>
+      </item>
+    </channel></rss>"""
+
+    rss_to_read_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title>RSS Fresh To Read</title>
+        <author_name>RSS Author</author_name>
+      </item>
+    </channel></rss>"""
+    empty_rss_xml = b"""<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel></channel></rss>"""
+
+    async def fake_rss_fetch(url: str, **kwargs):
+        if "shelf=read" in url:
+            return rss_read_xml, "application/rss+xml"
+        if "shelf=to-read" in url:
+            return rss_to_read_xml, "application/rss+xml"
+        return empty_rss_xml, "application/rss+xml"
+
+    monkeypatch.setattr(ingestion, "fetch_bytes", fake_rss_fetch)
+    assert asyncio.run(import_goodreads_rss(rss_url)) == 2
+    assert asyncio.run(import_goodreads_shelves(rss_url)) == {
+        "to-read": 1,
+        "currently-reading": 0,
+    }
+
+    with connect() as con:
+        read_sources = {
+            r["title"]: r["source"]
+            for r in con.execute("SELECT title, source FROM reads").fetchall()
+        }
+        shelves_after_rss = [
+            (r["source"], r["shelf"], r["title"])
+            for r in con.execute(
+                "SELECT source, shelf, title FROM goodreads_shelf_items ORDER BY source, shelf, title"
+            ).fetchall()
+        ]
+
+    assert "demo" not in read_sources.values()
+    assert read_sources[demo_book["title"]] == "goodreads_csv"
+    assert read_sources["Manual Provenance Book"] == "manual"
+    assert read_sources["Goodreads Provenance Book"] == "goodreads_csv"
+    assert read_sources["StoryGraph Provenance Book"] == "storygraph_csv"
+    assert read_sources["RSS Provenance Book"] == "goodreads_rss"
+    assert shelves_after_rss == [
+        ("goodreads_csv", "to-read", "CSV Replacement Queued"),
+        ("goodreads_rss", "to-read", "RSS Fresh To Read"),
+    ]
+
+    # Empty CSV with `Exclusive Shelf` clears CSV shelves while preserving RSS shelves;
+    # clearing RSS settings clears RSS shelves while preserving CSV shelves.
+    empty_goodreads_shelves_csv = (
+        "Title,Author,My Rating,Date Read,Date Added,Exclusive Shelf,ISBN13\n"
+    ).encode("utf-8")
+    assert import_csv(empty_goodreads_shelves_csv) == {
+        "imported": 0,
+        "source": "goodreads_csv",
+    }
+    with connect() as con:
+        assert [
+            (r["source"], r["title"])
+            for r in con.execute("SELECT source, title FROM goodreads_shelf_items").fetchall()
+        ] == [("goodreads_rss", "RSS Fresh To Read")]
+
+    reseed_csv = (
+        "Title,Author,My Rating,Date Read,Date Added,Exclusive Shelf,ISBN13\n"
+        "CSV Survived RSS Clear,CSV Author,0,,2026/02/10,to-read,\n"
+    ).encode("utf-8")
+    assert import_csv(reseed_csv) == {"imported": 0, "source": "goodreads_csv"}
+    with transaction() as con:
+        con.execute(
+            "INSERT OR REPLACE INTO settings(key, value) VALUES('goodreads_rss_url', ?)",
+            (seal(rss_url),),
+        )
+    update_goodreads_rss_settings(GoodreadsRSSSettingsIn(url=""))
+    with connect() as con:
+        assert [
+            (r["source"], r["title"])
+            for r in con.execute("SELECT source, title FROM goodreads_shelf_items").fetchall()
+        ] == [("goodreads_csv", "CSV Survived RSS Clear")]
+
+    # When `goodreads_shelf_items` permits additional tracker sources, `_persist_imported_history`
+    # and `_csv_shelf_persistence_scope` preserve per-tracker shelf provenance and replacement scope.
+    widened_db = tmp_path / "widened_tracker_shelves.db"
+    monkeypatch.setattr(settings, "db", str(widened_db))
+    initialize(seed_demo=False)
+    with transaction() as con:
+        con.execute("DROP TABLE goodreads_shelf_items")
+        con.execute(
+            "CREATE TABLE goodreads_shelf_items ("
+            "id INTEGER PRIMARY KEY, "
+            "shelf TEXT NOT NULL CHECK(shelf IN ('to-read', 'currently-reading')), "
+            "source TEXT NOT NULL DEFAULT 'goodreads_csv' "
+            "CHECK(source IN ('goodreads_csv', 'goodreads_rss', 'storygraph_csv', 'bookwyrm_csv', 'legacy')), "
+            "title TEXT NOT NULL, "
+            "author TEXT NOT NULL, "
+            "isbn TEXT, "
+            "openlibrary_work_id TEXT, "
+            "added_at TEXT, "
+            "updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, "
+            "additional_authors TEXT NOT NULL DEFAULT '', "
+            "UNIQUE(source, title, author)"
+            ")"
+        )
+        con.executemany(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author) VALUES(?, ?, ?, ?)",
+            [
+                ("to-read", "legacy", "Legacy Item", "Author L"),
+                ("to-read", "goodreads_csv", "Goodreads Item", "Author G"),
+                ("currently-reading", "goodreads_rss", "RSS Item", "Author R"),
+                ("to-read", "storygraph_csv", "Old StoryGraph Item", "Author S"),
+                ("to-read", "bookwyrm_csv", "Old BookWyrm Item", "Author B"),
+            ],
+        )
+
+    sg_scoped_csv = (
+        "Title,Authors,ISBN/UID,Read Status,Date Added,Last Date Read,Star Rating\n"
+        "New StoryGraph Queue,Author S,9780593135204,to-read,2026/03/01,,\n"
+    ).encode("utf-8")
+    assert import_csv(sg_scoped_csv) == {"imported": 0, "source": "storygraph_csv"}
+
+    ingestion._persist_imported_history(
+        [("shelf", [("currently-reading", "New BookWyrm Active", "Author B", "", None, "2026/03/02")])],
+        read_count=0,
+        csv_source="bookwyrm_csv",
+        replace_shelves=True,
+    )
+
+    with connect() as con:
+        scoped_rows = [
+            (r["source"], r["shelf"], r["title"])
+            for r in con.execute(
+                "SELECT source, shelf, title FROM goodreads_shelf_items ORDER BY source, title"
+            ).fetchall()
+        ]
+    assert scoped_rows == [
+        ("bookwyrm_csv", "currently-reading", "New BookWyrm Active"),
+        ("goodreads_csv", "to-read", "Goodreads Item"),
+        ("goodreads_rss", "currently-reading", "RSS Item"),
+        ("legacy", "to-read", "Legacy Item"),
+        ("storygraph_csv", "to-read", "New StoryGraph Queue"),
+    ]
+
+
+def test_unrated_refresh_preserves_ratings_dates_provenance_and_attributed_outcomes(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from afterword_engine.database import connect, transaction
+    from afterword_engine.ingestion import import_csv
+    from afterword_engine.main import tracked_recommendations
+
+    db_path = tmp_path / "unrated_refresh_full.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=False)
+
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO sources(id, name, url, kind, enabled) "
+            "VALUES(999, 'Curated', 'https://example.com/feed', 'rss', 1)"
+        )
+        con.execute(
+            "INSERT INTO candidates(id, source_id, title, author, description, genres, status, normalized_key) "
+            "VALUES(401, 999, 'Piranesi', 'Susanna Clarke', 'Labyrinthine house', '[\"fantasy\"]', 'new', ?)",
+            (normalize_key("Piranesi", "Susanna Clarke"),),
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted', quality_score=0.95, "
+            "metadata_confidence=1.0 WHERE candidate_id=401"
+        )
+        con.execute(
+            "INSERT INTO reads(title, author, rating, read_at, source) "
+            "VALUES('Anchor Fantasy Seed', 'Seed Author', 5.0, '2024/01/10', 'goodreads_csv')"
+        )
+
+    assert asyncio.run(score_all("local", "hashing-768")) == 1
+    with connect() as con:
+        recs, run_id = tracked_recommendations(
+            status="recommended", limit=10, offset=0, connection=con
+        )
+    assert [r["id"] for r in recs] == [401]
+    with transaction() as con:
+        con.execute(
+            "UPDATE recommendation_runs SET created_at='2025-08-01T10:00:00+00:00' WHERE id=?",
+            (run_id,),
+        )
+        con.execute(
+            "UPDATE recommendation_impressions SET presented_at='2025-08-01T10:00:00+00:00', "
+            "visible_at=NULL WHERE candidate_id=401 AND run_id=?",
+            (run_id,),
+        )
+
+    initial_sg = (
+        "Title,Authors,ISBN/UID,Read Status,Last Date Read,Star Rating\n"
+        "Piranesi,Susanna Clarke,9781635575637,read,2025/08/12,4.75\n"
+        "Sub Star Study,Trial Writer,9780306406157,read,2025/08/14,0.25\n"
+    ).encode("utf-8")
+    assert import_csv(initial_sg) == {"imported": 2, "source": "storygraph_csv"}
+
+    unrated_rss = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title>Piranesi</title>
+        <author_name>Susanna Clarke</author_name>
+        <user_rating>0</user_rating>
+      </item>
+      <item>
+        <title>Sub Star Study</title>
+        <author_name>Trial Writer</author_name>
+        <user_rating></user_rating>
+      </item>
+      <item>
+        <title>Anchor Fantasy Seed</title>
+        <author_name>Seed Author</author_name>
+      </item>
+    </channel></rss>"""
+
+    async def fake_unrated_rss(url: str, **kwargs):
+        return unrated_rss, "application/rss+xml"
+
+    monkeypatch.setattr(ingestion, "fetch_bytes", fake_unrated_rss)
+    assert (
+        asyncio.run(
+            import_goodreads_rss("https://www.goodreads.com/review/list_rss/12345?key=secret&shelf=read")
+        )
+        == 3
+    )
+
+    unrated_gr_csv = (
+        "Title,Author,Additional Authors,My Rating,Date Read,Exclusive Shelf,ISBN13\n"
+        "Piranesi,Susanna Clarke,Introduction Author,0,,read,=\"\"\n"
+        "Sub Star Study,Trial Writer,,,2025/08/14,read,=\"\"\n"
+    ).encode("utf-8")
+    assert import_goodreads_csv(unrated_gr_csv) == 2
+
+    unrated_sg_csv = (
+        "Title,Authors,ISBN/UID,Read Status,Last Date Read,Star Rating\n"
+        "\"Piranesi (World, #1)\",Susanna Clarke,,read,,0\n"
+        "Sub Star Study,Trial Writer,,read,,\n"
+    ).encode("utf-8")
+    assert import_csv(unrated_sg_csv) == {"imported": 2, "source": "storygraph_csv"}
+
+    with connect() as con:
+        reads_state = {
+            r["title"]: (
+                r["rating"],
+                r["read_at"],
+                r["isbn"],
+                r["additional_authors"],
+                r["source"],
+            )
+            for r in con.execute(
+                "SELECT title, rating, read_at, isbn, additional_authors, source FROM reads"
+            ).fetchall()
+        }
+        outcome = con.execute(
+            "SELECT e.value, o.label, o.label_kind "
+            "FROM recommendation_events e "
+            "JOIN recommendation_outcomes o ON o.event_id = e.id "
+            "WHERE e.event_key LIKE 'read:%' AND e.candidate_id=401"
+        ).fetchone()
+
+    assert reads_state == {
+        "Anchor Fantasy Seed": (5.0, "2024/01/10", None, "", "goodreads_csv"),
+        "Piranesi": (4.75, "2025/08/12", "9781635575637", "Introduction Author", "storygraph_csv"),
+        "Sub Star Study": (0.25, "2025/08/14", "9780306406157", "", "storygraph_csv"),
+    }
+    assert tuple(outcome) == (4.75, 1.0, "rating_positive")
+
+
+def test_verified_metadata_and_field_provenance_survive_unchanged_isbn_across_imports(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from afterword_engine.database import connect, transaction
+    from afterword_engine.identity import read_metadata_identity_hash
+    from afterword_engine.ingestion import import_csv
+
+    db_path = tmp_path / "unchanged_isbn_verified_metadata.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=False)
+
+    initial_csv = (
+        "Title,Author,Additional Authors,My Rating,Date Read,Date Added,Exclusive Shelf,ISBN13\n"
+        "Good Omens,Neil Gaiman,,4,2025/05/01,2025/04/01,read,=\"9780060853983\"\n"
+    ).encode("utf-8")
+    assert import_goodreads_csv(initial_csv) == 1
+
+    attempted_at = "2026-03-10T08:30:00+00:00"
+    checked_at = "2026-03-10T08:31:00+00:00"
+    with transaction() as con:
+        con.execute(
+            "UPDATE reads SET openlibrary_work_id='/works/OL262458W', "
+            "openlibrary_lookup_attempted_at=? WHERE title='Good Omens'",
+            (attempted_at,),
+        )
+        seeded_read = dict(
+            con.execute("SELECT * FROM reads WHERE title='Good Omens'").fetchone()
+        )
+        read_id = int(seeded_read["id"])
+        expected_hash = read_metadata_identity_hash(seeded_read)
+        con.execute(
+            "INSERT INTO read_metadata("
+            "read_id, verified_work_id, identity_provider, identity_provider_id, "
+            "identity_evidence, metadata_provenance, identity_hash, description, "
+            "description_kind, genres, metadata_checked_at"
+            ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                read_id,
+                "/works/OL262458W",
+                "openlibrary",
+                "9780060853983",
+                '{"matched_by":"isbn"}',
+                '{"description":"openlibrary","genres":"openlibrary"}',
+                expected_hash,
+                "Verified apocalypse comedy synopsis.",
+                "work_description",
+                '["Fantasy","Humor"]',
+                checked_at,
+            ),
+        )
+        con.executemany(
+            "INSERT INTO metadata_field_provenance("
+            "entity_type, entity_id, field, provider, provider_id, confidence, source_payload"
+            ") VALUES('read', ?, ?, 'openlibrary', '/works/OL262458W', 0.98, '{\"isbn\":\"9780060853983\"}')",
+            [(read_id, "description"), (read_id, "genres")],
+        )
+
+    def assert_verified_metadata_intact() -> None:
+        with connect() as con:
+            current_read = dict(
+                con.execute("SELECT * FROM reads WHERE id=?", (read_id,)).fetchone()
+            )
+            meta = con.execute(
+                "SELECT verified_work_id, identity_provider, identity_provider_id, "
+                "identity_hash, description, genres, metadata_checked_at "
+                "FROM read_metadata WHERE read_id=?",
+                (read_id,),
+            ).fetchone()
+            provenance_fields = [
+                r["field"]
+                for r in con.execute(
+                    "SELECT field FROM metadata_field_provenance "
+                    "WHERE entity_type='read' AND entity_id=? ORDER BY field",
+                    (read_id,),
+                ).fetchall()
+            ]
+        assert current_read["isbn"] == "9780060853983"
+        assert current_read["openlibrary_work_id"] == "/works/OL262458W"
+        assert current_read["openlibrary_lookup_attempted_at"] == attempted_at
+        assert read_metadata_identity_hash(current_read) == expected_hash
+        assert tuple(meta) == (
+            "/works/OL262458W",
+            "openlibrary",
+            "9780060853983",
+            expected_hash,
+            "Verified apocalypse comedy synopsis.",
+            '["Fantasy","Humor"]',
+            checked_at,
+        )
+        assert provenance_fields == ["description", "genres"]
+
+    # 1) Goodreads CSV refresh with identical ISBN-13, equivalent ISBN-10, and omitted ISBN.
+    for gr_isbn, gr_isbn13, rating_str in (
+        ('=""', '="9780060853983"', "5"),
+        ('="0060853980"', '=""', "0"),
+        ('=""', '=""', "0"),
+    ):
+        gr_refresh = (
+            "Title,Author,Additional Authors,My Rating,Date Read,Exclusive Shelf,ISBN,ISBN13\n"
+            f"Good Omens,Neil Gaiman,Terry Pratchett,{rating_str},2025/05/02,read,{gr_isbn},{gr_isbn13}\n"
+        ).encode("utf-8")
+        assert import_goodreads_csv(gr_refresh) == 1
+        assert_verified_metadata_intact()
+
+    # 2) StoryGraph CSV refresh with identical ISBN-13, ISBN-10, blank ISBN, and series-tagged variant.
+    for sg_title, sg_isbn in (
+        ("Good Omens", "9780060853983"),
+        ("Good Omens", "0060853980"),
+        ("Good Omens", ""),
+        ("Good Omens (Ineffable, #1)", "9780060853976"),
+    ):
+        sg_refresh = (
+            "Title,Authors,ISBN/UID,Read Status,Last Date Read,Star Rating\n"
+            f"\"{sg_title}\",\"Neil Gaiman, Terry Pratchett\",{sg_isbn},read,2025/05/03,4.75\n"
+        ).encode("utf-8")
+        assert import_csv(sg_refresh) == {"imported": 1, "source": "storygraph_csv"}
+        assert_verified_metadata_intact()
+
+    # 3) Goodreads RSS refresh with identical ISBN-13 and omitted ISBN, plus helper empty-string ISBN.
+    rss_url = "https://www.goodreads.com/review/list_rss/12345?key=secret&shelf=read"
+    for isbn_tag in ("<isbn13>9780060853983</isbn13>", "<isbn13></isbn13>", ""):
+        rss_payload = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            "<rss version=\"2.0\"><channel><item>"
+            "<title>Good Omens</title>"
+            "<author_name>Neil Gaiman</author_name>"
+            "<user_rating>0</user_rating>"
+            "<user_read_at>2025/05/04</user_read_at>"
+            f"{isbn_tag}"
+            "</item></channel></rss>"
+        ).encode("utf-8")
+
+        async def fake_rss(url: str, payload: bytes = rss_payload, **kwargs):
+            return payload, "application/rss+xml"
+
+        monkeypatch.setattr(ingestion, "fetch_bytes", fake_rss)
+        assert asyncio.run(import_goodreads_rss(rss_url)) == 1
+        assert_verified_metadata_intact()
+
+    with transaction() as con:
+        ingestion._upsert_imported_reads(
+            con,
+            [("Good Omens", "Neil Gaiman", "", None, "", "", "goodreads_rss")],
+        )
+    assert_verified_metadata_intact()
+
+    # 4) CSV refresh with a different edition ISBN preserves the existing valid ISBN
+    #    and verified metadata via `_reconcile_csv_read_rows`, whereas an RSS sync
+    #    delivering a changed non-null ISBN updates `isbn` and clears work ID, lookup
+    #    timestamp, `read_metadata`, and read `metadata_field_provenance`.
+    different_edition_csv = (
+        "Title,Author,Additional Authors,My Rating,Date Read,Exclusive Shelf,ISBN13\n"
+        "Good Omens,Neil Gaiman,Terry Pratchett,5,2025/05/05,read,=\"9780060853976\"\n"
+    ).encode("utf-8")
+    assert import_goodreads_csv(different_edition_csv) == 1
+    assert_verified_metadata_intact()
+
+    changed_isbn_rss = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title>Good Omens</title>
+        <author_name>Neil Gaiman</author_name>
+        <user_rating>5</user_rating>
+        <user_read_at>2025/05/05</user_read_at>
+        <isbn13>9780060853976</isbn13>
+      </item>
+    </channel></rss>"""
+
+    async def fake_changed_isbn_rss(url: str, **kwargs):
+        return changed_isbn_rss, "application/rss+xml"
+
+    monkeypatch.setattr(ingestion, "fetch_bytes", fake_changed_isbn_rss)
+    assert asyncio.run(import_goodreads_rss(rss_url)) == 1
+    with connect() as con:
+        updated_read = dict(
+            con.execute("SELECT * FROM reads WHERE id=?", (read_id,)).fetchone()
+        )
+        remaining_meta = con.execute(
+            "SELECT COUNT(*) FROM read_metadata WHERE read_id=?", (read_id,)
+        ).fetchone()[0]
+        remaining_prov = con.execute(
+            "SELECT COUNT(*) FROM metadata_field_provenance WHERE entity_type='read' AND entity_id=?",
+            (read_id,),
+        ).fetchone()[0]
+    assert updated_read["isbn"] == "9780060853976"
+    assert updated_read["openlibrary_work_id"] == ""
+    assert updated_read["openlibrary_lookup_attempted_at"] is None
+    assert remaining_meta == 0
+    assert remaining_prov == 0
+
+
+def test_interrupted_transactions_roll_back_reads_shelf_deletions_and_evidence(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import afterword_engine.learning as learning_module
+    from afterword_engine.database import connect, transaction
+    from afterword_engine.identity import read_metadata_identity_hash
+    from afterword_engine.ingestion import import_csv
+    from afterword_engine.main import (
+        GoodreadsRSSSettingsIn,
+        tracked_recommendations,
+        update_goodreads_rss_settings,
+    )
+
+    db_path = tmp_path / "interrupted_rollback.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=True)
+
+    rss_url = "https://www.goodreads.com/review/list_rss/12345?key=secret&shelf=read"
+    with transaction() as con:
+        con.execute(
+            "INSERT OR REPLACE INTO settings(key, value) VALUES('goodreads_rss_url', ?)",
+            (seal(rss_url),),
+        )
+        con.execute(
+            "INSERT INTO sources(id, name, url, kind, enabled) "
+            "VALUES(999, 'Curated', 'https://example.com/feed', 'rss', 1)"
+        )
+        for cid, title, author in (
+            (501, "CSV Removed Boosted", "Author CSV"),
+            (502, "RSS Removed Boosted", "Author RSS"),
+        ):
+            con.execute(
+                "INSERT INTO candidates(id, source_id, title, author, description, genres, status, normalized_key) "
+                "VALUES(?, 999, ?, ?, 'Speculative adventure', '[\"science fiction\"]', 'new', ?)",
+                (cid, title, author, normalize_key(title, author)),
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted', quality_score=0.95, "
+                "metadata_confidence=1.0 WHERE candidate_id=?",
+                (cid,),
+            )
+        con.execute(
+            "INSERT INTO reads(title, author, rating, read_at, isbn, openlibrary_work_id, "
+            "openlibrary_lookup_attempted_at, source) "
+            "VALUES('Existing Verified Read', 'Verified Author', 4.5, '2025/02/01', "
+            "'9780140449136', '/works/OL999W', '2026-03-01T00:00:00+00:00', 'storygraph_csv')"
+        )
+        verified_read = dict(
+            con.execute(
+                "SELECT * FROM reads WHERE title='Existing Verified Read'"
+            ).fetchone()
+        )
+        verified_read_id = int(verified_read["id"])
+        con.execute(
+            "INSERT INTO read_metadata(read_id, verified_work_id, identity_provider, "
+            "identity_provider_id, identity_hash, description) VALUES(?, '/works/OL999W', "
+            "'openlibrary', '9780140449136', ?, 'Verified baseline metadata.')",
+            (verified_read_id, read_metadata_identity_hash(verified_read)),
+        )
+        con.execute(
+            "INSERT INTO metadata_field_provenance(entity_type, entity_id, field, provider, "
+            "provider_id, confidence) VALUES('read', ?, 'description', 'openlibrary', '/works/OL999W', 0.95)",
+            (verified_read_id,),
+        )
+        con.executemany(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author, isbn) "
+            "VALUES(?, ?, ?, ?, ?)",
+            [
+                ("to-read", "goodreads_csv", "CSV Removed Boosted", "Author CSV", "9780441172719"),
+                ("currently-reading", "goodreads_csv", "CSV Promoted Book", "Author Promo", "9780553418026"),
+                ("to-read", "goodreads_rss", "RSS Removed Boosted", "Author RSS", "9780593135204"),
+                ("currently-reading", "goodreads_rss", "RSS Promoted Book", "Author RSS Promo", "9780306406157"),
+            ],
+        )
+
+    # Score & serve candidate 501 (CSV shelf evidence) and candidate 502 (RSS shelf evidence) in distinct batches/runs.
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='rejected' WHERE id!=501")
+    assert asyncio.run(score_all("local", "hashing-768")) == 1
+    with connect() as con:
+        _, csv_run_id = tracked_recommendations(
+            status="recommended", limit=10, offset=0, connection=con
+        )
+        csv_batch_id = con.execute(
+            "SELECT score_batch_id FROM candidates WHERE id=501"
+        ).fetchone()[0]
+
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='rejected' WHERE id=501")
+        con.execute("UPDATE candidates SET status='new', score=0.0 WHERE id=502")
+    assert asyncio.run(score_all("local", "hashing-768")) == 1
+    with connect() as con:
+        _, rss_run_id = tracked_recommendations(
+            status="recommended", limit=10, offset=0, connection=con
+        )
+        rss_batch_id = con.execute(
+            "SELECT score_batch_id FROM candidates WHERE id=502"
+        ).fetchone()[0]
+
+    def snapshot_db_state() -> dict:
+        with connect() as con:
+            return {
+                "reads": [
+                    tuple(r)
+                    for r in con.execute(
+                        "SELECT id, title, author, rating, read_at, isbn, openlibrary_work_id, "
+                        "openlibrary_lookup_attempted_at, source FROM reads ORDER BY id"
+                    ).fetchall()
+                ],
+                "read_metadata": [
+                    tuple(r)
+                    for r in con.execute(
+                        "SELECT read_id, verified_work_id, description FROM read_metadata ORDER BY read_id"
+                    ).fetchall()
+                ],
+                "provenance": [
+                    tuple(r)
+                    for r in con.execute(
+                        "SELECT entity_type, entity_id, field FROM metadata_field_provenance ORDER BY id"
+                    ).fetchall()
+                ],
+                "shelves": [
+                    tuple(r)
+                    for r in con.execute(
+                        "SELECT id, shelf, source, title, author, isbn FROM goodreads_shelf_items ORDER BY id"
+                    ).fetchall()
+                ],
+                "batches": [
+                    r[0]
+                    for r in con.execute(
+                        "SELECT id FROM scoring_batches ORDER BY id"
+                    ).fetchall()
+                ],
+                "runs": [
+                    r[0]
+                    for r in con.execute(
+                        "SELECT id FROM recommendation_runs ORDER BY id"
+                    ).fetchall()
+                ],
+                "run_evidence": [
+                    r[0]
+                    for r in con.execute(
+                        "SELECT run_id FROM recommendation_run_evidence ORDER BY run_id"
+                    ).fetchall()
+                ],
+                "candidate_batches": [
+                    tuple(r)
+                    for r in con.execute(
+                        "SELECT id, score_batch_id FROM candidates WHERE id IN (501, 502) ORDER BY id"
+                    ).fetchall()
+                ],
+                "rss_setting": con.execute(
+                    "SELECT value FROM settings WHERE key='goodreads_rss_url'"
+                ).fetchone()[0],
+            }
+
+    baseline_state = snapshot_db_state()
+    assert any(r[8] == "demo" for r in baseline_state["reads"])
+    assert csv_batch_id in baseline_state["batches"]
+    assert rss_batch_id in baseline_state["batches"]
+    assert csv_run_id in baseline_state["runs"]
+    assert rss_run_id in baseline_state["runs"]
+
+    # 1) Interrupted `import_csv` after demo purge, shelf clear, promoted shelf delete,
+    #    read insert/conflict update, and `purge_deleted_shelf_evidence` have executed on `con`.
+    original_attribute_outcomes = learning_module.attribute_read_outcomes
+    saw_mid_tx_csv_mutations = False
+
+    def interrupt_csv_after_evidence_purge(con) -> None:
+        nonlocal saw_mid_tx_csv_mutations
+        assert (
+            con.execute("SELECT COUNT(*) FROM reads WHERE source='demo'").fetchone()[0]
+            == 0
+        )
+        assert (
+            con.execute(
+                "SELECT COUNT(*) FROM goodreads_shelf_items WHERE source='goodreads_csv'"
+            ).fetchone()[0]
+            == 1
+        )
+        assert (
+            con.execute(
+                "SELECT 1 FROM scoring_batches WHERE id=?", (csv_batch_id,)
+            ).fetchone()
+            is None
+        )
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_runs WHERE id=?", (csv_run_id,)
+            ).fetchone()
+            is None
+        )
+        assert (
+            con.execute(
+                "SELECT COUNT(*) FROM read_metadata WHERE read_id=?", (verified_read_id,)
+            ).fetchone()[0]
+            == 1
+        )
+        assert (
+            con.execute(
+                "SELECT rating FROM reads WHERE id=?", (verified_read_id,)
+            ).fetchone()[0]
+            == 2.0
+        )
+        saw_mid_tx_csv_mutations = True
+        raise RuntimeError("interrupted csv transaction")
+
+    monkeypatch.setattr(
+        learning_module, "attribute_read_outcomes", interrupt_csv_after_evidence_purge
+    )
+    interrupted_csv = (
+        "Title,Author,My Rating,Date Read,Date Added,Exclusive Shelf,ISBN13\n"
+        "CSV Promoted Book,Author Promo,5,2026/03/20,2026/02/01,read,=\"9780553418026\"\n"
+        "Existing Verified Read,Verified Author,2,2026/03/21,2025/02/01,read,=\"9780060853976\"\n"
+        "Brand New Replacement Shelf,Author New,0,,2026/03/22,to-read,\n"
+    ).encode("utf-8")
+    with pytest.raises(RuntimeError, match="interrupted csv transaction"):
+        import_csv(interrupted_csv)
+    assert saw_mid_tx_csv_mutations is True
+    assert snapshot_db_state() == baseline_state
+
+    # 2) Interrupted `import_goodreads_rss` after demo purge, promoted shelf delete, and read upserts.
+    saw_mid_tx_rss_read_mutations = False
+
+    def interrupt_rss_reads(con) -> None:
+        nonlocal saw_mid_tx_rss_read_mutations
+        assert (
+            con.execute(
+                "SELECT COUNT(*) FROM goodreads_shelf_items WHERE title='RSS Promoted Book'"
+            ).fetchone()[0]
+            == 0
+        )
+        assert (
+            con.execute(
+                "SELECT COUNT(*) FROM reads WHERE title='RSS Promoted Book'"
+            ).fetchone()[0]
+            == 1
+        )
+        saw_mid_tx_rss_read_mutations = True
+        raise RuntimeError("interrupted rss read transaction")
+
+    monkeypatch.setattr(learning_module, "attribute_read_outcomes", interrupt_rss_reads)
+    interrupted_rss_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title>RSS Promoted Book</title>
+        <author_name>Author RSS Promo</author_name>
+        <user_rating>5</user_rating>
+        <user_read_at>2026/03/25</user_read_at>
+      </item>
+      <item>
+        <title>Existing Verified Read</title>
+        <author_name>Verified Author</author_name>
+        <user_rating>1</user_rating>
+        <isbn13>9780060853976</isbn13>
+      </item>
+    </channel></rss>"""
+
+    async def fake_interrupted_rss(url: str, **kwargs):
+        return interrupted_rss_xml, "application/rss+xml"
+
+    monkeypatch.setattr(ingestion, "fetch_bytes", fake_interrupted_rss)
+    with pytest.raises(RuntimeError, match="interrupted rss read transaction"):
+        asyncio.run(import_goodreads_rss(rss_url))
+    assert saw_mid_tx_rss_read_mutations is True
+    assert snapshot_db_state() == baseline_state
+
+    # 3) Interrupted `import_goodreads_shelves` and `update_goodreads_rss_settings`
+    #    after shelf deletion and `purge_deleted_shelf_evidence` have executed on `con`.
+    original_purge_evidence = ingestion.purge_deleted_shelf_evidence
+    saw_mid_tx_shelf_purge_count = 0
+
+    def interrupt_after_shelf_evidence_purge(con, previous_rows: list[dict]) -> None:
+        nonlocal saw_mid_tx_shelf_purge_count
+        original_purge_evidence(con, previous_rows)
+        assert (
+            con.execute(
+                "SELECT COUNT(*) FROM goodreads_shelf_items WHERE source='goodreads_rss'"
+            ).fetchone()[0]
+            == 0
+        )
+        assert (
+            con.execute(
+                "SELECT 1 FROM scoring_batches WHERE id=?", (rss_batch_id,)
+            ).fetchone()
+            is None
+        )
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_runs WHERE id=?", (rss_run_id,)
+            ).fetchone()
+            is None
+        )
+        saw_mid_tx_shelf_purge_count += 1
+        raise RuntimeError("interrupted shelf evidence purge")
+
+    empty_shelf_xml = b"""<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel></channel></rss>"""
+
+    async def fake_empty_shelf_rss(url: str, **kwargs):
+        return empty_shelf_xml, "application/rss+xml"
+
+    monkeypatch.setattr(ingestion, "fetch_bytes", fake_empty_shelf_rss)
+    monkeypatch.setattr(
+        ingestion, "purge_deleted_shelf_evidence", interrupt_after_shelf_evidence_purge
+    )
+
+    with pytest.raises(RuntimeError, match="interrupted shelf evidence purge"):
+        asyncio.run(import_goodreads_shelves(rss_url))
+    assert saw_mid_tx_shelf_purge_count == 1
+    assert snapshot_db_state() == baseline_state
+
+    with pytest.raises(RuntimeError, match="interrupted shelf evidence purge"):
+        update_goodreads_rss_settings(GoodreadsRSSSettingsIn(url=""))
+    assert saw_mid_tx_shelf_purge_count == 2
+    assert snapshot_db_state() == baseline_state
+
+    # 4) Caller-scoped `connection` transactions (used when combining import persistence
+    #    with follow-up job scheduling) roll back reads, shelf deletions, and evidence
+    #    cleanly if the outer transaction raises after helper completion.
+    monkeypatch.setattr(
+        learning_module, "attribute_read_outcomes", original_attribute_outcomes
+    )
+    monkeypatch.setattr(
+        ingestion, "purge_deleted_shelf_evidence", original_purge_evidence
+    )
+    with pytest.raises(RuntimeError, match="outer caller transaction aborted"):
+        with transaction() as con:
+            assert import_csv(interrupted_csv, connection=con) == {
+                "imported": 2,
+                "source": "goodreads_csv",
+            }
+            assert ingestion._apply_goodreads_shelves(
+                {"to-read": [], "currently-reading": []},
+                connection=con,
+            ) == {"to-read": 0, "currently-reading": 0}
+            assert ingestion._apply_goodreads_read_rss(
+                interrupted_rss_xml,
+                connection=con,
+            ) == 2
+            raise RuntimeError("outer caller transaction aborted")
+    assert snapshot_db_state() == baseline_state
+
+
+@pytest.mark.parametrize(
+    ("expected_source", "payload"),
+    [
+        (
+            "bookwyrm_csv",
+            (
+                "remote_id,title,author_text,isbn_13,shelf_name,rating,finish_dates\n"
+                "https://bw.example/1,Completed Book,Writer One,9780593135204,Read,4.5,2025-05-01\n"
+                "https://bw.example/2,Want Book,Writer Two,9780441172719,To Read,,\n"
+                "https://bw.example/3,Active Book,Writer Three,,Currently Reading,,\n"
+                "https://bw.example/4,Stopped Book,Writer Four,,Stopped Reading,2.0,\n"
+                "https://bw.example/5,Custom Shelf Book,Writer Five,,Owned Hardcovers,,\n"
+            ).encode("utf-8"),
+        ),
+        (
+            "calibre_csv",
+            (
+                "Title,Authors,ISBN,Rating,Tags,#read,UUID\n"
+                "Completed Book,Writer One,9780593135204,9,Science Fiction,True,u1\n"
+                "Want Book,Writer Two,9780441172719,0,want-to-read,False,u2\n"
+                "Active Book,Writer Three,,0,currently-reading,False,u3\n"
+                "Stopped Book,Writer Four,,4,abandoned,False,u4\n"
+                "Custom Shelf Book,Writer Five,,0,Reference,False,u5\n"
+            ).encode("utf-8"),
+        ),
+        (
+            "openlibrary_csv",
+            (
+                "Work ID,Title,Authors,ISBN,Bookshelf,My Ratings,RatingsDate\n"
+                "OL1W,Completed Book,Writer One,9780593135204,Already Read,5,2025-05-01\n"
+                "OL2W,Want Book,Writer Two,9780441172719,Want to Read,,\n"
+                "OL3W,Active Book,Writer Three,,Currently Reading,,\n"
+                "OL4W,Stopped Book,Writer Four,,Abandoned,1,\n"
+                "OL5W,Custom Shelf Book,Writer Five,,Summer List,,\n"
+            ).encode("utf-8"),
+        ),
+        (
+            "openreads_csv",
+            (
+                "title,author,isbn,olid,status,rating,finish_date\n"
+                "Completed Book,Writer One,9780593135204,OL1W,finished,4.5,2025-05-01\n"
+                "Want Book,Writer Two,9780441172719,OL2W,for_later,,\n"
+                "Active Book,Writer Three,,OL3W,in_progress,,\n"
+                "Stopped Book,Writer Four,,OL4W,unfinished,2.0,\n"
+                "Custom Shelf Book,Writer Five,,OL5W,custom_shelf,,\n"
+            ).encode("utf-8"),
+        ),
+        (
+            "librarything_tsv",
+            (
+                "Book ID\tTitle\tPrimary Author\tISBNs\tRating\tCollections\tDate Read\n"
+                "1\tCompleted Book\tOne, Writer\t[9780593135204]\t4.5\tYour library\t2025-05-01\n"
+                "2\tWant Book\tTwo, Writer\t[9780441172719]\t\tYour library, To read\t\n"
+                "3\tActive Book\tThree, Writer\t\t\tCurrently reading\t\n"
+                "4\tStopped Book\tFour, Writer\t\t2\tYour library, Abandoned\t\n"
+                "5\tCustom Shelf Book\tFive, Writer\t\t\tReference\t\n"
+            ).encode("utf-8"),
+        ),
+    ],
+)
+def test_multi_tracker_imports_map_shelves_and_skip_abandoned_or_custom_shelves(
+    tmp_path: Path, monkeypatch, expected_source: str, payload: bytes
+) -> None:
+    from afterword_engine.database import connect
+    from afterword_engine.ingestion import import_csv
+
+    db_path = tmp_path / f"{expected_source}_shelves.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=False)
+
+    result = import_csv(payload)
+    assert result == {"imported": 1, "source": expected_source}
+
+    with connect() as con:
+        read_rows = [
+            tuple(row)
+            for row in con.execute(
+                "SELECT title, author, isbn, source FROM reads ORDER BY title"
+            ).fetchall()
+        ]
+        shelf_rows = [
+            tuple(row)
+            for row in con.execute(
+                "SELECT shelf, source, title, author, isbn FROM goodreads_shelf_items ORDER BY shelf"
+            ).fetchall()
+        ]
+
+    assert read_rows == [
+        ("Completed Book", "Writer One", "9780593135204", expected_source),
+    ]
+    assert shelf_rows == [
+        ("currently-reading", expected_source, "Active Book", "Writer Three", None),
+        ("to-read", expected_source, "Want Book", "Writer Two", "9780441172719"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("source", "payload"),
+    [
+        (
+            "bookwyrm_csv",
+            b"remote_id,title,author_text,shelf_name,rating,finish_dates\n"
+            b"https://bw.example/1,Shared Book,Shared Author,Read,4.5,2025-05-01\n",
+        ),
+        (
+            "calibre_csv",
+            b"Title,Authors,Rating,Tags,#read,UUID\n"
+            b"Shared Book,Shared Author,8,Science Fiction,True,u1\n",
+        ),
+        (
+            "openlibrary_csv",
+            b"Work ID,Title,Authors,Bookshelf,My Ratings,RatingsDate\n"
+            b"OL1W,Shared Book,Shared Author,Already Read,5,2025-05-01\n",
+        ),
+        (
+            "openreads_csv",
+            b"title,author,olid,status,rating,finish_date\n"
+            b"Shared Book,Shared Author,OL1W,finished,4.5,2025-05-01\n",
+        ),
+        (
+            "librarything_tsv",
+            b"Book ID\tTitle\tPrimary Author\tRating\tCollections\tDate Read\n"
+            b"1\tShared Book\tShared Author\t4.5\tYour library\t2025-05-01\n",
+        ),
+    ],
+)
+def test_multi_tracker_read_promotion_preserves_other_trackers_shelves(
+    tmp_path: Path, monkeypatch, source: str, payload: bytes
+) -> None:
+    from afterword_engine.ingestion import import_csv
+
+    db_path = tmp_path / f"{source}_read_promotion.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=False)
+
+    con = sqlite3.connect(db_path)
+    try:
+        con.executemany(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author) "
+            "VALUES(?, ?, 'Shared Book', 'Shared Author')",
+            [
+                ("to-read", "goodreads_csv"),
+                ("currently-reading", "goodreads_rss"),
+                ("to-read", "legacy"),
+                ("currently-reading", "storygraph_csv"),
+                ("to-read", source),
+            ],
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    assert import_csv(payload) == {"imported": 1, "source": source}
+
+    con = sqlite3.connect(db_path)
+    try:
+        shelf_rows = con.execute(
+            "SELECT shelf, source, title, author FROM goodreads_shelf_items"
+        ).fetchall()
+    finally:
+        con.close()
+
+    assert set(shelf_rows) == {
+        ("to-read", "goodreads_csv", "Shared Book", "Shared Author"),
+        ("currently-reading", "goodreads_rss", "Shared Book", "Shared Author"),
+        ("currently-reading", "storygraph_csv", "Shared Book", "Shared Author"),
+        ("to-read", "legacy", "Shared Book", "Shared Author"),
+    }
+
+
+def test_migration_37_widens_multi_tracker_shelf_sources_preserves_schema_and_hidden_candidates(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from afterword_engine.database import (
+        GOODREADS_SHELF_NAMES,
+        GOODREADS_SHELF_SOURCES,
+        connect,
+    )
+
+    db_path = tmp_path / "migration_37_shelves.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+
+    con = sqlite3.connect(db_path)
+    try:
+        con.execute(
+            "CREATE TABLE schema_migrations ("
+            "version INTEGER PRIMARY KEY, "
+            "applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+        )
+        for version, script in MIGRATIONS:
+            if version > 36:
+                continue
+            _execute_migration_script(con, script)
+            con.execute("INSERT INTO schema_migrations(version) VALUES(?)", (version,))
+
+        con.execute(
+            "ALTER TABLE goodreads_shelf_items "
+            "ADD COLUMN custom_note TEXT NOT NULL DEFAULT 'keep-me'"
+        )
+        con.execute(
+            "CREATE INDEX idx_custom_shelf_note ON goodreads_shelf_items(custom_note)"
+        )
+        con.execute(
+            "INSERT INTO goodreads_shelf_items"
+            "(shelf, source, title, author, additional_authors, isbn, custom_note) VALUES "
+            "('to-read', 'goodreads_csv', 'GR Queue', 'Author One', 'Coauthor A', '9780441172719', 'gr-note'),"
+            "('currently-reading', 'goodreads_rss', 'RSS Active', 'Author Two', '', NULL, 'rss-note'),"
+            "('to-read', 'legacy', 'Legacy Queue', 'Author Three', '', NULL, 'legacy-note')"
+        )
+        con.execute(
+            "INSERT INTO candidates(id, title, author, status, score, normalized_key) "
+            "VALUES(501, 'RSS Active', 'Author Two', 'hidden', 0.0, ?)",
+            (normalize_key("RSS Active", "Author Two"),),
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            con.execute(
+                "INSERT INTO goodreads_shelf_items(shelf, source, title, author) "
+                "VALUES('to-read', 'bookwyrm_csv', 'Blocked', 'Author')"
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            con.execute(
+                "INSERT INTO goodreads_shelf_items(shelf, source, title, author) "
+                "VALUES('did-not-finish', 'goodreads_csv', 'Blocked DNF', 'Author')"
+            )
+        con.commit()
+    finally:
+        con.close()
+
+    initialize(seed_demo=False)
+    initialize(seed_demo=False)
+
+    with connect() as con:
+        max_version = con.execute(
+            "SELECT MAX(version) FROM schema_migrations"
+        ).fetchone()[0]
+        assert max_version >= 37
+        preserved_rows = [
+            tuple(row)
+            for row in con.execute(
+                "SELECT shelf, source, title, author, additional_authors, isbn, custom_note "
+                "FROM goodreads_shelf_items ORDER BY title"
+            ).fetchall()
+        ]
+        assert preserved_rows == [
+            ("to-read", "goodreads_csv", "GR Queue", "Author One", "Coauthor A", "9780441172719", "gr-note"),
+            ("to-read", "legacy", "Legacy Queue", "Author Three", "", None, "legacy-note"),
+            ("currently-reading", "goodreads_rss", "RSS Active", "Author Two", "", None, "rss-note"),
+        ]
+        hidden_status = con.execute(
+            "SELECT status FROM candidates WHERE id=501"
+        ).fetchone()[0]
+        assert hidden_status == "hidden"
+
+        idx_names = {
+            row[0]
+            for row in con.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='goodreads_shelf_items'"
+            ).fetchall()
+        }
+        assert "idx_custom_shelf_note" in idx_names
+
+        for idx, src in enumerate(GOODREADS_SHELF_SOURCES):
+            for shelf_name in GOODREADS_SHELF_NAMES:
+                con.execute(
+                    "INSERT INTO goodreads_shelf_items(shelf, source, title, author) "
+                    "VALUES(?, ?, ?, ?)",
+                    (shelf_name, src, f"Title {idx} {shelf_name}", f"Author {idx}"),
+                )
+
+        with pytest.raises(sqlite3.IntegrityError):
+            con.execute(
+                "INSERT INTO goodreads_shelf_items(shelf, source, title, author) "
+                "VALUES('to-read', 'unsupported_tracker', 'Bad Source', 'Author')"
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            con.execute(
+                "INSERT INTO goodreads_shelf_items(shelf, source, title, author) "
+                "VALUES('read', 'bookwyrm_csv', 'Bad Shelf', 'Author')"
+            )
+
+
+def test_importing_each_new_tracker_format_preserves_goodreads_and_storygraph_shelves_and_scopes_replacement(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import json
+
+    from afterword_engine.database import connect, transaction
+    from afterword_engine.ingestion import import_csv, import_goodreads_csv
+    from afterword_engine.main import tracked_recommendations
+    from afterword_engine.scoring import score_all
+
+    db_path = tmp_path / "cross_tracker_shelf_isolation.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=False)
+
+    # Seed Goodreads CSV, legacy, Goodreads RSS, and StoryGraph shelves.
+    goodreads_initial = (
+        "Title,Author,My Rating,Date Read,Date Added,Exclusive Shelf,ISBN13\n"
+        "Foundation,Isaac Asimov,5,2025/01/10,2025/01/01,read,=\"9780553293357\"\n"
+        "GR CSV Queue,Author GR1,0,,2026/01/02,to-read,=\"\"\n"
+        "GR CSV Active,Author GR2,0,,2026/01/03,currently-reading,=\"\"\n"
+    ).encode("utf-8")
+    assert import_goodreads_csv(goodreads_initial) == 1
+
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO sources(id, name, url, kind, enabled) "
+            "VALUES(999, 'Curated', 'https://example.com/feed', 'rss', 1)"
+        )
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author) VALUES "
+            "('to-read', 'legacy', 'Legacy Queue', 'Author Legacy'),"
+            "('currently-reading', 'goodreads_rss', 'GR RSS Active', 'Author RSS')"
+        )
+        for cid, title, author in (
+            (101, "GR CSV Queue", "Author GR1"),
+            (102, "SG Queue", "Author SG1"),
+        ):
+            con.execute(
+                "INSERT INTO candidates(id, source_id, title, author, description, genres, status, score, normalized_key) "
+                "VALUES(?, 999, ?, ?, 'Galactic empire science fiction', '[\"science fiction\"]', 'new', 0.0, ?)",
+                (cid, title, author, normalize_key(title, author)),
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted', quality_score=0.95, "
+                "metadata_confidence=1.0 WHERE candidate_id=?",
+                (cid,),
+            )
+
+    storygraph_initial = (
+        "Title,Authors,ISBN/UID,Read Status,Date Added,Last Date Read,Star Rating\n"
+        "SG Read Book,Author SG0,,read,2025/02/01,2025/02/10,4.5\n"
+        "SG Queue,Author SG1,,to-read,2026/01/04,,\n"
+        "SG Active,Author SG2,,currently-reading,2026/01/05,,\n"
+    ).encode("utf-8")
+    assert import_csv(storygraph_initial) == {"imported": 1, "source": "storygraph_csv"}
+
+    tracker_cases = [
+        (
+            "bookwyrm_csv",
+            "On your BookWyrm to-read shelf",
+            (
+                "remote_id,title,author_text,isbn_13,shelf_name,rating,finish_dates\n"
+                "https://bw.example/1,BW Completed,Writer BW0,,Read,4.5,2025-05-01\n"
+                "https://bw.example/2,BW Initial Want,Writer BW1,,To Read,,\n"
+                "https://bw.example/3,BW Active,Writer BW2,,Currently Reading,,\n"
+            ).encode("utf-8"),
+            (
+                "remote_id,title,author_text,isbn_13,shelf_name,rating,finish_dates\n"
+                "https://bw.example/4,BW Updated Want,Writer BW3,,To Read,,\n"
+            ).encode("utf-8"),
+            "BW Initial Want",
+            "Writer BW1",
+            "BW Active",
+            "Writer BW2",
+            "BW Updated Want",
+            "Writer BW3",
+        ),
+        (
+            "calibre_csv",
+            "On your Calibre to-read shelf",
+            (
+                "Title,Authors,ISBN,Rating,Tags,#read,UUID\n"
+                "Calibre Completed,Writer CL0,,8,Sci-Fi,True,u1\n"
+                "Calibre Initial Want,Writer CL1,,0,want-to-read,False,u2\n"
+                "Calibre Active,Writer CL2,,0,currently-reading,False,u3\n"
+            ).encode("utf-8"),
+            (
+                "Title,Authors,ISBN,Rating,Tags,#read,UUID\n"
+                "Calibre Updated Want,Writer CL3,,0,to-read,False,u4\n"
+            ).encode("utf-8"),
+            "Calibre Initial Want",
+            "Writer CL1",
+            "Calibre Active",
+            "Writer CL2",
+            "Calibre Updated Want",
+            "Writer CL3",
+        ),
+        (
+            "openlibrary_csv",
+            "On your Open Library to-read shelf",
+            (
+                "Work ID,Title,Authors,ISBN,Bookshelf,My Ratings,RatingsDate\n"
+                "OL10W,OL Completed,Writer OL0,,Already Read,5,2025-05-01\n"
+                "OL11W,OL Initial Want,Writer OL1,,Want to Read,,\n"
+                "OL12W,OL Active,Writer OL2,,Currently Reading,,\n"
+            ).encode("utf-8"),
+            (
+                "Work ID,Title,Authors,ISBN,Bookshelf,My Ratings,RatingsDate\n"
+                "OL13W,OL Updated Want,Writer OL3,,Want to Read,,\n"
+            ).encode("utf-8"),
+            "OL Initial Want",
+            "Writer OL1",
+            "OL Active",
+            "Writer OL2",
+            "OL Updated Want",
+            "Writer OL3",
+        ),
+        (
+            "openreads_csv",
+            "On your OpenReads to-read shelf",
+            (
+                "title,author,isbn,olid,status,rating,finish_date\n"
+                "OR Completed,Writer OR0,,OL20W,finished,4.5,2025-05-01\n"
+                "OR Initial Want,Writer OR1,,OL21W,for_later,,\n"
+                "OR Active,Writer OR2,,OL22W,in_progress,,\n"
+            ).encode("utf-8"),
+            (
+                "title,author,isbn,olid,status,rating,finish_date\n"
+                "OR Updated Want,Writer OR3,,OL23W,for_later,,\n"
+            ).encode("utf-8"),
+            "OR Initial Want",
+            "Writer OR1",
+            "OR Active",
+            "Writer OR2",
+            "OR Updated Want",
+            "Writer OR3",
+        ),
+        (
+            "librarything_tsv",
+            "On your LibraryThing to-read shelf",
+            (
+                "Book ID\tTitle\tPrimary Author\tISBNs\tRating\tCollections\tDate Read\n"
+                "1\tLT Completed\tLT0, Writer\t\t4.5\tYour library\t2025-05-01\n"
+                "2\tLT Initial Want\tLT1, Writer\t\t\tYour library, To read\t\n"
+                "3\tLT Active\tLT2, Writer\t\t\tCurrently reading\t\n"
+            ).encode("utf-8"),
+            (
+                "Book ID\tTitle\tPrimary Author\tISBNs\tRating\tCollections\tDate Read\n"
+                "4\tLT Updated Want\tLT3, Writer\t\t\tTo read\t\n"
+            ).encode("utf-8"),
+            "LT Initial Want",
+            "Writer LT1",
+            "LT Active",
+            "Writer LT2",
+            "LT Updated Want",
+            "Writer LT3",
+        ),
+    ]
+
+    expected_shelves_by_source: dict[str, set[tuple[str, str, str]]] = {
+        "goodreads_csv": {
+            ("to-read", "GR CSV Queue", "Author GR1"),
+            ("currently-reading", "GR CSV Active", "Author GR2"),
+        },
+        "legacy": {
+            ("to-read", "Legacy Queue", "Author Legacy"),
+        },
+        "goodreads_rss": {
+            ("currently-reading", "GR RSS Active", "Author RSS"),
+        },
+        "storygraph_csv": {
+            ("to-read", "SG Queue", "Author SG1"),
+            ("currently-reading", "SG Active", "Author SG2"),
+        },
+    }
+
+    def _snapshot_by_source(con: sqlite3.Connection) -> dict[str, set[tuple[str, str, str]]]:
+        grouped: dict[str, set[tuple[str, str, str]]] = {}
+        for shelf, src, title, author in con.execute(
+            "SELECT shelf, source, title, author FROM goodreads_shelf_items"
+        ).fetchall():
+            grouped.setdefault(src, set()).add((shelf, title, author))
+        return grouped
+
+    for idx, (
+        expected_source,
+        expected_reason,
+        initial_payload,
+        reimport_payload,
+        want_title,
+        want_author,
+        active_title,
+        active_author,
+        updated_want_title,
+        updated_want_author,
+    ) in enumerate(tracker_cases, start=1):
+        want_cid = 200 + idx * 10 + 1
+        active_cid = 200 + idx * 10 + 2
+        with transaction() as con:
+            for cid, title, author, status, score in (
+                (want_cid, want_title, want_author, "new", 0.0),
+                (active_cid, active_title, active_author, "recommended", 80.0),
+            ):
+                con.execute(
+                    "INSERT INTO candidates(id, source_id, title, author, description, genres, status, score, normalized_key) "
+                    "VALUES(?, 999, ?, ?, 'Galactic empire science fiction', '[\"science fiction\"]', ?, ?, ?)",
+                    (cid, title, author, status, score, normalize_key(title, author)),
+                )
+                con.execute(
+                    "UPDATE candidate_quality SET quality_status='accepted', quality_score=0.95, "
+                    "metadata_confidence=1.0 WHERE candidate_id=?",
+                    (cid,),
+                )
+
+        assert import_csv(initial_payload) == {"imported": 1, "source": expected_source}
+        expected_shelves_by_source[expected_source] = {
+            ("to-read", want_title, want_author),
+            ("currently-reading", active_title, active_author),
+        }
+
+        with connect() as con:
+            assert _snapshot_by_source(con) == expected_shelves_by_source
+
+        assert asyncio.run(score_all("local", "hashing-768")) >= 3
+        with connect() as con:
+            assert (
+                con.execute(
+                    "SELECT status FROM candidates WHERE id=?", (active_cid,)
+                ).fetchone()[0]
+                == "hidden"
+            )
+            _, run_id = tracked_recommendations(
+                status="recommended", limit=25, offset=0, connection=con
+            )
+            want_expl = json.loads(
+                con.execute(
+                    "SELECT explanation FROM candidates WHERE id=?", (want_cid,)
+                ).fetchone()[0]
+            )
+            gr_expl = json.loads(
+                con.execute(
+                    "SELECT explanation FROM candidates WHERE id=101"
+                ).fetchone()[0]
+            )
+            sg_expl = json.loads(
+                con.execute(
+                    "SELECT explanation FROM candidates WHERE id=102"
+                ).fetchone()[0]
+            )
+            want_batch = con.execute(
+                "SELECT score_batch_id FROM candidates WHERE id=?", (want_cid,)
+            ).fetchone()[0]
+
+        assert want_expl[0] == expected_reason
+        assert "Goodreads" not in want_expl[0]
+        assert gr_expl[0] == "On your Goodreads to-read shelf"
+        assert sg_expl[0] == "On your StoryGraph to-read shelf"
+
+        # Shelf-only repeat import replaces ONLY this tracker's shelves, unhides dropped
+        # currently-reading candidates, and purges removed shelf evidence.
+        assert import_csv(reimport_payload) == {"imported": 0, "source": expected_source}
+        expected_shelves_by_source[expected_source] = {
+            ("to-read", updated_want_title, updated_want_author),
+        }
+
+        with connect() as con:
+            assert _snapshot_by_source(con) == expected_shelves_by_source
+            assert (
+                con.execute(
+                    "SELECT status FROM candidates WHERE id=?", (active_cid,)
+                ).fetchone()[0]
+                == "new"
+            )
+            assert (
+                con.execute(
+                    "SELECT 1 FROM scoring_batches WHERE id=?", (want_batch,)
+                ).fetchone()
+                is None
+            )
+            assert (
+                con.execute(
+                    "SELECT 1 FROM recommendation_runs WHERE id=?", (run_id,)
+                ).fetchone()
+                is None
+            )
+
+    # Re-importing StoryGraph CSV replaces ONLY storygraph_csv shelves.
+    storygraph_followup = (
+        "Title,Authors,ISBN/UID,Read Status,Date Added,Last Date Read,Star Rating\n"
+        "SG Replacement Queue,Author SG9,,to-read,2026/02/01,,\n"
+    ).encode("utf-8")
+    assert import_csv(storygraph_followup) == {"imported": 0, "source": "storygraph_csv"}
+    expected_shelves_by_source["storygraph_csv"] = {
+        ("to-read", "SG Replacement Queue", "Author SG9"),
+    }
+    with connect() as con:
+        assert _snapshot_by_source(con) == expected_shelves_by_source
+
+    # Re-importing Goodreads CSV replaces goodreads_csv + legacy while preserving
+    # goodreads_rss, storygraph_csv, and all five new tracker shelves.
+    goodreads_followup = (
+        "Title,Author,My Rating,Date Read,Date Added,Exclusive Shelf,ISBN13\n"
+        "GR Replacement Queue,Author GR9,0,,2026/02/02,to-read,=\"\"\n"
+    ).encode("utf-8")
+    assert import_goodreads_csv(goodreads_followup) == 0
+    expected_shelves_by_source.pop("legacy")
+    expected_shelves_by_source["goodreads_csv"] = {
+        ("to-read", "GR Replacement Queue", "Author GR9"),
+    }
+    with connect() as con:
+        assert _snapshot_by_source(con) == expected_shelves_by_source
+
+
+def test_fresh_init_and_existing_profile_upgrades_run_migrations_once_and_preserve_effects(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import secrets
+
+    import afterword_engine.database as db_module
+    from afterword_engine import profiles
+    from afterword_engine.database import (
+        MIGRATIONS,
+        connect,
+    )
+    from afterword_engine.ingestion import import_csv
+    from afterword_engine.main import _ensure_profile_database
+    from afterword_engine.tenancy import profile_database_path, profile_scope
+
+    expected_versions = list(range(1, len(MIGRATIONS) + 1))
+    latest_version = MIGRATIONS[-1][0]
+    assert "goodreads_shelf_items" in dict(MIGRATIONS)[37]
+    assert latest_version >= 37
+
+    # 1. Fresh initialization (and repeated initialize) runs 1..latest_version once each.
+    fresh_db = tmp_path / "fresh_latest.db"
+    monkeypatch.setattr(settings, "db", str(fresh_db))
+    executed_fresh: list[str] = []
+    orig_exec = db_module._execute_migration_script
+
+    def tracking_exec(con: sqlite3.Connection, script: str) -> None:
+        executed_fresh.append(script)
+        orig_exec(con, script)
+
+    monkeypatch.setattr(db_module, "_execute_migration_script", tracking_exec)
+    initialize(seed_demo=False)
+    assert len(executed_fresh) == len(MIGRATIONS)
+    initialize(seed_demo=False)
+    assert len(executed_fresh) == len(MIGRATIONS)
+    monkeypatch.setattr(db_module, "_execute_migration_script", orig_exec)
+
+    with connect() as con:
+        versions = [
+            r[0]
+            for r in con.execute(
+                "SELECT version FROM schema_migrations ORDER BY version"
+            ).fetchall()
+        ]
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author) "
+            "VALUES('did-not-finish', 'storygraph_csv', 'Fresh DNF', 'Fresh Author')"
+        )
+        con.commit()
+    assert versions == expected_versions
+
+    def _seed_db_at_version(path: Path, target_version: int) -> sqlite3.Connection:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        c = sqlite3.connect(path)
+        c.execute(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+        )
+        for version, sql in MIGRATIONS:
+            if version > target_version:
+                break
+            orig_exec(c, sql)
+            c.execute("INSERT INTO schema_migrations(version) VALUES(?)", (version,))
+        return c
+
+    # 2. Upgrade from version 33: runs 34..latest_version once each; both zero-rating repair (#359)
+    #    and source-scoped multi-tracker shelf rebuild (#411/#470) survive.
+    v33_db = tmp_path / "upgrade_from_v33.db"
+    monkeypatch.setattr(settings, "db", str(v33_db))
+    con = _seed_db_at_version(v33_db, 33)
+    try:
+        con.execute(
+            "INSERT INTO sources(id, name, url, kind, enabled) VALUES(101, 'Feed', 'https://example.com/rss', 'rss', 1)"
+        )
+        con.execute(
+            "INSERT INTO candidates(id, source_id, title, author, status, normalized_key) "
+            "VALUES(201, 101, 'Zero Rated Match', 'Author Z', 'recommended', 'zero-rated-match::author-z')"
+        )
+        con.execute(
+            "INSERT INTO reads(id, title, author, rating, read_at, source) "
+            "VALUES(301, 'Zero Rated Match', 'Author Z', 0.0, '2026-02-01', 'goodreads_csv')"
+        )
+        con.execute(
+            "INSERT INTO recommendation_runs(id, policy, policy_version, candidate_count, created_at) "
+            "VALUES('run-v33-zero', 'live', 'v1', 1, '2026-01-10T00:00:00Z')"
+        )
+        con.execute(
+            "INSERT INTO recommendation_impressions(id, run_id, candidate_id, rank, score, propensity, presented_at, visible_at) "
+            "VALUES(401, 'run-v33-zero', 201, 1, 75.0, 1.0, '2026-01-10T00:00:00Z', '2026-01-10T00:00:00Z')"
+        )
+        con.execute(
+            "INSERT INTO recommendation_events(id, event_key, run_id, candidate_id, event_type, value, source, occurred_at) "
+            "VALUES(402, 'read:00000301', 'run-v33-zero', 201, 'read', 0.0, 'read_import', '2026-02-01')"
+        )
+        con.execute(
+            "INSERT INTO recommendation_outcomes(impression_id, event_id, read_id, label, label_kind, confidence) "
+            "VALUES(401, 402, 301, 0.0, 'rating_negative', 1.0)"
+        )
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author) "
+            "VALUES('to-read', 'goodreads_csv', 'V33 Shelf Book', 'Author S')"
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    executed_v33: list[str] = []
+
+    def tracking_exec_v33(c: sqlite3.Connection, script: str) -> None:
+        executed_v33.append(script)
+        orig_exec(c, script)
+
+    monkeypatch.setattr(db_module, "_execute_migration_script", tracking_exec_v33)
+    initialize(seed_demo=False)
+    assert len(executed_v33) == latest_version - 33
+    initialize(seed_demo=False)
+    assert len(executed_v33) == latest_version - 33
+    monkeypatch.setattr(db_module, "_execute_migration_script", orig_exec)
+
+    with connect() as con:
+        versions_v33 = [
+            r[0]
+            for r in con.execute(
+                "SELECT version FROM schema_migrations ORDER BY version"
+            ).fetchall()
+        ]
+        repaired_rating = con.execute(
+            "SELECT rating FROM reads WHERE id=301"
+        ).fetchone()[0]
+        repaired_event_val = con.execute(
+            "SELECT value FROM recommendation_events WHERE id=402"
+        ).fetchone()[0]
+        repaired_outcome = tuple(
+            con.execute(
+                "SELECT label, label_kind FROM recommendation_outcomes WHERE read_id=301"
+            ).fetchone()
+        )
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author) "
+            "VALUES('did-not-finish', 'storygraph_csv', 'V33 DNF Book', 'Author D')"
+        )
+        con.commit()
+        shelves_v33 = [
+            (r["source"], r["shelf"], r["title"])
+            for r in con.execute(
+                "SELECT source, shelf, title FROM goodreads_shelf_items ORDER BY source, title"
+            ).fetchall()
+        ]
+    assert versions_v33 == expected_versions
+    assert repaired_rating is None
+    assert repaired_event_val is None
+    assert repaired_outcome == (0.75, "completed_unrated")
+    assert shelves_v33 == [
+        ("goodreads_csv", "to-read", "V33 Shelf Book"),
+        ("storygraph_csv", "did-not-finish", "V33 DNF Book"),
+    ]
+
+    # 3. Upgrade from landed version 34: runs 35..latest_version once each while preserving repaired v34 state
+    #    and imported fractional ratings.
+    v34_db = tmp_path / "upgrade_from_v34.db"
+    monkeypatch.setattr(settings, "db", str(v34_db))
+    con = _seed_db_at_version(v34_db, 33)
+    try:
+        con.execute(
+            "INSERT INTO reads(id, title, author, rating, source) "
+            "VALUES(501, 'Legacy Zero Read', 'Author L', 0.0, 'goodreads_rss')"
+        )
+        con.execute(
+            "INSERT INTO reads(id, title, author, rating, source) "
+            "VALUES(502, 'Fractional StoryGraph Read', 'Author Q', 0.25, 'storygraph_csv')"
+        )
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author) "
+            "VALUES('currently-reading', 'goodreads_rss', 'V34 RSS Book', 'Author R')"
+        )
+        orig_exec(con, dict(MIGRATIONS)[34])
+        con.execute("INSERT INTO schema_migrations(version) VALUES(34)")
+        con.commit()
+    finally:
+        con.close()
+
+    executed_v34: list[str] = []
+
+    def tracking_exec_v34(c: sqlite3.Connection, script: str) -> None:
+        executed_v34.append(script)
+        orig_exec(c, script)
+
+    monkeypatch.setattr(db_module, "_execute_migration_script", tracking_exec_v34)
+    initialize(seed_demo=False)
+    assert len(executed_v34) == latest_version - 34
+    initialize(seed_demo=False)
+    assert len(executed_v34) == latest_version - 34
+    monkeypatch.setattr(db_module, "_execute_migration_script", orig_exec)
+
+    with connect() as con:
+        versions_v34 = [
+            r[0]
+            for r in con.execute(
+                "SELECT version FROM schema_migrations ORDER BY version"
+            ).fetchall()
+        ]
+        read_ratings_v34 = {
+            r["id"]: r["rating"]
+            for r in con.execute("SELECT id, rating FROM reads ORDER BY id").fetchall()
+        }
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author) "
+            "VALUES('did-not-finish', 'storygraph_csv', 'V34 DNF Book', 'Author D')"
+        )
+        con.commit()
+        shelves_v34 = [
+            (r["source"], r["shelf"], r["title"])
+            for r in con.execute(
+                "SELECT source, shelf, title FROM goodreads_shelf_items ORDER BY source, title"
+            ).fetchall()
+        ]
+    assert versions_v34 == expected_versions
+    assert read_ratings_v34 == {501: None, 502: 0.25}
+    assert shelves_v34 == [
+        ("goodreads_rss", "currently-reading", "V34 RSS Book"),
+        ("storygraph_csv", "did-not-finish", "V34 DNF Book"),
+    ]
+
+    # 4. Existing multi-profile installation upgrade (legacy + two named accounts at schema 36 and schema 33):
+    #    _ensure_profile_database upgrades each profile independently without cross-profile shelf bleed.
+    multi_root = tmp_path / "multi_profile_install"
+    multi_root.mkdir(parents=True, exist_ok=True)
+    legacy_db = multi_root / "afterword.db"
+    monkeypatch.setattr(settings, "db", str(legacy_db))
+    profiles.initialize_auth()
+
+    con = _seed_db_at_version(legacy_db, 36)
+    try:
+        con.execute(
+            "INSERT INTO sources(id, name, url, kind, enabled) VALUES(1, 'Legacy Feed', 'https://example.com/legacy', 'rss', 1)"
+        )
+        con.execute(
+            "INSERT INTO candidates(id, source_id, title, author, status, normalized_key) "
+            "VALUES(11, 1, 'Legacy Hidden Shelf Book', 'Legacy Author', 'hidden', 'legacy-hidden::legacy-author')"
+        )
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author) "
+            "VALUES('currently-reading', 'goodreads_csv', 'Legacy Hidden Shelf Book', 'Legacy Author')"
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    acct_a = profiles.create_account("reader-alpha", secrets.token_urlsafe(24))
+    acct_b = profiles.create_account("reader-beta", secrets.token_urlsafe(24))
+    prof_a_path = profile_database_path(acct_a["profile_id"])
+    prof_b_path = profile_database_path(acct_b["profile_id"])
+
+    con_a = _seed_db_at_version(prof_a_path, 36)
+    try:
+        con_a.execute(
+            "INSERT INTO reads(title, author, rating, read_at, source) "
+            "VALUES('Alpha Partial Read', 'Author Alpha', 4.75, '2024/05', 'storygraph_csv')"
+        )
+        con_a.execute(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author) "
+            "VALUES('to-read', 'goodreads_csv', 'Alpha Goodreads ToRead', 'Author G')"
+        )
+        con_a.commit()
+    finally:
+        con_a.close()
+
+    con_b = _seed_db_at_version(prof_b_path, 33)
+    try:
+        con_b.execute(
+            "INSERT INTO reads(id, title, author, rating, source) "
+            "VALUES(701, 'Beta Zero Rating', 'Author Beta', 0.0, 'goodreads_rss')"
+        )
+        con_b.execute(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author) "
+            "VALUES('currently-reading', 'goodreads_rss', 'Beta RSS Reading', 'Author B')"
+        )
+        con_b.commit()
+    finally:
+        con_b.close()
+
+    for pid in ("legacy", acct_a["profile_id"], acct_b["profile_id"]):
+        _ensure_profile_database(pid, queue_initial_sync=False)
+        _ensure_profile_database(pid, queue_initial_sync=False)
+
+    with profile_scope(acct_a["profile_id"]):
+        sg_alpha = (
+            "Title,Authors,Read Status,Date Added\n"
+            "Alpha StoryGraph Active,Author S,currently-reading,2026/02/01\n"
+            "Alpha StoryGraph DNF,Author S,did-not-finish,2026/02/01\n"
+            "Alpha StoryGraph ToRead,Author S2,to-read,2026/02/02\n"
+        ).encode("utf-8")
+        assert import_csv(sg_alpha) == {"imported": 0, "source": "storygraph_csv"}
+        with connect() as con_check_a:
+            versions_a = [
+                r[0]
+                for r in con_check_a.execute(
+                    "SELECT version FROM schema_migrations ORDER BY version"
+                ).fetchall()
+            ]
+            shelves_a = [
+                (r["source"], r["shelf"], r["title"])
+                for r in con_check_a.execute(
+                    "SELECT source, shelf, title FROM goodreads_shelf_items ORDER BY source, title"
+                ).fetchall()
+            ]
+            reads_count_a = con_check_a.execute("SELECT COUNT(*) FROM reads").fetchone()[0]
+            read_a = tuple(
+                con_check_a.execute(
+                    "SELECT rating, read_at FROM reads WHERE title='Alpha Partial Read'"
+                ).fetchone()
+            )
+        assert versions_a == expected_versions
+        assert reads_count_a == 1
+        assert read_a == (4.75, "2024/05")
+        assert shelves_a == [
+            ("goodreads_csv", "to-read", "Alpha Goodreads ToRead"),
+            ("storygraph_csv", "currently-reading", "Alpha StoryGraph Active"),
+            ("storygraph_csv", "to-read", "Alpha StoryGraph ToRead"),
+        ]
+        gr_alpha_repeat = (
+            "Title,Author,My Rating,Date Read,Date Added,Exclusive Shelf,ISBN13\n"
+            "Alpha Goodreads Updated,Author G2,0,,2026/02/03,to-read,\n"
+        ).encode("utf-8")
+        assert import_csv(gr_alpha_repeat) == {"imported": 0, "source": "goodreads_csv"}
+        with connect() as con_repeat_a:
+            shelves_a_repeat = [
+                (r["source"], r["shelf"], r["title"])
+                for r in con_repeat_a.execute(
+                    "SELECT source, shelf, title FROM goodreads_shelf_items ORDER BY source, title"
+                ).fetchall()
+            ]
+        assert shelves_a_repeat == [
+            ("goodreads_csv", "to-read", "Alpha Goodreads Updated"),
+            ("storygraph_csv", "currently-reading", "Alpha StoryGraph Active"),
+            ("storygraph_csv", "to-read", "Alpha StoryGraph ToRead"),
+        ]
+
+    with profile_scope(acct_b["profile_id"]):
+        with connect() as con_check_b:
+            versions_b = [
+                r[0]
+                for r in con_check_b.execute(
+                    "SELECT version FROM schema_migrations ORDER BY version"
+                ).fetchall()
+            ]
+            repaired_b = con_check_b.execute(
+                "SELECT rating FROM reads WHERE id=701"
+            ).fetchone()[0]
+            con_check_b.execute(
+                "INSERT INTO goodreads_shelf_items(shelf, source, title, author) "
+                "VALUES('did-not-finish', 'bookwyrm_csv', 'Beta BookWyrm DNF', 'Author BW')"
+            )
+            con_check_b.commit()
+            shelves_b = [
+                (r["source"], r["shelf"], r["title"])
+                for r in con_check_b.execute(
+                    "SELECT source, shelf, title FROM goodreads_shelf_items ORDER BY source, title"
+                ).fetchall()
+            ]
+        assert versions_b == expected_versions
+        assert repaired_b is None
+        assert shelves_b == [
+            ("bookwyrm_csv", "did-not-finish", "Beta BookWyrm DNF"),
+            ("goodreads_rss", "currently-reading", "Beta RSS Reading"),
+        ]
+
+    with profile_scope("legacy"):
+        with connect() as con_check_leg:
+            versions_leg = [
+                r[0]
+                for r in con_check_leg.execute(
+                    "SELECT version FROM schema_migrations ORDER BY version"
+                ).fetchall()
+            ]
+            leg_cand_status = con_check_leg.execute(
+                "SELECT status FROM candidates WHERE id=11"
+            ).fetchone()[0]
+            shelves_leg = [
+                (r["source"], r["shelf"], r["title"])
+                for r in con_check_leg.execute(
+                    "SELECT source, shelf, title FROM goodreads_shelf_items ORDER BY source, title"
+                ).fetchall()
+            ]
+        assert versions_leg == expected_versions
+        assert leg_cand_status == "hidden"
+        assert shelves_leg == [
+            ("goodreads_csv", "currently-reading", "Legacy Hidden Shelf Book"),
+        ]
+

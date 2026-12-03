@@ -1,4 +1,5 @@
 import { payloadErrorMessage } from "./client-errors.js";
+import { parseHistoryTimestamp } from "./reading-history-dates.js";
 
 export type View = "discover" | "saved" | "decisions" | "sources" | "settings";
 export type DecisionFilter = "all" | "maybe_later" | "rejected" | "read";
@@ -552,8 +553,22 @@ export function reconcileBookMutation<T extends { id: number; status: string }>(
   );
 
   const inServerSlice =
-    serverBooks.some((book) => book.id === id) ||
-    serverDecisions.some((book) => book.id === id);
+    nextStatus === "recommended"
+      ? serverBooks.some(
+          (book) => book.id === id && book.status === "recommended",
+        )
+      : nextStatus === "rejected" || nextStatus === "maybe_later"
+        ? serverDecisions.some(
+            (book) => book.id === id && book.status === nextStatus,
+          )
+        : nextStatus === "saved" || nextStatus === "imported"
+          ? serverBooks.some(
+              (book) =>
+                book.id === id &&
+                (book.status === "saved" || book.status === "imported"),
+            )
+          : serverBooks.some((book) => book.id === id) ||
+            serverDecisions.some((book) => book.id === id);
   if (inServerSlice || !snapshot) {
     return reconciled;
   }
@@ -750,7 +765,6 @@ export async function runPagedRecommendationsRequest<T>(params: {
     }
   }
 }
-
 export function applyReadingHistoryScores<
   T extends {
     id: number;
@@ -1198,22 +1212,6 @@ export function sortReadingHistory<
   scoresPending = false,
 ): T[] {
   const hasReadDate = (item: T) => Boolean(item.read_at && item.read_at.trim());
-  const parseHistoryTimestamp = (rawValue: string): number => {
-    const trimmed = rawValue.trim();
-    if (/^\d{4}$/.test(trimmed)) {
-      return Date.UTC(Number(trimmed), 0, 1);
-    }
-    const yearMonth = trimmed.match(/^(\d{4})[-/](\d{2})$/);
-    if (yearMonth) {
-      return Date.UTC(Number(yearMonth[1]), Number(yearMonth[2]) - 1, 1);
-    }
-    const fullDate = trimmed.match(/^(\d{4})[-/](\d{2})[-/](\d{2})$/);
-    if (fullDate) {
-      return Date.UTC(Number(fullDate[1]), Number(fullDate[2]) - 1, Number(fullDate[3]));
-    }
-    const timestamp = Date.parse(trimmed);
-    return Number.isFinite(timestamp) ? timestamp : 0;
-  };
   const timestamps = new Map<number, number>();
   const readTimestamp = (item: T) => {
     const cached = timestamps.get(item.id);
@@ -1419,7 +1417,7 @@ export function applyBookStatusDeltas<
     const updatedBook: T =
       known.status === nextStatus ? known : { ...known, status: nextStatus };
 
-    if (nextStatus === "read") {
+    if (nextStatus === "read" || nextStatus === "new") {
       nextDetachedBooks.delete(id);
       continue;
     }

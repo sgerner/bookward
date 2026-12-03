@@ -13,6 +13,11 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from .database import connect
+from .event_reversals import (
+    covering_event_active_lifecycle_sql,
+    feedback_active_sql,
+)
+from .read_dates import normalized_date_sql
 
 
 def load_unacted_visible_impression_counts(
@@ -36,7 +41,7 @@ def load_unacted_visible_impression_counts(
         floor_dt = min_utc
     cutoff = cutoff_dt.isoformat()
     visible_floor = floor_dt.date().isoformat()
-    query = """
+    query = f"""
         WITH active_candidates AS MATERIALIZED (
             SELECT
                 c.id AS candidate_id,
@@ -48,12 +53,13 @@ def load_unacted_visible_impression_counts(
                             FROM recommendation_events e
                             WHERE e.candidate_id = c.id
                               AND e.event_type IN ('maybe_later', 'restore')
+                              AND {covering_event_active_lifecycle_sql('e', 'ue', 'uf', include_source=True)}
                             UNION ALL
                             SELECT julianday(f.created_at) AS reset_day
                             FROM feedback f
                             WHERE f.candidate_id = c.id
                               AND f.action IN ('maybe_later', 'restore')
-                              AND f.undone_at IS NULL
+                              AND {feedback_active_sql('f')}
                               AND NOT EXISTS (
                                   SELECT 1 FROM recommendation_events fe
                                   WHERE fe.event_key = 'feedback:' || f.id
@@ -78,7 +84,8 @@ def load_unacted_visible_impression_counts(
                   FROM recommendation_events e
                   WHERE e.candidate_id = c.id
                     AND e.event_type IN ('save', 'reject', 'librarr_import', 'read')
-                    AND julianday(e.occurred_at) > COALESCE(
+                    AND {covering_event_active_lifecycle_sql('e', 'ue', 'uf', include_source=True)}
+                    AND julianday({normalized_date_sql("e.occurred_at")}) > COALESCE(
                         (
                             SELECT MAX(restore_day)
                             FROM (
@@ -86,12 +93,13 @@ def load_unacted_visible_impression_counts(
                                 FROM recommendation_events r
                                 WHERE r.candidate_id = c.id
                                   AND r.event_type = 'restore'
+                                  AND {covering_event_active_lifecycle_sql('r', 'ure', 'urf', include_source=True)}
                                 UNION ALL
                                 SELECT julianday(rf.created_at) AS restore_day
                                 FROM feedback rf
                                 WHERE rf.candidate_id = c.id
                                   AND rf.action = 'restore'
-                                  AND rf.undone_at IS NULL
+                                  AND {feedback_active_sql('rf')}
                                   AND NOT EXISTS (
                                       SELECT 1 FROM recommendation_events rfe
                                       WHERE rfe.event_key = 'feedback:' || rf.id

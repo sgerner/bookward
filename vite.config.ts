@@ -82,12 +82,15 @@ export function calibratedSkeletonThemes(): Plugin {
 const CHROMIUM_SPEC_FILES = [
 	'src/lib/actions/modal-focus.spec.ts',
 	'src/lib/components/BookCoverTrigger.spec.ts',
+	'src/lib/components/DiscoverLoadMoreFooter.spec.ts',
 	'src/lib/components/LabeledSelect.spec.ts',
 	'src/lib/components/StatusRegion.spec.ts',
 	'src/lib/components/aria-primitives.spec.ts',
-	'src/lib/motion.spec.ts',
 	'src/lib/form-accessibility.spec.ts',
+	'src/lib/motion.spec.ts',
+	'src/lib/pending-focus.spec.ts',
 	'src/lib/text-resize-spacing.spec.ts',
+	'src/routes/page-load.spec.ts',
 ];
 
 export default defineConfig({

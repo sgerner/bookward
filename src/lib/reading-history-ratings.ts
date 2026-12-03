@@ -1,11 +1,11 @@
 export const RATING_VALIDATION_MESSAGE =
-  "Rating must be a 0.25-star step from 0.25 to 5, or null for unrated.";
+  "Rating must be in 0.25-star increments from 0.25 to 5, or null for unrated.";
 export const HISTORY_ID_VALIDATION_MESSAGE = "Choose a valid reading history entry.";
-export const COMPLETION_DATE_VALIDATION_MESSAGE =
-  "Enter a valid completion date (YYYY, YYYY-MM, or YYYY-MM-DD).";
-export const COMPLETION_DATE_OR_NULL_VALIDATION_MESSAGE =
-  "Enter a valid completion date (YYYY, YYYY-MM, or YYYY-MM-DD), or null to clear.";
-export const COMPLETION_DATE_FUTURE_MESSAGE = "Completion date cannot be in the future.";
+
+export const QUARTER_STAR_RATINGS: readonly number[] = Array.from(
+  { length: 20 },
+  (_, index) => (index + 1) / 4,
+);
 
 export type ParsedValue<T> =
   | { ok: true; value: T }
@@ -14,13 +14,16 @@ export type ParsedValue<T> =
 const hasOwn = (record: object, key: PropertyKey): boolean =>
   Object.prototype.hasOwnProperty.call(record, key);
 
-const isValidQuarterStarNumber = (value: number): boolean =>
-  Number.isFinite(value) &&
-  value >= 0.25 &&
-  value <= 5 &&
-  Number.isInteger(value * 4);
+export function isQuarterStarRating(value: unknown, max = 5): value is number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return false;
+  }
+  const maxSteps = Math.round(max * 4);
+  const steps = Math.round(value * 4);
+  return steps >= 1 && steps <= maxSteps && Math.abs(value * 4 - steps) <= 1e-9;
+}
 
-export function parseWholeStarRating(raw: unknown): ParsedValue<number | null> {
+export function parseStarRating(raw: unknown): ParsedValue<number | null> {
   if (raw === null) {
     return { ok: true, value: null };
   }
@@ -28,8 +31,8 @@ export function parseWholeStarRating(raw: unknown): ParsedValue<number | null> {
     return { ok: false, message: RATING_VALIDATION_MESSAGE };
   }
   if (typeof raw === "number") {
-    if (isValidQuarterStarNumber(raw)) {
-      return { ok: true, value: raw };
+    if (isQuarterStarRating(raw)) {
+      return { ok: true, value: Math.round(raw * 4) / 4 };
     }
     return { ok: false, message: RATING_VALIDATION_MESSAGE };
   }
@@ -37,8 +40,8 @@ export function parseWholeStarRating(raw: unknown): ParsedValue<number | null> {
     const trimmed = raw.trim();
     if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
       const parsed = Number(trimmed);
-      if (isValidQuarterStarNumber(parsed)) {
-        return { ok: true, value: parsed };
+      if (isQuarterStarRating(parsed)) {
+        return { ok: true, value: Math.round(parsed * 4) / 4 };
       }
     }
     return { ok: false, message: RATING_VALIDATION_MESSAGE };
@@ -46,88 +49,8 @@ export function parseWholeStarRating(raw: unknown): ParsedValue<number | null> {
   return { ok: false, message: RATING_VALIDATION_MESSAGE };
 }
 
-export const parseStarRating = parseWholeStarRating;
-
-export function parseCompletionDateInput(
-  raw: unknown,
-  options: {
-    allowNull?: boolean;
-    allowEmpty?: boolean;
-    invalidMessage?: string;
-    nowUtcIsoDate?: string;
-  } = {},
-): ParsedValue<string | null> {
-  const invalidMessage =
-    options.invalidMessage ??
-    (options.allowNull
-      ? COMPLETION_DATE_OR_NULL_VALIDATION_MESSAGE
-      : COMPLETION_DATE_VALIDATION_MESSAGE);
-  if (raw === null) {
-    return options.allowNull
-      ? { ok: true, value: null }
-      : { ok: false, message: invalidMessage };
-  }
-  if (typeof raw !== "string") {
-    return { ok: false, message: invalidMessage };
-  }
-  const cleaned = raw.trim();
-  if (!cleaned) {
-    return options.allowEmpty
-      ? { ok: true, value: null }
-      : { ok: false, message: invalidMessage };
-  }
-
-  const todayUtc = options.nowUtcIsoDate ?? new Date().toISOString().slice(0, 10);
-  const currentYear = Number(todayUtc.slice(0, 4));
-  const currentYearMonth = todayUtc.slice(0, 7);
-
-  if (/^\d{4}$/.test(cleaned)) {
-    const year = Number(cleaned);
-    if (year < 1000 || year > 9999) {
-      return { ok: false, message: invalidMessage };
-    }
-    if (year > currentYear) {
-      return { ok: false, message: COMPLETION_DATE_FUTURE_MESSAGE };
-    }
-    return { ok: true, value: cleaned };
-  }
-
-  const yearMonthMatch = cleaned.match(/^(\d{4})[-/](\d{2})$/);
-  if (yearMonthMatch) {
-    const year = Number(yearMonthMatch[1]);
-    const month = Number(yearMonthMatch[2]);
-    if (year < 1000 || year > 9999 || month < 1 || month > 12) {
-      return { ok: false, message: invalidMessage };
-    }
-    const normalized = `${yearMonthMatch[1]}-${yearMonthMatch[2]}`;
-    if (normalized > currentYearMonth) {
-      return { ok: false, message: COMPLETION_DATE_FUTURE_MESSAGE };
-    }
-    return { ok: true, value: normalized };
-  }
-
-  const fullDateMatch = cleaned.match(/^(\d{4})[-/](\d{2})[-/](\d{2})$/);
-  if (!fullDateMatch) {
-    return { ok: false, message: invalidMessage };
-  }
-  const year = Number(fullDateMatch[1]);
-  const month = Number(fullDateMatch[2]);
-  const day = Number(fullDateMatch[3]);
-  const parsed = new Date(Date.UTC(year, month - 1, day));
-  if (
-    Number.isNaN(parsed.valueOf()) ||
-    parsed.getUTCFullYear() !== year ||
-    parsed.getUTCMonth() + 1 !== month ||
-    parsed.getUTCDate() !== day
-  ) {
-    return { ok: false, message: invalidMessage };
-  }
-  const normalized = `${fullDateMatch[1]}-${fullDateMatch[2]}-${fullDateMatch[3]}`;
-  if (normalized > todayUtc) {
-    return { ok: false, message: COMPLETION_DATE_FUTURE_MESSAGE };
-  }
-  return { ok: true, value: normalized };
-}
+export const parseWholeStarRating = parseStarRating;
+export const parseQuarterStarRating = parseStarRating;
 
 export function parseReadingHistoryId(raw: unknown): ParsedValue<number> {
   if (typeof raw === "boolean") {
@@ -188,7 +111,6 @@ export type RatingSurface = "history" | "recent";
 export type FocusableElementLike = {
   focus: () => void;
   isConnected?: boolean;
-  disabled?: boolean;
 };
 
 export type FocusGroupElementLike = {
@@ -260,17 +182,14 @@ export function preserveRatingFocusAfterUpdate(params: {
   const lostFocus =
     !active ||
     (doc.body !== undefined && active === doc.body) ||
-    active.isConnected === false ||
-    active.disabled === true;
+    active.isConnected === false;
 
   if (!lostFocus) return;
 
   if (stayedAtSlot) {
-    const sameItemTarget =
-      doc.querySelector(`[data-rating-group="${surface}-${itemId}"] [role="radio"][tabindex="0"]`) ??
-      doc.querySelector(`[data-rating-star="${surface}-${itemId}-1"]`);
-    if (sameItemTarget) {
-      sameItemTarget.focus();
+    const sameItemFirstStar = doc.querySelector(`[data-rating-star="${surface}-${itemId}-1"]`);
+    if (sameItemFirstStar) {
+      sameItemFirstStar.focus();
       return;
     }
   }

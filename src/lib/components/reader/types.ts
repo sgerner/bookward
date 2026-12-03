@@ -1,0 +1,129 @@
+import type { SubmitFunction } from "$app/forms";
+import type { BackupStatus } from "#lib/backup-status.js";
+import type {
+  CatalogAuditStatus,
+  CatalogQuality,
+} from "#lib/catalog-quality.js";
+import type {
+  BookStatusDelta,
+  ReadHistoryDelta,
+  SourceToggleDelta,
+} from "#lib/page-state.js";
+import type { PageServerData } from "../../../routes/$types.js";
+
+export type OptimisticContext = {
+  action: URL;
+  submitter: HTMLElement | null;
+};
+
+export type ReaderPageData = PageServerData;
+export type PageBook = ReaderPageData["books"][number];
+export type PageSource = ReaderPageData["sources"][number];
+export type PageHistoryItem = ReaderPageData["history"][number];
+export type PageProfile = ReaderPageData["profile"];
+export type PageBackupStatus = BackupStatus;
+export type ApiTokenEntry = PageProfile["api_tokens"][number];
+
+export type ActionDeltaPayload = {
+  books?: BookStatusDelta[];
+  read?: ReadHistoryDelta;
+  sourceUpsert?: PageSource;
+  sourcePatch?: Partial<PageSource> & { id: number };
+  sourceToggle?: SourceToggleDelta;
+  apiTokenAdded?: ApiTokenEntry;
+  apiTokenRevokedId?: number;
+  profile?: Partial<PageProfile>;
+  backupStatus?: Partial<PageBackupStatus>;
+  catalogQuality?: CatalogQuality;
+  catalogAuditPatch?: Partial<CatalogAuditStatus>;
+};
+
+export type ActionResponseData = {
+  message?: string;
+  delta?: ActionDeltaPayload;
+  reloadWorkspace?: boolean;
+};
+
+export type MediaType = "ebook" | "audiobook";
+
+export type FormState =
+  | {
+      message?: string;
+      error?: boolean;
+      status?: string;
+      token?: string;
+      id?: number;
+      undo_id?: number;
+      undo_decisions?: Array<{ id: number; decision_id: number }>;
+      undo_label?: string;
+      editSource?: {
+        id: number;
+        label: string;
+        url: string;
+      };
+      sourcePreview?: {
+        id: number;
+        url: string;
+        count: number;
+        rawCount: number;
+        untaggedCount?: number;
+        includeGenres: string;
+        excludeGenres: string;
+      };
+      zeroMatchConfirm?: {
+        id: number;
+        url: string;
+        rawCount: number;
+        includeGenres: string;
+        excludeGenres: string;
+      };
+      sourceZeroMatchConfirm?: {
+        label: string;
+        url: string;
+        lifecycle: "permanent" | "one_time";
+        includeGenres: string;
+        excludeGenres: string;
+        rawCount: number;
+      };
+      editZeroMatchConfirm?: {
+        id: number;
+        rawCount: number;
+      };
+      opmlImport?: {
+        imported: number;
+        duplicates: number;
+        skipped: number;
+        skipReasons: Array<{ url: string; reason: string }>;
+      };
+    }
+  | null
+  | undefined;
+
+export type ReadingHistoryItem = {
+  id: number;
+  title: string;
+  author: string;
+  rating: number | null;
+  read_at: string | null;
+  source: string;
+  created_at: string;
+  rank_score: number | null;
+  algorithm_score: number | null;
+  algorithm_explanation: string[];
+  metadata_confidence: number | null;
+};
+
+export type OptimisticChange = {
+  commit?: () => void;
+  rollback?: () => void;
+};
+
+export type OptimisticFactory = (
+  formData: FormData,
+  context?: OptimisticContext,
+) => OptimisticChange | void;
+
+export type SetPendingFn = (
+  key: string,
+  optimistic?: OptimisticFactory,
+) => SubmitFunction;

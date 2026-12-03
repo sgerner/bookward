@@ -21,6 +21,7 @@ from .decision_evidence import (
     is_storage_retention_enabled,
 )
 from .embeddings import resolve_embedding_target
+from .read_dates import normalized_date_sql
 
 
 TELEMETRY_RETENTION_DAYS = 90
@@ -409,9 +410,11 @@ def prune_stale_and_dismissed_embeddings(
                 ).rowcount
             )
 
+    from .event_reversals import event_active_embedding_signal_sql, feedback_active_sql
+
     removed_dismissed = runner.drain(
         lambda con, limit: con.execute(
-            """
+            f"""
             DELETE FROM embeddings
             WHERE rowid IN (
                 SELECT rowid
@@ -428,19 +431,21 @@ def prune_stale_and_dismissed_embeddings(
                   )
                   AND entity_id NOT IN (
                       SELECT candidate_id FROM (
-                          SELECT candidate_id, occurred_at
-                          FROM recommendation_events
-                          WHERE event_type IN ('save', 'reject', 'maybe_later', 'restore', 'read', 'librarr_import')
+                          SELECT e.candidate_id, e.occurred_at
+                          FROM recommendation_events e
+                          WHERE e.event_type IN ('save', 'reject', 'maybe_later', 'restore', 'read', 'librarr_import')
+                            AND {event_active_embedding_signal_sql('e', 'uf', 'en', 'ufn')}
                           UNION ALL
                           SELECT f.candidate_id, f.created_at AS occurred_at
                           FROM feedback f
                           WHERE f.action IN ('save', 'reject', 'maybe_later', 'restore')
+                            AND {feedback_active_sql('f')}
                             AND NOT EXISTS (
                                 SELECT 1 FROM recommendation_events e
                                 WHERE e.event_key = 'feedback:' || f.id
                             )
                       )
-                      ORDER BY datetime(occurred_at) DESC
+                      ORDER BY datetime({normalized_date_sql("occurred_at")}) DESC
                       LIMIT 5000
                   )
                 LIMIT ?

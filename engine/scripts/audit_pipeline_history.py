@@ -25,6 +25,8 @@ LEARNING_EVENT_TYPES = {
     "save", "reject", "maybe_later", "restore", "read", "librarr_import",
 }
 FEEDBACK_EVENT_PREFIX = "feedback:"
+YEAR_ONLY_RE = re.compile(r"^(\d{4})$")
+YEAR_MONTH_RE = re.compile(r"^(\d{4})[-/](0[1-9]|1[0-2])$")
 DATE_ONLY_RE = re.compile(r"^\d{4}(?:-|/)\d{2}(?:-|/)\d{2}$")
 
 
@@ -51,14 +53,30 @@ def _parse_time(value: Any) -> tuple[datetime | None, bool, bool]:
         day_precision = True
     elif isinstance(value, str) and value.strip():
         raw = value.strip()
-        day_precision = bool(DATE_ONLY_RE.fullmatch(raw))
-        try:
-            if day_precision and "/" in raw:
-                parsed = datetime.strptime(raw, "%Y/%m/%d")
-            else:
-                parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-        except ValueError:
-            return None, day_precision, False
+        year_match = YEAR_ONLY_RE.fullmatch(raw)
+        month_match = YEAR_MONTH_RE.fullmatch(raw)
+        if year_match:
+            year = int(year_match.group(1))
+            if not 1000 <= year <= 9999:
+                return None, True, False
+            parsed = datetime(year, 1, 1)
+            day_precision = True
+        elif month_match:
+            year = int(month_match.group(1))
+            month = int(month_match.group(2))
+            if not 1000 <= year <= 9999:
+                return None, True, False
+            parsed = datetime(year, month, 1)
+            day_precision = True
+        else:
+            day_precision = bool(DATE_ONLY_RE.fullmatch(raw))
+            try:
+                if day_precision and "/" in raw:
+                    parsed = datetime.strptime(raw, "%Y/%m/%d")
+                else:
+                    parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            except ValueError:
+                return None, day_precision, False
     else:
         return None, False, False
 

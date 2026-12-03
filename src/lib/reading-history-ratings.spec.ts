@@ -1,13 +1,16 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   HISTORY_ID_VALIDATION_MESSAGE,
+  QUARTER_STAR_RATINGS,
   RATING_VALIDATION_MESSAGE,
   applyRatingOverrides,
   createReadingHistoryRatingController,
   effectiveBookRating,
   formatRatingConfirmation,
-  parseCompletionDateInput,
+  isQuarterStarRating,
+  parseQuarterStarRating,
   parseReadingHistoryId,
+  parseStarRating,
   parseWholeStarRating,
   preserveRatingFocusAfterUpdate,
   starButtonLabel,
@@ -26,35 +29,44 @@ function deferred<T>() {
 }
 
 describe("reading history rating helpers", () => {
-  it("accepts 0.25-star increments from 0.25 through 5 and explicit null for unrated", () => {
-    for (const rating of [0.25, 0.5, 0.75, 1, 1.25, 2.5, 3.75, 4, 4.5, 4.75, 5]) {
-      expect(parseWholeStarRating(rating)).toEqual({ ok: true, value: rating });
+  it("accepts quarter-star increments 0.25 through 5.0 and explicit null for unrated", () => {
+    expect(QUARTER_STAR_RATINGS).toHaveLength(20);
+    expect(QUARTER_STAR_RATINGS[0]).toBe(0.25);
+    expect(QUARTER_STAR_RATINGS[19]).toBe(5);
+    for (const rating of QUARTER_STAR_RATINGS) {
+      expect(isQuarterStarRating(rating)).toBe(true);
+      expect(parseStarRating(rating)).toEqual({ ok: true, value: rating });
       expect(parseWholeStarRating(String(rating))).toEqual({ ok: true, value: rating });
-      expect(parseWholeStarRating(` ${rating} `)).toEqual({ ok: true, value: rating });
+      expect(parseQuarterStarRating(` ${rating.toFixed(2)} `)).toEqual({ ok: true, value: rating });
     }
-    expect(parseWholeStarRating("4.50")).toEqual({ ok: true, value: 4.5 });
-    expect(parseWholeStarRating(null)).toEqual({ ok: true, value: null });
+    expect(isQuarterStarRating(3.33)).toBe(false);
+    expect(isQuarterStarRating(0)).toBe(false);
+    expect(parseStarRating(null)).toEqual({ ok: true, value: null });
   });
 
-  it("rejects missing (undefined), empty strings, out-of-range, non-quarter-step, boolean, and malformed rating values", () => {
+  it("rejects missing (undefined), empty strings, out-of-range, non-quarter fractional, boolean, and malformed rating values", () => {
     for (const invalid of [
       undefined,
       "",
       "   ",
       0,
       0.1,
+      0.24,
       -0.25,
       -1,
       5.25,
       6,
       3.3,
+      3.125,
       Number.NaN,
       Number.POSITIVE_INFINITY,
       true,
       false,
       "0",
+      "0.0",
       "6",
-      "4.1",
+      "3.3",
+      "1e0",
       "five",
       {},
       [],
@@ -64,21 +76,6 @@ describe("reading history rating helpers", () => {
         message: RATING_VALIDATION_MESSAGE,
       });
     }
-  });
-
-  it("parses year, year-month, and full completion dates while rejecting future and malformed dates", () => {
-    const opts = { allowNull: true, nowUtcIsoDate: "2026-10-15" };
-    expect(parseCompletionDateInput(null, opts)).toEqual({ ok: true, value: null });
-    expect(parseCompletionDateInput("2024", opts)).toEqual({ ok: true, value: "2024" });
-    expect(parseCompletionDateInput("2026-10", opts)).toEqual({ ok: true, value: "2026-10" });
-    expect(parseCompletionDateInput("2025/04", opts)).toEqual({ ok: true, value: "2025-04" });
-    expect(parseCompletionDateInput("2026/10/15", opts)).toEqual({ ok: true, value: "2026-10-15" });
-
-    expect(parseCompletionDateInput("2027", opts).ok).toBe(false);
-    expect(parseCompletionDateInput("2026-11", opts).ok).toBe(false);
-    expect(parseCompletionDateInput("2026-10-16", opts).ok).toBe(false);
-    expect(parseCompletionDateInput("2025-13", opts).ok).toBe(false);
-    expect(parseCompletionDateInput("2025-02-30", opts).ok).toBe(false);
   });
 
   it("validates positive integer reading history IDs", () => {

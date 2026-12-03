@@ -13,7 +13,7 @@ import re
 import sqlite3
 import unicodedata
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from datetime import UTC, date, datetime
 from typing import Any
 
@@ -21,7 +21,13 @@ import numpy as np
 
 from .config import settings
 from .database import rows
-from .embeddings import content_hash
+from .embeddings import content_hash, resolve_embedding_target
+from .event_reversals import (
+    event_not_undone_feedback_sql,
+    feedback_active_sql,
+    is_undo_compensation_event,
+    normalize_event_order_id,
+)
 from .identity import book_identity
 from .scoring import document
 from .subjects import (
@@ -120,28 +126,31 @@ def load_interaction_events(
     profile across browsers and devices.
     """
     values: tuple[Any, ...] = (max(1, min(MAX_INTERACTION_EVENTS, int(limit))),)
-    query = """
-        SELECT id,candidate_id,event_type,value,occurred_at,title,author,genres,description,release_date,metadata
+    from .read_dates import normalized_date_sql
+
+    query = f"""
+        SELECT id,event_key,candidate_id,event_type,value,occurred_at,title,author,genres,description,release_date,metadata
         FROM (
-            SELECT e.id,e.candidate_id,e.event_type,e.value,e.occurred_at,
+            SELECT e.id,e.event_key,e.candidate_id,e.event_type,e.value,e.occurred_at,
                    c.title,c.author,c.genres,c.description,c.release_date,e.metadata
             FROM recommendation_events e
             JOIN candidates c ON c.id=e.candidate_id
             WHERE e.event_type IN ('save','reject','maybe_later','restore','read','librarr_import')
+              AND {event_not_undone_feedback_sql('e', 'f')}
             UNION ALL
-            SELECT 1000000000+f.id AS id,f.candidate_id,f.action AS event_type,
+            SELECT 1000000000+f.id AS id,NULL AS event_key,f.candidate_id,f.action AS event_type,
                    NULL AS value,f.created_at AS occurred_at,
                    c.title,c.author,c.genres,c.description,c.release_date,NULL AS metadata
             FROM feedback f
             JOIN candidates c ON c.id=f.candidate_id
             WHERE f.action IN ('save','reject','maybe_later','restore')
-              AND f.undone_at IS NULL
+              AND {feedback_active_sql('f')}
               AND NOT EXISTS (
                   SELECT 1 FROM recommendation_events e
                   WHERE e.event_key='feedback:' || f.id
               )
         )
-        ORDER BY datetime(occurred_at) DESC,id DESC
+        ORDER BY datetime({normalized_date_sql('occurred_at')}) DESC,id DESC
         LIMIT ?
     """
     if connection is not None:
@@ -179,9 +188,14 @@ class _CachedCandidateVectorMap(dict[int, np.ndarray]):
 
 
 def load_cached_candidate_vectors(items, connection=None) -> dict[int, np.ndarray]:
-    """Load current-model vectors only when their content hashes still match."""
+    """Load valid current-model vectors, retaining same-model fallbacks when text hashes lag."""
 
     item_by_id = {int(item["id"]): item for item in items if item.get("id") is not None}
+    item_by_id = {
+        item_id: item
+        for item_id, item in item_by_id.items()
+        if item.get("candidate_id") is None or int(item["candidate_id"]) == item_id
+    }
     if not item_by_id:
         return _CachedCandidateVectorMap()
     if connection is not None:
@@ -198,17 +212,22 @@ def load_cached_candidate_vectors(items, connection=None) -> dict[int, np.ndarra
                 "SELECT key,value FROM settings WHERE key IN ('embedding_backend','embedding_model')"
             )
         }
-    backend = str(configured.get("embedding_backend", settings.embedding_backend))
-    model = str(configured.get("embedding_model", settings.embedding_model))
     hashes = {item_id: content_hash(document(item)) for item_id, item in item_by_id.items()}
-    embedding_rows: dict[int, tuple[str, int]] = {}
-    result = _CachedCandidateVectorMap(
-        embedding_backend=backend,
-        embedding_model=model,
-        document_hashes=hashes,
-        embedding_rows=embedding_rows,
-        queried_ids=frozenset(item_by_id),
+    backend, model = resolve_embedding_target(
+        configured.get("embedding_backend", settings.embedding_backend),
+        configured.get("embedding_model", settings.embedding_model),
     )
+    if not backend or not model:
+        return _CachedCandidateVectorMap(
+            embedding_backend=backend,
+            embedding_model=model,
+            document_hashes=hashes,
+            embedding_rows={},
+            queried_ids=frozenset(item_by_id),
+        )
+    embedding_rows: dict[int, tuple[str, int]] = {}
+    fresh: dict[int, np.ndarray] = {}
+    fallback: dict[int, np.ndarray] = {}
     item_ids = list(item_by_id)
     has_dimensions_column = True
     for start in range(0, len(item_ids), 500):
@@ -263,13 +282,72 @@ def load_cached_candidate_vectors(items, connection=None) -> dict[int, np.ndarra
                     if isinstance(raw_vector, (bytes, bytearray, memoryview))
                     else 0
                 )
+            stored_hash = str(item["content_hash"] or "").strip()
             embedding_rows[item_id] = (str(item["content_hash"] or ""), stored_dims)
-            if item["content_hash"] != hashes.get(item_id):
+            if not stored_hash:
                 continue
-            vector = np.frombuffer(raw_vector, dtype=np.float32)
-            if vector.size and np.isfinite(vector).all() and np.linalg.norm(vector) > 0:
-                result[item_id] = vector
-    return result
+            raw = bytes(raw_vector or b"")
+            if not raw or len(raw) % np.dtype(np.float32).itemsize:
+                continue
+            vector = np.frombuffer(raw, dtype=np.float32).copy()
+            vec_dims = int(vector.size)
+            if (
+                vec_dims <= 0
+                or vec_dims > 8192
+                or (has_dimensions_column and stored_dims != vec_dims)
+            ):
+                continue
+            if np.isfinite(vector).all() and np.linalg.norm(vector) > 0:
+                if stored_hash == hashes.get(item_id):
+                    fresh[item_id] = vector
+                else:
+                    fallback[item_id] = vector
+    if fresh:
+        fresh_dims = {int(vec.size) for vec in fresh.values()}
+        if len(fresh_dims) != 1:
+            selected = {}
+        elif not fallback:
+            selected = fresh
+        else:
+            expected_dim = next(iter(fresh_dims))
+            compatible_fallback = {
+                item_id: vec
+                for item_id, vec in fallback.items()
+                if int(vec.size) == expected_dim
+            }
+            selected = {**compatible_fallback, **fresh}
+    elif fallback:
+        fallback_dims = {int(vec.size) for vec in fallback.values()}
+        if len(fallback_dims) != 1:
+            selected = {}
+        elif has_dimensions_column:
+            expected_dim = next(iter(fallback_dims))
+            dim_query = (
+                "SELECT DISTINCT dimensions FROM embeddings "
+                "WHERE entity_type IN ('read','candidate') "
+                "AND backend=? AND model=? AND dimensions > 0 LIMIT 2"
+            )
+            model_dims = {
+                int(row["dimensions"])
+                for row in (
+                    connection.execute(dim_query, (backend, model)).fetchall()
+                    if connection is not None
+                    else rows(dim_query, (backend, model))
+                )
+            }
+            selected = fallback if model_dims == {expected_dim} else {}
+        else:
+            selected = fallback
+    else:
+        selected = {}
+    return _CachedCandidateVectorMap(
+        selected,
+        embedding_backend=backend,
+        embedding_model=model,
+        document_hashes=hashes,
+        embedding_rows=embedding_rows,
+        queried_ids=frozenset(item_by_id),
+    )
 
 
 def _parse_datetime(value: object) -> datetime | None:
@@ -287,7 +365,12 @@ def _parse_datetime(value: object) -> datetime | None:
                 try:
                     parsed = datetime.strptime(value.strip(), "%Y-%m-%d %H:%M:%S")
                 except ValueError:
-                    return None
+                    from .read_dates import read_day
+
+                    parsed_day = read_day(value)
+                    if parsed_day is None:
+                        return None
+                    parsed = datetime.combine(parsed_day, datetime.min.time())
     else:
         return None
     return parsed.replace(tzinfo=parsed.tzinfo or UTC).astimezone(UTC)
@@ -297,6 +380,10 @@ _ELIGIBLE_EVENT_TYPES = frozenset(
     {"save", "reject", "maybe_later", "restore", "read", "librarr_import"}
 )
 _UNSET = object()
+
+
+def _is_undo_compensation(event: Mapping[str, Any]) -> bool:
+    return is_undo_compensation_event(event)
 
 
 def _event_order(
@@ -312,10 +399,7 @@ def _event_order(
     # Stable event ids and input order break timestamp ties. Missing timestamps
     # sort before dated events, allowing a later known action to supersede them.
     timestamp = occurred.timestamp() if isinstance(occurred, datetime) else float("-inf")
-    try:
-        event_id = int(event.get("id") or 0)
-    except (TypeError, ValueError):
-        event_id = 0
+    event_id = normalize_event_order_id(event.get("id"))
     return timestamp, event_id, input_index
 
 
@@ -340,12 +424,20 @@ def _event_label(event: dict[str, Any]) -> tuple[float | None, float]:
             rating = float(event.get("value"))
         except (TypeError, ValueError):
             return None, 0.0
-        if not math.isfinite(rating):
+        if not math.isfinite(rating) or rating <= 0:
             return None, 0.0
-        if rating >= 4:
-            return 1.0, 1.0 if rating >= 5 else 0.85
-        if 0 < rating <= 2:
-            return 0.0, 1.0 if rating <= 1 else 0.85
+        if rating >= 3.5:
+            if rating >= 5:
+                return 1.0, 1.0
+            if rating >= 4:
+                return 1.0, 0.85
+            return 1.0, 0.7
+        if rating <= 2.5:
+            if rating <= 1:
+                return 0.0, 1.0
+            if rating <= 2:
+                return 0.0, 0.85
+            return 0.0, 0.7
     # Three-star and unrated reads are neutral. Opens, searches, and missing
     # actions are not satisfaction labels.
     return None, 0.0
@@ -413,11 +505,16 @@ def _latest_observations(
         identity = book_identity(event.get("title", ""), event.get("author", ""))
         if identity == "\x1f":
             continue
+        is_fallback = _is_undo_compensation(event)
+        existing = deduped.get(identity)
+        if existing is not None and not existing[5] and is_fallback:
+            continue
         occurred = _parse_datetime(event.get("occurred_at"))
         order_key = _event_order(event, input_index, occurred=occurred)
-        existing = deduped.get(identity)
         if existing is None:
-            deduped[identity] = [order_key, order_key, identity, event, occurred]
+            deduped[identity] = [order_key, order_key, identity, event, occurred, is_fallback]
+        elif existing[5] and not is_fallback:
+            existing[:] = [order_key, order_key, identity, event, occurred, False]
         else:
             if order_key < existing[0]:
                 existing[0] = order_key
@@ -428,7 +525,7 @@ def _latest_observations(
 
     vectors = interaction_vectors or {}
     observations: list[dict[str, Any]] = []
-    for _first_key, _winner_key, identity, event, occurred in sorted(
+    for _first_key, _winner_key, identity, event, occurred, _is_fallback in sorted(
         deduped.values(), key=lambda entry: entry[0]
     ):
         label, reliability = _event_label(event)
