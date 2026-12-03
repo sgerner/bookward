@@ -116,7 +116,7 @@ describe('MarkReadErrorAlert and createMarkReadSubmit', () => {
 			formData,
 			submitter: null
 		} as never);
-		expect(action.searchParams.get('view')).toBe('saved');
+		expect(action.search).toBe('?/markRead');
 		expect(formData.get('view')).toBe('saved');
 
 		await (callback as (arg: unknown) => Promise<void>)({

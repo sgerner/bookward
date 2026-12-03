@@ -6,22 +6,29 @@ import {
   applyReadHistoryDelta,
   applyReadingHistoryScores,
   applySourceEnabledToBookSlices,
+  buildActiveWorkspaceReloadUrl,
   buildRecommendationsSearchParams,
   buildViewUrl,
   clearReadingHistoryScores,
+  collectShortlistBookIds,
+  computeShortlistTotalCount,
   createReadingHistoryScoreController,
   createUrlNavigationController,
   fetchRecommendationsPage,
   isSameNavigationUrl,
   mergeLoadedBooks,
+  normalizeHydratedSlices,
   parseReadingHistoryScoreIds,
   readUrlViewState,
   reconcileBookMutation,
   reconcilePagedBooks,
+  resolveNeededHydrationTarget,
   runPagedRecommendationsRequest,
   runReadingHistoryScoreIdBatches,
+  shouldNavigateForWorkspaceReload,
   shouldReloadForSourceToggle,
   sortReadingHistory,
+  splitOverviewBooks,
   type DecisionFilter,
   type ReadingHistoryScoreControllerState,
   type ReadingHistoryScorePatch,
@@ -925,6 +932,32 @@ describe("batched reading-history score buffering and sorting", () => {
     expect(
       sortReadingHistory(items, "score_high", true).map((item) => item.id),
     ).toEqual([12, 11, 10, 13]);
+  });
+
+  it("sorts partial read dates by the start of their represented period", () => {
+    const items = ["2024", "2024-06", "2024-06-15", "2024-05-31"].map(
+      (read_at, index) => ({
+        id: index + 1,
+        title: `Read ${read_at}`,
+        rating: null,
+        read_at,
+        created_at: "2026-01-01T00:00:00Z",
+        algorithm_score: null,
+      }),
+    );
+
+    expect(sortReadingHistory(items, "recent").map((item) => item.id)).toEqual([
+      3,
+      2,
+      4,
+      1,
+    ]);
+    expect(sortReadingHistory(items, "oldest").map((item) => item.id)).toEqual([
+      1,
+      4,
+      2,
+      3,
+    ]);
   });
 });
 
@@ -2127,5 +2160,228 @@ describe("on-demand reading-history score controller and ID batching", () => {
     expect(scoreState.scoredCount).toBe(450);
     expect(requestedBatches.map((b) => b.length)).toEqual([200, 200, 200, 50]);
     expect(items.every((item) => item.algorithm_score !== null)).toBe(true);
+  });
+});
+
+describe("scoped overview hydration, shortlist delta counts, and active-view reload URLs", () => {
+  it("normalizes hydration flags and resolves needed hydration targets per active view and filter", () => {
+    expect(normalizeHydratedSlices(undefined)).toEqual({
+      discover: true,
+      saved: true,
+      decisions: true,
+      history: true,
+    });
+    const unhydrated = normalizeHydratedSlices({
+      discover: false,
+      saved: false,
+      decisions: false,
+      history: false,
+    });
+    expect(
+      resolveNeededHydrationTarget({
+        activeView: "discover",
+        decisionFilter: "all",
+        hydrated: unhydrated,
+      }),
+    ).toBe("discover");
+    expect(
+      resolveNeededHydrationTarget({
+        activeView: "saved",
+        decisionFilter: "all",
+        hydrated: unhydrated,
+      }),
+    ).toBe("saved");
+    expect(
+      resolveNeededHydrationTarget({
+        activeView: "decisions",
+        decisionFilter: "all",
+        hydrated: unhydrated,
+      }),
+    ).toBe("decisions");
+    expect(
+      resolveNeededHydrationTarget({
+        activeView: "decisions",
+        decisionFilter: "read",
+        hydrated: unhydrated,
+      }),
+    ).toBeNull();
+    expect(
+      resolveNeededHydrationTarget({
+        activeView: "settings",
+        decisionFilter: "all",
+        hydrated: unhydrated,
+      }),
+    ).toBe("settings");
+    expect(
+      resolveNeededHydrationTarget({
+        activeView: "sources",
+        decisionFilter: "all",
+        hydrated: unhydrated,
+      }),
+    ).toBeNull();
+    expect(
+      resolveNeededHydrationTarget({
+        activeView: "discover",
+        decisionFilter: "all",
+        hydrated: unhydrated,
+        restoreFenced: true,
+      }),
+    ).toBeNull();
+  });
+
+  it("keeps shortlistTotalCount exact across optimistic and committed triage deltas before and after Shortlist hydration", () => {
+    const split = splitOverviewBooks([
+      book(1, "recommended"),
+      book(2, "saved"),
+      book(3, "imported"),
+    ]);
+    expect(split.discoverBooks.map((b) => b.id)).toEqual([1]);
+    expect(split.shortlistBooks.map((b) => b.id)).toEqual([2, 3]);
+
+    // Initial load on History (?view=decisions): 4 items shortlisted on server, Shortlist unhydrated.
+    let discoverSlice: TestBook[] = [];
+    let shortlistSlice: TestBook[] = [];
+    let decisionSlice: TestBook[] = [
+      book(10, "rejected"),
+      book(11, "maybe_later"),
+    ];
+    let detached = new Map<number, TestBook>();
+    const serverShortlistCount = 4;
+    const baselineShortlistIds = collectShortlistBookIds([
+      shortlistSlice,
+      discoverSlice,
+      decisionSlice,
+    ]);
+    expect(baselineShortlistIds.size).toBe(0);
+
+    expect(
+      computeShortlistTotalCount({
+        hydratedSaved: false,
+        serverShortlistCount,
+        baselineShortlistIds,
+        effectiveBooks: decisionSlice,
+      }),
+    ).toBe(4);
+
+    // Optimistic save of rejected book 10 from History -> badge becomes 5 immediately.
+    expect(
+      computeShortlistTotalCount({
+        hydratedSaved: false,
+        serverShortlistCount,
+        baselineShortlistIds,
+        effectiveBooks: [book(10, "saved"), book(11, "maybe_later")],
+      }),
+    ).toBe(5);
+
+    // Committed save delta stores book 10 in serverShortlistBooks without double-counting.
+    const afterSave = applyBookStatusDeltas(
+      {
+        serverBooks: discoverSlice,
+        serverShortlistBooks: shortlistSlice,
+        serverDecisions: decisionSlice,
+        digestReviewBooks: [],
+        additionalDiscoverBooks: [],
+        additionalDecisionBooks: [],
+        filteredDiscoverBooks: [],
+        queriedDecisionBooks: [],
+        detachedBooks: detached,
+      },
+      [{ id: 10, status: "saved" }],
+    );
+    discoverSlice = afterSave.serverBooks;
+    shortlistSlice = afterSave.serverShortlistBooks;
+    decisionSlice = afterSave.serverDecisions;
+    detached = afterSave.detachedBooks;
+
+    expect(shortlistSlice.map((b) => b.id)).toEqual([10]);
+    expect(
+      computeShortlistTotalCount({
+        hydratedSaved: false,
+        serverShortlistCount,
+        baselineShortlistIds,
+        effectiveBooks: [...shortlistSlice, ...decisionSlice],
+      }),
+    ).toBe(5);
+
+    // Undo restores book 10 back to rejected -> badge returns to 4.
+    const afterUndo = applyBookStatusDeltas(
+      {
+        serverBooks: discoverSlice,
+        serverShortlistBooks: shortlistSlice,
+        serverDecisions: decisionSlice,
+        digestReviewBooks: [],
+        additionalDiscoverBooks: [],
+        additionalDecisionBooks: [],
+        filteredDiscoverBooks: [],
+        queriedDecisionBooks: [],
+        detachedBooks: detached,
+      },
+      [{ id: 10, status: "rejected" }],
+    );
+    expect(
+      computeShortlistTotalCount({
+        hydratedSaved: false,
+        serverShortlistCount,
+        baselineShortlistIds,
+        effectiveBooks: [
+          ...afterUndo.serverShortlistBooks,
+          ...afterUndo.serverDecisions,
+        ],
+      }),
+    ).toBe(4);
+
+    // Once Shortlist hydrates with all 4 saved/imported books, count uses hydrated books directly.
+    const hydratedBooks = [
+      book(20, "saved"),
+      book(21, "imported"),
+      book(22, "saved"),
+      book(23, "saved"),
+    ];
+    expect(
+      computeShortlistTotalCount({
+        hydratedSaved: true,
+        serverShortlistCount: 4,
+        baselineShortlistIds: collectShortlistBookIds([hydratedBooks]),
+        effectiveBooks: hydratedBooks,
+      }),
+    ).toBe(4);
+    expect(
+      computeShortlistTotalCount({
+        hydratedSaved: true,
+        serverShortlistCount: 4,
+        baselineShortlistIds: collectShortlistBookIds([hydratedBooks]),
+        effectiveBooks: [
+          book(20, "read"),
+          book(21, "imported"),
+          book(22, "saved"),
+          book(23, "saved"),
+        ],
+      }),
+    ).toBe(3);
+  });
+
+  it("builds active-view reload URLs and navigates when shallow URL diverges from routed page.url", () => {
+    const targetSettings = buildActiveWorkspaceReloadUrl({
+      baseUrl: new URL("http://bookward.test/?view=settings"),
+      activeView: "settings",
+      decisionFilter: "all",
+      decisionFilterHint: undefined,
+      digestMode: false,
+    } as never);
+    expect(targetSettings.href).toBe("http://bookward.test/?view=settings");
+    expect(
+      shouldNavigateForWorkspaceReload({
+        routedUrl: new URL("http://bookward.test/"),
+        shallowUrl: new URL("http://bookward.test/?view=settings"),
+        targetUrl: targetSettings,
+      }),
+    ).toBe(true);
+    expect(
+      shouldNavigateForWorkspaceReload({
+        routedUrl: new URL("http://bookward.test/?view=settings"),
+        shallowUrl: null,
+        targetUrl: targetSettings,
+      }),
+    ).toBe(false);
   });
 });

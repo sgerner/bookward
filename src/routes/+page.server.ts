@@ -22,10 +22,23 @@ import {
   isRestoreFenceMessage,
 } from "#lib/restore-fence.js";
 import {
+  readDecisionFilter,
+  readView,
+  type HydratedOverviewSlices,
+} from "#lib/page-state.js";
+import {
   RATING_VALIDATION_MESSAGE,
   isQuarterStarRating,
   parseStarRating,
 } from "#lib/reading-history-ratings.js";
+import {
+  normalizeIanaTimeZone,
+  parseOptionalReadAtInput,
+} from "#lib/reading-history-dates.js";
+import {
+  buildEngineOverviewPath,
+  mapOverviewSlicePayload,
+} from "#lib/server/overview.js";
 import { toPageBook } from "#lib/server/recommendations.js";
 import { hasCachedFormData, requestFormData } from "#lib/server/request-context.js";
 import { z } from "zod";
@@ -44,7 +57,9 @@ type Overview = {
     accepted_candidates?: number;
     recommended_candidates?: number;
     decision_candidates?: number;
+    shortlist_candidates?: number;
   };
+  hydrated?: Partial<HydratedOverviewSlices>;
   preparation?: {
     active?: boolean;
     scanning?: boolean;
@@ -82,6 +97,8 @@ type Overview = {
     author: string;
     rating: number | null;
     read_at: string | null;
+    source?: string;
+    created_at?: string;
   }>;
   sources: Array<{
     id: number;
@@ -132,6 +149,17 @@ type Overview = {
   };
 };
 
+type DigestDelivery = {
+  id: string;
+  period_key: string;
+  channel: "discord" | "email";
+  status: "pending" | "sent" | "failed";
+  error: string | null;
+  created_at: string;
+  updated_at: string;
+  sent_at: string | null;
+};
+
 type DigestSettings = {
   enabled: boolean;
   channels: Array<"discord" | "email">;
@@ -151,26 +179,22 @@ type DigestSettings = {
   smtp_username_set: boolean;
   smtp_password_set: boolean;
   last_period: string;
-  last_delivery: {
-    id: string;
-    period_key: string;
-    channel: "discord" | "email";
-    status: "pending" | "sent" | "failed";
-    error: string | null;
-    created_at: string;
-    updated_at: string;
-    sent_at: string | null;
-  } | null;
+  last_delivery: DigestDelivery | null;
+  channel_deliveries?: {
+    discord: DigestDelivery | null;
+    email: DigestDelivery | null;
+  };
 };
 
 const NON_DISCOVER_VIEWS = new Set(["saved", "decisions", "sources", "settings"]);
 
-async function shouldTrackDiscoverImpressions(
+async function resolveExplicitLoadView(
   url: URL,
   request: Request | undefined,
-): Promise<boolean> {
-  let explicitView = url.searchParams.get("view")?.trim() || null;
-  if (!explicitView && request?.method === "POST") {
+): Promise<string | null> {
+  const explicitView = url.searchParams.get("view")?.trim() || null;
+  if (explicitView) return explicitView;
+  if (request?.method === "POST") {
     const contentType = request.headers?.get("content-type") || "";
     const isFormBody =
       contentType.includes("multipart/form-data") ||
@@ -180,13 +204,21 @@ async function shouldTrackDiscoverImpressions(
         const form = await requestFormData(request);
         const submittedView = form.get("view");
         if (typeof submittedView === "string" && submittedView.trim()) {
-          explicitView = submittedView.trim();
+          return submittedView.trim();
         }
       } catch {
-        explicitView = null;
+        return null;
       }
     }
   }
+  return null;
+}
+
+function shouldTrackDiscoverImpressions(
+  explicitView: string | null,
+  url: URL,
+  request: Request | undefined,
+): boolean {
   const isInvalidatedDataRequest = (() => {
     if (url.searchParams.has("x-sveltekit-invalidated")) return true;
     if (request?.headers?.get("x-sveltekit-invalidated")?.trim()) return true;
@@ -208,40 +240,43 @@ async function shouldTrackDiscoverImpressions(
   return !isMutationOrRevalidation;
 }
 
-const distinctGenres = (items: Array<{ genres: string[] }>) => {
-  const seen = new Map<string, string>();
-  for (const item of items) {
-    for (const raw of item.genres ?? []) {
-      const cleaned = String(raw ?? "").trim();
-      if (cleaned && !seen.has(cleaned.toLowerCase())) {
-        seen.set(cleaned.toLowerCase(), cleaned);
-      }
-    }
-  }
-  return [...seen.values()].sort((left, right) => left.localeCompare(right));
-};
-
 export const load: PageServerLoad = async ({ url, request, locals }) => {
   if (locals?.engineUnavailable) {
     throwEngineUnavailable(locals.engineUnavailableReason);
   }
-  const isDiscoverView = await shouldTrackDiscoverImpressions(url, request);
-  const overviewPath = isDiscoverView
-    ? "/api/overview?recommendation_limit=24&decision_limit=24"
-    : "/api/overview?recommendation_limit=24&decision_limit=24&track_impressions=false";
-  const overviewRequest = engine<Overview>(overviewPath);
+  const explicitView = await resolveExplicitLoadView(url, request);
+  const activeView = readView(explicitView);
+  const trackImpressions = shouldTrackDiscoverImpressions(
+    explicitView,
+    url,
+    request,
+  );
+  const decisionFilter =
+    activeView === "decisions"
+      ? readDecisionFilter(url.searchParams.get("filter"))
+      : undefined;
+  const overviewRequest = engine<Overview>(
+    buildEngineOverviewPath({
+      view: activeView,
+      filter: decisionFilter,
+      recommendationLimit: 24,
+      decisionLimit: 24,
+      trackImpressions: activeView === "discover" ? trackImpressions : undefined,
+    }),
+  );
   const fetchBackupStatus = () =>
     engine<BackupStatus>("/api/backups")
       .then((status) => ({ ...fallbackBackupStatus, ...status }))
       .catch(() => fallbackBackupStatus);
-  const isSettings = url.searchParams.get("view") === "settings";
+  const isSettings = activeView === "settings";
   const backupStatusRequest = isSettings
     ? fetchBackupStatus()
     : Promise.resolve(null);
   const catalogQualityRequest = isSettings
     ? engine<unknown>("/api/candidates/quality").catch(() => null)
     : Promise.resolve(null);
-  let digestPeriod = url.searchParams.get("digest_period");
+  let digestPeriod =
+    activeView === "discover" ? url.searchParams.get("digest_period") : null;
   const digestReviewRequest = digestPeriod
     ? engine<{
         ids?: unknown[];
@@ -300,6 +335,13 @@ export const load: PageServerLoad = async ({ url, request, locals }) => {
         decision_genres: [],
         history: [],
         readCount: 0,
+        shortlistCount: 0,
+        hydrated: {
+          discover: false,
+          saved: false,
+          decisions: false,
+          history: false,
+        },
         backupStatus,
         catalogQuality: normalizeCatalogQuality(null),
         digestReview: {
@@ -314,6 +356,7 @@ export const load: PageServerLoad = async ({ url, request, locals }) => {
           goodreads_rss_last_status: "",
           goodreads_rss_last_attempt_at: "",
           goodreads_rss_last_error: "",
+          default_source_id: null as number | null,
           default_source_enabled: 1,
           librar_url: "",
           librar_connected: 0,
@@ -347,27 +390,9 @@ export const load: PageServerLoad = async ({ url, request, locals }) => {
   ]);
   const catalogQuality = isSettings ? normalizeCatalogQuality(rawCatalogQuality) : null;
   const builtIn = overview.sources.find((source) => source.is_default);
-  const rawRunId = overview.recommendation_run_id?.trim() ?? "";
-  const books = overview.recommendations.map((book) => {
-    const pageBook = toPageBook(book);
-    return {
-      ...pageBook,
-      recommendation_run_id:
-        pageBook.status === "recommended"
-          ? pageBook.recommendation_run_id.trim() || rawRunId
-          : "",
-    };
-  });
-  const hasEligibleExposure = books.some((book) => book.status === "recommended");
-  const runId = hasEligibleExposure
-    ? books.find(
-        (book) => book.status === "recommended" && book.recommendation_run_id,
-      )?.recommendation_run_id || rawRunId
-    : "";
+  const mappedOverview = mapOverviewSlicePayload(overview);
+  const { books } = mappedOverview;
   const overviewBooksById = new Map(books.map((book) => [book.id, book]));
-  const decisions = (overview.decisions ?? []).map((book) =>
-    toPageBook({ ...book, recommendation_run_id: "" }),
-  );
   let digestReviewIds: number[] = [];
   let digestReviewBooks: typeof books = [];
   if (digestPeriod) {
@@ -391,53 +416,25 @@ export const load: PageServerLoad = async ({ url, request, locals }) => {
       }
     }
   }
-  const recommendationGenres = Array.isArray(overview.recommendation_genres)
-    ? distinctGenres([{ genres: overview.recommendation_genres }])
-    : distinctGenres(books.filter((book) => book.status === "recommended"));
-  const decisionGenres = Array.isArray(overview.decision_genres)
-    ? distinctGenres([{ genres: overview.decision_genres }])
-    : distinctGenres(decisions);
-  const fallbackDecisionCount =
-    books.filter((book) => book.status === "saved" || book.status === "imported")
-      .length + decisions.length;
-  const candidateCount =
-    typeof overview.counts?.candidates === "number"
-      ? overview.counts.candidates
-      : books.length + decisions.length;
-  const acceptedCandidateCount =
-    typeof overview.counts?.accepted_candidates === "number"
-      ? overview.counts.accepted_candidates
-      : books.length + decisions.length;
-  const priorDecisionCount =
-    typeof overview.counts?.decision_candidates === "number"
-      ? overview.counts.decision_candidates
-      : fallbackDecisionCount;
-  const preparationScanning = Boolean(overview.preparation?.scanning);
-  const preparationScoring = Boolean(overview.preparation?.scoring);
-  const preparation = {
-    active: Boolean(
-      overview.preparation?.active || preparationScanning || preparationScoring,
-    ),
-    scanning: preparationScanning,
-    scoring: preparationScoring,
-  };
   return {
     user: locals.user,
     restoreFenced: false,
     restoreFenceDetail: "",
-    recommendation_run_id: runId,
+    recommendation_run_id: mappedOverview.recommendation_run_id,
     books,
-    recommendations_has_more: overview.recommendations_has_more === true,
-    recommendation_genres: recommendationGenres,
-    decisions,
-    decisions_has_more: overview.decisions_has_more === true,
-    decision_genres: decisionGenres,
-    history: overview.history,
-    readCount: overview.counts?.reads ?? overview.history.length,
-    candidateCount,
-    acceptedCandidateCount,
-    priorDecisionCount,
-    preparation,
+    recommendations_has_more: mappedOverview.recommendations_has_more,
+    recommendation_genres: mappedOverview.recommendation_genres,
+    decisions: mappedOverview.decisions,
+    decisions_has_more: mappedOverview.decisions_has_more,
+    decision_genres: mappedOverview.decision_genres,
+    history: mappedOverview.history,
+    readCount: mappedOverview.readCount,
+    shortlistCount: mappedOverview.shortlistCount,
+    candidateCount: mappedOverview.candidateCount,
+    acceptedCandidateCount: mappedOverview.acceptedCandidateCount,
+    priorDecisionCount: mappedOverview.priorDecisionCount,
+    preparation: mappedOverview.preparation,
+    hydrated: mappedOverview.hydrated,
     backupStatus,
     catalogQuality,
     digestReview: {
@@ -458,6 +455,7 @@ export const load: PageServerLoad = async ({ url, request, locals }) => {
       goodreads_rss_last_status: overview.settings.goodreads_rss_last_status ?? "",
       goodreads_rss_last_attempt_at: overview.settings.goodreads_rss_last_attempt_at ?? "",
       goodreads_rss_last_error: overview.settings.goodreads_rss_last_error ?? "",
+      default_source_id: builtIn?.id ?? null,
       default_source_enabled: builtIn?.enabled ?? 1,
       librar_url: overview.settings.librarr_url,
       librar_connected: overview.settings.librarr_api_key_set ? 1 : 0,
@@ -512,28 +510,8 @@ const optionalFormText = (data: FormData, key: string) => {
 };
 const parseReadAtDateInput = (
   raw: string,
-): { ok: true; value: string | undefined } | { ok: false; message: string } => {
-  const cleaned = raw.trim();
-  if (!cleaned) return { ok: true, value: undefined };
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(cleaned)) {
-    return { ok: false, message: "Enter a valid completion date (YYYY-MM-DD)." };
-  }
-  const [year, month, day] = cleaned.split("-").map(Number);
-  const parsed = new Date(Date.UTC(year, month - 1, day));
-  if (
-    Number.isNaN(parsed.valueOf()) ||
-    parsed.getUTCFullYear() !== year ||
-    parsed.getUTCMonth() + 1 !== month ||
-    parsed.getUTCDate() !== day
-  ) {
-    return { ok: false, message: "Enter a valid completion date (YYYY-MM-DD)." };
-  }
-  const todayUtc = new Date().toISOString().slice(0, 10);
-  if (cleaned > todayUtc) {
-    return { ok: false, message: "Completion date cannot be in the future." };
-  }
-  return { ok: true, value: cleaned };
-};
+  timezone?: unknown,
+) => parseOptionalReadAtInput(raw, timezone);
 const toPageSource = (source: Overview["sources"][number]) => ({
   ...source,
   label: source.name,
@@ -575,6 +553,24 @@ const updateSourceLifecycle = async (
     return fail(engineStatus(error), { message: message(error) });
   }
 };
+type SyncedShelves = Partial<Record<"to-read" | "currently-reading", number>>;
+
+function formatSyncedShelvesSummary(shelves?: SyncedShelves | null): string | null {
+  if (!shelves) return null;
+  const toRead = Math.max(0, Math.trunc(Number(shelves["to-read"] ?? 0) || 0));
+  const currentlyReading = Math.max(
+    0,
+    Math.trunc(Number(shelves["currently-reading"] ?? 0) || 0),
+  );
+  const total = toRead + currentlyReading;
+  if (total === 0) return null;
+  const parts: string[] = [];
+  if (toRead > 0) parts.push(`${toRead} to-read`);
+  if (currentlyReading > 0) parts.push(`${currentlyReading} currently-reading`);
+  const shelfNoun = total === 1 ? "shelf book" : "shelf books";
+  return `${total} ${shelfNoun} (${parts.join(", ")})`;
+}
+
 async function handleCsvImport(request: Request) {
   let incoming: FormData;
   try {
@@ -596,6 +592,7 @@ async function handleCsvImport(request: Request) {
     const result = await engine<{
       imported: number;
       source?: string;
+      shelves?: SyncedShelves;
       job_id?: string | null;
     }>(
       "/api/import/csv",
@@ -603,11 +600,17 @@ async function handleCsvImport(request: Request) {
     );
     const provider = formatReadingSourceProvider(result.source);
     const noun = result.imported === 1 ? "book" : "books";
+    const shelfSummary = formatSyncedShelvesSummary(result.shelves);
+    const importSummary = shelfSummary
+      ? result.imported === 0
+        ? `Synced ${shelfSummary} from ${provider}`
+        : `Imported ${result.imported} ${noun} and synced ${shelfSummary} from ${provider}`
+      : `Imported ${result.imported} ${noun} from ${provider}`;
     if (result.job_id) {
       const job = await waitForJob(result.job_id, 20);
       if (job.status === "complete") {
         return {
-          message: `Imported ${result.imported} ${noun} from ${provider} and refreshed recommendations.`,
+          message: `${importSummary} and refreshed recommendations.`,
           reloadWorkspace: true,
         };
       }
@@ -615,16 +618,16 @@ async function handleCsvImport(request: Request) {
         return fail(502, {
           message:
             job.error ||
-            `Imported ${result.imported} ${noun} from ${provider}, but recommendation refresh failed.`,
+            `${importSummary}, but recommendation refresh failed.`,
         });
       }
       return {
-        message: `Imported ${result.imported} ${noun} from ${provider}. Recommendation refresh is still running (${result.job_id.slice(0, 8)}).`,
+        message: `${importSummary}. Recommendation refresh is still running (${result.job_id.slice(0, 8)}).`,
         reloadWorkspace: true,
       };
     }
     return {
-      message: `Imported ${result.imported} ${noun} from ${provider}.`,
+      message: `${importSummary}.`,
       reloadWorkspace: true,
     };
   } catch (error) {
@@ -1093,7 +1096,11 @@ export const actions: Actions = {
     const historical = ["1", "true", "on"].includes(
       formText(data, "historical").toLowerCase(),
     );
-    const parsedReadAt = parseReadAtDateInput(formText(data, "read_at"));
+    const callerTimezone = normalizeIanaTimeZone(formText(data, "timezone"));
+    const parsedReadAt = parseReadAtDateInput(
+      formText(data, "read_at"),
+      callerTimezone,
+    );
     if (
       !id.success ||
       !parsedRating.ok ||
@@ -1124,6 +1131,7 @@ export const actions: Actions = {
           ...(rating === undefined ? {} : { rating }),
           ...(historical ? { historical: true } : {}),
           ...(parsedReadAt.value === undefined ? {} : { read_at: parsedReadAt.value }),
+          ...(callerTimezone ? { timezone: callerTimezone } : {}),
         }),
       });
       const delta = {
@@ -1876,12 +1884,29 @@ export const actions: Actions = {
       return fail(engineStatus(error), { message: message(error) });
     }
     try {
-      const result = await engine<{ imported: number }>(
-        "/api/import/goodreads/rss",
-        { method: "POST", body: JSON.stringify({ url: url.data }) },
-      );
+      const result = await engine<{
+        imported: number;
+        shelves?: SyncedShelves;
+      }>("/api/import/goodreads/rss", {
+        method: "POST",
+        body: JSON.stringify({ url: url.data }),
+      });
+      const noun = result.imported === 1 ? "book" : "books";
+      const shelfSummary = formatSyncedShelvesSummary(result.shelves);
+      if (shelfSummary) {
+        if (result.imported === 0) {
+          return {
+            message: `Saved and synced ${shelfSummary} from Goodreads. Automatic sync runs nightly at 02:00 UTC.`,
+            reloadWorkspace: true,
+          };
+        }
+        return {
+          message: `Saved and synced ${result.imported} ${noun} and ${shelfSummary} from Goodreads. Automatic sync runs nightly at 02:00 UTC.`,
+          reloadWorkspace: true,
+        };
+      }
       return {
-        message: `Saved and synced ${result.imported} books from Goodreads. Automatic sync runs nightly at 02:00 UTC.`,
+        message: `Saved and synced ${result.imported} ${noun} from Goodreads. Automatic sync runs nightly at 02:00 UTC.`,
         reloadWorkspace: true,
       };
     } catch (error) {
@@ -2712,7 +2737,7 @@ function digestRunMessage(result: string | null, jobId: string, jobStatus: strin
   const parsed = parseDigestJobResult(result);
   if (parsed?.status === "skipped") {
     if (parsed.reason === "no_new_recommendations") {
-      return "Digest skipped: no new recommendations matched your minimum score.";
+      return "Digest skipped: no new recommendations matched your minimum score. Your weekly schedule stays armed.";
     }
     if (parsed.reason === "already_delivered") {
       return parsed.period

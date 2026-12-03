@@ -195,24 +195,27 @@ def _discover_impression_sql(alias: str = "recommendation_impressions") -> str:
         f"AND {snapshot_status_expr} IN ('', 'recommended') "
         f"AND NOT ("
         f"{run_status_expr} != 'recommended' "
-        f"AND NOT EXISTS ("
+        f"AND ("
         f"SELECT 1 FROM recommendation_evidence_exposures e "
         f"WHERE e.run_id = {alias}.run_id "
-        f"AND e.candidate_id = {alias}.candidate_id"
-        f") "
-        f"AND EXISTS ("
+        f"AND e.candidate_id = {alias}.candidate_id "
+        f"LIMIT 1"
+        f") IS NULL "
+        f"AND ("
         f"SELECT 1 FROM recommendation_events pe "
         f"WHERE pe.candidate_id = {alias}.candidate_id "
         f"AND pe.event_type IN ('save', 'reject', 'maybe_later', 'librarr_import') "
         f"AND julianday(pe.occurred_at) < julianday({alias}.presented_at) "
-        f"AND NOT EXISTS ("
+        f"AND ("
         f"SELECT 1 FROM recommendation_events re "
         f"WHERE re.candidate_id = {alias}.candidate_id "
         f"AND re.event_type = 'restore' "
         f"AND julianday(re.occurred_at) > julianday(pe.occurred_at) "
-        f"AND julianday(re.occurred_at) <= julianday({alias}.presented_at)"
-        f")"
-        f")"
+        f"AND julianday(re.occurred_at) <= julianday({alias}.presented_at) "
+        f"LIMIT 1"
+        f") IS NULL "
+        f"LIMIT 1"
+        f") IS NOT NULL"
         f") "
         f"THEN 1 ELSE 0 END"
     )
@@ -719,6 +722,20 @@ def _read_time(value: Any):
     raw = str(value or "").strip()
     if not raw:
         return None, False
+    if len(raw) == 4 and raw.isdigit():
+        year = int(raw)
+        if 1000 <= year <= 9999:
+            return datetime(year, 1, 1, tzinfo=UTC), True
+        return None, False
+    if len(raw) == 7 and raw[4] in {"-", "/"}:
+        try:
+            year = int(raw[:4])
+            month = int(raw[5:])
+        except ValueError:
+            return None, False
+        if 1000 <= year <= 9999 and 1 <= month <= 12:
+            return datetime(year, month, 1, tzinfo=UTC), True
+        return None, False
     if len(raw) >= 10 and raw[4:5] == "/" and raw[7:8] == "/":
         raw = f"{raw[:4]}-{raw[5:7]}-{raw[8:]}"
     try:
@@ -823,15 +840,21 @@ def _latest_preceding_impression(
     )
 
 
-def _read_label(read: dict[str, Any]):
-    rating = read.get("rating")
-    if rating is None:
-        return 0.75, "completed_unrated", 0.4
+def _normalized_read_rating(raw_rating: Any) -> float | None:
+    if raw_rating is None or isinstance(raw_rating, bool):
+        return None
     try:
-        rating = float(rating)
+        rating = float(raw_rating)
     except (TypeError, ValueError):
-        return 0.75, "completed_unrated", 0.4
+        return None
     if not math.isfinite(rating) or rating <= 0 or rating > 5:
+        return None
+    return rating
+
+
+def _read_label(read: dict[str, Any]):
+    rating = _normalized_read_rating(read.get("rating"))
+    if rating is None:
         return 0.75, "completed_unrated", 0.4
     if rating >= 4:
         return 1.0, "rating_positive", 1.0
@@ -970,7 +993,7 @@ def _attribute_read_outcomes_in_connection(con) -> dict[str, int]:
             "read_source": str(read.get("source") or "unknown")[:32],
             "time_precision": "day" if day_precision else "timestamp",
         }
-        read_value = float(read["rating"]) if read.get("rating") is not None else None
+        read_value = _normalized_read_rating(read.get("rating"))
         occurred_at = read.get("read_at") or read.get("created_at") or utc_now()
 
         # Candidate foreign keys cascade on delete, so any surviving read event
@@ -1147,8 +1170,7 @@ def sync_read_rating_in_connection(con, read: dict[str, Any]) -> dict[str, int]:
     """Synchronize read telemetry and attributed outcomes after an inline rating edit."""
 
     read_id = int(read["id"])
-    rating_raw = read.get("rating")
-    rating_value = _validate_value(float(rating_raw) if rating_raw is not None else None)
+    rating_value = _validate_value(_normalized_read_rating(read.get("rating")))
     label, label_kind, confidence = _read_label(read)
 
     existing_events = [
@@ -1475,11 +1497,7 @@ def reconcile_read_outcomes_in_connection(
     if read_time is not None and not skip_attribution:
         impression = _latest_preceding_impression(con, candidate_id, read_time, day_precision)
 
-    rating_value = (
-        _validate_value(float(read_row["rating"]))
-        if read_row.get("rating") is not None
-        else None
-    )
+    rating_value = _validate_value(_normalized_read_rating(read_row.get("rating")))
     label, label_kind, confidence = _read_label(read_row)
     metadata: dict[str, Any] = {
         "read_source": str(read_row.get("source") or "unknown")[:32],

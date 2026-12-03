@@ -1475,7 +1475,7 @@ def test_impression_fatigue_and_llm_reranker_replay_without_network_or_secret_le
         )
 
 
-def test_runtime_source_lineage_covers_all_twenty_two_modules_and_tracks_stage_edits(
+def test_runtime_source_lineage_covers_all_twenty_three_modules_and_tracks_stage_edits(
     tmp_path: Path, monkeypatch
 ):
     import shutil
@@ -1483,10 +1483,11 @@ def test_runtime_source_lineage_covers_all_twenty_two_modules_and_tracks_stage_e
     decision_evidence_module._runtime_source_lineage.cache_clear()
     try:
         lineage = decision_evidence_module._runtime_source_lineage()
-        assert len(lineage["source_hashes"]) == 22
+        assert len(lineage["source_hashes"]) == 23
         assert {
             "impression_fatigue.py",
             "llm_reranker.py",
+            "read_profile.py",
             "read_dates.py",
             "run_metadata.py",
             "evidence_archive.py",
