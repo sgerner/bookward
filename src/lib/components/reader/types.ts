@@ -51,6 +51,7 @@ export type FormState =
   | {
       message?: string;
       error?: boolean;
+      status?: string;
       job_id?: string;
       token?: string;
       id?: number;

@@ -47,6 +47,7 @@ from .database import (
 )
 from .tenancy import profile_database_path
 from .identity import (
+    WorkIdentityIndex,
     book_author_identity_key,
     book_author_identity_keys,
     book_catalog_title_identity_key,
@@ -1962,17 +1963,55 @@ def _librarything_authors(row_map: dict[str, str]) -> tuple[str, str]:
     return primary, ", ".join(secondary_parts)[:500]
 
 
-def _storygraph_authors(value) -> tuple[str, str]:
+def _split_storygraph_author_list(value) -> list[str]:
     parts = [part.strip() for part in str(value or "").split(",") if part.strip()]
     if not parts:
+        return []
+    merged: list[str] = []
+    for part in parts:
+        if merged and part.rstrip(".").casefold() in _STORYGRAPH_AUTHOR_SUFFIXES:
+            merged[-1] = f"{merged[-1]}, {part}"
+        else:
+            merged.append(part)
+    return merged
+
+
+_STORYGRAPH_AUTHOR_ROLE_RE = re.compile(r"\(([^)]*)\)")
+_STORYGRAPH_COAUTHOR_ROLES = frozenset({"author", "co-author", "coauthor", "writer"})
+
+
+def _clean_storygraph_coauthor(candidate: str) -> str:
+    roles = [
+        match.strip().casefold()
+        for match in _STORYGRAPH_AUTHOR_ROLE_RE.findall(candidate)
+        if match.strip()
+    ]
+    if roles and not any(role in _STORYGRAPH_COAUTHOR_ROLES for role in roles):
+        return ""
+    cleaned = re.sub(r"\s*\([^)]*\)\s*", " ", candidate)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _storygraph_authors(authors_value, contributors_value=None) -> tuple[str, str]:
+    author_list = _split_storygraph_author_list(authors_value)
+    if not author_list:
         return "", ""
-    primary = parts[0]
-    rest_start = 1
-    if len(parts) > 1 and parts[1].rstrip(".").casefold() in _STORYGRAPH_AUTHOR_SUFFIXES:
-        primary = f"{primary}, {parts[1]}"
-        rest_start = 2
-    additional = ", ".join(parts[rest_start:])
-    return primary[:300], additional[:500]
+    primary_clean = re.sub(r"\s*\([^)]*\)\s*", " ", author_list[0])
+    primary = re.sub(r"\s+", " ", primary_clean).strip()[:300]
+    if not primary:
+        return "", ""
+    seen = {primary.casefold()}
+    secondary: list[str] = []
+    for candidate in (*author_list[1:], *_split_storygraph_author_list(contributors_value)):
+        cleaned = _clean_storygraph_coauthor(candidate)
+        if not cleaned:
+            continue
+        norm = cleaned.casefold()
+        if norm in seen:
+            continue
+        seen.add(norm)
+        secondary.append(cleaned)
+    return primary, ", ".join(secondary)[:500]
 
 
 def _storygraph_primary_author(value) -> str:
@@ -2297,7 +2336,9 @@ def import_csv(content: bytes, *, connection=None) -> dict[str, int | str]:
             title = row_map.get("title", "")[:500]
             added_at: str | None = None
             if source == "storygraph_csv":
-                author, additional_authors = _storygraph_authors(row_map.get("authors"))
+                author, additional_authors = _storygraph_authors(
+                    row_map.get("authors"), row_map.get("contributors")
+                )
                 shelf = row_map.get("read status", "").lower()
                 isbn = _storygraph_isbn(row_map.get("isbn/uid"))
                 rating_raw = row_map.get("star rating", "")
@@ -2848,7 +2889,7 @@ def _select_read_work_identity_batch(
         "AND q.quality_status='accepted' AND s.enabled=1"
     )
 
-    candidates_by_author: dict[str, list[tuple[dict, set]]] = {}
+    candidates_by_author: dict[str, list[tuple[dict, WorkIdentityIndex]]] = {}
     for candidate in candidates:
         if not book_openlibrary_work_id(candidate):
             continue
@@ -2884,7 +2925,7 @@ def _select_read_work_identity_batch(
         if not read_author_keys:
             continue
         seen_candidate_ids: set[int] = set()
-        author_candidates: list[tuple[dict, set]] = []
+        author_candidates: list[tuple[dict, WorkIdentityIndex]] = []
         for author_key in read_author_keys:
             for candidate, candidate_keys in candidates_by_author.get(author_key, ()):
                 candidate_id = int(candidate["id"])
@@ -2897,7 +2938,7 @@ def _select_read_work_identity_batch(
         unmatched = [
             candidate
             for candidate, candidate_keys in author_candidates
-            if not (read_keys & candidate_keys)
+            if not read_keys.matches_index(candidate_keys)
         ]
         if not unmatched:
             continue
