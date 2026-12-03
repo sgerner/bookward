@@ -10,6 +10,8 @@ const engineDockerfilePath = join(rootDir, 'engine', 'Dockerfile');
 const engineDockerignorePath = join(rootDir, 'engine', '.dockerignore');
 const hasEngineDockerConfig =
 	existsSync(engineDockerfilePath) && existsSync(engineDockerignorePath);
+const ciWorkflowPath = join(rootDir, '.github', 'workflows', 'ci.yml');
+const hasCiWorkflow = existsSync(ciWorkflowPath);
 
 function readConfigLines(filePath: string): string[] {
 	if (!existsSync(filePath)) return [];
@@ -64,6 +66,118 @@ function parseStageInstructions(dockerfileLines: string[], stageName: string): s
 	}
 
 	return stages.get(stageName) ?? [];
+}
+
+function joinContinuedLines(dockerfileLines: string[]): string[] {
+	const joined: string[] = [];
+	let buffer = '';
+	for (const line of dockerfileLines) {
+		if (line.endsWith('\\')) {
+			const withoutSlash = line.slice(0, -1).trimEnd();
+			buffer = buffer ? `${buffer} ${withoutSlash}` : withoutSlash;
+		} else if (buffer) {
+			joined.push(`${buffer} ${line}`);
+			buffer = '';
+		} else {
+			joined.push(line);
+		}
+	}
+	if (buffer) {
+		joined.push(buffer);
+	}
+	return joined;
+}
+
+function validateEngineRuntimeAndCiBackupConfig(
+	dockerfileLines: string[],
+	ciWorkflowSource: string,
+): string[] {
+	const errors: string[] = [];
+	const runtimeStage = parseStageInstructions(joinContinuedLines(dockerfileLines), 'runtime');
+	if (runtimeStage.length === 0) {
+		errors.push('engine/Dockerfile missing runtime stage');
+		return errors;
+	}
+
+	const envTokens = runtimeStage
+		.filter((line) => line.startsWith('ENV '))
+		.flatMap((line) => line.slice(4).trim().split(/\s+/));
+	if (!envTokens.includes('AFTERWORD_DB=/data/afterword.db')) {
+		errors.push('engine/Dockerfile runtime stage must set AFTERWORD_DB=/data/afterword.db');
+	}
+	if (!envTokens.includes('AFTERWORD_BACKUP_DIR=/backups')) {
+		errors.push('engine/Dockerfile runtime stage must set AFTERWORD_BACKUP_DIR=/backups');
+	}
+
+	const userAfterwordIndex = runtimeStage.indexOf('USER afterword');
+	if (userAfterwordIndex < 0) {
+		errors.push('engine/Dockerfile runtime stage must switch to USER afterword');
+	}
+
+	const storagePrepIndex = runtimeStage.findIndex(
+		(line) =>
+			line.startsWith('RUN ') &&
+			/mkdir\s+-p(?:\s+\S+)*\s+\/data(?:\s|$)/.test(line) &&
+			/mkdir\s+-p(?:\s+\S+)*\s+\/backups(?:\s|$)/.test(line) &&
+			/chown\s+-R\s+afterword:afterword(?:\s+\S+)*\s+\/data(?:\s|$)/.test(line) &&
+			/chown\s+-R\s+afterword:afterword(?:\s+\S+)*\s+\/backups(?:\s|$)/.test(line),
+	);
+	if (storagePrepIndex < 0) {
+		errors.push(
+			'engine/Dockerfile runtime stage must create and chown /data and /backups for afterword',
+		);
+	} else if (userAfterwordIndex >= 0 && storagePrepIndex >= userAfterwordIndex) {
+		errors.push('engine/Dockerfile runtime stage must create /data and /backups before USER afterword');
+	}
+
+	if (!runtimeStage.includes('VOLUME ["/data", "/backups"]')) {
+		errors.push('engine/Dockerfile runtime stage must declare VOLUME ["/data", "/backups"]');
+	}
+
+	const engineRunMatch =
+		/docker run -d[\s\S]*?--name bookward-smoke-engine[\s\S]*?bookward-engine:ci/.exec(
+			ciWorkflowSource,
+		);
+	if (!engineRunMatch) {
+		errors.push('ci.yml must boot bookward-smoke-engine from bookward-engine:ci');
+	} else if (engineRunMatch[0].includes('AFTERWORD_BACKUP_DIR')) {
+		errors.push(
+			'ci.yml bookward-smoke-engine must rely on the image AFTERWORD_BACKUP_DIR default without -e override',
+		);
+	}
+
+	const smokeExecIndex = ciWorkflowSource.indexOf('python /tmp/community_smoke.py');
+	const backupExecMatch =
+		/docker exec\s+-i\s+bookward-smoke-engine\s+python\s+-\s*<<'PY'([\s\S]*?)^\s*PY\b/m.exec(
+			ciWorkflowSource,
+		);
+	if (smokeExecIndex < 0) {
+		errors.push('ci.yml must run python /tmp/community_smoke.py');
+	}
+	if (!backupExecMatch) {
+		errors.push(
+			'ci.yml must run docker exec -i bookward-smoke-engine python heredoc to verify /backups',
+		);
+	} else {
+		if (smokeExecIndex >= 0 && backupExecMatch.index <= smokeExecIndex) {
+			errors.push('ci.yml must verify /backups on bookward-smoke-engine after community_smoke.py');
+		}
+		const scriptBody = backupExecMatch[1];
+		for (const requiredToken of [
+			'backup_directory()',
+			'auth_backup_directory()',
+			'Path("/backups")',
+			'Path("/backups/auth-registry")',
+			'create_backup()',
+			'create_auth_backup()',
+		]) {
+			if (!scriptBody.includes(requiredToken)) {
+				errors.push(`ci.yml /backups smoke check missing ${requiredToken}`);
+			}
+		}
+	}
+
+	return errors;
 }
 
 const REQUIRED_DOCKERIGNORE_RULES = [
@@ -570,10 +684,18 @@ describe.skipIf(!hasEngineDockerConfig)('engine Docker build configuration (./en
 		expect(packageCopyIndex).toBeGreaterThan(buildRequirementsCopyIndex);
 	});
 
-	it('installs /wheels before switching to USER afterword in the runtime stage', () => {
-		const runtimeStage = parseStageInstructions(engineDockerfileLines, 'runtime');
+	it('installs /wheels, prepares /data and /backups before USER afterword, and sets runtime backup defaults and VOLUME', () => {
+		const runtimeStage = parseStageInstructions(
+			joinContinuedLines(engineDockerfileLines),
+			'runtime',
+		);
 		expect(runtimeStage.length).toBeGreaterThan(0);
 		expect(runtimeStage).not.toContain('COPY . .');
+
+		const envLine = runtimeStage.find((line) => line.startsWith('ENV '));
+		expect(envLine).toBeDefined();
+		expect(envLine).toContain('AFTERWORD_DB=/data/afterword.db');
+		expect(envLine).toContain('AFTERWORD_BACKUP_DIR=/backups');
 
 		const wheelsCopyIndex = runtimeStage.findIndex(
 			(line) => line.startsWith('COPY ') && line.includes('--from=build') && line.includes('/wheels'),
@@ -581,10 +703,79 @@ describe.skipIf(!hasEngineDockerConfig)('engine Docker build configuration (./en
 		const wheelsInstallIndex = runtimeStage.findIndex(
 			(line) => line.startsWith('RUN ') && line.includes('pip install') && line.includes('/wheels'),
 		);
+		const storagePrepIndex = runtimeStage.findIndex(
+			(line) =>
+				line.startsWith('RUN ') &&
+				line.includes('mkdir -p /data /backups') &&
+				line.includes('chown -R afterword:afterword /app /data /backups'),
+		);
 		const userAfterwordIndex = runtimeStage.indexOf('USER afterword');
+		const volumeIndex = runtimeStage.indexOf('VOLUME ["/data", "/backups"]');
 
 		expect(wheelsCopyIndex).toBeGreaterThanOrEqual(0);
 		expect(wheelsInstallIndex).toBeGreaterThan(wheelsCopyIndex);
+		expect(storagePrepIndex).toBeGreaterThanOrEqual(0);
 		expect(userAfterwordIndex).toBeGreaterThan(wheelsInstallIndex);
+		expect(userAfterwordIndex).toBeGreaterThan(storagePrepIndex);
+		expect(volumeIndex).toBeGreaterThan(userAfterwordIndex);
 	});
+
+	it.skipIf(!hasCiWorkflow)(
+		'verifies /backups directory resolution and snapshot writes on bookward-smoke-engine in ci.yml',
+		() => {
+			const ciWorkflowSource = readFileSync(ciWorkflowPath, 'utf8');
+			expect(
+				validateEngineRuntimeAndCiBackupConfig(engineDockerfileLines, ciWorkflowSource),
+			).toEqual([]);
+
+			const withoutBackupEnv = engineDockerfileLines.map((line) =>
+				line.replace(/\s+AFTERWORD_BACKUP_DIR=\/backups\b/, ''),
+			);
+			expect(validateEngineRuntimeAndCiBackupConfig(withoutBackupEnv, ciWorkflowSource)).toContain(
+				'engine/Dockerfile runtime stage must set AFTERWORD_BACKUP_DIR=/backups',
+			);
+
+			const withoutVolume = engineDockerfileLines.filter(
+				(line) => line !== 'VOLUME ["/data", "/backups"]',
+			);
+			expect(validateEngineRuntimeAndCiBackupConfig(withoutVolume, ciWorkflowSource)).toContain(
+				'engine/Dockerfile runtime stage must declare VOLUME ["/data", "/backups"]',
+			);
+
+			const prepAfterUser = (() => {
+				const joined = joinContinuedLines(engineDockerfileLines);
+				const prepLine = joined.find(
+					(line) => line.startsWith('RUN ') && line.includes('mkdir -p /data /backups'),
+				);
+				expect(prepLine).toBeDefined();
+				const withoutPrep = joined.filter((line) => line !== prepLine);
+				const userIdx = withoutPrep.indexOf('USER afterword');
+				withoutPrep.splice(userIdx + 1, 0, prepLine!);
+				return withoutPrep;
+			})();
+			expect(validateEngineRuntimeAndCiBackupConfig(prepAfterUser, ciWorkflowSource)).toContain(
+				'engine/Dockerfile runtime stage must create /data and /backups before USER afterword',
+			);
+
+			const overriddenSmokeEnv = ciWorkflowSource.replace(
+				'-e AFTERWORD_BACKUP_INTERVAL_HOURS=0 \\',
+				'-e AFTERWORD_BACKUP_DIR=/backups \\\n            -e AFTERWORD_BACKUP_INTERVAL_HOURS=0 \\',
+			);
+			expect(
+				validateEngineRuntimeAndCiBackupConfig(engineDockerfileLines, overriddenSmokeEnv),
+			).toContain(
+				'ci.yml bookward-smoke-engine must rely on the image AFTERWORD_BACKUP_DIR default without -e override',
+			);
+
+			const nonInteractiveExec = ciWorkflowSource.replace(
+				"docker exec -i bookward-smoke-engine python - <<'PY'",
+				"docker exec bookward-smoke-engine python - <<'PY'",
+			);
+			expect(
+				validateEngineRuntimeAndCiBackupConfig(engineDockerfileLines, nonInteractiveExec),
+			).toContain(
+				'ci.yml must run docker exec -i bookward-smoke-engine python heredoc to verify /backups',
+			);
+		},
+	);
 });
