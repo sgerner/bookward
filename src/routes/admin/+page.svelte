@@ -1,22 +1,21 @@
 <script lang="ts">
-	import { enhance, type SubmitFunction } from '$app/forms';
-	import { tick } from 'svelte';
 	import FormField from '#lib/components/FormField.svelte';
 	import InlineAlert from '#lib/components/InlineAlert.svelte';
 	import LogoutMenuForm from '#lib/components/LogoutMenuForm.svelte';
 	import ProfileField from '#lib/components/ProfileField.svelte';
 	import { formatWaitDuration } from '#lib/lockout-ui.js';
 	import {
+		adminFormId,
 		enhanceValidatedForm,
 		fieldError,
-		focusFirstInvalidControl,
 		formErrorBanner,
 		formSuccessBanner,
-		formValue
+		formValue,
+		type EnhanceValidatedFormOptions,
+		type StructuredFormState
 	} from '#lib/form-errors.js';
 	import { createLogoutSubmit } from '#lib/reader-form-actions.js';
 	import type { ActionData, PageData } from './$types';
-
 	type AdminPageData = Omit<
 		PageData,
 		'enrollment_verified' | 'recent_auth_verified' | 'enrollConfirmed' | 'enrollError'
@@ -26,7 +25,16 @@
 		enrollConfirmed?: PageData['enrollConfirmed'];
 		enrollError?: PageData['enrollError'];
 	};
-	let { data, form }: { data: AdminPageData; form: ActionData } = $props();
+	let { data, form: serverForm }: { data: AdminPageData; form: ActionData } = $props();
+	let hookForm = $state<{ base: ActionData; state: NonNullable<StructuredFormState> } | null>(null);
+	const form = $derived(hookForm && hookForm.base === serverForm ? hookForm.state : serverForm);
+	const setHookFormError = (next: NonNullable<StructuredFormState> | null) => {
+		hookForm = next ? { base: serverForm, state: next } : null;
+	};
+	const adminEnhanceOptions: EnhanceValidatedFormOptions = {
+		formId: adminFormId,
+		setFormError: setHookFormError
+	};
 	const backupTime = new Intl.DateTimeFormat('en', {
 		dateStyle: 'medium',
 		timeStyle: 'short',
@@ -116,16 +124,6 @@
 		if (renderedInRow) return undefined;
 		return typeof form.message === 'string' && form.message.trim() ? form.message.trim() : undefined;
 	});
-
-	const enhanceForm: SubmitFunction = ({ formElement }) => {
-		return async ({ result, update }) => {
-			await update({ reset: result.type === 'success' });
-			if (result.type === 'failure') {
-				await tick();
-				focusFirstInvalidControl(formElement);
-			}
-		};
-	};
 </script>
 
 <svelte:head><title>Manage accounts · Bookward</title></svelte:head>
@@ -157,7 +155,7 @@
 		{#if formSuccessBanner(form, 'create')}
 			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, 'create')}</p>
 		{/if}
-		<form method="POST" action="?/create" use:enhanceValidatedForm class="mt-5 grid items-start gap-4 sm:grid-cols-2">
+		<form method="POST" action="?/create" use:enhanceValidatedForm={adminEnhanceOptions} class="mt-5 grid items-start gap-4 sm:grid-cols-2">
 			<ProfileField profileId={data.user?.profile_id} />
 			<FormField
 				id="create-username"
@@ -273,7 +271,7 @@
 						</p>
 					</div>
 					<div class="flex flex-wrap items-start gap-2">
-						<form method="POST" action="?/unlock" use:enhance={enhanceForm}>
+						<form method="POST" action="?/unlock" use:enhanceValidatedForm={adminEnhanceOptions}>
 							<ProfileField profileId={data.user?.profile_id} />
 							<input type="hidden" name="account_id" value={account.id} />
 							<button
@@ -287,12 +285,12 @@
 
 						{#if account.id !== data.current_user_id}
 							{@const confirmTarget = hasLocalUsername ? account.username : account.display_name.trim() || 'DELETE'}
-							<form method="POST" action="?/setStatus" use:enhance={enhanceForm}>
+							<form method="POST" action="?/setStatus" use:enhanceValidatedForm={adminEnhanceOptions}>
 								<ProfileField profileId={data.user?.profile_id} /><input type="hidden" name="account_id" value={account.id} /><input type="hidden" name="status" value={account.status === 'active' ? 'disabled' : 'active'} /><button class="btn btn-sm btn-reflow {account.status === 'active' ? 'preset-tonal-error' : 'preset-tonal-success'}" type="submit" aria-label={`${account.status === 'active' ? 'Disable' : 'Enable'} account ${headingLabel}`}>{account.status === 'active' ? 'Disable' : 'Enable'}</button>
 							</form>
 							<details open={deleteHasError} class="max-w-full">
 								<summary class="btn btn-sm btn-reflow cursor-pointer preset-tonal-error" aria-label={`Delete account ${headingLabel}`}>Delete</summary>
-								<form method="POST" action="?/deleteAccount" use:enhanceValidatedForm class="mt-3 grid max-w-xs min-w-0 gap-3 rounded-xl border border-surface-300-700 bg-surface-50-900 p-3">
+								<form method="POST" action="?/deleteAccount" use:enhanceValidatedForm={adminEnhanceOptions} class="mt-3 grid max-w-xs min-w-0 gap-3 rounded-xl border border-surface-300-700 bg-surface-50-900 p-3">
 									<ProfileField profileId={data.user?.profile_id} />
 									<input type="hidden" name="account_id" value={account.id} />
 									<p class="text-xs text-surface-700-300">Permanently removes this login, profile database, encryption key, and snapshots.</p>
@@ -361,7 +359,7 @@
 						<p class="mt-3 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, resetFormId)}</p>
 					{/if}
 					{#if hasLocalUsername}
-						<form method="POST" action="?/resetPassword" use:enhanceValidatedForm class="mt-4 flex flex-wrap items-start gap-3">
+						<form method="POST" action="?/resetPassword" use:enhanceValidatedForm={adminEnhanceOptions} class="mt-4 flex flex-wrap items-start gap-3">
 							<ProfileField profileId={data.user?.profile_id} />
 							<input type="hidden" name="account_id" value={account.id} />
 							<FormField
