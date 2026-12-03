@@ -120,11 +120,28 @@ def legacy_batch_policy_lineage(
     return backend, model
 
 
+def _scoring_batches_has_lineage_columns(connection) -> bool:
+    cols = {
+        str(col[1])
+        for col in connection.execute("PRAGMA table_info(scoring_batches)").fetchall()
+    }
+    return "embedding_backend" in cols and "embedding_model" in cols
+
+
 def resolve_stored_batch_embedding_lineage(row_mapping: Mapping[str, Any]) -> tuple[str, str]:
     """Resolve stored or legacy-fallback ``(embedding_backend, embedding_model)`` for replay."""
 
-    raw_backend = str(row_mapping["embedding_backend"] or "")
-    raw_model = str(row_mapping["embedding_model"] or "")
+    row_keys = set(row_mapping.keys())
+    raw_backend = (
+        str(row_mapping["embedding_backend"] or "")
+        if "embedding_backend" in row_keys
+        else ""
+    )
+    raw_model = (
+        str(row_mapping["embedding_model"] or "")
+        if "embedding_model" in row_keys
+        else ""
+    )
     stored_backend = (
         safe_lineage_identifier(raw_backend, fallback="") if raw_backend else ""
     )
@@ -163,13 +180,18 @@ def load_batch_embedding_lineage_map(
     legacy_complete_batch_ids: set[str] = set()
 
     ordered_batch_ids = sorted({str(bid) for bid in batch_ids if bid})
+    lineage_select = (
+        "b.embedding_backend,b.embedding_model,"
+        if ordered_batch_ids and _scoring_batches_has_lineage_columns(connection)
+        else "'' AS embedding_backend,'' AS embedding_model,"
+    )
     for start in range(0, len(ordered_batch_ids), 400):
         batch = ordered_batch_ids[start : start + 400]
         if not batch:
             continue
         marks = ",".join("?" for _ in batch)
         found_rows = connection.execute(
-            "SELECT b.id,b.capture_status,b.embedding_backend,b.embedding_model,"
+            f"SELECT b.id,b.capture_status,{lineage_select}"
             "c.candidate_id,c.score,c.identity_hash,"
             "c.input_content_hash FROM scoring_batches b "
             "LEFT JOIN scoring_batch_candidates c ON c.batch_id=b.id "
@@ -252,12 +274,17 @@ def candidates_need_scoring_lineage_refresh(
         active_backend = active_backend or resolved_backend
         active_model = active_model or resolved_model
 
+    lineage_select = (
+        "b.embedding_backend, b.embedding_model, "
+        if _scoring_batches_has_lineage_columns(connection)
+        else "'' AS embedding_backend, '' AS embedding_model, "
+    )
     for start in range(0, len(unique_ids), 400):
         chunk = unique_ids[start : start + 400]
         placeholders = ",".join("?" for _ in chunk)
         rows_found = connection.execute(
             "SELECT c.id, c.status, c.title, c.author, c.score, c.score_batch_id, "
-            "b.capture_status, b.embedding_backend, b.embedding_model, "
+            f"b.capture_status, {lineage_select}"
             "b.payload_encoding, b.payload, b.payload_bytes, b.payload_sha256, "
             "sbc.candidate_id AS linked_candidate_id, sbc.score AS batch_score, "
             "sbc.identity_hash AS batch_identity_hash "

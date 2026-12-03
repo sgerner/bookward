@@ -281,15 +281,15 @@ def test_scoring_batch_lineage_migration_and_columns_preserve_immutability_and_l
     from afterword_engine import scoring_evidence as scoring_evidence_module
     from afterword_engine.database import _execute_migration_script
 
-    assert SCORING_BATCH_LINEAGE_MIGRATION_VERSION == 39
+    assert SCORING_BATCH_LINEAGE_MIGRATION_VERSION == 40
     migration_versions = [version for version, _ in MIGRATIONS]
     assert migration_versions == list(range(1, len(MIGRATIONS) + 1))
     assert SCORING_BATCH_LINEAGE_MIGRATION_VERSION in migration_versions
 
-    upgrade_db = tmp_path / "migration-38-to-39.db"
+    upgrade_db = tmp_path / "migration-39-to-40.db"
     monkeypatch.setattr(settings, "db", str(upgrade_db))
 
-    # Build a real database through the preceding migration (simulating pre-39 main state).
+    # Build a real database through the preceding migration (simulating pre-40 main state).
     raw_con = sqlite3.connect(upgrade_db)
     try:
         raw_con.execute(
@@ -308,7 +308,7 @@ def test_scoring_batch_lineage_migration_and_columns_preserve_immutability_and_l
     finally:
         raw_con.close()
 
-    # Re-run initialize() twice to apply Migration 39 and verify idempotency + immutability.
+    # Re-run initialize() twice to apply Migration 40 and verify idempotency + immutability.
     initialize(seed_demo=False)
     initialize(seed_demo=False)
 
@@ -1531,7 +1531,7 @@ def test_replay_across_schema_36_upgrade_preserves_batch_and_decision_evidence_a
 
     # First produce authentic scoring-batch and decision-evidence artifacts using model_v1,
     # then store them into a genuine schema-36 database (without embedding_backend/embedding_model columns).
-    staging_db = tmp_path / "staging-v39.db"
+    staging_db = tmp_path / "staging-v40.db"
     monkeypatch.setattr(settings, "db", str(staging_db))
     initialize()
 
@@ -1651,7 +1651,7 @@ def test_replay_across_schema_36_upgrade_preserves_batch_and_decision_evidence_a
         src.close()
         dst.close()
 
-    # Point runtime to upgrade_db and run initialize() to upgrade schema 36 -> 39!
+    # Point runtime to upgrade_db and run initialize() to upgrade schema 36 -> 40!
     monkeypatch.setattr(settings, "db", str(upgrade_db))
     profiles.initialize_auth()
     initialize(seed_demo=False)
