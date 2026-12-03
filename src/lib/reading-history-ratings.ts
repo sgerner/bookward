@@ -1,6 +1,11 @@
 export const RATING_VALIDATION_MESSAGE =
-  "Rating must be a whole number from 1 to 5, or null for unrated.";
+  "Rating must be in 0.25-star increments from 0.25 to 5, or null for unrated.";
 export const HISTORY_ID_VALIDATION_MESSAGE = "Choose a valid reading history entry.";
+
+export const QUARTER_STAR_RATINGS: readonly number[] = Array.from(
+  { length: 20 },
+  (_, index) => (index + 1) / 4,
+);
 
 export type ParsedValue<T> =
   | { ok: true; value: T }
@@ -9,7 +14,16 @@ export type ParsedValue<T> =
 const hasOwn = (record: object, key: PropertyKey): boolean =>
   Object.prototype.hasOwnProperty.call(record, key);
 
-export function parseWholeStarRating(raw: unknown): ParsedValue<number | null> {
+export function isQuarterStarRating(value: unknown, max = 5): value is number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return false;
+  }
+  const maxSteps = Math.round(max * 4);
+  const steps = Math.round(value * 4);
+  return steps >= 1 && steps <= maxSteps && Math.abs(value * 4 - steps) <= 1e-9;
+}
+
+export function parseStarRating(raw: unknown): ParsedValue<number | null> {
   if (raw === null) {
     return { ok: true, value: null };
   }
@@ -17,20 +31,26 @@ export function parseWholeStarRating(raw: unknown): ParsedValue<number | null> {
     return { ok: false, message: RATING_VALIDATION_MESSAGE };
   }
   if (typeof raw === "number") {
-    if (Number.isInteger(raw) && raw >= 1 && raw <= 5) {
-      return { ok: true, value: raw };
+    if (isQuarterStarRating(raw)) {
+      return { ok: true, value: Math.round(raw * 4) / 4 };
     }
     return { ok: false, message: RATING_VALIDATION_MESSAGE };
   }
   if (typeof raw === "string") {
     const trimmed = raw.trim();
-    if (/^[1-5]$/.test(trimmed)) {
-      return { ok: true, value: Number(trimmed) };
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      const parsed = Number(trimmed);
+      if (isQuarterStarRating(parsed)) {
+        return { ok: true, value: Math.round(parsed * 4) / 4 };
+      }
     }
     return { ok: false, message: RATING_VALIDATION_MESSAGE };
   }
   return { ok: false, message: RATING_VALIDATION_MESSAGE };
 }
+
+export const parseWholeStarRating = parseStarRating;
+export const parseQuarterStarRating = parseStarRating;
 
 export function parseReadingHistoryId(raw: unknown): ParsedValue<number> {
   if (typeof raw === "boolean") {

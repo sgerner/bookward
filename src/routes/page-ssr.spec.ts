@@ -230,7 +230,7 @@ describe("+page.svelte URL state & Read history initial render", () => {
     const expectedHeadings = [
       "Backup &amp; recovery",
       "Goodreads RSS",
-      "CSV library export",
+      "CSV or TSV library export",
       "Librarr",
       "Embedding provider",
       "Google Books API",

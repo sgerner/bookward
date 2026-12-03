@@ -334,22 +334,25 @@ def list_backups() -> list[dict]:
             continue
         try:
             stat_result = path.stat()
+            created_iso = created_at.isoformat()
             details = {
                 "id": backup_id,
-                "created_at": created_at.isoformat(),
+                "created_at": created_iso,
                 "size_bytes": stat_result.st_size,
                 **_read_snapshot_manifest(path),
             }
             found.append(
                 (
-                    created_at.isoformat(),
+                    created_iso,
                     stat_result.st_mtime_ns,
+                    backup_id,
                     details,
                 )
             )
         except OSError:
             continue
-    return [item[2] for item in sorted(found, reverse=True)]
+    found.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    return [item[3] for item in found]
 
 
 def _set_last_error(message: str) -> None:
