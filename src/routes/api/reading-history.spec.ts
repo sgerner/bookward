@@ -149,8 +149,10 @@ describe("reading-history endpoints", () => {
       { rating: "" },
       { rating: "   " },
       { rating: 0 },
+      { rating: 0.1 },
+      { rating: 3.3 },
+      { rating: 5.25 },
       { rating: 6 },
-      { rating: 3.5 },
       { rating: true },
       { rating: "five" },
     ]) {
@@ -178,6 +180,38 @@ describe("reading-history endpoints", () => {
     }
 
     expect(engineMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("accepts quarter-star 0.25-increment ratings via PUT on /api/reading-history/[id]", async () => {
+    engineMock.mockResolvedValueOnce({
+      id: 12,
+      title: "Piranesi",
+      author: "Susanna Clarke",
+      rating: 3.75,
+      read_at: null,
+      source: "storygraph_csv",
+      created_at: "2026-09-10T00:00:00Z",
+      job_id: "job-score-3",
+    });
+
+    const quarterStarResponse = await PUT({
+      params: { id: "12" },
+      request: new Request("http://bookward.test/api/reading-history/12", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ rating: 3.75 }),
+      }),
+    } as never);
+
+    expect(quarterStarResponse.status).toBe(200);
+    expect(engineMock).toHaveBeenCalledWith("/api/reading-history/12", {
+      method: "PUT",
+      body: JSON.stringify({ rating: 3.75 }),
+    });
+    expect(await quarterStarResponse.json()).toEqual({
+      item: expect.objectContaining({ id: 12, rating: 3.75 }),
+      job_id: "job-score-3",
+    });
   });
 
   it("forwards upstream engine errors and statuses for client rollback", async () => {

@@ -50,6 +50,7 @@ export type FormState =
   | {
       message?: string;
       error?: boolean;
+      status?: string;
       token?: string;
       id?: number;
       undo_id?: number;

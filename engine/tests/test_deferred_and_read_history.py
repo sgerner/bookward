@@ -480,12 +480,33 @@ def test_put_reading_history_updates_and_clears_fields_reconciles_outcomes_and_v
     assert marked.status_code == 200
     read_id = marked.json()["read_id"]
 
-    # Repeat mark_read updates rating and reconciles without failing immutable event checks.
+    # Repeat mark_read updates rating (including quarter-star steps and explicit null clear)
+    # and rejects blank/unsupported steps consistently with PUT /api/reading-history.
+    assert client.post(f"/api/recommendations/{cid}/read", json={"rating": ""}).status_code == 400
+    for invalid_mark_rating in (True, 3.3, 0.1, 0, 6):
+        assert client.post(f"/api/recommendations/{cid}/read", json={"rating": invalid_mark_rating}).status_code == 422
+
+    quarter_marked = client.post(
+        f"/api/recommendations/{cid}/read",
+        json={"rating": 4.25},
+    )
+    assert quarter_marked.status_code == 200
+    assert quarter_marked.json()["rating"] == 4.25
+    assert quarter_marked.json()["already_present"] is True
+
+    cleared_via_mark = client.post(
+        f"/api/recommendations/{cid}/read",
+        json={"rating": None},
+    )
+    assert cleared_via_mark.status_code == 200
+    assert cleared_via_mark.json()["rating"] is None
+
     remarked = client.post(
         f"/api/recommendations/{cid}/read",
         json={"rating": 4},
     )
     assert remarked.status_code == 200
+    assert remarked.json()["rating"] == 4
     assert remarked.json()["already_present"] is True
 
     # PATCH is not exposed on reading-history entries; DELETE validates IDs and target_status.
@@ -516,7 +537,8 @@ def test_put_reading_history_updates_and_clears_fields_reconciles_outcomes_and_v
     assert client.put(f"/api/reading-history/{read_id}", json={"rating": ""}).status_code == 400
     assert client.put(f"/api/reading-history/{read_id}", json={"read_at": ""}).status_code == 400
     assert client.put(f"/api/reading-history/{read_id}", json={"rating": True}).status_code == 422
-    assert client.put(f"/api/reading-history/{read_id}", json={"rating": 3.5}).status_code == 422
+    assert client.put(f"/api/reading-history/{read_id}", json={"rating": 3.3}).status_code == 422
+    assert client.put(f"/api/reading-history/{read_id}", json={"rating": 0.1}).status_code == 422
     assert client.put(f"/api/reading-history/{read_id}", json={"rating": 0}).status_code == 422
     assert client.put(f"/api/reading-history/{read_id}", json={"rating": 6}).status_code == 422
     assert client.put("/api/reading-history/0", json={"rating": 4}).status_code == 404
@@ -524,6 +546,13 @@ def test_put_reading_history_updates_and_clears_fields_reconciles_outcomes_and_v
 
     outcome = row("SELECT label,label_kind FROM recommendation_outcomes WHERE read_id=?", (read_id,))
     assert outcome["label"] == 1.0
+    assert outcome["label_kind"] == "rating_positive"
+
+    quarter = client.put(f"/api/reading-history/{read_id}", json={"rating": 3.5})
+    assert quarter.status_code == 200
+    assert quarter.json()["rating"] == 3.5
+    outcome = row("SELECT label,label_kind FROM recommendation_outcomes WHERE read_id=?", (read_id,))
+    assert outcome["label"] == 0.75
     assert outcome["label_kind"] == "rating_positive"
 
     with transaction() as con:
@@ -1827,15 +1856,135 @@ def test_delete_reading_history_coordinates_shared_runs_exact_candidate_states_a
         item["id"] for item in client.get("/api/recommendations?status=decisions").json()
     }
 
-    # Verify evaluation.load_rows sees the exact reconciled primary outcome for every choice on shared_run_id.
-    from afterword_engine.database import profile_database_path
-    from afterword_engine.evaluation import load_rows
+    # 6b. #400/#426 undo-chain before quarter-star read:
+    # save(shared_run_id, 0.8) -> restore -> undo -> quarter-star read(4.25) -> delete("shortlist")
+    # preserves original shared_run_id and 0.8 explicit_feedback confidence without affecting sibling events.
+    with transaction() as con:
+        undo_chain_saved_cid = _insert_accepted_candidate(
+            con,
+            title="Undo Chain Saved Candidate",
+            author="Author Nine",
+            score=87.5,
+            status="recommended",
+        )
+        unattributed_saved_cid = _insert_accepted_candidate(
+            con,
+            title="Unattributed Saved Candidate",
+            author="Author Ten",
+            score=81.0,
+            status="recommended",
+        )
+        for extra_rank, extra_cid in enumerate(
+            (undo_chain_saved_cid, unattributed_saved_cid), start=10
+        ):
+            con.execute(
+                "INSERT INTO recommendation_impressions(run_id,candidate_id,rank,score,propensity,presented_at,visible_at) "
+                "VALUES(?,?,?,?,0.5,'2026-02-01T10:00:00+00:00','2026-02-01T10:00:05+00:00')",
+                (shared_run_id, extra_cid, extra_rank, 85.0),
+            )
+        later_run_id = _insert_run_and_impression(
+            con,
+            shortlist_saved_cid,
+            visible_at="2026-02-04T10:00:00+00:00",
+            score=88.0,
+        )
 
+    assert (
+        client.post(
+            f"/api/recommendations/{undo_chain_saved_cid}/feedback",
+            json={"action": "save", "run_id": shared_run_id},
+        ).status_code
+        == 200
+    )
+    undo_chain_restore = client.post(
+        f"/api/recommendations/{undo_chain_saved_cid}/feedback",
+        json={"action": "restore"},
+    )
+    assert undo_chain_restore.status_code == 200
+    assert (
+        client.post(
+            f"/api/recommendations/{undo_chain_saved_cid}/undo",
+            json={"decision_id": int(undo_chain_restore.json()["decision_id"])},
+        ).status_code
+        == 200
+    )
+    undo_chain_read_id = int(
+        client.post(
+            f"/api/recommendations/{undo_chain_saved_cid}/read",
+            json={"rating": 4.25},
+        ).json()["read_id"]
+    )
+    assert (
+        client.request(
+            "DELETE",
+            f"/api/reading-history/{undo_chain_read_id}",
+            json={"target_status": "shortlist"},
+        ).status_code
+        == 200
+    )
+
+    # Unattributed prior save (run_id=None -> 0.5 confidence) stays 0.5 on Move to Shortlist.
+    assert (
+        client.post(
+            f"/api/recommendations/{unattributed_saved_cid}/feedback",
+            json={"action": "save"},
+        ).status_code
+        == 200
+    )
+    unattr_read_id = int(
+        client.post(
+            f"/api/recommendations/{unattributed_saved_cid}/read",
+            json={"rating": 2.75},
+        ).json()["read_id"]
+    )
+    assert (
+        client.request(
+            "DELETE",
+            f"/api/reading-history/{unattr_read_id}",
+            json={"target_status": "shortlist"},
+        ).status_code
+        == 200
+    )
+
+    # Verify sibling events on shared_run_id were never altered or duplicated.
+    sibling_events = rows(
+        "SELECT event_key, run_id, event_type FROM recommendation_events "
+        "WHERE candidate_id=? ORDER BY id",
+        (sibling_shortlisted_cid,),
+    )
+    assert [(item["event_type"], item["run_id"]) for item in sibling_events] == [
+        ("visible", shared_run_id),
+        ("save", shared_run_id),
+    ]
+
+    shortlist_saved_events = rows(
+        "SELECT run_id, event_type FROM recommendation_events "
+        "WHERE candidate_id=? ORDER BY id",
+        (shortlist_saved_cid,),
+    )
+    assert [(item["event_type"], item["run_id"]) for item in shortlist_saved_events] == [
+        ("visible", shared_run_id),
+        ("save", shared_run_id),
+        ("save", shared_run_id),
+    ]
+
+    # Verify evaluation.load_rows sees the exact reconciled primary outcome for every choice on shared_run_id,
+    # and does NOT shift shortlist_saved_cid onto later_run_id.
+    from afterword_engine.database import profile_database_path
+    from afterword_engine.evaluation import _censor_row, load_rows
+
+    all_eval_rows = load_rows(profile_database_path())
     eval_by_cid = {
         int(item["candidate_id"]): item
-        for item in load_rows(profile_database_path())
+        for item in all_eval_rows
         if item["run_id"] == shared_run_id
     }
+    later_eval_by_cid = {
+        int(item["candidate_id"]): item
+        for item in all_eval_rows
+        if item["run_id"] == later_run_id
+    }
+    assert later_eval_by_cid[shortlist_saved_cid]["label_kind"] is None
     assert (
         eval_by_cid[sibling_shortlisted_cid]["label_kind"],
         eval_by_cid[sibling_shortlisted_cid]["label"],
@@ -1851,6 +2000,21 @@ def test_delete_reading_history_coordinates_shared_runs_exact_candidate_states_a
         eval_by_cid[shortlist_saved_cid]["label"],
         eval_by_cid[shortlist_saved_cid]["confidence"],
     ) == ("explicit_feedback", 1.0, 0.8)
+    censored_before = _censor_row(
+        eval_by_cid[shortlist_saved_cid],
+        datetime(2026, 1, 15, tzinfo=UTC),
+    )
+    assert censored_before["label_kind"] is None
+    assert censored_before["confidence"] is None
+    censored_after = _censor_row(
+        eval_by_cid[shortlist_saved_cid],
+        datetime.now(UTC) + timedelta(days=1),
+    )
+    assert (
+        censored_after["label_kind"],
+        censored_after["label"],
+        censored_after["confidence"],
+    ) == ("explicit_feedback", 1.0, 0.8)
     assert (
         eval_by_cid[shortlist_imported_cid]["label_kind"],
         eval_by_cid[shortlist_imported_cid]["label"],
@@ -1865,6 +2029,16 @@ def test_delete_reading_history_coordinates_shared_runs_exact_candidate_states_a
         eval_by_cid[rejected_then_read_cid]["label_kind"],
         eval_by_cid[rejected_then_read_cid]["label"],
         eval_by_cid[rejected_then_read_cid]["confidence"],
+    ) == ("explicit_feedback", 1.0, 0.5)
+    assert (
+        eval_by_cid[undo_chain_saved_cid]["label_kind"],
+        eval_by_cid[undo_chain_saved_cid]["label"],
+        eval_by_cid[undo_chain_saved_cid]["confidence"],
+    ) == ("explicit_feedback", 1.0, 0.8)
+    assert (
+        eval_by_cid[unattributed_saved_cid]["label_kind"],
+        eval_by_cid[unattributed_saved_cid]["label"],
+        eval_by_cid[unattributed_saved_cid]["confidence"],
     ) == ("explicit_feedback", 1.0, 0.5)
 
     # 7. CSV reads with no status='read' candidate promote non-eligible maybe_later catalog rows
@@ -2076,3 +2250,225 @@ def test_delete_reading_history_rolls_back_read_outcomes_evidence_and_candidates
         assert failed.status_code == 500
         assert snapshot_db() == before
 
+
+def test_passed_archive_requires_newest_non_undone_reject_and_excludes_quality_rejections(database):
+    headers = authenticated_headers()
+    with transaction() as con:
+        restored_then_quality_rejected = _insert_accepted_candidate(
+            con, title="Restored Then Quality Rejected"
+        )
+        restored_then_undone = _insert_accepted_candidate(
+            con, title="Restored Then Restore Undone"
+        )
+        reject_undone_then_quality_rejected = _insert_accepted_candidate(
+            con, title="Reject Undone Then Quality Rejected"
+        )
+        active_passed = _insert_accepted_candidate(
+            con, title="Active Reader Pass"
+        )
+
+    client = TestClient(app, headers=headers)
+    token = client.post("/api/settings/api-tokens", json={"name": "Archive Audit"}).json()["token"]
+    v1_headers = {"Authorization": f"Bearer {token}"}
+
+    # 1. Reader passes, restores to Discover, then catalog quality rejects the candidate.
+    assert client.post(
+        f"/api/recommendations/{restored_then_quality_rejected}/feedback",
+        json={"action": "reject"},
+    ).status_code == 200
+    assert client.post(
+        f"/api/recommendations/{restored_then_quality_rejected}/feedback",
+        json={"action": "restore"},
+    ).status_code == 200
+    with transaction() as con:
+        con.execute(
+            "UPDATE candidates SET status='rejected', score=0, explanation='[]' WHERE id=?",
+            (restored_then_quality_rejected,),
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='rejected' WHERE candidate_id=?",
+            (restored_then_quality_rejected,),
+        )
+
+    # 2. Reader passes, restores to Discover, then undoes the restore -> back to active Passed.
+    assert client.post(
+        f"/api/recommendations/{restored_then_undone}/feedback",
+        json={"action": "reject"},
+    ).status_code == 200
+    restore_resp = client.post(
+        f"/api/recommendations/{restored_then_undone}/feedback",
+        json={"action": "restore"},
+    )
+    assert restore_resp.status_code == 200
+    assert client.post(
+        f"/api/recommendations/{restored_then_undone}/undo",
+        json={"decision_id": restore_resp.json()["decision_id"]},
+    ).status_code == 200
+
+    # 3. Reader passes, undoes the pass, then catalog quality rejects the candidate.
+    reject_resp = client.post(
+        f"/api/recommendations/{reject_undone_then_quality_rejected}/feedback",
+        json={"action": "reject"},
+    )
+    assert reject_resp.status_code == 200
+    assert client.post(
+        f"/api/recommendations/{reject_undone_then_quality_rejected}/undo",
+        json={"decision_id": reject_resp.json()["decision_id"]},
+    ).status_code == 200
+    with transaction() as con:
+        con.execute(
+            "UPDATE candidates SET status='rejected', score=0, explanation='[]' WHERE id=?",
+            (reject_undone_then_quality_rejected,),
+        )
+
+    # 4. Control: active reader pass.
+    assert client.post(
+        f"/api/recommendations/{active_passed}/feedback",
+        json={"action": "reject"},
+    ).status_code == 200
+
+    overview = client.get("/api/overview").json()
+    overview_decision_ids = {item["id"] for item in overview["decisions"]}
+    decisions_ids = {
+        item["id"]
+        for item in client.get("/api/recommendations?status=decisions&limit=24&offset=0").json()
+    }
+    rejected_ids = {
+        item["id"]
+        for item in client.get("/api/recommendations?status=rejected&limit=24&offset=0").json()
+    }
+    v1_rejected_ids = {
+        item["id"]
+        for item in client.get(
+            "/api/v1/recommendations?status=rejected&limit=24&offset=0",
+            headers=v1_headers,
+        ).json()
+    }
+
+    expected_passed = {restored_then_undone, active_passed}
+    assert overview["counts"]["decision_candidates"] == len(decisions_ids)
+    for actual in (overview_decision_ids, decisions_ids, rejected_ids, v1_rejected_ids):
+        assert expected_passed.issubset(actual)
+        assert restored_then_quality_rejected not in actual
+        assert reject_undone_then_quality_rejected not in actual
+
+
+def test_profile_local_undo_isolates_consecutive_book_decisions_across_profiles(database):
+    from afterword_engine.interaction_personalization import load_interaction_events
+
+    owner_headers = authenticated_headers()
+    owner_client = TestClient(app, headers=owner_headers)
+
+    alice = profiles.create_account("alice-undo", "alice-password-with-enough-length")
+    with profile_scope(alice["profile_id"]):
+        initialize(seed_demo=False)
+    alice_session, _ = profiles.create_session(alice["id"])
+    alice_client = TestClient(app, headers={"x-bookward-session": alice_session})
+
+    visible_iso = "2026-11-10T10:00:00+00:00"
+    now_dt = datetime(2026, 11, 15, 12, 0, tzinfo=UTC)
+
+    with transaction() as con:
+        owner_cid = _insert_accepted_candidate(con, title="Shared Candidate Slot Owner")
+        owner_extra_cid = _insert_accepted_candidate(con, title="Owner Extra Book")
+        owner_run = _insert_run_and_impression(con, owner_cid, visible_at=visible_iso)
+
+    with profile_scope(alice["profile_id"]):
+        with transaction() as con:
+            alice_cid = _insert_accepted_candidate(con, title="Shared Candidate Slot Alice")
+            alice_run = _insert_run_and_impression(con, alice_cid, visible_at=visible_iso)
+
+    # Both isolated SQLite profile DBs assign candidate id=1 and decision_ids 1 & 2.
+    assert owner_cid == alice_cid == 1
+
+    owner_save = owner_client.post(
+        f"/api/recommendations/{owner_cid}/feedback",
+        json={"action": "save", "run_id": owner_run},
+    ).json()
+    owner_reject = owner_client.post(
+        f"/api/recommendations/{owner_cid}/feedback",
+        json={"action": "reject", "run_id": owner_run},
+    ).json()
+    owner_extra_dec = owner_client.post(
+        f"/api/recommendations/{owner_extra_cid}/feedback",
+        json={"action": "save"},
+    ).json()
+
+    alice_save = alice_client.post(
+        f"/api/recommendations/{alice_cid}/feedback",
+        json={"action": "save", "run_id": alice_run},
+    ).json()
+    alice_reject = alice_client.post(
+        f"/api/recommendations/{alice_cid}/feedback",
+        json={"action": "reject", "run_id": alice_run},
+    ).json()
+
+    assert (owner_save["decision_id"], owner_reject["decision_id"]) == (
+        alice_save["decision_id"],
+        alice_reject["decision_id"],
+    )
+
+    # Alice cannot undo an Owner-only decision ID.
+    assert (
+        alice_client.post(
+            f"/api/recommendations/{owner_extra_cid}/undo",
+            json={"decision_id": owner_extra_dec["decision_id"]},
+        ).status_code
+        == 404
+    )
+
+    # Alice LIFO-undoes her reject -> saved, then undoes her save -> recommended.
+    alice_undo_1 = alice_client.post(
+        f"/api/recommendations/{alice_cid}/undo",
+        json={"decision_id": alice_reject["decision_id"]},
+    )
+    assert alice_undo_1.status_code == 200
+    assert alice_undo_1.json()["status"] == "saved"
+    alice_overview_mid = alice_client.get("/api/overview").json()
+    assert alice_overview_mid["decisions"] == []
+    assert alice_overview_mid["counts"]["decision_candidates"] == 1
+
+    alice_undo_2 = alice_client.post(
+        f"/api/recommendations/{alice_cid}/undo",
+        json={"decision_id": alice_save["decision_id"]},
+    )
+    assert alice_undo_2.status_code == 200
+    assert alice_undo_2.json()["status"] == "recommended"
+    assert alice_client.get("/api/overview").json()["counts"]["decision_candidates"] == 0
+
+    # Verify Alice's profile state is fully unwound back to recommended + unacted impression.
+    with profile_scope(alice["profile_id"]):
+        assert row("SELECT status FROM candidates WHERE id=?", (alice_cid,))["status"] == "recommended"
+        assert row("SELECT COUNT(*) count FROM recommendation_outcomes")["count"] == 0
+        with transaction() as con:
+            assert load_unacted_visible_impression_counts(con, window_days=21, now=now_dt) == {
+                alice_cid: 1
+            }
+
+    # Verify Owner's profile state was completely untouched by Alice's same-ID undo operations.
+    assert row("SELECT status FROM candidates WHERE id=?", (owner_cid,))["status"] == "rejected"
+    assert row("SELECT status FROM candidates WHERE id=?", (owner_extra_cid,))["status"] == "saved"
+    assert (
+        row("SELECT undone_at FROM feedback WHERE id=?", (owner_reject["decision_id"],))["undone_at"]
+        is None
+    )
+    assert (
+        row("SELECT COUNT(*) count FROM recommendation_outcomes")["count"] == 2
+    )
+    owner_outcome = row(
+        "SELECT ro.label, ro.label_kind FROM recommendation_outcomes ro "
+        "JOIN recommendation_impressions ri ON ri.id = ro.impression_id "
+        "WHERE ri.run_id=? AND ri.candidate_id=? "
+        "ORDER BY ro.id DESC LIMIT 1",
+        (owner_run, owner_cid),
+    )
+    assert owner_outcome == {"label": 0.0, "label_kind": "explicit_feedback"}
+    owner_overview = owner_client.get("/api/overview").json()
+    assert owner_cid in {item["id"] for item in owner_overview["decisions"]}
+    assert owner_overview["counts"]["decision_candidates"] == 2
+    owner_events = [
+        (item["candidate_id"], item["event_type"])
+        for item in load_interaction_events()
+        if not str(item.get("event_key") or "").startswith("undo-feedback:")
+    ]
+    assert (owner_cid, "reject") in owner_events
