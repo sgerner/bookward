@@ -29,7 +29,12 @@ from .event_reversals import (
     is_undo_compensation_event,
     normalize_event_order_id,
 )
-from .identity import book_identity
+from .identity import (
+    book_identity,
+    book_row_author_display_map,
+    book_row_author_identity_keys_readonly,
+)
+from .ranking import is_caveat_explanation
 from .scoring import document
 from .subjects import (
     NOISE_SUBJECTS,
@@ -455,13 +460,20 @@ def _feature_key(value: object) -> str:
     return " ".join("".join(chars).split())
 
 
-def _book_features(item: dict[str, Any]) -> set[str]:
+def _book_features(
+    item: dict[str, Any],
+    *,
+    legacy_author_keys: bool = False,
+) -> set[str]:
     keys: set[str] = set()
-    author = str(item.get("author") or "").strip()
-    normalized_author = _author_key(author)
-    if normalized_author:
-        key = f"author:{normalized_author}"
-        keys.add(key)
+    if legacy_author_keys:
+        author = str(item.get("author") or "").strip()
+        normalized_author = _author_key(author)
+        if normalized_author:
+            keys.add(f"author:{normalized_author}")
+    else:
+        for normalized_author in book_row_author_identity_keys_readonly(item):
+            keys.add(f"author:{normalized_author}")
 
     for subject in normalize_subjects(item.get("genres"), limit=12):
         normalized_subject = _feature_key(subject)
@@ -496,6 +508,7 @@ def _latest_observations(
     *,
     now: datetime,
     interaction_vectors: dict[int, np.ndarray] | None = None,
+    legacy_author_keys: bool = False,
 ) -> list[dict[str, Any]]:
     deduped: dict[str, list[Any]] = {}
     for input_index, event in enumerate(filter_active_interaction_events(events)):
@@ -535,7 +548,11 @@ def _latest_observations(
         weight = reliability * (0.5 ** (age_days / DECAY_HALF_LIFE_DAYS))
         if weight < 0.05:
             continue
-        features = _book_features(event)
+        features = (
+            _book_features(event, legacy_author_keys=True)
+            if legacy_author_keys
+            else _book_features(event)
+        )
         if not features:
             continue
         try:
@@ -814,8 +831,14 @@ def _learn_semantic_adjustments(
     return adjustments, len(vector_observations)
 
 
-def _aggregate_feature_delta(feature_keys: set[str], effects: dict[str, float]) -> float:
+def _aggregate_feature_delta(
+    feature_keys: set[str],
+    effects: dict[str, float],
+    *,
+    legacy_author_keys: bool = False,
+) -> float:
     delta = 0.0
+    author_delta = 0.0
     subject_deltas: list[float] = []
     for feature in feature_keys:
         effect = effects.get(feature, 0.0)
@@ -823,8 +846,12 @@ def _aggregate_feature_delta(feature_keys: set[str], effects: dict[str, float]) 
             continue
         if feature.startswith("subject:"):
             subject_deltas.append(effect)
+        elif feature.startswith("author:") and not legacy_author_keys:
+            author_delta += effect
         else:
             delta += effect
+    if author_delta:
+        delta += max(-MAX_AUTHOR_ADJUSTMENT, min(MAX_AUTHOR_ADJUSTMENT, author_delta))
     if subject_deltas:
         subject_deltas.sort(key=abs, reverse=True)
         delta += sum(
@@ -834,6 +861,34 @@ def _aggregate_feature_delta(feature_keys: set[str], effects: dict[str, float]) 
     return delta
 
 
+def _insert_personalization_explanation(
+    existing_list: list[str],
+    message: str,
+    *,
+    positive: bool,
+    legacy_append: bool = False,
+) -> list[str]:
+    if message in existing_list:
+        return existing_list
+    if legacy_append or not positive or not existing_list:
+        return [*existing_list, message]
+    insert_at = next(
+        (
+            idx
+            for idx, line in enumerate(existing_list)
+            if line.strip().casefold().startswith("from ")
+            or line.strip().casefold().startswith("moved up ")
+            or is_caveat_explanation(line)
+        ),
+        len(existing_list),
+    )
+    return [
+        *existing_list[:insert_at],
+        message,
+        *existing_list[insert_at:],
+    ]
+
+
 def personalize_recommendations(
     recommendations: list[dict[str, Any]],
     events: Iterable[dict[str, Any]],
@@ -841,6 +896,7 @@ def personalize_recommendations(
     now: datetime | None = None,
     interaction_vectors: dict[int, np.ndarray] | None = None,
     candidate_vectors: dict[int, np.ndarray] | None = None,
+    legacy_author_keys: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Apply bounded live score adjustments and return aggregate diagnostics.
 
@@ -850,10 +906,19 @@ def personalize_recommendations(
 
     current_time = now or datetime.now(UTC)
     current_time = current_time.replace(tzinfo=current_time.tzinfo or UTC).astimezone(UTC)
-    observations = _latest_observations(
-        events,
-        now=current_time,
-        interaction_vectors=interaction_vectors,
+    observations = (
+        _latest_observations(
+            events,
+            now=current_time,
+            interaction_vectors=interaction_vectors,
+            legacy_author_keys=True,
+        )
+        if legacy_author_keys
+        else _latest_observations(
+            events,
+            now=current_time,
+            interaction_vectors=interaction_vectors,
+        )
     )
     effects = _learn_feature_effects(observations)
     semantic_adjustments, semantic_evidence_books = _learn_semantic_adjustments(
@@ -868,8 +933,14 @@ def personalize_recommendations(
         if item.get("status") != "recommended":
             adjusted.append(item)
             continue
-        feature_keys = _book_features(item)
-        delta = _aggregate_feature_delta(feature_keys, effects)
+        feature_keys = (
+            _book_features(item, legacy_author_keys=True)
+            if legacy_author_keys
+            else _book_features(item)
+        )
+        delta = _aggregate_feature_delta(
+            feature_keys, effects, legacy_author_keys=legacy_author_keys
+        )
         try:
             candidate_id = int(item["id"])
         except (KeyError, TypeError, ValueError, OverflowError):
@@ -911,7 +982,13 @@ def personalize_recommendations(
             if contributing:
                 feature = contributing[0]
                 if feature.startswith("author:"):
-                    detail = f"author {item.get('author')}"
+                    if legacy_author_keys:
+                        detail = f"author {item.get('author')}"
+                    else:
+                        author_key = feature.removeprefix("author:")
+                        author_labels = book_row_author_display_map(item)
+                        author_label = author_labels.get(author_key) or author_key
+                        detail = f"author {author_label}"
                 elif feature.startswith("era:"):
                     detail = "publication era"
                 else:
@@ -921,7 +998,12 @@ def personalize_recommendations(
                     detail = f"subject {subject_label}"
                 message += f" ({detail})"
             if message not in explanation:
-                item["explanation"] = [*explanation, message]
+                item["explanation"] = _insert_personalization_explanation(
+                    explanation,
+                    message,
+                    positive=delta > 0,
+                    legacy_append=legacy_author_keys,
+                )
             adjusted_count += 1
             max_movement = max(max_movement, abs(delta))
         adjusted.append(item)

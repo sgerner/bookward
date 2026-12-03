@@ -8,9 +8,13 @@ from typing import Any
 import numpy as np
 
 from .identity import (
-    book_author_identity_key,
+    _author_identity_keys_readonly,
+    _clean_author_display,
+    book_author_display_map,
     book_canonical_author_key,
+    book_identity,
     book_identity_and_author_key,
+    book_row_author_identity_keys_readonly,
 )
 from .read_dates import read_day as _read_day  # noqa: F401 - re-exported for callers/tests
 from .read_profile import (
@@ -62,7 +66,7 @@ def _normalize_feature_token(
     token: str,
     *,
     subject_labels: dict[str, str],
-    candidate_author: str,
+    author_labels: dict[str, str],
 ) -> str:
     stripped = token.strip()
     if stripped.startswith("subject "):
@@ -71,9 +75,14 @@ def _normalize_feature_token(
         return f"subject {display_subject}" if display_subject else stripped
     if stripped.startswith("author "):
         raw_author = stripped[len("author "):].strip()
-        candidate_key = book_author_identity_key(candidate_author)
-        if candidate_author and candidate_key and book_author_identity_key(raw_author) == candidate_key:
-            return f"author {candidate_author}"
+        raw_keys = _author_identity_keys_readonly(raw_author)
+        if len(raw_keys) == 1:
+            raw_key = next(iter(raw_keys))
+            if raw_key in author_labels:
+                return f"author {author_labels[raw_key]}"
+        cleaned_raw = _clean_author_display(raw_author)
+        if cleaned_raw and cleaned_raw != raw_author:
+            return f"author {cleaned_raw}"
         return stripped
     return stripped
 
@@ -121,6 +130,7 @@ def normalize_explanation_items(
     *,
     genres: object = None,
     author: object = None,
+    additional_authors: object = None,
     release_date: object = None,
     first_publication_year: object = None,
 ) -> list[str]:
@@ -128,7 +138,7 @@ def normalize_explanation_items(
     if not isinstance(explanation, list):
         return []
     subject_labels: dict[str, str] | None = None
-    candidate_author = str(author or "").strip()
+    author_labels: dict[str, str] | None = None
     year_hint = first_publication_year if first_publication_year is not None else release_date
 
     positives: list[str] = []
@@ -161,12 +171,14 @@ def normalize_explanation_items(
                 subject_labels = (
                     subject_display_map(genres, limit=8) if genres is not None else {}
                 )
+            if author_labels is None:
+                author_labels = book_author_display_map(author, additional_authors)
             prefix, raw_details, suffix = paren_match.groups()
             normalized_tokens = [
                 _normalize_feature_token(
                     part,
                     subject_labels=subject_labels,
-                    candidate_author=candidate_author,
+                    author_labels=author_labels,
                 )
                 for part in raw_details.split(",")
             ]
@@ -320,7 +332,6 @@ def rank_candidates_with_profile(
         return []
 
     candidate_matrix = normalized_vector_matrix(resolved_vectors, dimensions or None)
-
     era_fit = None
     # History diagnostics deliberately omit this fitted feature: fitting its
     # gates with the target's own rating would leak the leave-one-out label.
@@ -391,6 +402,7 @@ def rank_candidates_with_profile(
                     query_vectors,
                     exclude_candidate_identity=True,
                     publication_era=False,
+                    legacy_author_keys=read_profile.legacy_author_keys,
                 )
             ]
 
@@ -399,7 +411,6 @@ def rank_candidates_with_profile(
             era_vector_rows,
             baseline_score,
         )
-
     n_total = read_profile.size
     rating_values = read_profile.rating_values
     rating_sum = read_profile.rating_sum
@@ -418,6 +429,7 @@ def rank_candidates_with_profile(
     author_history_indices = read_profile.author_history_indices
     positive_titles = read_profile.positive_titles
     negative_titles = read_profile.negative_titles
+    use_legacy_authors = read_profile.legacy_author_keys
 
     results: list[dict[str, Any]] = []
     for start in range(0, len(resolved_candidates), _BATCH_SIZE):
@@ -450,12 +462,22 @@ def rank_candidates_with_profile(
         for offset, candidate in enumerate(batch):
             raw_author = candidate.get("author", "")
             if exclude_candidate_identity:
-                candidate_identity, author_key = book_identity_and_author_key(
-                    candidate.get("title", ""), raw_author
-                )
+                if use_legacy_authors:
+                    candidate_identity, legacy_author_key = book_identity_and_author_key(
+                        candidate.get("title", ""), raw_author
+                    )
+                else:
+                    candidate_identity = book_identity(
+                        candidate.get("title", ""), raw_author
+                    )
+                    legacy_author_key = ""
                 excluded_index = history_index_by_identity.get(candidate_identity)
             else:
-                author_key = book_canonical_author_key(raw_author)
+                legacy_author_key = (
+                    book_canonical_author_key(raw_author)
+                    if use_legacy_authors
+                    else ""
+                )
                 excluded_index = None
 
             excluded_pos_col = (
@@ -525,15 +547,43 @@ def rank_candidates_with_profile(
                     finally:
                         row_neg[excluded_neg_col] = saved_neg
 
-            author_indices = author_history_indices.get(author_key)
-            if author_indices:
-                author_ratings = [
-                    float(rating_values[index])
-                    for index in author_indices
-                    if index != excluded_index
-                ]
+            if use_legacy_authors:
+                author_indices = author_history_indices.get(legacy_author_key)
+                if author_indices:
+                    author_ratings = [
+                        float(rating_values[index])
+                        for index in author_indices
+                        if index != excluded_index
+                    ]
+                else:
+                    author_ratings = []
             else:
-                author_ratings = []
+                candidate_authors = book_row_author_identity_keys_readonly(candidate)
+                if not candidate_authors:
+                    author_ratings = []
+                elif len(candidate_authors) == 1:
+                    only_author = next(iter(candidate_authors))
+                    author_indices = author_history_indices.get(only_author)
+                    if author_indices:
+                        author_ratings = [
+                            float(rating_values[index])
+                            for index in author_indices
+                            if index != excluded_index
+                        ]
+                    else:
+                        author_ratings = []
+                else:
+                    matched_indices = sorted(
+                        {
+                            index
+                            for author_key in candidate_authors
+                            for index in author_history_indices.get(author_key, ())
+                            if index != excluded_index
+                        }
+                    )
+                    author_ratings = [
+                        float(rating_values[index]) for index in matched_indices
+                    ]
             if author_ratings:
                 author_mean = sum(author_ratings) / len(author_ratings)
             else:
@@ -782,6 +832,7 @@ def rank_candidates(
     publication_era: bool = True,
     read_profile: ReadProfile | None = None,
     skip_missing_vectors: bool = False,
+    legacy_author_keys: bool = False,
 ) -> list[dict[str, Any]]:
     """Rank candidates using positive/negative neighborhoods and author affinity.
 
@@ -806,6 +857,7 @@ def rank_candidates(
             read_vectors,
             retain_full_rows=publication_era and not exclude_candidate_identity,
             skip_missing_vectors=skip_missing_vectors,
+            legacy_author_keys=legacy_author_keys,
         )
     else:
         if not isinstance(read_profile, ReadProfile):
@@ -836,6 +888,7 @@ def rank_candidates(
                     read_vectors,
                     retain_full_rows=True,
                     skip_missing_vectors=skip_missing_vectors,
+                    legacy_author_keys=profile.legacy_author_keys,
                 )
             else:
                 profile = rehydrate_read_profile_rows(profile, reads)

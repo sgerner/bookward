@@ -3222,6 +3222,7 @@ def _format_recommendation_item(
         _parse_json_list(formatted.get("explanation")),
         genres=formatted["genres"],
         author=formatted.get("author"),
+        additional_authors=formatted.get("additional_authors"),
         release_date=formatted.get("release_date"),
     )
     if format_urls:
@@ -3756,42 +3757,40 @@ def _complete_tracked_recommendations(
                         for key, value in llm_diag.items()
                         if key not in {"adjustments", "rankings"}
                     }
-                # Apply bounded anti-redundancy swaps after LLM score adjustments.
-                diversified, discovery_metadata = diversify_discovery_slate(
+            if pool_summary is not None:
+                pool_summary["recommended_total"] = len(recommended)
+                pool_summary["recommendation_genres"] = _distinct_genres(recommended)
+            non_recommended = [
+                item for item in ranked if item.get("status") != "recommended"
+            ]
+            if is_filtered:
+                recommended = [
+                    item for item in recommended
+                    if _matches_recommendation_filter(item, search=search, genre=genre)
+                ]
+                non_recommended = [
+                    item for item in non_recommended
+                    if _matches_recommendation_filter(item, search=search, genre=genre)
+                ]
+            if recommended:
+                recommended, discovery_metadata = diversify_discovery_slate(
                     recommended, cached_vectors
                 )
-                ranked = diversified + [
-                    item for item in ranked if item.get("status") != "recommended"
-                ]
             else:
                 discovery_metadata = empty_discovery_slate_diagnostics(
                     "no_recommended_candidates"
                 )
-            if pool_summary is not None:
-                all_recommended = [
-                    item for item in ranked if item.get("status") == "recommended"
-                ]
-                pool_summary["recommended_total"] = len(all_recommended)
-                pool_summary["recommendation_genres"] = _distinct_genres(all_recommended)
+            ranked = recommended + non_recommended
             if not is_filtered:
                 final_pool = _project_stage_pool(ranked)
-            else:
-                ranked = [
-                    item
-                    for item in ranked
-                    if _matches_recommendation_filter(item, search=search, genre=genre)
-                ]
             if recommended_limit is not None and status is None and offset == 0:
-                recommended_out = [
-                    item for item in ranked if item.get("status") == "recommended"
-                ]
                 remaining = [
                     item
-                    for item in ranked
+                    for item in non_recommended
                     if item.get("status") in {"saved", "imported", "new"}
                 ]
                 recommendations = (
-                    recommended_out[: max(0, int(recommended_limit))] + remaining
+                    recommended[: max(0, int(recommended_limit))] + remaining
                 )
             else:
                 start = max(0, int(offset))
@@ -5627,6 +5626,7 @@ def _rated_read_state_digest(rated_reads: Sequence[dict[str, Any]]) -> str:
                     item.get("id"),
                     item.get("title"),
                     item.get("author"),
+                    item.get("additional_authors"),
                     item.get("rating"),
                     item.get("read_at"),
                     item.get("genres"),
@@ -6036,6 +6036,8 @@ async def reading_history_scores(
             "source_weight": (matched.get("source_weight") or 1) if matched else 1,
             "catalog_confidence": catalog_confidence,
         }
+        if item.get("additional_authors"):
+            virtual["additional_authors"] = item["additional_authors"]
         if matched:
             virtual["source_name"] = matched.get("source_name") or ""
         virtual_candidates.append(virtual)

@@ -31,6 +31,14 @@ from .shelf_evidence_index import (
 
 
 LOGGER = logging.getLogger(__name__)
+SCORING_POLICY_VERSION = "rank-candidates-source-confidence-era-gated-v3"
+_LEGACY_SCORING_POLICY_VERSIONS = frozenset(
+    {
+        "",
+        "rank-candidates-source-confidence-era-gated-v1",
+        "rank-candidates-source-confidence-era-gated-v2",
+    }
+)
 SCORING_BATCH_SCHEMA_VERSION = 2
 SUPPORTED_SCORING_BATCH_SCHEMA_VERSIONS = _evidence_archive.SUPPORTED_ARCHIVE_SCHEMA_VERSIONS
 MAX_SCORING_READS = 10_000
@@ -534,7 +542,7 @@ def build_scoring_batch_evidence(
         policy_block = _wrap_tracked(
             {
                 "name": "materialized_base_score",
-                "version": "rank-candidates-source-confidence-era-gated-v2",
+                "version": SCORING_POLICY_VERSION,
                 "runtime_code_id": lineage["runtime_code_id"],
                 "source_hashes": lineage["source_hashes"],
                 "deployment_build_id": deployment_build_id,
@@ -1552,7 +1560,24 @@ def replay_scoring_batch(record_or_decision: Mapping[str, Any]) -> dict[str, Any
                     to_read_ids.add(cid)
                     to_read_explanations[cid] = matched_label
 
-    read_profile = prepare_read_profile(rated_reads, read_vectors)
+    policy = decision.get("policy")
+    policy_version = (
+        str(policy.get("version") or "").strip()
+        if isinstance(policy, Mapping)
+        else ""
+    )
+    use_legacy_author_keys = (
+        policy_version != SCORING_POLICY_VERSION
+        and (
+            policy_version in _LEGACY_SCORING_POLICY_VERSIONS
+            or policy_version.endswith(("-v1", "-v2"))
+        )
+    )
+    read_profile = prepare_read_profile(
+        rated_reads,
+        read_vectors,
+        legacy_author_keys=use_legacy_author_keys,
+    )
     ranked = rank_candidates_with_profile(
         read_profile,
         candidate_inputs,
