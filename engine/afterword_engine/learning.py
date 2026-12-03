@@ -588,6 +588,20 @@ def _read_time(value: Any):
     raw = str(value or "").strip()
     if not raw:
         return None, False
+    if len(raw) == 4 and raw.isdigit():
+        year = int(raw)
+        if 1000 <= year <= 9999:
+            return datetime(year, 1, 1, tzinfo=UTC), True
+        return None, False
+    if len(raw) == 7 and raw[4] in {"-", "/"}:
+        try:
+            year = int(raw[:4])
+            month = int(raw[5:])
+        except ValueError:
+            return None, False
+        if 1000 <= year <= 9999 and 1 <= month <= 12:
+            return datetime(year, month, 1, tzinfo=UTC), True
+        return None, False
     if len(raw) >= 10 and raw[4:5] == "/" and raw[7:8] == "/":
         raw = f"{raw[:4]}-{raw[5:7]}-{raw[8:]}"
     try:
@@ -1266,7 +1280,7 @@ def sync_read_rating_in_connection(
                     outcomes_created += 1
                 elif outcome_status == "updated":
                     outcomes_updated += 1
-                if outcome_status in {"created", "updated"}:
+                if outcome_status in {"created", "updated"} or archived_revision is not None:
                     if archived_revision is None:
                         archived_revision = archive_recommendation_event(
                             con,
@@ -1690,7 +1704,7 @@ def reconcile_read_outcomes_in_connection(
         confidence=confidence,
         attributed_at=outcome_at,
     )
-    if result_outcome in {"created", "updated"}:
+    if result_outcome in {"created", "updated"} or archived_revision is not None:
         if archived_revision is None:
             archived_revision = archive_recommendation_event(
                 con,

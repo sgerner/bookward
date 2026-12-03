@@ -154,7 +154,15 @@ def load_interaction_events(
                 WHEN metadata IS NOT NULL AND json_valid(metadata)
                 THEN datetime(json_extract(metadata, '$.rated_at'))
             END,
-            datetime(occurred_at)
+            datetime(
+                CASE
+                    WHEN TRIM(occurred_at) GLOB '[0-9][0-9][0-9][0-9]'
+                    THEN TRIM(occurred_at) || '-01-01'
+                    WHEN replace(TRIM(occurred_at), '/', '-') GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]'
+                    THEN replace(TRIM(occurred_at), '/', '-') || '-01'
+                    ELSE replace(TRIM(occurred_at), '/', '-')
+                END
+            )
         ) DESC,id DESC
         LIMIT ?
     """
@@ -361,14 +369,27 @@ def _parse_datetime(value: object) -> datetime | None:
     elif isinstance(value, date):
         parsed = datetime.combine(value, datetime.min.time())
     elif isinstance(value, str) and value.strip():
+        raw = value.strip()
         try:
-            parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
         except ValueError:
+            if len(raw) == 4 and raw.isdigit():
+                year = int(raw)
+                return datetime(year, 1, 1, tzinfo=UTC) if 1000 <= year <= 9999 else None
+            if len(raw) == 7 and raw[4] in ("-", "/"):
+                try:
+                    year = int(raw[:4])
+                    month = int(raw[5:])
+                except ValueError:
+                    return None
+                if 1000 <= year <= 9999 and 1 <= month <= 12:
+                    return datetime(year, month, 1, tzinfo=UTC)
+                return None
             try:
-                parsed = datetime.strptime(value.strip(), "%Y/%m/%d")
+                parsed = datetime.strptime(raw, "%Y/%m/%d")
             except ValueError:
                 try:
-                    parsed = datetime.strptime(value.strip(), "%Y-%m-%d %H:%M:%S")
+                    parsed = datetime.strptime(raw, "%Y-%m-%d %H:%M:%S")
                 except ValueError:
                     return None
     else:

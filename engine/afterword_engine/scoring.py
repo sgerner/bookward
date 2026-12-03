@@ -433,21 +433,36 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
     if not candidates and not shortlist_candidates:
         return 0
     from .event_reversals import event_active_embedding_signal_sql, feedback_active_sql
+    normalized_occurred_sql = (
+        "CASE "
+        "WHEN TRIM(occurred_at) GLOB '[0-9][0-9][0-9][0-9]' THEN TRIM(occurred_at) || '-01-01' "
+        "WHEN replace(TRIM(occurred_at), '/', '-') GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]' "
+        "THEN replace(TRIM(occurred_at), '/', '-') || '-01' "
+        "ELSE replace(TRIM(occurred_at), '/', '-') END"
+    )
     interaction_candidates = rows(
         f"""SELECT DISTINCT c.* FROM candidates c WHERE c.id IN (
             SELECT candidate_id FROM (
-                SELECT e.candidate_id,e.occurred_at FROM recommendation_events e
+                SELECT e.candidate_id,
+                       COALESCE(
+                           CASE
+                               WHEN e.metadata IS NOT NULL AND json_valid(e.metadata)
+                               THEN json_extract(e.metadata, '$.rated_at')
+                           END,
+                           e.occurred_at
+                       ) AS occurred_at
+                FROM recommendation_events e
                 WHERE e.event_type IN ('save','reject','restore','read','librarr_import')
                   AND {event_active_embedding_signal_sql('e', 'uf', 'en', 'ufn')}
                 UNION ALL
-                SELECT f.candidate_id,f.created_at FROM feedback f
+                SELECT f.candidate_id,f.created_at AS occurred_at FROM feedback f
                 WHERE f.action IN ('save','reject','restore')
                   AND {feedback_active_sql('f')}
                   AND NOT EXISTS (
                     SELECT 1 FROM recommendation_events e
                     WHERE e.event_key='feedback:' || f.id
                   )
-            ) ORDER BY datetime(occurred_at) DESC LIMIT 5000
+            ) ORDER BY datetime({normalized_occurred_sql}) DESC LIMIT 5000
         ) ORDER BY c.id"""
     )
     scored_targets = [*candidates, *shortlist_candidates]

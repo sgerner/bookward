@@ -266,6 +266,35 @@ describe("reading-history endpoints", () => {
       title: "Station Eleven",
       author: "Emily St. John Mandel",
       rating: 4,
+      read_at: "2024-06",
+      source: "manual",
+      created_at: "2025-11-04T00:00:00Z",
+      job_id: "job-score-3a",
+    });
+    const partialDateResponse = await PUT({
+      params: { id: "15" },
+      request: new Request("http://bookward.test/api/reading-history/15", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ read_at: "2024/06", timezone: "UTC" }),
+      }),
+    } as never);
+
+    expect(partialDateResponse.status).toBe(200);
+    expect(engineMock).toHaveBeenLastCalledWith("/api/reading-history/15", {
+      method: "PUT",
+      body: JSON.stringify({ read_at: "2024-06", timezone: "UTC" }),
+    });
+    expect(await partialDateResponse.json()).toEqual({
+      item: expect.objectContaining({ id: 15, read_at: "2024-06" }),
+      job_id: "job-score-3a",
+    });
+
+    engineMock.mockResolvedValueOnce({
+      id: 15,
+      title: "Station Eleven",
+      author: "Emily St. John Mandel",
+      rating: 4,
       read_at: null,
       source: "manual_history",
       created_at: "2025-11-04T00:00:00Z",
@@ -297,6 +326,7 @@ describe("reading-history endpoints", () => {
       { read_at: "not-a-date" },
       { read_at: "2025-02-30" },
       { read_at: "2099-01-01" },
+      { read_at: "9999-12" },
       { read_at: 12345 },
     ]) {
       const badDateResponse = await PUT({
@@ -310,6 +340,6 @@ describe("reading-history endpoints", () => {
       expect(badDateResponse.status).toBe(400);
     }
 
-    expect(engineMock).toHaveBeenCalledTimes(2);
+    expect(engineMock).toHaveBeenCalledTimes(3);
   });
 });

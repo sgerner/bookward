@@ -1562,3 +1562,164 @@ def test_score_all_refreshes_shortlist_multi_tracker_to_read_shelf_explanations(
         (saved_id, imported_id),
     )
     assert batch_shortlist == []
+
+
+def test_rating_edit_partial_date_edit_and_cross_edition_undo_preserve_live_and_archived_outcomes(
+    database,
+):
+    import hashlib
+    import zlib
+    from afterword_engine.database import connect
+    from afterword_engine.decision_evidence import (
+        EVIDENCE_SCHEMA_VERSION,
+        load_decision_evidence,
+    )
+    from afterword_engine.interaction_personalization import _latest_observations
+
+    headers = authenticated_headers()
+    client = TestClient(app, headers=headers)
+    empty_payload = json.dumps(
+        {
+            "schema_version": EVIDENCE_SCHEMA_VERSION,
+            "stage_inputs": {"impression_fatigue": {}, "llm_rerank": {}},
+        }
+    ).encode("utf-8")
+    compressed_payload = zlib.compress(empty_payload)
+
+    with transaction() as con:
+        source_id = con.execute("SELECT id FROM sources LIMIT 1").fetchone()[0]
+        con.execute("UPDATE sources SET enabled=1 WHERE id=?", (source_id,))
+        con.execute(
+            "INSERT INTO recommendation_runs("
+            "id, policy, policy_version, candidate_count, metadata, created_at"
+            ") VALUES('run-cross-ed', 'champion', 'v1', 2, '{}', '2026-01-10T10:00:00+00:00')"
+        )
+        con.execute(
+            "INSERT INTO recommendation_run_evidence("
+            "run_id, schema_version, capture_status, captured_at, payload_encoding, "
+            "payload, payload_sha256, payload_bytes, vector_count"
+            ") VALUES('run-cross-ed', ?, 'complete', '2026-01-10T10:00:00+00:00', 'zlib-json', ?, ?, ?, 0)",
+            (
+                EVIDENCE_SCHEMA_VERSION,
+                compressed_payload,
+                hashlib.sha256(empty_payload).hexdigest(),
+                len(empty_payload),
+            ),
+        )
+        exposed_cid = int(
+            con.execute(
+                "INSERT INTO candidates(title,author,score,status,source_id,normalized_key,genres) "
+                "VALUES('Station Eleven: A Novel','Emily St. John Mandel',82.0,'recommended',?,'se-sub','[\"Literary\"]')",
+                (source_id,),
+            ).lastrowid
+        )
+        sibling_cid = int(
+            con.execute(
+                "INSERT INTO candidates(title,author,score,status,source_id,normalized_key,genres) "
+                "VALUES('Station Eleven','Emily St. John Mandel',79.0,'recommended',?,'se-bare','[\"Literary\"]')",
+                (source_id,),
+            ).lastrowid
+        )
+        unrated_partial_cid = int(
+            con.execute(
+                "INSERT INTO candidates(title,author,score,status,source_id,normalized_key,genres) "
+                "VALUES('Ancient Partial Read','Chronicle Writer',65.0,'read',?,'ancient-partial','[\"History\"]')",
+                (source_id,),
+            ).lastrowid
+        )
+        for cid in (exposed_cid, sibling_cid, unrated_partial_cid):
+            con.execute(
+                "INSERT OR REPLACE INTO candidate_quality(candidate_id,quality_status,quality_score) "
+                "VALUES(?,'accepted',1.0)",
+                (cid,),
+            )
+        con.execute(
+            "INSERT INTO recommendation_impressions(run_id,candidate_id,rank,score,propensity,presented_at) "
+            "VALUES('run-cross-ed',?,1,82.0,1.0,'2026-01-10T10:00:00+00:00')",
+            (exposed_cid,),
+        )
+        read_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source) "
+                "VALUES('Station Eleven','Emily St. John Mandel',NULL,'2026-03-01','goodreads_csv')"
+            ).lastrowid
+        )
+        con.execute(
+            "INSERT INTO recommendation_events("
+            "event_key,candidate_id,event_type,value,source,occurred_at,metadata"
+            ") VALUES('read:ancient-2017',?,'read',5.0,'read_import','2017',"
+            "'{\"read_source\":\"goodreads_csv\",\"time_precision\":\"day\"}')",
+            (unrated_partial_cid,),
+        )
+
+    # 1. Save then undo on the unexposed sibling edition
+    fb_resp = client.post(
+        f"/api/recommendations/{sibling_cid}/feedback",
+        json={"action": "save"},
+    )
+    assert fb_resp.status_code == 200
+    decision_id = int(fb_resp.json()["decision_id"])
+
+    # 2. Inline rating edit (5 stars) attributes to exposed subtitle edition and records rated_at
+    rate_resp = client.put(f"/api/reading-history/{read_id}", json={"rating": 5})
+    assert rate_resp.status_code == 200
+
+    ev_after_rate = row(
+        "SELECT id,candidate_id,run_id,value,occurred_at,metadata "
+        "FROM recommendation_events WHERE event_key=?",
+        (f"read:{read_id:08d}",),
+    )
+    assert int(ev_after_rate["candidate_id"]) == exposed_cid
+    assert ev_after_rate["run_id"] == "run-cross-ed"
+    rated_at_ts = json.loads(ev_after_rate["metadata"])["rated_at"]
+    assert rated_at_ts
+
+    # 3. Partial completion-date edit ('2026/02' -> '2026-02', still after 2026-01-10 exposure)
+    date_resp = client.put(
+        f"/api/reading-history/{read_id}",
+        json={"read_at": "2026/02", "timezone": "UTC"},
+    )
+    assert date_resp.status_code == 200
+    assert date_resp.json()["read_at"] == "2026-02"
+
+    # 4. Undo feedback on the sibling edition must not erase or invert the exposed edition's read outcome
+    undo_resp = client.post(
+        f"/api/recommendations/{sibling_cid}/undo",
+        json={"decision_id": decision_id},
+    )
+    assert undo_resp.status_code == 200
+
+    live_outcome = row(
+        "SELECT o.label_kind,o.label,i.candidate_id,i.run_id "
+        "FROM recommendation_outcomes o "
+        "JOIN recommendation_impressions i ON i.id=o.impression_id "
+        "WHERE o.read_id=?",
+        (read_id,),
+    )
+    assert live_outcome is not None
+    assert int(live_outcome["candidate_id"]) == exposed_cid
+    assert live_outcome["run_id"] == "run-cross-ed"
+    assert live_outcome["label_kind"] == "rating_positive"
+    assert live_outcome["label"] == pytest.approx(1.0)
+
+    ev_after_date = row(
+        "SELECT occurred_at,metadata FROM recommendation_events WHERE event_key=?",
+        (f"read:{read_id:08d}",),
+    )
+    assert ev_after_date["occurred_at"] == "2026-02"
+    assert json.loads(ev_after_date["metadata"])["rated_at"] == rated_at_ts
+
+    with connect() as con:
+        archived = load_decision_evidence(con, "run-cross-ed")
+        loaded_events = load_interaction_events(con)
+    assert len(archived["outcomes"]) == 1
+    assert archived["outcomes"][0]["candidate_id"] == exposed_cid
+    assert archived["outcomes"][0]["label_kind"] == "rating_positive"
+    assert archived["outcomes"][0]["label"] == pytest.approx(1.0)
+
+    obs = _latest_observations(loaded_events, now=datetime(2026, 12, 3, tzinfo=UTC))
+    obs_by_cid = {int(item["candidate_id"]): item for item in obs}
+    assert obs_by_cid[exposed_cid]["label"] == pytest.approx(1.0)
+    assert obs_by_cid[exposed_cid]["weight"] >= 0.80
+    # Unedited '2017' partial-date read decays by its 2017 year (~9.9 years -> < 0.05 floor, pruned) rather than 1-year undated fallback
+    assert unrated_partial_cid not in obs_by_cid
