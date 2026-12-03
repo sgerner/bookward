@@ -240,6 +240,7 @@ def _seed_profile_catalog(
 
 
 def _session_headers(account_id: str) -> dict[str, str]:
+    profiles.update_password(account_id, _fresh_cred())
     created = profiles.create_session(account_id)
     session_val = created[0] if isinstance(created, tuple) else created["token"]
     return {"x-bookward-session": session_val}
