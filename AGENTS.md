@@ -140,14 +140,21 @@ python3 scripts/reflow_overlay_audit.py
 # (omit BOOKWARD_SMOKE_FULL_STACK=1 for lightweight external/mock smoke checks)
 docker compose --profile ollama -f compose.yaml config --quiet
 docker compose --profile ollama -f compose.yaml -f compose.gpu.yaml config --quiet
-ORIGIN=http://127.0.0.1:3000 ADDRESS_HEADER=x-forwarded-for XFF_DEPTH=1 \
+SMOKE_PORT="${SMOKE_PORT:-13000}"
+BIND_ADDRESS=127.0.0.1 HOST_PORT="$SMOKE_PORT" \
+  ORIGIN="http://127.0.0.1:$SMOKE_PORT" \
+  AFTERWORD_PUBLIC_URL="http://127.0.0.1:$SMOKE_PORT" \
+  PROTOCOL_HEADER= HOST_HEADER= \
+  ADDRESS_HEADER=x-forwarded-for XFF_DEPTH=1 \
+  OIDC_AUTO_LOGIN=false AFTERWORD_AUTH_PASSWORD= OIDC_ISSUER= \
+  EMBEDDING_BACKEND=local EMBEDDING_MODEL=hashing-768 \
   BACKUP_INTERVAL_HOURS=0 SOURCE_SYNC_INTERVAL_HOURS=0 \
   ENGINE_SERVICE_SECRET="$(openssl rand -hex 32)" \
-  docker compose -p bookward-smoke up --build -d --wait
-BOOKWARD_SMOKE_URL=http://127.0.0.1:3000 BOOKWARD_SMOKE_FULL_STACK=1 \
+  docker compose --env-file /dev/null -p bookward-smoke up --build -d --wait
+BOOKWARD_SMOKE_URL="http://127.0.0.1:$SMOKE_PORT" BOOKWARD_SMOKE_FULL_STACK=1 \
   uv run --project engine python scripts/community_smoke.py
-test "$(docker compose -p bookward-smoke logs engine 2>&1 | grep -c 'Rate-limited login password verification')" -eq 2
-docker compose -p bookward-smoke down -v
+test "$(docker compose --env-file /dev/null -p bookward-smoke logs engine 2>&1 | grep -c 'Rate-limited login password verification')" -eq 2
+docker compose --env-file /dev/null -p bookward-smoke down -v
 ~~~
 
 ## Frontend checks and accessibility

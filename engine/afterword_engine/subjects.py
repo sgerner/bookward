@@ -288,10 +288,33 @@ def _normalize_subjects_uncached(value: object, limit: int = 8) -> list[str]:
     return subjects
 
 
-@lru_cache(maxsize=4096)
+_UNIFIED_SUBJECT_CACHE_LIMIT = 12
+
+
+@lru_cache(maxsize=32_768)
 def _cached_normalize_subjects(
     value: str | tuple[str, ...], limit: int
 ) -> tuple[str, ...]:
+    if type(value) is str:
+        stripped = value.lstrip()
+        if stripped.startswith("["):
+            try:
+                decoded = json.loads(stripped)
+            except ValueError:
+                decoded = None
+            if type(decoded) is list and len(decoded) <= 128:
+                total_chars = 0
+                all_strings = True
+                for subject in decoded:
+                    if type(subject) is not str:
+                        all_strings = False
+                        break
+                    total_chars += len(subject)
+                    if total_chars > 4096:
+                        all_strings = False
+                        break
+                if all_strings:
+                    return _cached_normalize_subjects(tuple(decoded), limit)
     return tuple(_normalize_subjects_uncached(value, limit))
 
 
@@ -299,15 +322,18 @@ def normalize_subjects(value: object, limit: int = 8) -> list[str]:
     """Return concise topical labels, dropping catalog codes and list metadata."""
 
     if type(limit) is int and 0 < limit <= 64:
+        cache_limit = max(_UNIFIED_SUBJECT_CACHE_LIMIT, limit)
         if type(value) is str and len(value) <= 4096:
-            return list(_cached_normalize_subjects(value, limit))
-        if (
-            type(value) in (list, tuple)
-            and len(value) <= 128
-            and all(type(subject) is str for subject in value)
-            and sum(len(subject) for subject in value) <= 4096
-        ):
-            return list(_cached_normalize_subjects(tuple(value), limit))
+            return list(_cached_normalize_subjects(value, cache_limit)[:limit])
+        if type(value) in (list, tuple) and len(value) <= 128:
+            total_chars = 0
+            for subject in value:
+                if type(subject) is not str:
+                    return _normalize_subjects_uncached(value, limit)
+                total_chars += len(subject)
+                if total_chars > 4096:
+                    return _normalize_subjects_uncached(value, limit)
+            return list(_cached_normalize_subjects(tuple(value), cache_limit)[:limit])
     return _normalize_subjects_uncached(value, limit)
 
 
