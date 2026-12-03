@@ -4383,4 +4383,3 @@ def test_quality_read_helpers_reuse_supplied_connection(database, monkeypatch):
     connections.clear()
     assert quality_module.get_candidate_quality_sweep_status()["remaining"] == due_total
     assert len(connections) == 1
-
