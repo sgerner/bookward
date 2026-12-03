@@ -166,3 +166,106 @@ def test_empty_export_does_not_vacuously_claim_complete_replay():
     report = audit.build_report({})
     assert report["pipeline_replayability"]["exact_historical_pipeline_replay_identifiable"] is False
     assert "no observed historical cohort to replay" in report["pipeline_replayability"]["reasons_not_identifiable"]
+
+
+def test_audit_event_sources_excludes_undone_feedback_and_superseded_undo_compensations():
+    data = {
+        "recommendation_runs": [
+            {
+                "id": "run-after-undone",
+                "policy_version": "v1",
+                "created_at": "2026-10-02T12:00:00Z",
+                "candidate_count": 0,
+                "metadata": "{}",
+            },
+            {
+                "id": "run-after-active",
+                "policy_version": "v1",
+                "created_at": "2026-10-04T12:00:00Z",
+                "candidate_count": 0,
+                "metadata": "{}",
+            },
+        ],
+        "recommendation_impressions": [],
+        "recommendation_events": [
+            # Undone save + neutral restore compensation before run-after-undone -> must not count as active action!
+            {
+                "id": 1,
+                "event_key": "feedback:10",
+                "candidate_id": 100,
+                "event_type": "save",
+                "created_at": "2026-10-01T10:00:00Z",
+                "occurred_at": "2026-10-01T10:00:00Z",
+            },
+            {
+                "id": 2,
+                "event_key": "undo-feedback:10",
+                "candidate_id": 100,
+                "event_type": "restore",
+                "created_at": "2026-10-01T10:05:00Z",
+                "occurred_at": "2026-10-01T10:05:00Z",
+            },
+            # Active undo compensation (save restored after undoing restore) before run-after-active -> counts!
+            {
+                "id": 3,
+                "event_key": "feedback:11",
+                "candidate_id": 101,
+                "event_type": "save",
+                "created_at": "2026-10-03T09:00:00Z",
+                "occurred_at": "2026-10-03T09:00:00Z",
+            },
+            {
+                "id": 4,
+                "event_key": "feedback:12",
+                "candidate_id": 101,
+                "event_type": "restore",
+                "created_at": "2026-10-03T09:10:00Z",
+                "occurred_at": "2026-10-03T09:10:00Z",
+            },
+            {
+                "id": 5,
+                "event_key": "undo-feedback:12",
+                "candidate_id": 101,
+                "event_type": "save",
+                "created_at": "2026-10-03T09:15:00Z",
+                "occurred_at": "2026-10-03T09:15:00Z",
+            },
+        ],
+        "recommendation_outcomes": [],
+        "feedback": [
+            {
+                "id": 10,
+                "candidate_id": 100,
+                "action": "save",
+                "created_at": "2026-10-01T10:00:00Z",
+                "undone_at": "2026-10-01T10:05:00Z",
+            },
+            {
+                "id": 11,
+                "candidate_id": 101,
+                "action": "save",
+                "created_at": "2026-10-03T09:00:00Z",
+                "undone_at": "",
+            },
+            {
+                "id": 12,
+                "candidate_id": 101,
+                "action": "restore",
+                "created_at": "2026-10-03T09:10:00Z",
+                "undone_at": "2026-10-03T09:15:00Z",
+            },
+            # Legacy undone feedback row without recommendation_events counterpart before run-after-undone
+            {
+                "id": 13,
+                "candidate_id": 102,
+                "action": "reject",
+                "created_at": "2026-10-01T11:00:00Z",
+                "undone_at": "2026-10-01T11:05:00Z",
+            },
+        ],
+    }
+
+    active_sources = audit._event_sources(data)
+    assert active_sources == [{"created_at": "2026-10-03T09:00:00Z", "event_type": "save"}]
+    coverage = audit.build_report(data)["interaction_asof_coverage"]
+    assert coverage["runs_with_at_least_one_action_row_created_strictly_before_run"] == 1
