@@ -4959,7 +4959,7 @@ def test_interrupted_restore_fresh_registry_and_confirmed_manual_backup_retain_s
     assert backups.auth_recovery_hold_active() is True
     assert {item["id"] for item in backups.identity_backup_status()["backups"]} == expected_auth_ids
 
-    # Explicit CLI release-hold on legacy and auth resumes normal retention=1 pruning on next cycle!
+    # Releasing legacy and auth permits legacy pruning. Unattached recovery journals still protect registry snapshots.
     auth_admin.main(["release-hold", "legacy", "--confirm"])
     auth_admin.main(["release-hold", "auth", "--confirm"])
     capsys.readouterr()
@@ -4975,5 +4975,4 @@ def test_interrupted_restore_fresh_registry_and_confirmed_manual_backup_retain_s
         assert not (legacy_bdir / f"{legacy_aged}.sqlite3").exists()
         assert not (legacy_bdir / f"{legacy_aged}.secret.key").exists()
     kept_auth = backups.identity_backup_status()["backups"]
-    assert len(kept_auth) == 1
-    assert kept_auth[0]["id"] not in {second_auth_old, synthetic_older_auth}
+    assert {item["id"] for item in kept_auth} == expected_auth_ids

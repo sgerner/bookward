@@ -2864,11 +2864,10 @@ def clear_interrupted_restore_journal() -> bool:
                                         _utc_now().isoformat(timespec="seconds"),
                                     ),
                                 )
-                    except (sqlite3.Error, OSError):
-                        LOGGER.warning(
-                            "Could not persist recovery hold after clearing restore journal; failing closed on subsequent checks",
-                            exc_info=True,
-                        )
+                    except (sqlite3.Error, OSError) as exc:
+                        raise BackupError(
+                            "Could not persist the recovery hold. The restore journal was retained."
+                        ) from exc
                 _clear_restore_journal()
                 return existed
 

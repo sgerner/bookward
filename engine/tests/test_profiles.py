@@ -6643,7 +6643,8 @@ def test_engine_preserves_437_revocation_restore_and_missing_profile_across_ssr_
         auth_snap = backups.create_auth_backup(prune=False)
         post_snap_session, _ = profiles.create_session(reader["id"])
         assert_ssr_and_api_status(post_snap_session, 200)
-        backups.restore_auth_backup(auth_snap["id"])
+    backups.restore_auth_backup(auth_snap["id"])
+    with TestClient(app) as client:
         assert_ssr_and_api_status(pre_snap_session, 401)
         assert_ssr_and_api_status(post_snap_session, 401)
 

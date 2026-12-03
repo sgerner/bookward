@@ -1877,7 +1877,7 @@ def test_offline_auth_restore_preserves_live_profiles_and_interrupted_restore_jo
     assert any(fenced_backup_dir.glob("bookward-*.sqlite3"))
 
     # #437 CLI 'fenced' and /admin/accounts surface the preserved unattached fenced profile,
-    # and 'clear-journal --confirm' can clear it without touching live DB bytes.
+    # and 'clear-journal --confirm' can clear it while protecting existing snapshots.
     capsys.readouterr()
     auth_admin.main(["fenced"])
     fenced_out = capsys.readouterr().out
@@ -1895,11 +1895,16 @@ def test_offline_auth_restore_preserves_live_profiles_and_interrupted_restore_jo
             for item in admin_listing.json()["unattached_fenced_profiles"]
         ] == [fenced_pid]
 
+        with sqlite3.connect(fenced_db_path) as con:
+            reads_before_clear = con.execute("SELECT * FROM reads ORDER BY id").fetchall()
         auth_admin.main(["clear-journal", fenced_pid, "--confirm"])
         assert f"Cleared restore journal for profile {fenced_pid}." in capsys.readouterr().out
         assert not journal.exists()
         assert not journal_key.exists()
-        assert fenced_db_path.read_bytes() == fenced_db_bytes_before
+        with profile_scope(fenced_pid):
+            assert backups.recovery_hold_active()
+        with sqlite3.connect(fenced_db_path) as con:
+            assert con.execute("SELECT * FROM reads ORDER BY id").fetchall() == reads_before_clear
 
     # Restoring the pre-restore safety auth-registry snapshot reconnects newer_live to its intact live DB & secret key.
     safety_snapshots = [

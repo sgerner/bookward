@@ -294,6 +294,8 @@ def main(argv: list[str] | None = None):
         if auth_path().is_file():
             known_profiles.update(profile_ids(active_only=False))
         if target not in known_profiles:
+            known_profiles.update(item["profile_id"] for item in profiles_journal_summary())
+        if target not in known_profiles:
             safe_target = target.replace("\r", "").replace("\n", "")
             try:
                 if target != "legacy" and is_profile_tombstoned(target):
