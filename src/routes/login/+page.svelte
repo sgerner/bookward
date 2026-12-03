@@ -9,11 +9,17 @@
 		formErrorBanner,
 		formValue,
 		isCredentialError,
-		type EnhanceValidatedFormOptions
+		type EnhanceValidatedFormOptions,
+		type StructuredFormState
 	} from '#lib/form-errors.js';
 	import bookwardMark from '#lib/assets/bookward-mark.svg';
 
-	let { data, form }: { data: PageData; form: ActionData } = $props();
+	let { data, form: serverForm }: { data: PageData; form: ActionData } = $props();
+	let hookForm = $state<{ base: ActionData; state: NonNullable<StructuredFormState> } | null>(null);
+	const form = $derived(hookForm && hookForm.base === serverForm ? hookForm.state : serverForm);
+	const setHookFormError = (next: NonNullable<StructuredFormState> | null) => {
+		hookForm = next ? { base: serverForm, state: next } : null;
+	};
 	let submitting = $state(false);
 	const loginBanner = $derived(formErrorBanner(form, 'login'));
 	const loginCredentialError = $derived(Boolean(isCredentialError(form, 'login') && loginBanner));
@@ -21,6 +27,7 @@
 		Boolean(form && form.formId === 'login' && 'rateLimited' in form && form.rateLimited)
 	);
 	const loginEnhanceOptions: EnhanceValidatedFormOptions = {
+		setFormError: setHookFormError,
 		shouldCancel: () => submitting,
 		onStart: () => {
 			submitting = true;
