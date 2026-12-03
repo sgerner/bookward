@@ -244,6 +244,27 @@ def _resolve_pools(pools: Mapping[str, Any]) -> dict[str, Any]:
             else []
         ),
     }
+
+
+def _profile_snapshot(
+    item: Mapping[str, Any],
+    *,
+    state: _RawJsonState | None = None,
+) -> dict[str, Any]:
+    from .event_reversals import is_undo_compensation_event
+
+    result = _snapshot(item, PROFILE_FIELDS, state=state)
+    if is_undo_compensation_event(item):
+        raw_id = result.get("id")
+        neg_id = (
+            -abs(raw_id)
+            if isinstance(raw_id, int) and not isinstance(raw_id, bool) and raw_id != 0
+            else -1
+        )
+        dict.__setitem__(result, "id", neg_id)
+    return result
+
+
 def _safe_endpoint_url(value: Any) -> str:
     """Return a credential-free HTTP(S) endpoint origin without path, query, or fragment."""
 
@@ -1257,7 +1278,7 @@ def build_decision_evidence(
             state=raw_state,
         )
         profile = _TrackedList(
-            (_snapshot(item, PROFILE_FIELDS, state=raw_state) for item in profile_items),
+            (_profile_snapshot(item, state=raw_state) for item in profile_items),
             state=raw_state,
         )
         for items in (personalized_items, final_items):

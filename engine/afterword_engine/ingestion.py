@@ -46,6 +46,7 @@ from .database import (
     upsert_candidate_source,
 )
 from .identity import (
+    WorkIdentityIndex,
     book_author_identity_key,
     book_author_identity_keys,
     book_catalog_title_identity_key,
@@ -2887,7 +2888,7 @@ def _select_read_work_identity_batch(
         "AND q.quality_status='accepted' AND s.enabled=1"
     )
 
-    candidates_by_author: dict[str, list[tuple[dict, set]]] = {}
+    candidates_by_author: dict[str, list[tuple[dict, WorkIdentityIndex]]] = {}
     for candidate in candidates:
         if not book_openlibrary_work_id(candidate):
             continue
@@ -2923,7 +2924,7 @@ def _select_read_work_identity_batch(
         if not read_author_keys:
             continue
         seen_candidate_ids: set[int] = set()
-        author_candidates: list[tuple[dict, set]] = []
+        author_candidates: list[tuple[dict, WorkIdentityIndex]] = []
         for author_key in read_author_keys:
             for candidate, candidate_keys in candidates_by_author.get(author_key, ()):
                 candidate_id = int(candidate["id"])
@@ -2936,7 +2937,7 @@ def _select_read_work_identity_batch(
         unmatched = [
             candidate
             for candidate, candidate_keys in author_candidates
-            if not (read_keys & candidate_keys)
+            if not read_keys.matches_index(candidate_keys)
         ]
         if not unmatched:
             continue

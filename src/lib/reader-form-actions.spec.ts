@@ -5,6 +5,7 @@ import {
 	createSourceEditSubmit,
 	createUndoDecisionSubmit,
 	isTerminalUndoErrorStatus,
+	parseUndoFormIds,
 	shouldReloadPendingAction,
 	shouldResetPendingForm
 } from './reader-form-actions';
@@ -721,6 +722,101 @@ describe('reader-form-actions enhancers and reload policy', () => {
 			result: { type: 'error', error: new Error('Feed check timed out') }
 		});
 		expect(pendingKeys.has('edit-source-5')).toBe(false);
+	});
+
+	it('forwards HTTP failure status and payload to onFailure in createUndoDecisionSubmit', async () => {
+		const onFailure = vi.fn();
+		const rollback = vi.fn();
+		const formData = new FormData();
+		formData.set('id', '17');
+
+		const submit = createUndoDecisionSubmit({
+			key: 'undo-decision-17-1',
+			setPending: () => {},
+			startOptimistic: () => ({ rollback }),
+			clearUndoKey: () => {},
+			announceError: () => {},
+			onFailure
+		});
+
+		const runFailure = submit({ formData, submitter: null } as never);
+		await (runFailure as (arg: unknown) => Promise<void>)({
+			update: vi.fn().mockResolvedValue(undefined),
+			result: {
+				type: 'failure',
+				status: 409,
+				data: { message: 'Only the latest decision can be undone', error: true }
+			}
+		});
+
+		expect(rollback).toHaveBeenCalledTimes(1);
+		expect(onFailure).toHaveBeenCalledWith(expect.objectContaining({
+			status: 409,
+			terminalConflict: true,
+			ids: [17],
+			data: { message: 'Only the latest decision can be undone', error: true },
+			formData
+		}));
+	});
+
+	it('parses batch decisions JSON IDs and distinguishes terminal 404/409 Undo conflicts from retryable 500 errors', async () => {
+		const clearUndoKey = vi.fn();
+		const clearUndoSnapshots = vi.fn();
+		const beforeOptimisticIds: number[][] = [];
+		const formData = new FormData();
+		formData.set(
+			'decisions',
+			JSON.stringify([
+				{ id: 17, decision_id: 91 },
+				{ id: 18, decision_id: 92 }
+			])
+		);
+
+		expect(parseUndoFormIds(formData)).toEqual([17, 18]);
+
+		const submit = createUndoDecisionSubmit({
+			key: 'undo-decision-91-92',
+			setPending: () => {},
+			startOptimistic: () => ({ rollback: () => {} }),
+			clearUndoKey,
+			announceError: () => {},
+			onBeforeOptimistic: ({ ids }) => {
+				beforeOptimisticIds.push(ids);
+			},
+			onFailure: ({ status, formData: failedForm }) => {
+				if (isTerminalUndoErrorStatus(status)) {
+					clearUndoSnapshots(parseUndoFormIds(failedForm));
+					clearUndoKey('undo-decision-91-92');
+				}
+			}
+		});
+
+		// Transient 500 failure keeps banner and snapshots intact so the reader can retry Undo.
+		const run500 = submit({ formData, submitter: null } as never);
+		await (run500 as (arg: unknown) => Promise<void>)({
+			update: vi.fn().mockResolvedValue(undefined),
+			result: {
+				type: 'failure',
+				status: 500,
+				data: { message: 'Engine temporarily unavailable', error: true }
+			}
+		});
+		expect(beforeOptimisticIds).toEqual([[17, 18]]);
+		expect(clearUndoKey).not.toHaveBeenCalled();
+		expect(clearUndoSnapshots).not.toHaveBeenCalled();
+
+		// Terminal 409 conflict drops the un-undoable banner and snapshots immediately.
+		const run409 = submit({ formData, submitter: null } as never);
+		await (run409 as (arg: unknown) => Promise<void>)({
+			update: vi.fn().mockResolvedValue(undefined),
+			result: {
+				type: 'failure',
+				status: 409,
+				data: { message: 'Only the latest decision can be undone', error: true }
+			}
+		});
+		expect(clearUndoSnapshots).toHaveBeenCalledWith([17, 18]);
+		expect(clearUndoKey).toHaveBeenCalledWith('undo-decision-91-92');
 	});
 });
 

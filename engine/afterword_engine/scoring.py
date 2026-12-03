@@ -335,11 +335,15 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
         read_identity_rows_with_current_verified_work_ids,
         resolve_eligible_candidate_sources,
     )
+    from .quality import active_decision_identity_index, recover_stale_hidden_candidates
 
     read_identity_history = read_identity_rows_with_current_verified_work_ids(
         read_history, read_metadata_rows
     )
     read_identity_index = ReadIdentityIndex.from_reads(read_identity_history)
+    with transaction() as con:
+        recover_stale_hidden_candidates(con)
+    decision_index = active_decision_identity_index()
     cs_enabled_clause = (
         "    OR EXISTS ("
         "        SELECT 1 FROM candidate_sources cs "
@@ -398,6 +402,10 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
         candidate_keys = book_row_exact_and_prefix_match_keys(item)
         if read_identity_index.matches(item, candidate_keys=candidate_keys):
             continue
+        if item.get("status") != "maybe_later" and decision_index.matches_keys(
+            *candidate_keys
+        ):
+            continue
         cid = int(item["id"])
         candidate_keys_by_id[cid] = candidate_keys
         attributed_item = apply_eligible_source_attribution(dict(item), eligible_source)
@@ -408,15 +416,18 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
         eligible_candidates.append(attributed_item)
     candidates = eligible_candidates
     if not candidates: return 0
+    from .event_reversals import event_active_embedding_signal_sql, feedback_active_sql
+
     interaction_candidates = rows(
-        """SELECT DISTINCT c.* FROM candidates c WHERE c.id IN (
+        f"""SELECT DISTINCT c.* FROM candidates c WHERE c.id IN (
             SELECT candidate_id FROM (
-                SELECT candidate_id,occurred_at FROM recommendation_events
-                WHERE event_type IN ('save','reject','restore','read','librarr_import')
+                SELECT e.candidate_id,e.occurred_at FROM recommendation_events e
+                WHERE e.event_type IN ('save','reject','restore','read','librarr_import')
+                  AND {event_active_embedding_signal_sql('e', 'uf', 'en', 'ufn')}
                 UNION ALL
                 SELECT f.candidate_id,f.created_at FROM feedback f
                 WHERE f.action IN ('save','reject','restore')
-                  AND f.undone_at IS NULL
+                  AND {feedback_active_sql('f')}
                   AND NOT EXISTS (
                     SELECT 1 FROM recommendation_events e
                     WHERE e.event_key='feedback:' || f.id
