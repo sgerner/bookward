@@ -206,15 +206,29 @@ describe('private engine client', () => {
 		expect(headers.get('x-bookward-service')).toBeNull();
 	});
 
-	it('captures Retry-After seconds on HTTP 429 EngineError responses', async () => {
+	it('captures Retry-After seconds on HTTP 429 and HTTP 503 EngineError responses', async () => {
 		vi.stubGlobal(
 			'fetch',
-			vi.fn().mockResolvedValue(
-				new Response(JSON.stringify({ detail: 'Too many failed password attempts.' }), {
-					status: 429,
-					headers: { 'content-type': 'application/json', 'retry-after': '840' }
-				})
-			)
+			vi.fn()
+				.mockResolvedValueOnce(
+					new Response(JSON.stringify({ detail: 'Too many failed password attempts.' }), {
+						status: 429,
+						headers: { 'content-type': 'application/json', 'retry-after': '840' }
+					})
+				)
+				.mockResolvedValueOnce(
+					new Response(
+						JSON.stringify({ detail: 'Password verification is busy. Try again shortly.' }),
+						{
+							status: 503,
+							headers: {
+								'content-type': 'application/json',
+								'cache-control': 'no-store',
+								'retry-after': '1'
+							}
+						}
+					)
+				)
 		);
 
 		expect(
@@ -223,6 +237,12 @@ describe('private engine client', () => {
 			status: 429,
 			retryAfterSeconds: 840,
 			message: 'Too many failed password attempts.'
+		} satisfies Partial<EngineError>);
+
+		await expect(engine('/auth/login', { method: 'POST', body: '{}' })).rejects.toMatchObject({
+			status: 503,
+			retryAfterSeconds: 1,
+			message: 'Password verification is busy. Try again shortly.'
 		} satisfies Partial<EngineError>);
 	});
 
