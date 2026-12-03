@@ -7891,6 +7891,9 @@ def test_cover_host_matching_supports_www_and_feed_urls_while_rejecting_trackers
         == ""
     )
 
+    for host in ("localhost", "books.local", "127.0.0.1", "[::1]"):
+        assert safe_cover_url(f"https://{host}/cover.jpg", f"https://{host}/books/1") == ""
+
     # resolve_book_metadata preserves a feed-hosted cover when catalog lookups return empty.
     respx.get(OPEN_LIBRARY_SEARCH).mock(
         return_value=httpx.Response(200, json={"docs": []})
@@ -7912,7 +7915,7 @@ def test_cover_host_matching_supports_www_and_feed_urls_while_rejecting_trackers
         == "https://www.newsletter.example/covers/dispossessed.jpg"
     )
 
-    # JSON Feed parser accepts covers matching base_url, source_url, or item_source_url (including www).
+    # JSON Feed covers are scoped to the feed host, including its www alias.
     json_feed = json.dumps(
         {
             "version": "https://jsonfeed.org/version/1.1",
@@ -7942,7 +7945,7 @@ def test_cover_host_matching_supports_www_and_feed_urls_while_rejecting_trackers
     )
     assert [item["cover_url"] for item in parsed_items] == [
         "https://www.magazine.example/images/piranesi.jpg",
-        "https://www.retailer.example/covers/strange.jpg",
+        "",
     ]
     parsed_without_source_url = parse_book_items(
         json_feed,
@@ -7951,7 +7954,7 @@ def test_cover_host_matching_supports_www_and_feed_urls_while_rejecting_trackers
     )
     assert [item["cover_url"] for item in parsed_without_source_url] == [
         "https://www.magazine.example/images/piranesi.jpg",
-        "https://www.retailer.example/covers/strange.jpg",
+        "",
     ]
 
 
