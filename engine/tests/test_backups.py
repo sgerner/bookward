@@ -4,6 +4,7 @@ import sqlite3
 import stat
 import threading
 import time
+import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -853,6 +854,7 @@ def test_restore_journal_clear_is_cli_only_and_middleware_skips_thread_hop_when_
 
     admin_headers = authenticated_headers()
     reader = profiles.create_account("journal-reader", "journal-reader-password-long")
+    profiles.update_password(reader["id"], f"cred-{uuid.uuid4().hex}")
     reader_session, _ = profiles.create_session(reader["id"])
     reader_headers = {"x-bookward-session": reader_session}
 
@@ -1947,6 +1949,8 @@ def test_backups_and_restores_never_delay_health_or_other_profiles_while_same_pr
         profiles.create_first_admin("backup-owner", "backup-owner-password-long")
     alice = profiles.create_account("backup-alice", "backup-alice-password-long")
     bob = profiles.create_account("backup-bob", "backup-bob-password-long")
+    profiles.update_password(alice["id"], f"cred-{uuid.uuid4().hex}")
+    profiles.update_password(bob["id"], f"cred-{uuid.uuid4().hex}")
     alice_session, _ = profiles.create_session(alice["id"])
     bob_session, _ = profiles.create_session(bob["id"])
     alice_headers = {"x-bookward-session": alice_session}
@@ -2556,6 +2560,8 @@ def test_job_trigger_routes_run_off_event_loop_during_restore_cutover(
         profiles.create_first_admin("route-owner", "route-owner-password-long")
     alice = profiles.create_account("route-alice", "route-alice-password-long")
     bob = profiles.create_account("route-bob", "route-bob-password-long")
+    profiles.update_password(alice["id"], f"cred-{uuid.uuid4().hex}")
+    profiles.update_password(bob["id"], f"cred-{uuid.uuid4().hex}")
     alice_session, _ = profiles.create_session(alice["id"])
     bob_session, _ = profiles.create_session(bob["id"])
     alice_headers = {"x-bookward-session": alice_session}
@@ -2970,6 +2976,7 @@ def test_admin_accounts_and_auth_admin_cli_list_and_clear_restore_journals(
     healthy_admin = profiles.create_account(
         "healthy-admin", "healthy-admin-password-long", "Healthy Admin", "admin"
     )
+    profiles.update_password(healthy_admin["id"], f"cred-{uuid.uuid4().hex}")
     profiles.set_account_status(disabled_reader["id"], "disabled")
 
     for pid in ("legacy", active_reader["profile_id"], disabled_reader["profile_id"]):

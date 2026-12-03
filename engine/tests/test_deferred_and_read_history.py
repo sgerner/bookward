@@ -837,6 +837,7 @@ def test_reconciling_read_in_multi_book_slate_preserves_other_slate_events_outco
             ).lastrowid
         )
     alice = profiles.create_account("alice-reader", "alice-password-with-enough-length")
+    profiles.update_password(alice["id"], f"cred-{uuid.uuid4().hex}")
     with profile_scope(alice["profile_id"]):
         initialize(seed_demo=False)
     alice_session, _ = profiles.create_session(alice["id"])
@@ -958,6 +959,7 @@ def test_profile_local_undo_isolates_consecutive_book_decisions_across_profiles(
     owner_client = TestClient(app, headers=owner_headers)
 
     alice = profiles.create_account("alice-undo", "alice-password-with-enough-length")
+    profiles.update_password(alice["id"], f"cred-{uuid.uuid4().hex}")
     with profile_scope(alice["profile_id"]):
         initialize(seed_demo=False)
     alice_session, _ = profiles.create_session(alice["id"])

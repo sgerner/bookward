@@ -1,4 +1,4 @@
-import { fail as kitFail } from "@sveltejs/kit";
+import { fail as kitFail, redirect } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
 import {
   normalizeCatalogQuality,
@@ -14,6 +14,7 @@ import {
   engine,
   engineStatus,
   isPayloadTooLarge,
+  resolveDeferredSessionUser,
   throwEngineUnavailable,
 } from "#lib/server/engine.js";
 import { formatReadingSourceProvider } from "#lib/reading-sources.js";
@@ -193,6 +194,12 @@ export const load: PageServerLoad = async ({ url, locals }) => {
     activeView === "decisions"
       ? readDecisionFilter(url.searchParams.get("filter"))
       : undefined;
+  if ((await resolveDeferredSessionUser(locals)) === "failed") {
+    if (locals?.user?.must_change_password) {
+      throw redirect(303, "/account?force_password_change=1");
+    }
+    throwEngineUnavailable(locals?.engineUnavailableReason);
+  }
   const overviewRequest = engine<Overview>(
     buildEngineOverviewPath({
       view: activeView,
