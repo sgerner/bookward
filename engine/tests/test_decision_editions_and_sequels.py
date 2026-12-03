@@ -1189,6 +1189,3 @@ def test_passed_subtitled_series_installment_suppresses_editions_while_keeping_s
         for item in client.get("/api/recommendations?status=recommended").json()
     }
     assert visible_after_undo == {gunslinger_id, drawing_id, waste_lands_id}
-
-
-
