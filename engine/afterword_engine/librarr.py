@@ -7,8 +7,11 @@ by wishlist imports and the interactive search flow.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+import hashlib
 import json
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
@@ -32,6 +35,65 @@ def normalize_media_type(value: str | None) -> str:
     if media_type not in MEDIA_TYPES:
         raise ValueError("Librarr media type must be ebook or audiobook")
     return media_type
+
+
+def canonical_librarr_url(value: str | None) -> str:
+    raw = str(value or "").strip().rstrip("/")
+    if not raw:
+        return ""
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return raw
+    scheme = parsed.scheme.lower()
+    hostname = (parsed.hostname or "").lower().rstrip(".")
+    if not scheme or not hostname or parsed.username or parsed.password:
+        return raw
+    host_part = f"[{hostname}]" if ":" in hostname else hostname
+    try:
+        port = parsed.port
+    except ValueError:
+        return raw
+    default_port = (scheme == "http" and port == 80) or (scheme == "https" and port == 443)
+    authority = f"{host_part}:{port}" if port is not None and not default_port else host_part
+    path = parsed.path.rstrip("/")
+    return urlunsplit((scheme, authority, path, "", ""))
+
+
+def wishlist_idempotency_key(
+    *,
+    book_key: str,
+    media_type: str | None,
+    service_url: str | None,
+) -> str:
+    """Return a deterministic wishlist handoff key scoped by book, media format, and service URL."""
+
+    normalized_book = str(book_key or "").strip()
+    if not normalized_book:
+        raise ValueError("Book identity is required for Librarr wishlist handoff")
+    media = normalize_media_type(media_type)
+    canonical_url = canonical_librarr_url(service_url)
+    return hashlib.sha256(
+        f"wishlist:{normalized_book}:{media}:{canonical_url}".encode("utf-8")
+    ).hexdigest()
+
+
+def download_idempotency_key(
+    *,
+    book_key: str,
+    media_type: str | None,
+    result: Mapping[str, Any],
+    service_url: str | None,
+) -> str:
+    """Return a deterministic download handoff key scoped by book, media format, service URL, and result."""
+
+    normalized_book = str(book_key or "").strip()
+    media = normalize_media_type(media_type)
+    canonical_url = canonical_librarr_url(service_url)
+    encoded = json.dumps(dict(result), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(
+        f"download:{normalized_book}:{media}:{canonical_url}:{encoded}".encode("utf-8")
+    ).hexdigest()
 
 
 def _service(config: dict[str, Any]) -> tuple[str, dict[str, str]]:
