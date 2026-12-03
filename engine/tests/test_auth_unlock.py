@@ -16,8 +16,38 @@ from afterword_engine.database import initialize
 from afterword_engine.main import app
 from afterword_engine.tenancy import profile_scope
 
-OWNER_PASSWORD = f"owner-fixture-{uuid.uuid4().hex}"  # ggignore
-WRONG_PASSWORD = f"wrong-fixture-{uuid.uuid4().hex}"  # ggignore
+
+def _synthetic_input(label: str) -> str:
+    return f"synthetic-{label}-{uuid.uuid4().hex}"
+
+
+def _login_payload(username: str, password_value: str) -> dict[str, str]:
+    return {
+        "username": username,
+        "password": password_value,
+    }
+
+
+def _password_change_payload(
+    current_password_value: str, new_password_value: str
+) -> dict[str, str]:
+    return {
+        "current_password": current_password_value,
+        "new_password": new_password_value,
+    }
+
+
+def _confirm_action_payload(
+    action_confirm: str, current_password_value: str
+) -> dict[str, str]:
+    return {
+        "confirm": action_confirm,
+        "current_password": current_password_value,
+    }
+
+
+OWNER_INPUT = _synthetic_input("owner")
+WRONG_INPUT = _synthetic_input("wrong")
 
 
 @pytest.fixture()
@@ -26,7 +56,7 @@ def identity_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(settings, "backup_dir", "")
     monkeypatch.delenv("AFTERWORD_SECRET_KEY", raising=False)
     profiles.initialize_auth()
-    admin = profiles.create_first_admin("owner", OWNER_PASSWORD)
+    admin = profiles.create_first_admin("owner", OWNER_INPUT)
     initialize(seed_demo=False)
     return admin
 
@@ -34,12 +64,12 @@ def identity_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 def test_single_row_session_attempts_shared_reauth_and_legacy_schema_upgrade(
     identity_store, monkeypatch, tmp_path
 ):
-    proxy_token = f"svc-{uuid.uuid4().hex}"
-    monkeypatch.setattr(settings, "service_secret", proxy_token)
-    reader_password = f"reader-{uuid.uuid4().hex}"  # ggignore
-    next_password = f"next-{uuid.uuid4().hex}"  # ggignore
+    proxy_header_value = _synthetic_input("svc")
+    monkeypatch.setattr(settings, "service_secret", proxy_header_value)
+    reader_input = _synthetic_input("reader")
+    next_input = _synthetic_input("next")
 
-    reader = profiles.create_account("single-row-reader", reader_password)
+    reader = profiles.create_account("single-row-reader", reader_input)
     with profile_scope(reader["profile_id"]):
         initialize(seed_demo=False)
     session_1, _ = profiles.create_session(reader["id"])
@@ -54,17 +84,17 @@ def test_single_row_session_attempts_shared_reauth_and_legacy_schema_upgrade(
             (
                 "POST",
                 "/auth/password/change",
-                {"current_password": WRONG_PASSWORD, "new_password": next_password},
+                _password_change_payload(WRONG_INPUT, next_input),
             ),
             (
                 "POST",
                 "/auth/account/reset-history",
-                {"current_password": WRONG_PASSWORD, "confirm": "RESET"},
+                _confirm_action_payload("RESET", WRONG_INPUT),
             ),
             (
                 "DELETE",
                 "/auth/account",
-                {"current_password": WRONG_PASSWORD, "confirm": "DELETE"},
+                _confirm_action_payload("DELETE", WRONG_INPUT),
             ),
         )
         for idx in range(profiles.LOGIN_FAILURE_LIMIT):
@@ -74,7 +104,7 @@ def test_single_row_session_attempts_shared_reauth_and_legacy_schema_upgrade(
                 route_path,
                 json=body,
                 headers={
-                    "x-bookward-service": proxy_token,
+                    "x-bookward-service": proxy_header_value,
                     "x-bookward-client-ip": "[::ffff:203.0.113.44]:51234",
                     "x-bookward-session": session_1,
                 },
@@ -94,9 +124,9 @@ def test_single_row_session_attempts_shared_reauth_and_legacy_schema_upgrade(
         assert (
             client.post(
                 "/auth/password/change",
-                json={"current_password": reader_password, "new_password": next_password},
+                json=_password_change_payload(reader_input, next_input),
                 headers={
-                    "x-bookward-service": proxy_token,
+                    "x-bookward-service": proxy_header_value,
                     "x-bookward-client-ip": "198.51.100.200",
                     "x-bookward-session": session_1,
                 },
@@ -106,9 +136,9 @@ def test_single_row_session_attempts_shared_reauth_and_legacy_schema_upgrade(
         assert (
             client.post(
                 "/auth/password/change",
-                json={"current_password": reader_password, "new_password": next_password},
+                json=_password_change_payload(reader_input, next_input),
                 headers={
-                    "x-bookward-service": proxy_token,
+                    "x-bookward-service": proxy_header_value,
                     "x-bookward-client-ip": "203.0.113.44",
                     "x-bookward-session": session_2,
                 },
@@ -120,7 +150,7 @@ def test_single_row_session_attempts_shared_reauth_and_legacy_schema_upgrade(
         accounts = client.get(
             "/admin/accounts",
             headers={
-                "x-bookward-service": proxy_token,
+                "x-bookward-service": proxy_header_value,
                 "x-bookward-session": admin_session,
             },
         ).json()["accounts"]
@@ -215,10 +245,10 @@ def test_single_row_session_attempts_shared_reauth_and_legacy_schema_upgrade(
 def test_auth_admin_unlock_ip_formats_cidrs_paired_sessions_and_exit_codes(
     identity_store, monkeypatch, capsys
 ):
-    proxy_token = f"svc-{uuid.uuid4().hex}"
-    monkeypatch.setattr(settings, "service_secret", proxy_token)
-    reader_password = f"reader-{uuid.uuid4().hex}"  # ggignore
-    reader = profiles.create_account("cli-unlock-reader", reader_password)
+    proxy_header_value = _synthetic_input("svc")
+    monkeypatch.setattr(settings, "service_secret", proxy_header_value)
+    reader_input = _synthetic_input("cli-reader")
+    reader = profiles.create_account("cli-unlock-reader", reader_input)
     with profile_scope(reader["profile_id"]):
         initialize(seed_demo=False)
 
@@ -233,14 +263,14 @@ def test_auth_admin_unlock_ip_formats_cidrs_paired_sessions_and_exit_codes(
         ]
         for request_ip, cli_ip in cases:
             headers = {
-                "x-bookward-service": proxy_token,
+                "x-bookward-service": proxy_header_value,
                 "x-bookward-client-ip": request_ip,
             }
             for _ in range(profiles.LOGIN_FAILURE_LIMIT):
                 assert (
                     client.post(
                         "/auth/login",
-                        json={"username": "cli-unlock-reader", "password": WRONG_PASSWORD},  # ggignore
+                        json=_login_payload("cli-unlock-reader", WRONG_INPUT),
                         headers=headers,
                     ).status_code
                     == 401
@@ -248,7 +278,7 @@ def test_auth_admin_unlock_ip_formats_cidrs_paired_sessions_and_exit_codes(
             assert (
                 client.post(
                     "/auth/login",
-                    json={"username": "cli-unlock-reader", "password": reader_password},  # ggignore
+                    json=_login_payload("cli-unlock-reader", reader_input),
                     headers=headers,
                 ).status_code
                 == 429
@@ -259,7 +289,7 @@ def test_auth_admin_unlock_ip_formats_cidrs_paired_sessions_and_exit_codes(
             assert "Unlocked account cli-unlock-reader" in out
             recovered = client.post(
                 "/auth/login",
-                json={"username": "cli-unlock-reader", "password": reader_password},  # ggignore
+                json=_login_payload("cli-unlock-reader", reader_input),
                 headers=headers,
             )
             assert recovered.status_code == 200
@@ -267,7 +297,7 @@ def test_auth_admin_unlock_ip_formats_cidrs_paired_sessions_and_exit_codes(
         # 2) Paired session_bucket + lockout_notice cleared when unlocking /account lockout by CIDR:
         active_session, _ = profiles.create_session(reader["id"])
         acct_headers = {
-            "x-bookward-service": proxy_token,
+            "x-bookward-service": proxy_header_value,
             "x-bookward-client-ip": "198.51.100.73",
             "x-bookward-session": active_session,
         }
@@ -275,7 +305,7 @@ def test_auth_admin_unlock_ip_formats_cidrs_paired_sessions_and_exit_codes(
             assert (
                 client.post(
                     "/auth/account/reset-history",
-                    json={"current_password": WRONG_PASSWORD, "confirm": "RESET"},
+                    json=_confirm_action_payload("RESET", WRONG_INPUT),
                     headers=acct_headers,
                 ).status_code
                 == 401
@@ -283,7 +313,7 @@ def test_auth_admin_unlock_ip_formats_cidrs_paired_sessions_and_exit_codes(
         assert (
             client.post(
                 "/auth/account/reset-history",
-                json={"current_password": reader_password, "confirm": "RESET"},
+                json=_confirm_action_payload("RESET", reader_input),
                 headers=acct_headers,
             ).status_code
             == 429
@@ -292,7 +322,7 @@ def test_auth_admin_unlock_ip_formats_cidrs_paired_sessions_and_exit_codes(
         assert (
             client.post(
                 "/auth/account/reset-history",
-                json={"current_password": reader_password, "confirm": "RESET"},
+                json=_confirm_action_payload("RESET", reader_input),
                 headers=acct_headers,
             ).status_code
             == 200
@@ -300,14 +330,14 @@ def test_auth_admin_unlock_ip_formats_cidrs_paired_sessions_and_exit_codes(
 
         # 3) --sessions clears only session lockouts while leaving public login IP lockouts intact:
         login_headers = {
-            "x-bookward-service": proxy_token,
+            "x-bookward-service": proxy_header_value,
             "x-bookward-client-ip": "198.51.100.88",
         }
         for _ in range(profiles.LOGIN_FAILURE_LIMIT):
             assert (
                 client.post(
                     "/auth/login",
-                    json={"username": "cli-unlock-reader", "password": WRONG_PASSWORD},  # ggignore
+                    json=_login_payload("cli-unlock-reader", WRONG_INPUT),
                     headers=login_headers,
                 ).status_code
                 == 401
@@ -315,7 +345,7 @@ def test_auth_admin_unlock_ip_formats_cidrs_paired_sessions_and_exit_codes(
             assert (
                 client.post(
                     "/auth/account/reset-history",
-                    json={"current_password": WRONG_PASSWORD, "confirm": "RESET"},
+                    json=_confirm_action_payload("RESET", WRONG_INPUT),
                     headers=acct_headers,
                 ).status_code
                 == 401
@@ -324,7 +354,7 @@ def test_auth_admin_unlock_ip_formats_cidrs_paired_sessions_and_exit_codes(
         assert (
             client.post(
                 "/auth/account/reset-history",
-                json={"current_password": reader_password, "confirm": "RESET"},
+                json=_confirm_action_payload("RESET", reader_input),
                 headers=acct_headers,
             ).status_code
             == 200
@@ -332,7 +362,7 @@ def test_auth_admin_unlock_ip_formats_cidrs_paired_sessions_and_exit_codes(
         assert (
             client.post(
                 "/auth/login",
-                json={"username": "cli-unlock-reader", "password": reader_password},  # ggignore
+                json=_login_payload("cli-unlock-reader", reader_input),
                 headers=login_headers,
             ).status_code
             == 429

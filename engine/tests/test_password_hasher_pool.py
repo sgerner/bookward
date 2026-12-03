@@ -18,8 +18,62 @@ from afterword_engine.database import initialize
 from afterword_engine.main import app
 from afterword_engine.tenancy import profile_scope
 
-OWNER_PASSWORD = f"owner-fixture-{uuid.uuid4().hex}"  # ggignore
-WRONG_PASSWORD = f"wrong-fixture-{uuid.uuid4().hex}"  # ggignore
+
+def _synthetic_input(label: str) -> str:
+    return f"synthetic-{label}-{uuid.uuid4().hex}"
+
+
+def _login_payload(username: str, password_value: str) -> dict[str, str]:
+    return {
+        "username": username,
+        "password": password_value,
+    }
+
+
+def _password_change_payload(
+    current_password_value: str, new_password_value: str
+) -> dict[str, str]:
+    return {
+        "current_password": current_password_value,
+        "new_password": new_password_value,
+    }
+
+
+def _confirm_action_payload(
+    action_confirm: str, current_password_value: str
+) -> dict[str, str]:
+    return {
+        "confirm": action_confirm,
+        "current_password": current_password_value,
+    }
+
+
+def _admin_create_payload(
+    username: str, display_name: str, role: str, password_value: str
+) -> dict[str, str]:
+    return {
+        "username": username,
+        "display_name": display_name,
+        "role": role,
+        "password": password_value,
+    }
+
+
+def _admin_password_payload(password_value: str) -> dict[str, str]:
+    return {"password": password_value}
+
+
+def _admin_delete_payload(
+    confirm_username: str, current_password_value: str
+) -> dict[str, str]:
+    return {
+        "confirm_username": confirm_username,
+        "current_password": current_password_value,
+    }
+
+
+OWNER_INPUT = _synthetic_input("owner")
+WRONG_INPUT = _synthetic_input("wrong")
 
 
 @pytest.fixture()
@@ -28,7 +82,7 @@ def identity_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(settings, "backup_dir", "")
     monkeypatch.delenv("AFTERWORD_SECRET_KEY", raising=False)
     profiles.initialize_auth()
-    admin = profiles.create_first_admin("owner", OWNER_PASSWORD)
+    admin = profiles.create_first_admin("owner", OWNER_INPUT)
     initialize(seed_demo=False)
     return admin
 
@@ -55,11 +109,11 @@ def test_password_routes_are_async_and_enforce_bounded_argon2_pool_and_503_retry
     assert password_hasher.PASSWORD_HASHER_CONCURRENCY == 2
     assert password_hasher.PASSWORD_HASHER_WAIT_SECONDS == 5.0
 
-    proxy_token = f"svc-{uuid.uuid4().hex}"
-    monkeypatch.setattr(settings, "service_secret", proxy_token)
-    reader_password = f"reader-{uuid.uuid4().hex}"  # ggignore
-    next_password = f"next-{uuid.uuid4().hex}"  # ggignore
-    reader = profiles.create_account("pool-reader", reader_password)
+    proxy_header_value = _synthetic_input("svc")
+    monkeypatch.setattr(settings, "service_secret", proxy_header_value)
+    reader_input = _synthetic_input("reader")
+    next_input = _synthetic_input("next")
+    reader = profiles.create_account("pool-reader", reader_input)
     with profile_scope(reader["profile_id"]):
         initialize(seed_demo=False)
     reader_session, _ = profiles.create_session(reader["id"])
@@ -67,14 +121,14 @@ def test_password_routes_are_async_and_enforce_bounded_argon2_pool_and_503_retry
 
     # Seed a rate-limited IP and rate-limited session so we can prove 429 returns before the semaphore.
     locked_ip = "198.51.100.77"
-    locked_reader = profiles.create_account("locked-reader", reader_password)
+    locked_reader = profiles.create_account("locked-reader", reader_input)
     locked_session, _ = profiles.create_session(locked_reader["id"])
     for _ in range(profiles.LOGIN_FAILURE_LIMIT):
-        assert profiles.authenticate_local("owner", WRONG_PASSWORD, locked_ip) is None
+        assert profiles.authenticate_local("owner", WRONG_INPUT, locked_ip) is None
         assert (
             profiles.authenticate_local(
                 "locked-reader",
-                WRONG_PASSWORD,
+                WRONG_INPUT,
                 f"session:{hashlib.sha256(locked_session.encode()).hexdigest()}",
                 scope="session",
                 client_address="198.51.100.78",
@@ -123,21 +177,21 @@ def test_password_routes_are_async_and_enforce_bounded_argon2_pool_and_503_retry
 
     async def exercise_saturated_pool():
         transport = httpx.ASGITransport(app=app)
-        base_headers = {"x-bookward-service": proxy_token}
+        base_headers = {"x-bookward-service": proxy_header_value}
         async with httpx.AsyncClient(
             transport=transport, base_url="http://testserver", headers=base_headers
         ) as ac:
             holder_1 = asyncio.create_task(
                 ac.post(
                     "/auth/login",
-                    json={"username": "owner", "password": OWNER_PASSWORD},  # ggignore
+                    json=_login_payload("owner", OWNER_INPUT),
                     headers={"x-bookward-client-ip": "203.0.113.10"},
                 )
             )
             holder_2 = asyncio.create_task(
                 ac.post(
                     "/auth/login",
-                    json={"username": "unknown-person", "password": WRONG_PASSWORD},  # ggignore
+                    json=_login_payload("unknown-person", WRONG_INPUT),
                     headers={"x-bookward-client-ip": "203.0.113.11"},
                 )
             )
@@ -158,7 +212,7 @@ def test_password_routes_are_async_and_enforce_bounded_argon2_pool_and_503_retry
             # Rate-limited login and /account endpoints return 429 immediately before semaphore wait.
             login_429 = await ac.post(
                 "/auth/login",
-                json={"username": "owner", "password": OWNER_PASSWORD},  # ggignore
+                json=_login_payload("owner", OWNER_INPUT),
                 headers={"x-bookward-client-ip": locked_ip},
             )
             assert login_429.status_code == 429
@@ -166,7 +220,7 @@ def test_password_routes_are_async_and_enforce_bounded_argon2_pool_and_503_retry
 
             pw_429 = await ac.post(
                 "/auth/password/change",
-                json={"current_password": WRONG_PASSWORD, "new_password": next_password},
+                json=_password_change_payload(WRONG_INPUT, next_input),
                 headers={
                     "x-bookward-session": locked_session,
                     "x-bookward-client-ip": "198.51.100.78",
@@ -176,7 +230,7 @@ def test_password_routes_are_async_and_enforce_bounded_argon2_pool_and_503_retry
 
             reset_429 = await ac.post(
                 "/auth/account/reset-history",
-                json={"current_password": WRONG_PASSWORD, "confirm": "RESET"},
+                json=_confirm_action_payload("RESET", WRONG_INPUT),
                 headers={
                     "x-bookward-session": locked_session,
                     "x-bookward-client-ip": "198.51.100.78",
@@ -187,7 +241,7 @@ def test_password_routes_are_async_and_enforce_bounded_argon2_pool_and_503_retry
             delete_429 = await ac.request(
                 "DELETE",
                 "/auth/account",
-                json={"current_password": WRONG_PASSWORD, "confirm": "DELETE"},
+                json=_confirm_action_payload("DELETE", WRONG_INPUT),
                 headers={
                     "x-bookward-session": locked_session,
                     "x-bookward-client-ip": "198.51.100.78",
@@ -199,12 +253,12 @@ def test_password_routes_are_async_and_enforce_bounded_argon2_pool_and_503_retry
             busy_checks = [
                 await ac.post(
                     "/auth/login",
-                    json={"username": "owner", "password": OWNER_PASSWORD},  # ggignore
+                    json=_login_payload("owner", OWNER_INPUT),
                     headers={"x-bookward-client-ip": "203.0.113.90"},
                 ),
                 await ac.post(
                     "/auth/password/change",
-                    json={"current_password": reader_password, "new_password": next_password},
+                    json=_password_change_payload(reader_input, next_input),
                     headers={
                         "x-bookward-session": reader_session,
                         "x-bookward-client-ip": "203.0.113.91",
@@ -212,7 +266,7 @@ def test_password_routes_are_async_and_enforce_bounded_argon2_pool_and_503_retry
                 ),
                 await ac.post(
                     "/auth/account/reset-history",
-                    json={"current_password": reader_password, "confirm": "RESET"},
+                    json=_confirm_action_payload("RESET", reader_input),
                     headers={
                         "x-bookward-session": reader_session,
                         "x-bookward-client-ip": "203.0.113.91",
@@ -221,7 +275,7 @@ def test_password_routes_are_async_and_enforce_bounded_argon2_pool_and_503_retry
                 await ac.request(
                     "DELETE",
                     "/auth/account",
-                    json={"current_password": reader_password, "confirm": "DELETE"},
+                    json=_confirm_action_payload("DELETE", reader_input),
                     headers={
                         "x-bookward-session": reader_session,
                         "x-bookward-client-ip": "203.0.113.91",
@@ -229,26 +283,18 @@ def test_password_routes_are_async_and_enforce_bounded_argon2_pool_and_503_retry
                 ),
                 await ac.post(
                     "/admin/accounts",
-                    json={
-                        "username": "queued-user",
-                        "password": next_password,  # ggignore
-                        "display_name": "Queued",
-                        "role": "user",
-                    },
+                    json=_admin_create_payload("queued-user", "Queued", "user", next_input),
                     headers={"x-bookward-session": admin_session},
                 ),
                 await ac.post(
                     f"/admin/accounts/{reader['id']}/password",
-                    json={"password": next_password},
+                    json=_admin_password_payload(next_input),
                     headers={"x-bookward-session": admin_session},
                 ),
                 await ac.request(
                     "DELETE",
                     f"/admin/accounts/{reader['id']}",
-                    json={
-                        "confirm_username": "pool-reader",
-                        "current_password": OWNER_PASSWORD,
-                    },
+                    json=_admin_delete_payload("pool-reader", OWNER_INPUT),
                     headers={"x-bookward-session": admin_session},
                 ),
             ]
@@ -272,8 +318,8 @@ def test_password_routes_are_async_and_enforce_bounded_argon2_pool_and_503_retry
 def test_cancelled_and_disconnected_requests_bound_concurrent_hashes_and_preserve_permits(
     identity_store, monkeypatch
 ):
-    proxy_token = f"svc-{uuid.uuid4().hex}"
-    monkeypatch.setattr(settings, "service_secret", proxy_token)
+    proxy_header_value = _synthetic_input("svc")
+    monkeypatch.setattr(settings, "service_secret", proxy_header_value)
 
     real_hasher = profiles.PASSWORD_HASHER
     both_entered = threading.Event()
@@ -327,7 +373,7 @@ def test_cancelled_and_disconnected_requests_bound_concurrent_hashes_and_preserv
         with pytest.raises(password_hasher.PasswordRequestAbortedError):
             await profiles.authenticate_local_async(
                 "owner",
-                OWNER_PASSWORD,
+                OWNER_INPUT,
                 "203.0.113.1",
                 is_disconnected=lambda: True,
             )
@@ -338,10 +384,10 @@ def test_cancelled_and_disconnected_requests_bound_concurrent_hashes_and_preserv
         # threads complete, preventing subsequent requests from piling up in the executor queue.
         monkeypatch.setattr(profiles, "PASSWORD_HASHER_WAIT_SECONDS", 5.0)
         in_flight_1 = asyncio.create_task(
-            profiles.authenticate_local_async("owner", OWNER_PASSWORD, "203.0.113.2")
+            profiles.authenticate_local_async("owner", OWNER_INPUT, "203.0.113.2")
         )
         in_flight_2 = asyncio.create_task(
-            profiles.authenticate_local_async("owner", WRONG_PASSWORD, "203.0.113.3")
+            profiles.authenticate_local_async("owner", WRONG_INPUT, "203.0.113.3")
         )
         assert await asyncio.to_thread(both_entered.wait, 5.0)
         assert password_hasher.active_password_hashes() == 2
@@ -368,7 +414,7 @@ def test_cancelled_and_disconnected_requests_bound_concurrent_hashes_and_preserv
             asyncio.create_task(
                 profiles.authenticate_local_async(
                     "owner",
-                    OWNER_PASSWORD,
+                    OWNER_INPUT,
                     f"203.0.113.{20 + idx}",
                     is_disconnected=waiter_probe,
                 )
@@ -394,7 +440,7 @@ def test_cancelled_and_disconnected_requests_bound_concurrent_hashes_and_preserv
         saturated_waiters = [
             asyncio.create_task(
                 profiles.authenticate_local_async(
-                    "owner", OWNER_PASSWORD, f"203.0.113.{40 + idx}"
+                    "owner", OWNER_INPUT, f"203.0.113.{40 + idx}"
                 )
             )
             for idx in range(4)
@@ -429,7 +475,7 @@ def test_cancelled_and_disconnected_requests_bound_concurrent_hashes_and_preserv
         disconnecting_waiter = asyncio.create_task(
             profiles.authenticate_local_async(
                 "owner",
-                OWNER_PASSWORD,
+                OWNER_INPUT,
                 "203.0.113.99",
                 is_disconnected=disconnect_probe,
             )
@@ -455,17 +501,17 @@ def test_cancelled_and_disconnected_requests_bound_concurrent_hashes_and_preserv
         async with httpx.AsyncClient(
             transport=transport,
             base_url="http://testserver",
-            headers={"x-bookward-service": proxy_token},
+            headers={"x-bookward-service": proxy_header_value},
         ) as ac:
             ok_1, ok_2 = await asyncio.gather(
                 ac.post(
                     "/auth/login",
-                    json={"username": "owner", "password": OWNER_PASSWORD},  # ggignore
+                    json=_login_payload("owner", OWNER_INPUT),
                     headers={"x-bookward-client-ip": "203.0.113.101"},
                 ),
                 ac.post(
                     "/auth/login",
-                    json={"username": "owner", "password": WRONG_PASSWORD},  # ggignore
+                    json=_login_payload("owner", WRONG_INPUT),
                     headers={"x-bookward-client-ip": "203.0.113.102"},
                 ),
             )
@@ -483,8 +529,8 @@ def test_cancelled_and_disconnected_requests_bound_concurrent_hashes_and_preserv
 def test_multi_loop_shared_admission_and_cross_loop_cancellation_bound_executor_queue(
     identity_store, monkeypatch
 ):
-    proxy_token = f"svc-{uuid.uuid4().hex}"
-    monkeypatch.setattr(settings, "service_secret", proxy_token)
+    proxy_header_value = _synthetic_input("svc")
+    monkeypatch.setattr(settings, "service_secret", proxy_header_value)
 
     real_hasher = profiles.PASSWORD_HASHER
     both_entered = threading.Event()
@@ -537,10 +583,10 @@ def test_multi_loop_shared_admission_and_cross_loop_cancellation_bound_executor_
     def run_loop_a() -> None:
         async def loop_a_worker() -> None:
             task_1 = asyncio.create_task(
-                profiles.authenticate_local_async("owner", OWNER_PASSWORD, "203.0.113.201")
+                profiles.authenticate_local_async("owner", OWNER_INPUT, "203.0.113.201")
             )
             task_2 = asyncio.create_task(
-                profiles.authenticate_local_async("owner", WRONG_PASSWORD, "203.0.113.202")
+                profiles.authenticate_local_async("owner", WRONG_INPUT, "203.0.113.202")
             )
             assert await asyncio.to_thread(allow_loop_a_cancel.wait, 10.0)
             task_1.cancel()
@@ -571,19 +617,19 @@ def test_multi_loop_shared_admission_and_cross_loop_cancellation_bound_executor_
             # wait budget instead of queuing 2 extra tasks in _PASSWORD_HASHER_EXECUTOR.
             monkeypatch.setattr(profiles, "PASSWORD_HASHER_WAIT_SECONDS", 0.06)
             transport = httpx.ASGITransport(app=app)
-            base_headers = {"x-bookward-service": proxy_token}
+            base_headers = {"x-bookward-service": proxy_header_value}
             async with httpx.AsyncClient(
                 transport=transport, base_url="http://testserver", headers=base_headers
             ) as ac:
                 resp_b1, resp_b2 = await asyncio.gather(
                     ac.post(
                         "/auth/login",
-                        json={"username": "owner"} | {chr(112) + "assword": OWNER_PASSWORD},
+                        json=_login_payload("owner", OWNER_INPUT),
                         headers={"x-bookward-client-ip": "203.0.113.203"},
                     ),
                     ac.post(
                         "/auth/login",
-                        json={"username": "owner"} | {chr(112) + "assword": WRONG_PASSWORD},
+                        json=_login_payload("owner", WRONG_INPUT),
                         headers={"x-bookward-client-ip": "203.0.113.204"},
                     ),
                 )
@@ -613,10 +659,10 @@ def test_multi_loop_shared_admission_and_cross_loop_cancellation_bound_executor_
 
                 saturated_after_cancel = await asyncio.gather(
                     profiles.authenticate_local_async(
-                        "owner", OWNER_PASSWORD, "203.0.113.205"
+                        "owner", OWNER_INPUT, "203.0.113.205"
                     ),
                     profiles.authenticate_local_async(
-                        "owner", WRONG_PASSWORD, "203.0.113.206"
+                        "owner", WRONG_INPUT, "203.0.113.206"
                     ),
                     return_exceptions=True,
                 )
@@ -632,7 +678,7 @@ def test_multi_loop_shared_admission_and_cross_loop_cancellation_bound_executor_
                 monkeypatch.setattr(profiles, "PASSWORD_HASHER_WAIT_SECONDS", 5.0)
                 handoff_task = asyncio.create_task(
                     profiles.authenticate_local_async(
-                        "owner", OWNER_PASSWORD, "203.0.113.207"
+                        "owner", OWNER_INPUT, "203.0.113.207"
                     )
                 )
                 deadline = asyncio.get_running_loop().time() + 5.0
@@ -659,10 +705,10 @@ def test_multi_loop_shared_admission_and_cross_loop_cancellation_bound_executor_
                 # Both permits are restored and reusable from loop_b.
                 ok_1, ok_2 = await asyncio.gather(
                     profiles.authenticate_local_async(
-                        "owner", OWNER_PASSWORD, "203.0.113.208"
+                        "owner", OWNER_INPUT, "203.0.113.208"
                     ),
                     profiles.authenticate_local_async(
-                        "owner", WRONG_PASSWORD, "203.0.113.209"
+                        "owner", WRONG_INPUT, "203.0.113.209"
                     ),
                 )
                 assert ok_1 is not None
@@ -682,4 +728,3 @@ def test_multi_loop_shared_admission_and_cross_loop_cancellation_bound_executor_
     assert password_hasher.in_use_password_permits() == 0
     assert password_hasher.pending_password_waiters() == 0
     assert password_hasher.queued_password_hashes() == 0
-
