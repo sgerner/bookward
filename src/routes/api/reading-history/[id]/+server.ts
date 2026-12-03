@@ -1,13 +1,13 @@
 import type { RequestHandler } from "./$types";
 import {
-  normalizeIanaTimeZone,
-  parseReadAtUpdatePayload,
-} from "#lib/reading-history-dates.js";
-import {
   RATING_VALIDATION_MESSAGE,
   parseReadingHistoryId,
   parseStarRating,
 } from "#lib/reading-history-ratings.js";
+import {
+  normalizeIanaTimeZone,
+  parseReadAtUpdatePayload,
+} from "#lib/reading-history-dates.js";
 import { engine, engineStatus } from "#lib/server/engine.js";
 
 type ReadingHistoryRatingResponse = {
@@ -41,13 +41,18 @@ export const PUT: RequestHandler = async ({ params, request }) => {
   }
 
   const record = body as Record<string, unknown>;
+  const timezone = normalizeIanaTimeZone(record.timezone);
   const hasRating = Object.prototype.hasOwnProperty.call(record, "rating");
   const hasReadAt = Object.prototype.hasOwnProperty.call(record, "read_at");
   if (!hasRating && !hasReadAt) {
     return Response.json({ message: RATING_VALIDATION_MESSAGE }, { status: 400 });
   }
 
-  const payload: { rating?: number | null; read_at?: string | null; timezone?: string } = {};
+  const payload: {
+    rating?: number | null;
+    read_at?: string | null;
+    timezone?: string;
+  } = {};
   if (hasRating) {
     const parsedRating = parseStarRating(record.rating);
     if (!parsedRating.ok) {
@@ -56,16 +61,13 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     payload.rating = parsedRating.value;
   }
   if (hasReadAt) {
-    const callerTimezone = normalizeIanaTimeZone(record.timezone);
-    const parsedReadAt = parseReadAtUpdatePayload(record.read_at, callerTimezone);
+    const parsedReadAt = parseReadAtUpdatePayload(record.read_at, timezone);
     if (!parsedReadAt.ok) {
       return Response.json({ message: parsedReadAt.message }, { status: 400 });
     }
     payload.read_at = parsedReadAt.value;
-    if (callerTimezone && parsedReadAt.value !== null) {
-      payload.timezone = callerTimezone;
-    }
   }
+  if (timezone) payload.timezone = timezone;
 
   try {
     const updated = await engine<ReadingHistoryRatingResponse>(

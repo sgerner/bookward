@@ -16,9 +16,7 @@
     opener = undefined,
     resolveMarkReadFallback = undefined,
     profileId = undefined,
-    todayIsoDate,
-    browserTimeZone = "",
-    onRefreshToday = undefined,
+    onRefreshToday,
     isPending,
     submitMarkRead,
     motionDuration,
@@ -30,9 +28,7 @@
     opener?: Element | null;
     resolveMarkReadFallback?: FocusTarget | readonly FocusTarget[];
     profileId?: string;
-    todayIsoDate: string;
-    browserTimeZone?: string;
-    onRefreshToday?: () => void;
+    onRefreshToday?: () => string;
     isPending: (key: string) => boolean;
     submitMarkRead: (bookId: number) => SubmitFunction;
     motionDuration: (duration: number) => number;
@@ -95,7 +91,6 @@
         <input type="hidden" name="id" value={book.id} />
         <input type="hidden" name="rating" value={markReadRating || ""} />
         <input type="hidden" name="historical" value={markReadHistorical ? "1" : ""} />
-        <input type="hidden" name="timezone" value={browserTimeZone} />
 
         <div class="flex flex-wrap items-center gap-4 rounded-2xl border border-surface-200-800/80 bg-surface-950/5 p-3 sm:p-4">
           <div class="relative grid h-18 w-12 aspect-[2/3] shrink-0 place-items-center overflow-hidden rounded-xl border border-surface-200-800/80 bg-surface-900/40">
@@ -150,11 +145,14 @@
           <div class="mt-2 flex flex-wrap items-center gap-2">
             <input
               id="mark-read-date"
-              type="date"
+              type="text"
               name="read_at"
-              max={todayIsoDate}
-              bind:value={markReadDate}
+              inputmode="numeric"
+              autocomplete="off"
+              placeholder="YYYY, YYYY-MM, or YYYY-MM-DD"
+              aria-describedby="mark-read-date-hint"
               onfocus={() => onRefreshToday?.()}
+              bind:value={markReadDate}
               class="input min-h-10 w-auto min-w-[11rem] preset-tonal-surface"
             />
             {#if markReadDate}
@@ -165,6 +163,9 @@
               >Clear date</button>
             {/if}
           </div>
+          <p id="mark-read-date-hint" class="mt-1 text-xs text-surface-600-400">
+            Enter a year, month, or exact day. Future dates are not allowed.
+          </p>
         </div>
 
         <MarkReadErrorAlert

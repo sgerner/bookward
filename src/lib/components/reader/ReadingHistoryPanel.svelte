@@ -129,15 +129,14 @@
     reconcileReadHistoryDateFocus,
   } from "#lib/pending-focus.js";
   import {
-    FUTURE_READ_DATE_MESSAGE,
     READ_DATE_INPUT_VALIDATION_MESSAGE,
     applyDateOverrides,
-    formatHistoryDate as formatCalendarHistoryDate,
+    formatHistoryDate,
     formatLocalIsoDate,
     isReadDateSaveDisabled,
-    parseCalendarDateParts,
+    parseOptionalReadAtInput,
     resolveBrowserTimeZone,
-    toDateInputValue,
+    toReadAtInputValue,
     type DateOverridePatch,
   } from "#lib/reading-history-dates.js";
   import { applyRatingOverrides } from "#lib/reading-history-ratings.js";
@@ -160,12 +159,11 @@
     visibleCount = $bindable(30),
     statusMessage = $bindable(""),
     immediate = $bindable(false),
-    todayIsoDate,
     browserTimeZone = "",
+    onRefreshToday,
     profileHeaders,
     announceActionSuccess,
     announceActionError,
-    onRefreshToday,
     onHistoryItemRated,
     onHistoryItemDateChanged,
   }: {
@@ -177,12 +175,11 @@
     visibleCount?: number;
     statusMessage?: string;
     immediate?: boolean;
-    todayIsoDate: string;
     browserTimeZone?: string;
+    onRefreshToday?: () => string;
     profileHeaders: Record<string, string>;
     announceActionSuccess: (message: string) => void;
     announceActionError: (message: string) => void;
-    onRefreshToday?: () => string;
     onHistoryItemRated?: (id: number, rating: number | null) => void;
     onHistoryItemDateChanged?: (id: number, patch: DateOverridePatch) => void;
   } = $props();
@@ -325,10 +322,6 @@
     return formatReadingSourceLabel(source);
   }
 
-  function formatHistoryDate(value: string | null) {
-    return formatCalendarHistoryDate(value);
-  }
-
   function handleReadDateInput(itemId: number, input: HTMLInputElement) {
     const isBadInput = Boolean(input.validity?.badInput);
     if (Boolean(readDateBadInputs[itemId]) !== isBadInput) {
@@ -344,7 +337,6 @@
       };
     }
   }
-
   function toggleReadingDetails(id: number) {
     expandedReadingDetails = expandedReadingDetails.includes(id)
       ? expandedReadingDetails.filter((itemId) => itemId !== id)
@@ -565,7 +557,7 @@
         return;
       }
     }
-    const savedInput = toDateInputValue(item.read_at);
+    const savedInput = toReadAtInputValue(item.read_at);
     const hasDraft = Object.prototype.hasOwnProperty.call(
       readDateDrafts,
       item.id,
@@ -577,18 +569,17 @@
     if (explicitReadAt === undefined && rawDraft === savedInput) {
       return;
     }
-    const nextReadAt = rawDraft === null || rawDraft === "" ? null : rawDraft;
-    if (nextReadAt !== null) {
-      if (!parseCalendarDateParts(nextReadAt)) {
-        announceActionError(READ_DATE_INPUT_VALIDATION_MESSAGE);
-        return;
-      }
-      const maxToday = onRefreshToday ? onRefreshToday() : todayIsoDate;
-      if (nextReadAt > maxToday) {
-        announceActionError(FUTURE_READ_DATE_MESSAGE);
-        return;
-      }
+    onRefreshToday?.();
+    const timeZone = resolveBrowserTimeZone() || browserTimeZone;
+    const parsedReadAt =
+      rawDraft === null || rawDraft === ""
+        ? ({ ok: true, value: null } as const)
+        : parseOptionalReadAtInput(rawDraft, timeZone);
+    if (!parsedReadAt.ok) {
+      announceActionError(parsedReadAt.message);
+      return;
     }
+    const nextReadAt = parsedReadAt.value ?? null;
     const doc = typeof document !== "undefined" ? document : null;
     const focusTargetKind = captureReadHistoryDateFocus(doc, item.id);
     const updatePromise = dateSession.controller.update(
@@ -776,9 +767,12 @@
               <input
                 id={`read-date-${item.id}`}
                 class="input min-h-9 w-auto min-w-[9.5rem] flex-1 px-2.5 py-1 text-xs preset-tonal-surface"
-                type="date"
-                max={todayIsoDate}
-                value={readDateDrafts[item.id] ?? toDateInputValue(item.read_at)}
+                type="text"
+                inputmode="numeric"
+                autocomplete="off"
+                placeholder="YYYY, YYYY-MM, or YYYY-MM-DD"
+                aria-describedby={`read-date-hint-${item.id}`}
+                value={readDateDrafts[item.id] ?? toReadAtInputValue(item.read_at)}
                 readonly={pendingReadDateIds.has(item.id)}
                 aria-disabled={pendingReadDateIds.has(item.id)}
                 aria-busy={pendingReadDateIds.has(item.id)}
@@ -824,6 +818,9 @@
                 >Clear date</button>
               {/if}
             </div>
+            <p id={`read-date-hint-${item.id}`} class="mt-1 text-[11px] leading-4 text-surface-600-400">
+              Enter a year, month, or exact day.
+            </p>
             {#if item.source === "goodreads_rss"}
               <p class="text-[11px] leading-4 text-surface-600-400">
                 Synced from Goodreads RSS — future feed syncs may overwrite changes if Goodreads differs.

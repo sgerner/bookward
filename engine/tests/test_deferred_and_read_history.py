@@ -20,10 +20,11 @@ from afterword_engine.impression_fatigue import (
     apply_impression_fatigue,
     load_unacted_visible_impression_counts,
 )
-from afterword_engine.ingestion import scan_source
-from afterword_engine.learning import attribute_read_outcomes, create_recommendation_run
+from afterword_engine.ingestion import _read_date_value, scan_source
+from afterword_engine.learning import _read_time, attribute_read_outcomes, create_recommendation_run
 from afterword_engine.main import app
 from afterword_engine.ranking import rank_candidates
+from afterword_engine.read_dates import read_day
 from afterword_engine.scoring import document, score_all
 from afterword_engine.tenancy import profile_scope
 
@@ -107,6 +108,51 @@ def _insert_accepted_candidate(
         (quality_status, candidate_id),
     )
     return candidate_id
+
+
+def test_partial_completion_dates_preserve_precision_across_import_and_api(database):
+    assert read_day("2024") is not None
+    assert read_day("2024").isoformat() == "2024-01-01"
+    assert read_day("2024/06").isoformat() == "2024-06-01"
+    assert _read_date_value("2024") == "2024"
+    assert _read_date_value("2024/06") == "2024/06"
+    assert _read_date_value("2024-13") is None
+    assert _read_time("2024")[1] is True
+    assert _read_time("2024-06")[0].isoformat() == "2024-06-01T00:00:00+00:00"
+
+    with transaction() as con:
+        candidate_id = _insert_accepted_candidate(
+            con, title="Partial Date Read", author="Date Writer"
+        )
+
+    client = TestClient(app, headers=authenticated_headers())
+    marked = client.post(
+        f"/api/recommendations/{candidate_id}/read",
+        json={"read_at": "2024"},
+    )
+    assert marked.status_code == 200
+    read_id = marked.json()["read_id"]
+    assert marked.json()["read_at"] == "2024"
+
+    updated = client.put(
+        f"/api/reading-history/{read_id}",
+        json={"read_at": "2025/06", "timezone": "UTC"},
+    )
+    assert updated.status_code == 200
+    assert updated.json()["read_at"] == "2025-06"
+    assert row("SELECT read_at FROM reads WHERE id=?", (read_id,))["read_at"] == "2025-06"
+
+    assert client.post(
+        f"/api/recommendations/{candidate_id}/read",
+        json={"read_at": "9999"},
+    ).status_code == 400
+    assert client.put(
+        f"/api/reading-history/{read_id}",
+        json={"read_at": "9999-12", "timezone": "UTC"},
+    ).status_code == 400
+    assert client.put(
+        f"/api/reading-history/{read_id}", json={"read_at": "2024-13"}
+    ).status_code == 400
 
 
 def test_deferred_archive_orders_most_recent_decision_first_with_bounded_paging(database):
@@ -1042,29 +1088,25 @@ def test_same_day_historical_reads_across_timezones_on_both_sides_of_utc_and_par
         assert resave_west.status_code == 200
         _assert_historical_unattributed(cid, west_read_id, "2026-11-26")
 
-    # 3. Partial dates coordinated with #411 (YYYY and YYYY-MM stored in reads) preserve partial strings
-    # on rating updates, sort identically in recent_reads SQL, preserve YYYY / YYYY-MM in
-    # _normalize_read_at_input once #411's read_day lands, and never trigger causal attribution on historical reads.
+    # 3. Partial dates (YYYY and YYYY-MM / YYYY/MM) submitted directly via Mark Read and PUT
+    # preserve partial precision, sort identically in recent_reads SQL, and never trigger causal attribution on historical reads.
     marked_partial = client.post(
         f"/api/recommendations/{partial_hist_cid}/read",
-        json={"historical": True, "rating": 3},
+        json={"historical": True, "rating": 3, "read_at": "2024", "timezone": "America/Los_Angeles"},
     )
     assert marked_partial.status_code == 200
     partial_read_id = marked_partial.json()["read_id"]
-    for partial_value in ("2024", "2024-06"):
-        with transaction() as con:
-            con.execute(
-                "UPDATE reads SET read_at=? WHERE id=?",
-                (partial_value, partial_read_id),
-            )
-        rated_partial = client.put(
-            f"/api/reading-history/{partial_read_id}",
-            json={"rating": 5},
-        )
-        assert rated_partial.status_code == 200
-        assert rated_partial.json()["read_at"] == partial_value
-        attribute_read_outcomes()
-        _assert_historical_unattributed(partial_hist_cid, partial_read_id, partial_value)
+    assert marked_partial.json()["read_at"] == "2024"
+    _assert_historical_unattributed(partial_hist_cid, partial_read_id, "2024")
+
+    updated_partial = client.put(
+        f"/api/reading-history/{partial_read_id}",
+        json={"rating": 5, "read_at": "2024/06", "timezone": "America/Los_Angeles"},
+    )
+    assert updated_partial.status_code == 200
+    assert updated_partial.json()["read_at"] == "2024-06"
+    attribute_read_outcomes()
+    _assert_historical_unattributed(partial_hist_cid, partial_read_id, "2024-06")
 
     history_res = client.get("/api/reading-history")
     assert history_res.status_code == 200
@@ -1076,22 +1118,6 @@ def test_same_day_historical_reads_across_timezones_on_both_sides_of_utc_and_par
         "2026-11-26",
         "2024-06",
     ]
-
-    orig_read_day = engine_main.read_day
-    monkeypatch.setattr(
-        engine_main,
-        "read_day",
-        lambda raw: (
-            real_datetime(2024, 1, 1, tzinfo=UTC).date()
-            if str(raw).strip() == "2024"
-            else real_datetime(2024, 6, 1, tzinfo=UTC).date()
-            if str(raw).strip() in {"2024-06", "2024/06"}
-            else orig_read_day(raw)
-        ),
-    )
-    assert engine_main._normalize_read_at_input("2024", "America/Los_Angeles") == "2024"
-    assert engine_main._normalize_read_at_input("2024-06", "America/Los_Angeles") == "2024-06"
-    assert engine_main._normalize_read_at_input("2024/06", "America/Los_Angeles") == "2024-06"
 
 
 def test_past_read_triage_preserves_historical_flag_and_manual_history_across_date_edits(database):

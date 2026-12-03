@@ -4,7 +4,7 @@ import { actionResultMessage } from '#lib/action-result-message.js';
 import { reconcilePendingFocusAfterUpdate } from '#lib/pending-focus.js';
 import {
 	READ_DATE_INPUT_VALIDATION_MESSAGE,
-	resolveBrowserTimeZone
+	resolveBrowserTimeZone,
 } from '#lib/reading-history-dates.js';
 
 export type OptimisticChange = {
@@ -133,18 +133,9 @@ export function createMarkReadSubmit<TData = Record<string, unknown>>(options: {
 	setPending: (key: string, pending: boolean) => void;
 	startOptimistic: (formData: FormData) => OptimisticChange | void;
 	onSuccess: (data?: TData, formData?: FormData) => void;
-	validateBeforeSubmit?: (formElement: HTMLFormElement | undefined, formData: FormData) => string | null;
 }): SubmitFunction {
 	const key = `shortlist-read-${options.bookId}`;
 	return ({ formData, formElement, submitter, cancel }) => {
-		const resolvedSubmitter = submitter ?? null;
-		if (
-			options.isPending?.(key) ||
-			resolvedSubmitter?.getAttribute?.('aria-disabled') === 'true'
-		) {
-			cancel?.();
-			return;
-		}
 		const dateInput = formElement?.querySelector?.('input[name="read_at"]') as
 			| HTMLInputElement
 			| null
@@ -154,15 +145,17 @@ export function createMarkReadSubmit<TData = Record<string, unknown>>(options: {
 			cancel?.();
 			return;
 		}
-		const validationMessage = options.validateBeforeSubmit?.(formElement, formData) ?? null;
-		if (validationMessage) {
-			options.setError(validationMessage);
+		if (!String(formData.get('timezone') ?? '').trim()) {
+			const timezone = resolveBrowserTimeZone();
+			if (timezone) formData.set('timezone', timezone);
+		}
+		const resolvedSubmitter = submitter ?? null;
+		if (
+			options.isPending?.(key) ||
+			resolvedSubmitter?.getAttribute?.('aria-disabled') === 'true'
+		) {
 			cancel?.();
 			return;
-		}
-		if (!String(formData.get('timezone') ?? '').trim()) {
-			const tz = resolveBrowserTimeZone();
-			if (tz) formData.set('timezone', tz);
 		}
 		const doc =
 			formElement?.ownerDocument ??

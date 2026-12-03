@@ -6,9 +6,9 @@ import {
 } from "#lib/reading-history-ratings.js";
 
 export const READ_DATE_INPUT_VALIDATION_MESSAGE =
-  "Enter a valid completion date (YYYY-MM-DD).";
+  "Enter a valid completion date (YYYY, YYYY-MM, or YYYY-MM-DD).";
 export const READ_DATE_UPDATE_VALIDATION_MESSAGE =
-  "Enter a valid completion date (YYYY-MM-DD), or null to clear.";
+  "Enter a valid completion date (YYYY, YYYY-MM, or YYYY-MM-DD), or null to clear.";
 export const FUTURE_READ_DATE_MESSAGE =
   "Completion date cannot be in the future.";
 
@@ -107,7 +107,21 @@ export function parseOptionalReadAtInput(
 ): ParsedValue<string | undefined> {
   const cleaned = raw.trim();
   if (!cleaned) return { ok: true, value: undefined };
-  const parts = parseCalendarDateParts(cleaned);
+  const precision = parsePartialCalendarDate(cleaned);
+  const partialValue = precision?.normalized;
+  const normalized = cleaned.replace(/\//g, "-");
+  const parts = parseCalendarDateParts(normalized);
+  if (precision) {
+    const maxDate = resolveMaxIsoDate(timeZone, now);
+    const currentYearMonth = maxDate.slice(0, 7);
+    if (
+      precision.year > Number(maxDate.slice(0, 4)) ||
+      (precision.kind === "month" && partialValue! > currentYearMonth)
+    ) {
+      return { ok: false, message: FUTURE_READ_DATE_MESSAGE };
+    }
+    return { ok: true, value: partialValue };
+  }
   if (!parts) {
     return { ok: false, message: READ_DATE_INPUT_VALIDATION_MESSAGE };
   }
@@ -132,7 +146,21 @@ export function parseReadAtUpdatePayload(
   if (!cleaned) {
     return { ok: false, message: READ_DATE_UPDATE_VALIDATION_MESSAGE };
   }
-  const parts = parseCalendarDateParts(cleaned);
+  const precision = parsePartialCalendarDate(cleaned);
+  const partialValue = precision?.normalized;
+  const normalized = cleaned.replace(/\//g, "-");
+  const parts = parseCalendarDateParts(normalized);
+  if (precision) {
+    const maxDate = resolveMaxIsoDate(timeZone, now);
+    const currentYearMonth = maxDate.slice(0, 7);
+    if (
+      precision.year > Number(maxDate.slice(0, 4)) ||
+      (precision.kind === "month" && partialValue! > currentYearMonth)
+    ) {
+      return { ok: false, message: FUTURE_READ_DATE_MESSAGE };
+    }
+    return { ok: true, value: partialValue! };
+  }
   if (!parts) {
     return { ok: false, message: READ_DATE_UPDATE_VALIDATION_MESSAGE };
   }
@@ -211,6 +239,15 @@ export function toDateInputValue(
   return match ? match[1] : "";
 }
 
+export function toReadAtInputValue(
+  value: string | null | undefined,
+  options?: { timeZone?: string },
+): string {
+  if (!value) return "";
+  const partial = parsePartialCalendarDate(value);
+  return partial?.normalized ?? toDateInputValue(value, options);
+}
+
 export function formatHistoryDate(
   value: string | null | undefined,
   options?: { locale?: Intl.LocalesArgument; timeZone?: string },
@@ -264,7 +301,7 @@ export function isReadDateSaveDisabled(params: {
 }): boolean {
   if (params.pending) return true;
   if (params.badInput) return false;
-  const saved = toDateInputValue(
+  const saved = toReadAtInputValue(
     params.savedReadAt,
     params.timeZone ? { timeZone: params.timeZone } : undefined,
   );
@@ -288,6 +325,20 @@ export type DateOverridePatch = {
   read_at: string | null;
   source?: string;
 };
+
+export function applyReadingHistoryDatePatch<
+  T extends { id: number; read_at: string | null; source?: string },
+>(items: readonly T[], id: number, patch: DateOverridePatch): T[] {
+  return items.map((item) =>
+    item.id === id
+      ? {
+          ...item,
+          read_at: patch.read_at,
+          ...(patch.source !== undefined ? { source: patch.source } : {}),
+        }
+      : item,
+  );
+}
 
 export function effectiveBookDatePatch(
   id: number,

@@ -4,6 +4,7 @@ import {
   READ_DATE_INPUT_VALIDATION_MESSAGE,
   READ_DATE_UPDATE_VALIDATION_MESSAGE,
   applyDateOverrides,
+  applyReadingHistoryDatePatch,
   compareRecentReadsOrder,
   createReadingHistoryDateController,
   deriveRecentReads,
@@ -15,9 +16,39 @@ import {
   parseReadAtUpdatePayload,
   resolveMaxIsoDate,
   toDateInputValue,
+  toReadAtInputValue,
 } from "./reading-history-dates";
 
 describe("reading-history-dates", () => {
+  it("rolls back date fields while preserving concurrent rating and score fields", () => {
+    const item = {
+      id: 7,
+      read_at: "2026-08-01",
+      source: "manual",
+      rating: 3,
+      algorithm_score: 71.4,
+    };
+    const optimistic = applyReadingHistoryDatePatch([item], 7, {
+      read_at: null,
+      source: "manual_history",
+    });
+    const concurrentlyUpdated = optimistic.map((entry) => ({
+      ...entry,
+      rating: 5,
+      algorithm_score: 94.8,
+    }));
+    const rolledBack = applyReadingHistoryDatePatch(concurrentlyUpdated, 7, {
+      read_at: item.read_at,
+      source: item.source,
+    });
+
+    expect(rolledBack[0]).toEqual({
+      ...item,
+      rating: 5,
+      algorithm_score: 94.8,
+    });
+  });
+
   it("formats bare calendar dates and partial YYYY / YYYY-MM dates identically across UTC-12 through UTC+14 while keeping timestamps local", () => {
     const timeZones = [
       "Etc/GMT+12",
@@ -40,7 +71,6 @@ describe("reading-history-dates", () => {
       ).toBe("Nov 26, 2026");
       expect(toDateInputValue("2026-11-26", { timeZone })).toBe("2026-11-26");
       expect(toDateInputValue("2026/11/26", { timeZone })).toBe("2026-11-26");
-      // Partial dates coordinated with #411 never shift backward west of UTC or pre-populate a fake day in <input type="date">.
       expect(formatHistoryDate("2024", { locale: "en-US", timeZone })).toBe(
         "2024",
       );
@@ -53,6 +83,8 @@ describe("reading-history-dates", () => {
       expect(toDateInputValue("2024", { timeZone })).toBe("");
       expect(toDateInputValue("2024-06", { timeZone })).toBe("");
       expect(toDateInputValue("2024/06", { timeZone })).toBe("");
+      expect(toReadAtInputValue("2024", { timeZone })).toBe("2024");
+      expect(toReadAtInputValue("2024/06", { timeZone })).toBe("2024-06");
     }
 
     expect(parsePartialCalendarDate("2024")).toEqual({
@@ -138,6 +170,22 @@ describe("reading-history-dates", () => {
       ok: false,
       message: READ_DATE_INPUT_VALIDATION_MESSAGE,
     });
+    expect(parseOptionalReadAtInput("2024", "UTC", fixedNow)).toEqual({
+      ok: true,
+      value: "2024",
+    });
+    expect(parseOptionalReadAtInput("2024/06", "UTC", fixedNow)).toEqual({
+      ok: true,
+      value: "2024-06",
+    });
+    expect(parseOptionalReadAtInput("2026-12", "Asia/Tokyo", fixedNow)).toEqual({
+      ok: false,
+      message: FUTURE_READ_DATE_MESSAGE,
+    });
+    expect(parseOptionalReadAtInput("2027", "Asia/Tokyo", fixedNow)).toEqual({
+      ok: false,
+      message: FUTURE_READ_DATE_MESSAGE,
+    });
 
     expect(
       parseReadAtUpdatePayload("2026-11-27", "Asia/Tokyo", fixedNow),
@@ -152,6 +200,18 @@ describe("reading-history-dates", () => {
     expect(parseReadAtUpdatePayload("", "Asia/Tokyo", fixedNow)).toEqual({
       ok: false,
       message: READ_DATE_UPDATE_VALIDATION_MESSAGE,
+    });
+    expect(parseReadAtUpdatePayload("2024", "UTC", fixedNow)).toEqual({
+      ok: true,
+      value: "2024",
+    });
+    expect(parseReadAtUpdatePayload("2024/06", "UTC", fixedNow)).toEqual({
+      ok: true,
+      value: "2024-06",
+    });
+    expect(parseReadAtUpdatePayload("2026-12", "Asia/Tokyo", fixedNow)).toEqual({
+      ok: false,
+      message: FUTURE_READ_DATE_MESSAGE,
     });
   });
 
@@ -204,8 +264,6 @@ describe("reading-history-dates", () => {
         pending: true,
       }),
     ).toBe(true);
-    // Partial dates keep Save date disabled while <input type="date"> is untouched/empty,
-    // and enable Save date once a full YYYY-MM-DD replacement is entered.
     expect(
       isReadDateSaveDisabled({
         savedReadAt: "2024-06",
@@ -281,7 +339,6 @@ describe("reading-history-dates", () => {
     expect(derived.find((item) => item.id === 10)?.rating).toBe(5);
     expect(derived.find((item) => item.id === 25)?.read_at).toBe("2026-11-20");
 
-    // Verify tie-breaking on identical timestamps falls back to id DESC.
     expect(
       compareRecentReadsOrder(
         { id: 4, read_at: "2026-10-01", created_at: "2026-10-01 00:00:00" },
@@ -289,7 +346,6 @@ describe("reading-history-dates", () => {
       ),
     ).toBeGreaterThan(0);
 
-    // Partial dates order full date > year-month > year-only cleanly.
     const partialOrdered = [
       { id: 1, read_at: "2024", created_at: "2026-01-01 00:00:00" },
       { id: 2, read_at: "2024/05", created_at: "2026-01-01 00:00:00" },
@@ -342,12 +398,10 @@ describe("reading-history-dates", () => {
       },
     });
 
-    // Trigger optimistic clear ("manual" -> "manual_history")
     const pendingPromise = controller.update(historyItems[0], null);
     expect(historyItems[0].read_at).toBeNull();
     expect(historyItems[0].source).toBe("manual_history");
 
-    // Simulate concurrent rating update and background score refresh while PUT is in flight
     historyItems = historyItems.map((entry) =>
       entry.id === 7
         ? {

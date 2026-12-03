@@ -3553,7 +3553,7 @@ def _max_allowed_read_day(
             cleaned_tz
             and len(cleaned_tz) <= 64
             and ".." not in cleaned_tz
-            and _IANA_TIMEZONE_RE.match(cleaned_tz)
+            and _IANA_TIMEZONE_RE.fullmatch(cleaned_tz)
         ):
             try:
                 return current_utc.astimezone(ZoneInfo(cleaned_tz)).date()
@@ -3575,7 +3575,10 @@ def _normalize_read_at_input(
         return None
     parsed_day = read_day(cleaned)
     if parsed_day is None:
-        raise HTTPException(400, "Enter a valid completion date (YYYY-MM-DD)")
+        raise HTTPException(
+            400,
+            "Enter a valid completion date (YYYY, YYYY-MM, or YYYY-MM-DD)",
+        )
     current_utc = now_utc or datetime.now(UTC)
     max_day = _max_allowed_read_day(timezone_name, now_utc=current_utc)
     if parsed_day > max_day:

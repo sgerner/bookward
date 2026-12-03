@@ -270,6 +270,35 @@ describe("reading-history endpoints", () => {
       title: "Station Eleven",
       author: "Emily St. John Mandel",
       rating: 4,
+      read_at: "2024-06",
+      source: "manual",
+      created_at: "2025-11-04T00:00:00Z",
+      job_id: "job-score-3a",
+    });
+    const partialDateResponse = await PUT({
+      params: { id: "15" },
+      request: new Request("http://bookward.test/api/reading-history/15", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ read_at: "2024/06", timezone: "UTC" }),
+      }),
+    } as never);
+
+    expect(partialDateResponse.status).toBe(200);
+    expect(engineMock).toHaveBeenLastCalledWith("/api/reading-history/15", {
+      method: "PUT",
+      body: JSON.stringify({ read_at: "2024-06", timezone: "UTC" }),
+    });
+    expect(await partialDateResponse.json()).toEqual({
+      item: expect.objectContaining({ id: 15, read_at: "2024-06" }),
+      job_id: "job-score-3a",
+    });
+
+    engineMock.mockResolvedValueOnce({
+      id: 15,
+      title: "Station Eleven",
+      author: "Emily St. John Mandel",
+      rating: 4,
       read_at: null,
       source: "manual_history",
       created_at: "2025-11-04T00:00:00Z",
@@ -301,6 +330,7 @@ describe("reading-history endpoints", () => {
       { read_at: "not-a-date" },
       { read_at: "2025-02-30" },
       { read_at: "2099-01-01" },
+      { read_at: "9999-12" },
       { read_at: 12345 },
     ]) {
       const badDateResponse = await PUT({
@@ -314,7 +344,7 @@ describe("reading-history endpoints", () => {
       expect(badDateResponse.status).toBe(400);
     }
 
-    expect(engineMock).toHaveBeenCalledTimes(2);
+    expect(engineMock).toHaveBeenCalledTimes(3);
   });
 
   it("validates PUT read_at against caller IANA timezone across UTC midnight", async () => {
@@ -700,7 +730,7 @@ describe("+page.svelte reading history dates & recent reads integration (Chromiu
     await session?.close();
   });
 
-  it("verifies calendar day rendering across timezones, Save date disabled/badInput states, midnight max refresh, Recent reads ordering, and field-scoped rollback", async () => {
+  it("verifies calendar and partial date rendering across timezones, Save date disabled/validation states, local-midnight boundary refresh, Recent reads ordering, and field-scoped rollback", async () => {
     // Navigate to History -> Read
     await session.evaluate(`
       (async () => {
@@ -719,10 +749,11 @@ describe("+page.svelte reading history dates & recent reads integration (Chromiu
       })()
     `);
 
-    // 1. Save date stays disabled when draft equals saved date and badInput is false.
+    // 1. Save date stays disabled when draft equals saved date.
     const initialState = await session.evaluate<{
+      type: string;
       value: string;
-      max: string;
+      placeholder: string;
       saveDisabled: boolean;
     }>(`
       (() => {
@@ -731,20 +762,22 @@ describe("+page.svelte reading history dates & recent reads integration (Chromiu
         window.__flush();
         const saveBtn = document.querySelector('button[aria-label="Save completion date for Station Eleven"]');
         return {
+          type: input.type,
           value: input.value,
-          max: input.max,
+          placeholder: input.placeholder,
           saveDisabled: saveBtn.disabled,
         };
       })()
     `);
     expect(initialState).toEqual({
+      type: "text",
       value: "2026-10-01",
-      max: "2026-11-26",
+      placeholder: "YYYY, YYYY-MM, or YYYY-MM-DD",
       saveDisabled: true,
     });
 
-    // Partial-date coordination (#411): imported YYYY-MM renders "Jun 2024" in America/Los_Angeles
-    // without shifting to May 31, 2024 or pre-filling a fake day into <input type="date">.
+    // Partial-date coordination (#478): imported YYYY-MM renders "Jun 2024" in America/Los_Angeles
+    // without shifting to May 31, 2024, pre-fills "2024-06" in the text input, and keeps Save date disabled while untouched.
     const partialDateState = await session.evaluate<{
       inputValue: string;
       saveDisabled: boolean;
@@ -774,60 +807,64 @@ describe("+page.svelte reading history dates & recent reads integration (Chromiu
       })()
     `);
     expect(partialDateState).toEqual({
-      inputValue: "",
+      inputValue: "2024-06",
       saveDisabled: true,
       hasClearBtn: true,
       renderedReadDate: "Jun 2024",
     });
 
-    // 2. Incomplete date input with validity.badInput === true enables Save date, announces validation error, and sends zero PUT requests.
-    await session.evaluate(`
-      (() => {
-        const input = document.getElementById('read-date-301');
-        input.focus();
-      })()
-    `);
-    // Clear the first date segment in Blink's <input type="date"> so validity.badInput becomes true
-    await session.send("Input.dispatchKeyEvent", {
-      type: "keyDown",
-      key: "Backspace",
-      code: "Backspace",
-      windowsVirtualKeyCode: 8,
-    });
-    await session.send("Input.dispatchKeyEvent", {
-      type: "keyUp",
-      key: "Backspace",
-      code: "Backspace",
-      windowsVirtualKeyCode: 8,
-    });
-
-    const badInputResult = await session.evaluate<{
-      badInput: boolean;
+    // 2. Incomplete date string enables Save date, announces validation error, and sends zero PUT requests;
+    // saving 2026-11-27 before local midnight in America/Los_Angeles (23:55 PST) is rejected as a future date.
+    const invalidAndFutureBeforeMidnight = await session.evaluate<{
+      incompleteDraft: string;
       saveDisabledBeforeClick: boolean;
-      putCount: number;
-      alertText: string;
+      invalidPutCount: number;
+      invalidAlertText: string;
+      futurePutCount: number;
+      futureAlertText: string;
     }>(`
       (() => {
-        window.__flush();
         const input = document.getElementById('read-date-301');
+        input.value = '2026-10-0';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        window.__flush();
         const saveBtn = document.querySelector('button[aria-label="Save completion date for Station Eleven"]');
         const saveDisabledBeforeClick = saveBtn.disabled;
         saveBtn.click();
         window.__flush();
-        const alertEl = document.querySelector('[role="alert"]');
+        const invalidAlertText = (document.querySelector('[role="alert"]')?.textContent ?? '').trim();
+        const invalidPutCount = window.__putCalls.length;
+
+        input.value = '2026-11-27';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        window.__flush();
+        saveBtn.click();
+        window.__flush();
+        const futureAlertText = (document.querySelector('[role="alert"]')?.textContent ?? '').trim();
+        const futurePutCount = window.__putCalls.length;
+
+        input.value = '2026-10-01';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        window.__flush();
+
         return {
-          badInput: input.validity.badInput,
+          incompleteDraft: '2026-10-0',
           saveDisabledBeforeClick,
-          putCount: window.__putCalls.length,
-          alertText: (alertEl?.textContent ?? '').trim(),
+          invalidPutCount,
+          invalidAlertText,
+          futurePutCount,
+          futureAlertText,
         };
       })()
     `);
-    expect(badInputResult.badInput).toBe(true);
-    expect(badInputResult.saveDisabledBeforeClick).toBe(false);
-    expect(badInputResult.putCount).toBe(0);
-    expect(badInputResult.alertText).toContain(
-      "Enter a valid completion date (YYYY-MM-DD).",
+    expect(invalidAndFutureBeforeMidnight.saveDisabledBeforeClick).toBe(false);
+    expect(invalidAndFutureBeforeMidnight.invalidPutCount).toBe(0);
+    expect(invalidAndFutureBeforeMidnight.invalidAlertText).toContain(
+      "Enter a valid completion date (YYYY, YYYY-MM, or YYYY-MM-DD).",
+    );
+    expect(invalidAndFutureBeforeMidnight.futurePutCount).toBe(0);
+    expect(invalidAndFutureBeforeMidnight.futureAlertText).toContain(
+      "Completion date cannot be in the future.",
     );
 
     // 3. Saving 2026-11-26 renders "Nov 26, 2026" in Reading details under America/Los_Angeles, America/New_York, and UTC.
@@ -898,11 +935,13 @@ describe("+page.svelte reading history dates & recent reads integration (Chromiu
       "Station Eleven",
     ]);
 
-    // 4. Advance clock past local midnight in America/Los_Angeles (2026-11-27 00:10 PST = 2026-11-27T08:10:00Z)
-    // and verify focusing #read-date-301 and opening Mark Read update input.max to 2026-11-27.
-    const maxAfterMidnight = await session.evaluate<{
-      historyInputMax: string;
-      markReadInputMax: string;
+    // 4. Advance clock past local midnight in America/Los_Angeles (2026-11-27 00:10 PST = 2026-11-27T08:10:00Z),
+    // verify 2026-11-27 is now accepted with caller timezone, and verify Mark Read renders partial-capable text input.
+    const afterMidnightState = await session.evaluate<{
+      savedDateAfterMidnight: string;
+      lastPutBody: { read_at: string | null; timezone?: string } | null;
+      markReadInputType: string;
+      markReadPlaceholder: string;
     }>(`
       (async () => {
         window.__setFakeNow('2026-11-27T08:10:00Z');
@@ -919,8 +958,14 @@ describe("+page.svelte reading history dates & recent reads integration (Chromiu
           window.__flush();
         }
         historyInput.dispatchEvent(new FocusEvent('focus'));
+        historyInput.value = '2026-11-27';
+        historyInput.dispatchEvent(new Event('input', { bubbles: true }));
         window.__flush();
-        const historyInputMax = historyInput.max;
+        const saveBtn = document.querySelector('button[aria-label="Save completion date for Piranesi"]');
+        saveBtn.click();
+        await new Promise((r) => setTimeout(r, 50));
+        window.__flush();
+        const lastPutBody = window.__putCalls.at(-1)?.body ?? null;
 
         const discoverBtn = [...document.querySelectorAll('header nav button')].find((b) =>
           (b.textContent ?? '').includes('Discover'),
@@ -942,13 +987,22 @@ describe("+page.svelte reading history dates & recent reads integration (Chromiu
           await new Promise((r) => setTimeout(r, 15));
           window.__flush();
         }
-        const markReadInputMax = markReadInput.max;
-        return { historyInputMax, markReadInputMax };
+        return {
+          savedDateAfterMidnight: historyInput.value,
+          lastPutBody,
+          markReadInputType: markReadInput.type,
+          markReadPlaceholder: markReadInput.placeholder,
+        };
       })()
     `);
-    expect(maxAfterMidnight).toEqual({
-      historyInputMax: "2026-11-27",
-      markReadInputMax: "2026-11-27",
+    expect(afterMidnightState).toEqual({
+      savedDateAfterMidnight: "2026-11-27",
+      lastPutBody: {
+        read_at: "2026-11-27",
+        timezone: "America/Los_Angeles",
+      },
+      markReadInputType: "text",
+      markReadPlaceholder: "YYYY, YYYY-MM, or YYYY-MM-DD",
     });
 
     // 5. Failed date save rolls back only read_at/source while preserving concurrent rating and algorithm_score updates.

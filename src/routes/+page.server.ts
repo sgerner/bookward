@@ -6,10 +6,6 @@ import {
   type CatalogQuality,
 } from "#lib/catalog-quality.js";
 import {
-  normalizeIanaTimeZone,
-  parseOptionalReadAtInput,
-} from "#lib/reading-history-dates.js";
-import {
   EngineError,
   GOODREADS_CSV_LIMIT_MESSAGE,
   GOODREADS_CSV_MAX_BYTES,
@@ -30,6 +26,10 @@ import {
   isQuarterStarRating,
   parseStarRating,
 } from "#lib/reading-history-ratings.js";
+import {
+  normalizeIanaTimeZone,
+  parseOptionalReadAtInput,
+} from "#lib/reading-history-dates.js";
 import { toPageBook } from "#lib/server/recommendations.js";
 import { z } from "zod";
 import { fallbackBackupStatus, type BackupStatus } from "#lib/backup-status.js";
@@ -84,6 +84,8 @@ type Overview = {
     author: string;
     rating: number | null;
     read_at: string | null;
+    source?: string;
+    created_at?: string;
   }>;
   sources: Array<{
     id: number;
@@ -457,9 +459,8 @@ const optionalFormText = (data: FormData, key: string) => {
 };
 const parseReadAtDateInput = (
   raw: string,
-  timeZone?: string,
-): { ok: true; value: string | undefined } | { ok: false; message: string } =>
-  parseOptionalReadAtInput(raw, timeZone);
+  timezone?: unknown,
+) => parseOptionalReadAtInput(raw, timezone);
 const toPageSource = (source: Overview["sources"][number]) => ({
   ...source,
   label: source.name,
@@ -1053,12 +1054,8 @@ export const actions: Actions = {
         body: JSON.stringify({
           ...(rating === undefined ? {} : { rating }),
           ...(historical ? { historical: true } : {}),
-          ...(parsedReadAt.value === undefined
-            ? {}
-            : {
-                read_at: parsedReadAt.value,
-                ...(callerTimezone ? { timezone: callerTimezone } : {}),
-              }),
+          ...(parsedReadAt.value === undefined ? {} : { read_at: parsedReadAt.value }),
+          ...(callerTimezone ? { timezone: callerTimezone } : {}),
         }),
       });
       const delta = {

@@ -56,6 +56,12 @@
     createPendingActionSubmit,
     createUndoDecisionSubmit,
   } from "#lib/reader-form-actions.js";
+  import {
+    formatLocalIsoDate,
+    compareRecentReadsOrder,
+    resolveBrowserTimeZone,
+    type DateOverridePatch,
+  } from "#lib/reading-history-dates.js";
   import { tokenForView } from "#lib/api-token-ui.js";
   import { payloadErrorMessage } from "#lib/client-errors.js";
   import {
@@ -83,11 +89,6 @@
     motionDuration,
     motionScrollBehavior,
   } from "#lib/motion.js";
-  import {
-    formatLocalIsoDate,
-    resolveBrowserTimeZone,
-    type DateOverridePatch,
-  } from "#lib/reading-history-dates.js";
   import { createTelemetryClient } from "#lib/telemetry.js";
   import {
     appendPagedBooks,
@@ -529,17 +530,6 @@
       isBookSourceEnabled(book) &&
       (!book.quality_status || book.quality_status === "accepted")
     );
-  }
-  function refreshLocalToday(): string {
-    const nextToday = formatLocalIsoDate();
-    if (todayIsoDate !== nextToday) {
-      todayIsoDate = nextToday;
-    }
-    const nextTimeZone = resolveBrowserTimeZone();
-    if (browserTimeZone !== nextTimeZone) {
-      browserTimeZone = nextTimeZone;
-    }
-    return nextToday;
   }
   const digestSettings = $derived(workspaceProfile.digest);
   const digestVisible = $derived(
@@ -1061,6 +1051,7 @@
   function retryReadingHistoryPanel() {
     requestReadingHistoryPanel({ clearError: true });
   }
+
   const urlNavigation = createUrlNavigationController({
     getState: () =>
       untrack(() => ({
@@ -1929,17 +1920,36 @@
   }
 
   function handleHistoryItemDateChanged(id: number, patch: DateOverridePatch) {
-    workspaceHistory = workspaceHistory.map((entry) =>
-      entry.id === id
-        ? {
-            ...entry,
-            read_at: patch.read_at,
-            ...(patch.source !== undefined && "source" in entry
-              ? { source: patch.source }
-              : {}),
-          }
-        : entry,
+    const currentOrder = new Map(
+      workspaceHistory.map((entry, index) => [entry.id, index]),
     );
+    workspaceHistory = workspaceHistory
+      .map((entry) =>
+        entry.id === id
+          ? {
+              ...entry,
+              read_at: patch.read_at,
+              ...(patch.source !== undefined && "source" in entry
+                ? { source: patch.source }
+                : {}),
+            }
+          : entry,
+      )
+      .sort((left, right) => {
+        const leftDated = Boolean(left.read_at?.trim());
+        const rightDated = Boolean(right.read_at?.trim());
+        if (leftDated !== rightDated) return leftDated ? -1 : 1;
+        if (leftDated) return compareRecentReadsOrder(left, right);
+        return (currentOrder.get(left.id) ?? 0) - (currentOrder.get(right.id) ?? 0);
+      });
+  }
+
+  function refreshLocalToday(): string {
+    const nextToday = formatLocalIsoDate();
+    if (todayIsoDate !== nextToday) todayIsoDate = nextToday;
+    const nextTimeZone = resolveBrowserTimeZone();
+    if (browserTimeZone !== nextTimeZone) browserTimeZone = nextTimeZone;
+    return nextToday;
   }
 
   async function handleCatalogAuditCompleted() {
@@ -3021,19 +3031,8 @@
         if (menuRoot && !menuRoot.contains(target)) openReadMenuId = null;
       }
     };
-    const onWindowFocus = () => {
-      refreshLocalToday();
-    };
-    const onVisibilityChange = () => {
-      if (document.visibilityState === "visible") {
-        refreshLocalToday();
-      }
-    };
-    refreshLocalToday();
     window.addEventListener("popstate", onPopState);
     window.addEventListener("keydown", onKeydown);
-    window.addEventListener("focus", onWindowFocus);
-    document.addEventListener("visibilitychange", onVisibilityChange);
     document.addEventListener("pointerdown", onPointerDown);
     const context = (
       document as Document & {
@@ -3143,12 +3142,17 @@
       telemetry.destroy();
       window.removeEventListener("popstate", onPopState);
       window.removeEventListener("keydown", onKeydown);
-      window.removeEventListener("focus", onWindowFocus);
-      document.removeEventListener("visibilitychange", onVisibilityChange);
       document.removeEventListener("pointerdown", onPointerDown);
     };
   });
 </script>
+
+<svelte:window onfocus={refreshLocalToday} />
+<svelte:document
+  onvisibilitychange={() => {
+    if (document.visibilityState === "visible") refreshLocalToday();
+  }}
+/>
 
 <svelte:head>
   <title>{activeView === "saved" ? "Shortlist · Bookward" : activeView === "decisions" && decisionFilter === "read" ? "Reading history · Bookward" : activeView === "decisions" ? "History · Bookward" : activeView === "sources" ? "Sources · Bookward" : activeView === "settings" ? "Settings · Bookward" : "Discover · Bookward"}</title>
@@ -3910,12 +3914,11 @@
             bind:visibleCount={readingHistoryVisibleCount}
             bind:statusMessage={readingHistoryStatusMessage}
             bind:immediate={readingHistoryImmediate}
-            {todayIsoDate}
             {browserTimeZone}
+            onRefreshToday={refreshLocalToday}
             {profileHeaders}
             {announceActionSuccess}
             {announceActionError}
-            onRefreshToday={refreshLocalToday}
             onHistoryItemRated={handleHistoryItemRated}
             onHistoryItemDateChanged={handleHistoryItemDateChanged}
           />
@@ -4150,8 +4153,6 @@
       opener={markReadOpener}
       {resolveMarkReadFallback}
       profileId={data.user?.profile_id}
-      {todayIsoDate}
-      {browserTimeZone}
       onRefreshToday={refreshLocalToday}
       {isPending}
       {submitMarkRead}
