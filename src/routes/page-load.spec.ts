@@ -944,7 +944,8 @@ describe("lazy view/modal client interactions and focus restoration", () => {
       refreshBtn.click();
       await new Promise((r) => setTimeout(r, 30));
       const scanningWhileActive = Boolean(document.body.textContent?.includes('Scanning…'));
-      const refreshBtnDisabledWhileActive = Boolean(refreshBtn.disabled);
+      const refreshBtnDisabledWhileActive =
+        refreshBtn.getAttribute('aria-disabled') === 'true';
 
       // Settle SCAN_1 via /api/jobs/{id} with sourceUpsert delta
       window.__jobPayloads[SCAN_1] = {
@@ -974,7 +975,8 @@ describe("lazy view/modal client interactions and focus restoration", () => {
       const updatedAfterSettle =
         !document.body.textContent?.includes('Scanning…') &&
         Boolean(document.body.textContent?.includes('Scanned Dec 2'));
-      const refreshBtnEnabledAfterSettle = !refreshBtn.disabled;
+      const refreshBtnEnabledAfterSettle =
+        refreshBtn.getAttribute('aria-disabled') !== 'true';
 
       // 2. Start SCAN_STALE on source 7, then disable source 7 before SCAN_STALE settles -> stale scan must not re-enable source 7
       window.__jobPayloads[SCAN_STALE] = { id: SCAN_STALE, kind: 'source:7', status: 'running' };

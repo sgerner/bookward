@@ -182,13 +182,14 @@
   );
 
   function resultIdentity(result: LibrarrResult) {
-    return resultText(
+    const raw = resultText(
       result,
       ["id", "guid", "isbn", "asin"],
       `${resultTitle(result)}-${resultAuthor(result)}-${resultFormat(result)}`,
     )
       .trim()
       .toLocaleLowerCase();
+    return `${librarrSearchedMediaType}:${raw}`;
   }
 
   function resultKey(result: LibrarrResult, index: number) {
@@ -310,7 +311,10 @@
     closeAfter = true,
   ) {
     const identity = resultIdentity(result);
-    if (librarrAdded.has(identity)) return;
+    if (
+      librarrAdded.has(identity) ||
+      (closeAfter && (librarrAddingKey !== null || librarrBulkAdding))
+    ) return;
     librarrAddingKey = identity;
     librarrAdded = new Set([...librarrAdded, identity]);
     librarrSearchError = "";
@@ -550,7 +554,7 @@
         </div>
       {/if}
       {#if librarrResults.length}
-        {#if highConfidenceLibrarrResults.length > 1}<div class="mt-5 flex flex-wrap items-center justify-between gap-3 border border-primary-500/30 preset-tonal-primary p-3 text-sm"><span><strong>{highConfidenceLibrarrResults.length} high-confidence matches</strong><span class="ml-1 text-surface-700-300">(Librarr score ≥ 90)</span></span><button type="button" class="btn btn-sm btn-reflow min-h-11 preset-filled-primary-500" onclick={() => void addHighConfidenceLibrarrResults()} disabled={librarrAddingKey !== null || librarrBulkAdding} aria-busy={librarrBulkAdding}>{#if librarrBulkAdding}<RefreshCw size={14} class="animate-spin" /> Adding…{:else}<Library size={14} /> Add high-confidence matches{/if}</button></div>{/if}
+        {#if highConfidenceLibrarrResults.length > 1}<div class="mt-5 flex flex-wrap items-center justify-between gap-3 border border-primary-500/30 preset-tonal-primary p-3 text-sm"><span><strong>{highConfidenceLibrarrResults.length} high-confidence matches</strong><span class="ml-1 text-surface-700-300">(Librarr score ≥ 90)</span></span><button type="button" class="btn btn-sm btn-reflow min-h-11 preset-filled-primary-500" onclick={() => void addHighConfidenceLibrarrResults()} aria-disabled={librarrAddingKey !== null || librarrBulkAdding} aria-busy={librarrBulkAdding}>{#if librarrBulkAdding}<RefreshCw size={14} class="animate-spin" /> Adding…{:else}<Library size={14} /> Add high-confidence matches{/if}</button></div>{/if}
         <div class="mt-5 space-y-3">
           {#each librarrResults as result, index (resultKey(result, index))}
             {@const cover = resultCover(result)}
@@ -602,7 +606,7 @@
                 type="button"
                 class="btn btn-sm ml-auto min-h-11 min-w-11 shrink-0 preset-tonal-secondary"
                 aria-label={`${librarrAdded.has(resultIdentity(result)) ? "Added" : "Add"} ${resultTitle(result)} to Librarr`}
-                disabled={librarrAddingKey !== null || librarrBulkAdding ||
+                aria-disabled={librarrAddingKey !== null || librarrBulkAdding ||
                   librarrAdded.has(resultIdentity(result))}
                 aria-busy={librarrAddingKey === resultIdentity(result)}
                 onclick={() => void addLibrarrResult(result, index)}

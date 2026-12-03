@@ -392,7 +392,7 @@ describe("+page.svelte URL state & Read history initial render", () => {
     expect(body).toContain("Refresh is still running (550e8400).");
     expect(body).not.toContain("All set");
     expect(body).toMatch(
-      /<button[^>]*disabled=""[^>]*aria-label="Refresh recommendations"[^>]*aria-busy="true"/,
+      /<button[^>]*aria-disabled="true"[^>]*aria-label="Refresh recommendations"[^>]*aria-busy="true"/,
     );
   });
 

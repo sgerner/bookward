@@ -58,6 +58,7 @@ export type FormState =
       job_id?: string;
       job_ids?: string[];
       source_id?: number;
+      status?: string;
       token?: string;
       id?: number;
       undo_id?: number;
