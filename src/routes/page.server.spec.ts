@@ -3729,7 +3729,8 @@ describe("page actions", () => {
       const outcomes = [
         {
           payload: { status: "skipped", reason: "no_new_recommendations", items: 0 },
-          expected: "Digest skipped: no new recommendations matched your minimum score.",
+          expected:
+            "Digest skipped: no new recommendations matched your minimum score. Your weekly schedule stays armed.",
         },
         {
           payload: { status: "skipped", reason: "already_delivered", period: "2026-W47", items: 4 },
@@ -5333,6 +5334,171 @@ describe("page actions", () => {
         },
       },
     });
+  });
+
+  it("includes synced shelf counts in CSV completion notices when unread shelves are imported", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            imported: 0,
+            source: "goodreads_csv",
+            shelves: { "to-read": 2, "currently-reading": 1 },
+            job_id: null,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            imported: 0,
+            source: "storygraph_csv",
+            shelves: { "to-read": 1, "currently-reading": 0 },
+            job_id: null,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            imported: 2,
+            source: "goodreads_csv",
+            shelves: { "to-read": 4, "currently-reading": 0 },
+            job_id: null,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            imported: 0,
+            source: "bookwyrm_csv",
+            shelves: { "to-read": 1, "currently-reading": 1 },
+            job_id: "job-bw-shelves",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            status: "complete",
+            error: null,
+            result: '{"scored":2}',
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const makeCsvRequest = (name: string) => {
+      const body = new FormData();
+      body.set("file", new File(["Title,Author\nBook,Author\n"], name, { type: "text/csv" }));
+      return new Request("http://afterword.test", { method: "POST", body });
+    };
+
+    await expect(
+      actions.importCsv!({ request: makeCsvRequest("goodreads.csv") } as never),
+    ).resolves.toEqual({
+      message: "Synced 3 shelf books (2 to-read, 1 currently-reading) from Goodreads.",
+      reloadWorkspace: true,
+    });
+
+    await expect(
+      actions.importCsv!({ request: makeCsvRequest("storygraph.csv") } as never),
+    ).resolves.toEqual({
+      message: "Synced 1 shelf book (1 to-read) from The StoryGraph.",
+      reloadWorkspace: true,
+    });
+
+    await expect(
+      actions.importGoodreadsCsv!({ request: makeCsvRequest("mixed.csv") } as never),
+    ).resolves.toEqual({
+      message: "Imported 2 books and synced 4 shelf books (4 to-read) from Goodreads.",
+      reloadWorkspace: true,
+    });
+
+    vi.useFakeTimers({ toNotFake: ["setImmediate", "clearImmediate"] });
+    try {
+      const bwPromise = actions.importCsv!({
+        request: makeCsvRequest("bookwyrm.csv"),
+      } as never);
+      await advanceCsvJobTimers(bwPromise, 500);
+      await expect(bwPromise).resolves.toEqual({
+        message:
+          "Synced 2 shelf books (1 to-read, 1 currently-reading) from BookWyrm and refreshed recommendations.",
+        reloadWorkspace: true,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("includes synced shelf counts in connectGoodreads RSS notices when imported is 0 or mixed", async () => {
+    const fetchMock = vi
+      .fn()
+      // 1) shelf-only RSS sync: PUT settings + POST rss
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ saved: true, configured: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            imported: 0,
+            shelves: { "to-read": 5, "currently-reading": 2 },
+            job_id: "job-rss-shelves",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      // 2) completed-only RSS sync with zero shelves: PUT settings + POST rss
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ saved: true, configured: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            imported: 1,
+            shelves: { "to-read": 0, "currently-reading": 0 },
+            job_id: "job-rss-reads",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const makeRssRequest = () => {
+      const body = new FormData();
+      body.set("url", "https://www.goodreads.com/review/list_rss/12345?key=secret&shelf=read");
+      return new Request("http://afterword.test", { method: "POST", body });
+    };
+
+    await expect(
+      actions.connectGoodreads!({ request: makeRssRequest() } as never),
+    ).resolves.toEqual({
+      message:
+        "Saved and synced 7 shelf books (5 to-read, 2 currently-reading) from Goodreads. Automatic sync runs nightly at 02:00 UTC.",
+      reloadWorkspace: true,
+    });
+
+    await expect(
+      actions.connectGoodreads!({ request: makeRssRequest() } as never),
+    ).resolves.toEqual({
+      message:
+        "Saved and synced 1 book from Goodreads. Automatic sync runs nightly at 02:00 UTC.",
+      reloadWorkspace: true,
+    });
+
   });
 
   it("forwards view and filter to /api/overview, preserves Settings side-request degradation and fatal 503s, and supports Discover digest_period", async () => {

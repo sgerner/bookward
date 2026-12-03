@@ -385,7 +385,7 @@
                             <input type="hidden" name="id" value={source.id} />
                             <input type="hidden" name="lifecycle" value="permanent" />
                             <button
-                              class="inline-flex min-h-8 items-center text-left font-medium text-secondary-600-400 underline decoration-secondary-500/50 underline-offset-2 hover:text-secondary-500-300 aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
+                              class="inline-flex min-h-8 items-center text-left font-medium text-secondary-600-400 underline decoration-secondary-500/50 underline-offset-2 hover:text-secondary-800-200 aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
                               type="submit"
                               data-source-lifecycle={source.id}
                               aria-disabled={isPending(`source-lifecycle-${source.id}`)}
@@ -415,7 +415,7 @@
                             <input type="hidden" name="id" value={source.id} />
                             <input type="hidden" name="lifecycle" value="one_time" />
                             <button
-                              class="inline-flex min-h-8 items-center text-left font-medium text-secondary-600-400 underline decoration-secondary-500/50 underline-offset-2 hover:text-secondary-500-300 aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
+                              class="inline-flex min-h-8 items-center text-left font-medium text-secondary-600-400 underline decoration-secondary-500/50 underline-offset-2 hover:text-secondary-800-200 aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
                               type="submit"
                               data-source-lifecycle={source.id}
                               aria-disabled={isPending(`source-lifecycle-${source.id}`)}
@@ -443,7 +443,7 @@
                             setSourceEditOpen(source.id, isOpen);
                           }}
                         >
-                          <summary class="min-h-8 cursor-pointer py-2 text-xs font-medium text-secondary-600-400 hover:text-secondary-500-300">
+                          <summary class="min-h-8 cursor-pointer py-2 text-xs font-medium text-secondary-600-400 hover:text-secondary-800-200">
                             Edit source
                           </summary>
                           <form
@@ -517,7 +517,7 @@
                           class="w-full max-w-full"
                           open={formState?.sourcePreview?.id === source.id || formState?.zeroMatchConfirm?.id === source.id || undefined}
                         >
-                          <summary class="min-h-8 cursor-pointer py-2 text-xs font-medium text-secondary-600-400 hover:text-secondary-500-300">
+                          <summary class="min-h-8 cursor-pointer py-2 text-xs font-medium text-secondary-600-400 hover:text-secondary-800-200">
                             Filters{source.filters.include_genres.length || source.filters.exclude_genres.length
                               ? ` · ${source.filters.include_genres.length + source.filters.exclude_genres.length} set`
                               : ""}
@@ -768,7 +768,7 @@
         class="mt-4 border-l-2 border-tertiary-500/30 pl-3"
         open={Boolean(formState?.sourceZeroMatchConfirm) || undefined}
       >
-        <summary class="min-h-8 cursor-pointer py-2 text-sm font-medium text-tertiary-600-400 hover:text-tertiary-500-300">
+        <summary class="min-h-8 cursor-pointer py-2 text-sm font-medium text-tertiary-600-400 hover:text-tertiary-800-200">
           Optional filters
         </summary>
         <div class="mt-3 space-y-3">
@@ -869,7 +869,7 @@
             <option value="one_time">One-time import · scan once</option>
           </select></label
         ><details class="mt-4 border-l-2 border-secondary-500/30 pl-3">
-          <summary class="min-h-8 cursor-pointer py-2 text-sm font-medium text-secondary-600-400 hover:text-secondary-500-300">
+          <summary class="min-h-8 cursor-pointer py-2 text-sm font-medium text-secondary-600-400 hover:text-secondary-800-200">
             Optional filters
           </summary>
           <div class="mt-3 space-y-3">

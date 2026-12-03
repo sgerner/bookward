@@ -468,4 +468,57 @@ describe('login page actions', () => {
 		});
 		assertNoPasswordEcho(mismatchSetupResult, mismatchSetupCandidate);
 	});
+
+	it('forwards Retry-After headers when password verification returns HTTP 503 during login or setup', async () => {
+		const busyMessage = 'Password verification is busy. Try again shortly.';
+		const loginCandidate = makeLongInput();
+		const loginForm = new FormData();
+		loginForm.set('username', 'reader');
+		loginForm.set('password', loginCandidate);
+		const loginHeaders = vi.fn();
+		engine.mockRejectedValueOnce(new EngineError(busyMessage, 503, 1));
+
+		const loginBusy = await actions.login!({
+			request: new Request('https://bookward.test/login?/login', { method: 'POST', body: loginForm }),
+			cookies: { set: vi.fn() },
+			url: new URL('https://bookward.test/login'),
+			setHeaders: loginHeaders
+		} as never);
+		expect(loginHeaders).toHaveBeenCalledWith({ 'retry-after': '1' });
+		expect(loginBusy).toMatchObject({
+			status: 503,
+			data: {
+				formId: 'login',
+				error: true,
+				message: busyMessage,
+				values: { username: 'reader' }
+			}
+		});
+		assertNoPasswordEcho(loginBusy, loginCandidate);
+
+		const setupCandidate = makeLongInput();
+		const setupForm = new FormData();
+		setupForm.set('username', 'admin');
+		setupForm.set('password', setupCandidate);
+		const setupHeaders = vi.fn();
+		engine.mockRejectedValueOnce(new EngineError(busyMessage, 503, 1));
+
+		const setupBusy = await actions.setup!({
+			request: new Request('https://bookward.test/login?/setup', { method: 'POST', body: setupForm }),
+			cookies: { set: vi.fn() },
+			url: new URL('https://bookward.test/login'),
+			setHeaders: setupHeaders
+		} as never);
+		expect(setupHeaders).toHaveBeenCalledWith({ 'retry-after': '1' });
+		expect(setupBusy).toMatchObject({
+			status: 503,
+			data: {
+				formId: 'setup',
+				error: true,
+				message: busyMessage,
+				values: { username: 'admin' }
+			}
+		});
+		assertNoPasswordEcho(setupBusy, setupCandidate);
+	});
 });
