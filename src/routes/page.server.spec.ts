@@ -5499,6 +5499,8 @@ describe("page actions", () => {
       reloadWorkspace: true,
     });
 
+  });
+
   it("forwards view and filter to /api/overview, preserves Settings side-request degradation and fatal 503s, and supports Discover digest_period", async () => {
     const baseOverview = (overrides: Record<string, unknown> = {}) => ({
       counts: {
