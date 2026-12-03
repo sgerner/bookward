@@ -91,6 +91,7 @@ export function buildEngineOverviewPath(
     filter?: DecisionFilter;
     recommendationLimit?: number;
     decisionLimit?: number;
+    trackRecommendations?: boolean;
   } = {},
 ): string {
   const params = new URLSearchParams({
@@ -103,6 +104,9 @@ export function buildEngineOverviewPath(
       params.set("filter", options.filter);
     }
   }
+  if (options.trackRecommendations === false) {
+    params.set("track_recommendations", "false");
+  }
   return `/api/overview?${params.toString()}`;
 }
 
@@ -113,7 +117,10 @@ export function mapOverviewSlicePayload(
   const books = (overview.recommendations ?? []).map((book) =>
     toPageBook({
       ...book,
-      recommendation_run_id: book.status === "recommended" ? runId : "",
+      recommendation_run_id:
+        book.status === "recommended"
+          ? (book.recommendation_run_id ?? runId)
+          : "",
     }),
   );
   const decisions = (overview.decisions ?? []).map((book) =>
