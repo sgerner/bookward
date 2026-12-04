@@ -38,6 +38,7 @@
     opener = undefined,
     resolveLibrarrFallback = undefined,
     profileId = undefined,
+    view = undefined,
     profileHeaders,
     getRunId,
     isPending = undefined,
@@ -56,6 +57,7 @@
     opener?: Element | null;
     resolveLibrarrFallback?: () => FocusTarget[];
     profileId?: string;
+    view?: string;
     profileHeaders: Record<string, string>;
     getRunId: (bookId: number) => string;
     isPending?: (key: string) => boolean;
@@ -644,9 +646,9 @@
                 class="mt-4 flex min-w-0 max-w-full justify-center"
                 use:enhance={buildWaitlistSubmit(book.id)}
               >
-                <ProfileField {profileId} />
+                <ProfileField {profileId} {view} />
                 <input type="hidden" name="id" value={book.id} />
-                <input type="hidden" name="run_id" value={getRunId(book.id)} />
+                {#if getRunId(book.id)}<input type="hidden" name="run_id" value={getRunId(book.id)} />{/if}
                 <input type="hidden" name="media_type" value={librarrMediaType} />
                 <button
                   type="submit"
@@ -678,9 +680,9 @@
               class="min-w-0 max-w-full"
               use:enhance={buildWaitlistSubmit(book.id)}
             >
-              <ProfileField {profileId} />
+              <ProfileField {profileId} {view} />
               <input type="hidden" name="id" value={book.id} />
-              <input type="hidden" name="run_id" value={getRunId(book.id)} />
+              {#if getRunId(book.id)}<input type="hidden" name="run_id" value={getRunId(book.id)} />{/if}
               <input type="hidden" name="media_type" value={librarrMediaType} />
               <button
                 type="submit"
