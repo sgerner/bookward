@@ -7886,4 +7886,67 @@ describe("page actions", () => {
     expect(invalidMode.data.message).toBe("Choose a valid LLM reranker mode.");
     expect(fetchMock).toHaveBeenCalledTimes(4);
   });
+
+  it("maps unreadable_secrets from overview settings and defaults safely when omitted or restore-fenced", async () => {
+    const overviewWithUnreadable = {
+      recommendations: [],
+      history: [],
+      sources: [],
+      settings: {
+        embedding_backend: "local",
+        embedding_model: "hashing-768",
+        embedding_url: "",
+        embedding_api_key_set: false,
+        librarr_url: "",
+        librarr_api_key_set: false,
+        librarr_media_type: "audiobook",
+        digest: {},
+        unreadable_secrets: ["librarr_api_key", "llm_rerank_api_key"],
+      },
+    };
+    const fetchMock = vi.fn().mockImplementation(
+      () =>
+        new Response(JSON.stringify(overviewWithUnreadable), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const loaded = (await load({
+      url: new URL("http://afterword.test/?view=settings"),
+      locals: { user: null },
+    } as never)) as { profile: { unreadable_secrets: string[] } };
+    expect(loaded.profile.unreadable_secrets).toEqual([
+      "librarr_api_key",
+      "llm_rerank_api_key",
+    ]);
+
+    fetchMock.mockImplementation((input: RequestInfo | URL) => {
+      const target = String(input);
+      if (target.includes("/api/overview")) {
+        return new Response(
+          JSON.stringify({
+            detail:
+              "Profile database is unavailable because an interrupted restore has not been recovered. Restore a valid backup or ask an administrator to clear the restore journal.",
+          }),
+          { status: 503, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ backups: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    const fenced = (await load({
+      url: new URL("http://afterword.test/?view=settings"),
+      locals: { user: null },
+    } as never)) as {
+      restoreFenced: boolean;
+      profile: { unreadable_secrets: string[] };
+    };
+    expect(fenced.restoreFenced).toBe(true);
+    expect(fenced.profile.unreadable_secrets).toEqual([]);
+  });
 });

@@ -23,6 +23,7 @@ from .covers import (
 )
 from .identity import ReadIdentityIndex, book_identity, book_identity_matches, normalize_key
 from .isbn import isbn_parts_from_amazon_url
+from .secret_diagnostics import decode_setting_value, diagnose_private_settings
 from .overlap_migration import (
     REVERSIBLE_OVERLAP_MIGRATION_MARKER,
     REVERSIBLE_OVERLAP_MIGRATION_VERSION,
@@ -31,7 +32,13 @@ from .scoring_batch_lineage import (
     SCORING_BATCH_LINEAGE_MIGRATION_MARKER,
     SCORING_BATCH_LINEAGE_MIGRATION_VERSION,
 )
-from .secrets import installation_key_path, seal, unseal
+from .secrets import (
+    auth_registry_key_path,
+    installation_key_path,
+    root_profile_key_path,
+    seal,
+    unseal,
+)
 from .tenancy import (
     ProfileDeletedError,
     active_restore_epoch_binding,
@@ -59,7 +66,6 @@ SECRET_SETTING_KEYS: frozenset[str] = frozenset(
         "digest_smtp_password",
         "digest_smtp_username",
         "embedding_api_key",
-        "goodreads_rss_url",
         "librarr_api_key",
         "llm_rerank_api_key",
         "nyt_api_key",
@@ -4737,33 +4743,36 @@ def private_setting(key: str, default: str = "", connection=None) -> str:
         if not found:
             return default
         if isinstance(found, Mapping):
-            value, secret = found["value"], found["secret"]
+            raw_value, secret = found["value"], found["secret"]
         else:
-            value, secret = found[0], found[1]
-        return unseal(value) if secret else value
-    found = row("SELECT value,secret FROM settings WHERE key=?", (key,))
-    if not found:
-        return default
-    return unseal(found["value"]) if found["secret"] else found["value"]
+            raw_value, secret = found[0], found[1]
+    else:
+        found = row("SELECT value,secret FROM settings WHERE key=?", (key,))
+        if not found:
+            return default
+        raw_value, secret = found["value"], found["secret"]
+    decoded, _ = decode_setting_value(
+        key, raw_value, secret, default=default, unseal_fn=unseal
+    )
+    return decoded
+
+
+def load_private_settings(connection=None) -> tuple[dict[str, str], list[str]]:
+    """Read all settings, returning decoded values and sorted unreadable secret keys."""
+
+    items = (
+        connection.execute("SELECT key,value,secret FROM settings").fetchall()
+        if connection is not None
+        else rows("SELECT key,value,secret FROM settings")
+    )
+    return diagnose_private_settings(items, unseal_fn=unseal)
 
 
 def private_settings(connection=None) -> dict[str, str]:
     """Read all settings, decrypting rows that the database marks secret."""
 
-    if connection is not None:
-        items = connection.execute("SELECT key,value,secret FROM settings").fetchall()
-        result: dict[str, str] = {}
-        for item in items:
-            if isinstance(item, Mapping):
-                key, value, secret = item["key"], item["value"], item["secret"]
-            else:
-                key, value, secret = item[0], item[1], item[2]
-            result[key] = unseal(value) if secret else value
-        return result
-    return {
-        item["key"]: unseal(item["value"]) if item["secret"] else item["value"]
-        for item in rows("SELECT key,value,secret FROM settings")
-    }
+    decoded, _ = load_private_settings(connection)
+    return decoded
 
 
 def _upsert_settings_on_connection(
@@ -4929,7 +4938,7 @@ def erase_profile_database(
             _RESTORE_JOURNAL_ERRORS.pop(str(journal), None)
             with profile_scope(profile_id):
                 key_path = installation_key_path()
-            if key_path != Path(settings.db).with_name("secret.key"):
+            if key_path not in {root_profile_key_path(), auth_registry_key_path()}:
                 key_path.unlink(missing_ok=True)
             record_restore_epoch(0, db_path)
             _fsync_directory_if_present(db_path.parent)

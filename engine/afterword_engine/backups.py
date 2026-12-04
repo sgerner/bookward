@@ -56,7 +56,17 @@ from .maintenance import (
     MAINTENANCE_LAST_RUN_KEY,
     run_storage_maintenance,
 )
-from .secrets import clear_auth_registry_key_cache, installation_key, installation_key_path
+from .secret_migration import (
+    reseal_staged_database,
+    resolve_snapshot_key_sidecar,
+    validate_snapshot_secrets,
+)
+from .secrets import (
+    clear_auth_registry_key_cache,
+    configured_secret_key,
+    installation_key,
+    installation_key_path,
+)
 from .security import safe_error_message
 from .snapshot_manifests import (
     BACKUP_TRIGGERS,
@@ -632,7 +642,7 @@ def _key_sidecar(backup_path: Path) -> Path:
 
 
 def _has_configured_key() -> bool:
-    return bool(os.getenv("AFTERWORD_SECRET_KEY", "").strip())
+    return configured_secret_key() is not None
 
 
 def _write_generated_key_sidecar(backup_path: Path) -> None:
@@ -2815,19 +2825,27 @@ def _restore_journal_key_path(journal: Path | None = None) -> Path:
 
 
 def _write_restore_journal(
-    safety_backup: Path, selected_backup: Path, preserve_live_key: bool = True
+    safety_backup: Path,
+    selected_backup: Path,
+    preserve_live_key: bool = True,
+    preserved_key_bytes: bytes | None = None,
 ) -> None:
     journal = _restore_journal_path()
     journal.parent.mkdir(parents=True, exist_ok=True)
     journal_key = _restore_journal_key_path(journal)
     live_key = installation_key_path()
     live_key_bytes: bytes | None = None
-    with _key_file_lock(live_key):
-        had_key_file = bool(
-            preserve_live_key and live_key.is_file() and not live_key.is_symlink()
-        )
+    if preserved_key_bytes is not None:
+        had_key_file = bool(preserve_live_key)
         if had_key_file:
-            live_key_bytes = live_key.read_bytes()
+            live_key_bytes = preserved_key_bytes
+    else:
+        with _key_file_lock(live_key):
+            had_key_file = bool(
+                preserve_live_key and live_key.is_file() and not live_key.is_symlink()
+            )
+            if had_key_file:
+                live_key_bytes = live_key.read_bytes()
     if had_key_file and live_key_bytes is not None:
         key_fd, key_tmp_name = tempfile.mkstemp(
             prefix=".bookward-restore-key-", suffix=".tmp", dir=journal.parent
@@ -2902,16 +2920,27 @@ def clear_interrupted_restore_journal() -> bool:
                 lock.exclusive(deadline),
             ):
                 existed = _has_restore_journal()
-                if existed and has_profile_backups() and _file_size(live_path) > 0:
+                has_backups = has_profile_backups() if existed else False
+                if (
+                    existed
+                    and _file_size(live_path) > 0
+                    and (has_backups or _has_configured_key())
+                ):
+                    journal_key = _restore_journal_key_path()
+                    valid_journal_key = (
+                        journal_key
+                        if _read_valid_key_bytes_if_present(journal_key) is not None
+                        else None
+                    )
                     try:
                         with allow_restore_database_access(), transaction() as con:
                             tables = {
                                 row[0]
                                 for row in con.execute(
-                                    "SELECT name FROM sqlite_master WHERE type='table' AND name='settings'"
+                                    "SELECT name FROM sqlite_master WHERE type='table'"
                                 )
                             }
-                            if "settings" in tables:
+                            if has_backups and "settings" in tables:
                                 con.execute(
                                     "INSERT OR IGNORE INTO settings(key,value,secret) VALUES(?,?,0)",
                                     (
@@ -2919,9 +2948,16 @@ def clear_interrupted_restore_journal() -> bool:
                                         _utc_now().isoformat(timespec="seconds"),
                                     ),
                                 )
+                            if _has_configured_key():
+                                reseal_staged_database(
+                                    con,
+                                    tables,
+                                    valid_journal_key,
+                                    allow_unreadable=True,
+                                )
                     except (sqlite3.Error, OSError) as exc:
                         raise BackupError(
-                            "Could not persist the recovery hold. The restore journal was retained."
+                            "Could not safely update profile recovery state. The restore journal was retained."
                         ) from exc
                 _clear_restore_journal()
                 return existed
@@ -2963,20 +2999,26 @@ def _rollback_key_for_snapshot(
     sidecar = _key_sidecar(safety_path)
     if not sidecar.is_symlink() and sidecar.is_file():
         _validate_key_file(sidecar)
-        _validate_snapshot_key(
-            safety_path, None if _has_configured_key() else sidecar
-        )
-        return sidecar, False
+        _validate_snapshot_key(safety_path, sidecar)
+        return sidecar, _has_configured_key() and not had_key_file
     journal_key = _restore_journal_key_path(journal)
     if not journal_key.is_symlink() and journal_key.is_file():
         _validate_key_file(journal_key)
-        _validate_snapshot_key(
-            safety_path, None if _has_configured_key() else journal_key
-        )
+        if _has_configured_key():
+            try:
+                _validate_snapshot_key(safety_path, journal_key)
+            except BackupError:
+                _validate_snapshot_key(safety_path, None, allow_unreadable=True)
+            return journal_key, not had_key_file
+        _validate_snapshot_key(safety_path, journal_key)
         return journal_key, False
     key_source = _restore_key_sidecar(safety_path)
-    _validate_snapshot_key(safety_path, key_source)
-    return key_source, key_source is None and not had_key_file
+    _validate_snapshot_key(
+        safety_path,
+        key_source,
+        allow_unreadable=_has_configured_key() and key_source is None,
+    )
+    return key_source, (key_source is None or _has_configured_key()) and not had_key_file
 
 
 def recover_interrupted_restore() -> bool:
@@ -3027,15 +3069,26 @@ def recover_interrupted_restore() -> bool:
                     live_parent,
                     minimum_epoch=_read_file_restore_epoch(live_path),
                     migrate=True,
+                    source_key_sidecar=safety_key,
+                    allow_unreadable_secrets=_has_configured_key()
+                    and not _key_sidecar(safety_path).is_file(),
                     recovery_hold_at=rollback_hold_at,
+                )
+                live_safety_key = (
+                    None
+                    if (clear_key or (_has_configured_key() and not had_key_file))
+                    else safety_key
                 )
                 try:
                     if clear_key:
                         _replace_live_database(
-                            staged, safety_key, rollback=True, clear_generated_key=True
+                            staged,
+                            live_safety_key,
+                            rollback=True,
+                            clear_generated_key=True,
                         )
                     else:
-                        _replace_live_database(staged, safety_key, rollback=True)
+                        _replace_live_database(staged, live_safety_key, rollback=True)
                     staged = None
                 finally:
                     if staged is not None:
@@ -3064,60 +3117,23 @@ def recover_interrupted_restore() -> bool:
 
 
 def _restore_key_sidecar(backup_path: Path) -> Path | None:
-    if _has_configured_key():
-        return None
-    sidecar = _key_sidecar(backup_path)
-    if sidecar.is_symlink() or not sidecar.is_file():
-        raise BackupError(
-            "This backup has no generated encryption key. Restore it with the original data volume or configured key."
-        )
-    try:
-        key = sidecar.read_bytes().strip()
-        Fernet(key)
-        sidecar.chmod(0o600)
-    except (OSError, ValueError) as exc:
-        raise BackupError("This backup's generated encryption key is invalid.") from exc
-    return sidecar
+    return resolve_snapshot_key_sidecar(backup_path, error_cls=BackupError)
 
 
-def _validate_snapshot_key(backup_path: Path, key_sidecar: Path | None) -> None:
+def _validate_snapshot_key(
+    backup_path: Path,
+    key_sidecar: Path | None,
+    *,
+    allow_unreadable: bool = False,
+) -> None:
     """Catch mismatched recovery keys before touching the live installation."""
 
-    con = None
-    try:
-        raw_key = (
-            key_sidecar.read_bytes().strip()
-            if key_sidecar is not None
-            else os.getenv("AFTERWORD_SECRET_KEY", "").strip().encode()
-        )
-        cipher = Fernet(raw_key)
-        uri = backup_path.resolve().as_uri() + "?mode=ro"
-        con = sqlite3.connect(uri, uri=True, timeout=30)
-        tables = {
-            item[0]
-            for item in con.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'"
-            )
-        }
-        queries = []
-        if "settings" in tables:
-            queries.append(
-                "SELECT value FROM settings WHERE secret=1 AND value LIKE 'fernet:%'"
-            )
-        if "llm_connections" in tables:
-            queries.append(
-                "SELECT secret FROM llm_connections WHERE secret LIKE 'fernet:%'"
-            )
-        for query in queries:
-            for (value,) in con.execute(query):
-                cipher.decrypt(value.removeprefix("fernet:").encode())
-    except (InvalidToken, ValueError, OSError, sqlite3.Error) as exc:
-        raise BackupError(
-            "The encryption key for this backup is missing or does not match its stored secrets."
-        ) from exc
-    finally:
-        if con is not None:
-            con.close()
+    validate_snapshot_secrets(
+        backup_path,
+        key_sidecar,
+        error_cls=BackupError,
+        allow_unreadable=allow_unreadable,
+    )
 
 
 def _is_sqlite_lock_error(exc: sqlite3.Error) -> bool:
@@ -3289,6 +3305,8 @@ def _stage_restored_database(
     *,
     minimum_epoch: int,
     migrate: bool = True,
+    source_key_sidecar: Path | None = None,
+    allow_unreadable_secrets: bool = False,
     recovery_hold_at: str | None = None,
     preserve_recovery_hold: bool = True,
 ) -> tuple[Path, int]:
@@ -3334,6 +3352,13 @@ def _stage_restored_database(
                 "secret INTEGER NOT NULL DEFAULT 0, "
                 "updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
             )
+            tables.add("settings")
+            reseal_staged_database(
+                con,
+                tables,
+                source_key_sidecar,
+                allow_unreadable=allow_unreadable_secrets,
+            )
             staged_epoch = read_restore_epoch(con)
             next_epoch = max(minimum_epoch, staged_epoch) + 1
             setting_columns = {
@@ -3377,6 +3402,17 @@ def _stage_restored_database(
         raise
 
 
+def _read_valid_key_bytes_if_present(path: Path) -> bytes | None:
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        raw = path.read_bytes()
+        Fernet(raw.strip())
+        return raw
+    except (OSError, ValueError):
+        return None
+
+
 def restore_backup(backup_id: str) -> dict:
     selected_key = None
     safety_backup = None
@@ -3401,6 +3437,8 @@ def restore_backup(backup_id: str) -> dict:
             ):
                 hold_timestamp: str | None = None
                 try:
+                    prior_had_key_file = False
+                    prior_fallback_key_bytes: bytes | None = None
                     had_journal_before = _has_restore_journal()
                     pre_hold = _read_profile_restore_hold(
                         live_path,
@@ -3409,6 +3447,49 @@ def restore_backup(backup_id: str) -> dict:
                     if had_journal_before and pre_hold is True:
                         pre_hold = None
                     if had_journal_before:
+                        journal_path = _restore_journal_path()
+                        journal_key = _restore_journal_key_path(journal_path)
+                        prior_safety_id: str | None = None
+                        try:
+                            prior_safety_id, _, prior_had_key_file = (
+                                _read_restore_journal_meta(journal_path)
+                            )
+                        except BackupError:
+                            with _key_file_lock(installation_key_path()):
+                                live_key = installation_key_path()
+                                prior_had_key_file = (
+                                    live_key.is_file() and not live_key.is_symlink()
+                                ) or (
+                                    journal_key.is_file()
+                                    and not journal_key.is_symlink()
+                                )
+                        if _has_configured_key() and prior_had_key_file:
+                            prior_fallback_key_bytes = _read_valid_key_bytes_if_present(
+                                journal_key
+                            )
+                            if (
+                                prior_fallback_key_bytes is None
+                                and prior_safety_id is not None
+                            ):
+                                try:
+                                    prior_safety_sidecar = _key_sidecar(
+                                        _backup_path(prior_safety_id)
+                                    )
+                                except BackupError:
+                                    prior_safety_sidecar = None
+                                if prior_safety_sidecar is not None:
+                                    prior_fallback_key_bytes = (
+                                        _read_valid_key_bytes_if_present(
+                                            prior_safety_sidecar
+                                        )
+                                    )
+                            if prior_fallback_key_bytes is None:
+                                with _key_file_lock(installation_key_path()):
+                                    prior_fallback_key_bytes = (
+                                        _read_valid_key_bytes_if_present(
+                                            installation_key_path()
+                                        )
+                                    )
                         try:
                             recover_interrupted_restore()
                         except BackupError as exc:
@@ -3453,31 +3534,49 @@ def restore_backup(backup_id: str) -> dict:
                         live_path.parent,
                         minimum_epoch=_read_file_restore_epoch(live_path),
                         migrate=True,
+                        source_key_sidecar=selected_key,
                         recovery_hold_at=hold_timestamp,
                         preserve_recovery_hold=False,
                     )
+                    live_selected_key = None if _has_configured_key() else selected_key
 
                     if had_unrecoverable_journal:
                         safety_backup = source
-                        _write_restore_journal(safety_backup, source, False)
+                        _write_restore_journal(
+                            safety_backup,
+                            source,
+                            prior_had_key_file,
+                            preserved_key_bytes=prior_fallback_key_bytes,
+                        )
+                        unfence_journal_key = _restore_journal_key_path()
+                        unfence_live_key = (
+                            unfence_journal_key
+                            if (
+                                _has_configured_key()
+                                and prior_had_key_file
+                                and unfence_journal_key.is_file()
+                                and not unfence_journal_key.is_symlink()
+                            )
+                            else live_selected_key
+                        )
                         replaced = True
-                        if selected_key is None:
+                        if unfence_live_key is None and not prior_had_key_file:
                             _replace_live_database(
                                 staged,
-                                selected_key,
+                                unfence_live_key,
                                 rollback=True,
                                 clear_generated_key=True,
                             )
                         else:
                             _replace_live_database(
-                                staged, selected_key, rollback=True
+                                staged, unfence_live_key, rollback=True
                             )
                     else:
                         with _snapshot_trigger_scope("safety"):
                             safety_backup = _create_snapshot_unlocked()
                         _write_restore_journal(safety_backup, source)
                         replaced = True
-                        _replace_live_database(staged, selected_key)
+                        _replace_live_database(staged, live_selected_key)
                     staged = None
                     record_restore_epoch(next_epoch, live_path)
                     with allow_restore_database_access():
@@ -3510,19 +3609,30 @@ def restore_backup(backup_id: str) -> dict:
                                     live_path.parent,
                                     minimum_epoch=_read_file_restore_epoch(live_path),
                                     migrate=True,
+                                    source_key_sidecar=safety_key,
+                                    allow_unreadable_secrets=_has_configured_key()
+                                    and not _key_sidecar(safety_backup).is_file(),
                                     recovery_hold_at=hold_timestamp,
+                                )
+                                live_safety_key = (
+                                    None
+                                    if (
+                                        clear_key
+                                        or (_has_configured_key() and not had_key_file)
+                                    )
+                                    else safety_key
                                 )
                                 if clear_key:
                                     _replace_live_database(
                                         rollback,
-                                        safety_key,
+                                        live_safety_key,
                                         rollback=True,
                                         clear_generated_key=True,
                                     )
                                 else:
                                     _replace_live_database(
                                         rollback,
-                                        safety_key,
+                                        live_safety_key,
                                         rollback=True,
                                     )
                                 rollback = None

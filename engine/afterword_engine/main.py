@@ -29,8 +29,9 @@ from fastapi import APIRouter, Body, Depends, FastAPI, File, Header, HTTPExcepti
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from cryptography.fernet import InvalidToken
 from pydantic import BaseModel, Field, HttpUrl, TypeAdapter, ValidationError, field_validator, model_validator
-from .config import settings
+from .config import FERNET_KEY_VALIDATION_MESSAGE, settings
 from .database import (
     DEFAULT_DIGEST_APP_URLS,
     DEFAULT_SOURCE_URLS,
@@ -43,6 +44,7 @@ from .database import (
     fenced_async,
     initialize,
     is_profile_tombstoned,
+    load_private_settings as _load_private_settings,
     normalize_key,
     private_setting,
     private_settings,
@@ -155,9 +157,20 @@ from .ranking import (
     rank_candidates,
     rank_candidates_with_profile,
 )
-
 _SCORING_CACHED_VECTORS = cached_vectors
-from .secrets import auth_registry_key, installation_key_path, migrate_auth_registry_key
+from .secret_diagnostics import (
+    decode_setting_value,
+    filter_untouched_unreadable_writes,
+)
+from .secret_migration import migrate_profile_secrets
+from .secrets import (
+    auth_registry_key,
+    installation_key_path,
+    migrate_auth_registry_key,
+    seal,
+    unseal,
+    validate_startup_secret_key,
+)
 from .librarr import (
     StreamingUnsupportedError,
     download as librarr_download,
@@ -415,6 +428,13 @@ def _ensure_profile_database(profile_id: str, *, queue_initial_sync: bool = True
     with profile_scope(profile_id):
         recover_interrupted_restore()
         initialize(seed_demo=profile_id == "legacy")
+        try:
+            migrate_profile_secrets()
+        except Exception:
+            LOGGER.warning(
+                "Could not complete profile secret migration for %s; compatibility fallback keys remain active",
+                profile_id,
+            )
         if (
             queue_initial_sync
             and profile_id != "legacy"
@@ -1812,6 +1832,7 @@ async def lifespan(app):
 @asynccontextmanager
 async def _engine_lifespan(app):
     _reset_service_auth_warning_state()
+    validate_startup_secret_key()
     _warn_if_shared_rate_limit_bucket()
     identity_store.initialize_auth()
     try:
@@ -1830,6 +1851,12 @@ async def _engine_lifespan(app):
             with profile_scope("legacy"):
                 recover_interrupted_restore()
                 initialize(seed_demo=True)
+                try:
+                    migrate_profile_secrets()
+                except Exception:
+                    LOGGER.warning(
+                        "Could not complete profile secret migration for legacy; compatibility fallback keys remain active"
+                    )
                 legacy_tokens = rows("SELECT id,name,token_prefix,token_hash,created_at,last_used_at,revoked_at FROM api_tokens")
             migrate_auth_registry_key()
             identity_store.migrate_legacy_api_tokens(legacy_tokens)
@@ -5114,7 +5141,7 @@ def overview_payload(
             """
         ).fetchone()["count"]
         preparation, jobs_payload = _overview_job_state(connection)
-        private = private_settings(connection)
+        private, unreadable_secrets = _load_private_settings(connection)
         if view is None:
             read_index, projected_reads = _load_recommendation_read_context(connection)
             identity_context = _recommendation_identity_context(
@@ -5254,6 +5281,7 @@ def overview_payload(
             include_api_tokens=include_api_tokens,
             connection=connection,
             private=private,
+            unreadable_secrets=unreadable_secrets,
         )
 
     if deferred_prepared is not None:
@@ -5311,6 +5339,10 @@ def overview_payload(
 
 @app.get("/api/health")
 async def health():
+    try:
+        validate_startup_secret_key()
+    except ValueError as exc:
+        raise HTTPException(503, str(exc)) from exc
     return {"ok": True}
 
 
@@ -9561,14 +9593,21 @@ def update_goodreads_rss_settings(payload: GoodreadsRSSSettingsIn):
         except ValueError as exc:
             raise HTTPException(400, safe_error_message(exc)) from exc
     with transaction() as con:
-        try:
-            previous_url = str(
-                private_setting("goodreads_rss_url", "", connection=con) or ""
-            ).strip()
-        except Exception:
-            previous_url = ""
+        existing_row = con.execute(
+            "SELECT value,secret FROM settings WHERE key='goodreads_rss_url'"
+        ).fetchone()
+        previous_url = ""
+        had_unreadable_previous = False
+        if existing_row and existing_row["value"]:
+            decoded_previous, had_unreadable_previous = decode_setting_value(
+                "goodreads_rss_url",
+                existing_row["value"],
+                existing_row["secret"],
+                default="",
+            )
+            previous_url = decoded_previous.strip()
         upsert_setting("goodreads_rss_url", url, connection=con)
-        if not url or (previous_url and previous_url != url):
+        if not url or had_unreadable_previous or (previous_url and previous_url != url):
             previous_rss_shelves = ingestion.clear_goodreads_shelf_items(
                 con,
                 sources=("goodreads_rss",),
@@ -9987,8 +10026,13 @@ def nyt_settings():
 
 @app.put("/api/settings/nyt")
 def update_nyt_settings(payload: NYTApiKeyIn):
-    current = private_settings().get("nyt_api_key", "")
-    api_key = current if payload.api_key is None else payload.api_key.strip()
+    current, unreadable = _load_private_settings()
+    if payload.api_key is None:
+        if "nyt_api_key" in unreadable:
+            return {"saved": True, "api_key_set": False}
+        api_key = current.get("nyt_api_key", "")
+    else:
+        api_key = payload.api_key.strip()
     upsert_setting("nyt_api_key", api_key)
     return {"saved": True, "api_key_set": bool(api_key)}
 
@@ -10088,13 +10132,16 @@ def _queue_google_books_metadata_recovery(*, requeued_quality: bool) -> dict[str
 
 @app.put("/api/settings/google-books")
 async def update_google_books_settings(payload: GoogleBooksKeyIn):
-    current = private_settings().get("association_google_books_api_key", "")
+    current, unreadable = _load_private_settings()
     submitted_new_key = False
+    should_write_key = True
     validation: dict[str, str] | None = None
     if payload.clear:
         api_key = ""
     elif payload.api_key is None or not payload.api_key.strip():
-        api_key = current
+        api_key = current.get("association_google_books_api_key", "")
+        if "association_google_books_api_key" in unreadable:
+            should_write_key = False
     else:
         api_key = payload.api_key.strip()
         submitted_new_key = True
@@ -10103,10 +10150,14 @@ async def update_google_books_settings(payload: GoogleBooksKeyIn):
         except ValueError as exc:
             raise HTTPException(400, safe_error_message(exc)) from exc
     requeued_quality = False
-    with transaction() as con:
-        upsert_setting("association_google_books_api_key", api_key, connection=con)
-        if submitted_new_key:
-            requeued_quality = _clear_google_books_metadata_lockouts(con)
+    if should_write_key or submitted_new_key:
+        with transaction() as con:
+            if should_write_key:
+                upsert_setting(
+                    "association_google_books_api_key", api_key, connection=con
+                )
+            if submitted_new_key:
+                requeued_quality = _clear_google_books_metadata_lockouts(con)
     job_ids = (
         _queue_google_books_metadata_recovery(requeued_quality=requeued_quality)
         if submitted_new_key
@@ -10259,7 +10310,7 @@ def get_llm_rerank_compatibility(
 
 @app.put("/api/settings/llm-rerank")
 def update_llm_rerank_settings(payload: LLMRerankSettingsIn):
-    current = private_settings()
+    current, unreadable = _load_private_settings()
     current_effective = effective_llm_rerank_settings(private=current)
     stored_mode_raw, stored_mode_valid = _resolve_profile_stored_mode(current)
     stored_key = current.get("llm_rerank_api_key", "").strip()
@@ -10338,7 +10389,10 @@ def update_llm_rerank_settings(payload: LLMRerankSettingsIn):
             effective_url,
             profile_api_key,
             mode=effective_mode,
-            has_profile_key_row=("llm_rerank_api_key" in current),
+            has_profile_key_row=(
+                "llm_rerank_api_key" in current
+                or "llm_rerank_api_key" in unreadable
+            ),
             mode_valid=stored_mode_valid,
         )
     else:
@@ -10461,7 +10515,15 @@ def update_llm_rerank_settings(payload: LLMRerankSettingsIn):
             "llm_rerank_last_error": "",
         }
 
-    upsert_settings({**values, **status_updates})
+    untouched_llm_secrets = (
+        []
+        if (payload.clear_api_key or bool(provided_key))
+        else ["llm_rerank_api_key"]
+    )
+    to_write = filter_untouched_unreadable_writes(
+        {**values, **status_updates}, unreadable, untouched_llm_secrets
+    )
+    upsert_settings(to_write)
     if llm_changed or not payload.enabled:
         llm_reranker.clear_llm_rerank_state()
     else:
@@ -10486,7 +10548,7 @@ def _run_test_llm_rerank_settings(
     default_use_saved_key: bool | None = None,
     default_missing_mode: str | None = None,
 ):
-    current = private_settings()
+    current, unreadable = _load_private_settings()
     current_effective = effective_llm_rerank_settings(private=current)
     _stored_mode_raw, stored_mode_valid = _resolve_profile_stored_mode(current)
     stored_key = current.get("llm_rerank_api_key", "").strip()
@@ -10553,6 +10615,9 @@ def _run_test_llm_rerank_settings(
         provider=payload.provider,
         mode=llm_mode if payload.mode is not None or default_missing_mode is not None else None,
     )
+    has_profile_key_row = (
+        "llm_rerank_api_key" in current or "llm_rerank_api_key" in unreadable
+    )
 
     if payload.clear_api_key:
         api_key = ""
@@ -10570,7 +10635,7 @@ def _run_test_llm_rerank_settings(
             api_url,
             stored_key,
             mode=llm_mode,
-            has_profile_key_row=("llm_rerank_api_key" in current),
+            has_profile_key_row=has_profile_key_row,
             mode_valid=stored_mode_valid,
         )
         if not api_key:
@@ -10582,7 +10647,7 @@ def _run_test_llm_rerank_settings(
             api_url,
             stored_key,
             mode=llm_mode,
-            has_profile_key_row=("llm_rerank_api_key" in current),
+            has_profile_key_row=has_profile_key_row,
             mode_valid=stored_mode_valid,
         )
     else:
@@ -11089,9 +11154,18 @@ def refresh_source(source_id: int):
 
 
 def _save_digest_settings(updates: dict):
-    current = private_settings()
+    current, unreadable = _load_private_settings()
     existing = digest_config(current)
     merged = {**existing, **updates}
+    if (
+        "channels" not in updates
+        and "discord_webhook_url" in updates
+        and not str(updates.get("discord_webhook_url") or "").strip()
+        and "discord" in merged["channels"]
+    ):
+        merged["channels"] = [ch for ch in merged["channels"] if ch != "discord"]
+        if not merged["channels"]:
+            merged["enabled"] = False
     try:
         validate_digest_config(merged, previous=existing)
     except ValueError as exc:
@@ -11127,7 +11201,19 @@ def _save_digest_settings(updates: dict):
         "digest_smtp_username": merged["smtp_username"],
         "digest_smtp_password": merged["smtp_password"],
     }
-    upsert_settings(storage)
+    untouched_digest_secrets = [
+        setting_key
+        for setting_key, update_key in {
+            "digest_discord_webhook_url": "discord_webhook_url",
+            "digest_smtp_username": "smtp_username",
+            "digest_smtp_password": "smtp_password",
+        }.items()
+        if update_key not in updates
+    ]
+    filtered_storage = filter_untouched_unreadable_writes(
+        storage, unreadable, untouched_digest_secrets
+    )
+    upsert_settings(filtered_storage)
     return safe_digest_settings(private_settings())
 
 
@@ -11404,7 +11490,7 @@ def association_settings():
 
 @app.put("/api/associations/settings")
 async def update_association_settings(payload: AssociationSettingsIn):
-    current = private_settings()
+    current, unreadable = _load_private_settings()
     submitted_new_google_key = bool(
         payload.google_books_api_key is not None
         and payload.google_books_api_key.strip()
@@ -11435,8 +11521,16 @@ async def update_association_settings(payload: AssociationSettingsIn):
         except ValueError as exc:
             raise HTTPException(400, safe_error_message(exc)) from exc
     requeued_quality = False
+    untouched_assoc_secrets: list[str] = []
+    if payload.librarything_api_key is None:
+        untouched_assoc_secrets.append("association_librarything_api_key")
+    if payload.google_books_api_key is None:
+        untouched_assoc_secrets.append("association_google_books_api_key")
+    filtered_values = filter_untouched_unreadable_writes(
+        values, unreadable, untouched_assoc_secrets
+    )
     with transaction() as con:
-        upsert_settings(values, connection=con)
+        upsert_settings(filtered_values, connection=con)
         if submitted_new_google_key:
             requeued_quality = _clear_google_books_metadata_lockouts(con)
     if submitted_new_google_key:
@@ -11602,9 +11696,17 @@ def safe_llm_rerank_settings(connection=None, private=None) -> dict:
     }
 
 
-def safe_settings(*, include_api_tokens: bool = True, connection=None, private=None):
+def safe_settings(
+    *,
+    include_api_tokens: bool = True,
+    connection=None,
+    private=None,
+    unreadable_secrets: list[str] | None = None,
+):
     if private is None:
-        private = private_settings(connection)
+        private, unreadable_secrets = _load_private_settings(connection)
+    elif unreadable_secrets is None:
+        unreadable_secrets = []
     try:
         media_type = normalize_media_type(private.get("librarr_media_type"))
     except ValueError:
@@ -11633,6 +11735,7 @@ def safe_settings(*, include_api_tokens: bool = True, connection=None, private=N
         "digest": digest,
         "associations": safe_association_settings(connection, private),
         "llm_rerank": safe_llm_rerank_settings(connection, private),
+        "unreadable_secrets": list(unreadable_secrets),
     }
     if include_api_tokens:
         result["api_tokens"] = api_token_list()
@@ -11726,7 +11829,7 @@ async def update_settings(payload: EngineSettings, request: Request):
                 merged[key] = stored.get(key, "")
         return base, merged
 
-    current = await asyncio.to_thread(private_settings)
+    current, _ = await asyncio.to_thread(_load_private_settings)
     current_values, values = _merge_settings(current)
     effective_fields_set = set(payload.model_fields_set)
     if payload.clear_embedding_api_key:
@@ -11820,7 +11923,8 @@ async def update_settings(payload: EngineSettings, request: Request):
 
     def _persist_settings_and_enqueue() -> tuple[str | None, dict[str, object]]:
         with transaction() as con:
-            stored_before = private_settings(con)
+            stored_tx, unreadable_tx = _load_private_settings(con)
+            stored_before = stored_tx
             before_values, final_values = _merge_settings(stored_before)
             if (
                 not payload.clear_librarr_api_key
@@ -11839,7 +11943,15 @@ async def update_settings(payload: EngineSettings, request: Request):
                 resolved_model = "hashing-768"
             final_values["embedding_backend"] = resolved_backend
             final_values["embedding_model"] = resolved_model
-            upsert_settings(final_values, connection=con)
+            untouched_engine_secrets = [
+                key
+                for key in ("embedding_api_key", "librarr_api_key")
+                if not clear_flags[key] and not updates.get(key)
+            ]
+            to_write = filter_untouched_unreadable_writes(
+                final_values, unreadable_tx, untouched_engine_secrets
+            )
+            upsert_settings(to_write, connection=con)
             safe_final_settings: dict[str, object] = {
                 "embedding_backend": final_values["embedding_backend"],
                 "embedding_model": final_values["embedding_model"],

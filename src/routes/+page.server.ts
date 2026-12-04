@@ -170,6 +170,7 @@ type Overview = {
       last_used_at: string | null;
       revoked_at: string | null;
     }>;
+    unreadable_secrets?: string[];
   };
 };
 
@@ -459,6 +460,7 @@ export const load: PageServerLoad = async ({ url, request, locals, cookies }) =>
           digest: defaultDigest,
           llm_rerank: toProfileLlmRerank(undefined),
           api_tokens: [],
+          unreadable_secrets: [] as string[],
         },
       };
     }
@@ -578,6 +580,9 @@ export const load: PageServerLoad = async ({ url, request, locals, cookies }) =>
       // restarted onto the API-token migration.
       api_tokens: Array.isArray(overview.settings.api_tokens)
         ? overview.settings.api_tokens
+        : [],
+      unreadable_secrets: Array.isArray(overview.settings.unreadable_secrets)
+        ? overview.settings.unreadable_secrets
         : [],
     },
   };

@@ -3013,7 +3013,6 @@ def test_upsert_settings_seals_all_registered_keys_and_clears_empty_values(
             "digest_smtp_password",
             "digest_smtp_username",
             "embedding_api_key",
-            "goodreads_rss_url",
             "librarr_api_key",
             "llm_rerank_api_key",
             "nyt_api_key",
