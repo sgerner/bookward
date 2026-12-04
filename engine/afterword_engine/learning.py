@@ -1462,15 +1462,18 @@ def sync_read_rating_in_connection(
             ev_meta: dict[str, Any] = (
                 dict(parsed_ev_meta) if isinstance(parsed_ev_meta, dict) else {}
             )
+            current_read_source = str(read.get("source") or "").strip()[:32]
             if not ev_meta:
                 ev_meta = {
-                    "read_source": str(read.get("source") or "unknown")[:32],
+                    "read_source": current_read_source or "unknown",
                     "time_precision": (
                         "unknown"
                         if read_time is None
                         else ("day" if day_precision else "timestamp")
                     ),
                 }
+            elif current_read_source:
+                ev_meta["read_source"] = current_read_source
             if rating_value is None:
                 ev_meta.pop("rated_at", None)
             elif effective_rated_at is not None:

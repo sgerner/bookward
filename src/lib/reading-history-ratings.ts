@@ -220,7 +220,31 @@ export function preserveRatingFocusAfterUpdate(params: {
   fallback?.focus();
 }
 
-export type RatingSaveFn = (id: number, rating: number | null) => Promise<number | null>;
+export type RatingSaveOutput =
+  | number
+  | null
+  | {
+      rating: number | null;
+      source?: string;
+      job_id?: string | null;
+    };
+
+export type RatingSaveFn = (id: number, rating: number | null) => Promise<RatingSaveOutput>;
+
+function normalizeSaveOutput(output: RatingSaveOutput): {
+  rating: number | null;
+  source?: string;
+  jobId: string | null;
+} {
+  if (output === null || typeof output === "number") {
+    return { rating: output, jobId: null };
+  }
+  return {
+    rating: output.rating ?? null,
+    ...(output.source ? { source: output.source } : {}),
+    jobId: output.job_id ?? null,
+  };
+}
 
 export type RatingControllerState = {
   overrides: Record<number, number | null>;
@@ -236,12 +260,16 @@ export type ReadingHistoryRatingControllerOptions = {
     id: number;
     title: string;
     rating: number | null;
+    source?: string;
+    jobId?: string | null;
   }) => void;
   onRollbackError?: (result: {
     id: number;
     title: string;
     revertedRating: number | null;
     serverMutatedBeforeFailure: boolean;
+    committedSource?: string;
+    jobId?: string | null;
     error: unknown;
   }) => void;
   afterDomUpdate?: () => Promise<void>;
@@ -365,11 +393,21 @@ export function createReadingHistoryRatingController(
       let targetTitle = item.title;
       let targetRating: number | null = nextRating;
       let mutatedOnServerInRun = false;
+      let lastCommittedSource: string | undefined = undefined;
+      let lastCommittedJobId: string | null = null;
 
       try {
         while (true) {
           try {
-            const savedRating = await options.saveRating(item.id, targetRating);
+            const rawSaved = await options.saveRating(item.id, targetRating);
+            const saved = normalizeSaveOutput(rawSaved);
+            const savedRating = saved.rating;
+            if (saved.source !== undefined) {
+              lastCommittedSource = saved.source;
+            }
+            if (saved.jobId !== null) {
+              lastCommittedJobId = saved.jobId;
+            }
             committed = { ...committed, [item.id]: savedRating };
             mutatedOnServerInRun = true;
 
@@ -384,6 +422,8 @@ export function createReadingHistoryRatingController(
                   id: item.id,
                   title: queued.title,
                   rating: savedRating,
+                  ...(lastCommittedSource !== undefined ? { source: lastCommittedSource } : {}),
+                  ...(lastCommittedJobId !== null ? { jobId: lastCommittedJobId } : {}),
                 });
                 break;
               }
@@ -399,6 +439,8 @@ export function createReadingHistoryRatingController(
               id: item.id,
               title: targetTitle,
               rating: savedRating,
+              ...(lastCommittedSource !== undefined ? { source: lastCommittedSource } : {}),
+              ...(lastCommittedJobId !== null ? { jobId: lastCommittedJobId } : {}),
             });
             break;
           } catch (error) {
@@ -419,6 +461,8 @@ export function createReadingHistoryRatingController(
               title: targetTitle,
               revertedRating,
               serverMutatedBeforeFailure: mutatedOnServerInRun,
+              ...(lastCommittedSource !== undefined ? { committedSource: lastCommittedSource } : {}),
+              ...(lastCommittedJobId !== null ? { jobId: lastCommittedJobId } : {}),
               error,
             });
             break;
