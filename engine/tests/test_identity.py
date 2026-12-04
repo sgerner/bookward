@@ -640,8 +640,12 @@ def test_read_identity_matches_canonical_number_title_aliases(database):
     with transaction() as con:
         deduped = _dedupe_and_hide(con)
         status = con.execute("SELECT status FROM candidates WHERE id=?", (alias_cid,)).fetchone()["status"]
+        q_status = con.execute(
+            "SELECT quality_status FROM candidate_quality WHERE candidate_id=?", (alias_cid,)
+        ).fetchone()["quality_status"]
     assert deduped >= 1
-    assert status == "rejected"
+    assert status == "hidden"
+    assert q_status == "accepted"
 
 
 def test_work_match_keys_collect_across_fields_and_reject_openlibrary_editions():
@@ -826,15 +830,15 @@ def test_serving_and_dedupe_match_apple_books_provider_id_when_work_id_empty(dat
         }
     assert deduped == 2
     assert statuses[saved_id] == "saved"
-    assert statuses[shortlisted_dup_id] == "rejected"
+    assert statuses[shortlisted_dup_id] == "hidden"
     assert statuses[high_id] == "recommended"
-    assert statuses[low_id] == "rejected"
-    assert quality_rows[shortlisted_dup_id]["quality_status"] == "rejected"
+    assert statuses[low_id] == "hidden"
+    assert quality_rows[shortlisted_dup_id]["quality_status"] == "accepted"
     assert json.loads(quality_rows[shortlisted_dup_id]["flags_json"]) == ["shortlisted_overlap"]
-    assert quality_rows[low_id]["quality_status"] == "rejected"
+    assert quality_rows[low_id]["quality_status"] == "accepted"
     assert json.loads(quality_rows[low_id]["flags_json"]) == ["duplicate_identity"]
     assert quality_rows[high_id]["quality_status"] == "accepted"
-    # Soft-rejected catalog duplicates must not appear in user Decision Archive.
+    # Hidden catalog duplicates must not appear in user Decision Archive.
     assert recommendation_list(status="decisions", limit=None) == []
 
 
@@ -1113,10 +1117,10 @@ def test_serving_scoring_quality_and_digest_exclude_coauthor_subtitle_and_series
             ).fetchall()
         )
     assert statuses == {
-        coauthor_cid: "rejected",
-        subtitle_cid: "rejected",
-        repeated_series_cid: "rejected",
-        word_series_cid: "rejected",
+        coauthor_cid: "hidden",
+        subtitle_cid: "hidden",
+        repeated_series_cid: "hidden",
+        word_series_cid: "hidden",
         sequel_cid: "recommended",
     }
 
@@ -1300,7 +1304,7 @@ def test_article_led_subtitle_sequels_do_not_match_each_other(database):
             ).fetchall()
         )
     assert statuses == {
-        gunslinger_cid: "rejected",
+        gunslinger_cid: "hidden",
         drawing_cid: "recommended",
     }
 

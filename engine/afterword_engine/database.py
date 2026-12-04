@@ -23,6 +23,10 @@ from .covers import (
 )
 from .identity import ReadIdentityIndex, book_identity, book_identity_matches, normalize_key
 from .isbn import isbn_parts_from_amazon_url
+from .overlap_migration import (
+    REVERSIBLE_OVERLAP_MIGRATION_MARKER,
+    REVERSIBLE_OVERLAP_MIGRATION_VERSION,
+)
 from .secrets import installation_key_path, seal, unseal
 from .tenancy import (
     ProfileDeletedError,
@@ -79,8 +83,6 @@ CREATE INDEX IF NOT EXISTS idx_candidates_status_score ON candidates(status, sco
 CREATE INDEX IF NOT EXISTS idx_candidates_source ON candidates(source_id);
 CREATE INDEX IF NOT EXISTS idx_reads_rating ON reads(rating);
 """
-
-
 IMPRESSION_EFFECTIVE_TIME_INDEX_MIGRATION_VERSION = 38
 SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION = 39
 LLM_RERANK_SETTINGS_MIGRATION_VERSION = 40
@@ -2180,6 +2182,12 @@ MIGRATIONS = [
         SELECT 1;
         """,
     ),
+    (
+        REVERSIBLE_OVERLAP_MIGRATION_VERSION,
+        f"""
+        {REVERSIBLE_OVERLAP_MIGRATION_MARKER}
+        """,
+    ),
 ]
 
 # Digest settings are stored in the same encrypted key/value store as the
@@ -3579,10 +3587,79 @@ def _rebuild_goodreads_shelf_items_migration(con: sqlite3.Connection) -> None:
     )
     for index_sql in extra_index_sqls:
         con.execute(index_sql)
+    existing_tables = {
+        str(item[0])
+        for item in con.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ).fetchall()
+    }
+    if "candidates" in existing_tables and "candidate_quality" in existing_tables:
+        from .quality import DYNAMIC_OVERLAP_FLAGS, _parse_flags_list, intrinsic_local_rejection_flags
+
+        cand_cols = {
+            str(col[1])
+            for col in con.execute("PRAGMA table_info(candidates)").fetchall()
+        }
+        isbn13_col = "c.isbn13" if "isbn13" in cand_cols else "''"
+        isbn10_col = "c.isbn10" if "isbn10" in cand_cols else "''"
+        genres_col = "c.genres" if "genres" in cand_cols else "'[]'"
+        source_url_col = "c.source_url" if "source_url" in cand_cols else "''"
+        for hidden_item in con.execute(
+            f"""
+            SELECT c.id, c.title, c.author,
+                   {source_url_col} AS source_url,
+                   {isbn13_col} AS isbn13,
+                   {isbn10_col} AS isbn10,
+                   {genres_col} AS genres,
+                   q.quality_status, q.flags_json
+            FROM candidates c
+            LEFT JOIN candidate_quality q ON q.candidate_id = c.id
+            WHERE c.status = 'hidden'
+              AND COALESCE(q.quality_status, '') != 'rejected'
+            """
+        ).fetchall():
+            item_dict = {
+                "id": hidden_item[0],
+                "title": hidden_item[1],
+                "author": hidden_item[2],
+                "source_url": hidden_item[3],
+                "isbn13": hidden_item[4],
+                "isbn10": hidden_item[5],
+                "genres": hidden_item[6],
+                "quality_status": hidden_item[7],
+                "flags_json": hidden_item[8],
+            }
+            local_reject = intrinsic_local_rejection_flags(item_dict)
+            if local_reject:
+                merged = [
+                    flag
+                    for flag in _parse_flags_list(item_dict["flags_json"])
+                    if flag not in DYNAMIC_OVERLAP_FLAGS
+                ]
+                for flag in local_reject:
+                    if flag not in merged:
+                        merged.append(flag)
+                con.execute(
+                    "INSERT INTO candidate_quality("
+                    "candidate_id, quality_status, quality_score, flags_json, updated_at"
+                    ") VALUES(?, 'rejected', 0, ?, CURRENT_TIMESTAMP) "
+                    "ON CONFLICT(candidate_id) DO UPDATE SET "
+                    "quality_status='rejected', quality_score=0, "
+                    "flags_json=excluded.flags_json, updated_at=CURRENT_TIMESTAMP",
+                    (int(item_dict["id"]), json.dumps(merged, separators=(",", ":"))),
+                )
     con.execute(
         """
         UPDATE candidates
-        SET status='new', score=0, explanation='[]', score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP
+        SET status=CASE
+                WHEN EXISTS (
+                    SELECT 1 FROM candidate_quality q
+                    WHERE q.candidate_id = candidates.id
+                      AND q.quality_status = 'rejected'
+                ) THEN 'rejected'
+                ELSE 'new'
+            END,
+            score=0, explanation='[]', score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP
         WHERE status='hidden'
           AND NOT EXISTS (
               SELECT 1 FROM feedback f
@@ -3928,6 +4005,16 @@ def purge_demo_reads(con: sqlite3.Connection) -> int:
 
     from .decision_evidence import purge_recommendation_evidence
     from .ingestion import read_identity_rows_with_current_verified_work_ids
+    from .quality import (
+        DYNAMIC_OVERLAP_FLAGS,
+        _HIDDEN_USER_DISMISSAL_GUARD_SQL,
+        _parse_flags_list,
+        _projected_verified_identity_row,
+        _strip_dynamic_flags,
+        intrinsic_local_rejection_flags,
+        is_intrinsically_rejected_candidate,
+        reconcile_hidden_candidates,
+    )
 
     demo_ids = [int(item["id"]) for item in demo_rows]
     real_rows = [
@@ -4019,20 +4106,48 @@ def purge_demo_reads(con: sqlite3.Connection) -> int:
             "q.provider_id AS quality_provider_id, "
             "q.isbn13 quality_isbn13, q.isbn10 quality_isbn10, "
             f"{verified_expr} AS quality_isbn_verified, "
+            "q.flags_json AS quality_flags_json, "
             "COALESCE(q.quality_status, 'pending') AS quality_status, "
             f"{version_expr} AS quality_audit_version, "
             "COALESCE(s.enabled, 0) AS source_enabled "
             "FROM candidates c "
             "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
             "LEFT JOIN sources s ON s.id=c.source_id "
-            "WHERE c.status='read'"
+            f"WHERE c.status='read' OR (c.status='hidden' AND {_HIDDEN_USER_DISMISSAL_GUARD_SQL})"
         ).fetchall()
     ]
     for cand in read_candidates:
         cid = int(cand["id"])
-        matched_demo = cid in demo_linked_candidate_ids or demo_index.matches(cand)
-        matched_real = cid in real_linked_candidate_ids or real_index.matches(cand)
+        projected_cand = _projected_verified_identity_row(cand)
+        matched_demo = cid in demo_linked_candidate_ids or demo_index.matches(projected_cand)
+        matched_real = cid in real_linked_candidate_ids or real_index.matches(projected_cand)
         if matched_demo and not matched_real:
+            local_reject = intrinsic_local_rejection_flags(cand)
+            if is_intrinsically_rejected_candidate(cand, check_local_defects=True):
+                con.execute(
+                    "UPDATE candidates SET status='rejected', score=0, explanation='[]', "
+                    "score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    (cid,),
+                )
+                merged_reject = [
+                    flag
+                    for flag in _parse_flags_list(cand.get("quality_flags_json"))
+                    if flag not in DYNAMIC_OVERLAP_FLAGS
+                ]
+                for flag in local_reject:
+                    if flag not in merged_reject:
+                        merged_reject.append(flag)
+                encoded_reject = json.dumps(merged_reject, separators=(",", ":"))
+                con.execute(
+                    "INSERT INTO candidate_quality("
+                    "candidate_id, quality_status, quality_score, flags_json, updated_at"
+                    ") VALUES(?, 'rejected', 0, ?, CURRENT_TIMESTAMP) "
+                    "ON CONFLICT(candidate_id) DO UPDATE SET "
+                    "quality_status='rejected', quality_score=0, "
+                    "flags_json=excluded.flags_json, updated_at=CURRENT_TIMESTAMP",
+                    (cid, encoded_reject),
+                )
+                continue
             if int(cand["source_enabled"]) and str(cand["quality_status"]) == "accepted":
                 con.execute(
                     "UPDATE candidates SET status='recommended', score_batch_id=NULL, "
@@ -4044,6 +4159,13 @@ def purge_demo_reads(con: sqlite3.Connection) -> int:
                     "UPDATE candidates SET status='new', score=0, explanation='[]', "
                     "score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=?",
                     (cid,),
+                )
+            stripped_flags = _strip_dynamic_flags(cand.get("quality_flags_json"))
+            if stripped_flags != str(cand.get("quality_flags_json") or "[]"):
+                con.execute(
+                    "UPDATE candidate_quality SET flags_json=?, updated_at=CURRENT_TIMESTAMP "
+                    "WHERE candidate_id=?",
+                    (stripped_flags, cid),
                 )
 
     orphan_run_ids = sorted(
@@ -4103,6 +4225,7 @@ def purge_demo_reads(con: sqlite3.Connection) -> int:
             pass
 
     deleted = max(0, int(con.execute("DELETE FROM reads WHERE source='demo'").rowcount))
+    reconcile_hidden_candidates(con)
     return deleted or len(orphan_demo_events)
 
 
@@ -4153,6 +4276,11 @@ def _execute_migration_script(con: sqlite3.Connection, script: str) -> None:
         return
     if "-- DYNAMIC_MIGRATE_LLM_RERANK_SETTINGS" in script:
         _migrate_llm_rerank_settings_migration(con)
+        return
+    if REVERSIBLE_OVERLAP_MIGRATION_MARKER in script:
+        from .overlap_migration import migrate_reversible_overlap_rejections
+
+        migrate_reversible_overlap_rejections(con)
         return
     start = 0
     for index, character in enumerate(script):
@@ -4522,7 +4650,12 @@ def demote_orphaned_recommended_candidates(
     *,
     source_id: int | None = None,
 ) -> int:
-    """Reset recommended rows that lack any remaining enabled owner."""
+    """Reset recommended rows that lack any remaining enabled owner and reconcile hidden editions."""
+
+    if candidate_ids is None and source_id is None:
+        raise ValueError("Specify candidate_ids or source_id")
+
+    from .quality import reconcile_hidden_candidates
 
     no_enabled_owner = (
         "NOT EXISTS ("
@@ -4544,20 +4677,21 @@ def demote_orphaned_recommended_candidates(
                 f"WHERE id IN ({marks}) AND status='recommended' AND {no_enabled_owner}",
                 batch,
             ).rowcount
+        reconcile_hidden_candidates(con)
         return max(0, demoted)
-    if source_id is not None:
-        return max(
-            0,
-            con.execute(
-                "UPDATE candidates SET status='new', score=0, explanation='[]', "
-                "score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP "
-                "WHERE status='recommended' "
-                "AND (id IN (SELECT candidate_id FROM candidate_sources WHERE source_id=?) OR source_id=?) "
-                f"AND {no_enabled_owner}",
-                (int(source_id), int(source_id)),
-            ).rowcount,
-        )
-    raise ValueError("Specify candidate_ids or source_id")
+    demoted = max(
+        0,
+        con.execute(
+            "UPDATE candidates SET status='new', score=0, explanation='[]', "
+            "score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP "
+            "WHERE status='recommended' "
+            "AND (id IN (SELECT candidate_id FROM candidate_sources WHERE source_id=?) OR source_id=?) "
+            f"AND {no_enabled_owner}",
+            (int(source_id), int(source_id)),
+        ).rowcount,
+    )
+    reconcile_hidden_candidates(con)
+    return demoted
 
 
 def rows(query: str, params=()):
@@ -4824,6 +4958,13 @@ def reset_profile_history(
 
     from .decision_evidence import purge_recommendation_evidence
     from .llm_reranker import clear_llm_rerank_cache
+    from .quality import (
+        DYNAMIC_OVERLAP_FLAGS,
+        _parse_flags_list,
+        _strip_dynamic_flags,
+        intrinsic_local_rejection_flags,
+        reconcile_hidden_candidates,
+    )
 
     selected = profile_id if profile_id is not None else (current_profile_id() or "legacy")
     score_job_id: str | None = None
@@ -4870,6 +5011,46 @@ def reset_profile_history(
                     "attempts=CASE WHEN COALESCE(attempts, 0) > 0 THEN attempts - 1 ELSE 0 END "
                     "WHERE status='running'"
                 )
+                for q_row in con.execute(
+                    "SELECT candidate_id, flags_json FROM candidate_quality "
+                    "WHERE flags_json LIKE '%read_overlap%' "
+                    "OR flags_json LIKE '%shortlisted_overlap%' "
+                    "OR flags_json LIKE '%duplicate_identity%'"
+                ).fetchall():
+                    stripped_flags = _strip_dynamic_flags(q_row["flags_json"])
+                    if stripped_flags != str(q_row["flags_json"] or "[]"):
+                        con.execute(
+                            "UPDATE candidate_quality SET flags_json=?, updated_at=CURRENT_TIMESTAMP "
+                            "WHERE candidate_id=?",
+                            (stripped_flags, int(q_row["candidate_id"])),
+                        )
+                for cand_row in con.execute(
+                    "SELECT c.id, c.title, c.author, c.source_url, c.isbn13, c.isbn10, c.genres, "
+                    "q.quality_status, q.flags_json "
+                    "FROM candidates c "
+                    "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+                    "WHERE c.status NOT IN ('saved','imported') "
+                    "AND COALESCE(q.quality_status, '')!='rejected'"
+                ).fetchall():
+                    local_reject = intrinsic_local_rejection_flags(cand_row)
+                    if local_reject:
+                        merged = [
+                            flag
+                            for flag in _parse_flags_list(cand_row["flags_json"])
+                            if flag not in DYNAMIC_OVERLAP_FLAGS
+                        ]
+                        for flag in local_reject:
+                            if flag not in merged:
+                                merged.append(flag)
+                        con.execute(
+                            "INSERT INTO candidate_quality("
+                            "candidate_id, quality_status, quality_score, flags_json, updated_at"
+                            ") VALUES(?, 'rejected', 0, ?, CURRENT_TIMESTAMP) "
+                            "ON CONFLICT(candidate_id) DO UPDATE SET "
+                            "quality_status='rejected', quality_score=0, "
+                            "flags_json=excluded.flags_json, updated_at=CURRENT_TIMESTAMP",
+                            (int(cand_row["id"]), json.dumps(merged, separators=(",", ":"))),
+                        )
                 candidates_reset = con.execute(
                     """UPDATE candidates
                     SET score=0,
@@ -4886,6 +5067,7 @@ def reset_profile_history(
                         END,
                         updated_at=CURRENT_TIMESTAMP"""
                 ).rowcount
+                reconcile_hidden_candidates(con)
                 con.execute(
                     "UPDATE recommendation_evidence_budget SET used_bytes=0 WHERE id=1"
                 )
@@ -4895,10 +5077,17 @@ def reset_profile_history(
                         SELECT 1
                         FROM candidates c
                         JOIN candidate_quality q ON q.candidate_id=c.id
-                        JOIN sources s ON s.id=c.source_id
+                        LEFT JOIN sources s ON s.id=c.source_id
                         WHERE c.status='new'
                           AND q.quality_status='accepted'
-                          AND s.enabled=1
+                          AND (
+                              COALESCE(s.enabled, 0)=1
+                              OR EXISTS (
+                                  SELECT 1 FROM candidate_sources cs
+                                  JOIN sources s2 ON s2.id=cs.source_id
+                                  WHERE cs.candidate_id=c.id AND s2.enabled=1
+                              )
+                          )
                         LIMIT 1
                         """
                     ).fetchone()

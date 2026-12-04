@@ -4980,3 +4980,23 @@ def test_interrupted_restore_fresh_registry_and_confirmed_manual_backup_retain_s
         assert not (legacy_bdir / f"{legacy_aged}.secret.key").exists()
     kept_auth = backups.identity_backup_status()["backups"]
     assert {item["id"] for item in kept_auth} == expected_auth_ids
+
+def test_validate_snapshot_rejects_post_39_migration_versions(database, tmp_path):
+    import shutil
+    import sqlite3
+
+    from afterword_engine.overlap_migration import REVERSIBLE_OVERLAP_MIGRATION_VERSION
+
+    snap = backups.create_backup()
+    source_snap = backups.backup_directory() / f"{snap['id']}.sqlite3"
+    assert backups._validate_snapshot(source_snap) == REVERSIBLE_OVERLAP_MIGRATION_VERSION
+
+    for unmerged_version in (REVERSIBLE_OVERLAP_MIGRATION_VERSION + 1, 387):
+        unknown_branch_snap = tmp_path / f"future-migration-{unmerged_version}.sqlite3"
+        shutil.copy2(source_snap, unknown_branch_snap)
+        with sqlite3.connect(unknown_branch_snap) as con:
+            con.execute("INSERT INTO schema_migrations(version) VALUES(?)", (unmerged_version,))
+            con.commit()
+
+        with pytest.raises(backups.BackupError, match="newer Bookward version"):
+            backups._validate_snapshot(unknown_branch_snap)

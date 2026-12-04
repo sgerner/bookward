@@ -4840,6 +4840,9 @@ def _persist_imported_history(
             extra_read_rows=list(parsed_reads.values()) if parsed_reads else (),
         )
         attribute_read_outcomes(con)
+        from .quality import reconcile_hidden_candidates
+
+        reconcile_hidden_candidates(con)
         synced_shelves = {shelf: 0 for shelf in DEFAULT_GOODREADS_SHELVES}
         shelf_sources = tuple(
             dict.fromkeys(
@@ -5019,29 +5022,77 @@ def purge_deleted_shelf_evidence(
         row for row in previous_suppressed_candidates if not read_lookup.matches(row)
     ]
     if cleared_suppressed_rows:
+        from .quality import (
+            DYNAMIC_OVERLAP_FLAGS,
+            _parse_flags_list,
+            _projected_verified_identity_row,
+            active_decision_identity_lookup,
+            intrinsic_local_rejection_flags,
+            is_intrinsically_rejected_candidate,
+        )
+
         cleared_suppressed_lookup = AsymmetricIdentityLookup.from_rows(
             cleared_suppressed_rows
+        )
+        flags_expr = (
+            "q.flags_json" if "flags_json" in available_quality_cols else "'[]'"
         )
         hidden_candidates = [
             dict(crow)
             for crow in con.execute(
-                f"SELECT c.id, c.title, c.author, c.source_url, c.isbn13, c.isbn10, "
+                f"SELECT c.id, c.title, c.author, c.source_url, c.isbn13, c.isbn10, c.genres, "
                 f"{ol_expr} AS quality_openlibrary_work_id, "
                 "q.work_id AS quality_work_id, q.provider AS quality_provider, "
                 f"{provider_id_expr} AS quality_provider_id, "
                 "q.isbn13 AS quality_isbn13, q.isbn10 AS quality_isbn10, "
                 f"{verified_expr} AS quality_isbn_verified, "
                 "q.quality_status AS quality_status, "
+                f"{flags_expr} AS quality_flags_json, "
                 f"{version_expr} AS quality_audit_version "
                 "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
                 "WHERE c.status='hidden'"
             ).fetchall()
         ]
-        unhide_ids = [
-            int(cdict["id"])
-            for cdict in hidden_candidates
-            if cleared_suppressed_lookup.matches(cdict)
-        ]
+        dismissed_lookup = active_decision_identity_lookup(con)
+        unhide_ids: list[int] = []
+        rejected_updates: list[tuple[int, str]] = []
+        for cdict in hidden_candidates:
+            projected_cdict = _projected_verified_identity_row(cdict)
+            if not cleared_suppressed_lookup.matches(projected_cdict):
+                continue
+            cid = int(cdict["id"])
+            if is_intrinsically_rejected_candidate(cdict, check_local_defects=True):
+                local_reject = intrinsic_local_rejection_flags(cdict)
+                merged_reject = [
+                    flag
+                    for flag in _parse_flags_list(cdict.get("quality_flags_json"))
+                    if flag not in DYNAMIC_OVERLAP_FLAGS
+                ]
+                for flag in local_reject:
+                    if flag not in merged_reject:
+                        merged_reject.append(flag)
+                rejected_updates.append(
+                    (cid, json.dumps(merged_reject, separators=(",", ":")))
+                )
+                continue
+            if dismissed_lookup.matches(projected_cdict):
+                continue
+            unhide_ids.append(cid)
+        if rejected_updates:
+            con.executemany(
+                "UPDATE candidates SET status='rejected', score=0, explanation='[]', "
+                "score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                [(cid,) for cid, _ in rejected_updates],
+            )
+            con.executemany(
+                "INSERT INTO candidate_quality("
+                "candidate_id, quality_status, quality_score, flags_json, updated_at"
+                ") VALUES(?, 'rejected', 0, ?, CURRENT_TIMESTAMP) "
+                "ON CONFLICT(candidate_id) DO UPDATE SET "
+                "quality_status='rejected', quality_score=0, "
+                "flags_json=excluded.flags_json, updated_at=CURRENT_TIMESTAMP",
+                rejected_updates,
+            )
         if unhide_ids:
             marks = ",".join("?" for _ in unhide_ids)
             updated_hidden = con.execute(
@@ -5144,6 +5195,9 @@ def _apply_goodreads_shelves(
             imported[shelf] = len(shelf_rows)
 
         purge_deleted_shelf_evidence(con, previous_rows)
+        from .quality import reconcile_hidden_candidates
+
+        reconcile_hidden_candidates(con)
     return imported
 
 

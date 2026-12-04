@@ -798,13 +798,17 @@ def test_dedupe_and_hide_preserves_distinct_sequels_and_recovers_previously_reje
         )
 
         changed = _dedupe_and_hide(con)
-        # 1 newly rejected (book1_dup_id) + 2 recovered sequels = 3 changes
+        # 1 newly hidden (book1_dup_id) + 2 recovered sequels = 3 changes
         assert changed == 3
         # Second call is strictly idempotent.
         assert _dedupe_and_hide(con) == 0
 
     assert row("SELECT status FROM candidates WHERE id=?", (saved_book1_id,))["status"] == "saved"
-    assert row("SELECT status FROM candidates WHERE id=?", (book1_dup_id,))["status"] == "rejected"
+    assert row("SELECT status FROM candidates WHERE id=?", (book1_dup_id,))["status"] == "hidden"
+    assert row(
+        "SELECT quality_status,flags_json FROM candidate_quality WHERE candidate_id=?",
+        (book1_dup_id,),
+    ) == {"quality_status": "accepted", "flags_json": '["shortlisted_overlap"]'}
     assert (
         row("SELECT status FROM candidates WHERE id=?", (book2_prev_shortlisted_id,))["status"]
         == "recommended"
@@ -1189,3 +1193,407 @@ def test_passed_subtitled_series_installment_suppresses_editions_while_keeping_s
         for item in client.get("/api/recommendations?status=recommended").json()
     }
     assert visible_after_undo == {gunslinger_id, drawing_id, waste_lands_id}
+
+
+def test_upgrade_from_real_version_38_schema_preserves_375_edition_suppression_and_recovers_sequels(
+    tmp_path: Path, monkeypatch
+):
+    from afterword_engine import database as db_module
+    from afterword_engine.database import MIGRATIONS, rows
+    from afterword_engine.overlap_migration import REVERSIBLE_OVERLAP_MIGRATION_VERSION
+
+    assert REVERSIBLE_OVERLAP_MIGRATION_VERSION == MIGRATIONS[-1][0]
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "upgrade-from-v38.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+    full_migrations = list(MIGRATIONS)
+    monkeypatch.setattr(
+        db_module,
+        "MIGRATIONS",
+        [entry for entry in full_migrations if entry[0] <= 38],
+    )
+    initialize(seed_demo=False)
+    profiles.initialize_auth()
+    headers = authenticated_headers()
+    client = TestClient(app, headers=headers)
+
+    assert [
+        item["version"] for item in rows("SELECT version FROM schema_migrations ORDER BY version")
+    ] == list(range(1, 39))
+
+    box_set_isbn = "9780345538376"
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM reads")
+        con.execute(
+            "INSERT INTO reads(title,author,rating,source) VALUES(?,?,5,'manual')",
+            ("Anchor Foundation", "Isaac Asimov"),
+        )
+        rss_source_id = int(
+            con.execute(
+                "INSERT INTO sources(name,url,kind,enabled,weight) "
+                "VALUES('V38 Upgrade Feed','https://example.com/v38.xml','rss',1,1.0) RETURNING id"
+            ).fetchone()[0]
+        )
+
+        # 1. Passed work (#375) with v38 duplicate-rejected alternate edition, active 'new' edition, and series sequels.
+        gunslinger_primary = _insert_candidate(
+            con,
+            title="The Dark Tower: The Gunslinger",
+            author="Stephen King",
+            status="rejected",
+            score=96.0,
+            source_id=rss_source_id,
+            provider="openlibrary",
+            provider_id="/works/OL10001W",
+            work_id="/works/OL10001W",
+            openlibrary_work_id="/works/OL10001W",
+            audit_version=QUALITY_VERSION,
+        )
+        gunslinger_pass_fb_id = int(
+            con.execute(
+                "INSERT INTO feedback(candidate_id,action,previous_status) "
+                "VALUES(?,'reject','recommended') RETURNING id",
+                (gunslinger_primary,),
+            ).fetchone()[0]
+        )
+        gunslinger_audio_v38_dup = _insert_candidate(
+            con,
+            title="The Dark Tower: The Gunslinger (Unabridged)",
+            author="Stephen King",
+            status="rejected",
+            score=94.0,
+            source_id=rss_source_id,
+            quality_status="rejected",
+            provider="openlibrary",
+            provider_id="/works/OL10001W",
+            work_id="/works/OL10001W",
+            openlibrary_work_id="/works/OL10001W",
+            audit_version=QUALITY_VERSION,
+            flags=["duplicate_identity"],
+        )
+        gunslinger_deluxe_new = _insert_candidate(
+            con,
+            title="The Dark Tower: The Gunslinger (Deluxe Edition)",
+            author="Stephen King",
+            status="new",
+            score=0.0,
+            source_id=rss_source_id,
+            provider="openlibrary",
+            provider_id="/works/OL10001W",
+            work_id="/works/OL10001W",
+            openlibrary_work_id="/works/OL10001W",
+            audit_version=QUALITY_VERSION,
+        )
+        drawing_v38_prefix_dup = _insert_candidate(
+            con,
+            title="The Dark Tower: The Drawing of the Three",
+            author="Stephen King",
+            status="rejected",
+            score=92.0,
+            source_id=rss_source_id,
+            quality_status="rejected",
+            provider="openlibrary",
+            provider_id="/works/OL10002W",
+            work_id="/works/OL10002W",
+            openlibrary_work_id="/works/OL10002W",
+            audit_version=QUALITY_VERSION,
+            flags=["duplicate_identity"],
+        )
+        waste_lands_rec = _insert_candidate(
+            con,
+            title="The Dark Tower: The Waste Lands",
+            author="Stephen King",
+            status="recommended",
+            score=90.0,
+            source_id=rss_source_id,
+            provider="openlibrary",
+            provider_id="/works/OL10003W",
+            work_id="/works/OL10003W",
+            openlibrary_work_id="/works/OL10003W",
+            audit_version=QUALITY_VERSION,
+        )
+
+        # 2. Deferred work (#375) with decoupled openlibrary_work_id + unverified v6 box-set ISBN non-collision.
+        depossedes_deferred = _insert_candidate(
+            con,
+            title="Les Dépossédés",
+            author="Ursula K. Le Guin",
+            status="maybe_later",
+            score=95.0,
+            source_id=rss_source_id,
+            provider="google_books",
+            provider_id="gb-dispossessed",
+            work_id="",
+            openlibrary_work_id="/works/OL59863W",
+            quality_isbn13=box_set_isbn,
+            isbn_verified=0,
+            audit_version=QUALITY_VERSION,
+        )
+        con.execute(
+            "INSERT INTO feedback(candidate_id,action,previous_status) VALUES(?,'maybe_later','recommended')",
+            (depossedes_deferred,),
+        )
+        dispossessed_alt_v38 = _insert_candidate(
+            con,
+            title="The Dispossessed",
+            author="Ursula K. Le Guin",
+            status="rejected",
+            score=91.0,
+            source_id=rss_source_id,
+            quality_status="rejected",
+            provider="openlibrary",
+            provider_id="/works/OL59863W",
+            work_id="/works/OL59863W",
+            openlibrary_work_id="/works/OL59863W",
+            audit_version=QUALITY_VERSION,
+            flags=["shortlisted_overlap"],
+        )
+        unrelated_boxset_isbn_v38 = _insert_candidate(
+            con,
+            title="The Word for World Is Forest",
+            author="Ursula K. Le Guin",
+            status="rejected",
+            score=88.0,
+            source_id=rss_source_id,
+            isbn13=box_set_isbn,
+            quality_status="rejected",
+            provider="openlibrary",
+            provider_id="/works/OL59899W",
+            work_id="/works/OL59899W",
+            openlibrary_work_id="/works/OL59899W",
+            isbn_verified=1,
+            audit_version=QUALITY_VERSION,
+            flags=["duplicate_identity"],
+        )
+
+        # 3. Newer restore superseding older reject on another edition (#375).
+        children_old_pass = _insert_candidate(
+            con,
+            title="Children of Time",
+            author="Adrian Tchaikovsky",
+            status="rejected",
+            score=87.0,
+            source_id=rss_source_id,
+            provider="openlibrary",
+            provider_id="/works/OL17352669W",
+            work_id="/works/OL17352669W",
+            openlibrary_work_id="/works/OL17352669W",
+            audit_version=QUALITY_VERSION,
+        )
+        con.execute(
+            "INSERT INTO feedback(candidate_id,action,previous_status) VALUES(?,'reject','recommended')",
+            (children_old_pass,),
+        )
+        children_restored = _insert_candidate(
+            con,
+            title="Children of Time: A Novel",
+            author="Adrian Tchaikovsky",
+            status="recommended",
+            score=89.0,
+            source_id=rss_source_id,
+            provider="openlibrary",
+            provider_id="/works/OL17352669W",
+            work_id="/works/OL17352669W",
+            openlibrary_work_id="/works/OL17352669W",
+            audit_version=QUALITY_VERSION,
+        )
+        con.execute(
+            "INSERT INTO feedback(candidate_id,action,previous_status) VALUES(?,'restore','rejected')",
+            (children_restored,),
+        )
+        children_third_dup_v38 = _insert_candidate(
+            con,
+            title="Children of Time (Deluxe Edition)",
+            author="Adrian Tchaikovsky",
+            status="rejected",
+            score=85.0,
+            source_id=rss_source_id,
+            quality_status="rejected",
+            provider="openlibrary",
+            provider_id="/works/OL17352669W",
+            work_id="/works/OL17352669W",
+            openlibrary_work_id="/works/OL17352669W",
+            audit_version=QUALITY_VERSION,
+            flags=["duplicate_identity"],
+        )
+
+        # 4. Disqualified foreign decision row (#375), v37 did-not-finish shelf, and intrinsic derivative rejection.
+        piranesi_spanish_pass = _insert_candidate(
+            con,
+            title="Piranesi (Spanish Edition)",
+            author="Susanna Clarke",
+            status="rejected",
+            score=70.0,
+            source_id=rss_source_id,
+            provider="openlibrary",
+            provider_id="/works/OL20856847W",
+            work_id="/works/OL20856847W",
+            openlibrary_work_id="/works/OL20856847W",
+            audit_version=QUALITY_VERSION,
+        )
+        con.execute(
+            "INSERT INTO feedback(candidate_id,action,previous_status) VALUES(?,'reject','recommended')",
+            (piranesi_spanish_pass,),
+        )
+        piranesi_en_v38_overlap = _insert_candidate(
+            con,
+            title="Piranesi",
+            author="Susanna Clarke",
+            status="rejected",
+            score=93.0,
+            source_id=rss_source_id,
+            quality_status="rejected",
+            provider="openlibrary",
+            provider_id="/works/OL20856847W",
+            work_id="/works/OL20856847W",
+            openlibrary_work_id="/works/OL20856847W",
+            audit_version=QUALITY_VERSION,
+            flags=["read_overlap"],
+        )
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf,source,title,author) "
+            "VALUES('did-not-finish','storygraph_csv','Hyperion','Dan Simmons')"
+        )
+        hyperion_dnf_v38_overlap = _insert_candidate(
+            con,
+            title="Hyperion: A Novel",
+            author="Dan Simmons",
+            status="rejected",
+            score=90.5,
+            source_id=rss_source_id,
+            quality_status="rejected",
+            provider="openlibrary",
+            provider_id="/works/OL1963268W",
+            work_id="/works/OL1963268W",
+            openlibrary_work_id="/works/OL1963268W",
+            audit_version=QUALITY_VERSION,
+            flags=["read_overlap"],
+        )
+        derivative_rejected_v38 = _insert_candidate(
+            con,
+            title="Summary of Piranesi: A Study Guide",
+            author="QuickNotes",
+            status="rejected",
+            score=0.0,
+            source_id=rss_source_id,
+            quality_status="rejected",
+            provider="openlibrary",
+            quality_score=0.1,
+            audit_version=QUALITY_VERSION,
+            flags=["catalog_derivative_edition", "duplicate_identity"],
+        )
+
+        con.execute(
+            "INSERT INTO notification_deliveries(period_key,channel,status,recipient,candidate_ids) "
+            "VALUES('2026-W51','email','sent','reader@example.com',?)",
+            (
+                json.dumps(
+                    [
+                        gunslinger_audio_v38_dup,
+                        dispossessed_alt_v38,
+                        drawing_v38_prefix_dup,
+                        waste_lands_rec,
+                    ]
+                ),
+            ),
+        )
+
+    # Upgrade the real version-38 database through the overlap migration (run twice for idempotency).
+    monkeypatch.setattr(db_module, "MIGRATIONS", full_migrations)
+    initialize(seed_demo=False)
+    initialize(seed_demo=False)
+
+    assert [
+        item["version"] for item in rows("SELECT version FROM schema_migrations ORDER BY version")
+    ] == list(range(1, REVERSIBLE_OVERLAP_MIGRATION_VERSION + 1))
+
+    # Passed/deferred alternate editions stay suppressed in 'hidden' (with accepted catalog quality),
+    # while distinct sequels, unverified-v6-ISBN non-matches, newer-restore winners, and valid English
+    # editions alongside disqualified foreign decisions recover cleanly.
+    assert row("SELECT status FROM candidates WHERE id=?", (gunslinger_primary,))["status"] == "rejected"
+    assert row("SELECT status FROM candidates WHERE id=?", (gunslinger_audio_v38_dup,))["status"] == "hidden"
+    assert (
+        row("SELECT quality_status FROM candidate_quality WHERE candidate_id=?", (gunslinger_audio_v38_dup,))[
+            "quality_status"
+        ]
+        == "accepted"
+    )
+    assert row("SELECT status FROM candidates WHERE id=?", (depossedes_deferred,))["status"] == "maybe_later"
+    assert row("SELECT status FROM candidates WHERE id=?", (dispossessed_alt_v38,))["status"] == "hidden"
+    assert (
+        row("SELECT quality_status FROM candidate_quality WHERE candidate_id=?", (dispossessed_alt_v38,))[
+            "quality_status"
+        ]
+        == "accepted"
+    )
+    assert row("SELECT status FROM candidates WHERE id=?", (hyperion_dnf_v38_overlap,))["status"] == "hidden"
+    assert row("SELECT status FROM candidates WHERE id=?", (children_third_dup_v38,))["status"] == "hidden"
+    assert row("SELECT status FROM candidates WHERE id=?", (derivative_rejected_v38,))["status"] == "rejected"
+    assert (
+        row("SELECT quality_status FROM candidate_quality WHERE candidate_id=?", (derivative_rejected_v38,))[
+            "quality_status"
+        ]
+        == "rejected"
+    )
+
+    expected_visible = {
+        drawing_v38_prefix_dup,
+        waste_lands_rec,
+        unrelated_boxset_isbn_v38,
+        children_restored,
+        piranesi_en_v38_overlap,
+    }
+    assert {item["id"] for item in client.get("/api/recommendations").json()} == expected_visible
+    assert {item["id"] for item in client.get("/api/overview").json()["recommendations"]} == expected_visible
+    assert {
+        item["id"] for item in client.get("/api/overview?view=discover").json()["recommendations"]
+    } == expected_visible
+    assert {
+        item["id"]
+        for item in _candidate_rows({"minimum_score": 0, "maximum_books": 20, "only_new": False})
+    } == expected_visible
+    assert [
+        item["id"] for item in client.get("/api/digest/review?period=2026-W51").json()["items"]
+    ] == [drawing_v38_prefix_dup, waste_lands_rec]
+
+    # score_all keeps active decision's 'new' alternate edition suppressed in 'new'.
+    asyncio.run(score_all(embedder=_ConstantEmbedder()))
+    assert row("SELECT status FROM candidates WHERE id=?", (gunslinger_deluxe_new,))["status"] == "new"
+    assert row("SELECT status FROM candidates WHERE id=?", (gunslinger_audio_v38_dup,))["status"] == "hidden"
+    assert row("SELECT status FROM candidates WHERE id=?", (dispossessed_alt_v38,))["status"] == "hidden"
+
+    # Undoing the pass and restoring the deferred work lift suppression and reconcile one winning edition per work.
+    assert (
+        client.post(
+            f"/api/recommendations/{gunslinger_primary}/undo",
+            json={"decision_id": gunslinger_pass_fb_id},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            f"/api/recommendations/{depossedes_deferred}/feedback",
+            json={"action": "restore"},
+        ).status_code
+        == 200
+    )
+    visible_after_reversal = {
+        item["id"] for item in client.get("/api/recommendations").json()
+    }
+    assert (
+        len(
+            visible_after_reversal
+            & {gunslinger_primary, gunslinger_audio_v38_dup, gunslinger_deluxe_new}
+        )
+        == 1
+    )
+    assert len(visible_after_reversal & {depossedes_deferred, dispossessed_alt_v38}) == 1
+    assert [
+        item["id"] for item in client.get("/api/digest/review?period=2026-W51").json()["items"]
+    ] == [
+        gunslinger_audio_v38_dup,
+        dispossessed_alt_v38,
+        drawing_v38_prefix_dup,
+        waste_lands_rec,
+    ]
