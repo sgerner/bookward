@@ -11,6 +11,17 @@ _YEAR_ONLY_RE = re.compile(r"^(\d{4})$")
 _YEAR_MONTH_RE = re.compile(r"^(\d{4})[-/](0[1-9]|1[0-2])$")
 
 
+def normalized_date_sql(expr: str) -> str:
+    """Return a SQLite expression expanding YYYY and YYYY[-/]MM strings to ISO start-of-period dates."""
+    cleaned = f"replace(TRIM({expr}), '/', '-')"
+    return (
+        f"CASE "
+        f"WHEN TRIM({expr}) GLOB '[0-9][0-9][0-9][0-9]' THEN TRIM({expr}) || '-01-01' "
+        f"WHEN {cleaned} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]' THEN {cleaned} || '-01' "
+        f"ELSE {cleaned} END"
+    )
+
+
 def _normalized_read_at_tie(raw_read_at: str) -> str:
     if not raw_read_at:
         return ""

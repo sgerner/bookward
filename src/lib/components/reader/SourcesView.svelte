@@ -45,6 +45,7 @@
     setPending,
     withPending,
     isPending,
+    isSourceScanning = () => false,
     announceActionError,
     onSourceEditSuccess,
     motionDuration,
@@ -63,8 +64,9 @@
     setPending: SetPendingFn;
     withPending: (key: string, add: boolean) => void;
     isPending: (key: string) => boolean;
+    isSourceScanning?: (source: PageSource) => boolean;
     announceActionError: (message: string) => void;
-    onSourceEditSuccess: (data?: ActionResponseData) => void;
+    onSourceEditSuccess: (data?: ActionResponseData, sourceId?: number) => void;
     motionDuration: (duration: number) => number;
     motionDelay: (index: number, step?: number) => number;
   } = $props();
@@ -133,8 +135,16 @@
     },
   ]);
 
-  function formatSourceScan(value: string | null, status: string | null) {
-    return formatSourceScanStatus(value, status);
+  function formatSourceScan(source: PageSource) {
+    return formatSourceScanStatus(source.last_scanned_at, source.last_status, {
+      scanning: isSourceScanning(source),
+    });
+  }
+
+  function sourceCardScanTone(source: PageSource) {
+    return sourceScanTone(source.last_scanned_at, source.last_status, {
+      scanning: isSourceScanning(source),
+    });
   }
 
   function optimisticSourceSchedule(formData: FormData) {
@@ -204,7 +214,7 @@
       setOpen: setSourceEditOpen,
       announceError: announceActionError,
       onSuccess: (responseData) => {
-        onSourceEditSuccess(responseData);
+        onSourceEditSuccess(responseData, sourceId);
       },
     });
   }
@@ -395,12 +405,12 @@
                         {/if}
                         <span aria-hidden="true"> · </span>
                         <span
-                          class={sourceScanTone(source.last_scanned_at, source.last_status) === "error"
+                          class={sourceCardScanTone(source) === "error"
                             ? "font-medium text-error-600-400"
-                            : sourceScanTone(source.last_scanned_at, source.last_status) === "warning"
+                            : sourceCardScanTone(source) === "warning"
                               ? "font-medium text-warning-700-300"
                               : ""}
-                        >{formatSourceScan(source.last_scanned_at, source.last_status)}</span>
+                        >{formatSourceScan(source)}</span>
                       {:else}
                         Permanent feed
                         {#if source.kind !== "association" && source.kind !== "builtin"}
@@ -425,12 +435,12 @@
                         {/if}
                         <span aria-hidden="true"> · </span>
                         <span
-                          class={sourceScanTone(source.last_scanned_at, source.last_status) === "error"
+                          class={sourceCardScanTone(source) === "error"
                             ? "font-medium text-error-600-400"
-                            : sourceScanTone(source.last_scanned_at, source.last_status) === "warning"
+                            : sourceCardScanTone(source) === "warning"
                               ? "font-medium text-warning-700-300"
                               : ""}
-                        >{formatSourceScan(source.last_scanned_at, source.last_status)}</span>
+                        >{formatSourceScan(source)}</span>
                       {/if}
                     </span>
                     <div class="mt-2 flex flex-col gap-1">
@@ -623,12 +633,12 @@
                           class="btn btn-icon btn-sm min-h-10 min-w-10 preset-tonal-secondary"
                           aria-label={`Refresh ${source.label}`}
                           title={`Refresh ${source.label}`}
-                          aria-disabled={isPending(`refresh-source-${source.id}`)}
-                          aria-busy={isPending(`refresh-source-${source.id}`)}
+                          aria-disabled={isPending(`refresh-source-${source.id}`) || isSourceScanning(source)}
+                          aria-busy={isPending(`refresh-source-${source.id}`) || isSourceScanning(source)}
                         >
                           <RefreshCw
                             size={15}
-                            class={isPending(`refresh-source-${source.id}`) ? "animate-spin" : ""}
+                            class={isPending(`refresh-source-${source.id}`) || isSourceScanning(source) ? "animate-spin" : ""}
                           />
                         </button>
                       </form>

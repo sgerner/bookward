@@ -1,4 +1,8 @@
 import {
+  normalizeOverviewJobs,
+  type OverviewJobSnapshot,
+} from "#lib/job-tracker.js";
+import {
   normalizeHydratedSlices,
   type DecisionFilter,
   type HydratedOverviewSlices,
@@ -16,6 +20,8 @@ export type OverviewHistoryItem = {
   author: string;
   rating: number | null;
   read_at: string | null;
+  source?: string;
+  created_at?: string;
 };
 
 export type EngineOverviewCounts = {
@@ -37,6 +43,7 @@ export type EngineOverviewPreparation = {
 export type EngineOverviewSlicePayload = {
   counts?: EngineOverviewCounts;
   preparation?: EngineOverviewPreparation;
+  jobs?: unknown;
   hydrated?: Partial<HydratedOverviewSlices>;
   recommendation_run_id?: string;
   recommendations: Recommendation[];
@@ -67,6 +74,7 @@ export type MappedOverviewSlicePayload = {
     scanning: boolean;
     scoring: boolean;
   };
+  overviewJobs: OverviewJobSnapshot;
   hydrated: HydratedOverviewSlices;
 };
 
@@ -182,6 +190,7 @@ export function mapOverviewSlicePayload(
     acceptedCandidateCount,
     priorDecisionCount,
     preparation,
+    overviewJobs: normalizeOverviewJobs(overview.jobs),
     hydrated,
   };
 }

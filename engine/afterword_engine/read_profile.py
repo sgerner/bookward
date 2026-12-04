@@ -3,6 +3,8 @@
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import math
+import threading
+import time
 from types import MappingProxyType
 from typing import Any
 
@@ -11,6 +13,7 @@ import numpy as np
 from .identity import (
     BookRowIdentityMatcher,
     book_identity_and_author_key,
+    book_row_author_identity_keys_readonly,
     book_row_exact_and_prefix_match_keys,
 )
 from .read_dates import _parse_read_datetime, read_day as _read_day
@@ -34,7 +37,31 @@ def normalized_vector_matrix(
         return np.empty((0, dimensions or 0), dtype=np.float32)
     try:
         with np.errstate(over="ignore", invalid="ignore"):
-            matrix = np.asarray(vectors, dtype=np.float64)
+            if (
+                isinstance(vectors, np.ndarray)
+                or not isinstance(vectors, (list, tuple))
+                or len(vectors) <= 128
+            ):
+                matrix = np.asarray(vectors, dtype=np.float64)
+            else:
+                chunks = []
+                expected_cols: int | None = None
+                in_worker = threading.current_thread() is not threading.main_thread()
+                for start in range(0, len(vectors), 128):
+                    if in_worker and start:
+                        time.sleep(0)
+                    chunk = np.asarray(vectors[start : start + 128], dtype=np.float64)
+                    if chunk.ndim != 2 or not chunk.shape[1]:
+                        chunks = []
+                        matrix = np.empty((0, 0), dtype=np.float64)
+                        break
+                    if expected_cols is None:
+                        expected_cols = int(chunk.shape[1])
+                    elif chunk.shape[1] != expected_cols:
+                        raise ValueError("embedding vectors must contain numeric rows")
+                    chunks.append(chunk)
+                if chunks:
+                    matrix = np.vstack(chunks)
     except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError("embedding vectors must contain numeric rows") from exc
     if matrix.ndim != 2 or not matrix.shape[1]:
@@ -85,6 +112,9 @@ class ReadProfile:
     history_read_ids: tuple[Any, ...] = ()
     history_row_keys: tuple[tuple[set[tuple[str, ...]], set[tuple[str, ...]]], ...] = ()
     history_matcher: BookRowIdentityMatcher | None = None
+    contributor_keys: tuple[frozenset[str], ...] = ()
+    legacy_author_keys: bool = False
+    legacy_read_identity: bool = False
 
     def __len__(self) -> int:
         return self.size
@@ -100,7 +130,12 @@ class ReadProfile:
         if idx.ndim != 1:
             raise ValueError("subset indices must be one-dimensional")
         if len(idx) == 0:
-            return empty_read_profile(self.dimensions, retain_full_rows=retain_full_rows)
+            return empty_read_profile(
+                self.dimensions,
+                retain_full_rows=retain_full_rows,
+                legacy_author_keys=self.legacy_author_keys,
+                legacy_read_identity=self.legacy_read_identity,
+            )
         if int(idx.min()) < 0 or int(idx.max()) >= self.size:
             raise IndexError("subset index out of range")
         if len(idx) > 1 and not bool(np.all(idx[:-1] < idx[1:])):
@@ -157,8 +192,26 @@ class ReadProfile:
             {ident: pos for pos, ident in enumerate(identities)}
         )
         author_buckets: dict[str, list[int]] = {}
-        for pos, akey in enumerate(author_keys):
-            author_buckets.setdefault(akey, []).append(pos)
+        if self.legacy_author_keys:
+            contributor_keys = (
+                tuple(self.contributor_keys[i] for i in idx_list)
+                if self.contributor_keys
+                else tuple(frozenset((akey,)) for akey in author_keys)
+            )
+            for pos, akey in enumerate(author_keys):
+                author_buckets.setdefault(akey, []).append(pos)
+        else:
+            contributor_keys = (
+                tuple(self.contributor_keys[i] for i in idx_list)
+                if self.contributor_keys
+                else tuple(
+                    frozenset((akey,)) if akey else frozenset()
+                    for akey in author_keys
+                )
+            )
+            for pos, ckeys in enumerate(contributor_keys):
+                for ckey in ckeys:
+                    author_buckets.setdefault(ckey, []).append(pos)
         author_history_indices = MappingProxyType(
             {akey: tuple(positions) for akey, positions in author_buckets.items()}
         )
@@ -188,17 +241,18 @@ class ReadProfile:
             else ()
         )
         subset_matcher: BookRowIdentityMatcher | None = None
-        if self.history_row_keys:
-            subset_matcher = BookRowIdentityMatcher()
-            for pos, orig_idx in enumerate(idx_list):
-                subset_matcher.add(
-                    history_rows[pos] if history_rows is not None else None,
-                    candidate_keys=self.history_row_keys[orig_idx],
-                )
-        elif self.history_rows is not None:
-            subset_matcher = BookRowIdentityMatcher()
-            for orig_idx in idx_list:
-                subset_matcher.add(self.history_rows[orig_idx])
+        if not self.legacy_read_identity:
+            if self.history_row_keys:
+                subset_matcher = BookRowIdentityMatcher()
+                for pos, orig_idx in enumerate(idx_list):
+                    subset_matcher.add(
+                        history_rows[pos] if history_rows is not None else None,
+                        candidate_keys=self.history_row_keys[orig_idx],
+                    )
+            elif self.history_rows is not None:
+                subset_matcher = BookRowIdentityMatcher()
+                for orig_idx in idx_list:
+                    subset_matcher.add(self.history_rows[orig_idx])
         return ReadProfile(
             dimensions=self.dimensions,
             size=size,
@@ -223,11 +277,18 @@ class ReadProfile:
             history_read_ids=history_read_ids,
             history_row_keys=history_row_keys,
             history_matcher=subset_matcher,
+            contributor_keys=contributor_keys,
+            legacy_author_keys=self.legacy_author_keys,
+            legacy_read_identity=self.legacy_read_identity,
         )
 
 
 def empty_read_profile(
-    dimensions: int = 0, *, retain_full_rows: bool = True
+    dimensions: int = 0,
+    *,
+    retain_full_rows: bool = True,
+    legacy_author_keys: bool = False,
+    legacy_read_identity: bool = False,
 ) -> ReadProfile:
     """Return an immutable empty ``ReadProfile`` for empty or unrated cohorts."""
     empty_matrix = _freeze_array(np.empty((0, dimensions), dtype=np.float32))
@@ -257,7 +318,10 @@ def empty_read_profile(
         history_rows=() if retain_full_rows else None,
         history_read_ids=(),
         history_row_keys=(),
-        history_matcher=BookRowIdentityMatcher(),
+        history_matcher=None if legacy_read_identity else BookRowIdentityMatcher(),
+        contributor_keys=(),
+        legacy_author_keys=legacy_author_keys,
+        legacy_read_identity=legacy_read_identity,
     )
 
 
@@ -400,6 +464,8 @@ def prepare_read_profile(
     retain_full_rows: bool = True,
     skip_missing_vectors: bool = False,
     read_keys: Sequence[tuple[set[tuple[str, ...]], set[tuple[str, ...]]]] | None = None,
+    legacy_author_keys: bool = False,
+    legacy_read_identity: bool = False,
 ) -> ReadProfile:
     """Normalize read vectors, deduplicate exact and variant identities, and parse read dates once."""
     resolved_reads, resolved_vectors, inferred_dims, resolved_keys = _resolve_read_inputs(
@@ -411,90 +477,165 @@ def prepare_read_profile(
     read_matrix = normalized_vector_matrix(resolved_vectors, inferred_dims)
     dimensions = int(read_matrix.shape[1])
     if len(resolved_reads) == 0:
-        return empty_read_profile(dimensions, retain_full_rows=retain_full_rows)
-
-    rated_entries: list[
-        tuple[
-            tuple[int, int, float, Any, int],
-            Any,
-            float,
-            float,
-            Mapping[str, Any],
-            int,
-            tuple[set[tuple[str, ...]], set[tuple[str, ...]]] | None,
-        ]
-    ] = []
-    for row_index, read in enumerate(resolved_reads):
-        rating = _valid_read_rating(read)
-        if rating is None:
-            continue
-        raw_read_at = read.get("read_at")
-        day = _read_day(raw_read_at)
-        read_id = read.get("id", 0)
-        id_key = 0 if read_id is None else read_id
-        if day is not None:
-            ordinal_int = day.toordinal()
-            parsed = _parse_read_datetime(raw_read_at)
-            dedup_key = (
-                0,
-                -ordinal_int,
-                -parsed.timestamp() if parsed is not None else 0.0,
-                id_key,
-                row_index,
-            )
-            ordinal_float = float(ordinal_int)
-        else:
-            dedup_key = (1, 0, 0.0, id_key, row_index)
-            ordinal_float = np.nan
-        rk = resolved_keys[row_index] if resolved_keys is not None else None
-        rated_entries.append(
-            (dedup_key, id_key, rating, ordinal_float, read, row_index, rk)
+        return empty_read_profile(
+            dimensions,
+            retain_full_rows=retain_full_rows,
+            legacy_author_keys=legacy_author_keys,
+            legacy_read_identity=legacy_read_identity,
         )
 
-    if not rated_entries:
-        return empty_read_profile(dimensions, retain_full_rows=retain_full_rows)
-
-    rated_entries.sort(key=lambda entry: entry[0])
-    kept_matcher = BookRowIdentityMatcher()
-    kept_entries: list[
-        tuple[
-            tuple[int, int, float, Any, int],
-            Any,
-            float,
-            float,
+    in_worker = threading.current_thread() is not threading.main_thread()
+    if legacy_read_identity:
+        unique: dict[
             str,
-            str,
-            Mapping[str, Any],
-            int,
-            tuple[set[tuple[str, ...]], set[tuple[str, ...]]],
-        ]
-    ] = []
-    for dedup_key, id_key, rating, ordinal_float, read, row_index, rk in rated_entries:
-        resolved_rk = (
-            rk if rk is not None else book_row_exact_and_prefix_match_keys(read)
-        )
-        if kept_matcher.matches(read, candidate_keys=resolved_rk):
-            continue
-        kept_matcher.add(read, candidate_keys=resolved_rk)
-        title = read.get("title", "")
-        author = read.get("author", "")
-        identity, author_key = book_identity_and_author_key(title, author)
-        kept_entries.append(
-            (
-                dedup_key,
-                id_key,
-                rating,
-                ordinal_float,
-                identity,
-                author_key,
-                read,
-                row_index,
-                resolved_rk,
+            tuple[
+                tuple[int, int, Any],
+                Any,
+                float,
+                float,
+                str,
+                str,
+                Mapping[str, Any],
+                int,
+                tuple[set[tuple[str, ...]], set[tuple[str, ...]]] | None,
+            ],
+        ] = {}
+        for row_index, read in enumerate(resolved_reads):
+            if in_worker and row_index and row_index % 128 == 0:
+                time.sleep(0)
+            rating = _valid_read_rating(read)
+            if rating is None:
+                continue
+            title = read.get("title", "")
+            author = read.get("author", "")
+            identity, author_key = book_identity_and_author_key(title, author)
+            day = _read_day(read.get("read_at"))
+            read_id = read.get("id", 0)
+            id_key = 0 if read_id is None else read_id
+            if day is not None:
+                ordinal_int = day.toordinal()
+                legacy_key = (0, -ordinal_int, id_key)
+                ordinal_float = float(ordinal_int)
+            else:
+                legacy_key = (1, 0, id_key)
+                ordinal_float = np.nan
+            previous = unique.get(identity)
+            if previous is None or legacy_key < previous[0]:
+                unique[identity] = (
+                    legacy_key,
+                    id_key,
+                    rating,
+                    ordinal_float,
+                    identity,
+                    author_key,
+                    read,
+                    row_index,
+                    None,
+                )
+        if not unique:
+            return empty_read_profile(
+                dimensions,
+                retain_full_rows=retain_full_rows,
+                legacy_author_keys=legacy_author_keys,
+                legacy_read_identity=True,
             )
-        )
+        history = sorted(unique.values(), key=lambda entry: entry[1])
+    else:
+        rated_entries: list[
+            tuple[
+                tuple[int, int, float, Any, int],
+                Any,
+                float,
+                float,
+                Mapping[str, Any],
+                int,
+                tuple[set[tuple[str, ...]], set[tuple[str, ...]]] | None,
+            ]
+        ] = []
+        for row_index, read in enumerate(resolved_reads):
+            if in_worker and row_index and row_index % 128 == 0:
+                time.sleep(0)
+            rating = _valid_read_rating(read)
+            if rating is None:
+                continue
+            raw_read_at = read.get("read_at")
+            day = _read_day(raw_read_at)
+            read_id = read.get("id", 0)
+            id_key = 0 if read_id is None else read_id
+            if day is not None:
+                ordinal_int = day.toordinal()
+                parsed = _parse_read_datetime(raw_read_at)
+                dedup_key = (
+                    0,
+                    -ordinal_int,
+                    -parsed.timestamp() if parsed is not None else 0.0,
+                    id_key,
+                    row_index,
+                )
+                ordinal_float = float(ordinal_int)
+            else:
+                dedup_key = (1, 0, 0.0, id_key, row_index)
+                ordinal_float = np.nan
+            rk = resolved_keys[row_index] if resolved_keys is not None else None
+            if rk is None:
+                precomputed = read.get("_precomputed_identity_keys")
+                if isinstance(precomputed, tuple) and len(precomputed) == 2:
+                    rk = precomputed
+            rated_entries.append(
+                (dedup_key, id_key, rating, ordinal_float, read, row_index, rk)
+            )
 
-    # Ignore unrated/out-of-range values and resolve similarity ties by read id.
-    history = sorted(kept_entries, key=lambda entry: entry[1])
+        if not rated_entries:
+            return empty_read_profile(
+                dimensions,
+                retain_full_rows=retain_full_rows,
+                legacy_author_keys=legacy_author_keys,
+                legacy_read_identity=False,
+            )
+
+        rated_entries.sort(key=lambda entry: entry[0])
+        kept_matcher = BookRowIdentityMatcher()
+        kept_entries: list[
+            tuple[
+                tuple[int, int, float, Any, int],
+                Any,
+                float,
+                float,
+                str,
+                str,
+                Mapping[str, Any],
+                int,
+                tuple[set[tuple[str, ...]], set[tuple[str, ...]]],
+            ]
+        ] = []
+        for dedup_key, id_key, rating, ordinal_float, read, row_index, rk in rated_entries:
+            title = read.get("title", "")
+            author = read.get("author", "")
+            identity, author_key = book_identity_and_author_key(title, author)
+            raw_rk = (
+                rk if rk is not None else book_row_exact_and_prefix_match_keys(read)
+            )
+            if not raw_rk[0] and not raw_rk[1] and identity != "\x1f":
+                resolved_rk = ({("identity_fallback", identity)}, set())
+            else:
+                resolved_rk = raw_rk
+            if kept_matcher.matches(read, candidate_keys=resolved_rk):
+                continue
+            kept_matcher.add(read, candidate_keys=resolved_rk)
+            kept_entries.append(
+                (
+                    dedup_key,
+                    id_key,
+                    rating,
+                    ordinal_float,
+                    identity,
+                    author_key,
+                    read,
+                    row_index,
+                    resolved_rk,
+                )
+            )
+        history = sorted(kept_entries, key=lambda entry: entry[1])
     size = len(history)
     matrix_rows = np.fromiter((entry[7] for entry in history), dtype=np.int64, count=size)
     all_matrix = _freeze_array(read_matrix[matrix_rows])
@@ -543,8 +684,23 @@ def prepare_read_profile(
         {ident: index for index, ident in enumerate(identities)}
     )
     author_buckets: dict[str, list[int]] = {}
-    for index, akey in enumerate(author_keys):
-        author_buckets.setdefault(akey, []).append(index)
+    if legacy_author_keys:
+        contributor_keys = tuple(frozenset((akey,)) for akey in author_keys)
+        for index, akey in enumerate(author_keys):
+            author_buckets.setdefault(akey, []).append(index)
+    else:
+        contributor_keys_list: list[frozenset[str]] = []
+        for index, entry in enumerate(history):
+            raw_ckeys = book_row_author_identity_keys_readonly(entry[6])
+            ckeys = (
+                raw_ckeys
+                if isinstance(raw_ckeys, frozenset)
+                else frozenset(raw_ckeys)
+            )
+            contributor_keys_list.append(ckeys)
+            for ckey in ckeys:
+                author_buckets.setdefault(ckey, []).append(index)
+        contributor_keys = tuple(contributor_keys_list)
     author_history_indices = MappingProxyType(
         {akey: tuple(indices) for akey, indices in author_buckets.items()}
     )
@@ -558,13 +714,18 @@ def prepare_read_profile(
     )
     history_rows = tuple(entry[6] for entry in history) if retain_full_rows else None
     history_read_ids = tuple(entry[6].get("id") for entry in history)
-    history_row_keys = tuple(entry[8] for entry in history)
-    history_matcher = BookRowIdentityMatcher()
-    for pos, entry in enumerate(history):
-        history_matcher.add(
-            history_rows[pos] if history_rows is not None else None,
-            candidate_keys=entry[8],
-        )
+    if legacy_read_identity:
+        history_row_keys: tuple[tuple[set[tuple[str, ...]], set[tuple[str, ...]]], ...] = ()
+        history_matcher: BookRowIdentityMatcher | None = None
+    else:
+        history_row_keys = tuple(entry[8] for entry in history if entry[8] is not None)
+        history_matcher = BookRowIdentityMatcher()
+        for pos, entry in enumerate(history):
+            assert entry[8] is not None
+            history_matcher.add(
+                history_rows[pos] if history_rows is not None else None,
+                candidate_keys=entry[8],
+            )
     return ReadProfile(
         dimensions=dimensions,
         size=size,
@@ -589,6 +750,9 @@ def prepare_read_profile(
         history_read_ids=history_read_ids,
         history_row_keys=history_row_keys,
         history_matcher=history_matcher,
+        contributor_keys=contributor_keys,
+        legacy_author_keys=legacy_author_keys,
+        legacy_read_identity=legacy_read_identity,
     )
 
 
@@ -658,4 +822,7 @@ def rehydrate_read_profile_rows(
         history_read_ids=profile.history_read_ids,
         history_row_keys=profile.history_row_keys,
         history_matcher=profile.history_matcher,
+        contributor_keys=profile.contributor_keys,
+        legacy_author_keys=profile.legacy_author_keys,
+        legacy_read_identity=profile.legacy_read_identity,
     )

@@ -1,11 +1,17 @@
 import { redirect } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
+import { SESSION_COOKIE, sessionCookieOptions } from '#lib/server/cookies.js';
+import { engine } from '#lib/server/engine.js';
 import {
-	SESSION_COOKIE,
-	oidcCookieDeleteOptions,
-	sessionCookieOptions
-} from '#lib/server/cookies.js';
-import { EngineError, engine } from '#lib/server/engine.js';
+	accountOidcCallbackErrorLocation,
+	accountOidcCallbackExpiredLocation,
+	accountOidcCallbackProviderErrorLocation,
+	accountOidcCallbackSuccessLocation,
+	consumeOidcCallbackCookies,
+	loginOidcCallbackErrorLocation,
+	loginOidcErrorLocation,
+	resolveOidcCallbackIntent
+} from '#lib/server/oidc-recovery.js';
 import {
 	currentClientIp,
 	currentClientLabel,
@@ -13,79 +19,45 @@ import {
 	resolveClientLabel,
 	withRequestContext
 } from '#lib/server/request-context.js';
-import { safeNext } from '#lib/server/safe-next.js';
+import { forcedPasswordLocation, safeNext } from '#lib/server/safe-next.js';
 
-type CallbackResult = { linked?: boolean; enroll_verified?: boolean; session_token?: string; max_age?: number };
-
-function accountCallbackErrorLocation(intent: 'link' | 'enroll', error: unknown): string {
-	const param = intent === 'enroll' ? 'enroll_error' : 'link_error';
-	if (error instanceof EngineError) {
-		if (error.code === 'session_required') {
-			return '/login?next=%2Faccount';
-		}
-		if (error.code === 'reauth_required') {
-			return '/account?reauth=1';
-		}
-		if (error.code === 'invalid_state') {
-			return `/account?${param}=expired`;
-		}
-		if (error.code === 'rate_limited' || error.status === 429) {
-			return `/account?${param}=rate_limited`;
-		}
-		if (intent === 'link' && (error.code === 'identity_conflict' || error.status === 409)) {
-			return '/account?link_error=conflict';
-		}
-		if (intent === 'enroll' && error.code === 'identity_mismatch') {
-			return '/account?enroll_error=mismatch';
-		}
-		if (intent === 'enroll' && error.code === 'stale_auth_time') {
-			return '/account?enroll_error=stale_auth';
-		}
-		if (intent === 'enroll' && error.code === 'no_linked_identity') {
-			return '/account?enroll_error=no_identity';
-		}
-		if (
-			error.code === 'oidc_provider_unavailable' ||
-			error.code === 'oidc_provider_error' ||
-			error.code === 'oidc_not_configured' ||
-			error.code === 'oidc_misconfigured' ||
-			error.code === 'profile_unavailable' ||
-			error.status >= 500
-		) {
-			return `/account?${param}=unavailable`;
-		}
-		return `/account?${param}=1`;
-	}
-	return `/account?${param}=unavailable`;
-}
+type CallbackResult = {
+	linked?: boolean;
+	enroll_verified?: boolean;
+	session_token?: string;
+	max_age?: number;
+	account?: { must_change_password?: boolean };
+};
 
 export const GET: RequestHandler = async (event) => {
-	const { url, cookies } = event;
-	const stateCookie = cookies.get('oidc_state');
-	const rawIntent = cookies.get('oidc_intent');
-	const intent = rawIntent === 'link' || rawIntent === 'enroll' ? rawIntent : 'login';
-	const next = intent === 'login' ? safeNext(cookies.get('oidc_next')) : '/';
-	const oidcDeleteOptions = oidcCookieDeleteOptions(url);
-	cookies.delete('oidc_state', oidcDeleteOptions);
-	cookies.delete('oidc_intent', oidcDeleteOptions);
-	cookies.delete('oidc_next', oidcDeleteOptions);
-	const loginLocation = (error: 'sso' | 'unlinked' | 'disabled') => {
-		const query = new URLSearchParams({ error });
-		if (next !== '/') query.set('next', next);
-		return `/login?${query}`;
-	};
-	const accountGenericErrorLocation =
-		intent === 'enroll' ? '/account?enroll_error=1' : '/account?link_error=1';
-	const accountExpiredLocation =
-		intent === 'enroll' ? '/account?enroll_error=expired' : '/account?link_error=expired';
+	const { url, cookies, locals } = event;
+	const hasAuthenticatedSession = Boolean(locals?.user);
+	const { stateCookie, rawIntent, rawNext, context } = consumeOidcCallbackCookies({
+		cookies,
+		url,
+		mustChangePassword: locals?.user?.must_change_password
+	});
+	const intent = resolveOidcCallbackIntent(rawIntent, hasAuthenticatedSession);
+	const next = intent === 'login' ? safeNext(rawNext) : '/';
+
 	const providerError = url.searchParams.get('error');
 	if (providerError) {
-		throw redirect(303, intent === 'login' ? loginLocation('sso') : accountGenericErrorLocation);
+		throw redirect(
+			303,
+			intent === 'login'
+				? loginOidcErrorLocation('sso', next)
+				: accountOidcCallbackProviderErrorLocation(intent, context)
+		);
 	}
 	const code = url.searchParams.get('code');
 	const state = url.searchParams.get('state');
 	if (!stateCookie || !code || !state) {
-		throw redirect(303, intent === 'login' ? loginLocation('sso') : accountExpiredLocation);
+		throw redirect(
+			303,
+			intent === 'login'
+				? loginOidcErrorLocation('sso', next)
+				: accountOidcCallbackExpiredLocation(intent, context)
+		);
 	}
 	const clientIp = currentClientIp() ?? resolveClientAddress(event);
 	const clientLabel = currentClientLabel() ?? resolveClientLabel(event);
@@ -103,23 +75,34 @@ export const GET: RequestHandler = async (event) => {
 		);
 		if (result.session_token) {
 			cookies.set(SESSION_COOKIE, result.session_token, sessionCookieOptions(url, result.max_age));
+			if (result.account?.must_change_password) {
+				throw redirect(303, forcedPasswordLocation(next));
+			}
 			throw redirect(303, next);
 		}
-		if (result.linked) throw redirect(303, '/account?linked=1');
-		if (result.enroll_verified) throw redirect(303, '/account?enroll=1');
-		throw redirect(303, loginLocation('sso'));
+		if (result.linked) {
+			throw redirect(303, accountOidcCallbackSuccessLocation('linked', context));
+		}
+		if (result.enroll_verified) {
+			throw redirect(303, accountOidcCallbackSuccessLocation('enroll_verified', context));
+		}
+		throw redirect(
+			303,
+			intent === 'login'
+				? loginOidcErrorLocation('sso', next)
+				: accountOidcCallbackProviderErrorLocation(intent, context)
+		);
 	} catch (error) {
 		if (error && typeof error === 'object' && 'status' in error && 'location' in error) throw error;
-		if (intent !== 'login') throw redirect(303, accountCallbackErrorLocation(intent, error));
-		if (error instanceof EngineError && error.code === 'account_disabled') {
-			throw redirect(303, loginLocation('disabled'));
+		if (intent !== 'login') {
+			throw redirect(
+				303,
+				accountOidcCallbackErrorLocation(intent, error, {
+					hasAuthenticatedSession,
+					context
+				})
+			);
 		}
-		if (
-			error instanceof EngineError &&
-			(error.code === 'identity_unlinked' || error.status === 403)
-		) {
-			throw redirect(303, loginLocation('unlinked'));
-		}
-		throw redirect(303, loginLocation('sso'));
+		throw redirect(303, loginOidcCallbackErrorLocation(error, next));
 	}
 };

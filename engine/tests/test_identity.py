@@ -1315,315 +1315,52 @@ def test_article_led_subtitle_sequels_do_not_match_each_other(database):
     }
 
 
-def test_csv_and_rss_imports_transition_shortlisted_variants_and_merge_reads_without_duplicates(
-    database, monkeypatch
-):
-    from afterword_engine import ingestion, main
-    from afterword_engine.ingestion import import_csv, import_goodreads_rss
-
-    shirer = ALTERNATE_EDITION_FIXTURES["shirer_history"]
-    piranesi = ALTERNATE_EDITION_FIXTURES["piranesi"]
-    translation = ALTERNATE_EDITION_FIXTURES["isbn_translation"]
-    good_omens = COAUTHOR_FIXTURES["good_omens"]
-    dune_family = NEIGHBORING_SERIES_INSTALLMENT_FIXTURES["prefix_sequels_and_omnibuses"]
-    work_fixtures = make_verified_and_stale_work_id_rows()
-
-    with transaction() as con:
-        con.execute("UPDATE candidates SET status='rejected'")
-        con.execute("DELETE FROM reads")
-
-    saved_subtitle = add_candidate(
-        shirer["subtitled_candidate"]["title"],
-        shirer["subtitled_candidate"]["author"],
-        status="saved",
-        score=88,
-    )
-    imported_coauthor = add_candidate(
-        good_omens["secondary_only_candidate"]["title"],
-        good_omens["secondary_only_candidate"]["author"],
-        status="imported",
-        score=85,
-    )
-    saved_isbn = add_candidate(
-        translation["translated_candidate"]["title"],
-        translation["translated_candidate"]["author"],
-        status="saved",
-        score=82,
-    )
-    saved_rss_variant = add_candidate(
-        piranesi["unabridged_audio"]["title"],
-        piranesi["unabridged_audio"]["author"],
-        status="saved",
-        score=91,
-    )
-    sequel_saved = add_candidate(
-        dune_family["dune_messiah"]["title"],
-        dune_family["dune_messiah"]["author"],
-        status="saved",
-        score=80,
-    )
-    omnibus_saved = add_candidate(
-        dune_family["dune_omnibus"]["title"],
-        dune_family["dune_omnibus"]["author"],
-        status="saved",
-        score=79,
-    )
-    solo_adaptation_saved = add_candidate(
-        good_omens["solo_script_adaptation"]["title"],
-        good_omens["solo_script_adaptation"]["author"],
-        status="saved",
-        score=77,
-    )
-    saved_unverified_v6_isbn = add_candidate(
-        work_fixtures["unverified_v6_isbn_candidate"]["title"],
-        work_fixtures["unverified_v6_isbn_candidate"]["author"],
-        status="saved",
-        score=76,
-    )
-    saved_decoupled_work = add_candidate(
-        "Dune (Google Books Edition)",
-        "F. Herbert",
-        status="saved",
-        score=86,
-    )
-    with transaction() as con:
-        con.execute(
-            "UPDATE candidate_quality SET quality_status='accepted',isbn13=?,isbn_verified=1 "
-            "WHERE candidate_id=?",
-            (SHARED_TRANSLATION_ISBN13, saved_isbn),
-        )
-        con.execute(
-            "UPDATE candidate_quality SET quality_status='accepted',audit_version='candidate-quality-v6',"
-            "isbn13=?,isbn_verified=0 WHERE candidate_id=?",
-            (SHARED_TRANSLATION_ISBN13, saved_unverified_v6_isbn),
-        )
-        con.execute(
-            "UPDATE candidate_quality SET quality_status='accepted',provider='google_books',"
-            "work_id='gb-dune-vol',openlibrary_work_id=? "
-            "WHERE candidate_id=?",
-            (VERIFIED_DUNE_WORK_ID, saved_decoupled_work),
-        )
-
-    csv_payload = (
-        "Title,Author,Additional Authors,My Rating,Date Read,Exclusive Shelf,ISBN13\n"
-        f"{shirer['bare_read']['title']},{shirer['bare_read']['author']},,4,2026/02/10,read,=\"\"\n"
-        f"{good_omens['structured_read']['title']},{good_omens['structured_read']['author']},"
-        f"{good_omens['structured_read']['additional_authors']},4,2026/02/12,read,=\"{good_omens['structured_read']['isbn']}\"\n"
-        f"{translation['foreign_read']['title']},{translation['foreign_read']['author']},,5,2026/02/14,read,=\"{SHARED_TRANSLATION_ISBN13}\"\n"
-        f"{dune_family['dune']['title']},{dune_family['dune']['author']},,5,2026/02/15,read,=\"{dune_family['dune']['isbn']}\"\n"
-    ).encode("utf-8")
-    assert import_csv(csv_payload) == {"imported": 4, "source": "goodreads_csv"}
-
-    with transaction() as con:
-        con.execute(
-            "UPDATE reads SET openlibrary_work_id=? WHERE title='Dune'",
-            (VERIFIED_DUNE_WORK_ID,),
-        )
-        omens_read = dict(
-            con.execute("SELECT * FROM reads WHERE title='Good Omens'").fetchone()
-        )
-        con.execute(
-            "INSERT INTO read_metadata(read_id,verified_work_id,identity_provider,"
-            "identity_provider_id,identity_hash,description) VALUES(?,?,?,?,?,?)",
-            (
-                omens_read["id"],
-                VERIFIED_GOOD_OMENS_WORK_ID,
-                "openlibrary",
-                VERIFIED_GOOD_OMENS_WORK_ID,
-                read_metadata_identity_hash(omens_read),
-                "Verified Good Omens synopsis.",
-            ),
-        )
-
-    # Re-importing an audiobook/subtitle variant updates the existing read row in place
-    # without duplicating `reads` or invalidating verified `read_metadata`.
-    reimport_csv = (
-        "Title,Author,Additional Authors,My Rating,Date Read,Exclusive Shelf,ISBN13\n"
-        "Good Omens (Unabridged),Neil Gaiman,Terry Pratchett,5,2026/03/01,read,=\"9780062695505\"\n"
-    ).encode("utf-8")
-    assert import_csv(reimport_csv) == {"imported": 1, "source": "goodreads_csv"}
-
-    rss_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
-    <rss version="2.0"><channel>
-      <item>
-        <title>Piranesi</title>
-        <author_name>Susanna Clarke</author_name>
-        <user_rating>5</user_rating>
-        <user_read_at>2026/03/05</user_read_at>
-        <isbn13>9781635575637</isbn13>
-      </item>
-    </channel></rss>"""
-
-    async def fake_fetch_bytes(_url: str, **_kwargs):
-        return rss_xml, "application/rss+xml"
-
-    monkeypatch.setattr(ingestion, "fetch_bytes", fake_fetch_bytes)
-    assert (
-        asyncio.run(
-            import_goodreads_rss(
-                "https://www.goodreads.com/review/list_rss/12345?shelf=read"
-            )
-        )
-        == 1
+def test_book_author_display_map_strips_role_notes_splits_coauthors_and_skips_placeholders():
+    from afterword_engine.identity import (
+        book_author_display_map,
+        book_author_identity_keys,
+        book_row_author_display_map,
     )
 
-    with transaction() as con:
-        cand_statuses = dict(
-            con.execute(
-                "SELECT id,status FROM candidates WHERE id IN (?,?,?,?,?,?,?,?,?)",
-                (
-                    saved_subtitle,
-                    imported_coauthor,
-                    saved_isbn,
-                    saved_rss_variant,
-                    saved_unverified_v6_isbn,
-                    saved_decoupled_work,
-                    sequel_saved,
-                    omnibus_saved,
-                    solo_adaptation_saved,
-                ),
-            ).fetchall()
-        )
-        all_reads = [
-            dict(row)
-            for row in con.execute(
-                "SELECT id,title,author,rating,read_at,isbn FROM reads ORDER BY id"
-            ).fetchall()
-        ]
-        surviving_meta = con.execute(
-            "SELECT description FROM read_metadata WHERE read_id=?",
-            (omens_read["id"],),
-        ).fetchone()
-
-    assert cand_statuses == {
-        saved_subtitle: "read",
-        imported_coauthor: "read",
-        saved_isbn: "read",
-        saved_rss_variant: "read",
-        saved_unverified_v6_isbn: "saved",
-        saved_decoupled_work: "saved",
-        sequel_saved: "saved",
-        omnibus_saved: "saved",
-        solo_adaptation_saved: "saved",
+    assert book_author_display_map(
+        "Neil Gaiman (Goodreads Author) & Terry Pratchett (Author)"
+    ) == {
+        "neil gaiman": "Neil Gaiman",
+        "terry pratchett": "Terry Pratchett",
     }
-    assert len(all_reads) == 5
-    updated_omens = next(item for item in all_reads if item["id"] == omens_read["id"])
-    assert updated_omens["rating"] == 5.0
-    assert updated_omens["read_at"] == "2026/03/01"
-    assert updated_omens["isbn"] == good_omens["structured_read"]["isbn"]
-    assert surviving_meta is not None
-    assert surviving_meta["description"] == "Verified Good Omens synopsis."
-
-    # Runtime shortlist filtering immediately hides decoupled Open Library work-ID matches,
-    # while keeping unverified v6 catalog ISBNs, sequels, omnibuses, and solo adaptations.
-    expected_visible_shortlist = {
-        saved_unverified_v6_isbn,
-        sequel_saved,
-        omnibus_saved,
-        solo_adaptation_saved,
+    assert book_author_display_map("N. K. Jemisin (Goodreads Author)") == {
+        "nk jemisin": "N. K. Jemisin",
     }
-    shortlist_ids = {item["id"] for item in main.recommendation_list(status="saved")}
-    assert shortlist_ids == expected_visible_shortlist
-
-    from auth_helpers import authenticated_headers
-    from fastapi.testclient import TestClient
-
-    client = TestClient(main.app)
-    headers = authenticated_headers()
-    saved_res = client.get("/api/overview?view=saved", headers=headers)
-    assert saved_res.status_code == 200
-    saved_overview = saved_res.json()
-    assert {item["id"] for item in saved_overview["recommendations"]} == expected_visible_shortlist
-    assert saved_overview["counts"]["shortlist_candidates"] == len(expected_visible_shortlist)
-    for scoped_query in ("", "?view=discover", "?view=decisions", "?view=settings", "?view=sources"):
-        scoped_res = client.get(f"/api/overview{scoped_query}", headers=headers)
-        assert scoped_res.status_code == 200
-        assert scoped_res.json()["counts"]["shortlist_candidates"] == len(
-            expected_visible_shortlist
-        )
-
-
-def test_mark_recommendation_read_transitions_sibling_shortlist_editions_and_merges_variant_read(
-    database,
-):
-    from fastapi.testclient import TestClient
-    from auth_helpers import authenticated_headers
-    from afterword_engine import main
-
-    time_war = COAUTHOR_FIXTURES["time_war"]
-
-    with transaction() as con:
-        con.execute("UPDATE candidates SET status='rejected'")
-        con.execute("DELETE FROM reads")
-        existing_read_id = con.execute(
-            "INSERT INTO reads(title,author,additional_authors,rating,read_at,source) "
-            "VALUES(?,?,?,?,?,?)",
-            (
-                time_war["structured_read"]["title"],
-                time_war["structured_read"]["author"],
-                time_war["structured_read"]["additional_authors"],
-                3.0,
-                "2025-01-10",
-                "goodreads_csv",
-            ),
-        ).lastrowid
-
-    clicked_edition = add_candidate(
-        time_war["subtitled_ampersand_edition"]["title"],
-        time_war["subtitled_ampersand_edition"]["author"],
-        status="saved",
-        score=89,
-    )
-    sibling_imported = add_candidate(
-        time_war["comma_unabridged_edition"]["title"],
-        time_war["comma_unabridged_edition"]["author"],
-        status="imported",
-        score=84,
-    )
-    distinct_sequel = add_candidate(
-        time_war["solo_stage_adaptation"]["title"],
-        time_war["solo_stage_adaptation"]["author"],
-        status="saved",
-        score=75,
-    )
-
-    client = TestClient(main.app)
-    headers = authenticated_headers()
-    res = client.post(
-        f"/api/recommendations/{clicked_edition}/read",
-        json={"rating": 5, "read_at": "2026-04-01"},
-        headers=headers,
-    )
-    assert res.status_code == 200
-    body = res.json()
-    assert body["read_id"] == existing_read_id
-    assert body["already_present"] is True
-    assert body["transitioned_shortlist_ids"] == [sibling_imported]
-
-    shortlist_res = client.get("/api/recommendations?status=saved", headers=headers)
-    assert shortlist_res.status_code == 200
-    assert [item["id"] for item in shortlist_res.json()] == [distinct_sequel]
-
-    with transaction() as con:
-        statuses = dict(
-            con.execute(
-                "SELECT id,status FROM candidates WHERE id IN (?,?,?)",
-                (clicked_edition, sibling_imported, distinct_sequel),
-            ).fetchall()
-        )
-        reads_count = con.execute("SELECT COUNT(*) FROM reads").fetchone()[0]
-        updated_read = dict(
-            con.execute("SELECT * FROM reads WHERE id=?", (existing_read_id,)).fetchone()
-        )
-
-    assert statuses == {
-        clicked_edition: "read",
-        sibling_imported: "read",
-        distinct_sequel: "saved",
+    assert book_author_display_map("Kurt Vonnegut, Jr. (Author)") == {
+        "kurt vonnegut": "Kurt Vonnegut",
     }
-    assert reads_count == 1
-    assert updated_read["rating"] == 5.0
-    assert updated_read["read_at"] == "2026-04-01"
+    assert book_author_display_map("Atkinson, Kate") == {
+        "atkinson kate": "Atkinson, Kate",
+    }
+    assert book_author_display_map("", "Unknown author", "Various", "Anonymous") == {}
+    assert book_row_author_display_map(
+        {
+            "author": "Amal El-Mohtar (Goodreads Author)",
+            "additional_authors": "Max Gladstone (Author), Unknown author",
+        }
+    ) == {
+        "amal el mohtar": "Amal El-Mohtar",
+        "max gladstone": "Max Gladstone",
+    }
+
+    # Cached contributor helpers still return independent mutable collections.
+    mutated_keys = book_author_identity_keys("Neil Gaiman & Terry Pratchett")
+    mutated_keys.add("injected")
+    assert book_author_identity_keys("Neil Gaiman & Terry Pratchett") == {
+        "neil gaiman",
+        "terry pratchett",
+    }
+    mutated_map = book_author_display_map("Neil Gaiman & Terry Pratchett")
+    mutated_map["injected"] = "Injected"
+    assert book_author_display_map("Neil Gaiman & Terry Pratchett") == {
+        "neil gaiman": "Neil Gaiman",
+        "terry pratchett": "Terry Pratchett",
+    }
 
 
 def test_series_volume_two_plus_guards_preserve_sequels_across_identity_and_serving(database):
@@ -1830,414 +1567,6 @@ def test_score_all_shelf_boost_and_currently_reading_do_not_collide_across_serie
     assert rows_by_id[drawing_cid]["status"] == "recommended"
     assert "On your Goodreads to-read shelf" not in rows_by_id[drawing_cid]["explanation"]
     assert rows_by_id[obelisk_cid]["status"] == "recommended"
-
-
-def test_verified_and_stale_work_id_fixtures_govern_serving_shortlist_shelf_promotion_and_matcher(
-    database,
-):
-    from types import SimpleNamespace
-    from afterword_engine.ingestion import (
-        delete_matching_goodreads_shelf_items_in_connection,
-        load_verified_read_metadata_rows_in_connection,
-        read_identity_rows_with_current_verified_work_ids,
-    )
-
-    work_fixtures = make_verified_and_stale_work_id_rows()
-    dark_tower = NEIGHBORING_SERIES_INSTALLMENT_FIXTURES["article_subtitled"]
-    gunslinger_editions = ALTERNATE_EDITION_FIXTURES["gunslinger_editions"]
-    time_war = COAUTHOR_FIXTURES["time_war"]
-
-    projected_memory_reads = read_identity_rows_with_current_verified_work_ids(
-        [work_fixtures["verified_read"], work_fixtures["stale_read_current"]],
-        work_fixtures["read_metadata_rows"],
-    )
-    matcher = BookRowIdentityMatcher.from_rows(projected_memory_reads)
-    for candidate, expected in [
-        (work_fixtures["matching_decoupled_candidate"], True),
-        (work_fixtures["matching_publication_work_candidate"], True),
-        (work_fixtures["stale_work_unrelated_candidate"], False),
-        (work_fixtures["unverified_v6_isbn_candidate"], False),
-    ]:
-        tuple_keys = book_row_exact_and_prefix_match_keys(candidate)
-        object_keys = SimpleNamespace(
-            exact_keys=tuple_keys[0], prefix_keys=tuple_keys[1]
-        )
-        assert matcher.matches(candidate) is expected
-        assert matcher.matches(candidate, candidate_keys=tuple_keys) is expected
-        assert matcher.matches(candidate, candidate_keys=object_keys) is expected
-
-    with transaction() as con:
-        con.execute("UPDATE candidates SET status='rejected'")
-        con.execute("DELETE FROM reads")
-        con.execute("DELETE FROM goodreads_shelf_items")
-        verified_read_id = con.execute(
-            "INSERT INTO reads(title,author,isbn,rating,read_at,source) VALUES(?,?,?,?,?,?)",
-            (
-                work_fixtures["verified_read"]["title"],
-                work_fixtures["verified_read"]["author"],
-                work_fixtures["verified_read"]["isbn"],
-                5.0,
-                work_fixtures["verified_read"]["read_at"],
-                "goodreads_csv",
-            ),
-        ).lastrowid
-        stale_read_id = con.execute(
-            "INSERT INTO reads(title,author,isbn,rating,read_at,source) VALUES(?,?,?,?,?,?)",
-            (
-                work_fixtures["stale_read_current"]["title"],
-                work_fixtures["stale_read_current"]["author"],
-                work_fixtures["stale_read_current"]["isbn"],
-                4.0,
-                work_fixtures["stale_read_current"]["read_at"],
-                "goodreads_csv",
-            ),
-        ).lastrowid
-        verified_db_row = dict(
-            con.execute("SELECT * FROM reads WHERE id=?", (verified_read_id,)).fetchone()
-        )
-        con.executemany(
-            "INSERT INTO read_metadata(read_id,verified_work_id,identity_provider,"
-            "identity_provider_id,identity_hash) VALUES(?,?,?,?,?)",
-            [
-                (
-                    verified_read_id,
-                    work_fixtures["read_metadata_rows"][0]["verified_work_id"],
-                    "openlibrary",
-                    work_fixtures["read_metadata_rows"][0]["identity_provider_id"],
-                    read_metadata_identity_hash(verified_db_row),
-                ),
-                (
-                    stale_read_id,
-                    work_fixtures["read_metadata_rows"][1]["verified_work_id"],
-                    "openlibrary",
-                    work_fixtures["read_metadata_rows"][1]["identity_provider_id"],
-                    work_fixtures["read_metadata_rows"][1]["identity_hash"],
-                ),
-            ],
-        )
-        con.executemany(
-            "INSERT INTO goodreads_shelf_items(shelf,source,title,author,additional_authors) "
-            "VALUES(?,?,?,?,?)",
-            [
-                (
-                    "to-read",
-                    "goodreads_csv",
-                    gunslinger_editions["unabridged"]["title"],
-                    gunslinger_editions["unabridged"]["author"],
-                    "",
-                ),
-                (
-                    "to-read",
-                    "goodreads_csv",
-                    dark_tower["book_two"]["title"],
-                    dark_tower["book_two"]["author"],
-                    "",
-                ),
-                (
-                    "currently-reading",
-                    "goodreads_csv",
-                    time_war["subtitled_ampersand_edition"]["title"],
-                    time_war["subtitled_ampersand_edition"]["author"],
-                    "",
-                ),
-                (
-                    "currently-reading",
-                    "goodreads_csv",
-                    time_war["solo_stage_adaptation"]["title"],
-                    time_war["solo_stage_adaptation"]["author"],
-                    "",
-                ),
-            ],
-        )
-
-    decoupled_discover_cid = add_candidate(
-        work_fixtures["matching_decoupled_candidate"]["title"],
-        work_fixtures["matching_decoupled_candidate"]["author"],
-        status="recommended",
-        score=96,
-    )
-    decoupled_saved_cid = add_candidate(
-        "Solenoid (Translated Paperback)",
-        "Sean Cotter",
-        status="saved",
-        score=94,
-    )
-    stale_discover_cid = add_candidate(
-        work_fixtures["stale_work_unrelated_candidate"]["title"],
-        work_fixtures["stale_work_unrelated_candidate"]["author"],
-        status="recommended",
-        score=95,
-    )
-    stale_saved_cid = add_candidate(
-        "The Lathe of Heaven",
-        "Ursula K. Le Guin",
-        status="saved",
-        score=91,
-    )
-    with transaction() as con:
-        for cid in (decoupled_discover_cid, decoupled_saved_cid):
-            con.execute(
-                "UPDATE candidate_quality SET quality_status='accepted',provider='google_books',"
-                "work_id=?,openlibrary_work_id=? WHERE candidate_id=?",
-                (
-                    f"gb-{cid}",
-                    work_fixtures["read_metadata_rows"][0]["verified_work_id"],
-                    cid,
-                ),
-            )
-        for cid in (stale_discover_cid, stale_saved_cid):
-            con.execute(
-                "UPDATE candidate_quality SET quality_status='accepted',provider='openlibrary',"
-                "work_id=?,openlibrary_work_id=? WHERE candidate_id=?",
-                (
-                    work_fixtures["read_metadata_rows"][1]["verified_work_id"]
-                    if cid == stale_discover_cid
-                    else "/works/OL59869W",
-                    work_fixtures["read_metadata_rows"][1]["verified_work_id"]
-                    if cid == stale_discover_cid
-                    else "/works/OL59869W",
-                    cid,
-                ),
-            )
-        # Also attach a second stale read_metadata row for /works/OL59869W to verify shortlist
-        # ignores stale metadata hashes just like Discover and Digest.
-        second_stale_read_id = con.execute(
-            "INSERT INTO reads(title,author,isbn,rating,read_at,source) VALUES(?,?,?,?,?,?)",
-            ("Rocannon's World", "Ursula K. Le Guin", "9780441732951", 4.0, "2026-04-03", "goodreads_csv"),
-        ).lastrowid
-        con.execute(
-            "INSERT INTO read_metadata(read_id,verified_work_id,identity_provider,"
-            "identity_provider_id,identity_hash) VALUES(?,?,?,?,?)",
-            (
-                second_stale_read_id,
-                "/works/OL59869W",
-                "openlibrary",
-                "/works/OL59869W",
-                work_fixtures["read_metadata_rows"][1]["identity_hash"],
-            ),
-        )
-
-    assert [item["id"] for item in recommendation_list(status="recommended", limit=None)] == [
-        stale_discover_cid
-    ]
-    assert [item["id"] for item in recommendation_list(status="saved", limit=None)] == [
-        stale_saved_cid
-    ]
-    assert [
-        item["id"]
-        for item in _candidate_rows({"minimum_score": 0, "maximum_books": 20, "only_new": False})
-    ] == [stale_discover_cid]
-
-    with transaction() as con:
-        con.execute(
-            "INSERT INTO reads(title,author,rating,read_at,source) VALUES(?,?,?,?,?)",
-            (
-                dark_tower["book_one"]["title"],
-                dark_tower["book_one"]["author"],
-                5.0,
-                dark_tower["book_one"]["read_at"],
-                "goodreads_csv",
-            ),
-        )
-        reconciler = __import__(
-            "afterword_engine.ingestion", fromlist=["ExistingReadReconciler"]
-        ).ExistingReadReconciler(con)
-        matched_pairs = reconciler.upsert_import_batch(
-            [
-                (
-                    gunslinger_editions["unabridged"]["title"],
-                    gunslinger_editions["unabridged"]["author"],
-                    "",
-                    5.0,
-                    "2026-04-05",
-                    None,
-                    "goodreads_rss",
-                ),
-                (
-                    time_war["subtitled_ampersand_edition"]["title"],
-                    time_war["subtitled_ampersand_edition"]["author"],
-                    "",
-                    5.0,
-                    "2026-04-06",
-                    None,
-                    "goodreads_rss",
-                ),
-            ]
-        )
-        delete_matching_goodreads_shelf_items_in_connection(
-            con,
-            [
-                *reconciler.touched_rows(),
-                *({"title": t, "author": a} for t, a in matched_pairs),
-            ],
-        )
-        remaining_shelf_titles = [
-            row["title"]
-            for row in con.execute(
-                "SELECT title FROM goodreads_shelf_items ORDER BY id"
-            ).fetchall()
-        ]
-        loaded_meta = load_verified_read_metadata_rows_in_connection(con)
-        assert len(loaded_meta) == 3
-
-    assert remaining_shelf_titles == [
-        dark_tower["book_two"]["title"],
-        time_war["solo_stage_adaptation"]["title"],
-    ]
-
-
-def test_mark_read_and_rating_sync_coordinate_variant_exposure_attribution_and_historical_triage(
-    database,
-):
-    from fastapi.testclient import TestClient
-    from auth_helpers import authenticated_headers
-    from afterword_engine import main
-    from afterword_engine.database import row
-    from afterword_engine.learning import create_recommendation_run
-
-    piranesi = ALTERNATE_EDITION_FIXTURES["piranesi"]
-    time_war = COAUTHOR_FIXTURES["time_war"]
-    dark_tower = NEIGHBORING_SERIES_INSTALLMENT_FIXTURES["article_subtitled"]
-
-    with transaction() as con:
-        con.execute("UPDATE candidates SET status='rejected'")
-        con.execute("DELETE FROM reads")
-
-    served_piranesi = add_candidate(
-        piranesi["base"]["title"],
-        piranesi["base"]["author"],
-        status="recommended",
-        score=95,
-    )
-    unserved_piranesi_audio = add_candidate(
-        piranesi["unabridged_audio"]["title"],
-        piranesi["unabridged_audio"]["author"],
-        status="imported",
-        score=88,
-    )
-    served_sequel = add_candidate(
-        dark_tower["book_two"]["title"],
-        dark_tower["book_two"]["author"],
-        status="recommended",
-        score=93,
-    )
-    historical_primary = add_candidate(
-        time_war["comma_unabridged_edition"]["title"],
-        time_war["comma_unabridged_edition"]["author"],
-        status="recommended",
-        score=92,
-    )
-    historical_variant = add_candidate(
-        time_war["subtitled_ampersand_edition"]["title"],
-        time_war["subtitled_ampersand_edition"]["author"],
-        status="saved",
-        score=87,
-    )
-    with transaction() as con:
-        con.executemany(
-            "UPDATE candidate_quality SET quality_status='accepted' WHERE candidate_id=?",
-            [
-                (served_piranesi,),
-                (unserved_piranesi_audio,),
-                (served_sequel,),
-                (historical_primary,),
-                (historical_variant,),
-            ],
-        )
-
-    run_id = create_recommendation_run(
-        [
-            {"id": served_piranesi, "score": 95},
-            {"id": served_sequel, "score": 93},
-            {"id": historical_primary, "score": 92},
-        ]
-    )
-    with transaction() as con:
-        con.execute(
-            "UPDATE recommendation_impressions SET presented_at=?,visible_at=NULL WHERE run_id=?",
-            ("2026-01-10T12:00:00+00:00", run_id),
-        )
-
-    client = TestClient(main.app)
-    headers = authenticated_headers()
-
-    # 1. Marking an unserved shortlist audio variant read attributes the outcome
-    # to the served canonical sibling edition while transitioning shortlist siblings.
-    mark_res = client.post(
-        f"/api/recommendations/{unserved_piranesi_audio}/read",
-        json={"rating": 5, "read_at": "2026-02-01"},
-        headers=headers,
-    )
-    assert mark_res.status_code == 200
-    piranesi_read_id = mark_res.json()["read_id"]
-    piranesi_outcome = row(
-        "SELECT o.read_id,o.label,o.label_kind,e.candidate_id,e.run_id "
-        "FROM recommendation_outcomes o "
-        "JOIN recommendation_events e ON e.id=o.event_id "
-        "WHERE o.read_id=?",
-        (piranesi_read_id,),
-    )
-    assert piranesi_outcome == {
-        "read_id": piranesi_read_id,
-        "label": 1.0,
-        "label_kind": "rating_positive",
-        "candidate_id": served_piranesi,
-        "run_id": run_id,
-    }
-
-    # 2. Historical triage on an exposed book records no causal outcome, and marking a
-    # sibling shortlist variant read without an explicit read_at preserves undated historical status.
-    hist_first = client.post(
-        f"/api/recommendations/{historical_primary}/read",
-        json={"historical": True, "rating": 4},
-        headers=headers,
-    )
-    assert hist_first.status_code == 200
-    hist_read_id = hist_first.json()["read_id"]
-    assert hist_first.json()["read_at"] is None
-
-    hist_second = client.post(
-        f"/api/recommendations/{historical_variant}/read",
-        json={"rating": 5},
-        headers=headers,
-    )
-    assert hist_second.status_code == 200
-    assert hist_second.json()["read_id"] == hist_read_id
-    assert hist_second.json()["already_present"] is True
-    assert hist_second.json()["read_at"] is None
-    assert (
-        row(
-            "SELECT COUNT(*) AS count FROM recommendation_outcomes WHERE read_id=?",
-            (hist_read_id,),
-        )["count"]
-        == 0
-    )
-
-    # 3. Neighboring series installment rating sync never attributes to a sibling sequel exposure.
-    with transaction() as con:
-        gunslinger_read_id = con.execute(
-            "INSERT INTO reads(title,author,rating,read_at,source) VALUES(?,?,?,?,?)",
-            (
-                dark_tower["book_one"]["title"],
-                dark_tower["book_one"]["author"],
-                None,
-                "2026-02-15",
-                "goodreads_csv",
-            ),
-        ).lastrowid
-    put_res = client.put(
-        f"/api/reading-history/{gunslinger_read_id}",
-        json={"rating": 5},
-        headers=headers,
-    )
-    assert put_res.status_code == 200
-    assert (
-        row(
-            "SELECT COUNT(*) AS count FROM recommendation_outcomes WHERE read_id=?",
-            (gunslinger_read_id,),
-        )["count"]
-        == 0
-    )
 
 
 def test_author_and_row_key_helpers_return_independent_mutable_sets():
@@ -2548,6 +1877,737 @@ def test_single_pass_per_row_parsing_across_serving_digest_scoring_and_quality(
     assert row_parse_calls == 6
 
 
+def test_book_row_author_identity_keys_readonly_reuses_normalized_identity_cache():
+    from afterword_engine import identity as identity_mod
+
+    identity_mod._cached_book_author_identity_keys.cache_clear()
+    sample = {
+        "author": "N. K. Jemisin (Goodreads Author)",
+        "additional_authors": "Mac Walters, Jr.",
+    }
+
+    readonly_first = identity_mod.book_row_author_identity_keys_readonly(sample)
+    readonly_second = identity_mod.book_row_author_identity_keys_readonly(sample)
+    assert isinstance(readonly_first, frozenset)
+    assert readonly_first is readonly_second
+    assert readonly_first == frozenset({"nk jemisin", "mac walters"})
+    assert identity_mod._cached_book_author_identity_keys.cache_info().hits >= 1
+
+    mutable_copy = identity_mod.book_row_author_identity_keys(sample)
+    assert isinstance(mutable_copy, set)
+    assert mutable_copy == {"nk jemisin", "mac walters"}
+    mutable_copy.add("mutated")
+    assert "mutated" not in identity_mod.book_row_author_identity_keys_readonly(sample)
+
+
+def test_csv_and_rss_imports_transition_shortlisted_variants_and_merge_reads_without_duplicates(
+    database, monkeypatch
+):
+    from afterword_engine import ingestion, main
+    from afterword_engine.ingestion import import_csv, import_goodreads_rss
+
+    shirer = ALTERNATE_EDITION_FIXTURES["shirer_history"]
+    piranesi = ALTERNATE_EDITION_FIXTURES["piranesi"]
+    translation = ALTERNATE_EDITION_FIXTURES["isbn_translation"]
+    good_omens = COAUTHOR_FIXTURES["good_omens"]
+    dune_family = NEIGHBORING_SERIES_INSTALLMENT_FIXTURES["prefix_sequels_and_omnibuses"]
+    work_fixtures = make_verified_and_stale_work_id_rows()
+
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='rejected'")
+        con.execute("DELETE FROM reads")
+
+    saved_subtitle = add_candidate(
+        shirer["subtitled_candidate"]["title"],
+        shirer["subtitled_candidate"]["author"],
+        status="saved",
+        score=88,
+    )
+    imported_coauthor = add_candidate(
+        good_omens["secondary_only_candidate"]["title"],
+        good_omens["secondary_only_candidate"]["author"],
+        status="imported",
+        score=85,
+    )
+    saved_isbn = add_candidate(
+        translation["translated_candidate"]["title"],
+        translation["translated_candidate"]["author"],
+        status="saved",
+        score=82,
+    )
+    saved_rss_variant = add_candidate(
+        piranesi["unabridged_audio"]["title"],
+        piranesi["unabridged_audio"]["author"],
+        status="saved",
+        score=91,
+    )
+    sequel_saved = add_candidate(
+        dune_family["dune_messiah"]["title"],
+        dune_family["dune_messiah"]["author"],
+        status="saved",
+        score=80,
+    )
+    omnibus_saved = add_candidate(
+        dune_family["dune_omnibus"]["title"],
+        dune_family["dune_omnibus"]["author"],
+        status="saved",
+        score=79,
+    )
+    solo_adaptation_saved = add_candidate(
+        good_omens["solo_script_adaptation"]["title"],
+        good_omens["solo_script_adaptation"]["author"],
+        status="saved",
+        score=77,
+    )
+    saved_unverified_v6_isbn = add_candidate(
+        work_fixtures["unverified_v6_isbn_candidate"]["title"],
+        work_fixtures["unverified_v6_isbn_candidate"]["author"],
+        status="saved",
+        score=76,
+    )
+    saved_decoupled_work = add_candidate(
+        "Dune (Google Books Edition)",
+        "F. Herbert",
+        status="saved",
+        score=86,
+    )
+    with transaction() as con:
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',isbn13=?,isbn_verified=1 "
+            "WHERE candidate_id=?",
+            (SHARED_TRANSLATION_ISBN13, saved_isbn),
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',audit_version='candidate-quality-v6',"
+            "isbn13=?,isbn_verified=0 WHERE candidate_id=?",
+            (SHARED_TRANSLATION_ISBN13, saved_unverified_v6_isbn),
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',provider='google_books',"
+            "work_id='gb-dune-vol',openlibrary_work_id=? "
+            "WHERE candidate_id=?",
+            (VERIFIED_DUNE_WORK_ID, saved_decoupled_work),
+        )
+
+    csv_payload = (
+        "Title,Author,Additional Authors,My Rating,Date Read,Exclusive Shelf,ISBN13\n"
+        f"{shirer['bare_read']['title']},{shirer['bare_read']['author']},,4,2026/02/10,read,=\"\"\n"
+        f"{good_omens['structured_read']['title']},{good_omens['structured_read']['author']},"
+        f"{good_omens['structured_read']['additional_authors']},4,2026/02/12,read,=\"{good_omens['structured_read']['isbn']}\"\n"
+        f"{translation['foreign_read']['title']},{translation['foreign_read']['author']},,5,2026/02/14,read,=\"{SHARED_TRANSLATION_ISBN13}\"\n"
+        f"{dune_family['dune']['title']},{dune_family['dune']['author']},,5,2026/02/15,read,=\"{dune_family['dune']['isbn']}\"\n"
+    ).encode("utf-8")
+    assert import_csv(csv_payload) == {"imported": 4, "source": "goodreads_csv"}
+
+    with transaction() as con:
+        con.execute(
+            "UPDATE reads SET openlibrary_work_id=? WHERE title='Dune'",
+            (VERIFIED_DUNE_WORK_ID,),
+        )
+        omens_read = dict(
+            con.execute("SELECT * FROM reads WHERE title='Good Omens'").fetchone()
+        )
+        con.execute(
+            "INSERT INTO read_metadata(read_id,verified_work_id,identity_provider,"
+            "identity_provider_id,identity_hash,description) VALUES(?,?,?,?,?,?)",
+            (
+                omens_read["id"],
+                VERIFIED_GOOD_OMENS_WORK_ID,
+                "openlibrary",
+                VERIFIED_GOOD_OMENS_WORK_ID,
+                read_metadata_identity_hash(omens_read),
+                "Verified Good Omens synopsis.",
+            ),
+        )
+
+    reimport_csv = (
+        "Title,Author,Additional Authors,My Rating,Date Read,Exclusive Shelf,ISBN13\n"
+        "Good Omens (Unabridged),Neil Gaiman,Terry Pratchett,5,2026/03/01,read,=\"9780062695505\"\n"
+    ).encode("utf-8")
+    assert import_csv(reimport_csv) == {"imported": 1, "source": "goodreads_csv"}
+
+    rss_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title>Piranesi</title>
+        <author_name>Susanna Clarke</author_name>
+        <user_rating>5</user_rating>
+        <user_read_at>2026/03/05</user_read_at>
+        <isbn13>9781635575637</isbn13>
+      </item>
+    </channel></rss>"""
+
+    async def fake_fetch_bytes(_url: str, **_kwargs):
+        return rss_xml, "application/rss+xml"
+
+    monkeypatch.setattr(ingestion, "fetch_bytes", fake_fetch_bytes)
+    assert (
+        asyncio.run(
+            import_goodreads_rss(
+                "https://www.goodreads.com/review/list_rss/12345?shelf=read"
+            )
+        )
+        == 1
+    )
+
+    with transaction() as con:
+        cand_statuses = dict(
+            con.execute(
+                "SELECT id,status FROM candidates WHERE id IN (?,?,?,?,?,?,?,?,?)",
+                (
+                    saved_subtitle,
+                    imported_coauthor,
+                    saved_isbn,
+                    saved_rss_variant,
+                    saved_unverified_v6_isbn,
+                    saved_decoupled_work,
+                    sequel_saved,
+                    omnibus_saved,
+                    solo_adaptation_saved,
+                ),
+            ).fetchall()
+        )
+        all_reads = [
+            dict(row)
+            for row in con.execute(
+                "SELECT id,title,author,rating,read_at,isbn FROM reads ORDER BY id"
+            ).fetchall()
+        ]
+        surviving_meta = con.execute(
+            "SELECT description FROM read_metadata WHERE read_id=?",
+            (omens_read["id"],),
+        ).fetchone()
+
+    assert cand_statuses == {
+        saved_subtitle: "read",
+        imported_coauthor: "read",
+        saved_isbn: "read",
+        saved_rss_variant: "read",
+        saved_unverified_v6_isbn: "saved",
+        saved_decoupled_work: "saved",
+        sequel_saved: "saved",
+        omnibus_saved: "saved",
+        solo_adaptation_saved: "saved",
+    }
+    assert len(all_reads) == 5
+    updated_omens = next(item for item in all_reads if item["id"] == omens_read["id"])
+    assert updated_omens["rating"] == 5.0
+    assert updated_omens["read_at"] == "2026/03/01"
+    assert updated_omens["isbn"] == good_omens["structured_read"]["isbn"]
+    assert surviving_meta is not None
+    assert surviving_meta["description"] == "Verified Good Omens synopsis."
+
+    expected_visible_shortlist = {
+        saved_unverified_v6_isbn,
+        sequel_saved,
+        omnibus_saved,
+        solo_adaptation_saved,
+    }
+    shortlist_ids = {item["id"] for item in main.recommendation_list(status="saved")}
+    assert shortlist_ids == expected_visible_shortlist
+
+    from auth_helpers import authenticated_headers
+    from fastapi.testclient import TestClient
+
+    client = TestClient(main.app)
+    headers = authenticated_headers()
+    saved_res = client.get("/api/overview?view=saved", headers=headers)
+    assert saved_res.status_code == 200
+    saved_overview = saved_res.json()
+    assert {item["id"] for item in saved_overview["recommendations"]} == expected_visible_shortlist
+    assert saved_overview["counts"]["shortlist_candidates"] == len(expected_visible_shortlist)
+    for scoped_query in ("", "?view=discover", "?view=decisions", "?view=settings", "?view=sources"):
+        scoped_res = client.get(f"/api/overview{scoped_query}", headers=headers)
+        assert scoped_res.status_code == 200
+        assert scoped_res.json()["counts"]["shortlist_candidates"] == len(
+            expected_visible_shortlist
+        )
+
+
+def test_mark_recommendation_read_transitions_sibling_shortlist_editions_and_merges_variant_read(
+    database,
+):
+    from fastapi.testclient import TestClient
+    from auth_helpers import authenticated_headers
+    from afterword_engine import main
+
+    time_war = COAUTHOR_FIXTURES["time_war"]
+
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='rejected'")
+        con.execute("DELETE FROM reads")
+        existing_read_id = con.execute(
+            "INSERT INTO reads(title,author,additional_authors,rating,read_at,source) "
+            "VALUES(?,?,?,?,?,?)",
+            (
+                time_war["structured_read"]["title"],
+                time_war["structured_read"]["author"],
+                time_war["structured_read"]["additional_authors"],
+                3.0,
+                "2025-01-10",
+                "goodreads_csv",
+            ),
+        ).lastrowid
+
+    clicked_edition = add_candidate(
+        time_war["subtitled_ampersand_edition"]["title"],
+        time_war["subtitled_ampersand_edition"]["author"],
+        status="saved",
+        score=89,
+    )
+    sibling_imported = add_candidate(
+        time_war["comma_unabridged_edition"]["title"],
+        time_war["comma_unabridged_edition"]["author"],
+        status="imported",
+        score=84,
+    )
+    distinct_sequel = add_candidate(
+        time_war["solo_stage_adaptation"]["title"],
+        time_war["solo_stage_adaptation"]["author"],
+        status="saved",
+        score=75,
+    )
+
+    client = TestClient(main.app)
+    headers = authenticated_headers()
+    res = client.post(
+        f"/api/recommendations/{clicked_edition}/read",
+        json={"rating": 5, "read_at": "2026-04-01"},
+        headers=headers,
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["read_id"] == existing_read_id
+    assert body["already_present"] is True
+    assert body["transitioned_shortlist_ids"] == [sibling_imported]
+
+    shortlist_res = client.get("/api/recommendations?status=saved", headers=headers)
+    assert shortlist_res.status_code == 200
+    assert [item["id"] for item in shortlist_res.json()] == [distinct_sequel]
+
+    with transaction() as con:
+        statuses = dict(
+            con.execute(
+                "SELECT id,status FROM candidates WHERE id IN (?,?,?)",
+                (clicked_edition, sibling_imported, distinct_sequel),
+            ).fetchall()
+        )
+        reads_count = con.execute("SELECT COUNT(*) FROM reads").fetchone()[0]
+        updated_read = dict(
+            con.execute("SELECT * FROM reads WHERE id=?", (existing_read_id,)).fetchone()
+        )
+
+    assert statuses == {
+        clicked_edition: "read",
+        sibling_imported: "read",
+        distinct_sequel: "saved",
+    }
+    assert reads_count == 1
+    assert updated_read["rating"] == 5.0
+    assert updated_read["read_at"] == "2026-04-01"
+
+
+def test_verified_and_stale_work_id_fixtures_govern_serving_shortlist_shelf_promotion_and_matcher(
+    database,
+):
+    from types import SimpleNamespace
+    from afterword_engine.ingestion import (
+        delete_matching_goodreads_shelf_items_in_connection,
+        load_verified_read_metadata_rows_in_connection,
+        read_identity_rows_with_current_verified_work_ids,
+    )
+
+    work_fixtures = make_verified_and_stale_work_id_rows()
+    dark_tower = NEIGHBORING_SERIES_INSTALLMENT_FIXTURES["article_subtitled"]
+    gunslinger_editions = ALTERNATE_EDITION_FIXTURES["gunslinger_editions"]
+    time_war = COAUTHOR_FIXTURES["time_war"]
+
+    projected_memory_reads = read_identity_rows_with_current_verified_work_ids(
+        [work_fixtures["verified_read"], work_fixtures["stale_read_current"]],
+        work_fixtures["read_metadata_rows"],
+    )
+    matcher = BookRowIdentityMatcher.from_rows(projected_memory_reads)
+    for candidate, expected in [
+        (work_fixtures["matching_decoupled_candidate"], True),
+        (work_fixtures["matching_publication_work_candidate"], True),
+        (work_fixtures["stale_work_unrelated_candidate"], False),
+        (work_fixtures["unverified_v6_isbn_candidate"], False),
+    ]:
+        tuple_keys = book_row_exact_and_prefix_match_keys(candidate)
+        object_keys = SimpleNamespace(
+            exact_keys=tuple_keys[0], prefix_keys=tuple_keys[1]
+        )
+        assert matcher.matches(candidate) is expected
+        assert matcher.matches(candidate, candidate_keys=tuple_keys) is expected
+        assert matcher.matches(candidate, candidate_keys=object_keys) is expected
+
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='rejected'")
+        con.execute("DELETE FROM reads")
+        con.execute("DELETE FROM goodreads_shelf_items")
+        verified_read_id = con.execute(
+            "INSERT INTO reads(title,author,isbn,rating,read_at,source) VALUES(?,?,?,?,?,?)",
+            (
+                work_fixtures["verified_read"]["title"],
+                work_fixtures["verified_read"]["author"],
+                work_fixtures["verified_read"]["isbn"],
+                5.0,
+                work_fixtures["verified_read"]["read_at"],
+                "goodreads_csv",
+            ),
+        ).lastrowid
+        stale_read_id = con.execute(
+            "INSERT INTO reads(title,author,isbn,rating,read_at,source) VALUES(?,?,?,?,?,?)",
+            (
+                work_fixtures["stale_read_current"]["title"],
+                work_fixtures["stale_read_current"]["author"],
+                work_fixtures["stale_read_current"]["isbn"],
+                4.0,
+                work_fixtures["stale_read_current"]["read_at"],
+                "goodreads_csv",
+            ),
+        ).lastrowid
+        verified_db_row = dict(
+            con.execute("SELECT * FROM reads WHERE id=?", (verified_read_id,)).fetchone()
+        )
+        con.executemany(
+            "INSERT INTO read_metadata(read_id,verified_work_id,identity_provider,"
+            "identity_provider_id,identity_hash) VALUES(?,?,?,?,?)",
+            [
+                (
+                    verified_read_id,
+                    work_fixtures["read_metadata_rows"][0]["verified_work_id"],
+                    "openlibrary",
+                    work_fixtures["read_metadata_rows"][0]["identity_provider_id"],
+                    read_metadata_identity_hash(verified_db_row),
+                ),
+                (
+                    stale_read_id,
+                    work_fixtures["read_metadata_rows"][1]["verified_work_id"],
+                    "openlibrary",
+                    work_fixtures["read_metadata_rows"][1]["identity_provider_id"],
+                    work_fixtures["read_metadata_rows"][1]["identity_hash"],
+                ),
+            ],
+        )
+        con.executemany(
+            "INSERT INTO goodreads_shelf_items(shelf,source,title,author,additional_authors) "
+            "VALUES(?,?,?,?,?)",
+            [
+                (
+                    "to-read",
+                    "goodreads_csv",
+                    gunslinger_editions["unabridged"]["title"],
+                    gunslinger_editions["unabridged"]["author"],
+                    "",
+                ),
+                (
+                    "to-read",
+                    "goodreads_csv",
+                    dark_tower["book_two"]["title"],
+                    dark_tower["book_two"]["author"],
+                    "",
+                ),
+                (
+                    "currently-reading",
+                    "goodreads_csv",
+                    time_war["subtitled_ampersand_edition"]["title"],
+                    time_war["subtitled_ampersand_edition"]["author"],
+                    "",
+                ),
+                (
+                    "currently-reading",
+                    "goodreads_csv",
+                    time_war["solo_stage_adaptation"]["title"],
+                    time_war["solo_stage_adaptation"]["author"],
+                    "",
+                ),
+            ],
+        )
+
+    decoupled_discover_cid = add_candidate(
+        work_fixtures["matching_decoupled_candidate"]["title"],
+        work_fixtures["matching_decoupled_candidate"]["author"],
+        status="recommended",
+        score=96,
+    )
+    decoupled_saved_cid = add_candidate(
+        "Solenoid (Translated Paperback)",
+        "Sean Cotter",
+        status="saved",
+        score=94,
+    )
+    stale_discover_cid = add_candidate(
+        work_fixtures["stale_work_unrelated_candidate"]["title"],
+        work_fixtures["stale_work_unrelated_candidate"]["author"],
+        status="recommended",
+        score=95,
+    )
+    stale_saved_cid = add_candidate(
+        "The Lathe of Heaven",
+        "Ursula K. Le Guin",
+        status="saved",
+        score=91,
+    )
+    with transaction() as con:
+        for cid in (decoupled_discover_cid, decoupled_saved_cid):
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',provider='google_books',"
+                "work_id=?,openlibrary_work_id=? WHERE candidate_id=?",
+                (
+                    f"gb-{cid}",
+                    work_fixtures["read_metadata_rows"][0]["verified_work_id"],
+                    cid,
+                ),
+            )
+        for cid in (stale_discover_cid, stale_saved_cid):
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',provider='openlibrary',"
+                "work_id=?,openlibrary_work_id=? WHERE candidate_id=?",
+                (
+                    work_fixtures["read_metadata_rows"][1]["verified_work_id"]
+                    if cid == stale_discover_cid
+                    else "/works/OL59869W",
+                    work_fixtures["read_metadata_rows"][1]["verified_work_id"]
+                    if cid == stale_discover_cid
+                    else "/works/OL59869W",
+                    cid,
+                ),
+            )
+        second_stale_read_id = con.execute(
+            "INSERT INTO reads(title,author,isbn,rating,read_at,source) VALUES(?,?,?,?,?,?)",
+            ("Rocannon's World", "Ursula K. Le Guin", "9780441732951", 4.0, "2026-04-03", "goodreads_csv"),
+        ).lastrowid
+        con.execute(
+            "INSERT INTO read_metadata(read_id,verified_work_id,identity_provider,"
+            "identity_provider_id,identity_hash) VALUES(?,?,?,?,?)",
+            (
+                second_stale_read_id,
+                "/works/OL59869W",
+                "openlibrary",
+                "/works/OL59869W",
+                work_fixtures["read_metadata_rows"][1]["identity_hash"],
+            ),
+        )
+
+    assert [item["id"] for item in recommendation_list(status="recommended", limit=None)] == [
+        stale_discover_cid
+    ]
+    assert [item["id"] for item in recommendation_list(status="saved", limit=None)] == [
+        stale_saved_cid
+    ]
+    assert [
+        item["id"]
+        for item in _candidate_rows({"minimum_score": 0, "maximum_books": 20, "only_new": False})
+    ] == [stale_discover_cid]
+
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO reads(title,author,rating,read_at,source) VALUES(?,?,?,?,?)",
+            (
+                dark_tower["book_one"]["title"],
+                dark_tower["book_one"]["author"],
+                5.0,
+                dark_tower["book_one"]["read_at"],
+                "goodreads_csv",
+            ),
+        )
+        reconciler = __import__(
+            "afterword_engine.ingestion", fromlist=["ExistingReadReconciler"]
+        ).ExistingReadReconciler(con)
+        matched_pairs = reconciler.upsert_import_batch(
+            [
+                (
+                    gunslinger_editions["unabridged"]["title"],
+                    gunslinger_editions["unabridged"]["author"],
+                    "",
+                    5.0,
+                    "2026-04-05",
+                    None,
+                    "goodreads_rss",
+                ),
+                (
+                    time_war["subtitled_ampersand_edition"]["title"],
+                    time_war["subtitled_ampersand_edition"]["author"],
+                    "",
+                    5.0,
+                    "2026-04-06",
+                    None,
+                    "goodreads_rss",
+                ),
+            ]
+        )
+        delete_matching_goodreads_shelf_items_in_connection(
+            con,
+            [
+                *reconciler.touched_rows(),
+                *({"title": t, "author": a} for t, a in matched_pairs),
+            ],
+        )
+        remaining_shelf_titles = [
+            row["title"]
+            for row in con.execute(
+                "SELECT title FROM goodreads_shelf_items ORDER BY id"
+            ).fetchall()
+        ]
+        loaded_meta = load_verified_read_metadata_rows_in_connection(con)
+        assert len(loaded_meta) == 3
+
+    assert remaining_shelf_titles == [
+        dark_tower["book_two"]["title"],
+        time_war["solo_stage_adaptation"]["title"],
+    ]
+
+
+def test_mark_read_and_rating_sync_coordinate_variant_exposure_attribution_and_historical_triage(
+    database,
+):
+    from fastapi.testclient import TestClient
+    from auth_helpers import authenticated_headers
+    from afterword_engine import main
+    from afterword_engine.database import row
+    from afterword_engine.learning import create_recommendation_run
+
+    piranesi = ALTERNATE_EDITION_FIXTURES["piranesi"]
+    time_war = COAUTHOR_FIXTURES["time_war"]
+    dark_tower = NEIGHBORING_SERIES_INSTALLMENT_FIXTURES["article_subtitled"]
+
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='rejected'")
+        con.execute("DELETE FROM reads")
+
+    served_piranesi = add_candidate(
+        piranesi["base"]["title"],
+        piranesi["base"]["author"],
+        status="recommended",
+        score=95,
+    )
+    unserved_piranesi_audio = add_candidate(
+        piranesi["unabridged_audio"]["title"],
+        piranesi["unabridged_audio"]["author"],
+        status="imported",
+        score=88,
+    )
+    served_sequel = add_candidate(
+        dark_tower["book_two"]["title"],
+        dark_tower["book_two"]["author"],
+        status="recommended",
+        score=93,
+    )
+    historical_primary = add_candidate(
+        time_war["comma_unabridged_edition"]["title"],
+        time_war["comma_unabridged_edition"]["author"],
+        status="recommended",
+        score=92,
+    )
+    historical_variant = add_candidate(
+        time_war["subtitled_ampersand_edition"]["title"],
+        time_war["subtitled_ampersand_edition"]["author"],
+        status="saved",
+        score=87,
+    )
+    with transaction() as con:
+        con.executemany(
+            "UPDATE candidate_quality SET quality_status='accepted' WHERE candidate_id=?",
+            [
+                (served_piranesi,),
+                (unserved_piranesi_audio,),
+                (served_sequel,),
+                (historical_primary,),
+                (historical_variant,),
+            ],
+        )
+
+    run_id = create_recommendation_run(
+        [
+            {"id": served_piranesi, "score": 95},
+            {"id": served_sequel, "score": 93},
+            {"id": historical_primary, "score": 92},
+        ]
+    )
+    with transaction() as con:
+        con.execute(
+            "UPDATE recommendation_impressions SET presented_at=?,visible_at=NULL WHERE run_id=?",
+            ("2026-01-10T12:00:00+00:00", run_id),
+        )
+
+    client = TestClient(main.app)
+    headers = authenticated_headers()
+
+    mark_res = client.post(
+        f"/api/recommendations/{unserved_piranesi_audio}/read",
+        json={"rating": 5, "read_at": "2026-02-01"},
+        headers=headers,
+    )
+    assert mark_res.status_code == 200
+    piranesi_read_id = mark_res.json()["read_id"]
+    piranesi_outcome = row(
+        "SELECT o.read_id,o.label,o.label_kind,e.candidate_id,e.run_id "
+        "FROM recommendation_outcomes o "
+        "JOIN recommendation_events e ON e.id=o.event_id "
+        "WHERE o.read_id=?",
+        (piranesi_read_id,),
+    )
+    assert piranesi_outcome == {
+        "read_id": piranesi_read_id,
+        "label": 1.0,
+        "label_kind": "rating_positive",
+        "candidate_id": served_piranesi,
+        "run_id": run_id,
+    }
+
+    hist_first = client.post(
+        f"/api/recommendations/{historical_primary}/read",
+        json={"historical": True, "rating": 4},
+        headers=headers,
+    )
+    assert hist_first.status_code == 200
+    hist_read_id = hist_first.json()["read_id"]
+    assert hist_first.json()["read_at"] is None
+
+    hist_second = client.post(
+        f"/api/recommendations/{historical_variant}/read",
+        json={"rating": 5},
+        headers=headers,
+    )
+    assert hist_second.status_code == 200
+    assert hist_second.json()["read_id"] == hist_read_id
+    assert hist_second.json()["already_present"] is True
+    assert hist_second.json()["read_at"] is None
+    assert (
+        row(
+            "SELECT COUNT(*) AS count FROM recommendation_outcomes WHERE read_id=?",
+            (hist_read_id,),
+        )["count"]
+        == 0
+    )
+
+    with transaction() as con:
+        gunslinger_read_id = con.execute(
+            "INSERT INTO reads(title,author,rating,read_at,source) VALUES(?,?,?,?,?)",
+            (
+                dark_tower["book_one"]["title"],
+                dark_tower["book_one"]["author"],
+                None,
+                "2026-02-15",
+                "goodreads_csv",
+            ),
+        ).lastrowid
+    put_res = client.put(
+        f"/api/reading-history/{gunslinger_read_id}",
+        json={"rating": 5},
+        headers=headers,
+    )
+    assert put_res.status_code == 200
+    assert (
+        row(
+            "SELECT COUNT(*) AS count FROM recommendation_outcomes WHERE read_id=?",
+            (gunslinger_read_id,),
+        )["count"]
+        == 0
+    )
+
+
 def test_multi_tracker_variant_import_and_fractional_sub_one_ratings_reconcile_and_score(
     database,
 ):
@@ -2594,7 +2654,6 @@ def test_multi_tracker_variant_import_and_fractional_sub_one_ratings_reconcile_a
         async def embed(self, texts):
             return [[1.0, 0.25] for _ in texts]
 
-    # Sub-1.0 fractional ratings (0.5★) stay aligned between `reads` and `reads_for_ranking`.
     assert asyncio.run(score_all(embedder=FractionalEmbedder())) == 1
 
     bookwyrm_variant_csv = (
@@ -2639,7 +2698,6 @@ def test_multi_tracker_variant_import_and_fractional_sub_one_ratings_reconcile_a
         ("storygraph_csv", "to-read", "Piranesi"),
     ]
 
-    # Partial year and year-month completion dates (#478) preserve precision and recency ordering.
     from afterword_engine.read_dates import read_recency_key
 
     assert read_recency_key({"id": 1, "read_at": "2024"}) < read_recency_key(
@@ -2748,7 +2806,6 @@ def test_read_profile_variant_deduplication_rehydration_subset_and_leave_one_out
         publication_era=False,
     )
     assert ranked_slim == ranked_wrapper
-    # Comma unabridged edition excludes the collapsed subtitled ampersand variant at id=2
     assert (
         "Closest highly rated title: This Is How You Lose the Time War: The Letters of Red and Blue"
         not in ranked_slim[0]["explanation"]
@@ -2764,3 +2821,174 @@ def test_read_profile_variant_deduplication_rehydration_subset_and_leave_one_out
     )
     assert ranked_sub[0]["score"] == 54.0
 
+
+def test_cross_import_matching_partial_chronology_rss_isbn_repair_and_read_deletion_restoration(
+    database, monkeypatch
+):
+    from auth_helpers import authenticated_headers
+    from fastapi.testclient import TestClient
+    from afterword_engine import ingestion, main
+    from afterword_engine.ingestion import import_csv, import_goodreads_rss
+
+    time_war = COAUTHOR_FIXTURES["time_war"]
+
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='rejected'")
+        con.execute("DELETE FROM reads")
+
+    saved_variant_cid = add_candidate(
+        time_war["subtitled_ampersand_edition"]["title"],
+        time_war["subtitled_ampersand_edition"]["author"],
+        status="saved",
+        score=91,
+    )
+    imported_coauthor_cid = add_candidate(
+        "This Is How You Lose the Time War (Unabridged)",
+        "Max Gladstone (Goodreads Author)",
+        status="imported",
+        score=87,
+    )
+    distinct_solo_cid = add_candidate(
+        time_war["solo_stage_adaptation"]["title"],
+        time_war["solo_stage_adaptation"]["author"],
+        status="saved",
+        score=78,
+    )
+    with transaction() as con:
+        con.executemany(
+            "UPDATE candidate_quality SET quality_status='accepted' WHERE candidate_id=?",
+            [(saved_variant_cid,), (imported_coauthor_cid,), (distinct_solo_cid,)],
+        )
+
+    # 1) StoryGraph CSV with partial 4-digit year (#411) imports one read and transitions
+    #    both saved and imported shortlist variants while keeping the solo adaptation.
+    storygraph_year_csv = (
+        "Title,Authors,Contributors,ISBN/UID,Read Status,Last Date Read,Dates Read,Star Rating\n"
+        "This Is How You Lose the Time War,Amal El-Mohtar,Max Gladstone,9781534431003,read,2024,,3.5\n"
+    ).encode("utf-8")
+    assert import_csv(storygraph_year_csv) == {"imported": 1, "source": "storygraph_csv"}
+
+    with transaction() as con:
+        seeded = dict(con.execute("SELECT * FROM reads").fetchone())
+        read_id = int(seeded["id"])
+        con.execute(
+            "UPDATE reads SET openlibrary_work_id='/works/OL20162799W' WHERE id=?",
+            (read_id,),
+        )
+        seeded = dict(con.execute("SELECT * FROM reads WHERE id=?", (read_id,)).fetchone())
+        con.execute(
+            "INSERT INTO read_metadata("
+            "read_id, verified_work_id, identity_provider, identity_provider_id, identity_hash, description"
+            ") VALUES(?, '/works/OL20162799W', 'openlibrary', '9781534431003', ?, 'Verified Time War synopsis.')",
+            (read_id, read_metadata_identity_hash(seeded)),
+        )
+
+    # 2) Cross-import BookWyrm partial YYYY-MM (#411) updates in place, whereas an older
+    #    Goodreads CSV partial YYYY does not clobber the newer rating or completion month.
+    bookwyrm_ym_csv = (
+        "title,author_text,shelf_name,rating,finish_dates\n"
+        "This Is How You Lose the Time War: The Letters,Amal El-Mohtar & Max Gladstone,read,4.5,2024-09\n"
+    ).encode("utf-8")
+    assert import_csv(bookwyrm_ym_csv) == {"imported": 1, "source": "bookwyrm_csv"}
+
+    older_year_csv = (
+        "Title,Author,Additional Authors,My Rating,Date Read,Exclusive Shelf,ISBN13\n"
+        "This Is How You Lose the Time War (Unabridged),Amal El-Mohtar,Max Gladstone,2,2023,read,=\"\"\n"
+    ).encode("utf-8")
+    assert import_csv(older_year_csv) == {"imported": 1, "source": "goodreads_csv"}
+
+    # 3) Goodreads RSS sync with 10-digit <isbn> (not explicit <isbn13>) updates rating/date
+    #    on the variant row while preserving canonical ISBN-13 and verified read_metadata.
+    rss_isbn10_payload = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title>This Is How You Lose the Time War (Time War, #1)</title>
+        <author_name>Amal El-Mohtar</author_name>
+        <user_rating>5</user_rating>
+        <user_read_at>2025/02/14</user_read_at>
+        <isbn>1534430989</isbn>
+      </item>
+    </channel></rss>"""
+
+    async def fake_rss_isbn10(_url: str, **_kwargs):
+        return rss_isbn10_payload, "application/rss+xml"
+
+    monkeypatch.setattr(ingestion, "fetch_bytes", fake_rss_isbn10)
+    assert (
+        asyncio.run(
+            import_goodreads_rss(
+                "https://www.goodreads.com/review/list_rss/12345?shelf=read"
+            )
+        )
+        == 1
+    )
+
+    with transaction() as con:
+        reads_after_rss = [dict(r) for r in con.execute("SELECT * FROM reads").fetchall()]
+        meta_count_before_explicit = con.execute(
+            "SELECT COUNT(*) FROM read_metadata WHERE read_id=?", (read_id,)
+        ).fetchone()[0]
+    assert len(reads_after_rss) == 1
+    assert reads_after_rss[0]["id"] == read_id
+    assert reads_after_rss[0]["rating"] == 5.0
+    assert reads_after_rss[0]["read_at"] == "2025/02/14"
+    assert reads_after_rss[0]["isbn"] == "9781534431003"
+    assert reads_after_rss[0]["additional_authors"] == "Max Gladstone"
+    assert meta_count_before_explicit == 1
+
+    # Explicit changed <isbn13> on RSS updates ISBN and resets verified metadata linkage.
+    rss_explicit_isbn13_payload = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title>This Is How You Lose the Time War (Time War, #1)</title>
+        <author_name>Amal El-Mohtar</author_name>
+        <user_rating>5</user_rating>
+        <user_read_at>2025/02/15</user_read_at>
+        <isbn13>9781529405231</isbn13>
+      </item>
+    </channel></rss>"""
+
+    async def fake_rss_explicit(_url: str, **_kwargs):
+        return rss_explicit_isbn13_payload, "application/rss+xml"
+
+    monkeypatch.setattr(ingestion, "fetch_bytes", fake_rss_explicit)
+    assert (
+        asyncio.run(
+            import_goodreads_rss(
+                "https://www.goodreads.com/review/list_rss/12345?shelf=read"
+            )
+        )
+        == 1
+    )
+    with transaction() as con:
+        after_explicit = dict(
+            con.execute("SELECT isbn, openlibrary_work_id FROM reads WHERE id=?", (read_id,)).fetchone()
+        )
+        meta_after_explicit = con.execute(
+            "SELECT COUNT(*) FROM read_metadata WHERE read_id=?", (read_id,)
+        ).fetchone()[0]
+    assert after_explicit == {"isbn": "9781529405231", "openlibrary_work_id": ""}
+    assert meta_after_explicit == 0
+
+    # 4) Deleting the reconciled read entry (#395) restores both variant-transitioned
+    #    candidates to Shortlist (or Discover) while leaving distinct works intact.
+    client = TestClient(main.app)
+    headers = authenticated_headers()
+    del_res = client.delete(
+        f"/api/reading-history/{read_id}?target_status=shortlist",
+        headers=headers,
+    )
+    assert del_res.status_code == 200
+    del_body = del_res.json()
+    assert set(del_body["updated_candidate_ids"]) == {
+        saved_variant_cid,
+        imported_coauthor_cid,
+    }
+    shortlist_after_delete = {
+        item["id"] for item in main.recommendation_list(status="saved")
+    }
+    assert shortlist_after_delete == {
+        saved_variant_cid,
+        imported_coauthor_cid,
+        distinct_solo_cid,
+    }

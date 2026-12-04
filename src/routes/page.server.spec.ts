@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { isHttpError } from "@sveltejs/kit";
+import { isHttpError, isRedirect } from "@sveltejs/kit";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { actions, load } from "./+page.server";
 
@@ -375,6 +375,39 @@ describe("page actions", () => {
       );
     }
     expect(warnSpy).not.toHaveBeenCalled();
+  });
+
+  it("clears the session cookie and redirects to /login instead of throwing 503 when overview returns 401", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ detail: "Authentication required" }), {
+        status: 401,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const deleteCookie = vi.fn();
+
+    let thrown: unknown;
+    try {
+      await load({
+        url: new URL("http://afterword.test/?view=history"),
+        request: new Request("http://afterword.test/?view=history"),
+        cookies: { delete: deleteCookie },
+        locals: { user: { id: "deleted-user", profile_id: "deleted-profile" } },
+      } as never);
+    } catch (error) {
+      thrown = error;
+    }
+
+    expect(isRedirect(thrown)).toBe(true);
+    if (isRedirect(thrown)) {
+      expect(thrown.status).toBe(303);
+      expect(thrown.location).toBe("/login?next=%2F%3Fview%3Dhistory");
+    }
+    expect(deleteCookie).toHaveBeenCalledWith(
+      "bookward_session",
+      expect.objectContaining({ path: "/", httpOnly: true, sameSite: "lax" }),
+    );
   });
 
   it("marks a recommended book as read with whole, quarter-star, or cleared blank rating and no device session", async () => {
@@ -953,6 +986,8 @@ describe("page actions", () => {
           last_attempted_at: null,
         },
       },
+      job_id: "4",
+      source_id: 12,
     });
     expect(fetchMock).toHaveBeenNthCalledWith(
       1,
@@ -1451,6 +1486,7 @@ describe("page actions", () => {
     expect(editResult).toEqual({
       message:
         "Source updated; a fresh scan is queued (18 untagged books queued for catalog verification). Earlier books stay attributed to this source.",
+      job_id: "job-19",
       delta: {
         sourceUpsert: {
           id: 19,
@@ -1506,6 +1542,7 @@ describe("page actions", () => {
     expect(filterSaveResult).toEqual({
       message:
         "Source filters updated (15 untagged books queued for catalog verification); a fresh scan is queued.",
+      job_id: "job-20",
       delta: {
         sourcePatch: {
           id: 19,
@@ -1580,6 +1617,7 @@ describe("page actions", () => {
       delta: {
         profile: { google_books_api_key_set: true },
       },
+      job_ids: ["10", "11"],
     });
 
     const goodForm = new FormData();
@@ -1595,6 +1633,7 @@ describe("page actions", () => {
       delta: {
         profile: { google_books_api_key_set: true },
       },
+      job_ids: ["11", "12"],
     });
   });
 
@@ -1780,7 +1819,9 @@ describe("page actions", () => {
 
     expect(result).toEqual({
       message: "Embedding rebuild is still running (job-1234).",
-      reloadWorkspace: true,
+      job_id: "job-1234567890",
+      pending: true,
+      reloadWorkspace: false,
     });
     expect(fetchMock).toHaveBeenCalledTimes(21);
   });
@@ -1991,7 +2032,9 @@ describe("page actions", () => {
 
     expect(result).toEqual({
       message: "Refresh is still running (sync-123).",
-      reloadWorkspace: true,
+      job_id: "sync-123456",
+      pending: true,
+      reloadWorkspace: false,
     });
     expect(fetchMock).toHaveBeenCalledTimes(21);
   });
@@ -2603,7 +2646,8 @@ describe("page actions", () => {
         }),
       } as never),
     ).resolves.toEqual({
-      message: "Source changed to a one-time import.",
+      message: "Source changed to a one-time import; a fresh scan is queued.",
+      job_id: "job-source-14",
       delta: {
         sourcePatch: {
           id: 14,
@@ -2625,7 +2669,8 @@ describe("page actions", () => {
         }),
       } as never),
     ).resolves.toEqual({
-      message: "Source restored to a permanent feed.",
+      message: "Source restored to a permanent feed; a fresh scan is queued.",
+      job_id: "job-source-14",
       delta: {
         sourcePatch: {
           id: 14,
@@ -2645,6 +2690,7 @@ describe("page actions", () => {
       } as never),
     ).resolves.toEqual({
       message: "Source refresh queued.",
+      job_id: "job-source-14",
       delta: {
         sourcePatch: { id: 14 },
       },
@@ -2878,7 +2924,7 @@ describe("page actions", () => {
       reclaimable_bytes: 2 * 1024 * 1024,
       auto_vacuum_mode: "incremental",
       evidence_used_bytes: 64 * 1024 * 1024,
-      evidence_quota_bytes: 512 * 1024 * 1024,
+      evidence_quota_bytes: 2 * 1024 * 1024 * 1024,
       evidence_status: "healthy",
     };
     let compactCalls = 0;
@@ -3312,6 +3358,137 @@ describe("page actions", () => {
     });
   });
 
+  it("exposes recovery hold status without a browser dismiss action and forwards confirmed manual backup requests", async () => {
+    const overview = {
+      recommendations: [],
+      history: [],
+      sources: [],
+      settings: {
+        embedding_backend: "local",
+        embedding_model: "hashing-768",
+        embedding_url: "",
+        embedding_api_key_set: false,
+        librarr_url: "",
+        librarr_api_key_set: false,
+        librarr_media_type: "audiobook",
+        digest: {},
+      },
+    };
+    const backupStatus = {
+      enabled: true,
+      interval_hours: 24,
+      retention_count: 1,
+      recovery_hold: true,
+      recovery_hold_at: "2026-11-21T20:00:00+00:00",
+      last_success_at: "2026-11-20T19:00:00+00:00",
+      last_error: null,
+      next_backup_at: null,
+      backups: [
+        {
+          id: "bookward-20261120T190000Z-aaaa1111",
+          created_at: "2026-11-20T19:00:00+00:00",
+          size_bytes: 65536,
+        },
+        {
+          id: "bookward-20261119T190000Z-bbbb2222",
+          created_at: "2026-11-19T19:00:00+00:00",
+          size_bytes: 61440,
+        },
+      ],
+    };
+    const fetchMock = vi.fn().mockImplementation((input: string) => {
+      const payload = input.includes("/api/backups") ? backupStatus : overview;
+      return Promise.resolve(
+        new Response(JSON.stringify(payload), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const loaded = (await load({
+      url: new URL("http://afterword.test/?view=settings"),
+      locals: { user: null },
+    } as never)) as {
+      backupStatus: typeof backupStatus;
+    };
+    expect(loaded.backupStatus.recovery_hold).toBe(true);
+    expect(loaded.backupStatus.backups[0].id).toBe(
+      "bookward-20261120T190000Z-aaaa1111",
+    );
+    expect("dismissRecoveryHold" in actions).toBe(false);
+
+    fetchMock.mockClear();
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          detail:
+            "A recovery hold is active for this profile database. Confirm creating a manual snapshot while keeping the recovery hold active.",
+        }),
+        {
+          status: 409,
+          headers: { "content-type": "application/json" },
+        },
+      ),
+    );
+    const unconfirmedCreate = await actions.createBackup!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: new FormData(),
+      }),
+    } as never);
+    expect(unconfirmedCreate).toMatchObject({ status: 409 });
+    expect(fetchMock).toHaveBeenCalledWith(
+      "http://127.0.0.1:8000/api/backups/create",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({}),
+      }),
+    );
+
+    fetchMock.mockClear();
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          backup: { created_at: "2026-11-21T20:05:00+00:00" },
+          status: {
+            ...backupStatus,
+            recovery_hold: true,
+            recovery_hold_at: "2026-11-21T20:00:00+00:00",
+          },
+        }),
+        {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        },
+      ),
+    );
+    const createBody = new FormData();
+    createBody.set("confirmRecoveryHold", "CONFIRM");
+    const createdResult = await actions.createBackup!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: createBody,
+      }),
+    } as never);
+    expect(createdResult).toMatchObject({
+      delta: {
+        backupStatus: {
+          recovery_hold: true,
+          recovery_hold_at: "2026-11-21T20:00:00+00:00",
+        },
+      },
+    });
+    expect(fetchMock).toHaveBeenCalledWith(
+      "http://127.0.0.1:8000/api/backups/create",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ confirm_recovery_hold: true }),
+      }),
+    );
+  });
+
   it("propagates HTTP 409 when restoring a candidate from a disabled source", async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       new Response(
@@ -3459,7 +3636,6 @@ describe("page actions", () => {
       },
     });
   });
-
   it("loads active catalog sweep progress, remaining rows, and retry status in Settings", async () => {
     const overview = {
       recommendations: [],
@@ -3806,6 +3982,8 @@ describe("page actions", () => {
     await vi.advanceTimersByTimeAsync(2 * 250);
     await expect(fullPending).resolves.toEqual({
       message: "Full catalog audit queued in bounded 50-book batches (120 books remaining).",
+      job_id: "12345678-audit",
+      pending: true,
       reloadWorkspace: false,
       delta: {
         catalogAuditPatch: {
@@ -3845,6 +4023,263 @@ describe("page actions", () => {
     });
     expect(JSON.parse(String((fetchMock.mock.calls[3][1] as RequestInit).body))).toEqual({
       retry: true,
+    });
+  });
+
+  it("exposes LLM reranker status, redacted errors, and attempt timestamps from overview", async () => {
+    const overview = {
+      recommendations: [],
+      history: [],
+      sources: [],
+      settings: {
+        embedding_backend: "local",
+        embedding_model: "hashing-768",
+        embedding_url: "",
+        embedding_api_key_set: false,
+        librarr_url: "",
+        librarr_api_key_set: false,
+        librarr_media_type: "audiobook",
+        digest: {},
+        llm_rerank: {
+          enabled: true,
+          provider: "openai",
+          api_url: "https://api.openai.com/v1/chat/completions",
+          model: "gpt-4o-mini",
+          api_key_set: true,
+          last_status: "failed",
+          last_error: "HTTP 401: Incorrect API key [redacted]",
+          last_attempt_at: "2026-11-21T20:00:00+00:00",
+          last_success_at: "2026-11-20T12:00:00+00:00",
+          cooldown_until: "2026-11-21T20:05:00+00:00",
+        },
+      },
+    };
+    const fetchMock = vi.fn().mockImplementation(
+      () =>
+        new Response(JSON.stringify(overview), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = (await load({
+      url: new URL("http://afterword.test/?view=settings"),
+      locals: { user: null },
+    } as never)) as {
+      profile: {
+        llm_rerank: {
+          enabled: boolean;
+          last_status: string;
+          last_error: string;
+          last_attempt_at: string;
+          cooldown_until: string;
+        };
+      };
+    };
+
+    expect(result.profile.llm_rerank).toMatchObject({
+      enabled: true,
+      last_status: "failed",
+      last_error: "HTTP 401: Incorrect API key [redacted]",
+      last_attempt_at: "2026-11-21T20:00:00+00:00",
+      cooldown_until: "2026-11-21T20:05:00+00:00",
+    });
+  });
+
+  it("validates, saves, and tests LLM reranker settings through engine actions", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ saved: true, checked: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            detail: "Private, loopback, and link-local addresses are not allowed",
+          }),
+          {
+            status: 400,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            detail: "LLM connection check failed: HTTP 401: Incorrect API key [redacted]",
+          }),
+          {
+            status: 502,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ ok: true, model: "gpt-4o-mini" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            detail: "LLM connection test failed: HTTP 401: Incorrect API key [redacted]",
+          }),
+          {
+            status: 502,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const missingUrl = new FormData();
+    missingUrl.set("enabled", "on");
+    missingUrl.set("model", "gpt-4o-mini");
+    const missingResult = (await actions.configureLlmRerank!({
+      request: new Request("http://afterword.test", { method: "POST", body: missingUrl }),
+    } as never)) as { status: number; data: { error: boolean; message: string } };
+    expect(missingResult.status).toBe(400);
+    expect(missingResult.data.error).toBe(true);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    const validBody = new FormData();
+    validBody.set("enabled", "on");
+    validBody.set("provider", "openai");
+    validBody.set("apiUrl", "https://api.openai.com/v1/chat/completions");
+    validBody.set("model", "gpt-4o-mini");
+    validBody.set("apiKey", "sk-live");
+    await expect(
+      actions.configureLlmRerank!({
+        request: new Request("http://afterword.test", { method: "POST", body: validBody }),
+      } as never),
+    ).resolves.toEqual({
+      message: "LLM reranker settings saved and verified.",
+      delta: {
+        profile: {
+          llm_rerank: {
+            enabled: true,
+            mode: "",
+            provider: "openai",
+            api_url: "https://api.openai.com/v1/chat/completions",
+            model: "gpt-4o-mini",
+            api_key_set: true,
+            last_status: "succeeded",
+            last_error: "",
+            last_attempt_at: "",
+            last_success_at: "",
+            cooldown_until: "",
+          },
+        },
+      },
+    });
+
+    const loopbackBody = new FormData();
+    loopbackBody.set("enabled", "on");
+    loopbackBody.set("apiUrl", "http://127.0.0.1:11434/v1");
+    loopbackBody.set("model", "llama3.2");
+    const blockedResult = (await actions.configureLlmRerank!({
+      request: new Request("http://afterword.test", { method: "POST", body: loopbackBody }),
+    } as never)) as { status: number; data: { error: boolean; message: string } };
+    expect(blockedResult.status).toBe(400);
+    expect(blockedResult.data.message).toContain("Private, loopback");
+
+    const failedSaveProbe = (await actions.configureLlmRerank!({
+      request: new Request("http://afterword.test", { method: "POST", body: validBody }),
+    } as never)) as { status: number; data: { error: boolean; message: string } };
+    expect(failedSaveProbe.status).toBe(502);
+    expect(failedSaveProbe.data.message).toContain("LLM connection check failed:");
+    expect(failedSaveProbe.data.message).toContain("[redacted]");
+
+    const testBody = new FormData();
+    testBody.set("provider", "openai");
+    testBody.set("apiUrl", "https://api.openai.com/v1/chat/completions");
+    testBody.set("model", "gpt-4o-mini");
+    await expect(
+      actions.testLlmRerank!({
+        request: new Request("http://afterword.test", { method: "POST", body: testBody }),
+      } as never),
+    ).resolves.toEqual({
+      message: "LLM connection verified (gpt-4o-mini).",
+    });
+
+    const failedProbeResult = (await actions.testLlmRerank!({
+      request: new Request("http://afterword.test", { method: "POST", body: testBody }),
+    } as never)) as { status: number; data: { error: boolean; message: string } };
+    expect(failedProbeResult.status).toBe(502);
+    expect(failedProbeResult.data.message).toContain("[redacted]");
+  });
+
+  it("clears stale provider URLs, rolls back failed edits, and computes degraded badge status", async () => {
+    const {
+      applyLlmRerankFormOverrides,
+      llmCardStatus,
+      resetLlmRerankOverrides,
+      selectLlmCatalogProvider,
+    } = await import("#lib/llm-rerank-ui.js");
+
+    const catalog = [
+      {
+        id: "openai",
+        name: "OpenAI",
+        api: "https://api.openai.com/v1/chat/completions",
+        models: [{ id: "gpt-4o-mini", name: "GPT-4o mini" }],
+      },
+      {
+        id: "bedrock",
+        name: "Amazon Bedrock",
+        api: "",
+        models: [{ id: "claude-sonnet", name: "Claude Sonnet" }],
+      },
+    ];
+
+    const firstPick = selectLlmCatalogProvider("openai", catalog);
+    expect(firstPick.apiUrl).toBe("https://api.openai.com/v1/chat/completions");
+
+    // Switching to a provider without a preset catalog URL clears the stale OpenAI URL.
+    const secondPick = selectLlmCatalogProvider("bedrock", catalog);
+    expect(secondPick.apiUrl).toBe("");
+    expect(secondPick.model).toBe("claude-sonnet");
+
+    // Optimistic draft edits revert cleanly to null overrides on rollback so persisted settings win.
+    const draftForm = new FormData();
+    draftForm.set("enabled", "on");
+    draftForm.set("provider", "custom");
+    draftForm.set("apiUrl", "http://127.0.0.1:8080/v1");
+    draftForm.set("model", "local-model");
+    expect(applyLlmRerankFormOverrides(draftForm)).toEqual({
+      enabled: true,
+      provider: "custom",
+      apiUrl: "http://127.0.0.1:8080/v1",
+      model: "local-model",
+    });
+    expect(resetLlmRerankOverrides()).toEqual({
+      enabled: null,
+      provider: null,
+      apiUrl: null,
+      model: null,
+    });
+
+    expect(llmCardStatus({ enabled: false, last_status: "failed", last_error: "boom" })).toMatchObject({
+      state: "disabled",
+      label: "Disabled",
+      degraded: false,
+    });
+    expect(llmCardStatus({ enabled: true, last_status: "succeeded", last_error: "" })).toMatchObject({
+      state: "enabled",
+      label: "Enabled",
+      badgeClass: "preset-tonal-success",
+      degraded: false,
+    });
+    expect(llmCardStatus({ enabled: true, last_status: "failed", last_error: "HTTP 401" })).toMatchObject({
+      state: "degraded",
+      label: "Degraded",
+      badgeClass: "preset-tonal-warning",
+      degraded: true,
     });
   });
 
@@ -4097,6 +4532,31 @@ describe("page actions", () => {
         data: { message: "Scoring failed.", error: true },
       });
       expect(fetchMock).toHaveBeenCalledTimes(2);
+
+      const runningJobId = "550e8400-e29b-41d4-a716-446655440099";
+      fetchMock.mockReset();
+      fetchMock.mockImplementation((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/api/import/csv")) {
+          return Promise.resolve(
+            response({ imported: 3, source: "storygraph_csv", job_id: runningJobId }),
+          );
+        }
+        return Promise.resolve(
+          response({ status: "running", error: null, result: null }),
+        );
+      });
+      const runningPromise = request();
+      await expect(
+        advanceCsvJobTimers(runningPromise, 20 * 500),
+      ).resolves.toEqual({
+        message:
+          "Imported 3 books from The StoryGraph. Recommendation refresh is still running (550e8400).",
+        reloadWorkspace: true,
+        job_id: runningJobId,
+        pending: true,
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(21);
     } finally {
       vi.useRealTimers();
     }
@@ -4796,6 +5256,8 @@ describe("page actions", () => {
     expect(untaggedAdded).toEqual({
       message:
         "Permanent source added; its first scan is queued (4 books matched, 4 untagged queued for catalog verification).",
+      job_id: "job-22",
+      source_id: 22,
       delta: {
         sourceUpsert: {
           id: 22,
@@ -4863,6 +5325,8 @@ describe("page actions", () => {
     expect(confirmed).toEqual({
       message:
         "Zero-match one-time import confirmed and added; its first scan is queued (0 of 8 books matched).",
+      job_id: "job-23",
+      source_id: 23,
       delta: {
         sourceUpsert: {
           id: 23,
@@ -5148,6 +5612,7 @@ describe("page actions", () => {
     expect(imported).toEqual({
       message:
         "Added 2 one-time imports (1 duplicate, 1 skipped); background scan queued.",
+      job_id: "job-opml-1",
       reloadWorkspace: true,
       opmlImport: {
         imported: 2,
@@ -5244,6 +5709,7 @@ describe("page actions", () => {
 
     expect(result).toEqual({
       message: "Source filters updated; a fresh scan is queued.",
+      job_id: "job-filter-3",
       delta: {
         sourceUpsert: {
           id: 3,
@@ -5461,6 +5927,321 @@ describe("page actions", () => {
     });
   });
 
+  it("returns queued job IDs across all 14 background actions and omits scan suffix when switching a disabled source to one-time", async () => {
+    const u = (n: number) => `550e8400-e29b-41d4-a716-4466554400${String(n).padStart(2, "0")}`;
+
+    // Disabled source switched to one_time -> job_id is null, no scan queued suffix
+    const disabledOneTimeFetch = vi.fn().mockResolvedValueOnce(
+      new Response(JSON.stringify({ id: 9, job_id: null }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", disabledOneTimeFetch);
+    const disabledOneTimeForm = new FormData();
+    disabledOneTimeForm.set("id", "9");
+    await expect(
+      actions.switchSourceToOneTime!({
+        request: new Request("http://afterword.test", { method: "POST", body: disabledOneTimeForm }),
+      } as never),
+    ).resolves.toEqual({
+      message: "Source changed to a one-time import.",
+      delta: {
+        sourcePatch: {
+          id: 9,
+          lifecycle: "one_time",
+          last_scanned_at: null,
+          last_attempted_at: null,
+        },
+      },
+    });
+
+    // Enabled source switched via switchSourceToOneTime & switchSourceToPermanent
+    const lifecycleFetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 9, job_id: u(1) }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 9, job_id: u(2) }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    vi.stubGlobal("fetch", lifecycleFetch);
+    const oneTimeForm = new FormData();
+    oneTimeForm.set("id", "9");
+    await expect(
+      actions.switchSourceToOneTime!({
+        request: new Request("http://afterword.test", { method: "POST", body: oneTimeForm }),
+      } as never),
+    ).resolves.toEqual({
+      message: "Source changed to a one-time import; a fresh scan is queued.",
+      job_id: u(1),
+      delta: {
+        sourcePatch: {
+          id: 9,
+          lifecycle: "one_time",
+          last_scanned_at: null,
+          last_attempted_at: null,
+        },
+      },
+    });
+
+    const permanentForm = new FormData();
+    permanentForm.set("id", "9");
+    await expect(
+      actions.switchSourceToPermanent!({
+        request: new Request("http://afterword.test", { method: "POST", body: permanentForm }),
+      } as never),
+    ).resolves.toEqual({
+      message: "Source changed to a permanent feed; a fresh scan is queued.",
+      job_id: u(2),
+      delta: {
+        sourcePatch: {
+          id: 9,
+          lifecycle: "permanent",
+        },
+      },
+    });
+
+    // markRead, toggleSource, toggleDefault, connectGoodreads, editSource, configureSourceFilters
+    const remainingFetch = vi
+      .fn()
+      // markRead
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 41,
+            job_id: u(3),
+            read_metadata_job_id: u(4),
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      // toggleSource
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 9, enabled: 1, job_id: u(5) }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      // toggleDefault
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 1, enabled: 1, job_id: u(6) }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      // connectGoodreads: PUT /api/settings/goodreads-rss, POST /api/import/goodreads/rss
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ saved: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ imported: 6, job_id: u(7) }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      // editSource: GET /api/sources, POST /api/sources/preview, PUT /api/sources/9
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify([
+            {
+              id: 9,
+              name: "Old Feed",
+              url: "https://old.example/rss",
+              kind: "web",
+              enabled: 1,
+              is_default: 0,
+              is_custom: true,
+              lifecycle: "permanent",
+              filters: { include_genres: [], exclude_genres: [] },
+              last_status: null,
+              last_scanned_at: null,
+            },
+          ]),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ count: 5, url: "https://new.example/rss" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 9, job_id: u(8) }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      // configureSourceFilters: GET /api/sources, POST /api/sources/preview, PUT /api/sources/9
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify([
+            {
+              id: 9,
+              name: "New Feed",
+              url: "https://new.example/rss",
+              kind: "web",
+              enabled: 1,
+              is_default: 0,
+              is_custom: true,
+              lifecycle: "permanent",
+              filters: { include_genres: [], exclude_genres: [] },
+              last_status: null,
+              last_scanned_at: null,
+            },
+          ]),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ count: 4, raw_count: 5 }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 9, job_id: u(9) }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    vi.stubGlobal("fetch", remainingFetch);
+
+    const markReadForm = new FormData();
+    markReadForm.set("id", "41");
+    await expect(
+      actions.markRead!({
+        request: new Request("http://afterword.test", { method: "POST", body: markReadForm }),
+      } as never),
+    ).resolves.toEqual({
+      message: "Marked Read and added to your history.",
+      delta: {
+        books: [{ id: 41, status: "read" }],
+      },
+      job_id: u(3),
+      job_ids: [u(3), u(4)],
+    });
+
+    const toggleSourceForm = new FormData();
+    toggleSourceForm.set("id", "9");
+    await expect(
+      actions.toggleSource!({
+        request: new Request("http://afterword.test", { method: "POST", body: toggleSourceForm }),
+      } as never),
+    ).resolves.toEqual({
+      message: "Source preference updated.",
+      reloadWorkspace: false,
+      delta: {
+        sourcePatch: { id: 9, enabled: 1 },
+        sourceToggle: {
+          id: 9,
+          enabled: 1,
+          isDefault: false,
+          demotedCandidates: 0,
+          affectedRecommended: 0,
+          purgedDemo: 0,
+        },
+      },
+      job_id: u(5),
+    });
+
+    await expect(
+      actions.toggleDefault!({
+        request: new Request("http://afterword.test", { method: "POST" }),
+      } as never),
+    ).resolves.toEqual({
+      message: "Upcoming-book source updated.",
+      reloadWorkspace: false,
+      delta: {
+        profile: { default_source_enabled: 1 },
+        sourceToggle: {
+          id: 1,
+          enabled: 1,
+          isDefault: true,
+          demotedCandidates: 0,
+          affectedRecommended: 0,
+          purgedDemo: 0,
+        },
+      },
+      job_id: u(6),
+    });
+
+    const goodreadsForm = new FormData();
+    goodreadsForm.set("url", "https://www.goodreads.com/review/list_rss/12345");
+    await expect(
+      actions.connectGoodreads!({
+        request: new Request("http://afterword.test", { method: "POST", body: goodreadsForm }),
+      } as never),
+    ).resolves.toEqual({
+      message: "Saved and synced 6 books from Goodreads. Automatic sync runs nightly at 02:00 UTC.",
+      reloadWorkspace: true,
+      job_id: u(7),
+    });
+
+    const editForm = new FormData();
+    editForm.set("id", "9");
+    editForm.set("label", "New Feed");
+    editForm.set("url", "https://new.example/rss");
+    await expect(
+      actions.editSource!({
+        request: new Request("http://afterword.test", { method: "POST", body: editForm }),
+      } as never),
+    ).resolves.toEqual({
+      message:
+        "Source updated; a fresh scan is queued (5 books detected). Earlier books stay attributed to this source.",
+      delta: {
+        sourceUpsert: {
+          id: 9,
+          name: "New Feed",
+          label: "New Feed",
+          url: "https://new.example/rss",
+          kind: "web",
+          enabled: 1,
+          is_default: 0,
+          is_custom: true,
+          lifecycle: "permanent",
+          filters: { include_genres: [], exclude_genres: [] },
+          last_status: null,
+          last_scanned_at: null,
+          last_attempted_at: null,
+        },
+      },
+      job_id: u(8),
+    });
+
+    const filterForm = new FormData();
+    filterForm.set("id", "9");
+    filterForm.set("intent", "save");
+    filterForm.set("includeGenres", "Fantasy");
+    filterForm.set("excludeGenres", "");
+    await expect(
+      actions.configureSourceFilters!({
+        request: new Request("http://afterword.test", { method: "POST", body: filterForm }),
+      } as never),
+    ).resolves.toEqual({
+      message: "Source filters updated (4 books matched); a fresh scan is queued.",
+      delta: {
+        sourcePatch: {
+          id: 9,
+          filters: { include_genres: ["Fantasy"], exclude_genres: [] },
+          last_scanned_at: null,
+          last_attempted_at: null,
+        },
+      },
+      job_id: u(9),
+    });
+  });
+
   it("includes synced shelf counts in CSV completion notices when unread shelves are imported", async () => {
     const fetchMock = vi
       .fn()
@@ -5652,6 +6433,7 @@ describe("page actions", () => {
       message:
         "Saved and synced 7 shelf books (5 to-read, 2 currently-reading) from Goodreads. Automatic sync runs nightly at 02:00 UTC.",
       reloadWorkspace: true,
+      job_id: "job-rss-shelves",
     });
 
     await expect(
@@ -5660,6 +6442,7 @@ describe("page actions", () => {
       message:
         "Saved and synced 1 book from Goodreads. Automatic sync runs nightly at 02:00 UTC.",
       reloadWorkspace: true,
+      job_id: "job-rss-reads",
     });
 
   });
@@ -5888,6 +6671,92 @@ describe("page actions", () => {
     expect(isHttpError(caughtError, 503)).toBe(true);
   });
 
+  it("formats createBackup timestamps for humans and forwards backupStatus deltas on createBackup and restoreBackup", async () => {
+    const createdStatus = {
+      enabled: true,
+      interval_hours: 24,
+      retention_count: 7,
+      last_success_at: "2026-11-28T20:15:00+00:00",
+      last_error: null,
+      next_backup_at: "2026-11-29T20:15:00+00:00",
+      backups: [
+        {
+          id: "bookward-20261128T201500Z-1234abcd",
+          created_at: "2026-11-28T20:15:00+00:00",
+          size_bytes: 524288,
+          trigger: "manual",
+          reads_count: 10,
+          shortlist_count: 3,
+          sources_count: 2,
+        },
+      ],
+    };
+    const restoredStatus = {
+      ...createdStatus,
+      backups: [
+        {
+          id: "bookward-20261128T201600Z-5678ef01",
+          created_at: "2026-11-28T20:16:00+00:00",
+          size_bytes: 530432,
+          trigger: "safety",
+          reads_count: 11,
+          shortlist_count: 3,
+          sources_count: 2,
+        },
+        ...createdStatus.backups,
+      ],
+    };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            backup: createdStatus.backups[0],
+            status: createdStatus,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            restored_backup: "bookward-20261128T201500Z-1234abcd",
+            safety_backup: restoredStatus.backups[0],
+            status: restoredStatus,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const created = (await actions.createBackup!({} as never)) as {
+      message: string;
+      delta?: { backupStatus: typeof createdStatus };
+    };
+    expect(created.message).toBe("Backup created (Nov 28, 2026, 8:15 PM UTC).");
+    expect(created.message).not.toContain("2026-11-28T20:15:00");
+    expect(created.delta).toEqual({ backupStatus: createdStatus });
+
+    const restoreBody = new FormData();
+    restoreBody.set("backupId", "bookward-20261128T201500Z-1234abcd");
+    restoreBody.set("confirm", "RESTORE");
+    const restored = (await actions.restoreBackup!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: restoreBody,
+      }),
+    } as never)) as {
+      message: string;
+      reloadWorkspace?: boolean;
+      delta?: { backupStatus: typeof restoredStatus };
+    };
+    expect(restored.message).toBe(
+      "Database restored. A safety backup of the previous database was created first.",
+    );
+    expect(restored.reloadWorkspace).toBe(true);
+    expect(restored.delta).toEqual({ backupStatus: restoredStatus });
+  });
+
   it("scopes recommendation_run_id to recommended items and keeps digest=1 without digest_period free of digest review fetches", async () => {
     const overview = {
       recommendation_run_id: "run-discover-9000",
@@ -5984,5 +6853,379 @@ describe("page actions", () => {
         recommendation_run_id: "",
       },
     ]);
+  });
+
+  it("maps engine source_filter_eligible onto decisions and forwards candidate_eligibility deltas on source filter edits and toggles", async () => {
+    const overview = {
+      counts: { reads: 2, candidates: 2, sources: 1, decision_candidates: 2 },
+      recommendation_run_id: "run-unicode-1",
+      recommendations: [],
+      decisions: [
+        {
+          id: 507,
+          title: "Schatten der Straße",
+          author: "Clara Weiss",
+          description: "A Berlin noir novel.",
+          cover_url: "https://covers.example/507.jpg",
+          source_url: "https://books.example/507",
+          release_date: "2026-04-01",
+          date_kind: "published",
+          genres: ["Historische Straße"],
+          score: 92,
+          metadata_confidence: 0.94,
+          explanation: ["From Berliner Literatur"],
+          status: "rejected",
+          source_id: 7,
+          source_name: "Berliner Literatur",
+          source_enabled: true,
+          source_filter_eligible: true,
+          quality_status: "accepted",
+        },
+        {
+          id: 508,
+          title: "Filtered Out",
+          author: "Max Graf",
+          description: "Excluded genre.",
+          cover_url: "https://covers.example/508.jpg",
+          source_url: "https://books.example/508",
+          release_date: "2026-04-02",
+          date_kind: "published",
+          genres: ["Krimi"],
+          score: 80,
+          metadata_confidence: 0.9,
+          explanation: ["From Berliner Literatur"],
+          status: "rejected",
+          source_id: 7,
+          source_name: "Berliner Literatur",
+          source_enabled: true,
+          source_filter_eligible: false,
+          quality_status: "accepted",
+        },
+      ],
+      history: [],
+      sources: [],
+      settings: {
+        embedding_backend: "local",
+        embedding_model: "hashing-768",
+        embedding_url: "",
+        embedding_api_key_set: false,
+        librarr_url: "",
+        librarr_api_key_set: false,
+        librarr_media_type: "audiobook",
+        digest: {},
+      },
+    };
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(overview), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ count: 1, raw_count: 2 }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 7,
+            job_id: "job-filter-1",
+            candidate_eligibility: [
+              {
+                id: 507,
+                source_id: 7,
+                source_name: "Berliner Literatur",
+                source_enabled: true,
+                source_filter_eligible: false,
+                quality_status: "accepted",
+                explanation: ["From Berliner Literatur", "Matches your reading taste"],
+              },
+              {
+                id: 508,
+                source_id: 7,
+                source_name: "Berliner Literatur",
+                source_enabled: true,
+                source_filter_eligible: true,
+                quality_status: "accepted",
+                explanation: ["From Berliner Literatur"],
+              },
+            ],
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 8,
+            enabled: 1,
+            demoted_candidates: 0,
+            affected_recommended: 0,
+            purged_demo: 0,
+            candidate_eligibility: [
+              {
+                id: 507,
+                source_id: 8,
+                source_name: "Zweite Quelle",
+                source_enabled: true,
+                source_filter_eligible: true,
+                quality_status: "accepted",
+                explanation: ["From Zweite Quelle"],
+              },
+            ],
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const loaded = (await load({
+      url: new URL("http://afterword.test/?view=decisions"),
+      locals: { user: null },
+    } as never)) as {
+      decisions: Array<{ id: number; source_filter_eligible?: boolean }>;
+    };
+    expect(
+      loaded.decisions.map((item) => ({
+        id: item.id,
+        source_filter_eligible: item.source_filter_eligible,
+      })),
+    ).toEqual([
+      { id: 507, source_filter_eligible: true },
+      { id: 508, source_filter_eligible: false },
+    ]);
+
+    const filterBody = new FormData();
+    filterBody.set("id", "7");
+    filterBody.set("url", "https://books.example/berlin.xml");
+    filterBody.set("currentUrl", "https://books.example/berlin.xml");
+    filterBody.set("includeGenres", "Krimi");
+    filterBody.set("excludeGenres", "STRASSE");
+    const filterResult = (await actions.configureSourceFilters!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: filterBody,
+      }),
+    } as never)) as {
+      delta?: { candidateEligibility?: unknown };
+    };
+    expect(filterResult.delta?.candidateEligibility).toEqual([
+      {
+        id: 507,
+        source_id: 7,
+        source_name: "Berliner Literatur",
+        source_enabled: true,
+        source_filter_eligible: false,
+        quality_status: "accepted",
+        explanation: ["From Berliner Literatur", "Matches your reading taste"],
+        reason: "From Berliner Literatur · Matches your reading taste",
+      },
+      {
+        id: 508,
+        source_id: 7,
+        source_name: "Berliner Literatur",
+        source_enabled: true,
+        source_filter_eligible: true,
+        quality_status: "accepted",
+        explanation: ["From Berliner Literatur"],
+        reason: "From Berliner Literatur",
+      },
+    ]);
+
+    const toggleBody = new FormData();
+    toggleBody.set("id", "8");
+    const toggleResult = (await actions.toggleSource!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: toggleBody,
+      }),
+    } as never)) as {
+      delta?: { candidateEligibility?: unknown };
+    };
+    expect(toggleResult.delta?.candidateEligibility).toEqual([
+      {
+        id: 507,
+        source_id: 8,
+        source_name: "Zweite Quelle",
+        source_enabled: true,
+        source_filter_eligible: true,
+        quality_status: "accepted",
+        explanation: ["From Zweite Quelle"],
+        reason: "From Zweite Quelle",
+      },
+    ]);
+  });
+
+  it("saves and tests keyless Ollama and OpenAI-compatible reranker modes", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            saved: true,
+            checked: true,
+            llm_rerank: {
+              enabled: true,
+              mode: "ollama",
+              provider: "ollama",
+              api_url: "http://ollama:11434",
+              model: "qwen2.5:7b",
+              api_key_set: false,
+              last_status: "succeeded",
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ ok: true, model: "qwen2.5:7b" }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ saved: true, checked: true }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            detail: "Private, loopback, and link-local addresses are not allowed",
+          }),
+          { status: 400, headers: { "content-type": "application/json" } },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const ollamaBody = new FormData();
+    ollamaBody.set("enabled", "on");
+    ollamaBody.set("mode", "ollama");
+    ollamaBody.set("apiUrl", "");
+    ollamaBody.set("model", "qwen2.5:7b");
+    await expect(
+      actions.configureLlmRerank!({
+        request: new Request("http://afterword.test", {
+          method: "POST",
+          body: ollamaBody,
+        }),
+      } as never),
+    ).resolves.toEqual({
+      message: "LLM reranker settings saved and verified.",
+      delta: {
+        profile: {
+          llm_rerank: {
+            enabled: true,
+            mode: "ollama",
+            provider: "ollama",
+            api_url: "http://ollama:11434",
+            model: "qwen2.5:7b",
+            api_key_set: false,
+            last_status: "succeeded",
+            last_error: "",
+            last_attempt_at: "",
+            last_success_at: "",
+            cooldown_until: "",
+          },
+        },
+      },
+    });
+    expect(
+      JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body)),
+    ).toEqual({
+      enabled: true,
+      mode: "ollama",
+      provider: "",
+      api_url: "http://ollama:11434",
+      model: "qwen2.5:7b",
+      api_key: null,
+      clear_api_key: false,
+    });
+
+    const ollamaTestBody = new FormData();
+    ollamaTestBody.set("mode", "ollama");
+    ollamaTestBody.set("apiUrl", "");
+    ollamaTestBody.set("model", "qwen2.5:7b");
+    await expect(
+      actions.testLlmRerank!({
+        request: new Request("http://afterword.test", {
+          method: "POST",
+          body: ollamaTestBody,
+        }),
+      } as never),
+    ).resolves.toEqual({
+      message: "LLM connection verified (qwen2.5:7b).",
+    });
+
+    const oaBody = new FormData();
+    oaBody.set("enabled", "on");
+    oaBody.set("mode", "openai-compatible");
+    oaBody.set("apiUrl", "http://vllm:8000/v1");
+    oaBody.set("model", "Qwen/Qwen2.5-7B-Instruct");
+    await expect(
+      actions.configureLlmRerank!({
+        request: new Request("http://afterword.test", {
+          method: "POST",
+          body: oaBody,
+        }),
+      } as never),
+    ).resolves.toEqual({
+      message: "LLM reranker settings saved and verified.",
+      delta: {
+        profile: {
+          llm_rerank: {
+            enabled: true,
+            mode: "openai-compatible",
+            provider: "openai-compatible",
+            api_url: "http://vllm:8000/v1",
+            model: "Qwen/Qwen2.5-7B-Instruct",
+            api_key_set: false,
+            last_status: "succeeded",
+            last_error: "",
+            last_attempt_at: "",
+            last_success_at: "",
+            cooldown_until: "",
+          },
+        },
+      },
+    });
+
+    const blockedBody = new FormData();
+    blockedBody.set("enabled", "on");
+    blockedBody.set("mode", "openai-compatible");
+    blockedBody.set("apiUrl", "http://127.0.0.1:8000/v1");
+    blockedBody.set("model", "Qwen/Qwen2.5-7B-Instruct");
+    const blocked = (await actions.configureLlmRerank!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: blockedBody,
+      }),
+    } as never)) as { status: number; data: { message: string } };
+    expect(blocked.status).toBe(400);
+    expect(blocked.data.message).toContain("Private, loopback");
+
+    const invalidModeBody = new FormData();
+    invalidModeBody.set("mode", "unsupported-mode");
+    const invalidMode = (await actions.configureLlmRerank!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: invalidModeBody,
+      }),
+    } as never)) as { status: number; data: { message: string } };
+    expect(invalidMode.status).toBe(400);
+    expect(invalidMode.data.message).toBe("Choose a valid LLM reranker mode.");
+    expect(fetchMock).toHaveBeenCalledTimes(4);
   });
 });

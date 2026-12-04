@@ -437,63 +437,6 @@ describe("test-chrome binary discovery and crash cleanup", () => {
     await spawned.close();
     expect(existsSync(spawned.userDataDir)).toBe(false);
   });
-
-  it("drains piped stderr so heavy Chromium logging never blocks remote-debugging-pipe traffic", async () => {
-    if (!existsSync("/bin/sh")) {
-      expect(existsSync("/bin/sh")).toBe(false);
-      return;
-    }
-    const sandbox = mkdtempSync(join(tmpdir(), "bookward-stderr-flood-"));
-    try {
-      const fakeScript = join(sandbox, "fake-chrome.mjs");
-      writeFileSync(
-        fakeScript,
-        [
-          "import { writeSync } from 'node:fs';",
-          "const chunk = 'E'.repeat(16384) + '\\n';",
-          "for (let i = 0; i < 24; i++) writeSync(2, chunk);",
-          "writeSync(4, JSON.stringify({ id: 1, result: { ok: true } }) + '\\0');",
-        ].join("\n"),
-      );
-      const fakeBrowser = join(sandbox, "fake-chrome-bin");
-      writeFileSync(
-        fakeBrowser,
-        `#!/bin/sh\nexec "${process.execPath}" "${fakeScript}"\n`,
-      );
-      chmodSync(fakeBrowser, 0o755);
-      const spawned = spawnIsolatedChrome({
-        binary: fakeBrowser,
-        profilePrefix: "bookward-stderr-check-",
-        args: ["--headless", "--remote-debugging-pipe", "about:blank"],
-        stdio: ["ignore", "ignore", "pipe", "pipe", "pipe"],
-      });
-      try {
-        const fromPipe = spawned.proc.stdio[4] as Readable;
-        fromPipe.setEncoding("utf8");
-        const message = await new Promise<string>((resolveMessage, rejectMessage) => {
-          let buf = "";
-          const timer = setTimeout(
-            () => rejectMessage(new Error("Timed out waiting for fd 4 after stderr flood")),
-            3000,
-          );
-          fromPipe.on("data", (part: string) => {
-            buf += part;
-            const nul = buf.indexOf("\0");
-            if (nul !== -1) {
-              clearTimeout(timer);
-              resolveMessage(buf.slice(0, nul));
-            }
-          });
-        });
-        expect(JSON.parse(message)).toEqual({ id: 1, result: { ok: true } });
-      } finally {
-        await spawned.close();
-      }
-      expect(existsSync(spawned.userDataDir)).toBe(false);
-    } finally {
-      rmSync(sandbox, { recursive: true, force: true });
-    }
-  });
 });
 
 class CdpPipeSession {

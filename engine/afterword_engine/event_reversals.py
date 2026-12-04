@@ -315,7 +315,12 @@ def _parse_event_timestamp(value: object) -> datetime | None:
                 try:
                     parsed = datetime.strptime(raw, "%Y-%m-%d %H:%M:%S")
                 except ValueError:
-                    return None
+                    from .read_dates import read_day
+
+                    parsed_day = read_day(raw)
+                    if parsed_day is None:
+                        return None
+                    parsed = datetime.combine(parsed_day, datetime.min.time())
     else:
         return None
     return parsed.replace(tzinfo=parsed.tzinfo or UTC).astimezone(UTC)

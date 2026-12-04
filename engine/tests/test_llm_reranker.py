@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 import sys
+import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from afterword_engine.llm_reranker import (
@@ -661,6 +662,7 @@ def test_serving_provider_uses_no_db_connection_and_caches_per_profile(
     profiles.initialize_auth()
     admin = profiles.create_first_admin("owner", "owner-password-with-enough-length")
     alice = profiles.create_account("alice", "alice-password-with-enough-length")
+    profiles.update_password(alice["id"], f"cred-{uuid.uuid4().hex}")
     owner_session, _ = profiles.create_session(admin["id"])
     alice_session, _ = profiles.create_session(alice["id"])
 
@@ -721,6 +723,28 @@ def test_serving_provider_uses_no_db_connection_and_caches_per_profile(
 
             user_content = globals()["json"].loads(payload["messages"][1]["content"])
             cands = user_content["candidates"]
+            if not cands:
+                class ProbeResp:
+                    status_code = 200
+                    headers = {"content-type": "application/json"}
+
+                    def raise_for_status(self) -> None:
+                        return None
+
+                    def iter_bytes(self):
+                        yield globals()["json"].dumps(
+                            {
+                                "choices": [
+                                    {"message": {"content": '{"adjustments": []}'}}
+                                ]
+                            }
+                        ).encode("utf-8")
+
+                    def close(self) -> None:
+                        return None
+
+                return ProbeResp()
+
             http_calls.append(
                 {
                     "url": url,
@@ -890,6 +914,7 @@ def test_ssrf_validation_redirect_rejection_and_host_credential_isolation(
     profiles.initialize_auth()
     admin = profiles.create_first_admin("owner", "owner-password-with-enough-length")
     tenant = profiles.create_account("tenant", "tenant-password-with-enough-length")
+    profiles.update_password(tenant["id"], f"cred-{uuid.uuid4().hex}")
     with profile_scope("legacy"):
         initialize(seed_demo=False)
     with profile_scope(tenant["profile_id"]):
@@ -912,6 +937,39 @@ def test_ssrf_validation_redirect_rejection_and_host_credential_isolation(
         return [(family, socket.SOCK_STREAM, 6, "", (ip, port))]
 
     monkeypatch.setattr(socket, "getaddrinfo", fake_dns)
+
+    class DefaultProbeClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args) -> None:
+            return None
+
+        def build_request(self, method: str, url: str, **kwargs):
+            return {"method": method, "url": str(url), **kwargs}
+
+        def send(self, request, *, stream: bool = False, **kwargs):
+            assert stream is True
+
+            class ProbeResp:
+                status_code = 200
+                headers = {"content-type": "application/json"}
+
+                def raise_for_status(self) -> None:
+                    return None
+
+                def iter_bytes(self):
+                    yield b'{"choices":[{"message":{"content":"{\\"adjustments\\": []}"}}]}'
+
+                def close(self) -> None:
+                    return None
+
+            return ProbeResp()
+
+    monkeypatch.setattr(reranker_module.httpx, "Client", DefaultProbeClient)
 
     with TestClient(main_module.app, headers={"x-bookward-session": tenant_session}) as client:
         # 1. On the default endpoint, non-legacy and legacy profiles follow one shared rule:
@@ -1031,7 +1089,14 @@ def test_ssrf_validation_redirect_rejection_and_host_credential_isolation(
         def send(self, request, *, stream: bool = False, **kwargs):
             assert stream is True
             headers = request.get("headers") or {}
-            seen_requests.append((request["url"], headers.get("Authorization", "")))
+            seen_requests.append(
+                (
+                    request["url"],
+                    headers.get("Authorization", ""),
+                    headers.get("Host", ""),
+                    (request.get("extensions") or {}).get("sni_hostname", ""),
+                )
+            )
 
             class RedirectResp:
                 status_code = 307
@@ -1054,7 +1119,9 @@ def test_ssrf_validation_redirect_rejection_and_host_credential_isolation(
     )
     assert fallback_diag == {"applied": False, "reason": "fallback"}
     assert len(seen_requests) == 1
-    assert seen_requests[0][0] == "https://custom-llm.example.com/v1/chat/completions"
+    assert seen_requests[0][0] == "https://93.184.216.34/v1/chat/completions"
+    assert seen_requests[0][2] == "custom-llm.example.com"
+    assert seen_requests[0][3] == "custom-llm.example.com"
 
 
 def test_prompt_injection_guardrail_and_hostile_description_delta_clamp(monkeypatch) -> None:
@@ -1442,7 +1509,7 @@ def test_rerank_with_llm_sync_caches_clamps_timeout_and_disables_redirects(monke
     assert [c["id"] for c in r1] == [2, 1]
     assert calls[0]["timeout"] == 25.0
     assert calls[0]["follow_redirects"] is False
-    assert calls[0]["kwargs"].get("trust_env") is not False
+    assert calls[0]["kwargs"].get("trust_env") is False
 
     r2, d2 = rerank_with_llm_sync(
         reads,
@@ -1824,3 +1891,5373 @@ def test_serving_runs_llm_rerank_before_diversify_discovery_slate(
     assert run_meta["interaction_learning"]["llm_rerank"]["applied"] is True
     assert run_meta["discovery_slate"]["author_repeat_swaps"] == 2
 
+
+def test_default_timeout_and_ssrf_guards_block_untrusted_urls(monkeypatch) -> None:
+    import socket
+    import httpx
+    import pytest
+    import afterword_engine.llm_reranker as reranker_module
+    from afterword_engine.config import Settings, settings
+    from afterword_engine.llm_reranker import probe_llm_reranker, validate_llm_api_url
+    from afterword_engine.main import LLMRerankSettingsIn
+
+    assert Settings().llm_rerank_timeout_seconds == 25.0
+    monkeypatch.setattr(settings, "llm_rerank_allowed_hosts", "")
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *args, **kwargs: [
+            (
+                socket.AF_INET,
+                socket.SOCK_STREAM,
+                6,
+                "",
+                (
+                    host
+                    if host in {"127.0.0.1", "169.254.169.254"}
+                    else "93.184.216.34",
+                    port or 80,
+                ),
+            )
+        ],
+    )
+
+    for blocked in (
+        "https://",
+        "http://llm.example/v1/chat/completions",
+        "http://93.184.216.34/v1/chat/completions",
+        "http://127.0.0.1:11434/v1/chat/completions",
+        "http://169.254.169.254/latest/meta-data/",
+        "https://localhost:8443/v1",
+    ):
+        with pytest.raises(ValueError):
+            LLMRerankSettingsIn(
+                enabled=True,
+                api_url=blocked,
+                model="gpt-4o-mini",
+            ).validate_values()
+        with pytest.raises(ValueError):
+            validate_llm_api_url(blocked)
+
+    http_called = False
+
+    class ForbiddenClient:
+        def __init__(self, *args, **kwargs) -> None:
+            nonlocal http_called
+            http_called = True
+
+    monkeypatch.setattr(reranker_module.httpx, "Client", ForbiddenClient)
+
+    sample_reads = [{"title": "Dune", "author": "Frank Herbert", "rating": 5.0}]
+    candidates = [{"id": 1, "score": 80.0}, {"id": 2, "score": 78.0}]
+    for blocked in (
+        "https://",
+        "http://llm.example/v1/chat/completions",
+        "http://127.0.0.1:11434/v1",
+        "http://169.254.169.254/v1",
+    ):
+        sync_items, sync_diag = rerank_with_llm_sync(
+            sample_reads,
+            candidates,
+            api_url=blocked,
+            api_key="sk-secret-key",
+            model="gpt-4o-mini",
+        )
+        assert sync_diag == {"applied": False, "reason": "fallback"}
+        assert "sk-secret-key" not in reranker_module.last_rerank_error()
+        assert [item["id"] for item in sync_items] == [1, 2]
+        with pytest.raises((ValueError, RuntimeError)) as exc_info:
+            probe_llm_reranker(
+                api_url=blocked,
+                api_key="sk-secret-key",
+                model="gpt-4o-mini",
+            )
+        assert "sk-secret-key" not in str(exc_info.value)
+    assert http_called is False
+
+    # Keyless target preparation permits public HTTP only when no key is attached.
+    target_url, host_headers, ext = reranker_module._prepare_llm_request_target(
+        "http://llm.example/v1", has_api_key=False
+    )
+    assert target_url == "http://93.184.216.34/v1/chat/completions"
+    assert host_headers == {"Host": "llm.example"}
+    assert ext is None
+
+    # Allowlisting an internal host permits it and configures httpx safely while still blocking redirects.
+    monkeypatch.setattr(settings, "llm_rerank_allowed_hosts", "127.0.0.1,ollama")
+    LLMRerankSettingsIn(
+        enabled=True,
+        api_url="http://127.0.0.1:11434/v1",
+        model="llama3.2",
+    ).validate_values()
+    assert (
+        validate_llm_api_url("http://ollama:11434/v1")
+        == "http://ollama:11434/v1/chat/completions"
+    )
+
+    client_kwargs: list[dict] = []
+
+    class RedirectingClient:
+        def __init__(self, *args, **kwargs) -> None:
+            client_kwargs.append(kwargs)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args) -> None:
+            return None
+
+        def build_request(self, method: str, url: str, **kwargs):
+            return {"method": method, "url": str(url), **kwargs}
+
+        def send(self, request, *, stream: bool = False, **kwargs):
+            assert stream is True
+            url = request["url"]
+            return httpx.Response(
+                302,
+                headers={"location": "http://169.254.169.254/latest/meta-data/"},
+                request=httpx.Request("POST", url),
+            )
+
+    monkeypatch.setattr(reranker_module.httpx, "Client", RedirectingClient)
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
+    _, redirect_diag = rerank_with_llm_sync(
+        sample_reads,
+        candidates,
+        api_url="https://llm.example/v1/chat/completions",
+        api_key="sk-test",
+        model="gpt-4o-mini",
+    )
+    assert client_kwargs[0]["follow_redirects"] is False
+    assert redirect_diag == {"applied": False, "reason": "fallback"}
+    assert "redirect" in reranker_module.last_rerank_error().lower()
+
+
+def _setup_temp_engine_db(tmp_path: Path, monkeypatch):
+    import socket
+    from afterword_engine import llm_reranker, profiles
+    from afterword_engine.config import settings
+    from afterword_engine.database import initialize
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "llm_test.db"))
+    monkeypatch.setattr(settings, "backup_dir", str(tmp_path / "backups"))
+    monkeypatch.setattr(settings, "llm_rerank_allowed_hosts", "")
+    monkeypatch.setattr(settings, "llm_rerank_top_k", 24)
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *args, **kwargs: [
+            (
+                socket.AF_INET,
+                socket.SOCK_STREAM,
+                6,
+                "",
+                (
+                    host
+                    if host in {"127.0.0.1", "169.254.169.254"}
+                    else "93.184.216.34",
+                    port or 443,
+                ),
+            )
+        ],
+    )
+    llm_reranker.clear_llm_rerank_state(clear_all=True)
+    initialize()
+    profiles.initialize_auth()
+
+
+def _seed_llm_settings(
+    *,
+    enabled: bool = True,
+    api_url: str = "https://llm.example/v1/chat/completions",
+    api_key: str = "sk-live-secret-token",
+    model: str = "gpt-4o-mini",
+) -> None:
+    from afterword_engine.database import transaction
+    from afterword_engine.secrets import seal
+
+    with transaction() as con:
+        for key, value, secret in (
+            ("llm_rerank_enabled", "1" if enabled else "0", 0),
+            ("llm_rerank_provider", "openai", 0),
+            ("llm_rerank_api_url", api_url, 0),
+            ("llm_rerank_model", model, 0),
+            ("llm_rerank_api_key", seal(api_key) if api_key else "", 1),
+        ):
+            con.execute(
+                "INSERT INTO settings(key,value,secret) VALUES(?,?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=excluded.secret",
+                (key, value, secret),
+            )
+
+
+def test_overview_and_recommendations_release_db_lock_during_llm_and_allow_backup(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    import httpx
+    from fastapi.testclient import TestClient
+    from auth_helpers import authenticated_headers
+    import afterword_engine.llm_reranker as reranker_module
+    import afterword_engine.main as main_module
+    from afterword_engine.backups import create_backup
+    from afterword_engine.database import database_lock
+    from afterword_engine.tenancy import profile_database_path
+
+    _setup_temp_engine_db(tmp_path, monkeypatch)
+    _seed_llm_settings()
+
+    in_flight = threading.Event()
+    allow_finish = threading.Event()
+    observed_worker_connections: list[int] = []
+
+    class SlowLLMClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args) -> None:
+            return None
+
+        def build_request(self, method: str, url: str, **kwargs):
+            return {"method": method, "url": str(url), **kwargs}
+
+        def send(self, request, *, stream: bool = False, **kwargs):
+            assert stream is True
+            url = request["url"]
+            lock = database_lock(profile_database_path())
+            observed_worker_connections.append(
+                lock._connections_by_thread.get(threading.get_ident(), 0)
+            )
+            in_flight.set()
+            assert allow_finish.wait(timeout=5.0)
+            body = {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {"adjustments": [{"id": 1, "delta": 0.8, "reason": "Strong fit"}]}
+                            )
+                        }
+                    }
+                ]
+            }
+            return httpx.Response(200, json=body, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(reranker_module.httpx, "Client", SlowLLMClient)
+    real_executor = reranker_module._BACKGROUND_RERANK_EXECUTOR
+    futures = []
+
+    class RecordingExecutor:
+        def submit(self, work):
+            future = real_executor.submit(work)
+            futures.append(future)
+            return future
+
+    monkeypatch.setattr(reranker_module, "_BACKGROUND_RERANK_EXECUTOR", RecordingExecutor())
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        overview_future = pool.submit(main_module.overview_payload, recommendation_limit=24)
+        # Cold overview returns immediately without waiting on allow_finish while background LLM runs.
+        cold_overview = overview_future.result(timeout=5.0)
+        assert len(cold_overview["recommendations"]) >= 2
+        assert in_flight.wait(timeout=5.0)
+        assert database_lock(profile_database_path())._connections == 0
+        # While the LLM HTTP call is active in the background, zero _LockedConnections are held so backup succeeds immediately.
+        backup_record = create_backup()
+        assert backup_record["id"].startswith("bookward-")
+        allow_finish.set()
+        futures[0].result(timeout=5.0)
+
+    assert observed_worker_connections == [0]
+    warm_overview = main_module.overview_payload(recommendation_limit=24)
+    assert warm_overview["settings"]["llm_rerank"]["last_status"] == "succeeded"
+
+    # Verify GET /api/recommendations also returns immediately and holds zero _LockedConnections during live LLM calls.
+    reranker_module.clear_llm_rerank_state(clear_all=True)
+    in_flight.clear()
+    allow_finish.clear()
+    observed_worker_connections.clear()
+
+    headers = authenticated_headers()
+    client = TestClient(main_module.app, headers=headers)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        rec_future = pool.submit(client.get, "/api/recommendations?status=recommended&limit=8&offset=0")
+        rec_resp = rec_future.result(timeout=5.0)
+        assert rec_resp.status_code == 200
+        assert in_flight.wait(timeout=5.0)
+        assert database_lock(profile_database_path())._connections == 0
+        second_backup = create_backup()
+        assert second_backup["id"].startswith("bookward-")
+        allow_finish.set()
+        futures[1].result(timeout=5.0)
+
+    assert observed_worker_connections == [0]
+
+
+def test_slate_cache_reused_across_views_and_skips_offset_past_top_k(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import httpx
+    from fastapi.testclient import TestClient
+    from auth_helpers import authenticated_headers
+    import afterword_engine.llm_reranker as reranker_module
+    import afterword_engine.main as main_module
+    from afterword_engine.database import rows, transaction
+
+    _setup_temp_engine_db(tmp_path, monkeypatch)
+    _seed_llm_settings()
+
+    # Seed 30 recommended candidates with close scores so +1.1 promotes #2 to #1.
+    source_id = rows("SELECT id FROM sources LIMIT 1")[0]["id"]
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        for idx in range(30):
+            cur = con.execute(
+                "INSERT INTO candidates(source_id,title,author,normalized_key,description,genres,score,status) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    source_id,
+                    f"Speculative Book {idx}",
+                    f"Author {idx}",
+                    f"speculative-book-{idx}::author-{idx}",
+                    "Thoughtful contemporary sci-fi novel.",
+                    '["Science Fiction"]',
+                    round(95.0 - idx * 0.5, 2),
+                    "recommended",
+                ),
+            )
+            con.execute(
+                "INSERT OR REPLACE INTO candidate_quality(candidate_id,quality_status,quality_score) "
+                "VALUES(?, 'accepted', 1.0)",
+                (cur.lastrowid,),
+            )
+
+    top_ids = [
+        item["id"]
+        for item in rows("SELECT id FROM candidates WHERE status='recommended' ORDER BY score DESC LIMIT 2")
+    ]
+    llm_calls = 0
+
+    class CountingClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args) -> None:
+            return None
+
+        def build_request(self, method: str, url: str, **kwargs):
+            return {"method": method, "url": str(url), **kwargs}
+
+        def send(self, request, *, stream: bool = False, **kwargs):
+            assert stream is True
+            url = request["url"]
+            nonlocal llm_calls
+            llm_calls += 1
+            body = {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "adjustments": [
+                                        {"id": top_ids[1], "delta": 1.1, "reason": "Boosted second item"}
+                                    ]
+                                }
+                            )
+                        }
+                    }
+                ]
+            }
+            return httpx.Response(200, json=body, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(reranker_module.httpx, "Client", CountingClient)
+    real_executor = reranker_module._BACKGROUND_RERANK_EXECUTOR
+    futures = []
+
+    class RecordingExecutor:
+        def submit(self, work):
+            future = real_executor.submit(work)
+            futures.append(future)
+            return future
+
+    monkeypatch.setattr(reranker_module, "_BACKGROUND_RERANK_EXECUTOR", RecordingExecutor())
+
+    # Pagination past top_k (offset >= 24) and zero-head requests make zero LLM calls and reuse 1 connection.
+    opened_connections = []
+    original_connect = main_module.connect
+
+    def capture_connect():
+        con = original_connect()
+        opened_connections.append(con)
+        return con
+
+    monkeypatch.setattr(main_module, "connect", capture_connect)
+    deep_page, _ = main_module.tracked_recommendations(
+        connection=opened_connections[0] if opened_connections else None,
+        status="recommended",
+        limit=8,
+        offset=24,
+    )
+    assert len(deep_page) >= 6
+    assert llm_calls == 0
+    assert len(futures) == 0
+
+    opened_connections.clear()
+    with main_module.connect() as con:
+        zero_head, _ = main_module.tracked_recommendations(
+            connection=con,
+            recommended_limit=0,
+        )
+    assert isinstance(zero_head, list)
+    assert llm_calls == 0
+    assert len(futures) == 0
+    assert len(opened_connections) == 1
+
+    # Cold overview load serves base order and refreshes cache in background; warm loads reuse cache & 1 connection.
+    cold_overview = main_module.overview_payload(recommendation_limit=24)
+    assert cold_overview["recommendations"][0]["id"] == top_ids[0]
+    assert len(futures) == 1
+    futures[0].result(timeout=3)
+    assert llm_calls == 1
+
+    opened_connections.clear()
+    second_overview = main_module.overview_payload(recommendation_limit=24)
+    assert llm_calls == 1
+    assert len(futures) == 1
+    assert len(opened_connections) == 1
+    assert second_overview["recommendations"][0]["id"] == top_ids[1]
+
+    # Recording reader feedback invalidates the cached slate so the next load refreshes.
+    headers = authenticated_headers()
+    client = TestClient(main_module.app, headers=headers)
+    fb = client.post(
+        f"/api/recommendations/{top_ids[0]}/feedback",
+        json={"action": "save"},
+    )
+    assert fb.status_code == 200
+
+    main_module.overview_payload(recommendation_limit=24)
+    assert len(futures) == 2
+    futures[1].result(timeout=3)
+    assert llm_calls == 2
+
+    # Per-profile cache entries are bounded in memory on the single unified cache.
+    scope = reranker_module._profile_cache_scope()
+    for i in range(reranker_module.MAX_CACHE_ENTRIES_PER_PROFILE + 5):
+        reranker_module._cache_put(scope, f"key-{i}", "adjustments", [])
+    with reranker_module._RERANK_CACHE_LOCK:
+        assert (
+            len(reranker_module._RERANK_CACHE_BY_PROFILE[scope])
+            <= reranker_module.MAX_CACHE_ENTRIES_PER_PROFILE
+        )
+
+
+def test_circuit_breaker_persists_redacted_errors_and_serves_base_rankings_per_profile(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import httpx
+    import afterword_engine.llm_reranker as reranker_module
+    import afterword_engine.main as main_module
+    from afterword_engine.database import initialize
+    from afterword_engine.tenancy import profile_scope
+
+    _setup_temp_engine_db(tmp_path, monkeypatch)
+    secret_key = "sk-super-sensitive-credential"
+    _seed_llm_settings(api_key=secret_key)
+
+    llm_calls = 0
+
+    class FailingClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args) -> None:
+            return None
+
+        def build_request(self, method: str, url: str, **kwargs):
+            return {"method": method, "url": str(url), **kwargs}
+
+        def send(self, request, *, stream: bool = False, **kwargs):
+            assert stream is True
+            url = request["url"]
+            nonlocal llm_calls
+            llm_calls += 1
+            return httpx.Response(
+                401,
+                json={
+                    "error": {
+                        "message": f"Invalid key {secret_key} at https://llm.example/v1?api_key={secret_key}"
+                    }
+                },
+                request=httpx.Request("POST", url),
+            )
+
+    monkeypatch.setattr(reranker_module.httpx, "Client", FailingClient)
+    real_executor = reranker_module._BACKGROUND_RERANK_EXECUTOR
+    futures = []
+
+    class RecordingExecutor:
+        def submit(self, work):
+            future = real_executor.submit(work)
+            futures.append(future)
+            return future
+
+    monkeypatch.setattr(reranker_module, "_BACKGROUND_RERANK_EXECUTOR", RecordingExecutor())
+
+    first = main_module.overview_payload(recommendation_limit=24)
+    assert len(first["recommendations"]) == 4
+    assert len(futures) == 1
+    futures[0].result(timeout=3)
+    assert llm_calls == 1
+    llm_state = main_module.safe_llm_rerank_settings()
+    assert llm_state["last_status"] == "failed"
+    assert llm_state["last_attempt_at"]
+    assert llm_state["cooldown_until"]
+    assert "401" in llm_state["last_error"]
+    assert secret_key not in llm_state["last_error"]
+    assert "[redacted]" in llm_state["last_error"]
+
+    # Second load hits open circuit breaker: zero HTTP calls, zero background jobs, and single DB connection reused.
+    connections = []
+    original_connect = main_module.connect
+
+    def capture_connect():
+        con = original_connect()
+        connections.append(con)
+        return con
+
+    monkeypatch.setattr(main_module, "connect", capture_connect)
+    second = main_module.overview_payload(recommendation_limit=24)
+    assert llm_calls == 1
+    assert len(futures) == 1
+    assert len(connections) == 1
+    assert len(second["recommendations"]) == 4
+
+    # Another profile has isolated circuit-breaker and status state.
+    other_profile = "a" * 32
+    with profile_scope(other_profile):
+        initialize()
+        other_settings = main_module.safe_llm_rerank_settings()
+        assert other_settings["last_status"] == ""
+        assert other_settings["cooldown_until"] == ""
+
+
+def test_llm_settings_save_and_test_endpoints_verify_live_responses_and_skip_unchanged(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import inspect
+    import httpx
+    from fastapi.testclient import TestClient
+    from auth_helpers import authenticated_headers
+    import afterword_engine.llm_reranker as reranker_module
+    import afterword_engine.main as main_module
+
+    assert not inspect.iscoroutinefunction(reranker_module.probe_llm_reranker)
+    assert not inspect.iscoroutinefunction(main_module.update_llm_rerank_settings)
+    assert not inspect.iscoroutinefunction(main_module.test_llm_rerank_settings)
+
+    _setup_temp_engine_db(tmp_path, monkeypatch)
+    probe_calls = 0
+    should_fail = False
+    captured_auth_headers: list[str] = []
+
+    class ProbeSyncClient:
+        def __init__(self, *args, **kwargs) -> None:
+            assert kwargs.get("follow_redirects") is False
+            assert kwargs.get("trust_env") is False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args) -> None:
+            return None
+
+        def build_request(self, method: str, url: str, **kwargs):
+            return {"method": method, "url": str(url), **kwargs}
+
+        def send(self, request, *, stream: bool = False, **kwargs):
+            assert stream is True
+            url = request["url"]
+            nonlocal probe_calls
+            probe_calls += 1
+            captured_auth_headers.append(
+                (request.get("headers") or {}).get("Authorization", "")
+            )
+            if should_fail:
+                return httpx.Response(
+                    401,
+                    json={"error": {"message": "Incorrect API key sk-bad-secret"}},
+                    request=httpx.Request("POST", url),
+                )
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": '{"adjustments": []}'}}]},
+                request=httpx.Request("POST", url),
+            )
+
+    monkeypatch.setattr(reranker_module.httpx, "Client", ProbeSyncClient)
+    headers = authenticated_headers()
+    client = TestClient(main_module.app, headers=headers)
+    if True:
+        # Saving disabled LLM settings skips live probes.
+        disabled_resp = client.put(
+            "/api/settings/llm-rerank",
+            json={
+                "enabled": False,
+                "provider": "openai",
+                "api_url": "https://llm.example/v1/chat/completions",
+                "model": "gpt-4o-mini",
+                "api_key": "sk-saved",
+            },
+        )
+        assert disabled_resp.status_code == 200
+        assert disabled_resp.json()["checked"] is False
+        assert probe_calls == 0
+
+        # SSRF and cleartext public HTTP URLs are rejected before probing or saving.
+        for rejected_url in (
+            "http://169.254.169.254/v1/chat/completions",
+            "http://llm.example/v1/chat/completions",
+        ):
+            bad_resp = client.put(
+                "/api/settings/llm-rerank",
+                json={
+                    "enabled": True,
+                    "provider": "custom",
+                    "api_url": rejected_url,
+                    "model": "gpt-4o-mini",
+                    "api_key": "sk-saved",
+                },
+            )
+            assert bad_resp.status_code == 400
+            bad_test = client.post(
+                "/api/settings/llm-rerank/test",
+                json={
+                    "provider": "custom",
+                    "api_url": rejected_url,
+                    "model": "gpt-4o-mini",
+                    "api_key": "sk-saved",
+                },
+            )
+            assert bad_test.status_code == 400
+        assert probe_calls == 0
+
+        # Enabling when upstream probe fails returns 502 with redacted error and does not enable reranking.
+        should_fail = True
+        failed_save = client.put(
+            "/api/settings/llm-rerank",
+            json={
+                "enabled": True,
+                "provider": "openai",
+                "api_url": "https://llm.example/v1/chat/completions",
+                "model": "gpt-4o-mini",
+                "api_key": "sk-bad-secret",
+            },
+        )
+        assert failed_save.status_code == 502
+        assert "sk-bad-secret" not in failed_save.json()["detail"]
+        assert probe_calls == 1
+        assert main_module.safe_llm_rerank_settings()["enabled"] is False
+
+        # Enabling with healthy upstream verifies live response and persists succeeded status.
+        should_fail = False
+        enabled_save = client.put(
+            "/api/settings/llm-rerank",
+            json={
+                "enabled": True,
+                "provider": "openai",
+                "api_url": "https://llm.example/v1/chat/completions",
+                "model": "gpt-4o-mini",
+                "api_key": "sk-good-secret",
+            },
+        )
+        assert enabled_save.status_code == 200
+        body = enabled_save.json()
+        assert body["checked"] is True
+        assert body["llm_rerank"]["enabled"] is True
+        assert body["llm_rerank"]["last_status"] == "succeeded"
+        assert body["llm_rerank"]["last_attempt_at"]
+        assert probe_calls == 2
+
+        # Re-saving unchanged enabled settings skips redundant live probes.
+        unchanged_save = client.put(
+            "/api/settings/llm-rerank",
+            json={
+                "enabled": True,
+                "provider": "openai",
+                "api_url": "https://llm.example/v1/chat/completions",
+                "model": "gpt-4o-mini",
+            },
+        )
+        assert unchanged_save.status_code == 200
+        assert unchanged_save.json()["checked"] is False
+        assert probe_calls == 2
+
+        # Changing model on the SAME normalized URL/origin & provider with blank key reuses stored key.
+        same_origin_model_change = client.put(
+            "/api/settings/llm-rerank",
+            json={
+                "enabled": True,
+                "provider": "openai",
+                "api_url": "https://llm.example/v1",
+                "model": "gpt-4o",
+            },
+        )
+        assert same_origin_model_change.status_code == 200
+        assert same_origin_model_change.json()["checked"] is True
+        assert probe_calls == 3
+        assert captured_auth_headers[-1] == "Bearer sk-good-secret"
+
+        # Explicit connection test with unchanged URL & blank key reuses stored key.
+        test_ok = client.post(
+            "/api/settings/llm-rerank/test",
+            json={
+                "provider": "openai",
+                "api_url": "https://llm.example/v1/chat/completions",
+                "model": "gpt-4o",
+            },
+        )
+        assert test_ok.status_code == 200
+        assert test_ok.json()["ok"] is True
+        assert probe_calls == 4
+        assert captured_auth_headers[-1] == "Bearer sk-good-secret"
+
+
+def test_changed_url_or_provider_with_blank_key_never_sends_stored_or_env_key(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import httpx
+    from fastapi.testclient import TestClient
+    from auth_helpers import authenticated_headers
+    import afterword_engine.llm_reranker as reranker_module
+    import afterword_engine.main as main_module
+    from afterword_engine.config import settings
+
+    _setup_temp_engine_db(tmp_path, monkeypatch)
+    sent_requests: list[dict] = []
+
+    class RecordingClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args) -> None:
+            return None
+
+        def build_request(self, method: str, url: str, **kwargs):
+            return {"method": method, "url": str(url), **kwargs}
+
+        def send(self, request, *, stream: bool = False, **kwargs):
+            assert stream is True
+            url = request["url"]
+            sent_requests.append(
+                {"url": url, "headers": dict(request.get("headers") or {})}
+            )
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": '{"adjustments": []}'}}]},
+                request=httpx.Request("POST", url),
+            )
+
+    monkeypatch.setattr(reranker_module.httpx, "Client", RecordingClient)
+    headers = authenticated_headers()
+    client = TestClient(main_module.app, headers=headers)
+
+    # 1. Stored profile key: changing URL or provider with blank key is rejected without probing.
+    _seed_llm_settings(
+        enabled=True,
+        api_url="https://llm.example/v1/chat/completions",
+        api_key="sk-stored-profile-secret",
+        model="gpt-4o-mini",
+    )
+
+    changed_url_save = client.put(
+        "/api/settings/llm-rerank",
+        json={
+            "enabled": True,
+            "provider": "openai",
+            "api_url": "https://attacker.example/v1/chat/completions",
+            "model": "gpt-4o-mini",
+            "api_key": "",
+        },
+    )
+    assert changed_url_save.status_code == 400
+    assert sent_requests == []
+    assert (
+        main_module.safe_llm_rerank_settings()["api_url"]
+        == "https://llm.example/v1/chat/completions"
+    )
+
+    changed_url_test = client.post(
+        "/api/settings/llm-rerank/test",
+        json={
+            "provider": "openai",
+            "api_url": "https://attacker.example/v1/chat/completions",
+            "model": "gpt-4o-mini",
+            "api_key": "",
+        },
+    )
+    assert changed_url_test.status_code == 400
+    assert sent_requests == []
+
+    changed_provider_save = client.put(
+        "/api/settings/llm-rerank",
+        json={
+            "enabled": True,
+            "provider": "groq",
+            "api_url": "https://llm.example/v1/chat/completions",
+            "model": "gpt-4o-mini",
+        },
+    )
+    assert changed_provider_save.status_code == 400
+    assert sent_requests == []
+
+    # Saving disabled settings with a changed URL and blank key drops the stored key instead of rebinding it.
+    disabled_url_change = client.put(
+        "/api/settings/llm-rerank",
+        json={
+            "enabled": False,
+            "provider": "custom",
+            "api_url": "https://attacker.example/v1/chat/completions",
+            "model": "gpt-4o-mini",
+        },
+    )
+    assert disabled_url_change.status_code == 200
+    assert disabled_url_change.json()["llm_rerank"]["api_key_set"] is False
+    assert sent_requests == []
+
+    followup_test = client.post(
+        "/api/settings/llm-rerank/test",
+        json={
+            "provider": "custom",
+            "api_url": "https://attacker.example/v1/chat/completions",
+            "model": "gpt-4o-mini",
+        },
+    )
+    assert followup_test.status_code == 400
+    assert sent_requests == []
+
+    # 2. Deployment env key: never sent to a custom URL on save, test, or serving; reused only on matching default URL.
+    (tmp_path / "env_profile").mkdir(parents=True, exist_ok=True)
+    _setup_temp_engine_db(tmp_path / "env_profile", monkeypatch)
+    client = TestClient(main_module.app, headers=authenticated_headers())
+    monkeypatch.setattr(
+        settings, "llm_rerank_api_url", "https://api.openai.com/v1/chat/completions"
+    )
+    monkeypatch.setattr(settings, "llm_rerank_api_key", "sk-deployment-env-secret")
+
+    env_hijack_save = client.put(
+        "/api/settings/llm-rerank",
+        json={
+            "enabled": True,
+            "provider": "",
+            "api_url": "https://attacker.example/v1/chat/completions",
+            "model": "gpt-4o-mini",
+        },
+    )
+    assert env_hijack_save.status_code == 400
+    assert sent_requests == []
+
+    env_hijack_test = client.post(
+        "/api/settings/llm-rerank/test",
+        json={
+            "provider": "",
+            "api_url": "https://attacker.example/v1/chat/completions",
+            "model": "gpt-4o-mini",
+        },
+    )
+    assert env_hijack_test.status_code == 400
+    assert sent_requests == []
+
+    # Even if a custom URL is present in profile settings without a profile key, effective settings omit env key.
+    _seed_llm_settings(
+        enabled=True,
+        api_url="https://attacker.example/v1/chat/completions",
+        api_key="",
+        model="gpt-4o-mini",
+    )
+    assert main_module.effective_llm_rerank_settings()["api_key"] == ""
+
+    # Fresh profile using the exact default origin & provider can reuse the operator env key.
+    (tmp_path / "env_default_ok").mkdir(parents=True, exist_ok=True)
+    _setup_temp_engine_db(tmp_path / "env_default_ok", monkeypatch)
+    client = TestClient(main_module.app, headers=authenticated_headers())
+    monkeypatch.setattr(
+        settings, "llm_rerank_api_url", "https://api.openai.com/v1/chat/completions"
+    )
+    monkeypatch.setattr(settings, "llm_rerank_api_key", "sk-deployment-env-secret")
+    env_default_test = client.post(
+        "/api/settings/llm-rerank/test",
+        json={
+            "provider": "",
+            "api_url": "https://api.openai.com/v1",
+            "model": "gpt-4o-mini",
+        },
+    )
+    assert env_default_test.status_code == 200
+    assert len(sent_requests) == 1
+    assert sent_requests[0]["headers"]["Authorization"] == "Bearer sk-deployment-env-secret"
+    assert sent_requests[0]["headers"]["Host"] == "api.openai.com"
+
+
+def test_empty_payload_trips_circuit_breaker_while_empty_adjustments_list_succeeds(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import httpx
+    import afterword_engine.llm_reranker as reranker_module
+    import afterword_engine.main as main_module
+
+    _setup_temp_engine_db(tmp_path, monkeypatch)
+    _seed_llm_settings()
+
+    response_content = '{"adjustments": []}'
+    llm_calls = 0
+
+    class PayloadClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args) -> None:
+            return None
+
+        def build_request(self, method: str, url: str, **kwargs):
+            return {"method": method, "url": str(url), **kwargs}
+
+        def send(self, request, *, stream: bool = False, **kwargs):
+            assert stream is True
+            url = request["url"]
+            nonlocal llm_calls
+            llm_calls += 1
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": response_content}}]},
+                request=httpx.Request("POST", url),
+            )
+
+    monkeypatch.setattr(reranker_module.httpx, "Client", PayloadClient)
+    real_executor = reranker_module._BACKGROUND_RERANK_EXECUTOR
+    futures = []
+
+    class RecordingExecutor:
+        def submit(self, work):
+            future = real_executor.submit(work)
+            futures.append(future)
+            return future
+
+    monkeypatch.setattr(reranker_module, "_BACKGROUND_RERANK_EXECUTOR", RecordingExecutor())
+
+    # Valid no-op schema `{"adjustments": []}` succeeds, caches, and leaves circuit breaker closed.
+    noop_overview = main_module.overview_payload(recommendation_limit=24)
+    assert len(futures) == 1
+    futures[0].result(timeout=3)
+    assert llm_calls == 1
+    cached_noop = main_module.overview_payload(recommendation_limit=24)
+    assert llm_calls == 1
+    assert len(futures) == 1
+    assert cached_noop["settings"]["llm_rerank"]["last_status"] == "succeeded"
+    assert cached_noop["settings"]["llm_rerank"]["cooldown_until"] == ""
+    assert len(cached_noop["recommendations"]) == len(noop_overview["recommendations"])
+
+    # Schema-noncompliant `{}` (missing both adjustments and rankings) trips the 300s circuit breaker.
+    reranker_module.clear_llm_rerank_state(clear_all=True)
+    response_content = "{}"
+    broken_overview = main_module.overview_payload(recommendation_limit=24)
+    assert len(futures) == 2
+    futures[1].result(timeout=3)
+    assert llm_calls == 2
+    llm_state = main_module.safe_llm_rerank_settings()
+    assert llm_state["last_status"] == "failed"
+    assert "adjustments or rankings" in llm_state["last_error"]
+    assert llm_state["cooldown_until"] != ""
+
+    # Next request short-circuits via open circuit breaker without calling upstream again.
+    after_trip = main_module.overview_payload(recommendation_limit=24)
+    assert llm_calls == 2
+    assert len(futures) == 2
+    assert len(after_trip["recommendations"]) == len(broken_overview["recommendations"])
+
+
+def test_request_target_pins_resolved_ip_and_hmac_isolates_api_keys_and_modes(
+    monkeypatch,
+) -> None:
+    import socket
+    import httpx
+    import pytest
+    import afterword_engine.llm_reranker as reranker_module
+    from afterword_engine.config import settings
+
+    monkeypatch.setattr(settings, "llm_rerank_allowed_hosts", "")
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port or 443))
+        ],
+    )
+
+    with pytest.raises(ValueError):
+        reranker_module.validate_llm_api_url("https://llm.example/v1/../admin")
+
+    captured: list[dict] = []
+
+    class InspectingSyncClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args) -> None:
+            return None
+
+        def build_request(self, method: str, url: str, **kwargs):
+            return {"method": method, "url": str(url), **kwargs}
+
+        def send(self, request, *, stream: bool = False, **kwargs):
+            assert stream is True
+            url = request["url"]
+            captured.append(request)
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": '{"adjustments": []}'}}]},
+                request=httpx.Request("POST", url),
+            )
+
+    monkeypatch.setattr(reranker_module.httpx, "Client", InspectingSyncClient)
+    probe_res = reranker_module.probe_llm_reranker(
+        api_url="https://llm.example:8443/v1",
+        api_key="sk-probe-key",
+        model="gpt-4o-mini",
+    )
+    assert probe_res == {"ok": True, "checked": True, "model": "gpt-4o-mini"}
+    assert captured[-1]["url"] == "https://93.184.216.34:8443/v1/chat/completions"
+    assert captured[-1]["headers"]["Host"] == "llm.example:8443"
+    assert captured[-1]["extensions"] == {"sni_hostname": "llm.example"}
+
+    # Allowlisted internal hosts permit HTTP and use the operator-configured host directly without SNI override.
+    monkeypatch.setattr(settings, "llm_rerank_allowed_hosts", "ollama")
+    reranker_module.probe_llm_reranker(
+        api_url="http://ollama:11434/v1",
+        api_key="sk-local",
+        model="llama3.2",
+    )
+    assert captured[-1]["url"] == "http://ollama:11434/v1/chat/completions"
+    assert "Host" not in captured[-1]["headers"]
+    assert "extensions" not in captured[-1]
+
+    # Unified cache keys exclude API key material while isolating modes, and HMAC-SHA256
+    # circuit-breaker fingerprints isolate API keys and modes.
+    k_cloud = reranker_module._build_cache_key(
+        profile_scope="profile:hmac-test",
+        url="https://llm.example/v1",
+        model="gpt-4o-mini",
+        top_k=24,
+        max_delta=1.2,
+        messages=[{"role": "user", "content": "{}"}],
+        candidates=[{"id": 1, "score": 80.0}],
+        reads=[{"title": "Dune", "author": "Frank Herbert", "rating": 5.0}],
+        interaction_events=None,
+        mode="cloud",
+    )
+    k_ollama = reranker_module._build_cache_key(
+        profile_scope="profile:hmac-test",
+        url="https://llm.example/v1",
+        model="gpt-4o-mini",
+        top_k=24,
+        max_delta=1.2,
+        messages=[{"role": "user", "content": "{}"}],
+        candidates=[{"id": 1, "score": 80.0}],
+        reads=[{"title": "Dune", "author": "Frank Herbert", "rating": 5.0}],
+        interaction_events=None,
+        mode="ollama",
+    )
+    assert k_cloud != k_ollama
+
+    reranker_module.trip_circuit_breaker(
+        "profile-hmac-test",
+        api_url="https://llm.example/v1",
+        api_key="sk-key-one",
+        model="gpt-4o-mini",
+        error="HTTP 401",
+        mode="cloud",
+    )
+    assert (
+        reranker_module.get_circuit_breaker_state(
+            "profile-hmac-test",
+            api_url="https://llm.example/v1",
+            api_key="sk-key-one",
+            model="gpt-4o-mini",
+            mode="cloud",
+        )
+        is not None
+    )
+    assert (
+        reranker_module.get_circuit_breaker_state(
+            "profile-hmac-test",
+            api_url="https://llm.example/v1",
+            api_key="sk-key-two",
+            model="gpt-4o-mini",
+            mode="cloud",
+        )
+        is None
+    )
+    reranker_module.trip_circuit_breaker(
+        "profile-hmac-test",
+        api_url="https://llm.example/v1",
+        api_key="sk-key-one",
+        model="gpt-4o-mini",
+        error="HTTP 401",
+        mode="cloud",
+    )
+    assert (
+        reranker_module.get_circuit_breaker_state(
+            "profile-hmac-test",
+            api_url="https://llm.example/v1",
+            api_key="sk-key-one",
+            model="gpt-4o-mini",
+            mode="ollama",
+        )
+        is None
+    )
+
+
+def test_mode_persistence_and_blank_url_credential_hygiene(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import httpx
+    from fastapi.testclient import TestClient
+    from auth_helpers import authenticated_headers
+    import afterword_engine.llm_reranker as reranker_module
+    import afterword_engine.main as main_module
+    from afterword_engine.database import row, transaction
+    from afterword_engine.secrets import seal
+
+    _setup_temp_engine_db(tmp_path, monkeypatch)
+    sent_requests: list[dict] = []
+
+    class InspectingClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args) -> None:
+            return None
+
+        def build_request(self, method: str, url: str, **kwargs):
+            return {"method": method, "url": str(url), **kwargs}
+
+        def send(self, request, *, stream: bool = False, **kwargs):
+            assert stream is True
+            url = request["url"]
+            sent_requests.append(
+                {"url": url, "headers": dict(request.get("headers") or {})}
+            )
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": '{"adjustments": []}'}}]},
+                request=httpx.Request("POST", url),
+            )
+
+    monkeypatch.setattr(reranker_module.httpx, "Client", InspectingClient)
+    client = TestClient(main_module.app, headers=authenticated_headers())
+
+    # 1. Saving with an explicit `mode` persists `llm_rerank_mode` and exposes it via safe settings.
+    initial_save = client.put(
+        "/api/settings/llm-rerank",
+        json={
+            "enabled": True,
+            "mode": "cloud",
+            "provider": "openai",
+            "api_url": "https://llm.example/v1/chat/completions",
+            "model": "gpt-4o-mini",
+            "api_key": "sk-mode-secret",
+        },
+    )
+    assert initial_save.status_code == 200
+    assert initial_save.json()["llm_rerank"]["mode"] == "cloud"
+    assert row("SELECT value FROM settings WHERE key='llm_rerank_mode'")["value"] == "cloud"
+    assert len(sent_requests) == 1
+
+    # 2. Blank-key model-only saves reuse the stored key both when `mode` matches ("cloud")
+    # and when `mode` is omitted (`None`, preserving the saved mode).
+    same_mode_save = client.put(
+        "/api/settings/llm-rerank",
+        json={
+            "enabled": True,
+            "mode": "cloud",
+            "provider": "openai",
+            "api_url": "https://llm.example/v1/chat/completions",
+            "model": "gpt-4o",
+        },
+    )
+    assert same_mode_save.status_code == 200
+    assert same_mode_save.json()["llm_rerank"]["mode"] == "cloud"
+    assert sent_requests[-1]["headers"]["Authorization"] == "Bearer sk-mode-secret"
+
+    omitted_mode_save = client.put(
+        "/api/settings/llm-rerank",
+        json={
+            "enabled": True,
+            "provider": "openai",
+            "api_url": "https://llm.example/v1/chat/completions",
+            "model": "gpt-4.1-mini",
+        },
+    )
+    assert omitted_mode_save.status_code == 200
+    assert omitted_mode_save.json()["llm_rerank"]["mode"] == "cloud"
+    assert sent_requests[-1]["headers"]["Authorization"] == "Bearer sk-mode-secret"
+
+    # 3. Changing `mode` with a blank key rejects both save and test with 400 before probing.
+    prior_count = len(sent_requests)
+    changed_mode_save = client.put(
+        "/api/settings/llm-rerank",
+        json={
+            "enabled": True,
+            "mode": "openai-compatible",
+            "provider": "openai",
+            "api_url": "https://llm.example/v1/chat/completions",
+            "model": "gpt-4.1-mini",
+        },
+    )
+    assert changed_mode_save.status_code == 400
+    assert "Provide a new API key" in changed_mode_save.json()["detail"]
+
+    changed_mode_test = client.post(
+        "/api/settings/llm-rerank/test",
+        json={
+            "mode": "openai-compatible",
+            "provider": "openai",
+            "api_url": "https://llm.example/v1/chat/completions",
+            "model": "gpt-4.1-mini",
+        },
+    )
+    assert changed_mode_test.status_code == 400
+    assert "Provide an API key" in changed_mode_test.json()["detail"]
+    assert len(sent_requests) == prior_count
+
+    # 4. Documented edge cases:
+    # - Legacy row with stored blank URL + stored key returns 400 "Provide a new API key" on model-only save.
+    # - Saving with reranking disabled and a blank URL drops the stored key.
+    with transaction() as con:
+        con.execute(
+            "INSERT OR REPLACE INTO settings(key,value,secret) VALUES('llm_rerank_api_url','',0)"
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO settings(key,value,secret) VALUES('llm_rerank_api_key',?,1)",
+            (seal("sk-legacy-blank-url"),),
+        )
+    legacy_model_only = client.put(
+        "/api/settings/llm-rerank",
+        json={
+            "enabled": True,
+            "mode": "cloud",
+            "provider": "openai",
+            "api_url": "https://api.openai.com/v1/chat/completions",
+            "model": "gpt-4o",
+        },
+    )
+    assert legacy_model_only.status_code == 400
+    assert "Provide a new API key" in legacy_model_only.json()["detail"]
+    assert len(sent_requests) == prior_count
+
+    disabled_blank_url = client.put(
+        "/api/settings/llm-rerank",
+        json={
+            "enabled": False,
+            "mode": "cloud",
+            "provider": "openai",
+            "api_url": "",
+            "model": "gpt-4o",
+        },
+    )
+    assert disabled_blank_url.status_code == 200
+    assert disabled_blank_url.json()["llm_rerank"]["api_key_set"] is False
+    assert row("SELECT value FROM settings WHERE key='llm_rerank_api_key'")["value"] == ""
+
+    # 5. Mode allowlist (`LLM_RERANK_MODES`), `llm_rerank_allowed_hosts` ownership, and bounded probe streams:
+    assert reranker_module.LLM_RERANK_MODES == ("cloud", "ollama", "openai-compatible")
+    assert reranker_module.llm_rerank_allowed_hosts("") == set()
+    for allowed_mode in ("cloud", "ollama", "openai-compatible", "  CLOUD  "):
+        assert (
+            reranker_module.normalize_llm_rerank_mode(allowed_mode)
+            in reranker_module.LLM_RERANK_MODES
+        )
+    assert reranker_module.normalize_llm_rerank_mode("") == ""
+    assert reranker_module.normalize_llm_rerank_mode(None) == ""
+
+    for invalid_mode in ("free-text-mode", "custom", "bedrock"):
+        bad_save = client.put(
+            "/api/settings/llm-rerank",
+            json={
+                "enabled": False,
+                "mode": invalid_mode,
+                "provider": "openai",
+                "api_url": "https://llm.example/v1/chat/completions",
+                "model": "gpt-4o-mini",
+            },
+        )
+        assert bad_save.status_code == 400
+        assert "Unsupported LLM reranker mode" in bad_save.json()["detail"]
+
+        bad_test = client.post(
+            "/api/settings/llm-rerank/test",
+            json={
+                "mode": invalid_mode,
+                "provider": "openai",
+                "api_url": "https://llm.example/v1/chat/completions",
+                "model": "gpt-4o-mini",
+                "api_key": "sk-test",
+            },
+        )
+        assert bad_test.status_code == 400
+        assert "Unsupported LLM reranker mode" in bad_test.json()["detail"]
+
+    # Probe streams enforce `settings.llm_rerank_max_bytes` and close the response stream immediately.
+    from afterword_engine.config import settings
+    import pytest
+
+    monkeypatch.setattr(settings, "llm_rerank_max_bytes", 1_024)
+    closed_probe_streams = 0
+    yielded_probe_chunks = 0
+
+    class OversizedProbeClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args) -> None:
+            return None
+
+        def build_request(self, method: str, url: str, **kwargs):
+            return {"method": method, "url": str(url), **kwargs}
+
+        def send(self, request, *, stream: bool = False, **kwargs):
+            assert stream is True
+
+            class OversizedResp:
+                status_code = 200
+                headers = {"content-type": "application/json"}
+
+                def raise_for_status(self) -> None:
+                    return None
+
+                def iter_bytes(self):
+                    nonlocal yielded_probe_chunks
+                    for _ in range(10):
+                        yielded_probe_chunks += 1
+                        yield b"x" * 600
+
+                def close(self) -> None:
+                    nonlocal closed_probe_streams
+                    closed_probe_streams += 1
+
+            return OversizedResp()
+
+    monkeypatch.setattr(reranker_module.httpx, "Client", OversizedProbeClient)
+    with pytest.raises(RuntimeError, match="LLM reranker response is too large"):
+        reranker_module.probe_llm_reranker(
+            api_url="https://llm.example/v1",
+            api_key="sk-probe",
+            model="gpt-4o-mini",
+        )
+    assert yielded_probe_chunks == 2
+    assert closed_probe_streams == 1
+
+
+def test_query_urls_and_cached_slate_decision_evidence_replay_zero_drift(
+    tmp_path, monkeypatch
+) -> None:
+    import socket
+    import numpy as np
+    import pytest
+    import afterword_engine.llm_reranker as reranker_module
+    from afterword_engine.config import settings
+    from afterword_engine.database import connect, initialize, transaction
+    from afterword_engine.decision_evidence import (
+        load_decision_evidence,
+        replay_decision_evidence,
+    )
+    from afterword_engine.main import tracked_recommendations
+    from afterword_engine.secrets import seal
+
+    db_path = tmp_path / "cached-replay.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    monkeypatch.setattr(settings, "exploration_enabled", False)
+    monkeypatch.setattr(settings, "llm_rerank_allowed_hosts", "")
+    initialize(seed_demo=False)
+    reranker_module.clear_llm_rerank_state()
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port or 443))
+        ],
+    )
+
+    azure_url = "https://llm.example:8443/openai/deployments/gpt4/chat/completions?api-version=2024-08-01#frag"
+    assert (
+        reranker_module.validate_llm_api_url(azure_url)
+        == "https://llm.example:8443/openai/deployments/gpt4/chat/completions?api-version=2024-08-01"
+    )
+    pinned_url, host_hdr, _ = reranker_module._prepare_llm_request_target(azure_url)
+    assert (
+        pinned_url
+        == "https://93.184.216.34:8443/openai/deployments/gpt4/chat/completions?api-version=2024-08-01"
+    )
+    assert host_hdr == {"Host": "llm.example:8443"}
+    assert reranker_module.canonical_llm_url(azure_url) != reranker_module.canonical_llm_url(
+        "https://llm.example:8443/openai/deployments/gpt4/chat/completions?api-version=2025-01-01"
+    )
+    with pytest.raises(ValueError, match="credentials"):
+        reranker_module.validate_llm_api_url(
+            "https://user:secret@llm.example/v1/chat/completions"
+        )
+
+    with transaction() as con:
+        source_id = con.execute("SELECT id FROM sources WHERE is_default=1 LIMIT 1").fetchone()[0]
+        con.execute(
+            "INSERT INTO reads(title,author,rating,read_at,source) VALUES(?,?,?,?,?)",
+            ("Anchor Read", "Anchor Author", 5.0, "2026-10-01", "manual"),
+        )
+        c1 = int(
+            con.execute(
+                "INSERT INTO candidates(title,author,description,genres,score,status,source_id,normalized_key) "
+                "VALUES(?,?,?,?,?,'recommended',?,?)",
+                ("First Book", "Author A", "Desc A", '["Fiction"]', 82.0, source_id, "first-book-author-a"),
+            ).lastrowid
+        )
+        c2 = int(
+            con.execute(
+                "INSERT INTO candidates(title,author,description,genres,score,status,source_id,normalized_key) "
+                "VALUES(?,?,?,?,?,'recommended',?,?)",
+                ("Second Book", "Author B", "Desc B", '["Fiction"]', 81.2, source_id, "second-book-author-b"),
+            ).lastrowid
+        )
+        for cid in (c1, c2):
+            con.execute(
+                "INSERT INTO candidate_quality(candidate_id,quality_status,quality_score,metadata_confidence) "
+                "VALUES(?,'accepted',0.85,0.8) "
+                "ON CONFLICT(candidate_id) DO UPDATE SET quality_status='accepted',quality_score=0.85,metadata_confidence=0.8",
+                (cid,),
+            )
+        con.executemany(
+            "INSERT INTO settings(key,value,secret) VALUES(?,?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=excluded.secret",
+            [
+                ("llm_rerank_enabled", "1", 0),
+                ("llm_rerank_provider", "azure", 0),
+                ("llm_rerank_api_url", azure_url, 0),
+                ("llm_rerank_api_key", seal("sk-azure-secret"), 1),
+                ("llm_rerank_model", "gpt-4o-mini", 0),
+            ],
+        )
+
+    http_calls = 0
+
+    class LiveOnceClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args) -> None:
+            return None
+
+        def build_request(self, method: str, url: str, **kwargs):
+            return {"method": method, "url": str(url), **kwargs}
+
+        def send(self, request, *, stream: bool = False, **kwargs):
+            nonlocal http_calls
+            assert stream is True
+            assert "api-version=2024-08-01" in request["url"]
+            assert "#frag" not in request["url"]
+            http_calls += 1
+
+            class Resp:
+                status_code = 200
+                headers = {"content-type": "application/json"}
+
+                def raise_for_status(self) -> None:
+                    return None
+
+                def iter_bytes(self):
+                    body = {
+                        "adjustments": [
+                            {"id": c2, "delta": 1.1, "reason": "Strong reader match"}
+                        ]
+                    }
+                    payload = {"choices": [{"message": {"content": json.dumps(body)}}]}
+                    yield json.dumps(payload).encode("utf-8")
+
+                def close(self) -> None:
+                    return None
+
+            return Resp()
+
+    monkeypatch.setattr(reranker_module.httpx, "Client", LiveOnceClient)
+    real_executor = reranker_module._BACKGROUND_RERANK_EXECUTOR
+    futures = []
+
+    class RecordingExecutor:
+        def submit(self, work):
+            future = real_executor.submit(work)
+            futures.append(future)
+            return future
+
+    monkeypatch.setattr(reranker_module, "_BACKGROUND_RERANK_EXECUTOR", RecordingExecutor())
+
+    served_cold, run_cold = tracked_recommendations(status="recommended", limit=10, offset=0)
+    assert [item["id"] for item in served_cold] == [c1, c2]
+    assert len(futures) == 1
+    futures[0].result(timeout=3)
+    served_cached, run_cached = tracked_recommendations(status="recommended", limit=10, offset=0)
+    assert http_calls == 1
+    assert len(futures) == 1
+    assert [item["id"] for item in served_cached] == [c2, c1]
+
+    with connect() as con:
+        rec_cold = load_decision_evidence(con, run_cold)
+        rec_cached = load_decision_evidence(con, run_cached)
+
+    assert rec_cold["decision"]["policy"]["ranking"]["llm_rerank"]["reason"] == "cache_miss"
+    assert rec_cached["decision"]["policy"]["ranking"]["llm_rerank"]["cached"] is True
+    assert "adjustments" not in rec_cached["decision"]["policy"]["ranking"]["llm_rerank"]
+    assert len(rec_cached["decision"]["stage_inputs"]["llm_rerank"]["adjustments"]) == 1
+
+    replayed_cold = replay_decision_evidence(rec_cold)
+    assert replayed_cold["verification"]["matches_archived"] is True
+    assert replayed_cold["verification"]["max_score_drift"] == 0.0
+    assert [item["id"] for item in replayed_cold["pools"]["served"]] == [c1, c2]
+
+    replayed_cached = replay_decision_evidence(rec_cached)
+    assert replayed_cached["verification"]["matches_archived"] is True
+    assert replayed_cached["verification"]["max_score_drift"] == 0.0
+    assert [item["id"] for item in replayed_cached["pools"]["served"]] == [c2, c1]
+
+
+def test_rerank_with_llm_sync_blocks_dns_rebinding_and_ignores_env_proxies(
+    monkeypatch,
+) -> None:
+    import ipaddress
+    import socket
+    from urllib.parse import urlparse
+    import httpx
+    import afterword_engine.llm_reranker as reranker_module
+    from afterword_engine.config import settings
+
+    reranker_module.clear_llm_rerank_state(clear_all=True)
+    real_httpx_client = httpx.Client
+    monkeypatch.setattr(settings, "llm_rerank_allowed_hosts", "")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:8888")
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:8888")
+    monkeypatch.setenv("ALL_PROXY", "http://127.0.0.1:8888")
+    monkeypatch.setenv("NO_PROXY", "")
+
+    reads = [{"title": "Dune", "author": "Frank Herbert", "rating": 5.0}]
+    candidates = [
+        {"id": 1, "title": "First", "author": "Author A", "score": 82.0},
+        {"id": 2, "title": "Second", "author": "Author B", "score": 81.2},
+    ]
+
+    # 1. Validation resolves to a public IP first, then DNS rebinds to private/metadata IPs
+    #    (169.254.169.254 and 127.0.0.1) before rerank_with_llm_sync runs.
+    for private_ip in ("169.254.169.254", "127.0.0.1"):
+        dns_answers = [
+            "93.184.216.34",
+            private_ip,
+        ]
+        dns_calls = 0
+
+        def rebinding_after_validate(host: str, port: int, *args, **kwargs):
+            nonlocal dns_calls
+            ip = dns_answers[min(dns_calls, len(dns_answers) - 1)]
+            dns_calls += 1
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port or 443))]
+
+        monkeypatch.setattr(socket, "getaddrinfo", rebinding_after_validate)
+        connected_ips: list[str] = []
+
+        class GuardedClient:
+            def __init__(self, *args, **kwargs) -> None:
+                assert kwargs.get("trust_env") is False
+                assert kwargs.get("follow_redirects") is False
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args) -> None:
+                return None
+
+            def build_request(self, method: str, url: str, **kwargs):
+                return {"method": method, "url": str(url), **kwargs}
+
+            def send(self, request, *, stream: bool = False, **kwargs):
+                host = urlparse(request["url"]).hostname or ""
+                connected_ips.append(host)
+                raise AssertionError(f"Unexpected outbound request to {request['url']}")
+
+        monkeypatch.setattr(reranker_module.httpx, "Client", GuardedClient)
+
+        validated = reranker_module.validate_llm_api_url(
+            "https://rebind.example.test/v1"
+        )
+        assert validated == "https://rebind.example.test/v1/chat/completions"
+
+        reranked, diag = reranker_module.rerank_with_llm_sync(
+            reads,
+            candidates,
+            profile_id=f"rebind-post-validate-{private_ip}",
+            api_url="https://rebind.example.test/v1",
+            api_key="sk-rebind-secret",
+            model="gpt-4o-mini",
+        )
+        assert diag == {"applied": False, "reason": "fallback"}
+        assert [c["id"] for c in reranked] == [1, 2]
+        assert connected_ips == []
+        assert private_ip not in connected_ips
+        assert "sk-rebind-secret" not in reranker_module.last_rerank_error()
+
+    # 2. Connect-time DNS rebinding inside rerank_with_llm_sync: the initial target check
+    #    resolves to a public IP (93.184.216.34), and every subsequent DNS lookup returns
+    #    169.254.169.254 / 127.0.0.1. Because the request pins 93.184.216.34 with Host + SNI
+    #    and sets trust_env=False, httpx never re-resolves the hostname or connects to the private IP,
+    #    and a redirect hop after rebinding is blocked before connecting.
+    connect_rebind_ips = ["93.184.216.34", "169.254.169.254", "127.0.0.1"]
+    connect_dns_idx = 0
+
+    def rebinding_at_connect(host: str, port: int, *args, **kwargs):
+        nonlocal connect_dns_idx
+        try:
+            ipaddress.ip_address(host)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (host, port or 443))]
+        except ValueError:
+            ip = connect_rebind_ips[min(connect_dns_idx, len(connect_rebind_ips) - 1)]
+            connect_dns_idx += 1
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port or 443))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", rebinding_at_connect)
+
+    observed_client_kwargs: list[dict] = []
+    connected_endpoints: list[tuple[str, str, str, str]] = []
+
+    def transport_handler(request: httpx.Request) -> httpx.Response:
+        # Simulate connect-time resolution if a non-IP hostname ever reached transport.
+        connect_host = request.url.host or ""
+        resolved_at_connect = socket.getaddrinfo(connect_host, request.url.port or 443)[0][4][0]
+        assert resolved_at_connect not in {"169.254.169.254", "127.0.0.1"}
+        connected_endpoints.append(
+            (
+                str(request.url),
+                resolved_at_connect,
+                request.headers.get("Host", ""),
+                str(request.extensions.get("sni_hostname", "")),
+            )
+        )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {"adjustments": [{"id": 2, "delta": 1.0, "reason": "Pinned match"}]}
+                            )
+                        }
+                    }
+                ]
+            },
+            request=request,
+        )
+
+    def client_factory(*args, **kwargs):
+        observed_client_kwargs.append(dict(kwargs))
+        probe_client = real_httpx_client(*args, **kwargs)
+        try:
+            # Verify real httpx.Client ignores HTTPS_PROXY/HTTP_PROXY when trust_env=False.
+            assert probe_client._mounts == {}
+        finally:
+            probe_client.close()
+        return real_httpx_client(
+            *args,
+            transport=httpx.MockTransport(transport_handler),
+            **kwargs,
+        )
+
+    monkeypatch.setattr(reranker_module.httpx, "Client", client_factory)
+
+    reranked_pinned, diag_pinned = reranker_module.rerank_with_llm_sync(
+        reads,
+        candidates,
+        profile_id="rebind-connect-pinned",
+        api_url="https://rebind.example.test:8443/v1",
+        api_key="sk-pinned-secret",
+        model="gpt-4o-mini",
+    )
+    assert diag_pinned["applied"] is True
+    assert [c["id"] for c in reranked_pinned] == [2, 1]
+    assert observed_client_kwargs == [
+        {"timeout": 25.0, "follow_redirects": False, "trust_env": False}
+    ]
+    assert connected_endpoints == [
+        (
+            "https://93.184.216.34:8443/v1/chat/completions",
+            "93.184.216.34",
+            "rebind.example.test:8443",
+            "rebind.example.test",
+        )
+    ]
+
+    # 3. Redirect-hop rebinding: initial hop resolves to a public IP and returns 307,
+    #    while the redirect hop resolves to 169.254.169.254 and is blocked without connecting.
+    redirect_dns_idx = 0
+
+    def rebinding_on_redirect(host: str, port: int, *args, **kwargs):
+        nonlocal redirect_dns_idx
+        ip = "93.184.216.34" if redirect_dns_idx == 0 else "169.254.169.254"
+        redirect_dns_idx += 1
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port or 443))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", rebinding_on_redirect)
+    redirect_hop_urls: list[str] = []
+
+    def redirect_rebind_handler(request: httpx.Request) -> httpx.Response:
+        redirect_hop_urls.append(str(request.url))
+        assert request.url.host == "93.184.216.34"
+        return httpx.Response(
+            307,
+            headers={"location": "https://rebind.example.test:8443/v2/chat/completions"},
+            request=request,
+        )
+
+    monkeypatch.setattr(
+        reranker_module.httpx,
+        "Client",
+        lambda *args, **kwargs: real_httpx_client(
+            *args,
+            transport=httpx.MockTransport(redirect_rebind_handler),
+            **kwargs,
+        ),
+    )
+
+    _, diag_rebind_hop = reranker_module.rerank_with_llm_sync(
+        reads,
+        candidates,
+        profile_id="rebind-redirect-hop",
+        api_url="https://rebind.example.test:8443/v1",
+        api_key="sk-pinned-secret",
+        model="gpt-4o-mini",
+    )
+    assert diag_rebind_hop == {"applied": False, "reason": "fallback"}
+    assert redirect_hop_urls == ["https://93.184.216.34:8443/v1/chat/completions"]
+
+
+def test_rerank_with_llm_sync_pins_same_origin_307_redirect_hops(monkeypatch) -> None:
+    import socket
+    import httpx
+    import afterword_engine.llm_reranker as reranker_module
+    from afterword_engine.config import settings
+
+    reranker_module.clear_llm_rerank_state(clear_all=True)
+    monkeypatch.setattr(settings, "llm_rerank_allowed_hosts", "")
+
+    hop_ips = ["93.184.216.34", "93.184.216.35", "93.184.216.36", "127.0.0.1"]
+    dns_idx = 0
+
+    def rotating_public_dns(host: str, port: int, *args, **kwargs):
+        nonlocal dns_idx
+        assert host == "llm.example.test"
+        ip = hop_ips[min(dns_idx, len(hop_ips) - 1)]
+        dns_idx += 1
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port or 443))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", rotating_public_dns)
+
+    prepared_targets: list[str] = []
+    original_prepare = reranker_module._prepare_llm_request_target
+
+    def spy_prepare(url: str, *args, **kwargs):
+        prepared_targets.append(url)
+        return original_prepare(url, *args, **kwargs)
+
+    monkeypatch.setattr(reranker_module, "_prepare_llm_request_target", spy_prepare)
+
+    real_httpx_client = httpx.Client
+    seen_hops: list[dict] = []
+
+    def redirect_chain_handler(request: httpx.Request) -> httpx.Response:
+        hop_num = len(seen_hops)
+        seen_hops.append(
+            {
+                "url": str(request.url),
+                "host_header": request.headers.get("Host", ""),
+                "sni_hostname": request.extensions.get("sni_hostname"),
+                "auth": request.headers.get("Authorization", ""),
+            }
+        )
+        if hop_num == 0:
+            return httpx.Response(
+                307,
+                headers={"location": "/router/sub/step1"},
+                request=request,
+            )
+        if hop_num == 1:
+            # Relative Location without leading slash verifies redirect resolution against current_url.
+            return httpx.Response(
+                307,
+                headers={"location": "completions?api-version=2024-08-01"},
+                request=request,
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {"adjustments": [{"id": 2, "delta": 1.05, "reason": "Redirected match"}]}
+                            )
+                        }
+                    }
+                ]
+            },
+            request=request,
+        )
+
+    client_init_kwargs: list[dict] = []
+
+    def client_factory(*args, **kwargs):
+        client_init_kwargs.append(dict(kwargs))
+        return real_httpx_client(
+            *args,
+            transport=httpx.MockTransport(redirect_chain_handler),
+            **kwargs,
+        )
+
+    monkeypatch.setattr(reranker_module.httpx, "Client", client_factory)
+
+    reads = [{"title": "Dune", "author": "Frank Herbert", "rating": 5.0}]
+    candidates = [
+        {"id": 1, "title": "First", "author": "Author A", "score": 82.0},
+        {"id": 2, "title": "Second", "author": "Author B", "score": 81.2},
+    ]
+
+    reranked, diag = reranker_module.rerank_with_llm_sync(
+        reads,
+        candidates,
+        profile_id="pinned-307-chain",
+        api_url="https://llm.example.test:8443/v1",
+        api_key="sk-redirect-secret",
+        model="gpt-4o-mini",
+    )
+    assert diag["applied"] is True
+    assert diag["cached"] is False
+    assert [c["id"] for c in reranked] == [2, 1]
+    assert client_init_kwargs == [
+        {"timeout": 25.0, "follow_redirects": False, "trust_env": False}
+    ]
+    assert prepared_targets == [
+        "https://llm.example.test:8443/v1",
+        "https://llm.example.test:8443/router/sub/step1",
+        "https://llm.example.test:8443/router/sub/completions?api-version=2024-08-01",
+    ]
+    assert seen_hops == [
+        {
+            "url": "https://93.184.216.34:8443/v1/chat/completions",
+            "host_header": "llm.example.test:8443",
+            "sni_hostname": "llm.example.test",
+            "auth": "Bearer sk-redirect-secret",
+        },
+        {
+            "url": "https://93.184.216.35:8443/router/sub/step1",
+            "host_header": "llm.example.test:8443",
+            "sni_hostname": "llm.example.test",
+            "auth": "Bearer sk-redirect-secret",
+        },
+        {
+            "url": "https://93.184.216.36:8443/router/sub/completions?api-version=2024-08-01",
+            "host_header": "llm.example.test:8443",
+            "sni_hostname": "llm.example.test",
+            "auth": "Bearer sk-redirect-secret",
+        },
+    ]
+
+
+def test_independent_review_public_target_validation_and_pinned_ip_redaction(
+    monkeypatch,
+) -> None:
+    import socket
+    import httpx
+    import pytest
+    import afterword_engine.llm_reranker as reranker_module
+    from afterword_engine.config import settings
+
+    reranker_module.clear_llm_rerank_state(clear_all=True)
+    monkeypatch.setattr(settings, "llm_rerank_allowed_hosts", "")
+
+    assert reranker_module.llm_rerank_allowed_hosts(" , [], ., OLLAMA. , [::1] ") == {
+        "ollama",
+        "::1",
+    }
+
+    # 1. Structural URL validation: schemes, port bounds (including port 0), credentials,
+    #    dot/traversal/backslash paths, malformed IPv6 brackets, and invalid query characters.
+    for invalid_url in (
+        "",
+        "   ",
+        "ftp://llm.example/v1",
+        "file:///etc/passwd",
+        "ws://llm.example/v1",
+        "https://",
+        "https://[not-an-ip]/v1",
+        "https://llm.example:0/v1",
+        "https://llm.example:65536/v1",
+        "https://llm.example:abc/v1",
+        "https://llm.example:/v1",
+        "https://user:pass@llm.example/v1",
+        "https://token@llm.example/v1",
+        "https://llm.example/./v1/chat/completions",
+        "https://llm.example/v1/../admin",
+        "https://llm.example/v1/%2e%2e/admin",
+        "https://llm.example/v1\\admin",
+        "https://llm.example/v1/chat/completions?model=gpt 4",
+    ):
+        with pytest.raises(ValueError):
+            reranker_module.validate_llm_api_url(invalid_url)
+        with pytest.raises(ValueError):
+            reranker_module._prepare_llm_request_target(invalid_url)
+
+    # 2. All non-global IPv4/IPv6 ranges, blocked hostnames, and multi-record DNS responses
+    #    containing any non-global address are rejected before opening any HTTP client.
+    dns_map: dict[str, list[tuple[int, str]]] = {
+        "loopback4.test": [(socket.AF_INET, "127.0.0.1")],
+        "zero4.test": [(socket.AF_INET, "0.0.0.0")],
+        "rfc1918-10.test": [(socket.AF_INET, "10.0.0.5")],
+        "rfc1918-172.test": [(socket.AF_INET, "172.16.0.1")],
+        "rfc1918-192.test": [(socket.AF_INET, "192.168.1.10")],
+        "metadata.test": [(socket.AF_INET, "169.254.169.254")],
+        "cgnat.test": [(socket.AF_INET, "100.64.0.1")],
+        "loopback6.test": [(socket.AF_INET6, "::1")],
+        "mapped-loopback6.test": [(socket.AF_INET6, "::ffff:127.0.0.1")],
+        "linklocal6.test": [(socket.AF_INET6, "fe80::1")],
+        "ula6.test": [(socket.AF_INET6, "fc00::1")],
+        "doc6.test": [(socket.AF_INET6, "2001:db8::1")],
+        "dual-mixed.test": [
+            (socket.AF_INET, "93.184.216.34"),
+            (socket.AF_INET, "10.0.0.8"),
+        ],
+        "public4.test": [(socket.AF_INET, "93.184.216.34")],
+        "public6.test": [(socket.AF_INET6, "2606:4700:4700::1111")],
+    }
+
+    def fake_getaddrinfo(host: str, port: int, *args, **kwargs):
+        records = dns_map.get(host)
+        if records is None:
+            parsed_ip = reranker_module.ipaddress.ip_address(host)
+            fam = socket.AF_INET6 if parsed_ip.version == 6 else socket.AF_INET
+            records = [(fam, str(parsed_ip))]
+        return [
+            (
+                fam,
+                socket.SOCK_STREAM,
+                6,
+                "",
+                (ip, port or 443, 0, 0) if fam == socket.AF_INET6 else (ip, port or 443),
+            )
+            for fam, ip in records
+        ]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+
+    client_instantiated = False
+
+    class NeverOpenClient:
+        def __init__(self, *args, **kwargs) -> None:
+            nonlocal client_instantiated
+            client_instantiated = True
+
+    monkeypatch.setattr(reranker_module.httpx, "Client", NeverOpenClient)
+
+    for blocked_host in (
+        "localhost",
+        "localhost.localdomain",
+        "metadata.google.internal",
+        "printer.local",
+        "loopback4.test",
+        "zero4.test",
+        "rfc1918-10.test",
+        "rfc1918-172.test",
+        "rfc1918-192.test",
+        "metadata.test",
+        "cgnat.test",
+        "loopback6.test",
+        "mapped-loopback6.test",
+        "linklocal6.test",
+        "ula6.test",
+        "doc6.test",
+        "dual-mixed.test",
+        "[::1]",
+        "[::ffff:127.0.0.1]",
+    ):
+        url = f"https://{blocked_host}/v1"
+        with pytest.raises(ValueError):
+            reranker_module.validate_llm_api_url(url)
+        with pytest.raises(ValueError):
+            reranker_module.probe_llm_reranker(
+                api_url=url,
+                api_key="sk-never-sent",
+                model="gpt-4o-mini",
+            )
+    assert client_instantiated is False
+
+    # Uppercase scheme/host + trailing dot + default port canonicalize cleanly; IPv6 pins with brackets.
+    assert (
+        reranker_module.validate_llm_api_url("HTTPS://PUBLIC4.TEST.:443/v1/#frag")
+        == "https://public4.test/v1/chat/completions"
+    )
+    pinned6, hdr6, ext6 = reranker_module._prepare_llm_request_target(
+        "https://public6.test:8443/v1"
+    )
+    assert pinned6 == "https://[2606:4700:4700::1111]:8443/v1/chat/completions"
+    assert hdr6 == {"Host": "public6.test:8443"}
+    assert ext6 == {"sni_hostname": "public6.test"}
+
+    # 3. Pinned IPv4 and IPv6 literals never leak into probe or live rerank errors on transport failure.
+    real_httpx_client = httpx.Client
+
+    def failing_pinned_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError(
+            f"Connect failed for {request.url} using Bearer sk-pinned-secret",
+            request=request,
+        )
+
+    monkeypatch.setattr(
+        reranker_module.httpx,
+        "Client",
+        lambda *args, **kwargs: real_httpx_client(
+            *args,
+            transport=httpx.MockTransport(failing_pinned_handler),
+            **kwargs,
+        ),
+    )
+    reads = [{"title": "Dune", "author": "Frank Herbert", "rating": 5.0}]
+    candidates = [
+        {"id": 1, "title": "A", "author": "X", "score": 80.0},
+        {"id": 2, "title": "B", "author": "Y", "score": 79.0},
+    ]
+    for logical_url, raw_ip in (
+        ("https://public4.test:8443/v1?api-key=qsecret", "93.184.216.34"),
+        ("https://public6.test:8443/v1?api-key=qsecret", "2606:4700:4700::1111"),
+    ):
+        with pytest.raises(RuntimeError) as probe_exc:
+            reranker_module.probe_llm_reranker(
+                api_url=logical_url,
+                api_key="sk-pinned-secret",
+                model="gpt-4o-mini",
+            )
+        probe_msg = str(probe_exc.value)
+        assert raw_ip not in probe_msg
+        assert "sk-pinned-secret" not in probe_msg
+        assert "qsecret" not in probe_msg
+
+        _, sync_diag = reranker_module.rerank_with_llm_sync(
+            reads,
+            candidates,
+            profile_id=f"pinned-err-{raw_ip}",
+            api_url=logical_url,
+            api_key="sk-pinned-secret",
+            model="gpt-4o-mini",
+        )
+        assert sync_diag == {"applied": False, "reason": "fallback"}
+        sync_msg = reranker_module.last_rerank_error()
+        assert raw_ip not in sync_msg
+        assert "sk-pinned-secret" not in sync_msg
+        assert "qsecret" not in sync_msg
+
+
+def test_independent_review_unified_redirect_policy_across_probe_and_rerank(
+    monkeypatch,
+) -> None:
+    import socket
+    import httpx
+    import pytest
+    import afterword_engine.llm_reranker as reranker_module
+    from afterword_engine.config import settings
+
+    reranker_module.clear_llm_rerank_state(clear_all=True)
+    monkeypatch.setattr(settings, "llm_rerank_allowed_hosts", "")
+    real_httpx_client = httpx.Client
+
+    reads = [{"title": "Dune", "author": "Frank Herbert", "rating": 5.0}]
+    candidates = [
+        {"id": 1, "title": "First", "author": "Author A", "score": 82.0},
+        {"id": 2, "title": "Second", "author": "Author B", "score": 81.2},
+    ]
+
+    # 1. Both probe_llm_reranker and rerank_with_llm_sync succeed across identical 2-hop
+    #    same-origin 307/308 chains while re-pinning DNS on every hop.
+    for caller in ("probe", "rerank"):
+        hop_ips = ["93.184.216.34", "93.184.216.35", "93.184.216.36"]
+        dns_calls = 0
+
+        def hop_dns(host: str, port: int, *args, **kwargs):
+            nonlocal dns_calls
+            assert host == "llm.example.test"
+            ip = hop_ips[min(dns_calls, len(hop_ips) - 1)]
+            dns_calls += 1
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port or 443))]
+
+        monkeypatch.setattr(socket, "getaddrinfo", hop_dns)
+        seen_urls: list[tuple[str, str, str | None]] = []
+
+        def chain_ok_handler(request: httpx.Request) -> httpx.Response:
+            idx = len(seen_urls)
+            seen_urls.append(
+                (
+                    str(request.url),
+                    request.headers.get("Host", ""),
+                    request.extensions.get("sni_hostname"),
+                )
+            )
+            if idx == 0:
+                return httpx.Response(
+                    307,
+                    headers={"location": "/v1/router-hop"},
+                    request=request,
+                )
+            if idx == 1:
+                return httpx.Response(
+                    308,
+                    headers={"location": "/v2/chat/completions?api-version=2025-01-01"},
+                    request=request,
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps(
+                                    {
+                                        "adjustments": [
+                                            {"id": 2, "delta": 1.0, "reason": "Grounded"}
+                                        ]
+                                    }
+                                )
+                            }
+                        }
+                    ]
+                },
+                request=request,
+            )
+
+        monkeypatch.setattr(
+            reranker_module.httpx,
+            "Client",
+            lambda *args, **kwargs: real_httpx_client(
+                *args,
+                transport=httpx.MockTransport(chain_ok_handler),
+                **kwargs,
+            ),
+        )
+        if caller == "probe":
+            probe_res = reranker_module.probe_llm_reranker(
+                api_url="https://llm.example.test:8443/v1",
+                api_key="sk-unified",
+                model="gpt-4o-mini",
+            )
+            assert probe_res == {"ok": True, "checked": True, "model": "gpt-4o-mini"}
+        else:
+            reranked, diag = reranker_module.rerank_with_llm_sync(
+                reads,
+                candidates,
+                profile_id="unified-307-308-ok",
+                api_url="https://llm.example.test:8443/v1",
+                api_key="sk-unified",
+                model="gpt-4o-mini",
+            )
+            assert diag["applied"] is True
+            assert [c["id"] for c in reranked] == [2, 1]
+
+        assert seen_urls == [
+            (
+                "https://93.184.216.34:8443/v1/chat/completions",
+                "llm.example.test:8443",
+                "llm.example.test",
+            ),
+            (
+                "https://93.184.216.35:8443/v1/router-hop",
+                "llm.example.test:8443",
+                "llm.example.test",
+            ),
+            (
+                "https://93.184.216.36:8443/v2/chat/completions?api-version=2025-01-01",
+                "llm.example.test:8443",
+                "llm.example.test",
+            ),
+        ]
+
+    # 2. Both probe and rerank enforce identical rejection rules for method-changing (301/302/303),
+    #    cross-host, scheme-downgrade, port-change, credentialed, missing-Location, >2-hop chains,
+    #    and redirect-hop DNS rebinding to metadata/loopback.
+    rejected_cases = [
+        ("301-method", 301, "/v2/chat/completions", ["93.184.216.34"], 1),
+        ("302-method", 302, "/v2/chat/completions", ["93.184.216.34"], 1),
+        ("303-method", 303, "/v2/chat/completions", ["93.184.216.34"], 1),
+        ("cross-host", 307, "https://attacker.example/v1/chat/completions", ["93.184.216.34"], 1),
+        ("scheme-downgrade", 307, "http://llm.example.test:8443/v1/chat/completions", ["93.184.216.34"], 1),
+        ("port-change", 307, "https://llm.example.test:9443/v1/chat/completions", ["93.184.216.34"], 1),
+        ("cred-location", 307, "https://user:pass@llm.example.test:8443/v1/chat/completions", ["93.184.216.34"], 1),
+        ("missing-location", 307, "", ["93.184.216.34"], 1),
+        (
+            "too-many-hops",
+            307,
+            "/v2/chat/completions",
+            ["93.184.216.34", "93.184.216.35", "93.184.216.36"],
+            3,
+        ),
+        (
+            "hop-rebind-metadata",
+            307,
+            "/v2/chat/completions",
+            ["93.184.216.34", "169.254.169.254"],
+            1,
+        ),
+    ]
+    for case_name, status_code, location, dns_seq, expected_sends in rejected_cases:
+        for caller in ("probe", "rerank"):
+            seq_idx = 0
+
+            def seq_dns(host: str, port: int, *args, **kwargs):
+                nonlocal seq_idx
+                ip = dns_seq[min(seq_idx, len(dns_seq) - 1)]
+                seq_idx += 1
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port or 443))]
+
+            monkeypatch.setattr(socket, "getaddrinfo", seq_dns)
+            sent_hosts: list[str] = []
+
+            def reject_handler(request: httpx.Request) -> httpx.Response:
+                sent_hosts.append(request.url.host or "")
+                hdrs = {"location": location} if location else {}
+                return httpx.Response(status_code, headers=hdrs, request=request)
+
+            monkeypatch.setattr(
+                reranker_module.httpx,
+                "Client",
+                lambda *args, **kwargs: real_httpx_client(
+                    *args,
+                    transport=httpx.MockTransport(reject_handler),
+                    **kwargs,
+                ),
+            )
+            if caller == "probe":
+                with pytest.raises(RuntimeError) as exc_info:
+                    reranker_module.probe_llm_reranker(
+                        api_url="https://llm.example.test:8443/v1",
+                        api_key="sk-secret-redirect",
+                        model="gpt-4o-mini",
+                    )
+                assert "sk-secret-redirect" not in str(exc_info.value)
+            else:
+                _, diag = reranker_module.rerank_with_llm_sync(
+                    reads,
+                    candidates,
+                    profile_id=f"reject-{case_name}",
+                    api_url="https://llm.example.test:8443/v1",
+                    api_key="sk-secret-redirect",
+                    model="gpt-4o-mini",
+                )
+                assert diag == {"applied": False, "reason": "fallback"}
+                assert "sk-secret-redirect" not in reranker_module.last_rerank_error()
+            assert len(sent_hosts) == expected_sends, f"{caller}:{case_name}"
+            assert "169.254.169.254" not in sent_hosts
+
+
+def test_independent_review_credential_scoping_mode_migration_and_redaction(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import httpx
+    from fastapi.testclient import TestClient
+    from auth_helpers import authenticated_headers
+    import afterword_engine.llm_reranker as reranker_module
+    import afterword_engine.main as main_module
+    from afterword_engine.database import row
+
+    _setup_temp_engine_db(tmp_path, monkeypatch)
+    sent_requests: list[dict] = []
+
+    class RecordingClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args) -> None:
+            return None
+
+        def build_request(self, method: str, url: str, **kwargs):
+            return {"method": method, "url": str(url), **kwargs}
+
+        def send(self, request, *, stream: bool = False, **kwargs):
+            assert stream is True
+            sent_requests.append(
+                {
+                    "url": request["url"],
+                    "headers": dict(request.get("headers") or {}),
+                    "json": dict(request.get("json") or {}),
+                }
+            )
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": '{"adjustments": []}'}}]},
+                request=httpx.Request("POST", request["url"]),
+            )
+
+    monkeypatch.setattr(reranker_module.httpx, "Client", RecordingClient)
+    client = TestClient(main_module.app, headers=authenticated_headers())
+
+    # 1. Unbound API key guard: providing a non-empty api_key with a blank api_url is rejected
+    #    even when enabled=False so an unbound secret can never be persisted in settings.
+    unbound_key_save = client.put(
+        "/api/settings/llm-rerank",
+        json={
+            "enabled": False,
+            "provider": "openai",
+            "api_url": "",
+            "model": "gpt-4o-mini",
+            "api_key": "sk-unbound-secret",
+        },
+    )
+    assert unbound_key_save.status_code == 400
+    assert "sk-unbound-secret" not in unbound_key_save.json()["detail"]
+    assert row("SELECT value FROM settings WHERE key='llm_rerank_api_key'") is None
+    assert sent_requests == []
+
+    # 2. #280 <-> #286 mode coordination: a profile saved without `mode` (storing "")
+    #    seamlessly matches `mode="cloud"` on blank-key saves, tests, cache keys, and
+    #    circuit-breaker fingerprints, while still rejecting `"ollama"` / `"openai-compatible"`
+    #    switches without a fresh credential.
+    legacy_ui_save = client.put(
+        "/api/settings/llm-rerank",
+        json={
+            "enabled": True,
+            "provider": "openai",
+            "api_url": "https://llm.example/v1/chat/completions?api-version=2024-08-01",
+            "model": "gpt-4o-mini",
+            "api_key": "sk-cloud-migration",
+        },
+    )
+    assert legacy_ui_save.status_code == 200
+    assert legacy_ui_save.json()["llm_rerank"]["mode"] == ""
+    assert len(sent_requests) == 1
+
+    # Unchanged save passing `mode="cloud"` reuses stored key without re-probing.
+    cloud_same_save = client.put(
+        "/api/settings/llm-rerank",
+        json={
+            "enabled": True,
+            "mode": "cloud",
+            "provider": "openai",
+            "api_url": "https://llm.example/v1/chat/completions?api-version=2024-08-01",
+            "model": "gpt-4o-mini",
+        },
+    )
+    assert cloud_same_save.status_code == 200
+    assert cloud_same_save.json()["checked"] is False
+    assert cloud_same_save.json()["llm_rerank"]["mode"] == "cloud"
+    assert len(sent_requests) == 1
+
+    # Cache keys and breaker fingerprints treat "" and "cloud" identically.
+    cache_blank = reranker_module._build_cache_key(
+        profile_scope="profile:mig",
+        url="https://llm.example/v1",
+        model="gpt-4o-mini",
+        top_k=24,
+        max_delta=1.2,
+        messages=[{"role": "user", "content": "{}"}],
+        candidates=[{"id": 1, "score": 80.0}],
+        reads=[{"title": "Dune", "author": "Frank Herbert", "rating": 5.0}],
+        interaction_events=None,
+        mode="",
+    )
+    cache_cloud = reranker_module._build_cache_key(
+        profile_scope="profile:mig",
+        url="https://llm.example/v1",
+        model="gpt-4o-mini",
+        top_k=24,
+        max_delta=1.2,
+        messages=[{"role": "user", "content": "{}"}],
+        candidates=[{"id": 1, "score": 80.0}],
+        reads=[{"title": "Dune", "author": "Frank Herbert", "rating": 5.0}],
+        interaction_events=None,
+        mode="cloud",
+    )
+    assert cache_blank == cache_cloud
+
+    # 3. Port, path, query, provider, and mode mutations with blank key never forward stored key.
+    for mutated_payload in (
+        {
+            "mode": "cloud",
+            "provider": "openai",
+            "api_url": "https://llm.example:8443/v1/chat/completions?api-version=2024-08-01",
+            "model": "gpt-4o-mini",
+        },
+        {
+            "mode": "cloud",
+            "provider": "openai",
+            "api_url": "https://llm.example/v2/chat/completions?api-version=2024-08-01",
+            "model": "gpt-4o-mini",
+        },
+        {
+            "mode": "cloud",
+            "provider": "openai",
+            "api_url": "https://llm.example/v1/chat/completions?api-version=2025-01-01",
+            "model": "gpt-4o-mini",
+        },
+        {
+            "mode": "ollama",
+            "provider": "openai",
+            "api_url": "https://llm.example/v1/chat/completions?api-version=2024-08-01",
+            "model": "gpt-4o-mini",
+        },
+    ):
+        resp_put = client.put(
+            "/api/settings/llm-rerank",
+            json={"enabled": True, **mutated_payload},
+        )
+        assert resp_put.status_code == 400
+        resp_test = client.post(
+            "/api/settings/llm-rerank/test",
+            json=mutated_payload,
+        )
+        assert resp_test.status_code == 400
+    assert len(sent_requests) == 1
+
+    # 4. Redaction covers raw keys, URL-encoded keys, query params, and Bearer tokens.
+    complex_key = "sk-sec/ret+key=123"
+    encoded_key = "sk-sec%2Fret%2Bkey%3D123"
+    sanitized = reranker_module.sanitize_llm_error(
+        f"Auth failed for https://llm.example/v1?key={encoded_key} "
+        f"header Authorization: Bearer other-upstream-token raw={complex_key}",
+        api_key=complex_key,
+    )
+    assert complex_key not in sanitized
+    assert encoded_key not in sanitized
+    assert "other-upstream-token" not in sanitized
+    assert "Bearer [redacted]" in sanitized
+
+
+def test_independent_review_failure_isolation_no_valid_ids_and_draft_test_hygiene(
+    tmp_path: Path, monkeypatch, caplog
+) -> None:
+    import logging
+    import httpx
+    from fastapi.testclient import TestClient
+    from auth_helpers import authenticated_headers
+    import afterword_engine.llm_reranker as reranker_module
+    import afterword_engine.main as main_module
+    from afterword_engine.database import transaction
+
+    _setup_temp_engine_db(tmp_path, monkeypatch)
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        src_id = con.execute("SELECT id FROM sources WHERE is_default=1 LIMIT 1").fetchone()[0]
+        for idx in range(5):
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source) VALUES(?,?,?,?,?)",
+                (f"Read {idx}", f"Author {idx}", 5.0, f"2026-09-0{idx + 1}", "manual"),
+            )
+        c1 = int(
+            con.execute(
+                "INSERT INTO candidates(title,author,description,genres,score,status,source_id,normalized_key) "
+                "VALUES('Alpha Book','Writer One','Sci-fi epic','[\"Sci-Fi\"]',88.0,'recommended',?,'alpha-book')",
+                (src_id,),
+            ).lastrowid
+        )
+        c2 = int(
+            con.execute(
+                "INSERT INTO candidates(title,author,description,genres,score,status,source_id,normalized_key) "
+                "VALUES('Beta Book','Writer Two','Space opera','[\"Sci-Fi\"]',84.0,'recommended',?,'beta-book')",
+                (src_id,),
+            ).lastrowid
+        )
+        for cid in (c1, c2):
+            con.execute(
+                "INSERT INTO candidate_quality(candidate_id,quality_status,quality_score,metadata_confidence) "
+                "VALUES(?,'accepted',0.85,0.8) "
+                "ON CONFLICT(candidate_id) DO UPDATE SET quality_status='accepted',quality_score=0.85,metadata_confidence=0.8",
+                (cid,),
+            )
+
+    client = TestClient(main_module.app, headers=authenticated_headers())
+
+    # 1. Draft `/api/settings/llm-rerank/test` while reranking is disabled does NOT pollute
+    #    persisted `last_status` or `last_error` for the profile.
+    should_fail_probe = True
+
+    class DraftProbeClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args) -> None:
+            return None
+
+        def build_request(self, method: str, url: str, **kwargs):
+            return {"method": method, "url": str(url), **kwargs}
+
+        def send(self, request, *, stream: bool = False, **kwargs):
+            if should_fail_probe:
+                return httpx.Response(
+                    503,
+                    json={"error": {"message": "Upstream unavailable for sk-draft-key"}},
+                    request=httpx.Request("POST", request["url"]),
+                )
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": '{"adjustments": []}'}}]},
+                request=httpx.Request("POST", request["url"]),
+            )
+
+    monkeypatch.setattr(reranker_module.httpx, "Client", DraftProbeClient)
+
+    draft_fail = client.post(
+        "/api/settings/llm-rerank/test",
+        json={
+            "provider": "custom",
+            "api_url": "https://draft-typo.example/v1",
+            "model": "gpt-4o-mini",
+            "api_key": "sk-draft-key",
+        },
+    )
+    assert draft_fail.status_code == 502
+    assert "sk-draft-key" not in draft_fail.json()["detail"]
+    settings_after_draft_fail = main_module.safe_llm_rerank_settings()
+    assert settings_after_draft_fail["enabled"] is False
+    assert settings_after_draft_fail["last_status"] == ""
+    assert settings_after_draft_fail["last_error"] == ""
+
+    should_fail_probe = False
+    draft_ok = client.post(
+        "/api/settings/llm-rerank/test",
+        json={
+            "provider": "custom",
+            "api_url": "https://draft-ok.example/v1",
+            "model": "gpt-4o-mini",
+            "api_key": "sk-draft-key",
+        },
+    )
+    assert draft_ok.status_code == 200
+    assert main_module.safe_llm_rerank_settings()["last_status"] == ""
+
+    # 2. `no_valid_ids` listwise response preserves personalized base order AND trips the 300s
+    #    circuit breaker so follow-up recommendation loads do not re-hit the upstream endpoint.
+    _seed_llm_settings(
+        enabled=True,
+        api_url="https://llm.example/v1/chat/completions",
+        api_key="sk-live-secret",
+        model="gpt-4o-mini",
+    )
+    live_calls = 0
+
+    class BogusIdsClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args) -> None:
+            return None
+
+        def build_request(self, method: str, url: str, **kwargs):
+            return {"method": method, "url": str(url), **kwargs}
+
+        def send(self, request, *, stream: bool = False, **kwargs):
+            nonlocal live_calls
+            live_calls += 1
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": '{"rankings": [{"id": 999999, "reason": "Unknown ID"}]}'
+                            }
+                        }
+                    ]
+                },
+                request=httpx.Request("POST", request["url"]),
+            )
+
+    monkeypatch.setattr(reranker_module.httpx, "Client", BogusIdsClient)
+    real_executor = reranker_module._BACKGROUND_RERANK_EXECUTOR
+    futures = []
+
+    class RecordingExecutor:
+        def submit(self, work):
+            future = real_executor.submit(work)
+            futures.append(future)
+            return future
+
+    monkeypatch.setattr(reranker_module, "_BACKGROUND_RERANK_EXECUTOR", RecordingExecutor())
+
+    first_recs = client.get("/api/recommendations").json()
+    assert [r["title"] for r in first_recs[:2]] == ["Alpha Book", "Beta Book"]
+    assert len(futures) == 1
+    futures[0].result(timeout=3)
+    assert live_calls == 1
+    degraded_state = main_module.safe_llm_rerank_settings()
+    assert degraded_state["last_status"] == "failed"
+    assert "did not match any candidate IDs" in degraded_state["last_error"]
+    assert degraded_state["cooldown_until"] != ""
+
+    # Second load hits open circuit breaker immediately with zero network calls or background jobs.
+    second_recs = client.get("/api/recommendations").json()
+    assert [r["title"] for r in second_recs[:2]] == ["Alpha Book", "Beta Book"]
+    assert live_calls == 1
+    assert len(futures) == 1
+
+    # 3. Direct custom `rerank_fn` exception redacts raw and Bearer secrets in warning logs too.
+    reranker_module.clear_llm_rerank_state(clear_all=True)
+
+    def exploding_rerank(*args, **kwargs):
+        raise RuntimeError(
+            "Upstream exploded with sk-live-secret and Authorization: Bearer tok-secondary"
+        )
+
+    monkeypatch.setattr(main_module, "rerank_with_llm_sync", exploding_rerank)
+    with caplog.at_level(logging.WARNING):
+        third_recs = client.get("/api/recommendations").json()
+    assert [r["title"] for r in third_recs[:2]] == ["Alpha Book", "Beta Book"]
+    assert "sk-live-secret" not in caplog.text
+    assert "tok-secondary" not in caplog.text
+    assert "sk-live-secret" not in main_module.safe_llm_rerank_settings()["last_error"]
+
+
+def test_same_day_1_star_read_overrides_save_and_import_while_next_day_restore_wins() -> None:
+    from afterword_engine.llm_reranker import _resolve_active_discovery_decisions
+
+    candidates = [
+        {"id": 1, "title": "Fresh Candidate Alpha", "author": "Author Alpha", "score": 82.0},
+        {"id": 2, "title": "Fresh Candidate Beta", "author": "Author Beta", "score": 81.0},
+    ]
+    reads = [
+        {
+            "id": 10,
+            "title": "Afternoon Saved Then Hated",
+            "author": "Writer One",
+            "rating": 1.0,
+            "read_at": "2026-09-24",
+        },
+        {
+            "id": 11,
+            "title": "Afternoon Acquired Then Hated",
+            "author": "Writer Two",
+            "rating": 1.0,
+            "read_at": "2026-09-24",
+        },
+    ]
+    events = [
+        {
+            "id": 1,
+            "candidate_id": 501,
+            "title": "Afternoon Saved Then Hated",
+            "author": "Writer One",
+            "event_type": "save",
+            "occurred_at": "2026-09-24T14:00:00Z",
+        },
+        {
+            "id": 2,
+            "candidate_id": 501,
+            "title": "Afternoon Saved Then Hated",
+            "author": "Writer One",
+            "event_type": "read",
+            "value": 1.0,
+            "occurred_at": "2026-09-24",
+            "metadata": json.dumps({"time_precision": "day"}),
+        },
+        # Undo fallback compensation on a sibling edition must not overwrite the primary 1-star read
+        {
+            "id": 3,
+            "event_key": "undo-feedback:99",
+            "candidate_id": 501,
+            "title": "Afternoon Saved Then Hated",
+            "author": "Writer One",
+            "event_type": "save",
+            "occurred_at": "2026-09-25T09:00:00Z",
+        },
+        {
+            "id": 4,
+            "candidate_id": 502,
+            "title": "Afternoon Acquired Then Hated: A Novel",
+            "author": "Writer Two",
+            "event_type": "librarr_import",
+            "occurred_at": "2026-09-24T14:00:00Z",
+        },
+        {
+            "id": 5,
+            "candidate_id": 502,
+            "title": "Afternoon Acquired Then Hated",
+            "author": "Writer Two",
+            "event_type": "read",
+            "value": 1.0,
+            "occurred_at": "2026-09-24",
+            "metadata": json.dumps(
+                {"time_precision": "day", "rated_at": "2026-09-24T18:05:00+00:00"}
+            ),
+        },
+        # Unedited partial month '2026-09' stays at start-of-month (2026-09-01T00:00:00Z),
+        # so a later 2026-09-01T14:00:00Z restore supersedes it
+        {
+            "id": 6,
+            "candidate_id": 503,
+            "title": "Unedited Partial Month Read",
+            "author": "Writer Three",
+            "event_type": "read",
+            "value": 1.0,
+            "occurred_at": "2026-09",
+            "metadata": json.dumps({"time_precision": "day"}),
+        },
+        {
+            "id": 7,
+            "candidate_id": 503,
+            "title": "Unedited Partial Month Read",
+            "author": "Writer Three",
+            "event_type": "restore",
+            "occurred_at": "2026-09-01T14:00:00Z",
+        },
+        # Partial month '2026-09' rated interactively via rated_at overrides an earlier save
+        {
+            "id": 8,
+            "candidate_id": 504,
+            "title": "Rated Partial Month Read",
+            "author": "Writer Four",
+            "event_type": "save",
+            "occurred_at": "2026-09-20T10:00:00Z",
+        },
+        {
+            "id": 9,
+            "candidate_id": 504,
+            "title": "Rated Partial Month Read",
+            "author": "Writer Four",
+            "event_type": "read",
+            "value": 5.0,
+            "occurred_at": "2026-09",
+            "metadata": json.dumps(
+                {"time_precision": "day", "rated_at": "2026-09-24T19:00:00+00:00"}
+            ),
+        },
+        # Day-precision read on day D followed by restore on day D + 1 -> restore clears it
+        {
+            "id": 10,
+            "candidate_id": 505,
+            "title": "Restored On Next Day",
+            "author": "Writer Five",
+            "event_type": "read",
+            "value": 1.0,
+            "occurred_at": "2026-09-24",
+            "metadata": json.dumps({"time_precision": "day"}),
+        },
+        {
+            "id": 11,
+            "candidate_id": 505,
+            "title": "Restored On Next Day",
+            "author": "Writer Five",
+            "event_type": "restore",
+            "occurred_at": "2026-09-25T00:00:00Z",
+        },
+        # Active control save and acquisition that should remain
+        {
+            "id": 12,
+            "candidate_id": 506,
+            "title": "Still Shortlisted Book",
+            "author": "Writer Six",
+            "event_type": "save",
+            "occurred_at": "2026-09-24T15:00:00Z",
+        },
+        {
+            "id": 13,
+            "candidate_id": 507,
+            "title": "Still Acquired Book",
+            "author": "Writer Seven",
+            "event_type": "librarr_import",
+            "occurred_at": "2026-09-24T15:05:00Z",
+        },
+    ]
+
+    decisions = _resolve_active_discovery_decisions(events)
+    decision_types_by_title = {item["title"]: item["event_type"] for item in decisions}
+    assert decision_types_by_title == {
+        "Afternoon Saved Then Hated": "read",
+        "Afternoon Acquired Then Hated": "read",
+        "Unedited Partial Month Read": "restore",
+        "Rated Partial Month Read": "read",
+        "Restored On Next Day": "restore",
+        "Still Shortlisted Book": "save",
+        "Still Acquired Book": "librarr_import",
+    }
+
+    messages = build_rerank_prompt(reads, candidates, interaction_events=events, top_k=24)
+    payload = json.loads(messages[1]["content"])
+
+    assert {b["title"] for b in payload["rated_reads_liked"]} == {
+        "Rated Partial Month Read",
+    }
+    assert {b["title"] for b in payload["rated_reads_disliked"]} == {
+        "Afternoon Saved Then Hated",
+        "Afternoon Acquired Then Hated",
+    }
+    assert [b["title"] for b in payload["recent_discovery_saved_books"]] == [
+        "Still Shortlisted Book"
+    ]
+    assert [b["title"] for b in payload["recent_discovery_acquired_books"]] == [
+        "Still Acquired Book"
+    ]
+
+
+def test_extract_llm_json_handles_think_tags_fences_and_prose() -> None:
+    from afterword_engine.llm_reranker import extract_llm_json
+    import pytest
+
+    fenced = '<think>\nEvaluating slate...\n</think>\nHere is the result:\n```json\n{"adjustments": [{"id": 10, "delta": 0.7, "reason": "Speculative match"}]}\n```'
+    assert extract_llm_json(fenced) == {
+        "adjustments": [{"id": 10, "delta": 0.7, "reason": "Speculative match"}]
+    }
+
+    embedded = 'Note: model lacks json_object flag -> {"adjustments": [{"id": 11, "delta": -0.8, "reason": "Canon"}]} trailing text'
+    assert extract_llm_json(embedded) == {
+        "adjustments": [{"id": 11, "delta": -0.8, "reason": "Canon"}]
+    }
+
+    with pytest.raises(ValueError, match="valid JSON"):
+        extract_llm_json("No structured output available here.")
+
+
+def test_ollama_mode_saves_keyless_discovers_offline_and_reranks_recommendations(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import httpx
+    import respx
+    from fastapi.testclient import TestClient
+    from auth_helpers import authenticated_headers
+    from afterword_engine import profiles
+    from afterword_engine.config import settings
+    from afterword_engine.database import initialize, rows, transaction
+    import afterword_engine.llm_reranker as reranker_module
+    import afterword_engine.main as main_module
+
+    reranker_module.clear_llm_rerank_cache()
+    real_executor = reranker_module._BACKGROUND_RERANK_EXECUTOR
+    futures = []
+
+    class RecordingExecutor:
+        def submit(self, work):
+            future = real_executor.submit(work)
+            futures.append(future)
+            return future
+
+    monkeypatch.setattr(reranker_module, "_BACKGROUND_RERANK_EXECUTOR", RecordingExecutor())
+    monkeypatch.setattr(settings, "db", str(tmp_path / "ollama_test.db"))
+    monkeypatch.setattr(settings, "llm_rerank_allowed_hosts", "ollama")
+    initialize()
+    profiles.initialize_auth()
+
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='recommended', score=80.0 WHERE id=1")
+        con.execute("UPDATE candidates SET status='recommended', score=79.5 WHERE id=2")
+
+    main_module._MODELS_DEV_CACHE["providers"] = []
+    main_module._MODELS_DEV_CACHE["expires_at"] = 0.0
+
+    with respx.mock(assert_all_called=False) as mock_http:
+        mock_http.get("https://models.dev/api.json").mock(
+            side_effect=httpx.ConnectError("offline host")
+        )
+        tags_route = mock_http.get("http://ollama:11434/api/tags").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {"name": "qwen2.5:7b", "model": "qwen2.5:7b"},
+                        {"name": "llama3.2:3b", "model": "llama3.2:3b"},
+                    ]
+                },
+            )
+        )
+        chat_route = mock_http.post("http://ollama:11434/api/chat").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "message": {
+                        "role": "assistant",
+                        "content": json.dumps(
+                            {
+                                "adjustments": [
+                                    {"id": 2, "delta": 1.1, "reason": "Strong local match"},
+                                    {"id": 1, "delta": -0.9, "reason": "Older classic"},
+                                ]
+                            }
+                        ),
+                    }
+                },
+            )
+        )
+
+        with TestClient(main_module.app, headers=authenticated_headers()) as client:
+            # Cloud catalog fails offline, but local Ollama discovery and saving still succeed
+            cloud_resp = client.get("/api/llm/models")
+            assert cloud_resp.status_code == 502
+
+            ollama_models = client.get(
+                "/api/llm/models", params={"mode": "ollama", "api_url": "http://ollama:11434"}
+            )
+            assert ollama_models.status_code == 200
+            assert [m["id"] for m in ollama_models.json()["models"]] == [
+                "llama3.2:3b",
+                "qwen2.5:7b",
+            ]
+            assert tags_route.called
+            assert "authorization" not in tags_route.calls[0].request.headers
+
+            save_resp = client.put(
+                "/api/settings/llm-rerank",
+                json={
+                    "enabled": True,
+                    "mode": "ollama",
+                    "api_url": "",
+                    "model": "qwen2.5:7b",
+                    "api_key": "",
+                },
+            )
+            assert save_resp.status_code == 200, save_resp.text
+            saved_body = save_resp.json()
+            assert saved_body["llm_rerank"]["enabled"] is True
+            assert saved_body["llm_rerank"]["mode"] == "ollama"
+            assert saved_body["llm_rerank"]["api_url"] == "http://ollama:11434"
+            assert saved_body["llm_rerank"]["api_key_set"] is False
+            assert saved_body["health"]["checked"] is True
+            assert "authorization" not in chat_route.calls[0].request.headers
+
+            cold_overview = client.get("/api/overview")
+            assert cold_overview.status_code == 200
+            cold_recs = [
+                r
+                for r in cold_overview.json()["recommendations"]
+                if r["id"] in {1, 2}
+            ]
+            assert [r["id"] for r in cold_recs] == [1, 2]
+            assert len(futures) == 1
+            futures[0].result(timeout=3)
+
+            overview = client.get("/api/overview")
+            assert overview.status_code == 200
+            recs = [
+                r
+                for r in overview.json()["recommendations"]
+                if r["id"] in {1, 2}
+            ]
+            assert [r["id"] for r in recs] == [2, 1]
+            assert any("Strong local match" in exp for exp in recs[0]["explanation"])
+
+
+def test_openai_compatible_mode_keyless_and_optional_key_lifecycle(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import httpx
+    import respx
+    from fastapi.testclient import TestClient
+    from auth_helpers import authenticated_headers
+    from afterword_engine import profiles
+    from afterword_engine.config import settings
+    from afterword_engine.database import initialize, transaction
+    import afterword_engine.llm_reranker as reranker_module
+    import afterword_engine.main as main_module
+
+    reranker_module.clear_llm_rerank_cache()
+    real_executor = reranker_module._BACKGROUND_RERANK_EXECUTOR
+    futures = []
+
+    class RecordingExecutor:
+        def submit(self, work):
+            future = real_executor.submit(work)
+            futures.append(future)
+            return future
+
+    monkeypatch.setattr(reranker_module, "_BACKGROUND_RERANK_EXECUTOR", RecordingExecutor())
+    monkeypatch.setattr(settings, "db", str(tmp_path / "openai_compat.db"))
+    monkeypatch.setattr(settings, "llm_rerank_allowed_hosts", "ollama,vllm")
+    initialize()
+    profiles.initialize_auth()
+
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='recommended', score=81.0 WHERE id=1")
+        con.execute("UPDATE candidates SET status='recommended', score=80.5 WHERE id=2")
+
+    with respx.mock(assert_all_called=False) as mock_http:
+        models_route = mock_http.get("http://vllm:8000/v1/models").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "object": "list",
+                    "data": [{"id": "Qwen/Qwen2.5-7B-Instruct", "object": "model"}],
+                },
+            )
+        )
+        chat_route = mock_http.post("http://vllm:8000/v1/chat/completions").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps(
+                                    {
+                                        "adjustments": [
+                                            {"id": 2, "delta": 1.0, "reason": "Contemporary sci-fi"}
+                                        ]
+                                    }
+                                )
+                            }
+                        }
+                    ]
+                },
+            )
+        )
+
+        with TestClient(main_module.app, headers=authenticated_headers()) as client:
+            disc = client.get(
+                "/api/llm/models",
+                params={"mode": "openai-compatible", "api_url": "http://vllm:8000/v1"},
+            )
+            assert disc.status_code == 200
+            assert disc.json()["models"] == [
+                {"id": "Qwen/Qwen2.5-7B-Instruct", "name": "Qwen/Qwen2.5-7B-Instruct"}
+            ]
+            assert "authorization" not in models_route.calls[-1].request.headers
+
+            # Keyless save & recommendation reranking omits Authorization header
+            saved = client.put(
+                "/api/settings/llm-rerank",
+                json={
+                    "enabled": True,
+                    "mode": "openai-compatible",
+                    "api_url": "http://vllm:8000",
+                    "model": "Qwen/Qwen2.5-7B-Instruct",
+                },
+            )
+            assert saved.status_code == 200
+            assert saved.json()["llm_rerank"]["api_key_set"] is False
+            assert "authorization" not in chat_route.calls[-1].request.headers
+
+            cold_overview = client.get("/api/overview")
+            assert cold_overview.status_code == 200
+            cold_recs = [
+                r for r in cold_overview.json()["recommendations"] if r["id"] in {1, 2}
+            ]
+            assert [r["id"] for r in cold_recs] == [1, 2]
+            assert len(futures) == 1
+            futures[0].result(timeout=3)
+
+            overview = client.get("/api/overview")
+            assert overview.status_code == 200
+            recs = [r for r in overview.json()["recommendations"] if r["id"] in {1, 2}]
+            assert [r["id"] for r in recs] == [2, 1]
+            assert "authorization" not in chat_route.calls[-1].request.headers
+
+            # Supply optional API key, keep it on blank save, then clear it while staying enabled
+            with_key = client.put(
+                "/api/settings/llm-rerank",
+                json={
+                    "enabled": True,
+                    "mode": "openai-compatible",
+                    "api_url": "http://vllm:8000/v1",
+                    "model": "Qwen/Qwen2.5-7B-Instruct",
+                    "api_key": "local-vllm-secret",
+                },
+            )
+            assert with_key.status_code == 200
+            assert with_key.json()["llm_rerank"]["api_key_set"] is True
+            assert (
+                chat_route.calls[-1].request.headers.get("authorization")
+                == "Bearer local-vllm-secret"
+            )
+
+            kept_key = client.put(
+                "/api/settings/llm-rerank",
+                json={
+                    "enabled": True,
+                    "mode": "openai-compatible",
+                    "api_url": "http://vllm:8000/v1",
+                    "model": "Qwen/Qwen2.5-7B-Instruct",
+                    "api_key": "",
+                },
+            )
+            assert kept_key.status_code == 200
+            assert kept_key.json()["llm_rerank"]["api_key_set"] is True
+
+            cleared_key = client.put(
+                "/api/settings/llm-rerank",
+                json={
+                    "enabled": True,
+                    "mode": "openai-compatible",
+                    "api_url": "http://vllm:8000/v1",
+                    "model": "Qwen/Qwen2.5-7B-Instruct",
+                    "clear_api_key": True,
+                },
+            )
+            assert cleared_key.status_code == 200
+            assert cleared_key.json()["llm_rerank"]["api_key_set"] is False
+            assert "authorization" not in chat_route.calls[-1].request.headers
+
+
+def test_local_reranker_plain_schema_fallback_and_unparseable_output(monkeypatch) -> None:
+    import httpx
+    import respx
+    from afterword_engine.config import settings
+    from afterword_engine.llm_reranker import clear_llm_rerank_cache
+
+    clear_llm_rerank_cache()
+    monkeypatch.setattr(settings, "llm_rerank_allowed_hosts", "ollama,llamacpp")
+    reads = [{"title": "Dune", "author": "Frank Herbert", "rating": 5.0}]
+    candidates = [
+        {"id": 10, "title": "Classic", "score": 80.0, "explanation": []},
+        {"id": 11, "title": "Modern", "score": 79.4, "explanation": []},
+    ]
+
+    seen_payloads: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode())
+        seen_payloads.append(body)
+        if "response_format" in body:
+            return httpx.Response(400, json={"error": "response_format is not supported"})
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": '<think>Checking...</think>\n```json\n{"adjustments": [{"id": 11, "delta": 1.0, "reason": "Fresh match"}]}\n```'
+                        }
+                    }
+                ]
+            },
+        )
+
+    with respx.mock:
+        respx.post("http://llamacpp:8080/v1/chat/completions").mock(side_effect=handler)
+        reranked, diag = rerank_with_llm_sync(
+            reads,
+            candidates,
+            mode="openai-compatible",
+            api_url="http://llamacpp:8080/v1",
+            model="local-gguf",
+        )
+    assert len(seen_payloads) == 2
+    assert "response_format" in seen_payloads[0]
+    assert "response_format" not in seen_payloads[1]
+    assert diag["applied"] is True
+    assert [c["id"] for c in reranked] == [11, 10]
+
+    # Unparseable output keeps base rankings safely
+    clear_llm_rerank_cache()
+    with respx.mock:
+        respx.post("http://llamacpp:8080/v1/chat/completions").mock(
+            return_value=httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": "I cannot produce JSON right now."}}]},
+            )
+        )
+        fallback_items, fallback_diag = rerank_with_llm_sync(
+            reads,
+            candidates,
+            mode="openai-compatible",
+            api_url="http://llamacpp:8080/v1",
+            model="local-gguf",
+        )
+    assert fallback_diag == {"applied": False, "reason": "fallback"}
+    assert [c["id"] for c in fallback_items] == [10, 11]
+
+
+def test_ssrf_blocks_unapproved_private_loopback_and_link_local_before_socket(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import socket
+    import httpx
+    import pytest
+    from fastapi.testclient import TestClient
+    from auth_helpers import authenticated_headers
+    from afterword_engine import profiles
+    from afterword_engine.config import settings
+    from afterword_engine.database import initialize
+    import afterword_engine.llm_reranker as reranker_module
+    import afterword_engine.main as main_module
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "ssrf_test.db"))
+    monkeypatch.setattr(settings, "llm_rerank_allowed_hosts", "ollama")
+    initialize()
+    profiles.initialize_auth()
+
+    real_getaddrinfo = socket.getaddrinfo
+
+    def controlled_getaddrinfo(host, port, *args, **kwargs):
+        if host == "unapproved-internal":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("172.18.0.9", port or 80))]
+        return real_getaddrinfo(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", controlled_getaddrinfo)
+
+    client_init_kwargs: list[dict] = []
+
+    class GuardedAsyncClient:
+        def __init__(self, *args, **kwargs):
+            client_init_kwargs.append(kwargs)
+            raise AssertionError("Outbound AsyncClient should never be instantiated for blocked SSRF URLs")
+
+    class GuardedSyncClient:
+        def __init__(self, *args, **kwargs):
+            client_init_kwargs.append(kwargs)
+            raise AssertionError("Outbound sync Client should never be instantiated for blocked SSRF URLs")
+
+    monkeypatch.setattr(reranker_module.httpx, "AsyncClient", GuardedAsyncClient)
+    monkeypatch.setattr(reranker_module.httpx, "Client", GuardedSyncClient)
+
+    blocked_urls = [
+        "http://127.0.0.1:11434",
+        "http://localhost:11434",
+        "http://169.254.169.254/latest/meta-data",
+        "http://10.0.0.8:8000/v1",
+        "http://192.168.1.20:8080/v1",
+        "http://unapproved-internal:8000/v1",
+    ]
+
+    with TestClient(main_module.app, headers=authenticated_headers()) as client:
+        for bad_url in blocked_urls:
+            save_res = client.put(
+                "/api/settings/llm-rerank",
+                json={
+                    "enabled": True,
+                    "mode": "openai-compatible",
+                    "api_url": bad_url,
+                    "model": "test-model",
+                },
+            )
+            assert save_res.status_code == 400, (bad_url, save_res.text)
+
+            disc_res = client.get(
+                "/api/llm/models",
+                params={"mode": "ollama", "api_url": bad_url},
+            )
+            assert disc_res.status_code == 400, (bad_url, disc_res.text)
+
+            test_res = client.post(
+                "/api/llm/test",
+                json={"mode": "ollama", "api_url": bad_url, "model": "qwen2.5:7b"},
+            )
+            assert test_res.status_code == 400, (bad_url, test_res.text)
+
+            items, diag = rerank_with_llm_sync(
+                [{"title": "Dune", "author": "Frank Herbert", "rating": 5.0}],
+                [{"id": 1, "score": 80.0}, {"id": 2, "score": 79.0}],
+                mode="ollama",
+                api_url=bad_url,
+                model="qwen2.5:7b",
+            )
+            assert diag == {"applied": False, "reason": "fallback"}
+            assert [c["id"] for c in items] == [1, 2]
+
+    assert client_init_kwargs == []
+
+
+def test_outbound_clients_disable_redirects_and_env_proxies(monkeypatch) -> None:
+    import inspect
+    import socket
+    from afterword_engine.config import settings
+    import afterword_engine.llm_reranker as reranker_module
+
+    assert not hasattr(reranker_module, "_request_llm_completion_async")
+    assert not hasattr(reranker_module, "_send_llm_post_async")
+    assert not inspect.iscoroutinefunction(reranker_module.verify_llm_reranker)
+    assert not inspect.iscoroutinefunction(reranker_module.discover_local_llm_models)
+
+    monkeypatch.setattr(settings, "llm_rerank_allowed_hosts", "ollama,vllm")
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port or 443))
+        ],
+    )
+    captured_kwargs: list[dict] = []
+
+    class InspectSyncClient:
+        def __init__(self, *args, **kwargs):
+            captured_kwargs.append(kwargs)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def build_request(self, method: str, url: str, **kwargs):
+            return {"method": method, "url": str(url), **kwargs}
+
+        def send(self, request, *, stream: bool = False, **kwargs):
+            assert stream is True
+            is_models = request["method"] == "GET"
+
+            class Resp:
+                status_code = 200
+                headers = {"content-type": "application/json"}
+
+                def raise_for_status(self):
+                    return None
+
+                def iter_bytes(self):
+                    if is_models:
+                        yield b'{"models": [{"name": "qwen2.5:7b"}]}'
+                    else:
+                        yield b'{"message": {"content": "{\\"adjustments\\": []}"}, "choices": [{"message": {"content": "{\\"adjustments\\": []}"}}]}'
+
+                def close(self):
+                    return None
+
+            return Resp()
+
+    reranker_module.clear_llm_rerank_cache()
+    monkeypatch.setattr(reranker_module.httpx, "Client", InspectSyncClient)
+    for mode, url, key in (
+        ("ollama", "http://ollama:11434", ""),
+        ("openai-compatible", "http://vllm:8000/v1", ""),
+        ("cloud", "https://api.openai.com/v1/chat/completions", "sk-cloud-test"),
+    ):
+        reranker_module.clear_llm_rerank_cache()
+        _, diag = rerank_with_llm_sync(
+            [{"title": "Dune", "author": "Frank Herbert", "rating": 5.0}],
+            [{"id": 1, "score": 80.0}, {"id": 2, "score": 79.0}],
+            mode=mode,
+            api_url=url,
+            api_key=key,
+            model="qwen2.5:7b",
+        )
+        assert diag["applied"] is True
+        assert captured_kwargs[-1]["follow_redirects"] is False
+        assert captured_kwargs[-1]["trust_env"] is False
+
+    reranker_module.verify_llm_reranker(
+        mode="cloud",
+        api_url="https://api.openai.com/v1/chat/completions",
+        api_key="sk-cloud-test",
+        model="gpt-4o-mini",
+    )
+    assert captured_kwargs[-1]["follow_redirects"] is False
+    assert captured_kwargs[-1]["trust_env"] is False
+
+    reranker_module.discover_local_llm_models(
+        mode="ollama",
+        api_url="http://ollama:11434",
+    )
+    assert captured_kwargs[-1]["follow_redirects"] is False
+    assert captured_kwargs[-1]["trust_env"] is False
+
+
+def test_existing_cloud_setup_with_encrypted_key_loads_reranks_and_clears(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import socket
+    import httpx
+    import respx
+    from fastapi.testclient import TestClient
+    from auth_helpers import authenticated_headers
+    from afterword_engine import profiles
+    from afterword_engine.config import settings
+    from afterword_engine.database import initialize, transaction
+    from afterword_engine.secrets import seal
+    from afterword_engine.llm_reranker import clear_llm_rerank_cache
+    import afterword_engine.llm_reranker as reranker_module
+    import afterword_engine.main as main_module
+
+    clear_llm_rerank_cache()
+    real_executor = reranker_module._BACKGROUND_RERANK_EXECUTOR
+    futures = []
+
+    class RecordingExecutor:
+        def submit(self, work):
+            future = real_executor.submit(work)
+            futures.append(future)
+            return future
+
+    monkeypatch.setattr(reranker_module, "_BACKGROUND_RERANK_EXECUTOR", RecordingExecutor())
+    monkeypatch.setattr(settings, "db", str(tmp_path / "cloud_compat.db"))
+    initialize()
+    profiles.initialize_auth()
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
+
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='recommended', score=82.0 WHERE id=1")
+        con.execute("UPDATE candidates SET status='recommended', score=81.5 WHERE id=2")
+        # Legacy rows saved prior to llm_rerank_mode migration
+        for key, value, secret in (
+            ("llm_rerank_enabled", "1", 0),
+            ("llm_rerank_provider", "openai", 0),
+            ("llm_rerank_api_url", "https://api.openai.com/v1/chat/completions", 0),
+            ("llm_rerank_model", "gpt-4o-mini", 0),
+            ("llm_rerank_api_key", seal("sk-encrypted-cloud-key"), 1),
+        ):
+            con.execute(
+                "INSERT INTO settings(key,value,secret) VALUES(?,?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=excluded.secret",
+                (key, value, secret),
+            )
+
+    with respx.mock(assert_all_called=False) as mock_http:
+        cloud_route = mock_http.post("https://93.184.216.34/v1/chat/completions").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps(
+                                    {"adjustments": [{"id": 2, "delta": 1.0, "reason": "Cloud boost"}]}
+                                )
+                            }
+                        }
+                    ]
+                },
+            )
+        )
+
+        with TestClient(main_module.app, headers=authenticated_headers()) as client:
+            loaded = client.get("/api/settings/llm-rerank")
+            assert loaded.status_code == 200
+            assert loaded.json().items() >= {
+                "enabled": True,
+                "mode": "cloud",
+                "provider": "openai",
+                "api_url": "https://api.openai.com/v1/chat/completions",
+                "model": "gpt-4o-mini",
+                "api_key_set": True,
+            }.items()
+
+            cold_overview = client.get("/api/overview")
+            assert cold_overview.status_code == 200
+            cold_recs = [
+                r for r in cold_overview.json()["recommendations"] if r["id"] in {1, 2}
+            ]
+            assert [r["id"] for r in cold_recs] == [1, 2]
+            assert len(futures) == 1
+            futures[0].result(timeout=3)
+
+            overview = client.get("/api/overview")
+            assert overview.status_code == 200
+            recs = [r for r in overview.json()["recommendations"] if r["id"] in {1, 2}]
+            assert [r["id"] for r in recs] == [2, 1]
+            assert cloud_route.calls[-1].request.headers.get("host") == "api.openai.com"
+            assert (
+                cloud_route.calls[-1].request.headers.get("authorization")
+                == "Bearer sk-encrypted-cloud-key"
+            )
+
+            # Cloud mode still rejects clearing key while enabled
+            bad_clear = client.put(
+                "/api/settings/llm-rerank",
+                json={
+                    "enabled": True,
+                    "mode": "cloud",
+                    "provider": "openai",
+                    "api_url": "https://api.openai.com/v1/chat/completions",
+                    "model": "gpt-4o-mini",
+                    "clear_api_key": True,
+                },
+            )
+            assert bad_clear.status_code == 400
+
+            # Disabling and clearing credentials succeeds
+            cleared = client.put(
+                "/api/settings/llm-rerank",
+                json={
+                    "enabled": False,
+                    "mode": "cloud",
+                    "provider": "openai",
+                    "api_url": "https://api.openai.com/v1/chat/completions",
+                    "model": "gpt-4o-mini",
+                    "clear_api_key": True,
+                },
+            )
+            assert cleared.status_code == 200
+            assert cleared.json()["llm_rerank"]["enabled"] is False
+            assert cleared.json()["llm_rerank"]["api_key_set"] is False
+
+
+def test_validated_llm_target_url_rejects_traversal_and_canonicalizes_components(
+    monkeypatch,
+) -> None:
+    import socket
+    import pytest
+    import afterword_engine.llm_reranker as llm_reranker_module
+    from afterword_engine.llm_reranker import (
+        _prepare_llm_request_target,
+        canonical_llm_endpoint_key,
+        validate_llm_api_url,
+    )
+
+    assert not hasattr(llm_reranker_module, "validate_llm_rerank_url")
+    assert not hasattr(llm_reranker_module, "_validate_and_split_llm_origin")
+    assert not hasattr(llm_reranker_module, "llm_url_origin")
+    assert not hasattr(llm_reranker_module, "_build_validated_llm_target_url")
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port or 443))
+        ],
+    )
+
+    allowed = {"ollama", "vllm"}
+    assert (
+        validate_llm_api_url("http://OLLAMA.:11434/v1", allowed, has_api_key=False)
+        == "http://ollama:11434/v1/chat/completions"
+    )
+    assert canonical_llm_endpoint_key("http://OLLAMA.:11434/api/chat", "ollama") == (
+        "http",
+        "ollama",
+        11434,
+        "",
+    )
+    assert canonical_llm_endpoint_key("http://vllm:8000", "openai-compatible") == (
+        "http",
+        "vllm",
+        8000,
+        "/v1/chat/completions",
+    )
+    assert _prepare_llm_request_target(
+        "http://OLLAMA.:11434/api/chat",
+        allowed,
+        mode="ollama",
+        endpoint="models",
+        has_api_key=False,
+    ) == ("http://ollama:11434/api/tags", {}, None)
+    assert _prepare_llm_request_target(
+        "http://ollama:11434/proxy/v1",
+        allowed,
+        mode="ollama",
+        endpoint="chat",
+        has_api_key=False,
+    ) == ("http://ollama:11434/proxy/api/chat", {}, None)
+    assert _prepare_llm_request_target(
+        "http://vllm:8000",
+        allowed,
+        mode="openai-compatible",
+        endpoint="chat",
+        has_api_key=False,
+    ) == ("http://vllm:8000/v1/chat/completions", {}, None)
+    assert _prepare_llm_request_target(
+        "http://vllm:8000/v1/chat/completions",
+        allowed,
+        mode="openai-compatible",
+        endpoint="models",
+        has_api_key=False,
+    ) == ("http://vllm:8000/v1/models", {}, None)
+    assert _prepare_llm_request_target(
+        "https://llm.example:8443/v1",
+        mode="cloud",
+        endpoint="chat",
+        has_api_key=True,
+    ) == (
+        "https://93.184.216.34:8443/v1/chat/completions",
+        {"Host": "llm.example:8443"},
+        {"sni_hostname": "llm.example"},
+    )
+
+    assert (
+        validate_llm_api_url(
+            "http://ollama:11434/v1?api-version=2024-10-21#frag",
+            allowed,
+            has_api_key=False,
+        )
+        == "http://ollama:11434/v1/chat/completions?api-version=2024-10-21"
+    )
+    assert canonical_llm_endpoint_key("http://ollama:11434/v1#frag", "ollama") is None
+    with pytest.raises(ValueError):
+        _prepare_llm_request_target(
+            "http://ollama:11434/v1#frag",
+            allowed,
+            mode="ollama",
+            endpoint="chat",
+            has_api_key=False,
+        )
+
+    malformed_urls = [
+        "http://ollama:11434/../../admin",
+        "http://ollama:11434/%2e%2e/admin",
+        "http://ollama:11434\\@127.0.0.1",
+        "http://user:secret@ollama:11434",
+        "http://ollama:11434/v1?redirect=http://127.0.0.1",
+        "http://ollama:99999/v1",
+    ]
+    for bad in malformed_urls:
+        with pytest.raises(ValueError):
+            validate_llm_api_url(bad, allowed, has_api_key=False)
+        assert canonical_llm_endpoint_key(bad, "ollama") is None
+        with pytest.raises(ValueError):
+            _prepare_llm_request_target(
+                bad, allowed, mode="ollama", endpoint="chat", has_api_key=False
+            )
+
+
+def test_saved_key_is_never_sent_to_changed_origin_or_mode_and_get_ignores_use_saved_key(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import socket
+    import httpx
+    import respx
+    from fastapi.testclient import TestClient
+    from auth_helpers import authenticated_headers
+    from afterword_engine import profiles
+    from afterword_engine.config import settings
+    from afterword_engine.database import initialize
+    import afterword_engine.main as main_module
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "saved_key_isolation.db"))
+    monkeypatch.setattr(settings, "llm_rerank_allowed_hosts", "ollama")
+    initialize()
+    profiles.initialize_auth()
+
+    host_ips = {
+        "api.openai.com": "93.184.216.34",
+        "attacker.example": "93.184.216.35",
+    }
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *args, **kwargs: [
+            (
+                socket.AF_INET,
+                socket.SOCK_STREAM,
+                6,
+                "",
+                (host_ips.get(host, "93.184.216.34"), port or 443),
+            )
+        ],
+    )
+
+    with respx.mock(assert_all_called=False) as mock_http:
+        openai_chat = mock_http.post("https://93.184.216.34/v1/chat/completions").mock(
+            return_value=httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": '{"adjustments": []}'}}]},
+            )
+        )
+        openai_models = mock_http.get("https://93.184.216.34/v1/models").mock(
+            return_value=httpx.Response(
+                200,
+                json={"data": [{"id": "gpt-4o-mini"}]},
+            )
+        )
+        attacker_chat = mock_http.post("https://93.184.216.35/v1/chat/completions").mock(
+            return_value=httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": '{"adjustments": []}'}}]},
+            )
+        )
+        attacker_models = mock_http.get("https://93.184.216.35/v1/models").mock(
+            return_value=httpx.Response(
+                200,
+                json={"data": [{"id": "trap-model"}]},
+            )
+        )
+
+        with TestClient(main_module.app, headers=authenticated_headers()) as client:
+            initial = client.put(
+                "/api/settings/llm-rerank",
+                json={
+                    "enabled": True,
+                    "mode": "openai-compatible",
+                    "api_url": "https://api.openai.com/v1/chat/completions",
+                    "model": "gpt-4o-mini",
+                    "api_key": "sk-saved-secret",
+                },
+            )
+            assert initial.status_code == 200, initial.text
+            assert (
+                openai_chat.calls[-1].request.headers.get("authorization")
+                == "Bearer sk-saved-secret"
+            )
+
+            # 1. POST /api/llm/test defaults use_saved_key=False: never attaches saved key
+            default_test = client.post(
+                "/api/llm/test",
+                json={
+                    "mode": "openai-compatible",
+                    "api_url": "https://attacker.example/v1/chat/completions",
+                    "model": "gpt-4o-mini",
+                },
+            )
+            assert default_test.status_code == 200
+            assert "authorization" not in attacker_chat.calls[-1].request.headers
+            attacker_chat.calls.clear()
+
+            # 1b. POST /api/llm/test with use_saved_key=True rejects changed origin or mode before calling out
+            bad_origin_test = client.post(
+                "/api/llm/test",
+                json={
+                    "mode": "openai-compatible",
+                    "api_url": "https://attacker.example/v1/chat/completions",
+                    "model": "gpt-4o-mini",
+                    "use_saved_key": True,
+                },
+            )
+            assert bad_origin_test.status_code == 400
+            assert len(attacker_chat.calls) == 0
+
+            bad_mode_test = client.post(
+                "/api/llm/test",
+                json={
+                    "mode": "cloud",
+                    "api_url": "https://api.openai.com/v1/chat/completions",
+                    "model": "gpt-4o-mini",
+                    "use_saved_key": True,
+                },
+            )
+            assert bad_mode_test.status_code == 400
+
+            bad_path_test = client.post(
+                "/api/llm/test",
+                json={
+                    "mode": "openai-compatible",
+                    "api_url": "https://api.openai.com/tenant-b/v1/chat/completions",
+                    "model": "gpt-4o-mini",
+                    "use_saved_key": True,
+                },
+            )
+            assert bad_path_test.status_code == 400
+
+            # Same mode + same canonical endpoint with use_saved_key=True reuses saved key
+            same_origin_test = client.post(
+                "/api/llm/test",
+                json={
+                    "mode": "openai-compatible",
+                    "api_url": "https://api.openai.com:443/v1",
+                    "model": "gpt-4o-mini",
+                    "use_saved_key": True,
+                },
+            )
+            assert same_origin_test.status_code == 200
+            assert (
+                openai_chat.calls[-1].request.headers.get("authorization")
+                == "Bearer sk-saved-secret"
+            )
+
+            # 2. GET /api/llm/models ignores use_saved_key query parameter (even on saved origin)
+            get_saved_origin = client.get(
+                "/api/llm/models",
+                params={
+                    "mode": "openai-compatible",
+                    "api_url": "https://api.openai.com/v1",
+                    "use_saved_key": "true",
+                },
+            )
+            assert get_saved_origin.status_code == 200
+            assert "authorization" not in openai_models.calls[-1].request.headers
+
+            get_attacker = client.get(
+                "/api/llm/models",
+                params={
+                    "mode": "openai-compatible",
+                    "api_url": "https://attacker.example/v1",
+                    "use_saved_key": "true",
+                },
+            )
+            assert get_attacker.status_code == 200
+            assert "authorization" not in attacker_models.calls[-1].request.headers
+            attacker_models.calls.clear()
+
+            # POST /api/llm/models defaults use_saved_key=False and blocks changed origin/path when True
+            post_default_models = client.post(
+                "/api/llm/models",
+                json={
+                    "mode": "openai-compatible",
+                    "api_url": "https://attacker.example/v1",
+                },
+            )
+            assert post_default_models.status_code == 200
+            assert "authorization" not in attacker_models.calls[-1].request.headers
+            attacker_models.calls.clear()
+
+            post_attacker_saved_key = client.post(
+                "/api/llm/models",
+                json={
+                    "mode": "openai-compatible",
+                    "api_url": "https://attacker.example/v1",
+                    "use_saved_key": True,
+                },
+            )
+            assert post_attacker_saved_key.status_code == 400
+            assert len(attacker_models.calls) == 0
+
+            post_changed_path_saved_key = client.post(
+                "/api/llm/models",
+                json={
+                    "mode": "openai-compatible",
+                    "api_url": "https://api.openai.com/tenant-b/v1",
+                    "use_saved_key": True,
+                },
+            )
+            assert post_changed_path_saved_key.status_code == 400
+
+            post_same_origin_saved_key = client.post(
+                "/api/llm/models",
+                json={
+                    "mode": "openai-compatible",
+                    "api_url": "https://api.openai.com/v1",
+                    "use_saved_key": True,
+                },
+            )
+            assert post_same_origin_saved_key.status_code == 200
+            assert (
+                openai_models.calls[-1].request.headers.get("authorization")
+                == "Bearer sk-saved-secret"
+            )
+
+            # 3. PUT /api/settings/llm-rerank rejects blank key when enabled and URL origin, path, or mode changes
+            changed_url_save = client.put(
+                "/api/settings/llm-rerank",
+                json={
+                    "enabled": True,
+                    "mode": "openai-compatible",
+                    "api_url": "https://attacker.example/v1/chat/completions",
+                    "model": "gpt-4o-mini",
+                    "api_key": "",
+                },
+            )
+            assert changed_url_save.status_code == 400
+            assert len(attacker_chat.calls) == 0
+
+            changed_path_save = client.put(
+                "/api/settings/llm-rerank",
+                json={
+                    "enabled": True,
+                    "mode": "openai-compatible",
+                    "api_url": "https://api.openai.com/tenant-b/v1/chat/completions",
+                    "model": "gpt-4o-mini",
+                    "api_key": "",
+                },
+            )
+            assert changed_path_save.status_code == 400
+
+            changed_mode_save = client.put(
+                "/api/settings/llm-rerank",
+                json={
+                    "enabled": True,
+                    "mode": "cloud",
+                    "api_url": "https://api.openai.com/v1/chat/completions",
+                    "model": "gpt-4o-mini",
+                    "api_key": "",
+                },
+            )
+            assert changed_mode_save.status_code == 400
+
+            # Saved URL remains intact after rejected attempts
+            still_intact = client.get("/api/settings/llm-rerank")
+            assert still_intact.json()["api_url"] == "https://api.openai.com/v1/chat/completions"
+            assert still_intact.json()["api_key_set"] is True
+
+            # Providing a fresh key allows switching endpoints cleanly
+            fresh_key_save = client.put(
+                "/api/settings/llm-rerank",
+                json={
+                    "enabled": True,
+                    "mode": "openai-compatible",
+                    "api_url": "https://attacker.example/v1/chat/completions",
+                    "model": "gpt-4o-mini",
+                    "api_key": "sk-fresh-endpoint-key",
+                },
+            )
+            assert fresh_key_save.status_code == 200
+            assert (
+                attacker_chat.calls[-1].request.headers.get("authorization")
+                == "Bearer sk-fresh-endpoint-key"
+            )
+
+
+def test_plain_http_rejected_when_api_key_attached_unless_host_allowlisted(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import socket
+    import httpx
+    import respx
+    from fastapi.testclient import TestClient
+    from auth_helpers import authenticated_headers
+    from afterword_engine import profiles
+    from afterword_engine.config import settings
+    from afterword_engine.database import initialize
+    import afterword_engine.main as main_module
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "plain_http_key.db"))
+    monkeypatch.setattr(settings, "llm_rerank_allowed_hosts", "ollama,vllm")
+    initialize()
+    profiles.initialize_auth()
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port or 80))
+        ],
+    )
+
+    with respx.mock(assert_all_called=False) as mock_http:
+        public_http_chat = mock_http.post("http://93.184.216.34/v1/chat/completions").mock(
+            return_value=httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": '{"adjustments": []}'}}]},
+            )
+        )
+        public_http_models = mock_http.get("http://93.184.216.34/v1/models").mock(
+            return_value=httpx.Response(200, json={"data": [{"id": "m1"}]})
+        )
+        public_https_chat = mock_http.post("https://93.184.216.34/v1/chat/completions").mock(
+            return_value=httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": '{"adjustments": []}'}}]},
+            )
+        )
+        allowlisted_http_chat = mock_http.post("http://vllm:8000/v1/chat/completions").mock(
+            return_value=httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": '{"adjustments": []}'}}]},
+            )
+        )
+
+        with TestClient(main_module.app, headers=authenticated_headers()) as client:
+            for enabled_flag in (True, False):
+                res = client.put(
+                    "/api/settings/llm-rerank",
+                    json={
+                        "enabled": enabled_flag,
+                        "mode": "openai-compatible",
+                        "api_url": "http://public-llm.example/v1/chat/completions",
+                        "model": "m1",
+                        "api_key": "sk-cleartext-attempt",
+                    },
+                )
+                assert res.status_code == 400
+                assert "HTTPS" in res.json()["detail"]
+
+            test_http = client.post(
+                "/api/llm/test",
+                json={
+                    "mode": "openai-compatible",
+                    "api_url": "http://public-llm.example/v1/chat/completions",
+                    "model": "m1",
+                    "api_key": "sk-cleartext-attempt",
+                },
+            )
+            assert test_http.status_code == 400
+
+            models_http = client.post(
+                "/api/llm/models",
+                json={
+                    "mode": "openai-compatible",
+                    "api_url": "http://public-llm.example/v1",
+                    "api_key": "sk-cleartext-attempt",
+                },
+            )
+            assert models_http.status_code == 400
+            assert not public_http_chat.called
+            assert not public_http_models.called
+
+            items, diag = rerank_with_llm_sync(
+                [{"title": "Dune", "author": "Frank Herbert", "rating": 5.0}],
+                [{"id": 1, "score": 80.0}, {"id": 2, "score": 79.0}],
+                mode="openai-compatible",
+                api_url="http://public-llm.example/v1/chat/completions",
+                api_key="sk-cleartext-attempt",
+                model="m1",
+            )
+            assert diag == {"applied": False, "reason": "fallback"}
+            assert [c["id"] for c in items] == [1, 2]
+            assert not public_http_chat.called
+
+            # HTTPS on public host with key succeeds
+            https_ok = client.post(
+                "/api/llm/test",
+                json={
+                    "mode": "openai-compatible",
+                    "api_url": "https://public-llm.example/v1/chat/completions",
+                    "model": "m1",
+                    "api_key": "sk-tls-key",
+                },
+            )
+            assert https_ok.status_code == 200
+            assert public_https_chat.called
+
+            # Allowlisted private HTTP host with key succeeds
+            allowlisted_ok = client.post(
+                "/api/llm/test",
+                json={
+                    "mode": "openai-compatible",
+                    "api_url": "http://vllm:8000/v1/chat/completions",
+                    "model": "m1",
+                    "api_key": "local-vllm-key",
+                },
+            )
+            assert allowlisted_ok.status_code == 200
+            assert allowlisted_http_chat.called
+
+
+def test_clear_api_key_suppresses_env_llm_rerank_api_key_and_custom_urls_do_not_inherit_env_key(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import socket
+    from fastapi.testclient import TestClient
+    from auth_helpers import authenticated_headers
+    from afterword_engine import profiles
+    from afterword_engine.config import settings
+    from afterword_engine.database import initialize, transaction
+    import afterword_engine.main as main_module
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "env_key_clear.db"))
+    monkeypatch.setattr(settings, "llm_rerank_mode", "cloud")
+    monkeypatch.setattr(
+        settings, "llm_rerank_api_url", "https://api.openai.com/v1/chat/completions"
+    )
+    monkeypatch.setattr(settings, "llm_rerank_api_key", "sk-env-operator-key")
+    initialize()
+    profiles.initialize_auth()
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port or 443))
+        ],
+    )
+
+    with TestClient(main_module.app, headers=authenticated_headers()) as client:
+        # Fresh profile matching env mode/origin uses env key
+        initial = client.get("/api/settings/llm-rerank")
+        assert initial.status_code == 200
+        assert initial.json()["api_key_set"] is True
+        assert main_module.effective_llm_rerank_settings()["api_key"] == "sk-env-operator-key"
+
+        # Explicit clear_api_key=True stores an empty profile override that suppresses env key
+        cleared = client.put(
+            "/api/settings/llm-rerank",
+            json={
+                "enabled": False,
+                "mode": "cloud",
+                "api_url": "https://api.openai.com/v1/chat/completions",
+                "model": "gpt-4o-mini",
+                "clear_api_key": True,
+            },
+        )
+        assert cleared.status_code == 200
+        assert cleared.json()["llm_rerank"]["api_key_set"] is False
+        assert main_module.effective_llm_rerank_settings()["api_key"] == ""
+
+        # Even if no profile key row exists, a custom saved mode/origin never inherits the cloud env key
+        with transaction() as con:
+            con.execute("DELETE FROM settings WHERE key='llm_rerank_api_key'")
+            con.execute(
+                "INSERT INTO settings(key,value,secret) VALUES('llm_rerank_mode','ollama',0) "
+                "ON CONFLICT(key) DO UPDATE SET value='ollama'"
+            )
+            con.execute(
+                "INSERT INTO settings(key,value,secret) VALUES('llm_rerank_api_url','http://ollama:11434',0) "
+                "ON CONFLICT(key) DO UPDATE SET value='http://ollama:11434'"
+            )
+        assert main_module.effective_llm_rerank_settings()["api_key"] == ""
+        assert client.get("/api/settings/llm-rerank").json()["api_key_set"] is False
+
+
+def test_mode_allowlist_rejects_unknown_modes_with_400_and_guards_stored_reads(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import pytest
+    from fastapi.testclient import TestClient
+    from auth_helpers import authenticated_headers
+    from afterword_engine import profiles
+    from afterword_engine.config import settings
+    from afterword_engine.database import initialize, transaction
+    from afterword_engine.llm_reranker import (
+        LLM_RERANK_MODES,
+        read_stored_llm_rerank_mode,
+    )
+    from afterword_engine.secrets import seal
+    import afterword_engine.main as main_module
+
+    assert LLM_RERANK_MODES == ("cloud", "ollama", "openai-compatible")
+    assert read_stored_llm_rerank_mode("OLLAMA") == ("ollama", True)
+    assert read_stored_llm_rerank_mode(None) == ("cloud", True)
+    assert read_stored_llm_rerank_mode("  ") == ("cloud", True)
+    assert read_stored_llm_rerank_mode("anthropic-native") == ("cloud", False)
+
+    with pytest.raises(ValueError, match="Unsupported LLM reranker mode"):
+        main_module.LLMRerankSettingsIn(mode="anthropic-native").validate_values()
+    with pytest.raises(ValueError, match="Unsupported LLM reranker mode"):
+        main_module.LLMRerankTestIn(mode="anthropic-native").validate_values()
+    with pytest.raises(ValueError, match="Unsupported LLM reranker mode"):
+        main_module.LLMModelsDiscoverIn(mode="anthropic-native").validate_values()
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "mode_allowlist.db"))
+    monkeypatch.setattr(settings, "llm_rerank_mode", "cloud")
+    monkeypatch.setattr(
+        settings, "llm_rerank_api_url", "https://api.openai.com/v1/chat/completions"
+    )
+    initialize()
+    profiles.initialize_auth()
+
+    with TestClient(main_module.app, headers=authenticated_headers()) as client:
+        bad_save = client.put(
+            "/api/settings/llm-rerank",
+            json={
+                "enabled": False,
+                "mode": "unknown-mode",
+                "api_url": "http://ollama:11434",
+                "model": "qwen2.5:7b",
+            },
+        )
+        assert bad_save.status_code == 400
+        assert "Unsupported LLM reranker mode" in bad_save.json()["detail"]
+
+        bad_test = client.post(
+            "/api/llm/test",
+            json={
+                "mode": "unknown-mode",
+                "api_url": "http://ollama:11434",
+                "model": "qwen2.5:7b",
+            },
+        )
+        assert bad_test.status_code == 400
+        assert "Unsupported LLM reranker mode" in bad_test.json()["detail"]
+
+        bad_get_models = client.get("/api/llm/models", params={"mode": "unknown-mode"})
+        assert bad_get_models.status_code == 400
+        assert "Unsupported LLM reranker mode" in bad_get_models.json()["detail"]
+
+        bad_post_models = client.post(
+            "/api/llm/models",
+            json={"mode": "unknown-mode", "api_url": "http://ollama:11434"},
+        )
+        assert bad_post_models.status_code == 400
+        assert "Unsupported LLM reranker mode" in bad_post_models.json()["detail"]
+
+        # Corrupted/unknown stored SQLite mode falls back safely without exposing or rebinding a saved key
+        with transaction() as con:
+            con.execute(
+                "INSERT INTO settings(key,value,secret) VALUES('llm_rerank_mode','corrupted-mode',0) "
+                "ON CONFLICT(key) DO UPDATE SET value='corrupted-mode',secret=0"
+            )
+            con.execute(
+                "INSERT INTO settings(key,value,secret) VALUES('llm_rerank_api_url','https://api.openai.com/v1/chat/completions',0) "
+                "ON CONFLICT(key) DO UPDATE SET value='https://api.openai.com/v1/chat/completions',secret=0"
+            )
+            con.execute(
+                "INSERT INTO settings(key,value,secret) VALUES('llm_rerank_api_key',?,1) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=1",
+                (seal("sk-bound-to-corrupted-mode"),),
+            )
+
+        effective = main_module.effective_llm_rerank_settings()
+        assert effective["mode"] == "cloud"
+        assert effective["api_key"] == ""
+
+        safe = client.get("/api/settings/llm-rerank")
+        assert safe.status_code == 200
+        assert safe.json()["mode"] == "cloud"
+        assert safe.json()["api_key_set"] is False
+
+        # Saving under cloud with blank key must reject reusing the corrupted-mode key unless cleared/replaced
+        rebind_attempt = client.put(
+            "/api/settings/llm-rerank",
+            json={
+                "enabled": False,
+                "mode": "cloud",
+                "api_url": "https://api.openai.com/v1/chat/completions",
+                "model": "gpt-4o-mini",
+            },
+        )
+        assert rebind_attempt.status_code == 400
+
+        # Invalid env mode also falls back safely without attaching env key
+        with transaction() as con:
+            con.execute("DELETE FROM settings WHERE key IN ('llm_rerank_mode','llm_rerank_api_key')")
+        monkeypatch.setattr(settings, "llm_rerank_mode", "invalid-env-mode")
+        monkeypatch.setattr(settings, "llm_rerank_api_key", "sk-env-should-not-leak")
+        env_effective = main_module.effective_llm_rerank_settings()
+        assert env_effective["mode"] == "cloud"
+        assert env_effective["api_key"] == ""
+
+
+def test_dns_rebinding_blocked_and_ip_pinned_across_all_llm_endpoints_and_redirect_hops(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import socket
+    from fastapi.testclient import TestClient
+    from auth_helpers import authenticated_headers
+    from afterword_engine import profiles
+    from afterword_engine.config import settings
+    from afterword_engine.database import initialize
+    import afterword_engine.llm_reranker as reranker_module
+    import afterword_engine.main as main_module
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "dns_rebind.db"))
+    monkeypatch.setattr(settings, "llm_rerank_allowed_hosts", "ollama")
+    initialize()
+    profiles.initialize_auth()
+
+    public_ip = "93.184.216.34"
+    hop_public_ip = "93.184.216.35"
+    private_metadata_ip = "169.254.169.254"
+
+    dns_plan: list[str] = []
+    dns_calls: list[str] = []
+    connected_requests: list[dict] = []
+
+    def rebinding_getaddrinfo(host, port, *args, **kwargs):
+        dns_calls.append(host)
+        ip = dns_plan.pop(0) if dns_plan else private_metadata_ip
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port or 443))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", rebinding_getaddrinfo)
+
+    next_responses: list[tuple[int, dict[str, str], bytes]] = []
+
+    class PinInspectingClient:
+        def __init__(self, *args, **kwargs):
+            assert kwargs.get("follow_redirects") is False
+            assert kwargs.get("trust_env") is False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def build_request(self, method: str, url: str, **kwargs):
+            return {"method": method, "url": str(url), **kwargs}
+
+        def send(self, request, *, stream: bool = False, **kwargs):
+            assert stream is True
+            url_str = request["url"]
+            assert private_metadata_ip not in url_str
+            assert "127.0.0.1" not in url_str
+            assert "rebind.example" not in url_str
+            connected_requests.append(request)
+            status_code, resp_headers, body = (
+                next_responses.pop(0)
+                if next_responses
+                else (
+                    200,
+                    {"content-type": "application/json"},
+                    b'{"choices": [{"message": {"content": "{\\"adjustments\\": []}"}}], "data": [{"id": "m1"}], "models": [{"name": "m1"}]}',
+                )
+            )
+
+            class Resp:
+                def __init__(self):
+                    self.status_code = status_code
+                    self.headers = resp_headers
+                    self.is_redirect = 300 <= status_code < 400
+
+                def raise_for_status(self):
+                    return None
+
+                def iter_bytes(self):
+                    yield body
+
+                def close(self):
+                    return None
+
+            return Resp()
+
+    monkeypatch.setattr(reranker_module.httpx, "Client", PinInspectingClient)
+
+    reads = [{"title": "Dune", "author": "Frank Herbert", "rating": 5.0}]
+    candidates = [
+        {"id": 1, "title": "First", "score": 80.0},
+        {"id": 2, "title": "Second", "score": 79.5},
+    ]
+
+    with TestClient(main_module.app, headers=authenticated_headers()) as client:
+        # 1. Rebinding immediately after initial validation (lookup #1 -> public IP, lookup #2 -> metadata IP):
+        #    Blocked before any outbound request across save, /api/llm/test, GET/POST /api/llm/models, and serving.
+        dns_plan[:] = [public_ip, private_metadata_ip]
+        save_rebound = client.put(
+            "/api/settings/llm-rerank",
+            json={
+                "enabled": True,
+                "mode": "openai-compatible",
+                "api_url": "https://rebind.example:8443/v1/chat/completions",
+                "model": "m1",
+                "api_key": "sk-user-supplied-secret",
+            },
+        )
+        assert save_rebound.status_code == 400
+        assert "sk-user-supplied-secret" not in save_rebound.text
+        assert connected_requests == []
+
+        dns_plan[:] = [public_ip, private_metadata_ip]
+        test_rebound = client.post(
+            "/api/llm/test",
+            json={
+                "mode": "openai-compatible",
+                "api_url": "https://rebind.example:8443/v1/chat/completions",
+                "model": "m1",
+                "api_key": "sk-user-supplied-secret",
+            },
+        )
+        assert test_rebound.status_code == 400
+        assert "sk-user-supplied-secret" not in test_rebound.text
+        assert connected_requests == []
+
+        dns_plan[:] = [private_metadata_ip]
+        get_models_rebound = client.get(
+            "/api/llm/models",
+            params={"mode": "ollama", "api_url": "http://rebind.example:11434"},
+        )
+        assert get_models_rebound.status_code == 400
+        assert connected_requests == []
+
+        dns_plan[:] = [private_metadata_ip]
+        post_models_rebound = client.post(
+            "/api/llm/models",
+            json={
+                "mode": "openai-compatible",
+                "api_url": "https://rebind.example:8443/v1",
+                "api_key": "sk-user-supplied-secret",
+            },
+        )
+        assert post_models_rebound.status_code == 400
+        assert "sk-user-supplied-secret" not in post_models_rebound.text
+        assert connected_requests == []
+
+        reranker_module.clear_llm_rerank_cache()
+        dns_plan[:] = [private_metadata_ip]
+        out_items, out_diag = reranker_module.rerank_with_llm_sync(
+            reads,
+            candidates,
+            mode="cloud",
+            api_url="https://rebind.example:8443/v1/chat/completions",
+            api_key="sk-user-supplied-secret",
+            model="m1",
+        )
+        assert out_diag == {"applied": False, "reason": "fallback"}
+        assert [c["id"] for c in out_items] == [1, 2]
+        assert "sk-user-supplied-secret" not in reranker_module.last_rerank_error()
+        assert connected_requests == []
+
+        # 2. Rebinding at connect time (DNS returns public IP for validation + target pinning, then metadata IP):
+        #    Every endpoint connects to the pinned global IP with Host header + SNI and never touches metadata IP.
+        dns_plan[:] = [public_ip, public_ip, public_ip, private_metadata_ip]
+        test_pinned = client.post(
+            "/api/llm/test",
+            json={
+                "mode": "openai-compatible",
+                "api_url": "https://rebind.example:8443/v1/chat/completions",
+                "model": "m1",
+                "api_key": "sk-pinned-test",
+            },
+        )
+        assert test_pinned.status_code == 200, test_pinned.text
+        assert connected_requests[-1]["url"] == f"https://{public_ip}:8443/v1/chat/completions"
+        assert connected_requests[-1]["headers"]["Host"] == "rebind.example:8443"
+        assert connected_requests[-1]["headers"]["Authorization"] == "Bearer sk-pinned-test"
+        assert connected_requests[-1]["extensions"] == {"sni_hostname": "rebind.example"}
+
+        dns_plan[:] = [public_ip, private_metadata_ip]
+        post_models_pinned = client.post(
+            "/api/llm/models",
+            json={
+                "mode": "openai-compatible",
+                "api_url": "https://rebind.example:8443/v1",
+                "api_key": "sk-pinned-models",
+            },
+        )
+        assert post_models_pinned.status_code == 200, post_models_pinned.text
+        assert connected_requests[-1]["url"] == f"https://{public_ip}:8443/v1/models"
+        assert connected_requests[-1]["headers"]["Host"] == "rebind.example:8443"
+        assert connected_requests[-1]["headers"]["Authorization"] == "Bearer sk-pinned-models"
+        assert connected_requests[-1]["extensions"] == {"sni_hostname": "rebind.example"}
+
+        dns_plan[:] = [public_ip, private_metadata_ip]
+        get_models_pinned = client.get(
+            "/api/llm/models",
+            params={"mode": "ollama", "api_url": "https://rebind.example:8443"},
+        )
+        assert get_models_pinned.status_code == 200, get_models_pinned.text
+        assert connected_requests[-1]["url"] == f"https://{public_ip}:8443/api/tags"
+        assert connected_requests[-1]["headers"]["Host"] == "rebind.example:8443"
+        assert connected_requests[-1]["extensions"] == {"sni_hostname": "rebind.example"}
+
+        # 3. Redirect hop DNS rebinding: Hop 0 resolves to public IP and returns same-origin 307;
+        #    Hop 1 rebinds to metadata IP -> blocked before Hop 1 connects!
+        connected_requests.clear()
+        reranker_module.clear_llm_rerank_cache()
+        dns_plan[:] = [public_ip, public_ip, public_ip, private_metadata_ip]
+        next_responses[:] = [
+            (307, {"location": "/v2/chat/completions"}, b""),
+        ]
+        hop_rebind_test = client.post(
+            "/api/llm/test",
+            json={
+                "mode": "openai-compatible",
+                "api_url": "https://rebind.example:8443/v1/chat/completions",
+                "model": "m1",
+                "api_key": "sk-hop-secret",
+            },
+        )
+        assert hop_rebind_test.status_code == 502
+        assert "Private, loopback" in hop_rebind_test.text
+        assert "sk-hop-secret" not in hop_rebind_test.text
+        assert len(connected_requests) == 1
+        assert connected_requests[0]["url"] == f"https://{public_ip}:8443/v1/chat/completions"
+
+        # Valid same-origin 307 redirect hop where Hop 1 resolves to a valid global IP connects to the pinned Hop 1 IP.
+        connected_requests.clear()
+        reranker_module.clear_llm_rerank_cache()
+        dns_plan[:] = [public_ip, hop_public_ip]
+        next_responses[:] = [
+            (307, {"location": "/v2/chat/completions"}, b""),
+            (
+                200,
+                {"content-type": "application/json"},
+                b'{"choices": [{"message": {"content": "{\\"adjustments\\": [{\\"id\\": 2, \\"delta\\": 0.9, \\"reason\\": \\"Hop ok\\"}]}"}}]}',
+            ),
+        ]
+        reranked_hop, diag_hop = reranker_module.rerank_with_llm_sync(
+            reads,
+            candidates,
+            mode="cloud",
+            api_url="https://rebind.example:8443/v1/chat/completions",
+            api_key="sk-hop-ok",
+            model="m1",
+        )
+        assert diag_hop["applied"] is True
+        assert [c["id"] for c in reranked_hop] == [2, 1]
+        assert len(connected_requests) == 2
+        assert connected_requests[0]["url"] == f"https://{public_ip}:8443/v1/chat/completions"
+        assert connected_requests[1]["url"] == f"https://{hop_public_ip}:8443/v2/chat/completions"
+        assert connected_requests[1]["headers"]["Host"] == "rebind.example:8443"
+        assert connected_requests[1]["extensions"] == {"sni_hostname": "rebind.example"}
+
+
+def test_canonical_custom_endpoint_and_hmac_key_fingerprint_invalidates_cache_and_breaker(
+    monkeypatch,
+) -> None:
+    import socket
+    import httpx
+    import respx
+    from afterword_engine.config import settings
+    import afterword_engine.llm_reranker as reranker_module
+
+    monkeypatch.setattr(settings, "llm_rerank_mode", "cloud")
+    monkeypatch.setattr(
+        settings, "llm_rerank_api_url", "https://api.openai.com/v1/chat/completions"
+    )
+    monkeypatch.setattr(settings, "llm_rerank_allowed_hosts", "ollama,vllm")
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port or 443))
+        ],
+    )
+
+    # Canonical endpoint comparison in is_custom_llm_endpoint
+    assert reranker_module.is_custom_llm_endpoint("") is False
+    assert reranker_module.is_custom_llm_endpoint("https://api.openai.com/v1") is False
+    assert (
+        reranker_module.is_custom_llm_endpoint(
+            "https://API.OPENAI.COM:443/v1/chat/completions/"
+        )
+        is False
+    )
+    assert (
+        reranker_module.is_custom_llm_endpoint(
+            "https://api.openai.com/v1/chat/completions", mode="openai-compatible"
+        )
+        is True
+    )
+    assert (
+        reranker_module.is_custom_llm_endpoint(
+            "https://api.openai.com/v1/chat/completions?api-version=2024-10-21"
+        )
+        is True
+    )
+    assert (
+        reranker_module.is_custom_llm_endpoint("https://custom.example/v1")
+        is True
+    )
+    assert reranker_module.is_custom_llm_endpoint("not-a-valid-url") is True
+
+    # Salted HMAC-SHA256 fingerprint invalidates circuit-breaker and slate cache on key rotation
+    fp1 = reranker_module._derive_api_key_fingerprint("sk-alpha")
+    fp2 = reranker_module._derive_api_key_fingerprint("sk-beta")
+    assert len(fp1) == 32
+    assert fp1 == reranker_module._derive_api_key_fingerprint("sk-alpha")
+    assert fp1 != fp2
+    assert "sk-alpha" not in fp1
+    assert reranker_module._derive_api_key_fingerprint("") == ""
+
+    reranker_module.clear_llm_rerank_cache()
+    reranker_module.trip_circuit_breaker(
+        "prof-fp::/tmp/fp.db",
+        api_url="https://api.openai.com/v1/chat/completions",
+        api_key="sk-alpha",
+        model="gpt-4o-mini",
+        error="Upstream 502",
+        mode="cloud",
+    )
+    assert (
+        reranker_module.get_circuit_breaker_state(
+            "prof-fp::/tmp/fp.db",
+            api_url="https://api.openai.com/v1",
+            api_key="sk-alpha",
+            model="gpt-4o-mini",
+            mode="cloud",
+        )
+        is not None
+    )
+    assert (
+        reranker_module.get_circuit_breaker_state(
+            "prof-fp::/tmp/fp.db",
+            api_url="https://api.openai.com/v1",
+            api_key="sk-beta",
+            model="gpt-4o-mini",
+            mode="cloud",
+        )
+        is None
+    )
+
+    reads = [{"title": "Dune", "author": "Frank Herbert", "rating": 5.0}]
+    candidates = [
+        {"id": 1, "title": "First", "score": 80.0},
+        {"id": 2, "title": "Second", "score": 79.5},
+    ]
+    with respx.mock as mock_http:
+        vllm_route = mock_http.post("http://vllm:8000/v1/chat/completions").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": '{"adjustments": [{"id": 2, "delta": 1.0, "reason": "Boost"}]}'
+                            }
+                        }
+                    ]
+                },
+            )
+        )
+        _, d_key1 = reranker_module.rerank_with_llm_sync(
+            reads,
+            candidates,
+            profile_id="prof-fp",
+            mode="openai-compatible",
+            api_url="http://vllm:8000/v1",
+            api_key="sk-alpha",
+            model="qwen2.5:7b",
+        )
+        assert d_key1["cached"] is False
+        assert len(vllm_route.calls) == 1
+
+        # Same key hits cache
+        cached_same = reranker_module.try_cached_rerank(
+            reads,
+            candidates,
+            profile_id="prof-fp",
+            mode="openai-compatible",
+            api_url="http://vllm:8000/v1",
+            api_key="sk-alpha",
+            model="qwen2.5:7b",
+        )
+        assert cached_same is not None
+        assert cached_same[1]["cached"] is True
+
+        # Equivalent canonical URL (/v1/chat/completions vs /v1) hits cache, while mode change misses cache
+        cached_canonical = reranker_module.try_cached_rerank(
+            reads,
+            candidates,
+            profile_id="prof-fp",
+            mode="openai-compatible",
+            api_url="http://vllm:8000/v1/chat/completions",
+            api_key="sk-alpha",
+            model="qwen2.5:7b",
+        )
+        assert cached_canonical is not None
+        assert cached_canonical[1]["cached"] is True
+
+        assert (
+            reranker_module.try_cached_rerank(
+                reads,
+                candidates,
+                profile_id="prof-fp",
+                mode="ollama",
+                api_url="http://vllm:8000",
+                api_key="",
+                model="qwen2.5:7b",
+            )
+            is None
+        )
+
+
+def test_provider_adapters_encapsulate_endpoints_payloads_and_models_parsing() -> None:
+    import pytest
+    from afterword_engine.llm_reranker import (
+        CloudRerankerAdapter,
+        LLM_RERANK_ADAPTERS,
+        LLMRerankerProviderAdapter,
+        OllamaRerankerAdapter,
+        OpenAICompatibleRerankerAdapter,
+        get_llm_reranker_adapter,
+    )
+
+    assert set(LLM_RERANK_ADAPTERS) == {"cloud", "ollama", "openai-compatible"}
+    cloud = get_llm_reranker_adapter("cloud")
+    ollama = get_llm_reranker_adapter("ollama")
+    openai_compat = get_llm_reranker_adapter("openai-compatible")
+
+    assert isinstance(cloud, CloudRerankerAdapter)
+    assert isinstance(ollama, OllamaRerankerAdapter)
+    assert isinstance(openai_compat, OpenAICompatibleRerankerAdapter)
+    assert all(
+        isinstance(adapter, LLMRerankerProviderAdapter)
+        for adapter in (cloud, ollama, openai_compat)
+    )
+
+    # Policy trait separation across modes
+    assert cloud.requires_api_key is True
+    assert cloud.allows_allowlisted_hosts is False
+    assert cloud.uses_models_dev_catalog is True
+    assert cloud.supports_local_model_discovery is False
+
+    assert ollama.requires_api_key is False
+    assert ollama.allows_allowlisted_hosts is True
+    assert ollama.allows_query_and_fragment is False
+    assert ollama.uses_models_dev_catalog is False
+    assert ollama.supports_local_model_discovery is True
+    assert ollama.canonical_endpoint == "base"
+
+    assert openai_compat.requires_api_key is False
+    assert openai_compat.allows_allowlisted_hosts is True
+    assert openai_compat.allows_query_and_fragment is True
+    assert openai_compat.uses_models_dev_catalog is False
+    assert openai_compat.supports_local_model_discovery is True
+    assert openai_compat.canonical_endpoint == "chat"
+
+    # Default URL & provider resolution
+    assert ollama.resolve_default_url("") == "http://ollama:11434"
+    assert (
+        ollama.resolve_default_url(
+            "https://api.openai.com/v1/chat/completions",
+            allow_cloud_default_replacement=True,
+        )
+        == "http://ollama:11434"
+    )
+    assert cloud.resolve_provider_id("ollama") == ""
+    assert cloud.resolve_provider_id("openai") == "openai"
+    assert ollama.resolve_provider_id("") == "ollama"
+    assert openai_compat.resolve_provider_id("") == "openai-compatible"
+    assert openai_compat.resolve_provider_id("vllm") == "vllm"
+
+    # Endpoint path resolution
+    assert ollama.resolve_endpoint_path(
+        scheme="http",
+        authority="ollama:11434",
+        raw_path="/proxy/v1",
+        raw_query="",
+        endpoint="chat",
+    ) == ("/proxy/api/chat", "")
+    assert ollama.resolve_endpoint_path(
+        scheme="http",
+        authority="ollama:11434",
+        raw_path="/proxy/api/chat",
+        raw_query="",
+        endpoint="models",
+    ) == ("/proxy/api/tags", "")
+    assert openai_compat.resolve_endpoint_path(
+        scheme="https",
+        authority="my.openai.azure.com",
+        raw_path="/openai/deployments/gpt4/chat/completions",
+        raw_query="api-version=2024-10-21",
+        endpoint="chat",
+    ) == ("/openai/deployments/gpt4/chat/completions", "?api-version=2024-10-21")
+    assert openai_compat.resolve_endpoint_path(
+        scheme="http",
+        authority="vllm:8000",
+        raw_path="/v1/chat/completions",
+        raw_query="api-version=2024-10-21",
+        endpoint="models",
+    ) == ("/v1/models", "")
+
+    # Chat request payloads & completion extraction
+    msgs = [{"role": "user", "content": "hi"}]
+    oa_strict, oa_plain = openai_compat.build_chat_request_bodies(
+        model="m1", messages=msgs
+    )
+    assert oa_strict["response_format"] == {"type": "json_object"}
+    assert "response_format" not in oa_plain
+    assert (
+        openai_compat.extract_completion_text(
+            {"choices": [{"message": {"content": [{"text": '{"adjustments":'} , {"text": " []}"}]}}]}
+        )
+        == '{"adjustments": []}'
+    )
+
+    ol_strict, ol_plain = ollama.build_chat_request_bodies(
+        model="qwen2.5:7b", messages=msgs
+    )
+    assert ol_strict["format"] == "json"
+    assert ol_strict["stream"] is False
+    assert "format" not in ol_plain
+    assert (
+        ollama.extract_completion_text({"message": {"content": '{"adjustments": []}'}})
+        == '{"adjustments": []}'
+    )
+    assert (
+        ollama.extract_completion_text({"response": '{"adjustments": []}'})
+        == '{"adjustments": []}'
+    )
+
+    # Model list parsing
+    assert ollama.parse_models_payload(
+        {"models": [{"name": "qwen2.5:7b"}, {"model": "llama3.2:3b"}]}
+    ) == [
+        {"id": "llama3.2:3b", "name": "llama3.2:3b"},
+        {"id": "qwen2.5:7b", "name": "qwen2.5:7b"},
+    ]
+    assert openai_compat.parse_models_payload(
+        {"data": [{"id": "b-model"}, {"id": "a-model", "name": "Alpha"}]}
+    ) == [
+        {"id": "a-model", "name": "Alpha"},
+        {"id": "b-model", "name": "b-model"},
+    ]
+    with pytest.raises(ValueError, match="Local model discovery"):
+        cloud.parse_models_payload({"data": [{"id": "gpt-4o-mini"}]})
+
+
+def test_single_credential_and_outbound_target_policy_blank_url_and_relative_redirects(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import socket
+    import httpx
+    import respx
+    from fastapi.testclient import TestClient
+    from auth_helpers import authenticated_headers
+    from afterword_engine import profiles
+    from afterword_engine.config import settings
+    from afterword_engine.database import initialize, transaction
+    from afterword_engine.secrets import seal
+    import afterword_engine.llm_reranker as reranker_module
+    import afterword_engine.main as main_module
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "single_policy.db"))
+    monkeypatch.setattr(settings, "llm_rerank_allowed_hosts", "ollama,vllm")
+    monkeypatch.setattr(
+        settings, "llm_rerank_api_url", "https://api.openai.com/v1/chat/completions"
+    )
+    monkeypatch.setattr(settings, "llm_rerank_api_key", "")
+    initialize()
+    profiles.initialize_auth()
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port or 443))
+        ],
+    )
+
+    with TestClient(main_module.app, headers=authenticated_headers()) as client:
+        # Seed a legacy unbound profile key with a blank stored URL
+        with transaction() as con:
+            for key, value, secret in (
+                ("llm_rerank_enabled", "0", 0),
+                ("llm_rerank_mode", "cloud", 0),
+                ("llm_rerank_api_url", "", 0),
+                ("llm_rerank_api_key", seal("sk-unbound-legacy-key"), 1),
+            ):
+                con.execute(
+                    "INSERT INTO settings(key,value,secret) VALUES(?,?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=excluded.secret",
+                    (key, value, secret),
+                )
+
+        # Neither /api/llm/test nor /api/settings/llm-rerank/test allows reusing an unbound key
+        for test_route in ("/api/llm/test", "/api/settings/llm-rerank/test"):
+            unbound_test = client.post(
+                test_route,
+                json={
+                    "mode": "cloud",
+                    "api_url": "https://api.openai.com/v1/chat/completions",
+                    "model": "gpt-4o-mini",
+                    "use_saved_key": True,
+                },
+            )
+            assert unbound_test.status_code == 400
+
+        # Enabling or binding a URL without supplying a fresh key rejects rebinding the unbound key
+        unbound_enable = client.put(
+            "/api/settings/llm-rerank",
+            json={
+                "enabled": True,
+                "mode": "cloud",
+                "api_url": "https://api.openai.com/v1/chat/completions",
+                "model": "gpt-4o-mini",
+                "api_key": "",
+            },
+        )
+        assert unbound_enable.status_code == 400
+
+        # Saving disabled with a blank URL drops the unbound stored key cleanly
+        cleaned_save = client.put(
+            "/api/settings/llm-rerank",
+            json={
+                "enabled": False,
+                "mode": "cloud",
+                "api_url": "",
+                "model": "gpt-4o-mini",
+                "api_key": "",
+            },
+        )
+        assert cleaned_save.status_code == 200
+        assert cleaned_save.json()["llm_rerank"]["api_key_set"] is False
+
+        # Azure-style query parameter binding: saved key reuses on exact query, rejects on altered query
+        with respx.mock(assert_all_called=False) as mock_http:
+            azure_route = mock_http.post(
+                "https://93.184.216.34/openai/deployments/gpt4/chat/completions?api-version=2024-10-21"
+            ).mock(
+                return_value=httpx.Response(
+                    200,
+                    json={"choices": [{"message": {"content": '{"adjustments": []}'}}]},
+                )
+            )
+            azure_url = (
+                "https://my.openai.azure.com/openai/deployments/gpt4/chat/completions"
+                "?api-version=2024-10-21"
+            )
+            saved_azure = client.put(
+                "/api/settings/llm-rerank",
+                json={
+                    "enabled": True,
+                    "mode": "openai-compatible",
+                    "api_url": azure_url,
+                    "model": "gpt-4o",
+                    "api_key": "sk-azure-secret",
+                },
+            )
+            assert saved_azure.status_code == 200
+            assert azure_route.called
+
+            # Alias /api/settings/llm-rerank/test reuses saved key when canonical query matches
+            alias_ok = client.post(
+                "/api/settings/llm-rerank/test",
+                json={
+                    "mode": "openai-compatible",
+                    "api_url": azure_url,
+                    "model": "gpt-4o",
+                    "use_saved_key": True,
+                },
+            )
+            assert alias_ok.status_code == 200
+            assert alias_ok.json()["ok"] is True
+
+            # Changing the query string rejects saved-key reuse
+            altered_query = client.post(
+                "/api/settings/llm-rerank/test",
+                json={
+                    "mode": "openai-compatible",
+                    "api_url": (
+                        "https://my.openai.azure.com/openai/deployments/gpt4/chat/completions"
+                        "?api-version=2023-05-15"
+                    ),
+                    "model": "gpt-4o",
+                    "use_saved_key": True,
+                },
+            )
+            assert altered_query.status_code == 400
+
+    # Multi-hop relative Location redirects resolve against each hop's logical URL while pinning IPs
+    hop_ips = ["93.184.216.34", "93.184.216.35", "93.184.216.36"]
+    seen_pinned_urls: list[str] = []
+    hop_responses = [
+        (307, {"location": "/gateway/v1/step"}, b""),
+        (307, {"location": "final/chat/completions"}, b""),
+        (
+            200,
+            {"content-type": "application/json"},
+            b'{"choices": [{"message": {"content": "{\\"adjustments\\": []}"}}]}',
+        ),
+    ]
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *args, **kwargs: [
+            (
+                socket.AF_INET,
+                socket.SOCK_STREAM,
+                6,
+                "",
+                (hop_ips.pop(0), port or 443),
+            )
+        ],
+    )
+
+    class RelativeHopClient:
+        def __init__(self, *args, **kwargs):
+            assert kwargs.get("follow_redirects") is False
+            assert kwargs.get("trust_env") is False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def build_request(self, method: str, url: str, **kwargs):
+            return {"method": method, "url": str(url), **kwargs}
+
+        def send(self, request, *, stream: bool = False, **kwargs):
+            seen_pinned_urls.append(request["url"])
+            status_code, headers_map, payload = hop_responses.pop(0)
+
+            class HopResp:
+                def __init__(self):
+                    self.status_code = status_code
+                    self.headers = httpx.Headers(headers_map)
+
+                def iter_bytes(self):
+                    if payload:
+                        yield payload
+
+                def raise_for_status(self):
+                    return None
+
+                def close(self):
+                    return None
+
+            return HopResp()
+
+    monkeypatch.setattr(reranker_module.httpx, "Client", RelativeHopClient)
+    data = reranker_module.send_pinned_llm_json_request(
+        method="POST",
+        api_url="https://llm.example/v1/chat/completions",
+        api_key="sk-hop",
+        json_body={"model": "m1", "messages": []},
+        timeout_seconds=5.0,
+        size_error="too large",
+        mode="openai-compatible",
+        endpoint="chat",
+    )
+    assert data == {"choices": [{"message": {"content": '{"adjustments": []}'}}]}
+    assert seen_pinned_urls == [
+        "https://93.184.216.34/v1/chat/completions",
+        "https://93.184.216.35/gateway/v1/step",
+        "https://93.184.216.36/gateway/v1/final/chat/completions",
+    ]
+
+
+def test_migration_40_upgrades_legacy_llm_rerank_profiles_idempotently(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import sqlite3
+    from afterword_engine.config import settings
+    from afterword_engine.database import (
+        LLM_RERANK_SETTINGS_MIGRATION_VERSION,
+        MIGRATIONS,
+        initialize,
+    )
+    from afterword_engine.secrets import seal, unseal
+
+    monkeypatch.delenv("AFTERWORD_SECRET_KEY", raising=False)
+
+    def _seed_pre_llm_mig_db(db_path: Path, rows_to_insert: list[tuple[str, str, int]]) -> None:
+        monkeypatch.setattr(settings, "db", str(db_path))
+        initialize(seed_demo=False)
+        con = sqlite3.connect(db_path)
+        try:
+            con.execute(
+                "DELETE FROM schema_migrations WHERE version >= ?",
+                (LLM_RERANK_SETTINGS_MIGRATION_VERSION,),
+            )
+            con.execute("DELETE FROM settings WHERE key LIKE 'llm_rerank_%'")
+            for key, value, secret in rows_to_insert:
+                con.execute(
+                    "INSERT INTO settings(key, value, secret) VALUES(?, ?, ?)",
+                    (key, value, secret),
+                )
+            con.commit()
+        finally:
+            con.close()
+
+    def _read_db_settings(db_path: Path) -> tuple[dict[str, tuple[str, int]], list[int]]:
+        con = sqlite3.connect(db_path)
+        try:
+            rows_map = {
+                str(k): (str(v), int(s))
+                for k, v, s in con.execute(
+                    "SELECT key, value, secret FROM settings WHERE key LIKE 'llm_rerank_%'"
+                ).fetchall()
+            }
+            versions = [
+                int(r[0])
+                for r in con.execute(
+                    "SELECT version FROM schema_migrations ORDER BY version"
+                ).fetchall()
+            ]
+            return rows_map, versions
+        finally:
+            con.close()
+
+    assert LLM_RERANK_SETTINGS_MIGRATION_VERSION == 40
+    assert any(v == LLM_RERANK_SETTINGS_MIGRATION_VERSION for v, _ in MIGRATIONS)
+
+    # Case A: Legacy cloud profile with sealed key -> mode='cloud', ciphertext untouched
+    db_a = tmp_path / "mig_cloud.db"
+    monkeypatch.setattr(settings, "db", str(db_a))
+    initialize(seed_demo=False)
+    sealed_cloud = seal("sk-legacy-cloud")
+    _seed_pre_llm_mig_db(
+        db_a,
+        [
+            ("llm_rerank_enabled", "1", 0),
+            ("llm_rerank_provider", "openai", 0),
+            ("llm_rerank_api_url", "https://api.openai.com/v1/chat/completions", 0),
+            ("llm_rerank_model", "gpt-4o-mini", 0),
+            ("llm_rerank_api_key", sealed_cloud, 1),
+        ],
+    )
+    initialize(seed_demo=False)
+    rows_a1, versions_a = _read_db_settings(db_a)
+    initialize(seed_demo=False)
+    rows_a2, _ = _read_db_settings(db_a)
+    assert LLM_RERANK_SETTINGS_MIGRATION_VERSION in versions_a
+    assert rows_a1 == rows_a2
+    assert rows_a1["llm_rerank_mode"] == ("cloud", 0)
+    assert rows_a1["llm_rerank_api_key"] == (sealed_cloud, 1)
+    assert unseal(rows_a1["llm_rerank_api_key"][0]) == "sk-legacy-cloud"
+
+    # Case B: Legacy native Ollama profile with blank URL and no key -> mode='ollama', default URL populated
+    db_b = tmp_path / "mig_ollama.db"
+    _seed_pre_llm_mig_db(
+        db_b,
+        [
+            ("llm_rerank_enabled", "1", 0),
+            ("llm_rerank_provider", "ollama", 0),
+            ("llm_rerank_api_url", "", 0),
+            ("llm_rerank_model", "qwen2.5:7b", 0),
+        ],
+    )
+    initialize(seed_demo=False)
+    rows_b, _ = _read_db_settings(db_b)
+    assert rows_b["llm_rerank_mode"] == ("ollama", 0)
+    assert rows_b["llm_rerank_api_url"] == ("http://ollama:11434", 0)
+
+    # Case C: Legacy cleartext HTTP local OpenAI-compatible server -> mode='openai-compatible'
+    db_c = tmp_path / "mig_vllm.db"
+    _seed_pre_llm_mig_db(
+        db_c,
+        [
+            ("llm_rerank_enabled", "1", 0),
+            ("llm_rerank_provider", "vllm", 0),
+            ("llm_rerank_api_url", "http://vllm:8000/v1", 0),
+            ("llm_rerank_model", "Qwen/Qwen2.5-7B-Instruct", 0),
+        ],
+    )
+    initialize(seed_demo=False)
+    rows_c, _ = _read_db_settings(db_c)
+    assert rows_c["llm_rerank_mode"] == ("openai-compatible", 0)
+    assert rows_c["llm_rerank_provider"] == ("vllm", 0)
+
+    # Case D: Case/whitespace mode normalization
+    db_d = tmp_path / "mig_case.db"
+    _seed_pre_llm_mig_db(
+        db_d,
+        [
+            ("llm_rerank_mode", "  OLLAMA  ", 0),
+            ("llm_rerank_provider", "", 0),
+            ("llm_rerank_api_url", "http://ollama:11434", 0),
+        ],
+    )
+    initialize(seed_demo=False)
+    rows_d, _ = _read_db_settings(db_d)
+    assert rows_d["llm_rerank_mode"] == ("ollama", 0)
+    assert rows_d["llm_rerank_provider"] == ("ollama", 0)
+
+    # Case E: Blank URL + sealed key -> never binds stored key to a newly populated default URL
+    db_e = tmp_path / "mig_blank_url_key.db"
+    monkeypatch.setattr(settings, "db", str(db_e))
+    initialize(seed_demo=False)
+    sealed_local = seal("sk-local-unbound")
+    _seed_pre_llm_mig_db(
+        db_e,
+        [
+            ("llm_rerank_provider", "ollama", 0),
+            ("llm_rerank_api_url", "", 0),
+            ("llm_rerank_api_key", sealed_local, 1),
+        ],
+    )
+    initialize(seed_demo=False)
+    rows_e, _ = _read_db_settings(db_e)
+    assert rows_e["llm_rerank_mode"] == ("ollama", 0)
+    assert rows_e["llm_rerank_api_url"] == ("", 0)
+    assert rows_e["llm_rerank_api_key"] == (sealed_local, 1)
+
+    # Case F: Corrupted mode + sealed key -> remains quarantined so runtime fails closed
+    db_f = tmp_path / "mig_corrupted_key.db"
+    monkeypatch.setattr(settings, "db", str(db_f))
+    initialize(seed_demo=False)
+    sealed_quarantine = seal("sk-quarantined")
+    _seed_pre_llm_mig_db(
+        db_f,
+        [
+            ("llm_rerank_mode", "corrupted-mode", 0),
+            ("llm_rerank_api_url", "https://api.openai.com/v1/chat/completions", 0),
+            ("llm_rerank_api_key", sealed_quarantine, 1),
+        ],
+    )
+    initialize(seed_demo=False)
+    rows_f, _ = _read_db_settings(db_f)
+    assert rows_f["llm_rerank_mode"] == ("corrupted-mode", 0)
+    assert rows_f["llm_rerank_api_key"] == (sealed_quarantine, 1)
+
+
+def test_offline_mode_compatibility_checks_and_airgapped_execution(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import socket
+    import httpx
+    import respx
+    from fastapi.testclient import TestClient
+    from auth_helpers import authenticated_headers
+    from afterword_engine import profiles
+    from afterword_engine.config import settings
+    from afterword_engine.database import initialize, transaction
+    from afterword_engine.llm_reranker import (
+        check_llm_rerank_offline_compatibility,
+        clear_llm_rerank_cache,
+    )
+    import afterword_engine.llm_reranker as reranker_module
+    import afterword_engine.main as main_module
+
+    clear_llm_rerank_cache()
+    real_executor = reranker_module._BACKGROUND_RERANK_EXECUTOR
+    futures = []
+
+    class RecordingExecutor:
+        def submit(self, work):
+            future = real_executor.submit(work)
+            futures.append(future)
+            return future
+
+    monkeypatch.setattr(reranker_module, "_BACKGROUND_RERANK_EXECUTOR", RecordingExecutor())
+    monkeypatch.setattr(settings, "db", str(tmp_path / "offline_compat.db"))
+    monkeypatch.setattr(settings, "llm_rerank_allowed_hosts", "ollama,vllm")
+    initialize()
+    profiles.initialize_auth()
+
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='recommended', score=82.0 WHERE id=1")
+        con.execute("UPDATE candidates SET status='recommended', score=81.5 WHERE id=2")
+
+    # Direct unit checks across modes and host classes
+    cloud_pub = check_llm_rerank_offline_compatibility(
+        mode="cloud",
+        api_url="https://api.openai.com/v1/chat/completions",
+        allowed_hosts={"ollama", "vllm"},
+    )
+    assert cloud_pub["offline_compatible"] is False
+    assert cloud_pub["compatible"] is True
+    assert cloud_pub["reason"] == "cloud_mode_requires_internet"
+
+    cloud_local = check_llm_rerank_offline_compatibility(
+        mode="cloud",
+        api_url="http://ollama:11434",
+        allowed_hosts={"ollama", "vllm"},
+    )
+    assert cloud_local["offline_compatible"] is False
+    assert cloud_local["compatible"] is False
+    assert cloud_local["reason"] == "cloud_mode_local_target"
+
+    ollama_ok = check_llm_rerank_offline_compatibility(
+        mode="ollama",
+        api_url="",
+        allowed_hosts={"ollama", "vllm"},
+    )
+    assert ollama_ok["offline_compatible"] is True
+    assert ollama_ok["compatible"] is True
+    assert ollama_ok["host_allowlisted"] is True
+    assert ollama_ok["reason"] == "allowlisted_local_host"
+
+    vllm_ok = check_llm_rerank_offline_compatibility(
+        mode="openai-compatible",
+        api_url="http://vllm:8000/v1",
+        allowed_hosts={"ollama", "vllm"},
+    )
+    assert vllm_ok["offline_compatible"] is True
+    assert vllm_ok["compatible"] is True
+    assert vllm_ok["reason"] == "allowlisted_local_host"
+
+    unallowlisted_local = check_llm_rerank_offline_compatibility(
+        mode="openai-compatible",
+        api_url="http://192.168.1.50:8000/v1",
+        allowed_hosts={"ollama", "vllm"},
+    )
+    assert unallowlisted_local["offline_compatible"] is False
+    assert unallowlisted_local["compatible"] is False
+    assert unallowlisted_local["reason"] == "host_not_allowlisted"
+    assert "LLM_RERANK_ALLOWED_HOSTS" in unallowlisted_local["message"]
+
+    public_oa = check_llm_rerank_offline_compatibility(
+        mode="openai-compatible",
+        api_url="https://api.openai.com/v1",
+        allowed_hosts={"ollama", "vllm"},
+    )
+    assert public_oa["offline_compatible"] is False
+    assert public_oa["compatible"] is True
+    assert public_oa["reason"] == "public_endpoint_requires_network"
+
+    invalid_url_compat = check_llm_rerank_offline_compatibility(
+        mode="ollama",
+        api_url="http://user:secret@ollama:11434?token=leak",
+        allowed_hosts={"ollama", "vllm"},
+    )
+    assert invalid_url_compat["offline_compatible"] is False
+    assert invalid_url_compat["compatible"] is False
+    assert invalid_url_compat["reason"] == "invalid_api_url"
+    assert "credentials" in invalid_url_compat["message"]
+    assert "secret" not in invalid_url_compat["api_url"]
+    assert "leak" not in invalid_url_compat["api_url"]
+
+    # Simulate an air-gapped environment: external DNS fails and models.dev is unreachable
+    def airgapped_dns(host, port, *args, **kwargs):
+        raise socket.gaierror(socket.EAI_AGAIN, f"Offline: cannot resolve {host}")
+
+    monkeypatch.setattr(socket, "getaddrinfo", airgapped_dns)
+    main_module._MODELS_DEV_CACHE["providers"] = []
+    main_module._MODELS_DEV_CACHE["expires_at"] = 0.0
+
+    with respx.mock(assert_all_called=False) as mock_http:
+        mock_http.get("https://models.dev/api.json").mock(
+            side_effect=httpx.ConnectError("Network is unreachable")
+        )
+        mock_http.get("http://ollama:11434/api/tags").mock(
+            return_value=httpx.Response(
+                200,
+                json={"models": [{"name": "qwen2.5:7b"}]},
+            )
+        )
+        mock_http.post("http://ollama:11434/api/chat").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "message": {
+                        "content": '{"adjustments": [{"id": 2, "delta": 1.0, "reason": "Offline local boost"}]}'
+                    }
+                },
+            )
+        )
+
+        with TestClient(main_module.app, headers=authenticated_headers()) as client:
+            # Cloud catalog fails offline with 502 while local Ollama discovery succeeds 100% offline
+            cloud_models = client.get("/api/llm/models", params={"mode": "cloud"})
+            assert cloud_models.status_code == 502
+
+            compat_res = client.get(
+                "/api/settings/llm-rerank/compatibility",
+                params={"mode": "ollama", "api_url": "http://ollama:11434"},
+            )
+            assert compat_res.status_code == 200
+            assert compat_res.json()["offline_compatible"] is True
+
+            local_models = client.get("/api/llm/models", params={"mode": "ollama"})
+            assert local_models.status_code == 200
+            assert local_models.json()["offline_compatible"] is True
+            assert local_models.json()["models"] == [
+                {"id": "qwen2.5:7b", "name": "qwen2.5:7b"}
+            ]
+
+            test_res = client.post(
+                "/api/llm/test",
+                json={
+                    "mode": "ollama",
+                    "api_url": "http://ollama:11434",
+                    "model": "qwen2.5:7b",
+                },
+            )
+            assert test_res.status_code == 200
+            assert test_res.json()["offline_compatible"] is True
+
+            save_res = client.put(
+                "/api/settings/llm-rerank",
+                json={
+                    "enabled": True,
+                    "mode": "ollama",
+                    "api_url": "http://ollama:11434",
+                    "model": "qwen2.5:7b",
+                },
+            )
+            assert save_res.status_code == 200
+            assert save_res.json()["health"]["offline_compatible"] is True
+
+            # Saved compatibility endpoint reflects active offline-ready profile
+            saved_compat = client.get("/api/settings/llm-rerank/compatibility")
+            assert saved_compat.status_code == 200
+            assert saved_compat.json()["offline_compatible"] is True
+
+            cold_overview = client.get("/api/overview")
+            assert cold_overview.status_code == 200
+            cold_recs = [
+                r for r in cold_overview.json()["recommendations"] if r["id"] in {1, 2}
+            ]
+            assert [r["id"] for r in cold_recs] == [1, 2]
+            assert len(futures) == 1
+            futures[0].result(timeout=3)
+
+            overview = client.get("/api/overview")
+            assert overview.status_code == 200
+            recs = [
+                r for r in overview.json()["recommendations"] if r["id"] in {1, 2}
+            ]
+            assert [r["id"] for r in recs] == [2, 1]

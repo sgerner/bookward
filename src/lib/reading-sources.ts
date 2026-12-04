@@ -14,6 +14,7 @@ const READING_SOURCE_LABELS: Record<string, string> = {
 
 const READING_SOURCE_PROVIDERS: Record<string, string> = {
   goodreads_csv: "Goodreads",
+  goodreads_rss: "Goodreads",
   storygraph_csv: "The StoryGraph",
   bookwyrm_csv: "BookWyrm",
   calibre_csv: "Calibre",

@@ -236,6 +236,8 @@ describe("universal +page.ts view preloading and SSR form rendering", () => {
     expect(body).toContain(">Settings.</h1>");
     expect(body).toContain("Backup &amp; recovery");
     expect(body).toContain('id="librarr-settings"');
+    expect(body).toContain('action="?/configureLlmRerank"');
+    expect(body).toContain("Ollama · local native");
     expect(body).toContain('action="?/configureDigest"');
     expect(body).toContain('action="?/createApiToken"');
     expect(body).toContain('name="__profile_id" value="profile-ssr-42"');
@@ -384,6 +386,8 @@ describe("universal +page.ts view preloading and SSR form rendering", () => {
       "src/lib/librarr-stream.ts",
       "src/lib/api-token-clipboard.ts",
       "src/lib/digest-ui.ts",
+      "src/lib/llm-rerank.ts",
+      "src/lib/llm-rerank-ui.ts",
       "src/lib/source-health.ts",
       "src/lib/models-catalog.ts",
     ];
@@ -475,6 +479,11 @@ describe("lazy view/modal client interactions and focus restoration", () => {
 
             let profileId = $state('profile-a');
             let librarrConnected = $state(0);
+            let goodreadsUrl = $state('');
+            let readCount = $state(1);
+            let recentHistory = $state<Array<Record<string, unknown>>>([]);
+            let extraBooks = $state<Array<Record<string, unknown>>>([]);
+            let catalogAuditJobId = $state<string | null>(null);
 
             const savedBook = {
               id: 501,
@@ -505,14 +514,39 @@ describe("lazy view/modal client interactions and focus restoration", () => {
                 auth_methods: ['password'],
               },
               recommendation_run_id: 'run-lazy',
-              books: [savedBook],
+              books: [savedBook, ...extraBooks],
               recommendations_has_more: false,
               recommendation_genres: ['Science Fiction'],
               decisions: [],
               decisions_has_more: false,
               decision_genres: [],
-              history: [],
-              readCount: 1,
+              history: recentHistory,
+              readCount,
+              catalogQuality: {
+                statuses: [{ quality_status: 'verified', count: 8 }],
+                identifiers: {
+                  total: 10,
+                  with_isbn13: 8,
+                  with_catalog_match: 8,
+                },
+                flags: {},
+                version: 'v1',
+                audit: {
+                  status: catalogAuditJobId ? 'running' : 'idle',
+                  active: Boolean(catalogAuditJobId),
+                  mode: 'incremental',
+                  last_mode: null,
+                  batch_size: 50,
+                  subbatch_size: 10,
+                  remaining: catalogAuditJobId ? 2 : 0,
+                  progress: catalogAuditJobId ? 0.25 : 0,
+                  started_at: catalogAuditJobId ? '2026-12-02T12:00:00Z' : null,
+                  completed_at: null,
+                  job_id: catalogAuditJobId,
+                  last_error: null,
+                  can_retry: false,
+                },
+              },
               backupStatus: {
                 enabled: false,
                 interval_hours: 24,
@@ -523,9 +557,24 @@ describe("lazy view/modal client interactions and focus restoration", () => {
                 backups: [],
               },
               digestReview: { requested: false, ids: [], books: [] },
-              sources: [],
+              sources: [
+                {
+                  id: 7,
+                  name: 'Reactor Magazine',
+                  label: 'Reactor Magazine',
+                  url: 'https://reactormag.com/feed',
+                  enabled: 1,
+                  kind: 'web',
+                  is_default: 0,
+                  is_custom: true,
+                  lifecycle: 'permanent',
+                  filters: { include_genres: [], exclude_genres: [] },
+                  last_status: 'ok:2',
+                  last_checked_at: '2026-12-01T12:00:00Z',
+                },
+              ],
               profile: {
-                goodreads_url: '',
+                goodreads_url: goodreadsUrl,
                 goodreads_rss_last_sync_at: '',
                 goodreads_rss_last_status: '',
                 goodreads_rss_last_attempt_at: '',
@@ -575,6 +624,59 @@ describe("lazy view/modal client interactions and focus restoration", () => {
             export function switchProfile(nextId: string) {
               profileId = nextId;
             }
+
+            export function setCatalogAuditJobId(nextJobId: string | null) {
+              catalogAuditJobId = nextJobId;
+            }
+
+            export function prepareRemoveReadScenario() {
+              profileId = 'profile-remove-read';
+              goodreadsUrl = 'https://www.goodreads.com/review/list_rss/42?shelf=read';
+              readCount = 2;
+              recentHistory = [
+                {
+                  id: 11,
+                  title: 'Dune',
+                  author: 'Frank Herbert',
+                  rating: 5,
+                  read_at: '2026-01-15',
+                  source: 'manual',
+                  created_at: '2026-01-15T00:00:00Z',
+                },
+                {
+                  id: 12,
+                  title: 'Left Hand of Darkness',
+                  author: 'Ursula K. Le Guin',
+                  rating: null,
+                  read_at: '2026-01-10',
+                  source: 'manual',
+                  created_at: '2026-01-10T00:00:00Z',
+                },
+              ];
+              extraBooks = [
+                {
+                  id: 711,
+                  title: 'Dune',
+                  author: 'Frank Herbert',
+                  synopsis: 'Desert planet Arrakis.',
+                  cover_url: '',
+                  source_url: '',
+                  published_on: '1965-08-01',
+                  published_kind: 'published',
+                  genres: ['Science Fiction'],
+                  score: 90,
+                  metadata_confidence: 0.95,
+                  reason: 'Classic sci-fi.',
+                  status: 'read',
+                  source: 'Bookward Curated',
+                  recommendation_run_id: 'run-lazy',
+                },
+              ];
+            }
+
+            export function setGoodreadsUrl(nextUrl: string) {
+              goodreadsUrl = nextUrl;
+            }
           </script>
 
           <ReaderPage {data} form={null} />
@@ -583,53 +685,145 @@ describe("lazy view/modal client interactions and focus restoration", () => {
           import { flushSync, mount } from 'svelte';
           import LazyHost from './__virtual_LazyHost.svelte';
 
-          (window as unknown as { __historyFetches: string[] }).__historyFetches = [];
-          (window as unknown as { __scoreQueries: string[] }).__scoreQueries = [];
+          const win = window as unknown as {
+            __historyFetches: string[];
+            __scoreQueries: string[];
+            __jobPolls: string[];
+            __catalogQualityPolls: number;
+            __jobPayloads: Record<string, Record<string, unknown>>;
+            __ratingJobId: string | null;
+            __deleteRequests: Array<{ id: number; body: unknown }>;
+            __failNextDeleteMessage: string | null;
+          };
+          win.__historyFetches = [];
+          win.__scoreQueries = [];
+          win.__jobPolls = [];
+          win.__catalogQualityPolls = 0;
+          win.__jobPayloads = {};
+          win.__ratingJobId = null;
+          win.__deleteRequests = [];
+          win.__failNextDeleteMessage = null;
+          let removedIds = new Set<number>();
+
           window.fetch = async (input, init) => {
             const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
             const parsed = new URL(rawUrl, 'http://bookward.test');
-            if (parsed.pathname === '/api/reading-history') {
-              const headers = new Headers(init?.headers);
-              (window as unknown as { __historyFetches: string[] }).__historyFetches.push(
-                headers.get('x-bookward-profile') ?? 'none',
-              );
+            const method = (init?.method ?? 'GET').toUpperCase();
+            if (parsed.pathname.startsWith('/api/jobs/')) {
+              const jobId = decodeURIComponent(parsed.pathname.slice('/api/jobs/'.length));
+              win.__jobPolls.push(jobId);
+              const payload = win.__jobPayloads[jobId] ?? {
+                id: jobId,
+                status: 'running',
+              };
+              return new Response(JSON.stringify(payload), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              });
+            }
+            if (parsed.pathname === '/api/catalog-quality') {
+              win.__catalogQualityPolls += 1;
               return new Response(
                 JSON.stringify({
-                  items: [
-                    {
-                      id: 11,
-                      title: 'Dune',
-                      author: 'Frank Herbert',
-                      rating: 5,
-                      read_at: '2026-01-15',
-                      source: 'manual',
-                      created_at: '2026-01-15T00:00:00Z',
-                      rank_score: 90,
-                      algorithm_score: 90,
-                      algorithm_explanation: ['Classic sci-fi'],
-                      metadata_confidence: 0.95,
-                    },
-                    {
-                      id: 12,
-                      title: 'Left Hand of Darkness',
-                      author: 'Ursula K. Le Guin',
-                      rating: null,
-                      read_at: '2026-01-10',
-                      source: 'manual',
-                      created_at: '2026-01-10T00:00:00Z',
-                      rank_score: null,
-                      algorithm_score: null,
-                      algorithm_explanation: [],
-                      metadata_confidence: null,
-                    },
-                  ],
+                  catalogQuality: {
+                    total_candidates: 10,
+                    verified_candidates: 10,
+                    quarantined_candidates: 0,
+                    pending_audit_candidates: 0,
+                    due_recheck_candidates: 0,
+                    audit: { status: 'completed', active: false },
+                  },
                 }),
+                { status: 200, headers: { 'content-type': 'application/json' } },
+              );
+            }
+            if (
+              parsed.pathname === '/api/reading-history/12' &&
+              (init?.method === 'PUT' || init?.method === 'PATCH')
+            ) {
+              return new Response(
+                JSON.stringify({
+                  ok: true,
+                  item: { id: 12, rating: 4 },
+                  job_id: win.__ratingJobId,
+                }),
+                { status: 200, headers: { 'content-type': 'application/json' } },
+              );
+            }
+            if (
+              parsed.pathname.startsWith('/api/reading-history/') &&
+              method === 'DELETE'
+            ) {
+              const id = Number(
+                parsed.pathname.slice('/api/reading-history/'.length),
+              );
+              if (!Number.isSafeInteger(id)) {
+                return new Response('Not found', { status: 404 });
+              }
+              const body = init?.body ? JSON.parse(String(init.body)) : {};
+              win.__deleteRequests.push({ id, body });
+              if (win.__failNextDeleteMessage) {
+                const message = win.__failNextDeleteMessage;
+                win.__failNextDeleteMessage = null;
+                return new Response(JSON.stringify({ detail: message }), {
+                  status: 500,
+                  headers: { 'content-type': 'application/json' },
+                });
+              }
+              removedIds.add(id);
+              const restoredStatus = body.target_status === 'shortlist' ? 'saved' : 'recommended';
+              return new Response(
+                JSON.stringify({
+                  deleted_id: id,
+                  id,
+                  target_status: body.target_status ?? 'discover',
+                  updated_candidate_ids: [700 + id],
+                  restored_candidates: [{ id: 700 + id, status: restoredStatus }],
+                  still_suppressed_by_other_read: false,
+                  job_id: 1,
+                }),
+                { status: 200, headers: { 'content-type': 'application/json' } },
+              );
+            }
+            if (parsed.pathname === '/api/reading-history' && method === 'GET') {
+              const headers = new Headers(init?.headers);
+              win.__historyFetches.push(headers.get('x-bookward-profile') ?? 'none');
+              const items = [
+                {
+                  id: 11,
+                  title: 'Dune',
+                  author: 'Frank Herbert',
+                  rating: 5,
+                  read_at: '2026-01-15',
+                  source: 'manual',
+                  created_at: '2026-01-15T00:00:00Z',
+                  rank_score: 90,
+                  algorithm_score: 90,
+                  algorithm_explanation: ['Classic sci-fi'],
+                  metadata_confidence: 0.95,
+                },
+                {
+                  id: 12,
+                  title: 'Left Hand of Darkness',
+                  author: 'Ursula K. Le Guin',
+                  rating: null,
+                  read_at: '2026-01-10',
+                  source: 'manual',
+                  created_at: '2026-01-10T00:00:00Z',
+                  rank_score: null,
+                  algorithm_score: null,
+                  algorithm_explanation: [],
+                  metadata_confidence: null,
+                },
+              ].filter((item) => !removedIds.has(item.id));
+              return new Response(
+                JSON.stringify({ items }),
                 { status: 200, headers: { 'content-type': 'application/json' } },
               );
             }
             if (parsed.pathname === '/api/reading-history/scores') {
               const headers = new Headers(init?.headers);
-              (window as unknown as { __scoreQueries: string[] }).__scoreQueries.push(
+              win.__scoreQueries.push(
                 (headers.get('x-bookward-profile') ?? 'none') + ':' + parsed.search,
               );
               return new Response(
@@ -790,6 +984,504 @@ describe("lazy view/modal client interactions and focus restoration", () => {
     expect(historyTelemetry).toEqual({
       historyFetches: ["profile-a", "profile-b"],
       scoreQueries: ["profile-a:?ids=12", "profile-b:?ids=12"],
+    });
+  });
+
+  it("coordinates one /api/jobs/{id} polling path across lazy SourcesView, SettingsView, and ReadingHistoryPanel with stale-action fencing", async () => {
+    const result = await session.evaluate<{
+      scanningWhileActive: boolean;
+      refreshBtnDisabledWhileActive: boolean;
+      updatedAfterSettle: boolean;
+      refreshBtnEnabledAfterSettle: boolean;
+      staleScanIgnoredAfterDisable: boolean;
+      catalogQualityPollsWhileJobTracked: number;
+      auditActiveClearedAfterJobSettles: boolean;
+      ratingJobPolled: boolean;
+      scoreRefreshedAfterRatingJob: boolean;
+    }>(`(async () => {
+      const SCAN_1 = '00000000-0000-4000-8000-000000000101';
+      const SCAN_STALE = '00000000-0000-4000-8000-000000000102';
+      const AUDIT_JOB = '00000000-0000-4000-8000-000000000103';
+      const RATING_JOB = '00000000-0000-4000-8000-000000000104';
+
+      const clickNav = (label) => {
+        const btn = Array.from(document.querySelectorAll('header nav button')).find(
+          (b) => b.textContent?.includes(label),
+        );
+        btn.click();
+        window.__flush();
+      };
+
+      // 1. Open lazy SourcesView and trigger per-source refresh on source 7
+      clickNav('Sources');
+      for (let i = 0; i < 30 && !document.querySelector('form[action="?/refreshSource"]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+
+      window.__jobPayloads[SCAN_1] = { id: SCAN_1, kind: 'source:7', status: 'running' };
+      window.__mockFormAction = async ({ action }) => {
+        if (action.search === '?/refreshSource') {
+          return {
+            result: {
+              type: 'success',
+              status: 200,
+              data: {
+                message: 'Source scan queued.',
+                pending: true,
+                job_id: SCAN_1,
+                source_id: 7,
+              },
+            },
+          };
+        }
+        return null;
+      };
+
+      const refreshBtn = document.querySelector('form[action="?/refreshSource"] button');
+      refreshBtn.click();
+      await new Promise((r) => setTimeout(r, 30));
+      const scanningWhileActive = Boolean(document.body.textContent?.includes('Scanning…'));
+      const refreshBtnDisabledWhileActive =
+        refreshBtn.getAttribute('aria-disabled') === 'true';
+
+      // Settle SCAN_1 via /api/jobs/{id} with sourceUpsert delta
+      window.__jobPayloads[SCAN_1] = {
+        id: SCAN_1,
+        kind: 'source:7',
+        status: 'complete',
+        result: {
+          collected: 9,
+          source: {
+            id: 7,
+            name: 'Reactor Magazine',
+            label: 'Reactor Magazine',
+            url: 'https://reactormag.com/feed',
+            enabled: 1,
+            kind: 'web',
+            is_default: 0,
+            is_custom: true,
+            lifecycle: 'permanent',
+            last_status: 'ok:9',
+            last_scanned_at: '2026-12-02T12:05:00Z',
+          },
+        },
+      };
+      for (let i = 0; i < 40 && document.body.textContent?.includes('Scanning…'); i++) {
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      const updatedAfterSettle =
+        !document.body.textContent?.includes('Scanning…') &&
+        Boolean(document.body.textContent?.includes('Scanned Dec 2'));
+      const refreshBtnEnabledAfterSettle =
+        refreshBtn.getAttribute('aria-disabled') !== 'true';
+
+      // 2. Start SCAN_STALE on source 7, then disable source 7 before SCAN_STALE settles -> stale scan must not re-enable source 7
+      window.__jobPayloads[SCAN_STALE] = { id: SCAN_STALE, kind: 'source:7', status: 'running' };
+      window.__mockFormAction = async ({ action }) => {
+        if (action.search === '?/refreshSource') {
+          return {
+            result: {
+              type: 'success',
+              status: 200,
+              data: { message: 'Source scan queued.', pending: true, job_id: SCAN_STALE, source_id: 7 },
+            },
+          };
+        }
+        if (action.search === '?/toggleSource') {
+          return {
+            result: {
+              type: 'success',
+              status: 200,
+              data: {
+                message: 'Source updated.',
+                delta: {
+                  sourcePatch: { id: 7, enabled: 0 },
+                  sourceToggle: { id: 7, enabled: false },
+                },
+              },
+            },
+          };
+        }
+        return null;
+      };
+      document.querySelector('form[action="?/refreshSource"] button').click();
+      await new Promise((r) => setTimeout(r, 30));
+      document.querySelector('form[action="?/toggleSource"] button').click();
+      await new Promise((r) => setTimeout(r, 30));
+
+      window.__jobPayloads[SCAN_STALE] = {
+        id: SCAN_STALE,
+        kind: 'source:7',
+        status: 'complete',
+        result: {
+          collected: 99,
+          source: {
+            id: 7,
+            name: 'Reactor Magazine',
+            label: 'Reactor Magazine',
+            url: 'https://reactormag.com/feed',
+            enabled: 1,
+            kind: 'web',
+            is_default: 0,
+            is_custom: true,
+            lifecycle: 'permanent',
+            last_status: 'ok:99',
+            last_scanned_at: '2026-12-10T12:10:00Z',
+          },
+        },
+      };
+      const pollsBeforeStaleSettle = window.__jobPolls.filter((id) => id === SCAN_STALE).length;
+      for (
+        let i = 0;
+        i < 40 && window.__jobPolls.filter((id) => id === SCAN_STALE).length <= pollsBeforeStaleSettle;
+        i++
+      ) {
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      await new Promise((r) => setTimeout(r, 40));
+      const staleScanIgnoredAfterDisable =
+        !document.querySelector('form[action="?/refreshSource"]') &&
+        !document.body.textContent?.includes('Scanned Dec 10');
+
+      // 3. Open lazy SettingsView while catalogQuality.audit.job_id is tracked -> suppresses /api/catalog-quality polling
+      window.__catalogQualityPolls = 0;
+      window.__jobPayloads[AUDIT_JOB] = { id: AUDIT_JOB, kind: 'candidate_quality', status: 'running' };
+      window.__host.setCatalogAuditJobId(AUDIT_JOB);
+      window.__flush();
+      clickNav('Settings');
+      for (let i = 0; i < 30 && !document.querySelector('form[action="?/auditCatalog"]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      await new Promise((r) => setTimeout(r, 60));
+      const catalogQualityPollsWhileJobTracked = window.__catalogQualityPolls;
+
+      window.__jobPayloads[AUDIT_JOB] = {
+        id: AUDIT_JOB,
+        kind: 'candidate_quality',
+        status: 'complete',
+        result: {
+          remaining: 0,
+          audited: 2,
+          accepted: 2,
+          quality_summary: {
+            total_candidates: 10,
+            verified_candidates: 10,
+            quarantined_candidates: 0,
+            pending_audit_candidates: 0,
+            due_recheck_candidates: 0,
+            audit: { status: 'completed', active: false, can_retry: false },
+          },
+        },
+      };
+      for (
+        let i = 0;
+        i < 40 && document.querySelector('form[action="?/auditCatalog"] button')?.disabled;
+        i++
+      ) {
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      const auditActiveClearedAfterJobSettles = !document.querySelector(
+        'form[action="?/auditCatalog"] button',
+      )?.disabled;
+
+      // 4. Rate book 12 in ReadingHistoryPanel -> tracks RATING_JOB, polls /api/jobs/{id}, and refreshes /api/reading-history/scores on completion
+      clickNav('History');
+      const readChip = Array.from(document.querySelectorAll('section[aria-label="History filters"] button')).find(
+        (b) => b.textContent?.includes('Read'),
+      );
+      readChip.click();
+      for (let i = 0; i < 30 && !document.querySelector('section[aria-label="Read books"] article'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      window.__ratingJobId = RATING_JOB;
+      window.__jobPayloads[RATING_JOB] = { id: RATING_JOB, kind: 'score', status: 'running' };
+      const targetArticle = Array.from(
+        document.querySelectorAll('section[aria-label="Read books"] article'),
+      ).find((el) => el.textContent?.includes('Left Hand of Darkness'));
+      const starBtn = targetArticle?.querySelector('[role="radio"][aria-label*="4"]');
+      starBtn.click();
+      for (let i = 0; i < 45 && !window.__jobPolls.includes(RATING_JOB); i++) {
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      const ratingJobPolled = window.__jobPolls.includes(RATING_JOB);
+      const scoreCountBeforeSettle = window.__scoreQueries.length;
+      window.__jobPayloads[RATING_JOB] = { id: RATING_JOB, kind: 'score', status: 'complete', result: { scored: 10 } };
+      for (let i = 0; i < 45 && window.__scoreQueries.length <= scoreCountBeforeSettle; i++) {
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      const scoreRefreshedAfterRatingJob = window.__scoreQueries.length > scoreCountBeforeSettle;
+
+      return {
+        scanningWhileActive,
+        refreshBtnDisabledWhileActive,
+        updatedAfterSettle,
+        refreshBtnEnabledAfterSettle,
+        staleScanIgnoredAfterDisable,
+        catalogQualityPollsWhileJobTracked,
+        auditActiveClearedAfterJobSettles,
+        ratingJobPolled,
+        scoreRefreshedAfterRatingJob,
+      };
+    })()`);
+
+    expect(result).toEqual({
+      scanningWhileActive: true,
+      refreshBtnDisabledWhileActive: true,
+      updatedAfterSettle: true,
+      refreshBtnEnabledAfterSettle: true,
+      staleScanIgnoredAfterDisable: true,
+      catalogQualityPollsWhileJobTracked: 0,
+      auditActiveClearedAfterJobSettles: true,
+      ratingJobPolled: true,
+      scoreRefreshedAfterRatingJob: true,
+    });
+  }, 20_000);
+
+  it("keeps RemoveReadModal focused on deletion choices, preserves state and focus on failure, and restores focus across History and Settings", async () => {
+    const openAndCancelResult = await session.evaluate<{
+      isModal: boolean;
+      titleText: string | null;
+      radioValues: string[];
+      initialFocusOption: string | null;
+      hasGoodreadsWarning: boolean;
+      hasArticleInsideDialog: boolean;
+      restoredTriggerOnCancel: string | null;
+    }>(`(async () => {
+      window.__host.prepareRemoveReadScenario();
+      window.__flush();
+
+      const clickNav = (label) => {
+        const btn = Array.from(document.querySelectorAll('header nav button')).find(
+          (b) => b.textContent?.includes(label),
+        );
+        btn.click();
+        window.__flush();
+      };
+
+      clickNav('History');
+      const readChip = Array.from(document.querySelectorAll('section[aria-label="History filters"] button')).find(
+        (b) => b.textContent?.includes('Read'),
+      );
+      if (readChip?.getAttribute('aria-pressed') !== 'true') {
+        readChip.click();
+        window.__flush();
+      }
+      for (let i = 0; i < 30 && !document.querySelector('[data-remove-read-trigger="history-11"]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+
+      const trigger11 = document.querySelector('[data-remove-read-trigger="history-11"]');
+      trigger11.focus();
+      trigger11.click();
+      window.__flush();
+
+      for (let i = 0; i < 30 && !document.querySelector('dialog#remove-read-dialog[open]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      await new Promise((r) => setTimeout(r, 20));
+
+      const dialog = document.querySelector('dialog#remove-read-dialog[open]');
+      const isModal = Boolean(dialog && dialog.matches(':modal'));
+      const titleText = dialog?.querySelector('#remove-read-title')?.textContent?.trim() ?? null;
+      const radioValues = Array.from(dialog?.querySelectorAll('[role="radio"]') ?? []).map(
+        (el) => el.getAttribute('data-remove-read-option') ?? '',
+      );
+      const initialFocusOption = document.activeElement?.getAttribute('data-remove-read-option') ?? null;
+      const hasGoodreadsWarning = Boolean(dialog?.querySelector('[data-goodreads-sync-warning]'));
+      const hasArticleInsideDialog = Boolean(dialog?.querySelector('article'));
+
+      const cancelBtn = Array.from(dialog?.querySelectorAll('button') ?? []).find(
+        (b) => b.textContent?.trim() === 'Cancel',
+      );
+      cancelBtn.click();
+      window.__flush();
+      for (let i = 0; i < 20 && document.querySelector('dialog#remove-read-dialog[open]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+
+      return {
+        isModal,
+        titleText,
+        radioValues,
+        initialFocusOption,
+        hasGoodreadsWarning,
+        hasArticleInsideDialog,
+        restoredTriggerOnCancel: document.activeElement?.getAttribute('data-remove-read-trigger') ?? null,
+      };
+    })()`);
+
+    expect(openAndCancelResult).toEqual({
+      isModal: true,
+      titleText: "Remove from read",
+      radioValues: ["discover", "shortlist"],
+      initialFocusOption: "discover",
+      hasGoodreadsWarning: true,
+      hasArticleInsideDialog: false,
+      restoredTriggerOnCancel: "history-11",
+    });
+
+    const failureRollbackResult = await session.evaluate<{
+      hasGoodreadsWarning: boolean;
+      dialogStillOpen: boolean;
+      alertText: string | null;
+      focusedSubmitButton: boolean;
+      activeCardTriggers: string[];
+      readChipText: string | null;
+    }>(`(async () => {
+      window.__host.setGoodreadsUrl('');
+      window.__flush();
+      window.__failNextDeleteMessage = 'Database write failed during read removal.';
+
+      const trigger11 = document.querySelector('[data-remove-read-trigger="history-11"]');
+      trigger11.focus();
+      trigger11.click();
+      window.__flush();
+      for (let i = 0; i < 20 && !document.querySelector('dialog#remove-read-dialog[open]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+
+      const dialog = document.querySelector('dialog#remove-read-dialog[open]');
+      const hasGoodreadsWarning = Boolean(dialog?.querySelector('[data-goodreads-sync-warning]'));
+      const shortlistRadio = dialog.querySelector('[data-remove-read-option="shortlist"]');
+      shortlistRadio.click();
+      window.__flush();
+
+      const submitBtn = dialog.querySelector('[data-remove-read-submit]');
+      submitBtn.focus();
+      submitBtn.click();
+
+      for (let i = 0; i < 30 && !dialog.querySelector('[role="alert"]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      await new Promise((r) => setTimeout(r, 20));
+
+      const activeCardTriggers = Array.from(
+        document.querySelectorAll('section[aria-label="Read books"] [data-remove-read-trigger]'),
+      )
+        .filter((el) => !el.closest('[inert]'))
+        .map((el) => el.getAttribute('data-remove-read-trigger') ?? '');
+      const readChip = Array.from(document.querySelectorAll('section[aria-label="History filters"] button')).find(
+        (b) => b.textContent?.includes('Read'),
+      );
+
+      return {
+        hasGoodreadsWarning,
+        dialogStillOpen: Boolean(document.querySelector('dialog#remove-read-dialog[open]')),
+        alertText: dialog.querySelector('[role="alert"]')?.textContent?.trim() ?? null,
+        focusedSubmitButton: Boolean(document.activeElement?.hasAttribute('data-remove-read-submit')),
+        activeCardTriggers,
+        readChipText: readChip?.textContent?.replace(/\\s+/g, ' ').trim() ?? null,
+      };
+    })()`);
+
+    expect(failureRollbackResult).toEqual({
+      hasGoodreadsWarning: false,
+      dialogStillOpen: true,
+      alertText: "Database write failed during read removal.",
+      focusedSubmitButton: true,
+      activeCardTriggers: ["history-11", "history-12"],
+      readChipText: "Read (2)",
+    });
+
+    const confirmShortlistResult = await session.evaluate<{
+      dialogClosed: boolean;
+      deleteRequests: Array<{ id: number; body: unknown }>;
+      activeCardTriggers: string[];
+      focusedTrigger: string | null;
+      readChipText: string | null;
+      shortlistBadge: string | null;
+    }>(`(async () => {
+      const dialog = document.querySelector('dialog#remove-read-dialog[open]');
+      dialog.querySelector('[data-remove-read-submit]').click();
+
+      for (let i = 0; i < 30 && document.querySelector('dialog#remove-read-dialog[open]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      await new Promise((r) => setTimeout(r, 30));
+
+      const activeCardTriggers = Array.from(
+        document.querySelectorAll('section[aria-label="Read books"] [data-remove-read-trigger]'),
+      )
+        .filter((el) => !el.closest('[inert]'))
+        .map((el) => el.getAttribute('data-remove-read-trigger') ?? '');
+      const readChip = Array.from(document.querySelectorAll('section[aria-label="History filters"] button')).find(
+        (b) => b.textContent?.includes('Read'),
+      );
+      const shortlistNav = Array.from(document.querySelectorAll('header nav button')).find(
+        (b) => b.textContent?.includes('Shortlist'),
+      );
+
+      return {
+        dialogClosed: !document.querySelector('dialog#remove-read-dialog[open]'),
+        deleteRequests: window.__deleteRequests,
+        activeCardTriggers,
+        focusedTrigger: document.activeElement?.getAttribute('data-remove-read-trigger') ?? null,
+        readChipText: readChip?.textContent?.replace(/\\s+/g, ' ').trim() ?? null,
+        shortlistBadge: shortlistNav?.querySelector('.badge')?.textContent?.trim() ?? null,
+      };
+    })()`);
+
+    expect(confirmShortlistResult).toEqual({
+      dialogClosed: true,
+      deleteRequests: [
+        { id: 11, body: { target_status: "shortlist" } },
+        { id: 11, body: { target_status: "shortlist" } },
+      ],
+      activeCardTriggers: ["history-12"],
+      focusedTrigger: "history-12",
+      readChipText: "Read (1)",
+      shortlistBadge: "2",
+    });
+
+    const confirmRecentDiscoverResult = await session.evaluate<{
+      lastDeleteRequest: { id: number; body: unknown };
+      focusedId: string | null;
+      activeRecentTriggers: string[];
+    }>(`(async () => {
+      const settingsBtn = Array.from(document.querySelectorAll('header nav button')).find(
+        (b) => b.textContent?.includes('Settings'),
+      );
+      settingsBtn.click();
+      window.__flush();
+
+      for (let i = 0; i < 30 && !document.querySelector('[data-remove-read-trigger="recent-12"]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+
+      const recentTrigger = document.querySelector('[data-remove-read-trigger="recent-12"]');
+      recentTrigger.focus();
+      recentTrigger.click();
+      window.__flush();
+
+      for (let i = 0; i < 20 && !document.querySelector('dialog#remove-read-dialog[open]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+
+      const dialog = document.querySelector('dialog#remove-read-dialog[open]');
+      dialog.querySelector('[data-remove-read-submit]').click();
+
+      for (let i = 0; i < 30 && document.querySelector('dialog#remove-read-dialog[open]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      await new Promise((r) => setTimeout(r, 30));
+
+      const activeRecentTriggers = Array.from(
+        document.querySelectorAll('[aria-label="Recent reads"] [data-remove-read-trigger]'),
+      )
+        .filter((el) => !el.closest('[inert]'))
+        .map((el) => el.getAttribute('data-remove-read-trigger') ?? '');
+
+      return {
+        lastDeleteRequest: window.__deleteRequests[window.__deleteRequests.length - 1],
+        focusedId: document.activeElement?.id ?? null,
+        activeRecentTriggers,
+      };
+    })()`);
+
+    expect(confirmRecentDiscoverResult).toEqual({
+      lastDeleteRequest: { id: 12, body: { target_status: "discover" } },
+      focusedId: "recent-reads-view-history",
+      activeRecentTriggers: [],
     });
   });
 });

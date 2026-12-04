@@ -709,6 +709,88 @@ def book_author_identity_keys(*values: object) -> set[str]:
     return set(_author_identity_keys_readonly(*values))
 
 
+def _clean_author_display(value: object) -> str:
+    """Return a display-safe contributor string without role notes or trailing et al."""
+
+    text = unicodedata.normalize("NFKC", str(value or "")).strip()
+    if not text:
+        return ""
+    text = _AUTHOR_ROLE_NOTE.sub("", text).strip()
+    text = re.sub(r"(?:\s*,?\s*\bet\s+al\.?)+\s*$", "", text, flags=re.IGNORECASE).strip()
+    return " ".join(text.split())
+
+
+def _single_author_display_pairs_uncached(
+    raw_value: object,
+) -> tuple[tuple[str, str], ...]:
+    text = _clean_author_display(raw_value)
+    if not text:
+        return ()
+    segments = [
+        cleaned
+        for part in _AUTHOR_SEPARATOR.split(text)
+        if (cleaned := _clean_author_display(part))
+    ]
+    segment_pairs = [
+        (key, segment)
+        for segment in segments
+        if (key := _author_match_key(segment)) and key not in _NON_AUTHOR_KEYS
+    ]
+    if not segment_pairs:
+        return ()
+    if len(segment_pairs) == 1:
+        return (segment_pairs[0],)
+    full_pairs = [
+        (key, label) for key, label in segment_pairs if len(key.split()) >= 2
+    ]
+    if full_pairs:
+        return tuple(full_pairs)
+    fallback = _author_match_key(text)
+    if fallback and fallback not in _NON_AUTHOR_KEYS:
+        return ((fallback, text),)
+    return ()
+
+
+@lru_cache(maxsize=4096)
+def _cached_single_author_display_pairs(value: str) -> tuple[tuple[str, str], ...]:
+    return _single_author_display_pairs_uncached(value)
+
+
+def book_author_display_map(*values: object) -> dict[str, str]:
+    """Map normalized contributor keys to clean human-readable contributor names."""
+
+    labels: dict[str, str] = {}
+    for raw_value in values:
+        if raw_value is None or raw_value == "":
+            continue
+        pairs = (
+            _cached_single_author_display_pairs(raw_value)
+            if type(raw_value) is str and len(raw_value) <= 512
+            else _single_author_display_pairs_uncached(raw_value)
+        )
+        for key, label in pairs:
+            labels.setdefault(key, label)
+    return labels
+
+
+def book_row_author_display_map(item) -> dict[str, str]:
+    """Return normalized contributor key -> clean display name for a book row."""
+
+    return book_author_display_map(
+        _row_value(item, "author"),
+        _row_value(item, "additional_authors"),
+    )
+
+
+def book_row_author_identity_keys_readonly(item) -> frozenset[str] | set[str]:
+    """Return read-only normalized contributor keys for a book row from the bounded cache."""
+
+    return _author_identity_keys_readonly(
+        _row_value(item, "author"),
+        _row_value(item, "additional_authors"),
+    )
+
+
 def book_row_author_identity_keys(item) -> set[str]:
     """Return normalized contributor keys for a read, shelf, or candidate row.
 
@@ -720,10 +802,7 @@ def book_row_author_identity_keys(item) -> set[str]:
     ``candidates.author`` or the rows match by ISBN or verified work ID.
     """
 
-    return book_author_identity_keys(
-        _row_value(item, "author"),
-        _row_value(item, "additional_authors"),
-    )
+    return set(book_row_author_identity_keys_readonly(item))
 
 
 def _is_explicit_genre_or_edition_subtitle(subtitle: str) -> bool:
@@ -1679,6 +1758,23 @@ def _unpack_candidate_keys(
     return candidate_keys
 
 
+def _book_row_matcher_keys(
+    query,
+    candidate_keys=None,
+) -> tuple[
+    set[tuple[str, ...]] | frozenset[tuple[str, ...]],
+    set[tuple[str, ...]] | frozenset[tuple[str, ...]],
+]:
+    exact_keys, prefix_keys = _unpack_candidate_keys(query, candidate_keys)
+    if exact_keys or prefix_keys or query is None:
+        return exact_keys, prefix_keys
+    title_key = book_catalog_title_identity_key(_row_value(query, "title"))
+    author_key = book_canonical_author_key(_row_value(query, "author"))
+    if not title_key and not author_key:
+        return exact_keys, prefix_keys
+    return {("identity_fallback", f"{title_key}\x1f{author_key}")}, prefix_keys
+
+
 class BookRowIdentityMatcher:
     """Mutable two-tier exact/prefix work-identity matcher over a sequence of book rows."""
 
@@ -1698,7 +1794,7 @@ class BookRowIdentityMatcher:
     def add(self, item, *, candidate_keys=None) -> int:
         index = len(self._items)
         self._items.append(item)
-        exact_keys, prefix_keys = _unpack_candidate_keys(item, candidate_keys)
+        exact_keys, prefix_keys = _book_row_matcher_keys(item, candidate_keys)
         for key in exact_keys:
             self._by_exact_key.setdefault(key, []).append(index)
             self._by_any_key.setdefault(key, []).append(index)
@@ -1708,7 +1804,7 @@ class BookRowIdentityMatcher:
 
     def update(self, index: int, item, *, candidate_keys=None) -> None:
         self._items[index] = item
-        exact_keys, prefix_keys = _unpack_candidate_keys(item, candidate_keys)
+        exact_keys, prefix_keys = _book_row_matcher_keys(item, candidate_keys)
         for key in exact_keys:
             exact_bucket = self._by_exact_key.setdefault(key, [])
             if index not in exact_bucket:
@@ -1722,7 +1818,7 @@ class BookRowIdentityMatcher:
                 any_bucket.append(index)
 
     def matching_indices(self, query, *, candidate_keys=None) -> list[int]:
-        query_exact, query_prefix = _unpack_candidate_keys(query, candidate_keys)
+        query_exact, query_prefix = _book_row_matcher_keys(query, candidate_keys)
         matched: set[int] = set()
         for key in query_exact:
             matched.update(self._by_any_key.get(key, ()))
@@ -1737,7 +1833,7 @@ class BookRowIdentityMatcher:
         ]
 
     def matches(self, query, *, candidate_keys=None) -> bool:
-        query_exact, query_prefix = _unpack_candidate_keys(query, candidate_keys)
+        query_exact, query_prefix = _book_row_matcher_keys(query, candidate_keys)
         for key in query_exact:
             if key in self._by_any_key:
                 return True

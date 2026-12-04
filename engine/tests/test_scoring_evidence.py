@@ -1652,7 +1652,8 @@ def test_goodreads_shelf_delete_and_reset_purge_evidence_while_preserving_feedba
         assert (
             con.execute("SELECT COUNT(*) FROM goodreads_shelf_items").fetchone()[0] == 0
         )
-        # Deleted shelf item's batch & run were purged on shelf reset.
+        # Deleted shelf item's batch, replay snapshot, and shelf-boosted exposure were purged
+        # on shelf reset while preserving the served run row and impressions.
         assert (
             con.execute(
                 "SELECT 1 FROM scoring_batches WHERE id=?", (shelf_batch_id,)
@@ -1662,6 +1663,20 @@ def test_goodreads_shelf_delete_and_reset_purge_evidence_while_preserving_feedba
         assert (
             con.execute(
                 "SELECT 1 FROM recommendation_runs WHERE id=?", (shelf_run_id,)
+            ).fetchone()
+            is not None
+        )
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_run_evidence WHERE run_id=?", (shelf_run_id,)
+            ).fetchone()
+            is None
+        )
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_evidence_exposures "
+                "WHERE run_id=? AND candidate_id=?",
+                (shelf_run_id, boosted_id),
             ).fetchone()
             is None
         )
@@ -1735,8 +1750,16 @@ def test_goodreads_shelf_delete_and_reset_purge_evidence_while_preserving_feedba
             "SELECT used_bytes FROM recommendation_evidence_budget WHERE id=1"
         ).fetchone()[0]
         assert clean_only_budget > 0
+        # `shelf_run_id` preserved its non-boosted `eligible_id` exposure snapshot.
+        preserved_shelf_run_exposure_bytes = con.execute(
+            "SELECT COALESCE(SUM(160 + length(CAST(candidate_snapshot_json AS BLOB))), 0) "
+            "FROM recommendation_evidence_exposures WHERE run_id=?",
+            (shelf_run_id,),
+        ).fetchone()[0]
+        assert preserved_shelf_run_exposure_bytes > 0
 
-    # 6. Verify `shelf_items` also purges shelf-boosted evidence even after the candidate row was deleted.
+    # 6. Verify `shelf_items` also purges shelf-boosted evidence even after the candidate row was deleted,
+    #    while preserving the served run and its non-boosted `eligible_id` exposure.
     with transaction() as con:
         con.execute("UPDATE candidates SET status='new', score=0.0 WHERE id=?", (boosted_id,))
         con.execute(
@@ -1766,13 +1789,34 @@ def test_goodreads_shelf_delete_and_reset_purge_evidence_while_preserving_feedba
             con.execute(
                 "SELECT 1 FROM recommendation_runs WHERE id=?", (second_shelf_run,)
             ).fetchone()
+            is not None
+        )
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_run_evidence WHERE run_id=?",
+                (second_shelf_run,),
+            ).fetchone()
             is None
         )
         assert (
             con.execute(
+                "SELECT 1 FROM recommendation_evidence_exposures "
+                "WHERE run_id=? AND candidate_id=?",
+                (second_shelf_run, boosted_id),
+            ).fetchone()
+            is None
+        )
+        second_kept_exposure_bytes = con.execute(
+            "SELECT COALESCE(SUM(160 + length(CAST(candidate_snapshot_json AS BLOB))), 0) "
+            "FROM recommendation_evidence_exposures WHERE run_id=?",
+            (second_shelf_run,),
+        ).fetchone()[0]
+        assert second_kept_exposure_bytes > 0
+        assert (
+            con.execute(
                 "SELECT used_bytes FROM recommendation_evidence_budget WHERE id=1"
             ).fetchone()[0]
-            == clean_only_budget
+            == clean_only_budget + second_kept_exposure_bytes
         )
 
 
@@ -1908,6 +1952,233 @@ def test_clear_all_evidence_preserves_user_feedback_rows(database):
         assert saved_feedback == sorted([(eligible_id, "save"), (dismissed_id, "reject")])
 
 
+def test_scoring_batch_replay_matches_archived_for_v3_and_legacy_v2_contributor_keys(
+    database,
+):
+    from afterword_engine.scoring_evidence import (
+        SCORING_POLICY_VERSION,
+        load_scoring_batch,
+        verify_scoring_batch_replay,
+    )
+    from afterword_engine.ranking import rank_candidates
+
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM candidate_quality")
+        con.execute("DELETE FROM reads")
+        con.execute(
+            "INSERT INTO settings(key,value,secret) VALUES('embedding_backend','local',0) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+        )
+        con.execute(
+            "INSERT INTO settings(key,value,secret) VALUES('embedding_model','test-model',0) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+        )
+        r1_id = con.execute(
+            "INSERT INTO reads(title, author, additional_authors, rating, read_at, source) "
+            "VALUES('The Talisman', 'Stephen King', 'Peter Straub', 5, '2026-04-10', 'goodreads_csv')"
+        ).lastrowid
+        r2_id = con.execute(
+            "INSERT INTO reads(title, author, rating, read_at, source) "
+            "VALUES('Baseline Novel', 'Baseline Writer', 3, '2026-03-10', 'goodreads_csv')"
+        ).lastrowid
+        source_id = con.execute("SELECT id FROM sources WHERE is_default=1 LIMIT 1").fetchone()[0]
+        cid = con.execute(
+            "INSERT INTO candidates(title, author, description, genres, status, source_id, normalized_key) "
+            "VALUES('Ghost Story', 'Peter Straub (Goodreads Author)', 'A literary horror classic.', '[\"Horror\"]', 'new', ?, 'ghost story peter straub')",
+            (source_id,),
+        ).lastrowid
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted', quality_score=0.9, metadata_confidence=0.9 "
+            "WHERE candidate_id=?",
+            (cid,),
+        )
+        r1 = dict(con.execute("SELECT * FROM reads WHERE id=?", (r1_id,)).fetchone())
+        r2 = dict(con.execute("SELECT * FROM reads WHERE id=?", (r2_id,)).fetchone())
+        cand = dict(con.execute("SELECT * FROM candidates WHERE id=?", (cid,)).fetchone())
+        _store_vector(con, "read", r1_id, r1, [0.85, 0.25, 0.15])
+        _store_vector(con, "read", r2_id, r2, [0.15, 0.85, 0.20])
+        _store_vector(con, "candidate", cid, cand, [0.82, 0.28, 0.18])
+
+    assert asyncio.run(score_all(embedder=_CachedEmbedder())) == 1
+
+    with connect() as con:
+        v3_batch_id = con.execute(
+            "SELECT score_batch_id FROM candidates WHERE id=?", (cid,)
+        ).fetchone()[0]
+        v3_loaded = load_scoring_batch(con, v3_batch_id)
+
+    assert v3_loaded["decision"]["policy"]["version"] == SCORING_POLICY_VERSION
+    assert any(
+        "You rated a book by this author highly" in line
+        for line in v3_loaded["decision"]["candidate_outputs"][0]["explanation"]
+    )
+    v3_verify = verify_scoring_batch_replay(v3_loaded)
+    assert v3_verify["matches_archived"] is True
+    assert v3_verify["max_score_drift"] == 0.0
+
+    # Construct a legacy v2 snapshot from the same inputs scored with legacy unsplit author keys
+    # (where reads.additional_authors and '(Goodreads Author)' did not match) and verify replay parity.
+    legacy_decision = json.loads(
+        json.dumps(
+            {
+                k: v
+                for k, v in v3_loaded["decision"].items()
+                if k != "vectors" and not k.startswith("_")
+            }
+        )
+    )
+    legacy_decision["policy"]["version"] = "rank-candidates-source-confidence-era-gated-v2"
+    vector_map = {
+        (item["entity_type"], int(item["entity_id"])): np.frombuffer(
+            bytes(item["vector_bytes"]), dtype="<f4"
+        )
+        for item in v3_loaded["decision"]["vectors"]
+    }
+    legacy_ranked = rank_candidates(
+        legacy_decision["rated_read_inputs"],
+        [vector_map[("read", int(r["id"]))] for r in legacy_decision["rated_read_inputs"]],
+        legacy_decision["candidate_inputs"],
+        [vector_map[("candidate", int(c["id"]))] for c in legacy_decision["candidate_inputs"]],
+        legacy_author_keys=True,
+    )
+    assert legacy_ranked[0]["score"] < v3_loaded["decision"]["candidate_outputs"][0]["score"]
+    legacy_decision["candidate_outputs"] = [
+        {
+            "candidate_id": int(legacy_ranked[0]["id"]),
+            "base_score": float(legacy_ranked[0]["score"]),
+            "score": float(legacy_ranked[0]["score"]),
+            "shelf_boost": 0.0,
+            "on_goodreads_to_read": False,
+            "metadata_confidence": float(legacy_ranked[0]["metadata_confidence"]),
+            "explanation": list(legacy_ranked[0]["explanation"]),
+        }
+    ]
+    legacy_decision["vectors"] = v3_loaded["decision"]["vectors"]
+
+    legacy_verify = verify_scoring_batch_replay(legacy_decision)
+    assert legacy_verify["matches_archived"] is True
+    assert legacy_verify["max_score_drift"] == 0.0
+
+
+def test_scoring_batch_replay_preserves_legacy_v3_and_v2_duplicate_read_semantics_while_v4_deduplicates_variants(
+    database,
+):
+    from afterword_engine.scoring_evidence import (
+        SCORING_POLICY_VERSION,
+        load_scoring_batch,
+        verify_scoring_batch_replay,
+    )
+    from afterword_engine.ranking import rank_candidates
+
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM candidate_quality")
+        con.execute("DELETE FROM reads")
+        con.execute(
+            "INSERT INTO settings(key,value,secret) VALUES('embedding_backend','local',0) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+        )
+        con.execute(
+            "INSERT INTO settings(key,value,secret) VALUES('embedding_model','test-model',0) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+        )
+        r1_id = con.execute(
+            "INSERT INTO reads(title, author, additional_authors, rating, read_at, source) "
+            "VALUES('The Talisman', 'Stephen King', 'Peter Straub', 2, '2024-01-10', 'goodreads_csv')"
+        ).lastrowid
+        r2_id = con.execute(
+            "INSERT INTO reads(title, author, rating, read_at, source) "
+            "VALUES('The Talisman: A Novel', 'Stephen King & Peter Straub', 5, '2026-04-10', 'storygraph_csv')"
+        ).lastrowid
+        r3_id = con.execute(
+            "INSERT INTO reads(title, author, rating, read_at, source) "
+            "VALUES('Baseline Novel', 'Baseline Writer', 3, '2026-03-10', 'goodreads_csv')"
+        ).lastrowid
+        source_id = con.execute("SELECT id FROM sources WHERE is_default=1 LIMIT 1").fetchone()[0]
+        cid = con.execute(
+            "INSERT INTO candidates(title, author, description, genres, status, source_id, normalized_key) "
+            "VALUES('Ghost Story', 'Peter Straub (Goodreads Author)', 'A literary horror classic.', '[\"Horror\"]', 'new', ?, 'ghost story peter straub')",
+            (source_id,),
+        ).lastrowid
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted', quality_score=0.9, metadata_confidence=0.9 "
+            "WHERE candidate_id=?",
+            (cid,),
+        )
+        r1 = dict(con.execute("SELECT * FROM reads WHERE id=?", (r1_id,)).fetchone())
+        r2 = dict(con.execute("SELECT * FROM reads WHERE id=?", (r2_id,)).fetchone())
+        r3 = dict(con.execute("SELECT * FROM reads WHERE id=?", (r3_id,)).fetchone())
+        cand = dict(con.execute("SELECT * FROM candidates WHERE id=?", (cid,)).fetchone())
+        _store_vector(con, "read", r1_id, r1, [0.85, 0.25, 0.15])
+        _store_vector(con, "read", r2_id, r2, [0.85, 0.25, 0.15])
+        _store_vector(con, "read", r3_id, r3, [0.15, 0.85, 0.20])
+        _store_vector(con, "candidate", cid, cand, [0.82, 0.28, 0.18])
+
+    assert asyncio.run(score_all(embedder=_CachedEmbedder())) == 1
+
+    with connect() as con:
+        v4_batch_id = con.execute(
+            "SELECT score_batch_id FROM candidates WHERE id=?", (cid,)
+        ).fetchone()[0]
+        v4_loaded = load_scoring_batch(con, v4_batch_id)
+
+    assert SCORING_POLICY_VERSION == "rank-candidates-source-confidence-era-gated-v4"
+    assert v4_loaded["decision"]["policy"]["version"] == SCORING_POLICY_VERSION
+    v4_out = v4_loaded["decision"]["candidate_outputs"][0]
+    assert "You rated a book by this author highly" in v4_out["explanation"]
+    assert not any("mixed ratings" in line for line in v4_out["explanation"])
+    v4_verify = verify_scoring_batch_replay(v4_loaded)
+    assert v4_verify["matches_archived"] is True
+    assert v4_verify["max_score_drift"] == 0.0
+
+    vector_map = {
+        (item["entity_type"], int(item["entity_id"])): np.frombuffer(
+            bytes(item["vector_bytes"]), dtype="<f4"
+        )
+        for item in v4_loaded["decision"]["vectors"]
+    }
+
+    for legacy_version, legacy_authors, legacy_read_id in (
+        ("rank-candidates-source-confidence-era-gated-v3", False, True),
+        ("rank-candidates-source-confidence-era-gated-v2", True, True),
+    ):
+        archived_decision = json.loads(
+            json.dumps(
+                {
+                    k: v
+                    for k, v in v4_loaded["decision"].items()
+                    if k != "vectors" and not k.startswith("_")
+                }
+            )
+        )
+        archived_decision["policy"]["version"] = legacy_version
+        expected_ranked = rank_candidates(
+            archived_decision["rated_read_inputs"],
+            [vector_map[("read", int(r["id"]))] for r in archived_decision["rated_read_inputs"]],
+            archived_decision["candidate_inputs"],
+            [vector_map[("candidate", int(c["id"]))] for c in archived_decision["candidate_inputs"]],
+            legacy_author_keys=legacy_authors,
+            legacy_read_identity=legacy_read_id,
+        )[0]
+        assert expected_ranked["score"] < v4_out["score"]
+        archived_decision["candidate_outputs"] = [
+            {
+                "candidate_id": int(expected_ranked["id"]),
+                "base_score": float(expected_ranked["score"]),
+                "score": float(expected_ranked["score"]),
+                "shelf_boost": 0.0,
+                "on_goodreads_to_read": False,
+                "metadata_confidence": float(expected_ranked["metadata_confidence"]),
+                "explanation": list(expected_ranked["explanation"]),
+            }
+        ]
+        archived_decision["vectors"] = v4_loaded["decision"]["vectors"]
+        replay_check = verify_scoring_batch_replay(archived_decision)
+        assert replay_check["matches_archived"] is True
+        assert replay_check["max_score_drift"] == 0.0
+
+
 def test_shelf_and_read_evidence_purges_preserve_sequels_and_unboosted_batches_while_erasing_bare_and_coauthor_matches(
     database, monkeypatch
 ):
@@ -2029,6 +2300,13 @@ def test_shelf_and_read_evidence_purges_preserve_sequels_and_unboosted_batches_w
                 "SELECT 1 FROM recommendation_runs WHERE id=?",
                 (boosted_gunslinger_run_id,),
             ).fetchone()
+            is not None
+        )
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_run_evidence WHERE run_id=?",
+                (boosted_gunslinger_run_id,),
+            ).fetchone()
             is None
         )
         assert (
@@ -2145,6 +2423,13 @@ def test_shelf_and_read_evidence_purges_preserve_sequels_and_unboosted_batches_w
         assert (
             con.execute(
                 "SELECT 1 FROM recommendation_runs WHERE id=?", (bare_boosted_run_id,)
+            ).fetchone()
+            is not None
+        )
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_run_evidence WHERE run_id=?",
+                (bare_boosted_run_id,),
             ).fetchone()
             is None
         )
@@ -2334,7 +2619,8 @@ def test_indexed_purges_zero_decompress_for_work_id_currently_reading_deleted_ca
         assert purged_b["scoring_batches_removed"] == 1
         assert purged_b["runs_removed"] == 1
         assert con.execute("SELECT 1 FROM scoring_batches WHERE id=?", (lifecycle_batch_id,)).fetchone() is None
-        assert con.execute("SELECT 1 FROM recommendation_runs WHERE id=?", (lifecycle_run_id,)).fetchone() is None
+        assert con.execute("SELECT 1 FROM recommendation_runs WHERE id=?", (lifecycle_run_id,)).fetchone() is not None
+        assert con.execute("SELECT 1 FROM recommendation_run_evidence WHERE run_id=?", (lifecycle_run_id,)).fetchone() is None
 
     # Verify Case C: deleted candidate ISBN-10 shelf item propagates candidate_id from scoring_batch_shelf_matches
     # into follow-up run/exposure 'candidate' match lookups (zero decompress!).
@@ -2355,7 +2641,8 @@ def test_indexed_purges_zero_decompress_for_work_id_currently_reading_deleted_ca
         assert purged_c["runs_removed"] == 1
         assert con.execute("SELECT 1 FROM scoring_batches WHERE id=?", (prior_edition_batch_id,)).fetchone() is None
         assert con.execute("SELECT 1 FROM scoring_batches WHERE id=?", (deleted_isbn_batch_id,)).fetchone() is None
-        assert con.execute("SELECT 1 FROM recommendation_runs WHERE id=?", (deleted_isbn_run_id,)).fetchone() is None
+        assert con.execute("SELECT 1 FROM recommendation_runs WHERE id=?", (deleted_isbn_run_id,)).fetchone() is not None
+        assert con.execute("SELECT 1 FROM recommendation_run_evidence WHERE run_id=?", (deleted_isbn_run_id,)).fetchone() is None
         assert con.execute("SELECT 1 FROM scoring_batches WHERE id=?", (control_batch_id,)).fetchone() is not None
         assert con.execute("SELECT 1 FROM recommendation_runs WHERE id=?", (control_run_id,)).fetchone() is not None
 
@@ -2469,9 +2756,12 @@ def test_indexed_purges_zero_decompress_for_work_id_currently_reading_deleted_ca
         assert purged_d["runs_removed"] == 2
         assert con.execute("SELECT 1 FROM scoring_batches WHERE id='raw-unindexed-match-batch'").fetchone() is None
         assert con.execute("SELECT 1 FROM scoring_batches WHERE id='raw-unindexed-keep-batch'").fetchone() is not None
-        assert con.execute("SELECT 1 FROM recommendation_runs WHERE id='raw-unindexed-match-run'").fetchone() is None
-        assert con.execute("SELECT 1 FROM recommendation_runs WHERE id='raw-unindexed-exposure-run'").fetchone() is None
+        assert con.execute("SELECT 1 FROM recommendation_runs WHERE id='raw-unindexed-match-run'").fetchone() is not None
+        assert con.execute("SELECT 1 FROM recommendation_run_evidence WHERE run_id='raw-unindexed-match-run'").fetchone() is None
+        assert con.execute("SELECT 1 FROM recommendation_runs WHERE id='raw-unindexed-exposure-run'").fetchone() is not None
+        assert con.execute("SELECT 1 FROM recommendation_evidence_exposures WHERE run_id='raw-unindexed-exposure-run'").fetchone() is None
         assert con.execute("SELECT 1 FROM recommendation_runs WHERE id='raw-unindexed-keep-run'").fetchone() is not None
+        assert con.execute("SELECT 1 FROM recommendation_run_evidence WHERE run_id='raw-unindexed-keep-run'").fetchone() is not None
 
 
 def test_purge_legacy_archives_without_match_keys_and_pre_migration_fallbacks(
@@ -2600,9 +2890,12 @@ def test_purge_legacy_archives_without_match_keys_and_pre_migration_fallbacks(
         assert purged_pre_sg["runs_removed"] == 2
         assert con.execute("SELECT 1 FROM scoring_batches WHERE id='pre-sg-batch'").fetchone() is None
         assert con.execute("SELECT 1 FROM scoring_batches WHERE id='pre-gr-batch'").fetchone() is not None
-        assert con.execute("SELECT 1 FROM recommendation_runs WHERE id='pre-sg-exp-run'").fetchone() is None
-        assert con.execute("SELECT 1 FROM recommendation_runs WHERE id='pre-both-run'").fetchone() is None
+        assert con.execute("SELECT 1 FROM recommendation_runs WHERE id='pre-sg-exp-run'").fetchone() is not None
+        assert con.execute("SELECT 1 FROM recommendation_evidence_exposures WHERE run_id='pre-sg-exp-run'").fetchone() is None
+        assert con.execute("SELECT 1 FROM recommendation_runs WHERE id='pre-both-run'").fetchone() is not None
+        assert con.execute("SELECT 1 FROM recommendation_run_evidence WHERE run_id='pre-both-run'").fetchone() is None
         assert con.execute("SELECT 1 FROM recommendation_runs WHERE id='pre-gr-run'").fetchone() is not None
+        assert con.execute("SELECT 1 FROM recommendation_run_evidence WHERE run_id='pre-gr-run'").fetchone() is not None
 
     # Part 2: Post-migration legacy archives WITHOUT match keys (shelf_evidence_indexed=0):
     #   (a) Output-only batch + exposure without identity strings matched via live candidate_id propagation!
@@ -2708,8 +3001,10 @@ def test_purge_legacy_archives_without_match_keys_and_pre_migration_fallbacks(
         assert purged_id_only["scoring_batches_removed"] == 1
         assert purged_id_only["runs_removed"] == 2
         assert con.execute("SELECT 1 FROM scoring_batches WHERE id='id-only-unindexed-batch'").fetchone() is None
-        assert con.execute("SELECT 1 FROM recommendation_runs WHERE id='id-only-exp-run'").fetchone() is None
-        assert con.execute("SELECT 1 FROM recommendation_runs WHERE id='id-only-pool-run'").fetchone() is None
+        assert con.execute("SELECT 1 FROM recommendation_runs WHERE id='id-only-exp-run'").fetchone() is not None
+        assert con.execute("SELECT 1 FROM recommendation_evidence_exposures WHERE run_id='id-only-exp-run'").fetchone() is None
+        assert con.execute("SELECT 1 FROM recommendation_runs WHERE id='id-only-pool-run'").fetchone() is not None
+        assert con.execute("SELECT 1 FROM recommendation_run_evidence WHERE run_id='id-only-pool-run'").fetchone() is None
         assert con.execute("SELECT 1 FROM scoring_batches WHERE id='unkeyed-legacy-batch'").fetchone() is not None
 
         # Finally verify read_ids pre-promotion purge via live candidates 'candidate' key propagation
@@ -3656,7 +3951,8 @@ def test_multi_tracker_to_read_explanations_replay_and_evidence_purge(database) 
             status="recommended", limit=20, offset=0, connection=con
         )
 
-    # Purging a BookWyrm shelf item removes batches and served runs/exposures referencing it.
+    # Purging a BookWyrm shelf item removes batches, replay snapshots, and boosted exposures
+    # referencing it while keeping the served recommendation run row intact.
     with transaction() as con:
         purged = purge_recommendation_evidence(
             con,
@@ -3673,5 +3969,355 @@ def test_multi_tracker_to_read_explanations_replay_and_evidence_purge(database) 
             con.execute(
                 "SELECT 1 FROM recommendation_runs WHERE id=?", (served_run_id,)
             ).fetchone()
+            is not None
+        )
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_run_evidence WHERE run_id=?",
+                (served_run_id,),
+            ).fetchone()
             is None
         )
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_evidence_exposures "
+                "WHERE run_id=? AND candidate_id=?",
+                (served_run_id, candidate_ids["bw"]),
+            ).fetchone()
+            is None
+        )
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_evidence_exposures "
+                "WHERE run_id=? AND candidate_id=?",
+                (served_run_id, eligible_id),
+            ).fetchone()
+            is not None
+        )
+
+
+def test_new_snapshots_persist_quality_verification_and_archive_purges_ignore_unverified_isbns(
+    database,
+) -> None:
+    import hashlib
+    from afterword_engine.decision_evidence import load_decision_evidence
+    from afterword_engine.main import tracked_recommendations
+
+    _rated_id, _unrated_id, _excluded_id, eligible_id = _create_production_shape(database)
+    with transaction() as con:
+        unverified_cid = _candidate(
+            con,
+            "Unverified Catalog Collision",
+            "Author Unverified",
+        )
+        verified_cid = _candidate(
+            con,
+            "Verified Edition Match",
+            "Author Verified",
+        )
+        work_cid = _candidate(
+            con,
+            "Work Identity Match",
+            "Author Work",
+        )
+        con.execute(
+            "UPDATE candidates SET isbn13='9780000000002', isbn10='0000000000' WHERE id=?",
+            (unverified_cid,),
+        )
+        con.execute(
+            "UPDATE candidates SET isbn13='9780000000019', isbn10='0000000019' WHERE id=?",
+            (verified_cid,),
+        )
+        con.execute(
+            "UPDATE candidate_quality SET isbn13='9781111111113', isbn10='1111111111', "
+            "isbn_verified=0, openlibrary_work_id='/works/OL7001W', "
+            "audit_version='candidate-quality-v6' WHERE candidate_id=?",
+            (unverified_cid,),
+        )
+        con.execute(
+            "UPDATE candidate_quality SET isbn13='9782222222224', isbn10='2222222222', "
+            "isbn_verified=1, openlibrary_work_id='/works/OL7002W', "
+            "audit_version='candidate-quality-v6' WHERE candidate_id=?",
+            (verified_cid,),
+        )
+        con.execute(
+            "UPDATE candidate_quality SET isbn13='', isbn10='', "
+            "isbn_verified=0, openlibrary_work_id='/works/OL7003W', "
+            "work_id='gbooks-7003', provider='google_books', "
+            "audit_version='candidate-quality-v6' WHERE candidate_id=?",
+            (work_cid,),
+        )
+        for cid, vec in (
+            (unverified_cid, [0.79, 0.25, 0.15]),
+            (verified_cid, [0.77, 0.28, 0.16]),
+            (work_cid, [0.75, 0.30, 0.18]),
+        ):
+            _store_vector(con, "candidate", cid, _served_candidate(con, cid), vec)
+        # Put all three on to-read by exact title/author so their snapshots carry shelf boosts,
+        # then test archive matching via ISBN and work ID after deleting the live candidates!
+        con.executemany(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author) VALUES('to-read', 'goodreads_csv', ?, ?)",
+            [
+                ("Unverified Catalog Collision", "Author Unverified"),
+                ("Verified Edition Match", "Author Verified"),
+                ("Work Identity Match", "Author Work"),
+            ],
+        )
+
+    # 1. Score & serve `unverified_cid` alone and verify new snapshot fields in scoring, pool, and exposure rows.
+    with transaction() as con:
+        con.executemany(
+            "UPDATE candidates SET status='rejected' WHERE id=?",
+            [(eligible_id,), (verified_cid,), (work_cid,)],
+        )
+    assert asyncio.run(score_all(embedder=_CachedEmbedder())) == 1
+    with connect() as con:
+        _, unverified_run_id = tracked_recommendations(
+            status="recommended", limit=10, offset=0, connection=con
+        )
+        unverified_batch_id = con.execute(
+            "SELECT score_batch_id FROM candidates WHERE id=?", (unverified_cid,)
+        ).fetchone()[0]
+        batch_decision = load_scoring_batch(con, unverified_batch_id)["decision"]
+        cinput = batch_decision["candidate_inputs"][0]
+        assert cinput["quality_isbn_verified"] == 0
+        assert cinput["quality_audit_version"] == "candidate-quality-v6"
+        assert cinput["quality_openlibrary_work_id"] == "/works/OL7001W"
+
+        run_decision = load_decision_evidence(con, unverified_run_id)["decision"]
+        pool_item = run_decision["pools"]["base"][0]
+        assert pool_item["quality_isbn_verified"] == 0
+        assert pool_item["quality_audit_version"] == "candidate-quality-v6"
+        assert pool_item["quality_openlibrary_work_id"] == "/works/OL7001W"
+        assert pool_item["isbn13"] == "9780000000002"
+
+        exposure_snap = json.loads(
+            con.execute(
+                "SELECT candidate_snapshot_json FROM recommendation_evidence_exposures "
+                "WHERE run_id=? AND candidate_id=?",
+                (unverified_run_id, unverified_cid),
+            ).fetchone()[0]
+        )
+        assert exposure_snap["quality_isbn_verified"] == 0
+        assert exposure_snap["quality_audit_version"] == "candidate-quality-v6"
+        assert exposure_snap["quality_openlibrary_work_id"] == "/works/OL7001W"
+
+    # 2. Score & serve `verified_cid` and `work_cid` in their own batches/runs, and also seed a
+    #    legacy unannotated batch/run/exposure lacking `quality_isbn_verified` & `quality_audit_version`.
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='rejected' WHERE id=?", (unverified_cid,))
+        con.execute("UPDATE candidates SET status='new', score=0.0 WHERE id=?", (verified_cid,))
+    assert asyncio.run(score_all(embedder=_CachedEmbedder())) == 1
+    with connect() as con:
+        _, verified_run_id = tracked_recommendations(
+            status="recommended", limit=10, offset=0, connection=con
+        )
+        verified_batch_id = con.execute(
+            "SELECT score_batch_id FROM candidates WHERE id=?", (verified_cid,)
+        ).fetchone()[0]
+
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='rejected' WHERE id=?", (verified_cid,))
+        con.execute("UPDATE candidates SET status='new', score=0.0 WHERE id=?", (work_cid,))
+    assert asyncio.run(score_all(embedder=_CachedEmbedder())) == 1
+    with connect() as con:
+        _, work_run_id = tracked_recommendations(
+            status="recommended", limit=10, offset=0, connection=con
+        )
+        work_batch_id = con.execute(
+            "SELECT score_batch_id FROM candidates WHERE id=?", (work_cid,)
+        ).fetchone()[0]
+
+    # Create a legacy unannotated copy of `unverified_cid`'s batch/run/exposure without `quality_isbn_verified`
+    # and remove the live candidates so purges exercise pure archive snapshot matching.
+    with transaction() as con:
+        raw_batch_json = json.loads(
+            zlib.decompress(
+                con.execute(
+                    "SELECT payload FROM scoring_batches WHERE id=?", (unverified_batch_id,)
+                ).fetchone()[0]
+            ).decode("utf-8")
+        )
+        for item in raw_batch_json["candidate_inputs"]:
+            item.pop("quality_isbn_verified", None)
+            item.pop("quality_audit_version", None)
+        legacy_batch_bytes = json.dumps(raw_batch_json, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        raw_run_json = json.loads(
+            zlib.decompress(
+                con.execute(
+                    "SELECT payload FROM recommendation_run_evidence WHERE run_id=?",
+                    (unverified_run_id,),
+                ).fetchone()[0]
+            ).decode("utf-8")
+        )
+        for item in raw_run_json["pools"]["base"]:
+            item.pop("quality_isbn_verified", None)
+            item.pop("quality_audit_version", None)
+        legacy_run_bytes = json.dumps(raw_run_json, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        # Insert a legacy unannotated copy and run backfill_shelf_evidence_matches FIRST so BOTH
+        # indexed (*_shelf_matches) and unindexed fallback paths are verified against unverified catalog ISBNs!
+        from afterword_engine.shelf_evidence_index import backfill_shelf_evidence_matches
+
+        con.execute(
+            "INSERT INTO scoring_batches("
+            "id, captured_at, schema_version, capture_status, candidate_count, read_count, "
+            "payload_encoding, payload_bytes, payload_sha256, payload, shelf_evidence_indexed"
+            ") VALUES('legacy-unannotated-indexed-batch', '2026-01-01T00:00:00+00:00', 2, 'complete', 1, 1, "
+            "'zlib-json', ?, ?, ?, 0)",
+            (
+                len(legacy_batch_bytes),
+                hashlib.sha256(legacy_batch_bytes).hexdigest(),
+                zlib.compress(legacy_batch_bytes),
+            ),
+        )
+        con.execute(
+            "INSERT INTO recommendation_runs(id, policy, policy_version, candidate_count, created_at) "
+            "VALUES('legacy-unannotated-indexed-run', 'fixture', 'v1', 1, '2026-01-01T00:00:00+00:00')"
+        )
+        con.execute(
+            "INSERT INTO recommendation_run_evidence("
+            "run_id, schema_version, capture_status, captured_at, payload_encoding, payload, payload_sha256, payload_bytes, shelf_evidence_indexed"
+            ") VALUES('legacy-unannotated-indexed-run', 2, 'complete', '2026-01-01T00:00:00+00:00', 'zlib-json', ?, ?, ?, 0)",
+            (
+                zlib.compress(legacy_run_bytes),
+                hashlib.sha256(legacy_run_bytes).hexdigest(),
+                len(legacy_run_bytes),
+            ),
+        )
+        legacy_exp_snap = dict(exposure_snap)
+        legacy_exp_snap.pop("quality_isbn_verified", None)
+        legacy_exp_snap.pop("quality_audit_version", None)
+        con.execute(
+            "INSERT INTO recommendation_evidence_exposures("
+            "run_id, candidate_id, identity_hash, rank, score, propensity, presented_at, candidate_snapshot_json, shelf_evidence_indexed"
+            ") VALUES('legacy-unannotated-indexed-run', ?, 'legacy-hash', 1, 88.0, 1.0, '2026-01-01T00:00:00+00:00', ?, 0)",
+            (unverified_cid, json.dumps(legacy_exp_snap)),
+        )
+        backfill_shelf_evidence_matches(con)
+
+        # Now insert the unindexed legacy unannotated copy (shelf_evidence_indexed=0) AFTER backfill!
+        con.execute(
+            "INSERT INTO scoring_batches("
+            "id, captured_at, schema_version, capture_status, candidate_count, read_count, "
+            "payload_encoding, payload_bytes, payload_sha256, payload"
+            ") VALUES('legacy-unannotated-batch', '2026-01-01T00:00:00+00:00', 2, 'complete', 1, 1, "
+            "'zlib-json', ?, ?, ?)",
+            (
+                len(legacy_batch_bytes),
+                hashlib.sha256(legacy_batch_bytes).hexdigest(),
+                zlib.compress(legacy_batch_bytes),
+            ),
+        )
+        con.execute(
+            "INSERT INTO recommendation_runs(id, policy, policy_version, candidate_count, created_at) "
+            "VALUES('legacy-unannotated-run', 'fixture', 'v1', 1, '2026-01-01T00:00:00+00:00')"
+        )
+        con.execute(
+            "INSERT INTO recommendation_run_evidence("
+            "run_id, schema_version, capture_status, captured_at, payload_encoding, payload, payload_sha256, payload_bytes"
+            ") VALUES('legacy-unannotated-run', 2, 'complete', '2026-01-01T00:00:00+00:00', 'zlib-json', ?, ?, ?)",
+            (
+                zlib.compress(legacy_run_bytes),
+                hashlib.sha256(legacy_run_bytes).hexdigest(),
+                len(legacy_run_bytes),
+            ),
+        )
+        con.execute(
+            "INSERT INTO recommendation_evidence_exposures("
+            "run_id, candidate_id, identity_hash, rank, score, propensity, presented_at, candidate_snapshot_json"
+            ") VALUES('legacy-unannotated-run', ?, 'legacy-hash', 1, 88.0, 1.0, '2026-01-01T00:00:00+00:00', ?)",
+            (unverified_cid, json.dumps(legacy_exp_snap)),
+        )
+        con.execute("DELETE FROM goodreads_shelf_items")
+        con.executemany(
+            "DELETE FROM candidates WHERE id=?",
+            [(unverified_cid,), (verified_cid,), (work_cid,)],
+        )
+
+        # Purging an unrelated shelf row carrying colliding catalog ISBN `9781111111113` MUST NOT
+        # purge either the v6 `quality_isbn_verified=0` snapshots OR the legacy unannotated snapshots!
+        unverified_purge = purge_recommendation_evidence(
+            con,
+            shelf_items=[
+                {
+                    "title": "Different Unrelated Work",
+                    "author": "Someone Else",
+                    "isbn": "9781111111113",
+                }
+            ],
+        )
+        assert unverified_purge["scoring_batches_removed"] == 0
+        assert unverified_purge["runs_removed"] == 0
+        for bid in (
+            unverified_batch_id,
+            "legacy-unannotated-batch",
+            "legacy-unannotated-indexed-batch",
+        ):
+            assert (
+                con.execute("SELECT 1 FROM scoring_batches WHERE id=?", (bid,)).fetchone()
+                is not None
+            )
+        for rid in (
+            unverified_run_id,
+            "legacy-unannotated-run",
+            "legacy-unannotated-indexed-run",
+        ):
+            assert (
+                con.execute(
+                    "SELECT 1 FROM recommendation_run_evidence WHERE run_id=?", (rid,)
+                ).fetchone()
+                is not None
+            )
+
+        # Purging via verified catalog ISBN (`9782222222224`), Open Library work ID (`/works/OL7003W`),
+        # and verified candidate source ISBN (`9780000000002`) DOES match and purge!
+        verified_and_work_purge = purge_recommendation_evidence(
+            con,
+            shelf_items=[
+                {
+                    "title": "Another Edition Title",
+                    "author": "Different Translator",
+                    "isbn": "9782222222224",
+                },
+                {
+                    "title": "Translated Work Title",
+                    "author": "Other Edition Author",
+                    "openlibrary_work_id": "/works/OL7003W",
+                },
+                {
+                    "title": "Legacy Source ISBN Match",
+                    "author": "Other Edition Author",
+                    "isbn": "9780000000002",
+                },
+            ],
+        )
+        assert verified_and_work_purge["scoring_batches_removed"] == 5
+        assert verified_and_work_purge["runs_removed"] == 5
+        for bid in (
+            verified_batch_id,
+            work_batch_id,
+            unverified_batch_id,
+            "legacy-unannotated-batch",
+            "legacy-unannotated-indexed-batch",
+        ):
+            assert (
+                con.execute("SELECT 1 FROM scoring_batches WHERE id=?", (bid,)).fetchone()
+                is None
+            )
+        for rid in (
+            verified_run_id,
+            work_run_id,
+            unverified_run_id,
+            "legacy-unannotated-run",
+            "legacy-unannotated-indexed-run",
+        ):
+            assert (
+                con.execute("SELECT 1 FROM recommendation_runs WHERE id=?", (rid,)).fetchone()
+                is not None
+            )
+            assert (
+                con.execute(
+                    "SELECT 1 FROM recommendation_run_evidence WHERE run_id=?", (rid,)
+                ).fetchone()
+                is None
+            )

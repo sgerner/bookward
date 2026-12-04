@@ -362,7 +362,8 @@ def test_migration_37_backfills_shelf_evidence_matches_idempotently(tmp_path: Pa
     from afterword_engine.decision_evidence import purge_recommendation_evidence
     from afterword_engine.main import tracked_recommendations
 
-    assert MIGRATIONS[-1][0] == SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION
+    assert SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION in dict(MIGRATIONS)
+    assert MIGRATIONS[-1][0] >= SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION
     assert _LEGACY_PERSONAL_TABLES.index("recommendation_exposure_shelf_matches") < _LEGACY_PERSONAL_TABLES.index(
         "recommendation_runs"
     )
@@ -619,6 +620,13 @@ def test_migration_37_backfills_shelf_evidence_matches_idempotently(tmp_path: Pa
         )
         assert (
             con.execute("SELECT 1 FROM recommendation_runs WHERE id=?", (shelf_run_id,)).fetchone()
+            is not None
+        )
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_run_evidence WHERE run_id=?",
+                (shelf_run_id,),
+            ).fetchone()
             is None
         )
         assert (
@@ -1769,5 +1777,5 @@ def test_side_effect_free_backups_and_compaction_only_recovery(
         assert status["retention_enabled"] is True
         assert status["auto_vacuum_mode"] == "incremental"
         assert status["live_size_bytes"] == payload["after_bytes"]
-        assert status["evidence_quota_bytes"] == 512 * 1024 * 1024
+        assert status["evidence_quota_bytes"] == 2 * 1024 * 1024 * 1024
         assert status["evidence_status"] == "healthy"

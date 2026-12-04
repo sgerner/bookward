@@ -42,7 +42,7 @@ def test_recommendation_responses_create_ranked_run_and_impressions(database):
         (run_id,),
     )
     assert run["policy"] == "rating-neighborhood"
-    assert run["policy_version"] == "rating-kernel-recency-era-confidence-interaction-installation-slate-v2"
+    assert run["policy_version"] == "rating-kernel-recency-era-confidence-interaction-installation-slate-v3"
     assert run["candidate_count"] == len(recommendations)
     assert impressions["count"] == len(recommendations)
     assert row(
@@ -141,7 +141,7 @@ def test_confident_existing_actions_reorder_live_results_before_page_limit(datab
     assert recommendations[0]["score"] > recommendations[1]["score"]
     run = row("SELECT policy_version,metadata FROM recommendation_runs WHERE id=?", (run_id,))
     metadata = json.loads(run["metadata"])["interaction_learning"]
-    assert run["policy_version"] == "rating-kernel-recency-era-confidence-interaction-installation-slate-v2"
+    assert run["policy_version"] == "rating-kernel-recency-era-confidence-interaction-installation-slate-v3"
     assert metadata["mode"] == "confidence_gated_live"
     assert metadata["applied"] is True
     assert metadata["observed_books"] == 12
@@ -1751,12 +1751,18 @@ def test_read_attribution_matches_canonical_variants_and_tie_breaks_candidates(d
             )
             return int(cand_id)
 
-        # 1a. Unshown exact title/author beats shown loose subtitle variant (no false-positive attribution)
+        # 1a. Shown subtitle edition beats unshown exact duplicate; when both are shown, exact identity tie-breaks
         exact_unimpressed = add_cand(
             "Project Hail Mary", "Andy Weir", key="phm-exact", score=60.0
         )
         loose_subtitle_impressed = add_cand(
             "Project Hail Mary: A Novel", "Andy Weir", key="phm-subtitle", score=99.0
+        )
+        exact_both_impressed = add_cand(
+            "Dune", "Frank Herbert", key="dune-exact", score=60.0
+        )
+        loose_both_impressed = add_cand(
+            "Dune: Deluxe Edition", "Frank Herbert", key="dune-subtitle", score=99.0
         )
         # 1b. Unshown exact ISBN beats shown loose work-ID sibling
         isbn_exact_unimpressed = add_cand(
@@ -1825,6 +1831,8 @@ def test_read_attribution_matches_canonical_variants_and_tie_breaks_candidates(d
 
     impressed_ids = [
         loose_subtitle_impressed,
+        exact_both_impressed,
+        loose_both_impressed,
         loose_work_impressed,
         subtitle_only_cand,
         article_cand,
@@ -1847,6 +1855,7 @@ def test_read_attribution_matches_canonical_variants_and_tie_breaks_candidates(d
             "INSERT INTO reads(title,author,rating,read_at,isbn,source) VALUES(?,?,?,?,?,?)",
             [
                 ("Project Hail Mary", "Andy Weir", 5, "2025-03-05", None, "goodreads_csv"),
+                ("Dune", "Frank Herbert", 5, "2025-03-05", None, "goodreads_csv"),
                 ("Unrelated Reader Title", "Other Credit", 5, "2025-03-05", "9780140449136", "goodreads_csv"),
                 ("The Dispossessed", "Ursula K. Le Guin", 5, "2025-03-05", None, "goodreads_csv"),
                 ("Left Hand of Darkness", "Ursula K. Le Guin", 5, "2025-03-05", None, "goodreads_csv"),
@@ -1874,7 +1883,7 @@ def test_read_attribution_matches_canonical_variants_and_tie_breaks_candidates(d
         )
 
     summary = attribute_read_outcomes()
-    assert summary["outcomes_created"] == 5
+    assert summary["outcomes_created"] == 7
     attributed_candidates = {
         int(item["candidate_id"])
         for item in [
@@ -1885,13 +1894,16 @@ def test_read_attribution_matches_canonical_variants_and_tie_breaks_candidates(d
         ]
     }
     assert attributed_candidates == {
+        loose_subtitle_impressed,
+        exact_both_impressed,
         subtitle_only_cand,
         article_cand,
         numeric_cand,
         isbn_higher,
         work_cand,
     }
-    assert loose_subtitle_impressed not in attributed_candidates
+    assert exact_unimpressed not in attributed_candidates
+    assert loose_both_impressed not in attributed_candidates
     assert loose_work_impressed not in attributed_candidates
 
 
@@ -4733,6 +4745,7 @@ def test_successive_decisions_enforce_lifo_undo_order_bulk_sorting_and_profile_i
     second_account = profiles.create_account(
         "second-reader", "test-password-with-sufficient-length", role="user"
     )
+    profiles.update_password(second_account["id"], "test-password-with-sufficient-length")
     second_session, _ = profiles.create_session(second_account["id"])
     second_headers = {"x-bookward-session": second_session}
     with profile_scope(second_account["profile_id"]):

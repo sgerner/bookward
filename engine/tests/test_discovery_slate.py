@@ -29,7 +29,7 @@ def test_third_author_repeat_uses_close_candidate_with_bounded_displacement():
 
     assert [item["id"] for item in ranked] == [1, 2, 4, 3, 5]
     assert [item["score"] for item in ranked] == [100, 99, 97, 98, 40]
-    assert diagnostics["policy_version"] == "discovery-slate-v1"
+    assert diagnostics["policy_version"] == "discovery-slate-v2"
     assert diagnostics["applied"] is True
     assert diagnostics["author_repeat_swaps"] == 1
     assert diagnostics["similarity_swaps"] == 0
@@ -236,7 +236,140 @@ def test_diversity_layer_is_deterministic_before_paginated_responses(tmp_path: P
         (full_run_id,),
     )
     metadata = json.loads(run["metadata"])
-    assert run["policy_version"] == "rating-kernel-recency-era-confidence-interaction-installation-slate-v2"
-    assert metadata["discovery_slate"]["policy_version"] == "discovery-slate-v1"
+    assert run["policy_version"] == "rating-kernel-recency-era-confidence-interaction-installation-slate-v3"
+    assert metadata["discovery_slate"]["policy_version"] == "discovery-slate-v2"
     assert metadata["discovery_slate"]["author_repeat_swaps"] > 0
     assert "Series Author" not in json.dumps(metadata["discovery_slate"])
+
+
+def test_slate_caps_contributors_across_initials_suffixes_role_notes_and_coauthors():
+    recommendations = [
+        book(1, "N. K. Jemisin (Goodreads Author)", 100.0),
+        book(2, "Kurt Vonnegut III", 99.5),
+        book(3, "N.K. Jemisin & Mac Walters", 99.0),
+        book(4, "Kurt Vonnegut, Jr. (Author)", 98.5),
+        book(5, "Ursula K. Le Guin", 98.0),
+        book(6, "Octavia E. Butler", 97.5),
+        book(7, "Fran Wilde with N. K. Jemisin, Jr.", 97.0),
+        book(8, "Kurt Vonnegut", 96.5),
+        {
+            **book(9, "Ted Chiang", 96.0),
+            "explanation": [
+                "Closest highly rated title: Stories of Your Life and Others",
+                "From Speculative Feed",
+                "Reduced: catalog details are sparse",
+            ],
+        },
+        book(10, "Susanna Clarke", 95.5),
+    ]
+
+    ranked, diagnostics = diversify_discovery_slate(recommendations)
+    top_eight = ranked[:8]
+
+    from afterword_engine.identity import book_row_author_identity_keys
+
+    contributor_counts: dict[str, int] = {}
+    for item in top_eight:
+        for key in book_row_author_identity_keys(item):
+            contributor_counts[key] = contributor_counts.get(key, 0) + 1
+
+    assert contributor_counts["nk jemisin"] == 2
+    assert contributor_counts["kurt vonnegut"] == 2
+    assert all(count <= 2 for count in contributor_counts.values())
+    assert diagnostics["applied"] is True
+    assert diagnostics["author_repeat_swaps"] >= 2
+
+    promoted_chiang = next(item for item in top_eight if item["id"] == 9)
+    assert promoted_chiang["explanation"] == [
+        "Closest highly rated title: Stories of Your Life and Others",
+        "From Speculative Feed",
+        "Moved up for variety so one author does not crowd your top picks",
+        "Reduced: catalog details are sparse",
+    ]
+
+
+def test_placeholder_and_empty_authors_never_collide_as_repeats():
+    recommendations = [
+        book(1, "Unknown author", 100.0),
+        book(2, "Unknown author", 99.5),
+        book(3, "Unknown author", 99.0),
+        book(4, "Various", 98.5),
+        book(5, "Various", 98.0),
+        book(6, "Various", 97.5),
+        book(7, "", 97.0),
+        book(8, "", 96.5),
+        book(9, "Distinct Author", 96.0),
+    ]
+
+    ranked, diagnostics = diversify_discovery_slate(recommendations)
+
+    assert [item["id"] for item in ranked] == [1, 2, 3, 4, 5, 6, 7, 8, 9]
+    assert diagnostics["applied"] is False
+    assert diagnostics["author_repeat_swaps"] == 0
+
+
+def test_mixed_coauthor_identities_skip_saturated_partner_and_reuse_identity_cache(monkeypatch):
+    from afterword_engine import identity as identity_mod
+
+    identity_mod._cached_book_author_identity_keys.cache_clear()
+    uncached_calls = 0
+    orig_uncached = identity_mod._book_author_identity_keys_uncached
+
+    def counting_uncached(*values):
+        nonlocal uncached_calls
+        uncached_calls += 1
+        return orig_uncached(*values)
+
+    monkeypatch.setattr(
+        identity_mod, "_book_author_identity_keys_uncached", counting_uncached
+    )
+
+    recommendations = [
+        book(1, "A. B. Meridian (Goodreads Author)", 100.0),
+        book(2, "C. D. Relay & A.B. Meridian", 99.5),
+        book(3, "C.D. Relay (Author)", 99.0),
+        book(4, "U. V. Anchor", 98.8),
+        book(5, "W. X. Harbor", 98.6),
+        book(6, "Y. Z. Beacon", 98.4),
+        # Slot 7 (index 6) overflows "ab meridian" (already 2 in slots 1..2).
+        book(7, "A. B. Meridian, Jr. with E. F. Beacon", 98.2),
+        # Slot 8 (index 7) does NOT mention Meridian, so naive primary-only or single-key
+        # checks might promote it into slot 7, but its co-author "cd relay" already has 2 books!
+        book(8, "G. H. Prism & C. D. Relay", 98.0),
+        # Tied-score valid candidates: nearest/earliest (id=9) must win slot 7, and id=10 wins slot 8.
+        book(9, "H. J. Solis", 97.0),
+        book(10, "K. L. Vance with M. N. Tor", 97.0),
+        book(11, "P. Q. Arden", 96.5),
+    ]
+
+    ranked_first, diag_first = diversify_discovery_slate(recommendations)
+    first_misses = uncached_calls
+    ranked_second, diag_second = diversify_discovery_slate(recommendations)
+
+    # Every unique contributor string tuple was parsed once on the cold call and
+    # served 100% from #459's _cached_book_author_identity_keys on the warm call.
+    assert first_misses == len(recommendations)
+    assert uncached_calls == first_misses
+    assert identity_mod._cached_book_author_identity_keys.cache_info().hits >= len(
+        recommendations
+    )
+
+    assert [item["id"] for item in ranked_first] == [
+        item["id"] for item in ranked_second
+    ]
+    assert diag_first == diag_second
+    # Slot 7 promotes id=9 (skipping saturated co-author id=8), and slot 8 promotes id=10!
+    assert [item["id"] for item in ranked_first[:8]] == [1, 2, 3, 4, 5, 6, 9, 10]
+    assert [item["id"] for item in ranked_first[8:]] == [7, 8, 11]
+
+    original_pos = {item["id"]: idx for idx, item in enumerate(recommendations)}
+    for idx, item in enumerate(ranked_first[:8]):
+        assert abs(idx - original_pos[item["id"]]) <= discovery_slate.MAX_DISPLACEMENT
+
+    contributor_counts: dict[str, int] = {}
+    for item in ranked_first[:8]:
+        for key in identity_mod.book_row_author_identity_keys(item):
+            contributor_counts[key] = contributor_counts.get(key, 0) + 1
+    assert contributor_counts["ab meridian"] == 2
+    assert contributor_counts["cd relay"] == 2
+    assert all(count <= 2 for count in contributor_counts.values())
