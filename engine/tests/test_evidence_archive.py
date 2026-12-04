@@ -618,9 +618,10 @@ def test_runtime_source_lineage_includes_evidence_archive_in_decision_and_scorin
     decision_evidence_module._runtime_source_lineage.cache_clear()
     try:
         lineage = decision_evidence_module._runtime_source_lineage()
-        assert len(lineage["source_hashes"]) == 22
+        assert len(lineage["source_hashes"]) == 23
         assert "evidence_archive.py" in lineage["source_hashes"]
         assert "read_profile.py" in lineage["source_hashes"]
+        assert "run_metadata.py" in lineage["source_hashes"]
         expected_archive_sha = hashlib.sha256(
             Path(evidence_archive.__file__).read_bytes()
         ).hexdigest()
@@ -678,7 +679,7 @@ def test_runtime_source_lineage_includes_evidence_archive_in_decision_and_scorin
         for ev in (decision_ev, scoring_ev):
             assert ev["capture_status"] == "complete"
             hashes = ev["policy"]["source_hashes"]
-            assert len(hashes) == 22
+            assert len(hashes) == 23
             assert hashes["evidence_archive.py"] == expected_archive_sha
             assert ev["policy"]["runtime_code_id"] == lineage["runtime_code_id"]
 
@@ -793,7 +794,7 @@ def test_legacy_pre_extraction_20_module_payloads_load_and_replay_cleanly(databa
         legacy_hashes = {
             k: v
             for k, v in modern_decision["policy"]["source_hashes"].items()
-            if k not in {"evidence_archive.py", "read_profile.py"}
+            if k not in {"evidence_archive.py", "read_profile.py", "run_metadata.py"}
         }
         assert len(legacy_hashes) == 20
         assert "evidence_archive.py" not in legacy_hashes

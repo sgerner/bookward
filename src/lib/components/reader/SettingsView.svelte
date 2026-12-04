@@ -1345,7 +1345,7 @@
           </p>
         </div>
         <form method="POST" action="?/setEvidenceRotation" use:enhance={setPending("toggle-evidence-rotation")}>
-          <ProfileField profileId={data.user?.profile_id} />
+          <ProfileField profileId={data.user?.profile_id} view={activeView} />
           <input type="hidden" name="enabled" value={backupStatus.evidence_rotation_enabled ? "0" : "1"} />
           <button class="btn btn-reflow min-h-11 w-full preset-tonal-surface text-xs" type="submit" disabled={restoreFenced} aria-disabled={isPending("toggle-evidence-rotation")} aria-busy={isPending("toggle-evidence-rotation")}>
             {backupStatus.evidence_rotation_enabled ? "Pause evidence rotation" : "Enable evidence rotation"}
@@ -1367,13 +1367,13 @@
         </div>
         <div class="grid min-w-0 gap-2">
           <form method="POST" action="?/compactStorage" use:enhance={setPending("compact-storage")}>
-            <ProfileField profileId={data.user?.profile_id} />
+            <ProfileField profileId={data.user?.profile_id} view={activeView} />
             <button class="btn btn-reflow min-h-11 w-full preset-tonal-primary" type="submit" disabled={restoreFenced} aria-disabled={isPending("compact-storage")} aria-busy={isPending("compact-storage")}>
               <RefreshCw size={16} class={isPending("compact-storage") ? "animate-spin" : ""} /> Compact storage
             </button>
           </form>
           <form method="POST" action="?/setStorageRetention" use:enhance={setPending("toggle-retention")}>
-            <ProfileField profileId={data.user?.profile_id} />
+            <ProfileField profileId={data.user?.profile_id} view={activeView} />
             <input type="hidden" name="enabled" value={backupStatus.retention_enabled ? "0" : "1"} />
             <button class="btn btn-reflow min-h-11 w-full preset-tonal-surface text-xs" type="submit" disabled={restoreFenced} aria-disabled={isPending("toggle-retention")} aria-busy={isPending("toggle-retention")}>
               {backupStatus.retention_enabled ? "Pause automatic retention" : "Enable automatic retention"}
@@ -1386,7 +1386,7 @@
     <div class="grid min-w-0 gap-5 lg:grid-cols-2">
       <div class="min-w-0">
         <form method="POST" action="?/createBackup" use:enhance={setPending("create-backup")}>
-          <ProfileField profileId={data.user?.profile_id} />
+          <ProfileField profileId={data.user?.profile_id} view={activeView} />
           {#if backupStatus.recovery_hold}
             <label class="mb-3 flex min-h-10 cursor-pointer items-center gap-3 text-xs leading-5 text-surface-800-200">
               <input class="checkbox size-6 shrink-0" type="checkbox" name="confirmRecoveryHold" value="CONFIRM" required />
@@ -1433,7 +1433,7 @@
         {/if}
         {#if backupStatus.backups.length}
           <form class="mt-4 space-y-3" method="POST" action="?/restoreBackup" use:enhance={setPending("restore-backup")}>
-            <ProfileField profileId={data.user?.profile_id} />
+            <ProfileField profileId={data.user?.profile_id} view={activeView} />
             <label class="block min-w-0 text-sm font-medium text-surface-800-200">Backup<select class="select mt-2 w-full" name="backupId" required>
               {#each backupStatus.backups as backup (backup.id)}
                 {@const optionCounts = formatBackupCounts(backup)}
@@ -1475,7 +1475,7 @@
     action="?/connectGoodreads"
     use:enhance={setPending("goodreads-rss")}
   >
-    <ProfileField profileId={data.user?.profile_id} />
+    <ProfileField profileId={data.user?.profile_id} view={activeView} />
     <div class="mb-5 flex flex-wrap items-center justify-between gap-3">
       <div class="flex min-w-0 flex-wrap items-center gap-3">
         <span
@@ -1556,7 +1556,7 @@
     enctype="multipart/form-data"
     use:enhance={setPending("csv-import")}
   >
-    <ProfileField profileId={data.user?.profile_id} />
+    <ProfileField profileId={data.user?.profile_id} view={activeView} />
     <div class="mb-5 flex flex-wrap items-center justify-between gap-3">
       <div class="flex min-w-0 flex-wrap items-center gap-3">
         <span
@@ -1609,7 +1609,7 @@
     action="?/configureLibrar"
     use:enhance={setPending("librarr", optimisticLibrarr)}
   >
-    <ProfileField profileId={data.user?.profile_id} />
+    <ProfileField profileId={data.user?.profile_id} view={activeView} />
     <div class="mb-5 flex flex-wrap items-center justify-between gap-3">
       <div class="flex min-w-0 flex-wrap items-center gap-3">
         <span
@@ -1724,7 +1724,7 @@
       action="?/configureEmbeddings"
       use:enhance={setPending("embeddings", optimisticEmbeddings)}
     >
-      <ProfileField profileId={data.user?.profile_id} />
+      <ProfileField profileId={data.user?.profile_id} view={activeView} />
       {#if hasUnreadableSecret("embedding_api_key")}
         <p class="border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm leading-6" role="alert">
           Saved embedding API key could not be decrypted with the current encryption key. Enter a new API key or clear the saved key.
@@ -1826,7 +1826,7 @@
         use:enhance={setPending("rebuild-embeddings")}
         class="w-full"
       >
-        <ProfileField profileId={data.user?.profile_id} />
+        <ProfileField profileId={data.user?.profile_id} view={activeView} />
         <button
           class="btn btn-reflow min-h-11 w-full preset-filled-warning-500"
           type="submit"
@@ -1888,7 +1888,7 @@
       action="?/configureGoogleBooks"
       use:enhance={setPending("google-books")}
     >
-      <ProfileField profileId={data.user?.profile_id} />
+      <ProfileField profileId={data.user?.profile_id} view={activeView} />
       <label class="block text-sm font-medium text-surface-800-200"
         >API key<input
           class="input mt-2"
@@ -2038,7 +2038,7 @@
           action="?/retryCatalogAudit"
           use:enhance={setPending("catalog-audit-retry")}
         >
-          <ProfileField profileId={data.user?.profile_id} />
+          <ProfileField profileId={data.user?.profile_id} view={activeView} />
           <button
             class="btn btn-sm min-h-9 preset-tonal-secondary"
             type="submit"
@@ -2061,7 +2061,7 @@
         action="?/auditCatalog"
         use:enhance={setPending("catalog-audit-incremental")}
       >
-        <ProfileField profileId={data.user?.profile_id} />
+        <ProfileField profileId={data.user?.profile_id} view={activeView} />
         <input type="hidden" name="mode" value="incremental" />
         <button
           class="btn btn-reflow min-h-11 w-full preset-filled-primary-500"
@@ -2081,7 +2081,7 @@
         action="?/auditCatalog"
         use:enhance={setPending("catalog-audit-full")}
       >
-        <ProfileField profileId={data.user?.profile_id} />
+        <ProfileField profileId={data.user?.profile_id} view={activeView} />
         <input type="hidden" name="mode" value="full" />
         <button
           class="btn btn-reflow min-h-11 w-full preset-tonal-secondary"
@@ -2165,7 +2165,7 @@
       action="?/configureLlmRerank"
       use:enhance={setPending("llm-rerank", optimisticLlmRerank)}
     >
-      <ProfileField profileId={data.user?.profile_id} />
+      <ProfileField profileId={data.user?.profile_id} view={activeView} />
       <input type="hidden" name="provider" value={llmProvider} />
       <StatusRegion
         message={llmMode === "cloud" ? llmCatalogStatusMessage : llmLocalModelsStatusMessage}
@@ -2520,7 +2520,7 @@
     {/if}
 
     <form method="POST" action="?/createApiToken" use:enhance={setPending("create-api-token")} class="flex flex-col gap-3 sm:flex-row sm:items-end">
-      <ProfileField profileId={data.user?.profile_id} />
+      <ProfileField profileId={data.user?.profile_id} view={activeView} />
       <label class="block min-w-0 flex-1 text-sm font-medium text-surface-800-200">
         Token name
         <input class="input mt-2" name="name" maxlength="100" placeholder="Home Assistant" required />
@@ -2547,7 +2547,7 @@
                 <details>
                   <summary class="btn btn-sm btn-reflow min-h-9 cursor-pointer preset-tonal-error" aria-label={`Revoke API token ${token.name}`}><Trash size={14} /> Revoke</summary>
                   <form method="POST" action="?/revokeApiToken" use:enhance={setPending(`revoke-api-token-${token.id}`, optimisticRevokeToken)} class="mt-2 grid max-w-xs justify-items-start gap-2">
-                    <ProfileField profileId={data.user?.profile_id} />
+                    <ProfileField profileId={data.user?.profile_id} view={activeView} />
                     <input type="hidden" name="id" value={token.id} />
                     <p class="text-xs text-surface-700-300">Apps using this token will lose access to Bookward.</p>
                     <button class="btn btn-sm btn-reflow min-h-9 preset-filled-error-500" type="submit" aria-label={`Confirm revoke: ${token.name}`} aria-disabled={isPending(`revoke-api-token-${token.id}`)} aria-busy={isPending(`revoke-api-token-${token.id}`)}>Confirm revoke</button>
@@ -2569,7 +2569,7 @@
     class="card preset-tonal-surface p-5 sm:p-6 lg:col-span-2"
   >
     <form method="POST" action="?/configureDigest" use:enhance={setPending("digest-settings", optimisticDigestSettings)}>
-      <ProfileField profileId={data.user?.profile_id} />
+      <ProfileField profileId={data.user?.profile_id} view={activeView} />
       <div class="relative flex min-w-0 flex-wrap items-center gap-4">
         <span class="grid size-11 shrink-0 place-items-center preset-tonal-secondary" aria-hidden="true"><Bell size={20} /></span>
         <div class="min-w-0 flex-1">
@@ -2756,13 +2756,13 @@
       </button>
       {#each ["discord", "email"] as const as channel}
         {#if shouldShowDigestTestButton(digestSettings, digestDraft, channel)}<form method="POST" action="?/sendDigestTest" use:enhance={setPending(`digest-test-${channel}`)}>
-          <ProfileField profileId={data.user?.profile_id} />
+          <ProfileField profileId={data.user?.profile_id} view={activeView} />
           <input type="hidden" name="channel" value={channel} />
           <button class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" type="submit" disabled={!canTestDigestChannel(digestSettings, digestDraft, channel)} aria-disabled={isPending(`digest-test-${channel}`)} aria-busy={isPending(`digest-test-${channel}`)}>{#if isPending(`digest-test-${channel}`)}<RefreshCw size={15} class="animate-spin" />{:else if channel === "discord"}<MessageCircle size={15} />{:else}<Mail size={15} />{/if} Send {channel} test</button>
         </form>{/if}
       {/each}
       <form method="POST" action="?/runDigest" use:enhance={setPending("digest-run")} class="sm:ml-auto">
-        <ProfileField profileId={data.user?.profile_id} />
+        <ProfileField profileId={data.user?.profile_id} view={activeView} />
         <button class="btn btn-sm btn-reflow min-h-10 preset-filled-tertiary-500" type="submit" disabled={!canRunDigestNow(digestSettings, digestDraft)} aria-disabled={isPending("digest-run")} aria-busy={isPending("digest-run")}>{#if isPending("digest-run")}<RefreshCw size={15} class="animate-spin" />{:else}<Send size={15} />{/if} Run digest now</button>
       </form>
     </div>
@@ -2816,7 +2816,7 @@
             {#if delivery.status === "sent"}<Check size={16} class="shrink-0" />{:else if delivery.status === "failed"}<TriangleAlert size={16} class="shrink-0" />{:else}<Clock size={16} class="shrink-0" aria-hidden="true" />{/if}
             <span class="min-w-0 flex-1 break-words">{channelLabel} weekly delivery{#if delivery.period_key}{` (${delivery.period_key})`}{/if}: <strong>{delivery.status}</strong>{#if delivery.sent_at}{` · ${formatDeliveryDate(delivery.sent_at)}`}{:else if delivery.updated_at}{` · ${formatDeliveryDate(delivery.updated_at)}`}{/if}{#if delivery.error}<span class="mt-1 block text-xs">{delivery.error}</span>{/if}</span>
             {#if delivery.status === "failed"}<form method="POST" action="?/retryDigest" use:enhance={setPending(`digest-retry-${delivery.channel}`)}>
-              <ProfileField profileId={data.user?.profile_id} /><input type="hidden" name="id" value={delivery.id} /><button class="btn btn-sm btn-reflow min-h-9 preset-tonal-secondary" type="submit" aria-label={`Retry ${delivery.channel} delivery`} aria-disabled={isPending(`digest-retry-${delivery.channel}`)} aria-busy={isPending(`digest-retry-${delivery.channel}`)}><RefreshCw size={14} class={isPending(`digest-retry-${delivery.channel}`) ? "animate-spin" : ""} /> Retry</button></form>{/if}
+              <ProfileField profileId={data.user?.profile_id} view={activeView} /><input type="hidden" name="id" value={delivery.id} /><button class="btn btn-sm btn-reflow min-h-9 preset-tonal-secondary" type="submit" aria-label={`Retry ${delivery.channel} delivery`} aria-disabled={isPending(`digest-retry-${delivery.channel}`)} aria-busy={isPending(`digest-retry-${delivery.channel}`)}><RefreshCw size={14} class={isPending(`digest-retry-${delivery.channel}`) ? "animate-spin" : ""} /> Retry</button></form>{/if}
           </div>
         {/each}
       </div>

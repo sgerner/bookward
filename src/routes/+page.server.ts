@@ -47,6 +47,7 @@ import {
   mapOverviewSlicePayload,
 } from "#lib/server/overview.js";
 import { toPageBook } from "#lib/server/recommendations.js";
+import { hasCachedFormData, requestFormData } from "#lib/server/request-context.js";
 import { z } from "zod";
 import { fallbackBackupStatus, type BackupStatus } from "#lib/backup-status.js";
 import {
@@ -78,6 +79,7 @@ type Overview = {
   };
   jobs?: unknown;
   recommendation_run_id?: string;
+  recommendations_has_more?: boolean;
   recommendations: Array<{
     id: number;
     recommendation_run_id?: string;
@@ -98,7 +100,6 @@ type Overview = {
     source_enabled?: boolean;
     quality_status?: string | null;
   }>;
-  recommendations_has_more?: boolean;
   recommendation_genres?: string[];
   decisions?: Overview["recommendations"];
   decisions_has_more?: boolean;
@@ -233,7 +234,61 @@ const toProfileLlmRerank = (
   cooldown_until: raw?.cooldown_until ?? "",
 });
 
-export const load: PageServerLoad = async ({ url, locals, cookies }) => {
+const NON_DISCOVER_VIEWS = new Set(["saved", "decisions", "sources", "settings"]);
+
+async function resolveExplicitLoadView(
+  url: URL,
+  request: Request | undefined,
+): Promise<string | null> {
+  const explicitView = url.searchParams.get("view")?.trim() || null;
+  if (explicitView) return explicitView;
+  if (request?.method === "POST") {
+    const contentType = request.headers?.get("content-type") || "";
+    const isFormBody =
+      contentType.includes("multipart/form-data") ||
+      contentType.includes("application/x-www-form-urlencoded");
+    if (isFormBody && (!request.bodyUsed || hasCachedFormData(request))) {
+      try {
+        const form = await requestFormData(request);
+        const submittedView = form.get("view");
+        if (typeof submittedView === "string" && submittedView.trim()) {
+          return submittedView.trim();
+        }
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+function shouldTrackDiscoverImpressions(
+  explicitView: string | null,
+  url: URL,
+  request: Request | undefined,
+): boolean {
+  const isInvalidatedDataRequest = (() => {
+    if (url.searchParams.has("x-sveltekit-invalidated")) return true;
+    if (request?.headers?.get("x-sveltekit-invalidated")?.trim()) return true;
+    if (!request?.url) return false;
+    try {
+      return new URL(request.url).searchParams.has("x-sveltekit-invalidated");
+    } catch {
+      return false;
+    }
+  })();
+  const isMutationOrRevalidation =
+    Boolean(request?.method && !["GET", "HEAD"].includes(request.method)) ||
+    isInvalidatedDataRequest;
+  if (explicitView) {
+    if (explicitView === "discover") return true;
+    if (NON_DISCOVER_VIEWS.has(explicitView)) return false;
+    return !isMutationOrRevalidation;
+  }
+  return !isMutationOrRevalidation;
+}
+
+export const load: PageServerLoad = async ({ url, request, locals, cookies }) => {
   if (locals?.engineUnavailable) {
     throwEngineUnavailable(locals.engineUnavailableReason);
   }
@@ -249,7 +304,13 @@ export const load: PageServerLoad = async ({ url, locals, cookies }) => {
     found?: boolean;
     recommendation_run_id?: string;
   };
-  const activeView = readView(url.searchParams.get("view"));
+  const explicitView = await resolveExplicitLoadView(url, request);
+  const activeView = readView(explicitView);
+  const trackImpressions = shouldTrackDiscoverImpressions(
+    explicitView,
+    url,
+    request,
+  );
   const decisionFilter =
     activeView === "decisions"
       ? readDecisionFilter(url.searchParams.get("filter"))
@@ -263,13 +324,6 @@ export const load: PageServerLoad = async ({ url, locals, cookies }) => {
         recovery_hold_at: status.recovery_hold_at ?? null,
       }))
       .catch(() => fallbackBackupStatus);
-  const isSettings = activeView === "settings";
-  const backupStatusRequest = isSettings
-    ? fetchBackupStatus()
-    : Promise.resolve(null);
-  const catalogQualityRequest = isSettings
-    ? engine<unknown>("/api/candidates/quality").catch(() => null)
-    : Promise.resolve(null);
   let digestPeriod =
     activeView === "discover" ? url.searchParams.get("digest_period") : null;
   let review: DigestReviewResponse | null = null;
@@ -286,11 +340,20 @@ export const load: PageServerLoad = async ({ url, locals, cookies }) => {
     filter: decisionFilter,
     recommendationLimit: 24,
     decisionLimit: 24,
+    trackImpressions: activeView === "discover" ? trackImpressions : undefined,
     trackRecommendations: !(digestPeriod && review),
   });
+  const overviewRequest = engine<Overview>(overviewPath);
+  const isSettings = activeView === "settings";
+  const backupStatusRequest = isSettings
+    ? fetchBackupStatus()
+    : Promise.resolve(null);
+  const catalogQualityRequest = isSettings
+    ? engine<unknown>("/api/candidates/quality").catch(() => null)
+    : Promise.resolve(null);
   let overview: Overview;
   try {
-    overview = await engine<Overview>(overviewPath);
+    overview = await overviewRequest;
   } catch (error) {
     if (error instanceof EngineError && error.status === 401) {
       cookies?.delete(SESSION_COOKIE, sessionCookieDeleteOptions(url));
@@ -410,7 +473,7 @@ export const load: PageServerLoad = async ({ url, locals, cookies }) => {
       : [];
     const digestRunId =
       typeof review.recommendation_run_id === "string"
-        ? review.recommendation_run_id
+        ? review.recommendation_run_id.trim()
         : "";
     if (Array.isArray(review.items)) {
       digestReviewBooks = review.items.map((item) =>
@@ -418,7 +481,7 @@ export const load: PageServerLoad = async ({ url, locals, cookies }) => {
           ...item,
           recommendation_run_id:
             item.status === "recommended"
-              ? (item.recommendation_run_id ?? digestRunId)
+              ? item.recommendation_run_id?.trim() || digestRunId
               : "",
         }),
       );

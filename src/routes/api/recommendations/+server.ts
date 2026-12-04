@@ -1,5 +1,5 @@
 import type { RequestHandler } from "./$types";
-import { engineStatus, engine } from "#lib/server/engine.js";
+import { engineStatus, engineWithHeaders } from "#lib/server/engine.js";
 import { toPageBook, type Recommendation } from "#lib/server/recommendations.js";
 import { z } from "zod";
 
@@ -15,6 +15,11 @@ const querySchema = z.object({
   ]).default("recommended"),
   limit: z.coerce.number().int().min(1).max(24).default(8),
   offset: z.coerce.number().int().min(0).max(1_000_000).default(0),
+  seed_run_id: z
+    .string()
+    .trim()
+    .regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/)
+    .optional(),
   search: z.string().trim().max(200).optional(),
   genre: z.string().trim().max(100).optional(),
 });
@@ -27,17 +32,57 @@ export const GET: RequestHandler = async ({ url }) => {
 
   const params = new URLSearchParams({
     status: parsed.data.status,
-    limit: String(parsed.data.limit + 1),
+    limit: String(parsed.data.limit),
     offset: String(parsed.data.offset),
+    ...(parsed.data.seed_run_id ? { seed_run_id: parsed.data.seed_run_id } : {}),
   });
   if (parsed.data.search) params.set("search", parsed.data.search);
   if (parsed.data.genre) params.set("genre", parsed.data.genre);
   try {
-    const items = await engine<Recommendation[]>(`/api/recommendations?${params.toString()}`);
-    return Response.json({
-      items: items.slice(0, parsed.data.limit).map(toPageBook),
-      has_more: items.length > parsed.data.limit,
+    const { data: items, headers } = await engineWithHeaders<Recommendation[]>(
+      `/api/recommendations?${params.toString()}`,
+    );
+    const hasMoreHeader = headers.get("x-bookward-has-more")?.trim().toLowerCase();
+    const has_more =
+      hasMoreHeader === "true"
+        ? true
+        : hasMoreHeader === "false"
+          ? false
+          : items.length >= parsed.data.limit;
+    const rawRunId = headers.get("x-bookward-recommendation-run")?.trim() ?? "";
+    const mappedItems = items.slice(0, parsed.data.limit).map((item) => {
+      const pageBook = toPageBook(item);
+      return {
+        ...pageBook,
+        recommendation_run_id:
+          pageBook.status === "recommended"
+            ? pageBook.recommendation_run_id.trim() || rawRunId
+            : "",
+      };
     });
+    const hasEligibleExposure = mappedItems.some(
+      (item) => item.status === "recommended",
+    );
+    const recommendation_run_id = hasEligibleExposure
+      ? mappedItems.find(
+          (item) => item.status === "recommended" && item.recommendation_run_id,
+        )?.recommendation_run_id || rawRunId
+      : "";
+    const responseHeaders = new Headers();
+    if (hasMoreHeader === "true" || hasMoreHeader === "false") {
+      responseHeaders.set("X-Bookward-Has-More", hasMoreHeader);
+    }
+    if (recommendation_run_id) {
+      responseHeaders.set("X-Bookward-Recommendation-Run", recommendation_run_id);
+    }
+    return Response.json(
+      {
+        items: mappedItems,
+        has_more,
+        recommendation_run_id,
+      },
+      { headers: responseHeaders },
+    );
   } catch (error) {
     return Response.json({ message: errorMessage(error) }, { status: engineStatus(error) });
   }

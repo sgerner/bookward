@@ -2180,6 +2180,91 @@ describe("page actions", () => {
     });
   });
 
+  it("attaches recommendation_run_id only to recommended discovery books on overview load", async () => {
+    const overview = {
+      recommendation_run_id: "run-discover-only",
+      recommendations_has_more: false,
+      recommendations: [
+        {
+          id: 1,
+          title: "Discovery Pick",
+          author: "Author A",
+          description: "",
+          cover_url: "",
+          source_url: "",
+          release_date: null,
+          date_kind: "unknown",
+          genres: [],
+          score: 92,
+          metadata_confidence: 1,
+          explanation: ["Strong match"],
+          status: "recommended",
+          source_name: "Demo",
+        },
+        {
+          id: 2,
+          title: "Shortlisted Pick",
+          author: "Author B",
+          description: "",
+          cover_url: "",
+          source_url: "",
+          release_date: null,
+          date_kind: "unknown",
+          genres: [],
+          score: 88,
+          metadata_confidence: 1,
+          explanation: ["Saved earlier"],
+          status: "saved",
+          source_name: "Demo",
+        },
+      ],
+      decisions: [],
+      history: [],
+      sources: [],
+      settings: {
+        embedding_backend: "local",
+        embedding_model: "hashing-768",
+        embedding_url: "",
+        embedding_api_key_set: false,
+        librarr_url: "",
+        librarr_api_key_set: false,
+        librarr_media_type: "audiobook",
+        source_sync_interval_hours: 24,
+        digest: {},
+      },
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(
+        () =>
+          new Response(JSON.stringify(overview), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+      ),
+    );
+    const result = (await load({
+      url: new URL("http://afterword.test/"),
+      locals: { user: null },
+    } as never)) as {
+      recommendations_has_more: boolean;
+      books: Array<{ id: number; status: string; recommendation_run_id: string }>;
+    };
+    expect(result.recommendations_has_more).toBe(false);
+    expect(result.books).toEqual([
+      expect.objectContaining({
+        id: 1,
+        status: "recommended",
+        recommendation_run_id: "run-discover-only",
+      }),
+      expect.objectContaining({
+        id: 2,
+        status: "saved",
+        recommendation_run_id: "",
+      }),
+    ]);
+  });
+
   it("throws HTTP 503 without contacting the engine when hooks report an outage", async () => {
     const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
@@ -2842,6 +2927,203 @@ describe("page actions", () => {
     ).toBe(false);
   });
 
+  it("disables impression tracking when loading Settings or submitting Settings form actions", async () => {
+    const overview = {
+      recommendation_run_id: "",
+      recommendations: [],
+      decisions: [],
+      history: [],
+      sources: [],
+      settings: {
+        embedding_backend: "local",
+        embedding_model: "hashing-768",
+        embedding_url: "",
+        embedding_api_key_set: false,
+        librarr_url: "",
+        librarr_api_key_set: false,
+        librarr_media_type: "audiobook",
+        source_sync_interval_hours: 24,
+        digest: {},
+      },
+    };
+    const fetchMock = vi.fn().mockImplementation(
+      () =>
+        new Response(JSON.stringify(overview), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await load({
+      url: new URL("http://afterword.test/?view=settings"),
+      locals: { user: null },
+    } as never);
+    expect(fetchMock.mock.calls[0][0]).toContain("view=settings");
+
+    // Invalidated data reload with explicit ?view=discover tracks impressions; ?view=saved scopes to saved without Discover tracking.
+    fetchMock.mockClear();
+    await load({
+      url: new URL("http://afterword.test/?view=discover"),
+      request: new Request(
+        "http://afterword.test/__data.json?view=discover&x-sveltekit-invalidated=11",
+      ),
+      locals: { user: null },
+    } as never);
+    expect(fetchMock.mock.calls[0][0]).toContain("view=discover");
+    expect(fetchMock.mock.calls[0][0]).not.toContain("track_impressions=false");
+
+    fetchMock.mockClear();
+    await load({
+      url: new URL("http://afterword.test/?view=saved"),
+      request: new Request(
+        "http://afterword.test/__data.json?view=saved&x-sveltekit-invalidated=11",
+      ),
+      locals: { user: null },
+    } as never);
+    expect(fetchMock.mock.calls[0][0]).toContain("view=saved");
+
+    // Non-JS POST form submissions read explicit view from FormData (discover vs settings).
+    fetchMock.mockClear();
+    const settingsForm = new FormData();
+    settingsForm.set("view", "settings");
+    await load({
+      url: new URL("http://afterword.test/?/configureEmbeddings"),
+      request: new Request("http://afterword.test/?/configureEmbeddings", {
+        method: "POST",
+        body: settingsForm,
+      }),
+      locals: { user: null },
+    } as never);
+    expect(fetchMock.mock.calls[0][0]).toContain("view=settings");
+
+    fetchMock.mockClear();
+    const discoverForm = new FormData();
+    discoverForm.set("view", "discover");
+    await load({
+      url: new URL("http://afterword.test/?/decide"),
+      request: new Request("http://afterword.test/?/decide", {
+        method: "POST",
+        body: discoverForm,
+      }),
+      locals: { user: null },
+    } as never);
+    expect(fetchMock.mock.calls[0][0]).toContain("view=discover");
+    expect(fetchMock.mock.calls[0][0]).not.toContain("track_impressions=false");
+  });
+
+  it("fails closed on POST and x-sveltekit-invalidated loads without an explicit view", async () => {
+    const overview = {
+      recommendation_run_id: "",
+      recommendations: [],
+      decisions: [],
+      history: [],
+      sources: [],
+      settings: {
+        embedding_backend: "local",
+        embedding_model: "hashing-768",
+        embedding_url: "",
+        embedding_api_key_set: false,
+        librarr_url: "",
+        librarr_api_key_set: false,
+        librarr_media_type: "audiobook",
+        source_sync_interval_hours: 24,
+        digest: {},
+      },
+    };
+    const fetchMock = vi.fn().mockImplementation(
+      () =>
+        new Response(JSON.stringify(overview), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    // 1. POST form submission lacking `view` in both query string and FormData fails closed
+    // even when Referer points to Discover.
+    const formWithoutView = new FormData();
+    formWithoutView.set("id", "42");
+    formWithoutView.set("status", "saved");
+    await load({
+      url: new URL("http://afterword.test/?/decide"),
+      request: new Request("http://afterword.test/?/decide", {
+        method: "POST",
+        body: formWithoutView,
+        headers: { referer: "http://afterword.test/?view=discover" },
+      }),
+      locals: { user: null },
+    } as never);
+    expect(fetchMock.mock.calls[0][0]).toContain("track_impressions=false");
+
+    // 2. POST without a form body and without `view` fails closed.
+    fetchMock.mockClear();
+    await load({
+      url: new URL("http://afterword.test/?/configureEmbeddings"),
+      request: new Request("http://afterword.test/?/configureEmbeddings", {
+        method: "POST",
+        headers: { referer: "http://afterword.test/" },
+      }),
+      locals: { user: null },
+    } as never);
+    expect(fetchMock.mock.calls[0][0]).toContain("track_impressions=false");
+
+    // 3. POST with an unrecognized `view` value fails closed on mutation re-renders.
+    fetchMock.mockClear();
+    const unknownViewForm = new FormData();
+    unknownViewForm.set("view", "unexpected-tab");
+    await load({
+      url: new URL("http://afterword.test/?/decide"),
+      request: new Request("http://afterword.test/?/decide", {
+        method: "POST",
+        body: unknownViewForm,
+      }),
+      locals: { user: null },
+    } as never);
+    expect(fetchMock.mock.calls[0][0]).toContain("track_impressions=false");
+
+    // 4. x-sveltekit-invalidated on request.url (__data.json) without explicit ?view= fails closed.
+    fetchMock.mockClear();
+    await load({
+      url: new URL("http://afterword.test/"),
+      request: new Request(
+        "http://afterword.test/__data.json?x-sveltekit-trailing-slash=1&x-sveltekit-invalidated=11",
+        { headers: { referer: "http://afterword.test/" } },
+      ),
+      locals: { user: null },
+    } as never);
+    expect(fetchMock.mock.calls[0][0]).toContain("track_impressions=false");
+
+    // 5. x-sveltekit-invalidated directly on load `url` without explicit ?view= fails closed.
+    fetchMock.mockClear();
+    await load({
+      url: new URL("http://afterword.test/?x-sveltekit-invalidated=11"),
+      request: new Request("http://afterword.test/?x-sveltekit-invalidated=11"),
+      locals: { user: null },
+    } as never);
+    expect(fetchMock.mock.calls[0][0]).toContain("track_impressions=false");
+
+    // 6. x-sveltekit-invalidated header without explicit ?view= fails closed.
+    fetchMock.mockClear();
+    await load({
+      url: new URL("http://afterword.test/"),
+      request: new Request("http://afterword.test/__data.json", {
+        headers: { "x-sveltekit-invalidated": "11", referer: "http://afterword.test/" },
+      }),
+      locals: { user: null },
+    } as never);
+    expect(fetchMock.mock.calls[0][0]).toContain("track_impressions=false");
+
+    // 7. Standard initial GET / without x-sveltekit-invalidated still tracks Discover impressions.
+    fetchMock.mockClear();
+    await load({
+      url: new URL("http://afterword.test/"),
+      request: new Request("http://afterword.test/"),
+      locals: { user: null },
+    } as never);
+    expect(fetchMock.mock.calls[0][0]).not.toContain("track_impressions=false");
+  });
+
   it("marks unknown digest periods unrequested and returns an empty digestReview.books slice", async () => {
     const overview = {
       recommendations: [],
@@ -2893,6 +3175,41 @@ describe("page actions", () => {
     );
     expect(String(overviewCall?.[0])).toBe(
       "http://127.0.0.1:8000/api/overview?recommendation_limit=24&decision_limit=24&view=discover",
+    );
+  });
+
+  it("omits empty run_id on shortlist and history decide actions so engine fallback attribution applies", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ id: 17, status: "rejected", decision_id: 99 }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const body = new FormData();
+    body.set("id", "17");
+    body.set("status", "rejected");
+    body.set("run_id", "");
+
+    const result = await actions.decide!({
+      request: new Request("http://afterword.test/?/decide&view=saved", {
+        method: "POST",
+        body,
+      }),
+    } as never);
+
+    expect(result).toMatchObject({
+      message: "Passed on this recommendation.",
+      undo_id: 99,
+      id: 17,
+    });
+    expect(fetchMock).toHaveBeenCalledWith(
+      expect.stringContaining("/api/recommendations/17/feedback"),
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ action: "reject" }),
+      }),
     );
   });
 
@@ -4909,6 +5226,181 @@ describe("page actions", () => {
     expect(fetchMock.mock.calls[1][0]).toBe(
       "http://127.0.0.1:8000/api/sources/default/toggle",
     );
+  });
+
+  it("scopes SSR recommendation_run_id strictly to recommended books and keeps empty run IDs when no eligible exposures exist", async () => {
+    const baseOverview = {
+      history: [],
+      sources: [],
+      settings: {
+        embedding_backend: "local",
+        embedding_model: "hashing-768",
+        embedding_url: "",
+        embedding_api_key_set: false,
+        librarr_url: "",
+        librarr_api_key_set: false,
+        librarr_media_type: "audiobook",
+        digest: {},
+      },
+    };
+    let activeOverview: Record<string, unknown> = {
+      ...baseOverview,
+      recommendation_run_id: "run-ssr-mixed",
+      recommendations_has_more: true,
+      recommendations: [
+        {
+          id: 1,
+          title: "Recommended A",
+          author: "Writer A",
+          description: "",
+          cover_url: "",
+          source_url: "",
+          release_date: null,
+          date_kind: "unknown",
+          genres: [],
+          score: 92,
+          explanation: [],
+          status: "recommended",
+          source_name: "Feed",
+        },
+        {
+          id: 2,
+          title: "Saved B",
+          author: "Writer B",
+          description: "",
+          cover_url: "",
+          source_url: "",
+          release_date: null,
+          date_kind: "unknown",
+          genres: [],
+          score: 88,
+          explanation: [],
+          status: "saved",
+          source_name: "Feed",
+        },
+        {
+          id: 3,
+          title: "Imported C",
+          author: "Writer C",
+          description: "",
+          cover_url: "",
+          source_url: "",
+          release_date: null,
+          date_kind: "unknown",
+          genres: [],
+          score: 85,
+          explanation: [],
+          status: "imported",
+          source_name: "Feed",
+        },
+      ],
+      decisions: [],
+    };
+    const fetchMock = vi.fn().mockImplementation(
+      () =>
+        new Response(JSON.stringify(activeOverview), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const mixedLoad = (await load({
+      url: new URL("http://afterword.test/"),
+      locals: { user: null },
+    } as never)) as {
+      recommendation_run_id: string;
+      recommendations_has_more: boolean;
+      books: Array<{ id: number; status: string; recommendation_run_id: string }>;
+    };
+    expect(mixedLoad.recommendation_run_id).toBe("run-ssr-mixed");
+    expect(mixedLoad.recommendations_has_more).toBe(true);
+    expect(
+      mixedLoad.books.map((book) => ({
+        id: book.id,
+        status: book.status,
+        recommendation_run_id: book.recommendation_run_id,
+      })),
+    ).toEqual([
+      { id: 1, status: "recommended", recommendation_run_id: "run-ssr-mixed" },
+      { id: 2, status: "saved", recommendation_run_id: "" },
+      { id: 3, status: "imported", recommendation_run_id: "" },
+    ]);
+
+    activeOverview = {
+      ...baseOverview,
+      recommendation_run_id: "run-stale-bogus",
+      recommendations_has_more: false,
+      recommendations: [
+        {
+          id: 2,
+          title: "Saved B",
+          author: "Writer B",
+          description: "",
+          cover_url: "",
+          source_url: "",
+          release_date: null,
+          date_kind: "unknown",
+          genres: [],
+          score: 88,
+          explanation: [],
+          status: "saved",
+          recommendation_run_id: "run-stale-bogus",
+          source_name: "Feed",
+        },
+      ],
+      decisions: [],
+    };
+    const savedOnlyLoad = (await load({
+      url: new URL("http://afterword.test/?view=saved"),
+      locals: { user: null },
+    } as never)) as {
+      recommendation_run_id: string;
+      recommendations_has_more: boolean;
+      books: Array<{ id: number; status: string; recommendation_run_id: string }>;
+    };
+    expect(savedOnlyLoad.recommendation_run_id).toBe("");
+    expect(savedOnlyLoad.recommendations_has_more).toBe(false);
+    expect(savedOnlyLoad.books[0]?.recommendation_run_id).toBe("");
+
+    activeOverview = {
+      ...baseOverview,
+      recommendation_run_id: "run-ssr-exact-24",
+      recommendations_has_more: false,
+      recommendations: Array.from({ length: 24 }, (_, index) => ({
+        id: 100 + index,
+        title: `Exact Final ${index + 1}`,
+        author: `Author ${index + 1}`,
+        description: "",
+        cover_url: "",
+        source_url: "",
+        release_date: null,
+        date_kind: "unknown",
+        genres: ["Science Fiction"],
+        score: 95 - index * 0.2,
+        explanation: [],
+        status: "recommended",
+        recommendation_run_id: "run-ssr-exact-24",
+        source_name: "Feed",
+      })),
+      decisions: [],
+    };
+    const exactFullSsrLoad = (await load({
+      url: new URL("http://afterword.test/"),
+      locals: { user: null },
+    } as never)) as {
+      recommendation_run_id: string;
+      recommendations_has_more: boolean;
+      books: Array<{ id: number; status: string; recommendation_run_id: string }>;
+    };
+    expect(exactFullSsrLoad.recommendation_run_id).toBe("run-ssr-exact-24");
+    expect(exactFullSsrLoad.recommendations_has_more).toBe(false);
+    expect(exactFullSsrLoad.books).toHaveLength(24);
+    expect(
+      exactFullSsrLoad.books.every(
+        (book) => book.recommendation_run_id === "run-ssr-exact-24",
+      ),
+    ).toBe(true);
   });
 
   it("disconnects Librarr by clearing URL and setting clear_librarr_api_key", async () => {

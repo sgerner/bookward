@@ -16,9 +16,9 @@ suffixes and `(Goodreads Author)` / `(Author)` role notes, splitting inline and
 secondary co-authors, and ignoring placeholder author strings) in the visible
 slate and pairs whose current hash-valid candidate vectors have cosine
 similarity of at least 0.75. If it cannot find a qualifying alternative, it
-leaves the book in place. Scores remain those produced by the existing ranker,
-while promoted books insert a plain-language variety note ahead of any caveats
-in their explanation.
+leaves the book in place. Scores remain those produced by the existing ranker as
+relative ranking signals, while promoted books insert a plain-language variety
+note ahead of any caveats in their explanation.
 
 The author limit and similarity threshold are soft selection rules, not
 eligibility filters. They do not remove an author or a subject from the
@@ -37,8 +37,10 @@ runs continue to replay with their original author keys.
 
 This is a conservative serving heuristic, not evidence that readers prefer a
 more varied list. Evaluate saves, passes, attributed ratings, and later
-reading outcomes by policy version before considering a broader MMR or other
-slate optimizer.
+reading outcomes by policy version—pairing raw-score `ips_auc` with within-run
+`ips_rank_concordance` and `ips_ndcg_at_k` so local swaps do not register as
+false score inversions—before considering a broader MMR or other slate
+optimizer.
 
 Engine checks cover author-repeat swaps, near-duplicate swaps, score and
 displacement bounds, deterministic pagination, and aggregate run metadata.
