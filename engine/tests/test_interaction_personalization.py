@@ -1224,6 +1224,314 @@ def test_five_thousand_events_equivalence_and_speedup():
     assert actual_diag == expected_diag
 
 
+def test_same_day_read_end_of_day_override_and_next_day_restore():
+    events = [
+        # Same-day afternoon save overridden by day-precision 1-star read without rated_at
+        {
+            "id": 1,
+            "candidate_id": 10,
+            "event_type": "save",
+            "value": None,
+            "occurred_at": "2026-09-24T14:00:00+00:00",
+            "title": "Afternoon Shortlist",
+            "author": "Author One",
+            "genres": ["Solar myth"],
+        },
+        {
+            "id": 2,
+            "candidate_id": 10,
+            "event_type": "read",
+            "value": 1.0,
+            "occurred_at": "2026-09-24",
+            "metadata": json.dumps({"read_source": "manual_history", "time_precision": "day"}),
+            "title": "Afternoon Shortlist",
+            "author": "Author One",
+            "genres": ["Solar myth"],
+        },
+        # Same-day afternoon librarr_import overridden by day-precision 1-star read (even with lower event id)
+        {
+            "id": 3,
+            "candidate_id": 20,
+            "event_type": "read",
+            "value": 1.0,
+            "occurred_at": "2026-09-24",
+            "metadata": None,
+            "title": "Afternoon Acquisition",
+            "author": "Author Two",
+            "genres": ["Dark thriller"],
+        },
+        {
+            "id": 4,
+            "candidate_id": 20,
+            "event_type": "librarr_import",
+            "value": None,
+            "occurred_at": "2026-09-24T14:00:00Z",
+            "title": "Afternoon Acquisition",
+            "author": "Author Two",
+            "genres": ["Dark thriller"],
+        },
+        # Restore on day D + 1 still overrides a day-precision read on day D
+        {
+            "id": 5,
+            "candidate_id": 30,
+            "event_type": "read",
+            "value": 1.0,
+            "occurred_at": "2026-09-23",
+            "metadata": json.dumps({"read_source": "goodreads_csv", "time_precision": "day"}),
+            "title": "Restored Next Day",
+            "author": "Author Three",
+            "genres": ["Solar myth"],
+        },
+        {
+            "id": 6,
+            "candidate_id": 30,
+            "event_type": "restore",
+            "value": None,
+            "occurred_at": "2026-09-24T00:00:00+00:00",
+            "title": "Restored Next Day",
+            "author": "Author Three",
+            "genres": ["Solar myth"],
+        },
+        # Partial YYYY-MM read without rated_at stays at 2026-09-01T00:00:00Z (not promoted to end-of-day)
+        {
+            "id": 7,
+            "candidate_id": 40,
+            "event_type": "read",
+            "value": 1.0,
+            "occurred_at": "2026-09",
+            "metadata": json.dumps({"read_source": "goodreads_csv", "time_precision": "day"}),
+            "title": "Partial Month Read",
+            "author": "Author Four",
+            "genres": ["Solar myth"],
+        },
+        {
+            "id": 8,
+            "candidate_id": 40,
+            "event_type": "restore",
+            "value": None,
+            "occurred_at": "2026-09-01T14:00:00+00:00",
+            "title": "Partial Month Read",
+            "author": "Author Four",
+            "genres": ["Solar myth"],
+        },
+    ]
+
+    observations = _latest_observations(
+        events, now=datetime(2026, 9, 25, 0, 0, tzinfo=UTC)
+    )
+    by_candidate = {item["candidate_id"]: item for item in observations}
+
+    assert set(by_candidate) == {10, 20}
+    assert by_candidate[10]["label"] == 0.0
+    assert by_candidate[20]["label"] == 0.0
+    assert 30 not in by_candidate
+    assert 40 not in by_candidate
+    assert ip._effective_event_datetime(
+        {
+            "event_type": "read",
+            "occurred_at": "2026",
+            "metadata": json.dumps({"read_source": "goodreads_csv", "time_precision": "day"}),
+        }
+    ) == datetime(2026, 1, 1, 0, 0, tzinfo=UTC)
+
+
+def test_rated_at_preserves_2017_and_2018_inline_edits_while_unedited_imports_decay():
+    rated_now = NOW.isoformat()
+    events = [
+        # Inline 5-star edit on a 2017-01-01 read -> retained via metadata.rated_at
+        {
+            "id": 1,
+            "candidate_id": 101,
+            "event_type": "read",
+            "value": 5.0,
+            "occurred_at": "2017-01-01",
+            "metadata": json.dumps(
+                {
+                    "read_source": "goodreads_csv",
+                    "time_precision": "day",
+                    "rated_at": rated_now,
+                }
+            ),
+            "title": "Edited 2017 Favorite",
+            "author": "Writer A",
+            "genres": ["Solar myth"],
+        },
+        # Inline 4-star edit on a 2018-06-01 read -> retained via metadata.rated_at
+        {
+            "id": 2,
+            "candidate_id": 102,
+            "event_type": "read",
+            "value": 4.0,
+            "occurred_at": "2018-06-01",
+            "metadata": {
+                "read_source": "goodreads_csv",
+                "time_precision": "day",
+                "rated_at": rated_now,
+            },
+            "title": "Edited 2018 Liked",
+            "author": "Writer B",
+            "genres": ["Solar myth"],
+        },
+        # Unedited 2017-01-01 5-star import -> decays by read_at (< 0.05) and drops
+        {
+            "id": 3,
+            "candidate_id": 103,
+            "event_type": "read",
+            "value": 5.0,
+            "occurred_at": "2017-01-01",
+            "metadata": json.dumps({"read_source": "goodreads_csv", "time_precision": "day"}),
+            "title": "Unedited 2017 Import",
+            "author": "Writer C",
+            "genres": ["Dark thriller"],
+        },
+        # Unedited 2018-06-01 4-star import -> decays by read_at (< 0.05) and drops
+        {
+            "id": 4,
+            "candidate_id": 104,
+            "event_type": "read",
+            "value": 4.0,
+            "occurred_at": "2018-06-01",
+            "metadata": json.dumps({"read_source": "goodreads_csv", "time_precision": "day"}),
+            "title": "Unedited 2018 Import",
+            "author": "Writer D",
+            "genres": ["Dark thriller"],
+        },
+    ]
+
+    observations = _latest_observations(events, now=NOW)
+    by_candidate = {item["candidate_id"]: item for item in observations}
+
+    assert set(by_candidate) == {101, 102}
+    assert by_candidate[101]["label"] == 1.0
+    assert by_candidate[101]["weight"] >= 0.05
+    assert by_candidate[102]["label"] == 1.0
+    assert by_candidate[102]["weight"] == 0.85
+
+
+def test_decision_evidence_replay_preserves_metadata_rated_at_parity(tmp_path, monkeypatch):
+    from afterword_engine.config import settings
+    from afterword_engine.database import connect, initialize, transaction
+    from afterword_engine.decision_evidence import (
+        build_decision_evidence,
+        load_decision_evidence,
+        verify_decision_evidence_replay,
+    )
+    from afterword_engine.learning import create_recommendation_run
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "evidence-rated-at.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+    initialize(seed_demo=False)
+
+    rated_now = NOW.isoformat()
+    raw_events = split_preference_events(count=5) + [
+        {
+            "id": 900,
+            "candidate_id": 900,
+            "event_type": "read",
+            "value": 5.0,
+            "occurred_at": "2017-01-01",
+            "metadata": json.dumps(
+                {
+                    "time_precision": "day",
+                    "rated_at": rated_now,
+                    "session_id": "private-event-metadata",
+                }
+            ),
+            "title": "Old Read Newly Rated",
+            "author": "Solar Author",
+            "genres": ["Solar myth"],
+        },
+        {
+            "id": 901,
+            "candidate_id": 901,
+            "event_type": "save",
+            "value": None,
+            "occurred_at": "2026-09-24T14:00:00Z",
+            "title": "Same Day Dislike",
+            "author": "Thriller Author",
+            "genres": ["Dark thriller"],
+        },
+        {
+            "id": 902,
+            "candidate_id": 901,
+            "event_type": "read",
+            "value": 1.0,
+            "occurred_at": "2026-09-24",
+            "metadata": {"time_precision": "day", "rated_at": rated_now},
+            "title": "Same Day Dislike",
+            "author": "Thriller Author",
+            "genres": ["Dark thriller"],
+        },
+    ]
+    pre_candidates = [
+        candidate(1, "Dark thriller", 50.0),
+        candidate(2, "Solar myth", 49.5),
+    ]
+    ranked, diagnostics = personalize_recommendations(
+        [dict(item) for item in pre_candidates], raw_events, now=NOW
+    )
+    assert diagnostics["applied"] is True
+    assert [item["id"] for item in ranked] == [2, 1]
+
+    with transaction() as con:
+        source_id = con.execute("SELECT id FROM sources LIMIT 1").fetchone()[0]
+        for item in pre_candidates:
+            con.execute(
+                "INSERT INTO candidates(id,title,author,score,status,source_id,normalized_key) "
+                "VALUES(?,?,?,?,'recommended',?,?)",
+                (
+                    item["id"],
+                    item["title"],
+                    item["author"],
+                    item["score"],
+                    source_id,
+                    f"ev-cand-{item['id']}",
+                ),
+            )
+        evidence = build_decision_evidence(
+            con,
+            base_pool=pre_candidates,
+            personalized_pool=ranked,
+            final_pool=ranked,
+            interaction_events=raw_events,
+            cached_vectors={},
+            ranking_metadata={
+                "mode": "confidence_gated_live",
+                "scope": "installation",
+                **diagnostics,
+            },
+            discovery_slate_metadata={
+                "policy_version": "discovery-slate-v1",
+                "applied": False,
+                "reason": "disabled",
+            },
+            request_context={
+                "status": "recommended",
+                "limit": 24,
+                "offset": 0,
+                "ranking_at": rated_now,
+                "exploration_enabled": False,
+                "exploration_epsilon": 0.0,
+                "exploration_stable_top_k": 8,
+            },
+        )
+    assert "private-event-metadata" not in json.dumps(
+        {key: val for key, val in evidence.items() if not key.startswith("_")}
+    )
+
+    run_id = create_recommendation_run(ranked, decision_evidence=evidence)
+    with connect() as con:
+        loaded = load_decision_evidence(con, run_id)
+    assert loaded is not None
+    replay = verify_decision_evidence_replay(loaded)
+
+    assert replay["personalized_ids_match"] is True
+    assert replay["personalized_scores_match"] is True
+    assert replay["final_ids_match"] is True
+    assert replay["final_scores_match"] is True
+    assert replay["max_score_drift"] == 0.0
+
+
 def test_load_interaction_events_excludes_undone_feedback_and_supports_sourceless_fixture():
     con = sqlite3.connect(":memory:")
     con.row_factory = sqlite3.Row
@@ -1522,3 +1830,197 @@ def test_lending_flags_and_bisac_umbrellas_never_occupy_subject_slots_or_explana
             "subject nonfiction",
         ):
             assert forbidden not in joined
+
+
+def test_six_rejected_collaborations_qualify_writer_cap_multi_author_delta_and_spare_one_off_collaborators():
+    events = []
+    # Six rejected collaborations by Writer Alpha with six distinct one-off collaborators.
+    for index in range(1, 7):
+        events.append(
+            {
+                "id": index,
+                "candidate_id": index,
+                "event_type": "reject",
+                "value": None,
+                "occurred_at": NOW.isoformat(),
+                "title": f"Alpha Collab {index}",
+                "author": f"Writer Alpha (Goodreads Author) & OneOff Partner {index}",
+                "genres": ["Neutral topic"],
+            }
+        )
+    # Six rejected collaborations by Writer Beta with six distinct one-off collaborators.
+    for index in range(1, 7):
+        cid = 20 + index
+        events.append(
+            {
+                "id": cid,
+                "candidate_id": cid,
+                "event_type": "reject",
+                "value": None,
+                "occurred_at": NOW.isoformat(),
+                "title": f"Beta Collab {index}",
+                "author": f"Writer Beta, Jr. with Beta Partner {index}",
+                "genres": ["Neutral topic"],
+            }
+        )
+    # Twelve saved books by distinct authors so complement and mature/Wilson gates pass cleanly.
+    for index in range(1, 13):
+        cid = 50 + index
+        events.append(
+            {
+                "id": cid,
+                "candidate_id": cid,
+                "event_type": "save",
+                "value": None,
+                "occurred_at": NOW.isoformat(),
+                "title": f"Saved Favorite {index}",
+                "author": f"Saved Writer {index}",
+                "genres": ["Other topic"],
+            }
+        )
+    # Six saved collaborations by Writer Gamma to verify positive clean contributor naming & section order.
+    for index in range(1, 7):
+        cid = 80 + index
+        events.append(
+            {
+                "id": cid,
+                "candidate_id": cid,
+                "event_type": "save",
+                "value": None,
+                "occurred_at": NOW.isoformat(),
+                "title": f"Gamma Collab {index}",
+                "author": f"Writer Gamma (Author) and Gamma Partner {index}",
+                "genres": ["Neutral topic"],
+            }
+        )
+
+    candidates = [
+        {
+            "id": 901,
+            "title": "Alpha Solo",
+            "author": "Writer Alpha",
+            "genres": ["Unseen subject"],
+            "score": 60.0,
+            "status": "recommended",
+            "metadata_confidence": 1.0,
+            "explanation": ["Closest highly rated title: Anchor", "From Sci-Fi Feed"],
+        },
+        {
+            "id": 902,
+            "title": "Alpha & Beta Mega Collaboration",
+            "author": "Writer Alpha (Goodreads Author) & Writer Beta",
+            "genres": ["Unseen subject"],
+            "score": 60.0,
+            "status": "recommended",
+            "metadata_confidence": 1.0,
+            "explanation": [],
+        },
+        {
+            "id": 903,
+            "title": "One-Off Partner Solo",
+            "author": "OneOff Partner 1",
+            "genres": ["Unseen subject"],
+            "score": 60.0,
+            "status": "recommended",
+            "metadata_confidence": 1.0,
+            "explanation": [],
+        },
+        {
+            "id": 904,
+            "title": "Gamma & Unrelated Coauthor",
+            "author": "Unrelated Coauthor & Writer Gamma (Goodreads Author)",
+            "genres": ["Unseen subject"],
+            "score": 60.0,
+            "status": "recommended",
+            "metadata_confidence": 1.0,
+            "explanation": [
+                "Closest highly rated title: Anchor",
+                "From Sci-Fi Feed",
+                "Reduced: catalog details are sparse",
+            ],
+        },
+    ]
+
+    ranked, diagnostics = personalize_recommendations(candidates, events, now=NOW)
+    by_id = {item["id"]: item for item in ranked}
+
+    assert diagnostics["applied"] is True
+    # Writer Alpha solo is penalized.
+    assert by_id[901]["score"] < 60.0
+    assert 60.0 - by_id[901]["score"] <= ip.MAX_AUTHOR_ADJUSTMENT
+    # Combined Alpha + Beta author penalty never exceeds MAX_AUTHOR_ADJUSTMENT = 4.0.
+    assert by_id[902]["score"] >= 60.0 - ip.MAX_AUTHOR_ADJUSTMENT
+    assert 60.0 - by_id[902]["score"] <= ip.MAX_AUTHOR_ADJUSTMENT
+    assert by_id[902]["explanation"] == [
+        "Lowered using books you rejected or rated poorly (author Writer Alpha)"
+    ] or by_id[902]["explanation"] == [
+        "Lowered using books you rejected or rated poorly (author Writer Beta)"
+    ]
+    assert "Goodreads Author" not in " ".join(by_id[902]["explanation"])
+
+    # One-off collaborator is completely spared.
+    assert by_id[903]["score"] == 60.0
+    assert by_id[903]["explanation"] == []
+
+    # Positive co-author adjustment names only clean contributor "Writer Gamma" and preserves section order.
+    assert by_id[904]["score"] > 60.0
+    assert by_id[904]["explanation"] == [
+        "Closest highly rated title: Anchor",
+        "Raised using books you shortlisted, added to Librarr, or rated highly (author Writer Gamma)",
+        "From Sci-Fi Feed",
+        "Reduced: catalog details are sparse",
+    ]
+
+
+def test_placeholder_authors_never_qualify_as_shared_live_author_feature():
+    events = [
+        {
+            "id": idx,
+            "candidate_id": idx,
+            "event_type": "reject",
+            "value": None,
+            "occurred_at": NOW.isoformat(),
+            "title": f"Unknown Anthology {idx}",
+            "author": "Unknown author" if idx <= 6 else "Various",
+            "genres": [f"Unique reject genre {idx}"],
+        }
+        for idx in range(1, 13)
+    ] + [
+        {
+            "id": 20 + idx,
+            "candidate_id": 20 + idx,
+            "event_type": "save",
+            "value": None,
+            "occurred_at": NOW.isoformat(),
+            "title": f"Saved Known {idx}",
+            "author": f"Distinct Writer {idx}",
+            "genres": [f"Unique save genre {idx}"],
+        }
+        for idx in range(1, 7)
+    ]
+    candidates = [
+        {
+            "id": 501,
+            "title": "New Unknown Candidate",
+            "author": "Unknown author",
+            "genres": ["Fresh genre"],
+            "score": 55.0,
+            "status": "recommended",
+            "metadata_confidence": 1.0,
+            "explanation": [],
+        },
+        {
+            "id": 502,
+            "title": "New Various Candidate",
+            "author": "Various",
+            "genres": ["Fresh genre"],
+            "score": 55.0,
+            "status": "recommended",
+            "metadata_confidence": 1.0,
+            "explanation": [],
+        },
+    ]
+
+    ranked, diagnostics = personalize_recommendations(candidates, events, now=NOW)
+    assert diagnostics["applied"] is False
+    assert [item["score"] for item in ranked] == [55.0, 55.0]

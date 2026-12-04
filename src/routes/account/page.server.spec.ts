@@ -56,6 +56,74 @@ describe('account page loader', () => {
 			} as never)
 		).rejects.toMatchObject({ status: 503 });
 	});
+
+	it('preserves forcePasswordChange and staleProfile recovery state when returning from failed OIDC links', async () => {
+		await expect(
+			load({
+				locals: { engineUnavailable: true },
+				url: new URL('https://bookward.test/account?link_error=1')
+			} as never)
+		).rejects.toMatchObject({ status: 503 });
+
+		engine
+			.mockResolvedValueOnce({
+				password_enabled: true,
+				has_local_username: true,
+				enrollment_verified: false,
+				oidc_identities: []
+			})
+			.mockResolvedValueOnce({ oidc_enabled: true })
+			.mockResolvedValueOnce({ sessions: [] });
+
+		const staleLoaded = await load({
+			locals: {
+				user: {
+					id: 'alice',
+					profile_id: 'alice-profile',
+					username: 'alice',
+					display_name: 'Alice',
+					role: 'user',
+					must_change_password: false
+				}
+			},
+			url: new URL('https://bookward.test/account?stale_profile=1')
+		} as never);
+
+		expect(staleLoaded).toMatchObject({
+			staleProfile: true,
+			linkError: false
+		});
+
+		engine
+			.mockResolvedValueOnce({
+				password_enabled: true,
+				has_local_username: true,
+				enrollment_verified: false,
+				oidc_identities: []
+			})
+			.mockResolvedValueOnce({ oidc_enabled: true })
+			.mockResolvedValueOnce({ sessions: [] });
+
+		const forcedLoaded = await load({
+			locals: {
+				user: {
+					id: 'alice',
+					profile_id: 'alice-profile',
+					username: 'alice',
+					display_name: 'Alice',
+					role: 'user',
+					must_change_password: true
+				}
+			},
+			url: new URL('https://bookward.test/account?link_error=conflict')
+		} as never);
+
+		expect(forcedLoaded).toMatchObject({
+			forcePasswordChange: true,
+			linkError: 'conflict',
+			staleProfile: false
+		});
+	});
 });
 
 const makeLongInput = () => randomUUID();
@@ -232,22 +300,25 @@ describe('account page server', () => {
 		form.set('new_password', nextCandidate);
 
 		await withSessionToken('old-session', async () => {
-			const result = await actions.changePassword({
-				request: new Request('https://bookward.test/account?/changePassword', {
-					method: 'POST',
-					body: form
-				}),
-				cookies: { set: cookiesSet },
-				locals,
-				url: new URL('https://bookward.test/account?force_password_change=1'),
-				getClientAddress: () => '198.51.100.42'
-			} as never);
+			await expect(
+				actions.changePassword({
+					request: new Request('https://bookward.test/account?/changePassword', {
+						method: 'POST',
+						body: form
+					}),
+					cookies: { set: cookiesSet },
+					locals,
+					url: new URL('https://bookward.test/account?force_password_change=1'),
+					getClientAddress: () => '198.51.100.42'
+				} as never)
+			).rejects.toMatchObject({
+				status: 303,
+				location: '/'
+			});
 
-			expect(result).toEqual({ formId: 'changePassword', message: 'Password updated.' });
 			expect(seenClientIp).toBe('198.51.100.42');
 			expect(currentSessionToken()).toBe('rotated-session');
 			expect(locals.user.must_change_password).toBe(false);
-			assertNoPasswordEcho(result, currentCandidate, nextCandidate);
 		});
 
 		expect(cookiesSet).toHaveBeenCalledWith(
@@ -1153,6 +1224,220 @@ describe('account page server', () => {
 				error: true,
 				message: 'Service unavailable'
 			}
+		});
+	});
+
+	it('computes forcePasswordChange from locals.user.must_change_password and redirects forced changePassword to safe next while keeping standard updates inline', async () => {
+		engine
+			.mockResolvedValueOnce({
+				password_enabled: true,
+				has_local_username: true,
+				enrollment_verified: false,
+				recent_auth_verified: false,
+				oidc_identities: []
+			})
+			.mockResolvedValueOnce({ oidc_enabled: true })
+			.mockResolvedValueOnce({ sessions: [] });
+
+		const forcedLoad = await load({
+			locals: {
+				user: {
+					id: 'temp-1',
+					profile_id: 'temp-profile',
+					username: 'temp',
+					has_local_username: true,
+					display_name: 'Temp Reader',
+					role: 'admin',
+					must_change_password: true
+				}
+			},
+			url: new URL('https://bookward.test/account?next=%2Fadmin')
+		} as never);
+		expect(forcedLoad).toMatchObject({
+			forcePasswordChange: true,
+			next: '/admin',
+			recentAuthVerified: false
+		});
+
+		engine
+			.mockResolvedValueOnce({
+				password_enabled: true,
+				has_local_username: true,
+				enrollment_verified: false,
+				recent_auth_verified: true,
+				oidc_identities: []
+			})
+			.mockResolvedValueOnce({ oidc_enabled: true })
+			.mockResolvedValueOnce({ sessions: [] });
+
+		const spoofedQueryLoad = await load({
+			locals: {
+				user: {
+					id: 'normal-1',
+					profile_id: 'normal-profile',
+					username: 'normal',
+					has_local_username: true,
+					display_name: 'Normal Reader',
+					role: 'user',
+					must_change_password: false
+				}
+			},
+			url: new URL('https://bookward.test/account?force_password_change=1&next=%2F%2Fevil.example')
+		} as never);
+		expect(spoofedQueryLoad).toMatchObject({
+			forcePasswordChange: false,
+			next: '/',
+			recentAuthVerified: true
+		});
+
+		const currentCandidate = makeLongInput();
+		const nextCandidate = makeLongInput();
+		engine.mockResolvedValueOnce({ session_token: 'forced-rotated', max_age: 3600 });
+		const forcedForm = new FormData();
+		forcedForm.set('current_password', currentCandidate);
+		forcedForm.set('new_password', nextCandidate);
+		forcedForm.set('next', '/admin');
+		const forcedLocals = {
+			user: {
+				id: 'temp-1',
+				username: 'temp',
+				role: 'admin',
+				profile_id: 'temp-profile',
+				must_change_password: true
+			}
+		};
+
+		await expect(
+			actions.changePassword({
+				request: new Request('https://bookward.test/account?/changePassword', {
+					method: 'POST',
+					body: forcedForm
+				}),
+				cookies: { set: vi.fn() },
+				locals: forcedLocals,
+				url: new URL('https://bookward.test/account?force_password_change=1&next=%2Fadmin'),
+				getClientAddress: () => '198.51.100.7'
+			} as never)
+		).rejects.toMatchObject({
+			status: 303,
+			location: '/admin'
+		});
+		expect(forcedLocals.user.must_change_password).toBe(false);
+
+		engine.mockResolvedValueOnce({ session_token: 'standard-rotated', max_age: 3600 });
+		const standardForm = new FormData();
+		standardForm.set('current_password', currentCandidate);
+		standardForm.set('new_password', nextCandidate);
+		const standardResult = await actions.changePassword({
+			request: new Request('https://bookward.test/account?/changePassword', {
+				method: 'POST',
+				body: standardForm
+			}),
+			cookies: { set: vi.fn() },
+			locals: {
+				user: {
+					id: 'normal-1',
+					username: 'normal',
+					role: 'user',
+					profile_id: 'normal-profile',
+					must_change_password: false
+				}
+			},
+			url: new URL('https://bookward.test/account'),
+			getClientAddress: () => '198.51.100.7'
+		} as never);
+		expect(standardResult).toEqual({ formId: 'changePassword', message: 'Password updated.' });
+		assertNoPasswordEcho(standardResult, currentCandidate, nextCandidate);
+	});
+
+	it('validates, rate-limits, and completes confirmReauth via POST /auth/reauth without echoing passwords', async () => {
+		const emptyForm = new FormData();
+		const missingPassword = await actions.confirmReauth!({
+			request: new Request('https://bookward.test/account?/confirmReauth', {
+				method: 'POST',
+				body: emptyForm
+			}),
+			getClientAddress: () => '198.51.100.88'
+		} as never);
+		expect(missingPassword).toMatchObject({
+			status: 400,
+			data: {
+				formId: 'confirmReauth',
+				error: true,
+				fieldErrors: { current_password: 'Enter your current password.' }
+			}
+		});
+		expect(engine).not.toHaveBeenCalled();
+
+		const candidate = makeLongInput();
+		engine.mockRejectedValueOnce(new EngineError('Current password is incorrect', 401));
+		const wrongForm = new FormData();
+		wrongForm.set('current_password', candidate);
+		const wrongResult = await actions.confirmReauth!({
+			request: new Request('https://bookward.test/account?/confirmReauth', {
+				method: 'POST',
+				body: wrongForm
+			}),
+			getClientAddress: () => '198.51.100.88'
+		} as never);
+		expect(wrongResult).toMatchObject({
+			status: 401,
+			data: {
+				formId: 'confirmReauth',
+				error: true,
+				fieldErrors: { current_password: 'Current password is incorrect' }
+			}
+		});
+		assertNoPasswordEcho(wrongResult, candidate);
+
+		const setHeaders = vi.fn();
+		engine.mockRejectedValueOnce(
+			new EngineError('Too many failed password attempts.', 429, 300)
+		);
+		const rateLimitedForm = new FormData();
+		rateLimitedForm.set('current_password', candidate);
+		const rateLimitedResult = await actions.confirmReauth!({
+			request: new Request('https://bookward.test/account?/confirmReauth', {
+				method: 'POST',
+				body: rateLimitedForm
+			}),
+			setHeaders,
+			getClientAddress: () => '198.51.100.88'
+		} as never);
+		expect(setHeaders).toHaveBeenCalledWith({ 'retry-after': '300' });
+		expect(rateLimitedResult).toMatchObject({
+			status: 429,
+			data: {
+				formId: 'confirmReauth',
+				error: true,
+				rateLimited: true,
+				retryAfterSeconds: 300,
+				message: expect.stringContaining('Wait 5 minutes')
+			}
+		});
+		assertNoPasswordEcho(rateLimitedResult, candidate);
+
+		engine.mockResolvedValueOnce({
+			verified: true,
+			enrollment_verified: true,
+			recent_auth_verified: true
+		});
+		const validForm = new FormData();
+		validForm.set('current_password', candidate);
+		const okResult = await actions.confirmReauth!({
+			request: new Request('https://bookward.test/account?/confirmReauth', {
+				method: 'POST',
+				body: validForm
+			}),
+			getClientAddress: () => '198.51.100.88'
+		} as never);
+		expect(okResult).toEqual({
+			formId: 'confirmReauth',
+			message: 'Password confirmed for the next 10 minutes.'
+		});
+		expect(engine).toHaveBeenLastCalledWith('/auth/reauth', {
+			method: 'POST',
+			body: JSON.stringify({ current_password: candidate })
 		});
 	});
 });

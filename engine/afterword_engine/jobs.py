@@ -425,8 +425,8 @@ def _reap_abandoned_jobs() -> int:
             recovered += updated
     return recovered
 
-def enqueue_job(kind: str, dedupe: bool = False):
-    with transaction() as con:
+def enqueue_job(kind: str, dedupe: bool = False, *, connection=None):
+    def _apply(con):
         if dedupe:
             existing = con.execute(
                 "SELECT id FROM jobs WHERE kind=? AND status IN ('queued','running') LIMIT 1",
@@ -437,6 +437,11 @@ def enqueue_job(kind: str, dedupe: bool = False):
         job_id = str(uuid.uuid4())
         con.execute("INSERT INTO jobs(id,kind,status) VALUES(?,?,'queued')", (job_id, kind))
         return job_id
+
+    if connection is not None:
+        return _apply(connection)
+    with transaction() as con:
+        return _apply(con)
 
 
 def _claim_profile_job(

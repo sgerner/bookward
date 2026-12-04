@@ -33,6 +33,7 @@ from .tenancy import (
     active_restore_epoch_binding,
     bound_restore_epoch,
     current_profile_id,
+    has_database_path_override,
     profile_database_path,
     profile_scope,
     restore_epoch_latch_scope,
@@ -73,6 +74,7 @@ class JobClaimError(RuntimeError):
 class SupersededEmbeddingTargetError(RuntimeError):
     """Raised when the active embedding target changes before a background write commits."""
 
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, secret INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS reads (id INTEGER PRIMARY KEY, title TEXT NOT NULL, author TEXT NOT NULL, rating REAL, read_at TEXT, isbn TEXT, source TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(title, author));
@@ -90,6 +92,7 @@ CREATE INDEX IF NOT EXISTS idx_reads_rating ON reads(rating);
 
 IMPRESSION_EFFECTIVE_TIME_INDEX_MIGRATION_VERSION = 38
 SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION = 39
+LLM_RERANK_SETTINGS_MIGRATION_VERSION = 40
 
 
 def sql_impression_timestamp_us(column_expr: str) -> str:
@@ -2180,6 +2183,13 @@ MIGRATIONS = [
         """,
     ),
     (
+        LLM_RERANK_SETTINGS_MIGRATION_VERSION,
+        """
+        -- DYNAMIC_MIGRATE_LLM_RERANK_SETTINGS
+        SELECT 1;
+        """,
+    ),
+    (
         SCORING_BATCH_LINEAGE_MIGRATION_VERSION,
         f"""
         {SCORING_BATCH_LINEAGE_MIGRATION_MARKER}
@@ -4121,6 +4131,28 @@ def _backfill_shelf_evidence_matches_migration(con: sqlite3.Connection) -> None:
     backfill_shelf_evidence_matches(con)
 
 
+def _migrate_llm_rerank_settings_migration(con: sqlite3.Connection) -> None:
+    """Backfill and normalize legacy LLM reranker settings without rebinding secret keys."""
+
+    from .llm_reranker import migrate_llm_rerank_settings_rows
+
+    raw_rows = {
+        str(item[0]): str(item[1] or "")
+        for item in con.execute(
+            "SELECT key, value FROM settings WHERE key LIKE 'llm_rerank_%'"
+        ).fetchall()
+    }
+    updates = migrate_llm_rerank_settings_rows(raw_rows)
+    for key, value in updates.items():
+        con.execute(
+            "INSERT INTO settings(key, value, secret, updated_at) "
+            "VALUES(?, ?, 0, CURRENT_TIMESTAMP) "
+            "ON CONFLICT(key) DO UPDATE SET "
+            "value=excluded.value, secret=0, updated_at=CURRENT_TIMESTAMP",
+            (key, value),
+        )
+
+
 def _apply_scoring_batch_lineage_columns_migration(con: sqlite3.Connection) -> None:
     """Idempotently add scoring-batch embedding lineage columns."""
 
@@ -4143,6 +4175,9 @@ def _execute_migration_script(con: sqlite3.Connection, script: str) -> None:
         return
     if "-- DYNAMIC_BACKFILL_SHELF_EVIDENCE_MATCHES" in script:
         _backfill_shelf_evidence_matches_migration(con)
+        return
+    if "-- DYNAMIC_MIGRATE_LLM_RERANK_SETTINGS" in script:
+        _migrate_llm_rerank_settings_migration(con)
         return
     if SCORING_BATCH_LINEAGE_MIGRATION_MARKER in script:
         _apply_scoring_batch_lineage_columns_migration(con)
@@ -4188,6 +4223,37 @@ def initialize(*, seed_demo: bool = True):
                 if already_applied:
                     con.commit()
                     continue
+                if version == 1 and not has_database_path_override():
+                    existing_tables = {
+                        item[0]
+                        for item in con.execute(
+                            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+                        )
+                    }
+                    has_legacy_rows = any(
+                        table in existing_tables
+                        and con.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() is not None
+                        for table in ("reads", "candidates", "sources")
+                    )
+                    if not has_legacy_rows:
+                        from . import backups
+
+                        if backups.has_profile_backups():
+                            con.execute(
+                                "CREATE TABLE IF NOT EXISTS settings ("
+                                "key TEXT PRIMARY KEY, "
+                                "value TEXT NOT NULL, "
+                                "secret INTEGER NOT NULL DEFAULT 0, "
+                                "updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP"
+                                ")"
+                            )
+                            con.execute(
+                                "INSERT OR IGNORE INTO settings(key,value,secret) VALUES(?,?,0)",
+                                (
+                                    backups.RECOVERY_HOLD_KEY,
+                                    datetime.now(UTC).isoformat(timespec="seconds"),
+                                ),
+                            )
                 _execute_migration_script(con, script)
                 con.execute(
                     "INSERT INTO schema_migrations(version) VALUES(?)", (version,)
@@ -4698,6 +4764,7 @@ def erase_profile_database(
         _remove_sidecars,
         _restore_journal_key_path,
         _restore_journal_path,
+        profile_restore_lock_path,
     )
     from .decision_evidence import purge_recommendation_evidence
     from .llm_reranker import clear_llm_rerank_cache
@@ -4724,6 +4791,7 @@ def erase_profile_database(
             journal = _restore_journal_path(db_path)
             journal.unlink(missing_ok=True)
             _restore_journal_key_path(journal).unlink(missing_ok=True)
+            profile_restore_lock_path(db_path).unlink(missing_ok=True)
             _RESTORE_JOURNAL_ERRORS.pop(str(journal), None)
             with profile_scope(profile_id):
                 key_path = installation_key_path()

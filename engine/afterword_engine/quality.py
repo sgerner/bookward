@@ -2298,19 +2298,47 @@ def _candidate_fields_complete(candidate: dict[str, Any]) -> bool:
         and str(candidate.get("release_date") or "").strip()
         and cover_url
         and not is_weak_cover_url(cover_url)
-        and safe_cover_url(cover_url, str(candidate.get("source_url") or ""))
+        and safe_cover_url(
+            cover_url,
+            str(candidate.get("source_url") or ""),
+            str(candidate.get("source_root") or ""),
+        )
     )
 
 
-def _attach_catalog_provenance_flags(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _query_rows(con, sql: str, params: tuple[object, ...] = ()) -> list[dict[str, Any]]:
+    if con is not None:
+        return [dict(item) for item in con.execute(sql, params).fetchall()]
+    with connect() as shared_con:
+        return [dict(item) for item in shared_con.execute(sql, params).fetchall()]
+
+
+def _query_row(con, sql: str, params: tuple[object, ...] = ()) -> dict[str, Any] | None:
+    if con is not None:
+        found = con.execute(sql, params).fetchone()
+        return dict(found) if found else None
+    with connect() as shared_con:
+        found = shared_con.execute(sql, params).fetchone()
+        return dict(found) if found else None
+
+
+def _attach_catalog_provenance_flags(
+    candidates: list[dict[str, Any]],
+    *,
+    con=None,
+) -> list[dict[str, Any]]:
     if not candidates:
         return candidates
+    if con is None:
+        with connect() as shared_con:
+            return _attach_catalog_provenance_flags(candidates, con=shared_con)
     catalog_ids: set[int] = set()
     candidate_ids = [int(item["id"]) for item in candidates]
     for start in range(0, len(candidate_ids), 400):
         batch = candidate_ids[start : start + 400]
         placeholders = ",".join("?" for _ in batch)
-        for item in rows(
+        for item in _query_rows(
+            con,
             "SELECT DISTINCT entity_id FROM metadata_field_provenance "
             f"WHERE entity_type='candidate' AND entity_id IN ({placeholders}) "
             "AND provider NOT IN ('source','penguinrandomhouse')",
@@ -2399,10 +2427,14 @@ def _due_audit_reason(
         return "pending"
     if audit_version == "legacy-pending-audit-v1":
         return "legacy_pending"
-    try:
-        flags = json.loads(candidate.get("flags_json") or "[]")
-    except (TypeError, ValueError, json.JSONDecodeError):
+    raw_flags = candidate.get("flags_json")
+    if not raw_flags or raw_flags == "[]":
         flags = []
+    else:
+        try:
+            flags = json.loads(raw_flags)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            flags = []
     has_provider_outage_flag = isinstance(flags, list) and "catalog_provider_unavailable" in flags
     has_primary_outage_flag = (
         status == "accepted"
@@ -2488,14 +2520,42 @@ def _due_candidate_quality_page_rows(
     page_size: int,
     last_id: int,
     audited_before: str | None = None,
+    sweep_audited_before: str | None = None,
+    gated_only: bool = False,
+    con=None,
 ) -> list[dict[str, Any]]:
-    _, outage_retry_before, _apple_retry_before, quarantine_cutoff = params
-    extra_where = ""
-    extra_params: tuple[str, ...] = ()
+    quality_version, outage_retry_before, _apple_retry_before, quarantine_cutoff = params
+    select_params: list[object] = [
+        outage_retry_before,
+        quarantine_cutoff,
+        quality_version,
+    ]
+    if sweep_audited_before:
+        cutoff_projection = (
+            "CASE WHEN q.audited_at IS NULL OR julianday(q.audited_at)<julianday(?) "
+            "THEN 1 ELSE 0 END AS before_sweep_cutoff "
+        )
+        select_params.append(sweep_audited_before)
+    else:
+        cutoff_projection = "1 AS before_sweep_cutoff "
+
+    where_clauses = [
+        "c.id>?",
+        "c.status!='rejected'",
+        "(s.enabled=1 OR c.status IN ('saved','imported'))",
+    ]
+    where_params: list[object] = [last_id]
+    if gated_only:
+        where_clauses.append("COALESCE(q.quality_status,'pending')!='pending'")
+        where_clauses.append("COALESCE(q.audit_version,'')!='legacy-pending-audit-v1'")
+    where_clauses.append(f"({predicate})")
+    where_params.extend(params)
     if audited_before:
-        extra_where = "AND (q.audited_at IS NULL OR julianday(q.audited_at)<julianday(?)) "
-        extra_params = (audited_before,)
-    return rows(
+        where_clauses.append("(q.audited_at IS NULL OR julianday(q.audited_at)<julianday(?))")
+        where_params.append(audited_before)
+    where_sql = " AND ".join(where_clauses)
+    return _query_rows(
+        con,
         "SELECT c.id,c.isbn13 AS c_isbn13,c.isbn10 AS c_isbn10,c.source_url,"
         "q.quality_status,q.audit_version,q.flags_json,"
         "q.isbn13 AS q_isbn13,q.isbn10 AS q_isbn10,"
@@ -2505,40 +2565,114 @@ def _due_candidate_quality_page_rows(
         "q.audited_at AS q_audited_at,q.metadata_provider AS q_metadata_provider,"
         "CASE WHEN julianday(COALESCE(q.audited_at,q.updated_at))<=julianday(?) THEN 1 ELSE 0 END AS outage_due,"
         "CASE WHEN julianday(COALESCE(q.audited_at,q.updated_at))<=julianday(?) THEN 1 ELSE 0 END AS quarantine_due,"
-        "EXISTS(SELECT 1 FROM metadata_field_provenance mfp "
+        "CASE WHEN q.quality_status='accepted' AND COALESCE(q.audit_version,'')!=? "
+        "AND TRIM(COALESCE(q.provider,''), ' ' || char(9,10,13))='' "
+        "AND TRIM(COALESCE(q.metadata_provider,''), ' ' || char(9,10,13))='' "
+        "THEN EXISTS(SELECT 1 FROM metadata_field_provenance mfp "
         "WHERE mfp.entity_type='candidate' AND mfp.entity_id=c.id "
-        "AND mfp.provider NOT IN ('source','penguinrandomhouse')) AS has_catalog_provenance "
+        "AND mfp.provider NOT IN ('source','penguinrandomhouse')) "
+        "ELSE 0 END AS has_catalog_provenance,"
+        f"{cutoff_projection}"
         "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
         "LEFT JOIN sources s ON s.id=c.source_id "
-        f"WHERE c.id>? AND c.status!='rejected' AND (s.enabled=1 OR c.status IN ('saved','imported')) AND ({predicate}) {extra_where}"
+        f"WHERE {where_sql} "
         "ORDER BY c.id LIMIT ?",
-        (outage_retry_before, quarantine_cutoff, last_id, *params, *extra_params, page_size),
+        (*select_params, *where_params, page_size),
     )
 
 
-def _due_candidate_quality_breakdown(
+def _scan_due_candidate_quality(
     *,
     now: datetime | None = None,
     include_quarantined: bool = False,
     quarantine_before: str | None = None,
     audited_before: str | None = None,
-) -> tuple[int, dict[str, int]]:
+    sweep_audited_before: str | None = None,
+    con=None,
+) -> tuple[int, dict[str, int], int]:
+    if con is None:
+        with connect() as shared_con:
+            return _scan_due_candidate_quality(
+                now=now,
+                include_quarantined=include_quarantined,
+                quarantine_before=quarantine_before,
+                audited_before=audited_before,
+                sweep_audited_before=sweep_audited_before,
+                con=shared_con,
+            )
+
     predicate, params = candidate_quality_audit_eligibility(
         now,
         include_quarantined=include_quarantined,
         quarantine_before=quarantine_before,
     )
+    effective_audited_before = audited_before or None
+    effective_sweep_cutoff = sweep_audited_before or None
+
+    is_pending_reason_expr = "COALESCE(NULLIF(q.quality_status,''),'pending')='pending'"
+    is_legacy_pending_reason_expr = (
+        "COALESCE(NULLIF(q.quality_status,''),'pending')!='pending' "
+        "AND q.audit_version='legacy-pending-audit-v1'"
+    )
+    direct_where = (
+        "c.status!='rejected' "
+        "AND (s.enabled=1 OR c.status IN ('saved','imported')) "
+        "AND COALESCE(q.audit_version,'')!='builtin-curated-v1' "
+        "AND (COALESCE(q.quality_status,'pending')='pending' "
+        "OR q.audit_version='legacy-pending-audit-v1')"
+    )
+    direct_where_params: list[object] = []
+    if effective_audited_before:
+        direct_where += " AND (q.audited_at IS NULL OR julianday(q.audited_at)<julianday(?))"
+        direct_where_params.append(effective_audited_before)
+
+    direct_select_params: list[object] = []
+    if effective_sweep_cutoff:
+        cutoff_sum_expr = (
+            "COALESCE(SUM(CASE WHEN q.audited_at IS NULL "
+            "OR julianday(q.audited_at)<julianday(?) THEN 1 ELSE 0 END), 0) AS cutoff_count"
+        )
+        direct_select_params.append(effective_sweep_cutoff)
+    else:
+        cutoff_sum_expr = "COUNT(*) AS cutoff_count"
+
+    direct_row = (
+        _query_row(
+            con,
+            "SELECT "
+            f"COALESCE(SUM(CASE WHEN {is_pending_reason_expr} THEN 1 ELSE 0 END), 0) AS pending_count, "
+            f"COALESCE(SUM(CASE WHEN {is_legacy_pending_reason_expr} THEN 1 ELSE 0 END), 0) AS legacy_pending_count, "
+            f"{cutoff_sum_expr} "
+            "FROM candidates c "
+            "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+            "LEFT JOIN sources s ON s.id=c.source_id "
+            f"WHERE {direct_where}",
+            (*direct_select_params, *direct_where_params),
+        )
+        or {}
+    )
+    pending_count = int(direct_row.get("pending_count") or 0)
+    legacy_pending_count = int(direct_row.get("legacy_pending_count") or 0)
+    total = pending_count + legacy_pending_count
+    cutoff_total = int(direct_row.get("cutoff_count") or 0)
+    breakdown: dict[str, int] = {}
+    if pending_count > 0:
+        breakdown["pending"] = pending_count
+    if legacy_pending_count > 0:
+        breakdown["legacy_pending"] = legacy_pending_count
+
     page_size = 250
     last_id = 0
-    total = 0
-    breakdown: dict[str, int] = {}
     while True:
         page = _due_candidate_quality_page_rows(
             predicate,
             params,
             page_size=page_size,
             last_id=last_id,
-            audited_before=audited_before,
+            audited_before=effective_audited_before,
+            sweep_audited_before=effective_sweep_cutoff,
+            gated_only=True,
+            con=con,
         )
         if not page:
             break
@@ -2547,9 +2681,29 @@ def _due_candidate_quality_breakdown(
             if reason:
                 total += 1
                 breakdown[reason] = breakdown.get(reason, 0) + 1
+                if candidate.get("before_sweep_cutoff"):
+                    cutoff_total += 1
         last_id = int(page[-1]["id"])
         if len(page) < page_size:
             break
+    return total, breakdown, cutoff_total
+
+
+def _due_candidate_quality_breakdown(
+    *,
+    now: datetime | None = None,
+    include_quarantined: bool = False,
+    quarantine_before: str | None = None,
+    audited_before: str | None = None,
+    con=None,
+) -> tuple[int, dict[str, int]]:
+    total, breakdown, _ = _scan_due_candidate_quality(
+        now=now,
+        include_quarantined=include_quarantined,
+        quarantine_before=quarantine_before,
+        audited_before=audited_before,
+        con=con,
+    )
     return total, breakdown
 
 
@@ -2559,6 +2713,7 @@ def count_candidate_quality_audit_candidates(
     include_quarantined: bool = False,
     quarantine_before: str | None = None,
     audited_before: str | None = None,
+    con=None,
 ) -> int:
     """Return the exact number of candidates currently due for quality recovery."""
 
@@ -2567,6 +2722,7 @@ def count_candidate_quality_audit_candidates(
         include_quarantined=include_quarantined,
         quarantine_before=quarantine_before,
         audited_before=audited_before,
+        con=con,
     )
     return total
 
@@ -2601,8 +2757,20 @@ def candidate_quality_audit_candidates(
     include_quarantined: bool = False,
     quarantine_before: str | None = None,
     audited_before: str | None = None,
+    con=None,
 ) -> list[dict[str, Any]]:
     """Select a bounded batch due for quality audit."""
+
+    if con is None:
+        with connect() as shared_con:
+            return candidate_quality_audit_candidates(
+                limit=limit,
+                now=now,
+                include_quarantined=include_quarantined,
+                quarantine_before=quarantine_before,
+                audited_before=audited_before,
+                con=shared_con,
+            )
 
     batch_limit = max(1, min(int(limit), QUALITY_AUDIT_BATCH_SIZE))
     predicate, params = candidate_quality_audit_eligibility(
@@ -2620,6 +2788,7 @@ def candidate_quality_audit_candidates(
             page_size=page_size,
             last_id=last_id,
             audited_before=audited_before,
+            con=con,
         )
         if not page:
             break
@@ -2634,19 +2803,29 @@ def candidate_quality_audit_candidates(
     if not selected_ids:
         return []
     placeholders = ",".join("?" for _ in selected_ids)
-    selected = rows(
+    selected = _query_rows(
+        con,
         f"{_AUDIT_CANDIDATE_SELECT} WHERE c.id IN ({placeholders}) ORDER BY c.id",
         tuple(selected_ids),
     )
-    return _attach_catalog_provenance_flags(selected)
+    return _attach_catalog_provenance_flags(selected, con=con)
 
 
 def full_quality_audit_candidates(
     limit: int | None = QUALITY_AUDIT_BATCH_SIZE,
     *,
     audited_before: str | None = None,
+    con=None,
 ) -> list[dict[str, Any]]:
     """Select non-rejected, non-curated candidates for an explicit full sweep."""
+
+    if con is None:
+        with connect() as shared_con:
+            return full_quality_audit_candidates(
+                limit=limit,
+                audited_before=audited_before,
+                con=shared_con,
+            )
 
     where = (
         "c.status!='rejected' "
@@ -2661,7 +2840,10 @@ def full_quality_audit_candidates(
     if limit is not None:
         query += " LIMIT ?"
         params.append(max(1, int(limit)))
-    return _attach_catalog_provenance_flags(rows(query, tuple(params)))
+    return _attach_catalog_provenance_flags(
+        _query_rows(con, query, tuple(params)),
+        con=con,
+    )
 
 
 def candidate_quality_audit_remaining(
@@ -2675,29 +2857,18 @@ def candidate_quality_audit_remaining(
 ) -> int:
     """Count remaining candidates eligible in the given sweep mode."""
 
-    def _one(sql: str, params: tuple[object, ...] = ()) -> dict[str, Any] | None:
-        if con is not None:
-            found = con.execute(sql, params).fetchone()
-            return dict(found) if found else None
-        return row(sql, params)
-
-    def _many(sql: str, params: tuple[object, ...] = ()) -> list[dict[str, Any]]:
-        if con is not None:
-            return [dict(item) for item in con.execute(sql, params).fetchall()]
-        return rows(sql, params)
-
-    base_where = (
-        "c.status!='rejected' "
-        "AND (s.enabled=1 OR c.status IN ('saved','imported')) "
-        "AND COALESCE(q.audit_version,'')!='builtin-curated-v1'"
-    )
-    base_params: tuple[object, ...] = ()
-    if audited_before:
-        base_where += " AND (q.audited_at IS NULL OR julianday(q.audited_at)<julianday(?))"
-        base_params = (audited_before,)
-
     if mode == "full":
-        found = _one(
+        base_where = (
+            "c.status!='rejected' "
+            "AND (s.enabled=1 OR c.status IN ('saved','imported')) "
+            "AND COALESCE(q.audit_version,'')!='builtin-curated-v1'"
+        )
+        base_params: tuple[object, ...] = ()
+        if audited_before:
+            base_where += " AND (q.audited_at IS NULL OR julianday(q.audited_at)<julianday(?))"
+            base_params = (audited_before,)
+        found = _query_row(
+            con,
             "SELECT COUNT(*) AS count FROM candidates c "
             "LEFT JOIN sources s ON s.id=c.source_id "
             "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
@@ -2706,48 +2877,14 @@ def candidate_quality_audit_remaining(
         )
         return int((found or {}).get("count") or 0)
 
-    eligibility_predicate, eligibility_params = candidate_quality_audit_eligibility(
-        now,
+    total, _ = _due_candidate_quality_breakdown(
+        now=now,
         include_quarantined=include_quarantined,
         quarantine_before=quarantine_before,
+        audited_before=audited_before,
+        con=con,
     )
-    _, outage_retry_before, _apple_retry_before, quarantine_cutoff = eligibility_params
-    direct_count_row = _one(
-        "SELECT COUNT(*) AS count FROM candidates c "
-        "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
-        "LEFT JOIN sources s ON s.id=c.source_id "
-        f"WHERE {base_where} "
-        "AND (COALESCE(q.quality_status,'pending')='pending' "
-        "OR q.audit_version='legacy-pending-audit-v1')",
-        base_params,
-    )
-    direct_count = int((direct_count_row or {}).get("count") or 0)
-    gated_rows = _many(
-        "SELECT c.id,c.isbn13 AS c_isbn13,c.isbn10 AS c_isbn10,c.source_url,"
-        "q.quality_status,q.audit_version,q.flags_json,"
-        "q.isbn13 AS q_isbn13,q.isbn10 AS q_isbn10,"
-        "COALESCE(q.isbn_verified,0) AS q_isbn_verified,"
-        "q.provider AS q_provider,q.provider_id AS q_provider_id,q.work_id AS q_work_id,"
-        "COALESCE(q.openlibrary_work_id,'') AS q_openlibrary_work_id,"
-        "q.audited_at AS q_audited_at,q.metadata_provider AS q_metadata_provider,"
-        "CASE WHEN julianday(COALESCE(q.audited_at,q.updated_at))<=julianday(?) THEN 1 ELSE 0 END AS outage_due,"
-        "CASE WHEN julianday(COALESCE(q.audited_at,q.updated_at))<=julianday(?) THEN 1 ELSE 0 END AS quarantine_due,"
-        "EXISTS(SELECT 1 FROM metadata_field_provenance mfp "
-        "WHERE mfp.entity_type='candidate' AND mfp.entity_id=c.id "
-        "AND mfp.provider NOT IN ('source','penguinrandomhouse')) AS has_catalog_provenance "
-        "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
-        "LEFT JOIN sources s ON s.id=c.source_id "
-        f"WHERE {base_where} "
-        "AND COALESCE(q.quality_status,'pending')!='pending' "
-        "AND COALESCE(q.audit_version,'')!='legacy-pending-audit-v1' "
-        f"AND ({eligibility_predicate})",
-        (outage_retry_before, quarantine_cutoff, *base_params, *eligibility_params),
-    )
-    return direct_count + sum(
-        1
-        for candidate in gated_rows
-        if _due_audit_reason(candidate, include_quarantined=include_quarantined)
-    )
+    return total
 
 
 def has_candidate_quality_audit_candidates(
@@ -2756,6 +2893,7 @@ def has_candidate_quality_audit_candidates(
     include_quarantined: bool = False,
     quarantine_before: str | None = None,
     audited_before: str | None = None,
+    con=None,
 ) -> bool:
     """Return whether any candidate is due for a bounded quality audit."""
 
@@ -2766,6 +2904,7 @@ def has_candidate_quality_audit_candidates(
             include_quarantined=include_quarantined,
             quarantine_before=quarantine_before,
             audited_before=audited_before,
+            con=con,
         )
     )
 
@@ -4086,6 +4225,7 @@ async def audit_candidates(
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
     job_id: str | None = None,
     stop: Any = None,
+    include_remaining: bool = True,
 ) -> dict[str, Any]:
     """Audit and enrich candidates in checkpointed 10-row sub-batches."""
 
@@ -4323,7 +4463,7 @@ async def audit_candidates(
             quarantine_before=effective_quarantine_before,
             audited_before=audited_before,
         )
-        if (only_pending or retry_quarantined)
+        if include_remaining and (only_pending or retry_quarantined)
         else 0
     )
     report: dict[str, Any] = {
@@ -4354,15 +4494,10 @@ def _load_sweep_settings(con=None) -> dict[str, str]:
         QUALITY_SWEEP_COMPLETED_AT_KEY,
     )
     placeholders = ",".join("?" for _ in keys)
-    if con is not None:
-        found = con.execute(
-            f"SELECT key,value FROM settings WHERE key IN ({placeholders})",
-            keys,
-        ).fetchall()
-        return {item["key"]: str(item["value"] or "") for item in found}
     return {
         item["key"]: str(item["value"] or "")
-        for item in rows(
+        for item in _query_rows(
+            con,
             f"SELECT key,value FROM settings WHERE key IN ({placeholders})",
             keys,
         )
@@ -4373,6 +4508,7 @@ def configure_candidate_quality_sweep(
     mode: str | None = None,
     *,
     retry: bool = False,
+    compute_remaining: bool = True,
 ) -> dict[str, Any]:
     """Persist sweep state in settings and queue a deduplicated manual audit job."""
 
@@ -4462,8 +4598,12 @@ def configure_candidate_quality_sweep(
                 (job_id,),
             )
 
-    remaining = candidate_quality_audit_remaining(
-        mode=effective_mode, audited_before=effective_started_at
+    remaining = (
+        candidate_quality_audit_remaining(
+            mode=effective_mode, audited_before=effective_started_at
+        )
+        if compute_remaining
+        else 0
     )
     return {
         "job_id": job_id,
@@ -4503,13 +4643,16 @@ def finish_candidate_quality_batch(
     mode: str,
     started_at: str,
     stopped: bool = False,
+    remaining: int | None = None,
 ) -> int:
     """Compute remaining candidates in the sweep and close sweep state when done."""
 
-    remaining = candidate_quality_audit_remaining(
-        mode=mode, audited_before=started_at
+    resolved_remaining = (
+        candidate_quality_audit_remaining(mode=mode, audited_before=started_at)
+        if remaining is None
+        else max(0, int(remaining))
     )
-    if remaining == 0 and not stopped:
+    if resolved_remaining == 0 and not stopped:
         with transaction() as con:
             _save_sweep_settings(
                 con,
@@ -4518,13 +4661,84 @@ def finish_candidate_quality_batch(
                     QUALITY_SWEEP_COMPLETED_AT_KEY: _utc_audit_timestamp(),
                 },
             )
-    return remaining
+    return resolved_remaining
 
 
-def get_candidate_quality_sweep_status() -> dict[str, Any]:
+def _load_sweep_state_and_jobs(
+    con,
+) -> tuple[dict[str, str], dict[str, dict[str, Any]]]:
+    stored = _load_sweep_settings(con)
+    job_rows = _query_rows(
+        con,
+        "SELECT 'active_manual' AS slot,id,kind,status,progress,error,created_at,started_at,finished_at,attempts "
+        "FROM (SELECT id,kind,status,progress,error,created_at,started_at,finished_at,attempts "
+        "FROM jobs WHERE kind='candidate_quality' AND status IN ('running','queued') "
+        "ORDER BY CASE WHEN status='running' THEN 0 ELSE 1 END, rowid ASC LIMIT 1) "
+        "UNION ALL "
+        "SELECT 'latest_manual' AS slot,id,kind,status,progress,error,created_at,started_at,finished_at,attempts "
+        "FROM (SELECT id,kind,status,progress,error,created_at,started_at,finished_at,attempts "
+        "FROM jobs WHERE kind='candidate_quality' ORDER BY rowid DESC LIMIT 1) "
+        "UNION ALL "
+        "SELECT 'active_recovery' AS slot,id,kind,status,progress,error,created_at,started_at,finished_at,attempts "
+        "FROM (SELECT id,kind,status,progress,error,created_at,started_at,finished_at,attempts "
+        "FROM jobs WHERE kind='candidate_quality_recovery' AND status IN ('running','queued') "
+        "ORDER BY CASE WHEN status='running' THEN 0 ELSE 1 END, rowid ASC LIMIT 1)",
+    )
+    jobs_by_slot: dict[str, dict[str, Any]] = {}
+    for item in job_rows:
+        slot = str(item.pop("slot", ""))
+        if slot:
+            jobs_by_slot[slot] = item
+    return stored, jobs_by_slot
+
+
+def _resolve_sweep_remaining_scope(
+    stored: Mapping[str, str],
+    jobs_by_slot: Mapping[str, dict[str, Any]],
+) -> tuple[str, str | None]:
+    stored_mode = (
+        "full" if stored.get(QUALITY_SWEEP_MODE_KEY) == "full" else "incremental"
+    )
+    stored_started_at = stored.get(QUALITY_SWEEP_STARTED_AT_KEY, "").strip()
+    stored_active = stored.get(QUALITY_SWEEP_ACTIVE_KEY) == "1"
+    stored_completed_at = stored.get(QUALITY_SWEEP_COMPLETED_AT_KEY, "").strip()
+    active_manual = jobs_by_slot.get("active_manual")
+    latest_manual = jobs_by_slot.get("latest_manual")
+    if active_manual:
+        return stored_mode, (stored_started_at or None)
+    if (
+        latest_manual
+        and latest_manual["status"] == "failed"
+        and (stored_active or not stored_completed_at)
+    ):
+        return (
+            stored_mode,
+            stored_started_at if (stored_active and stored_started_at) else None,
+        )
+    if stored_active:
+        return stored_mode, (stored_started_at or None)
+    return "incremental", None
+
+
+def get_candidate_quality_sweep_status(
+    *,
+    con=None,
+    remaining_counts: Mapping[tuple[str, str | None], int] | None = None,
+    _loaded_state: tuple[dict[str, str], dict[str, dict[str, Any]]] | None = None,
+) -> dict[str, Any]:
     """Return active sweep mode, remaining count, progress, and latest error."""
 
-    stored = _load_sweep_settings()
+    if con is None:
+        with connect() as shared_con:
+            return get_candidate_quality_sweep_status(
+                con=shared_con,
+                remaining_counts=remaining_counts,
+                _loaded_state=_loaded_state,
+            )
+
+    stored, jobs_by_slot = (
+        _loaded_state if _loaded_state is not None else _load_sweep_state_and_jobs(con)
+    )
     stored_mode = (
         "full" if stored.get(QUALITY_SWEEP_MODE_KEY) == "full" else "incremental"
     )
@@ -4532,26 +4746,23 @@ def get_candidate_quality_sweep_status() -> dict[str, Any]:
     stored_active = stored.get(QUALITY_SWEEP_ACTIVE_KEY) == "1"
     stored_completed_at = stored.get(QUALITY_SWEEP_COMPLETED_AT_KEY, "").strip()
 
-    active_manual = row(
-        "SELECT id,kind,status,progress,error,created_at,started_at,finished_at,attempts "
-        "FROM jobs WHERE kind='candidate_quality' AND status IN ('running','queued') "
-        "ORDER BY CASE WHEN status='running' THEN 0 ELSE 1 END, rowid ASC LIMIT 1"
-    )
-    latest_manual = row(
-        "SELECT id,kind,status,progress,error,created_at,started_at,finished_at,attempts "
-        "FROM jobs WHERE kind='candidate_quality' ORDER BY rowid DESC LIMIT 1"
-    )
-    active_recovery = row(
-        "SELECT id,kind,status,progress,error,created_at,started_at,finished_at,attempts "
-        "FROM jobs WHERE kind='candidate_quality_recovery' AND status IN ('running','queued') "
-        "ORDER BY CASE WHEN status='running' THEN 0 ELSE 1 END, rowid ASC LIMIT 1"
-    )
+    active_manual = jobs_by_slot.get("active_manual")
+    latest_manual = jobs_by_slot.get("latest_manual")
+    active_recovery = jobs_by_slot.get("active_recovery")
+
+    def _remaining_for(mode_name: str, cutoff: str | None = None) -> int:
+        normalized_cutoff = cutoff or None
+        if remaining_counts is not None and (mode_name, normalized_cutoff) in remaining_counts:
+            return max(0, int(remaining_counts[(mode_name, normalized_cutoff)]))
+        return candidate_quality_audit_remaining(
+            mode=mode_name,
+            audited_before=normalized_cutoff,
+            con=con,
+        )
 
     if active_manual:
         mode = stored_mode
-        remaining = candidate_quality_audit_remaining(
-            mode=mode, audited_before=stored_started_at or None
-        )
+        remaining = _remaining_for(mode, stored_started_at or None)
         status = str(active_manual["status"])
         active = True
         progress = float(active_manual["progress"] or 0.0)
@@ -4564,9 +4775,9 @@ def get_candidate_quality_sweep_status() -> dict[str, Any]:
         and (stored_active or not stored_completed_at)
     ):
         mode = stored_mode
-        remaining = candidate_quality_audit_remaining(
-            mode=mode,
-            audited_before=stored_started_at if (stored_active and stored_started_at) else None,
+        remaining = _remaining_for(
+            mode,
+            stored_started_at if (stored_active and stored_started_at) else None,
         )
         status = "failed"
         active = False
@@ -4576,9 +4787,7 @@ def get_candidate_quality_sweep_status() -> dict[str, Any]:
         can_retry = True
     elif stored_active:
         mode = stored_mode
-        remaining = candidate_quality_audit_remaining(
-            mode=mode, audited_before=stored_started_at or None
-        )
+        remaining = _remaining_for(mode, stored_started_at or None)
         status = "paused" if remaining > 0 else "complete"
         active = False
         progress = 1.0 if remaining == 0 else float((latest_manual or {}).get("progress") or 0.0)
@@ -4587,7 +4796,7 @@ def get_candidate_quality_sweep_status() -> dict[str, Any]:
         can_retry = remaining > 0
     elif active_recovery:
         mode = "incremental"
-        remaining = candidate_quality_audit_remaining(mode="incremental")
+        remaining = _remaining_for("incremental", None)
         status = str(active_recovery["status"])
         active = True
         progress = float(active_recovery["progress"] or 0.0)
@@ -4596,7 +4805,7 @@ def get_candidate_quality_sweep_status() -> dict[str, Any]:
         can_retry = False
     else:
         mode = "incremental"
-        remaining = candidate_quality_audit_remaining(mode="incremental")
+        remaining = _remaining_for("incremental", None)
         has_completed = bool(
             stored_completed_at
             or (latest_manual and latest_manual["status"] == "complete")
@@ -4629,25 +4838,93 @@ def get_candidate_quality_sweep_status() -> dict[str, Any]:
     }
 
 
-def quality_summary() -> dict[str, Any]:
-    summary = rows(
-        "SELECT q.quality_status,COUNT(*) AS count FROM candidate_quality q "
-        "GROUP BY q.quality_status ORDER BY q.quality_status"
+def quality_summary(
+    *,
+    con=None,
+    due: tuple[int, dict[str, int]] | None = None,
+    remaining_counts: Mapping[tuple[str, str | None], int] | None = None,
+) -> dict[str, Any]:
+    if con is None:
+        with connect() as shared_con:
+            return quality_summary(
+                con=shared_con,
+                due=due,
+                remaining_counts=remaining_counts,
+            )
+
+    status_rows = _query_rows(
+        con,
+        "SELECT q.quality_status, COUNT(*) AS count, "
+        "SUM(CASE WHEN q.isbn13!='' THEN 1 ELSE 0 END) AS with_isbn13, "
+        "SUM(CASE WHEN q.provider!='' THEN 1 ELSE 0 END) AS with_catalog_match "
+        "FROM candidate_quality q "
+        "GROUP BY q.quality_status ORDER BY q.quality_status",
     )
-    identifiers = rows(
-        "SELECT COUNT(*) AS total, SUM(CASE WHEN isbn13!='' THEN 1 ELSE 0 END) AS with_isbn13, "
-        "SUM(CASE WHEN provider!='' THEN 1 ELSE 0 END) AS with_catalog_match "
-        "FROM candidate_quality"
-    )[0]
+    if status_rows:
+        summary = [
+            {
+                "quality_status": item["quality_status"],
+                "count": int(item["count"]),
+            }
+            for item in status_rows
+        ]
+        identifiers: dict[str, int | None] = {
+            "total": sum(int(item["count"]) for item in status_rows),
+            "with_isbn13": sum(int(item["with_isbn13"] or 0) for item in status_rows),
+            "with_catalog_match": sum(
+                int(item["with_catalog_match"] or 0) for item in status_rows
+            ),
+        }
+    else:
+        summary = []
+        identifiers = {
+            "total": 0,
+            "with_isbn13": None,
+            "with_catalog_match": None,
+        }
+
     flag_counts: dict[str, int] = {}
-    for item in rows("SELECT flags_json FROM candidate_quality"):
+    for item in _query_rows(
+        con,
+        "SELECT flags_json, COUNT(*) AS count FROM candidate_quality "
+        "WHERE flags_json IS NOT NULL AND flags_json != '' AND flags_json != '[]' "
+        "GROUP BY flags_json",
+    ):
+        row_count = int(item.get("count") or 0)
+        if row_count <= 0:
+            continue
         try:
             flags = json.loads(item.get("flags_json") or "[]")
         except (TypeError, ValueError, json.JSONDecodeError):
             flags = []
-        for flag in flags if isinstance(flags, list) else []:
-            flag_counts[str(flag)] = flag_counts.get(str(flag), 0) + 1
-    due_total, due_breakdown = _due_candidate_quality_breakdown()
+        if isinstance(flags, list):
+            for flag in flags:
+                key = str(flag)
+                flag_counts[key] = flag_counts.get(key, 0) + row_count
+
+    sweep_state = _load_sweep_state_and_jobs(con)
+    target_mode, target_cutoff = _resolve_sweep_remaining_scope(*sweep_state)
+    effective_remaining: dict[tuple[str, str | None], int] = {
+        (mode_name, cutoff or None): int(value)
+        for (mode_name, cutoff), value in (remaining_counts or {}).items()
+    }
+    if due is not None:
+        due_total, due_breakdown = due
+        effective_remaining.setdefault(("incremental", None), int(due_total))
+    elif (
+        target_mode == "incremental"
+        and (target_mode, target_cutoff) not in effective_remaining
+    ):
+        due_total, due_breakdown, cutoff_remaining = _scan_due_candidate_quality(
+            sweep_audited_before=target_cutoff,
+            con=con,
+        )
+        effective_remaining[("incremental", None)] = due_total
+        effective_remaining[(target_mode, target_cutoff)] = cutoff_remaining
+    else:
+        due_total, due_breakdown, _ = _scan_due_candidate_quality(con=con)
+        effective_remaining.setdefault(("incremental", None), due_total)
+
     return {
         "statuses": summary,
         "identifiers": identifiers,
@@ -4656,5 +4933,9 @@ def quality_summary() -> dict[str, Any]:
         "due_breakdown": due_breakdown,
         "quarantine_retry_days": CATALOG_QUARANTINE_RETRY_DAYS,
         "version": QUALITY_VERSION,
-        "audit": get_candidate_quality_sweep_status(),
+        "audit": get_candidate_quality_sweep_status(
+            con=con,
+            remaining_counts=effective_remaining,
+            _loaded_state=sweep_state,
+        ),
     }

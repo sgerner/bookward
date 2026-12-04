@@ -14,7 +14,7 @@ from .evidence_archive import (
     safe_identifier as safe_lineage_identifier,
 )
 
-SCORING_BATCH_LINEAGE_MIGRATION_VERSION = 40
+SCORING_BATCH_LINEAGE_MIGRATION_VERSION = 41
 SCORING_BATCH_LINEAGE_MIGRATION_MARKER = "-- DYNAMIC_SCORING_BATCH_LINEAGE_COLUMNS"
 
 __all__ = [

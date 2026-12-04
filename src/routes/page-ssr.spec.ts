@@ -4,6 +4,7 @@ import {
   CdpBrowserSession,
   compileSvelteClientBundle,
 } from "../lib/components/svelte-dom-test-harness";
+import { shouldResetReadingHistoryAfterAction } from "../lib/page-state";
 
 const { mockPage } = vi.hoisted(() => ({
   mockPage: {
@@ -49,6 +50,8 @@ const createPageData = () => ({
     enabled: false,
     interval_hours: 24,
     retention_count: 14,
+    recovery_hold: false,
+    recovery_hold_at: null,
     last_success_at: null,
     last_error: null,
     next_backup_at: null,
@@ -157,6 +160,87 @@ describe("+page.svelte URL state & Read history initial render", () => {
     expect(body).toContain('aria-label="Search shortlist"');
   });
 
+  it("distinguishes persisted recovery hold banner copy from unreadable hold status in Settings", async () => {
+    mockPage.url = new URL("http://bookward.test/?view=settings");
+    mockPage.shallow = null;
+
+    const persistedRaw = createPageData();
+    Object.assign(persistedRaw.backupStatus, {
+      enabled: true,
+      recovery_hold: true,
+      recovery_hold_at: "2026-11-21T20:00:00+00:00",
+      backups: [
+        {
+          id: "bookward-20261120T190000Z-aaaa1111",
+          created_at: "2026-11-20T19:00:00+00:00",
+          size_bytes: 65536,
+        },
+      ],
+    });
+    const persistedData = await load({
+      url: mockPage.url,
+      data: persistedRaw as never,
+    } as never);
+    const persistedRender = render(Page, {
+      props: {
+        data: persistedData as never,
+        form: null,
+      },
+    });
+    expect(persistedRender.body).toContain("Recovery hold · backups paused");
+    expect(persistedRender.body).toContain(
+      "Recovery hold active — scheduled backups are paused",
+    );
+    expect(persistedRender.body).toContain(
+      "afterword_engine.auth_admin release-hold",
+    );
+    expect(persistedRender.body).toContain(
+      "Snapshot this current database while keeping the recovery hold active",
+    );
+    expect(persistedRender.body).toContain('name="confirmRecoveryHold"');
+    expect(persistedRender.body).not.toContain("?/dismissRecoveryHold");
+
+    const unreadableRaw = createPageData();
+    Object.assign(unreadableRaw.backupStatus, {
+      enabled: true,
+      recovery_hold: true,
+      recovery_hold_at: null,
+      last_error: "Backup status is temporarily unavailable.",
+      backups: [
+        {
+          id: "bookward-20261120T190000Z-aaaa1111",
+          created_at: "2026-11-20T19:00:00+00:00",
+          size_bytes: 65536,
+        },
+      ],
+    });
+    const unreadableData = await load({
+      url: mockPage.url,
+      data: unreadableRaw as never,
+    } as never);
+    const unreadableRender = render(Page, {
+      props: {
+        data: unreadableData as never,
+        form: null,
+      },
+    });
+    expect(unreadableRender.body).toContain("Recovery hold · backups paused");
+    expect(unreadableRender.body).toContain(
+      "Scheduled backups paused — recovery hold status could not be read",
+    );
+    expect(unreadableRender.body).toContain(
+      "Bookward could not read recovery-hold status from the current profile database",
+    );
+    expect(unreadableRender.body).not.toContain(
+      "Recovery hold active — recovery hold status",
+    );
+    expect(unreadableRender.body).not.toContain(
+      "Recovery hold active — scheduled backups are paused",
+    );
+    expect(unreadableRender.body).toContain('name="confirmRecoveryHold"');
+    expect(unreadableRender.body).not.toContain("?/dismissRecoveryHold");
+  });
+
   it("renders Weekly digest preview action, off-schedule channel controls, and per-channel delivery statuses", async () => {
     mockPage.url = new URL("http://bookward.test/?view=settings");
     mockPage.shallow = null;
@@ -223,6 +307,138 @@ describe("+page.svelte URL state & Read history initial render", () => {
     expect(body).toContain("SMTP timeout");
     expect(body).toContain('value="deliv-email-1"');
     expect(body).toContain('aria-label="Retry email delivery"');
+  });
+
+  it("renders Settings backup origin badges, manifest item counts, human timestamps, registry-scope note, and preserves all 10 Settings cards in order", async () => {
+    mockPage.url = new URL("http://bookward.test/?view=settings");
+    mockPage.shallow = null;
+
+    const rawData = createPageData();
+    rawData.backupStatus = {
+      enabled: true,
+      interval_hours: 24,
+      retention_count: 7,
+      last_success_at: "2026-11-28T15:45:00+00:00",
+      last_error: null,
+      next_backup_at: "2026-11-29T15:45:00+00:00",
+      backups: [
+        {
+          id: "bookward-20261128T160000Z-aaaa1111",
+          created_at: "2026-11-28T16:00:00+00:00",
+          size_bytes: 524288,
+          trigger: "safety",
+          reads_count: 14,
+          shortlist_count: 5,
+          sources_count: 3,
+        },
+        {
+          id: "bookward-20261128T154500Z-bbbb2222",
+          created_at: "2026-11-28T15:45:00+00:00",
+          size_bytes: 512000,
+          trigger: "manual",
+          reads_count: 12,
+          shortlist_count: 4,
+          sources_count: 1,
+        },
+        {
+          id: "bookward-20261127T154500Z-cccc3333",
+          created_at: "2026-11-27T15:45:00+00:00",
+          size_bytes: 491520,
+          trigger: "scheduled",
+          reads_count: 1,
+          shortlist_count: 0,
+          sources_count: 2,
+        },
+        {
+          id: "bookward-20251201T000000Z-dddd4444",
+          created_at: "2025-12-01T00:00:00+00:00",
+          size_bytes: 409600,
+          trigger: "unknown",
+          reads_count: null,
+          shortlist_count: null,
+          sources_count: null,
+        },
+      ],
+    } as never;
+
+    const data = await load({
+      url: mockPage.url,
+      data: rawData as never,
+    } as never);
+
+    const { body } = render(Page, {
+      props: {
+        data: data as never,
+        form: null,
+      },
+    });
+
+    expect(body).toContain("Nov 28, 2026, 3:45 PM UTC");
+    expect(body).toContain("Nov 28, 2026, 4:00 PM UTC");
+    expect(body).toContain("Pre-restore safety");
+    expect(body).toContain("Manual");
+    expect(body).toContain("Scheduled");
+    expect(body).toContain("Saved snapshot");
+    expect(body).toContain("14 reads · 5 shortlisted · 3 sources");
+    expect(body).toContain("12 reads · 4 shortlisted · 1 source");
+    expect(body).toContain("1 read · 0 shortlisted · 2 sources");
+    expect(body).toContain("Dec 1, 2025, 12:00 AM UTC · Saved snapshot · 400 KB");
+    expect(body).not.toContain("null read");
+    expect(body).not.toContain("undefined");
+    expect(body).toContain("central account registry");
+    expect(body).toContain("bkw_");
+
+    const expectedHeadings = [
+      "Backup &amp; recovery",
+      "Goodreads RSS",
+      "CSV or TSV library export",
+      "Librarr",
+      "Embedding provider",
+      "Google Books API",
+      "Catalog audit",
+      "LLM reranker",
+      "API access",
+      "Weekly digest",
+    ];
+    let previousIndex = -1;
+    for (const heading of expectedHeadings) {
+      const idx = body.indexOf(heading);
+      expect(idx).toBeGreaterThan(previousIndex);
+      previousIndex = idx;
+    }
+  });
+
+  it("resets readingHistory, readingHistoryState, score state, and paged lists after a restore-backup action", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { resolve } = await import("node:path");
+    const pageSource = readFileSync(resolve(process.cwd(), "src/routes/+page.svelte"), "utf8");
+    const settingsSource = readFileSync(
+      resolve(process.cwd(), "src/lib/components/reader/SettingsView.svelte"),
+      "utf8",
+    );
+    const historySource = readFileSync(
+      resolve(process.cwd(), "src/lib/components/reader/ReadingHistoryPanel.svelte"),
+      "utf8",
+    );
+
+    expect(settingsSource).toContain('use:enhance={setPending("restore-backup")}');
+    expect(shouldResetReadingHistoryAfterAction("restore-backup", true)).toBe(true);
+    expect(shouldResetReadingHistoryAfterAction("restore-backup", false)).toBe(true);
+    expect(pageSource).toMatch(
+      /if\s*\(\s*\(\s*actionKey\s*===\s*"sync"\s*&&\s*reloadedWorkspace\s*\)\s*\|\|\s*actionKey\s*===\s*"restore-backup"\s*\)\s*\{\s*resetClientPagination\(\);/s,
+    );
+    expect(pageSource).toMatch(
+      /if\s*\(\s*shouldResetReadingHistoryAfterAction\(\s*actionKey\s*,\s*reloadedWorkspace\s*\)\s*\)\s*\{\s*resetReadingHistory\(\);/s,
+    );
+    expect(pageSource).toMatch(
+      /if\s*\(\s*actionKey\s*===\s*"restore-backup"\s*\)\s*\{[\s\S]*?reconcileServerHistory\(\);/s,
+    );
+    expect(pageSource).toMatch(
+      /function resetReadingHistory\(\)\s*\{[\s\S]*?readingHistoryCacheKey\s*=\s*\{\};/,
+    );
+    expect(historySource).toMatch(
+      /if\s*\(\s*nextCacheKey\s*!==\s*activeCacheKey\s*\)\s*\{[\s\S]*?activeScoreBundle\.controller\.reset\(\);[\s\S]*?readingHistory\s*=\s*entry\.items;[\s\S]*?readingHistoryState\s*=\s*entry\.state\s*===\s*"loading"\s*\?\s*"idle"\s*:\s*entry\.state;/,
+    );
   });
 
   it("renders personalized Digest Review picks beyond Discover's first page on ?view=discover&digest=1&digest_period=...", async () => {
@@ -602,6 +818,7 @@ describe("+page.svelte URL state & Read history initial render", () => {
     },
     30_000,
   );
+
   it("renders Librarr disconnect and embedding key clear controls only when configured and restores Set up Librarr when disconnected", async () => {
     mockPage.url = new URL("http://bookward.test/?view=settings");
     mockPage.shallow = null;
@@ -826,6 +1043,29 @@ describe("+page.svelte URL state & Read history initial render", () => {
     expect(body).toContain("Only public HTTPS feed URLs are allowed.");
   });
 
+  it("renders an In progress notice and keeps the header refresh button disabled when a sync form action is still running", () => {
+    mockPage.url = new URL("http://bookward.test/");
+    mockPage.shallow = null;
+
+    const { body } = render(Page, {
+      props: {
+        data: createPageData() as never,
+        form: {
+          message: "Refresh is still running (550e8400).",
+          job_id: "550e8400-e29b-41d4-a716-446655440000",
+          pending: true,
+        } as never,
+      },
+    });
+
+    expect(body).toContain("In progress");
+    expect(body).toContain("Refresh is still running (550e8400).");
+    expect(body).not.toContain("All set");
+    expect(body).toMatch(
+      /<button[^>]*aria-disabled="true"[^>]*aria-label="Refresh recommendations"[^>]*aria-busy="true"/,
+    );
+  });
+
   it("shows cold-start setup guidance with import and source actions on empty Discover when readCount is 0 and no prior decisions exist", () => {
     mockPage.url = new URL("http://bookward.test/");
     mockPage.shallow = null;
@@ -952,6 +1192,58 @@ describe("+page.svelte URL state & Read history initial render", () => {
     });
     expect(settingsRender.body).toContain('id="csv-import-settings"');
     expect(settingsRender.body).toContain('action="?/importCsv"');
+  });
+
+  it("renders SSR pending action notices as 'In progress' and marks matching header and Settings controls busy", async () => {
+    mockPage.url = new URL("http://bookward.test/");
+    mockPage.shallow = null;
+    const discoverData = await load({
+      url: mockPage.url,
+      data: createPageData() as never,
+    } as never);
+    const pendingSyncRender = render(Page, {
+      props: {
+        data: discoverData as never,
+        form: {
+          pending: true,
+          message: "Refresh is still running. Recommendations will update automatically.",
+          job_id: "00000000-0000-4000-8000-000000000001",
+        } as never,
+      },
+    });
+    expect(pendingSyncRender.body).toContain("In progress");
+    expect(pendingSyncRender.body).toContain(
+      "Refresh is still running. Recommendations will update automatically.",
+    );
+    expect(pendingSyncRender.body).toMatch(
+      /aria-label="Refresh recommendations"[^>]*aria-busy="true"|disabled[^>]*aria-label="Refresh recommendations"[^>]*aria-busy="true"/,
+    );
+
+    mockPage.url = new URL("http://bookward.test/?view=settings");
+    mockPage.shallow = null;
+    const rawSettings = createPageData();
+    rawSettings.profile.digest.channels = ["discord"];
+    rawSettings.profile.digest.discord_webhook_set = true;
+    const settingsData = await load({
+      url: mockPage.url,
+      data: rawSettings as never,
+    } as never);
+    const pendingDiscordRender = render(Page, {
+      props: {
+        data: settingsData as never,
+        form: {
+          pending: true,
+          message: "Sending Discord test…",
+          job_id: "00000000-0000-4000-8000-000000000002",
+        } as never,
+      },
+    });
+    expect(pendingDiscordRender.body).toContain("In progress");
+    expect(pendingDiscordRender.body).toContain("Sending Discord test…");
+    expect(pendingDiscordRender.body).toContain("Send discord test");
+    expect(pendingDiscordRender.body).toMatch(
+      /action="\?\/sendDigestTest"[\s\S]*?disabled[\s\S]*?aria-busy="true"[\s\S]*?Send discord test/,
+    );
   });
 
   it("renders accessible loading states and exact server shortlist badge counts for unhydrated views without flashing false empty states", async () => {
@@ -1101,4 +1393,271 @@ describe("+page.svelte URL state & Read history initial render", () => {
     expect(rejectedPagedSsr).toContain("Load more decisions");
     expect(rejectedPagedSsr).not.toContain("No passed books");
   });
+
+  it(
+    "does not steal focus to card #1 on passive Discover scroll pagination and keeps focused pagination controls in view when InlineAlert mounts",
+    async () => {
+      mockPage.url = new URL("http://bookward.test/");
+      mockPage.shallow = null;
+      const rawData = createPageData();
+      rawData.books = [
+        {
+          id: 1,
+          recommendation_run_id: "run-1",
+          title: "First Discover Book",
+          author: "Writer One",
+          cover_url: null,
+          source_url: "https://books.example/1",
+          source_id: 1,
+          source_name: "Feed",
+          source_enabled: true,
+          quality_status: "accepted",
+          published_on: "2026-09-15",
+          published_kind: "day",
+          genres: ["Sci-Fi"],
+          score: 91,
+          metadata_confidence: 0.9,
+          synopsis: "First synopsis",
+          explanation: ["Matches rated books"],
+          reason: "Matches rated books",
+          status: "recommended",
+        },
+        {
+          id: 2,
+          recommendation_run_id: "run-1",
+          title: "Second Discover Book",
+          author: "Writer Two",
+          cover_url: null,
+          source_url: "https://books.example/2",
+          source_id: 1,
+          source_name: "Feed",
+          source_enabled: true,
+          quality_status: "accepted",
+          published_on: "2026-09-16",
+          published_kind: "day",
+          genres: ["Fantasy"],
+          score: 89,
+          metadata_confidence: 0.9,
+          synopsis: "Second synopsis",
+          explanation: ["Matches rated books"],
+          reason: "Matches rated books",
+          status: "recommended",
+        },
+      ] as never;
+      rawData.recommendations_has_more = true;
+      const domData = await load({
+        url: mockPage.url,
+        data: rawData as never,
+      } as never);
+
+      const bundle = await compileSvelteClientBundle({
+        entryFile: "src/routes/__passive_pagination_focus_entry.ts",
+        includeTailwindAndLayoutCss: false,
+        files: {
+          "src/routes/__passive_pagination_focus_entry.ts": `
+            import { mount } from 'svelte';
+            import Page from './+page.svelte';
+            import { page } from '$app/state';
+
+            const styleEl = document.createElement('style');
+            styleEl.textContent = 'body { margin: 0; } [data-book-card] { min-height: 420px; display: block; } [role="alert"] { min-height: 140px; display: block; }';
+            document.head.appendChild(styleEl);
+
+            let releaseRecommendations = null;
+            window.__paginationFetchCount = 0;
+            window.__releaseRecommendations = () => {
+              if (releaseRecommendations) {
+                const resolve = releaseRecommendations;
+                releaseRecommendations = null;
+                resolve();
+              }
+            };
+
+            let sentinelCallback = null;
+            window.__triggerSentinelIntersect = () => {
+              if (sentinelCallback) {
+                sentinelCallback([{ isIntersecting: true, intersectionRatio: 1 }]);
+              }
+            };
+            window.IntersectionObserver = class {
+              constructor(cb) {
+                sentinelCallback = cb;
+              }
+              observe() {}
+              unobserve() {}
+              disconnect() {}
+            };
+
+            window.__nextRecommendationsPayload = null;
+            window.fetch = async (input) => {
+              const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+              if (url.includes('/api/recommendations')) {
+                window.__paginationFetchCount += 1;
+                await new Promise((resolve) => {
+                  releaseRecommendations = resolve;
+                });
+                if (window.__nextRecommendationsPayload) {
+                  const payload = window.__nextRecommendationsPayload;
+                  window.__nextRecommendationsPayload = null;
+                  return new Response(JSON.stringify(payload), {
+                    status: 200,
+                    headers: { 'content-type': 'application/json' },
+                  });
+                }
+                return new Response(JSON.stringify({ detail: 'Not found' }), {
+                  status: 404,
+                  headers: { 'content-type': 'application/json' },
+                });
+              }
+              return new Response('{}', {
+                status: 202,
+                headers: { 'content-type': 'application/json' },
+              });
+            };
+            navigator.sendBeacon = () => true;
+
+            const initialUrl = new URL('http://bookward.test/');
+            window.history.replaceState({}, '', initialUrl.toString());
+            page.url = initialUrl;
+            page.data = ${JSON.stringify(domData)};
+            mount(Page, {
+              target: document.getElementById('app'),
+              props: { data: page.data, form: null },
+            });
+          `,
+        },
+      });
+
+      const session = await CdpBrowserSession.launch({ width: 320, height: 568 });
+      try {
+        await session.loadBundle(bundle);
+        const focusResult = await session.evaluate<{
+          fetchCount: number;
+          activeAfterBodyStart: string;
+          activeAfterFocusWrapToBody: string;
+          tryAgainFocusedAfterAlert: boolean;
+          tryAgainVisibleAfterAlert: boolean;
+          activeAfterExplicitButtonUnmount: string;
+        }>(`
+          (async () => {
+            await new Promise((r) => setTimeout(r, 25));
+
+            // Case 1: passive sentinel fires while focus is already on document.body.
+            document.activeElement?.blur?.();
+            window.__triggerSentinelIntersect();
+            await new Promise((r) => setTimeout(r, 15));
+            window.__releaseRecommendations();
+            await new Promise((r) => setTimeout(r, 30));
+            const activeAfterBodyStart = document.activeElement?.tagName ?? 'NONE';
+
+            // Clear error by switching away and back to Discover, then focus card #2, trigger passive sentinel,
+            // and blur to document.body (simulating Tab wrap at bottom of document) before fetch settles.
+            const settingsBtn = Array.from(document.querySelectorAll('header nav button')).find((b) =>
+              (b.textContent ?? '').includes('Settings'),
+            );
+            const discoverBtn = Array.from(document.querySelectorAll('header nav button')).find((b) =>
+              (b.textContent ?? '').includes('Discover'),
+            );
+            settingsBtn?.click();
+            await new Promise((r) => setTimeout(r, 20));
+            discoverBtn?.click();
+            await new Promise((r) => setTimeout(r, 20));
+
+            const secondCardPass = document.querySelector('[data-book-card="2"] [data-card-action="pass"]');
+            secondCardPass?.focus();
+            window.__triggerSentinelIntersect();
+            await new Promise((r) => setTimeout(r, 15));
+            document.activeElement?.blur?.();
+            window.__releaseRecommendations();
+            await new Promise((r) => setTimeout(r, 30));
+            const activeAfterFocusWrapToBody = document.activeElement?.tagName ?? 'NONE';
+
+            // Case 3: passive sentinel starts while focusing Card #2, then user Tabs onto Load more at bottom edge
+            // of viewport before fetch fails and mounts InlineAlert above the focused button.
+            settingsBtn?.click();
+            await new Promise((r) => setTimeout(r, 20));
+            discoverBtn?.click();
+            await new Promise((r) => setTimeout(r, 20));
+
+            secondCardPass?.focus();
+            window.__triggerSentinelIntersect();
+            await new Promise((r) => setTimeout(r, 15));
+            const footerBtn = document.querySelector('[data-pagination-footer] button');
+            footerBtn?.focus({ preventScroll: true });
+            if (footerBtn) {
+              const preRect = footerBtn.getBoundingClientRect();
+              window.scrollTo(0, Math.max(0, window.scrollY + preRect.bottom - window.innerHeight));
+            }
+            window.__releaseRecommendations();
+            await new Promise((r) => setTimeout(r, 30));
+            const postRect = footerBtn?.getBoundingClientRect();
+            const tryAgainFocusedAfterAlert = document.activeElement === footerBtn;
+            const tryAgainVisibleAfterAlert = Boolean(
+              postRect && postRect.top >= 0 && postRect.bottom <= window.innerHeight,
+            );
+
+            // Case 4: user focuses and clicks Try again; response returns book #3 with has_more=false,
+            // unmounting the footer button and handing focus to newly loaded card #3 rather than card #1.
+            window.__nextRecommendationsPayload = {
+              items: [
+                {
+                  id: 3,
+                  recommendation_run_id: 'run-1',
+                  title: 'Third Discover Book',
+                  author: 'Writer Three',
+                  cover_url: null,
+                  source_url: 'https://books.example/3',
+                  source_id: 1,
+                  source_name: 'Feed',
+                  source_enabled: true,
+                  quality_status: 'accepted',
+                  published_on: '2026-09-17',
+                  published_kind: 'day',
+                  genres: ['Mystery'],
+                  score: 87,
+                  metadata_confidence: 0.9,
+                  synopsis: 'Third synopsis',
+                  explanation: ['Matches rated books'],
+                  reason: 'Matches rated books',
+                  status: 'recommended',
+                },
+              ],
+              has_more: false,
+            };
+            const tryAgainBtn = Array.from(document.querySelectorAll('main button')).find(
+              (b) => (b.textContent ?? '').trim() === 'Try again',
+            );
+            tryAgainBtn?.focus();
+            tryAgainBtn?.click();
+            await new Promise((r) => setTimeout(r, 15));
+            window.__releaseRecommendations();
+            await new Promise((r) => setTimeout(r, 30));
+            const activeEl = document.activeElement;
+            const activeCard = activeEl?.closest?.('[data-book-card]')?.getAttribute('data-book-card') ?? 'NONE';
+            const activeAction = activeEl?.getAttribute?.('data-card-action') ?? 'NONE';
+            const activeAfterExplicitButtonUnmount = activeCard + ':' + activeAction;
+
+            return {
+              fetchCount: window.__paginationFetchCount,
+              activeAfterBodyStart,
+              activeAfterFocusWrapToBody,
+              tryAgainFocusedAfterAlert,
+              tryAgainVisibleAfterAlert,
+              activeAfterExplicitButtonUnmount,
+            };
+          })()
+        `);
+
+        expect(focusResult.fetchCount).toBe(4);
+        expect(focusResult.activeAfterBodyStart).toBe("BODY");
+        expect(focusResult.activeAfterFocusWrapToBody).toBe("BODY");
+        expect(focusResult.tryAgainFocusedAfterAlert).toBe(true);
+        expect(focusResult.tryAgainVisibleAfterAlert).toBe(true);
+        expect(focusResult.activeAfterExplicitButtonUnmount).toBe("3:save");
+      } finally {
+        await session.close();
+      }
+    },
+    30_000,
+  );
 });

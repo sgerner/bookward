@@ -1305,6 +1305,54 @@ def test_article_led_subtitle_sequels_do_not_match_each_other(database):
     }
 
 
+def test_book_author_display_map_strips_role_notes_splits_coauthors_and_skips_placeholders():
+    from afterword_engine.identity import (
+        book_author_display_map,
+        book_author_identity_keys,
+        book_row_author_display_map,
+    )
+
+    assert book_author_display_map(
+        "Neil Gaiman (Goodreads Author) & Terry Pratchett (Author)"
+    ) == {
+        "neil gaiman": "Neil Gaiman",
+        "terry pratchett": "Terry Pratchett",
+    }
+    assert book_author_display_map("N. K. Jemisin (Goodreads Author)") == {
+        "nk jemisin": "N. K. Jemisin",
+    }
+    assert book_author_display_map("Kurt Vonnegut, Jr. (Author)") == {
+        "kurt vonnegut": "Kurt Vonnegut",
+    }
+    assert book_author_display_map("Atkinson, Kate") == {
+        "atkinson kate": "Atkinson, Kate",
+    }
+    assert book_author_display_map("", "Unknown author", "Various", "Anonymous") == {}
+    assert book_row_author_display_map(
+        {
+            "author": "Amal El-Mohtar (Goodreads Author)",
+            "additional_authors": "Max Gladstone (Author), Unknown author",
+        }
+    ) == {
+        "amal el mohtar": "Amal El-Mohtar",
+        "max gladstone": "Max Gladstone",
+    }
+
+    # Cached contributor helpers still return independent mutable collections.
+    mutated_keys = book_author_identity_keys("Neil Gaiman & Terry Pratchett")
+    mutated_keys.add("injected")
+    assert book_author_identity_keys("Neil Gaiman & Terry Pratchett") == {
+        "neil gaiman",
+        "terry pratchett",
+    }
+    mutated_map = book_author_display_map("Neil Gaiman & Terry Pratchett")
+    mutated_map["injected"] = "Injected"
+    assert book_author_display_map("Neil Gaiman & Terry Pratchett") == {
+        "neil gaiman": "Neil Gaiman",
+        "terry pratchett": "Terry Pratchett",
+    }
+
+
 def test_series_volume_two_plus_guards_preserve_sequels_across_identity_and_serving(database):
     from afterword_engine.identity import derive_series_label
 
@@ -1818,3 +1866,26 @@ def test_single_pass_per_row_parsing_across_serving_digest_scoring_and_quality(
     row_parse_calls = 0
     assert asyncio.run(score_all(embedder=FakeEmbedder())) == 5
     assert row_parse_calls == 9
+
+
+def test_book_row_author_identity_keys_readonly_reuses_normalized_identity_cache():
+    from afterword_engine import identity as identity_mod
+
+    identity_mod._cached_book_author_identity_keys.cache_clear()
+    sample = {
+        "author": "N. K. Jemisin (Goodreads Author)",
+        "additional_authors": "Mac Walters, Jr.",
+    }
+
+    readonly_first = identity_mod.book_row_author_identity_keys_readonly(sample)
+    readonly_second = identity_mod.book_row_author_identity_keys_readonly(sample)
+    assert isinstance(readonly_first, frozenset)
+    assert readonly_first is readonly_second
+    assert readonly_first == frozenset({"nk jemisin", "mac walters"})
+    assert identity_mod._cached_book_author_identity_keys.cache_info().hits >= 1
+
+    mutable_copy = identity_mod.book_row_author_identity_keys(sample)
+    assert isinstance(mutable_copy, set)
+    assert mutable_copy == {"nk jemisin", "mac walters"}
+    mutable_copy.add("mutated")
+    assert "mutated" not in identity_mod.book_row_author_identity_keys_readonly(sample)

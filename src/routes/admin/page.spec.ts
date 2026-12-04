@@ -81,6 +81,79 @@ describe('admin page SSR', () => {
 		expect(body).toContain('Type oidc:legacy-reader to confirm.');
 	});
 
+	it('renders manual registry backup trigger, snapshot IDs and UTC times, and offline auth_admin restore command', () => {
+		const { body } = render(AdminPage, {
+			props: {
+				data: {
+					theme: DEFAULT_THEME,
+					mode: DEFAULT_MODE,
+					themeCss: null,
+					themeColor: getThemeColor(DEFAULT_THEME, 'dark'),
+					user: {
+						id: 'admin-1',
+						profile_id: 'legacy',
+						username: 'owner',
+						has_local_username: true,
+						display_name: 'Owner Admin',
+						role: 'admin',
+						must_change_password: false
+					},
+					current_user_id: 'admin-1',
+					accounts: [
+						{
+							id: 'admin-1',
+							profile_id: 'legacy',
+							username: 'owner',
+							has_local_username: true,
+							display_name: 'Owner Admin',
+							role: 'admin',
+							status: 'active'
+						}
+					],
+					identityBackup: {
+						recovery_hold: false,
+						enabled: true,
+						interval_hours: 24,
+						last_success_at: '2026-11-28T18:30:00+00:00',
+						last_attempt_at: '2026-11-28T18:30:00+00:00',
+						last_error: null,
+						last_restore_at: null,
+						backups: [
+							{
+								id: 'bookward-auth-20261128T183000Z-feedface',
+								created_at: '2026-11-28T18:30:00+00:00',
+								size_bytes: 49152
+							},
+							{
+								id: 'bookward-auth-20261127T183000Z-cafebabe',
+								created_at: '2026-11-27T18:30:00+00:00',
+								size_bytes: 45056
+							}
+						]
+					},
+					password_enabled: true
+				},
+				form: {
+					formId: 'createAuthBackup',
+					error: true,
+					message: 'Registry snapshot temporarily deferred.',
+					fieldErrors: {}
+				}
+			}
+		});
+
+		expect(body).toContain('action="?/createAuthBackup"');
+		expect(body).toContain('Create registry backup now');
+		expect(body).toContain('bookward-auth-20261128T183000Z-feedface');
+		expect(body).toContain('bookward-auth-20261127T183000Z-cafebabe');
+		expect(body).toContain('Nov 28, 2026, 6:30 PM UTC');
+		expect(body).toContain('48 KB');
+		expect(body).toContain(
+			'python -m afterword_engine.auth_admin restore &lt;snapshot-id> --confirm'
+		);
+		expect(body.match(/Registry snapshot temporarily deferred\./g)).toHaveLength(1);
+	});
+
 	it('renders Restore fenced warning badges as read-only status for fenced accounts and unattached profiles', () => {
 		const { body } = render(AdminPage, {
 			props: {
@@ -140,5 +213,117 @@ describe('admin page SSR', () => {
 		expect(body).not.toContain('Clear restore journal');
 		expect(body).not.toContain('clearRestoreJournal');
 		expect(body).not.toContain('Type CLEAR to confirm.');
+	});
+
+	it('renders header Sign out and inline SSO step-up confirmation for SSO-only admins returning to /admin', () => {
+		const unverifiedSsoAdmin = render(AdminPage, {
+			props: {
+				data: {
+					theme: DEFAULT_THEME,
+					mode: DEFAULT_MODE,
+					themeCss: null,
+					themeColor: getThemeColor(DEFAULT_THEME, 'dark'),
+					user: {
+						id: 'sso-admin',
+						profile_id: 'sso-admin-profile',
+						username: '',
+						has_local_username: false,
+						display_name: 'SSO Admin',
+						role: 'admin',
+						must_change_password: false
+					},
+					current_user_id: 'sso-admin',
+					accounts: [
+						{
+							id: 'sso-admin',
+							profile_id: 'sso-admin-profile',
+							username: '',
+							has_local_username: false,
+							display_name: 'SSO Admin',
+							role: 'admin',
+							status: 'active'
+						},
+						{
+							id: 'reader-2',
+							profile_id: 'reader-profile',
+							username: 'bob',
+							has_local_username: true,
+							display_name: 'Bob Reader',
+							role: 'user',
+							status: 'active'
+						}
+					],
+					identityBackup: null,
+					password_enabled: false,
+					enrollment_verified: false,
+					recent_auth_verified: false,
+					enrollConfirmed: false,
+					enrollError: false
+				},
+				form: null
+			}
+		});
+
+		expect(unverifiedSsoAdmin.body).toContain('← Bookward');
+		expect(unverifiedSsoAdmin.body).toContain('action="/auth/logout"');
+		expect(unverifiedSsoAdmin.body).toContain('name="__profile_id" value="sso-admin-profile"');
+		expect(unverifiedSsoAdmin.body).toContain(
+			'/auth/oidc/start?intent=enroll&amp;profile_id=sso-admin-profile&amp;next=%2Fadmin'
+		);
+		expect(unverifiedSsoAdmin.body).toContain('Confirm with SSO');
+		expect(unverifiedSsoAdmin.body).not.toContain(
+			'Deleting an account requires a sign-in within the last 10 minutes.'
+		);
+
+		const verifiedSsoAdmin = render(AdminPage, {
+			props: {
+				data: {
+					theme: DEFAULT_THEME,
+					mode: DEFAULT_MODE,
+					themeCss: null,
+					themeColor: getThemeColor(DEFAULT_THEME, 'dark'),
+					user: {
+						id: 'sso-admin',
+						profile_id: 'sso-admin-profile',
+						username: '',
+						has_local_username: false,
+						display_name: 'SSO Admin',
+						role: 'admin',
+						must_change_password: false
+					},
+					current_user_id: 'sso-admin',
+					accounts: [
+						{
+							id: 'sso-admin',
+							profile_id: 'sso-admin-profile',
+							username: '',
+							has_local_username: false,
+							display_name: 'SSO Admin',
+							role: 'admin',
+							status: 'active'
+						},
+						{
+							id: 'reader-2',
+							profile_id: 'reader-profile',
+							username: 'bob',
+							has_local_username: true,
+							display_name: 'Bob Reader',
+							role: 'user',
+							status: 'active'
+						}
+					],
+					identityBackup: null,
+					password_enabled: false,
+					enrollment_verified: true,
+					recent_auth_verified: true,
+					enrollConfirmed: true,
+					enrollError: false
+				},
+				form: null
+			}
+		});
+
+		expect(verifiedSsoAdmin.body).toContain('Single sign-on confirmed for the next 10 minutes.');
+		expect(verifiedSsoAdmin.body).not.toContain('Confirm with SSO');
 	});
 });

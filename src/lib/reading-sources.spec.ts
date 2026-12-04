@@ -47,6 +47,7 @@ describe("formatReadingSourceLabel", () => {
 
   it("maps tracker source keys to exact provider names", () => {
     expect(formatReadingSourceProvider("goodreads_csv")).toBe("Goodreads");
+    expect(formatReadingSourceProvider("goodreads_rss")).toBe("Goodreads");
     expect(formatReadingSourceProvider("storygraph_csv")).toBe(
       "The StoryGraph",
     );

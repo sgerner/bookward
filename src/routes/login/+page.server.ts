@@ -11,6 +11,7 @@ import {
 	throwEngineUnavailable
 } from '#lib/server/engine.js';
 import { formatWaitDuration } from '#lib/lockout-ui.js';
+import { authenticatedLoginRedirectTarget } from '#lib/server/oidc-recovery.js';
 import {
 	currentClientIp,
 	currentClientLabel,
@@ -18,10 +19,14 @@ import {
 	resolveClientLabel,
 	withRequestContext
 } from '#lib/server/request-context.js';
-import { safeNext } from '#lib/server/safe-next.js';
+import { forcedPasswordLocation, safeNext } from '#lib/server/safe-next.js';
 
 type AuthConfig = { setup_required: boolean; local_login_enabled: boolean; oidc_enabled: boolean };
-type SessionResult = { session_token: string; max_age: number };
+type SessionResult = {
+	session_token: string;
+	max_age: number;
+	account?: { must_change_password?: boolean };
+};
 
 export const load: PageServerLoad = async ({ url, locals }) => {
 	if (locals?.engineUnavailable) {
@@ -33,7 +38,7 @@ export const load: PageServerLoad = async ({ url, locals }) => {
 	} catch (error) {
 		throwEngineUnavailable(error);
 	}
-	const next = safeNext(url.searchParams.get('next'));
+	const next = authenticatedLoginRedirectTarget(url);
 	const errorCode = url.searchParams.get('error');
 	const error =
 		errorCode === 'disabled'
@@ -143,7 +148,15 @@ export const actions: Actions = {
 			);
 		}
 		cookies.set(SESSION_COOKIE, result.session_token, sessionCookieOptions(url, result.max_age));
-		throw redirect(303, safeNext(form.get('next')));
+		const rawNext = safeNext(form.get('next'));
+		const next =
+			rawNext === '/login' || rawNext.startsWith('/login?') || rawNext.startsWith('/login/')
+				? '/'
+				: rawNext;
+		if (result.account?.must_change_password) {
+			throw redirect(303, forcedPasswordLocation(next));
+		}
+		throw redirect(303, next);
 	},
 	setup: async (event) => {
 		const { request, cookies, url, setHeaders } = event;
