@@ -1370,6 +1370,7 @@ def sync_read_rating_in_connection(
         )
         valid_events: list[dict[str, Any]] = []
         resolved_impressions: dict[int, Any] = {}
+        resolved_discovery_run_ids: dict[int, str | None] = {}
         any_prelinked = False
         for ev in existing_events:
             event_id = int(ev["id"])
@@ -1397,9 +1398,30 @@ def sync_read_rating_in_connection(
                 ).fetchone()
                 if impression is not None and int(impression["is_discover"]) != 1:
                     impression = None
-            if run_id is not None or impression is not None:
+            discovery_run_id = run_id
+            if discovery_run_id is not None:
+                run_meta_row = con.execute(
+                    "SELECT metadata FROM recommendation_runs WHERE id=?",
+                    (discovery_run_id,),
+                ).fetchone()
+                if run_meta_row is not None and not is_discovery_run_metadata(
+                    run_meta_row["metadata"]
+                ):
+                    discovery_run_id = None
+                if discovery_run_id is not None:
+                    exp_row = con.execute(
+                        "SELECT candidate_snapshot_json FROM recommendation_evidence_exposures "
+                        "WHERE run_id=? AND candidate_id=?",
+                        (discovery_run_id, candidate_id),
+                    ).fetchone()
+                    if exp_row is not None and not is_discovery_exposure_snapshot(
+                        exp_row["candidate_snapshot_json"]
+                    ):
+                        discovery_run_id = None
+            if discovery_run_id is not None or impression is not None:
                 any_prelinked = True
             resolved_impressions[event_id] = impression
+            resolved_discovery_run_ids[event_id] = discovery_run_id
 
         fallback_best: tuple[dict[str, Any], Any] | None = None
         if not any_prelinked and not historical_triage and read_time is not None:
@@ -1426,6 +1448,7 @@ def sync_read_rating_in_connection(
             candidate_id = int(ev["candidate_id"])
             run_id = str(ev["run_id"]) if ev.get("run_id") is not None else None
             impression = resolved_impressions.get(event_id)
+            discovery_run_id = resolved_discovery_run_ids.get(event_id)
             existing_value = ev.get("value")
             value_changed = (existing_value is None) != (rating_value is None) or (
                 existing_value is not None
@@ -1456,7 +1479,7 @@ def sync_read_rating_in_connection(
             meta_changed = ev.get("metadata") != encoded_ev_meta
             target_ev_run_id = (
                 str(impression["run_id"])
-                if impression is not None and run_id is None
+                if impression is not None and discovery_run_id is None
                 else run_id
             )
             run_changed = target_ev_run_id != run_id
@@ -1468,30 +1491,10 @@ def sync_read_rating_in_connection(
                     (target_ev_run_id, rating_value, timestamp, encoded_ev_meta, event_id),
                 )
             if value_changed or run_changed:
-                fallback_run_id = run_id
-                if fallback_run_id:
-                    run_meta_row = con.execute(
-                        "SELECT metadata FROM recommendation_runs WHERE id=?",
-                        (fallback_run_id,),
-                    ).fetchone()
-                    if run_meta_row is not None and not is_discovery_run_metadata(
-                        run_meta_row["metadata"]
-                    ):
-                        fallback_run_id = None
-                    if fallback_run_id is not None:
-                        exp_row = con.execute(
-                            "SELECT candidate_snapshot_json FROM recommendation_evidence_exposures "
-                            "WHERE run_id=? AND candidate_id=?",
-                            (fallback_run_id, candidate_id),
-                        ).fetchone()
-                        if exp_row is not None and not is_discovery_exposure_snapshot(
-                            exp_row["candidate_snapshot_json"]
-                        ):
-                            fallback_run_id = None
                 archive_run_id = (
                     str(impression["run_id"])
                     if impression is not None and impression["run_id"] is not None
-                    else fallback_run_id
+                    else discovery_run_id
                 )
                 if archive_run_id:
                     archived_revision = archive_recommendation_event(
@@ -1610,16 +1613,6 @@ def sync_read_rating_in_connection(
             "outcomes_updated": 0,
         }
     if impression is None and preserve_only:
-        return {
-            "events_updated": 0,
-            "outcomes_created": 0,
-            "outcomes_updated": 0,
-        }
-
-    impression = _latest_preceding_impression(
-        con, int(candidate["id"]), read_time, day_precision
-    )
-    if impression is None:
         return {
             "events_updated": 0,
             "outcomes_created": 0,

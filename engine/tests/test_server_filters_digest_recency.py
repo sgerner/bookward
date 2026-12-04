@@ -821,8 +821,8 @@ def test_filtered_slate_maintains_stable_rank_and_diversity_with_mixed_coauthor_
             ).fetchall()
         ]
     assert ranks_1 == [1, 2, 3, 4]
-    assert ranks_2 == [1, 2, 3, 4]
-    assert ranks_3 == [1, 2, 3]
+    assert ranks_2 == [5, 6, 7, 8]
+    assert ranks_3 == [9, 10, 11]
 
 
 def test_rescored_additional_authors_candidates_update_weekly_digest_preview(database):

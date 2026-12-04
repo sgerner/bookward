@@ -133,8 +133,8 @@ export function createMarkReadSubmit<TData = Record<string, unknown>>(options: {
 	setPending: (key: string, pending: boolean) => void;
 	startOptimistic: (formData: FormData) => OptimisticChange | void;
 	onSuccess: (data?: TData, formData?: FormData) => void;
-	onSuccessResult?: (data: Record<string, unknown> | undefined) => void;
 	getView?: () => string;
+	onSuccessResult?: (data: Record<string, unknown> | undefined) => void;
 }): SubmitFunction {
 	const key = `shortlist-read-${options.bookId}`;
 	return ({ formData, formElement, submitter, cancel }) => {

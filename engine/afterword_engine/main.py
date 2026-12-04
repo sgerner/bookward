@@ -3824,7 +3824,6 @@ def _prepare_tracked_recommendations(
     llm_active = False
     llm_needs_network = False
     cached_llm_result: tuple[list[dict[str, Any]], dict[str, Any]] | None = None
-    profile_id = current_profile_id() or "legacy"
     profile_key = llm_reranker.current_llm_profile_key()
     top_k = max(0, int(settings.llm_rerank_top_k))
     discovery_metadata = empty_discovery_slate_diagnostics("not_discovery_request")
@@ -4033,19 +4032,6 @@ def _prepare_tracked_recommendations(
             visible_day_counts = {}
             llm_cfg = {}
             llm_active = False
-            if pool_summary is not None:
-                fallback_recommended = _recommendation_rows(
-                    connection,
-                    statuses=("recommended",),
-                    limit=None,
-                    identity_context=identity_context,
-                    decision_index=decision_index,
-                    candidate_ids=candidate_ids,
-                )
-                pool_summary["recommended_total"] = len(fallback_recommended)
-                pool_summary["recommendation_genres"] = _distinct_genres(
-                    fallback_recommended
-                )
             fallback_pool = recommendation_list(
                 connection,
                 status=status,
@@ -4132,10 +4118,10 @@ def _prepare_tracked_recommendations(
         "read_rows": read_rows,
         "llm_events": llm_events,
         "profile_id": profile_id,
+        "authenticated_profile_id": authenticated_profile_id,
         "profile_key": profile_key,
         "top_k": top_k,
         "private": private,
-        "authenticated_profile_id": authenticated_profile_id,
     }
 
 
@@ -4202,13 +4188,6 @@ def _complete_tracked_recommendations(
         fallback_other = [
             item for item in raw_pool if item.get("status") != "recommended"
         ]
-        if settings.exploration_enabled and fallback_recommended:
-            fallback_recommended = epsilon_tail_explore(
-                fallback_recommended,
-                epsilon=settings.exploration_epsilon,
-                stable_top_k=settings.exploration_stable_top_k,
-                rng=_exploration_rng(exploration_scope, exploration_seed),
-            )
         if pool_summary is not None:
             pool_summary["recommended_total"] = len(fallback_recommended)
             pool_summary["recommendation_genres"] = _distinct_genres(fallback_recommended)
@@ -4223,6 +4202,13 @@ def _complete_tracked_recommendations(
                 for item in fallback_other
                 if _matches_recommendation_filter(item, search=search, genre=genre)
             ]
+        if settings.exploration_enabled and fallback_recommended:
+            fallback_recommended = epsilon_tail_explore(
+                fallback_recommended,
+                epsilon=settings.exploration_epsilon,
+                stable_top_k=settings.exploration_stable_top_k,
+                rng=_exploration_rng(exploration_scope, exploration_seed),
+            )
         (
             fb_recommendations,
             fb_discovery_slice,
@@ -4373,9 +4359,9 @@ def _complete_tracked_recommendations(
                 diversified, discovery_metadata = diversify_discovery_slate(
                     recommended, cached_vectors
                 )
-                # Sample the full discovery pool before pagination so shortlist/imported
+                # Sample the discovery pool before pagination so shortlist/imported
                 # candidates never inflate tail_size and paginated discovery slices
-                # retain true full-pool marginal propensities.
+                # retain true pool marginal propensities.
                 if settings.exploration_enabled:
                     diversified = epsilon_tail_explore(
                         diversified,
@@ -4388,15 +4374,12 @@ def _complete_tracked_recommendations(
                 discovery_metadata = empty_discovery_slate_diagnostics(
                     "no_recommended_candidates"
                 )
-            if pool_summary is not None:
-                pool_summary["recommended_total"] = len(recommended)
-                pool_summary["recommendation_genres"] = _distinct_genres(recommended)
-            ranked_pool = (
-                recommended
-                if status == "recommended"
-                else recommended + non_recommended
-            )
             if not is_filtered:
+                ranked_pool = (
+                    recommended
+                    if status == "recommended"
+                    else recommended + non_recommended
+                )
                 final_pool = _project_stage_pool(ranked_pool)
             (
                 recommendations,
@@ -5162,7 +5145,7 @@ def overview_payload(
             deferred_prepared,
             connection=None,
             track=effective_track,
-            track_impressions=track_impressions,
+            track_impressions=effective_track,
             _return_has_more=True,
         )
         settings_payload["llm_rerank"] = safe_llm_rerank_settings(connection=None)
@@ -7514,9 +7497,9 @@ def _recommendation_rows(
             if _matches_recommendation_filter(item, search=search, genre=genre)
         ]
     end = None if limit is None else offset + limit
-    sliced = visible[offset:end]
     if page_summary is not None:
         page_summary["has_more"] = bool(end is not None and len(visible) > end)
+    sliced = visible[offset:end]
     if is_decision_archive:
         return _enrich_decision_archive_rows(sliced, connection=connection)
     shortlist_indices = [

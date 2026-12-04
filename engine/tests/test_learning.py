@@ -3813,10 +3813,10 @@ def test_discovery_seed_reuse_requires_caller_profile_and_exact_session(
     second_account = profiles.create_account(
         "seed-profile-two", "test-password-with-sufficient-length", role="user"
     )
-    second_profile_id = str(second_account["profile_id"])
     profiles.update_password(
-        str(second_account["id"]), "changed-test-password-with-sufficient-length"
+        second_account["id"], "test-password-with-sufficient-length"
     )
+    second_profile_id = str(second_account["profile_id"])
     second_session, _ = profiles.create_session(second_account["id"])
     headers_p2_s1 = {"x-bookward-session": second_session}
 

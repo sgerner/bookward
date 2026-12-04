@@ -16,9 +16,9 @@ suffixes and `(Goodreads Author)` / `(Author)` role notes, splitting inline and
 secondary co-authors, and ignoring placeholder author strings) in the visible
 slate and pairs whose current hash-valid candidate vectors have cosine
 similarity of at least 0.75. If it cannot find a qualifying alternative, it
-leaves the book in place. Scores remain those produced by the existing ranker
-as relative ranking signals, while promoted books insert a plain-language
-variety note ahead of any caveats in their explanation.
+leaves the book in place. Scores remain those produced by the existing ranker as
+relative ranking signals, while promoted books insert a plain-language variety
+note ahead of any caveats in their explanation.
 
 The author limit and similarity threshold are soft selection rules, not
 eligibility filters. They do not remove an author or a subject from the

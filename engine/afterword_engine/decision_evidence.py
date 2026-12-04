@@ -56,13 +56,13 @@ from .evidence_archive import (
     validate_vector_artifacts,
     wrap_tracked as _wrap_tracked,
 )
+from .run_metadata import is_discovery_exposure_item
 from .scoring import (
     TO_READ_SHELF_EXPLANATIONS,
     document,
     format_to_read_shelf_explanation,
     to_read_shelf_provider,
 )
-from .run_metadata import is_discovery_exposure_item
 from .shelf_evidence_index import (
     ANY_SHELF_PROVIDER,
     archive_snapshot_identity_row,

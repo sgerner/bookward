@@ -5106,7 +5106,7 @@ def test_shared_digest_and_discover_runs_preserve_outcomes_and_events_across_she
                 (digest_run_id,),
             ).fetchone()[0]
         )
-        assert discover_meta["status"] == "all"
+        assert discover_meta["status"] == "recommended"
         assert digest_meta["surface"] == "digest_review"
 
         assert (

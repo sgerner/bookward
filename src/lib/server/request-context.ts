@@ -210,6 +210,24 @@ export function currentClientLabel(): string | undefined {
 	return requestContext.getStore()?.clientLabel;
 }
 
+export function requestFormData(request: Request): Promise<FormData> {
+	let cached = formDataByRequest.get(request);
+	if (!cached) {
+		const parse = request.formData.bind(request);
+		cached = parse();
+		formDataByRequest.set(request, cached);
+		Object.defineProperty(request, 'formData', {
+			configurable: true,
+			value: () => cached!
+		});
+	}
+	return cached;
+}
+
+export function hasCachedFormData(request: Request): boolean {
+	return formDataByRequest.has(request);
+}
+
 export function currentExpectedProfileId(): string | undefined {
 	return requestContext.getStore()?.expectedProfileId;
 }
@@ -250,22 +268,4 @@ export function recordEngineVerification(
 	} else {
 		tracker.unavailableReason = undefined;
 	}
-}
-
-export function requestFormData(request: Request): Promise<FormData> {
-	let cached = formDataByRequest.get(request);
-	if (!cached) {
-		const parse = request.formData.bind(request);
-		cached = parse();
-		formDataByRequest.set(request, cached);
-		Object.defineProperty(request, 'formData', {
-			configurable: true,
-			value: () => cached!
-		});
-	}
-	return cached;
-}
-
-export function hasCachedFormData(request: Request): boolean {
-	return formDataByRequest.has(request);
 }
