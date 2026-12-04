@@ -1364,6 +1364,7 @@ export const actions: Actions = {
         source?: string;
         created_at?: string;
         already_present?: boolean;
+        transitioned_shortlist_ids?: number[];
         job_id?: string | number | null;
         read_work_identities_job_id?: string | number | null;
         read_metadata_job_id?: string | number | null;
@@ -1376,6 +1377,19 @@ export const actions: Actions = {
           ...(callerTimezone ? { timezone: callerTimezone } : {}),
         }),
       });
+      const siblingIds = Array.isArray(result?.transitioned_shortlist_ids)
+        ? [
+            ...new Set(
+              result.transitioned_shortlist_ids.filter(
+                (cid): cid is number =>
+                  typeof cid === "number" &&
+                  Number.isInteger(cid) &&
+                  cid > 0 &&
+                  cid !== id.data,
+              ),
+            ),
+          ]
+        : [];
       const primaryJobId = normalizeQueuedJobId(result?.job_id);
       const allJobIds = collectQueuedJobIds(
         result?.job_id,
@@ -1383,7 +1397,10 @@ export const actions: Actions = {
         result?.read_metadata_job_id,
       );
       const delta = {
-        books: [{ id: id.data, status: "read" }],
+        books: [
+          { id: id.data, status: "read" },
+          ...siblingIds.map((cid) => ({ id: cid, status: "read" })),
+        ],
         ...(typeof result?.read_id === "number"
           ? {
               read: {
