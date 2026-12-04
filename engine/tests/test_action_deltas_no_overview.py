@@ -118,8 +118,17 @@ def test_mutations_return_safe_deltas_and_do_not_grow_recommendation_runs(
             headers=headers,
         )
         assert overview_res.status_code == 200
-        run_id = overview_res.json()["recommendation_run_id"]
+        overview_body = overview_res.json()
+        run_id = overview_body["recommendation_run_id"]
         assert run_id
+        assert overview_body["jobs"] == {
+            "active": False,
+            "source_ids": [],
+            "sync": False,
+            "score": False,
+            "job_ids": [],
+            "entries": [],
+        }
 
         baseline_runs, baseline_bytes = _run_and_evidence_totals()
         assert baseline_runs == 1
@@ -240,7 +249,51 @@ def test_mutations_return_safe_deltas_and_do_not_grow_recommendation_runs(
         assert compact_res.status_code == 200
         assert "live_size_bytes" in compact_res.json()["status"]
 
-        # 7. None of these mutations triggered an overview rerank or persisted new run evidence!
+        # 7. Terminal source:<id> jobs enrich GET /api/jobs/{id} with serialized source deltas without overview runs.
+        failed_job_id = "99999999-8888-4777-8666-555555555555"
+        with transaction() as con:
+            con.execute(
+                "UPDATE sources SET last_status='error:Feed unavailable', last_attempted_at='2026-12-02T12:00:00Z' WHERE id=?",
+                (empty_source_id,),
+            )
+            con.execute(
+                "INSERT INTO jobs(id,kind,status,error,finished_at) VALUES(?,?, 'failed', 'Feed unavailable', '2026-12-02T12:00:00Z')",
+                (failed_job_id, f"source:{empty_source_id}"),
+            )
+        job_res = client.get(f"/api/jobs/{failed_job_id}", headers=headers)
+        assert job_res.status_code == 200
+        job_result = json.loads(job_res.json()["result"])
+        assert job_result["source_id"] == empty_source_id
+        assert job_result["source"]["id"] == empty_source_id
+        assert job_result["source"]["last_status"] == "error:Feed unavailable"
+
+        # 8. None of these mutations triggered an overview rerank or persisted new run evidence!
         after_runs, after_bytes = _run_and_evidence_totals()
         assert after_runs == baseline_runs
         assert after_bytes == baseline_bytes
+
+        # 9. Active queued/running jobs are surfaced in overview["jobs"] for single-path client hydration.
+        active_source_job_id = "11111111-2222-4333-8444-555555555555"
+        with transaction() as con:
+            con.execute(
+                "INSERT INTO jobs(id,kind,status) VALUES(?, ?, 'running')",
+                (active_source_job_id, f"source:{empty_source_id}"),
+            )
+        active_overview = client.get(
+            "/api/overview?recommendation_limit=24&decision_limit=24",
+            headers=headers,
+        )
+        assert active_overview.status_code == 200
+        active_jobs = active_overview.json()["jobs"]
+        queued_score_job_id = read_body["job_id"]
+        assert active_jobs == {
+            "active": True,
+            "source_ids": [empty_source_id],
+            "sync": False,
+            "score": True,
+            "job_ids": [queued_score_job_id, active_source_job_id],
+            "entries": [
+                {"id": queued_score_job_id, "kind": "score"},
+                {"id": active_source_job_id, "kind": f"source:{empty_source_id}"},
+            ],
+        }

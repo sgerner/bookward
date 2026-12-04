@@ -3594,7 +3594,10 @@ def test_concurrent_backups_and_restores_serialize_per_profile(database, monkeyp
     )
 
     retained = backups.list_backups()
-    assert len(retained) == 2
+    regular_retained = [item for item in retained if item.get("trigger") != "safety"]
+    safety_retained = [item for item in retained if item.get("trigger") == "safety"]
+    assert len(regular_retained) == 2
+    assert len(safety_retained) == 2
     retained_ids = {item["id"] for item in retained}
     backup_dir = database / "backups"
     sidecar_ids = {
@@ -4400,15 +4403,16 @@ def test_recovery_retention_preserves_all_snapshots_and_sidecars_until_explicit_
 
     asyncio.run(run_one_scheduler_cycle())
 
-    # Under retention=1: Alice keeps only the newly scheduled snapshot + its sidecar;
-    # auth-registry keeps only the newly scheduled auth snapshot; disabled_acct prunes expired snapshots.
+    # Normal retention keeps the scheduled snapshot and the independent safety copy.
     with profile_scope(alice["profile_id"]):
-        post_release_alice = backups.list_backups()
-        assert len(post_release_alice) == 1
-        kept_alice_id = post_release_alice[0]["id"]
+        post_release_alice = {item["trigger"]: item["id"] for item in backups.list_backups()}
+        assert set(post_release_alice) == {"scheduled", "safety"}
+        assert post_release_alice["safety"] == alice_safety_id
+        kept_alice_id = post_release_alice["scheduled"]
         assert kept_alice_id not in expected_alice_after_manual
         assert (alice_bdir / f"{kept_alice_id}.secret.key").is_file()
-        for old_id in expected_alice_after_manual:
+        assert (alice_bdir / f"{alice_safety_id}.secret.key").is_file()
+        for old_id in expected_alice_after_manual - {alice_safety_id}:
             assert not (alice_bdir / f"{old_id}.sqlite3").exists()
             assert not (alice_bdir / f"{old_id}.secret.key").exists()
     with profile_scope(disabled_acct["profile_id"]):
@@ -4995,7 +4999,7 @@ def test_interrupted_restore_fresh_registry_and_confirmed_manual_backup_retain_s
     assert backups.auth_recovery_hold_active() is True
     assert {item["id"] for item in backups.identity_backup_status()["backups"]} == expected_auth_ids
 
-    # Explicit CLI release-hold on legacy and auth resumes normal retention=1 pruning on next cycle!
+    # Releasing legacy and auth permits legacy pruning. Unattached recovery journals still protect registry snapshots.
     auth_admin.main(["release-hold", "legacy", "--confirm"])
     auth_admin.main(["release-hold", "auth", "--confirm"])
     capsys.readouterr()
@@ -5011,5 +5015,4 @@ def test_interrupted_restore_fresh_registry_and_confirmed_manual_backup_retain_s
         assert not (legacy_bdir / f"{legacy_aged}.sqlite3").exists()
         assert not (legacy_bdir / f"{legacy_aged}.secret.key").exists()
     kept_auth = backups.identity_backup_status()["backups"]
-    assert len(kept_auth) == 1
-    assert kept_auth[0]["id"] not in {second_auth_old, synthetic_older_auth}
+    assert {item["id"] for item in kept_auth} == expected_auth_ids

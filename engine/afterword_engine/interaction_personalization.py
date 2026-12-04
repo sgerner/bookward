@@ -8,6 +8,7 @@ time, so a newly confident signal affects the next recommendation response.
 
 from __future__ import annotations
 
+import json
 import math
 import re
 import sqlite3
@@ -156,7 +157,13 @@ def load_interaction_events(
                   WHERE e.event_key='feedback:' || f.id
               )
         )
-        ORDER BY datetime({normalized_date_sql('occurred_at')}) DESC,id DESC
+        ORDER BY COALESCE(
+            CASE
+                WHEN event_type='read' AND metadata IS NOT NULL AND json_valid(metadata)
+                THEN datetime(json_extract(metadata, '$.rated_at'))
+            END,
+            datetime({normalized_date_sql('occurred_at')})
+        ) DESC,id DESC
         LIMIT ?
     """
     if connection is not None:
@@ -362,14 +369,27 @@ def _parse_datetime(value: object) -> datetime | None:
     elif isinstance(value, date):
         parsed = datetime.combine(value, datetime.min.time())
     elif isinstance(value, str) and value.strip():
+        raw = value.strip()
         try:
-            parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
         except ValueError:
+            if len(raw) == 4 and raw.isdigit():
+                year = int(raw)
+                return datetime(year, 1, 1, tzinfo=UTC) if 1000 <= year <= 9999 else None
+            if len(raw) == 7 and raw[4] in ("-", "/"):
+                try:
+                    year = int(raw[:4])
+                    month = int(raw[5:])
+                except ValueError:
+                    return None
+                if 1000 <= year <= 9999 and 1 <= month <= 12:
+                    return datetime(year, month, 1, tzinfo=UTC)
+                return None
             try:
-                parsed = datetime.strptime(value.strip(), "%Y/%m/%d")
+                parsed = datetime.strptime(raw, "%Y/%m/%d")
             except ValueError:
                 try:
-                    parsed = datetime.strptime(value.strip(), "%Y-%m-%d %H:%M:%S")
+                    parsed = datetime.strptime(raw, "%Y-%m-%d %H:%M:%S")
                 except ValueError:
                     from .read_dates import read_day
 
@@ -386,6 +406,73 @@ _ELIGIBLE_EVENT_TYPES = frozenset(
     {"save", "reject", "maybe_later", "restore", "read", "librarr_import"}
 )
 _UNSET = object()
+_DAY_ONLY_DATE_RE = re.compile(r"^\d{4}[-/]\d{2}[-/]\d{2}$")
+_PARTIAL_DATE_RE = re.compile(r"^\d{4}(?:[-/](?:0[1-9]|1[0-2]))?$")
+
+
+def _extract_read_event_metadata(raw_metadata: object) -> tuple[str | None, str | None]:
+    if not raw_metadata:
+        return None, None
+    parsed: Any = raw_metadata
+    if isinstance(raw_metadata, str):
+        text = raw_metadata.strip()
+        if not text or ("rated_at" not in text and "time_precision" not in text):
+            return None, None
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            return None, None
+    if not isinstance(parsed, Mapping):
+        return None, None
+    rated_raw = parsed.get("rated_at")
+    rated_at = str(rated_raw).strip() if isinstance(rated_raw, str) and rated_raw.strip() else None
+    precision_raw = parsed.get("time_precision")
+    precision = (
+        str(precision_raw).strip().casefold()
+        if isinstance(precision_raw, str) and precision_raw.strip()
+        else None
+    )
+    return rated_at, precision
+
+
+def _is_day_precision_timestamp(raw_occurred: object, time_precision: str | None) -> bool:
+    if isinstance(raw_occurred, str) and _PARTIAL_DATE_RE.match(raw_occurred.strip()):
+        return False
+    if time_precision in {"year", "month"}:
+        return False
+    if time_precision == "day":
+        return True
+    if time_precision == "timestamp":
+        return False
+    if isinstance(raw_occurred, date) and not isinstance(raw_occurred, datetime):
+        return True
+    if isinstance(raw_occurred, str):
+        return bool(_DAY_ONLY_DATE_RE.match(raw_occurred.strip()))
+    return False
+
+
+def _effective_event_datetime(
+    event: Mapping[str, Any],
+    *,
+    event_type: str | None = None,
+) -> datetime | None:
+    resolved_type = (
+        event_type
+        if event_type is not None
+        else str(event.get("event_type") or "").casefold()
+    )
+    raw_occurred = event.get("occurred_at")
+    if resolved_type != "read":
+        return _parse_datetime(raw_occurred)
+    rated_at_str, time_precision = _extract_read_event_metadata(event.get("metadata"))
+    if rated_at_str:
+        rated_dt = _parse_datetime(rated_at_str)
+        if rated_dt is not None:
+            return rated_dt
+    occurred = _parse_datetime(raw_occurred)
+    if occurred is not None and _is_day_precision_timestamp(raw_occurred, time_precision):
+        return occurred.replace(hour=23, minute=59, second=59, microsecond=999999)
+    return occurred
 
 
 def _is_undo_compensation(event: Mapping[str, Any]) -> bool:
@@ -401,7 +488,7 @@ def _event_order(
     if not isinstance(event, dict):
         event = dict(event)
     if occurred is _UNSET:
-        occurred = _parse_datetime(event.get("occurred_at"))
+        occurred = _effective_event_datetime(event)
     # Stable event ids and input order break timestamp ties. Missing timestamps
     # sort before dated events, allowing a later known action to supersede them.
     timestamp = occurred.timestamp() if isinstance(occurred, datetime) else float("-inf")
@@ -522,7 +609,7 @@ def _latest_observations(
         existing = deduped.get(identity)
         if existing is not None and not existing[5] and is_fallback:
             continue
-        occurred = _parse_datetime(event.get("occurred_at"))
+        occurred = _effective_event_datetime(event, event_type=event_type)
         order_key = _event_order(event, input_index, occurred=occurred)
         if existing is None:
             deduped[identity] = [order_key, order_key, identity, event, occurred, is_fallback]

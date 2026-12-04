@@ -1,3 +1,13 @@
+export type BackupSnapshot = {
+  id: string;
+  created_at: string;
+  size_bytes: number;
+  trigger?: "scheduled" | "manual" | "safety" | "unknown" | string | null;
+  reads_count?: number | null;
+  shortlist_count?: number | null;
+  sources_count?: number | null;
+};
+
 export type BackupStatus = {
   enabled: boolean;
   interval_hours: number;
@@ -7,7 +17,7 @@ export type BackupStatus = {
   last_success_at: string | null;
   last_error: string | null;
   next_backup_at: string | null;
-  backups: Array<{ id: string; created_at: string; size_bytes: number }>;
+  backups: Array<BackupSnapshot>;
   retention_enabled?: boolean;
   evidence_rotation_enabled?: boolean;
   database_size_bytes?: number;
@@ -45,9 +55,9 @@ export const fallbackBackupStatus: BackupStatus = {
   backup_total_size_bytes: 0,
   auto_vacuum_mode: "incremental",
   evidence_used_bytes: 0,
-  evidence_quota_bytes: 512 * 1024 * 1024,
-  evidence_high_watermark_bytes: Math.floor(512 * 1024 * 1024 * 0.8),
-  evidence_low_watermark_bytes: Math.floor(512 * 1024 * 1024 * 0.65),
+  evidence_quota_bytes: 2 * 1024 * 1024 * 1024,
+  evidence_high_watermark_bytes: Math.floor(2 * 1024 * 1024 * 1024 * 0.8),
+  evidence_low_watermark_bytes: Math.floor(2 * 1024 * 1024 * 1024 * 0.65),
   evidence_usage_ratio: 0,
   evidence_status: "healthy",
   evidence_complete_runs: 0,

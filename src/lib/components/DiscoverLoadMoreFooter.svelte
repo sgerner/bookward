@@ -45,6 +45,7 @@
 </script>
 
 <div
+	data-pagination-footer
 	use:discoverSentinel={{
 		enabled: observeEnabled,
 		loading,

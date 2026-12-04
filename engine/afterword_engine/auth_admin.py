@@ -20,6 +20,7 @@ from .backups import (
     dismiss_auth_recovery_hold,
     dismiss_recovery_hold,
     identity_backup_status,
+    guard_against_offline_auth_restore,
     restore_auth_backup,
 )
 from .database import is_profile_tombstoned
@@ -145,20 +146,21 @@ def main(argv: list[str] | None = None):
                 parsed_target = _parse_unlock_ip_filter(args.remote_address)
             except ValueError as exc:
                 parser.error(str(exc))
-        if not auth_path().is_file():
-            print("Identity registry database not found.", file=sys.stderr)
-            raise SystemExit(1)
-        if args.unlock_all:
-            result = unlock_all_accounts()
-            print(f"Cleared {result['cleared_attempts']} failed sign-in attempts across all accounts.")
-            return
         try:
-            result = unlock_username(
-                args.username,
-                args.remote_address,
-                sessions_only=args.sessions_only,
-            )
-        except ValueError as exc:
+            with guard_against_offline_auth_restore():
+                if not auth_path().is_file():
+                    print("Identity registry database not found.", file=sys.stderr)
+                    raise SystemExit(1)
+                if args.unlock_all:
+                    result = unlock_all_accounts()
+                    print(f"Cleared {result['cleared_attempts']} failed sign-in attempts across all accounts.")
+                    return
+                result = unlock_username(
+                    args.username,
+                    args.remote_address,
+                    sessions_only=args.sessions_only,
+                )
+        except (BackupError, ValueError) as exc:
             parser.error(str(exc))
         except LookupError as exc:
             print(_sanitize_log_field(exc), file=sys.stderr)
@@ -200,27 +202,29 @@ def main(argv: list[str] | None = None):
         return
     if args.command in {"clear-journal", "clear-restore-journal"}:
         target_profile = args.profile_id.strip()
-        known_profiles = {"legacy"}
-        if auth_path().is_file():
-            known_profiles.update(profile_ids(active_only=False))
-        if target_profile not in known_profiles:
-            safe_target = target_profile.replace("\r", "").replace("\n", "")
-            try:
-                if target_profile != "legacy" and is_profile_tombstoned(target_profile):
-                    parser.error("Account deletion is incomplete; retry deleting this account")
-            except ValueError as exc:
-                parser.error(str(exc))
-            parser.error(f"Profile not found: {safe_target}")
-        if not args.confirm:
-            parser.error(
-                "Clearing a restore journal skips automatic rollback and leaves the current profile database in place; pass --confirm to proceed"
-            )
         try:
-            with profile_scope(target_profile):
-                cleared = clear_interrupted_restore_journal()
-        except ProfileDeletedError as exc:
-            parser.error(str(exc))
-        except ValueError as exc:
+            with guard_against_offline_auth_restore():
+                if target_profile != "legacy":
+                    try:
+                        if is_profile_tombstoned(target_profile):
+                            parser.error("Account deletion is incomplete; retry deleting this account")
+                    except ValueError:
+                        pass
+                known_profiles = {"legacy"}
+                if auth_path().is_file():
+                    known_profiles.update(profile_ids(active_only=False))
+                known_profiles.update(
+                    item["profile_id"] for item in profiles_journal_summary()
+                )
+                if target_profile not in known_profiles:
+                    parser.error(f"Profile not found: {target_profile}")
+                if not args.confirm:
+                    parser.error(
+                        "Clearing a restore journal skips automatic rollback and leaves the current profile database in place; pass --confirm to proceed"
+                    )
+                with profile_scope(target_profile):
+                    cleared = clear_interrupted_restore_journal()
+        except (ProfileDeletedError, BackupError, ValueError) as exc:
             parser.error(str(exc))
         safe_profile = target_profile.replace("\r", "").replace("\n", "")
         LOGGER.warning(
@@ -290,6 +294,8 @@ def main(argv: list[str] | None = None):
         if auth_path().is_file():
             known_profiles.update(profile_ids(active_only=False))
         if target not in known_profiles:
+            known_profiles.update(item["profile_id"] for item in profiles_journal_summary())
+        if target not in known_profiles:
             safe_target = target.replace("\r", "").replace("\n", "")
             try:
                 if target != "legacy" and is_profile_tombstoned(target):
@@ -319,7 +325,10 @@ def main(argv: list[str] | None = None):
         return
     if not args.confirm:
         parser.error("Restoring replaces the account registry; pass --confirm after stopping the engine")
-    restore_auth_backup(args.snapshot_id)
+    try:
+        restore_auth_backup(args.snapshot_id)
+    except BackupError as exc:
+        parser.error(str(exc))
     print("Identity registry restored. All sessions and API tokens were revoked.")
 
 

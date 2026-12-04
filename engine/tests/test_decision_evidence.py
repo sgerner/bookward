@@ -2,7 +2,7 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
-from datetime import datetime
+from datetime import UTC, datetime
 import zlib
 
 import numpy as np
@@ -440,7 +440,7 @@ def test_capture_caps_and_storage_quota_fail_open_with_explicit_incomplete_marke
     with transaction() as con:
         con.execute(
             "UPDATE recommendation_evidence_budget SET used_bytes=? WHERE id=1",
-            (512 * 1024 * 1024,),
+            (2 * 1024 * 1024 * 1024,),
         )
         candidate = dict(candidate)
         candidate["id"] = int(candidate["id"])
@@ -2904,7 +2904,28 @@ def test_shelf_match_indexing_hydrates_compact_deltas_without_mutating_tracked_s
             con.execute(
                 "SELECT 1 FROM recommendation_runs WHERE id='compact-shelf-run'"
             ).fetchone()
+            is not None
+        )
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_run_evidence WHERE run_id='compact-shelf-run'"
+            ).fetchone()
             is None
+        )
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_evidence_exposures "
+                "WHERE run_id='compact-shelf-run' AND candidate_id=?",
+                (int(shelf_cand["id"]),),
+            ).fetchone()
+            is None
+        )
+        assert (
+            con.execute(
+                "SELECT COUNT(*) FROM recommendation_exposure_shelf_matches "
+                "WHERE run_id='compact-shelf-run'"
+            ).fetchone()[0]
+            == 0
         )
 
 
@@ -3189,4 +3210,194 @@ def test_three_thousand_candidates_overview_and_tracked_recommendations_complete
             verification = verify_decision_evidence_replay(loaded)
             assert verification["matches_archived"] is True
             assert verification["max_score_drift"] == 0.0
+
+
+def test_one_star_shortlisted_read_keeps_negative_personalization_label_across_shelf_and_read_purges(
+    database,
+):
+    from afterword_engine import interaction_personalization
+    from afterword_engine.ingestion import purge_deleted_shelf_evidence
+
+    vec = np.asarray([0.5, 0.25, -0.25], dtype=np.float32)
+    with transaction() as con:
+        cand_disliked = _candidate(con, "Shortlisted Disliked Book", "Author OneStar")
+        cand_shelf = _candidate(con, "Unread Shelf Candidate", "Author Shelf")
+        cand_deleted_read = _candidate(con, "Later Deleted Read", "Author Deleted")
+        cand_librarr = _candidate(con, "Librarr Kept Candidate", "Author Librarr")
+        con.execute(
+            "UPDATE candidates SET explanation=? WHERE id=?",
+            (
+                json.dumps(["On your Goodreads to-read shelf", "Matches your sci-fi taste"]),
+                cand_shelf["id"],
+            ),
+        )
+        cand_shelf["explanation"] = json.dumps(
+            ["On your Goodreads to-read shelf", "Matches your sci-fi taste"]
+        )
+        cands = [cand_disliked, cand_shelf, cand_deleted_read, cand_librarr]
+        vec_map = {item["id"]: vec for item in cands}
+        _set_embeddings(con, cands, vec_map)
+        evidence = _build(con, cands, [], vec_map)
+
+        disliked_read_id = int(
+            con.execute(
+                "INSERT INTO reads(title, author, rating, read_at, source) "
+                "VALUES('Shortlisted Disliked Book', 'Author OneStar', 1.0, '2026-03-01', 'manual')"
+            ).lastrowid
+        )
+        deleted_read_id = int(
+            con.execute(
+                "INSERT INTO reads(title, author, rating, read_at, source) "
+                "VALUES('Later Deleted Read', 'Author Deleted', 4.0, '2026-03-02', 'goodreads_csv')"
+            ).lastrowid
+        )
+        con.execute("UPDATE candidates SET status='read' WHERE id=?", (cand_disliked["id"],))
+        con.execute(
+            "INSERT INTO feedback(candidate_id, action, previous_status, created_at) "
+            "VALUES(?, 'save', 'recommended', '2026-02-28T12:00:00+00:00')",
+            (cand_disliked["id"],),
+        )
+
+    shared_run = create_recommendation_run(cands, decision_evidence=evidence)
+
+    disliked_key = f"manual-read:{cand_disliked['id']}:{disliked_read_id:08d}"
+    deleted_key = f"read:{deleted_read_id:08d}:{cand_deleted_read['id']}"
+    librarr_key = f"librarr:{cand_librarr['id']}"
+
+    with transaction() as con:
+        record_event_in_connection(
+            con,
+            event_key=disliked_key,
+            candidate_id=cand_disliked["id"],
+            event_type="read",
+            run_id=shared_run,
+            value=1.0,
+            source="manual_read",
+            occurred_at="2026-03-01T12:00:00+00:00",
+            label=0.0,
+            label_kind="rating_negative",
+            confidence=1.0,
+            read_id=disliked_read_id,
+        )
+        record_event_in_connection(
+            con,
+            event_key=deleted_key,
+            candidate_id=cand_deleted_read["id"],
+            event_type="read",
+            run_id=shared_run,
+            value=4.0,
+            source="read_import",
+            occurred_at="2026-03-02T12:00:00+00:00",
+            label=1.0,
+            label_kind="rating_positive",
+            confidence=0.85,
+            read_id=deleted_read_id,
+        )
+        record_event_in_connection(
+            con,
+            event_key=librarr_key,
+            candidate_id=cand_librarr["id"],
+            event_type="librarr_import",
+            run_id=shared_run,
+            value=1.0,
+            source="librarr",
+            occurred_at="2026-03-02T13:00:00+00:00",
+            label=1.0,
+            label_kind="acquisition_intent",
+            confidence=0.7,
+        )
+
+        # 1. Removing the unread shelf item keeps `shared_run`, outcomes, and the 1-star negative read event.
+        purge_deleted_shelf_evidence(
+            con,
+            [
+                {
+                    "shelf": "to-read",
+                    "source": "goodreads_csv",
+                    "title": "Unread Shelf Candidate",
+                    "author": "Author Shelf",
+                }
+            ],
+        )
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_runs WHERE id=?", (shared_run,)
+            ).fetchone()
+            is not None
+        )
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_run_evidence WHERE run_id=?", (shared_run,)
+            ).fetchone()
+            is None
+        )
+        assert json.loads(
+            con.execute(
+                "SELECT explanation FROM candidates WHERE id=?", (cand_shelf["id"],)
+            ).fetchone()[0]
+        ) == ["Matches your sci-fi taste"]
+
+        eval_now = datetime(2026, 3, 5, tzinfo=UTC)
+        events_after_shelf_purge = interaction_personalization.load_interaction_events(con)
+        disliked_events = [
+            ev
+            for ev in events_after_shelf_purge
+            if int(ev["candidate_id"]) == int(cand_disliked["id"])
+            and ev["event_type"] == "read"
+        ]
+        assert len(disliked_events) == 1
+        assert interaction_personalization._event_label(disliked_events[0]) == (0.0, 1.0)
+        observations = {
+            int(obs["candidate_id"]): (obs["label"], obs["reliability"])
+            for obs in interaction_personalization._latest_observations(
+                events_after_shelf_purge, now=eval_now
+            )
+        }
+        assert observations[int(cand_disliked["id"])] == (0.0, 1.0)
+
+        # 2. Deleting the unrelated completed read (`deleted_read_id`) removes its events/outcomes
+        #    and `shared_run`, while detaching `recommendation_events.run_id` to NULL for
+        #    `cand_disliked` and `cand_librarr` instead of deleting their event rows!
+        purge_recommendation_evidence(con, read_ids=[deleted_read_id])
+        con.execute("DELETE FROM reads WHERE id=?", (deleted_read_id,))
+
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_runs WHERE id=?", (shared_run,)
+            ).fetchone()
+            is None
+        )
+        assert (
+            con.execute(
+                "SELECT COUNT(*) FROM recommendation_events WHERE event_key=?",
+                (deleted_key,),
+            ).fetchone()[0]
+            == 0
+        )
+        disliked_row = con.execute(
+            "SELECT run_id, event_type, value FROM recommendation_events WHERE event_key=?",
+            (disliked_key,),
+        ).fetchone()
+        assert disliked_row is not None
+        assert disliked_row["run_id"] is None
+        assert disliked_row["event_type"] == "read"
+        assert float(disliked_row["value"]) == 1.0
+
+        librarr_row = con.execute(
+            "SELECT run_id, event_type FROM recommendation_events WHERE event_key=?",
+            (librarr_key,),
+        ).fetchone()
+        assert librarr_row is not None
+        assert librarr_row["run_id"] is None
+        assert librarr_row["event_type"] == "librarr_import"
+
+        events_after_read_delete = interaction_personalization.load_interaction_events(con)
+        observations_after_read_delete = {
+            int(obs["candidate_id"]): (obs["label"], obs["reliability"])
+            for obs in interaction_personalization._latest_observations(
+                events_after_read_delete, now=eval_now
+            )
+        }
+        assert observations_after_read_delete[int(cand_disliked["id"])] == (0.0, 1.0)
+        assert observations_after_read_delete[int(cand_librarr["id"])] == (1.0, 0.7)
 
