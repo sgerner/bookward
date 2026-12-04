@@ -44,12 +44,18 @@ from .tenancy import ProfileDeletedError
 
 
 LOGGER = logging.getLogger(__name__)
-SCORING_POLICY_VERSION = "rank-candidates-source-confidence-era-gated-v3"
-_LEGACY_SCORING_POLICY_VERSIONS = frozenset(
+SCORING_POLICY_VERSION = "rank-candidates-source-confidence-era-gated-v4"
+_LEGACY_AUTHOR_KEY_SCORING_POLICY_VERSIONS = frozenset(
     {
         "",
         "rank-candidates-source-confidence-era-gated-v1",
         "rank-candidates-source-confidence-era-gated-v2",
+    }
+)
+_LEGACY_SCORING_POLICY_VERSIONS = frozenset(
+    {
+        *_LEGACY_AUTHOR_KEY_SCORING_POLICY_VERSIONS,
+        "rank-candidates-source-confidence-era-gated-v3",
     }
 )
 SCORING_BATCH_SCHEMA_VERSION = 2
@@ -1638,7 +1644,54 @@ def replay_scoring_batch(record_or_decision: Mapping[str, Any]) -> dict[str, Any
         key_by_entity_type=True,
     )
 
+    policy = decision.get("policy")
+    policy_version = (
+        str(policy.get("version") or "").strip()
+        if isinstance(policy, Mapping)
+        else ""
+    )
+    use_legacy_author_keys = (
+        policy_version != SCORING_POLICY_VERSION
+        and (
+            policy_version in _LEGACY_AUTHOR_KEY_SCORING_POLICY_VERSIONS
+            or policy_version.endswith(("-v1", "-v2"))
+        )
+    )
+    use_legacy_read_identity = (
+        policy_version != SCORING_POLICY_VERSION
+        and (
+            policy_version in _LEGACY_SCORING_POLICY_VERSIONS
+            or policy_version.endswith(("-v1", "-v2", "-v3"))
+        )
+    )
+
     rated_reads = [dict(item) for item in decision.get("rated_read_inputs") or []]
+    if not use_legacy_read_identity:
+        identity_projection_by_id: dict[int, Mapping[str, Any]] = {}
+        for proj in decision.get("read_identity_projection") or ():
+            if (
+                isinstance(proj, Mapping)
+                and proj.get("id") is not None
+                and not isinstance(proj.get("id"), bool)
+            ):
+                try:
+                    identity_projection_by_id[int(proj["id"])] = proj
+                except (TypeError, ValueError, OverflowError):
+                    continue
+        if identity_projection_by_id:
+            for item in rated_reads:
+                proj = identity_projection_by_id.get(int(item["id"]))
+                if proj is not None:
+                    for field in (
+                        "quality_work_id",
+                        "quality_provider",
+                        "read_metadata_work_id",
+                        "read_metadata_identity_provider",
+                        "read_metadata_identity_provider_id",
+                        "read_metadata_identity_hash",
+                    ):
+                        if field in proj and field not in item:
+                            item[field] = proj[field]
     candidate_inputs = [dict(item) for item in decision.get("candidate_inputs") or []]
     read_vectors = []
     for item in rated_reads:
@@ -1722,23 +1775,11 @@ def replay_scoring_batch(record_or_decision: Mapping[str, Any]) -> dict[str, Any
                     to_read_ids.add(cid)
                     to_read_explanations[cid] = matched_label
 
-    policy = decision.get("policy")
-    policy_version = (
-        str(policy.get("version") or "").strip()
-        if isinstance(policy, Mapping)
-        else ""
-    )
-    use_legacy_author_keys = (
-        policy_version != SCORING_POLICY_VERSION
-        and (
-            policy_version in _LEGACY_SCORING_POLICY_VERSIONS
-            or policy_version.endswith(("-v1", "-v2"))
-        )
-    )
     read_profile = prepare_read_profile(
         rated_reads,
         read_vectors,
         legacy_author_keys=use_legacy_author_keys,
+        legacy_read_identity=use_legacy_read_identity,
     )
     ranked = rank_candidates_with_profile(
         read_profile,

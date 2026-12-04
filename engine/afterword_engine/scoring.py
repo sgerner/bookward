@@ -33,6 +33,7 @@ from .embeddings import (
 from .identity import (
     AsymmetricIdentityLookup,
     ReadIdentityIndex,
+    book_openlibrary_work_id,
     book_row_exact_and_prefix_match_keys,
 )
 from .jobs import (
@@ -574,7 +575,10 @@ def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = 
     read_identity_history = read_identity_rows_with_current_verified_work_ids(
         read_history, read_metadata_rows
     )
-    read_identity_index = ReadIdentityIndex.from_reads(read_identity_history)
+    read_history_keys: list[tuple[set[tuple[str, ...]], set[tuple[str, ...]]]] = []
+    read_identity_index = ReadIdentityIndex.from_reads(
+        read_identity_history, row_keys_out=read_history_keys
+    )
     with fenced_write_transaction(
         expected_fence=fence,
         check_embedding_target=True,
@@ -751,6 +755,36 @@ def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = 
             to_read_rows.append(sdict)
     currently_reading_lookup = AsymmetricIdentityLookup.from_rows(currently_reading_rows)
     to_read_lookup = AsymmetricIdentityLookup.from_rows(to_read_rows)
+
+    projected_by_id = {
+        int(projected_row["id"]): (projected_row, row_keys)
+        for projected_row, row_keys in zip(read_identity_history, read_history_keys)
+    }
+    for read_item in reads:
+        projected_entry = projected_by_id.get(int(read_item["id"]))
+        if projected_entry is None:
+            continue
+        projected_row, row_keys = projected_entry
+        for field in (
+            "quality_work_id",
+            "quality_provider",
+            "read_metadata_work_id",
+            "read_metadata_identity_provider",
+            "read_metadata_identity_provider_id",
+            "read_metadata_identity_hash",
+        ):
+            if field in projected_row and field not in read_item:
+                read_item[field] = projected_row[field]
+        pub_work_id = book_openlibrary_work_id(
+            {"publication_work_id": read_item.get("publication_work_id")}
+        )
+        pub_work_token = pub_work_id.removeprefix("/works/") if pub_work_id else ""
+        if pub_work_token and ("work", "openlibrary", pub_work_token) not in row_keys[0]:
+            row_keys = (
+                {*row_keys[0], ("work", "openlibrary", pub_work_token)},
+                row_keys[1],
+            )
+        read_item["_precomputed_identity_keys"] = row_keys
 
     return (
         fence,

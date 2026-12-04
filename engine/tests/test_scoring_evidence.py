@@ -2066,6 +2066,124 @@ def test_scoring_batch_replay_matches_archived_for_v3_and_legacy_v2_contributor_
     assert legacy_verify["max_score_drift"] == 0.0
 
 
+def test_scoring_batch_replay_preserves_legacy_v3_and_v2_duplicate_read_semantics_while_v4_deduplicates_variants(
+    database,
+):
+    from afterword_engine.scoring_evidence import (
+        SCORING_POLICY_VERSION,
+        load_scoring_batch,
+        verify_scoring_batch_replay,
+    )
+    from afterword_engine.ranking import rank_candidates
+
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM candidate_quality")
+        con.execute("DELETE FROM reads")
+        con.execute(
+            "INSERT INTO settings(key,value,secret) VALUES('embedding_backend','local',0) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+        )
+        con.execute(
+            "INSERT INTO settings(key,value,secret) VALUES('embedding_model','test-model',0) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+        )
+        r1_id = con.execute(
+            "INSERT INTO reads(title, author, additional_authors, rating, read_at, source) "
+            "VALUES('The Talisman', 'Stephen King', 'Peter Straub', 2, '2024-01-10', 'goodreads_csv')"
+        ).lastrowid
+        r2_id = con.execute(
+            "INSERT INTO reads(title, author, rating, read_at, source) "
+            "VALUES('The Talisman: A Novel', 'Stephen King & Peter Straub', 5, '2026-04-10', 'storygraph_csv')"
+        ).lastrowid
+        r3_id = con.execute(
+            "INSERT INTO reads(title, author, rating, read_at, source) "
+            "VALUES('Baseline Novel', 'Baseline Writer', 3, '2026-03-10', 'goodreads_csv')"
+        ).lastrowid
+        source_id = con.execute("SELECT id FROM sources WHERE is_default=1 LIMIT 1").fetchone()[0]
+        cid = con.execute(
+            "INSERT INTO candidates(title, author, description, genres, status, source_id, normalized_key) "
+            "VALUES('Ghost Story', 'Peter Straub (Goodreads Author)', 'A literary horror classic.', '[\"Horror\"]', 'new', ?, 'ghost story peter straub')",
+            (source_id,),
+        ).lastrowid
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted', quality_score=0.9, metadata_confidence=0.9 "
+            "WHERE candidate_id=?",
+            (cid,),
+        )
+        r1 = dict(con.execute("SELECT * FROM reads WHERE id=?", (r1_id,)).fetchone())
+        r2 = dict(con.execute("SELECT * FROM reads WHERE id=?", (r2_id,)).fetchone())
+        r3 = dict(con.execute("SELECT * FROM reads WHERE id=?", (r3_id,)).fetchone())
+        cand = dict(con.execute("SELECT * FROM candidates WHERE id=?", (cid,)).fetchone())
+        _store_vector(con, "read", r1_id, r1, [0.85, 0.25, 0.15])
+        _store_vector(con, "read", r2_id, r2, [0.85, 0.25, 0.15])
+        _store_vector(con, "read", r3_id, r3, [0.15, 0.85, 0.20])
+        _store_vector(con, "candidate", cid, cand, [0.82, 0.28, 0.18])
+
+    assert asyncio.run(score_all(embedder=_CachedEmbedder())) == 1
+
+    with connect() as con:
+        v4_batch_id = con.execute(
+            "SELECT score_batch_id FROM candidates WHERE id=?", (cid,)
+        ).fetchone()[0]
+        v4_loaded = load_scoring_batch(con, v4_batch_id)
+
+    assert SCORING_POLICY_VERSION == "rank-candidates-source-confidence-era-gated-v4"
+    assert v4_loaded["decision"]["policy"]["version"] == SCORING_POLICY_VERSION
+    v4_out = v4_loaded["decision"]["candidate_outputs"][0]
+    assert "You rated a book by this author highly" in v4_out["explanation"]
+    assert not any("mixed ratings" in line for line in v4_out["explanation"])
+    v4_verify = verify_scoring_batch_replay(v4_loaded)
+    assert v4_verify["matches_archived"] is True
+    assert v4_verify["max_score_drift"] == 0.0
+
+    vector_map = {
+        (item["entity_type"], int(item["entity_id"])): np.frombuffer(
+            bytes(item["vector_bytes"]), dtype="<f4"
+        )
+        for item in v4_loaded["decision"]["vectors"]
+    }
+
+    for legacy_version, legacy_authors, legacy_read_id in (
+        ("rank-candidates-source-confidence-era-gated-v3", False, True),
+        ("rank-candidates-source-confidence-era-gated-v2", True, True),
+    ):
+        archived_decision = json.loads(
+            json.dumps(
+                {
+                    k: v
+                    for k, v in v4_loaded["decision"].items()
+                    if k != "vectors" and not k.startswith("_")
+                }
+            )
+        )
+        archived_decision["policy"]["version"] = legacy_version
+        expected_ranked = rank_candidates(
+            archived_decision["rated_read_inputs"],
+            [vector_map[("read", int(r["id"]))] for r in archived_decision["rated_read_inputs"]],
+            archived_decision["candidate_inputs"],
+            [vector_map[("candidate", int(c["id"]))] for c in archived_decision["candidate_inputs"]],
+            legacy_author_keys=legacy_authors,
+            legacy_read_identity=legacy_read_id,
+        )[0]
+        assert expected_ranked["score"] < v4_out["score"]
+        archived_decision["candidate_outputs"] = [
+            {
+                "candidate_id": int(expected_ranked["id"]),
+                "base_score": float(expected_ranked["score"]),
+                "score": float(expected_ranked["score"]),
+                "shelf_boost": 0.0,
+                "on_goodreads_to_read": False,
+                "metadata_confidence": float(expected_ranked["metadata_confidence"]),
+                "explanation": list(expected_ranked["explanation"]),
+            }
+        ]
+        archived_decision["vectors"] = v4_loaded["decision"]["vectors"]
+        replay_check = verify_scoring_batch_replay(archived_decision)
+        assert replay_check["matches_archived"] is True
+        assert replay_check["max_score_drift"] == 0.0
+
+
 def test_shelf_and_read_evidence_purges_preserve_sequels_and_unboosted_batches_while_erasing_bare_and_coauthor_matches(
     database, monkeypatch
 ):

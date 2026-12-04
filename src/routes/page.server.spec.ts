@@ -3910,6 +3910,48 @@ describe("page actions", () => {
         body: JSON.stringify({ read_at: "2024-06", timezone: "Asia/Tokyo" }),
       }),
     );
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          status: "read",
+          read_id: 19,
+          title: "Good Omens",
+          author: "Neil Gaiman",
+          rating: 5,
+          read_at: "2026-04-01",
+          already_present: true,
+          transitioned_shortlist_ids: [42, 77, 88, 77],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    const siblingBody = new FormData();
+    siblingBody.set("id", "42");
+    siblingBody.set("rating", "5");
+    siblingBody.set("read_at", "2026-04-01");
+    const siblingResult = await actions.markRead!({
+      request: new Request("http://afterword.test", { method: "POST", body: siblingBody }),
+    } as never);
+    expect(siblingResult).toEqual({
+      message: "Marked Read and added to your history with a 5-star rating.",
+      delta: {
+        books: [
+          { id: 42, status: "read" },
+          { id: 77, status: "read" },
+          { id: 88, status: "read" },
+        ],
+        read: {
+          id: 19,
+          candidate_id: 42,
+          title: "Good Omens",
+          author: "Neil Gaiman",
+          rating: 5,
+          read_at: "2026-04-01",
+          already_present: true,
+        },
+      },
+    });
   });
   it("loads active catalog sweep progress, remaining rows, and retry status in Settings", async () => {
     const overview = {
