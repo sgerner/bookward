@@ -1847,6 +1847,17 @@ async def handle_restore_epoch_error(_request: Request, _exc: RestoreEpochError)
     )
 
 
+@app.exception_handler(ingestion.ImportQueueFullError)
+async def handle_import_queue_full_error(
+    _request: Request, exc: ingestion.ImportQueueFullError
+):
+    return JSONResponse(
+        {"detail": str(exc) or "Import worker queue is full; try again shortly."},
+        status_code=503,
+        headers={"cache-control": "private, no-store", "Retry-After": "1"},
+    )
+
+
 @app.exception_handler(identity_store.PasswordHasherBusyError)
 async def handle_password_hasher_busy_error(
     _request: Request, exc: identity_store.PasswordHasherBusyError
@@ -8605,8 +8616,17 @@ async def _import_csv_upload(file: UploadFile):
     while chunk := await file.read(1024 * 1024):
         content.extend(chunk)
         if len(content) > 10_000_000: raise HTTPException(413, "CSV is larger than 10 MB")
-    try: result = import_csv(bytes(content), include_shelves=True)
-    except ValueError as exc: raise HTTPException(400, safe_error_message(exc))
+    try:
+        async with ingestion.serialize_profile_import():
+            return await ingestion.run_in_import_worker(
+                _import_csv_and_enqueue_jobs, bytes(content)
+            )
+    except ValueError as exc:
+        raise HTTPException(400, safe_error_message(exc)) from exc
+
+
+def _import_csv_and_enqueue_jobs(content: bytes) -> dict[str, Any]:
+    result = import_csv(content, include_shelves=True)
     enqueue_job("read_work_identities", dedupe=True)
     shelves = result["shelves"]
     return {
@@ -8630,32 +8650,64 @@ async def goodreads_csv(file: UploadFile = File(...)):
 
 @fenced_async
 async def _sync_goodreads_rss(url: str):
-    try:
-        async with ingestion._source_client() as client:
-            read_result, shelf_results = await asyncio.gather(
-                import_goodreads_rss(url, client=client),
-                ingestion._fetch_goodreads_shelves(url, client=client),
-                return_exceptions=True,
+    async with ingestion.serialize_profile_import():
+        try:
+            async with ingestion._source_client() as client:
+                read_result, shelf_results = await ingestion.gather_draining_on_cancel(
+                    import_goodreads_rss(url, client=client),
+                    ingestion._fetch_goodreads_shelves(url, client=client),
+                    return_exceptions=True,
+                )
+            for outcome in (read_result, shelf_results):
+                if isinstance(
+                    outcome,
+                    (
+                        RestoreEpochError,
+                        ProfileDeletedError,
+                        ingestion.ImportQueueFullError,
+                        asyncio.CancelledError,
+                    ),
+                ):
+                    raise outcome
+            if isinstance(read_result, BaseException):
+                raise read_result
+            if isinstance(shelf_results, BaseException):
+                raise shelf_results
+            count = read_result
+            shelves, synced_at = await ingestion.run_in_import_worker(
+                _complete_goodreads_rss_sync, shelf_results
             )
-        if isinstance(read_result, BaseException):
-            raise read_result
-        if isinstance(shelf_results, BaseException):
-            raise shelf_results
-        count = read_result
-        shelves = ingestion._apply_goodreads_shelves(shelf_results)
-    except RestoreEpochError:
-        raise
-    except Exception as exc:
-        attempted_at = datetime.now(UTC).isoformat(timespec="seconds")
-        message = safe_error_message(exc, limit=300)
-        upsert_settings(
-            {
-                "goodreads_rss_last_status": "failed",
-                "goodreads_rss_last_attempt_at": attempted_at,
-                "goodreads_rss_last_error": message,
-            }
-        )
-        raise
+        except (
+            RestoreEpochError,
+            ProfileDeletedError,
+            ingestion.ImportQueueFullError,
+            asyncio.CancelledError,
+        ):
+            raise
+        except Exception as exc:
+            attempted_at = datetime.now(UTC).isoformat(timespec="seconds")
+            message = safe_error_message(exc, limit=300)
+            await ingestion.run_in_import_worker(
+                _record_goodreads_rss_sync_failure, attempted_at, message
+            )
+            raise
+        return {"imported": count, "shelves": shelves, "synced_at": synced_at}
+
+
+def _record_goodreads_rss_sync_failure(attempted_at: str, message: str) -> None:
+    upsert_settings(
+        {
+            "goodreads_rss_last_status": "failed",
+            "goodreads_rss_last_attempt_at": attempted_at,
+            "goodreads_rss_last_error": message,
+        }
+    )
+
+
+def _complete_goodreads_rss_sync(
+    shelf_results: dict[str, ingestion.GoodreadsShelfFetchResult],
+) -> tuple[dict[str, int], str]:
+    shelves = ingestion._apply_goodreads_shelves(shelf_results)
     synced_at = datetime.now(UTC).isoformat(timespec="seconds")
     upsert_settings(
         {
@@ -8665,7 +8717,7 @@ async def _sync_goodreads_rss(url: str):
             "goodreads_rss_last_error": "",
         }
     )
-    return {"imported": count, "shelves": shelves, "synced_at": synced_at}
+    return shelves, synced_at
 
 
 @app.put("/api/settings/goodreads-rss")
@@ -8712,7 +8764,10 @@ def update_goodreads_rss_settings(payload: GoodreadsRSSSettingsIn):
 async def goodreads_rss(payload: UrlIn):
     try: result = await _sync_goodreads_rss(str(payload.url))
     except (ValueError,httpx.HTTPError) as exc: raise HTTPException(400,safe_error_message(exc))
-    return {**result, "job_id": enqueue_job("score", dedupe=True)}
+    job_id = await ingestion.run_in_import_worker(
+        enqueue_job, "score", dedupe=True
+    )
+    return {**result, "job_id": job_id}
 
 @app.post("/api/sources/preview")
 async def source_preview(payload: SourcePreviewIn):

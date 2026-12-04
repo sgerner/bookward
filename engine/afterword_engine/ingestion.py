@@ -1,4 +1,5 @@
 import asyncio
+import contextvars
 import csv
 import hashlib
 import html
@@ -9,12 +10,18 @@ import json
 import math
 import re
 import sqlite3
+import threading
+import time
 import unicodedata
+import weakref
+from collections import deque
 from collections.abc import Iterable
-from contextlib import asynccontextmanager, nullcontext
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar
 from datetime import UTC, date, datetime, timedelta
 from email.utils import parsedate_to_datetime
+from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse
 import xml.etree.ElementTree as ET
@@ -35,16 +42,21 @@ from .covers import (
 )
 from .database import (
     DEFAULT_SOURCE_URLS,
+    RestoreEpochError,
+    bind_request_restore_epoch,
+    database_lock,
     demote_orphaned_recommended_candidates,
     normalize_key,
     persist_metadata_field_provenance,
     private_setting,
     purge_demo_reads,
     recompute_candidate_sources,
+    restore_fence_bypassed,
     row,
     rows,
     transaction,
     upsert_candidate_source,
+    verify_restore_fence,
 )
 from .identity import (
     WorkIdentityIndex,
@@ -58,7 +70,7 @@ from .identity import (
     book_row_identity_match_keys,
     read_metadata_identity_hash,
 )
-from .tenancy import profile_database_path
+from .tenancy import ProfileDeletedError, profile_database_path
 from .http_bounds import (
     JSON_CONTENT_TYPES,
     SOURCE_CONTENT_TYPES,
@@ -80,6 +92,250 @@ from .security import (
 
 _DEFAULT_VALIDATE_PUBLIC_URL = validate_public_url
 from .subjects import extract_series_subjects, normalize_subjects
+
+
+IMPORT_WORKER_CONCURRENCY = 1
+IMPORT_WORKER_MAX_QUEUE = 64
+_IMPORT_WORKER_CANCELLED = "Import worker cancelled"
+
+
+class ImportQueueFullError(RuntimeError):
+    """Raised when the bounded import worker queue is full."""
+
+
+class _ImportWorkerCancelledError(RuntimeError):
+    pass
+
+
+class _ImportWorkerQueueState:
+    def __init__(self) -> None:
+        self.active = 0
+        self.waiters: deque[asyncio.Future[None]] = deque()
+
+
+_IMPORT_WORKER_QUEUES: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, _ImportWorkerQueueState
+] = weakref.WeakKeyDictionary()
+_PROFILE_IMPORT_LOCKS: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, weakref.WeakValueDictionary[str, asyncio.Lock]
+] = weakref.WeakKeyDictionary()
+_HELD_PROFILE_IMPORTS: ContextVar[tuple[str, ...]] = ContextVar(
+    "bookward_held_profile_imports", default=()
+)
+_IMPORT_THREAD_STATE = threading.local()
+_IMPORT_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="bookward-import")
+
+
+def _check_fenced_restore_state(db_path: Path) -> None:
+    lock = database_lock(db_path)
+    if lock.is_deleted:
+        raise ProfileDeletedError("Profile has been deleted")
+    if restore_fence_bypassed():
+        return
+    if lock.is_restoring():
+        raise RestoreEpochError("Profile database is restoring during import")
+    verify_restore_fence(db_path, for_write=True)
+
+
+def _check_import_worker_abort() -> None:
+    if not getattr(_IMPORT_THREAD_STATE, "active", False):
+        return
+    db_path = getattr(_IMPORT_THREAD_STATE, "db_path", None)
+    if db_path is not None:
+        _check_fenced_restore_state(db_path)
+    cancel_event = getattr(_IMPORT_THREAD_STATE, "cancel_event", None)
+    if cancel_event is not None and cancel_event.is_set():
+        raise _ImportWorkerCancelledError(_IMPORT_WORKER_CANCELLED)
+
+
+def _import_worker_batch_yield() -> None:
+    if getattr(_IMPORT_THREAD_STATE, "active", False):
+        _check_import_worker_abort()
+        time.sleep(0)
+
+
+def _sqlite_import_progress_yield() -> int:
+    try:
+        _check_import_worker_abort()
+    except BaseException as exc:
+        _IMPORT_THREAD_STATE.abort_error = exc
+        return 1
+    return 0
+
+
+@contextmanager
+def _cooperative_import_connection(con):
+    if not getattr(_IMPORT_THREAD_STATE, "active", False):
+        yield con
+        return
+    _IMPORT_THREAD_STATE.abort_error = None
+    con.set_progress_handler(_sqlite_import_progress_yield, 800)
+    try:
+        yield con
+        _check_import_worker_abort()
+    except sqlite3.OperationalError as exc:
+        abort_error = getattr(_IMPORT_THREAD_STATE, "abort_error", None)
+        if abort_error is not None:
+            _IMPORT_THREAD_STATE.abort_error = None
+            raise abort_error from exc
+        raise
+    finally:
+        con.set_progress_handler(None, 0)
+
+
+def _run_import_worker_thread(func, args, kwargs, cancel_event, db_path: Path):
+    _IMPORT_THREAD_STATE.active = True
+    _IMPORT_THREAD_STATE.cancel_event = cancel_event
+    _IMPORT_THREAD_STATE.db_path = db_path
+    _IMPORT_THREAD_STATE.abort_error = None
+    try:
+        _check_import_worker_abort()
+        return func(*args, **kwargs)
+    finally:
+        _IMPORT_THREAD_STATE.active = False
+        _IMPORT_THREAD_STATE.cancel_event = None
+        _IMPORT_THREAD_STATE.db_path = None
+        _IMPORT_THREAD_STATE.abort_error = None
+
+
+def _release_import_worker_slot(state: _ImportWorkerQueueState) -> None:
+    while state.waiters:
+        waiter = state.waiters.popleft()
+        if not waiter.done():
+            waiter.set_result(None)
+            return
+    state.active = max(0, state.active - 1)
+
+
+@asynccontextmanager
+async def _import_worker_slot():
+    loop = asyncio.get_running_loop()
+    state = _IMPORT_WORKER_QUEUES.get(loop)
+    if state is None:
+        state = _ImportWorkerQueueState()
+        _IMPORT_WORKER_QUEUES[loop] = state
+    while state.waiters and state.waiters[0].done():
+        state.waiters.popleft()
+    concurrency = max(1, int(IMPORT_WORKER_CONCURRENCY))
+    max_queue = max(0, int(IMPORT_WORKER_MAX_QUEUE))
+    if state.active < concurrency and not state.waiters:
+        state.active += 1
+    else:
+        queued = sum(not waiter.done() for waiter in state.waiters)
+        if queued >= max_queue:
+            raise ImportQueueFullError("Import worker queue is full; try again shortly.")
+        waiter: asyncio.Future[None] = loop.create_future()
+        state.waiters.append(waiter)
+        try:
+            await waiter
+        except BaseException:
+            if waiter.done() and not waiter.cancelled():
+                _release_import_worker_slot(state)
+            else:
+                try:
+                    state.waiters.remove(waiter)
+                except ValueError:
+                    pass
+            raise
+    try:
+        yield
+    finally:
+        _release_import_worker_slot(state)
+
+
+async def run_in_import_worker(func, /, *args, **kwargs):
+    """Run synchronous import parsing and persistence off the event loop."""
+    db_path = Path(profile_database_path())
+    with bind_request_restore_epoch(db_path):
+        _check_fenced_restore_state(db_path)
+        async with _import_worker_slot():
+            _check_fenced_restore_state(db_path)
+            cancel_event = threading.Event()
+            context = contextvars.copy_context()
+            loop = asyncio.get_running_loop()
+            future = loop.run_in_executor(
+                _IMPORT_EXECUTOR,
+                context.run,
+                _run_import_worker_thread,
+                func,
+                args,
+                kwargs,
+                cancel_event,
+                db_path,
+            )
+            try:
+                return await asyncio.shield(future)
+            except asyncio.CancelledError:
+                cancel_event.set()
+                while not future.done():
+                    try:
+                        await asyncio.shield(future)
+                    except asyncio.CancelledError:
+                        continue
+                    except Exception:
+                        break
+                if future.done() and not future.cancelled():
+                    future.exception()
+                raise
+
+
+async def gather_draining_on_cancel(*coros, return_exceptions: bool = False):
+    if not coros:
+        return []
+    tasks = [asyncio.ensure_future(coro) for coro in coros]
+    try:
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+    except asyncio.CancelledError:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        while any(not task.done() for task in tasks):
+            try:
+                await asyncio.shield(asyncio.gather(*tasks, return_exceptions=True))
+            except asyncio.CancelledError:
+                continue
+        for task in tasks:
+            if task.done() and not task.cancelled():
+                task.exception()
+        raise
+    if return_exceptions:
+        return results
+    for result in results:
+        if isinstance(
+            result,
+            (RestoreEpochError, ProfileDeletedError, ImportQueueFullError, asyncio.CancelledError),
+        ):
+            raise result
+    first_error = next(
+        (result for result in results if isinstance(result, BaseException)), None
+    )
+    if first_error is not None:
+        raise first_error
+    return results
+
+
+@asynccontextmanager
+async def serialize_profile_import(path: str | Path | None = None):
+    loop = asyncio.get_running_loop()
+    locks = _PROFILE_IMPORT_LOCKS.get(loop)
+    if locks is None:
+        locks = weakref.WeakValueDictionary()
+        _PROFILE_IMPORT_LOCKS[loop] = locks
+    key = str(Path(path) if path is not None else profile_database_path())
+    held = _HELD_PROFILE_IMPORTS.get()
+    if key in held:
+        yield
+        return
+    lock = locks.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        locks[key] = lock
+    async with lock:
+        token = _HELD_PROFILE_IMPORTS.set((*held, key))
+        try:
+            yield
+        finally:
+            _HELD_PROFILE_IMPORTS.reset(token)
 
 GOODREADS_TIP_RE = re.compile(
     r'''new\s+Tip\(\$\('(?P<id>bookCover[^']+)'\),\s*"(?P<body>(?:\\.|[^"\\])*)"\s*,''',
@@ -2348,6 +2604,8 @@ def import_csv(
     try:
         for row_number, raw_cells in enumerate(row_iter, start=2):
             if row_number > 20_001: raise ValueError("CSV exceeds the 20,000-book limit")
+            if row_number % 25 == 0:
+                _import_worker_batch_yield()
             if not any(str(cell or "").strip() for cell in raw_cells):
                 continue
             row_map: dict[str, str] = {}
@@ -4243,7 +4501,9 @@ def _parse_goodreads_shelf_rows(shelf: str, content: bytes) -> list[GoodreadsShe
     feed = feedparser.parse(content)
     entries = list(feed.entries[:500])
     shelf_rows: list[GoodreadsShelfRow] = []
-    for entry in entries:
+    for idx, entry in enumerate(entries, start=1):
+        if idx % 25 == 0:
+            _import_worker_batch_yield()
         title = str(entry.get("title", "")).strip()[:500]
         author = str(
             entry.get("author_name") or entry.get("book_author_name") or "Unknown author"
@@ -4276,9 +4536,11 @@ async def _fetch_goodreads_shelf(
         if status_code in {401, 403, 404, 410}:
             return _PRIVATE_GOODREADS_SHELF
         return None
+    except (RestoreEpochError, ProfileDeletedError, ImportQueueFullError):
+        raise
     except Exception:
         return None
-    return _parse_goodreads_shelf_rows(shelf, content)
+    return await run_in_import_worker(_parse_goodreads_shelf_rows, shelf, content)
 
 
 async def _fetch_goodreads_shelves(
@@ -4290,11 +4552,11 @@ async def _fetch_goodreads_shelves(
         return {}
     if client is None:
         async with _source_client() as owned_client:
-            fetched = await asyncio.gather(
+            fetched = await gather_draining_on_cancel(
                 *(_fetch_goodreads_shelf(read_rss_url, shelf, owned_client) for shelf in shelves)
             )
     else:
-        fetched = await asyncio.gather(
+        fetched = await gather_draining_on_cancel(
             *(_fetch_goodreads_shelf(read_rss_url, shelf, client) for shelf in shelves)
         )
     return dict(zip(shelves, fetched))
@@ -4737,7 +4999,7 @@ def _persist_imported_history(
                 promotion_sources.update(_read_promotion_shelf_sources(str(row[6] or "")))
 
     context = nullcontext(connection) if connection is not None else transaction()
-    with context as con:
+    with context as con, _cooperative_import_connection(con):
         # Importing a history is also the point at which naturally supplied
         # ratings can become outcomes for recommendations shown earlier. Import
         # lazily to keep the ingestion module independent of the telemetry
@@ -5122,7 +5384,7 @@ def _apply_goodreads_shelves(
         return imported
 
     context = nullcontext(connection) if connection is not None else transaction()
-    with context as con:
+    with context as con, _cooperative_import_connection(con):
         previous_rows = _snapshot_goodreads_shelf_items(
             con,
             sources=("goodreads_rss",),
@@ -5153,12 +5415,17 @@ async def import_goodreads_shelves(
     client: httpx.AsyncClient | None = None,
 ) -> dict[str, int]:
     """Import Goodreads non-read shelves separately from completed ``reads``."""
-    fetched_shelves = await _fetch_goodreads_shelves(
-        read_rss_url,
-        shelves=shelves,
-        client=client,
-    )
-    return _apply_goodreads_shelves(fetched_shelves, shelves=shelves)
+    with bind_request_restore_epoch():
+        _check_fenced_restore_state(Path(profile_database_path()))
+        async with serialize_profile_import():
+            fetched_shelves = await _fetch_goodreads_shelves(
+                read_rss_url,
+                shelves=shelves,
+                client=client,
+            )
+            return await run_in_import_worker(
+                _apply_goodreads_shelves, fetched_shelves, shelves=shelves
+            )
 
 
 def _explicit_goodreads_isbn13(raw_value: object) -> str | None:
@@ -5189,7 +5456,9 @@ def _apply_goodreads_read_rss(content: bytes, *, connection=None) -> int:
     feed = feedparser.parse(content)
     parsed_reads: dict[tuple[str, ...], dict] = {}
     raw_read_keys: list[tuple[str, str]] = []
-    for entry in feed.entries[:500]:
+    for idx, entry in enumerate(feed.entries[:500], start=1):
+        if idx % 25 == 0:
+            _import_worker_batch_yield()
         title = str(entry.get("title", "")).strip()[:500]
         author = str(
             entry.get("author_name") or entry.get("book_author_name") or "Unknown author"
@@ -5230,9 +5499,12 @@ def _apply_goodreads_read_rss(content: bytes, *, connection=None) -> int:
 
 
 async def import_goodreads_rss(url: str, client: httpx.AsyncClient | None = None):
-    url = validate_goodreads_rss_url(url)
-    content, _ = await fetch_bytes(url, allow_goodreads_http=True, client=client)
-    return _apply_goodreads_read_rss(content)
+    with bind_request_restore_epoch():
+        _check_fenced_restore_state(Path(profile_database_path()))
+        url = validate_goodreads_rss_url(url)
+        async with serialize_profile_import():
+            content, _ = await fetch_bytes(url, allow_goodreads_http=True, client=client)
+            return await run_in_import_worker(_apply_goodreads_read_rss, content)
 
 
 def _schema_type_matches(value, *wanted):
