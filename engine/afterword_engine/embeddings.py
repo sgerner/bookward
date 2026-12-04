@@ -342,8 +342,23 @@ def embedding_target_fence_scope(fence: EmbeddingTargetFence | None):
         _ACTIVE_EMBEDDING_TARGET_FENCE.reset(token)
 
 
+IN_PROCESS_EMBEDDING_BACKENDS = frozenset(
+    {"local", "fastembed", "sentence-transformers"}
+)
+
+
 def normalize_embedding_url(url=None) -> str:
     return str(url or "").strip().rstrip("/")
+
+
+def _effective_target_url(resolved_backend: str, raw_url: Any) -> str:
+    if resolved_backend in IN_PROCESS_EMBEDDING_BACKENDS:
+        return ""
+    candidate = settings.embedding_url if raw_url is None else raw_url
+    normalized = normalize_embedding_url(candidate)
+    if not normalized and resolved_backend == "ollama":
+        return normalize_embedding_url(settings.embedding_url)
+    return normalized
 
 
 def resolve_embedding_target_spec(
@@ -357,14 +372,13 @@ def resolve_embedding_target_spec(
             source.get("embedding_backend", settings.embedding_backend),
             source.get("embedding_model", settings.embedding_model),
         )
-        normalized_url = normalize_embedding_url(
-            source.get("embedding_url", settings.embedding_url)
+        normalized_url = _effective_target_url(
+            resolved_backend,
+            source.get("embedding_url", settings.embedding_url),
         )
         return resolved_backend, resolved_model, normalized_url
     resolved_backend, resolved_model = resolve_embedding_target(backend, model)
-    normalized_url = normalize_embedding_url(
-        settings.embedding_url if url is None else url
-    )
+    normalized_url = _effective_target_url(resolved_backend, url)
     return resolved_backend, resolved_model, normalized_url
 
 

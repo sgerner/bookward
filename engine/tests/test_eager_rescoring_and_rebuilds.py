@@ -174,6 +174,21 @@ def test_put_settings_queues_rebuild_on_target_or_endpoint_change_and_skips_unre
 
     client = TestClient(app, headers=authenticated_headers())
 
+    # 0) Saving the already-active default (local, hashing-768) with a blank URL or API key
+    #    does NOT queue a spurious rebuild even though settings.embedding_url defaults to ollama.
+    local_noop = client.put(
+        "/api/settings",
+        json={
+            "embedding_backend": "local",
+            "embedding_model": "hashing-768",
+            "embedding_url": "",
+            "embedding_api_key": "local-unused-key",
+        },
+    )
+    assert local_noop.status_code == 200
+    assert local_noop.json()["rebuild_job_id"] is None
+    assert row("SELECT COUNT(*) AS count FROM jobs")["count"] == 0
+
     # 1) Switching from default (local, hashing-768) to fastembed (default BGE) queues rebuild_embeddings.
     first = client.put(
         "/api/settings",
@@ -281,15 +296,15 @@ def test_scoring_batch_lineage_migration_and_columns_preserve_immutability_and_l
     from afterword_engine import scoring_evidence as scoring_evidence_module
     from afterword_engine.database import _execute_migration_script
 
-    assert SCORING_BATCH_LINEAGE_MIGRATION_VERSION == 40
+    assert SCORING_BATCH_LINEAGE_MIGRATION_VERSION == 41
     migration_versions = [version for version, _ in MIGRATIONS]
     assert migration_versions == list(range(1, len(MIGRATIONS) + 1))
     assert SCORING_BATCH_LINEAGE_MIGRATION_VERSION in migration_versions
 
-    upgrade_db = tmp_path / "migration-39-to-40.db"
+    upgrade_db = tmp_path / "migration-40-to-41.db"
     monkeypatch.setattr(settings, "db", str(upgrade_db))
 
-    # Build a real database through the preceding migration (simulating pre-40 main state).
+    # Build a real database through the preceding migration (simulating pre-41 main state).
     raw_con = sqlite3.connect(upgrade_db)
     try:
         raw_con.execute(
@@ -308,7 +323,7 @@ def test_scoring_batch_lineage_migration_and_columns_preserve_immutability_and_l
     finally:
         raw_con.close()
 
-    # Re-run initialize() twice to apply Migration 40 and verify idempotency + immutability.
+    # Re-run initialize() twice to apply Migration 41 and verify idempotency + immutability.
     initialize(seed_demo=False)
     initialize(seed_demo=False)
 
@@ -1531,7 +1546,7 @@ def test_replay_across_schema_36_upgrade_preserves_batch_and_decision_evidence_a
 
     # First produce authentic scoring-batch and decision-evidence artifacts using model_v1,
     # then store them into a genuine schema-36 database (without embedding_backend/embedding_model columns).
-    staging_db = tmp_path / "staging-v40.db"
+    staging_db = tmp_path / "staging-v41.db"
     monkeypatch.setattr(settings, "db", str(staging_db))
     initialize()
 
@@ -1651,7 +1666,7 @@ def test_replay_across_schema_36_upgrade_preserves_batch_and_decision_evidence_a
         src.close()
         dst.close()
 
-    # Point runtime to upgrade_db and run initialize() to upgrade schema 36 -> 40!
+    # Point runtime to upgrade_db and run initialize() to upgrade schema 36 -> 41!
     monkeypatch.setattr(settings, "db", str(upgrade_db))
     profiles.initialize_auth()
     initialize(seed_demo=False)
@@ -2321,24 +2336,33 @@ def _create_schema_version_database(db_path: Path, *, max_version: int) -> None:
         raw_con.close()
 
 
-def test_upgrade_from_populated_v39_store_preserves_shelf_indexes_replay_and_job_deduplication(
-    tmp_path: Path, monkeypatch
-):
+def _assert_upgrade_from_populated_pre_v41_store(
+    tmp_path: Path, monkeypatch, *, source_version: int
+) -> None:
     from afterword_engine import profiles
-    from afterword_engine.database import SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION
+    from afterword_engine.database import (
+        LLM_RERANK_SETTINGS_MIGRATION_VERSION,
+        SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION,
+    )
     from afterword_engine.decision_evidence import (
         load_decision_evidence,
         persist_run_evidence,
         replay_decision_evidence,
     )
     from afterword_engine.jobs import worker_loop
+    from afterword_engine.llm_reranker import DEFAULT_OLLAMA_URL
     from afterword_engine.scoring_batch_lineage import (
         candidates_need_scoring_lineage_refresh,
     )
     from afterword_engine.scoring_evidence import replay_scoring_batch
 
     assert SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION == 39
-    assert SCORING_BATCH_LINEAGE_MIGRATION_VERSION == 40
+    assert LLM_RERANK_SETTINGS_MIGRATION_VERSION == 40
+    assert SCORING_BATCH_LINEAGE_MIGRATION_VERSION == 41
+    assert source_version in (
+        SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION,
+        LLM_RERANK_SETTINGS_MIGRATION_VERSION,
+    )
 
     monkeypatch.setattr(
         settings,
@@ -2346,7 +2370,7 @@ def test_upgrade_from_populated_v39_store_preserves_shelf_indexes_replay_and_job
         "ollama,api.example.com",
     )
 
-    staging_db = tmp_path / "staging-v40-for-v39.db"
+    staging_db = tmp_path / f"staging-v41-for-v{source_version}.db"
     monkeypatch.setattr(settings, "db", str(staging_db))
     initialize()
 
@@ -2390,6 +2414,12 @@ def test_upgrade_from_populated_v39_store_preserves_shelf_indexes_replay_and_job
 
     assert asyncio.run(score_all(embedder=model_v1)) == 4
 
+    run_id = f"pre-upgrade-run-v{source_version}"
+    incomplete_batch_id = f"pre-v{source_version}-incomplete"
+    expired_rebuild_id = f"expired-rebuild-{source_version}"
+    queued_rebuild_id = f"queued-rebuild-{source_version}"
+    expired_score_id = f"expired-score-{source_version}"
+
     with transaction() as con:
         staged_cands = [
             dict(r)
@@ -2397,7 +2427,6 @@ def test_upgrade_from_populated_v39_store_preserves_shelf_indexes_replay_and_job
         ]
         rec_cands = [c for c in staged_cands if c["status"] == "recommended"]
         loaded_vecs = load_cached_candidate_vectors(rec_cands, connection=con)
-        run_id = "pre-upgrade-run-v39"
         con.execute(
             "INSERT INTO recommendation_runs(id, created_at, policy, policy_version, candidate_count) "
             "VALUES(?, '2026-11-01T00:00:00+00:00', 'rating-neighborhood', 'v2', ?)",
@@ -2435,30 +2464,28 @@ def test_upgrade_from_populated_v39_store_preserves_shelf_indexes_replay_and_job
         assert expected_batch_shelf_matches
         assert expected_run_shelf_matches
 
-    # Construct a genuine v39 store (#454 schema, before migration 40).
-    upgrade_db = tmp_path / "populated-store-v39.db"
-    _create_schema_version_database(
-        upgrade_db, max_version=SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION
-    )
+    # Construct a genuine v39 or v40 store before Migration 41.
+    upgrade_db = tmp_path / f"populated-store-v{source_version}.db"
+    _create_schema_version_database(upgrade_db, max_version=source_version)
 
     src = sqlite3.connect(staging_db)
     src.row_factory = sqlite3.Row
     dst = sqlite3.connect(upgrade_db)
     try:
-        v39_versions = [
+        pre_versions = [
             int(r[0])
             for r in dst.execute(
                 "SELECT version FROM schema_migrations ORDER BY version"
             ).fetchall()
         ]
-        assert v39_versions == list(range(1, 40))
-        v39_sb_cols = {
+        assert pre_versions == list(range(1, source_version + 1))
+        pre_sb_cols = {
             str(r[1])
             for r in dst.execute("PRAGMA table_info(scoring_batches)").fetchall()
         }
-        assert "shelf_evidence_indexed" in v39_sb_cols
-        assert "embedding_backend" not in v39_sb_cols
-        assert "embedding_model" not in v39_sb_cols
+        assert "shelf_evidence_indexed" in pre_sb_cols
+        assert "embedding_backend" not in pre_sb_cols
+        assert "embedding_model" not in pre_sb_cols
 
         src_tables = {
             str(r[0])
@@ -2490,25 +2517,45 @@ def test_upgrade_from_populated_v39_store_preserves_shelf_indexes_replay_and_job
                     tuple(item),
                 )
 
+        dst.execute("DELETE FROM settings WHERE key LIKE 'llm_rerank_%'")
+        if source_version == SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION:
+            # Legacy pre-v40 LLM reranker settings should normalize cleanly during v39 -> v41.
+            dst.execute(
+                "INSERT INTO settings(key, value, secret) VALUES"
+                "('llm_rerank_provider', 'ollama', 0),"
+                "('llm_rerank_api_url', '', 0)"
+            )
+        else:
+            # Already-migrated v40 LLM reranker settings should remain intact during v40 -> v41.
+            dst.execute(
+                "INSERT INTO settings(key, value, secret) VALUES"
+                "('llm_rerank_mode', 'openai-compatible', 0),"
+                "('llm_rerank_provider', '', 0),"
+                "('llm_rerank_api_url', 'https://llm.example.com/v1/chat/completions', 0),"
+                "('llm_rerank_model', 'qwen2.5-7b-instruct', 0)"
+            )
+
         dst.execute(
             "INSERT INTO scoring_batches("
             "id, schema_version, capture_status, reason, captured_at, "
             "read_count, candidate_count, vector_count, shelf_evidence_indexed"
-            ") VALUES('pre-v39-incomplete', 2, 'incomplete', 'read_limit_exceeded', "
-            "'2026-11-01T00:00:00+00:00', 4, 2, 0, 1)"
+            ") VALUES(?, 2, 'incomplete', 'read_limit_exceeded', "
+            "'2026-11-01T00:00:00+00:00', 4, 2, 0, 1)",
+            (incomplete_batch_id,),
         )
         dst.execute(
             "INSERT INTO jobs(id, kind, status, lease_token, started_at, heartbeat_at, attempts, created_at) VALUES"
-            "('expired-rebuild-39', 'rebuild_embeddings', 'running', 'old-v39-lease-1', '2000-01-01T00:00:00+00:00', '2000-01-01T00:00:00+00:00', 1, '2026-11-01 00:00:01'),"
-            "('queued-rebuild-39', 'rebuild_embeddings', 'queued', NULL, NULL, NULL, 0, '2026-11-01 00:00:02'),"
-            "('expired-score-39', 'score', 'running', 'old-v39-lease-2', '2000-01-01T00:00:00+00:00', '2000-01-01T00:00:00+00:00', 1, '2026-11-01 00:00:03')"
+            "(?, 'rebuild_embeddings', 'running', 'old-pre41-lease-1', '2000-01-01T00:00:00+00:00', '2000-01-01T00:00:00+00:00', 1, '2026-11-01 00:00:01'),"
+            "(?, 'rebuild_embeddings', 'queued', NULL, NULL, NULL, 0, '2026-11-01 00:00:02'),"
+            "(?, 'score', 'running', 'old-pre41-lease-2', '2000-01-01T00:00:00+00:00', '2000-01-01T00:00:00+00:00', 1, '2026-11-01 00:00:03')",
+            (expired_rebuild_id, queued_rebuild_id, expired_score_id),
         )
         dst.commit()
     finally:
         src.close()
         dst.close()
 
-    # Upgrade v39 -> v40 via initialize()!
+    # Upgrade v39/v40 -> v41 via initialize()!
     monkeypatch.setattr(settings, "db", str(upgrade_db))
     profiles.initialize_auth()
     initialize(seed_demo=False)
@@ -2523,6 +2570,23 @@ def test_upgrade_from_populated_v39_store_preserves_shelf_indexes_replay_and_job
         assert applied_versions == list(
             range(1, SCORING_BATCH_LINEAGE_MIGRATION_VERSION + 1)
         )
+        llm_settings = {
+            str(r["key"]): str(r["value"])
+            for r in con.execute(
+                "SELECT key, value FROM settings WHERE key LIKE 'llm_rerank_%'"
+            ).fetchall()
+        }
+        if source_version == SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION:
+            assert llm_settings["llm_rerank_mode"] == "ollama"
+            assert llm_settings["llm_rerank_provider"] == "ollama"
+            assert llm_settings["llm_rerank_api_url"] == DEFAULT_OLLAMA_URL
+        else:
+            assert llm_settings == {
+                "llm_rerank_mode": "openai-compatible",
+                "llm_rerank_provider": "",
+                "llm_rerank_api_url": "https://llm.example.com/v1/chat/completions",
+                "llm_rerank_model": "qwen2.5-7b-instruct",
+            }
         assert [
             tuple(r)
             for r in con.execute(
@@ -2556,7 +2620,7 @@ def test_upgrade_from_populated_v39_store_preserves_shelf_indexes_replay_and_job
             is True
         )
 
-        replayed_inc = load_scoring_batch(con, "pre-v39-incomplete")
+        replayed_inc = load_scoring_batch(con, incomplete_batch_id)
         assert replayed_inc is not None
         assert replayed_inc["capture_status"] == "incomplete"
         assert (
@@ -2591,7 +2655,7 @@ def test_upgrade_from_populated_v39_store_preserves_shelf_indexes_replay_and_job
     monkeypatch.setattr(main_module, "get_embedder", fake_get_embedder)
     monkeypatch.setattr("afterword_engine.scoring.get_embedder", fake_get_embedder)
 
-    # Switching target deduplicates onto the existing pre-upgrade queued-rebuild-39 job!
+    # Switching target deduplicates onto the existing pre-upgrade queued rebuild job!
     with TestClient(app, headers=authenticated_headers()) as client:
         switched = client.put(
             "/api/settings",
@@ -2602,7 +2666,7 @@ def test_upgrade_from_populated_v39_store_preserves_shelf_indexes_replay_and_job
             },
         )
         assert switched.status_code == 200
-        assert switched.json()["rebuild_job_id"] == "queued-rebuild-39"
+        assert switched.json()["rebuild_job_id"] == queued_rebuild_id
 
     with connect() as con:
         assert (
@@ -2612,7 +2676,7 @@ def test_upgrade_from_populated_v39_store_preserves_shelf_indexes_replay_and_job
             is True
         )
 
-    async def drain_v39_upgrade_jobs():
+    async def drain_upgrade_jobs():
         stop = asyncio.Event()
         worker = asyncio.create_task(worker_loop(main_module.handle_job, stop))
         try:
@@ -2628,22 +2692,22 @@ def test_upgrade_from_populated_v39_store_preserves_shelf_indexes_replay_and_job
             stop.set()
             await asyncio.wait_for(worker, timeout=3)
 
-    asyncio.run(drain_v39_upgrade_jobs())
+    asyncio.run(drain_upgrade_jobs())
 
     assert (
-        json.loads(row("SELECT result FROM jobs WHERE id='expired-rebuild-39'")["result"])[
-            "skipped"
-        ]
+        json.loads(
+            row("SELECT result FROM jobs WHERE id=?", (expired_rebuild_id,))["result"]
+        )["skipped"]
         == "superseded_by_queued_job"
     )
     assert (
-        json.loads(row("SELECT result FROM jobs WHERE id='expired-score-39'")["result"])[
-            "skipped"
-        ]
+        json.loads(
+            row("SELECT result FROM jobs WHERE id=?", (expired_score_id,))["result"]
+        )["skipped"]
         == "superseded_by_queued_job"
     )
     assert json.loads(
-        row("SELECT result FROM jobs WHERE id='queued-rebuild-39'")["result"]
+        row("SELECT result FROM jobs WHERE id=?", (queued_rebuild_id,))["result"]
     ) == {"embeddings": 8, "scored": 4}
 
     with connect() as con:
@@ -2679,13 +2743,37 @@ def test_upgrade_from_populated_v39_store_preserves_shelf_indexes_replay_and_job
             )
             is False
         )
-        # Historical v39 batch & run remain replayable after v40 rebuild prunes stale embeddings.
+        # Historical pre-v41 batch & run remain replayable after v41 rebuild prunes stale embeddings.
         hist_batch = load_scoring_batch(con, pre_batch_id)
         assert hist_batch is not None
         assert replay_scoring_batch(hist_batch)["verification"]["matches_archived"] is True
         hist_run = load_decision_evidence(con, run_id)
         assert hist_run is not None
         assert replay_decision_evidence(hist_run)["verification"]["matches_archived"] is True
+
+
+def test_upgrade_from_populated_v39_store_preserves_shelf_indexes_replay_and_job_deduplication(
+    tmp_path: Path, monkeypatch
+):
+    from afterword_engine.database import SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION
+
+    _assert_upgrade_from_populated_pre_v41_store(
+        tmp_path,
+        monkeypatch,
+        source_version=SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION,
+    )
+
+
+def test_upgrade_from_populated_v40_store_preserves_llm_rerank_settings_shelf_indexes_replay_and_job_deduplication(
+    tmp_path: Path, monkeypatch
+):
+    from afterword_engine.database import LLM_RERANK_SETTINGS_MIGRATION_VERSION
+
+    _assert_upgrade_from_populated_pre_v41_store(
+        tmp_path,
+        monkeypatch,
+        source_version=LLM_RERANK_SETTINGS_MIGRATION_VERSION,
+    )
 
 
 def test_lease_loss_during_rebuild_fences_vector_replacement_score_publication_and_pruning(

@@ -675,7 +675,14 @@ def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = 
         int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
     ] = {}
     eligible_candidates = []
-    for item, is_saved_or_imported, eligible_source, candidate_keys in unread_candidates:
+    for idx, (
+        item,
+        is_saved_or_imported,
+        eligible_source,
+        candidate_keys,
+    ) in enumerate(unread_candidates):
+        if idx and idx % 128 == 0:
+            time.sleep(0)
         if item.get("status") == "new" and decision_index.matches_keys(
             *candidate_keys
         ):

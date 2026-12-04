@@ -4800,6 +4800,7 @@ describe("page actions", () => {
     } as never);
     expect(result).toEqual({
       message: "Embedding provider saved and checked. Embedding rebuild queued.",
+      job_id: "job-rebuild-123",
       delta: {
         profile: {
           embedding_backend: "fastembed",
@@ -4836,6 +4837,7 @@ describe("page actions", () => {
     } as never);
     expect(result).toEqual({
       message: "Embedding provider saved and checked. Embedding rebuild queued.",
+      job_id: "job-rebuild-405",
       delta: {
         profile: {
           embedding_backend: "fastembed",
