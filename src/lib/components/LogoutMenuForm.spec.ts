@@ -135,4 +135,25 @@ describe('LogoutMenuForm and createLogoutSubmit', () => {
 		expect(isPending).toBe(false);
 		expect(retryUpdate).toHaveBeenCalledTimes(1);
 	});
+
+	it('renders compact header classes when inline is true while keeping menu defaults when omitted', () => {
+		const menuDefault = render(LogoutMenuForm, {
+			props: {
+				profileId: 'alice-profile',
+				onSubmit: () => {}
+			}
+		});
+		expect(menuDefault.body).toContain('border-t border-surface-300-700/40 pt-2');
+
+		const inlineHeader = render(LogoutMenuForm, {
+			props: {
+				profileId: 'alice-profile',
+				inline: true,
+				onSubmit: () => {}
+			}
+		});
+		expect(inlineHeader.body).toContain('inline-flex shrink-0');
+		expect(inlineHeader.body).toContain('btn btn-sm btn-reflow min-h-11');
+		expect(inlineHeader.body).not.toContain('border-t');
+	});
 });

@@ -19,6 +19,7 @@ export type CachedReadingHistoryEntry = {
   state: "idle" | "loading" | "ready" | "error";
   error: string;
   needsScoreRefresh: boolean;
+  appliedScoreRefreshVersion: number;
   isPanelMounted: boolean;
 };
 
@@ -37,6 +38,7 @@ export function getOrCreateReadingHistoryCacheEntry(
       state: "idle",
       error: "",
       needsScoreRefresh: false,
+      appliedScoreRefreshVersion: 0,
       isPanelMounted: false,
     };
     readingHistoryCache.set(cacheKey, entry);
@@ -133,6 +135,15 @@ type SharedRatingSession = {
     announceSuccess: (message: string) => void;
     announceError: (message: string) => void;
     onItemRated?: (id: number, rating: number | null) => void;
+    beginScoreMutation?: (actionKey: string) => {
+      seq: number;
+      finish: () => void;
+    };
+    onScoreJobQueued?: (
+      actionKey: string,
+      payload: unknown,
+      trackedSeq?: number,
+    ) => void;
   }) => void;
   subscribeState: (listener: RatingListener) => () => void;
   subscribeItemRating: (listener: ItemRatingListener) => () => void;
@@ -156,6 +167,15 @@ export function getSharedRatingSession(sessionKey: object): SharedRatingSession 
     announceSuccess: (message: string) => void;
     announceError: (message: string) => void;
     onItemRated?: (id: number, rating: number | null) => void;
+    beginScoreMutation?: (actionKey: string) => {
+      seq: number;
+      finish: () => void;
+    };
+    onScoreJobQueued?: (
+      actionKey: string,
+      payload: unknown,
+      trackedSeq?: number,
+    ) => void;
   } = {
     getProfileHeaders: () => ({} as Record<string, string>),
     announceSuccess: (_message: string) => {},
@@ -169,30 +189,41 @@ export function getSharedRatingSession(sessionKey: object): SharedRatingSession 
 
   const controller = createReadingHistoryRatingController({
     saveRating: async (id, nextRating) => {
-      const response = await fetch(`/api/reading-history/${id}`, {
-        method: "PUT",
-        headers: {
-          "content-type": "application/json",
-          ...handlers.getProfileHeaders(),
-        },
-        body: JSON.stringify({ rating: nextRating }),
-      });
-      const payload = (await response.json().catch(() => ({}))) as {
-        item?: { rating?: number | null };
-        message?: string;
-        detail?: string;
-      };
-      if (!response.ok) {
-        throw new Error(
-          payloadErrorMessage(
-            payload,
-            "Rating could not be saved. Your change was reverted.",
-          ),
+      const mutationFence = handlers.beginScoreMutation?.("history-rating");
+      try {
+        const response = await fetch(`/api/reading-history/${id}`, {
+          method: "PUT",
+          headers: {
+            "content-type": "application/json",
+            ...handlers.getProfileHeaders(),
+          },
+          body: JSON.stringify({ rating: nextRating }),
+        });
+        const payload = (await response.json().catch(() => ({}))) as {
+          item?: { rating?: number | null };
+          job_id?: string | null;
+          message?: string;
+          detail?: string;
+        };
+        if (!response.ok) {
+          throw new Error(
+            payloadErrorMessage(
+              payload,
+              "Rating could not be saved. Your change was reverted.",
+            ),
+          );
+        }
+        handlers.onScoreJobQueued?.(
+          "history-rating",
+          payload,
+          mutationFence?.seq,
         );
+        return payload.item && "rating" in payload.item
+          ? (payload.item.rating ?? null)
+          : nextRating;
+      } finally {
+        mutationFence?.finish();
       }
-      return payload.item && "rating" in payload.item
-        ? (payload.item.rating ?? null)
-        : nextRating;
     },
     onStateChange: (nextState) => {
       overrides = nextState.overrides;
@@ -334,6 +365,15 @@ type SharedDateSession = {
     announceSuccess: (message: string) => void;
     announceError: (message: string) => void;
     onItemDateChanged?: (id: number, patch: DateOverridePatch) => void;
+    beginScoreMutation?: (actionKey: string) => {
+      seq: number;
+      finish: () => void;
+    };
+    onScoreJobQueued?: (
+      actionKey: string,
+      payload: unknown,
+      trackedSeq?: number,
+    ) => void;
   }) => void;
   subscribeState: (listener: DateListener) => () => void;
   subscribeItemDate: (listener: ItemDateListener) => () => void;
@@ -360,6 +400,15 @@ export function getSharedDateSession(sessionKey: object): SharedDateSession {
     announceSuccess: (message: string) => void;
     announceError: (message: string) => void;
     onItemDateChanged?: (id: number, patch: DateOverridePatch) => void;
+    beginScoreMutation?: (actionKey: string) => {
+      seq: number;
+      finish: () => void;
+    };
+    onScoreJobQueued?: (
+      actionKey: string,
+      payload: unknown,
+      trackedSeq?: number,
+    ) => void;
   } = {
     getProfileHeaders: () => ({} as Record<string, string>),
     getBrowserTimeZone: () => resolveBrowserTimeZone(),
@@ -375,37 +424,48 @@ export function getSharedDateSession(sessionKey: object): SharedDateSession {
 
   const controller = createReadingHistoryDateController({
     saveDate: async (id, nextReadAt) => {
-      handlers.refreshLocalToday();
-      const tz = handlers.getBrowserTimeZone() || resolveBrowserTimeZone();
-      const response = await fetch(`/api/reading-history/${id}`, {
-        method: "PUT",
-        headers: {
-          "content-type": "application/json",
-          ...handlers.getProfileHeaders(),
-        },
-        body: JSON.stringify({
-          read_at: nextReadAt,
-          ...(tz ? { timezone: tz } : {}),
-        }),
-      });
-      const payload = (await response.json().catch(() => ({}))) as {
-        item?: Partial<ReadingHistoryItem> & { id: number };
-        message?: string;
-        detail?: string;
-      };
-      if (!response.ok) {
-        throw new Error(
-          payloadErrorMessage(payload, "Completion date could not be saved."),
+      const mutationFence = handlers.beginScoreMutation?.("history-date");
+      try {
+        handlers.refreshLocalToday();
+        const tz = handlers.getBrowserTimeZone() || resolveBrowserTimeZone();
+        const response = await fetch(`/api/reading-history/${id}`, {
+          method: "PUT",
+          headers: {
+            "content-type": "application/json",
+            ...handlers.getProfileHeaders(),
+          },
+          body: JSON.stringify({
+            read_at: nextReadAt,
+            ...(tz ? { timezone: tz } : {}),
+          }),
+        });
+        const payload = (await response.json().catch(() => ({}))) as {
+          item?: Partial<ReadingHistoryItem> & { id: number };
+          job_id?: string | null;
+          message?: string;
+          detail?: string;
+        };
+        if (!response.ok) {
+          throw new Error(
+            payloadErrorMessage(payload, "Completion date could not be saved."),
+          );
+        }
+        handlers.onScoreJobQueued?.(
+          "history-date",
+          payload,
+          mutationFence?.seq,
         );
+        const committed = payload.item;
+        return {
+          read_at:
+            committed && "read_at" in committed
+              ? (committed.read_at ?? null)
+              : nextReadAt,
+          ...(committed?.source ? { source: committed.source } : {}),
+        };
+      } finally {
+        mutationFence?.finish();
       }
-      const committed = payload.item;
-      return {
-        read_at:
-          committed && "read_at" in committed
-            ? (committed.read_at ?? null)
-            : nextReadAt,
-        ...(committed?.source ? { source: committed.source } : {}),
-      };
     },
     onStateChange: (nextState) => {
       overrides = nextState.overrides;

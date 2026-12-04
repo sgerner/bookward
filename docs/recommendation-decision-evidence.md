@@ -47,14 +47,14 @@ Served exposures, archived events, and outcomes have per-run caps of 5,000,
 2,000, and 2,000 rows. A scoring batch is capped at 10,000 history rows, 5,000
 candidate inputs/outputs, 15,000 vectors, 8,192 dimensions per vector, 64 MiB of
 vector bytes, and 16 MiB of serialized evidence. Both serving and scoring
-evidence share a profile-wide 512 MiB logical budget that includes payloads,
+evidence share a profile-wide 2 GiB logical budget that includes payloads,
 deduplicated vector bytes, reference rows, exposure/event/outcome data, and
 scoring-batch read links. Replay-evidence watermark rotation is conservatively
 off by default (`AFTERWORD_EVIDENCE_ROTATION_ENABLED=false`) and decoupled from
 scheduled operational/telemetry retention (`AFTERWORD_RETENTION_ENABLED=false`);
 either can be opted into globally via environment variables or per profile in
 Settings -> Backup & recovery. When evidence rotation is enabled and a new
-capture sees usage cross the 80 percent high watermark of that 512 MiB quota,
+capture sees usage cross the 80 percent high watermark of that 2 GiB quota,
 Bookward rotates unreferenced scoring batches and the oldest unattributed
 run-linked evidence down to 65 percent of quota. Runs with attributed outcomes
 (`recommendation_outcomes` or `recommendation_evidence_outcomes`) or
@@ -63,7 +63,7 @@ non-`visible` user events (`recommendation_evidence_events`), active
 links (`recommendation_run_evidence_scoring_batches`), `recommendation_events`,
 and `feedback` are never evicted by rotation or scheduled telemetry pruning.
 When evidence rotation is off, or if protected attributed evidence alone fills
-the 512 MiB budget, scoring writes its score outputs and a small `incomplete`
+the 2 GiB budget, scoring writes its score outputs and a small `incomplete`
 batch marker when possible; the normal recommendation request still serves and
 marks its run snapshot incomplete only when that snapshot cannot fit. SQLite
 page, index, and WAL overhead is outside this approximate logical-payload
@@ -84,14 +84,19 @@ links and read/candidate vectors. Passing `read_ids=[...]` also removes scoring
 batches indexed by those IDs, pre-promotion scoring batches that recorded a
 Goodreads `to-read` boost for those read identities, serving runs linked to
 those batches, and first-party read event/outcome copies keyed to the selected
-ID. When Goodreads shelf items are removed during shelf re-import or deleted
-without being read, pass `shelf_items=[...]` to `purge_recommendation_evidence`
-in the same transaction; this removes every scoring batch and serving run that
-recorded shelf-derived boosts or explanations for the removed shelf items while
-preserving user feedback rows. Shelf rows removed because a book transitioned
-into `reads` (`import_csv`, `import_goodreads_rss`, and `_apply_goodreads_shelves`)
-intentionally retain prior batches and runs so `attribute_read_outcomes` and
-base-score provenance stay intact while the book remains in `reads`. This is a
+ID while letting unrelated candidates' `recommendation_events.run_id` detach to
+`NULL`. When shelf items are removed during shelf re-import or deleted without
+being read, pass `shelf_items=[...]` to `purge_recommendation_evidence` in the
+same transaction; this removes every tainted scoring batch, run replay snapshot
+(`recommendation_run_evidence`), and shelf-boosted exposure snapshot
+(`recommendation_evidence_exposures`), clears stale shelf-boost explanations on
+matched live candidates, and schedules a background rescoring pass while
+preserving served `recommendation_runs`, impressions, outcomes, first-party
+`recommendation_events`, and user feedback rows. Shelf rows removed because a
+book transitioned into `reads` (`import_csv`, `import_goodreads_rss`, and
+`_apply_goodreads_shelves`) intentionally retain prior batches and runs so
+`attribute_read_outcomes` and base-score provenance stay intact while the book
+remains in `reads`. This is a
 targeted cleanup helper, not a complete library-history privacy reset: legacy
 or unlinked serving snapshots and materialized scores/explanations may still
 reflect that history. A library or profile history reset must

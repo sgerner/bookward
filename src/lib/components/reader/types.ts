@@ -6,6 +6,7 @@ import type {
 } from "#lib/catalog-quality.js";
 import type {
   BookStatusDelta,
+  CandidateEligibilityPatch,
   ReadHistoryDelta,
   SourceToggleDelta,
 } from "#lib/page-state.js";
@@ -32,6 +33,7 @@ export type ActionDeltaPayload = {
   sourceUpsert?: PageSource;
   sourcePatch?: Partial<PageSource> & { id: number };
   sourceToggle?: SourceToggleDelta;
+  candidateEligibility?: CandidateEligibilityPatch[];
   apiTokenAdded?: ApiTokenEntry;
   apiTokenRevokedId?: number;
   profile?: Partial<PageProfile>;
@@ -44,6 +46,10 @@ export type ActionResponseData = {
   message?: string;
   delta?: ActionDeltaPayload;
   reloadWorkspace?: boolean;
+  job_id?: string;
+  job_ids?: string[] | Record<string, string | null>;
+  source_id?: number;
+  pending?: boolean;
 };
 
 export type MediaType = "ebook" | "audiobook";
@@ -52,6 +58,10 @@ export type FormState =
   | {
       message?: string;
       error?: boolean;
+      pending?: boolean;
+      job_id?: string;
+      job_ids?: string[];
+      source_id?: number;
       status?: string;
       token?: string;
       id?: number;

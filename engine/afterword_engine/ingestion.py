@@ -2146,7 +2146,10 @@ def _merge_csv_read_entry(existing: dict, incoming: dict) -> None:
     existing["read_at"] = merged_read_at
     if incoming.get("additional_authors"):
         existing["additional_authors"] = incoming["additional_authors"]
-    if not existing.get("isbn") and incoming.get("isbn"):
+    if incoming.get("allow_isbn_update") and incoming.get("isbn"):
+        existing["isbn"] = incoming["isbn"]
+        existing["allow_isbn_update"] = True
+    elif not existing.get("isbn") and incoming.get("isbn"):
         existing["isbn"] = incoming["isbn"]
 
 
@@ -4247,7 +4250,7 @@ def _parse_goodreads_shelf_rows(shelf: str, content: bytes) -> list[GoodreadsShe
         ).strip()[:300]
         if not title:
             continue
-        isbn = str(entry.get("isbn13") or entry.get("isbn") or "").strip('="')[:32] or None
+        isbn = _goodreads_isbn(entry.get("isbn13"), entry.get("isbn"))
         shelf_rows.append(
             (
                 shelf,
@@ -4407,7 +4410,7 @@ def _csv_shelf_persistence_scope(
         or not re.search(r"\bsource\s+in\s*\(", lowered)
     ):
         return source, (source,)
-    return "goodreads_csv", ("goodreads_csv", "legacy")
+    return "goodreads_csv", ()
 
 
 def _upsert_goodreads_shelf_items(
@@ -4459,8 +4462,10 @@ def _reconcile_csv_read_rows(
     con,
     parsed_reads: dict[tuple[str, ...], dict],
     raw_read_keys: Iterable[tuple[str, str]],
+    *,
+    shelf_rows: Iterable[dict] = (),
 ) -> tuple[list[ImportedReadRow], list[tuple[str, str]]]:
-    """Reconcile parsed CSV read entries against existing ``reads`` rows and shelf delete keys."""
+    """Reconcile parsed read entries against existing ``reads`` rows and shelf delete keys."""
     if not parsed_reads:
         return [], []
     existing_by_work: dict[tuple[str, ...], dict] = {}
@@ -4488,11 +4493,14 @@ def _reconcile_csv_read_rows(
             target_title = matched["title"]
             target_author = matched["author"]
             existing_isbn = matched.get("isbn")
-            target_isbn = (
-                existing_isbn
-                if any(isbn_parts(existing_isbn))
-                else entry["isbn"]
-            )
+            if entry.get("allow_isbn_update") and entry.get("isbn"):
+                target_isbn = entry["isbn"]
+            else:
+                target_isbn = (
+                    existing_isbn
+                    if any(isbn_parts(existing_isbn))
+                    else entry["isbn"]
+                )
             if (target_title, target_author) not in seen_delete_keys:
                 seen_delete_keys.add((target_title, target_author))
                 shelf_delete_keys.append((target_title, target_author))
@@ -4511,6 +4519,24 @@ def _reconcile_csv_read_rows(
                 entry["source"],
             )
         )
+    for srow in shelf_rows:
+        shelf_title = str(srow.get("title") or "")
+        shelf_author = str(srow.get("author") or "")
+        if not shelf_title or (shelf_title, shelf_author) in seen_delete_keys:
+            continue
+        matched_entry = parsed_reads.get(_csv_read_work_key(shelf_title, shelf_author))
+        if matched_entry is None:
+            continue
+        if (
+            matched_entry.get("source") != "goodreads_rss"
+            and (shelf_title, shelf_author)
+            != (matched_entry["title"], matched_entry["author"])
+            and (shelf_title.casefold(), shelf_author.casefold())
+            == (matched_entry["title"].casefold(), matched_entry["author"].casefold())
+        ):
+            continue
+        seen_delete_keys.add((shelf_title, shelf_author))
+        shelf_delete_keys.append((shelf_title, shelf_author))
     return read_values, shelf_delete_keys
 
 
@@ -4797,6 +4823,7 @@ def _persist_imported_history(
                 con,
                 parsed_reads,
                 raw_read_keys,
+                shelf_rows=previous_shelf_rows,
             )
             _upsert_imported_reads(
                 con,
@@ -4935,7 +4962,6 @@ def purge_deleted_shelf_evidence(
 
     if not previous_suppressed_candidates and not stale_rows:
         return None
-
     raw_reads = [
         dict(row)
         for row in con.execute(
@@ -4968,32 +4994,33 @@ def purge_deleted_shelf_evidence(
             *(dict(row) for row in extra_read_rows),
         ]
     )
+    should_rescore = False
+    available_quality_cols = {
+        str(col[1])
+        for col in con.execute("PRAGMA table_info(candidate_quality)").fetchall()
+    }
+    ol_expr = (
+        "q.openlibrary_work_id"
+        if "openlibrary_work_id" in available_quality_cols
+        else "''"
+    )
+    provider_id_expr = (
+        "q.provider_id" if "provider_id" in available_quality_cols else "''"
+    )
+    verified_expr = (
+        "COALESCE(q.isbn_verified, 0)"
+        if "isbn_verified" in available_quality_cols
+        else "0"
+    )
+    version_expr = (
+        "q.audit_version" if "audit_version" in available_quality_cols else "''"
+    )
     cleared_suppressed_rows = [
         row for row in previous_suppressed_candidates if not read_lookup.matches(row)
     ]
     if cleared_suppressed_rows:
         cleared_suppressed_lookup = AsymmetricIdentityLookup.from_rows(
             cleared_suppressed_rows
-        )
-        available_quality_cols = {
-            str(col[1])
-            for col in con.execute("PRAGMA table_info(candidate_quality)").fetchall()
-        }
-        ol_expr = (
-            "q.openlibrary_work_id"
-            if "openlibrary_work_id" in available_quality_cols
-            else "''"
-        )
-        provider_id_expr = (
-            "q.provider_id" if "provider_id" in available_quality_cols else "''"
-        )
-        verified_expr = (
-            "COALESCE(q.isbn_verified, 0)"
-            if "isbn_verified" in available_quality_cols
-            else "0"
-        )
-        version_expr = (
-            "q.audit_version" if "audit_version" in available_quality_cols else "''"
         )
         hidden_candidates = [
             dict(crow)
@@ -5017,7 +5044,7 @@ def purge_deleted_shelf_evidence(
         ]
         if unhide_ids:
             marks = ",".join("?" for _ in unhide_ids)
-            con.execute(
+            updated_hidden = con.execute(
                 f"""
                 UPDATE candidates
                 SET status='new', score=0, explanation='[]', score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP
@@ -5045,8 +5072,14 @@ def purge_deleted_shelf_evidence(
                   )
                 """,
                 unhide_ids,
-            )
+            ).rowcount
+            if updated_hidden > 0:
+                should_rescore = True
     if not stale_rows:
+        if should_rescore:
+            from .decision_evidence import _schedule_rescore_if_needed
+
+            _schedule_rescore_if_needed(con)
         return None
     # Intentional: books promoted from shelves into `reads` remain part
     # of the user's library and retain prior batches/runs so read-outcome
@@ -5055,11 +5088,21 @@ def purge_deleted_shelf_evidence(
     deleted_shelf_rows = [
         row for row in stale_rows if not read_lookup.matches(row)
     ]
+    result: dict[str, int] | None = None
     if deleted_shelf_rows:
         from .decision_evidence import purge_recommendation_evidence
 
-        return purge_recommendation_evidence(con, shelf_items=deleted_shelf_rows)
-    return None
+        result = purge_recommendation_evidence(
+            con,
+            shelf_items=deleted_shelf_rows,
+            preserve_runs=True,
+        )
+        should_rescore = True
+    if should_rescore:
+        from .decision_evidence import _schedule_rescore_if_needed
+
+        _schedule_rescore_if_needed(con)
+    return result
 
 
 def _apply_goodreads_shelves(
@@ -5118,9 +5161,34 @@ async def import_goodreads_shelves(
     return _apply_goodreads_shelves(fetched_shelves, shelves=shelves)
 
 
+def _explicit_goodreads_isbn13(raw_value: object) -> str | None:
+    cleaned = str(raw_value or "").strip().strip('="').strip()
+    if not cleaned or not _STORYGRAPH_ISBN_CANDIDATE_RE.fullmatch(cleaned):
+        return None
+    digits = re.sub(r"[^0-9Xx]", "", cleaned)
+    if len(digits) != 13:
+        return None
+    return canonical_isbn(cleaned) or None
+
+
+def _parse_rss_star_rating(raw_rating: object) -> float | None:
+    try:
+        rating = (
+            float(raw_rating)
+            if raw_rating is not None and str(raw_rating).strip() != ""
+            else None
+        )
+    except (TypeError, ValueError):
+        return None
+    if rating is not None and (not math.isfinite(rating) or not 0 < rating <= 5):
+        return None
+    return rating
+
+
 def _apply_goodreads_read_rss(content: bytes, *, connection=None) -> int:
     feed = feedparser.parse(content)
-    read_rows: list[ImportedReadRow] = []
+    parsed_reads: dict[tuple[str, ...], dict] = {}
+    raw_read_keys: list[tuple[str, str]] = []
     for entry in feed.entries[:500]:
         title = str(entry.get("title", "")).strip()[:500]
         author = str(
@@ -5128,24 +5196,34 @@ def _apply_goodreads_read_rss(content: bytes, *, connection=None) -> int:
         ).strip()[:300]
         if not title:
             continue
-        raw_rating = entry.get("user_rating")
-        try:
-            rating = (
-                float(raw_rating)
-                if raw_rating is not None and str(raw_rating).strip() != ""
-                else None
-            )
-        except (TypeError, ValueError):
-            rating = None
-        if rating is not None and (not math.isfinite(rating) or not 0 < rating <= 5):
-            rating = None
+        rating = _parse_rss_star_rating(entry.get("user_rating"))
         read_at = _read_date_value(entry.get("user_read_at"))
-        isbn = str(entry.get("isbn13") or entry.get("isbn") or "").strip('="')[:32] or None
-        read_rows.append((title, author, "", rating, read_at, isbn, "goodreads_rss"))
-    count = len(read_rows)
+        explicit_isbn13 = _explicit_goodreads_isbn13(entry.get("isbn13"))
+        isbn = explicit_isbn13 or _goodreads_isbn(
+            entry.get("isbn13"), entry.get("isbn")
+        )
+        raw_read_keys.append((title, author))
+        work_key = _csv_read_work_key(title, author)
+        row_entry = {
+            "title": title,
+            "author": author,
+            "additional_authors": "",
+            "rating": rating,
+            "read_at": read_at,
+            "isbn": isbn,
+            "source": "goodreads_rss",
+            "allow_isbn_update": bool(explicit_isbn13),
+        }
+        if work_key in parsed_reads:
+            _merge_csv_read_entry(parsed_reads[work_key], row_entry)
+        else:
+            parsed_reads[work_key] = row_entry
+    count = len(parsed_reads)
     _persist_imported_history(
-        [("read", read_rows)] if read_rows else (),
         read_count=count,
+        shelf_source="goodreads_rss",
+        parsed_reads=parsed_reads,
+        raw_read_keys=raw_read_keys,
         connection=connection,
     )
     return count

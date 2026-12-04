@@ -207,6 +207,51 @@ describe('split notification channels', () => {
 		channels.destroy();
 	});
 
+	it('distinguishes In progress pending notices from All set notices and Action needs attention alerts', () => {
+		const channels = createNotificationChannels();
+
+		channels.applyForm({
+			message: 'Refresh is still running (550e8400).',
+			pending: true
+		});
+		expect(channels.getState().transientNotice).toMatchObject({
+			message: 'Refresh is still running (550e8400).',
+			error: false,
+			pending: true,
+			tone: 'pending',
+			heading: 'In progress'
+		});
+
+		channels.announceSuccess('Sources scanned and recommendations refreshed.');
+		expect(channels.getState().transientNotice).toMatchObject({
+			message: 'Sources scanned and recommendations refreshed.',
+			error: false,
+			pending: false,
+			tone: 'success',
+			heading: 'All set'
+		});
+
+		channels.announcePending('Embedding rebuild is still running (660e8400).');
+		expect(channels.getState().transientNotice).toMatchObject({
+			message: 'Embedding rebuild is still running (660e8400).',
+			error: false,
+			pending: true,
+			tone: 'pending',
+			heading: 'In progress'
+		});
+
+		channels.announceError('Recommendation refresh failed.');
+		expect(channels.getState().transientNotice).toMatchObject({
+			message: 'Recommendation refresh failed.',
+			error: true,
+			pending: false,
+			tone: 'error',
+			heading: 'Action needs attention'
+		});
+
+		channels.destroy();
+	});
+
 	it('retains a bounded stack of up to 3 per-book Undo banners and clears individual entries independently', () => {
 		expect(MAX_UNDO_BANNERS).toBe(3);
 		const channels = createNotificationChannels();
@@ -264,6 +309,19 @@ describe('split notification channels', () => {
 		channels.destroy();
 	});
 
+	it('creates zero timers when autoDismiss is disabled for SSR rendering', () => {
+		const channels = createNotificationChannels(undefined, { autoDismiss: false });
+
+		channels.applyForm({
+			message: 'Refresh is still running (550e8400).',
+			pending: true
+		});
+		expect(vi.getTimerCount()).toBe(0);
+		expect(channels.getState().transientNotice?.heading).toBe('In progress');
+
+		channels.destroy();
+	});
+
 	it('replaces or narrows stale Undo entries for the same book when a newer decision arrives', () => {
 		const channels = createNotificationChannels();
 
@@ -308,6 +366,28 @@ describe('split notification channels', () => {
 			'undo-24',
 			'undo-22'
 		]);
+
+		channels.destroy();
+	});
+
+	it('clears pending In progress notices via clearPending even when hover-paused without dismissing success or error notices', () => {
+		const channels = createNotificationChannels();
+
+		channels.announcePending('Refresh is still running (550e8400).');
+		channels.setPointerInside(true);
+		channels.setFocusInside(true);
+		expect(channels.getState().transientNotice?.pending).toBe(true);
+
+		channels.clearPending();
+		expect(channels.getState().transientNotice).toBeNull();
+
+		channels.announceSuccess('Sources scanned and recommendations refreshed.');
+		channels.clearPending();
+		expect(channels.getState().transientNotice?.heading).toBe('All set');
+
+		channels.announceError('Recommendation refresh failed.');
+		channels.clearPending();
+		expect(channels.getState().transientNotice?.heading).toBe('Action needs attention');
 
 		channels.destroy();
 	});

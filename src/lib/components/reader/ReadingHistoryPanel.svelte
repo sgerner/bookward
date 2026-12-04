@@ -162,11 +162,14 @@
     browserTimeZone = "",
     onRefreshToday,
     profileHeaders,
+    scoreRefreshVersion = 0,
     announceActionSuccess,
     announceActionError,
     onHistoryItemRated,
     onHistoryItemDateChanged,
     onRequestRemoveRead,
+    beginScoreMutation,
+    onScoreJobQueued,
   }: {
     cacheKey: object;
     sessionKey: object;
@@ -179,6 +182,7 @@
     browserTimeZone?: string;
     onRefreshToday?: () => string;
     profileHeaders: Record<string, string>;
+    scoreRefreshVersion?: number;
     announceActionSuccess: (message: string) => void;
     announceActionError: (message: string) => void;
     onHistoryItemRated?: (id: number, rating: number | null) => void;
@@ -190,6 +194,15 @@
       opener: HTMLElement;
       modalComponent: typeof RemoveReadModal;
     }) => void;
+    beginScoreMutation?: (actionKey: string) => {
+      seq: number;
+      finish: () => void;
+    };
+    onScoreJobQueued?: (
+      actionKey: string,
+      payload: unknown,
+      trackedSeq?: number,
+    ) => void;
   } = $props();
 
   const initialCache = untrack(() =>
@@ -249,6 +262,8 @@
       announceSuccess: announceActionSuccess,
       announceError: announceActionError,
       onItemRated: onHistoryItemRated,
+      beginScoreMutation,
+      onScoreJobQueued,
     });
   });
 
@@ -261,6 +276,8 @@
       announceSuccess: announceActionSuccess,
       announceError: announceActionError,
       onItemDateChanged: onHistoryItemDateChanged,
+      beginScoreMutation,
+      onScoreJobQueued,
     });
   });
 
@@ -504,6 +521,9 @@
       immediate = true;
       readingHistoryState = "ready";
       syncCacheSnapshot();
+      getOrCreateReadingHistoryCacheEntry(
+        activeCacheKey,
+      ).appliedScoreRefreshVersion = untrack(() => scoreRefreshVersion);
       if (scoreGeneration === controller.getGeneration()) {
         void controller.onHistoryLoaded(syncedItems, scoreGeneration);
       } else {
@@ -526,6 +546,7 @@
   function invalidateReadingHistoryScores() {
     const entry = getOrCreateReadingHistoryCacheEntry(activeCacheKey);
     entry.needsScoreRefresh = false;
+    entry.appliedScoreRefreshVersion = untrack(() => scoreRefreshVersion);
     void activeScoreBundle.controller.invalidate();
   }
 
@@ -598,6 +619,7 @@
 
   $effect(() => {
     const nextCacheKey = cacheKey;
+    const currentRefreshVersion = scoreRefreshVersion;
     if (nextCacheKey !== activeCacheKey) {
       detachScoreHost();
       activeScoreBundle.controller.reset();
@@ -609,6 +631,8 @@
       readDateDrafts = {};
       readingHistoryState = entry.state === "loading" ? "idle" : entry.state;
       readingHistoryError = entry.error;
+      expandedReadingDetails = [];
+      readDateDrafts = {};
       detachScoreHost = activeScoreBundle.attach(mountedScoreHost);
     }
 
@@ -619,8 +643,12 @@
 
     if (readingHistoryState === "ready") {
       const entry = getOrCreateReadingHistoryCacheEntry(activeCacheKey);
-      if (entry.needsScoreRefresh) {
+      if (
+        entry.needsScoreRefresh ||
+        entry.appliedScoreRefreshVersion !== currentRefreshVersion
+      ) {
         entry.needsScoreRefresh = false;
+        entry.appliedScoreRefreshVersion = currentRefreshVersion;
         void activeScoreBundle.controller.invalidate();
       }
     }

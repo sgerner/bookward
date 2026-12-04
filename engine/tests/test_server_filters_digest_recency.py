@@ -904,8 +904,7 @@ def test_mixed_status_pages_restrict_run_ids_and_offset_ranks_to_discover_items(
         )
         run_meta = json.loads(run_row["metadata"])
         assert int(run_row["candidate_count"]) == 3
-        assert run_meta["status"] == "recommended"
-        assert run_meta["request_status"] == "all"
+        assert run_meta["status"] == "all"
         assert run_meta["offset"] == 8
         assert [
             (int(r["candidate_id"]), int(r["rank"]))
@@ -1047,10 +1046,7 @@ def test_continuation_pages_attribute_outcomes_to_exact_run_and_scope_seed_owner
     headers_session_a = authenticated_headers()
     headers_session_b = authenticated_headers()
 
-    with (
-        TestClient(app, headers=headers_session_a) as client_a,
-        TestClient(app, headers=headers_session_b) as client_b,
-    ):
+    with TestClient(app, headers=headers_session_a) as client_a:
         # 1. SSR overview slice: 4 Discover exposures (Run 1) + 3 saved items
         overview = client_a.get("/api/overview?recommendation_limit=4").json()
         run_ssr = overview["recommendation_run_id"]
@@ -1113,9 +1109,10 @@ def test_continuation_pages_attribute_outcomes_to_exact_run_and_scope_seed_owner
         )["exploration_seed"]
         assert seed_final == seed_ssr
 
-        cross_session = client_b.get(
+        cross_session = client_a.get(
             "/api/recommendations",
             params={"status": "recommended", "limit": 4, "offset": 4, "seed_run_id": run_ssr},
+            headers=headers_session_b,
         )
         assert cross_session.status_code == 200
         run_cross = cross_session.headers["x-bookward-recommendation-run"]

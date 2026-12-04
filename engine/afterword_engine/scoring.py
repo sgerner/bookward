@@ -620,7 +620,15 @@ def _load_scoring_inputs_stage():
     interaction_candidates = rows(
         f"""SELECT DISTINCT c.* FROM candidates c WHERE c.id IN (
             SELECT candidate_id FROM (
-                SELECT e.candidate_id,e.occurred_at FROM recommendation_events e
+                SELECT e.candidate_id,
+                       COALESCE(
+                           CASE
+                               WHEN e.event_type='read' AND e.metadata IS NOT NULL AND json_valid(e.metadata)
+                               THEN datetime(json_extract(e.metadata, '$.rated_at'))
+                           END,
+                           e.occurred_at
+                       ) AS occurred_at
+                FROM recommendation_events e
                 WHERE e.event_type IN ('save','reject','restore','read','librarr_import')
                   AND {event_active_embedding_signal_sql('e', 'uf', 'en', 'ufn')}
                 UNION ALL
