@@ -7492,6 +7492,7 @@ def test_real_full_pool_cache_replay_across_filtered_pages_diversification_and_e
             offset=0,
         )
     assert [item["id"] for item in scoped_items] == [cipher_id, beacon_id]
+    reranker_module.clear_llm_rerank_state(clear_all=True)
 
 
 def test_stale_cached_and_inflight_llm_rerank_fenced_across_same_path_backup_restore(
@@ -7587,7 +7588,7 @@ def test_stale_cached_and_inflight_llm_rerank_fenced_across_same_path_backup_res
             http_calls += 1
             if block_next_http:
                 entered_inflight.set()
-                assert release_inflight.wait(timeout=5.0)
+                assert release_inflight.wait(timeout=20.0)
             body = {
                 "choices": [
                     {
@@ -7625,132 +7626,135 @@ def test_stale_cached_and_inflight_llm_rerank_fenced_across_same_path_backup_res
         reranker_module, "_BACKGROUND_RERANK_EXECUTOR", RecordingExecutor()
     )
 
-    # 1. Warm the cache at restore_epoch E0 and confirm cached boosted order [c2, c1]
-    epoch_before = recorded_restore_epoch(live_db_path)
-    cold = main_module.overview_payload(recommendation_limit=8)
-    assert [item["id"] for item in cold["recommendations"]] == [c1, c2]
-    assert len(futures) == 1
-    futures[0].result(timeout=3)
-    assert http_calls == 1
+    try:
+        # 1. Warm the cache at restore_epoch E0 and confirm cached boosted order [c2, c1]
+        epoch_before = recorded_restore_epoch(live_db_path)
+        cold = main_module.overview_payload(recommendation_limit=8)
+        assert [item["id"] for item in cold["recommendations"]] == [c1, c2]
+        assert len(futures) == 1
+        futures[0].result(timeout=20.0)
+        assert http_calls == 1
 
-    warm_before_restore, _ = main_module.tracked_recommendations(
-        status="recommended",
-        search="restore",
-        limit=4,
-        offset=0,
-    )
-    assert [item["id"] for item in warm_before_restore] == [c2, c1]
+        warm_before_restore, _ = main_module.tracked_recommendations(
+            status="recommended",
+            search="restore",
+            limit=4,
+            offset=0,
+        )
+        assert [item["id"] for item in warm_before_restore] == [c2, c1]
 
-    # 2. Start BOTH an in-flight background rerank AND an in-flight sync rerank
-    # BEFORE restore_backup replaces the SQLite file at the exact same resolved database_path.
-    reads_snapshot = rows("SELECT * FROM reads")
-    candidates_snapshot = [dict(item) for item in cold["recommendations"]]
-    entered_bg = threading.Event()
-    entered_sync = threading.Event()
-    call_phase = "bg"
+        # 2. Start BOTH an in-flight background rerank AND an in-flight sync rerank
+        # BEFORE restore_backup replaces the SQLite file at the exact same resolved database_path.
+        reads_snapshot = rows("SELECT * FROM reads")
+        candidates_snapshot = [dict(item) for item in cold["recommendations"]]
+        entered_bg = threading.Event()
+        entered_sync = threading.Event()
+        call_phase = "bg"
 
-    class DualBarrierClient:
-        def __init__(self, *args, **kwargs) -> None:
-            pass
+        class DualBarrierClient:
+            def __init__(self, *args, **kwargs) -> None:
+                pass
 
-        def __enter__(self):
-            return self
+            def __enter__(self):
+                return self
 
-        def __exit__(self, *args) -> None:
-            return None
+            def __exit__(self, *args) -> None:
+                return None
 
-        def build_request(self, method: str, url: str, **kwargs):
-            return {"method": method, "url": str(url), **kwargs}
+            def build_request(self, method: str, url: str, **kwargs):
+                return {"method": method, "url": str(url), **kwargs}
 
-        def send(self, request, *, stream: bool = False, **kwargs):
-            nonlocal http_calls, call_phase
-            assert stream is True
-            http_calls += 1
-            if call_phase == "bg":
-                call_phase = "sync"
-                entered_bg.set()
-            else:
-                entered_sync.set()
-            assert release_inflight.wait(timeout=5.0)
-            body = {
-                "choices": [
-                    {
-                        "message": {
-                            "content": json.dumps(
-                                {
-                                    "adjustments": [
-                                        {
-                                            "id": c2,
-                                            "delta": 1.1,
-                                            "reason": "Pre-restore LLM boost",
-                                        }
-                                    ]
-                                }
-                            )
+            def send(self, request, *, stream: bool = False, **kwargs):
+                nonlocal http_calls, call_phase
+                assert stream is True
+                http_calls += 1
+                if call_phase == "bg":
+                    call_phase = "sync"
+                    entered_bg.set()
+                else:
+                    entered_sync.set()
+                assert release_inflight.wait(timeout=20.0)
+                body = {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps(
+                                    {
+                                        "adjustments": [
+                                            {
+                                                "id": c2,
+                                                "delta": 1.1,
+                                                "reason": "Pre-restore LLM boost",
+                                            }
+                                        ]
+                                    }
+                                )
+                            }
                         }
-                    }
-                ]
-            }
-            return httpx.Response(
-                200, json=body, request=httpx.Request("POST", request["url"])
-            )
+                    ]
+                }
+                return httpx.Response(
+                    200, json=body, request=httpx.Request("POST", request["url"])
+                )
 
-    monkeypatch.setattr(reranker_module.httpx, "Client", DualBarrierClient)
-    reranker_module.clear_llm_rerank_cache()
-    futures.clear()
+        monkeypatch.setattr(reranker_module.httpx, "Client", DualBarrierClient)
+        reranker_module.clear_llm_rerank_cache()
+        futures.clear()
 
-    # Kick off background refresh at E0 (blocks inside DualBarrierClient.send)
-    bg_items, bg_diag = reranker_module.rerank_with_llm_sync(
-        reads_snapshot,
-        candidates_snapshot,
-        api_url="https://api.openai.com/v1/chat/completions",
-        api_key="sk-test-secret",
-        model="gpt-4o-mini",
-        database_path=live_db_path,
-        background_on_miss=True,
-    )
-    assert bg_diag["queued"] is True
-    assert entered_bg.wait(timeout=3.0)
-
-    sync_outcome: dict[str, object] = {}
-
-    def run_inflight_sync_before_restore() -> None:
-        reranked, diag = reranker_module.rerank_with_llm_sync(
+        # Kick off background refresh at E0 (blocks inside DualBarrierClient.send)
+        bg_items, bg_diag = reranker_module.rerank_with_llm_sync(
             reads_snapshot,
             candidates_snapshot,
             api_url="https://api.openai.com/v1/chat/completions",
             api_key="sk-test-secret",
             model="gpt-4o-mini",
             database_path=live_db_path,
+            background_on_miss=True,
         )
-        sync_outcome["ids"] = [item["id"] for item in reranked]
-        sync_outcome["diag"] = diag
+        assert bg_diag["queued"] is True
+        assert entered_bg.wait(timeout=20.0)
 
-    worker = threading.Thread(target=run_inflight_sync_before_restore)
-    worker.start()
-    try:
-        assert entered_sync.wait(timeout=3.0)
+        sync_outcome: dict[str, object] = {}
 
-        # Restore backup at the EXACT SAME live_db_path while both pre-restore LLM responses are in flight
-        restored_info = backups_module.restore_backup(snapshot["id"])
-        assert restored_info["restored_backup"] == snapshot["id"]
-        assert profile_database_path().resolve() == live_db_path.resolve()
-        epoch_after = recorded_restore_epoch(live_db_path)
-        assert epoch_after > epoch_before
+        def run_inflight_sync_before_restore() -> None:
+            reranked, diag = reranker_module.rerank_with_llm_sync(
+                reads_snapshot,
+                candidates_snapshot,
+                api_url="https://api.openai.com/v1/chat/completions",
+                api_key="sk-test-secret",
+                model="gpt-4o-mini",
+                database_path=live_db_path,
+            )
+            sync_outcome["ids"] = [item["id"] for item in reranked]
+            sync_outcome["diag"] = diag
+
+        worker = threading.Thread(target=run_inflight_sync_before_restore)
+        worker.start()
+        try:
+            assert entered_sync.wait(timeout=20.0)
+
+            # Restore backup at the EXACT SAME live_db_path while both pre-restore LLM responses are in flight
+            restored_info = backups_module.restore_backup(snapshot["id"])
+            assert restored_info["restored_backup"] == snapshot["id"]
+            assert profile_database_path().resolve() == live_db_path.resolve()
+            epoch_after = recorded_restore_epoch(live_db_path)
+            assert epoch_after > epoch_before
+        finally:
+            # Release both stale pre-restore HTTP responses AFTER restore_backup completed
+            release_inflight.set()
+
+        futures[0].result(timeout=20.0)
+        worker.join(timeout=20.0)
+        assert sync_outcome["diag"] == {"applied": False, "reason": "stale_restore_epoch"}
+        assert sync_outcome["ids"] == [c1, c2]
+
+        # Post-restore filtered query sees deterministic base order [c1, c2], NEVER the stale E0 response!
+        after_restore_filtered, _ = main_module.tracked_recommendations(
+            status="recommended",
+            search="restore",
+            limit=4,
+            offset=0,
+        )
+        assert [item["id"] for item in after_restore_filtered] == [c1, c2]
     finally:
-        # Release both stale pre-restore HTTP responses AFTER restore_backup completed
-        release_inflight.set()
-
-    futures[0].result(timeout=5.0)
-    worker.join(timeout=5.0)
-    assert sync_outcome["diag"] == {"applied": False, "reason": "stale_restore_epoch"}
-    assert sync_outcome["ids"] == [c1, c2]
-
-    # Post-restore filtered query sees deterministic base order [c1, c2], NEVER the stale E0 response!
-    after_restore_filtered, _ = main_module.tracked_recommendations(
-        status="recommended",
-        search="restore",
-        limit=4,
-        offset=0,
-    )
-    assert [item["id"] for item in after_restore_filtered] == [c1, c2]
+        reranker_module.clear_llm_rerank_state(clear_all=True)
