@@ -1865,7 +1865,8 @@ def test_single_pass_per_row_parsing_across_serving_digest_scoring_and_quality(
         _dedupe_and_hide(con)
     assert row_parse_calls == 6
 
-    # score_all: 2 reads + 2 eligible candidates + 2 shelf items = 6 row parses (candidates reused across read + 2 shelf checks)
+    # score_all: 2 reads + 5 eligible candidates (saved, imported, 2 recommended, restorable rejected)
+    # + 2 shelf items = 9 row parses (candidates reused across read + 2 shelf checks)
     class FakeEmbedder:
         name, model = "test", "single-pass-score"
 
@@ -1873,8 +1874,8 @@ def test_single_pass_per_row_parsing_across_serving_digest_scoring_and_quality(
             return [[1.0, 0.0] for _ in texts]
 
     row_parse_calls = 0
-    assert asyncio.run(score_all(embedder=FakeEmbedder())) == 2
-    assert row_parse_calls == 6
+    assert asyncio.run(score_all(embedder=FakeEmbedder())) == 5
+    assert row_parse_calls == 9
 
 
 def test_book_row_author_identity_keys_readonly_reuses_normalized_identity_cache():

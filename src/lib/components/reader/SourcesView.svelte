@@ -330,7 +330,7 @@
             action="?/toggleDefault"
             use:enhance={setPending("toggle-default", () => optimisticDefaultToggle())}
           >
-            <ProfileField profileId={data.user?.profile_id} />
+            <ProfileField profileId={data.user?.profile_id} view={activeView} />
             <SwitchControl
               type="submit"
               tone="primary"
@@ -391,7 +391,7 @@
                             action="?/switchSourceLifecycle"
                             use:enhance={setPending(`source-lifecycle-${source.id}`)}
                           >
-                            <ProfileField profileId={data.user?.profile_id} />
+                            <ProfileField profileId={data.user?.profile_id} view={activeView} />
                             <input type="hidden" name="id" value={source.id} />
                             <input type="hidden" name="lifecycle" value="permanent" />
                             <button
@@ -421,7 +421,7 @@
                             action="?/switchSourceLifecycle"
                             use:enhance={setPending(`source-lifecycle-${source.id}`)}
                           >
-                            <ProfileField profileId={data.user?.profile_id} />
+                            <ProfileField profileId={data.user?.profile_id} view={activeView} />
                             <input type="hidden" name="id" value={source.id} />
                             <input type="hidden" name="lifecycle" value="one_time" />
                             <button
@@ -462,7 +462,7 @@
                             action="?/editSource"
                             use:enhance={enhanceSourceEdit(source.id)}
                           >
-                            <ProfileField profileId={data.user?.profile_id} />
+                            <ProfileField profileId={data.user?.profile_id} view={activeView} />
                             <input type="hidden" name="id" value={source.id} />
                             <label class="block text-xs font-medium text-surface-800-200">
                               Name
@@ -538,7 +538,7 @@
                             action="?/configureSourceFilters"
                             use:enhance={setPending(`source-filters-${source.id}`)}
                           >
-                            <ProfileField profileId={data.user?.profile_id} />
+                            <ProfileField profileId={data.user?.profile_id} view={activeView} />
                             <input type="hidden" name="id" value={source.id} />
                             <input type="hidden" name="url" value={source.url} />
                             <input type="hidden" name="currentUrl" value={source.url} />
@@ -626,7 +626,7 @@
                         action="?/refreshSource"
                         use:enhance={setPending(`refresh-source-${source.id}`)}
                       >
-                        <ProfileField profileId={data.user?.profile_id} />
+                        <ProfileField profileId={data.user?.profile_id} view={activeView} />
                         <input type="hidden" name="id" value={source.id} />
                         <button
                           type="submit"
@@ -649,7 +649,7 @@
                       action="?/toggleSource"
                       use:enhance={setPending(`toggle-source-${source.id}`, optimisticSourceToggle)}
                     >
-                      <ProfileField profileId={data.user?.profile_id} />
+                      <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <input
                         type="hidden"
                         name="id"
@@ -688,7 +688,7 @@
       action="?/configureSourceSchedule"
       use:enhance={setPending("source-schedule", optimisticSourceSchedule)}
     >
-      <ProfileField profileId={data.user?.profile_id} />
+      <ProfileField profileId={data.user?.profile_id} view={activeView} />
       <div class="mb-4 flex items-center gap-3">
         <span
           class="grid size-10 shrink-0 place-items-center preset-tonal-secondary"
@@ -740,7 +740,7 @@
       action="?/source"
       use:enhance={setPending("source")}
     >
-      <ProfileField profileId={data.user?.profile_id} />
+      <ProfileField profileId={data.user?.profile_id} view={activeView} />
       <div class="flex items-center gap-3">
         <span
           class="grid size-10 shrink-0 place-items-center preset-tonal-tertiary"
@@ -859,7 +859,7 @@
         enctype="multipart/form-data"
         use:enhance={setPending("opml-import")}
       >
-        <ProfileField profileId={data.user?.profile_id} />
+        <ProfileField profileId={data.user?.profile_id} view={activeView} />
         <label
           class="block min-w-0 text-sm font-medium text-surface-800-200"
           >OPML or XML file<input

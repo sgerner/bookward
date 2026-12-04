@@ -25,7 +25,7 @@ import numpy as np
 
 from .config import settings
 from .database import connect, upsert_setting
-from .embeddings import content_hash, resolve_embedding_target
+from .embeddings import content_hash
 from .evidence_archive import (
     EvidenceLimitError as _EvidenceLimitError,
     MAX_FIELD_BYTES,
@@ -56,11 +56,16 @@ from .evidence_archive import (
     validate_vector_artifacts,
     wrap_tracked as _wrap_tracked,
 )
+from .run_metadata import is_discovery_exposure_item
 from .scoring import (
     TO_READ_SHELF_EXPLANATIONS,
     document,
     format_to_read_shelf_explanation,
     to_read_shelf_provider,
+)
+from .scoring_batch_lineage import (
+    active_scoring_embedding_lineage,
+    load_batch_embedding_lineage_map,
 )
 from .shelf_evidence_index import (
     ANY_SHELF_PROVIDER,
@@ -362,6 +367,7 @@ def _runtime_source_lineage() -> dict[str, Any]:
         "subjects.py",
         "identity.py",
         "ingestion.py",
+        "run_metadata.py",
         "learning.py",
         "evidence_archive.py",
         "decision_evidence.py",
@@ -1044,19 +1050,7 @@ def _budget_allows(
 
 
 def _embedding_configuration(connection) -> tuple[str, str]:
-    configured = {
-        str(row["key"]): str(row["value"])
-        for row in connection.execute(
-            "SELECT key,value FROM settings WHERE key IN ('embedding_backend','embedding_model')"
-        ).fetchall()
-    }
-    resolved_backend, resolved_model = resolve_embedding_target(
-        configured.get("embedding_backend", settings.embedding_backend),
-        configured.get("embedding_model", settings.embedding_model),
-    )
-    backend = _safe_identifier(resolved_backend)
-    model = _safe_identifier(resolved_model)
-    return backend, model
+    return active_scoring_embedding_lineage(connection)
 
 
 def _embedding_hashes(
@@ -1078,6 +1072,8 @@ def _base_score_provenance(
     batch_ids: set[str],
     actual_document_hashes,
     *,
+    active_backend: str | None = None,
+    active_model: str | None = None,
     identity_hashes: Mapping[int, str] | None = None,
     state: _RawJsonState | None = None,
 ):
@@ -1085,25 +1081,19 @@ def _base_score_provenance(
 
     batch_rows: dict[tuple[str, int], dict[str, Any]] = {}
     batch_status: dict[str, str] = {}
+    batch_targets: dict[str, tuple[str, str]] = {}
+    batch_target_enforced: dict[str, bool] = {}
     try:
-        ordered_batch_ids = sorted(batch_ids)
-        for start in range(0, len(ordered_batch_ids), 400):
-            batch = ordered_batch_ids[start : start + 400]
-            if not batch:
-                continue
-            marks = ",".join("?" for _ in batch)
-            rows = connection.execute(
-                "SELECT b.id,b.capture_status,c.candidate_id,c.score,c.identity_hash,"
-                "c.input_content_hash FROM scoring_batches b "
-                "LEFT JOIN scoring_batch_candidates c ON c.batch_id=b.id "
-                f"WHERE b.id IN ({marks})",
-                batch,
-            ).fetchall()
-            for row in rows:
-                batch_id = str(row["id"])
-                batch_status[batch_id] = str(row["capture_status"])
-                if row["candidate_id"] is not None:
-                    batch_rows[(batch_id, int(row["candidate_id"]))] = dict(row)
+        if active_backend is None or active_model is None:
+            resolved_backend, resolved_model = _embedding_configuration(connection)
+            active_backend = active_backend or resolved_backend
+            active_model = active_model or resolved_model
+        (
+            batch_status,
+            batch_targets,
+            batch_target_enforced,
+            batch_rows,
+        ) = load_batch_embedding_lineage_map(connection, batch_ids)
     except Exception:
         LOGGER.warning("Base-score lineage lookup failed; retaining unknown provenance")
         fallback = {
@@ -1114,6 +1104,7 @@ def _base_score_provenance(
             "replayable_candidate_count": 0,
             "unlinked_candidate_count": len(by_id),
             "stale_input_candidate_count": 0,
+            "stale_embedding_model_candidate_count": 0,
             "candidates": [],
         }
         return _wrap_tracked(fallback, state) if state is not None else fallback
@@ -1122,6 +1113,7 @@ def _base_score_provenance(
     replayable_count = 0
     unlinked_count = 0
     stale_count = 0
+    stale_model_count = 0
     attempted_count = 0
     for candidate_id, item in sorted(by_id.items()):
         batch_id = item.get("score_batch_id")
@@ -1171,6 +1163,16 @@ def _base_score_provenance(
             dict.__setitem__(record, "status", "current_output_mismatch")
             candidates.append(record)
             continue
+        batch_backend, batch_model = batch_targets.get(batch_id, ("", ""))
+        if batch_target_enforced.get(batch_id, True) and (
+            not batch_backend
+            or not batch_model
+            or (batch_backend, batch_model) != (active_backend, active_model)
+        ):
+            stale_model_count += 1
+            dict.__setitem__(record, "embedding_freshness", "embedding_model_mismatch")
+            dict.__setitem__(record, "batch_embedding_backend", batch_backend)
+            dict.__setitem__(record, "batch_embedding_model", batch_model)
         replayable_count += 1
         current_hash = actual_document_hashes.get(candidate_id, "")
         matches_input = bool(current_hash) and current_hash == str(link["input_content_hash"] or "")
@@ -1204,6 +1206,7 @@ def _base_score_provenance(
         ("replayable_candidate_count", replayable_count),
         ("unlinked_candidate_count", unlinked_count),
         ("stale_input_candidate_count", stale_count),
+        ("stale_embedding_model_candidate_count", stale_model_count),
         (
             "candidates",
             _TrackedList(candidates, state=state) if state is not None else candidates,
@@ -1545,6 +1548,8 @@ def build_decision_evidence(
             provenance_by_id,
             provenance_batch_ids,
             actual_document_hashes,
+            active_backend=backend,
+            active_model=model,
             identity_hashes=identity_hashes,
             state=raw_state,
         )
@@ -1639,12 +1644,17 @@ def archive_served_exposures(
     run_id: str,
     recommendations: Iterable[Mapping[str, Any]],
     presented_at: str,
+    offset: int = 0,
     identity_hashes: Mapping[int, str] | None = None,
     candidate_match_keys: dict[int, Any] | Mapping[int, Any] | None = None,
 ) -> int:
     """Copy actual returned slots into the cleanup-independent evidence tables."""
 
-    items = list(recommendations)
+    if isinstance(offset, bool) or int(offset) < 0:
+        raise ValueError("Exposure offset must be a non-negative integer")
+    items = [
+        item for item in recommendations if is_discovery_exposure_item(item)
+    ]
     if len(items) > MAX_EXPOSURES_PER_RUN:
         LOGGER.warning("Recommendation evidence exposure cap exceeded")
         return 0
@@ -1657,7 +1667,7 @@ def archive_served_exposures(
         and _sqlite_table_exists(connection, "recommendation_exposure_shelf_matches")
     )
     archived = 0
-    for rank, item in enumerate(items, 1):
+    for rank, item in enumerate(items, int(offset) + 1):
         try:
             candidate_id = _candidate_id(item)
             if candidate_id is None:

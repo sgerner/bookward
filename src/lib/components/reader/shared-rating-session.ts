@@ -85,6 +85,19 @@ export function markCachedReadingHistoryRating(
   notifyCachedReadingHistoryItems(cacheKey);
 }
 
+export function markCachedReadingHistorySource(
+  cacheKey: object,
+  id: number,
+  source: string,
+) {
+  const entry = readingHistoryCache.get(cacheKey);
+  if (!entry || !source) return;
+  entry.items = entry.items.map((item) =>
+    item.id === id ? { ...item, source } : item,
+  );
+  notifyCachedReadingHistoryItems(cacheKey);
+}
+
 export function markCachedReadingHistoryDate(
   cacheKey: object,
   id: number,
@@ -120,6 +133,7 @@ type RatingListener = (state: {
 }) => void;
 
 type ItemRatingListener = (id: number, rating: number | null) => void;
+type ItemSourceListener = (id: number, source: string) => void;
 type ItemRemovedListener = (id: number) => void;
 type ScoreRefreshListener = () => void;
 
@@ -147,6 +161,7 @@ type SharedRatingSession = {
   }) => void;
   subscribeState: (listener: RatingListener) => () => void;
   subscribeItemRating: (listener: ItemRatingListener) => () => void;
+  subscribeItemSource: (listener: ItemSourceListener) => () => void;
   subscribeItemRemoved: (listener: ItemRemovedListener) => () => void;
   subscribeScoreRefresh: (listener: ScoreRefreshListener) => () => void;
 };
@@ -184,6 +199,7 @@ export function getSharedRatingSession(sessionKey: object): SharedRatingSession 
 
   const stateListeners = new Set<RatingListener>();
   const itemListeners = new Set<ItemRatingListener>();
+  const sourceListeners = new Set<ItemSourceListener>();
   const itemRemovedListeners = new Set<ItemRemovedListener>();
   const scoreRefreshListeners = new Set<ScoreRefreshListener>();
 
@@ -200,7 +216,7 @@ export function getSharedRatingSession(sessionKey: object): SharedRatingSession 
           body: JSON.stringify({ rating: nextRating }),
         });
         const payload = (await response.json().catch(() => ({}))) as {
-          item?: { rating?: number | null };
+          item?: { rating?: number | null; source?: string };
           job_id?: string | null;
           message?: string;
           detail?: string;
@@ -218,9 +234,15 @@ export function getSharedRatingSession(sessionKey: object): SharedRatingSession 
           payload,
           mutationFence?.seq,
         );
-        return payload.item && "rating" in payload.item
-          ? (payload.item.rating ?? null)
-          : nextRating;
+        const savedRating =
+          payload.item && "rating" in payload.item
+            ? (payload.item.rating ?? null)
+            : nextRating;
+        return {
+          rating: savedRating,
+          ...(payload.item?.source ? { source: payload.item.source } : {}),
+          job_id: payload.job_id ?? null,
+        };
       } finally {
         mutationFence?.finish();
       }
@@ -253,8 +275,16 @@ export function getSharedRatingSession(sessionKey: object): SharedRatingSession 
         listener(id, rating);
       }
     },
-    onCommittedSuccess: ({ id, title, rating }) => {
+    onCommittedSuccess: ({ id, title, rating, source }) => {
       const cacheKey = activeRatingCacheKeys.get(id) ?? handlers.getCacheKey?.();
+      if (source) {
+        if (cacheKey) {
+          markCachedReadingHistorySource(cacheKey, id, source);
+        }
+        for (const listener of sourceListeners) {
+          listener(id, source);
+        }
+      }
       if (cacheKey) {
         markCachedReadingHistoryScoreRefreshNeeded(cacheKey);
       }
@@ -263,10 +293,23 @@ export function getSharedRatingSession(sessionKey: object): SharedRatingSession 
         listener();
       }
     },
-    onRollbackError: ({ id, serverMutatedBeforeFailure, error }) => {
+    onRollbackError: ({
+      id,
+      serverMutatedBeforeFailure,
+      committedSource,
+      error,
+    }) => {
       if (serverMutatedBeforeFailure) {
         const cacheKey =
           activeRatingCacheKeys.get(id) ?? handlers.getCacheKey?.();
+        if (committedSource) {
+          if (cacheKey) {
+            markCachedReadingHistorySource(cacheKey, id, committedSource);
+          }
+          for (const listener of sourceListeners) {
+            listener(id, committedSource);
+          }
+        }
         if (cacheKey) {
           markCachedReadingHistoryScoreRefreshNeeded(cacheKey);
         }
@@ -319,6 +362,12 @@ export function getSharedRatingSession(sessionKey: object): SharedRatingSession 
       itemListeners.add(listener);
       return () => {
         itemListeners.delete(listener);
+      };
+    },
+    subscribeItemSource: (listener) => {
+      sourceListeners.add(listener);
+      return () => {
+        sourceListeners.delete(listener);
       };
     },
     subscribeItemRemoved: (listener) => {

@@ -16,6 +16,7 @@
     opener = undefined,
     resolveMarkReadFallback = undefined,
     profileId = undefined,
+    view = undefined,
     onRefreshToday,
     isPending,
     submitMarkRead,
@@ -28,6 +29,7 @@
     opener?: Element | null;
     resolveMarkReadFallback?: FocusTarget | readonly FocusTarget[];
     profileId?: string;
+    view?: string;
     onRefreshToday?: () => string;
     isPending: (key: string) => boolean;
     submitMarkRead: (bookId: number) => SubmitFunction;
@@ -87,7 +89,7 @@
 
     <form method="POST" action="?/markRead" use:enhance={submitMarkRead(book.id)}>
       <div class="min-w-0 p-4 sm:p-7">
-        <ProfileField {profileId} />
+        <ProfileField {profileId} {view} />
         <input type="hidden" name="id" value={book.id} />
         <input type="hidden" name="rating" value={markReadRating || ""} />
         <input type="hidden" name="historical" value={markReadHistorical ? "1" : ""} />

@@ -158,6 +158,49 @@ def test_overview_exposes_full_pool_genres_and_server_filters_beyond_page_one(da
         assert len(set(collected_ids)) == 20
 
 
+def test_filtered_discover_applies_full_pool_cache_before_pagination(database, monkeypatch):
+    from afterword_engine import llm_reranker
+
+    monkeypatch.setattr(settings, "exploration_enabled", False)
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        base_first = _seed_candidate(
+            con, title="Quasar Cipher", author="A. Reader", score=100, genres=["Sci-fi"]
+        )
+        cached_first = _seed_candidate(
+            con, title="Quasar Beacon", author="B. Reader", score=99.5, genres=["Sci-fi"]
+        )
+        unmatched = _seed_candidate(
+            con, title="Distant Station", author="C. Reader", score=98, genres=["Sci-fi"]
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO settings(key, value) VALUES ('llm_rerank_enabled', '1')"
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO settings(key, value) VALUES ('llm_rerank_api_key', ?)",
+            (seal("test-cache-key"),),
+        )
+
+    def cached_rerank(reads, candidates, **kwargs):
+        by_id = {item["id"]: item for item in candidates}
+        assert set(by_id) == {base_first, cached_first, unmatched}
+        return [by_id[unmatched], by_id[cached_first], by_id[base_first]], {
+            "applied": True,
+            "cached": True,
+        }
+
+    monkeypatch.setattr(llm_reranker, "try_cached_rerank", cached_rerank)
+    with TestClient(app, headers=authenticated_headers()) as client:
+        for offset, expected in enumerate([cached_first, base_first]):
+            response = client.get(
+                "/api/recommendations",
+                params={"status": "recommended", "search": "quasar", "limit": 1, "offset": offset},
+            )
+            assert response.status_code == 200
+            assert [item["id"] for item in response.json()] == [expected]
+            assert response.headers["X-Bookward-Has-More"] == ("true" if offset == 0 else "false")
+
+
 def test_filtered_recommendations_skip_llm_reranker_and_full_slate_evidence(
     database, monkeypatch
 ):
@@ -198,9 +241,10 @@ def test_filtered_recommendations_skip_llm_reranker_and_full_slate_evidence(
 
         filtered = client.get(
             "/api/recommendations",
-            params={"status": "recommended", "limit": 4, "search": "piranesi"},
+            params={"status": "recommended", "limit": 4, "search": "isako"},
         )
         assert filtered.status_code == 200
+        assert len(filtered.json()) == 1
         assert rerank_calls == 1  # External LLM reranker was NOT called for filtered query
 
         latest_filtered = row(
@@ -213,6 +257,16 @@ def test_filtered_recommendations_skip_llm_reranker_and_full_slate_evidence(
         assert latest_filtered["reason"] == "filtered_query"
         assert latest_filtered["vector_count"] == 0
         assert latest_filtered["payload_bytes"] < latest_unfiltered["payload_bytes"]
+
+        runs_before_empty = row("SELECT COUNT(*) count FROM recommendation_runs")["count"]
+        empty_filtered = client.get(
+            "/api/recommendations",
+            params={"status": "recommended", "limit": 4, "search": "piranesi"},
+        )
+        assert empty_filtered.status_code == 200
+        assert empty_filtered.json() == []
+        assert empty_filtered.headers.get("X-Bookward-Recommendation-Run") is None
+        assert row("SELECT COUNT(*) count FROM recommendation_runs")["count"] == runs_before_empty
 
 
 def test_v1_recommendations_token_and_direct_python_call_compatibility(database):
@@ -810,8 +864,8 @@ def test_filtered_slate_maintains_stable_rank_and_diversity_with_mixed_coauthor_
             ).fetchall()
         ]
     assert ranks_1 == [1, 2, 3, 4]
-    assert ranks_2 == [1, 2, 3, 4]
-    assert ranks_3 == [1, 2, 3]
+    assert ranks_2 == [5, 6, 7, 8]
+    assert ranks_3 == [9, 10, 11]
 
 
 def test_rescored_additional_authors_candidates_update_weekly_digest_preview(database):

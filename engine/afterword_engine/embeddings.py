@@ -1,14 +1,20 @@
 import asyncio
+from collections.abc import Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 import hashlib
 import ipaddress
 import os
 import re
 import time
+from typing import Any
 from urllib.parse import urlparse, urlunsplit
 import httpx
 import numpy as np
 from sklearn.feature_extraction.text import HashingVectorizer
 from .config import settings
+from .database import SupersededEmbeddingTargetError
 from .http_bounds import stream_json_async
 from .security import (
     redact_url,
@@ -303,6 +309,122 @@ def resolve_embedding_target(backend=None, model=None) -> tuple[str, str]:
     return resolved_backend, resolved_model
 
 
+EMBEDDING_TARGET_GENERATION_KEY = "embedding_target_generation"
+
+
+@dataclass(frozen=True)
+class EmbeddingTargetFence:
+    backend: str
+    model: str
+    url: str
+    generation: int = 0
+
+
+EmbeddingTargetSupersededError = SupersededEmbeddingTargetError
+
+
+_ACTIVE_EMBEDDING_TARGET_FENCE: ContextVar[EmbeddingTargetFence | None] = ContextVar(
+    "afterword_active_embedding_target_fence",
+    default=None,
+)
+
+
+def active_embedding_target_fence() -> EmbeddingTargetFence | None:
+    return _ACTIVE_EMBEDDING_TARGET_FENCE.get()
+
+
+@contextmanager
+def embedding_target_fence_scope(fence: EmbeddingTargetFence | None):
+    token = _ACTIVE_EMBEDDING_TARGET_FENCE.set(fence)
+    try:
+        yield fence
+    finally:
+        _ACTIVE_EMBEDDING_TARGET_FENCE.reset(token)
+
+
+IN_PROCESS_EMBEDDING_BACKENDS = frozenset(
+    {"local", "fastembed", "sentence-transformers"}
+)
+
+
+def normalize_embedding_url(url=None) -> str:
+    return str(url or "").strip().rstrip("/")
+
+
+def _effective_target_url(resolved_backend: str, raw_url: Any) -> str:
+    if resolved_backend in IN_PROCESS_EMBEDDING_BACKENDS:
+        return ""
+    candidate = settings.embedding_url if raw_url is None else raw_url
+    normalized = normalize_embedding_url(candidate)
+    if not normalized and resolved_backend == "ollama":
+        return normalize_embedding_url(settings.embedding_url)
+    return normalized
+
+
+def resolve_embedding_target_spec(
+    backend: Any = None,
+    model: Any = None,
+    url: Any = None,
+) -> tuple[str, str, str]:
+    if isinstance(backend, Mapping) and model is None and url is None:
+        source = backend
+        resolved_backend, resolved_model = resolve_embedding_target(
+            source.get("embedding_backend", settings.embedding_backend),
+            source.get("embedding_model", settings.embedding_model),
+        )
+        normalized_url = _effective_target_url(
+            resolved_backend,
+            source.get("embedding_url", settings.embedding_url),
+        )
+        return resolved_backend, resolved_model, normalized_url
+    resolved_backend, resolved_model = resolve_embedding_target(backend, model)
+    normalized_url = _effective_target_url(resolved_backend, url)
+    return resolved_backend, resolved_model, normalized_url
+
+
+def embedding_target_fence_from_settings(
+    cfg: Mapping[str, Any] | None = None,
+) -> EmbeddingTargetFence:
+    backend, model, url = resolve_embedding_target_spec(cfg)
+    raw_generation = (cfg or {}).get(EMBEDDING_TARGET_GENERATION_KEY, "0")
+    try:
+        generation = max(0, int(raw_generation))
+    except (TypeError, ValueError):
+        generation = 0
+    return EmbeddingTargetFence(
+        backend=backend,
+        model=model,
+        url=url,
+        generation=generation,
+    )
+
+
+def read_embedding_target_fence(con) -> EmbeddingTargetFence:
+    stored = {
+        str(item[0]): str(item[1] or "")
+        for item in con.execute(
+            "SELECT key, value FROM settings WHERE key IN ("
+            "'embedding_backend', 'embedding_model', 'embedding_url', 'embedding_target_generation'"
+            ")"
+        ).fetchall()
+    }
+    return embedding_target_fence_from_settings(stored)
+
+
+def verify_embedding_target_fence(
+    con, expected: EmbeddingTargetFence | None = None
+) -> EmbeddingTargetFence:
+    target_fence = (
+        expected if expected is not None else active_embedding_target_fence()
+    )
+    actual = read_embedding_target_fence(con)
+    if target_fence is not None and actual != target_fence:
+        raise EmbeddingTargetSupersededError(
+            "Embedding configuration changed during operation"
+        )
+    return actual
+
+
 def get_embedder(backend=None, model=None, url=None, api_key=None):
     backend, model = resolve_embedding_target(backend, model)
     if backend == "local": return LocalHashingEmbedder()
@@ -311,6 +433,7 @@ def get_embedder(backend=None, model=None, url=None, api_key=None):
     if backend == "ollama": return OllamaEmbedder(url or settings.embedding_url, model or "qwen3-embedding:0.6b")
     if backend == "openai-compatible":
         if not url: raise ValueError("OpenAI-compatible providers require an endpoint URL")
+        if not model: raise ValueError("OpenAI-compatible providers require an explicit model name")
         resolved_key = settings.embedding_api_key if api_key is None else api_key
         return OpenAICompatibleEmbedder(url, model, resolved_key)
     raise ValueError(f"Unsupported embedding backend: {backend}")

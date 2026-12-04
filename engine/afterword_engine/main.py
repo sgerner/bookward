@@ -7,6 +7,7 @@ import logging
 import math
 import base64
 import hmac
+import random
 import re
 import secrets
 import sqlite3
@@ -17,6 +18,7 @@ import weakref
 from collections import OrderedDict, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta, timezone
+from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -73,9 +75,29 @@ from .backups import (
     retry_pending_auth_backup_scrubs,
     engine_process_lock,
 )
-from .decision_evidence import EVIDENCE_SCHEMA_VERSION, set_evidence_rotation_enabled
+from .decision_evidence import (
+    EVIDENCE_SCHEMA_VERSION,
+    set_evidence_rotation_enabled,
+)
+from .scoring_batch_lineage import candidates_need_scoring_lineage_refresh
+from .rebuild_scheduling import (
+    enqueue_followup_job,
+    ensure_superseded_job_followup,
+    schedule_eager_rescore_if_needed,
+    schedule_embedding_rebuild_for_target_change,
+    should_schedule_embedding_rebuild,
+)
 from .maintenance import set_storage_retention_enabled
-from .embeddings import embedding_allowed_hosts, get_embedder
+from .embeddings import (
+    EmbeddingTargetFence,
+    EmbeddingTargetSupersededError,
+    embedding_allowed_hosts,
+    embedding_target_fence_from_settings,
+    embedding_target_fence_scope,
+    get_embedder,
+    resolve_embedding_target,
+    verify_embedding_target_fence,
+)
 from .covers import canonical_book_source_url, fallback_cover_url, validate_google_books_api_key
 from . import ingestion
 from .ingestion import (
@@ -177,8 +199,10 @@ from .event_reversals import (
 from .learning import (
     EVENT_TYPES,
     HISTORICAL_READ_SOURCES,
+    NON_DISCOVERY_CANDIDATE_STATUSES,
     create_recommendation_run,
     build_decision_evidence,
+    is_discovery_run_metadata,
     reconcile_read_outcomes_in_connection,
     record_event_in_connection,
     record_events,
@@ -186,12 +210,12 @@ from .learning import (
     sync_read_rating_in_connection,
     validate_candidate_run_id,
     _event_marked_historical,
+    _find_latest_impression,
     _impression_cutoff_us,
+    _impression_precedes,
     _impression_sort_key,
     _latest_preceding_impression,
     _latest_preceding_impression_before_cutoff,
-    _find_latest_impression,
-    _impression_precedes,
     _normalized_read_rating,
     _read_label,
     _read_time,
@@ -268,8 +292,10 @@ from .oidc import (
 from .tenancy import (
     ProfileDeletedError,
     current_profile_id,
+    current_session_id,
     profile_database_path,
     profile_scope,
+    session_scope,
     unbind_restore_epoch,
 )
 import jwt
@@ -753,24 +779,6 @@ def _bump_source_scan_generation(source_id: int) -> None:
     _SOURCE_SCAN_GENERATIONS[key] = _SOURCE_SCAN_GENERATIONS.get(key, 0) + 1
 
 
-def enqueue_followup_job(kind: str):
-    """Keep at most one queued continuation while the current job is running."""
-
-    with transaction() as con:
-        existing = con.execute(
-            "SELECT id FROM jobs WHERE kind=? AND status='queued' LIMIT 1",
-            (kind,),
-        ).fetchone()
-        if existing:
-            return existing["id"]
-        job_id = str(uuid.uuid4())
-        con.execute(
-            "INSERT INTO jobs(id,kind,status) VALUES(?,?,'queued')",
-            (job_id, kind),
-        )
-        return job_id
-
-
 def _get_quality_recovery_setting_float(key: str) -> float | None:
     raw = private_setting(key, "").strip()
     if not raw:
@@ -1148,8 +1156,35 @@ def _enqueue_post_audit_jobs(*, check_followup: bool = True) -> None:
     enqueue_job("read_work_identities", dedupe=True)
 
 
-def _prune_stale_embeddings(backend: str, model: str) -> None:
-    with fenced_write_transaction() as con:
+def _prune_stale_embeddings(
+    backend: str,
+    model: str,
+    *,
+    expected_fence: EmbeddingTargetFence | None = None,
+) -> None:
+    with fenced_write_transaction(
+        expected_fence=expected_fence,
+        check_embedding_target=True,
+    ) as con:
+        current_fence = verify_embedding_target_fence(con, expected_fence)
+        if (current_fence.backend, current_fence.model) != (backend, model):
+            raise EmbeddingTargetSupersededError(
+                "Active embedding target changed before stale vectors were pruned"
+            )
+        has_entities = bool(
+            con.execute(
+                "SELECT EXISTS(SELECT 1 FROM reads) OR EXISTS(SELECT 1 FROM candidates)"
+            ).fetchone()[0]
+        )
+        if has_entities:
+            has_active_vectors = bool(
+                con.execute(
+                    "SELECT EXISTS(SELECT 1 FROM embeddings WHERE backend=? AND model=?)",
+                    (backend, model),
+                ).fetchone()[0]
+            )
+            if not has_active_vectors:
+                return
         con.execute(
             "DELETE FROM embeddings WHERE backend != ? OR model != ?",
             (backend, model),
@@ -1331,9 +1366,26 @@ def _record_source_scan_error(source_id: int, message: str) -> None:
         )
 
 
+async def _score_all_for_current_settings() -> tuple[int, bool]:
+    fresh_config = await asyncio.to_thread(private_settings)
+    fresh_fence = embedding_target_fence_from_settings(fresh_config)
+    try:
+        with embedding_target_fence_scope(fresh_fence):
+            scored = await score_all(
+                fresh_config.get("embedding_backend"),
+                fresh_config.get("embedding_model"),
+                fresh_config.get("embedding_url"),
+                fresh_config.get("embedding_api_key"),
+            )
+    except EmbeddingTargetSupersededError:
+        return 0, True
+    return scored, False
+
+
 @fenced_async
 async def handle_job(kind: str):
     config = await asyncio.to_thread(private_settings)
+    embedding_fence = embedding_target_fence_from_settings(config)
     if kind == "read_work_identities":
         result = await refresh_read_work_identities()
         if result["remaining"] or result["matched"]:
@@ -1421,23 +1473,47 @@ async def handle_job(kind: str):
         # Embedding vectors are model-specific. Rebuild the selected provider's
         # set first, then remove incompatible vectors only after success so an
         # unavailable remote provider cannot erase the previous cache.
-        result = await rebuild_all_embeddings(
-            config.get("embedding_backend"),
-            config.get("embedding_model"),
-            config.get("embedding_url"),
-            config.get("embedding_api_key"),
-        )
-        await run_fenced_write_stage(
-            _prune_stale_embeddings, result["backend"], result["model"]
-        )
+        result = None
+        try:
+            with embedding_target_fence_scope(embedding_fence):
+                result = await rebuild_all_embeddings(
+                    config.get("embedding_backend"),
+                    config.get("embedding_model"),
+                    config.get("embedding_url"),
+                    config.get("embedding_api_key"),
+                )
+                await run_fenced_write_stage(
+                    _prune_stale_embeddings,
+                    result["backend"],
+                    result["model"],
+                )
+        except EmbeddingTargetSupersededError:
+            await run_fenced_write_stage(
+                ensure_superseded_job_followup,
+                "rebuild_embeddings",
+            )
+            return {
+                "embeddings": result["embeddings"] if result else 0,
+                "scored": result["scored"] if result else 0,
+                "skipped": "superseded_embedding_target",
+            }
         return {"embeddings": result["embeddings"], "scored": result["scored"]}
     if kind == "score":
-        scored = await score_all(
-            config.get("embedding_backend"),
-            config.get("embedding_model"),
-            config.get("embedding_url"),
-            config.get("embedding_api_key"),
-        )
+        try:
+            with embedding_target_fence_scope(embedding_fence):
+                scored = await score_all(
+                    config.get("embedding_backend"),
+                    config.get("embedding_model"),
+                    config.get("embedding_url"),
+                    config.get("embedding_api_key"),
+                )
+        except EmbeddingTargetSupersededError:
+            await run_fenced_write_stage(ensure_superseded_job_followup, "score")
+            return {
+                "scored": 0,
+                "digest_job_id": None,
+                "skipped": "superseded_embedding_target",
+            }
         digest_job_id = await run_fenced_write_stage(queue_digest_if_due)
         return {"scored": scored, "digest_job_id": digest_job_id}
     if kind == "metadata":
@@ -1481,12 +1557,7 @@ async def handle_job(kind: str):
             quality,
         )
         if followup_job_id is None and quality.get("audited", 0) > 0:
-            scored = await score_all(
-                config.get("embedding_backend"),
-                config.get("embedding_model"),
-                config.get("embedding_url"),
-                config.get("embedding_api_key"),
-            )
+            scored, _ = await _score_all_for_current_settings()
         else:
             scored = 0
         summary = await asyncio.to_thread(quality_summary)
@@ -1620,8 +1691,12 @@ async def handle_job(kind: str):
         await asyncio.to_thread(_enqueue_metadata_if_remaining)
         quality = await audit_candidates(only_pending=True, limit=QUALITY_AUDIT_BATCH_SIZE)
         await asyncio.to_thread(_enqueue_post_audit_jobs)
-        scored = await score_all(config.get("embedding_backend"),config.get("embedding_model"),config.get("embedding_url"),config.get("embedding_api_key"))
-        digest_job_id = await run_fenced_write_stage(queue_digest_if_due)
+        scored, score_superseded = await _score_all_for_current_settings()
+        digest_job_id = (
+            None
+            if score_superseded
+            else await run_fenced_write_stage(queue_digest_if_due)
+        )
         updated_source = await asyncio.to_thread(row, "SELECT * FROM sources WHERE id=?", (source_id,))
         return {
             "collected": collected,
@@ -1701,8 +1776,12 @@ async def handle_job(kind: str):
         await asyncio.to_thread(_enqueue_metadata_if_remaining)
         quality = await audit_candidates(only_pending=True, limit=QUALITY_AUDIT_BATCH_SIZE)
         await asyncio.to_thread(_enqueue_post_audit_jobs)
-        scored = await score_all(config.get("embedding_backend"),config.get("embedding_model"),config.get("embedding_url"),config.get("embedding_api_key"))
-        digest_job_id = await run_fenced_write_stage(queue_digest_if_due)
+        scored, score_superseded = await _score_all_for_current_settings()
+        digest_job_id = (
+            None
+            if score_superseded
+            else await run_fenced_write_stage(queue_digest_if_due)
+        )
         updated_sources = await asyncio.to_thread(
             rows, "SELECT * FROM sources WHERE is_default=0 ORDER BY id ASC"
         )
@@ -2026,8 +2105,13 @@ async def authenticate_engine_request(request: Request, call_next):
                     status_code=503,
                     headers={"cache-control": "private, no-store"},
                 )
+        derived_session_id = f"api-token:{int(token['id']):06d}"
         try:
-            with profile_scope(token["profile_id"]), bind_request_restore_epoch():
+            with (
+                profile_scope(token["profile_id"]),
+                session_scope(derived_session_id),
+                bind_request_restore_epoch(),
+            ):
                 response = await call_next(request)
         except ProfileDeletedError:
             return JSONResponse(
@@ -2056,8 +2140,9 @@ async def authenticate_engine_request(request: Request, call_next):
         response.headers["cache-control"] = "no-store"
         return response
 
+    raw_session = request.headers.get("x-bookward-session") or ""
     account = await asyncio.to_thread(
-        identity_store.resolve_session, request.headers.get("x-bookward-session")
+        identity_store.resolve_session, raw_session or None
     )
     if not account or await asyncio.to_thread(is_profile_tombstoned, account["profile_id"]):
         if path == "/auth/oidc/start":
@@ -2115,8 +2200,17 @@ async def authenticate_engine_request(request: Request, call_next):
                     status_code=503,
                     headers={"cache-control": "private, no-store"},
                 )
+    derived_session_id = (
+        f"sess:{hashlib.sha256(raw_session.encode('utf-8')).hexdigest()[:24]}"
+        if raw_session
+        else ""
+    )
     try:
-        with profile_scope(account["profile_id"]), bind_request_restore_epoch():
+        with (
+            profile_scope(account["profile_id"]),
+            session_scope(derived_session_id),
+            bind_request_restore_epoch(),
+        ):
             response = await call_next(request)
     except ProfileDeletedError:
         return JSONResponse(
@@ -3139,6 +3233,9 @@ class EngineSettings(BaseModel):
     ):
         if validate_embedding:
             if self.embedding_backend not in {"local","fastembed","ollama","openai-compatible"}: raise ValueError("Unsupported embedding backend")
+            _, resolved_model = resolve_embedding_target(self.embedding_backend, self.embedding_model)
+            if self.embedding_backend == "openai-compatible" and not resolved_model:
+                raise ValueError("OpenAI-compatible providers require an explicit model name")
             parsed = urlparse(self.embedding_url) if self.embedding_url else None
             if parsed and parsed.scheme not in {"http","https"}: raise ValueError("embedding URL must use HTTP or HTTPS")
             if parsed and (parsed.username or parsed.password or parsed.query or parsed.fragment): raise ValueError("embedding URL cannot contain credentials, query parameters, or fragments")
@@ -3461,6 +3558,216 @@ def _format_recommendation_item(
     return formatted
 
 
+def _slice_discovery_pool(
+    *,
+    recommended: list[dict[str, Any]],
+    non_recommended: list[dict[str, Any]],
+    status: str | None,
+    limit: int | None,
+    offset: int,
+    recommended_limit: int | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool, int, int | None]:
+    ranked = recommended if status == "recommended" else recommended + non_recommended
+    if recommended_limit is not None and status is None and offset == 0:
+        cap = max(0, int(recommended_limit))
+        discovery_slice = recommended[:cap]
+        remaining = [
+            item
+            for item in non_recommended
+            if item.get("status") in {"saved", "imported", "new"}
+        ]
+        recommendations = discovery_slice + remaining
+        has_more = len(recommended) > len(discovery_slice)
+        return recommendations, discovery_slice, has_more, 0, cap
+    start = max(0, int(offset))
+    end = None if limit is None else start + max(0, int(limit))
+    recommendations = ranked[start:end]
+    discovery_slice = [
+        item for item in recommendations if item.get("status") == "recommended"
+    ]
+    has_more = bool(end is not None and len(ranked) > end)
+    return recommendations, discovery_slice, has_more, start, limit
+
+
+EXPLORATION_SEED_WINDOW_SECONDS = 1800
+_EXPLORATION_PROFILE_ID_RE = re.compile(r"^(?:legacy|[0-9a-f]{32})$")
+
+
+def _connection_matches_profile(connection, profile_id: str) -> bool:
+    if not _EXPLORATION_PROFILE_ID_RE.fullmatch(profile_id):
+        return False
+    if connection is None:
+        return True
+    try:
+        expected = str(profile_database_path(profile_id).resolve())
+        for _seq, name, filename in connection.execute(
+            "PRAGMA database_list"
+        ).fetchall():
+            if name == "main":
+                if not filename:
+                    return False
+                return str(Path(filename).resolve()) == expected
+    except (OSError, sqlite3.Error, ValueError):
+        return False
+    return False
+
+
+def _extract_owned_discovery_seed(
+    run_row: Any,
+    *,
+    caller_profile_id: str,
+    caller_session_id: str,
+) -> str | None:
+    if run_row is None or not caller_profile_id or not caller_session_id:
+        return None
+    if not _EXPLORATION_PROFILE_ID_RE.fullmatch(caller_profile_id):
+        return None
+    raw_session = run_row["session_id"]
+    if not isinstance(raw_session, str):
+        return None
+    stored_session_id = raw_session.strip()
+    if not stored_session_id or stored_session_id != caller_session_id:
+        return None
+    raw_metadata = run_row["metadata"]
+    if not raw_metadata or not isinstance(raw_metadata, str):
+        return None
+    if not is_discovery_run_metadata(raw_metadata):
+        return None
+    try:
+        parsed = json.loads(raw_metadata)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    if "profile_id" in parsed:
+        stored_profile = parsed.get("profile_id")
+        if (
+            not isinstance(stored_profile, str)
+            or not stored_profile.strip()
+            or stored_profile.strip() != caller_profile_id
+        ):
+            return None
+    if "exploration_seed" in parsed:
+        raw_seed = parsed.get("exploration_seed")
+        if not isinstance(raw_seed, str) or not raw_seed.strip():
+            return None
+        try:
+            return _validate_identifier(raw_seed.strip(), "exploration seed")
+        except ValueError:
+            return None
+    raw_id = run_row["id"]
+    if isinstance(raw_id, str) and raw_id.strip():
+        try:
+            return _validate_identifier(raw_id.strip(), "recommendation run")
+        except ValueError:
+            return None
+    return None
+
+
+def _resolve_exploration_seed(
+    connection,
+    *,
+    planned_run_id: str,
+    offset: int,
+    ranking_at: datetime,
+    profile_id: str = "",
+    session_id: str = "",
+    seed_run_id: str | None = None,
+    track_impressions: bool = True,
+) -> str:
+    caller_profile_id = (profile_id or current_profile_id() or "").strip()
+    caller_session_id = (session_id or "").strip()
+    if caller_session_id:
+        _validate_identifier(caller_session_id, "session identifier")
+
+    def _caller_fallback_seed() -> str:
+        if (
+            track_impressions
+            or not caller_profile_id
+            or not caller_session_id
+            or not _EXPLORATION_PROFILE_ID_RE.fullmatch(caller_profile_id)
+        ):
+            return planned_run_id
+        bucket = int(ranking_at.timestamp()) // EXPLORATION_SEED_WINDOW_SECONDS
+        return f"window:{bucket:010d}"
+
+    if seed_run_id:
+        validated_seed = _validate_identifier(
+            seed_run_id, "seed recommendation run"
+        )
+        if (
+            not caller_profile_id
+            or not caller_session_id
+            or not _connection_matches_profile(connection, caller_profile_id)
+        ):
+            return _caller_fallback_seed()
+        if connection is not None:
+            run_row = connection.execute(
+                "SELECT id, session_id, metadata FROM recommendation_runs "
+                "WHERE id=? AND session_id=?",
+                (validated_seed, caller_session_id),
+            ).fetchone()
+        else:
+            with profile_scope(caller_profile_id):
+                run_row = row(
+                    "SELECT id, session_id, metadata FROM recommendation_runs "
+                    "WHERE id=? AND session_id=?",
+                    (validated_seed, caller_session_id),
+                )
+        owned_seed = _extract_owned_discovery_seed(
+            run_row,
+            caller_profile_id=caller_profile_id,
+            caller_session_id=caller_session_id,
+        )
+        if owned_seed is not None:
+            return owned_seed
+        return _caller_fallback_seed()
+    if int(offset) <= 0:
+        return planned_run_id
+    if (
+        not caller_profile_id
+        or not caller_session_id
+        or not _connection_matches_profile(connection, caller_profile_id)
+    ):
+        return _caller_fallback_seed()
+    if connection is not None:
+        recent_runs = connection.execute(
+            "SELECT id, session_id, metadata, created_at FROM recommendation_runs "
+            "WHERE session_id=? ORDER BY created_at DESC, rowid DESC LIMIT 20",
+            (caller_session_id,),
+        ).fetchall()
+    else:
+        with profile_scope(caller_profile_id):
+            recent_runs = rows(
+                "SELECT id, session_id, metadata, created_at FROM recommendation_runs "
+                "WHERE session_id=? ORDER BY created_at DESC, rowid DESC LIMIT 20",
+                (caller_session_id,),
+            )
+    for candidate_run in recent_runs:
+        owned_seed = _extract_owned_discovery_seed(
+            candidate_run,
+            caller_profile_id=caller_profile_id,
+            caller_session_id=caller_session_id,
+        )
+        if owned_seed is None:
+            continue
+        created_time, _ = _read_time(candidate_run["created_at"])
+        if (
+            created_time is not None
+            and abs((ranking_at - created_time).total_seconds())
+            <= EXPLORATION_SEED_WINDOW_SECONDS
+        ):
+            return owned_seed
+    return _caller_fallback_seed()
+
+
+def _exploration_rng(scope: str, exploration_seed: str) -> random.Random:
+    digest = hashlib.sha256(
+        f"bookward-tail-explore:v1:{scope}:{exploration_seed}".encode("utf-8")
+    ).digest()
+    return random.Random(int.from_bytes(digest, "big"))
+
+
 def _load_llm_rerank_inputs(
     connection, interaction_events: list[dict[str, Any]], *, projected_reads=None
 ):
@@ -3536,7 +3843,7 @@ def _project_stage_pool(items: Iterable[Mapping[str, Any]]) -> list[dict[str, An
 def _prepare_tracked_recommendations(
     *,
     status: str | None = None,
-    limit: int = 100,
+    limit: int | None = 100,
     offset: int = 0,
     search: str | None = None,
     genre: str | None = None,
@@ -3548,12 +3855,22 @@ def _prepare_tracked_recommendations(
     private: dict | None = None,
     projected_reads=None,
     pool_summary: dict[str, Any] | None = None,
+    page_summary: dict[str, Any] | None = None,
     candidate_ids: Sequence[int] | None = None,
     surface: str | None = None,
     track: bool = True,
     track_impressions: bool = True,
+    session_id: str = "",
+    seed_run_id: str | None = None,
 ) -> dict[str, Any]:
     effective_track = bool(track and track_impressions)
+    if isinstance(status, str):
+        status = status.strip()
+    effective_session_id = (current_session_id() or session_id or "").strip()
+    if effective_session_id:
+        _validate_identifier(effective_session_id, "session identifier")
+    authenticated_profile_id = (current_profile_id() or "").strip()
+    profile_id = authenticated_profile_id or "legacy"
     ranking_at = datetime.now(UTC)
     if decision_index is None and status not in {"decisions", "rejected", "maybe_later"}:
         decision_index = active_decision_identity_index(connection)
@@ -3561,6 +3878,12 @@ def _prepare_tracked_recommendations(
     base_pool = personalized_pool = None
     ranked = None
     recommendations = None
+    fallback_pool = None
+    has_more = False
+    planned_run_id = ""
+    exploration_seed = ""
+    run_session_id = ""
+    exploration_scope = ""
     interaction_events: list[dict[str, Any]] = []
     cached_vectors: dict[int, Any] = {}
     document_hashes: dict[int, str] | None = None
@@ -3582,7 +3905,6 @@ def _prepare_tracked_recommendations(
     llm_active = False
     llm_needs_network = False
     cached_llm_result: tuple[list[dict[str, Any]], dict[str, Any]] | None = None
-    profile_id = current_profile_id() or "legacy"
     profile_key = llm_reranker.current_llm_profile_key()
     top_k = max(0, int(settings.llm_rerank_top_k))
     discovery_metadata = empty_discovery_slate_diagnostics("not_discovery_request")
@@ -3603,6 +3925,19 @@ def _prepare_tracked_recommendations(
         int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
     ] = {}
     if can_personalize:
+        planned_run_id = str(uuid.uuid4())
+        run_session_id = effective_session_id
+        exploration_scope = f"{profile_id}:{effective_session_id}"
+        exploration_seed = _resolve_exploration_seed(
+            connection,
+            planned_run_id=planned_run_id,
+            offset=offset,
+            ranking_at=ranking_at,
+            profile_id=authenticated_profile_id,
+            session_id=effective_session_id,
+            seed_run_id=seed_run_id,
+            track_impressions=effective_track,
+        )
         try:
             # Score the full eligible recommendation pool before pagination so
             # a learned preference can promote a strong match from below the
@@ -3669,7 +4004,7 @@ def _prepare_tracked_recommendations(
             recommended_candidates = [
                 item for item in ranked if item.get("status") == "recommended"
             ]
-            if effective_track and not is_filtered and recommended_candidates:
+            if effective_track and recommended_candidates:
                 try:
                     llm_cfg = {
                         **effective_llm_rerank_settings(connection, private),
@@ -3703,20 +4038,16 @@ def _prepare_tracked_recommendations(
                                 "applied": False,
                                 "reason": "skipped_zero_head",
                             }
-                        elif int(offset) >= top_k:
-                            learning_metadata["llm_rerank"] = {
-                                "applied": False,
-                                "reason": "skipped_offset",
-                            }
                         elif len(recommended_candidates) < 2:
                             learning_metadata["llm_rerank"] = {
                                 "applied": False,
                                 "reason": "insufficient_candidates",
                             }
                         else:
+                            cache_only = is_filtered or int(offset) >= top_k
                             circuit = (
                                 None
-                                if rerank_with_llm_sync is not _default_rerank_with_llm_sync
+                                if cache_only or rerank_with_llm_sync is not _default_rerank_with_llm_sync
                                 else llm_reranker.get_circuit_breaker_state(
                                     profile_key,
                                     api_url=llm_cfg["api_url"],
@@ -3734,7 +4065,6 @@ def _prepare_tracked_recommendations(
                                     "cooldown_until": circuit.get("cooldown_until", ""),
                                 }
                             else:
-                                llm_active = True
                                 read_rows, llm_events = _load_llm_rerank_inputs(
                                     connection,
                                     interaction_events,
@@ -3753,7 +4083,13 @@ def _prepare_tracked_recommendations(
                                         max_delta=settings.llm_rerank_max_delta,
                                         mode=llm_cfg.get("mode", ""),
                                     )
-                                llm_needs_network = cached_llm_result is None
+                                llm_needs_network = not cache_only and cached_llm_result is None
+                                llm_active = llm_needs_network or cached_llm_result is not None
+                                if not llm_active and not is_filtered:
+                                    learning_metadata["llm_rerank"] = {
+                                        "applied": False,
+                                        "reason": "skipped_offset",
+                                    }
                 except Exception as exc:
                     LOGGER.warning(
                         "Failed to load LLM rerank inputs; serving personalized base slate: %s",
@@ -3762,6 +4098,8 @@ def _prepare_tracked_recommendations(
                     llm_active = False
                     llm_needs_network = False
         except Exception:
+            # Personalization must never take the recommendation service down.
+            # On malformed legacy evidence, return the existing champion order.
             LOGGER.exception(
                 "Interaction personalization failed; serving the base ranking"
             )
@@ -3776,52 +4114,24 @@ def _prepare_tracked_recommendations(
             visible_day_counts = {}
             llm_cfg = {}
             llm_active = False
-            if pool_summary is not None:
-                fallback_recommended = _recommendation_rows(
-                    connection,
-                    statuses=("recommended",),
-                    limit=None,
-                    identity_context=identity_context,
-                    decision_index=decision_index,
-                    candidate_ids=candidate_ids,
-                )
-                pool_summary["recommended_total"] = len(fallback_recommended)
-                pool_summary["recommendation_genres"] = _distinct_genres(
-                    fallback_recommended
-                )
-            recommendations = recommendation_list(
+            fallback_pool = recommendation_list(
                 connection,
                 status=status,
-                limit=limit,
-                offset=offset,
-                search=search,
-                genre=genre,
-                recommended_limit=recommended_limit,
+                limit=None,
+                offset=0,
                 identity_context=identity_context,
                 decision_index=decision_index,
                 include_imported=include_imported,
-                candidate_match_keys=candidate_match_keys,
                 candidate_ids=candidate_ids,
-            )
-            learning_metadata = {
-                "mode": "base_ranker_fallback",
-                "scope": "installation",
-                "applied": False,
-                "observed_books": 0,
-                "qualified_features": 0,
-                "semantic_evidence_books": 0,
-                "semantic_adjusted_candidates": 0,
-                "adjusted_candidates": 0,
-                "max_score_adjustment": 0.0,
-            }
-            discovery_metadata = empty_discovery_slate_diagnostics(
-                "base_ranker_fallback"
+                format_urls=False,
+                candidate_match_keys=candidate_match_keys,
             )
     else:
-        recommendations = recommendation_list(
+        fetch_limit = None if limit is None else max(0, int(limit)) + 1
+        batch = recommendation_list(
             connection,
             status=status,
-            limit=limit,
+            limit=fetch_limit,
             offset=offset,
             search=search,
             genre=genre,
@@ -3830,7 +4140,17 @@ def _prepare_tracked_recommendations(
             decision_index=decision_index,
             include_imported=include_imported,
             candidate_ids=candidate_ids,
+            format_urls=False,
         )
+        if limit is None:
+            recommendations = _format_recommendation_urls(batch)
+            has_more = False
+        else:
+            cap = max(0, int(limit))
+            recommendations = _format_recommendation_urls(batch[:cap])
+            has_more = len(batch) > cap
+        if page_summary is not None:
+            page_summary["has_more"] = has_more
 
     return {
         "status": status,
@@ -3840,15 +4160,23 @@ def _prepare_tracked_recommendations(
         "genre": genre,
         "is_filtered": is_filtered,
         "pool_summary": pool_summary,
+        "page_summary": page_summary,
         "recommended_limit": recommended_limit,
         "identity_context": identity_context,
         "decision_index": decision_index,
         "include_imported": include_imported,
+        "track_impressions": effective_track,
+        "planned_run_id": planned_run_id,
+        "exploration_seed": exploration_seed,
+        "run_session_id": run_session_id,
+        "exploration_scope": exploration_scope,
         "candidate_ids": candidate_ids,
         "surface": surface,
         "ranking_at": ranking_at,
         "can_personalize": can_personalize,
         "fallback_triggered": fallback_triggered,
+        "fallback_pool": fallback_pool,
+        "has_more": has_more,
         "base_pool": base_pool,
         "personalized_pool": personalized_pool,
         "ranked": ranked,
@@ -3872,6 +4200,7 @@ def _prepare_tracked_recommendations(
         "read_rows": read_rows,
         "llm_events": llm_events,
         "profile_id": profile_id,
+        "authenticated_profile_id": authenticated_profile_id,
         "profile_key": profile_key,
         "top_k": top_k,
         "private": private,
@@ -3884,7 +4213,17 @@ def _complete_tracked_recommendations(
     connection=None,
     track: bool = True,
     track_impressions: bool = True,
+    _return_has_more: bool = False,
 ):
+    page_summary = prepared.get("page_summary")
+
+    def _result(items: list[dict[str, Any]], active_run_id: str, more: bool):
+        if page_summary is not None:
+            page_summary["has_more"] = bool(more)
+        if _return_has_more:
+            return items, active_run_id, bool(more)
+        return items, active_run_id
+
     status = prepared["status"]
     limit = prepared["limit"]
     offset = prepared["offset"]
@@ -3893,6 +4232,13 @@ def _complete_tracked_recommendations(
     is_filtered = prepared["is_filtered"]
     pool_summary = prepared["pool_summary"]
     recommended_limit = prepared["recommended_limit"]
+    effective_track = bool(
+        track and track_impressions and prepared.get("track_impressions", True)
+    )
+    planned_run_id = prepared["planned_run_id"]
+    exploration_seed = prepared["exploration_seed"]
+    run_session_id = prepared["run_session_id"]
+    exploration_scope = prepared["exploration_scope"]
     candidate_ids = prepared.get("candidate_ids")
     surface = prepared.get("surface")
     ranking_at = prepared["ranking_at"]
@@ -3912,13 +4258,88 @@ def _complete_tracked_recommendations(
     performance_logger = logging.getLogger("uvicorn.error.bookward.performance")
     final_pool = None
 
-    if can_personalize and not prepared["fallback_triggered"] and ranked is not None:
+    if not can_personalize:
+        # Non-ranking requests (shortlist, history, decisions) never create a
+        # recommendation run or explore the tail.
+        return _result(recommendations, "", prepared["has_more"])
+
+    def _assemble_fallback_slate(raw_pool: list[dict[str, Any]]):
+        fallback_recommended = [
+            item for item in raw_pool if item.get("status") == "recommended"
+        ]
+        fallback_other = [
+            item for item in raw_pool if item.get("status") != "recommended"
+        ]
+        if pool_summary is not None:
+            pool_summary["recommended_total"] = len(fallback_recommended)
+            pool_summary["recommendation_genres"] = _distinct_genres(fallback_recommended)
+        if is_filtered:
+            fallback_recommended = [
+                item
+                for item in fallback_recommended
+                if _matches_recommendation_filter(item, search=search, genre=genre)
+            ]
+            fallback_other = [
+                item
+                for item in fallback_other
+                if _matches_recommendation_filter(item, search=search, genre=genre)
+            ]
+        if settings.exploration_enabled and fallback_recommended:
+            fallback_recommended = epsilon_tail_explore(
+                fallback_recommended,
+                epsilon=settings.exploration_epsilon,
+                stable_top_k=settings.exploration_stable_top_k,
+                rng=_exploration_rng(exploration_scope, exploration_seed),
+            )
+        (
+            fb_recommendations,
+            fb_discovery_slice,
+            fb_has_more,
+            fb_exposure_offset,
+            fb_run_limit,
+        ) = _slice_discovery_pool(
+            recommended=fallback_recommended,
+            non_recommended=fallback_other,
+            status=status,
+            limit=limit,
+            offset=offset,
+            recommended_limit=recommended_limit,
+        )
+        _format_recommendation_urls(fb_recommendations)
+        fb_learning_metadata = {
+            "mode": "base_ranker_fallback",
+            "scope": "installation",
+            "applied": False,
+            "observed_books": 0,
+            "qualified_features": 0,
+            "semantic_evidence_books": 0,
+            "semantic_adjusted_candidates": 0,
+            "adjusted_candidates": 0,
+            "max_score_adjustment": 0.0,
+        }
+        fb_discovery_metadata = empty_discovery_slate_diagnostics(
+            "base_ranker_fallback"
+        )
+        return (
+            fb_recommendations,
+            fb_discovery_slice,
+            fb_has_more,
+            fb_exposure_offset,
+            fb_run_limit,
+            fb_learning_metadata,
+            fb_discovery_metadata,
+        )
+
+    if not prepared["fallback_triggered"] and ranked is not None:
         try:
             recommended = [
                 item for item in ranked if item.get("status") == "recommended"
             ]
+            non_recommended = [
+                item for item in ranked if item.get("status") != "recommended"
+            ]
             if recommended:
-                if not is_filtered and prepared["llm_active"]:
+                if prepared["llm_active"]:
                     rerank_started = time.perf_counter()
                     if prepared["cached_llm_result"] is not None:
                         recommended, llm_diag = prepared["cached_llm_result"]
@@ -4017,29 +4438,45 @@ def _complete_tracked_recommendations(
                     if _matches_recommendation_filter(item, search=search, genre=genre)
                 ]
             if recommended:
-                recommended, discovery_metadata = diversify_discovery_slate(
+                diversified, discovery_metadata = diversify_discovery_slate(
                     recommended, cached_vectors
                 )
+                # Sample the discovery pool before pagination so shortlist/imported
+                # candidates never inflate tail_size and paginated discovery slices
+                # retain true pool marginal propensities.
+                if settings.exploration_enabled:
+                    diversified = epsilon_tail_explore(
+                        diversified,
+                        epsilon=settings.exploration_epsilon,
+                        stable_top_k=settings.exploration_stable_top_k,
+                        rng=_exploration_rng(exploration_scope, exploration_seed),
+                    )
+                recommended = diversified
             else:
                 discovery_metadata = empty_discovery_slate_diagnostics(
                     "no_recommended_candidates"
                 )
-            ranked = recommended + non_recommended
             if not is_filtered:
-                final_pool = _project_stage_pool(ranked)
-            if recommended_limit is not None and status is None and offset == 0:
-                remaining = [
-                    item
-                    for item in non_recommended
-                    if item.get("status") in {"saved", "imported", "new"}
-                ]
-                recommendations = (
-                    recommended[: max(0, int(recommended_limit))] + remaining
+                ranked_pool = (
+                    recommended
+                    if status == "recommended"
+                    else recommended + non_recommended
                 )
-            else:
-                start = max(0, int(offset))
-                end = None if limit is None else start + max(0, int(limit))
-                recommendations = ranked[start:end]
+                final_pool = _project_stage_pool(ranked_pool)
+            (
+                recommendations,
+                discovery_slice,
+                has_more,
+                exposure_offset,
+                run_limit,
+            ) = _slice_discovery_pool(
+                recommended=recommended,
+                non_recommended=non_recommended,
+                status=status,
+                limit=limit,
+                offset=offset,
+                recommended_limit=recommended_limit,
+            )
             _format_recommendation_urls(recommendations)
         except Exception:
             LOGGER.exception(
@@ -4047,60 +4484,54 @@ def _complete_tracked_recommendations(
             )
             base_pool = personalized_pool = final_pool = None
             llm_rerank_output = None
-            if pool_summary is not None:
-                fallback_recommended = _recommendation_rows(
+            if connection is not None:
+                post_fallback_pool = recommendation_list(
                     connection,
-                    statuses=("recommended",),
+                    status=status,
                     limit=None,
+                    offset=0,
                     identity_context=prepared["identity_context"],
                     decision_index=prepared.get("decision_index"),
+                    include_imported=prepared["include_imported"],
                     candidate_ids=candidate_ids,
+                    format_urls=False,
                 )
-                pool_summary["recommended_total"] = len(fallback_recommended)
-                pool_summary["recommendation_genres"] = _distinct_genres(fallback_recommended)
-            recommendations = recommendation_list(
-                connection,
-                status=status,
-                limit=limit,
-                offset=offset,
-                search=search,
-                genre=genre,
-                recommended_limit=recommended_limit,
-                identity_context=prepared["identity_context"],
-                decision_index=prepared.get("decision_index"),
-                include_imported=prepared["include_imported"],
-                candidate_ids=candidate_ids,
-            )
-            learning_metadata = {
-                "mode": "base_ranker_fallback",
-                "scope": "installation",
-                "applied": False,
-                "observed_books": 0,
-                "qualified_features": 0,
-                "semantic_evidence_books": 0,
-                "semantic_adjusted_candidates": 0,
-                "adjusted_candidates": 0,
-                "max_score_adjustment": 0.0,
-            }
-            discovery_metadata = empty_discovery_slate_diagnostics(
-                "base_ranker_fallback"
-            )
-
-    if not can_personalize or not track or not track_impressions:
-        # Non-ranking or explicitly untracked requests never create a
-        # recommendation run or explore the tail.
-        return recommendations, ""
-    if not recommendations and surface == "digest_review":
-        return recommendations, ""
-    # Keep exploration outside the scorer and behind an environment flag.  A
-    # disabled deployment receives the same deterministic order and scores as
-    # before, while enabled traffic records exact tail propensities.
-    if settings.exploration_enabled:
-        recommendations = epsilon_tail_explore(
+            else:
+                with connect() as fallback_con:
+                    post_fallback_pool = recommendation_list(
+                        fallback_con,
+                        status=status,
+                        limit=None,
+                        offset=0,
+                        identity_context=prepared["identity_context"],
+                        decision_index=prepared.get("decision_index"),
+                        include_imported=prepared["include_imported"],
+                        candidate_ids=candidate_ids,
+                        format_urls=False,
+                    )
+            (
+                recommendations,
+                discovery_slice,
+                has_more,
+                exposure_offset,
+                run_limit,
+                learning_metadata,
+                discovery_metadata,
+            ) = _assemble_fallback_slate(post_fallback_pool)
+    else:
+        (
             recommendations,
-            epsilon=settings.exploration_epsilon,
-            stable_top_k=settings.exploration_stable_top_k,
-        )
+            discovery_slice,
+            has_more,
+            exposure_offset,
+            run_limit,
+            learning_metadata,
+            discovery_metadata,
+        ) = _assemble_fallback_slate(prepared["fallback_pool"] or [])
+
+    if not discovery_slice or not effective_track:
+        return _result(recommendations, "", has_more)
+
     if is_filtered:
         decision_evidence = {
             "schema_version": EVIDENCE_SCHEMA_VERSION,
@@ -4127,6 +4558,7 @@ def _complete_tracked_recommendations(
                 "exploration_enabled": settings.exploration_enabled,
                 "exploration_epsilon": settings.exploration_epsilon,
                 "exploration_stable_top_k": settings.exploration_stable_top_k,
+                "exploration_seed": exploration_seed,
                 **({"surface": surface} if surface else {}),
             },
             visible_day_counts=visible_day_counts,
@@ -4148,10 +4580,15 @@ def _complete_tracked_recommendations(
         }
     persist_started = time.perf_counter()
     run_id = create_recommendation_run(
-        recommendations,
+        discovery_slice,
+        run_id=planned_run_id or None,
+        profile_id=prepared.get("authenticated_profile_id") or None,
+        session_id=run_session_id,
+        exploration_seed=exploration_seed or None,
         decision_evidence=decision_evidence,
         status=status,
-        limit=limit,
+        limit=run_limit,
+        offset=exposure_offset,
         surface=surface,
         ranking_metadata=learning_metadata,
         discovery_slate_metadata=discovery_metadata,
@@ -4161,7 +4598,7 @@ def _complete_tracked_recommendations(
         "bookward_recommendation_persist elapsed_ms=%.1f",
         (time.perf_counter() - persist_started) * 1000,
     )
-    return recommendations, run_id
+    return _result(recommendations, run_id, has_more)
 
 
 _NORMALIZED_READ_AT_SQL = normalized_date_sql("read_at")
@@ -4235,10 +4672,10 @@ def _normalize_read_at_input(
     return parsed_day.isoformat()
 
 
-def tracked_recommendations(
+def tracked_recommendations_page(
     *,
     status: str | None = None,
-    limit: int = 100,
+    limit: int | None = 100,
     offset: int = 0,
     search: str | None = None,
     genre: str | None = None,
@@ -4247,11 +4684,63 @@ def tracked_recommendations(
     identity_context=None,
     include_imported: bool = False,
     private: dict | None = None,
+    projected_reads=None,
     pool_summary: dict[str, Any] | None = None,
+    page_summary: dict[str, Any] | None = None,
     candidate_ids: Sequence[int] | None = None,
     surface: str | None = None,
     track: bool = True,
     track_impressions: bool = True,
+    session_id: str = "",
+    seed_run_id: str | None = None,
+) -> tuple[list[dict[str, Any]], str, bool]:
+    recommendations, run_id, has_more = tracked_recommendations(
+        status=status,
+        limit=limit,
+        offset=offset,
+        search=search,
+        genre=genre,
+        connection=connection,
+        recommended_limit=recommended_limit,
+        identity_context=identity_context,
+        include_imported=include_imported,
+        private=private,
+        projected_reads=projected_reads,
+        pool_summary=pool_summary,
+        page_summary=page_summary,
+        candidate_ids=candidate_ids,
+        surface=surface,
+        track=track,
+        track_impressions=track_impressions,
+        session_id=session_id,
+        seed_run_id=seed_run_id,
+        _return_has_more=True,
+    )
+    return recommendations, run_id, has_more
+
+
+def tracked_recommendations(
+    *,
+    status: str | None = None,
+    limit: int | None = 100,
+    offset: int = 0,
+    search: str | None = None,
+    genre: str | None = None,
+    connection=None,
+    recommended_limit: int | None = None,
+    identity_context=None,
+    include_imported: bool = False,
+    private: dict | None = None,
+    projected_reads=None,
+    pool_summary: dict[str, Any] | None = None,
+    page_summary: dict[str, Any] | None = None,
+    candidate_ids: Sequence[int] | None = None,
+    surface: str | None = None,
+    track: bool = True,
+    track_impressions: bool = True,
+    session_id: str = "",
+    seed_run_id: str | None = None,
+    _return_has_more: bool = False,
 ):
     effective_track = bool(track and track_impressions)
     if connection is not None:
@@ -4266,17 +4755,22 @@ def tracked_recommendations(
             identity_context=identity_context,
             include_imported=include_imported,
             private=private,
+            projected_reads=projected_reads,
             pool_summary=pool_summary,
+            page_summary=page_summary,
             candidate_ids=candidate_ids,
             surface=surface,
             track=effective_track,
-            track_impressions=track_impressions,
+            track_impressions=effective_track,
+            session_id=session_id,
+            seed_run_id=seed_run_id,
         )
         return _complete_tracked_recommendations(
             prepared,
             connection=connection,
             track=effective_track,
-            track_impressions=track_impressions,
+            track_impressions=effective_track,
+            _return_has_more=_return_has_more,
         )
 
     with connect() as read_con:
@@ -4291,25 +4785,31 @@ def tracked_recommendations(
             identity_context=identity_context,
             include_imported=include_imported,
             private=private,
+            projected_reads=projected_reads,
             pool_summary=pool_summary,
+            page_summary=page_summary,
             candidate_ids=candidate_ids,
             surface=surface,
             track=effective_track,
-            track_impressions=track_impressions,
+            track_impressions=effective_track,
+            session_id=session_id,
+            seed_run_id=seed_run_id,
         )
         if not prepared["llm_needs_network"]:
             return _complete_tracked_recommendations(
                 prepared,
                 connection=read_con,
                 track=effective_track,
-                track_impressions=track_impressions,
+                track_impressions=effective_track,
+                _return_has_more=_return_has_more,
             )
     # Release _LockedConnection before executing outbound LLM network I/O.
     return _complete_tracked_recommendations(
         prepared,
         connection=None,
         track=effective_track,
-        track_impressions=track_impressions,
+        track_impressions=effective_track,
+        _return_has_more=_return_has_more,
     )
 
 
@@ -4541,6 +5041,7 @@ def overview_payload(
     deferred_prepared = None
     recommendations: list[dict[str, Any]] = []
     run_id = ""
+    recommendations_has_more = False
     pool_summary: dict[str, Any] = {}
     decisions: list[dict[str, Any]] = []
     decisions_has_more = False
@@ -4622,16 +5123,19 @@ def overview_payload(
                 projected_reads=projected_reads,
                 pool_summary=pool_summary,
                 track=effective_track,
-                track_impressions=track_impressions,
+                track_impressions=effective_track,
             )
             if prepared["llm_needs_network"]:
                 deferred_prepared = prepared
             else:
-                recommendations, run_id = _complete_tracked_recommendations(
-                    prepared,
-                    connection=connection,
-                    track=effective_track,
-                    track_impressions=track_impressions,
+                recommendations, run_id, recommendations_has_more = (
+                    _complete_tracked_recommendations(
+                        prepared,
+                        connection=connection,
+                        track=effective_track,
+                        track_impressions=effective_track,
+                        _return_has_more=True,
+                    )
                 )
             history_list = [
                 dict(item)
@@ -4659,16 +5163,19 @@ def overview_payload(
                 projected_reads=projected_reads,
                 pool_summary=pool_summary,
                 track=effective_track,
-                track_impressions=track_impressions,
+                track_impressions=effective_track,
             )
             if prepared["llm_needs_network"]:
                 deferred_prepared = prepared
             else:
-                recommendations, run_id = _complete_tracked_recommendations(
-                    prepared,
-                    connection=connection,
-                    track=effective_track,
-                    track_impressions=track_impressions,
+                recommendations, run_id, recommendations_has_more = (
+                    _complete_tracked_recommendations(
+                        prepared,
+                        connection=connection,
+                        track=effective_track,
+                        track_impressions=effective_track,
+                        _return_has_more=True,
+                    )
                 )
             assert hydrated is not None
             hydrated["discover"] = effective_track
@@ -4727,25 +5234,34 @@ def overview_payload(
         )
 
     if deferred_prepared is not None:
-        recommendations, run_id = _complete_tracked_recommendations(
+        recommendations, run_id, recommendations_has_more = _complete_tracked_recommendations(
             deferred_prepared,
             connection=None,
             track=effective_track,
-            track_impressions=track_impressions,
+            track_impressions=effective_track,
+            _return_has_more=True,
         )
         settings_payload["llm_rerank"] = safe_llm_rerank_settings(connection=None)
-    for item in recommendations:
-        item["recommendation_run_id"] = (
-            run_id if item.get("status") == "recommended" else ""
-        )
+    effective_run_id = str(run_id or "")
+    recommendations = [
+        {
+            **item,
+            "recommendation_run_id": (
+                effective_run_id
+                if effective_run_id and item.get("status") == "recommended"
+                else ""
+            ),
+        }
+        for item in (recommendations or [])
+    ]
+    decisions = [
+        {
+            **item,
+            "recommendation_run_id": "",
+        }
+        for item in decisions
+    ]
     if view in (None, "discover"):
-        served_recommended = sum(
-            1 for item in recommendations if item.get("status") == "recommended"
-        )
-        recommendations_has_more = (
-            int(pool_summary.get("recommended_total", served_recommended))
-            > served_recommended
-        )
         recommendation_genres = list(pool_summary.get("recommendation_genres") or [])
     else:
         recommendations_has_more = False
@@ -4760,7 +5276,7 @@ def overview_payload(
         "decisions": decisions,
         "decisions_has_more": decisions_has_more,
         "decision_genres": decision_genres,
-        "recommendation_run_id": run_id,
+        "recommendation_run_id": effective_run_id,
         "sources": sources_list,
         "history": history_list,
         "settings": settings_payload,
@@ -5102,7 +5618,9 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
         new_rating = payload.rating if rating_updated else existing["rating"]
         new_read_at = normalized_read_at if read_at_updated else existing["read_at"]
         new_source = str(existing["source"] or "manual")
-        if read_at_updated and new_read_at is None and new_source == "manual":
+        if new_source == "demo":
+            new_source = "manual_history"
+        elif read_at_updated and new_read_at is None and new_source == "manual":
             new_source = "manual_history"
         con.execute(
             "UPDATE reads SET rating=?, read_at=?, source=? WHERE id=?",
@@ -6126,18 +6644,25 @@ async def _cached_rated_read_profile(
                     _RATED_READ_VECTOR_CACHE.move_to_end(refreshed_key)
                     return cached
 
+        expected_fence = embedding_target_fence_from_settings(config)
         extra_kwargs = (
             {"_as_numpy": True}
             if _cached_vectors_accepts_as_numpy(cached_vectors)
             else {}
         )
         try:
-            computed = await cached_vectors(embedder, "read", rated_reads, **extra_kwargs)
-        except JobClaimError:
+            with embedding_target_fence_scope(expected_fence):
+                computed = await cached_vectors(
+                    embedder, "read", rated_reads, **extra_kwargs
+                )
+        except (EmbeddingTargetSupersededError, JobClaimError) as exc:
+            if isinstance(exc, JobClaimError):
+                verify_restore_fence()
             _verify_rated_read_cache_generation(tenant_key)
-            computed = await cached_vectors(
-                embedder, "read", rated_reads, persist=False, **extra_kwargs
-            )
+            with embedding_target_fence_scope(None):
+                computed = await cached_vectors(
+                    embedder, "read", rated_reads, persist=False, **extra_kwargs
+                )
             stored_ephemeral, _ = await asyncio.to_thread(
                 _prepare_and_digest_rated_read_profile,
                 rated_reads,
@@ -6940,6 +7465,7 @@ def _recommendation_rows(
     identity_context=None,
     decision_index: WorkIdentityIndex | None = None,
     include_imported: bool = False,
+    page_summary: dict[str, Any] | None = None,
     candidate_match_keys: dict[
         int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
     ]
@@ -7005,7 +7531,10 @@ def _recommendation_rows(
             "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
             "WHERE "
             + " AND ".join(clauses)
-            + " ORDER BY CASE c.status WHEN 'recommended' THEN 0 ELSE 1 END, c.score DESC, c.id DESC"
+            + " ORDER BY CASE c.status WHEN 'recommended' THEN 0 ELSE 1 END, "
+            "c.score DESC, "
+            "COALESCE((SELECT f.id FROM feedback f WHERE f.candidate_id=c.id ORDER BY f.id DESC LIMIT 1), 0) DESC, "
+            "c.id DESC"
         )
     result = (
         [dict(item) for item in connection.execute(query, params).fetchall()]
@@ -7095,6 +7624,8 @@ def _recommendation_rows(
             if _matches_recommendation_filter(item, search=search, genre=genre)
         ]
     end = None if limit is None else offset + limit
+    if page_summary is not None:
+        page_summary["has_more"] = bool(end is not None and len(visible) > end)
     sliced = visible[offset:end]
     if is_decision_archive:
         return _enrich_decision_archive_rows(sliced, connection=connection)
@@ -7193,6 +7724,7 @@ def recommendation_list(
     include_imported: bool = False,
     candidate_ids: Sequence[int] | None = None,
     format_urls: bool = True,
+    page_summary: dict[str, Any] | None = None,
     candidate_match_keys: dict[
         int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
     ]
@@ -7212,6 +7744,7 @@ def recommendation_list(
             genre=genre,
             identity_context=identity_context,
             decision_index=decision_index,
+            page_summary=page_summary,
             candidate_match_keys=candidate_match_keys,
             candidate_ids=candidate_ids,
         )
@@ -7247,6 +7780,7 @@ def recommendation_list(
             identity_context=identity_context,
             decision_index=decision_index,
             include_imported=effective_include_imported,
+            page_summary=page_summary,
             candidate_match_keys=candidate_match_keys,
             candidate_ids=candidate_ids,
         )
@@ -7282,19 +7816,29 @@ def recommendations(
     offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
     search: Annotated[str | None, Query(max_length=200)] = None,
     genre: Annotated[str | None, Query(max_length=100)] = None,
+    seed_run_id: Annotated[
+        str | None,
+        Query(
+            min_length=8,
+            max_length=128,
+            pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$",
+        ),
+    ] = None,
 ):
-    values, run_id = tracked_recommendations(
+    values, run_id, has_more = tracked_recommendations_page(
         status=status,
         limit=limit,
         offset=offset,
         search=search,
         genre=genre,
         include_imported=status in {"saved", "imported", "all"},
+        seed_run_id=seed_run_id,
     )
     for item in values:
         item["recommendation_run_id"] = (
-            run_id if item.get("status") == "recommended" else ""
+            run_id if run_id and item.get("status") == "recommended" else ""
         )
+    response.headers["X-Bookward-Has-More"] = "true" if has_more else "false"
     if run_id:
         response.headers["X-Bookward-Recommendation-Run"] = run_id
     return values
@@ -7711,6 +8255,10 @@ def _clear_explicit_feedback_outcomes(
     )
 
 
+def _candidates_need_rescore(con, candidate_ids: Sequence[int]) -> bool:
+    return candidates_need_scoring_lineage_refresh(con, candidate_ids)
+
+
 def _apply_feedback(
     candidate_id: int,
     payload: FeedbackIn,
@@ -7723,6 +8271,7 @@ def _apply_feedback(
         "maybe_later": "maybe_later",
         "restore": "recommended",
     }[payload.action]
+    needs_rescore = False
     with transaction() as con:
         candidate = con.execute(
             "SELECT c.id, c.genres, c.source_id, c.status, COALESCE(s.enabled, 0) AS source_enabled, "
@@ -7794,6 +8343,10 @@ def _apply_feedback(
             )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
+        if status == "recommended":
+            needs_rescore = _candidates_need_rescore(con, [candidate_id])
+    if needs_rescore:
+        schedule_eager_rescore_if_needed()
     result = {
         "id": candidate_id,
         "status": status,
@@ -8025,10 +8578,16 @@ def _apply_undo_feedback(
     *,
     source: str = "ui_undo",
 ) -> dict[str, Any]:
+    needs_rescore = False
     with transaction() as con:
-        return _undo_feedback_in_connection(
+        restored = _undo_feedback_in_connection(
             con, candidate_id, payload.decision_id, source=source
         )
+        if restored["status"] in {"recommended", "new", "saved", "imported"}:
+            needs_rescore = _candidates_need_rescore(con, [candidate_id])
+    if needs_rescore:
+        schedule_eager_rescore_if_needed()
+    return restored
 
 
 @app.post("/api/recommendations/{candidate_id}/undo")
@@ -8208,6 +8767,7 @@ def _apply_bulk_feedback(
                 ).fetchall()
             }
         applied_statuses: set[str] = set()
+        restored_recommended_ids: list[int] = []
         for candidate_id in found:
             previous_status = candidate_rows[candidate_id]
             target_status = (
@@ -8216,6 +8776,8 @@ def _apply_bulk_feedback(
                 else status
             )
             applied_statuses.add(target_status)
+            if target_status == "recommended":
+                restored_recommended_ids.append(candidate_id)
             con.execute(
                 "UPDATE candidates SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
                 (target_status, candidate_id),
@@ -8273,6 +8835,11 @@ def _apply_bulk_feedback(
                 and previous_status != "read"
             ):
                 decisions.append({"id": candidate_id, "decision_id": int(feedback_id)})
+        needs_rescore = bool(restored_recommended_ids) and _candidates_need_rescore(
+            con, restored_recommended_ids
+        )
+    if needs_rescore:
+        schedule_eager_rescore_if_needed()
     effective_status = (
         "new"
         if payload.action == "restore" and applied_statuses == {"new"}
@@ -8312,6 +8879,7 @@ def _apply_bulk_undo_feedback(
         for sorted_decision_id in by_candidate[candidate_id]:
             ordered_items.append((candidate_id, sorted_decision_id))
     restored = []
+    needs_rescore = False
     with transaction() as con:
         for candidate_id, decision_id in ordered_items:
             restored.append(
@@ -8319,6 +8887,15 @@ def _apply_bulk_undo_feedback(
                     con, candidate_id, decision_id, source=source
                 )
             )
+        returning_ids = [
+            int(item["id"])
+            for item in restored
+            if item["status"] in {"recommended", "new", "saved", "imported"}
+        ]
+        if returning_ids:
+            needs_rescore = _candidates_need_rescore(con, returning_ids)
+    if needs_rescore:
+        schedule_eager_rescore_if_needed()
     return {"undone": len(restored), "items": restored}
 
 
@@ -10847,9 +11424,13 @@ def safe_settings(*, include_api_tokens: bool = True, connection=None, private=N
     except ValueError:
         media_type = "audiobook"
     digest = safe_digest_settings(private, connection)
+    embedding_backend, embedding_model = resolve_embedding_target(
+        private.get("embedding_backend") or settings.embedding_backend,
+        private.get("embedding_model") or settings.embedding_model,
+    )
     result = {
-        "embedding_backend": private.get("embedding_backend", settings.embedding_backend),
-        "embedding_model": private.get("embedding_model", settings.embedding_model),
+        "embedding_backend": embedding_backend,
+        "embedding_model": embedding_model,
         "embedding_url": private.get("embedding_url", settings.embedding_url),
         "embedding_api_key_set": bool(private.get("embedding_api_key")),
         "librarr_url": private.get("librarr_url", ""),
@@ -10909,6 +11490,11 @@ def delete_api_token(token_id: int):
 @app.post("/api/tokens/{token_id}/revoke")
 def revoke_api_token(token_id: int):
     return _revoke_api_token(token_id)
+
+@app.get("/api/settings")
+def get_settings():
+    return safe_settings(include_api_tokens=False)
+
 
 EMBEDDING_VERIFICATION_TIMEOUT_SECONDS = 90.0
 
@@ -10984,9 +11570,16 @@ async def update_settings(payload: EngineSettings, request: Request):
         and not values["librarr_api_key"].strip()
     ):
         raise HTTPException(400, "Enter a Librarr API key for the first connection.")
-    embedding_changed = any(
-        key in effective_fields_set and values[key] != current_values[key]
-        for key in embedding_fields
+    target_changed_initial = (
+        has_embedding_fields
+        and should_schedule_embedding_rebuild(current_values, values)
+    )
+    embedding_changed = has_embedding_fields and (
+        target_changed_initial
+        or any(
+            key in effective_fields_set and values[key] != current_values[key]
+            for key in embedding_fields
+        )
     )
     if embedding_changed:
         async def _verify_embedding_provider():
@@ -11019,10 +11612,17 @@ async def update_settings(payload: EngineSettings, request: Request):
                 400,
                 f"Embedding provider check failed: {safe_error_message(health.get('error','unknown error'))}",
             )
+        resolved_test_backend = getattr(test, "name", values["embedding_backend"])
+        updates["embedding_backend"] = resolved_test_backend
         updates["embedding_model"] = test.model
+        values["embedding_backend"] = resolved_test_backend
         values["embedding_model"] = test.model
     else:
-        health = {"ok": True, "checked": False, "model": values["embedding_model"]}
+        _, resolved_unchanged_model = resolve_embedding_target(
+            values["embedding_backend"],
+            values["embedding_model"],
+        )
+        health = {"ok": True, "checked": False, "model": resolved_unchanged_model}
     is_client_disconnected = getattr(request.state, "is_client_disconnected", None)
     disconnected = (
         await is_client_disconnected()
@@ -11032,32 +11632,58 @@ async def update_settings(payload: EngineSettings, request: Request):
     if disconnected or await request.is_disconnected():
         return JSONResponse({"saved": False}, status_code=499)
 
-    def _commit_settings():
+    def _persist_settings_and_enqueue() -> tuple[str | None, dict[str, object]]:
         with transaction() as con:
-            _, final_values = _merge_settings(private_settings(con))
+            stored_before = private_settings(con)
+            before_values, final_values = _merge_settings(stored_before)
             if (
                 not payload.clear_librarr_api_key
                 and "librarr_url" in effective_fields_set
                 and final_values["librarr_url"].strip()
                 and not final_values["librarr_api_key"].strip()
             ):
-                raise HTTPException(400, "Enter a Librarr API key for the first connection.")
+                raise HTTPException(
+                    400, "Enter a Librarr API key for the first connection."
+                )
+            resolved_backend, resolved_model = resolve_embedding_target(
+                final_values["embedding_backend"],
+                final_values["embedding_model"],
+            )
+            if resolved_backend == "local":
+                resolved_model = "hashing-768"
+            final_values["embedding_backend"] = resolved_backend
+            final_values["embedding_model"] = resolved_model
             upsert_settings(final_values, connection=con)
-            return final_values
+            safe_final_settings: dict[str, object] = {
+                "embedding_backend": final_values["embedding_backend"],
+                "embedding_model": final_values["embedding_model"],
+                "embedding_url": final_values["embedding_url"],
+                "embedding_api_key_set": bool(final_values["embedding_api_key"]),
+                "librarr_url": final_values["librarr_url"],
+                "librarr_api_key_set": bool(final_values["librarr_api_key"]),
+                "librarr_media_type": final_values["librarr_media_type"],
+            }
+            rebuild_job_id = (
+                schedule_embedding_rebuild_for_target_change(
+                    con,
+                    stored_before=stored_before,
+                    previous_settings=before_values,
+                    next_settings=final_values,
+                    enqueue_fn=enqueue_followup_job,
+                )
+                if has_embedding_fields
+                else None
+            )
+            return rebuild_job_id, safe_final_settings
 
-    final_values = await asyncio.to_thread(_commit_settings)
+    rebuild_job_id, saved_settings = await asyncio.to_thread(
+        _persist_settings_and_enqueue
+    )
     return {
         "saved": True,
         "embedding": health,
-        "settings": {
-            "embedding_backend": final_values["embedding_backend"],
-            "embedding_model": final_values["embedding_model"],
-            "embedding_url": final_values["embedding_url"],
-            "embedding_api_key_set": bool(final_values["embedding_api_key"]),
-            "librarr_url": final_values["librarr_url"],
-            "librarr_api_key_set": bool(final_values["librarr_api_key"]),
-            "librarr_media_type": final_values["librarr_media_type"],
-        },
+        "rebuild_job_id": rebuild_job_id,
+        "settings": saved_settings,
     }
 
 
@@ -11187,8 +11813,24 @@ def api_recommendations(
     offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
     search: Annotated[str | None, Query(max_length=200)] = None,
     genre: Annotated[str | None, Query(max_length=100)] = None,
+    seed_run_id: Annotated[
+        str | None,
+        Query(
+            min_length=8,
+            max_length=128,
+            pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$",
+        ),
+    ] = None,
 ):
-    return recommendations(response, status, limit, offset, search=search, genre=genre)
+    return recommendations(
+        response,
+        status,
+        limit,
+        offset,
+        search=search,
+        genre=genre,
+        seed_run_id=seed_run_id,
+    )
 
 
 @api_v1.post("/recommendations/bulk-feedback")
