@@ -1559,7 +1559,10 @@
       })),
     setState: (patch) => {
       if (patch.view !== undefined) activeView = patch.view;
-      if (patch.decisionFilter !== undefined) decisionFilter = patch.decisionFilter;
+      if (patch.decisionFilter !== undefined) {
+        if (patch.decisionFilter === "read" && decisionFilter !== "read") decisionsGenre = "";
+        decisionFilter = patch.decisionFilter;
+      }
       if (patch.digestMode !== undefined) digestMode = patch.digestMode;
     },
     getDigestReviewRequested: () => data.digestReview.requested,
@@ -4363,12 +4366,22 @@
 
   function trackRecommendation(
     node: HTMLElement,
-    detail: { candidateId: number; enabled?: boolean },
+    detail: { candidateId: number; runId: string; enabled: boolean },
   ) {
-    return observeRecommendationVisibility(node, {
-      ...detail,
-      onVisible: (candidateId) => recordBookEvent(candidateId, "visible"),
+    const options = (current: typeof detail) => ({
+      ...current,
+      enabled: current.enabled && current.runId.length >= 8,
+      onVisible: (candidateId: number) => {
+        if (getBookRunId(candidateId) === current.runId) {
+          recordBookEvent(candidateId, "visible");
+        }
+      },
     });
+    const visibility = observeRecommendationVisibility(node, options(detail));
+    return {
+      update: (next: typeof detail) => visibility.update(options(next)),
+      destroy: visibility.destroy,
+    };
   }
 
   $effect(() => {
@@ -5621,6 +5634,7 @@
               data-book-card={book.id}
               use:trackRecommendation={{
                 candidateId: book.id,
+                runId: String(book.recommendation_run_id || "").trim(),
                 enabled: view === "discover" && book.status === "recommended",
               }}
               out:fade={{ duration: motionDuration(160) }}
