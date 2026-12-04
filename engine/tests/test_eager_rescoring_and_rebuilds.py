@@ -853,14 +853,14 @@ def test_update_settings_offloads_sqlite_and_followup_enqueue_off_event_loop_thr
     from afterword_engine.database import database_lock
 
     recorded_threads: list[tuple[str, int, bool]] = []
-    orig_private_settings = main_module.private_settings
+    orig_private_settings = main_module._load_private_settings
     orig_enqueue_followup = main_module.enqueue_followup_job
 
     def tracked_private_settings(connection=None):
         tid = threading.get_ident()
         lock = database_lock()
         recorded_threads.append(
-            ("private_settings", tid, connection is not None and lock.is_locked() or True)
+            ("_load_private_settings", tid, connection is not None and lock.is_locked() or True)
         )
         return orig_private_settings(connection)
 
@@ -872,7 +872,7 @@ def test_update_settings_offloads_sqlite_and_followup_enqueue_off_event_loop_thr
         recorded_threads.append(("enqueue_followup_job", tid, connection is not None))
         return orig_enqueue_followup(kind, connection=connection)
 
-    monkeypatch.setattr(main_module, "private_settings", tracked_private_settings)
+    monkeypatch.setattr(main_module, "_load_private_settings", tracked_private_settings)
     monkeypatch.setattr(main_module, "enqueue_followup_job", tracked_enqueue_followup)
     monkeypatch.setattr(
         main_module,
@@ -903,8 +903,8 @@ def test_update_settings_offloads_sqlite_and_followup_enqueue_off_event_loop_thr
 
     loop_tid = asyncio.run(run())
     assert [name for name, _, _ in recorded_threads] == [
-        "private_settings",
-        "private_settings",
+        "_load_private_settings",
+        "_load_private_settings",
         "enqueue_followup_job",
     ]
     assert len(enqueue_connections) == 1 and enqueue_connections[0] is not None
