@@ -3,6 +3,13 @@ import pytest
 
 from afterword_engine.ranking import _read_day, normalized_vector_matrix, rank_candidates
 from afterword_engine.embeddings import cosine
+from identity_fixtures import (
+    ALTERNATE_EDITION_FIXTURES,
+    COAUTHOR_FIXTURES,
+    NEIGHBORING_SERIES_INSTALLMENT_FIXTURES,
+    clone_fixture,
+    make_verified_and_stale_work_id_rows,
+)
 
 
 def book(book_id, title, author, rating=None):
@@ -539,10 +546,11 @@ def test_normalize_explanation_items_names_clean_coauthor_and_preserves_section_
 
 
 def test_rank_candidates_retains_separate_ratings_for_numbered_series_volumes():
+    numbered = NEIGHBORING_SERIES_INSTALLMENT_FIXTURES["numbered_volumes"]
     reads = [
-        book(1, "Heartstopper (Heartstopper, #1)", "Alice Oseman", 2),
-        book(2, "Heartstopper (Heartstopper, #2)", "Alice Oseman", 5),
-        book(3, "The Expanse: Books, Book 3", "James S. A. Corey", 5),
+        clone_fixture(numbered["heartstopper_v1_candidate"], id=1),
+        clone_fixture(numbered["heartstopper_v2"], id=2),
+        clone_fixture(numbered["expanse_v3"], id=3),
     ]
     read_vectors = [
         [1.0, 0.0, 0.0],
@@ -952,3 +960,260 @@ def test_publication_era_reuses_read_profile_subsets_and_falls_back_for_external
     assert fallback_scores == [expected_ext]
     assert subset_calls == 4
     assert with_fallback == direct
+
+
+def test_duplicate_and_variant_reads_keep_most_recent_rated_entry_and_keep_sequels_distinct():
+    time_war = COAUTHOR_FIXTURES["time_war"]
+    piranesi = ALTERNATE_EDITION_FIXTURES["piranesi"]
+    dune_family = NEIGHBORING_SERIES_INSTALLMENT_FIXTURES["prefix_sequels_and_omnibuses"]
+    dark_tower = NEIGHBORING_SERIES_INSTALLMENT_FIXTURES["article_subtitled"]
+
+    older_paperback = clone_fixture(time_war["structured_read"], id=1)
+    newer_subtitled = clone_fixture(time_war["subtitled_ampersand_edition"], id=2)
+    candidate = book(10, "Near Time War", "Another Author")
+    with_variants = rank_candidates(
+        [older_paperback, newer_subtitled],
+        [[1.0, 0.0], [1.0, 0.0]],
+        [candidate],
+        [[1.0, 0.0]],
+    )
+    only_latest = rank_candidates(
+        [newer_subtitled],
+        [[1.0, 0.0]],
+        [candidate],
+        [[1.0, 0.0]],
+    )
+    assert with_variants[0]["score"] == only_latest[0]["score"]
+    assert with_variants[0]["score"] > 90.0
+
+    newer_lower_id = clone_fixture(piranesi["base"], id=5)
+    older_higher_id = clone_fixture(piranesi["unabridged_audio"], id=9)
+    chronological = rank_candidates(
+        [newer_lower_id, older_higher_id],
+        [[1.0, 0.0], [1.0, 0.0]],
+        [candidate],
+        [[1.0, 0.0]],
+    )
+    expected_latest = rank_candidates(
+        [newer_lower_id],
+        [[1.0, 0.0]],
+        [candidate],
+        [[1.0, 0.0]],
+    )
+    assert chronological[0]["score"] == expected_latest[0]["score"]
+
+    neighbor = {
+        "id": 3,
+        "title": "Independent Neighbor",
+        "author": "Third Author",
+        "rating": 3,
+        "read_at": "2025-01-01",
+    }
+    comma_variant_candidate = clone_fixture(
+        time_war["comma_unabridged_edition"],
+        id=-1,
+        title=time_war["structured_read"]["title"],
+    )
+    loo_variant = rank_candidates(
+        [newer_subtitled, neighbor],
+        [[1.0, 0.0], [0.0, 1.0]],
+        [comma_variant_candidate],
+        [[1.0, 0.0]],
+        exclude_candidate_identity=True,
+    )
+    loo_explicit = rank_candidates(
+        [neighbor],
+        [[0.0, 1.0]],
+        [comma_variant_candidate],
+        [[1.0, 0.0]],
+    )
+    assert loo_variant[0]["score"] == loo_explicit[0]["score"]
+
+    distinct_reads = [
+        clone_fixture(dune_family["dune"], id=1),
+        clone_fixture(dune_family["dune_messiah"], id=2),
+        clone_fixture(dune_family["dune_omnibus"], id=3),
+        clone_fixture(dark_tower["book_one"], id=4),
+        clone_fixture(dark_tower["book_two"], id=5),
+        clone_fixture(time_war["structured_read"], id=6, rating=5),
+        clone_fixture(time_war["solo_stage_adaptation"], id=7, rating=1),
+    ]
+    ranked_distinct = rank_candidates(
+        distinct_reads,
+        [[1.0, 0.0]] * len(distinct_reads),
+        [{"id": 99, "title": "New Sci-Fi", "author": "Frank Herbert"}],
+        [[1.0, 0.0]],
+    )[0]
+    assert any("mixed ratings" in reason for reason in ranked_distinct["explanation"])
+
+
+def test_verified_vs_stale_work_id_projection_deduplicates_ranking_without_collapsing_stale_ids():
+    from afterword_engine.ingestion import read_identity_rows_with_current_verified_work_ids
+
+    work_fixtures = make_verified_and_stale_work_id_rows()
+    dispossessed_distinct_read = {
+        "id": 104,
+        "title": "The Dispossessed",
+        "author": "Ursula K. Le Guin",
+        "openlibrary_work_id": work_fixtures["read_metadata_rows"][1]["verified_work_id"],
+        "rating": 5.0,
+        "read_at": "2024-01-10",
+    }
+    projected_reads = read_identity_rows_with_current_verified_work_ids(
+        [
+            work_fixtures["verified_read"],
+            work_fixtures["verified_read_newer_edition"],
+            work_fixtures["stale_read_current"],
+            dispossessed_distinct_read,
+        ],
+        work_fixtures["read_metadata_rows"],
+    )
+
+    solenoid_neighbor = book(10, "Maximalist European Fiction", "Another Author")
+    with_both_solenoid = rank_candidates(
+        projected_reads[:2],
+        [[1.0, 0.0], [1.0, 0.0]],
+        [solenoid_neighbor],
+        [[1.0, 0.0]],
+    )[0]
+    only_newer_solenoid = rank_candidates(
+        [projected_reads[1]],
+        [[1.0, 0.0]],
+        [solenoid_neighbor],
+        [[1.0, 0.0]],
+    )[0]
+    assert with_both_solenoid["score"] == only_newer_solenoid["score"]
+    assert with_both_solenoid["score"] > 90.0
+
+    leguin_candidate = book(11, "Hainish Novel", "Ursula K. Le Guin")
+    ranked_leguin = rank_candidates(
+        projected_reads[2:],
+        [[1.0, 0.0], [1.0, 0.0]],
+        [leguin_candidate],
+        [[1.0, 0.0]],
+    )[0]
+    assert any("mixed ratings" in line for line in ranked_leguin["explanation"])
+
+    loo_verified = rank_candidates(
+        [projected_reads[0], dispossessed_distinct_read],
+        [[1.0, 0.0], [0.0, 1.0]],
+        [work_fixtures["matching_decoupled_candidate"]],
+        [[1.0, 0.0]],
+        exclude_candidate_identity=True,
+    )[0]
+    loo_verified_explicit = rank_candidates(
+        [dispossessed_distinct_read],
+        [[0.0, 1.0]],
+        [work_fixtures["matching_decoupled_candidate"]],
+        [[1.0, 0.0]],
+    )[0]
+    assert loo_verified["score"] == loo_verified_explicit["score"]
+
+
+def test_contributor_key_compatibility_with_variant_deduplication_and_multi_exclusion():
+    from afterword_engine.ranking import rank_candidates_with_profile
+    from afterword_engine.read_profile import prepare_read_profile
+
+    good_omens = COAUTHOR_FIXTURES["good_omens"]
+    older_structured = clone_fixture(
+        good_omens["structured_read"],
+        id=1,
+        rating=2.0,
+        read_at="2024-03-01",
+    )
+    newer_subtitled_role_annotated = {
+        "id": 2,
+        "title": "Good Omens (Unabridged)",
+        "author": "Neil Gaiman (Goodreads Author) & Terry Pratchett (Author)",
+        "rating": 5.0,
+        "read_at": "2025-09-15",
+    }
+    baseline = book(3, "Neutral Anchor", "Baseline Author", rating=3.0)
+
+    candidates = [
+        book(10, "Going Postal", "Terry Pratchett (Goodreads Author)"),
+        book(11, "Neverwhere", "Neil Gaiman"),
+        book(12, "Another Collaboration", "Terry Pratchett & Neil Gaiman"),
+    ]
+    cand_vecs = [[0.6, 0.8]] * len(candidates)
+
+    with_variant_duplicates = rank_candidates(
+        [older_structured, newer_subtitled_role_annotated, baseline],
+        [[1.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+        candidates,
+        cand_vecs,
+    )
+    deduped_expected = rank_candidates(
+        [newer_subtitled_role_annotated, baseline],
+        [[1.0, 0.0], [0.0, 1.0]],
+        candidates,
+        cand_vecs,
+    )
+    assert with_variant_duplicates == deduped_expected
+    for row in with_variant_duplicates:
+        assert "You rated a book by this author highly" in row["explanation"]
+        assert not any("mixed ratings" in line for line in row["explanation"])
+
+    # Under legacy_read_identity=True (v3 replay), exact book_identity keeps both editions
+    # distinct while normalized contributor keys (#389) still credit Terry Pratchett on both.
+    legacy_v3 = rank_candidates(
+        [older_structured, newer_subtitled_role_annotated, baseline],
+        [[1.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+        [candidates[0]],
+        [cand_vecs[0]],
+        legacy_read_identity=True,
+    )[0]
+    assert any("mixed ratings" in line for line in legacy_v3["explanation"])
+    assert legacy_v3["score"] < with_variant_duplicates[0]["score"]
+
+    # Multi-exclusion under exclude_candidate_identity=True masks all matched history indices
+    # across single-contributor and multi-contributor candidate branches.
+    bridged_reads = [
+        {
+            "id": 1,
+            "title": "Unrelated Foreign Title",
+            "author": "Terry Pratchett",
+            "isbn": "9780060853983",
+            "rating": 5.0,
+            "read_at": "2025-01-01",
+        },
+        {
+            "id": 2,
+            "title": "Good Omens",
+            "author": "Neil Gaiman",
+            "additional_authors": "Terry Pratchett",
+            "openlibrary_work_id": "/works/OL262458W",
+            "rating": 5.0,
+            "read_at": "2025-02-01",
+        },
+        baseline,
+    ]
+    bridging_candidate = {
+        "id": 99,
+        "title": "Good Omens (Illustrated)",
+        "author": "Neil Gaiman & Terry Pratchett",
+        "isbn13": "9780060853983",
+        "quality_openlibrary_work_id": "/works/OL262458W",
+    }
+    bridged_profile = prepare_read_profile(
+        bridged_reads,
+        [[1.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+        retain_full_rows=False,
+    )
+    assert bridged_profile.size == 3
+    bridged_ranked = rank_candidates_with_profile(
+        bridged_profile,
+        [bridging_candidate],
+        [[1.0, 0.0]],
+        exclude_candidate_identity=True,
+        publication_era=False,
+    )[0]
+    baseline_only = rank_candidates(
+        [baseline],
+        [[0.0, 1.0]],
+        [bridging_candidate],
+        [[1.0, 0.0]],
+        publication_era=False,
+    )[0]
+    assert bridged_ranked["score"] == baseline_only["score"]
+    assert "You rated a book by this author highly" not in bridged_ranked["explanation"]

@@ -3979,6 +3979,48 @@ describe("page actions", () => {
         body: JSON.stringify({ read_at: "2024-06", timezone: "Asia/Tokyo" }),
       }),
     );
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          status: "read",
+          read_id: 19,
+          title: "Good Omens",
+          author: "Neil Gaiman",
+          rating: 5,
+          read_at: "2026-04-01",
+          already_present: true,
+          transitioned_shortlist_ids: [42, 77, 88, 77],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    const siblingBody = new FormData();
+    siblingBody.set("id", "42");
+    siblingBody.set("rating", "5");
+    siblingBody.set("read_at", "2026-04-01");
+    const siblingResult = await actions.markRead!({
+      request: new Request("http://afterword.test", { method: "POST", body: siblingBody }),
+    } as never);
+    expect(siblingResult).toEqual({
+      message: "Marked Read and added to your history with a 5-star rating.",
+      delta: {
+        books: [
+          { id: 42, status: "read" },
+          { id: 77, status: "read" },
+          { id: 88, status: "read" },
+        ],
+        read: {
+          id: 19,
+          candidate_id: 42,
+          title: "Good Omens",
+          author: "Neil Gaiman",
+          rating: 5,
+          read_at: "2026-04-01",
+          already_present: true,
+        },
+      },
+    });
   });
   it("loads active catalog sweep progress, remaining rows, and retry status in Settings", async () => {
     const overview = {
@@ -7040,6 +7082,98 @@ describe("page actions", () => {
 
   });
 
+  it("hydrates the selected Past decisions status page on direct SSR loads without recommendation attribution", async () => {
+    const requestedPaths: string[] = [];
+    const decisionItems = Array.from({ length: 24 }, (_, index) => ({
+      id: index + 1,
+      recommendation_run_id: "unexpected-run",
+      title: `Deferred Book ${index + 1}`,
+      author: "Reader",
+      description: "",
+      cover_url: "",
+      source_url: `https://example.com/${index + 1}`,
+      release_date: "2024-03-01",
+      date_kind: "publication",
+      genres: ["Fantasy"],
+      score: 40,
+      metadata_confidence: 0.9,
+      explanation: [],
+      status: "maybe_later",
+      source_name: "Curated",
+    }));
+    const fetchMock = vi.fn().mockImplementation((input: string | URL | Request) => {
+      const parsed = new URL(
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url,
+      );
+      const pathWithQuery = `${parsed.pathname}${parsed.search}`;
+      requestedPaths.push(pathWithQuery);
+      if (parsed.pathname === "/api/recommendations") {
+        return new Response(JSON.stringify(decisionItems), {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+            "x-bookward-has-more": "true",
+          },
+        });
+      }
+      if (parsed.pathname === "/api/overview") {
+        return new Response(
+          JSON.stringify({
+            recommendations: [],
+            decisions: [],
+            history: [],
+            sources: [],
+            settings: {
+              embedding_backend: "local",
+              embedding_model: "hashing-768",
+              embedding_url: "",
+              embedding_api_key_set: false,
+              librarr_url: "",
+              librarr_api_key_set: false,
+              librarr_media_type: "audiobook",
+              digest: {},
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected fetch path: ${pathWithQuery}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = (await load({
+      url: new URL("http://afterword.test/?view=decisions&filter=maybe_later"),
+      locals: { user: null },
+    } as never)) as {
+      decision_slice: {
+        status: string;
+        items: Array<{
+          recommendation_run_id: string;
+          status: string;
+          published_on: string | null;
+        }>;
+        has_more: boolean;
+      };
+    };
+
+    expect(requestedPaths.sort()).toEqual([
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=decisions&filter=maybe_later",
+      "/api/recommendations?status=maybe_later&limit=24&offset=0",
+    ]);
+    expect(result.decision_slice.status).toBe("maybe_later");
+    expect(result.decision_slice.items).toHaveLength(24);
+    expect(result.decision_slice.has_more).toBe(true);
+    expect(result.decision_slice.items[0]).toMatchObject({
+      status: "maybe_later",
+      recommendation_run_id: "",
+      published_on: "2024-03-01",
+    });
+  });
+
   it("forwards view and filter to /api/overview, preserves Settings side-request degradation and fatal 503s, and supports Discover digest_period", async () => {
     const baseOverview = (overrides: Record<string, unknown> = {}) => ({
       counts: {
@@ -7820,5 +7954,68 @@ describe("page actions", () => {
     expect(invalidMode.status).toBe(400);
     expect(invalidMode.data.message).toBe("Choose a valid LLM reranker mode.");
     expect(fetchMock).toHaveBeenCalledTimes(4);
+  });
+
+  it("maps unreadable_secrets from overview settings and defaults safely when omitted or restore-fenced", async () => {
+    const overviewWithUnreadable = {
+      recommendations: [],
+      history: [],
+      sources: [],
+      settings: {
+        embedding_backend: "local",
+        embedding_model: "hashing-768",
+        embedding_url: "",
+        embedding_api_key_set: false,
+        librarr_url: "",
+        librarr_api_key_set: false,
+        librarr_media_type: "audiobook",
+        digest: {},
+        unreadable_secrets: ["librarr_api_key", "llm_rerank_api_key"],
+      },
+    };
+    const fetchMock = vi.fn().mockImplementation(
+      () =>
+        new Response(JSON.stringify(overviewWithUnreadable), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const loaded = (await load({
+      url: new URL("http://afterword.test/?view=settings"),
+      locals: { user: null },
+    } as never)) as { profile: { unreadable_secrets: string[] } };
+    expect(loaded.profile.unreadable_secrets).toEqual([
+      "librarr_api_key",
+      "llm_rerank_api_key",
+    ]);
+
+    fetchMock.mockImplementation((input: RequestInfo | URL) => {
+      const target = String(input);
+      if (target.includes("/api/overview")) {
+        return new Response(
+          JSON.stringify({
+            detail:
+              "Profile database is unavailable because an interrupted restore has not been recovered. Restore a valid backup or ask an administrator to clear the restore journal.",
+          }),
+          { status: 503, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ backups: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    const fenced = (await load({
+      url: new URL("http://afterword.test/?view=settings"),
+      locals: { user: null },
+    } as never)) as {
+      restoreFenced: boolean;
+      profile: { unreadable_secrets: string[] };
+    };
+    expect(fenced.restoreFenced).toBe(true);
+    expect(fenced.profile.unreadable_secrets).toEqual([]);
   });
 });

@@ -2568,7 +2568,7 @@ def _assert_upgrade_from_populated_pre_v41_store(
             ).fetchall()
         ]
         assert applied_versions == list(
-            range(1, SCORING_BATCH_LINEAGE_MIGRATION_VERSION + 1)
+            range(1, MIGRATIONS[-1][0] + 1)
         )
         llm_settings = {
             str(r["key"]): str(r["value"])

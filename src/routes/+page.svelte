@@ -486,14 +486,36 @@
   let discoverFilterDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   let additionalDecisionBooks = $state<PageBook[]>([]);
   let unfilteredDecisionOffset = $state(untrack(() => workspaceDecisions.length));
-  let queriedDecisionBooks = $state<PageBook[]>([]);
-  let queriedDecisionOffset = $state(0);
-  let queriedDecisionsHasMore = $state(false);
-  let queriedDecisionLoadedKey = $state("");
-  let queriedDecisionPending = $state(false);
+  const initialDecisionApiStatus =
+    initialUrlState.decisionFilter === "maybe_later" ||
+    initialUrlState.decisionFilter === "rejected"
+      ? initialUrlState.decisionFilter
+      : "decisions";
+  const initialHydratedDecisionSlice = untrack(() =>
+    data.decision_slice?.status === initialDecisionApiStatus
+      ? data.decision_slice
+      : null,
+  );
+  let queriedDecisionBooks = $state<PageBook[]>(
+    initialHydratedDecisionSlice ? initialHydratedDecisionSlice.items : [],
+  );
+  let queriedDecisionOffset = $state(
+    initialHydratedDecisionSlice ? initialHydratedDecisionSlice.items.length : 0,
+  );
+  let queriedDecisionsHasMore = $state(
+    Boolean(initialHydratedDecisionSlice?.has_more),
+  );
+  let queriedDecisionLoadedKey = $state(
+    initialHydratedDecisionSlice
+      ? `${initialHydratedDecisionSlice.status}\u0000\u0000`
+      : "",
+  );
+  let queriedDecisionPending = $state(
+    initialDecisionApiStatus !== "decisions" && !initialHydratedDecisionSlice,
+  );
   let decisionQueryAbortController: AbortController | null = null;
   let decisionQueryDebounceTimer: ReturnType<typeof setTimeout> | null = null;
-  let previousQueriedDecisionStatus = "decisions";
+  let previousQueriedDecisionStatus = initialDecisionApiStatus;
   let discoverLoading = $state(false);
   let discoverLoadError = $state("");
   let recommendationsImmediate = $state(false);
@@ -2919,6 +2941,62 @@
     });
   }
 
+  function clearResolvedUnreadableSecrets(
+    actionKey: string,
+    formData: FormData,
+    responseData?: ActionResponseData,
+  ) {
+    const current = workspaceProfile.unreadable_secrets ?? [];
+    if (current.length === 0) return;
+    const resolved = new Set<string>();
+    const hasText = (name: string) =>
+      String(formData.get(name) ?? "").trim().length > 0;
+    if (actionKey === "goodreads-rss") {
+      resolved.add("goodreads_rss_url");
+    } else if (actionKey === "librarr") {
+      if (
+        hasText("apiKey") ||
+        responseData?.delta?.profile?.librar_connected === 0
+      ) {
+        resolved.add("librarr_api_key");
+      }
+    } else if (actionKey === "embeddings") {
+      if (formData.get("clearApiKey") === "on" || hasText("apiKey")) {
+        resolved.add("embedding_api_key");
+      }
+    } else if (actionKey === "google-books") {
+      if (formData.get("clear") === "on" || hasText("apiKey")) {
+        resolved.add("association_google_books_api_key");
+      }
+    } else if (actionKey === "llm-rerank") {
+      if (formData.get("clearApiKey") === "on" || hasText("apiKey")) {
+        resolved.add("llm_rerank_api_key");
+      }
+    } else if (actionKey === "digest-settings") {
+      if (formData.get("clearDiscord") === "on" || hasText("discordWebhook")) {
+        resolved.add("digest_discord_webhook_url");
+      }
+      if (formData.get("clearSmtpCredentials") === "on") {
+        resolved.add("digest_smtp_username");
+        resolved.add("digest_smtp_password");
+      } else {
+        if (hasText("smtpUsername")) resolved.add("digest_smtp_username");
+        if (String(formData.get("smtpPassword") ?? "").length > 0) {
+          resolved.add("digest_smtp_password");
+        }
+      }
+    }
+    if (resolved.size === 0) return;
+    const next = current.filter((key) => !resolved.has(key));
+    if (next.length !== current.length) {
+      workspaceProfile = {
+        ...workspaceProfile,
+        unreadable_secrets: next,
+      };
+    }
+  }
+
+
   type PendingFocusState = {
     expectedEpoch: number;
     doc: Document | undefined;
@@ -3076,6 +3154,7 @@
         );
         if (!reloadedWorkspace) {
           applyActionDelta(responseData?.delta);
+          clearResolvedUnreadableSecrets(actionKey, formData, responseData);
           if (
             !trackedUuidJob &&
             (actionKey === "source" ||
@@ -3128,9 +3207,15 @@
           }
         }
       },
-      onFailureData: ({ data: failureData }) => {
+      onFailureData: ({ key: actionKey, data: failureData, formData }) => {
         if (discoverSession.getEpoch() !== capturedEpoch) return;
         applyActionDelta(failureData?.delta);
+        if (
+          actionKey === "goodreads-rss" &&
+          failureData?.delta?.profile?.goodreads_url !== undefined
+        ) {
+          clearResolvedUnreadableSecrets(actionKey, formData, failureData);
+        }
       },
       onFinally: async ({ failed, submitter, state }) => {
         state.scoreMutationFence?.finish();
