@@ -1,6 +1,6 @@
 export type Recommendation = {
   id: number;
-  recommendation_run_id?: string;
+  recommendation_run_id?: string | null;
   title: string;
   author: string;
   description: string;
@@ -387,5 +387,65 @@ export function toPageBook(book: Recommendation): PageBook {
     explanation: [...book.explanation],
     reason: book.explanation.join(" · "),
     status: book.status,
+  };
+}
+
+export type RecommendationsPagePayload = {
+  items: PageBook[];
+  has_more: boolean;
+  recommendation_run_id: string;
+};
+
+export type UpstreamRecommendationsPage =
+  | Recommendation[]
+  | {
+      items?: Recommendation[];
+      has_more?: boolean;
+      recommendation_run_id?: string;
+    };
+
+export function toRecommendationsPage(options: {
+  data: UpstreamRecommendationsPage;
+  headers: Pick<Headers, "get">;
+  limit: number;
+}): RecommendationsPagePayload {
+  const { data, headers, limit } = options;
+  const isEnvelope = !Array.isArray(data);
+  const rawItems = Array.isArray(data)
+    ? data
+    : Array.isArray(data.items)
+      ? data.items
+      : [];
+  const headerHasMore = headers.get("x-bookward-has-more")?.trim().toLowerCase();
+  const hasMore =
+    headerHasMore === "true"
+      ? true
+      : headerHasMore === "false"
+        ? false
+        : isEnvelope && typeof data.has_more === "boolean"
+          ? data.has_more
+          : rawItems.length >= limit;
+  const headerRunId = headers.get("x-bookward-recommendation-run")?.trim() ?? "";
+  const envelopeRunId = isEnvelope ? (data.recommendation_run_id?.trim() ?? "") : "";
+  const sliced = rawItems.slice(0, limit);
+  const hasEligibleExposure = sliced.some((item) => item.status === "recommended");
+  const fallbackRunId = hasEligibleExposure ? headerRunId || envelopeRunId : "";
+  const items = sliced.map((item) => {
+    const recommendationRunId =
+      item.status === "recommended"
+        ? item.recommendation_run_id?.trim() || fallbackRunId
+        : "";
+    return toPageBook({ ...item, recommendation_run_id: recommendationRunId });
+  });
+  const recommendationRunId = hasEligibleExposure
+    ? fallbackRunId ||
+      items.find((item) => item.status === "recommended" && item.recommendation_run_id)
+        ?.recommendation_run_id ||
+      ""
+    : "";
+  return {
+    items,
+    has_more: hasMore,
+    recommendation_run_id: recommendationRunId,
   };
 }

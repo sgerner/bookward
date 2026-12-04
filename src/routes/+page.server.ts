@@ -16,6 +16,7 @@ import {
   OPML_LIMIT_MESSAGE,
   OPML_MAX_BYTES,
   engine,
+  engineWithHeaders,
   engineStatus,
   isPayloadTooLarge,
   resolveDeferredSessionUser,
@@ -46,7 +47,11 @@ import {
   buildEngineOverviewPath,
   mapOverviewSlicePayload,
 } from "#lib/server/overview.js";
-import { toPageBook } from "#lib/server/recommendations.js";
+import {
+  toPageBook,
+  toRecommendationsPage,
+  type UpstreamRecommendationsPage,
+} from "#lib/server/recommendations.js";
 import { hasCachedFormData, requestFormData } from "#lib/server/request-context.js";
 import { z } from "zod";
 import { fallbackBackupStatus, type BackupStatus } from "#lib/backup-status.js";
@@ -314,6 +319,16 @@ export const load: PageServerLoad = async ({ url, request, locals, cookies }) =>
     activeView === "decisions"
       ? readDecisionFilter(url.searchParams.get("filter"))
       : undefined;
+  const initialDecisionStatus =
+    activeView === "decisions" &&
+    (decisionFilter === "maybe_later" || decisionFilter === "rejected")
+      ? decisionFilter
+      : null;
+  const decisionSliceRequest = initialDecisionStatus
+    ? engineWithHeaders<UpstreamRecommendationsPage>(
+        `/api/recommendations?status=${initialDecisionStatus}&limit=24&offset=0`,
+      ).catch(() => null)
+    : Promise.resolve(null);
   const fetchBackupStatus = () =>
     engine<BackupStatus>("/api/backups")
       .then((status) => ({
@@ -367,6 +382,7 @@ export const load: PageServerLoad = async ({ url, request, locals, cookies }) =>
       const [initialBackupStatus] = await Promise.all([
         backupStatusRequest,
         catalogQualityRequest,
+        decisionSliceRequest,
       ]);
       const backupStatus = initialBackupStatus ?? (await fetchBackupStatus());
       const defaultDigest: DigestSettings = {
@@ -401,6 +417,7 @@ export const load: PageServerLoad = async ({ url, request, locals, cookies }) =>
         decisions: [],
         decisions_has_more: false,
         decision_genres: [],
+        decision_slice: null,
         history: [],
         readCount: 0,
         shortlistCount: 0,
@@ -447,9 +464,10 @@ export const load: PageServerLoad = async ({ url, request, locals, cookies }) =>
     }
     throwEngineUnavailable(error);
   }
-  const [rawBackupStatus, rawCatalogQuality] = await Promise.all([
+  const [rawBackupStatus, rawCatalogQuality, rawDecisionSlice] = await Promise.all([
     backupStatusRequest,
     catalogQualityRequest,
+    decisionSliceRequest,
   ]);
   const backupStatus: BackupStatus | null = rawBackupStatus
     ? {
@@ -462,6 +480,21 @@ export const load: PageServerLoad = async ({ url, request, locals, cookies }) =>
   const builtIn = overview.sources.find((source) => source.is_default);
   const mappedOverview = mapOverviewSlicePayload(overview);
   const { books } = mappedOverview;
+  const mappedDecisionSlice =
+    initialDecisionStatus && rawDecisionSlice
+      ? toRecommendationsPage({
+          data: rawDecisionSlice.data,
+          headers: rawDecisionSlice.headers,
+          limit: 24,
+        })
+      : null;
+  const decisionSlice = mappedDecisionSlice
+    ? {
+        status: initialDecisionStatus!,
+        items: mappedDecisionSlice.items,
+        has_more: mappedDecisionSlice.has_more,
+      }
+    : null;
   const overviewBooksById = new Map(books.map((book) => [book.id, book]));
   let digestReviewIds: number[] = [];
   let digestReviewBooks: typeof books = [];
@@ -500,6 +533,7 @@ export const load: PageServerLoad = async ({ url, request, locals, cookies }) =>
     decisions: mappedOverview.decisions,
     decisions_has_more: mappedOverview.decisions_has_more,
     decision_genres: mappedOverview.decision_genres,
+    decision_slice: decisionSlice,
     history: mappedOverview.history,
     readCount: mappedOverview.readCount,
     shortlistCount: mappedOverview.shortlistCount,

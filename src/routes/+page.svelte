@@ -460,14 +460,36 @@
   let discoverFilterDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   let additionalDecisionBooks = $state<PageBook[]>([]);
   let unfilteredDecisionOffset = $state(untrack(() => workspaceDecisions.length));
-  let queriedDecisionBooks = $state<PageBook[]>([]);
-  let queriedDecisionOffset = $state(0);
-  let queriedDecisionsHasMore = $state(false);
-  let queriedDecisionLoadedKey = $state("");
-  let queriedDecisionPending = $state(false);
+  const initialDecisionApiStatus =
+    initialUrlState.decisionFilter === "maybe_later" ||
+    initialUrlState.decisionFilter === "rejected"
+      ? initialUrlState.decisionFilter
+      : "decisions";
+  const initialHydratedDecisionSlice = untrack(() =>
+    data.decision_slice?.status === initialDecisionApiStatus
+      ? data.decision_slice
+      : null,
+  );
+  let queriedDecisionBooks = $state<PageBook[]>(
+    initialHydratedDecisionSlice ? initialHydratedDecisionSlice.items : [],
+  );
+  let queriedDecisionOffset = $state(
+    initialHydratedDecisionSlice ? initialHydratedDecisionSlice.items.length : 0,
+  );
+  let queriedDecisionsHasMore = $state(
+    Boolean(initialHydratedDecisionSlice?.has_more),
+  );
+  let queriedDecisionLoadedKey = $state(
+    initialHydratedDecisionSlice
+      ? `${initialHydratedDecisionSlice.status}\u0000\u0000`
+      : "",
+  );
+  let queriedDecisionPending = $state(
+    initialDecisionApiStatus !== "decisions" && !initialHydratedDecisionSlice,
+  );
   let decisionQueryAbortController: AbortController | null = null;
   let decisionQueryDebounceTimer: ReturnType<typeof setTimeout> | null = null;
-  let previousQueriedDecisionStatus = "decisions";
+  let previousQueriedDecisionStatus = initialDecisionApiStatus;
   let discoverLoading = $state(false);
   let discoverLoadError = $state("");
   let recommendationsImmediate = $state(false);

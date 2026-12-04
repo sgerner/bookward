@@ -7013,6 +7013,98 @@ describe("page actions", () => {
 
   });
 
+  it("hydrates the selected Past decisions status page on direct SSR loads without recommendation attribution", async () => {
+    const requestedPaths: string[] = [];
+    const decisionItems = Array.from({ length: 24 }, (_, index) => ({
+      id: index + 1,
+      recommendation_run_id: "unexpected-run",
+      title: `Deferred Book ${index + 1}`,
+      author: "Reader",
+      description: "",
+      cover_url: "",
+      source_url: `https://example.com/${index + 1}`,
+      release_date: "2024-03-01",
+      date_kind: "publication",
+      genres: ["Fantasy"],
+      score: 40,
+      metadata_confidence: 0.9,
+      explanation: [],
+      status: "maybe_later",
+      source_name: "Curated",
+    }));
+    const fetchMock = vi.fn().mockImplementation((input: string | URL | Request) => {
+      const parsed = new URL(
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url,
+      );
+      const pathWithQuery = `${parsed.pathname}${parsed.search}`;
+      requestedPaths.push(pathWithQuery);
+      if (parsed.pathname === "/api/recommendations") {
+        return new Response(JSON.stringify(decisionItems), {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+            "x-bookward-has-more": "true",
+          },
+        });
+      }
+      if (parsed.pathname === "/api/overview") {
+        return new Response(
+          JSON.stringify({
+            recommendations: [],
+            decisions: [],
+            history: [],
+            sources: [],
+            settings: {
+              embedding_backend: "local",
+              embedding_model: "hashing-768",
+              embedding_url: "",
+              embedding_api_key_set: false,
+              librarr_url: "",
+              librarr_api_key_set: false,
+              librarr_media_type: "audiobook",
+              digest: {},
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected fetch path: ${pathWithQuery}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = (await load({
+      url: new URL("http://afterword.test/?view=decisions&filter=maybe_later"),
+      locals: { user: null },
+    } as never)) as {
+      decision_slice: {
+        status: string;
+        items: Array<{
+          recommendation_run_id: string;
+          status: string;
+          published_on: string | null;
+        }>;
+        has_more: boolean;
+      };
+    };
+
+    expect(requestedPaths.sort()).toEqual([
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=decisions&filter=maybe_later",
+      "/api/recommendations?status=maybe_later&limit=24&offset=0",
+    ]);
+    expect(result.decision_slice.status).toBe("maybe_later");
+    expect(result.decision_slice.items).toHaveLength(24);
+    expect(result.decision_slice.has_more).toBe(true);
+    expect(result.decision_slice.items[0]).toMatchObject({
+      status: "maybe_later",
+      recommendation_run_id: "",
+      published_on: "2024-03-01",
+    });
+  });
+
   it("forwards view and filter to /api/overview, preserves Settings side-request degradation and fatal 503s, and supports Discover digest_period", async () => {
     const baseOverview = (overrides: Record<string, unknown> = {}) => ({
       counts: {
