@@ -6,6 +6,7 @@ import {
 
 export const JOB_POLL_INTERVAL_MS = 1500;
 export const JOB_MAX_CONSECUTIVE_POLL_ERRORS = 5;
+export const JOB_MAX_CONCURRENT_POLLS = 4;
 const MAX_FOLLOWUP_DEPTH = 4;
 const MAX_BATCH_FOLLOWUP_DEPTH = 100;
 const MAX_SETTLED_ID_HISTORY = 256;
@@ -97,12 +98,7 @@ export function normalizeOverviewJobs(raw: unknown): OverviewJobSnapshot {
 	const sourceIds: number[] = [];
 	if (Array.isArray(record.source_ids)) {
 		for (const item of record.source_ids) {
-			if (
-				typeof item === 'number' &&
-				Number.isSafeInteger(item) &&
-				item > 0 &&
-				!sourceIds.includes(item)
-			) {
+			if (typeof item === 'number' && Number.isSafeInteger(item) && item > 0 && !sourceIds.includes(item)) {
 				sourceIds.push(item);
 			}
 		}
@@ -294,8 +290,7 @@ function extractEmbeddedResultFailure(result: Record<string, unknown> | null): s
 						: entry.channel === 'email'
 							? 'Email'
 							: String(entry.channel || 'Channel');
-				const detail =
-					typeof entry.error === 'string' && entry.error.trim() ? entry.error.trim() : '';
+				const detail = typeof entry.error === 'string' && entry.error.trim() ? entry.error.trim() : '';
 				return detail ? `${label}: ${detail}` : `${label} delivery failed.`;
 			})
 			.join(' ');
@@ -408,6 +403,7 @@ function isScoreActionKey(actionKey: string): boolean {
 	return (
 		actionKey === 'history-rating' ||
 		actionKey === 'history-date' ||
+		actionKey === 'history-delete' ||
 		actionKey === 'llm-rerank' ||
 		actionKey === 'toggle-default' ||
 		actionKey.startsWith('read-') ||
@@ -453,6 +449,24 @@ export type CreateJobTrackerOptions = {
 	onPendingCleared?: () => void;
 };
 
+async function forEachWithConcurrency<T>(
+	values: readonly T[],
+	limit: number,
+	shouldContinue: () => boolean,
+	task: (value: T) => Promise<void>
+): Promise<void> {
+	let nextIndex = 0;
+	const workerCount = Math.min(limit, values.length);
+	await Promise.all(
+		Array.from({ length: workerCount }, async () => {
+			while (shouldContinue() && nextIndex < values.length) {
+				const value = values[nextIndex++] as T;
+				await task(value);
+			}
+		})
+	);
+}
+
 export function createJobTracker(options: CreateJobTrackerOptions = {}) {
 	const pollIntervalMs = options.pollIntervalMs ?? JOB_POLL_INTERVAL_MS;
 	const jobs = new Map<string, TrackedJobEntry>();
@@ -460,6 +474,7 @@ export function createJobTracker(options: CreateJobTrackerOptions = {}) {
 	let timer: ReturnType<typeof setInterval> | null = null;
 	let generation = 0;
 	let destroyed = false;
+	let pollInFlight = false;
 
 	function rememberSettledId(id: string) {
 		settledIds.add(id);
@@ -667,6 +682,16 @@ export function createJobTracker(options: CreateJobTrackerOptions = {}) {
 	}
 
 	async function pollNow(): Promise<void> {
+		if (pollInFlight) return;
+		pollInFlight = true;
+		try {
+			await pollNowInternal();
+		} finally {
+			pollInFlight = false;
+		}
+	}
+
+	async function pollNowInternal(): Promise<void> {
 		if (destroyed) return;
 		if (jobs.size === 0) {
 			stopTimer();
@@ -685,8 +710,11 @@ export function createJobTracker(options: CreateJobTrackerOptions = {}) {
 		let stateChanged = false;
 		const headers = options.getHeaders?.() ?? {};
 
-		await Promise.all(
-			entries.map(async (entry) => {
+		await forEachWithConcurrency(
+			entries,
+			JOB_MAX_CONCURRENT_POLLS,
+			() => !destroyed && pollGeneration === generation,
+			async (entry) => {
 				const controller = new AbortController();
 				entry.inFlight = true;
 				entry.abortController = controller;
@@ -763,8 +791,7 @@ export function createJobTracker(options: CreateJobTrackerOptions = {}) {
 						typeof payload.error === 'string' && payload.error.trim()
 							? payload.error.trim()
 							: null;
-					const embeddedFailure =
-						status === 'complete' ? extractEmbeddedResultFailure(result) : null;
+					const embeddedFailure = status === 'complete' ? extractEmbeddedResultFailure(result) : null;
 					const settled = toSettledRecord(entry, result, directError ?? embeddedFailure);
 
 					if (status === 'failed' || embeddedFailure) {
@@ -839,7 +866,7 @@ export function createJobTracker(options: CreateJobTrackerOptions = {}) {
 					}
 					entry.inFlight = false;
 				}
-			})
+			}
 		);
 
 		if (destroyed || pollGeneration !== generation) return;
@@ -1016,6 +1043,7 @@ function isPaginationResetAction(actionKey: string, kind: string): boolean {
 		actionKey === 'goodreads-rss' ||
 		actionKey === 'history-rating' ||
 		actionKey === 'history-date' ||
+		actionKey === 'history-delete' ||
 		actionKey.startsWith('read-') ||
 		actionKey.startsWith('shortlist-read-')
 	);
@@ -1051,6 +1079,7 @@ function didCatalogAuditChangeCandidates(result: Record<string, unknown> | null)
 		return false;
 	}
 	if (isUuidJobId(result.score_job_id)) {
+		// Chained `score` job will refresh recommendations once scoring completes.
 		return false;
 	}
 	if (Boolean(result.followup_deferred)) {
@@ -1112,7 +1141,10 @@ export function createActionJobCoordinator(options: ActionJobCoordinatorOptions)
 		return trackedSeq >= minSeq;
 	}
 
-	function recordAction(actionKey: string, meta: { sourceId?: number | null } = {}): number {
+	function recordAction(
+		actionKey: string,
+		meta: { sourceId?: number | null } = {}
+	): number {
 		const seq = ++sequence;
 		const sourceId = meta.sourceId ?? null;
 		if (sourceId !== null && sourceId > 0) {
@@ -1318,7 +1350,8 @@ export function createActionJobCoordinator(options: ActionJobCoordinatorOptions)
 				}
 				if (!isUuidJobId(result?.score_job_id)) {
 					const changed =
-						didSourceJobChangeCandidates(result) || Boolean(options.isServerPreparingDiscover?.());
+						didSourceJobChangeCandidates(result) ||
+						Boolean(options.isServerPreparingDiscover?.());
 					if (changed) {
 						needsDiscoverRefresh = true;
 						refreshesDecisions = true;
@@ -1371,6 +1404,7 @@ export function createActionJobCoordinator(options: ActionJobCoordinatorOptions)
 				continue;
 			}
 
+			// Fallback for any custom or future recommendation job kind.
 			if (!result?.skipped) {
 				needsDiscoverRefresh = true;
 				if (isPaginationResetAction(job.actionKey, kind)) {
@@ -1447,7 +1481,12 @@ export function createActionJobCoordinator(options: ActionJobCoordinatorOptions)
 				}
 			}
 
-			if (options.isServerPreparingDiscover?.() && options.getTrackerState().activeCount === 0) {
+			// If initial SSR load reported preparation active and the background job failed,
+			// refresh Discover once when no active jobs remain so empty-state preparation clears.
+			if (
+				options.isServerPreparingDiscover?.() &&
+				options.getTrackerState().activeCount === 0
+			) {
 				needsDiscoverRefresh = true;
 			}
 		}
@@ -1469,7 +1508,10 @@ export function createActionJobCoordinator(options: ActionJobCoordinatorOptions)
 			}
 		}
 
-		if (options.isServerPreparingDiscover?.() && options.getTrackerState().activeCount === 0) {
+		if (
+			options.isServerPreparingDiscover?.() &&
+			options.getTrackerState().activeCount === 0
+		) {
 			needsDiscoverRefresh = true;
 		}
 
@@ -1511,7 +1553,6 @@ export function createActionJobCoordinator(options: ActionJobCoordinatorOptions)
 			const capturedGeneration = resetGeneration;
 			const flushCountBefore = flushCount;
 			if (
-				!pendingDiscoverRefresh &&
 				inFlightScoreMutations === 0 &&
 				options.getTrackerState().scoringActive &&
 				options.pollActiveJobs

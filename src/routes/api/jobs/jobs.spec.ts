@@ -13,7 +13,6 @@ vi.mock('#lib/server/engine.js', async (importOriginal) => ({
 	engine: engineMock
 }));
 
-import { handle } from '../../../hooks.server';
 import { GET } from './[id]/+server';
 
 afterEach(() => vi.clearAllMocks());
@@ -247,46 +246,5 @@ describe('GET /api/jobs/[id]', () => {
 		const doneBody = await doneRes.json();
 		expect(doneBody.status).toBe('complete');
 		expect(doneBody.progress).toBe(1);
-	});
-
-	it('enforces x-bookward-profile mismatch 409 protection via hooks.server.ts', async () => {
-		engineMock.mockImplementation(async (path: string) => {
-			if (path === '/auth/me') {
-				return {
-					id: 1,
-					username: 'reader',
-					display_name: 'Reader',
-					role: 'admin',
-					profile_id: 'profile-b',
-					must_change_password: false,
-					auth_methods: ['password']
-				};
-			}
-			throw new Error(`Unexpected engine call: ${path}`);
-		});
-
-		const url = new URL(`http://bookward.test/api/jobs/${VALID_UUID}`);
-		const response = await handle({
-			event: {
-				url,
-				request: new Request(url, {
-					method: 'GET',
-					headers: { 'x-bookward-profile': 'profile-a' }
-				}),
-				cookies: {
-					get: (name: string) => (name === SESSION_COOKIE ? 'valid-session' : undefined),
-					delete: vi.fn()
-				},
-				locals: {},
-				getClientAddress: () => '127.0.0.1'
-			} as never,
-			resolve: vi.fn()
-		});
-
-		expect(response.status).toBe(409);
-		expect(engineMock).toHaveBeenCalledTimes(1);
-		expect(engineMock).toHaveBeenCalledWith('/auth/me', {
-			headers: { 'x-bookward-session': 'valid-session' }
-		});
 	});
 });

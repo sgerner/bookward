@@ -536,7 +536,7 @@ describe('account page SSR', () => {
 		visit(ast.fragment);
 
 		expect(inlineAlerts.length).toBeGreaterThanOrEqual(4);
-		expect(passwordAlerts).toHaveLength(4);
+		expect(passwordAlerts).toHaveLength(5);
 		for (const alert of [...inlineAlerts, ...passwordAlerts]) {
 			const attrMap = new Map(
 				alert.attributes
@@ -551,5 +551,278 @@ describe('account page SSR', () => {
 			const cls = attrMap.get('class') ?? '';
 			expect(cls).not.toMatch(/(?:^|\s)(?:p-\S+|text-\S+)(?:\s|$)/);
 		}
+	});
+
+	it('isolates forced-password updates by hiding the back link and secondary sections while preserving next and header Sign out', () => {
+		const { body } = render(AccountPage, {
+			props: {
+				data: {
+					...layoutThemeData,
+					user: {
+						id: 'temp-admin',
+						profile_id: 'temp-admin-profile',
+						username: 'temp-admin',
+						has_local_username: true,
+						display_name: 'Temp Admin',
+						role: 'admin',
+						must_change_password: true
+					},
+					methods: {
+						password_enabled: true,
+						has_local_username: true,
+						enrollment_verified: false,
+						recent_auth_verified: true,
+						oidc_identities: []
+					},
+					oidcEnabled: true,
+					enrollmentVerified: false,
+					recentAuthVerified: true,
+					forcePasswordChange: true,
+					next: '/admin',
+					reauthenticationRequired: false,
+					staleProfile: false,
+					identityLinked: false,
+					linkError: false,
+					enrollConfirmed: false,
+					enrollError: false
+				},
+				form: null
+			}
+		});
+
+		expect(body).toContain('action="/auth/logout"');
+		expect(body).toContain('Sign out');
+		expect(body).toContain('name="next" value="/admin"');
+		expect(body).toContain('Set a personal password before continuing.');
+		expect(body).not.toContain('← Bookward');
+		expect(body).not.toContain('Single sign-on');
+		expect(body).not.toContain('Active sessions');
+		expect(body).not.toContain('Reset reading history');
+		expect(body).not.toContain('Delete account');
+		expect(body).not.toContain('Manage accounts');
+	});
+
+	it('renders header Sign out and inline password or SSO step-up prompts without sign-out-and-back-in instructions', () => {
+		const staleLocal = render(AccountPage, {
+			props: {
+				data: {
+					...layoutThemeData,
+					user: {
+						id: 'local-1',
+						profile_id: 'local-profile',
+						username: 'alice',
+						has_local_username: true,
+						display_name: 'Alice',
+						role: 'user',
+						must_change_password: false
+					},
+					methods: {
+						password_enabled: true,
+						has_local_username: true,
+						enrollment_verified: false,
+						recent_auth_verified: false,
+						oidc_identities: []
+					},
+					oidcEnabled: true,
+					enrollmentVerified: false,
+					recentAuthVerified: false,
+					forcePasswordChange: false,
+					reauthenticationRequired: true,
+					identityLinked: false,
+					linkError: false,
+					enrollConfirmed: false,
+					enrollError: false
+				},
+				form: null
+			}
+		});
+
+		expect(staleLocal.body).toContain('← Bookward');
+		expect(staleLocal.body).toContain('action="/auth/logout"');
+		expect(staleLocal.body).toContain('action="?/confirmReauth"');
+		expect(staleLocal.body).toContain('Confirm your password below before linking single sign-on.');
+		expect(staleLocal.body).toContain('Confirm password');
+		expect(staleLocal.body).not.toContain('sign out and sign back in');
+		expect(staleLocal.body).not.toContain('Sign out and back in');
+
+		const confirmedLocal = render(AccountPage, {
+			props: {
+				data: {
+					...layoutThemeData,
+					user: {
+						id: 'local-1',
+						profile_id: 'local-profile',
+						username: 'alice',
+						has_local_username: true,
+						display_name: 'Alice',
+						role: 'user',
+						must_change_password: false
+					},
+					methods: {
+						password_enabled: true,
+						has_local_username: true,
+						enrollment_verified: false,
+						recent_auth_verified: false,
+						oidc_identities: []
+					},
+					oidcEnabled: true,
+					enrollmentVerified: false,
+					recentAuthVerified: false,
+					forcePasswordChange: false,
+					reauthenticationRequired: true,
+					identityLinked: false,
+					linkError: false,
+					enrollConfirmed: false,
+					enrollError: false
+				},
+				form: {
+					formId: 'confirmReauth',
+					message: 'Password confirmed for the next 10 minutes.'
+				}
+			}
+		});
+		expect(confirmedLocal.body).toContain('Password confirmed for the next 10 minutes.');
+		expect(confirmedLocal.body).toContain('Link SSO identity');
+		expect(confirmedLocal.body).not.toContain('action="?/confirmReauth"');
+	});
+
+	it('preserves forced-password isolation, next target, and OIDC recovery alerts across link, enroll, and stale-profile returns', () => {
+		const failedForcedLink = render(AccountPage, {
+			props: {
+				data: {
+					...layoutThemeData,
+					user: {
+						id: 'alice-1',
+						profile_id: 'alice-profile',
+						username: 'alice',
+						has_local_username: true,
+						display_name: 'Alice',
+						role: 'admin',
+						must_change_password: true
+					},
+					methods: {
+						password_enabled: true,
+						has_local_username: true,
+						enrollment_verified: false,
+						recent_auth_verified: true,
+						oidc_identities: []
+					},
+					oidcEnabled: true,
+					enrollmentVerified: false,
+					recentAuthVerified: true,
+					forcePasswordChange: true,
+					next: '/admin',
+					reauthenticationRequired: false,
+					staleProfile: false,
+					identityLinked: false,
+					linkError: 'conflict',
+					enrollConfirmed: false,
+					enrollError: false
+				},
+				form: null
+			}
+		});
+
+		expect(failedForcedLink.body).toContain('Set a personal password before continuing.');
+		expect(failedForcedLink.body).toContain('already linked to another Bookward account');
+		expect(failedForcedLink.body).toContain('action="?/changePassword"');
+		expect(failedForcedLink.body).toContain('name="next" value="/admin"');
+		expect(failedForcedLink.body).not.toContain('← Bookward');
+		expect(failedForcedLink.body).not.toContain('Single sign-on');
+		expect(failedForcedLink.body).not.toContain('Manage accounts');
+
+		const expiredForcedEnroll = render(AccountPage, {
+			props: {
+				data: {
+					...layoutThemeData,
+					user: {
+						id: 'sso-forced-1',
+						profile_id: 'sso-forced-profile',
+						username: '',
+						has_local_username: false,
+						display_name: 'SSO Reader',
+						role: 'admin',
+						must_change_password: true
+					},
+					methods: {
+						password_enabled: false,
+						has_local_username: false,
+						enrollment_verified: false,
+						recent_auth_verified: false,
+						oidc_identities: [
+							{
+								id: 1,
+								issuer: 'https://idp.example',
+								email: 'sso@example.test',
+								created_at: '2026-10-01T00:00:00Z'
+							}
+						]
+					},
+					oidcEnabled: true,
+					enrollmentVerified: false,
+					recentAuthVerified: false,
+					forcePasswordChange: true,
+					next: '/admin',
+					reauthenticationRequired: false,
+					staleProfile: false,
+					identityLinked: false,
+					linkError: false,
+					enrollConfirmed: false,
+					enrollError: 'expired'
+				},
+				form: null
+			}
+		});
+
+		expect(expiredForcedEnroll.body).toContain('Set a personal password before continuing.');
+		expect(expiredForcedEnroll.body).toContain(
+			'The single sign-on confirmation expired or could not be verified.'
+		);
+		expect(expiredForcedEnroll.body).toContain(
+			'/auth/oidc/start?intent=enroll&amp;profile_id=sso-forced-profile&amp;force_password_change=1&amp;next=%2Faccount%3Fnext%3D%252Fadmin'
+		);
+		expect(expiredForcedEnroll.body).not.toContain('← Bookward');
+		expect(expiredForcedEnroll.body).not.toContain('Active sessions');
+
+		const staleProfileReturn = render(AccountPage, {
+			props: {
+				data: {
+					...layoutThemeData,
+					user: {
+						id: 'alice-1',
+						profile_id: 'active-alice-profile',
+						username: 'alice',
+						has_local_username: true,
+						display_name: 'Alice Active',
+						role: 'user',
+						must_change_password: false
+					},
+					methods: {
+						password_enabled: true,
+						has_local_username: true,
+						enrollment_verified: false,
+						recent_auth_verified: true,
+						oidc_identities: []
+					},
+					oidcEnabled: true,
+					enrollmentVerified: false,
+					recentAuthVerified: true,
+					forcePasswordChange: false,
+					reauthenticationRequired: false,
+					staleProfile: true,
+					identityLinked: false,
+					linkError: false,
+					enrollConfirmed: false,
+					enrollError: false
+				},
+				form: null
+			}
+		});
+
+		expect(staleProfileReturn.body).toContain('different profile');
+		expect(staleProfileReturn.body).toContain('Reload');
+		expect(staleProfileReturn.body).toContain(
+			'/auth/oidc/start?intent=link&amp;profile_id=active-alice-profile'
+		);
 	});
 });

@@ -51,6 +51,7 @@
     type CatalogQuality,
   } from "#lib/catalog-quality.js";
   import {
+    createLibrarrWaitlistSubmit,
     createLogoutSubmit,
     createMarkReadSubmit,
     createPendingActionSubmit,
@@ -75,12 +76,23 @@
     scrollIntoStickyShellView,
     stickyShell,
     stickyShellToast,
+    syncStickyShell,
   } from "#lib/sticky-shell.js";
   import {
     isFocusableTarget,
     resolveFocusTarget,
     type FocusTarget,
   } from "#lib/actions/modal-focus.js";
+  import {
+    createActionJobCoordinator,
+    createEmptyJobTrackerSnapshot,
+    createJobTracker,
+    extractQueuedJobIds,
+    isUuidJobId,
+    normalizeOverviewJobs,
+    type JobTrackerSnapshot,
+    type ScoreMutationFence,
+  } from "#lib/job-tracker.js";
   import {
     isDocumentFocusLost,
     reconcilePendingFocusAfterUpdate,
@@ -98,17 +110,10 @@
   } from "#lib/motion.js";
   import { createTelemetryClient } from "#lib/telemetry.js";
   import {
-    createActionJobCoordinator,
-    createEmptyJobTrackerSnapshot,
-    createJobTracker,
-    extractQueuedJobIds,
-    isUuidJobId,
-    type JobTrackerSnapshot,
-    type ScoreMutationFence,
-  } from "#lib/job-tracker.js";
-  import {
     appendPagedBooks,
     applyBookStatusDeltas,
+    applyCandidateEligibilityPatchToBook,
+    applyCandidateEligibilityToBookSlices,
     applyReadHistoryDelta,
     applySourceEnabledToBookSlices,
     buildActiveWorkspaceReloadUrl,
@@ -135,6 +140,18 @@
   } from "#lib/page-state.js";
   import type { MappedOverviewSlicePayload } from "#lib/server/overview.js";
   import bookwardMark from "#lib/assets/bookward-mark.svg";
+  import {
+    buildReadDeletionFocusTargets,
+    formatReadRemovalConfirmation,
+    preserveFocusAfterReadDeletion,
+    shouldWarnGoodreadsFeedSync,
+    type ReadingHistoryDeleteTarget,
+    type RestoredCandidateSummary,
+  } from "#lib/reading-history-delete.js";
+  import {
+    getSharedRatingSession,
+    removeCachedReadingHistoryItem,
+  } from "#lib/components/reader/shared-rating-session.js";
   import type {
     ActionDeltaPayload,
     ActionResponseData,
@@ -147,10 +164,12 @@
     PageHistoryItem,
     PageProfile,
     PageSource,
+    RemoveReadBookItem,
   } from "#lib/components/reader/types.js";
   import type LibrarrModalType from "#lib/components/reader/LibrarrModal.svelte";
   import type MarkReadModalType from "#lib/components/reader/MarkReadModal.svelte";
   import type ReadingHistoryPanelType from "#lib/components/reader/ReadingHistoryPanel.svelte";
+  import type RemoveReadModalType from "#lib/components/reader/RemoveReadModal.svelte";
   import type SettingsViewType from "#lib/components/reader/SettingsView.svelte";
   import type SourcesViewType from "#lib/components/reader/SourcesView.svelte";
 
@@ -225,7 +244,6 @@
   let sliceHydrationRetrySeq = $state(0);
   let sliceHydrationAbortController: AbortController | null = null;
   let sliceHydrationGeneration = 0;
-  let inFlightDiscoverHydrationStale = false;
   let workspaceHistory = $state<PageHistoryItem[]>(untrack(() => data.history));
   let workspaceReadCount = $state<number>(untrack(() => data.readCount));
   let workspaceSources = $state<PageSource[]>(untrack(() => data.sources));
@@ -240,11 +258,6 @@
     untrack(() => data.catalogQuality ?? EMPTY_CATALOG_QUALITY),
   );
   let localScanningQueued = $state(false);
-  let jobTrackerState = $state<JobTrackerSnapshot>(
-    createEmptyJobTrackerSnapshot(),
-  );
-  let workspaceRefreshDepth = 0;
-  let bufferedRefreshDeltas: ActionDeltaPayload[] = [];
   const initialUrlState = untrack(() =>
     readUrlViewState(
       page.shallow?.url ?? page.url,
@@ -271,6 +284,7 @@
   >(null);
   let MarkReadModalComponent = $state<typeof MarkReadModalType | null>(null);
   let LibrarrModalComponent = $state<typeof LibrarrModalType | null>(null);
+  let RemoveReadModalComponent = $state<typeof RemoveReadModalType | null>(null);
 
   let sourcesViewPromise: Promise<typeof SourcesViewType> | null = null;
   let settingsViewPromise: Promise<typeof SettingsViewType> | null = null;
@@ -393,6 +407,14 @@
   let markReadInitialHistorical = $state(false);
   let markReadError = $state("");
   let markReadOpener = $state<Element | null>(null);
+  let removeReadItem = $state<RemoveReadBookItem | null>(null);
+  let removeReadSurface = $state<"history" | "recent">("history");
+  let removeReadTargetStatus = $state<ReadingHistoryDeleteTarget>("discover");
+  let removeReadNextFocusId = $state<number | null>(null);
+  let removeReadOpener = $state<Element | null>(null);
+  let removeReadPending = $state(false);
+  let removeReadError = $state("");
+  let removeReadRestoreFocus = $state(true);
   let todayIsoDate = $state(formatLocalIsoDate());
   let browserTimeZone = $state(resolveBrowserTimeZone());
   let discoverSearch = $state("");
@@ -450,10 +472,10 @@
   let decisionFilter = $state<DecisionFilter>(initialUrlState.decisionFilter);
   const sessionKey = {};
   let readingHistoryCacheKey = $state.raw<{}>({});
-  let readingHistoryScoreRefreshVersion = $state(0);
   let readingHistoryImmediate = $state(false);
   let readingHistoryVisibleCount = $state(30);
   let readingHistoryStatusMessage = $state("");
+  let readingHistoryScoreRefreshVersion = $state(0);
   // Keep identity sentinels outside `$state` to avoid proxying server arrays
   // and retriggering synchronization effects unnecessarily.
   let previousServerData: typeof data | null = untrack(() => data);
@@ -519,8 +541,20 @@
       undoBanners = snapshot.undoBanners;
       undoBanner = snapshot.announcedUndo;
     },
-    { profileId: untrack(() => data.user?.profile_id) },
+    {
+      autoDismiss: typeof window !== "undefined",
+      profileId: untrack(() => data.user?.profile_id),
+    },
   );
+  if (typeof window === "undefined") {
+    notifications.applyForm(untrack(() => form as FormState));
+  }
+  let jobTrackerState = $state<JobTrackerSnapshot>(
+    createEmptyJobTrackerSnapshot(),
+  );
+  let workspaceRefreshDepth = 0;
+  let bufferedRefreshDeltas: ActionDeltaPayload[] = [];
+  let lastTrackedFormRef: unknown = null;
   let defaultSourceEnabledOverride = $state<boolean | null>(null);
   let sourceEnabledOverrides = $state<Record<number, boolean>>({});
   let librarrUrlOverride = $state<string | null>(null);
@@ -635,11 +669,28 @@
     if (matchedSource) return sourceEnabled(matchedSource);
     return book.source_enabled !== false;
   }
+  function isBookQualityAccepted(book: PageBook) {
+    const qualityStatus = (book as { quality_status?: string | null }).quality_status;
+    return qualityStatus === undefined || qualityStatus === "accepted";
+  }
+  function isBookSourceFilterEligible(book: PageBook) {
+    return book.source_filter_eligible !== false;
+  }
   function isBookRestorable(book: PageBook) {
     return (
       isBookSourceEnabled(book) &&
-      (!book.quality_status || book.quality_status === "accepted")
+      isBookQualityAccepted(book) &&
+      isBookSourceFilterEligible(book)
     );
+  }
+  function disabledRestoreMessage(book: PageBook) {
+    if (!isBookSourceEnabled(book)) {
+      return "Re-enable this book’s source in Sources to return it to Discover. You can still shortlist it—and remove it later—or mark it read.";
+    }
+    if (!isBookQualityAccepted(book)) {
+      return "This book has not passed Discover catalog quality checks, so it stays off Discover. You can still shortlist it—and remove it later—or mark it read.";
+    }
+    return "Update this book’s source genre filters in Sources to return it to Discover. You can still shortlist it—and remove it later—or mark it read.";
   }
   const digestSettings = $derived(workspaceProfile.digest);
   const digestVisible = $derived(
@@ -870,12 +921,12 @@
   const discoverPreparation = $derived.by(() => {
     const base = workspacePreparation;
     const scanning = Boolean(
-      base.scanning || localScanningQueued || jobTrackerState.scanningActive,
+      base.scanning || jobTrackerState.scanningActive || localScanningQueued,
     );
     const scoring = Boolean(
       base.scoring ||
-        workspaceCatalogQuality.audit.active ||
-        jobTrackerState.scoringActive,
+        jobTrackerState.scoringActive ||
+        workspaceCatalogQuality.audit.active,
     );
     return {
       active: Boolean(base.active || scanning || scoring),
@@ -1057,6 +1108,9 @@
   );
   const formState = $derived((form ?? null) as FormState);
   const formIsError = $derived(Boolean(transientNotice?.error));
+  const formIsPending = $derived(
+    Boolean(transientNotice?.pending && !transientNotice?.error),
+  );
 
   function onNotificationFocusOut(event: FocusEvent) {
     const container = event.currentTarget as HTMLElement;
@@ -1097,9 +1151,6 @@
     sliceHydrationAbortController?.abort();
     const controller = new AbortController();
     sliceHydrationAbortController = controller;
-    if (target === "discover") {
-      inFlightDiscoverHydrationStale = false;
-    }
     const generation = ++sliceHydrationGeneration;
     const capturedProfileId = data.user?.profile_id ?? "";
     const headers = { "x-bookward-profile": capturedProfileId };
@@ -1153,6 +1204,9 @@
         }
         if (payload.preparation) {
           workspacePreparation = payload.preparation;
+        }
+        if (payload.overviewJobs) {
+          trackPassiveOverviewJobs(payload.overviewJobs);
         }
 
         if (target === "discover") {
@@ -1256,7 +1310,9 @@
     sliceHydrationRetrySeq += 1;
   }
 
-  async function reloadActiveWorkspace() {
+  async function reloadActiveWorkspace(
+    options: { preserveReadingHistory?: boolean } = {},
+  ) {
     sliceHydrationGeneration += 1;
     sliceHydrationAbortController?.abort();
     sliceHydrationAbortController = null;
@@ -1264,7 +1320,9 @@
     discoverFilterAbortController = null;
     decisionQueryAbortController?.abort();
     decisionQueryAbortController = null;
-    resetReadingHistory();
+    if (!options.preserveReadingHistory) {
+      resetReadingHistory();
+    }
 
     if (typeof window === "undefined") {
       await refreshAll();
@@ -1396,201 +1454,6 @@
     }
   }
 
-  async function runCoordinatedWorkspaceRefresh() {
-    workspaceRefreshDepth += 1;
-    try {
-      await reloadActiveWorkspace();
-      await tick();
-      if (workspaceRefreshDepth === 1 && bufferedRefreshDeltas.length > 0) {
-        const queuedDeltas = bufferedRefreshDeltas;
-        bufferedRefreshDeltas = [];
-        for (const delta of queuedDeltas) {
-          applyActionDelta(delta, undefined, {
-            skipRefill: true,
-            recordBufferedDelta: false,
-          });
-        }
-        refillDrainedActiveSlice(lastCardActionFocusSnapshot);
-      }
-    } finally {
-      workspaceRefreshDepth = Math.max(0, workspaceRefreshDepth - 1);
-      if (workspaceRefreshDepth === 0) {
-        bufferedRefreshDeltas = [];
-      }
-    }
-  }
-
-  const actionJobCoordinator = createActionJobCoordinator({
-    getActiveView: () => activeView,
-    getTrackerState: () => jobTracker.getState(),
-    pollActiveJobs: () => jobTracker.pollNow(),
-    isServerPreparingDiscover: () => Boolean(workspacePreparation.active),
-    applyDelta: (delta) =>
-      applyActionDelta(delta as unknown as ActionDeltaPayload),
-    refreshDiscoverWorkspace: async ({ resetPagination, refreshDecisions }) => {
-      localScanningQueued = false;
-      if (!hydratedSlices.discover && !digestRequested) {
-        if (resetPagination) {
-          resetClientPagination();
-        }
-        hydratedSlices = {
-          ...hydratedSlices,
-          saved: false,
-          ...(refreshDecisions ? { decisions: false } : {}),
-        };
-        if (
-          activeView === "discover" &&
-          (inFlightDiscoverHydrationStale ||
-            sliceHydrationErrors.discover !== "" ||
-            sliceHydrationAbortController === null)
-        ) {
-          inFlightDiscoverHydrationStale = false;
-          if (sliceHydrationAbortController !== null) {
-            sliceHydrationGeneration += 1;
-            sliceHydrationAbortController.abort();
-            sliceHydrationAbortController = null;
-          }
-          retrySliceHydration("discover");
-        }
-        return;
-      }
-      await runCoordinatedWorkspaceRefresh();
-      if (resetPagination) {
-        resetClientPagination();
-      }
-      if (activeView === "discover" && hasActiveDiscoverFilter) {
-        reloadFilteredDiscover();
-      }
-      if (activeView === "decisions" && isQueriedDecisionMode) {
-        reloadQueriedDecisions();
-      }
-    },
-    refreshQueriedDecisions: () => {
-      if (isQueriedDecisionMode) {
-        reloadQueriedDecisions();
-      }
-    },
-    reloadReadingHistoryItems: () => {
-      resetReadingHistory();
-    },
-    invalidateReadingHistoryScores: () => {
-      readingHistoryScoreRefreshVersion += 1;
-    },
-  });
-
-  const jobTracker = createJobTracker({
-    enabled: () => typeof window !== "undefined" && !restoreFenced,
-    getHeaders: () => profileHeaders,
-    onStateChange: (snapshot) => {
-      jobTrackerState = snapshot;
-      if (!snapshot.scanningActive && snapshot.activeCount === 0) {
-        localScanningQueued = false;
-      }
-    },
-    onSettled: (batch) => {
-      if (
-        batch.completed.some(
-          (job) =>
-            job.kind === "score" ||
-            job.kind === "rebuild_embeddings" ||
-            job.kind === "sync" ||
-            job.kind === "sync_due" ||
-            job.kind.startsWith("source:"),
-        ) &&
-        sliceHydrationAbortController !== null &&
-        !hydratedSlices.discover
-      ) {
-        inFlightDiscoverHydrationStale = true;
-      }
-      return actionJobCoordinator.handleSettledBatch(batch);
-    },
-    onCompletionNotice: (message) => {
-      announceActionSuccess(message);
-    },
-    onFailureNotice: (message, job) => {
-      if (!actionJobCoordinator.isSupersededScoreFailure(job)) {
-        announceActionError(message);
-      }
-    },
-  });
-
-  const activeScoreFences = new Map<string, ScoreMutationFence>();
-
-  function isScoreFormAction(actionKey: string): boolean {
-    return (
-      actionKey.startsWith("read-") ||
-      actionKey.startsWith("shortlist-read-") ||
-      actionKey === "llm-rerank" ||
-      actionKey === "toggle-default" ||
-      actionKey === "csv-import" ||
-      actionKey === "goodreads-csv" ||
-      actionKey === "rebuild-embeddings"
-    );
-  }
-
-  function shouldAnnounceJobCompletion(actionKey: string): boolean {
-    return (
-      actionKey === "sync" ||
-      actionKey === "rebuild-embeddings" ||
-      actionKey === "digest-run" ||
-      actionKey.startsWith("digest-test-") ||
-      actionKey.startsWith("digest-retry") ||
-      actionKey.startsWith("catalog-audit-")
-    );
-  }
-
-  function trackActionJobs(
-    actionKey: string,
-    payload: unknown,
-    trackedSeq?: number,
-  ) {
-    const ids = extractQueuedJobIds(payload);
-    if (ids.length === 0) return;
-    const record =
-      payload && typeof payload === "object"
-        ? (payload as Record<string, unknown>)
-        : {};
-    const primaryId = isUuidJobId(record.job_id) ? record.job_id.trim() : null;
-    const sourceId =
-      typeof record.source_id === "number" &&
-      Number.isSafeInteger(record.source_id) &&
-      record.source_id > 0
-        ? record.source_id
-        : null;
-    const seq =
-      trackedSeq ?? actionJobCoordinator.recordAction(actionKey, { sourceId });
-    const isReadOutcomeAction =
-      actionKey.startsWith("read-") || actionKey.startsWith("shortlist-read-");
-    for (const id of ids) {
-      const isPrimary = primaryId === null ? id === ids[0] : id === primaryId;
-      jobTracker.track({
-        jobIds: [id],
-        actionKey: isPrimary ? actionKey : "passive",
-        ...(isPrimary
-          ? {
-              sourceId,
-              trackedSeq: seq,
-              announceCompletion: shouldAnnounceJobCompletion(actionKey),
-            }
-          : isReadOutcomeAction
-            ? { kindHint: "read_metadata", announceCompletion: false }
-            : { announceCompletion: false }),
-      });
-    }
-  }
-
-  function beginReaderScoreMutation(actionKey: string): ScoreMutationFence {
-    return actionJobCoordinator.beginScoreMutation(actionKey);
-  }
-
-  function handleReaderScoreJobQueued(
-    actionKey: string,
-    payload: unknown,
-    trackedSeq?: number,
-  ) {
-    trackActionJobs(actionKey, payload, trackedSeq);
-  }
-
   function requestSettingsView(
     options: {
       clearError?: boolean;
@@ -1699,6 +1562,9 @@
       librarrChunkErrorBook = null;
       markReadChunkError = "";
       markReadChunkErrorRequest = null;
+      if (view === "discover") {
+        void actionJobCoordinator.flushDiscoverRefresh();
+      }
       if (typeof window !== "undefined") {
         if (view === "sources" && !untrack(() => ResolvedSourcesView)) {
           void requestSourcesView({ clearError: true });
@@ -1710,15 +1576,8 @@
         }
       }
     },
-    onViewChange: (view) => {
+    onViewChange: () => {
       notifications.dismissUndo();
-      if (view === "discover") {
-        queueMicrotask(() => {
-          if (activeView === "discover" && !restoreFenced) {
-            void actionJobCoordinator.flushDiscoverRefresh();
-          }
-        });
-      }
     },
     onResetDecisionPagination: () => {
       readingHistoryVisibleCount = 30;
@@ -2387,7 +2246,10 @@
     commitOptions?: CommitDeltaOptions,
   ) {
     if (!delta) return;
-    if (workspaceRefreshDepth > 0 && commitOptions?.recordBufferedDelta !== false) {
+    if (
+      (commitOptions?.recordBufferedDelta ?? true) &&
+      workspaceRefreshDepth > 0
+    ) {
       bufferedRefreshDeltas.push(delta);
     }
     if (delta.read) {
@@ -2466,6 +2328,42 @@
       filteredDiscoverBooks = updatedSlices.filteredDiscoverBooks;
       queriedDecisionBooks = updatedSlices.queriedDecisionBooks;
       detachedBooks = updatedSlices.detachedBooks;
+    }
+    if (delta.candidateEligibility?.length) {
+      const updatedSlices = applyCandidateEligibilityToBookSlices(
+        {
+          serverBooks: workspaceDiscoverBooks,
+          serverShortlistBooks: workspaceShortlistBooks,
+          serverDecisions: workspaceDecisions,
+          digestReviewBooks: workspaceDigestBooks ?? [],
+          additionalDiscoverBooks,
+          additionalDecisionBooks,
+          filteredDiscoverBooks,
+          queriedDecisionBooks,
+          detachedBooks,
+        },
+        delta.candidateEligibility,
+      );
+      workspaceDiscoverBooks = updatedSlices.serverBooks;
+      workspaceShortlistBooks = updatedSlices.serverShortlistBooks;
+      workspaceDecisions = updatedSlices.serverDecisions;
+      if (Array.isArray(workspaceDigestBooks)) {
+        workspaceDigestBooks = updatedSlices.digestReviewBooks;
+      }
+      additionalDiscoverBooks = updatedSlices.additionalDiscoverBooks;
+      additionalDecisionBooks = updatedSlices.additionalDecisionBooks;
+      filteredDiscoverBooks = updatedSlices.filteredDiscoverBooks;
+      queriedDecisionBooks = updatedSlices.queriedDecisionBooks;
+      detachedBooks = updatedSlices.detachedBooks;
+      for (const patch of delta.candidateEligibility) {
+        const snapshotEntry = undoBookSnapshots.get(patch.id);
+        if (snapshotEntry) {
+          undoBookSnapshots.set(patch.id, {
+            ...snapshotEntry,
+            book: applyCandidateEligibilityPatchToBook(snapshotEntry.book, patch),
+          });
+        }
+      }
     }
     if (delta.profile) {
       workspaceProfile = {
@@ -2592,6 +2490,192 @@
     });
   }
 
+  async function runCoordinatedWorkspaceRefresh(
+    options: { preserveReadingHistory?: boolean } = {},
+  ) {
+    workspaceRefreshDepth += 1;
+    try {
+      await reloadActiveWorkspace(options);
+      await tick();
+    } finally {
+      workspaceRefreshDepth = Math.max(0, workspaceRefreshDepth - 1);
+      if (workspaceRefreshDepth === 0 && bufferedRefreshDeltas.length > 0) {
+        const queued = bufferedRefreshDeltas;
+        bufferedRefreshDeltas = [];
+        for (const delta of queued) {
+          applyActionDelta(delta, undefined, { recordBufferedDelta: false });
+        }
+      }
+    }
+  }
+
+  const actionJobCoordinator = createActionJobCoordinator({
+    getActiveView: () => activeView,
+    getTrackerState: () => jobTracker.getState(),
+    isServerPreparingDiscover: () => Boolean(workspacePreparation.active),
+    pollActiveJobs: () => jobTracker.pollNow(),
+    applyDelta: (delta) => {
+      applyActionDelta(delta as unknown as ActionDeltaPayload);
+    },
+    refreshDiscoverWorkspace: async ({ resetPagination, refreshDecisions }) => {
+      if (!hydratedSlices.discover && !digestRequested) {
+        if (
+          hydratedSlices.saved ||
+          (refreshDecisions && hydratedSlices.decisions)
+        ) {
+          hydratedSlices = {
+            ...hydratedSlices,
+            saved: false,
+            ...(refreshDecisions ? { decisions: false } : {}),
+          };
+        }
+        if (resetPagination) {
+          resetClientPagination();
+        }
+        if (
+          activeView === "discover" &&
+          (sliceHydrationAbortController !== null ||
+            sliceHydrationErrors.discover !== "")
+        ) {
+          sliceHydrationGeneration += 1;
+          sliceHydrationAbortController?.abort();
+          sliceHydrationAbortController = null;
+          retrySliceHydration("discover");
+        }
+        if (hasActiveDiscoverFilter) reloadFilteredDiscover();
+        if (refreshDecisions && isQueriedDecisionMode) reloadQueriedDecisions();
+        return;
+      }
+      await runCoordinatedWorkspaceRefresh();
+      if (resetPagination) {
+        resetClientPagination();
+      }
+      if (hasActiveDiscoverFilter) reloadFilteredDiscover();
+      if (refreshDecisions && isQueriedDecisionMode) reloadQueriedDecisions();
+    },
+    refreshQueriedDecisions: () => {
+      if (isQueriedDecisionMode) reloadQueriedDecisions();
+    },
+    reloadReadingHistoryItems: () => {
+      resetReadingHistory();
+    },
+    invalidateReadingHistoryScores: () => {
+      readingHistoryScoreRefreshVersion += 1;
+    },
+  });
+
+  const jobTracker = createJobTracker({
+    enabled: () => typeof window !== "undefined" && !restoreFenced,
+    getHeaders: () => profileHeaders,
+    onStateChange: (next) => {
+      jobTrackerState = next;
+    },
+    onSettled: async (batch) => {
+      await actionJobCoordinator.handleSettledBatch(batch);
+    },
+    onCompletionNotice: (notice) => {
+      announceActionSuccess(notice);
+    },
+    onFailureNotice: (notice, job) => {
+      if (!actionJobCoordinator.isSupersededScoreFailure(job)) {
+        announceActionError(notice);
+      }
+    },
+    onPendingCleared: () => {
+      notifications.clearPending();
+    },
+  });
+
+  function actionSourceIdFromKey(key: string): number | null {
+    for (const prefix of [
+      "source-lifecycle-",
+      "source-filters-",
+      "refresh-source-",
+      "toggle-source-",
+      "edit-source-",
+    ]) {
+      if (key.startsWith(prefix)) {
+        const parsed = Number(key.slice(prefix.length));
+        if (Number.isSafeInteger(parsed) && parsed > 0) return parsed;
+      }
+    }
+    return null;
+  }
+
+  function doesToggleSourceQueueScoreOnly(sourceId: number | null): boolean {
+    if (sourceId === null) return false;
+    const source = workspaceSources.find((item) => item.id === sourceId);
+    if (!source) return false;
+    if (source.kind !== "web") return true;
+    if (source.lifecycle !== "one_time") return false;
+    return (
+      Boolean(source.last_scanned_at) ||
+      Boolean(
+        source.last_attempted_at &&
+          (source.last_status === "empty:0" ||
+            source.last_status === "filtered:0" ||
+            source.last_status === "unverified:0"),
+      )
+    );
+  }
+
+  function trackActionJobs(
+    actionKey: string,
+    payload: unknown,
+    fallbackSourceId: number | null = null,
+    options: {
+      trackedSeq?: number;
+      recordMutation?: boolean;
+      kindHint?: string;
+    } = {},
+  ): boolean {
+    const record =
+      payload && typeof payload === "object"
+        ? (payload as Record<string, unknown>)
+        : {};
+    const payloadSourceId =
+      typeof record.source_id === "number" &&
+      Number.isSafeInteger(record.source_id) &&
+      record.source_id > 0
+        ? record.source_id
+        : null;
+    const sourceId =
+      payloadSourceId ?? fallbackSourceId ?? actionSourceIdFromKey(actionKey);
+    const trackedSeq =
+      options.trackedSeq !== undefined
+        ? options.trackedSeq
+        : options.recordMutation === false
+          ? 0
+          : actionJobCoordinator.recordAction(actionKey, { sourceId });
+    const jobIds = extractQueuedJobIds(payload);
+    if (!jobIds.length) return false;
+    const pending = Boolean(record.pending);
+    jobTracker.track({
+      jobIds,
+      actionKey,
+      kindHint: options.kindHint,
+      sourceId: options.kindHint === "score" ? null : sourceId,
+      announceCompletion: pending,
+      trackedSeq,
+    });
+    return jobIds.some((id) => isUuidJobId(id));
+  }
+
+  function beginReaderScoreMutation(actionKey: string): ScoreMutationFence {
+    return actionJobCoordinator.beginScoreMutation(actionKey);
+  }
+
+  function handleReaderScoreJobQueued(
+    actionKey: string,
+    payload: unknown,
+    trackedSeq?: number,
+  ) {
+    trackActionJobs(actionKey, payload, null, {
+      trackedSeq,
+      recordMutation: false,
+    });
+  }
+
   function submitMarkRead(bookId: number): SubmitFunction {
     const fallbackBook =
       markReadBook?.id === bookId
@@ -2600,6 +2684,7 @@
     const fallbackMap = fallbackBook
       ? new Map<number, PageBook>([[bookId, fallbackBook]])
       : undefined;
+    const actionKey = `shortlist-read-${bookId}`;
     let scoreMutationFence: ScoreMutationFence | null = null;
     return createMarkReadSubmit<ActionResponseData>({
       bookId,
@@ -2607,22 +2692,19 @@
       setError: (message) => {
         markReadError = message;
       },
-      setPending: (actionKey, pending) => {
-        withPending(actionKey, pending);
+      setPending: (key, pending) => {
         if (pending) {
-          scoreMutationFence = actionJobCoordinator.beginScoreMutation(actionKey);
+          scoreMutationFence?.finish();
+          scoreMutationFence =
+            actionJobCoordinator.beginScoreMutation(actionKey);
         } else {
           scoreMutationFence?.finish();
           scoreMutationFence = null;
         }
+        withPending(key, pending);
       },
       startOptimistic: optimisticShortlistRead,
       onSuccess: (responseData) => {
-        trackActionJobs(
-          `shortlist-read-${bookId}`,
-          responseData,
-          scoreMutationFence?.seq,
-        );
         const markReadRefillFocus: CardFocusSnapshot | null = markReadFocusSnapshot
           ? {
               ...markReadFocusSnapshot,
@@ -2636,8 +2718,48 @@
         applyActionDelta(responseData?.delta, fallbackMap, {
           focusSnapshot: markReadRefillFocus,
         });
+        trackActionJobs(actionKey, responseData, null, {
+          trackedSeq: scoreMutationFence?.seq,
+          recordMutation: false,
+        });
         resetReadingHistory();
         notifications.clearUndoForBook(bookId);
+      },
+    });
+  }
+
+  function submitLibrarrWaitlist(
+    bookId: number,
+    callbacks: {
+      setError: (message: string) => void;
+      setMessage: (message: string) => void;
+    },
+  ): SubmitFunction {
+    return createLibrarrWaitlistSubmit<ActionResponseData>({
+      bookId,
+      isPending,
+      setError: callbacks.setError,
+      setMessage: callbacks.setMessage,
+      setPending: withPending,
+      startOptimistic: optimisticImport,
+      onSuccess: (responseData) => {
+        const fallbackBook = allBooks.find((item) => item.id === bookId);
+        const fallbackMap = fallbackBook
+          ? new Map<number, PageBook>([[bookId, fallbackBook]])
+          : undefined;
+        applyActionDelta(responseData?.delta, fallbackMap, {
+          focusSnapshot: librarrFocusSnapshot,
+        });
+        const updatedStatus = responseData?.delta?.books?.find(
+          (entry) => entry.id === bookId,
+        )?.status;
+        if (
+          updatedStatus === "imported" ||
+          (!updatedStatus && fallbackBook?.status !== "read")
+        ) {
+          notifications.clearUndoForBook(bookId);
+          undoBookSnapshots.delete(bookId);
+        }
       },
     });
   }
@@ -2669,7 +2791,9 @@
       formElement: HTMLFormElement | undefined;
       cardSnapshot: CardFocusSnapshot | null;
       optimisticFocusTarget: HTMLElement | null;
+      formSourceId: number | null;
       scoreMutationFence: ScoreMutationFence | null;
+      toggleQueuesScoreOnly: boolean;
     };
     return createPendingActionSubmit<ActionResponseData, PendingFocusState>({
       key,
@@ -2678,18 +2802,34 @@
       setPending: withPending,
       startOptimistic: optimistic,
       announceError: announceActionError,
-      onBeforeOptimistic: ({ submitter, formElement }) => {
+      onBeforeOptimistic: ({ formData, submitter, formElement }) => {
         if (key.startsWith("catalog-audit-")) {
           catalogPollerControls?.abortInFlight();
         }
-        const scoreMutationFence = isScoreFormAction(key)
-          ? actionJobCoordinator.beginScoreMutation(key)
-          : null;
-        if (scoreMutationFence) {
-          activeScoreFences.set(key, scoreMutationFence);
-        }
         const doc = formElement?.ownerDocument;
         const hadFocus = Boolean(submitter && doc?.activeElement === submitter);
+        const rawFormId = Number(formData.get("id"));
+        const formSourceId =
+          (key.startsWith("source-") ||
+            key.startsWith("refresh-source-") ||
+            key.startsWith("toggle-source-")) &&
+          Number.isSafeInteger(rawFormId) &&
+          rawFormId > 0
+            ? rawFormId
+            : actionSourceIdFromKey(key);
+        const toggleQueuesScoreOnly =
+          key.startsWith("toggle-source-") &&
+          doesToggleSourceQueueScoreOnly(formSourceId);
+        const scoreMutationFence =
+          key.startsWith("read-") ||
+          key.startsWith("shortlist-read-") ||
+          key === "llm-rerank" ||
+          key === "toggle-default" ||
+          toggleQueuesScoreOnly
+            ? actionJobCoordinator.beginScoreMutation(key, {
+                sourceId: formSourceId,
+              })
+            : null;
         const triageKeyMatch = TRIAGE_KEY_PATTERN.exec(key);
         const isBulkTriage = key === "shortlist-bulk";
         const keyAction = triageKeyMatch?.[1] ?? (isBulkTriage ? "save" : null);
@@ -2714,7 +2854,9 @@
           formElement,
           cardSnapshot,
           optimisticFocusTarget: null,
+          formSourceId,
           scoreMutationFence,
+          toggleQueuesScoreOnly,
         };
       },
       onAfterOptimistic: (state) => {
@@ -2742,26 +2884,51 @@
         });
       },
       reloadWorkspace: runCoordinatedWorkspaceRefresh,
-      onSuccess: ({ key: actionKey, data: responseData, reloadedWorkspace }) => {
+      onSuccess: ({
+        key: actionKey,
+        data: responseData,
+        formData,
+        state,
+        reloadedWorkspace,
+      }) => {
         if (actionKey === "restore-backup") {
           jobTracker.reset();
           actionJobCoordinator.reset();
-          activeScoreFences.clear();
+          notifications.clearPending();
           bufferedRefreshDeltas = [];
-        } else {
-          trackActionJobs(
-            actionKey,
-            responseData,
-            activeScoreFences.get(actionKey)?.seq,
-          );
+          localScanningQueued = false;
         }
+        const rawFormId = Number(formData.get("id"));
+        const formSourceId =
+          (actionKey.startsWith("source-") ||
+            actionKey.startsWith("refresh-source-") ||
+            actionKey.startsWith("toggle-source-")) &&
+          Number.isSafeInteger(rawFormId) &&
+          rawFormId > 0
+            ? rawFormId
+            : state.formSourceId;
+        const trackedUuidJob = trackActionJobs(
+          actionKey,
+          responseData,
+          formSourceId,
+          {
+            ...(state.scoreMutationFence
+              ? {
+                  trackedSeq: state.scoreMutationFence.seq,
+                  recordMutation: false,
+                }
+              : {}),
+            ...(state.toggleQueuesScoreOnly ? { kindHint: "score" } : {}),
+          },
+        );
         if (!reloadedWorkspace) {
           applyActionDelta(responseData?.delta);
           if (
-            actionKey === "source" ||
-            actionKey.startsWith("refresh-source-") ||
-            (typeof responseData?.message === "string" &&
-              /\b(?:scan|refresh)\b.*\bqueued\b/i.test(responseData.message))
+            !trackedUuidJob &&
+            (actionKey === "source" ||
+              actionKey.startsWith("refresh-source-") ||
+              (typeof responseData?.message === "string" &&
+                /\b(?:scan|refresh)\b.*\bqueued\b/i.test(responseData.message)))
           ) {
             localScanningQueued = true;
           }
@@ -2772,12 +2939,27 @@
             hasLoadedCatalogQuality = true;
             catalogPollerControls?.reset();
           }
+          if (responseData?.delta?.backupStatus) {
+            workspaceBackupStatus = {
+              ...(workspaceBackupStatus ?? fallbackBackupStatus),
+              ...responseData.delta.backupStatus,
+            };
+          }
         }
-        if (actionKey === "sync") {
+        if (
+          (actionKey === "sync" && reloadedWorkspace) ||
+          actionKey === "restore-backup"
+        ) {
           resetClientPagination();
         }
         if (shouldResetReadingHistoryAfterAction(actionKey, reloadedWorkspace)) {
           resetReadingHistory();
+        }
+        if (actionKey === "restore-backup") {
+          bookStatusOverrides = {};
+          sourceEnabledOverrides = {};
+          defaultSourceEnabledOverride = null;
+          getSharedRatingSession(sessionKey).controller.reconcileServerHistory();
         }
         if (reloadedWorkspace) {
           if (activeView === "discover" && hasActiveDiscoverFilter) {
@@ -2793,9 +2975,6 @@
       },
       onFinally: async ({ failed, submitter, state }) => {
         state.scoreMutationFence?.finish();
-        if (activeScoreFences.get(key) === state.scoreMutationFence) {
-          activeScoreFences.delete(key);
-        }
         const snapshot = state.cardSnapshot;
         if (snapshot) {
           await tick();
@@ -2833,8 +3012,58 @@
     return setPending("shortlist-bulk", optimisticShortlistBulk);
   }
 
+  function inferFormActionKey(state: FormState): string | null {
+    if (!state) return null;
+    const msg = typeof state.message === "string" ? state.message : "";
+    if (msg.startsWith("Refresh is still running")) return "sync";
+    if (msg.startsWith("Embedding rebuild is still running"))
+      return "rebuild-embeddings";
+    if (
+      msg.startsWith("Sending Discord test") ||
+      msg.startsWith("Discord test is still running")
+    )
+      return "digest-test-discord";
+    if (
+      msg.startsWith("Sending email test") ||
+      msg.startsWith("Email test is still running")
+    )
+      return "digest-test-email";
+    if (msg.startsWith("Retrying digest") || msg.startsWith("Digest retry is still running"))
+      return "digest-retry";
+    if (msg.startsWith("Running digest") || msg.startsWith("Digest is still running"))
+      return "digest-run";
+    if (msg.startsWith("Full catalog audit")) return "catalog-audit-full";
+    if (msg.startsWith("Catalog audit")) return "catalog-audit-incremental";
+    if (msg.includes("Recommendation refresh is still running"))
+      return "csv-import";
+    return null;
+  }
+
   function isPending(key: string) {
-    return pendingActions.has(key);
+    if (
+      pendingActions.has(key) ||
+      jobTrackerState.pendingActionKeys.has(key) ||
+      (key.startsWith("digest-retry-") &&
+        jobTrackerState.pendingActionKeys.has("digest-retry"))
+    ) {
+      return true;
+    }
+    if (typeof window === "undefined" && formState?.pending) {
+      const inferred = inferFormActionKey(formState);
+      if (
+        inferred === key ||
+        (inferred === "digest-retry" && key.startsWith("digest-retry-"))
+      ) {
+        return true;
+      }
+    }
+    if (key === "sync") {
+      return jobTrackerState.syncRunning;
+    }
+    if (key === "rebuild-embeddings") {
+      return jobTrackerState.rebuildEmbeddingsRunning;
+    }
+    return false;
   }
 
   function isBlockedByPendingAction(key: string) {
@@ -2857,10 +3086,20 @@
     );
   }
 
-  function handleSourceEditSuccess(responseData?: ActionResponseData) {
-    trackActionJobs("edit-source", responseData);
+  function handleSourceEditSuccess(
+    responseData?: ActionResponseData,
+    sourceId?: number,
+  ) {
+    const key =
+      sourceId !== undefined ? `edit-source-${sourceId}` : "edit-source";
+    const trackedUuidJob = trackActionJobs(
+      key,
+      responseData,
+      sourceId ?? null,
+    );
     applyActionDelta(responseData?.delta);
     if (
+      !trackedUuidJob &&
       typeof responseData?.message === "string" &&
       /\bscan\b.*\bqueued\b/i.test(responseData.message)
     ) {
@@ -3096,6 +3335,7 @@
 
     const id = Number(formData.get("id"));
     if (!Number.isInteger(id)) return undefined;
+    if (allBooks.find((item) => item.id === id)?.status === "read") return undefined;
     const change = optimisticBookStatus(id, "imported");
     return {
       commit: () => {
@@ -3282,22 +3522,92 @@
     focusSnapshot?: CardFocusSnapshot | null;
   };
 
-  async function reconcilePostPaginationFocus(options?: PagedLoadOptions) {
+  type PostPaginationFocusContext = PagedLoadOptions & {
+    priorActive?: Element | null;
+    hadFocusBeforeLoad?: boolean;
+    priorCardCount?: number;
+  };
+
+  function capturePostPaginationFocusContext(
+    options?: PagedLoadOptions,
+  ): PostPaginationFocusContext {
+    const priorActive =
+      typeof document !== "undefined" && document.activeElement instanceof Element
+        ? document.activeElement
+        : null;
+    const hadFocusBeforeLoad =
+      typeof document !== "undefined" && !isDocumentFocusLost(document, priorActive);
+    return {
+      ...options,
+      priorActive,
+      hadFocusBeforeLoad,
+      priorCardCount: getActiveBookCards().length,
+    };
+  }
+
+  function ensurePaginationFocusVisible(target: HTMLElement | null | undefined) {
+    if (!target || typeof window === "undefined") return;
+    const rect = target.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const viewportHeight = window.innerHeight || 0;
+    if (viewportHeight <= 0) return;
+    const rootStyle =
+      typeof getComputedStyle === "function"
+        ? getComputedStyle(document.documentElement)
+        : null;
+    const clearTop = Math.max(
+      0,
+      Number.parseFloat(rootStyle?.scrollPaddingTop ?? "0") || 0,
+    );
+    const clearBottom = Math.max(
+      clearTop,
+      viewportHeight -
+        Math.max(0, Number.parseFloat(rootStyle?.scrollPaddingBottom ?? "0") || 0),
+    );
+    if (rect.top < clearTop || rect.bottom > clearBottom) {
+      target.scrollIntoView({ behavior: "instant", block: "nearest" });
+      syncStickyShell(target);
+    }
+  }
+
+  async function reconcilePostPaginationFocus(context?: PostPaginationFocusContext) {
     if (typeof document === "undefined") return;
     await tick();
-    const autoRefill = Boolean(options?.autoRefill);
-    const snapshot = options?.focusSnapshot ?? null;
     const activeEl = document.activeElement;
+    if (
+      activeEl instanceof HTMLElement &&
+      activeEl.closest("[data-pagination-footer]") &&
+      isFocusableTarget(activeEl)
+    ) {
+      ensurePaginationFocusVisible(activeEl);
+    }
+    const autoRefill = Boolean(context?.autoRefill);
+    const priorActive = context?.priorActive ?? null;
+    if (
+      !autoRefill &&
+      (!context?.hadFocusBeforeLoad || !priorActive || isFocusableTarget(priorActive))
+    ) {
+      return;
+    }
+    const snapshot =
+      context?.focusSnapshot ??
+      (context?.priorCardCount != null
+        ? { bookId: null, cardIndex: context.priorCardCount, action: null }
+        : null);
     const parkedOnHeading =
       autoRefill &&
       activeEl instanceof HTMLElement &&
       activeEl.hasAttribute("data-view-heading");
     if (!isFocusLost() && !parkedOnHeading) return;
-    resolveFocusTarget(
+    const nextTarget = resolveFocusTarget(
       resolveCardHandoffTargets(snapshot, {
         preferPrimaryAction: !snapshot?.action || snapshot.action === "read-menu",
       }),
-    )?.focus({ preventScroll: true });
+    );
+    if (nextTarget) {
+      nextTarget.focus({ preventScroll: true });
+      ensurePaginationFocusVisible(nextTarget);
+    }
   }
 
   async function loadMoreDiscover(options?: PagedLoadOptions) {
@@ -3306,6 +3616,7 @@
       actionJobCoordinator.hasPendingDiscoverRefresh() ||
       jobTrackerState.scoringActive
     ) {
+      const focusContext = capturePostPaginationFocusContext(options);
       discoverLoading = true;
       discoverLoadError = "";
       let flushed = false;
@@ -3315,7 +3626,7 @@
         discoverLoading = false;
       }
       if (flushed) {
-        await reconcilePostPaginationFocus(options);
+        await reconcilePostPaginationFocus(focusContext);
         return;
       }
     }
@@ -3331,11 +3642,16 @@
       return;
     }
     if (!effectiveDiscoverHasMore) return;
+    if (await actionJobCoordinator.flushBeforeDiscoverPagination()) {
+      return;
+    }
+    if (!effectiveDiscoverHasMore) return;
 
     const filteredMode = hasActiveDiscoverFilter;
     const expectedFilterKey = activeDiscoverFilterKey;
     const capturedProfileId = data.user?.profile_id ?? "";
     const offset = filteredMode ? filteredDiscoverOffset : unfilteredDiscoverOffset;
+    const focusContext = capturePostPaginationFocusContext(options);
     const outcome = await runPagedRecommendationsRequest<PageBook>({
       query: {
         status: "recommended",
@@ -3394,7 +3710,7 @@
       },
     });
     if (outcome.status === "ready" || outcome.status === "error") {
-      await reconcilePostPaginationFocus(options);
+      await reconcilePostPaginationFocus(focusContext);
     }
   }
 
@@ -3473,6 +3789,7 @@
     const capturedProfileId = data.user?.profile_id ?? "";
     const apiStatus = activeDecisionApiStatus;
     const offset = queriedMode ? queriedDecisionOffset : unfilteredDecisionOffset;
+    const focusContext = capturePostPaginationFocusContext(options);
     const outcome = await runPagedRecommendationsRequest<PageBook>({
       query: {
         status: apiStatus,
@@ -3526,7 +3843,7 @@
       },
     });
     if (outcome.status === "ready" || outcome.status === "error") {
-      await reconcilePostPaginationFocus(options);
+      await reconcilePostPaginationFocus(focusContext);
     }
   }
 
@@ -3556,6 +3873,29 @@
       url.searchParams.delete("digest_period");
       void goto(url, { shallow: true });
     }
+  }
+
+  function isSourceScanning(source: PageSource): boolean {
+    if (jobTrackerState.scanningSourceIds.has(source.id)) return true;
+    const isSsr = typeof window === "undefined";
+    if (isSsr && data.overviewJobs?.source_ids?.includes(source.id)) {
+      return true;
+    }
+    const syncScanning =
+      jobTrackerState.syncScanningSources ||
+      (isSsr && Boolean(data.overviewJobs?.sync));
+    if (!syncScanning) return false;
+    if (source.kind !== "web" || !sourceEnabled(source)) return false;
+    if (source.lifecycle !== "one_time") return true;
+    return (
+      !source.last_scanned_at &&
+      !(
+        source.last_attempted_at &&
+        (source.last_status === "empty:0" ||
+          source.last_status === "filtered:0" ||
+          source.last_status === "unverified:0")
+      )
+    );
   }
 
   function getBookRunId(bookId: number) {
@@ -3699,6 +4039,221 @@
     librarrSearchOpen = false;
   }
 
+  const removeReadFallbackTargets = $derived(
+    buildReadDeletionFocusTargets({
+      surface: removeReadSurface,
+      nextFocusId: removeReadNextFocusId,
+      deletedId: removeReadItem?.id ?? null,
+    }),
+  );
+
+  function openRemoveRead(request: {
+    item: RemoveReadBookItem;
+    surface: "history" | "recent";
+    listIds: number[];
+    opener: HTMLElement;
+    modalComponent: typeof RemoveReadModalType;
+  }) {
+    const idx = request.listIds.indexOf(request.item.id);
+    const nextFocusId =
+      idx >= 0
+        ? (request.listIds[idx + 1] ?? request.listIds[idx - 1] ?? null)
+        : (request.listIds.find((id) => id !== request.item.id) ?? null);
+    RemoveReadModalComponent = request.modalComponent;
+    removeReadItem = request.item;
+    removeReadSurface = request.surface;
+    removeReadTargetStatus = "discover";
+    removeReadNextFocusId = nextFocusId;
+    removeReadOpener = request.opener;
+    removeReadPending = false;
+    removeReadError = "";
+    removeReadRestoreFocus = true;
+  }
+
+  function closeRemoveRead() {
+    if (removeReadPending) return;
+    removeReadItem = null;
+    removeReadError = "";
+  }
+
+  async function confirmRemoveRead() {
+    if (!removeReadItem || removeReadPending) return;
+    const item = removeReadItem;
+    const surface = removeReadSurface;
+    const targetStatus = removeReadTargetStatus;
+    const nextFocusId = removeReadNextFocusId;
+    removeReadPending = true;
+    removeReadError = "";
+    const mutationFence = beginReaderScoreMutation("history-delete");
+    try {
+      const response = await fetch(`/api/reading-history/${item.id}`, {
+        method: "DELETE",
+        headers: {
+          "content-type": "application/json",
+          ...profileHeaders,
+        },
+        body: JSON.stringify({ target_status: targetStatus }),
+      });
+      const payload = (await response.json().catch(() => ({}))) as {
+        deleted_id?: number;
+        target_status?: string;
+        updated_candidate_ids?: number[];
+        restored_candidates?: RestoredCandidateSummary[];
+        still_suppressed_by_other_read?: boolean;
+        job_id?: string | number | null;
+        message?: string;
+        detail?: string;
+      };
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(
+            payload,
+            "Could not remove this book from read history.",
+          ),
+        );
+      }
+      handleReaderScoreJobQueued("history-delete", payload, mutationFence.seq);
+      mutationFence.finish();
+      const deletedId =
+        typeof payload.deleted_id === "number" ? payload.deleted_id : item.id;
+      const updatedCandidateIds = new Set(
+        Array.isArray(payload.updated_candidate_ids)
+          ? payload.updated_candidate_ids.filter(
+              (cid): cid is number => Number.isInteger(cid) && cid > 0,
+            )
+          : [],
+      );
+      const restoredCandidates = Array.isArray(payload.restored_candidates)
+        ? payload.restored_candidates
+        : [];
+      const stillSuppressed = Boolean(payload.still_suppressed_by_other_read);
+
+      removeReadRestoreFocus = false;
+      await tick();
+      removeReadPending = false;
+      removeReadItem = null;
+      removeReadError = "";
+
+      workspaceHistory = workspaceHistory.filter(
+        (entry) => entry.id !== deletedId,
+      );
+      workspaceReadCount = Math.max(0, workspaceReadCount - 1);
+      removeCachedReadingHistoryItem(readingHistoryCacheKey, deletedId);
+      getSharedRatingSession(sessionKey).notifyItemRemoved(deletedId);
+
+      const knownBookIds = new Set<number>();
+      for (const book of allBooks) knownBookIds.add(book.id);
+      for (const id of undoBookSnapshots.keys()) knownBookIds.add(id);
+
+      for (const rc of restoredCandidates) {
+        undoBookSnapshots.delete(rc.id);
+        notifications.clearUndoForBook(rc.id);
+      }
+      if (restoredCandidates.length > 0) {
+        const unknownShortlistRestored = restoredCandidates.filter(
+          (rc) =>
+            !knownBookIds.has(rc.id) &&
+            (rc.status === "saved" || rc.status === "imported"),
+        );
+        const newlyShortlistedUnknownCount = unknownShortlistRestored.filter(
+          (rc) => updatedCandidateIds.has(rc.id),
+        ).length;
+        const hasUnknownDiscoverRestored = restoredCandidates.some(
+          (rc) => !knownBookIds.has(rc.id) && rc.status === "recommended",
+        );
+        const currentShortlistTotal = shortlistTotalCount;
+
+        commitBookStatusDeltas(restoredCandidates);
+        let detachedChanged = false;
+        const cleanedDetached = new Map(detachedBooks);
+        for (const rc of restoredCandidates) {
+          if (rc.status === "new" && cleanedDetached.delete(rc.id)) {
+            detachedChanged = true;
+          }
+        }
+        if (detachedChanged) {
+          detachedBooks = cleanedDetached;
+        }
+
+        if (unknownShortlistRestored.length > 0) {
+          if (hydratedSlices.saved) {
+            hydratedSlices = { ...hydratedSlices, saved: false };
+            workspaceShortlistCount =
+              currentShortlistTotal + newlyShortlistedUnknownCount;
+            baselineShortlistIds = collectCommittedShortlistIds();
+          } else if (newlyShortlistedUnknownCount > 0) {
+            workspaceShortlistCount += newlyShortlistedUnknownCount;
+          }
+        }
+        if (hasUnknownDiscoverRestored && hydratedSlices.discover) {
+          hydratedSlices = { ...hydratedSlices, discover: false };
+        }
+      }
+
+      await tick();
+      preserveFocusAfterReadDeletion({
+        surface,
+        nextFocusId,
+        deletedId,
+      });
+      announceActionSuccess(
+        formatReadRemovalConfirmation({
+          title: item.title,
+          targetStatus,
+          restoredCandidates,
+          stillSuppressedByOtherRead: stillSuppressed,
+        }),
+      );
+
+      try {
+        await runCoordinatedWorkspaceRefresh({ preserveReadingHistory: true });
+        if (activeView === "discover" && hasActiveDiscoverFilter) {
+          reloadFilteredDiscover();
+        }
+        if (activeView === "decisions" && isQueriedDecisionMode) {
+          reloadQueriedDecisions();
+        }
+      } catch {
+        // Post-delete background slice refresh failure should not surface as a modal delete failure.
+      }
+      await tick();
+      if (isFocusLost()) {
+        preserveFocusAfterReadDeletion({
+          surface,
+          nextFocusId,
+          deletedId,
+        });
+      }
+    } catch (error) {
+      removeReadError =
+        error instanceof Error
+          ? error.message
+          : "Could not remove this book from read history.";
+      removeReadPending = false;
+      await tick();
+      if (typeof document !== "undefined") {
+        const dialogEl = document.getElementById("remove-read-dialog");
+        if (
+          dialogEl &&
+          (!document.activeElement ||
+            document.activeElement === dialogEl ||
+            !dialogEl.contains(document.activeElement))
+        ) {
+          resolveFocusTarget(
+            [
+              "[data-remove-read-submit]",
+              '[role="radio"][tabindex="0"]',
+              '[role="radio"]',
+            ],
+            dialogEl,
+          )?.focus({ preventScroll: true });
+        }
+      }
+    } finally {
+      mutationFence.finish();
+    }
+  }
+
   function recordBookEvent(
     candidateId: number,
     eventType: "visible" | "detail_open" | "source_open" | "librarr_search",
@@ -3773,15 +4328,89 @@
   });
 
   $effect(() => {
+    if (typeof window === "undefined") return;
+    const currentForm = formState;
+    if (!currentForm || currentForm === lastTrackedFormRef) return;
+    lastTrackedFormRef = currentForm;
+    const inferredKey = inferFormActionKey(currentForm) ?? "form";
+    trackActionJobs(
+      inferredKey,
+      {
+        message: currentForm.message,
+        error: currentForm.error,
+        pending: currentForm.pending,
+        job_id: currentForm.job_id,
+        job_ids: currentForm.job_ids,
+        source_id: currentForm.source_id,
+      },
+      null,
+      { recordMutation: false },
+    );
+  });
+
+  function trackPassiveOverviewJobs(rawJobs: unknown) {
+    if (typeof window === "undefined" || restoreFenced) return;
+    const overviewJobs = normalizeOverviewJobs(rawJobs);
+    if (!overviewJobs.active) return;
+    if (overviewJobs.entries.length > 0) {
+      for (const entry of overviewJobs.entries) {
+        if (!isUuidJobId(entry.id) || jobTracker.hasJob(entry.id)) continue;
+        jobTracker.track({
+          jobIds: [entry.id],
+          actionKey: "passive",
+          kindHint: entry.kind || undefined,
+          announceCompletion: false,
+          skipIfSettled: true,
+        });
+      }
+      return;
+    }
+    for (const jobId of overviewJobs.job_ids) {
+      if (!isUuidJobId(jobId) || jobTracker.hasJob(jobId)) continue;
+      jobTracker.track({
+        jobIds: [jobId],
+        actionKey: "passive",
+        kindHint: overviewJobs.sync
+          ? "sync"
+          : overviewJobs.score && overviewJobs.source_ids.length === 0
+            ? "score"
+            : undefined,
+        announceCompletion: false,
+        skipIfSettled: true,
+      });
+    }
+  }
+
+  $effect(() => {
+    trackPassiveOverviewJobs(data.overviewJobs);
+  });
+
+  $effect(() => {
+    if (typeof window === "undefined" || restoreFenced) return;
+    const audit = workspaceCatalogQuality.audit;
+    if (!audit.active || !isUuidJobId(audit.job_id)) return;
+    if (jobTracker.hasJob(audit.job_id)) return;
+    jobTracker.track({
+      jobIds: [audit.job_id],
+      actionKey:
+        audit.mode === "full"
+          ? "catalog-audit-full"
+          : "catalog-audit-incremental",
+      kindHint: "candidate_quality",
+      announceCompletion: false,
+      skipIfSettled: true,
+    });
+  });
+
+  $effect(() => {
     const nextProfileId = data.user?.profile_id;
     notifications.setProfile(nextProfileId);
     if (previousProfileId === nextProfileId) return;
     previousProfileId = nextProfileId;
     jobTracker.reset();
     actionJobCoordinator.reset();
-    activeScoreFences.clear();
+    notifications.clearPending();
     bufferedRefreshDeltas = [];
-    inFlightDiscoverHydrationStale = false;
     sliceHydrationGeneration += 1;
     sliceHydrationAbortController?.abort();
     sliceHydrationAbortController = null;
@@ -3799,6 +4428,7 @@
     bookStatusOverrides = {};
     resetClientPagination();
     resetReadingHistory();
+    if (!removeReadPending) closeRemoveRead();
   });
 
   $effect(() => {
@@ -4210,16 +4840,18 @@
 
   $effect(() => {
     if (restoreFenced) {
-      jobTracker.reset();
-      actionJobCoordinator.reset();
-      activeScoreFences.clear();
-      bufferedRefreshDeltas = [];
-      inFlightDiscoverHydrationStale = false;
       if (activeView !== "settings") {
         activeView = "settings";
       }
       const entering = !wasRestoreFenced;
       wasRestoreFenced = true;
+      if (entering) {
+        jobTracker.reset();
+        actionJobCoordinator.reset();
+        notifications.clearPending();
+        bufferedRefreshDeltas = [];
+        localScanningQueued = false;
+      }
       if (typeof window !== "undefined" && !ResolvedSettingsView) {
         if (!settingsChunkError && !settingsChunkLoading) {
           void requestSettingsView();
@@ -4269,6 +4901,13 @@
     };
     window.addEventListener("popstate", onPopState);
     window.addEventListener("keydown", onKeydown);
+    const unsubscribeRatingSource = getSharedRatingSession(
+      sessionKey,
+    ).subscribeItemSource((id, source) => {
+      workspaceHistory = workspaceHistory.map((entry) =>
+        entry.id === id ? { ...entry, source } : entry,
+      );
+    });
     const context = (
       document as Document & {
         modelContext?: {
@@ -4369,10 +5008,8 @@
     }
     return () => {
       lifecycle.abort();
+      unsubscribeRatingSource();
       jobTracker.destroy();
-      actionJobCoordinator.reset();
-      activeScoreFences.clear();
-      bufferedRefreshDeltas = [];
       notifications.destroy();
       if (discoverFilterDebounceTimer) clearTimeout(discoverFilterDebounceTimer);
       if (decisionQueryDebounceTimer) clearTimeout(decisionQueryDebounceTimer);
@@ -4460,6 +5097,7 @@
             <button
               class="btn btn-icon min-h-11 min-w-11 preset-tonal-primary"
               type="submit"
+              aria-disabled={isPending("sync")}
               aria-label="Refresh recommendations"
               aria-busy={isPending("sync")}
               ><RefreshCw
@@ -4527,7 +5165,8 @@
           use:stickyShellToast
           inert={Boolean(
             (markReadBook && MarkReadModalComponent) ||
-              (librarrSearchOpen && LibrarrModalComponent),
+              (librarrSearchOpen && LibrarrModalComponent) ||
+              (removeReadItem && RemoveReadModalComponent),
           )}
           class="pointer-events-none fixed inset-x-0 z-50 flex flex-col items-end gap-3 px-4 sm:inset-x-auto sm:right-5 sm:w-[min(26rem,calc(100vw-2.5rem))] sm:px-0"
         >
@@ -4614,7 +5253,11 @@
               <div
                 class="w-full shrink-0"
                 role="group"
-                aria-label={formIsError ? "Action error notification" : "Action success notification"}
+                aria-label={formIsError
+                  ? "Action error notification"
+                  : formIsPending
+                    ? "Action in progress notification"
+                    : "Action success notification"}
                 onpointerenter={() => notifications.setPointerInside(true)}
                 onpointerleave={() => notifications.setPointerInside(false)}
                 onfocusin={() => notifications.setFocusInside(true)}
@@ -4624,24 +5267,24 @@
                   <div
                     in:fly={{ x: 24, y: -8, duration: motionDuration(240) }}
                     out:fly={{ x: 16, duration: motionDuration(170) }}
-                    class={`relative w-full overflow-hidden rounded-2xl border bg-surface-50-950/90 p-4 text-sm shadow-2xl shadow-primary-500/10 backdrop-blur-xl ${formIsError ? "border-error-500/25" : "border-success-500/25"}`}
+                    class={`relative w-full overflow-hidden rounded-2xl border bg-surface-50-950/90 p-4 text-sm shadow-2xl shadow-primary-500/10 backdrop-blur-xl ${formIsError ? "border-error-500/25" : formIsPending ? "border-secondary-500/25" : "border-success-500/25"}`}
                   >
                     <span
                       aria-hidden="true"
-                      class={`absolute inset-y-0 left-0 w-1 ${formIsError ? "bg-error-500" : "bg-success-500"}`}
+                      class={`absolute inset-y-0 left-0 w-1 ${formIsError ? "bg-error-500" : formIsPending ? "bg-secondary-500" : "bg-success-500"}`}
                     ></span>
                     <div class="flex items-start gap-3 pl-1">
                       <span
-                        class={`mt-0.5 grid size-9 shrink-0 place-items-center rounded-xl ${formIsError ? "preset-tonal-error" : "preset-tonal-success"}`}
+                        class={`mt-0.5 grid size-9 shrink-0 place-items-center rounded-xl ${formIsError ? "preset-tonal-error" : formIsPending ? "preset-tonal-secondary" : "preset-tonal-success"}`}
                         aria-hidden="true"
                       >
-                        {#if formIsError}<CircleQuestionMark size={18} />{:else}<Check size={18} />{/if}
+                        {#if formIsError}<CircleQuestionMark size={18} />{:else if formIsPending}<RefreshCw size={18} class="animate-spin" />{:else}<Check size={18} />{/if}
                       </span>
                       <div class="min-w-0 flex-1">
                         <p
-                          class={`mb-1 text-[0.65rem] font-semibold uppercase tracking-[0.16em] ${formIsError ? "text-error-600-400" : "text-success-600-400"}`}
+                          class={`mb-1 text-[0.65rem] font-semibold uppercase tracking-[0.16em] ${formIsError ? "text-error-600-400" : formIsPending ? "text-secondary-600-400" : "text-success-600-400"}`}
                         >
-                          {formIsError ? "Action needs attention" : "All set"}
+                          {transientNotice.heading}
                         </p>
                         <p class="leading-relaxed text-surface-900-100">
                           {transientNotice.message}
@@ -5067,36 +5710,30 @@
                     </form>
                     {#if !isBookRestorable(book)}
                       <p class="w-full text-xs leading-5 text-surface-700-300">
-                        {!isBookSourceEnabled(book)
-                          ? "Re-enable this book’s source in Sources to return it to Discover. You can still shortlist it—and remove it later—or mark it read."
-                          : "This book has not passed Discover catalog quality checks, so it stays off Discover. You can still shortlist it—and remove it later—or mark it read."}
+                        {disabledRestoreMessage(book)}
                       </p>
                     {/if}
                   {:else if book.status === "rejected"}
-                    {#if !isBookRestorable(book)}
-                      <form in:fly={{ y: 8, duration: motionDuration(180) }} method="POST" action="?/decide" use:enhance={setPending(`save-${book.id}`, optimisticDecision)}>
-                        <ProfileField profileId={data.user?.profile_id} />
-                        <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="saved" /><input type="hidden" name="run_id" value={book.recommendation_run_id ?? ""} /><button type="submit" data-card-action="save" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" aria-label={`Shortlist: ${book.title} by ${book.author}`} aria-disabled={isPending(`save-${book.id}`)} aria-busy={isPending(`save-${book.id}`)}>{#if isPending(`save-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<Bookmark size={15} />{/if} Shortlist</button>
-                      </form>
-                      <button
-                        in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(1, 20) }}
-                        type="button"
-                        data-card-action="mark-read"
-                        class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary"
-                        aria-label={`Mark Read: ${book.title} by ${book.author}`}
-                        aria-busy={markReadChunkLoadingBookId === book.id || undefined}
-                        onclick={() => openMarkRead(book)}
-                      >{#if markReadChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Check size={15} />{/if} Mark Read</button>
-                    {/if}
-                    <form in:fly={{ y: 8, duration: motionDuration(180) }} method="POST" action="?/decide" use:enhance={setPending(`restore-${book.id}`, optimisticDecision)}>
+                    <form in:fly={{ y: 8, duration: motionDuration(180) }} method="POST" action="?/decide" use:enhance={setPending(`save-${book.id}`, optimisticDecision)}>
                       <ProfileField profileId={data.user?.profile_id} />
-                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="recommended" /><input type="hidden" name="run_id" value={book.recommendation_run_id ?? ""} /><button type="submit" data-card-action="restore" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" aria-label={`Return to Discover: ${book.title}`} disabled={!isBookRestorable(book)} aria-disabled={isPending(`restore-${book.id}`)} aria-busy={isPending(`restore-${book.id}`)}>{#if isPending(`restore-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ArrowRight size={15} />{/if} Return to Discover</button>
+                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="saved" /><input type="hidden" name="run_id" value={book.recommendation_run_id ?? ""} /><button type="submit" data-card-action="save" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" aria-label={`Shortlist: ${book.title} by ${book.author}`} aria-disabled={isPending(`save-${book.id}`)} aria-busy={isPending(`save-${book.id}`)}>{#if isPending(`save-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<Bookmark size={15} />{/if} Shortlist</button>
+                    </form>
+                    <button
+                      in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(1, 20) }}
+                      type="button"
+                      data-card-action="mark-read"
+                      class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary"
+                      aria-label={`Mark Read: ${book.title} by ${book.author}`}
+                      aria-busy={markReadChunkLoadingBookId === book.id || undefined}
+                      onclick={() => openMarkRead(book)}
+                    >{#if markReadChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Check size={15} />{/if} Mark Read</button>
+                    <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(2, 20) }} method="POST" action="?/decide" use:enhance={setPending(`restore-${book.id}`, optimisticDecision)}>
+                      <ProfileField profileId={data.user?.profile_id} />
+                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="recommended" /><input type="hidden" name="run_id" value={book.recommendation_run_id ?? ""} /><button type="submit" data-card-action="restore" class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface" aria-label={`Return to Discover: ${book.title}`} disabled={!isBookRestorable(book)} aria-disabled={isPending(`restore-${book.id}`)} aria-busy={isPending(`restore-${book.id}`)}>{#if isPending(`restore-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ArrowRight size={15} />{/if} Return to Discover</button>
                     </form>
                     {#if !isBookRestorable(book)}
                       <p class="w-full text-xs leading-5 text-surface-700-300">
-                        {!isBookSourceEnabled(book)
-                          ? "Re-enable this book’s source in Sources to return it to Discover. You can still shortlist it—and remove it later—or mark it read."
-                          : "This book has not passed Discover catalog quality checks, so it stays off Discover. You can still shortlist it—and remove it later—or mark it read."}
+                        {disabledRestoreMessage(book)}
                       </p>
                     {/if}
                   {/if}
@@ -5201,7 +5838,7 @@
               onLoadMore={() => loadMoreDiscover()}
             />
           {/if}
-          {#if viewHasMoreDecisions}<div class="col-span-full flex flex-col items-center gap-2 pt-1">
+          {#if viewHasMoreDecisions}<div data-pagination-footer class="col-span-full flex flex-col items-center gap-2 pt-1">
               <InlineAlert message={decisionsLoadError} />
               <button type="button" class="btn btn-sm btn-reflow preset-tonal-secondary" onclick={() => loadMoreDecisions()} aria-disabled={decisionsLoading} aria-busy={decisionsLoading}>
                 {#if decisionsLoading}<RefreshCw size={14} class="animate-spin" />{:else if decisionsLoadError}<RefreshCw size={14} />{:else}<ArrowRight size={14} />{/if} {decisionsLoadError ? "Try again" : "Load more decisions"}
@@ -5222,11 +5859,12 @@
             {browserTimeZone}
             onRefreshToday={refreshLocalToday}
             {profileHeaders}
+            scoreRefreshVersion={readingHistoryScoreRefreshVersion}
             {announceActionSuccess}
             {announceActionError}
             onHistoryItemRated={handleHistoryItemRated}
             onHistoryItemDateChanged={handleHistoryItemDateChanged}
-            scoreRefreshVersion={readingHistoryScoreRefreshVersion}
+            onRequestRemoveRead={openRemoveRead}
             beginScoreMutation={beginReaderScoreMutation}
             onScoreJobQueued={handleReaderScoreJobQueued}
           />
@@ -5314,6 +5952,7 @@
                 {setPending}
                 {withPending}
                 {isPending}
+                {isSourceScanning}
                 {announceActionError}
                 onSourceEditSuccess={handleSourceEditSuccess}
                 {motionDuration}
@@ -5387,8 +6026,10 @@
                 {announceActionSuccess}
                 {announceActionError}
                 onHistoryItemRated={handleHistoryItemRated}
+                onRequestRemoveRead={openRemoveRead}
                 beginScoreMutation={beginReaderScoreMutation}
                 onScoreJobQueued={handleReaderScoreJobQueued}
+                catalogAuditJobRunning={jobTrackerState.catalogAuditRunning}
                 onCatalogAuditCompleted={handleCatalogAuditCompleted}
                 {restoreFenced}
                 {restoreFenceDetail}
@@ -5483,14 +6124,34 @@
       configuredMediaType={configuredLibrarrMediaType}
       opener={librarrOpener}
       {resolveLibrarrFallback}
+      profileId={data.user?.profile_id}
       {profileHeaders}
       getRunId={getBookRunId}
+      {isPending}
+      {submitLibrarrWaitlist}
       {recordBookEvent}
       {announceActionSuccess}
       onBookImported={handleLibrarrBookImported}
       {motionDuration}
       {motionDelay}
       onClose={closeLibrarrSearch}
+    />
+  {/if}
+  {#if removeReadItem && RemoveReadModalComponent}
+    {@const RemoveReadModal = RemoveReadModalComponent}
+    <RemoveReadModal
+      item={removeReadItem}
+      bind:targetStatus={removeReadTargetStatus}
+      pending={removeReadPending}
+      error={removeReadError}
+      warnGoodreadsFeedSync={shouldWarnGoodreadsFeedSync(
+        workspaceProfile.goodreads_url,
+      )}
+      restoreFocus={removeReadRestoreFocus}
+      opener={removeReadOpener}
+      fallback={removeReadFallbackTargets}
+      onClose={closeRemoveRead}
+      onConfirm={() => void confirmRemoveRead()}
     />
   {/if}
 </div>

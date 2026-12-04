@@ -1714,6 +1714,12 @@ def test_source_scoped_shelf_deletes_purge_only_removed_source_evidence(
             con.execute(
                 "SELECT 1 FROM recommendation_runs WHERE id=?", (rss_run,)
             ).fetchone()
+            is not None
+        )
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_run_evidence WHERE run_id=?", (rss_run,)
+            ).fetchone()
             is None
         )
         assert (
@@ -1797,6 +1803,13 @@ def test_source_scoped_shelf_deletes_purge_only_removed_source_evidence(
         assert (
             con.execute(
                 "SELECT 1 FROM recommendation_runs WHERE id=?", (csv_removed_run,)
+            ).fetchone()
+            is not None
+        )
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_run_evidence WHERE run_id=?",
+                (csv_removed_run,),
             ).fetchone()
             is None
         )
@@ -2210,6 +2223,13 @@ def test_purge_deleted_shelf_evidence_does_not_collide_with_remaining_or_read_se
         assert (
             con.execute(
                 "SELECT 1 FROM recommendation_runs WHERE id=?", (gunslinger_run,)
+            ).fetchone()
+            is not None
+        )
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_run_evidence WHERE run_id=?",
+                (gunslinger_run,),
             ).fetchone()
             is None
         )
@@ -2936,6 +2956,12 @@ def test_interrupted_transactions_roll_back_reads_shelf_deletions_and_evidence(
             con.execute(
                 "SELECT 1 FROM recommendation_runs WHERE id=?", (csv_run_id,)
             ).fetchone()
+            is not None
+        )
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_run_evidence WHERE run_id=?", (csv_run_id,)
+            ).fetchone()
             is None
         )
         assert (
@@ -3036,6 +3062,12 @@ def test_interrupted_transactions_roll_back_reads_shelf_deletions_and_evidence(
         assert (
             con.execute(
                 "SELECT 1 FROM recommendation_runs WHERE id=?", (rss_run_id,)
+            ).fetchone()
+            is not None
+        )
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_run_evidence WHERE run_id=?", (rss_run_id,)
             ).fetchone()
             is None
         )
@@ -3653,6 +3685,13 @@ def test_importing_each_new_tracker_format_preserves_goodreads_and_storygraph_sh
                 con.execute(
                     "SELECT 1 FROM recommendation_runs WHERE id=?", (run_id,)
                 ).fetchone()
+                is not None
+            )
+            assert (
+                con.execute(
+                    "SELECT 1 FROM recommendation_run_evidence WHERE run_id=?",
+                    (run_id,),
+                ).fetchone()
                 is None
             )
 
@@ -3773,9 +3812,11 @@ def test_shelf_transition_to_currently_reading_purges_stale_to_read_evidence_wit
 
     with connect() as con:
         assert con.execute("SELECT 1 FROM scoring_batches WHERE id=?", (csv_batch,)).fetchone() is None
-        assert con.execute("SELECT 1 FROM recommendation_runs WHERE id=?", (csv_run,)).fetchone() is None
+        assert con.execute("SELECT 1 FROM recommendation_runs WHERE id=?", (csv_run,)).fetchone() is not None
+        assert con.execute("SELECT 1 FROM recommendation_run_evidence WHERE run_id=?", (csv_run,)).fetchone() is None
         assert con.execute("SELECT 1 FROM scoring_batches WHERE id=?", (steady_batch,)).fetchone() is not None
         assert con.execute("SELECT 1 FROM recommendation_runs WHERE id=?", (steady_run,)).fetchone() is not None
+        assert con.execute("SELECT 1 FROM recommendation_run_evidence WHERE run_id=?", (steady_run,)).fetchone() is not None
 
     # 2. Sync RSS with 302 on to-read, score & serve, transition 302 to currently-reading
     #    (retaining RSS shelf presence), then remove 302 from RSS shelves completely.
@@ -3832,9 +3873,11 @@ def test_shelf_transition_to_currently_reading_purges_stale_to_read_evidence_wit
 
     with connect() as con:
         assert con.execute("SELECT 1 FROM scoring_batches WHERE id=?", (rss_batch,)).fetchone() is None
-        assert con.execute("SELECT 1 FROM recommendation_runs WHERE id=?", (rss_run,)).fetchone() is None
+        assert con.execute("SELECT 1 FROM recommendation_runs WHERE id=?", (rss_run,)).fetchone() is not None
+        assert con.execute("SELECT 1 FROM recommendation_run_evidence WHERE run_id=?", (rss_run,)).fetchone() is None
         assert con.execute("SELECT 1 FROM scoring_batches WHERE id=?", (steady_batch,)).fetchone() is not None
         assert con.execute("SELECT 1 FROM recommendation_runs WHERE id=?", (steady_run,)).fetchone() is not None
+        assert con.execute("SELECT 1 FROM recommendation_run_evidence WHERE run_id=?", (steady_run,)).fetchone() is not None
 
 
 def test_multi_provider_source_scoped_stale_shelf_deletion_preserves_other_provider_archives(
@@ -4042,11 +4085,14 @@ def test_multi_provider_source_scoped_stale_shelf_deletion_preserves_other_provi
         assert res_sg["scoring_batches_removed"] == 2
         assert res_sg["runs_removed"] == 2
         assert con.execute("SELECT 1 FROM scoring_batches WHERE id=?", (sg_batch,)).fetchone() is None
-        assert con.execute("SELECT 1 FROM recommendation_runs WHERE id=?", (sg_run,)).fetchone() is None
+        assert con.execute("SELECT 1 FROM recommendation_runs WHERE id=?", (sg_run,)).fetchone() is not None
+        assert con.execute("SELECT 1 FROM recommendation_run_evidence WHERE run_id=?", (sg_run,)).fetchone() is None
         assert con.execute("SELECT 1 FROM scoring_batches WHERE id=?", (both_batch,)).fetchone() is None
-        assert con.execute("SELECT 1 FROM recommendation_runs WHERE id=?", (both_run,)).fetchone() is None
+        assert con.execute("SELECT 1 FROM recommendation_runs WHERE id=?", (both_run,)).fetchone() is not None
+        assert con.execute("SELECT 1 FROM recommendation_run_evidence WHERE run_id=?", (both_run,)).fetchone() is None
         assert con.execute("SELECT 1 FROM scoring_batches WHERE id=?", (gr_batch,)).fetchone() is not None
         assert con.execute("SELECT 1 FROM recommendation_runs WHERE id=?", (gr_run,)).fetchone() is not None
+        assert con.execute("SELECT 1 FROM recommendation_run_evidence WHERE run_id=?", (gr_run,)).fetchone() is not None
 
     # 3. Moving the book from to-read -> currently-reading on goodreads_csv retains
     #    Goodreads shelf presence; subsequently deleting it from goodreads_csv purges gr_batch & gr_run!
@@ -4078,7 +4124,8 @@ def test_multi_provider_source_scoped_stale_shelf_deletion_preserves_other_provi
         assert res_gr["scoring_batches_removed"] == 1
         assert res_gr["runs_removed"] == 1
         assert con.execute("SELECT 1 FROM scoring_batches WHERE id=?", (gr_batch,)).fetchone() is None
-        assert con.execute("SELECT 1 FROM recommendation_runs WHERE id=?", (gr_run,)).fetchone() is None
+        assert con.execute("SELECT 1 FROM recommendation_runs WHERE id=?", (gr_run,)).fetchone() is not None
+        assert con.execute("SELECT 1 FROM recommendation_run_evidence WHERE run_id=?", (gr_run,)).fetchone() is None
 
 
 def test_mark_recommendation_read_deletes_matching_shelves_across_all_sources_and_preserves_attribution(
@@ -4261,6 +4308,311 @@ def test_csv_import_endpoint_returns_synced_shelf_counts_without_changing_import
     assert bw_body["shelves"] == {"to-read": 1, "currently-reading": 0}
     assert bw_body["shelf_items"] == 1
     assert bw_body["job_id"]
+
+
+def test_shared_batch_shelf_purge_preserves_runs_impressions_outcomes_librarr_events_and_eval_splits(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import json
+    from afterword_engine import evaluation, ingestion
+    from afterword_engine.database import connect, transaction
+    from afterword_engine.ingestion import import_csv, import_goodreads_csv
+    from afterword_engine.learning import record_event_in_connection
+    from afterword_engine.main import _sync_goodreads_rss, tracked_recommendations
+    from afterword_engine.scoring import TO_READ_SHELF_EXPLANATIONS
+
+    db_path = tmp_path / "shared_batch_shelf_preserve_runs.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=False)
+
+    rss_url_1 = "https://www.goodreads.com/review/list_rss/12345?key=secret&shelf=read"
+    rss_url_2 = "https://www.goodreads.com/review/list_rss/67890?key=secret&shelf=read"
+
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO sources(id, name, url, kind, enabled) "
+            "VALUES(999, 'Curated', 'https://example.com/feed', 'rss', 1)"
+        )
+        con.execute(
+            "INSERT INTO reads(title, author, rating, read_at, source) "
+            "VALUES('Hyperion', 'Dan Simmons', 5.0, '2025-01-05', 'goodreads_csv')"
+        )
+        for cid, title, author in (
+            (401, "RSS Shelf Ephemeral", "Author Ephemeral"),
+            (402, "Librarr Acquired Book", "Author Librarr"),
+            (403, "Evaluated Positive Book", "Author Positive"),
+            (404, "Evaluated Negative Book", "Author Negative"),
+            (405, "SG Queued Book", "Author SG"),
+        ):
+            con.execute(
+                "INSERT INTO candidates(id, source_id, title, author, description, genres, status, score, normalized_key) "
+                "VALUES(?, 999, ?, ?, 'Far-future space opera', '[\"science fiction\"]', 'new', 0.0, ?)",
+                (cid, title, author, normalize_key(title, author)),
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted', quality_score=0.95, "
+                "metadata_confidence=1.0 WHERE candidate_id=?",
+                (cid,),
+            )
+
+    # Seed Goodreads CSV shelf + RSS to-read shelf + StoryGraph to-read shelf so all 5 candidates
+    # share the exact same `score_all` scoring batch.
+    gr_csv = (
+        "Title,Author,My Rating,Date Read,Date Added,Exclusive Shelf,ISBN13\n"
+        "Hyperion,Dan Simmons,5,2025/01/05,2025/01/01,read,\n"
+        "Goodreads Kept Queue,Author GRKept,0,,2026/01/02,to-read,\n"
+    ).encode("utf-8")
+    assert import_goodreads_csv(gr_csv) == 1
+
+    sg_csv_initial = (
+        "Title,Authors,ISBN/UID,Read Status,Date Added,Last Date Read,Star Rating\n"
+        "SG Queued Book,Author SG,,to-read,2026/01/03,,\n"
+    ).encode("utf-8")
+    assert import_csv(sg_csv_initial) == {"imported": 0, "source": "storygraph_csv"}
+
+    read_rss_xml = b"""<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel></channel></rss>"""
+    to_read_rss_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title>RSS Shelf Ephemeral</title>
+        <author_name>Author Ephemeral</author_name>
+      </item>
+    </channel></rss>"""
+
+    async def rss_initial_fetch(url: str, **kwargs):
+        if "shelf=to-read" in url:
+            return to_read_rss_xml, "application/xml"
+        return read_rss_xml, "application/xml"
+
+    monkeypatch.setattr(ingestion, "fetch_bytes", rss_initial_fetch)
+    assert asyncio.run(_sync_goodreads_rss(rss_url_1))["shelves"] == {
+        "to-read": 1,
+        "currently-reading": 0,
+    }
+
+    # Score all 5 candidates in ONE shared scoring batch.
+    assert asyncio.run(score_all("local", "hashing-768")) == 5
+
+    # Serve 5 chronological runs (so evaluation.py 60/20/20 split has 3 train, 1 validation, 1 test)
+    # and attach outcomes + a historical `librarr_import` event linked to run 0.
+    run_ids: list[str] = []
+    for idx in range(5):
+        with connect() as con:
+            served, rid = tracked_recommendations(
+                status="recommended", limit=10, offset=0, connection=con
+            )
+        assert rid is not None and len(served) == 5
+        run_ids.append(rid)
+        ts = f"2026-02-0{idx + 1}T12:00:00+00:00"
+        with transaction() as con:
+            con.execute(
+                "UPDATE recommendation_runs SET created_at=? WHERE id=?",
+                (ts, rid),
+            )
+            con.execute(
+                "UPDATE recommendation_impressions SET presented_at=?, visible_at=? WHERE run_id=?",
+                (ts, ts, rid),
+            )
+            record_event_in_connection(
+                con,
+                event_key=f"eval-pos:{idx}",
+                candidate_id=403,
+                event_type="save",
+                run_id=rid,
+                value=1.0,
+                source="ui_feedback",
+                occurred_at=ts,
+                label=1.0,
+                label_kind="explicit_feedback",
+                confidence=1.0,
+            )
+            record_event_in_connection(
+                con,
+                event_key=f"eval-neg:{idx}",
+                candidate_id=404,
+                event_type="reject",
+                run_id=rid,
+                value=0.0,
+                source="ui_feedback",
+                occurred_at=ts,
+                label=0.0,
+                label_kind="explicit_feedback",
+                confidence=1.0,
+            )
+            if idx == 0:
+                record_event_in_connection(
+                    con,
+                    event_key="librarr:402",
+                    candidate_id=402,
+                    event_type="librarr_import",
+                    run_id=rid,
+                    value=1.0,
+                    source="librarr",
+                    occurred_at=ts,
+                    label=1.0,
+                    label_kind="acquisition_intent",
+                    confidence=0.7,
+                )
+
+    with connect() as con:
+        shared_batch_id = con.execute(
+            "SELECT score_batch_id FROM candidates WHERE id=401"
+        ).fetchone()[0]
+        assert shared_batch_id is not None
+        pre_impressions_count = con.execute(
+            "SELECT COUNT(*) FROM recommendation_impressions"
+        ).fetchone()[0]
+        pre_outcomes_count = con.execute(
+            "SELECT COUNT(*) FROM recommendation_outcomes"
+        ).fetchone()[0]
+        pre_expl_401 = json.loads(
+            con.execute("SELECT explanation FROM candidates WHERE id=401").fetchone()[0]
+        )
+        assert any(item in TO_READ_SHELF_EXPLANATIONS for item in pre_expl_401)
+        con.execute("DELETE FROM jobs WHERE kind='score'")
+        con.commit()
+
+    baseline_eval_rows = evaluation.load_rows(db_path)
+    baseline_splits = {
+        name: [ (r["run_id"], r["candidate_id"], r["label"]) for r in items ]
+        for name, items in evaluation.temporal_split(baseline_eval_rows).items()
+    }
+    assert len({r[0] for r in baseline_splits["train"]}) == 3
+    assert len({r[0] for r in baseline_splits["validation"]}) == 1
+    assert len({r[0] for r in baseline_splits["test"]}) == 1
+
+    # 1) Sync Goodreads RSS with an empty `to-read` feed (removing `RSS Shelf Ephemeral`).
+    async def rss_empty_fetch(url: str, **kwargs):
+        return read_rss_xml, "application/xml"
+
+    monkeypatch.setattr(ingestion, "fetch_bytes", rss_empty_fetch)
+    asyncio.run(_sync_goodreads_rss(rss_url_1))
+
+    with connect() as con:
+        # Shared scoring batch, replay snapshots, and 401's shelf-boosted exposures are scrubbed...
+        assert (
+            con.execute(
+                "SELECT 1 FROM scoring_batches WHERE id=?", (shared_batch_id,)
+            ).fetchone()
+            is None
+        )
+        for rid in run_ids:
+            assert (
+                con.execute(
+                    "SELECT 1 FROM recommendation_run_evidence WHERE run_id=?", (rid,)
+                ).fetchone()
+                is None
+            )
+            assert (
+                con.execute(
+                    "SELECT 1 FROM recommendation_evidence_exposures "
+                    "WHERE run_id=? AND candidate_id=401",
+                    (rid,),
+                ).fetchone()
+                is None
+            )
+            # Non-boosted exposures on the same runs remain intact.
+            assert (
+                con.execute(
+                    "SELECT 1 FROM recommendation_evidence_exposures "
+                    "WHERE run_id=? AND candidate_id=402",
+                    (rid,),
+                ).fetchone()
+                is not None
+            )
+        # ...while ALL `recommendation_runs`, `recommendation_impressions`, `recommendation_outcomes`,
+        # and `librarr_import` events remain intact, 401's stale shelf explanation is cleared,
+        # and a background `score` job was scheduled!
+        assert (
+            con.execute("SELECT COUNT(*) FROM recommendation_runs").fetchone()[0] == 5
+        )
+        assert (
+            con.execute("SELECT COUNT(*) FROM recommendation_impressions").fetchone()[0]
+            == pre_impressions_count
+        )
+        assert (
+            con.execute("SELECT COUNT(*) FROM recommendation_outcomes").fetchone()[0]
+            == pre_outcomes_count
+        )
+        assert (
+            con.execute(
+                "SELECT event_type, run_id FROM recommendation_events WHERE event_key='librarr:402'"
+            ).fetchone()
+            is not None
+        )
+        post_expl_401 = json.loads(
+            con.execute("SELECT explanation FROM candidates WHERE id=401").fetchone()[0]
+        )
+        assert not any(item in TO_READ_SHELF_EXPLANATIONS for item in post_expl_401)
+        assert (
+            con.execute(
+                "SELECT COUNT(*) FROM jobs WHERE kind='score' AND status='queued'"
+            ).fetchone()[0]
+            == 1
+        )
+
+    # 2) Re-seed RSS shelf + score, then edit and clear RSS URL via `PUT /api/settings/goodreads-rss`:
+    #    `librarr_import` events and runs survive both URL edits and disconnects, and a score job is queued.
+    monkeypatch.setattr(ingestion, "fetch_bytes", rss_initial_fetch)
+    asyncio.run(_sync_goodreads_rss(rss_url_1))
+    assert asyncio.run(score_all("local", "hashing-768")) >= 1
+    with transaction() as con:
+        con.execute("DELETE FROM jobs WHERE kind='score'")
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        assert client.put("/api/settings/goodreads-rss", json={"url": rss_url_1}).status_code == 200
+        assert client.put("/api/settings/goodreads-rss", json={"url": rss_url_2}).status_code == 200
+        with connect() as con:
+            assert (
+                con.execute(
+                    "SELECT COUNT(*) FROM jobs WHERE kind='score' AND status='queued'"
+                ).fetchone()[0]
+                == 1
+            )
+            assert (
+                con.execute(
+                    "SELECT COUNT(*) FROM recommendation_events WHERE event_key='librarr:402'"
+                ).fetchone()[0]
+                == 1
+            )
+        assert client.put("/api/settings/goodreads-rss", json={"url": ""}).status_code == 200
+
+    # 3) Re-import StoryGraph CSV updating queued books (dropping `SG Queued Book`, adding `SG Next Book`):
+    #    Goodreads CSV shelf rows stay intact and `evaluation.py` 60/20/20 run splits stay unchanged!
+    sg_csv_updated = (
+        "Title,Authors,ISBN/UID,Read Status,Date Added,Last Date Read,Star Rating\n"
+        "SG Next Book,Author SGNext,,to-read,2026/02/10,,\n"
+    ).encode("utf-8")
+    assert import_csv(sg_csv_updated) == {"imported": 0, "source": "storygraph_csv"}
+
+    with connect() as con:
+        gr_rows = [
+            tuple(r)
+            for r in con.execute(
+                "SELECT shelf, title, author FROM goodreads_shelf_items WHERE source='goodreads_csv'"
+            ).fetchall()
+        ]
+        sg_rows = [
+            tuple(r)
+            for r in con.execute(
+                "SELECT shelf, title, author FROM goodreads_shelf_items WHERE source='storygraph_csv'"
+            ).fetchall()
+        ]
+        assert gr_rows == [("to-read", "Goodreads Kept Queue", "Author GRKept")]
+        assert sg_rows == [("to-read", "SG Next Book", "Author SGNext")]
+        assert (
+            con.execute(
+                "SELECT COUNT(*) FROM recommendation_events WHERE event_key='librarr:402'"
+            ).fetchone()[0]
+            == 1
+        )
+
+    post_eval_rows = evaluation.load_rows(db_path)
+    post_splits = {
+        name: [ (r["run_id"], r["candidate_id"], r["label"]) for r in items ]
+        for name, items in evaluation.temporal_split(post_eval_rows).items()
+    }
+    assert post_splits == baseline_splits
 
 
 def test_rebuild_goodreads_shelf_items_migration_preserves_storygraph_csv_and_multi_tracker_rows(
@@ -4526,3 +4878,302 @@ def test_asymmetric_identity_lookup_cleans_completed_read_variants_across_csv_an
         ("goodreads_rss", "The Dark Tower: The Waste Lands"),
         ("storygraph_csv", "The Dark Tower: The Drawing of the Three"),
     ]
+
+
+def test_shared_digest_and_discover_runs_preserve_outcomes_and_events_across_shelf_purge(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import json
+    from afterword_engine import profiles
+    import afterword_engine.decision_evidence as decision_evidence_module
+    from afterword_engine.database import connect, transaction
+    from afterword_engine.ingestion import import_goodreads_csv
+    from afterword_engine.learning import record_event_in_connection
+    from afterword_engine.scoring import TO_READ_SHELF_EXPLANATIONS
+
+    db_path = tmp_path / "shared_digest_discover_shelf_purge.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=False)
+    profiles.initialize_auth()
+
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO sources(id, name, url, kind, enabled) "
+            "VALUES(999, 'Curated', 'https://example.com/feed', 'rss', 1)"
+        )
+        for cid, title, author in (
+            (501, "Digest Shelf Boosted", "Author ShelfBoost"),
+            (502, "Discover Saved Pick", "Author Discover"),
+            (503, "Digest Reviewed Pick", "Author Digest"),
+        ):
+            con.execute(
+                "INSERT INTO candidates("
+                "id, source_id, title, author, description, genres, status, score, normalized_key"
+                ") VALUES(?, 999, ?, ?, 'Thoughtful speculative novel.', '[\"science fiction\"]', 'new', 0.0, ?)",
+                (cid, title, author, normalize_key(title, author)),
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted', quality_score=0.95, "
+                "metadata_confidence=1.0 WHERE candidate_id=?",
+                (cid,),
+            )
+        con.execute(
+            "INSERT INTO notification_deliveries("
+            "id, period_key, channel, status, recipient, candidate_ids"
+            ") VALUES(?, ?, 'discord', 'sent', 'webhook', ?)",
+            ("delivery-2026-w39", "2026-W39", json.dumps([501, 503])),
+        )
+
+    gr_csv_with_shelf = (
+        "Title,Author,My Rating,Date Read,Date Added,Exclusive Shelf,ISBN13\n"
+        "Hyperion,Dan Simmons,5,2025/01/05,2025/01/01,read,\n"
+        "Digest Shelf Boosted,Author ShelfBoost,0,,2026/01/02,to-read,\n"
+        "Kept Queue Pick,Author Kept,0,,2026/01/03,to-read,\n"
+    ).encode("utf-8")
+    assert import_goodreads_csv(gr_csv_with_shelf) == 1
+    assert asyncio.run(score_all("local", "hashing-768")) == 3
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        overview_res = client.get("/api/overview", params={"recommendation_limit": 24})
+        assert overview_res.status_code == 200
+        overview_payload = overview_res.json()
+        discover_run_id = overview_payload["recommendation_run_id"]
+        assert discover_run_id
+        assert {item["id"] for item in overview_payload["recommendations"]} == {501, 502, 503}
+
+        digest_res = client.get("/api/digest/review", params={"period": "2026-W39"})
+        assert digest_res.status_code == 200
+        digest_payload = digest_res.json()
+        digest_run_id = digest_payload["recommendation_run_id"]
+        assert digest_run_id and digest_run_id != discover_run_id
+        assert {item["id"] for item in digest_payload["items"]} == {501, 503}
+        assert all(
+            item["recommendation_run_id"] == digest_run_id
+            for item in digest_payload["items"]
+        )
+
+        # Mixed Discover + digest_review bulk feedback (#373 per-item run_ids provenance).
+        bulk_res = client.post(
+            "/api/recommendations/bulk-feedback",
+            json={
+                "ids": [502, 503],
+                "action": "save",
+                "run_ids": {"502": discover_run_id, "503": digest_run_id},
+            },
+        )
+        assert bulk_res.status_code == 200
+        assert bulk_res.json()["updated"] == 2
+
+    with transaction() as con:
+        record_event_in_connection(
+            con,
+            event_key="librarr:503",
+            candidate_id=503,
+            event_type="librarr_import",
+            run_id=digest_run_id,
+            value=1.0,
+            source="librarr",
+            occurred_at="2026-03-10T12:00:00+00:00",
+            label=1.0,
+            label_kind="acquisition_intent",
+            confidence=0.7,
+        )
+        shared_batch_id = con.execute(
+            "SELECT score_batch_id FROM candidates WHERE id=501"
+        ).fetchone()[0]
+        assert shared_batch_id is not None
+        assert (
+            con.execute(
+                "SELECT COUNT(*) FROM scoring_batch_shelf_matches WHERE batch_id=?",
+                (shared_batch_id,),
+            ).fetchone()[0]
+            > 0
+        )
+        for rid in (discover_run_id, digest_run_id):
+            assert (
+                con.execute(
+                    "SELECT COUNT(*) FROM recommendation_run_shelf_matches WHERE run_id=?",
+                    (rid,),
+                ).fetchone()[0]
+                > 0
+            )
+            assert (
+                con.execute(
+                    "SELECT COUNT(*) FROM recommendation_exposure_shelf_matches "
+                    "WHERE run_id=? AND candidate_id=501",
+                    (rid,),
+                ).fetchone()[0]
+                > 0
+            )
+        con.execute("DELETE FROM jobs WHERE kind='score'")
+
+    # Spy on archive decompression to verify #454 indexed lookup path stays zero-decompress.
+    decompress_calls = 0
+    real_read_zlib = decision_evidence_module.read_zlib_json_mapping
+
+    def _spy_read_zlib(*args, **kwargs):
+        nonlocal decompress_calls
+        decompress_calls += 1
+        return real_read_zlib(*args, **kwargs)
+
+    monkeypatch.setattr(decision_evidence_module, "read_zlib_json_mapping", _spy_read_zlib)
+
+    # Re-import Goodreads CSV dropping `Digest Shelf Boosted` from `to-read`.
+    gr_csv_without_shelf = (
+        "Title,Author,My Rating,Date Read,Date Added,Exclusive Shelf,ISBN13\n"
+        "Hyperion,Dan Simmons,5,2025/01/05,2025/01/01,read,\n"
+        "Kept Queue Pick,Author Kept,0,,2026/01/03,to-read,\n"
+    ).encode("utf-8")
+    assert import_goodreads_csv(gr_csv_without_shelf) == 1
+    assert decompress_calls == 0
+
+    with connect() as con:
+        # Shelf-derived scoring batch, run replay snapshots, shelf-boosted exposures, and
+        # #454 shelf match index rows are scrubbed across both Discover and digest_review runs.
+        assert (
+            con.execute(
+                "SELECT 1 FROM scoring_batches WHERE id=?", (shared_batch_id,)
+            ).fetchone()
+            is None
+        )
+        assert (
+            con.execute(
+                "SELECT COUNT(*) FROM scoring_batch_shelf_matches WHERE batch_id=?",
+                (shared_batch_id,),
+            ).fetchone()[0]
+            == 0
+        )
+        for rid in (discover_run_id, digest_run_id):
+            assert (
+                con.execute(
+                    "SELECT 1 FROM recommendation_run_evidence WHERE run_id=?", (rid,)
+                ).fetchone()
+                is None
+            )
+            assert (
+                con.execute(
+                    "SELECT COUNT(*) FROM recommendation_run_shelf_matches WHERE run_id=?",
+                    (rid,),
+                ).fetchone()[0]
+                == 0
+            )
+            assert (
+                con.execute(
+                    "SELECT 1 FROM recommendation_evidence_exposures "
+                    "WHERE run_id=? AND candidate_id=501",
+                    (rid,),
+                ).fetchone()
+                is None
+            )
+            assert (
+                con.execute(
+                    "SELECT COUNT(*) FROM recommendation_exposure_shelf_matches "
+                    "WHERE run_id=? AND candidate_id=501",
+                    (rid,),
+                ).fetchone()[0]
+                == 0
+            )
+
+        # Non-shelf exposures remain intact on both runs.
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_evidence_exposures "
+                "WHERE run_id=? AND candidate_id=502",
+                (discover_run_id,),
+            ).fetchone()
+            is not None
+        )
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_evidence_exposures "
+                "WHERE run_id=? AND candidate_id=503",
+                (digest_run_id,),
+            ).fetchone()
+            is not None
+        )
+
+        # Both Discover and digest_review runs (including #373 surface provenance),
+        # impressions, unrelated outcomes, and unrelated events remain intact.
+        discover_meta = json.loads(
+            con.execute(
+                "SELECT metadata FROM recommendation_runs WHERE id=?",
+                (discover_run_id,),
+            ).fetchone()[0]
+        )
+        digest_meta = json.loads(
+            con.execute(
+                "SELECT metadata FROM recommendation_runs WHERE id=?",
+                (digest_run_id,),
+            ).fetchone()[0]
+        )
+        assert discover_meta["status"] == "all"
+        assert digest_meta["surface"] == "digest_review"
+
+        assert (
+            con.execute(
+                "SELECT COUNT(*) FROM recommendation_impressions WHERE run_id=?",
+                (discover_run_id,),
+            ).fetchone()[0]
+            == 3
+        )
+        assert (
+            con.execute(
+                "SELECT COUNT(*) FROM recommendation_impressions WHERE run_id=?",
+                (digest_run_id,),
+            ).fetchone()[0]
+            == 2
+        )
+
+        for cid, expected_run in ((502, discover_run_id), (503, digest_run_id)):
+            ev_rows = [
+                dict(r)
+                for r in con.execute(
+                    "SELECT id, run_id, event_type FROM recommendation_events "
+                    "WHERE candidate_id=? ORDER BY id",
+                    (cid,),
+                ).fetchall()
+            ]
+            assert any(
+                r["event_type"] == "save" and r["run_id"] == expected_run
+                for r in ev_rows
+            )
+            live_outcomes = [
+                dict(r)
+                for r in con.execute(
+                    "SELECT i.run_id, o.label, o.confidence "
+                    "FROM recommendation_outcomes o "
+                    "JOIN recommendation_impressions i ON i.id=o.impression_id "
+                    "WHERE i.candidate_id=? AND i.run_id=?",
+                    (cid, expected_run),
+                ).fetchall()
+            ]
+            assert live_outcomes
+            assert all(o["label"] == 1.0 for o in live_outcomes)
+            arch_outcomes = [
+                dict(r)
+                for r in con.execute(
+                    "SELECT label, confidence FROM recommendation_evidence_outcomes "
+                    "WHERE run_id=? AND candidate_id=?",
+                    (expected_run, cid),
+                ).fetchall()
+            ]
+            assert arch_outcomes
+            assert all(o["label"] == 1.0 for o in arch_outcomes)
+
+        librarr_ev = con.execute(
+            "SELECT run_id, event_type FROM recommendation_events WHERE event_key='librarr:503'"
+        ).fetchone()
+        assert librarr_ev is not None
+        assert librarr_ev["run_id"] == digest_run_id
+        assert librarr_ev["event_type"] == "librarr_import"
+
+        post_expl_501 = json.loads(
+            con.execute("SELECT explanation FROM candidates WHERE id=501").fetchone()[0]
+        )
+        assert not any(item in TO_READ_SHELF_EXPLANATIONS for item in post_expl_501)
+        assert (
+            con.execute(
+                "SELECT COUNT(*) FROM jobs WHERE kind='score' AND status='queued'"
+            ).fetchone()[0]
+            == 1
+        )

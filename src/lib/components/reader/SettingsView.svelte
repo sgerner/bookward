@@ -56,14 +56,30 @@
     shouldShowDigestTestButton,
     visibleDigestDeliveries,
   } from "#lib/digest-ui.js";
+  import {
+    applyLlmRerankFormOverrides,
+    llmCardStatus,
+    resetLlmRerankOverrides,
+    selectLlmCatalogProvider,
+  } from "#lib/llm-rerank-ui.js";
+  import {
+    checkLlmRerankOfflineCompatibility,
+    normalizedLlmEndpointKey,
+    parseLlmRerankMode,
+    type LlmRerankMode,
+  } from "#lib/llm-rerank.js";
   import { formatLlmCatalogStatus } from "#lib/live-status.js";
   import type { DecisionFilter, View } from "#lib/page-state.js";
-  import { applyRatingOverrides } from "#lib/reading-history-ratings.js";
+  import RemoveReadModal from "./RemoveReadModal.svelte";
   import {
+    deriveRecentReads,
+    type DateOverridePatch,
+  } from "#lib/reading-history-dates.js";
+  import {
+    getOrCreateReadingHistoryCacheEntry,
+    getSharedDateSession,
     getSharedRatingSession,
-    markCachedReadingHistoryRating,
-    markCachedReadingHistoryScoreRefreshNeeded,
-    markCachedReadingHistorySource,
+    subscribeCachedReadingHistoryItems,
   } from "./shared-rating-session.js";
   import type {
     MediaType,
@@ -71,15 +87,22 @@
     PageHistoryItem,
     PageProfile,
     ReaderPageData,
+    RemoveReadBookItem,
+    ReadingHistoryItem,
     SetPendingFn,
   } from "./types.js";
+
+  type LlmModelItem = {
+    id: string;
+    name: string;
+  };
 
   type LlmCatalogProvider = {
     id: string;
     name: string;
     api: string;
     npm: string;
-    models: Array<{ id: string; name: string }>;
+    models: Array<LlmModelItem>;
   };
 
   let {
@@ -108,8 +131,10 @@
     announceActionSuccess,
     announceActionError,
     onHistoryItemRated,
+    onRequestRemoveRead,
     beginScoreMutation,
     onScoreJobQueued,
+    catalogAuditJobRunning = false,
     onCatalogAuditCompleted,
     restoreFenced = false,
     restoreFenceDetail = "",
@@ -143,6 +168,13 @@
     announceActionSuccess: (message: string) => void;
     announceActionError: (message: string) => void;
     onHistoryItemRated?: (id: number, rating: number | null) => void;
+    onRequestRemoveRead?: (request: {
+      item: RemoveReadBookItem;
+      surface: "recent";
+      listIds: number[];
+      opener: HTMLElement;
+      modalComponent: typeof RemoveReadModal;
+    }) => void;
     beginScoreMutation?: (actionKey: string) => {
       seq: number;
       finish: () => void;
@@ -152,6 +184,7 @@
       payload: unknown,
       trackedSeq?: number,
     ) => void;
+    catalogAuditJobRunning?: boolean;
     onCatalogAuditCompleted: () => Promise<void> | void;
     restoreFenced?: boolean;
     restoreFenceDetail?: string;
@@ -169,21 +202,36 @@
   );
   let pendingRatingIds = $state(ratingSession.getPendingIds());
 
+  const dateSession = untrack(() => getSharedDateSession(sessionKey));
+  let historyDateOverrides = $state<Record<number, DateOverridePatch>>(
+    dateSession.getOverrides(),
+  );
+  let cachedReadingHistoryItems = $state<ReadingHistoryItem[]>(
+    untrack(() => getOrCreateReadingHistoryCacheEntry(readingHistoryCacheKey).items),
+  );
+
   $effect(() => {
     ratingSession.setHandlers({
       getProfileHeaders: () => profileHeaders,
+      getCacheKey: () => readingHistoryCacheKey,
       announceSuccess: announceActionSuccess,
       announceError: announceActionError,
       onItemRated: onHistoryItemRated,
       beginScoreMutation,
       onScoreJobQueued,
-      getReadingHistoryCacheKey: () => readingHistoryCacheKey,
     });
   });
 
   $effect(() => {
     ratingSession.reconcileHistoryIfChanged(history);
+    dateSession.reconcileHistoryIfChanged(history);
   });
+
+  $effect(() =>
+    subscribeCachedReadingHistoryItems(readingHistoryCacheKey, (items) => {
+      cachedReadingHistoryItems = items;
+    }),
+  );
 
   const unsubscribeState = ratingSession.subscribeState(
     ({ overrides, pendingIds }) => {
@@ -191,28 +239,25 @@
       pendingRatingIds = pendingIds;
     },
   );
-  const unsubscribeItem = ratingSession.subscribeItemRating((id, rating) => {
-    markCachedReadingHistoryRating(readingHistoryCacheKey, id, rating);
-  });
-  const unsubscribeSource = ratingSession.subscribeItemSource((id, source) => {
-    markCachedReadingHistorySource(readingHistoryCacheKey, id, source);
-  });
-  const unsubscribeScoreRefresh = ratingSession.subscribeScoreRefresh(() => {
-    markCachedReadingHistoryScoreRefreshNeeded(readingHistoryCacheKey);
+  const unsubscribeDateState = dateSession.subscribeState(({ overrides }) => {
+    historyDateOverrides = overrides;
   });
 
   onDestroy(() => {
     unsubscribeState();
-    unsubscribeItem();
-    unsubscribeSource();
-    unsubscribeScoreRefresh();
+    unsubscribeDateState();
     initialCatalogQualityAbortController?.abort();
     digestPreviewAbortController?.abort();
     catalogQualityPoller.stop();
   });
 
   const recentReads = $derived(
-    applyRatingOverrides(history, historyRatingOverrides),
+    deriveRecentReads(
+      history,
+      cachedReadingHistoryItems,
+      historyDateOverrides,
+      historyRatingOverrides,
+    ),
   );
 
   let embeddingBackendOverride = $state<string | null>(null);
@@ -255,24 +300,85 @@
   let llmActiveFilter = $state<"none" | "provider" | "model">("none");
   let llmProviderSearch = $state("");
   let llmModelSearch = $state("");
+  let llmLocalModels = $state<LlmModelItem[]>([]);
+  let llmLocalModelsLoaded = $state(false);
+  let llmLocalModelsLoading = $state(false);
+  let llmLocalModelsError = $state("");
+  let llmLocalModelsImmediate = $state(false);
+  let llmLocalModelSearch = $state("");
   let llmEnabledOverride = $state<boolean | null>(null);
+  let llmModeOverride = $state<LlmRerankMode | null>(null);
   let llmProviderOverride = $state<string | null>(null);
   let llmApiUrlOverride = $state<string | null>(null);
   let llmModelOverride = $state<string | null>(null);
+  let llmApiKeyDraft = $state("");
+  let llmClearApiKey = $state(false);
 
   const llmRerank = $derived(
     profile.llm_rerank ?? {
       enabled: false,
+      mode: "",
       provider: "",
       api_url: "https://api.openai.com/v1/chat/completions",
       model: "gpt-4o-mini",
       api_key_set: false,
+      last_status: "",
+      last_error: "",
+      last_attempt_at: "",
+      last_success_at: "",
+      cooldown_until: "",
     },
   );
   const llmEnabled = $derived(llmEnabledOverride ?? llmRerank.enabled);
+  const llmMode = $derived(
+    parseLlmRerankMode(llmModeOverride ?? llmRerank.mode, "cloud") ?? "cloud",
+  );
   const llmProvider = $derived(llmProviderOverride ?? llmRerank.provider);
   const llmApiUrl = $derived(llmApiUrlOverride ?? llmRerank.api_url);
   const llmModel = $derived(llmModelOverride ?? llmRerank.model);
+  const llmModeLabel = $derived(
+    llmMode === "ollama"
+      ? "Ollama"
+      : llmMode === "openai-compatible"
+        ? "OpenAI-compatible"
+        : "Cloud",
+  );
+  const effectiveLlmApiUrl = $derived(
+    llmApiUrl.trim() || (llmMode === "ollama" ? "http://ollama:11434" : ""),
+  );
+  const llmOfflineCompatibility = $derived(
+    checkLlmRerankOfflineCompatibility({
+      mode: llmMode,
+      apiUrl: llmApiUrl,
+    }),
+  );
+  const canReuseSavedLlmKey = $derived.by(() => {
+    if (!llmRerank.api_key_set || llmClearApiKey) return false;
+    const savedMode =
+      parseLlmRerankMode(llmRerank.mode, "cloud") ?? "cloud";
+    if (llmMode !== savedMode) return false;
+    const targetEndpoint = normalizedLlmEndpointKey(effectiveLlmApiUrl, llmMode);
+    const savedEndpoint = normalizedLlmEndpointKey(
+      llmRerank.api_url ?? "",
+      savedMode,
+    );
+    return Boolean(targetEndpoint && targetEndpoint === savedEndpoint);
+  });
+  const llmStatus = $derived(
+    llmCardStatus({
+      enabled: llmEnabled,
+      last_status: llmRerank.last_status,
+      last_error: llmRerank.last_error,
+    }),
+  );
+  const filteredLocalLlmModels = $derived.by(() => {
+    const q = llmLocalModelSearch.trim().toLowerCase();
+    if (!q) return llmLocalModels;
+    return llmLocalModels.filter(
+      (m) =>
+        m.name.toLowerCase().includes(q) || m.id.toLowerCase().includes(q),
+    );
+  });
 
   const filteredLlmProviders = $derived.by(() => {
     const q = llmProviderSearch.trim().toLowerCase();
@@ -297,7 +403,7 @@
 
   const llmCatalogStatusMessage = $derived(
     formatLlmCatalogStatus({
-      loaded: llmCatalogLoaded,
+      loaded: llmMode === "cloud" && llmCatalogLoaded,
       loading: llmCatalogLoading,
       hasError: Boolean(llmCatalogError),
       totalProviders: llmCatalogProviders.length,
@@ -311,12 +417,88 @@
     }),
   );
 
+  const llmLocalModelsStatusMessage = $derived.by(() => {
+    if (
+      llmMode === "cloud" ||
+      llmLocalModelsLoading ||
+      Boolean(llmLocalModelsError) ||
+      !llmLocalModelsLoaded ||
+      llmLocalModels.length === 0
+    ) {
+      return "";
+    }
+    const q = llmLocalModelSearch.trim();
+    const total = llmLocalModels.length;
+    const matched = filteredLocalLlmModels.length;
+    if (q) {
+      if (matched === 0) {
+        return `No discovered models match "${q}".`;
+      }
+      return `${matched} of ${total} discovered ${total === 1 ? "model matches" : "models match"}.`;
+    }
+    return `Discovered ${total} ${total === 1 ? "model" : "models"}.`;
+  });
+
+  function handleLlmModeChange(nextMode: LlmRerankMode) {
+    llmModeOverride = nextMode;
+    llmLocalModels = [];
+    llmLocalModelsLoaded = false;
+    llmLocalModelsError = "";
+    llmLocalModelsImmediate = false;
+    llmLocalModelSearch = "";
+    llmActiveFilter = "none";
+    llmCatalogError = "";
+    const savedMode =
+      parseLlmRerankMode(llmRerank.mode, "cloud") ?? "cloud";
+    if (nextMode === "ollama") {
+      llmProviderOverride = "ollama";
+      if (savedMode === "ollama" && llmRerank.api_url) {
+        llmApiUrlOverride = llmRerank.api_url;
+      } else if (!llmApiUrl || llmApiUrl.startsWith("https://")) {
+        llmApiUrlOverride = "http://ollama:11434";
+      }
+      if (savedMode === "ollama" && llmRerank.model) {
+        llmModelOverride = llmRerank.model;
+      } else if (llmModel === "gpt-4o-mini") {
+        llmModelOverride = "";
+      }
+    } else if (nextMode === "openai-compatible") {
+      llmProviderOverride = "openai-compatible";
+      if (savedMode === "openai-compatible") {
+        llmApiUrlOverride = llmRerank.api_url;
+        llmModelOverride = llmRerank.model;
+      } else {
+        if (
+          llmApiUrl === "https://api.openai.com/v1/chat/completions" ||
+          llmApiUrl === "http://ollama:11434"
+        ) {
+          llmApiUrlOverride = "";
+        }
+        if (llmModel === "gpt-4o-mini") {
+          llmModelOverride = "";
+        }
+      }
+    } else {
+      llmProviderOverride = savedMode === "cloud" ? llmRerank.provider : "";
+      llmApiUrlOverride =
+        savedMode === "cloud" && llmRerank.api_url
+          ? llmRerank.api_url
+          : "https://api.openai.com/v1/chat/completions";
+      llmModelOverride =
+        savedMode === "cloud" && llmRerank.model
+          ? llmRerank.model
+          : "gpt-4o-mini";
+    }
+  }
+
   async function loadLlmCatalog() {
     if (llmCatalogLoading) return;
     llmCatalogLoading = true;
     llmCatalogError = "";
     try {
-      const response = await fetch("/api/llm/models");
+      const response = await fetch("/api/llm/models", {
+        headers: data.user?.profile_id ? profileHeaders : undefined,
+      });
       const body = await response.json().catch(() => ({}));
       if (!response.ok) {
         llmCatalogError = payloadErrorMessage(
@@ -339,18 +521,78 @@
     }
   }
 
+  async function loadLocalLlmModels() {
+    if (llmLocalModelsLoading) return;
+    llmLocalModelsLoading = true;
+    llmLocalModelsError = "";
+    try {
+      const typedKey = llmApiKeyDraft.trim();
+      const targetUrl = effectiveLlmApiUrl;
+      const reuseSavedKey = !typedKey && canReuseSavedLlmKey;
+      let response: Response;
+      if (typedKey || reuseSavedKey) {
+        response = await fetch("/api/llm/models", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            ...(data.user?.profile_id ? profileHeaders : {}),
+          },
+          body: JSON.stringify({
+            mode: llmMode,
+            api_url: targetUrl,
+            api_key: typedKey,
+            use_saved_key: reuseSavedKey,
+          }),
+        });
+      } else {
+        const params = new URLSearchParams({
+          mode: llmMode,
+        });
+        if (targetUrl) params.set("api_url", targetUrl);
+        response = await fetch(`/api/llm/models?${params.toString()}`, {
+          headers: data.user?.profile_id ? profileHeaders : undefined,
+        });
+      }
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        llmLocalModelsError = payloadErrorMessage(
+          body,
+          "Could not discover models from endpoint.",
+        );
+        return;
+      }
+      const models = Array.isArray(body?.models) ? body.models : [];
+      llmLocalModels = models;
+      llmLocalModelsLoaded = true;
+      llmLocalModelsImmediate = true;
+      if (!llmModel.trim() && models.length > 0) {
+        llmModelOverride = models[0].id;
+      }
+      if (models.length === 0) {
+        llmLocalModelsError =
+          "Connected, but no installed models were returned. Enter a model ID manually.";
+      }
+    } catch (error) {
+      llmLocalModelsError =
+        error instanceof Error
+          ? error.message
+          : "Could not discover models from endpoint.";
+    } finally {
+      llmLocalModelsLoading = false;
+    }
+  }
+
   function handleLlmProviderChange(providerId: string) {
-    llmProviderOverride = providerId;
+    const selection = selectLlmCatalogProvider(providerId, llmCatalogProviders);
+    llmProviderOverride = selection.provider;
     llmModelSearch = "";
     llmActiveFilter = "none";
     llmCatalogImmediate = true;
-    const match = llmCatalogProviders.find((p) => p.id === providerId);
-    if (!match) return;
-    if (match.api) {
-      llmApiUrlOverride = match.api;
+    if (selection.apiUrl !== null) {
+      llmApiUrlOverride = selection.apiUrl;
     }
-    if (match.models.length > 0) {
-      llmModelOverride = match.models[0].id;
+    if (selection.model !== null) {
+      llmModelOverride = selection.model;
     }
   }
 
@@ -421,7 +663,9 @@
   });
 
   const catalogAudit = $derived(catalogQuality.audit);
-  const isCatalogAuditActive = $derived(catalogAudit.active);
+  const isCatalogAuditActive = $derived(
+    Boolean(catalogAudit.active || catalogAuditJobRunning),
+  );
   const catalogStatusCounts = $derived.by(() => {
     const counts: Record<string, number> = {};
     for (const item of catalogQuality.statuses) {
@@ -483,6 +727,7 @@
     if (typeof window === "undefined") return;
     if (
       restoreFenced ||
+      catalogAuditJobRunning ||
       !shouldPollCatalogAudit(activeView, { active: isCatalogAuditActive }) ||
       catalogQualityPollStopped
     ) {
@@ -710,14 +955,29 @@
     };
   }
 
-  function optimisticLlmRerank() {
+  function optimisticLlmRerank(formData: FormData) {
+    const next = applyLlmRerankFormOverrides(formData);
+    const nextMode = parseLlmRerankMode(formData.get("mode"));
+    llmEnabledOverride = next.enabled;
+    llmModeOverride = nextMode;
+    llmProviderOverride = next.provider;
+    llmApiUrlOverride = next.apiUrl;
+    llmModelOverride = next.model;
+    const clear = () => {
+      const reset = resetLlmRerankOverrides();
+      llmEnabledOverride = reset.enabled;
+      llmModeOverride = null;
+      llmProviderOverride = reset.provider;
+      llmApiUrlOverride = reset.apiUrl;
+      llmModelOverride = reset.model;
+    };
     return {
       commit: () => {
-        llmEnabledOverride = null;
-        llmProviderOverride = null;
-        llmApiUrlOverride = null;
-        llmModelOverride = null;
+        clear();
+        llmApiKeyDraft = "";
+        llmClearApiKey = false;
       },
+      rollback: clear,
     };
   }
 
@@ -822,10 +1082,54 @@
     );
   }
 
+  const backupDisplayTime = new Intl.DateTimeFormat("en", {
+    dateStyle: "medium",
+    timeStyle: "short",
+    timeZone: "UTC",
+  });
+
   function formatBackupTime(value: string | null) {
     if (!value) return "No successful backup yet";
     const date = new Date(value);
-    return Number.isNaN(date.valueOf()) ? "Unknown" : date.toLocaleString();
+    return Number.isNaN(date.valueOf())
+      ? "Unknown"
+      : `${backupDisplayTime.format(date)} UTC`;
+  }
+
+  function backupOriginLabel(trigger: string | null | undefined) {
+    if (trigger === "scheduled") return "Scheduled";
+    if (trigger === "manual") return "Manual";
+    if (trigger === "safety") return "Pre-restore safety";
+    return "Saved snapshot";
+  }
+
+  function backupOriginBadgeClass(trigger: string | null | undefined) {
+    if (trigger === "scheduled") return "preset-tonal-primary";
+    if (trigger === "manual") return "preset-tonal-secondary";
+    if (trigger === "safety") return "preset-tonal-warning";
+    return "preset-tonal-surface";
+  }
+
+  function formatBackupCounts(backup: {
+    reads_count?: number | null;
+    shortlist_count?: number | null;
+    sources_count?: number | null;
+  }) {
+    const parts: string[] = [];
+    if (typeof backup.reads_count === "number") {
+      parts.push(
+        `${backup.reads_count} ${backup.reads_count === 1 ? "read" : "reads"}`,
+      );
+    }
+    if (typeof backup.shortlist_count === "number") {
+      parts.push(`${backup.shortlist_count} shortlisted`);
+    }
+    if (typeof backup.sources_count === "number") {
+      parts.push(
+        `${backup.sources_count} ${backup.sources_count === 1 ? "source" : "sources"}`,
+      );
+    }
+    return parts.join(" · ");
   }
 
   function formatBackupSize(bytes: number) {
@@ -848,7 +1152,7 @@
     usedBytes: number | undefined,
     quotaBytes: number | undefined,
   ) {
-    const quota = Math.max(1, Number(quotaBytes ?? 512 * 1024 * 1024));
+    const quota = Math.max(1, Number(quotaBytes ?? 2 * 1024 * 1024 * 1024));
     const used = Math.max(0, Number(usedBytes ?? 0));
     return Math.min(100, Math.round((used / quota) * 100));
   }
@@ -892,13 +1196,25 @@
           {#if restoreFenced}
             <span class="badge preset-tonal-warning">Recovery mode</span>
           {/if}
-          <span class={`badge ${backupStatus.enabled ? "preset-tonal-success" : "preset-tonal-surface"}`}>
-            {backupStatus.enabled ? `Every ${backupStatus.interval_hours} hours` : "Scheduled backups off"}
-          </span>
+          {#if backupStatus.recovery_hold}
+            <span class="badge preset-tonal-warning">Recovery hold · backups paused</span>
+          {:else}
+            <span class={`badge ${backupStatus.enabled ? "preset-tonal-success" : "preset-tonal-surface"}`}>
+              {backupStatus.enabled ? `Every ${backupStatus.interval_hours} hours` : "Scheduled backups off"}
+            </span>
+          {/if}
         </div>
         <p class="mt-1 text-sm leading-6 text-surface-700-300">
           Last successful backup: <strong class="font-medium text-surface-950-50">{formatBackupTime(backupStatus.last_success_at)}</strong>.
-          {#if backupStatus.enabled} Bookward keeps the latest {backupStatus.retention_count} snapshots in its private backup volume.{/if}
+          {#if backupStatus.recovery_hold}
+            {#if backupStatus.recovery_hold_at}
+              Scheduled snapshots and retention pruning are paused until an operator releases the recovery hold via the recovery CLI.
+            {:else}
+              Scheduled snapshots and retention pruning are paused because recovery-hold status could not be read from the current database.
+            {/if}
+          {:else if backupStatus.enabled}
+            Bookward keeps the latest {backupStatus.retention_count} scheduled or manual snapshots, plus pre-restore safety copies in a separate bucket.
+          {/if}
         </p>
       </div>
     </div>
@@ -913,6 +1229,27 @@
       </div>
     {/if}
 
+    {#if backupStatus.recovery_hold}
+      <div class="mb-4 border-l-2 border-warning-500 preset-tonal-warning p-4 text-sm leading-6" role="alert">
+        <div class="flex items-start gap-2.5">
+          <TriangleAlert size={18} class="mt-0.5 shrink-0" />
+          <div class="min-w-0 flex-1">
+            {#if backupStatus.recovery_hold_at}
+              <p class="font-semibold text-surface-950-50">Recovery hold active — scheduled backups are paused</p>
+              <p class="mt-1 text-surface-800-200">
+                Automatic snapshots and retention pruning remain paused—even after restoring a backup or creating a manual snapshot—so {backupStatus.backups.length === 1 ? "the surviving recovery snapshot stays" : `all ${backupStatus.backups.length} recovery snapshots stay`} intact until a host operator releases the hold with <code class="break-words wrap-anywhere">afterword_engine.auth_admin release-hold</code>.
+              </p>
+            {:else}
+              <p class="font-semibold text-surface-950-50">Scheduled backups paused — recovery hold status could not be read</p>
+              <p class="mt-1 text-surface-800-200">
+                Bookward could not read recovery-hold status from the current profile database, so automatic snapshots and retention pruning are paused to protect existing backups until database access recovers.
+              </p>
+            {/if}
+          </div>
+        </div>
+      </div>
+    {/if}
+
     <StatusRegion
       message={backupStatus.last_error ?? ""}
       immediate
@@ -923,7 +1260,7 @@
     {/if}
 
     <p class="mb-4 border-l-2 border-warning-500/50 preset-tonal-warning p-3 text-sm leading-6 text-surface-800-200">
-      Backups contain private reading data, encrypted integration credentials, and a matching generated-key recovery file. Both files stay in the engine's private backup directory and are restored together. A configured <code class="break-words wrap-anywhere">AFTERWORD_SECRET_KEY</code> remains external and must stay the same.
+      Backups contain private reading data, encrypted integration credentials, and a matching generated-key recovery file. Both files stay in the engine's private backup directory and are restored together. A configured <code class="url-reflow">AFTERWORD_SECRET_KEY</code> remains external and must stay the same. User accounts, active sign-in sessions, and personal <code class="url-reflow">bkw_</code> API tokens stay in the central account registry and are unaffected by profile restores.
     </p>
 
     <div class="mb-5 grid min-w-0 gap-4 border border-surface-300-700/50 p-4 sm:grid-cols-3">
@@ -964,7 +1301,7 @@
             </span>
           </div>
           <p class="mt-1 text-sm font-medium text-surface-950-50">
-            {formatStorageSize(backupStatus.evidence_used_bytes)} <span class="font-normal text-surface-600-400">of {formatStorageSize(backupStatus.evidence_quota_bytes ?? 512 * 1024 * 1024)}</span>
+            {formatStorageSize(backupStatus.evidence_used_bytes)} <span class="font-normal text-surface-600-400">of {formatStorageSize(backupStatus.evidence_quota_bytes ?? 2 * 1024 * 1024 * 1024)}</span>
           </p>
           <div
             class="mt-2 h-2 w-full overflow-hidden bg-surface-200-800"
@@ -1030,6 +1367,12 @@
       <div class="min-w-0">
         <form method="POST" action="?/createBackup" use:enhance={setPending("create-backup")}>
           <ProfileField profileId={data.user?.profile_id} />
+          {#if backupStatus.recovery_hold}
+            <label class="mb-3 flex min-h-10 cursor-pointer items-center gap-3 text-xs leading-5 text-surface-800-200">
+              <input class="checkbox size-6 shrink-0" type="checkbox" name="confirmRecoveryHold" value="CONFIRM" required />
+              <span>Snapshot this current database while keeping the recovery hold active (all recovery snapshots stay retained until an operator releases the hold via the recovery CLI).</span>
+            </label>
+          {/if}
           <button class="btn btn-reflow min-h-11 w-full preset-filled-secondary-500" type="submit" disabled={restoreFenced} aria-disabled={isPending("create-backup")} aria-busy={isPending("create-backup")}>
             {#if isPending("create-backup")}<RefreshCw size={16} class="animate-spin" />{:else}<Check size={16} />{/if} Create backup now
           </button>
@@ -1038,8 +1381,22 @@
         <div class="mt-4 space-y-2">
           {#if backupStatus.backups.length}
             {#each backupStatus.backups as backup (backup.id)}
-              <div class="flex flex-wrap items-center justify-between gap-3 border-b border-surface-200-800 py-2 text-sm last:border-0">
-                <span class="min-w-0 text-surface-800-200">{formatBackupTime(backup.created_at)} <span class="text-surface-600-400">· {formatBackupSize(backup.size_bytes)}</span></span>
+              {@const summaryCounts = formatBackupCounts(backup)}
+              <div class="min-w-0 border-b border-surface-200-800 py-2.5 text-sm last:border-0">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <span class="min-w-0 font-medium text-surface-800-200">
+                    <time datetime={backup.created_at}>{formatBackupTime(backup.created_at)}</time>
+                  </span>
+                  <div class="flex flex-wrap items-center gap-2">
+                    <span class={`badge text-xs ${backupOriginBadgeClass(backup.trigger)}`}>
+                      {backupOriginLabel(backup.trigger)}
+                    </span>
+                    <span class="text-xs text-surface-600-400">{formatBackupSize(backup.size_bytes)}</span>
+                  </div>
+                </div>
+                {#if summaryCounts}
+                  <p class="mt-1 text-xs leading-5 text-surface-600-400">{summaryCounts}</p>
+                {/if}
               </div>
             {/each}
           {:else}
@@ -1050,13 +1407,17 @@
 
       <div class="min-w-0 border border-surface-300-700/50 p-4">
         <h3 class="font-semibold text-surface-950-50">Restore a backup</h3>
-        <p class="mt-1 text-sm leading-6 text-surface-700-300">{restoreFenced ? "Choose a valid snapshot below to replace the interrupted database and restore full library access." : "Restoring replaces the current database. Bookward first creates a safety backup of the current state."}</p>
+        <p class="mt-1 text-sm leading-6 text-surface-700-300">{restoreFenced ? "Choose a valid snapshot below to replace the interrupted database and restore full library access." : "Restoring replaces this profile's reading database while keeping accounts, sign-in sessions, and API tokens in the central registry. Bookward first saves a separate pre-restore safety snapshot without pruning scheduled or manual backups."}</p>
+        {#if backupStatus.recovery_hold}
+          <p class="mt-1 text-sm leading-6 text-surface-700-300">The recovery hold remains active until an operator releases it via the recovery CLI.</p>
+        {/if}
         {#if backupStatus.backups.length}
           <form class="mt-4 space-y-3" method="POST" action="?/restoreBackup" use:enhance={setPending("restore-backup")}>
             <ProfileField profileId={data.user?.profile_id} />
             <label class="block min-w-0 text-sm font-medium text-surface-800-200">Backup<select class="select mt-2 w-full" name="backupId" required>
               {#each backupStatus.backups as backup (backup.id)}
-                <option value={backup.id}>{formatBackupTime(backup.created_at)} · {formatBackupSize(backup.size_bytes)}</option>
+                {@const optionCounts = formatBackupCounts(backup)}
+                <option value={backup.id}>{formatBackupTime(backup.created_at)} · {backupOriginLabel(backup.trigger)}{optionCounts ? ` · ${optionCounts}` : ""} · {formatBackupSize(backup.size_bytes)}</option>
               {/each}
             </select></label>
             <label class="block min-w-0 text-sm font-medium text-surface-800-200">Type RESTORE to confirm<input class="input mt-2 w-full" name="confirm" autocomplete="off" required pattern="RESTORE" /></label>
@@ -1642,7 +2003,7 @@
             class="btn btn-sm min-h-9 preset-tonal-secondary"
             type="submit"
             disabled={catalogAudit.active}
-            aria-disabled={isPending("catalog-audit-retry")}
+            aria-disabled={isPending("catalog-audit-retry") || isCatalogAuditActive}
             aria-busy={isPending("catalog-audit-retry")}
           >
             {#if isPending("catalog-audit-retry")}<RefreshCw
@@ -1666,10 +2027,10 @@
           class="btn btn-reflow min-h-11 w-full preset-filled-primary-500"
           type="submit"
           disabled={catalogAudit.active}
-          aria-disabled={isPending("catalog-audit-incremental") || isPending("catalog-audit-full")}
+          aria-disabled={isPending("catalog-audit-incremental") || isPending("catalog-audit-full") || isCatalogAuditActive}
           aria-busy={isPending("catalog-audit-incremental")}
         >
-          {#if isPending("catalog-audit-incremental") || (catalogAudit.active && catalogAudit.mode === "incremental")}<RefreshCw
+          {#if isPending("catalog-audit-incremental") || (isCatalogAuditActive && catalogAudit.mode === "incremental")}<RefreshCw
               size={16}
               class="animate-spin"
             />{:else}<Search size={16} />{/if} Audit due books
@@ -1686,10 +2047,10 @@
           class="btn btn-reflow min-h-11 w-full preset-tonal-secondary"
           type="submit"
           disabled={catalogAudit.active && catalogAudit.mode === "full"}
-          aria-disabled={isPending("catalog-audit-full") || isPending("catalog-audit-incremental")}
+          aria-disabled={isPending("catalog-audit-full") || isPending("catalog-audit-incremental") || (isCatalogAuditActive && catalogAudit.mode === "full")}
           aria-busy={isPending("catalog-audit-full")}
         >
-          {#if isPending("catalog-audit-full") || (catalogAudit.active && catalogAudit.mode === "full")}<RefreshCw
+          {#if isPending("catalog-audit-full") || (isCatalogAuditActive && catalogAudit.mode === "full")}<RefreshCw
               size={16}
               class="animate-spin"
             />{:else}<RefreshCw size={16} />{/if} Re-check full catalog
@@ -1717,125 +2078,77 @@
           LLM reranker
         </h2>
       </div>
-      <span
-        class={`badge shrink-0 ${llmEnabled ? "preset-tonal-success" : "preset-tonal-surface"}`}
-        >{llmEnabled ? "Enabled" : "Disabled"}</span
-      >
+      <div class="flex flex-wrap items-center gap-2">
+        <span class="badge shrink-0 preset-tonal-surface">{llmModeLabel}</span>
+        <span
+          class={`badge shrink-0 ${llmStatus.badgeClass}`}
+          >{#if llmStatus.degraded}<TriangleAlert
+              size={13}
+            /> {/if}{llmStatus.label}</span
+        >
+      </div>
     </div>
     <p class="text-sm leading-6 text-surface-700-300">
-      Optionally rerank top recommendations with an OpenAI-compatible LLM. Pick a provider and model from
+      Optionally rerank top recommendations locally with native Ollama or an OpenAI-compatible server (no API key needed), or connect a cloud provider via
       <a
         class="inline-flex min-h-6 items-center font-medium text-primary-600-400 underline underline-offset-2"
         href="https://models.dev"
         target="_blank"
         rel="noopener noreferrer"
         >models.dev</a
-      >
-      or enter an endpoint directly.
+      >.
     </p>
-    <div class="mt-4 min-w-0 space-y-3 border border-surface-300-700/50 p-3">
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <span class="text-xs font-semibold uppercase tracking-wide text-surface-600-400"
-          >models.dev selector</span
-        >
-        <button
-          type="button"
-          class="btn btn-sm btn-reflow min-h-9 preset-tonal-secondary"
-          onclick={() => void loadLlmCatalog()}
-          aria-disabled={llmCatalogLoading}
-          aria-busy={llmCatalogLoading}
-        >
-          {#if llmCatalogLoading}<RefreshCw
-              size={14}
-              class="animate-spin"
-            />{:else}<Search size={14} />{/if}
-          {llmCatalogProviders.length ? "Refresh catalog" : "Load models.dev catalog"}
-        </button>
-      </div>
-      <StatusRegion
-        message={llmCatalogStatusMessage}
-        immediate={llmCatalogImmediate}
-        paused={activeView !== "settings"}
-      />
-      <InlineAlert message={llmCatalogError} size="sm" />
-      {#if llmCatalogProviders.length > 0}
-        <div class="grid min-w-0 gap-3 sm:grid-cols-2">
-          <div class="min-w-0">
-            <label class="block min-w-0 text-xs font-medium text-surface-700-300"
-              >Filter provider<input
-                class="input mt-1"
-                type="search"
-                bind:value={llmProviderSearch}
-                oninput={() => {
-                  llmActiveFilter = "provider";
-                  llmCatalogImmediate = false;
-                }}
-                placeholder="Search OpenAI, Google, Groq…"
-              /></label
-            >
-            <label class="mt-2 block min-w-0 text-xs font-medium text-surface-700-300"
-              >Provider<select
-                class="select mt-1"
-                value={llmProvider}
-                onchange={(event) =>
-                  handleLlmProviderChange(
-                    (event.currentTarget as HTMLSelectElement).value,
-                  )}
-              >
-                <option value="">Choose provider…</option>
-                {#each filteredLlmProviders as provider (provider.id)}
-                  <option value={provider.id}
-                    >{provider.name} ({provider.models.length})</option
-                  >
-                {/each}
-              </select></label
-            >
-          </div>
-          <div class="min-w-0">
-            <label class="block min-w-0 text-xs font-medium text-surface-700-300"
-              >Filter model<input
-                class="input mt-1"
-                type="search"
-                bind:value={llmModelSearch}
-                oninput={() => {
-                  llmActiveFilter = "model";
-                  llmCatalogImmediate = false;
-                }}
-                placeholder="Search model ID or name…"
-                disabled={!selectedCatalogProvider}
-              /></label
-            >
-            <label class="mt-2 block min-w-0 text-xs font-medium text-surface-700-300"
-              >Model<select
-                class="select mt-1"
-                value={llmModel}
-                disabled={!selectedCatalogProvider}
-                onchange={(event) => {
-                  llmModelOverride = (
-                    event.currentTarget as HTMLSelectElement
-                  ).value;
-                }}
-              >
-                <option value="">Choose model…</option>
-                {#each filteredLlmModels as model (model.id)}
-                  <option value={model.id}
-                    >{model.name} ({model.id})</option
-                  >
-                {/each}
-              </select></label
-            >
-          </div>
-        </div>
-      {/if}
-    </div>
+    {#if llmRerank.last_success_at && !llmStatus.degraded}
+      <p class="mt-2 break-words text-xs text-surface-600-400">
+        Last verified (UTC): {llmRerank.last_success_at}
+      </p>
+    {/if}
+    {#if llmRerank.last_status === "failed" || llmRerank.last_error}
+      <p
+        class="mt-3 break-words border-l-2 border-error-500 preset-tonal-error p-3 text-sm leading-6"
+        role="alert"
+      >
+        LLM reranking failed{#if llmRerank.last_attempt_at} on <time datetime={llmRerank.last_attempt_at}>{llmRerank.last_attempt_at}</time> UTC{/if}: {llmRerank.last_error || "Check the endpoint URL, model, and API key."}{#if llmRerank.cooldown_until} Serving base rankings until <time datetime={llmRerank.cooldown_until}>{llmRerank.cooldown_until}</time> UTC.{/if}
+      </p>
+    {/if}
     <form
-      class="mt-4 space-y-4"
+      class="mt-4 min-w-0 space-y-4"
       method="POST"
       action="?/configureLlmRerank"
       use:enhance={setPending("llm-rerank", optimisticLlmRerank)}
     >
       <ProfileField profileId={data.user?.profile_id} />
       <input type="hidden" name="provider" value={llmProvider} />
+      <StatusRegion
+        message={llmMode === "cloud" ? llmCatalogStatusMessage : llmLocalModelsStatusMessage}
+        immediate={llmMode === "cloud" ? llmCatalogImmediate : llmLocalModelsImmediate}
+        contextKey={`llm-models-${llmMode}`}
+        paused={activeView !== "settings"}
+      />
+      <label class="block min-w-0 text-sm font-medium text-surface-800-200"
+        >Provider mode<select
+          class="select mt-2"
+          name="mode"
+          value={llmMode}
+          onchange={(event) =>
+            handleLlmModeChange(
+              (event.currentTarget as HTMLSelectElement)
+                .value as LlmRerankMode,
+            )}
+        >
+          <option value="ollama" selected={llmMode === "ollama"}
+            >Ollama · local native</option
+          >
+          <option
+            value="openai-compatible"
+            selected={llmMode === "openai-compatible"}
+            >OpenAI-compatible · local or custom</option
+          >
+          <option value="cloud" selected={llmMode === "cloud"}
+            >Cloud catalog · models.dev</option
+          >
+        </select></label
+      >
       <label
         class="flex min-h-11 cursor-pointer items-center gap-3 text-sm font-medium text-surface-800-200"
         ><input
@@ -1850,8 +2163,12 @@
         />
         Enable LLM reranking</label
       >
-      <label class="block text-sm font-medium text-surface-800-200"
-        >API URL<input
+      <label class="block min-w-0 text-sm font-medium text-surface-800-200"
+        >{llmMode === "ollama"
+          ? "Ollama server URL"
+          : llmMode === "openai-compatible"
+            ? "Server endpoint URL"
+            : "API URL"}<input
           class="input mt-2"
           name="apiUrl"
           type="url"
@@ -1860,10 +2177,176 @@
             (llmApiUrlOverride = (
               event.currentTarget as HTMLInputElement
             ).value)}
-          placeholder="https://api.openai.com/v1/chat/completions"
+          placeholder={llmMode === "ollama"
+            ? "http://ollama:11434"
+            : llmMode === "openai-compatible"
+              ? "http://vllm:8000/v1"
+              : "https://api.openai.com/v1/chat/completions"}
         /></label
       >
-      <label class="block text-sm font-medium text-surface-800-200"
+      <InlineAlert
+        message={llmOfflineCompatibility.warningMessage}
+        tone="warning"
+        size="sm"
+      />
+      {#if llmMode === "ollama" || llmMode === "openai-compatible"}
+        <div class="min-w-0 space-y-3 border border-surface-300-700/50 p-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="text-xs font-semibold uppercase tracking-wide text-surface-600-400"
+              >{llmMode === "ollama"
+                ? "Installed Ollama models"
+                : "Endpoint model discovery"}</span
+            >
+            <button
+              type="button"
+              class="btn btn-sm btn-reflow min-h-9 preset-tonal-secondary"
+              onclick={() => void loadLocalLlmModels()}
+              aria-disabled={llmLocalModelsLoading}
+              aria-busy={llmLocalModelsLoading}
+            >
+              {#if llmLocalModelsLoading}<RefreshCw
+                  size={14}
+                  class="animate-spin"
+                />{:else}<Search size={14} />{/if}
+              {llmLocalModels.length
+                ? "Refresh models"
+                : llmMode === "ollama"
+                  ? "Load installed models"
+                  : "Discover models"}
+            </button>
+          </div>
+          <InlineAlert message={llmLocalModelsError} size="sm" />
+          {#if llmLocalModels.length > 0}
+            <div class="grid min-w-0 gap-3 sm:grid-cols-2">
+              {#if llmLocalModels.length > 5}
+                <label class="block min-w-0 text-xs font-medium text-surface-700-300"
+                  >Filter discovered models<input
+                    class="input mt-1"
+                    type="search"
+                    bind:value={llmLocalModelSearch}
+                    oninput={() => {
+                      llmLocalModelsImmediate = false;
+                    }}
+                    placeholder="Search model name…"
+                  /></label
+                >
+              {/if}
+              <label class={`block min-w-0 text-xs font-medium text-surface-700-300 ${llmLocalModels.length <= 5 ? "sm:col-span-2" : ""}`}
+                >Available models<select
+                  class="select mt-1"
+                  value={llmModel}
+                  onchange={(event) => {
+                    llmModelOverride = (
+                      event.currentTarget as HTMLSelectElement
+                    ).value;
+                  }}
+                >
+                  <option value="">Choose discovered model…</option>
+                  {#each filteredLocalLlmModels as model (model.id)}
+                    <option value={model.id}
+                      >{model.name === model.id
+                        ? model.id
+                        : `${model.name} (${model.id})`}</option
+                    >
+                  {/each}
+                </select></label
+              >
+            </div>
+          {/if}
+        </div>
+      {:else}
+        <div class="min-w-0 space-y-3 border border-surface-300-700/50 p-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="text-xs font-semibold uppercase tracking-wide text-surface-600-400"
+              >models.dev selector</span
+            >
+            <button
+              type="button"
+              class="btn btn-sm btn-reflow min-h-9 preset-tonal-secondary"
+              onclick={() => void loadLlmCatalog()}
+              aria-disabled={llmCatalogLoading}
+              aria-busy={llmCatalogLoading}
+            >
+              {#if llmCatalogLoading}<RefreshCw
+                  size={14}
+                  class="animate-spin"
+                />{:else}<Search size={14} />{/if}
+              {llmCatalogProviders.length ? "Refresh catalog" : "Load models.dev catalog"}
+            </button>
+          </div>
+          <InlineAlert message={llmCatalogError} size="sm" />
+          {#if llmCatalogProviders.length > 0}
+            <div class="grid min-w-0 gap-3 sm:grid-cols-2">
+              <div class="min-w-0">
+                <label class="block min-w-0 text-xs font-medium text-surface-700-300"
+                  >Filter provider<input
+                    class="input mt-1"
+                    type="search"
+                    bind:value={llmProviderSearch}
+                    oninput={() => {
+                      llmActiveFilter = "provider";
+                      llmCatalogImmediate = false;
+                    }}
+                    placeholder="Search OpenAI, Google, Groq…"
+                  /></label
+                >
+                <label class="mt-2 block min-w-0 text-xs font-medium text-surface-700-300"
+                  >Provider<select
+                    class="select mt-1"
+                    value={llmProvider}
+                    onchange={(event) =>
+                      handleLlmProviderChange(
+                        (event.currentTarget as HTMLSelectElement).value,
+                      )}
+                  >
+                    <option value="">Choose provider…</option>
+                    {#each filteredLlmProviders as provider (provider.id)}
+                      <option value={provider.id}
+                        >{provider.name} ({provider.models.length})</option
+                      >
+                    {/each}
+                  </select></label
+                >
+              </div>
+              <div class="min-w-0">
+                <label class="block min-w-0 text-xs font-medium text-surface-700-300"
+                  >Filter model<input
+                    class="input mt-1"
+                    type="search"
+                    bind:value={llmModelSearch}
+                    oninput={() => {
+                      llmActiveFilter = "model";
+                      llmCatalogImmediate = false;
+                    }}
+                    placeholder="Search model ID or name…"
+                    disabled={!selectedCatalogProvider}
+                  /></label
+                >
+                <label class="mt-2 block min-w-0 text-xs font-medium text-surface-700-300"
+                  >Model<select
+                    class="select mt-1"
+                    value={llmModel}
+                    disabled={!selectedCatalogProvider}
+                    onchange={(event) => {
+                      llmModelOverride = (
+                        event.currentTarget as HTMLSelectElement
+                      ).value;
+                    }}
+                  >
+                    <option value="">Choose model…</option>
+                    {#each filteredLlmModels as model (model.id)}
+                      <option value={model.id}
+                        >{model.name} ({model.id})</option
+                      >
+                    {/each}
+                  </select></label
+                >
+              </div>
+            </div>
+          {/if}
+        </div>
+      {/if}
+      <label class="block min-w-0 text-sm font-medium text-surface-800-200"
         >Model<input
           class="input mt-2"
           name="model"
@@ -1872,36 +2355,63 @@
             (llmModelOverride = (
               event.currentTarget as HTMLInputElement
             ).value)}
-          placeholder="gpt-4o-mini"
+          placeholder={llmMode === "ollama"
+            ? "qwen2.5:7b"
+            : llmMode === "openai-compatible"
+              ? "Qwen/Qwen2.5-7B-Instruct"
+              : "gpt-4o-mini"}
         /></label
       >
-      <label class="block text-sm font-medium text-surface-800-200"
-        >API key<input
+      <label class="block min-w-0 text-sm font-medium text-surface-800-200"
+        >{llmMode === "cloud" ? "API key" : "API key (optional)"}<input
           class="input mt-2"
           name="apiKey"
           type="password"
-          placeholder={llmRerank.api_key_set
-            ? "Already configured · leave blank to keep"
-            : "sk-…"}
+          bind:value={llmApiKeyDraft}
+          placeholder={llmRerank.api_key_set && !llmClearApiKey
+            ? canReuseSavedLlmKey
+              ? "Already configured · leave blank to keep"
+              : "Enter new API key for updated endpoint"
+            : llmMode === "cloud"
+              ? "sk-…"
+              : "Leave blank when local server requires no key"}
         /></label
       >
       {#if llmRerank.api_key_set}
         <label
           class="flex min-h-10 cursor-pointer items-center gap-3 text-xs text-surface-700-300"
-          ><input class="checkbox size-6 shrink-0" type="checkbox" name="clearApiKey" />
+          ><input
+            class="checkbox size-6 shrink-0"
+            type="checkbox"
+            name="clearApiKey"
+            bind:checked={llmClearApiKey}
+          />
           Clear saved LLM API key</label
         >
       {/if}
-      <button
-        class="btn btn-reflow min-h-11 w-full preset-filled-primary-500"
-        type="submit"
-        aria-disabled={isPending("llm-rerank")}
-        aria-busy={isPending("llm-rerank")}
-        >{#if isPending("llm-rerank")}<RefreshCw
-            size={16}
-            class="animate-spin"
-          />{:else}<Check size={16} />{/if} Save LLM reranker</button
-      >
+      <div class="grid gap-2 sm:grid-cols-2">
+        <button
+          class="btn btn-reflow min-h-11 w-full preset-tonal-secondary"
+          type="submit"
+          formaction="?/testLlmRerank"
+          aria-disabled={isPending("llm-rerank") || isPending("llm-rerank-test")}
+          aria-busy={isPending("llm-rerank-test")}
+          >{#if isPending("llm-rerank-test")}<RefreshCw
+              size={16}
+              class="animate-spin"
+            />{:else}<Send size={16} />{/if} Test connection</button
+        >
+        <button
+          class="btn btn-reflow min-h-11 w-full preset-filled-primary-500"
+          type="submit"
+          aria-disabled={isPending("llm-rerank") || isPending("llm-rerank-test")}
+          aria-busy={isPending("llm-rerank")}
+          >{#if isPending("llm-rerank")}<RefreshCw
+              size={16}
+              class="animate-spin"
+            />{:else}<Check size={16} />{/if} Save LLM reranker</button
+        >
+      </div>
     </form>
   </section>
   <section
@@ -2195,12 +2705,12 @@
         {#if shouldShowDigestTestButton(digestSettings, digestDraft, channel)}<form method="POST" action="?/sendDigestTest" use:enhance={setPending(`digest-test-${channel}`)}>
           <ProfileField profileId={data.user?.profile_id} />
           <input type="hidden" name="channel" value={channel} />
-          <button class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" type="submit" disabled={!canTestDigestChannel(digestSettings, digestDraft, channel)} aria-disabled={isPending(`digest-test-${channel}`)} aria-busy={isPending(`digest-test-${channel}`)}>{#if channel === "discord"}<MessageCircle size={15} />{:else}<Mail size={15} />{/if}{#if isPending(`digest-test-${channel}`)}<RefreshCw size={15} class="animate-spin" />{:else}Send {channel} test{/if}</button>
+          <button class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" type="submit" disabled={!canTestDigestChannel(digestSettings, digestDraft, channel)} aria-disabled={isPending(`digest-test-${channel}`)} aria-busy={isPending(`digest-test-${channel}`)}>{#if isPending(`digest-test-${channel}`)}<RefreshCw size={15} class="animate-spin" />{:else if channel === "discord"}<MessageCircle size={15} />{:else}<Mail size={15} />{/if} Send {channel} test</button>
         </form>{/if}
       {/each}
       <form method="POST" action="?/runDigest" use:enhance={setPending("digest-run")} class="sm:ml-auto">
         <ProfileField profileId={data.user?.profile_id} />
-        <button class="btn btn-sm btn-reflow min-h-10 preset-filled-tertiary-500" type="submit" disabled={!canRunDigestNow(digestSettings, digestDraft)} aria-disabled={isPending("digest-run")} aria-busy={isPending("digest-run")}><Send size={15} /> Run digest now</button>
+        <button class="btn btn-sm btn-reflow min-h-10 preset-filled-tertiary-500" type="submit" disabled={!canRunDigestNow(digestSettings, digestDraft)} aria-disabled={isPending("digest-run")} aria-busy={isPending("digest-run")}>{#if isPending("digest-run")}<RefreshCw size={15} class="animate-spin" />{:else}<Send size={15} />{/if} Run digest now</button>
       </form>
     </div>
     <StatusRegion
@@ -2253,13 +2763,14 @@
             {#if delivery.status === "sent"}<Check size={16} class="shrink-0" />{:else if delivery.status === "failed"}<TriangleAlert size={16} class="shrink-0" />{:else}<Clock size={16} class="shrink-0" aria-hidden="true" />{/if}
             <span class="min-w-0 flex-1 break-words">{channelLabel} weekly delivery{#if delivery.period_key}{` (${delivery.period_key})`}{/if}: <strong>{delivery.status}</strong>{#if delivery.sent_at}{` · ${formatDeliveryDate(delivery.sent_at)}`}{:else if delivery.updated_at}{` · ${formatDeliveryDate(delivery.updated_at)}`}{/if}{#if delivery.error}<span class="mt-1 block text-xs">{delivery.error}</span>{/if}</span>
             {#if delivery.status === "failed"}<form method="POST" action="?/retryDigest" use:enhance={setPending(`digest-retry-${delivery.channel}`)}>
-              <ProfileField profileId={data.user?.profile_id} /><input type="hidden" name="id" value={delivery.id} /><button class="btn btn-sm btn-reflow min-h-9 preset-tonal-secondary" type="submit" aria-label={`Retry ${delivery.channel} delivery`} aria-disabled={isPending(`digest-retry-${delivery.channel}`)} aria-busy={isPending(`digest-retry-${delivery.channel}`)}><RefreshCw size={14} /> Retry</button></form>{/if}
+              <ProfileField profileId={data.user?.profile_id} /><input type="hidden" name="id" value={delivery.id} /><button class="btn btn-sm btn-reflow min-h-9 preset-tonal-secondary" type="submit" aria-label={`Retry ${delivery.channel} delivery`} aria-disabled={isPending(`digest-retry-${delivery.channel}`)} aria-busy={isPending(`digest-retry-${delivery.channel}`)}><RefreshCw size={14} class={isPending(`digest-retry-${delivery.channel}`) ? "animate-spin" : ""} /> Retry</button></form>{/if}
           </div>
         {/each}
       </div>
     {/if}
   </section>
   <section
+    aria-label="Recent reads"
     in:fly={{
       y: 12,
       duration: motionDuration(300),
@@ -2319,7 +2830,7 @@
                 rating={item.rating}
                 class="shrink-0 text-xs font-semibold text-primary-600-400"
               />{/if}
-            <div class="min-w-0 basis-full">
+            <div class="flex min-w-0 basis-full flex-wrap items-center justify-between gap-2">
               <StarRating
                 value={item.rating}
                 label={`Rating for ${item.title}`}
@@ -2328,6 +2839,29 @@
                 onchange={(nextRating, trigger, clearedViaButton) =>
                   void ratingSession.controller.update(item, nextRating, "recent", trigger, clearedViaButton)}
               />
+              {#if onRequestRemoveRead}
+                <button
+                  type="button"
+                  data-remove-read-trigger={`recent-${item.id}`}
+                  class="btn btn-xs btn-reflow min-h-9 preset-tonal-error"
+                  aria-label={`Remove from read: ${item.title} by ${item.author}`}
+                  onclick={(event) =>
+                    onRequestRemoveRead({
+                      item: {
+                        id: item.id,
+                        title: item.title,
+                        author: item.author,
+                        source: "source" in item && typeof item.source === "string" ? item.source : undefined,
+                      },
+                      surface: "recent",
+                      listIds: recentReads.map((entry) => entry.id),
+                      opener: event.currentTarget,
+                      modalComponent: RemoveReadModal,
+                    })}
+                >
+                  <Trash size={13} /> Remove from read
+                </button>
+              {/if}
             </div>
           </div>{/each}
       </div>{:else}<p

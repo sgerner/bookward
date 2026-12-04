@@ -6,6 +6,7 @@ import type {
 } from "#lib/catalog-quality.js";
 import type {
   BookStatusDelta,
+  CandidateEligibilityPatch,
   ReadHistoryDelta,
   SourceToggleDelta,
 } from "#lib/page-state.js";
@@ -32,6 +33,7 @@ export type ActionDeltaPayload = {
   sourceUpsert?: PageSource;
   sourcePatch?: Partial<PageSource> & { id: number };
   sourceToggle?: SourceToggleDelta;
+  candidateEligibility?: CandidateEligibilityPatch[];
   apiTokenAdded?: ApiTokenEntry;
   apiTokenRevokedId?: number;
   profile?: Partial<PageProfile>;
@@ -121,6 +123,13 @@ export type ReadingHistoryItem = {
   algorithm_score: number | null;
   algorithm_explanation: string[];
   metadata_confidence: number | null;
+};
+
+export type RemoveReadBookItem = {
+  id: number;
+  title: string;
+  author: string;
+  source?: string;
 };
 
 export type OptimisticChange = {

@@ -601,7 +601,9 @@ async function buildTriagePageBundle(): Promise<{ js: string; css: string }> {
             }
             setHarnessUrl(resolved.href);
           }
-          export async function refreshAll() {}
+          export async function refreshAll() {
+            window.__refreshAllCount = (window.__refreshAllCount || 0) + 1;
+          }
         `;
       }
       if (id === virtualFormsId) {
@@ -715,8 +717,13 @@ async function buildTriagePageBundle(): Promise<{ js: string; css: string }> {
           });
 
           let decisionSeq = 9000;
+          let mockServerSources = [];
           const previousStatuses = new Map();
+          const importedWaitlistScopes = new Set();
           window.__failNextAction = false;
+          window.__skipServerSyncOnImport = false;
+          window.__librarrWaitlistCalls = [];
+          window.__refreshAllCount = 0;
           window.__setPageForm = (nextForm) => {
             flushSync(() => {
               state.form = nextForm;
@@ -799,22 +806,216 @@ async function buildTriagePageBundle(): Promise<{ js: string; css: string }> {
             }
             if (act.includes('/importLibrar')) {
               const id = Number(formData.get('id'));
+              const mediaType = String(
+                formData.get('media_type') ||
+                  state.data.profile.librarr_media_type ||
+                  'audiobook',
+              );
+              const scopeKey = id + ':' + mediaType;
+              const duplicate = importedWaitlistScopes.has(scopeKey);
+              importedWaitlistScopes.add(scopeKey);
+              window.__librarrWaitlistCalls.push({
+                id,
+                mediaType,
+                runId: String(formData.get('run_id') || ''),
+                duplicate,
+              });
+              const message = duplicate
+                ? 'Book is already on the Librarr wishlist for this format.'
+                : 'Book added to the Librarr wishlist.';
               return {
                 type: 'success',
                 status: 200,
                 __commitServerData: () => {
-                  syncServerBookStatus(id, 'imported');
+                  if (!window.__skipServerSyncOnImport) {
+                    syncServerBookStatus(id, 'imported');
+                  }
                 },
-                data: { message: 'Added to Librarr waitlist.' },
+                data: {
+                  message,
+                  delta: { books: [{ id, status: 'imported' }] },
+                },
+              };
+            }
+            if (act.includes('/configureSourceFilters')) {
+              const id = Number(formData.get('id'));
+              const parseList = (raw) =>
+                String(raw || '')
+                  .split(',')
+                  .map((item) => item.trim())
+                  .filter(Boolean);
+              const filters = {
+                include_genres: parseList(formData.get('includeGenres')),
+                exclude_genres: parseList(formData.get('excludeGenres')),
+              };
+              const engineCasefoldWords = (value) =>
+                String(value || '')
+                  .normalize('NFKC')
+                  .replace(/\\u00df|\\u1e9e/g, 'ss')
+                  .toLowerCase()
+                  .match(/[\\p{L}\\p{N}_]+/gu) || [];
+              const enginePhraseMatch = (wanted, available) => {
+                const w = engineCasefoldWords(wanted);
+                const a = engineCasefoldWords(available);
+                if (!w.length || !a.length || w.length > a.length) return false;
+                for (let i = 0; i <= a.length - w.length; i += 1) {
+                  if (w.every((word, idx) => a[i + idx] === word)) return true;
+                }
+                return false;
+              };
+              const nextSources = mockServerSources.map((src) =>
+                src.id === id ? { ...src, filters } : src,
+              );
+              const evalEligible = (book) => {
+                const src = nextSources.find((s) => s.id === book.source_id);
+                if (!src) return true;
+                if (!src.enabled) return false;
+                const inc = src.filters?.include_genres || [];
+                const exc = src.filters?.exclude_genres || [];
+                if (!inc.length && !exc.length) return true;
+                const genres = (book.genres || []).filter((g) => String(g || '').trim());
+                if (!genres.length) return inc.length === 0;
+                if (inc.length && !inc.some((w) => genres.some((g) => enginePhraseMatch(w, g)))) {
+                  return false;
+                }
+                if (exc.length && exc.some((b) => genres.some((g) => enginePhraseMatch(b, g)))) {
+                  return false;
+                }
+                return true;
+              };
+              mockServerSources = nextSources;
+              const allTracked = [...state.data.books, ...state.data.decisions];
+              const candidateEligibility = allTracked.map((book) => ({
+                id: book.id,
+                source_id: book.source_id ?? null,
+                source_name: book.source_name ?? null,
+                source_enabled: book.source_enabled !== false,
+                source_filter_eligible: evalEligible(book),
+                quality_status: book.quality_status === undefined ? 'accepted' : book.quality_status,
+              }));
+              return {
+                type: 'success',
+                status: 200,
+                data: {
+                  message: 'Source filters updated.',
+                  delta: {
+                    sourcePatch: {
+                      id,
+                      filters,
+                    },
+                    candidateEligibility,
+                  },
+                },
               };
             }
             return { type: 'success', status: 200, data: {} };
           };
 
           window.__mountTriageApp = () => {
+            importedWaitlistScopes.clear();
+            window.__librarrWaitlistCalls = [];
+            window.__refreshAllCount = 0;
             const target = document.getElementById('app');
             target.innerHTML = '';
             setHarnessUrl('http://bookward.test/');
+            flushSync(() => {
+              mount(HomePage, { target, props: state });
+            });
+          };
+
+          window.__mountHistoryRestorationApp = () => {
+            const target = document.getElementById('app');
+            target.innerHTML = '';
+            previousStatuses.clear();
+            window.__failNextAction = false;
+            const makeHistoryBook = (id, title, status, overrides = {}) => ({
+              ...makeBook(id, title, status),
+              source_id: 11,
+              source_name: 'Speculative Wire',
+              source_enabled: true,
+              source_filter_eligible: true,
+              quality_status: 'accepted',
+              ...overrides,
+            });
+            flushSync(() => {
+              state.form = null;
+              state.data = {
+                ...state.data,
+                books: [],
+                decisions: [
+                  makeHistoryBook(501, 'Passed Hard Sci-Fi', 'rejected', {
+                    genres: ['Hard Science Fiction'],
+                  }),
+                  makeHistoryBook(502, 'Passed Space Opera', 'rejected', {
+                    genres: ['Space Opera', 'Science Fiction'],
+                  }),
+                  makeHistoryBook(503, 'Passed Disabled Feed', 'rejected', {
+                    source_id: 12,
+                    source_name: 'Paused Wire',
+                    source_enabled: false,
+                    genres: ['Science Fiction'],
+                  }),
+                  makeHistoryBook(504, 'Passed Unaudited', 'rejected', {
+                    quality_status: null,
+                    genres: ['Science Fiction'],
+                  }),
+                  makeHistoryBook(505, 'Passed Cosmic Horror', 'rejected', {
+                    source_filter_eligible: false,
+                    genres: ['Cosmic Horror', 'Science Fiction'],
+                  }),
+                  makeHistoryBook(506, 'Deferred Untagged', 'maybe_later', {
+                    source_filter_eligible: false,
+                    genres: [],
+                  }),
+                  makeHistoryBook(507, 'Passed Berliner Straße', 'rejected', {
+                    source_filter_eligible: true,
+                    genres: ['Historische Straße'],
+                  }),
+                ],
+                sources: [
+                  {
+                    id: 11,
+                    name: 'Speculative Wire',
+                    label: 'Speculative Wire',
+                    url: 'https://feeds.example.org/speculative.xml',
+                    kind: 'rss',
+                    enabled: 1,
+                    is_default: 0,
+                    is_custom: false,
+                    lifecycle: 'ongoing',
+                    weight: 1,
+                    last_status: 'ok',
+                    last_scanned_at: '2026-05-01T00:00:00Z',
+                    last_attempted_at: '2026-05-01T00:00:00Z',
+                    filters: {
+                      include_genres: ['Science Fiction', 'Strasse'],
+                      exclude_genres: ['Horror'],
+                    },
+                  },
+                  {
+                    id: 12,
+                    name: 'Paused Wire',
+                    label: 'Paused Wire',
+                    url: 'https://feeds.example.org/paused.xml',
+                    kind: 'rss',
+                    enabled: 0,
+                    is_default: 0,
+                    is_custom: false,
+                    lifecycle: 'ongoing',
+                    weight: 1,
+                    last_status: 'ok',
+                    last_scanned_at: '2026-05-01T00:00:00Z',
+                    last_attempted_at: '2026-05-01T00:00:00Z',
+                    filters: {
+                      include_genres: [],
+                      exclude_genres: [],
+                    },
+                  },
+                ],
+              };
+              mockServerSources = state.data.sources.map((src) => ({ ...src }));
+            });
+            setHarnessUrl('http://bookward.test/?view=decisions');
             flushSync(() => {
               mount(HomePage, { target, props: state });
             });
@@ -1103,5 +1304,505 @@ describe("triage focus handoff and Undo StatusRegion in headless Chromium", () =
     expect(report.historyRestoreUndoStatus).toBe(
       "Book returned to Discover. Undo return to Discover is available.",
     );
+  }, 60_000);
+
+  it("supports empty-state and mismatched-results waitlist actions in LibrarrModal with in-memory shortlist updates, StatusRegion announcements, and 320x256 reflow", async () => {
+    await browser.loadBundle(bundle);
+
+    const modalReport = await browser.evaluate<{
+      emptyBannerHasWaitlist: boolean;
+      errorAlertText: string;
+      emptyBannerStillVisibleAfterError: boolean;
+      focusPreservedOnError: boolean;
+      firstSubmitStatus: string;
+      focusPreservedOnFirstSubmit: boolean;
+      duplicateStatus: string;
+      consecutiveDuplicateMutations: string[];
+      mismatchedPromptVisible: boolean;
+      waitlistBeforeResultArticles: boolean;
+      secondFormatStatus: string;
+      waitlistCalls: Array<{
+        id: number;
+        mediaType: string;
+        runId: string;
+        duplicate: boolean;
+      }>;
+      refreshAllCount: number;
+      discoverHas101AfterClose: boolean;
+      focusAfterClose: string;
+      shortlistHas101: boolean;
+      importedCardHasWaitlistButton: boolean;
+      savedCardHasWaitlistButton: boolean;
+    }>(`(async () => {
+      const originalFetch = window.fetch.bind(window);
+      window.fetch = async (input, init) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        if (url.includes('/api/librarr/search/stream')) {
+          return new Response('', { status: 404 });
+        }
+        if (url.includes('/api/librarr/search')) {
+          const parsed = new URL(url, window.location.origin);
+          const mediaType = parsed.searchParams.get('media_type');
+          const results =
+            mediaType === 'ebook'
+              ? [
+                  {
+                    id: 'mismatch-1',
+                    title: 'Book Alpha (Abridged Study Guide)',
+                    author: 'Author 101',
+                    format: 'ebook',
+                    score: 61,
+                  },
+                ]
+              : [];
+          return new Response(JSON.stringify({ results }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (url.includes('/api/telemetry')) {
+          return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        return originalFetch(input, init);
+      };
+
+      window.__skipServerSyncOnImport = true;
+      window.__mountTriageApp();
+      const wait = (ms = 20) => new Promise((r) => setTimeout(r, ms));
+      const waitFor = async (predicate, label = 'condition', timeoutMs = 2000) => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          if (predicate()) return;
+          await wait(10);
+        }
+        throw new Error('Timed out waiting for ' + label);
+      };
+      await wait(20);
+
+      // 1. Open LibrarrModal from Discover card 101 ('recommended'); configured format is 'audiobook' -> empty results.
+      const find101 = document.querySelector('[data-book-card="101"] [data-card-action="librarr"]');
+      find101.focus();
+      find101.click();
+      await waitFor(
+        () =>
+          Boolean(
+            document.querySelector(
+              'dialog[open] button[aria-label="Add audiobook to waitlist: Book Alpha by Author 101"]',
+            ),
+          ),
+        'empty-state waitlist button',
+      );
+      const dialog = document.querySelector('dialog[open][aria-labelledby="librarr-search-title"]');
+      const modalStatusRegions = Array.from(dialog.querySelectorAll('[role="status"]'));
+      const actionLiveRegion = modalStatusRegions[1];
+      const liveMutations = [];
+      const observer = new MutationObserver(() => {
+        liveMutations.push(actionLiveRegion.textContent ?? '');
+      });
+      observer.observe(actionLiveRegion, { childList: true, characterData: true, subtree: true });
+
+      const emptyWaitlistBtn = dialog.querySelector(
+        'button[aria-label="Add audiobook to waitlist: Book Alpha by Author 101"]',
+      );
+      const emptyBannerHasWaitlist = Boolean(emptyWaitlistBtn) && dialog.textContent.includes('No audiobook results found.');
+
+      // 2. Simulated failure keeps empty-state banner mounted, renders role=alert, and preserves focus on waitlist button.
+      emptyWaitlistBtn.focus();
+      window.__failNextAction = true;
+      emptyWaitlistBtn.click();
+      await waitFor(
+        () => Boolean(dialog.querySelector('[role="alert"]')) && emptyWaitlistBtn.getAttribute('aria-busy') === 'false',
+        'waitlist error alert',
+      );
+      const errorAlertText = (dialog.querySelector('[role="alert"]')?.textContent || '').trim();
+      const emptyBannerStillVisibleAfterError =
+        dialog.textContent.includes('No audiobook results found.') && document.contains(emptyWaitlistBtn);
+      const focusPreservedOnError = document.activeElement === emptyWaitlistBtn;
+
+      // 3. Submit waitlist for discovered Book 101 ('audiobook') -> moves to shortlist in memory without workspace reload.
+      emptyWaitlistBtn.click();
+      await waitFor(
+        () => actionLiveRegion.textContent === 'Book added to the Librarr wishlist.',
+        'first waitlist StatusRegion announcement',
+      );
+      await wait(15);
+      const firstSubmitStatus = actionLiveRegion.textContent ?? '';
+      const focusPreservedOnFirstSubmit = document.activeElement === emptyWaitlistBtn;
+
+      // 4. Repeat same (101, audiobook) -> duplicate message shown & announced; third click re-announces identical message.
+      emptyWaitlistBtn.click();
+      await waitFor(
+        () => actionLiveRegion.textContent === 'Book is already on the Librarr wishlist for this format.',
+        'duplicate waitlist StatusRegion announcement',
+      );
+      const duplicateStatus = actionLiveRegion.textContent ?? '';
+
+      liveMutations.length = 0;
+      emptyWaitlistBtn.click();
+      await waitFor(
+        () =>
+          liveMutations.includes('') &&
+          liveMutations.at(-1) === 'Book is already on the Librarr wishlist for this format.',
+        'consecutive duplicate StatusRegion re-announcement',
+      );
+      const consecutiveDuplicateMutations = [...liveMutations];
+
+      // 5. Switch modal format selector to 'ebook' -> mismatched edition results appear alongside 'Add ebook to waitlist'.
+      const formatSelect = dialog.querySelector('#librarr-media-type');
+      formatSelect.value = 'ebook';
+      formatSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      await waitFor(
+        () =>
+          Boolean(dialog.querySelector('article')) &&
+          Boolean(
+            dialog.querySelector('button[aria-label="Add ebook to waitlist: Book Alpha by Author 101"]'),
+          ),
+        'mismatched ebook results + waitlist button',
+      );
+      const ebookWaitlistBtn = dialog.querySelector(
+        'button[aria-label="Add ebook to waitlist: Book Alpha by Author 101"]',
+      );
+      const firstArticleBtn = dialog.querySelector('article button');
+      const mismatchedPromptVisible = dialog.textContent.includes('Don’t see the right ebook edition?');
+      const waitlistBeforeResultArticles = Boolean(
+        ebookWaitlistBtn.compareDocumentPosition(firstArticleBtn) & Node.DOCUMENT_POSITION_FOLLOWING,
+      );
+
+      // 6. Second-format waitlist ('ebook') on now-'imported' Book 101 succeeds without 409 and announces fresh wishlist status.
+      ebookWaitlistBtn.focus();
+      ebookWaitlistBtn.click();
+      await waitFor(
+        () => actionLiveRegion.textContent === 'Book added to the Librarr wishlist.',
+        'second-format waitlist StatusRegion announcement',
+      );
+      const secondFormatStatus = actionLiveRegion.textContent ?? '';
+
+      observer.disconnect();
+      return {
+        emptyBannerHasWaitlist,
+        errorAlertText,
+        emptyBannerStillVisibleAfterError,
+        focusPreservedOnError,
+        firstSubmitStatus,
+        focusPreservedOnFirstSubmit,
+        duplicateStatus,
+        consecutiveDuplicateMutations,
+        mismatchedPromptVisible,
+        waitlistBeforeResultArticles,
+        secondFormatStatus,
+        waitlistCalls: window.__librarrWaitlistCalls,
+        refreshAllCount: window.__refreshAllCount,
+        discoverHas101AfterClose: false,
+        focusAfterClose: '',
+        shortlistHas101: false,
+        importedCardHasWaitlistButton: false,
+        savedCardHasWaitlistButton: false,
+      };
+    })()`);
+
+    // 7. Verify 320x256 WCAG 1.4.10 reflow inside the open LibrarrModal before closing.
+    await browser.setViewport(320, 256);
+    const reflow320x256 = await browser.evaluate<{
+      calloutOverflowPx: number;
+      buttonOverflowPx: number;
+      buttonMinHeightPx: number;
+    }>(`(() => {
+      const dialog = document.querySelector('dialog[open][aria-labelledby="librarr-search-title"]');
+      const btn = dialog.querySelector('button[aria-label="Add ebook to waitlist: Book Alpha by Author 101"]');
+      const callout = btn.closest('form').parentElement;
+      return {
+        calloutOverflowPx: Math.max(0, callout.scrollWidth - callout.clientWidth),
+        buttonOverflowPx: Math.max(0, btn.scrollWidth - btn.clientWidth),
+        buttonMinHeightPx: Math.round(btn.getBoundingClientRect().height),
+      };
+    })()`);
+    expect(reflow320x256.calloutOverflowPx).toBeLessThanOrEqual(1);
+    expect(reflow320x256.buttonOverflowPx).toBeLessThanOrEqual(1);
+    expect(reflow320x256.buttonMinHeightPx).toBeGreaterThanOrEqual(44);
+
+    await browser.setViewport(1280, 900);
+    const postCloseReport = await browser.evaluate<{
+      discoverHas101AfterClose: boolean;
+      focusAfterClose: string;
+      shortlistHas101: boolean;
+      importedCardHasWaitlistButton: boolean;
+      savedCardHasWaitlistButton: boolean;
+    }>(`(async () => {
+      const wait = (ms = 20) => new Promise((r) => setTimeout(r, ms));
+      const waitFor = async (predicate, timeoutMs = 1500) => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          if (predicate()) return;
+          await wait(10);
+        }
+        throw new Error('Timed out after modal close');
+      };
+      const closeBtn = document.querySelector('dialog[open] button[aria-label="Close Librarr search"]');
+      closeBtn.click();
+      await waitFor(() => !document.querySelector('dialog[open]'));
+      await wait(15);
+
+      const activeEl = document.activeElement;
+      const activeCard = activeEl?.closest?.('[data-book-card]')?.getAttribute('data-book-card') || '';
+      const activeAction = activeEl?.getAttribute?.('data-card-action') || '';
+      const focusAfterClose = activeCard + ':' + activeAction;
+      const discoverHas101AfterClose = Boolean(document.querySelector('[data-book-card="101"]'));
+
+      const shortlistNav = Array.from(document.querySelectorAll('button')).find((b) =>
+        (b.textContent || '').includes('Shortlist'),
+      );
+      shortlistNav.click();
+      await waitFor(() => Boolean(document.querySelector('[data-book-card="101"]')));
+      const card101 = document.querySelector('[data-book-card="101"]');
+      const card201 = document.querySelector('[data-book-card="201"]');
+      return {
+        discoverHas101AfterClose,
+        focusAfterClose,
+        shortlistHas101: Boolean(card101),
+        importedCardHasWaitlistButton: Boolean(card101?.querySelector('[data-card-action="import"]')),
+        savedCardHasWaitlistButton: Boolean(card201?.querySelector('[data-card-action="import"]')),
+      };
+    })()`);
+
+    expect(modalReport.emptyBannerHasWaitlist).toBe(true);
+    expect(modalReport.errorAlertText).toContain("Simulated server failure.");
+    expect(modalReport.emptyBannerStillVisibleAfterError).toBe(true);
+    expect(modalReport.focusPreservedOnError).toBe(true);
+    expect(modalReport.firstSubmitStatus).toBe("Book added to the Librarr wishlist.");
+    expect(modalReport.focusPreservedOnFirstSubmit).toBe(true);
+    expect(modalReport.duplicateStatus).toBe(
+      "Book is already on the Librarr wishlist for this format.",
+    );
+    expect(modalReport.consecutiveDuplicateMutations).toEqual([
+      "",
+      "Book is already on the Librarr wishlist for this format.",
+    ]);
+    expect(modalReport.mismatchedPromptVisible).toBe(true);
+    expect(modalReport.waitlistBeforeResultArticles).toBe(true);
+    expect(modalReport.secondFormatStatus).toBe("Book added to the Librarr wishlist.");
+    expect(modalReport.waitlistCalls).toEqual([
+      { id: 101, mediaType: "audiobook", runId: "run-triage-1", duplicate: false },
+      { id: 101, mediaType: "audiobook", runId: "", duplicate: true },
+      { id: 101, mediaType: "audiobook", runId: "", duplicate: true },
+      { id: 101, mediaType: "ebook", runId: "", duplicate: false },
+    ]);
+    expect(modalReport.refreshAllCount).toBe(0);
+    expect(postCloseReport).toEqual({
+      discoverHas101AfterClose: false,
+      focusAfterClose: "102:librarr",
+      shortlistHas101: true,
+      importedCardHasWaitlistButton: false,
+      savedCardHasWaitlistButton: true,
+    });
+  }, 60_000);
+
+  it("exposes Shortlist and Mark Read on passed History cards, preserves focus handoff, and disables Return to Discover across source, null quality, and live genre filter rules", async () => {
+    await browser.loadBundle(bundle);
+
+    const report = await browser.evaluate<{
+      passed501Actions: string[];
+      save501Primary: boolean;
+      restore501Tonal: boolean;
+      restore501Primary: boolean;
+      initialRestorableIds: number[];
+      note503: string;
+      note504: string;
+      note505: string;
+      note506: string;
+      note507Initial: string;
+      afterPassedSaveFocus: string;
+      afterPassedSaveUndoFocus: string;
+      afterPassedMarkReadCancelFocus: string;
+      afterPassedMarkReadSubmitFocus: string;
+      restorableIdsAfterUnicodeExclude: number[];
+      note507AfterUnicodeExclude: string;
+      restorableIdsAfterFilterClear: number[];
+      note505AfterFilterClear: string;
+      note506AfterFilterClear: string;
+      note507AfterFilterClear: string;
+    }>(`(async () => {
+      window.__mountHistoryRestorationApp();
+      const wait = (ms = 20) => new Promise((r) => setTimeout(r, ms));
+      const describeFocus = () => {
+        const el = document.activeElement;
+        if (!el || el === document.body) return 'BODY';
+        const card = el.closest('[data-book-card]');
+        const cardPart = card ? 'card:' + card.getAttribute('data-book-card') + ':' : '';
+        if (el.hasAttribute('data-card-action')) {
+          return cardPart + el.getAttribute('data-card-action');
+        }
+        return el.tagName + ':' + (el.getAttribute('aria-label') || '');
+      };
+      const waitFor = async (predicate, label = 'condition', timeoutMs = 1500) => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          if (predicate()) return;
+          await wait(10);
+        }
+        throw new Error('Timed out waiting for ' + label + ' (focus=' + describeFocus() + ')');
+      };
+      await wait(25);
+
+      const cardNote = (id) => {
+        const card = document.querySelector('[data-book-card="' + id + '"]');
+        const note = card?.querySelector('p.text-xs');
+        return (note?.textContent || '').trim();
+      };
+      const enabledRestoreIds = () =>
+        Array.from(document.querySelectorAll('[data-book-card]'))
+          .filter((card) => {
+            const btn = card.querySelector('[data-card-action="restore"]');
+            return Boolean(btn && !btn.disabled);
+          })
+          .map((card) => Number(card.getAttribute('data-book-card')));
+
+      const card501 = document.querySelector('[data-book-card="501"]');
+      const passed501Actions = Array.from(card501.querySelectorAll('[data-card-action]')).map(
+        (el) => el.getAttribute('data-card-action'),
+      );
+      const save501 = card501.querySelector('[data-card-action="save"]');
+      const restore501 = card501.querySelector('[data-card-action="restore"]');
+      const save501Primary = save501.classList.contains('preset-filled-primary-500');
+      const restore501Tonal = restore501.classList.contains('preset-tonal-surface');
+      const restore501Primary = restore501.classList.contains('preset-filled-primary-500');
+
+      const initialRestorableIds = enabledRestoreIds();
+      const note503 = cardNote(503);
+      const note504 = cardNote(504);
+      const note505 = cardNote(505);
+      const note506 = cardNote(506);
+      const note507Initial = cardNote(507);
+
+      // Direct Shortlist on passed card 501 -> focus hands off to Shortlist on passed card 502
+      save501.focus();
+      save501.click();
+      await waitFor(() => !document.querySelector('[data-book-card="501"]'), 'passed save removal');
+      await wait(15);
+      const afterPassedSaveFocus = describeFocus();
+
+      // Undo returns passed card 501 to History and focuses its primary Shortlist button
+      const undoSaveBtn = document.querySelector('[data-undo-button]');
+      undoSaveBtn.focus();
+      undoSaveBtn.click();
+      await waitFor(() => Boolean(document.querySelector('[data-book-card="501"]')), 'passed save undo');
+      await wait(15);
+      const afterPassedSaveUndoFocus = describeFocus();
+
+      // Direct Mark Read on passed card 501 -> cancel restores mark-read button; submit hands off to mark-read on 502
+      const markRead501 = document.querySelector('[data-book-card="501"] [data-card-action="mark-read"]');
+      markRead501.focus();
+      markRead501.click();
+      await waitFor(() => Boolean(document.querySelector('dialog [data-modal-initial-focus]')), 'mark read modal');
+      document.querySelector('dialog [data-modal-initial-focus]').click();
+      await waitFor(() => !document.querySelector('dialog'), 'mark read cancel');
+      const afterPassedMarkReadCancelFocus = describeFocus();
+
+      document.activeElement.click();
+      await waitFor(() => Boolean(document.querySelector('dialog form button[type="submit"]')), 'mark read reopen');
+      const markReadSubmit = document.querySelector('dialog form button[type="submit"]');
+      markReadSubmit.focus();
+      markReadSubmit.click();
+      await waitFor(() => !document.querySelector('dialog') && !document.querySelector('[data-book-card="501"]'), 'mark read submit');
+      await wait(15);
+      const afterPassedMarkReadSubmitFocus = describeFocus();
+
+      // Live edit #1: add Unicode casefold exclusion ("STRASSE" blocks "Historische Straße") via candidateEligibility delta
+      const sourcesNav = Array.from(document.querySelectorAll('header nav button')).find(
+        (btn) => (btn.textContent || '').includes('Sources'),
+      );
+      const historyNav = Array.from(document.querySelectorAll('header nav button')).find(
+        (btn) => (btn.textContent || '').includes('History'),
+      );
+      sourcesNav.click();
+      await waitFor(() => Boolean(document.querySelector('form[action*="?/configureSourceFilters"]')), 'sources filter form');
+      let filterForm = document.querySelector('form[action*="?/configureSourceFilters"]');
+      let includeInput = filterForm.querySelector('input[name="includeGenres"]');
+      let excludeInput = filterForm.querySelector('input[name="excludeGenres"]');
+      includeInput.value = 'Science Fiction, Strasse';
+      includeInput.dispatchEvent(new Event('input', { bubbles: true }));
+      excludeInput.value = 'Horror, STRASSE';
+      excludeInput.dispatchEvent(new Event('input', { bubbles: true }));
+      filterForm.querySelector('button[type="submit"]').click();
+      await wait(40);
+
+      historyNav.click();
+      await waitFor(() => Boolean(document.querySelector('[data-book-card="507"]')), 'history return after unicode exclude');
+      const restorableIdsAfterUnicodeExclude = enabledRestoreIds();
+      const note507AfterUnicodeExclude = cardNote(507);
+
+      // Live edit #2: clear genre filters via applyActionDelta (without workspace reload), then return to History
+      sourcesNav.click();
+      await waitFor(() => Boolean(document.querySelector('form[action*="?/configureSourceFilters"]')), 'sources filter form reopen');
+      filterForm = document.querySelector('form[action*="?/configureSourceFilters"]');
+      includeInput = filterForm.querySelector('input[name="includeGenres"]');
+      excludeInput = filterForm.querySelector('input[name="excludeGenres"]');
+      includeInput.value = '';
+      includeInput.dispatchEvent(new Event('input', { bubbles: true }));
+      excludeInput.value = '';
+      excludeInput.dispatchEvent(new Event('input', { bubbles: true }));
+      filterForm.querySelector('button[type="submit"]').click();
+      await wait(40);
+
+      historyNav.click();
+      await waitFor(() => Boolean(document.querySelector('[data-book-card="505"]')), 'history return after clear');
+      const restorableIdsAfterFilterClear = enabledRestoreIds();
+      const note505AfterFilterClear = cardNote(505);
+      const note506AfterFilterClear = cardNote(506);
+      const note507AfterFilterClear = cardNote(507);
+
+      return {
+        passed501Actions,
+        save501Primary,
+        restore501Tonal,
+        restore501Primary,
+        initialRestorableIds,
+        note503,
+        note504,
+        note505,
+        note506,
+        note507Initial,
+        afterPassedSaveFocus,
+        afterPassedSaveUndoFocus,
+        afterPassedMarkReadCancelFocus,
+        afterPassedMarkReadSubmitFocus,
+        restorableIdsAfterUnicodeExclude,
+        note507AfterUnicodeExclude,
+        restorableIdsAfterFilterClear,
+        note505AfterFilterClear,
+        note506AfterFilterClear,
+        note507AfterFilterClear,
+      };
+    })()`);
+
+    expect(report.passed501Actions).toEqual(["save", "mark-read", "restore"]);
+    expect(report.save501Primary).toBe(true);
+    expect(report.restore501Tonal).toBe(true);
+    expect(report.restore501Primary).toBe(false);
+    expect(report.initialRestorableIds).toEqual([501, 502, 507]);
+    expect(report.note503).toBe(
+      "Re-enable this book’s source in Sources to return it to Discover. You can still shortlist it—and remove it later—or mark it read.",
+    );
+    expect(report.note504).toBe(
+      "This book has not passed Discover catalog quality checks, so it stays off Discover. You can still shortlist it—and remove it later—or mark it read.",
+    );
+    expect(report.note505).toBe(
+      "Update this book’s source genre filters in Sources to return it to Discover. You can still shortlist it—and remove it later—or mark it read.",
+    );
+    expect(report.note506).toBe(
+      "Update this book’s source genre filters in Sources to return it to Discover. You can still shortlist it—and remove it later—or mark it read.",
+    );
+    expect(report.note507Initial).toBe("");
+    expect(report.afterPassedSaveFocus).toBe("card:502:save");
+    expect(report.afterPassedSaveUndoFocus).toBe("card:501:save");
+    expect(report.afterPassedMarkReadCancelFocus).toBe("card:501:mark-read");
+    expect(report.afterPassedMarkReadSubmitFocus).toBe("card:502:mark-read");
+    expect(report.restorableIdsAfterUnicodeExclude).toEqual([502]);
+    expect(report.note507AfterUnicodeExclude).toBe(
+      "Update this book’s source genre filters in Sources to return it to Discover. You can still shortlist it—and remove it later—or mark it read.",
+    );
+    expect(report.restorableIdsAfterFilterClear).toEqual([502, 505, 506, 507]);
+    expect(report.note505AfterFilterClear).toBe("");
+    expect(report.note506AfterFilterClear).toBe("");
+    expect(report.note507AfterFilterClear).toBe("");
   }, 60_000);
 });
