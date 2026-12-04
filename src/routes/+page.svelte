@@ -6194,6 +6194,7 @@
       opener={librarrOpener}
       {resolveLibrarrFallback}
       profileId={data.user?.profile_id}
+      view={activeView}
       {profileHeaders}
       getRunId={getBookRunId}
       {isPending}
