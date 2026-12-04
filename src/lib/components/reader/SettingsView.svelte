@@ -800,6 +800,20 @@
     digestEmailExpanded = false;
   });
 
+  const unreadableSecretSet = $derived(
+    new Set(profile.unreadable_secrets ?? []),
+  );
+  const hasUnreadableSecret = (key: string) => unreadableSecretSet.has(key);
+  const hasUnreadableDigestDiscord = $derived(
+    unreadableSecretSet.has("digest_discord_webhook_url"),
+  );
+  const hasUnreadableDigestSmtp = $derived(
+    unreadableSecretSet.has("digest_smtp_username") ||
+      unreadableSecretSet.has("digest_smtp_password"),
+  );
+  const hasUnreadableDigestSecret = $derived(
+    hasUnreadableDigestDiscord || hasUnreadableDigestSmtp,
+  );
   const digestSettings = $derived(profile.digest);
   const digestEnabled = $derived(
     digestEnabledOverride ?? digestSettings.enabled,
@@ -863,10 +877,16 @@
     clearSmtpCredentials: digestClearSmtpCredentials,
   });
   const digestDirty = $derived(
-    hasUnsavedDigestChanges(digestSettings, digestDraft),
+    hasUnsavedDigestChanges(digestSettings, digestDraft) ||
+      (hasUnreadableDigestDiscord && digestClearDiscord) ||
+      (hasUnreadableDigestSmtp && digestClearSmtpCredentials),
   );
-  const showDiscordFields = $derived(digestDiscord || digestDiscordExpanded);
-  const showEmailFields = $derived(digestEmail || digestEmailExpanded);
+  const showDiscordFields = $derived(
+    digestDiscord || digestDiscordExpanded || hasUnreadableDigestDiscord,
+  );
+  const showEmailFields = $derived(
+    digestEmail || digestEmailExpanded || hasUnreadableDigestSmtp,
+  );
   const digestDeliveries = $derived(visibleDigestDeliveries(digestSettings));
   const digestDeliveryStatusMessage = $derived(
     digestDeliveries
@@ -1487,6 +1507,11 @@
         {profile.goodreads_rss_last_error || "Try syncing the feed again."}
       </p>
     {/if}
+    {#if hasUnreadableSecret("goodreads_rss_url")}
+      <p class="mt-3 border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm leading-6" role="alert">
+        Saved Goodreads RSS feed could not be decrypted with the current encryption key. Save a new feed URL or remove the saved feed.
+      </p>
+    {/if}
     <label
       class="mt-5 block text-sm font-medium text-surface-800-200"
       >Public shelf RSS URL<input
@@ -1507,7 +1532,7 @@
           class="animate-spin"
         />{:else}<RefreshCw size={16} />{/if} Save &amp; sync now</button
     >
-    {#if profile.goodreads_url}
+    {#if profile.goodreads_url || hasUnreadableSecret("goodreads_rss_url")}
       <button
         class="btn btn-reflow mt-2 min-h-10 w-full preset-tonal-surface"
         type="submit"
@@ -1608,6 +1633,11 @@
       Choose a default format for the waitlist, or search Librarr
       and add a result immediately.
     </p>
+    {#if hasUnreadableSecret("librarr_api_key")}
+      <p class="mt-3 border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm leading-6" role="alert">
+        Saved Librarr API key could not be decrypted with the current encryption key. Enter a new API key or disconnect Librarr.
+      </p>
+    {/if}
     <label
       class="mt-5 block text-sm font-medium text-surface-800-200"
       >Server URL<input
@@ -1653,7 +1683,7 @@
           class="animate-spin"
         />{:else}<Library size={16} />{/if} Save Librarr connection</button
     >
-    {#if librarrConnected}
+    {#if librarrConnected || hasUnreadableSecret("librarr_api_key")}
       <button
         class="btn btn-reflow mt-2 min-h-10 w-full preset-tonal-surface"
         type="submit"
@@ -1695,6 +1725,11 @@
       use:enhance={setPending("embeddings", optimisticEmbeddings)}
     >
       <ProfileField profileId={data.user?.profile_id} view={activeView} />
+      {#if hasUnreadableSecret("embedding_api_key")}
+        <p class="border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm leading-6" role="alert">
+          Saved embedding API key could not be decrypted with the current encryption key. Enter a new API key or clear the saved key.
+        </p>
+      {/if}
       <label class="block text-sm font-medium text-surface-800-200"
         >Provider<select
           class="select mt-2"
@@ -1747,7 +1782,7 @@
             ? "Already configured · leave blank to keep"
             : "Optional"}
         /></label
-      >{#if profile.embedding_api_key_set}
+      >{#if profile.embedding_api_key_set || hasUnreadableSecret("embedding_api_key")}
         <label
           class="flex min-h-10 cursor-pointer items-center gap-3 text-xs text-surface-700-300"
           ><input class="checkbox size-6 shrink-0" type="checkbox" name="clearApiKey" />
@@ -1842,6 +1877,11 @@
         >How to create a key <ExternalLink size={13} /></a
       >
     </p>
+    {#if hasUnreadableSecret("association_google_books_api_key")}
+      <p class="mt-3 border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm leading-6" role="alert">
+        Saved Google Books API key could not be decrypted with the current encryption key. Enter a new API key or clear the saved key.
+      </p>
+    {/if}
     <form
       class="mt-4 space-y-4"
       method="POST"
@@ -1859,7 +1899,7 @@
             : "AIza…"}
         /></label
       >
-      {#if profile.google_books_api_key_set}
+      {#if profile.google_books_api_key_set || hasUnreadableSecret("association_google_books_api_key")}
         <label
           class="flex min-h-10 cursor-pointer items-center gap-3 text-xs text-surface-700-300"
           ><input class="checkbox size-6 shrink-0" type="checkbox" name="clear" />
@@ -2109,6 +2149,14 @@
         role="alert"
       >
         LLM reranking failed{#if llmRerank.last_attempt_at} on <time datetime={llmRerank.last_attempt_at}>{llmRerank.last_attempt_at}</time> UTC{/if}: {llmRerank.last_error || "Check the endpoint URL, model, and API key."}{#if llmRerank.cooldown_until} Serving base rankings until <time datetime={llmRerank.cooldown_until}>{llmRerank.cooldown_until}</time> UTC.{/if}
+      </p>
+    {/if}
+    {#if hasUnreadableSecret("llm_rerank_api_key")}
+      <p
+        class="mt-3 break-words border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm leading-6"
+        role="alert"
+      >
+        Saved LLM API key could not be decrypted with the current encryption key. Enter a new API key or clear the saved key.
       </p>
     {/if}
     <form
@@ -2377,7 +2425,7 @@
               : "Leave blank when local server requires no key"}
         /></label
       >
-      {#if llmRerank.api_key_set}
+      {#if llmRerank.api_key_set || hasUnreadableSecret("llm_rerank_api_key")}
         <label
           class="flex min-h-10 cursor-pointer items-center gap-3 text-xs text-surface-700-300"
           ><input
@@ -2542,6 +2590,11 @@
           bind:checked={() => digestEnabled, (next) => (digestEnabledOverride = next)}
         />
       </div>
+      {#if hasUnreadableDigestSecret}
+        <p class="mt-4 border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm leading-6" role="alert">
+          Saved digest delivery credentials could not be decrypted with the current encryption key. Enter replacement credentials or clear the saved credentials below.
+        </p>
+      {/if}
 
       <div class="mt-6 min-w-0">
         <div class="grid min-w-0 gap-5 lg:grid-cols-[0.95fr_1.05fr]">
@@ -2622,7 +2675,7 @@
                 {/if}
                 {#if showDiscordFields}<div in:slide={{ duration: motionDuration(200) }} out:fade={{ duration: motionDuration(140) }} class="mt-4 min-w-0 space-y-3">
                   <label class="block min-w-0 text-sm font-medium text-surface-800-200">Webhook URL<input class="input mt-2" name="discordWebhook" type="url" value={digestDiscordWebhook} oninput={(event) => (digestDiscordWebhook = (event.currentTarget as HTMLInputElement).value)} placeholder={digestSettings.discord_webhook_set ? "Already configured · leave blank to keep" : "https://discord.com/api/webhooks/…"} /></label>
-                  {#if digestSettings.discord_webhook_set}<label class="flex min-h-10 cursor-pointer items-center gap-3 text-xs text-surface-700-300"><input class="checkbox size-6 shrink-0" type="checkbox" name="clearDiscord" checked={digestClearDiscord} onchange={(event) => (digestClearDiscord = (event.currentTarget as HTMLInputElement).checked)} /> Clear saved webhook</label>{/if}
+                  {#if digestSettings.discord_webhook_set || hasUnreadableDigestDiscord}<label class="flex min-h-10 cursor-pointer items-center gap-3 text-xs text-surface-700-300"><input class="checkbox size-6 shrink-0" type="checkbox" name="clearDiscord" checked={digestClearDiscord} onchange={(event) => (digestClearDiscord = (event.currentTarget as HTMLInputElement).checked)} /> Clear saved webhook</label>{/if}
                 </div>{:else}<input type="hidden" name="discordWebhook" value={digestDiscordWebhook} />{#if digestClearDiscord}<input type="hidden" name="clearDiscord" value="on" />{/if}{/if}
               </div>
 
@@ -2667,7 +2720,7 @@
                     <label class="block min-w-0 text-sm font-medium text-surface-800-200">Username<input class="input mt-2" name="smtpUsername" value={digestSmtpUsername} oninput={(event) => (digestSmtpUsername = (event.currentTarget as HTMLInputElement).value)} placeholder={digestSettings.smtp_username_set ? "Already configured · leave blank" : "Optional"} /></label>
                     <label class="block min-w-0 text-sm font-medium text-surface-800-200">Password<input class="input mt-2" name="smtpPassword" type="password" value={digestSmtpPassword} oninput={(event) => (digestSmtpPassword = (event.currentTarget as HTMLInputElement).value)} placeholder={digestSettings.smtp_password_set ? "Already configured · leave blank" : "Optional"} /></label>
                   </div>
-                  {#if digestSettings.smtp_username_set || digestSettings.smtp_password_set}<label class="flex min-h-10 cursor-pointer items-center gap-3 text-xs text-surface-700-300"><input class="checkbox size-6 shrink-0" type="checkbox" name="clearSmtpCredentials" checked={digestClearSmtpCredentials} onchange={(event) => (digestClearSmtpCredentials = (event.currentTarget as HTMLInputElement).checked)} /> Clear saved credentials</label>{/if}
+                  {#if digestSettings.smtp_username_set || digestSettings.smtp_password_set || hasUnreadableDigestSmtp}<label class="flex min-h-10 cursor-pointer items-center gap-3 text-xs text-surface-700-300"><input class="checkbox size-6 shrink-0" type="checkbox" name="clearSmtpCredentials" checked={digestClearSmtpCredentials} onchange={(event) => (digestClearSmtpCredentials = (event.currentTarget as HTMLInputElement).checked)} /> Clear saved credentials</label>{/if}
                 </div>{:else}<input type="hidden" name="emailTo" value={digestEmailTo} /><input type="hidden" name="emailFrom" value={digestEmailFrom} /><input type="hidden" name="smtpHost" value={digestSmtpHost} /><input type="hidden" name="smtpPort" value={digestSmtpPort} /><input type="hidden" name="smtpSecurity" value={digestSmtpSecurity} /><input type="hidden" name="smtpUsername" value={digestSmtpUsername} /><input type="hidden" name="smtpPassword" value={digestSmtpPassword} />{#if digestClearSmtpCredentials}<input type="hidden" name="clearSmtpCredentials" value="on" />{/if}{/if}
               </div>
             </div>

@@ -131,6 +131,7 @@ import { onceVisible } from "./actions/once-visible.js";
 
 export type VisibilityTrackingOptions = {
   candidateId: number;
+  runId?: string;
   enabled?: boolean;
   onVisible: (candidateId: number) => void;
 };
@@ -140,18 +141,18 @@ export function observeRecommendationVisibility(
   initialDetail: VisibilityTrackingOptions,
 ) {
   let detail = initialDetail;
-  let sent = false;
+  const sentRuns = new Set<string | undefined>();
   let subscription: ReturnType<typeof onceVisible> | undefined;
 
   const markVisible = () => {
-    if (sent || detail.enabled === false) return;
-    sent = true;
+    if (sentRuns.has(detail.runId) || detail.enabled === false) return;
+    sentRuns.add(detail.runId);
     subscription = undefined;
     detail.onVisible(detail.candidateId);
   };
 
   function startObserving() {
-    if (sent || detail.enabled === false || subscription) return;
+    if (sentRuns.has(detail.runId) || detail.enabled === false || subscription) return;
     subscription = onceVisible(node, markVisible);
   }
 
@@ -167,11 +168,10 @@ export function observeRecommendationVisibility(
   return {
     update(nextDetail: VisibilityTrackingOptions) {
       const candidateChanged = nextDetail.candidateId !== detail.candidateId;
+      const runChanged = nextDetail.runId !== detail.runId;
       detail = nextDetail;
-      if (candidateChanged) {
-        sent = false;
-        stopObserving();
-      }
+      if (candidateChanged) sentRuns.clear();
+      if (candidateChanged || runChanged) stopObserving();
       if (detail.enabled === false) {
         stopObserving();
       } else {

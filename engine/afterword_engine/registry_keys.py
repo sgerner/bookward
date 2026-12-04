@@ -20,7 +20,7 @@ import threading
 
 from cryptography.fernet import Fernet
 
-from .config import settings
+from .config import configured_secret_key, settings
 
 LOGGER = logging.getLogger(__name__)
 AUTH_REGISTRY_KEY_FILENAME = "auth_registry.secret.key"
@@ -358,8 +358,8 @@ def get_auth_registry_key(
 ) -> bytes:
     """Return the active registry signing key, caching validated disk reads."""
 
-    configured = os.getenv("AFTERWORD_SECRET_KEY", "").strip().encode()
-    if configured:
+    configured = configured_secret_key()
+    if configured is not None:
         return configured
     path = auth_registry_key_path()
     reader = load_key if load_key is not None else ensure_auth_registry_key_file
@@ -383,9 +383,9 @@ def migrate_auth_registry_key(
 ) -> bytes:
     """Explicit startup/upgrade migration for the dedicated account-registry key."""
 
-    configured = os.getenv("AFTERWORD_SECRET_KEY", "").strip().encode()
+    configured = configured_secret_key()
     path = auth_registry_key_path()
-    if configured:
+    if configured is not None:
         _cleanup_stale_temp_files(path)
         return configured
     key = get_auth_registry_key(load_key=load_key)
@@ -400,7 +400,7 @@ def migrate_auth_registry_key(
 def fallback_auth_registry_keys() -> tuple[bytes, ...]:
     """Return distinct pre-isolation keys for read-only token verification and upgrade."""
 
-    if os.getenv("AFTERWORD_SECRET_KEY", "").strip():
+    if configured_secret_key() is not None:
         return ()
     primary = get_auth_registry_key()
     database = Path(settings.db)
