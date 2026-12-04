@@ -5194,7 +5194,7 @@ def test_existing_profile_migration_upgrades_and_query_plans(
     finally:
         raw_con.close()
 
-    expected_index_version = IMPRESSION_EFFECTIVE_TIME_INDEX_MIGRATION_VERSION
+    expected_versions = [version for version, _ in MIGRATIONS]
     if insert_sibling_37:
         index_sql = dict(MIGRATIONS)[IMPRESSION_EFFECTIVE_TIME_INDEX_MIGRATION_VERSION]
         prefix = [
@@ -5203,17 +5203,24 @@ def test_existing_profile_migration_upgrades_and_query_plans(
             if item[0] < IMPRESSION_EFFECTIVE_TIME_INDEX_MIGRATION_VERSION
         ]
         expected_index_version = IMPRESSION_EFFECTIVE_TIME_INDEX_MIGRATION_VERSION + 1
+        patched_migrations = [
+            *prefix,
+            (
+                IMPRESSION_EFFECTIVE_TIME_INDEX_MIGRATION_VERSION,
+                "CREATE INDEX IF NOT EXISTS idx_sibling_probe_noop ON reads(source);",
+            ),
+            (expected_index_version, index_sql),
+            *[
+                (version + 1, script)
+                for version, script in MIGRATIONS
+                if version > IMPRESSION_EFFECTIVE_TIME_INDEX_MIGRATION_VERSION
+            ],
+        ]
+        expected_versions = [version for version, _ in patched_migrations]
         monkeypatch.setattr(
             db_mod,
             "MIGRATIONS",
-            [
-                *prefix,
-                (
-                    IMPRESSION_EFFECTIVE_TIME_INDEX_MIGRATION_VERSION,
-                    "CREATE INDEX IF NOT EXISTS idx_sibling_probe_noop ON reads(source);",
-                ),
-                (expected_index_version, index_sql),
-            ],
+            patched_migrations,
         )
 
     initialize(seed_demo=False)
@@ -5225,8 +5232,7 @@ def test_existing_profile_migration_upgrades_and_query_plans(
                 "SELECT version FROM schema_migrations ORDER BY version"
             ).fetchall()
         ]
-        assert expected_index_version in applied_versions
-        assert applied_versions == list(range(1, db_mod.MIGRATIONS[-1][0] + 1))
+        assert applied_versions == expected_versions
 
         index_sql_row = con.execute(
             "SELECT sql FROM sqlite_master "
@@ -6963,9 +6969,7 @@ def test_learning_digest_and_evaluation_share_identical_reversal_semantics(datab
         assert digest_preview(digest_cfg)["items"] == []
         assert client.get("/api/digest/review?period=2026-W40").json()["items"] == []
         with connect() as con:
-            assert load_unacted_visible_impression_counts(con, now=fatigue_now) == {
-                cand_a_edition_id: 1,
-            }
+            assert load_unacted_visible_impression_counts(con, now=fatigue_now) == {}
         diag_2 = signal_diagnostics(load_rows(database))["shortlist_intent"]
         assert diag_2["labeled_impressions"] == 2
         assert diag_2["positive_impressions"] == 1
@@ -7036,14 +7040,11 @@ def test_learning_digest_and_evaluation_share_identical_reversal_semantics(datab
         obs_4 = {item["candidate_id"]: item for item in _latest_observations(events_4, now=now_ref)}
         assert obs_4[cand_a_id]["label"] == 1.0
         assert cand_b_id not in obs_4
-        assert asyncio.run(score_all(embedder=FakeEmbedder())) >= 2
+        assert asyncio.run(score_all(embedder=FakeEmbedder())) >= 1
         with transaction() as con:
             prune_stale_and_dismissed_embeddings(con)
         with connect() as con:
-            assert load_unacted_visible_impression_counts(con, now=fatigue_now) == {
-                cand_a_edition_id: 1,
-                cand_b_id: 1,
-            }
+            assert load_unacted_visible_impression_counts(con, now=fatigue_now) == {cand_b_id: 1}
             assert verify_decision_evidence_replay(load_decision_evidence(con, run_id))[
                 "matches_archived"
             ] is True

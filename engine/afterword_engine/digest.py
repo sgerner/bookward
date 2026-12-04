@@ -29,7 +29,6 @@ from .http_bounds import stream_bytes_async
 from .identity import (
     ReadIdentityIndex,
     WorkIdentityIndex,
-    book_identity_match_index,
     book_row_exact_and_prefix_match_keys,
 )
 from .ingestion import (
@@ -37,7 +36,7 @@ from .ingestion import (
     read_identity_rows_with_current_verified_work_ids,
     resolve_eligible_candidate_sources,
 )
-from .quality import active_decision_identity_index
+from .quality import _projected_verified_identity_row, active_decision_identity_index
 from .security import BLOCKED_HOSTS, safe_error_message, validate_public_url
 
 
@@ -450,26 +449,29 @@ def _candidate_rows(config: dict, include_seen: bool = False) -> list[dict]:
     read_index = ReadIdentityIndex.from_reads(
         read_identity_rows_with_current_verified_work_ids(read_rows, read_metadata)
     )
-    shortlist_index = book_identity_match_index(
-        rows(
-            "SELECT c.*,q.openlibrary_work_id quality_openlibrary_work_id,"
-            "q.work_id quality_work_id,q.provider quality_provider,"
-            "q.provider_id AS quality_provider_id,"
-            "q.isbn13 quality_isbn13,q.isbn10 quality_isbn10,"
-            "COALESCE(q.isbn_verified,0) quality_isbn_verified,"
-            "q.quality_status quality_status,q.audit_version quality_audit_version "
-            "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
-            "WHERE c.status IN ('saved','imported')"
-        )
-    )
+    shortlist_index = WorkIdentityIndex()
+    for srow in rows(
+        "SELECT c.*,q.openlibrary_work_id quality_openlibrary_work_id,"
+        "q.work_id quality_work_id,q.provider quality_provider,"
+        "q.provider_id AS quality_provider_id,"
+        "q.isbn13 quality_isbn13,q.isbn10 quality_isbn10,"
+        "COALESCE(q.isbn_verified,0) quality_isbn_verified,"
+        "q.quality_status quality_status,q.audit_version quality_audit_version "
+        "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+        "WHERE c.status IN ('saved','imported')"
+    ):
+        projected_srow = _projected_verified_identity_row(srow)
+        s_keys = book_row_exact_and_prefix_match_keys(projected_srow)
+        if not read_index.matches(projected_srow, candidate_keys=s_keys):
+            shortlist_index.add_keys(*s_keys)
     decision_index = active_decision_identity_index()
     selected = []
     seen_candidates = WorkIdentityIndex()
     for item in result:
-        exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(item)
-        candidate_keys = (exact_keys, prefix_keys)
+        projected_item = _projected_verified_identity_row(item)
+        exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(projected_item)
         if (
-            read_index.matches(item, candidate_keys=candidate_keys)
+            read_index.matches(projected_item, candidate_keys=(exact_keys, prefix_keys))
             or shortlist_index.matches_keys(exact_keys, prefix_keys)
             or decision_index.matches_keys(exact_keys, prefix_keys)
             or seen_candidates.matches_keys(exact_keys, prefix_keys)
