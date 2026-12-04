@@ -142,11 +142,6 @@ describe('+page.svelte interactive slice retention, refill, home reset, and stat
 							decisions: [],
 							decisions_has_more: false,
 							decision_genres: ['Fantasy', 'History', 'Mystery'],
-							decision_genres_by_status: {
-								all: ['Fantasy', 'History', 'Mystery'],
-								maybe_later: ['Fantasy'],
-								rejected: ['History'],
-							},
 							decision_slice: null,
 							history: [],
 							readCount: 4,
@@ -601,15 +596,16 @@ describe('+page.svelte interactive slice retention, refill, home reset, and stat
 		expect(refillResult.decisionRefilledTitles).toEqual(['Second Page Deferred Pick']);
 	});
 
-	it('clears discoverSearch and discoverGenre and restores the 8-card default page when clicking Bookward home, and scopes decision genres per status tab', async () => {
-		const homeAndGenres = await session.evaluate<{
+	it('clears discoverSearch and discoverGenre on Bookward home and reconciles in-flight Restore mutations across no-run Past decisions archive pagination', async () => {
+		const homeAndArchive = await session.evaluate<{
 			filteredTitles: string[];
 			afterHomeSearchValue: string;
 			afterHomeGenreValue: string;
 			afterHomeTitlesCount: number;
-			allTabGenres: string[];
-			maybeLaterGenres: string[];
-			rejectedGenres: string[];
+			archiveFetchUrls: string[];
+			decisionsTitlesAfterStalePage: string[];
+			shortlistTitlesAfterRestore: string[];
+			shortlistHasRunInputs: boolean;
 		}>(`(async () => {
 			const h = window.__harness;
 			h.clearLogs();
@@ -620,14 +616,10 @@ describe('+page.svelte interactive slice retention, refill, home reset, and stat
 				books: overviewBooks,
 				recommendations_has_more: true,
 				decisions: [
-					h.makeBook({ id: 801, status: 'maybe_later', title: 'Deferred Fantasy', genres: ['Fantasy'] }),
-					h.makeBook({ id: 802, status: 'rejected', title: 'Passed History', genres: ['History'] }),
+					h.makeBook({ id: 801, status: 'maybe_later', title: 'Deferred Page One', genres: ['Fantasy'] }),
+					h.makeBook({ id: 802, status: 'maybe_later', title: 'Deferred Restored In Flight', genres: ['History'] }),
 				],
-				decision_genres_by_status: {
-					all: ['Fantasy', 'History', 'Science Fiction'],
-					maybe_later: ['Fantasy', 'Science Fiction'],
-					rejected: ['History'],
-				},
+				decisions_has_more: true,
 			});
 
 			const resolveFiltered = h.enqueueDeferredFetch();
@@ -653,67 +645,93 @@ describe('+page.svelte interactive slice retention, refill, home reset, and stat
 			const afterHomeGenreValue = genreSelect.value;
 			const afterHomeTitlesCount = h.visibleCardTitles().length;
 
-			// Navigate to History and check genre options across All, Maybe later, and Passed
+			// Navigate to History -> Maybe later (no-run archive fetch)
+			h.clearLogs();
+			const resolveMaybeLater = h.enqueueDeferredFetch();
 			const historyBtn = [...document.querySelectorAll('nav[aria-label="Primary navigation"] button')].find((b) =>
 				b.textContent.includes('History'),
 			);
 			historyBtn.click();
 			await new Promise((r) => setTimeout(r, 20));
-			const allTabGenres = h.genreOptions();
-
-			const resolveMaybeLater = h.enqueueDeferredFetch();
 			const maybeLaterBtn = [...document.querySelectorAll('section[aria-label="History filters"] button')].find((b) =>
 				b.textContent.trim() === 'Maybe later',
 			);
 			maybeLaterBtn.click();
 			resolveMaybeLater({
-				items: [h.makeBook({ id: 801, status: 'maybe_later', title: 'Deferred Fantasy', genres: ['Fantasy'] })],
-				has_more: false,
+				items: [
+					h.makeBook({ id: 801, status: 'maybe_later', title: 'Deferred Page One', genres: ['Fantasy'] }),
+					h.makeBook({ id: 802, status: 'maybe_later', title: 'Deferred Restored In Flight', genres: ['History'] }),
+				],
+				has_more: true,
 				recommendation_run_id: '',
 			});
-			await new Promise((r) => setTimeout(r, 20));
-			const maybeLaterGenres = h.genreOptions();
+			await new Promise((r) => setTimeout(r, 30));
 
-			const resolveRejected = h.enqueueDeferredFetch();
-			const rejectedBtn = [...document.querySelectorAll('section[aria-label="History filters"] button')].find((b) =>
-				b.textContent.trim() === 'Passed',
+			// Start Load more decisions (in-flight archive page), commit Restore on book 802 while archive fetch is still pending,
+			// then resolve stale archive page that still includes book 802 as maybe_later + new book 803.
+			const resolveArchivePageTwo = h.enqueueDeferredFetch();
+			const loadMoreDecisionsBtn = [...document.querySelectorAll('[data-pagination-footer] button')].find((b) =>
+				b.textContent.includes('Load more decisions'),
 			);
-			rejectedBtn.click();
-			resolveRejected({
-				items: [h.makeBook({ id: 802, status: 'rejected', title: 'Passed History', genres: ['History'] })],
+			loadMoreDecisionsBtn.click();
+			await new Promise((r) => setTimeout(r, 15));
+
+			const restoreCard802 = document.querySelector('[data-book-card="802"]');
+			const restoreBtn = [...restoreCard802.querySelectorAll('button')].find((b) =>
+				b.textContent.includes('Shortlist') || b.textContent.includes('Restore'),
+			);
+			restoreBtn.click();
+			await new Promise((r) => setTimeout(r, 25));
+
+			resolveArchivePageTwo({
+				items: [
+					h.makeBook({ id: 802, status: 'maybe_later', title: 'Deferred Restored In Flight', genres: ['History'] }),
+					h.makeBook({ id: 803, status: 'maybe_later', title: 'Deferred Page Two', genres: ['Mystery'] }),
+				],
 				has_more: false,
 				recommendation_run_id: '',
 			});
-			await new Promise((r) => setTimeout(r, 20));
-			const rejectedGenres = h.genreOptions();
+			await new Promise((r) => setTimeout(r, 30));
+			const decisionsTitlesAfterStalePage = h.visibleCardTitles();
+			const archiveFetchUrls = [...h.fetchLog];
+
+			// Switch to Shortlist and confirm restored card 802 is present without any hidden run_id input
+			const shortlistBtn = [...document.querySelectorAll('nav[aria-label="Primary navigation"] button')].find((b) =>
+				b.textContent.includes('Shortlist'),
+			);
+			shortlistBtn.click();
+			await new Promise((r) => setTimeout(r, 25));
+			const shortlistTitlesAfterRestore = h.visibleCardTitles();
+			const shortlistHasRunInputs = document.querySelectorAll('input[name="run_id"]').length > 0;
 
 			return {
 				filteredTitles,
 				afterHomeSearchValue,
 				afterHomeGenreValue,
 				afterHomeTitlesCount,
-				allTabGenres,
-				maybeLaterGenres,
-				rejectedGenres,
+				archiveFetchUrls,
+				decisionsTitlesAfterStalePage,
+				shortlistTitlesAfterRestore,
+				shortlistHasRunInputs,
 			};
 		})()`);
 
-		expect(homeAndGenres.filteredTitles).toEqual(['Nebula Mystery']);
-		expect(homeAndGenres.afterHomeSearchValue).toBe('');
-		expect(homeAndGenres.afterHomeGenreValue).toBe('');
-		expect(homeAndGenres.afterHomeTitlesCount).toBe(8);
-		expect(homeAndGenres.allTabGenres).toEqual([
-			'All genres',
-			'Fantasy',
-			'History',
-			'Science Fiction',
+		expect(homeAndArchive.filteredTitles).toEqual(['Nebula Mystery']);
+		expect(homeAndArchive.afterHomeSearchValue).toBe('');
+		expect(homeAndArchive.afterHomeGenreValue).toBe('');
+		expect(homeAndArchive.afterHomeTitlesCount).toBe(8);
+		expect(homeAndArchive.archiveFetchUrls).toEqual([
+			'/api/recommendations?status=maybe_later&limit=24&offset=0',
+			'/api/recommendations?status=maybe_later&limit=24&offset=2',
 		]);
-		expect(homeAndGenres.maybeLaterGenres).toEqual([
-			'All genres',
-			'Fantasy',
-			'Science Fiction',
+		expect(homeAndArchive.decisionsTitlesAfterStalePage).toEqual([
+			'Deferred Page One',
+			'Deferred Page Two',
 		]);
-		expect(homeAndGenres.rejectedGenres).toEqual(['All genres', 'History']);
+		expect(homeAndArchive.shortlistTitlesAfterRestore).toContain(
+			'Deferred Restored In Flight',
+		);
+		expect(homeAndArchive.shortlistHasRunInputs).toBe(false);
 	});
 
 	it('advances cleanly across a mixed page, a page with no new exposures, and an exact-full final page while attributing triage actions only to the exposing run', async () => {

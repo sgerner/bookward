@@ -87,7 +87,7 @@ type Overview = {
   recommendations_has_more?: boolean;
   recommendations: Array<{
     id: number;
-    recommendation_run_id?: string | null;
+    recommendation_run_id?: string;
     title: string;
     author: string;
     description: string;
@@ -109,11 +109,6 @@ type Overview = {
   decisions?: Overview["recommendations"];
   decisions_has_more?: boolean;
   decision_genres?: string[];
-  decision_genres_by_status?: {
-    all?: string[];
-    maybe_later?: string[];
-    rejected?: string[];
-  };
   history: Array<{
     id: number;
     title: string;
@@ -325,7 +320,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     activeView === "decisions"
       ? readDecisionFilter(url.searchParams.get("filter"))
       : undefined;
-  const initialDecisionStatus: "maybe_later" | "rejected" | null =
+  const initialDecisionStatus =
     activeView === "decisions" &&
     (decisionFilter === "maybe_later" || decisionFilter === "rejected")
       ? decisionFilter
@@ -426,23 +421,10 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         decisions: [],
         decisions_has_more: false,
         decision_genres: [],
-        decision_genres_by_status: {
-          all: [],
-          maybe_later: [],
-          rejected: [],
-        },
         decision_slice: null,
         history: [],
         readCount: 0,
         shortlistCount: 0,
-        candidateCount: 0,
-        acceptedCandidateCount: 0,
-        priorDecisionCount: 0,
-        preparation: {
-          active: false,
-          scanning: false,
-          scoring: false,
-        },
         overviewJobs: IDLE_OVERVIEW_JOBS,
         hydrated: {
           discover: false,
@@ -558,7 +540,6 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     decisions: mappedOverview.decisions,
     decisions_has_more: mappedOverview.decisions_has_more,
     decision_genres: mappedOverview.decision_genres,
-    decision_genres_by_status: mappedOverview.decision_genres_by_status,
     decision_slice: decisionSlice,
     history: mappedOverview.history,
     readCount: mappedOverview.readCount,

@@ -431,17 +431,16 @@ export function toRecommendationsPage(options: {
   const hasEligibleExposure = sliced.some((item) => item.status === "recommended");
   const fallbackRunId = hasEligibleExposure ? headerRunId || envelopeRunId : "";
   const items = sliced.map((item) => {
-    const itemRunId =
+    const recommendationRunId =
       item.status === "recommended"
         ? item.recommendation_run_id?.trim() || fallbackRunId
         : "";
-    return toPageBook({ ...item, recommendation_run_id: itemRunId });
+    return toPageBook({ ...item, recommendation_run_id: recommendationRunId });
   });
   const recommendationRunId = hasEligibleExposure
-    ? items.find(
-        (item) => item.status === "recommended" && item.recommendation_run_id,
-      )?.recommendation_run_id ||
-      fallbackRunId ||
+    ? fallbackRunId ||
+      items.find((item) => item.status === "recommended" && item.recommendation_run_id)
+        ?.recommendation_run_id ||
       ""
     : "";
   return {

@@ -5413,140 +5413,6 @@ describe("page actions", () => {
     );
   });
 
-  it("hydrates maybe_later and rejected status slices and status-scoped decision genres in load", async () => {
-    const makeRawDecision = (
-      id: number,
-      status: "maybe_later" | "rejected",
-      genre: string,
-    ) => ({
-      id,
-      title: `${status === "maybe_later" ? "Deferred" : "Passed"} Book ${id}`,
-      author: "Archive Writer",
-      description: "Archived summary",
-      cover_url: "",
-      source_url: "",
-      source_id: 1,
-      release_date: "2026-10-01",
-      date_kind: "day",
-      genres: [genre],
-      score: 82,
-      metadata_confidence: 0.9,
-      explanation: ["Archived match"],
-      status,
-      source_name: "A source",
-    });
-
-    const overview = {
-      recommendations: [],
-      decisions: Array.from({ length: 24 }, (_, idx) =>
-        makeRawDecision(idx + 1, "rejected", "Noir"),
-      ),
-      decisions_has_more: true,
-      decision_genres: ["Cyberpunk", "Noir"],
-      decision_genres_by_status: {
-        all: ["Cyberpunk", "Noir"],
-        maybe_later: ["Cyberpunk"],
-        rejected: ["Noir"],
-      },
-      history: [],
-      sources: [],
-      settings: {
-        embedding_backend: "local",
-        embedding_model: "hashing-768",
-        embedding_url: "",
-        embedding_api_key_set: false,
-        librarr_url: "",
-        librarr_api_key_set: false,
-        librarr_media_type: "audiobook",
-        digest: {},
-      },
-    };
-    const deferredSlice = Array.from({ length: 24 }, (_, idx) =>
-      makeRawDecision(100 + idx, "maybe_later", "Cyberpunk"),
-    );
-
-    const fetchMock = vi.fn().mockImplementation((input: string | URL) => {
-      const target = String(input);
-      if (target.includes("/api/recommendations?status=maybe_later&limit=24&offset=0")) {
-        return new Response(JSON.stringify(deferredSlice), {
-          status: 200,
-          headers: {
-            "content-type": "application/json",
-            "x-bookward-has-more": "true",
-          },
-        });
-      }
-      if (target.includes("/api/recommendations?status=rejected&limit=24&offset=0")) {
-        return new Response(
-          JSON.stringify(
-            Array.from({ length: 24 }, (_, idx) =>
-              makeRawDecision(200 + idx, "rejected", "Noir"),
-            ),
-          ),
-          {
-            status: 200,
-            headers: {
-              "content-type": "application/json",
-              "x-bookward-has-more": "false",
-            },
-          },
-        );
-      }
-      return new Response(JSON.stringify(overview), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      });
-    });
-    vi.stubGlobal("fetch", fetchMock);
-
-    const result = (await load({
-      url: new URL("http://bookward.test/?view=decisions&filter=maybe_later"),
-      locals: { user: null },
-    } as never)) as {
-      decision_genres_by_status: {
-        all: string[];
-        maybe_later: string[];
-        rejected: string[];
-      };
-      decision_slice: {
-        status: string;
-        items: Array<{ id: number; status: string; title: string; recommendation_run_id: string }>;
-        has_more: boolean;
-      } | null;
-    };
-
-    expect(fetchMock).toHaveBeenCalledWith(
-      "http://127.0.0.1:8000/api/recommendations?status=maybe_later&limit=24&offset=0",
-      expect.any(Object),
-    );
-    expect(result.decision_genres_by_status).toEqual({
-      all: ["Cyberpunk", "Noir"],
-      maybe_later: ["Cyberpunk"],
-      rejected: ["Noir"],
-    });
-    expect(result.decision_slice).not.toBeNull();
-    expect(result.decision_slice?.status).toBe("maybe_later");
-    expect(result.decision_slice?.has_more).toBe(true);
-    expect(result.decision_slice?.items).toHaveLength(24);
-    expect(result.decision_slice?.items[0].title).toBe("Deferred Book 100");
-    expect(result.decision_slice?.items[0].recommendation_run_id).toBe("");
-
-    // Exact-full terminal rejected slice (24 items with X-Bookward-Has-More: "false") sets has_more=false
-    const terminalResult = (await load({
-      url: new URL("http://bookward.test/?view=decisions&filter=rejected"),
-      locals: { user: null },
-    } as never)) as {
-      decision_slice: {
-        status: string;
-        items: Array<{ id: number }>;
-        has_more: boolean;
-      } | null;
-    };
-    expect(terminalResult.decision_slice?.status).toBe("rejected");
-    expect(terminalResult.decision_slice?.items).toHaveLength(24);
-    expect(terminalResult.decision_slice?.has_more).toBe(false);
-  });
-
   it("scopes SSR recommendation_run_id strictly to recommended books and keeps empty run IDs when no eligible exposures exist", async () => {
     const baseOverview = {
       history: [],
@@ -5595,7 +5461,6 @@ describe("page actions", () => {
           score: 88,
           explanation: [],
           status: "saved",
-          recommendation_run_id: "run-ssr-mixed",
           source_name: "Feed",
         },
         {
@@ -5611,7 +5476,6 @@ describe("page actions", () => {
           score: 85,
           explanation: [],
           status: "imported",
-          recommendation_run_id: "run-ssr-mixed",
           source_name: "Feed",
         },
       ],

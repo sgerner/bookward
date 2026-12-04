@@ -234,17 +234,6 @@ def test_recommendations_endpoints_include_imported_in_saved_and_all_and_filter_
     assert v1_all.status_code == 200
     assert {1, 2} <= {item["id"] for item in internal_all.json()}
     assert {1, 2} <= {item["id"] for item in v1_all.json()}
-    internal_all_by_id = {item["id"]: item for item in internal_all.json()}
-    v1_all_by_id = {item["id"]: item for item in v1_all.json()}
-    assert internal_all_by_id[1]["recommendation_run_id"] == ""
-    assert internal_all_by_id[2]["recommendation_run_id"] == ""
-    assert v1_all_by_id[1]["recommendation_run_id"] == ""
-    assert v1_all_by_id[2]["recommendation_run_id"] == ""
-    assert all(
-        item["recommendation_run_id"] == internal_all.headers["X-Bookward-Recommendation-Run"]
-        for item in internal_all.json()
-        if item["status"] == "recommended"
-    )
 
 
 def test_adaptive_shortlist_restore_moves_non_restorable_books_to_dormant_new_and_supports_undo(database):

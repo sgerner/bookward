@@ -4959,7 +4959,7 @@ def _overview_decision_archive_in_snapshot(
     read_identity_index, shortlisted_index = identity_context
     quality_identity = _candidate_quality_identity_projection(connection)
     scan_fields = (
-        "c.id,c.status,c.title,c.author,c.source_url,c.isbn10,c.isbn13,c.genres,"
+        "c.id,c.title,c.author,c.source_url,c.isbn10,c.isbn13,c.genres,"
         f"{quality_identity}"
     )
     query, params = _decision_archive_query(
@@ -4971,8 +4971,6 @@ def _overview_decision_archive_in_snapshot(
     page_ids: list[int] = []
     visible_count = 0
     genre_names: dict[str, str] = {}
-    maybe_later_genre_names: dict[str, str] = {}
-    rejected_genre_names: dict[str, str] = {}
     cursor = connection.execute(query, params)
     while batch := cursor.fetchmany(256):
         for item in batch:
@@ -4991,21 +4989,10 @@ def _overview_decision_archive_in_snapshot(
             visible_count += 1
             if visible_count <= limit:
                 page_ids.append(int(item["id"]))
-            item_status = item["status"]
-            status_genre_names = (
-                maybe_later_genre_names
-                if item_status == "maybe_later"
-                else rejected_genre_names
-                if item_status == "rejected"
-                else None
-            )
             for genre in normalize_subjects(_parse_json_list(item["genres"]), limit=8):
                 cleaned = str(genre).strip()
                 if cleaned:
-                    folded = cleaned.casefold()
-                    genre_names.setdefault(folded, cleaned)
-                    if status_genre_names is not None:
-                        status_genre_names.setdefault(folded, cleaned)
+                    genre_names.setdefault(cleaned.casefold(), cleaned)
 
     decisions: list[dict[str, Any]] = []
     if page_ids:
@@ -5034,14 +5021,10 @@ def _overview_decision_archive_in_snapshot(
         for item in _enrich_decision_archive_rows(page_rows, connection=connection):
             decisions.append(_format_recommendation_item(item))
 
-    sort_key = lambda value: (value.casefold(), value)
-    decision_genres = sorted(genre_names.values(), key=sort_key)
-    decision_genres_by_status = {
-        "all": decision_genres,
-        "maybe_later": sorted(maybe_later_genre_names.values(), key=sort_key),
-        "rejected": sorted(rejected_genre_names.values(), key=sort_key),
-    }
-    return decisions, visible_count > limit, decision_genres, decision_genres_by_status
+    decision_genres = sorted(
+        genre_names.values(), key=lambda value: (value.casefold(), value)
+    )
+    return decisions, visible_count > limit, decision_genres
 
 def _overview_job_state(connection) -> tuple[dict[str, bool], dict[str, object]]:
     rows = connection.execute(
@@ -5113,11 +5096,6 @@ def overview_payload(
     decisions: list[dict[str, Any]] = []
     decisions_has_more = False
     decision_genres: list[str] = []
-    decision_genres_by_status: dict[str, list[str]] = {
-        "all": [],
-        "maybe_later": [],
-        "rejected": [],
-    }
     history_list: list[dict[str, Any]] = []
     hydrated: dict[str, bool] | None = (
         {
@@ -5175,12 +5153,7 @@ def overview_payload(
             accepted_decision_keys: dict[
                 int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
             ] = {}
-            (
-                decisions,
-                decisions_has_more,
-                decision_genres,
-                decision_genres_by_status,
-            ) = _overview_decision_archive(
+            decisions, decisions_has_more, decision_genres = _overview_decision_archive(
                 connection,
                 limit=decision_limit,
                 identity_context=identity_context,
@@ -5275,15 +5248,12 @@ def overview_payload(
                 counts["shortlist_candidates"] = len(
                     identity_context[1].visible_shortlist_ids
                 )
-                (
-                    decisions,
-                    decisions_has_more,
-                    decision_genres,
-                    decision_genres_by_status,
-                ) = _overview_decision_archive(
-                    connection,
-                    limit=decision_limit,
-                    identity_context=identity_context,
+                decisions, decisions_has_more, decision_genres = (
+                    _overview_decision_archive(
+                        connection,
+                        limit=decision_limit,
+                        identity_context=identity_context,
+                    )
                 )
                 assert hydrated is not None
                 hydrated["decisions"] = True
@@ -5357,7 +5327,6 @@ def overview_payload(
         "decisions": decisions,
         "decisions_has_more": decisions_has_more,
         "decision_genres": decision_genres,
-        "decision_genres_by_status": decision_genres_by_status,
         "recommendation_run_id": effective_run_id,
         "sources": sources_list,
         "history": history_list,

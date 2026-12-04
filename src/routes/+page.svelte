@@ -209,36 +209,8 @@
   let workspaceRecommendationGenres = $state<string[]>(
     untrack(() => data.recommendation_genres ?? []),
   );
-  function normalizeDecisionGenresByStatus(
-    byStatus:
-      | {
-          all?: string[];
-          maybe_later?: string[];
-          rejected?: string[];
-        }
-      | undefined,
-    fallbackAll: string[] | undefined,
-  ) {
-    return {
-      all: byStatus?.all ?? fallbackAll ?? [],
-      maybe_later: byStatus?.maybe_later ?? [],
-      rejected: byStatus?.rejected ?? [],
-    };
-  }
   let workspaceDecisionGenres = $state<string[]>(
     untrack(() => data.decision_genres ?? []),
-  );
-  let workspaceDecisionGenresByStatus = $state<{
-    all: string[];
-    maybe_later: string[];
-    rejected: string[];
-  }>(
-    untrack(() =>
-      normalizeDecisionGenresByStatus(
-        data.decision_genres_by_status,
-        data.decision_genres,
-      ),
-    ),
   );
   let workspacePreparation = $state(
     untrack(
@@ -1160,26 +1132,16 @@
   const savedGenres = $derived(
     mergeGenres(...savedBooks.map((book) => book.genres)),
   );
-  const decisionGenres = $derived.by(() => {
-    if (decisionFilter === "read") return [];
-    const statusGenresFromServer =
-      decisionFilter === "maybe_later"
-        ? (workspaceDecisionGenresByStatus.maybe_later ?? [])
-        : decisionFilter === "rejected"
-          ? (workspaceDecisionGenresByStatus.rejected ?? [])
-          : (workspaceDecisionGenresByStatus.all.length > 0
-              ? workspaceDecisionGenresByStatus.all
-              : workspaceDecisionGenres);
-    const matchingDecisionBooks = allBooks.filter(
-      (book) =>
-        ["rejected", "maybe_later"].includes(book.status) &&
-        (decisionFilter === "all" || book.status === decisionFilter),
-    );
-    return mergeGenres(
-      statusGenresFromServer,
-      ...matchingDecisionBooks.map((book) => book.genres),
-    );
-  });
+  const decisionGenres = $derived(
+    decisionFilter === "read"
+      ? []
+      : mergeGenres(
+          workspaceDecisionGenres,
+          ...workspaceDecisions.map((book) => book.genres),
+          ...additionalDecisionBooks.map((book) => book.genres),
+          ...queriedDecisionBooks.map((book) => book.genres),
+        ),
+  );
   function genresForView(view: FilterableView) {
     if (view === "saved") return savedGenres;
     if (view === "decisions") return decisionGenres;
@@ -1329,7 +1291,7 @@
       () => Object.keys(bookStatusOverrides).length > 0,
     );
     const hydrationSeq =
-      target === "discover"
+      target === "discover" || target === "decisions"
         ? untrack(() => discoverSession.beginReload())
         : null;
 
@@ -1436,10 +1398,9 @@
           unfilteredDecisionOffset = nextDecisions.length;
           decisionsHasMoreOverride = Boolean(payload.decisions_has_more);
           workspaceDecisionGenres = payload.decision_genres ?? [];
-          workspaceDecisionGenresByStatus = normalizeDecisionGenresByStatus(
-            payload.decision_genres_by_status,
-            payload.decision_genres,
-          );
+          if (hydrationSeq !== null) {
+            discoverSession.reapplyCommittedDeltasAfter(hydrationSeq);
+          }
           decisionsLoadError = "";
           hydratedSlices = { ...hydratedSlices, decisions: true };
           recommendationsImmediate = true;
@@ -2435,6 +2396,14 @@
       [filteredDiscoverBooks],
       (status) => status === "recommended",
     );
+    const nonRecommendedUnfilteredCursor = Math.max(
+      0,
+      unfilteredDiscoverOffset - beforeUnfilteredRecommended,
+    );
+    const nonRecommendedFilteredCursor = Math.max(
+      0,
+      filteredDiscoverOffset - beforeFilteredRecommended,
+    );
     const applied = applyBookStatusDeltas(
       {
         serverBooks: workspaceDiscoverBooks,
@@ -2466,26 +2435,11 @@
     queriedDecisionBooks = applied.queriedDecisionBooks;
     detachedBooks = applied.detachedBooks;
     unfilteredDiscoverOffset =
-      applied.unfilteredDiscoverOffset === 0
-        ? 0
-        : Math.max(
-            applied.unfilteredDiscoverOffset,
-            unfilteredDiscoverOffset +
-              (applied.unfilteredDiscoverOffset - beforeUnfilteredRecommended),
-          );
-    if (beforeUnfilteredRecommended > 0 && applied.unfilteredDiscoverOffset === 0) {
-      discoverSeedRunId = "";
-    }
+      applied.unfilteredDiscoverOffset + nonRecommendedUnfilteredCursor;
     unfilteredDecisionOffset = applied.unfilteredDecisionOffset;
     if (filteredDiscoverLoadedKey !== "") {
       filteredDiscoverOffset =
-        applied.filteredDiscoverOffset === 0
-          ? 0
-          : Math.max(
-              applied.filteredDiscoverOffset,
-              filteredDiscoverOffset +
-                (applied.filteredDiscoverOffset - beforeFilteredRecommended),
-            );
+        applied.filteredDiscoverOffset + nonRecommendedFilteredCursor;
     }
     if (queriedDecisionLoadedKey !== "") {
       queriedDecisionOffset = applied.queriedDecisionOffset;
@@ -3934,6 +3888,8 @@
       filteredDiscoverOffset,
       filteredDiscoverHasMore,
       filteredDiscoverLoadedKey,
+      unfilteredDecisionOffset,
+      queriedDecisionOffset,
       discoverVisibleCount,
       discoverViewCount: discoverViewBooks.length,
       discoverVisibleBooksCount: discoverViewVisibleBooks.length,
@@ -3965,6 +3921,8 @@
       if (patch.filteredDiscoverHasMore !== undefined) filteredDiscoverHasMore = patch.filteredDiscoverHasMore;
       if (patch.filteredDiscoverLoadedKey !== undefined) filteredDiscoverLoadedKey = patch.filteredDiscoverLoadedKey;
       if (patch.filteredDiscoverPending !== undefined) filteredDiscoverPending = patch.filteredDiscoverPending;
+      if (patch.unfilteredDecisionOffset !== undefined) unfilteredDecisionOffset = patch.unfilteredDecisionOffset;
+      if (patch.queriedDecisionOffset !== undefined) queriedDecisionOffset = patch.queriedDecisionOffset;
       if (patch.discoverVisibleCount !== undefined) discoverVisibleCount = patch.discoverVisibleCount;
       if ("activeRunIdOverride" in patch) activeRunIdOverride = patch.activeRunIdOverride ?? null;
       if (patch.discoverSessionInitializedOverride !== undefined) {
@@ -4143,6 +4101,7 @@
     selectedGenre: string,
   ) {
     const capturedProfileId = data.user?.profile_id ?? "";
+    const requestSeq = untrack(() => discoverSession.beginReload());
     await runPagedRecommendationsRequest<PageBook>({
       query: {
         status: apiStatus,
@@ -4173,6 +4132,7 @@
         queriedDecisionsHasMore = result.items.length > 0 && result.hasMore;
         queriedDecisionLoadedKey = key;
         queriedDecisionPending = false;
+        discoverSession.reapplyCommittedDeltasAfter(requestSeq);
         recommendationsImmediate = true;
       },
       onError: () => {
@@ -4213,6 +4173,7 @@
     const capturedProfileId = data.user?.profile_id ?? "";
     const apiStatus = activeDecisionApiStatus;
     const offset = queriedMode ? queriedDecisionOffset : unfilteredDecisionOffset;
+    const requestSeq = untrack(() => discoverSession.beginReload());
     const focusContext = capturePostPaginationFocusContext(options);
     const outcome = await runPagedRecommendationsRequest<PageBook>({
       query: {
@@ -4264,6 +4225,7 @@
           unfilteredDecisionOffset = appended.nextOffset;
           decisionsHasMoreOverride = nextHasMore;
         }
+        discoverSession.reapplyCommittedDeltasAfter(requestSeq);
         recommendationsImmediate = true;
       },
     });
@@ -4921,12 +4883,6 @@
     workspaceDecisionGenres = nextHydrated.decisions
       ? (data.decision_genres ?? [])
       : [];
-    workspaceDecisionGenresByStatus = nextHydrated.decisions
-      ? normalizeDecisionGenresByStatus(
-          data.decision_genres_by_status,
-          data.decision_genres,
-        )
-      : { all: [], maybe_later: [], rejected: [] };
     workspacePriorDecisionCount = data.priorDecisionCount ?? 0;
     workspacePreparation = data.preparation ?? {
       active: false,
@@ -5156,12 +5112,6 @@
     workspaceDecisionGenres = nextHydrated.decisions
       ? (data.decision_genres ?? [])
       : [];
-    workspaceDecisionGenresByStatus = nextHydrated.decisions
-      ? normalizeDecisionGenresByStatus(
-          data.decision_genres_by_status,
-          data.decision_genres,
-        )
-      : { all: [], maybe_later: [], rejected: [] };
     workspacePriorDecisionCount = data.priorDecisionCount ?? 0;
     workspacePreparation = data.preparation ?? {
       active: false,

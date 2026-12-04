@@ -52,11 +52,6 @@ export type EngineOverviewSlicePayload = {
   decisions?: Recommendation[];
   decisions_has_more?: boolean;
   decision_genres?: string[];
-  decision_genres_by_status?: {
-    all?: string[];
-    maybe_later?: string[];
-    rejected?: string[];
-  };
   history: OverviewHistoryItem[];
 };
 
@@ -68,11 +63,6 @@ export type MappedOverviewSlicePayload = {
   decisions: PageBook[];
   decisions_has_more: boolean;
   decision_genres: string[];
-  decision_genres_by_status: {
-    all: string[];
-    maybe_later: string[];
-    rejected: string[];
-  };
   history: OverviewHistoryItem[];
   readCount: number;
   shortlistCount: number;
@@ -174,39 +164,6 @@ export function mapOverviewSlicePayload(
   const decisionGenres = Array.isArray(overview.decision_genres)
     ? distinctOverviewGenres([{ genres: overview.decision_genres }])
     : distinctOverviewGenres(decisions);
-  const decisionGenresByStatus = overview.decision_genres_by_status
-    ? {
-        all: Array.isArray(overview.decision_genres_by_status.all)
-          ? distinctOverviewGenres([
-              { genres: overview.decision_genres_by_status.all },
-            ])
-          : decisionGenres,
-        maybe_later: Array.isArray(
-          overview.decision_genres_by_status.maybe_later,
-        )
-          ? distinctOverviewGenres([
-              { genres: overview.decision_genres_by_status.maybe_later },
-            ])
-          : distinctOverviewGenres(
-              decisions.filter((book) => book.status === "maybe_later"),
-            ),
-        rejected: Array.isArray(overview.decision_genres_by_status.rejected)
-          ? distinctOverviewGenres([
-              { genres: overview.decision_genres_by_status.rejected },
-            ])
-          : distinctOverviewGenres(
-              decisions.filter((book) => book.status === "rejected"),
-            ),
-      }
-    : {
-        all: decisionGenres,
-        maybe_later: distinctOverviewGenres(
-          decisions.filter((book) => book.status === "maybe_later"),
-        ),
-        rejected: distinctOverviewGenres(
-          decisions.filter((book) => book.status === "rejected"),
-        ),
-      };
   const shortlistBooksCount = books.filter(
     (book) => book.status === "saved" || book.status === "imported",
   ).length;
@@ -248,7 +205,6 @@ export function mapOverviewSlicePayload(
     decisions,
     decisions_has_more: overview.decisions_has_more === true,
     decision_genres: decisionGenres,
-    decision_genres_by_status: decisionGenresByStatus,
     history,
     readCount,
     shortlistCount,

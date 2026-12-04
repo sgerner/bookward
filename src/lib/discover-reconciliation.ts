@@ -45,6 +45,16 @@ function countDistinctRecommended<T extends ReconcilableBook>(
   return count;
 }
 
+function preserveNonRecommendedCursor(
+  priorOffset: number,
+  priorRecommendedCount: number,
+  nextRecommendedCount: number,
+): number {
+  return (
+    nextRecommendedCount + Math.max(0, priorOffset - priorRecommendedCount)
+  );
+}
+
 function isAbortError(error: unknown): boolean {
   return (
     typeof error === "object" &&
@@ -418,6 +428,8 @@ export type DiscoverSessionSlices<T extends ReconcilableBook> = {
   filteredDiscoverOffset: number;
   filteredDiscoverHasMore: boolean;
   filteredDiscoverLoadedKey: string;
+  unfilteredDecisionOffset?: number;
+  queriedDecisionOffset?: number;
   discoverVisibleCount: number;
   discoverViewCount: number;
   discoverVisibleBooksCount?: number;
@@ -448,6 +460,8 @@ export type DiscoverSessionStatePatch<T extends ReconcilableBook> = {
   filteredDiscoverHasMore: boolean;
   filteredDiscoverLoadedKey: string;
   filteredDiscoverPending: boolean;
+  unfilteredDecisionOffset: number;
+  queriedDecisionOffset: number;
   discoverVisibleCount: number;
   activeRunIdOverride: string | null;
   discoverSessionInitializedOverride: boolean;
@@ -666,6 +680,13 @@ export function createDiscoverSessionController<
 
   function reapplyCommittedDeltasAfter(requestSeq: number) {
     const slices = options.getSlices();
+    const priorUnfilteredRecommended = countDistinctRecommended(
+      slices.workspaceBooks,
+      slices.additionalDiscoverBooks,
+    );
+    const priorFilteredRecommended = countDistinctRecommended(
+      slices.filteredDiscoverBooks,
+    );
     const applied = applyDeltasAfterSeq(
       requestSeq,
       {
@@ -699,9 +720,23 @@ export function createDiscoverSessionController<
       filteredDiscoverBooks: applied.filteredDiscoverBooks,
       queriedDecisionBooks: applied.queriedDecisionBooks,
       detachedBooks: applied.detachedBooks,
-      unfilteredDiscoverOffset: applied.unfilteredDiscoverOffset,
+      unfilteredDiscoverOffset: preserveNonRecommendedCursor(
+        slices.unfilteredDiscoverOffset,
+        priorUnfilteredRecommended,
+        applied.unfilteredDiscoverOffset,
+      ),
+      unfilteredDecisionOffset: applied.unfilteredDecisionOffset,
       ...(slices.filteredDiscoverLoadedKey !== ""
-        ? { filteredDiscoverOffset: applied.filteredDiscoverOffset }
+        ? {
+            filteredDiscoverOffset: preserveNonRecommendedCursor(
+              slices.filteredDiscoverOffset,
+              priorFilteredRecommended,
+              applied.filteredDiscoverOffset,
+            ),
+          }
+        : {}),
+      ...(slices.hasLoadedQueriedDecisions
+        ? { queriedDecisionOffset: applied.queriedDecisionOffset }
         : {}),
     });
   }
@@ -1091,7 +1126,18 @@ export function createDiscoverSessionController<
                   additionalDecisionBooks: appliedNewer.additionalDecisionBooks,
                   queriedDecisionBooks: appliedNewer.queriedDecisionBooks,
                   detachedBooks: appliedNewer.detachedBooks,
-                  unfilteredDiscoverOffset: appliedNewer.unfilteredDiscoverOffset,
+                  unfilteredDiscoverOffset: preserveNonRecommendedCursor(
+                    latestSlices.unfilteredDiscoverOffset,
+                    countDistinctRecommended(
+                      latestSlices.workspaceBooks,
+                      latestSlices.additionalDiscoverBooks,
+                    ),
+                    appliedNewer.unfilteredDiscoverOffset,
+                  ),
+                  unfilteredDecisionOffset: appliedNewer.unfilteredDecisionOffset,
+                  ...(latestSlices.hasLoadedQueriedDecisions
+                    ? { queriedDecisionOffset: appliedNewer.queriedDecisionOffset }
+                    : {}),
                 }
               : {}),
             filteredDiscoverBooks: finalFiltered,
@@ -1322,7 +1368,18 @@ export function createDiscoverSessionController<
                   additionalDecisionBooks: appliedNewer.additionalDecisionBooks,
                   queriedDecisionBooks: appliedNewer.queriedDecisionBooks,
                   detachedBooks: appliedNewer.detachedBooks,
-                  unfilteredDiscoverOffset: appliedNewer.unfilteredDiscoverOffset,
+                  unfilteredDiscoverOffset: preserveNonRecommendedCursor(
+                    latestSlices.unfilteredDiscoverOffset,
+                    countDistinctRecommended(
+                      latestSlices.workspaceBooks,
+                      latestSlices.additionalDiscoverBooks,
+                    ),
+                    appliedNewer.unfilteredDiscoverOffset,
+                  ),
+                  unfilteredDecisionOffset: appliedNewer.unfilteredDecisionOffset,
+                  ...(latestSlices.hasLoadedQueriedDecisions
+                    ? { queriedDecisionOffset: appliedNewer.queriedDecisionOffset }
+                    : {}),
                 }
               : {}),
             filteredDiscoverBooks: finalFiltered,
@@ -1391,10 +1448,7 @@ export function createDiscoverSessionController<
         const extraNonRecommendedCursor =
           priorNonRecommendedCursor + incomingNonRecommendedCount;
         const reconciledUnfilteredOffset = appliedNewer
-          ? appliedNewer.unfilteredDiscoverOffset === 0 &&
-            extraNonRecommendedCursor === 0
-            ? 0
-            : appliedNewer.unfilteredDiscoverOffset + extraNonRecommendedCursor
+          ? appliedNewer.unfilteredDiscoverOffset + extraNonRecommendedCursor
           : merged.unfilteredDiscoverOffset;
 
         options.applyState({
@@ -1426,8 +1480,20 @@ export function createDiscoverSessionController<
                 queriedDecisionBooks: appliedNewer.queriedDecisionBooks,
                 detachedBooks: appliedNewer.detachedBooks,
                 unfilteredDiscoverOffset: reconciledUnfilteredOffset,
+                unfilteredDecisionOffset: appliedNewer.unfilteredDecisionOffset,
                 ...(latestSlices.filteredDiscoverLoadedKey !== ""
-                  ? { filteredDiscoverOffset: appliedNewer.filteredDiscoverOffset }
+                  ? {
+                      filteredDiscoverOffset: preserveNonRecommendedCursor(
+                        latestSlices.filteredDiscoverOffset,
+                        countDistinctRecommended(
+                          latestSlices.filteredDiscoverBooks,
+                        ),
+                        appliedNewer.filteredDiscoverOffset,
+                      ),
+                    }
+                  : {}),
+                ...(latestSlices.hasLoadedQueriedDecisions
+                  ? { queriedDecisionOffset: appliedNewer.queriedDecisionOffset }
                   : {}),
               }
             : {

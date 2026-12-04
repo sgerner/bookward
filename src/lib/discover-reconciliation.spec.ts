@@ -188,6 +188,8 @@ function createSessionHarness(options: {
     filteredDiscoverHasMore: false,
     filteredDiscoverLoadedKey: "",
     filteredDiscoverPending: false,
+    unfilteredDecisionOffset: 0,
+    queriedDecisionOffset: 0,
     discoverVisibleCount: pageSize,
     activeRunIdOverride: null as string | null,
     discoverSessionInitializedOverride: Boolean(options.ssrRunId),
@@ -287,6 +289,8 @@ function createSessionHarness(options: {
       filteredDiscoverOffset: state.filteredDiscoverOffset,
       filteredDiscoverHasMore: state.filteredDiscoverHasMore,
       filteredDiscoverLoadedKey: state.filteredDiscoverLoadedKey,
+      unfilteredDecisionOffset: state.unfilteredDecisionOffset,
+      queriedDecisionOffset: state.queriedDecisionOffset,
       discoverVisibleCount: state.discoverVisibleCount,
       discoverViewCount: getDiscoverViewBooks().length,
       activeRunIdOverride: state.activeRunIdOverride,
@@ -347,6 +351,12 @@ function createSessionHarness(options: {
       }
       if (patch.filteredDiscoverPending !== undefined) {
         state.filteredDiscoverPending = patch.filteredDiscoverPending;
+      }
+      if (patch.unfilteredDecisionOffset !== undefined) {
+        state.unfilteredDecisionOffset = patch.unfilteredDecisionOffset;
+      }
+      if (patch.queriedDecisionOffset !== undefined) {
+        state.queriedDecisionOffset = patch.queriedDecisionOffset;
       }
       if (patch.discoverVisibleCount !== undefined) {
         state.discoverVisibleCount = patch.discoverVisibleCount;
@@ -2347,5 +2357,37 @@ describe("+page.svelte UI form wiring & multi-click Discover session flow", () =
       "/api/recommendations?status=recommended&limit=8&offset=0&seed_run_id=run-ssr-seed-9&search=solar",
       "/api/recommendations?status=recommended&limit=8&offset=8&seed_run_id=run-ssr-seed-9&search=solar",
     ]);
+
+    // 5. reapplyCommittedDeltasAfter preserves non-recommended Discover cursor and patches stale archive slices + offsets
+    const preReloadWorkspace = [...harness.state.workspaceBooks];
+    const discoverReloadSeq = harness.controller.beginReload();
+    harness.commitDeltas([{ id: 2, status: "rejected" }]);
+    harness.state.workspaceBooks = preReloadWorkspace;
+    harness.state.unfilteredDiscoverOffset = 18;
+    harness.controller.reapplyCommittedDeltasAfter(discoverReloadSeq);
+    expect(harness.state.unfilteredDiscoverOffset).toBe(17);
+
+    harness.state.queriedDecisionBooks = [
+      makeBook(801, "maybe_later", ""),
+      makeBook(802, "maybe_later", ""),
+    ];
+    harness.state.queriedDecisionOffset = 2;
+    harness.state.queriedDecisionApiStatus = "maybe_later";
+    harness.state.hasLoadedQueriedDecisions = true;
+    const archiveSeq = harness.controller.beginReload();
+    harness.commitDeltas([{ id: 801, status: "saved" }]);
+    // Simulate stale archive page arriving with both 801 and 802 before reapplying deltas
+    harness.state.queriedDecisionBooks = [
+      makeBook(801, "maybe_later", ""),
+      makeBook(802, "maybe_later", ""),
+    ];
+    harness.state.queriedDecisionOffset = 2;
+    harness.controller.reapplyCommittedDeltasAfter(archiveSeq);
+    expect(
+      harness.state.queriedDecisionBooks
+        .filter((b) => b.status === "maybe_later")
+        .map((b) => b.id),
+    ).toEqual([802]);
+    expect(harness.state.queriedDecisionOffset).toBe(1);
   });
 });

@@ -2344,6 +2344,14 @@ describe("on-demand reading-history score controller and ID batching", () => {
         seedRunId: "short",
       }).toString(),
     ).toBe("status=recommended&limit=8&offset=8");
+    expect(
+      buildRecommendationsSearchParams({
+        status: "maybe_later",
+        limit: 24,
+        offset: 0,
+        seedRunId: "run-ssr-seed-001",
+      }).toString(),
+    ).toBe("status=maybe_later&limit=24&offset=0");
 
     // 2. Exact-full final page (8 items == limit=8 with has_more: false)
     const exactFullFinal = await fetchRecommendationsPage<{
@@ -2377,7 +2385,7 @@ describe("on-demand reading-history score controller and ID batching", () => {
     expect(exactFullFinal.hasMore).toBe(false);
     expect(exactFullFinal.recommendationRunId).toBe("run-final-003");
 
-    // 2b. Header and exact-limit fallback when boolean JSON has_more is omitted
+    // 2b. Header, raw array, and exact-limit fallback when boolean JSON has_more is omitted
     const headerOnlyFinal = await fetchRecommendationsPage<{
       id: number;
       status: string;
@@ -2401,6 +2409,47 @@ describe("on-demand reading-history score controller and ID batching", () => {
         ),
     });
     expect(headerOnlyFinal.hasMore).toBe(false);
+
+    const rawArrayNoRunArchive = await fetchRecommendationsPage<{
+      id: number;
+      status: string;
+      recommendation_run_id: string;
+    }>({
+      query: {
+        status: "maybe_later",
+        limit: 4,
+        offset: 0,
+        seedRunId: "run-should-not-forward",
+      },
+      fetchFn: async (input) => {
+        expect(String(input)).toBe(
+          "/api/recommendations?status=maybe_later&limit=4&offset=0",
+        );
+        return new Response(
+          JSON.stringify(
+            Array.from({ length: 4 }, (_, idx) => ({
+              id: 45 + idx,
+              status: "maybe_later",
+              recommendation_run_id: "run-stale-archive",
+            })),
+          ),
+          {
+            status: 200,
+            headers: {
+              "content-type": "application/json",
+              "x-bookward-recommendation-run": "run-stale-archive",
+            },
+          },
+        );
+      },
+    });
+    expect(rawArrayNoRunArchive.hasMore).toBe(true);
+    expect(rawArrayNoRunArchive.recommendationRunId).toBe("");
+    expect(
+      rawArrayNoRunArchive.items.every(
+        (item) => item.recommendation_run_id === "",
+      ),
+    ).toBe(true);
 
     const exactLimitFallbackFull = await fetchRecommendationsPage<{
       id: number;

@@ -809,8 +809,10 @@ export function buildRecommendationsSearchParams(
     limit: String(query.limit),
     offset: String(query.offset),
   });
+  const statusAllowsRun =
+    query.status === "recommended" || query.status === "all";
   const seedRunId = query.seedRunId?.trim();
-  if (seedRunId && SEED_RUN_ID_PATTERN.test(seedRunId)) {
+  if (statusAllowsRun && seedRunId && SEED_RUN_ID_PATTERN.test(seedRunId)) {
     params.set("seed_run_id", seedRunId);
   }
   const search = query.search?.trim();
@@ -838,19 +840,26 @@ export async function fetchRecommendationsPage<T>(params: {
       signal: params.signal,
     },
   );
-  const payload = (await response.json().catch((error: unknown) => {
+  const rawPayload = await response.json().catch((error: unknown) => {
     if (isAbortError(error) || params.signal?.aborted) {
       throw error;
     }
     return {};
-  })) as {
+  });
+  const isArrayPayload = Array.isArray(rawPayload);
+  const payload = (
+    isArrayPayload || typeof rawPayload !== "object" || rawPayload === null
+      ? {}
+      : rawPayload
+  ) as {
     items?: T[];
     has_more?: unknown;
     recommendation_run_id?: unknown;
     message?: unknown;
     detail?: unknown;
   };
-  if (!response.ok || !Array.isArray(payload.items)) {
+  const rawItems = isArrayPayload ? (rawPayload as T[]) : payload.items;
+  if (!response.ok || !Array.isArray(rawItems)) {
     throw new Error(payloadErrorMessage(payload, fallbackError));
   }
   const headerHasMore = response.headers
@@ -858,26 +867,46 @@ export async function fetchRecommendationsPage<T>(params: {
     ?.trim()
     .toLowerCase();
   const hasMore =
-    typeof payload.has_more === "boolean"
+    !isArrayPayload && typeof payload.has_more === "boolean"
       ? payload.has_more
       : headerHasMore === "true"
         ? true
         : headerHasMore === "false"
           ? false
-          : !("has_more" in payload)
-            ? payload.items.length >= params.query.limit
+          : isArrayPayload ||
+              !("has_more" in payload) ||
+              payload.has_more === undefined
+            ? rawItems.length >= params.query.limit
             : false;
-  const hasAnyStatusField = payload.items.some(
+  const statusAllowsRun =
+    params.query.status === "recommended" || params.query.status === "all";
+  const items = rawItems.map((item) => {
+    if (
+      typeof item === "object" &&
+      item !== null &&
+      "recommendation_run_id" in item &&
+      (!statusAllowsRun ||
+        ("status" in item &&
+          (item as { status?: unknown }).status !== "recommended")) &&
+      (item as { recommendation_run_id?: unknown }).recommendation_run_id !== ""
+    ) {
+      return { ...item, recommendation_run_id: "" } as T;
+    }
+    return item;
+  });
+  const hasAnyStatusField = items.some(
     (item) => typeof item === "object" && item !== null && "status" in item,
   );
-  const hasEligibleExposure = hasAnyStatusField
-    ? payload.items.some(
-        (item) =>
-          typeof item === "object" &&
-          item !== null &&
-          (item as { status?: unknown }).status === "recommended",
-      )
-    : payload.items.length > 0;
+  const hasEligibleExposure =
+    statusAllowsRun &&
+    (hasAnyStatusField
+      ? items.some(
+          (item) =>
+            typeof item === "object" &&
+            item !== null &&
+            (item as { status?: unknown }).status === "recommended",
+        )
+      : items.length > 0);
   const bodyRunId =
     typeof payload.recommendation_run_id === "string"
       ? payload.recommendation_run_id.trim()
@@ -893,7 +922,7 @@ export async function fetchRecommendationsPage<T>(params: {
           ? headerRunId
           : "";
   return {
-    items: payload.items,
+    items,
     hasMore,
     recommendationRunId,
   };
