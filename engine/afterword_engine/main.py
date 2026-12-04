@@ -3923,7 +3923,7 @@ def _prepare_tracked_recommendations(
             recommended_candidates = [
                 item for item in ranked if item.get("status") == "recommended"
             ]
-            if effective_track and not is_filtered and recommended_candidates:
+            if effective_track and recommended_candidates:
                 try:
                     llm_cfg = {
                         **effective_llm_rerank_settings(connection, private),
@@ -3957,7 +3957,7 @@ def _prepare_tracked_recommendations(
                                 "applied": False,
                                 "reason": "skipped_zero_head",
                             }
-                        elif int(offset) >= top_k:
+                        elif not is_filtered and int(offset) >= top_k:
                             learning_metadata["llm_rerank"] = {
                                 "applied": False,
                                 "reason": "skipped_offset",
@@ -3970,7 +3970,7 @@ def _prepare_tracked_recommendations(
                         else:
                             circuit = (
                                 None
-                                if rerank_with_llm_sync is not _default_rerank_with_llm_sync
+                                if is_filtered or rerank_with_llm_sync is not _default_rerank_with_llm_sync
                                 else llm_reranker.get_circuit_breaker_state(
                                     profile_key,
                                     api_url=llm_cfg["api_url"],
@@ -3988,7 +3988,6 @@ def _prepare_tracked_recommendations(
                                     "cooldown_until": circuit.get("cooldown_until", ""),
                                 }
                             else:
-                                llm_active = True
                                 read_rows, llm_events = _load_llm_rerank_inputs(
                                     connection,
                                     interaction_events,
@@ -4007,7 +4006,9 @@ def _prepare_tracked_recommendations(
                                         max_delta=settings.llm_rerank_max_delta,
                                         mode=llm_cfg.get("mode", ""),
                                     )
-                                llm_needs_network = cached_llm_result is None
+                                # Filtered requests reuse the full-pool cache without initiating HTTP.
+                                llm_needs_network = not is_filtered and cached_llm_result is None
+                                llm_active = llm_needs_network or cached_llm_result is not None
                 except Exception as exc:
                     LOGGER.warning(
                         "Failed to load LLM rerank inputs; serving personalized base slate: %s",
@@ -4257,7 +4258,7 @@ def _complete_tracked_recommendations(
                 item for item in ranked if item.get("status") != "recommended"
             ]
             if recommended:
-                if not is_filtered and prepared["llm_active"]:
+                if prepared["llm_active"]:
                     rerank_started = time.perf_counter()
                     if prepared["cached_llm_result"] is not None:
                         recommended, llm_diag = prepared["cached_llm_result"]
