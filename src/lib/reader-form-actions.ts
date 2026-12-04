@@ -7,8 +7,15 @@ import {
 	resolveBrowserTimeZone,
 } from '#lib/reading-history-dates.js';
 
+export type ActionResultLike = {
+	type: string;
+	status?: number;
+	data?: unknown;
+	error?: unknown;
+};
+
 export type OptimisticChange = {
-	commit?: () => void;
+	commit?: (result?: ActionResultLike) => void;
 	rollback?: () => void;
 };
 
@@ -135,6 +142,7 @@ export function createMarkReadSubmit<TData = Record<string, unknown>>(options: {
 	onSuccess: (data?: TData, formData?: FormData) => void;
 	getView?: () => string;
 	onSuccessResult?: (data: Record<string, unknown> | undefined) => void;
+	flushTelemetry?: () => Promise<void> | void;
 }): SubmitFunction {
 	const key = `shortlist-read-${options.bookId}`;
 	return ({ formData, formElement, submitter, cancel }) => {
@@ -175,7 +183,15 @@ export function createMarkReadSubmit<TData = Record<string, unknown>>(options: {
 		} catch {
 			change = undefined;
 		}
-		return async ({ update, result }) => {
+		const pendingFlush = options.flushTelemetry?.();
+		const handleResult: ReturnType<SubmitFunction> = async ({ update, result }) => {
+			if (pendingFlush !== undefined) {
+				try {
+					await pendingFlush;
+				} catch {
+					// Telemetry is advisory and must not fail user actions.
+				}
+			}
 			const succeeded = result.type === 'success' || result.type === 'redirect';
 			let failed = !succeeded;
 			const rollback = () => {
@@ -200,7 +216,7 @@ export function createMarkReadSubmit<TData = Record<string, unknown>>(options: {
 						? (result.data as Record<string, unknown> | undefined)
 						: undefined
 				);
-				change?.commit?.();
+				change?.commit?.(result);
 			} catch (error) {
 				failed = true;
 				rollback();
@@ -221,6 +237,7 @@ export function createMarkReadSubmit<TData = Record<string, unknown>>(options: {
 				}
 			}
 		};
+		return handleResult;
 	};
 }
 
@@ -231,6 +248,9 @@ export function createLibrarrWaitlistSubmit<TData = Record<string, unknown>>(opt
 	setMessage?: (message: string) => void;
 	setPending: (key: string, pending: boolean) => void;
 	startOptimistic?: (formData: FormData) => OptimisticChange | void;
+	flushTelemetry?: () => Promise<void> | void;
+	onBeforeReload?: () => void;
+	reloadWorkspace?: () => Promise<void>;
 	onSuccess?: (data?: TData, formData?: FormData) => void;
 }): SubmitFunction {
 	const key = `import-${options.bookId}`;
@@ -257,7 +277,15 @@ export function createLibrarrWaitlistSubmit<TData = Record<string, unknown>>(opt
 		} catch {
 			change = undefined;
 		}
+		const pendingFlush = options.flushTelemetry?.();
 		return async ({ update, result }) => {
+			if (pendingFlush !== undefined) {
+				try {
+					await pendingFlush;
+				} catch {
+					// Telemetry is advisory and must not fail user actions.
+				}
+			}
 			const succeeded = result.type === 'success' || result.type === 'redirect';
 			const rollback = () => {
 				try {
@@ -284,11 +312,23 @@ export function createLibrarrWaitlistSubmit<TData = Record<string, unknown>>(opt
 					formData,
 					resultData: rawData
 				});
-				await update({
-					reset: false,
-					navigate: false,
-					invalidateAll: reloadWorkspace
-				});
+				if (reloadWorkspace) {
+					options.onBeforeReload?.();
+				}
+				if (reloadWorkspace && options.reloadWorkspace) {
+					await options.reloadWorkspace();
+					await update({
+						reset: false,
+						navigate: false,
+						invalidateAll: false
+					});
+				} else {
+					await update({
+						reset: false,
+						navigate: false,
+						invalidateAll: reloadWorkspace
+					});
+				}
 				const payload =
 					result.type === 'success' ? (result.data as TData | undefined) : undefined;
 				const resolvedMessage =
@@ -297,7 +337,7 @@ export function createLibrarrWaitlistSubmit<TData = Record<string, unknown>>(opt
 						: 'Book added to the Librarr wishlist.';
 				options.setMessage?.(resolvedMessage);
 				options.onSuccess?.(payload, formData);
-				change?.commit?.();
+				change?.commit?.(result);
 			} catch (error) {
 				rollback();
 				options.setError(
@@ -339,6 +379,7 @@ export function createUndoDecisionSubmit<
 	announceError: (message: string) => void;
 	getView?: () => string;
 	onSuccess?: (data?: TData, formData?: FormData) => void;
+	flushTelemetry?: () => Promise<void> | void;
 	onFailure?: (params: {
 		status: number;
 		terminalConflict: boolean;
@@ -387,7 +428,15 @@ export function createUndoDecisionSubmit<
 			change = undefined;
 		}
 		options.onAfterOptimistic?.(state);
+		const pendingFlush = options.flushTelemetry?.();
 		return async ({ update, result }) => {
+			if (pendingFlush !== undefined) {
+				try {
+					await pendingFlush;
+				} catch {
+					// Telemetry is advisory and must not fail user actions.
+				}
+			}
 			const succeeded = result.type === 'success' || result.type === 'redirect';
 			let failed = !succeeded;
 			const status =
@@ -418,7 +467,7 @@ export function createUndoDecisionSubmit<
 					const payload =
 						result.type === 'success' ? (result.data as TData | undefined) : undefined;
 					options.onSuccess?.(payload, formData);
-					change?.commit?.();
+					change?.commit?.(result);
 				} else if (result.type === 'failure') {
 					options.onFailure?.({
 						status: result.status,
@@ -469,6 +518,8 @@ export function createPendingActionSubmit<
 	announceError: (message: string) => void;
 	getView?: () => string;
 	refreshWorkspace?: () => Promise<void>;
+	flushTelemetry?: () => Promise<void> | void;
+	onBeforeReload?: () => void;
 	shouldReloadSourceToggle?: (resultData?: Record<string, unknown>, formData?: FormData) => boolean;
 	reloadWorkspace?: () => Promise<void>;
 	onSuccess?: (params: {
@@ -537,7 +588,15 @@ export function createPendingActionSubmit<
 			}
 		}
 		options.onAfterOptimistic?.(state);
+		const pendingFlush = options.flushTelemetry?.();
 		return async ({ update, result }) => {
+			if (pendingFlush !== undefined) {
+				try {
+					await pendingFlush;
+				} catch {
+					// Telemetry is advisory and must not fail user actions.
+				}
+			}
 			const succeeded = result.type === 'success' || result.type === 'redirect';
 			let failed = !succeeded;
 			const rollback = () => {
@@ -569,6 +628,7 @@ export function createPendingActionSubmit<
 						})
 					: false;
 				const resetForm = succeeded && shouldResetPendingForm(pendingKey);
+				if (reloadWorkspace) options.onBeforeReload?.();
 				const workspaceReloader = options.reloadWorkspace ?? options.refreshWorkspace;
 				if (reloadWorkspace && workspaceReloader) {
 					await workspaceReloader();
@@ -596,7 +656,7 @@ export function createPendingActionSubmit<
 						reloadedWorkspace: reloadWorkspace,
 						formElement
 					});
-					change?.commit?.();
+					change?.commit?.(result);
 				} else if (result.type === 'failure' && rawData) {
 					options.onFailureData?.({
 						key: pendingKey,

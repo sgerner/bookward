@@ -127,8 +127,23 @@ describe("recommendation telemetry client", () => {
       expect(unobserved).toEqual([shortlistNode]);
       expect(disconnectMock).toHaveBeenCalledTimes(0);
 
+      const refreshed = {
+        candidateId: 42,
+        enabled: true,
+        runId: "fresh-run",
+        onVisible: (id: number) => visibleIds.push(id),
+      };
+      shortlistAction.update(refreshed);
+      instances[0].trigger(shortlistNode, true);
+      expect(visibleIds).toEqual([42, 42]);
+      shortlistAction.update({ ...refreshed, enabled: false });
+      shortlistAction.update(refreshed);
+      shortlistAction.update({ ...refreshed, runId: undefined });
+      instances[0].trigger(shortlistNode, true);
+      expect(visibleIds).toEqual([42, 42]);
+
       secondAction.destroy();
-      expect(unobserved).toEqual([shortlistNode, secondDiscoverNode]);
+      expect(unobserved).toEqual([shortlistNode, shortlistNode, secondDiscoverNode]);
       expect(disconnectMock).toHaveBeenCalledTimes(1);
       shortlistAction.destroy();
     } finally {

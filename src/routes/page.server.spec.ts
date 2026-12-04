@@ -700,6 +700,75 @@ describe("page actions", () => {
     );
   });
 
+  it("returns the server-restored status from single and bulk undoDecision without guessing", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 9, status: "imported" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            undone: 2,
+            items: [
+              { id: 7, status: "recommended" },
+              { id: 8, status: "imported" },
+            ],
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const undoBody = new FormData();
+    undoBody.set("id", "9");
+    undoBody.set("decision_id", "77");
+    const undoResult = await actions.undoDecision!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: undoBody,
+      }),
+    } as never);
+    expect(undoResult).toEqual({
+      message: "Decision undone.",
+      delta: {
+        books: [{ id: 9, status: "imported" }],
+      },
+      undone_items: [{ id: 9, status: "imported" }],
+    });
+
+    const bulkUndoBody = new FormData();
+    bulkUndoBody.append("id", "7");
+    bulkUndoBody.append("decision_id", "21");
+    bulkUndoBody.append("id", "8");
+    bulkUndoBody.append("decision_id", "22");
+    const bulkUndoResult = await actions.undoDecision!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: bulkUndoBody,
+      }),
+    } as never);
+    expect(bulkUndoResult).toEqual({
+      message: "Decisions undone.",
+      delta: {
+        books: [
+          { id: 7, status: "recommended" },
+          { id: 8, status: "imported" },
+        ],
+      },
+      undone_items: [
+        { id: 7, status: "recommended" },
+        { id: 8, status: "imported" },
+      ],
+    });
+  });
+
   it("exposes a restore Undo token when returning a book to Discover", async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       new Response(JSON.stringify({ id: 9, status: "recommended", decision_id: 61 }), {

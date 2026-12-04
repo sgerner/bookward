@@ -287,7 +287,7 @@ function shouldTrackDiscoverImpressions(
   return !isMutationOrRevalidation;
 }
 
-export const load: PageServerLoad = async ({ url, request, locals, cookies }) => {
+export const load: PageServerLoad = async ({ url, request, isDataRequest, locals, cookies }) => {
   if (locals?.engineUnavailable) {
     throwEngineUnavailable(locals.engineUnavailableReason);
   }
@@ -334,12 +334,15 @@ export const load: PageServerLoad = async ({ url, request, locals, cookies }) =>
       digestPeriod = null;
     }
   }
+  const hasDigestReview = Boolean(digestPeriod && review);
+  const shouldTrackDiscoverRun =
+    activeView === "discover" && !hasDigestReview && !isDataRequest && trackImpressions;
   const overviewPath = buildEngineOverviewPath({
     view: activeView,
     filter: decisionFilter,
     recommendationLimit: 24,
     decisionLimit: 24,
-    trackImpressions: activeView === "discover" ? trackImpressions : undefined,
+    trackImpressions: activeView === "discover" && !hasDigestReview ? shouldTrackDiscoverRun : undefined,
     trackRecommendations: !(digestPeriod && review),
   });
   const overviewRequest = engine<Overview>(overviewPath);
@@ -460,7 +463,9 @@ export const load: PageServerLoad = async ({ url, request, locals, cookies }) =>
     : null;
   const catalogQuality = isSettings ? normalizeCatalogQuality(rawCatalogQuality) : null;
   const builtIn = overview.sources.find((source) => source.is_default);
-  const mappedOverview = mapOverviewSlicePayload(overview);
+  const mappedOverview = mapOverviewSlicePayload(overview, {
+    trackDiscoverRun: shouldTrackDiscoverRun,
+  });
   const { books } = mappedOverview;
   const overviewBooksById = new Map(books.map((book) => [book.id, book]));
   let digestReviewIds: number[] = [];
@@ -508,7 +513,10 @@ export const load: PageServerLoad = async ({ url, request, locals, cookies }) =>
     priorDecisionCount: mappedOverview.priorDecisionCount,
     preparation: mappedOverview.preparation,
     overviewJobs: mappedOverview.overviewJobs,
-    hydrated: mappedOverview.hydrated,
+    hydrated:
+      activeView === "discover" && !hasDigestReview && !shouldTrackDiscoverRun
+        ? { ...mappedOverview.hydrated, discover: true }
+        : mappedOverview.hydrated,
     backupStatus,
     catalogQuality,
     digestReview: {

@@ -1639,7 +1639,7 @@ describe("+page.svelte drained-slice refills, page-size clamping, single retry a
     expect(result.emptyDuringOptimisticHasCaughtUp).toBe(false);
     expect(result.loadingDuringRefillText).toContain("Loading recommendations…");
     expect(result.loadingDuringRefillText).not.toContain("You are all caught up");
-    expect(result.refillFetchUrl).toBe("/api/recommendations?status=recommended&limit=8&offset=0");
+    expect(result.refillFetchUrl).toBe("/api/recommendations?status=recommended&limit=8&offset=0&seed_run_id=run-refill-1001");
     expect(result.visibleAfterDrainedRefill).toBe(8);
     expect(result.focusAfterDiscoverRefill).toBe("card:110:pass");
     expect(result.filteredErrorAlertCount).toBe(1);
