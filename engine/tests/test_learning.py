@@ -6204,6 +6204,8 @@ def test_undo_on_imported_and_rated_shortlist_cards_preserves_acquisition_weight
 
     assert row("SELECT status FROM candidates WHERE id=?", (cand_imported["id"],))["status"] == "imported"
     assert row("SELECT status FROM candidates WHERE id=?", (cand_legacy_imported["id"],))["status"] == "imported"
+    assert row("SELECT status FROM candidates WHERE id=?", (cand_rated_one["id"],))["status"] == "saved"
+    assert row("SELECT status FROM candidates WHERE id=?", (cand_rated_five["id"],))["status"] == "saved"
     assert (
         row(
             "SELECT COUNT(*) count FROM recommendation_outcomes "
@@ -6226,9 +6228,11 @@ def test_undo_on_imported_and_rated_shortlist_cards_preserves_acquisition_weight
     assert {
         cand_imported["id"],
         cand_legacy_imported["id"],
+    } <= shortlist_ids
+    assert {
         cand_rated_one["id"],
         cand_rated_five["id"],
-    } <= shortlist_ids
+    }.isdisjoint(shortlist_ids)
 
     obs_by_cid = {
         item["candidate_id"]: item

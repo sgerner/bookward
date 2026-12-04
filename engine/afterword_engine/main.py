@@ -101,6 +101,7 @@ from .embeddings import (
 from .covers import canonical_book_source_url, fallback_cover_url, validate_google_books_api_key
 from . import ingestion
 from .ingestion import (
+    ExistingReadReconciler,
     apply_eligible_source_attribution,
     genres_match_source_filters,
     has_candidate_sources_table,
@@ -109,6 +110,7 @@ from .ingestion import (
     import_goodreads_rss,
     validate_goodreads_rss_url,
     import_goodreads_shelves,
+    load_verified_read_metadata_rows_in_connection,
     normalize_source_filters,
     preview_source,
     candidate_metadata_refresh_remaining,
@@ -120,6 +122,7 @@ from .ingestion import (
     resolve_eligible_candidate_sources,
     scan_source,
     source_sync_context,
+    transition_matching_shortlist_candidates_to_read,
 )
 from .http_bounds import (
     JSON_CONTENT_TYPES,
@@ -270,6 +273,7 @@ from .identity import (
     ReadIdentityIndex,
     WorkIdentityIndex,
     _is_unknown_author_row,
+    _isbn_match_keys,
     _split_title_match_keys,
     book_author_identity_key,
     book_identity,
@@ -277,6 +281,7 @@ from .identity import (
     book_openlibrary_work_id,
     book_row_author_identity_keys,
     book_row_exact_and_prefix_match_keys,
+    candidate_quality_identity_projection,
     derive_series_label,
     read_metadata_identity_hash,
 )
@@ -4823,11 +4828,14 @@ OverviewView = Literal["discover", "saved", "decisions", "sources", "settings"]
 
 
 def _shortlist_candidate_count(connection) -> int:
-    return int(
+    raw_count = int(
         connection.execute(
             "SELECT COUNT(*) count FROM candidates WHERE status IN ('saved', 'imported')"
         ).fetchone()["count"]
     )
+    if raw_count == 0:
+        return 0
+    return len(_recommendation_identity_context(connection)[1].visible_shortlist_ids)
 
 
 def _decision_archive_query(
@@ -5097,10 +5105,12 @@ def overview_payload(
         preparation, jobs_payload = _overview_job_state(connection)
         private = private_settings(connection)
         if view is None:
-            counts["shortlist_candidates"] = _shortlist_candidate_count(connection)
             read_index, projected_reads = _load_recommendation_read_context(connection)
             identity_context = _recommendation_identity_context(
                 connection, read_index=read_index
+            )
+            counts["shortlist_candidates"] = len(
+                identity_context[1].visible_shortlist_ids
             )
             accepted_decision_keys: dict[
                 int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
@@ -5146,10 +5156,12 @@ def overview_payload(
                 ).fetchall()
             ]
         elif view == "discover":
-            counts["shortlist_candidates"] = _shortlist_candidate_count(connection)
             read_index, projected_reads = _load_recommendation_read_context(connection)
             identity_context = _recommendation_identity_context(
                 connection, read_index=read_index
+            )
+            counts["shortlist_candidates"] = len(
+                identity_context[1].visible_shortlist_ids
             )
             decision_index = active_decision_identity_index(connection)
             prepared = _prepare_tracked_recommendations(
@@ -5193,9 +5205,11 @@ def overview_payload(
             assert hydrated is not None
             hydrated["saved"] = True
         elif view == "decisions":
-            counts["shortlist_candidates"] = _shortlist_candidate_count(connection)
             if normalized_filter != "read":
                 identity_context = _recommendation_identity_context(connection)
+                counts["shortlist_candidates"] = len(
+                    identity_context[1].visible_shortlist_ids
+                )
                 decisions, decisions_has_more, decision_genres = (
                     _overview_decision_archive(
                         connection,
@@ -5205,6 +5219,8 @@ def overview_payload(
                 )
                 assert hydrated is not None
                 hydrated["decisions"] = True
+            else:
+                counts["shortlist_candidates"] = _shortlist_candidate_count(connection)
         elif view == "settings":
             counts["shortlist_candidates"] = _shortlist_candidate_count(connection)
             history_list = [
@@ -6480,6 +6496,11 @@ def _rated_read_state_digest(rated_reads: Sequence[dict[str, Any]]) -> str:
                     item.get("additional_authors"),
                     item.get("rating"),
                     item.get("read_at"),
+                    item.get("isbn"),
+                    item.get("openlibrary_work_id"),
+                    item.get("read_metadata_work_id"),
+                    item.get("read_metadata_identity_provider"),
+                    item.get("read_metadata_identity_provider_id"),
                     item.get("genres"),
                     item.get("description"),
                 ),
@@ -6689,12 +6710,16 @@ def _load_reading_history_rater_inputs(
         with connect() as owned:
             return _load_reading_history_rater_inputs(owned)
     config = private_settings(connection)
-    rated_reads = [
+    raw_rated_reads = [
         dict(item)
         for item in connection.execute(
             "SELECT * FROM reads WHERE rating > 0 AND rating <= 5 ORDER BY id"
         ).fetchall()
     ]
+    verified_metadata_rows = load_verified_read_metadata_rows_in_connection(connection)
+    rated_reads = read_identity_rows_with_current_verified_work_ids(
+        raw_rated_reads, verified_metadata_rows
+    )
     read_embedding_rows = [
         dict(item)
         for item in connection.execute(
@@ -7138,47 +7163,13 @@ async def reading_history_scores(
             LOGGER.exception("Could not calculate current-profile reading history scores")
             raise
 
-def _candidate_quality_identity_projection(connection=None) -> str:
-    if connection is None:
-        return (
-            "q.openlibrary_work_id quality_openlibrary_work_id,"
-            "q.work_id quality_work_id,q.provider quality_provider,"
-            "q.provider_id AS quality_provider_id,"
-            "q.isbn13 quality_isbn13,q.isbn10 quality_isbn10,"
-            "COALESCE(q.isbn_verified,0) quality_isbn_verified,"
-            "q.quality_status quality_status,q.audit_version quality_audit_version"
-        )
-    available = {
-        str(col[1])
-        for col in connection.execute("PRAGMA table_info(candidate_quality)").fetchall()
-    }
-    ol_expr = (
-        "q.openlibrary_work_id"
-        if "openlibrary_work_id" in available
-        else "''"
-    )
-    provider_id_expr = (
-        "q.provider_id"
-        if "provider_id" in available
-        else "''"
-    )
-    verified_expr = (
-        "COALESCE(q.isbn_verified,0)"
-        if "isbn_verified" in available
-        else "0"
-    )
-    version_expr = (
-        "q.audit_version"
-        if "audit_version" in available
-        else "''"
-    )
-    return (
-        f"{ol_expr} quality_openlibrary_work_id,"
-        "q.work_id quality_work_id,q.provider quality_provider,"
-        f"{provider_id_expr} AS quality_provider_id,"
-        "q.isbn13 quality_isbn13,q.isbn10 quality_isbn10,"
-        f"{verified_expr} quality_isbn_verified,"
-        f"q.quality_status quality_status,{version_expr} quality_audit_version"
+def _candidate_quality_identity_projection(
+    connection=None,
+    *,
+    exclude_quarantined: bool = False,
+) -> str:
+    return candidate_quality_identity_projection(
+        connection, exclude_quarantined=exclude_quarantined
     )
 
 
@@ -7241,6 +7232,30 @@ def _shortlist_matches_keys(
     return bool((exact_keys | prefix_keys) & shortlisted_index)
 
 
+class _ShortlistIdentityIndex(WorkIdentityIndex):
+    __slots__ = ("visible_shortlist_ids",)
+
+    def __init__(
+        self,
+        *,
+        exact_keys: set[tuple[str, ...]] | None = None,
+        prefix_keys: set[tuple[str, ...]] | None = None,
+        visible_shortlist_ids: frozenset[int] = frozenset(),
+    ):
+        super().__init__(
+            exact_keys=set() if exact_keys is None else exact_keys,
+            prefix_keys=set() if prefix_keys is None else prefix_keys,
+        )
+        self.visible_shortlist_ids = visible_shortlist_ids
+
+    def copy(self) -> "_ShortlistIdentityIndex":
+        return _ShortlistIdentityIndex(
+            exact_keys=set(self.exact_keys),
+            prefix_keys=set(self.prefix_keys),
+            visible_shortlist_ids=self.visible_shortlist_ids,
+        )
+
+
 def _recommendation_identity_context(connection=None, *, read_index=None):
     if read_index is None:
         read_index, _ = _load_recommendation_read_context(connection)
@@ -7250,16 +7265,21 @@ def _recommendation_identity_context(connection=None, *, read_index=None):
         else rows(sql, values)
     )
     projection = _candidate_quality_identity_projection(connection)
-    shortlisted_index = WorkIdentityIndex()
+    shortlisted_index = _ShortlistIdentityIndex()
+    visible_shortlist_ids: set[int] = set()
     for item in fetch(
         f"SELECT c.*,{projection} "
         "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
         "WHERE c.status IN ('saved','imported')"
     ):
         projected = _projected_verified_identity_row(item)
-        s_keys = book_row_exact_and_prefix_match_keys(projected)
-        if not read_index.matches(projected, candidate_keys=s_keys):
-            shortlisted_index.add_keys(*s_keys)
+        exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(projected)
+        if read_index.matches(projected, candidate_keys=(exact_keys, prefix_keys)):
+            continue
+        shortlisted_index.add_keys(exact_keys, prefix_keys)
+        if item.get("id") is not None:
+            visible_shortlist_ids.add(int(item["id"]))
+    shortlisted_index.visible_shortlist_ids = frozenset(visible_shortlist_ids)
     return read_index, shortlisted_index
 
 
@@ -7582,14 +7602,18 @@ def _recommendation_rows(
         )
     )
     if is_shortlist_only:
-        read_identity_index = None
-        shortlisted_index = WorkIdentityIndex()
+        if identity_context is None:
+            read_identity_index, _ = _load_recommendation_read_context(connection)
+            shortlisted_index = WorkIdentityIndex()
+        else:
+            read_identity_index, shortlisted_index = identity_context
     else:
         if identity_context is None:
             identity_context = _recommendation_identity_context(connection)
         read_identity_index, shortlisted_index = identity_context
         if not is_decision_archive and decision_index is None:
             decision_index = active_decision_identity_index(connection)
+    visible_shortlist_ids = getattr(shortlisted_index, "visible_shortlist_ids", None)
     has_filters = bool((search and search.strip()) or (genre and genre.strip()))
     visible = []
     seen_recommendations = WorkIdentityIndex()
@@ -7597,12 +7621,23 @@ def _recommendation_rows(
         item.pop("active_decision_at", None)
         item.pop("active_decision_id", None)
         if item["status"] == "saved":
-            visible.append(item)
+            is_visible_shortlist = (
+                int(item["id"]) in visible_shortlist_ids
+                if visible_shortlist_ids is not None and item.get("id") is not None
+                else not read_identity_index.matches(item)
+            )
+            if is_visible_shortlist:
+                visible.append(item)
             continue
         if item["status"] == "imported":
-            if not include_imported:
-                continue
-            visible.append(item)
+            if include_imported:
+                is_visible_shortlist = (
+                    int(item["id"]) in visible_shortlist_ids
+                    if visible_shortlist_ids is not None and item.get("id") is not None
+                    else not read_identity_index.matches(item)
+                )
+                if is_visible_shortlist:
+                    visible.append(item)
             continue
         if not is_decision_archive:
             eligible_source = eligible_sources.get(int(item["id"]))
@@ -7875,22 +7910,52 @@ def _mark_candidate_read_in_connection(
     read_at: str | None = None,
     rating_provided: bool = False,
     read_at_provided: bool = False,
+    strip_unverified_read_isbn: str = "",
 ):
-    existing = con.execute(
-        "SELECT id,rating,read_at,source,isbn,openlibrary_work_id,created_at "
-        "FROM reads WHERE title=? AND author=?",
+    demo_existing = con.execute(
+        "SELECT 1 FROM reads WHERE title=? AND author=? AND source='demo'",
         (candidate["title"], candidate["author"]),
     ).fetchone()
-    already_present = existing is not None
-    existing_is_real = bool(existing and existing["source"] != "demo")
     purge_demo_reads(con)
+    candidate_dict = dict(candidate)
+    reconciler = ExistingReadReconciler(con)
+    existing, _existing_idx, _is_exact_pair = reconciler.find_match(candidate_dict)
+    existing_is_real = existing is not None
+    already_present = existing_is_real or (demo_existing is not None)
     now_iso = datetime.now(UTC).isoformat()
     projected_candidate = _projected_verified_identity_row(candidate)
     openlibrary_work_id = book_openlibrary_work_id(projected_candidate)
     isbn13, _isbn10 = isbn_parts(
-        projected_candidate.get("quality_isbn13") or candidate["isbn13"],
-        projected_candidate.get("quality_isbn10") or candidate["isbn10"],
+        candidate_dict.get("quality_isbn13") or candidate_dict.get("isbn13"),
+        candidate_dict.get("quality_isbn10") or candidate_dict.get("isbn10"),
     )
+    existing_read_events: list[dict[str, Any]] = []
+    was_historical_triage = False
+    if existing_is_real:
+        assert existing is not None
+        existing_id_int = int(existing["id"])
+        existing_read_events = [
+            dict(item)
+            for item in con.execute(
+                "SELECT id,event_key,candidate_id,run_id,metadata "
+                "FROM recommendation_events "
+                "WHERE event_type='read' AND ("
+                "event_key=? OR event_key GLOB ? OR event_key GLOB ? OR "
+                "id IN (SELECT event_id FROM recommendation_outcomes WHERE read_id=?)"
+                ") ORDER BY id ASC",
+                (
+                    f"read:{existing_id_int:08d}",
+                    f"read:{existing_id_int:08d}:*",
+                    f"manual-read:[0-9]*:{existing_id_int:08d}",
+                    existing_id_int,
+                ),
+            ).fetchall()
+        ]
+        was_historical_triage = any(
+            str(ev["event_key"]).startswith("manual-read:")
+            and _event_marked_historical(ev.get("metadata"))
+            for ev in existing_read_events
+        )
     if not existing_is_real:
         target_source = "manual_history" if historical else "manual"
         target_rating = rating
@@ -7899,7 +7964,7 @@ def _mark_candidate_read_in_connection(
             if (historical or read_at_provided or read_at is not None)
             else now_iso
         )
-        con.execute(
+        cursor = con.execute(
             "INSERT INTO reads(title,author,rating,read_at,isbn,source,"
             "openlibrary_work_id,openlibrary_lookup_attempted_at) "
             "VALUES(?,?,?,?,?,?,?,"
@@ -7915,10 +7980,12 @@ def _mark_candidate_read_in_connection(
                 openlibrary_work_id,
             ),
         )
+        read_row_id = int(cursor.lastrowid)
     else:
-        existing_rating = existing["rating"]
-        if existing_rating is not None and float(existing_rating) <= 0:
-            existing_rating = None
+        assert existing is not None
+        read_row_id = int(existing["id"])
+        existing_source_lower = str(existing["source"] or "").strip().casefold()
+        existing_rating = _normalized_read_rating(existing["rating"])
         target_rating = (
             rating
             if rating_provided or rating is not None
@@ -7928,7 +7995,11 @@ def _mark_candidate_read_in_connection(
             target_read_at = read_at
         elif existing["read_at"] is not None:
             target_read_at = existing["read_at"]
-        elif historical:
+        elif (
+            historical
+            or was_historical_triage
+            or existing_source_lower in HISTORICAL_READ_SOURCES
+        ):
             target_read_at = None
         else:
             target_read_at = now_iso
@@ -7943,13 +8014,13 @@ def _mark_candidate_read_in_connection(
                 target_read_at,
                 target_isbn,
                 target_source,
-                existing["id"],
+                read_row_id,
             ),
         )
     read = con.execute(
         "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at "
-        "FROM reads WHERE title=? AND author=?",
-        (candidate["title"], candidate["author"]),
+        "FROM reads WHERE id=?",
+        (read_row_id,),
     ).fetchone()
     if openlibrary_work_id:
         con.execute(
@@ -7971,6 +8042,11 @@ def _mark_candidate_read_in_connection(
         "DELETE FROM goodreads_shelf_items WHERE title=? AND author=?",
         (candidate["title"], candidate["author"]),
     )
+    if (read["title"], read["author"]) != (candidate["title"], candidate["author"]):
+        con.execute(
+            "DELETE FROM goodreads_shelf_items WHERE title=? AND author=?",
+            (read["title"], read["author"]),
+        )
     remaining_shelf_rows = con.execute(
         "SELECT id, shelf, source, title, author, additional_authors, isbn, openlibrary_work_id "
         "FROM goodreads_shelf_items"
@@ -7985,12 +8061,19 @@ def _mark_candidate_read_in_connection(
                 (read["id"],),
             ).fetchall()
         ]
+        projected_shelf_read = read_identity_rows_with_current_verified_work_ids(
+            [dict(read)], read_metadata_rows
+        )[0]
+        if (
+            strip_unverified_read_isbn
+            and isbn_parts(projected_shelf_read.get("isbn"))[0]
+            == strip_unverified_read_isbn
+        ):
+            projected_shelf_read = {**projected_shelf_read, "isbn": ""}
         target_shelf_lookup = AsymmetricIdentityLookup.from_rows(
             [
                 projected_candidate,
-                *read_identity_rows_with_current_verified_work_ids(
-                    [dict(read)], read_metadata_rows
-                ),
+                projected_shelf_read,
             ]
         )
         matching_shelf_ids = [
@@ -8007,21 +8090,9 @@ def _mark_candidate_read_in_connection(
             )
     clicked_candidate_id = int(candidate["id"])
     read_id_int = int(read["id"])
-    read_event_key = f"read:{read_id_int:08d}"
-    existing_read_event = con.execute(
-        "SELECT id,event_key,candidate_id FROM recommendation_events "
-        "WHERE event_type='read' AND ("
-        "event_key=? OR event_key GLOB ? OR event_key GLOB ?"
-        ") ORDER BY id",
-        (
-            read_event_key,
-            f"read:{read_id_int:08d}:*",
-            f"manual-read:[0-9]*:{read_id_int:08d}",
-        ),
-    ).fetchall()
     if any(
         str(item["event_key"]).startswith("manual-read:")
-        for item in existing_read_event
+        for item in existing_read_events
     ):
         try:
             reconcile_read_outcomes_in_connection(
@@ -8036,9 +8107,10 @@ def _mark_candidate_read_in_connection(
 
     saved_rating = _normalized_read_rating(read["rating"])
     read_time, day_precision = _read_time(read["read_at"])
+    skip_attribution = bool(historical) or was_historical_triage
     target_candidate_id = clicked_candidate_id
     impression = None
-    if not historical and read_time is not None:
+    if not skip_attribution and read_time is not None:
         impression = _latest_preceding_impression(
             con,
             clicked_candidate_id,
@@ -8052,6 +8124,7 @@ def _mark_candidate_read_in_connection(
                 read_time=read_time,
                 day_precision=day_precision,
                 preferred_candidate_id=clicked_candidate_id,
+                extra_match_rows=[candidate_dict],
             )
             if best_cand is not None and best_imp is not None:
                 target_candidate_id = int(best_cand["id"])
@@ -8065,12 +8138,13 @@ def _mark_candidate_read_in_connection(
             else ("day" if day_precision else "timestamp")
         ),
     }
-    if historical:
+    if skip_attribution:
         event_metadata["historical"] = True
+    target_manual_key = f"manual-read:{target_candidate_id}:{read_id_int:08d}"
     matched_existing_key = next(
         (
             str(item["event_key"])
-            for item in existing_read_event
+            for item in existing_read_events
             if int(item["candidate_id"]) == target_candidate_id
         ),
         None,
@@ -8078,9 +8152,24 @@ def _mark_candidate_read_in_connection(
     event_key = (
         matched_existing_key
         if matched_existing_key is not None
-        else f"manual-read:{target_candidate_id}:{read_id_int:08d}"
+        else target_manual_key
     )
+    occurred_at = read["read_at"] or now_iso
     try:
+        for existing_event in existing_read_events:
+            if str(existing_event["event_key"]) != event_key:
+                record_event_in_connection(
+                    con,
+                    event_key=str(existing_event["event_key"]),
+                    candidate_id=int(existing_event["candidate_id"]),
+                    event_type="read",
+                    value=saved_rating,
+                    source="manual_read",
+                    run_id=None,
+                    metadata=event_metadata,
+                    occurred_at=occurred_at,
+                    clear_read_outcome=True,
+                )
         recorded = record_event_in_connection(
             con,
             event_key=event_key,
@@ -8090,7 +8179,7 @@ def _mark_candidate_read_in_connection(
             source="manual_read",
             run_id=str(impression["run_id"]) if impression is not None else None,
             metadata=event_metadata,
-            occurred_at=read["read_at"] or now_iso,
+            occurred_at=occurred_at,
             label=label if impression is not None else None,
             label_kind=label_kind if impression is not None else None,
             confidence=confidence if impression is not None else None,
@@ -8610,21 +8699,36 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
         else None
     )
     with transaction() as con:
+        quality_projection = _candidate_quality_identity_projection(
+            con, exclude_quarantined=True
+        )
         candidate = con.execute(
-            "SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,"
-            "q.openlibrary_work_id quality_openlibrary_work_id,"
-            "q.work_id quality_work_id,q.provider quality_provider,"
-            "q.provider_id AS quality_provider_id,"
-            "COALESCE(NULLIF(q.isbn13,''),NULLIF(c.isbn13,''),'') quality_isbn13,"
-            "COALESCE(NULLIF(q.isbn10,''),NULLIF(c.isbn10,''),'') quality_isbn10,"
-            "COALESCE(q.isbn_verified,0) quality_isbn_verified,"
-            "q.quality_status quality_status,q.audit_version quality_audit_version "
+            f"SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,{quality_projection} "
             "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
             "WHERE c.id=?",
             (candidate_id,),
         ).fetchone()
         if not candidate:
             raise HTTPException(404, "Recommendation not found")
+        candidate_dict = dict(candidate)
+        candidate_usable_isbns = _isbn_match_keys(candidate_dict)
+        unverified_quality_isbn13, _ = (
+            isbn_parts(
+                candidate_dict.get("quality_isbn13"),
+                candidate_dict.get("quality_isbn10"),
+            )
+            if not candidate_usable_isbns
+            else ("", "")
+        )
+        prior_read_had_quality_isbn = bool(
+            unverified_quality_isbn13
+            and any(
+                isbn_parts(r["isbn"])[0] == unverified_quality_isbn13
+                for r in con.execute(
+                    "SELECT isbn FROM reads WHERE source!='demo' AND COALESCE(isbn,'')!=''"
+                ).fetchall()
+            )
+        )
         read, already_present = _mark_candidate_read_in_connection(
             con,
             candidate,
@@ -8634,12 +8738,34 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
             read_at=normalized_read_at,
             rating_provided="rating" in payload.model_fields_set,
             read_at_provided="read_at" in payload.model_fields_set,
+            strip_unverified_read_isbn=(
+                unverified_quality_isbn13
+                if unverified_quality_isbn13 and not prior_read_had_quality_isbn
+                else ""
+            ),
         )
         con.execute(
             "UPDATE candidates SET status='read',updated_at=CURRENT_TIMESTAMP WHERE id=?",
             (candidate_id,),
         )
-        reconcile_hidden_candidates(con, candidate_ids=[candidate_id])
+        projected_read = read_identity_rows_with_current_verified_work_ids(
+            [dict(read)], load_verified_read_metadata_rows_in_connection(con)
+        )[0]
+        shortlist_read = (
+            {**projected_read, "isbn": ""}
+            if unverified_quality_isbn13
+            and not prior_read_had_quality_isbn
+            and isbn_parts(projected_read.get("isbn"))[0] == unverified_quality_isbn13
+            else projected_read
+        )
+        transitioned_shortlist_ids = [
+            cid
+            for cid in transition_matching_shortlist_candidates_to_read(
+                con, [_projected_verified_identity_row(candidate_dict), shortlist_read]
+            )
+            if cid != candidate_id
+        ]
+        reconcile_hidden_candidates(con, candidate_ids=[candidate_id, *transitioned_shortlist_ids])
 
     read_work_identities_job_id = (
         enqueue_job("read_work_identities", dedupe=True) if read["isbn"] else None
@@ -8668,6 +8794,7 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
         "read_work_identities_job_id": read_work_identities_job_id,
         "read_metadata_job_id": read_metadata_job_id,
         "already_present": already_present,
+        "transitioned_shortlist_ids": transitioned_shortlist_ids,
     }
 
 
