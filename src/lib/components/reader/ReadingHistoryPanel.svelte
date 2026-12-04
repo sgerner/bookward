@@ -113,8 +113,8 @@
 </script>
 
 <script lang="ts">
-  import { onDestroy, untrack } from "svelte";
-  import { ArrowRight, BookOpen, ChevronDown, RefreshCw } from "@lucide/svelte";
+  import { onDestroy, tick, untrack } from "svelte";
+  import { ArrowRight, BookOpen, ChevronDown, RefreshCw, Trash } from "@lucide/svelte";
   import InlineAlert from "#lib/components/InlineAlert.svelte";
   import LabeledSelect from "#lib/components/LabeledSelect.svelte";
   import StarRating from "#lib/components/StarRating.svelte";
@@ -124,13 +124,31 @@
     isScoreReadingHistorySort,
     sortReadingHistory,
   } from "#lib/page-state.js";
+  import {
+    captureReadHistoryDateFocus,
+    reconcileReadHistoryDateFocus,
+  } from "#lib/pending-focus.js";
+  import {
+    applyDateOverrides,
+    applyReadingHistoryDatePatch,
+    formatHistoryDate,
+    formatLocalIsoDate,
+    isReadDateSaveDisabled,
+    parseReadAtUpdatePayload,
+    resolveBrowserTimeZone,
+    toReadAtInputValue,
+    type DateOverridePatch,
+  } from "#lib/reading-history-dates.js";
   import { applyRatingOverrides } from "#lib/reading-history-ratings.js";
   import { formatReadingSourceLabel } from "#lib/reading-sources.js";
+  import RemoveReadModal from "./RemoveReadModal.svelte";
   import {
     getOrCreateReadingHistoryCacheEntry,
+    getSharedDateSession,
     getSharedRatingSession,
-    markCachedReadingHistoryRating,
+    notifyCachedReadingHistoryItems,
   } from "./shared-rating-session.js";
+  import type { RemoveReadBookItem } from "./types.js";
 
   let {
     cacheKey,
@@ -141,11 +159,17 @@
     visibleCount = $bindable(30),
     statusMessage = $bindable(""),
     immediate = $bindable(false),
-    todayIsoDate,
+    browserTimeZone = "",
+    onRefreshToday,
     profileHeaders,
+    scoreRefreshVersion = 0,
     announceActionSuccess,
     announceActionError,
     onHistoryItemRated,
+    onHistoryItemDateChanged,
+    onRequestRemoveRead,
+    beginScoreMutation,
+    onScoreJobQueued,
   }: {
     cacheKey: object;
     sessionKey: object;
@@ -155,11 +179,30 @@
     visibleCount?: number;
     statusMessage?: string;
     immediate?: boolean;
-    todayIsoDate: string;
+    browserTimeZone?: string;
+    onRefreshToday?: () => string;
     profileHeaders: Record<string, string>;
+    scoreRefreshVersion?: number;
     announceActionSuccess: (message: string) => void;
     announceActionError: (message: string) => void;
     onHistoryItemRated?: (id: number, rating: number | null) => void;
+    onHistoryItemDateChanged?: (id: number, patch: DateOverridePatch) => void;
+    onRequestRemoveRead?: (request: {
+      item: RemoveReadBookItem;
+      surface: "history";
+      listIds: number[];
+      opener: HTMLElement;
+      modalComponent: typeof RemoveReadModal;
+    }) => void;
+    beginScoreMutation?: (actionKey: string) => {
+      seq: number;
+      finish: () => void;
+    };
+    onScoreJobQueued?: (
+      actionKey: string,
+      payload: unknown,
+      trackedSeq?: number,
+    ) => void;
   } = $props();
 
   const initialCache = untrack(() =>
@@ -191,7 +234,6 @@
   let readingHistorySort = $state<ReadingHistorySort>("recent");
   let expandedReadingDetails = $state<number[]>([]);
   let readDateDrafts = $state<Record<number, string>>({});
-  let pendingReadDateIds = $state(new Set<number>());
 
   const ratingSession = untrack(() => getSharedRatingSession(sessionKey));
   let historyRatingOverrides = $state<Record<number, number | null>>(
@@ -199,24 +241,49 @@
   );
   let pendingRatingIds = $state(ratingSession.getPendingIds());
 
+  const dateSession = untrack(() => getSharedDateSession(sessionKey));
+  let historyDateOverrides = $state<Record<number, DateOverridePatch>>(
+    dateSession.getOverrides(),
+  );
+  let pendingReadDateIds = $state(dateSession.getPendingIds());
+
   function syncCacheSnapshot() {
     const entry = getOrCreateReadingHistoryCacheEntry(activeCacheKey);
     entry.items = readingHistory;
     entry.state = readingHistoryState === "loading" ? "idle" : readingHistoryState;
     entry.error = readingHistoryError;
+    notifyCachedReadingHistoryItems(activeCacheKey);
   }
 
   $effect(() => {
     ratingSession.setHandlers({
       getProfileHeaders: () => profileHeaders,
+      getCacheKey: () => activeCacheKey,
       announceSuccess: announceActionSuccess,
       announceError: announceActionError,
       onItemRated: onHistoryItemRated,
+      beginScoreMutation,
+      onScoreJobQueued,
+    });
+  });
+
+  $effect(() => {
+    dateSession.setHandlers({
+      getProfileHeaders: () => profileHeaders,
+      getCacheKey: () => activeCacheKey,
+      getBrowserTimeZone: () => browserTimeZone || resolveBrowserTimeZone(),
+      refreshLocalToday: () => onRefreshToday?.() ?? formatLocalIsoDate(),
+      announceSuccess: announceActionSuccess,
+      announceError: announceActionError,
+      onItemDateChanged: onHistoryItemDateChanged,
+      beginScoreMutation,
+      onScoreJobQueued,
     });
   });
 
   $effect(() => {
     ratingSession.reconcileHistoryIfChanged(serverHistory);
+    dateSession.reconcileHistoryIfChanged(serverHistory);
   });
 
   const unsubscribeState = ratingSession.subscribeState(
@@ -229,34 +296,66 @@
     readingHistory = readingHistory.map((entry) =>
       entry.id === id ? { ...entry, rating } : entry,
     );
-    markCachedReadingHistoryRating(activeCacheKey, id, rating);
+  });
+  const unsubscribeSource = ratingSession.subscribeItemSource((id, source) => {
+    readingHistory = readingHistory.map((entry) =>
+      entry.id === id ? { ...entry, source } : entry,
+    );
+  });
+  const unsubscribeRemoved = ratingSession.subscribeItemRemoved((deletedId) => {
+    const beforeLen = readingHistory.length;
+    readingHistory = readingHistory.filter((entry) => entry.id !== deletedId);
+    if (expandedReadingDetails.includes(deletedId)) {
+      expandedReadingDetails = expandedReadingDetails.filter(
+        (id) => id !== deletedId,
+      );
+    }
+    if (deletedId in readDateDrafts) {
+      const nextDrafts = { ...readDateDrafts };
+      delete nextDrafts[deletedId];
+      readDateDrafts = nextDrafts;
+    }
+    if (readingHistory.length !== beforeLen) {
+      immediate = true;
+      syncCacheSnapshot();
+      invalidateReadingHistoryScores();
+    }
   });
   const unsubscribeScoreRefresh = ratingSession.subscribeScoreRefresh(() => {
+    invalidateReadingHistoryScores();
+  });
+
+  const unsubscribeDateState = dateSession.subscribeState(
+    ({ overrides, pendingIds }) => {
+      historyDateOverrides = overrides;
+      pendingReadDateIds = pendingIds;
+    },
+  );
+  const unsubscribeDateItem = dateSession.subscribeItemDate((id, patch) => {
+    readingHistory = applyReadingHistoryDatePatch(readingHistory, id, patch);
+  });
+  const unsubscribeDateCommitted = dateSession.subscribeCommitted(
+    ({ id, read_at: committedReadAt }) => {
+      const nextDrafts = { ...readDateDrafts };
+      delete nextDrafts[id];
+      readDateDrafts = nextDrafts;
+      if (committedReadAt === null && typeof document !== "undefined") {
+        const inputEl = document.getElementById(
+          `read-date-${id}`,
+        ) as HTMLInputElement | null;
+        if (inputEl && inputEl.value !== "") {
+          inputEl.value = "";
+        }
+      }
+    },
+  );
+  const unsubscribeDateScoreRefresh = dateSession.subscribeScoreRefresh(() => {
     invalidateReadingHistoryScores();
   });
 
   function readingSourceLabel(source: string) {
     return formatReadingSourceLabel(source);
   }
-
-  function toDateInputValue(value: string | null): string {
-    if (!value) return "";
-    const match = value.trim().replace(/\//g, "-").match(/^(\d{4}-\d{2}-\d{2})/);
-    return match ? match[1] : "";
-  }
-
-  function formatHistoryDate(value: string | null) {
-    if (!value) return "Not provided";
-    const date = new Date(value);
-    return Number.isNaN(date.valueOf())
-      ? value
-      : date.toLocaleDateString(undefined, {
-          year: "numeric",
-          month: "short",
-          day: "numeric",
-        });
-  }
-
   function toggleReadingDetails(id: number) {
     expandedReadingDetails = expandedReadingDetails.includes(id)
       ? expandedReadingDetails.filter((itemId) => itemId !== id)
@@ -264,7 +363,10 @@
   }
 
   const synchronizedReadingHistory = $derived(
-    applyRatingOverrides(readingHistory, historyRatingOverrides),
+    applyDateOverrides(
+      applyRatingOverrides(readingHistory, historyRatingOverrides),
+      historyDateOverrides,
+    ),
   );
 
   const matchingReadingHistory = $derived.by(() => {
@@ -312,9 +414,12 @@
   );
 
   const readingHistorySources = $derived(
-    [...new Set(readingHistory.map((item) => item.source).filter(Boolean))].sort(
-      (left, right) =>
-        readingSourceLabel(left).localeCompare(readingSourceLabel(right)),
+    [
+      ...new Set(
+        synchronizedReadingHistory.map((item) => item.source).filter(Boolean),
+      ),
+    ].sort((left, right) =>
+      readingSourceLabel(left).localeCompare(readingSourceLabel(right)),
     ),
   );
 
@@ -361,7 +466,13 @@
     detachScoreHost();
     unsubscribeState();
     unsubscribeItem();
+    unsubscribeSource();
+    unsubscribeRemoved();
     unsubscribeScoreRefresh();
+    unsubscribeDateState();
+    unsubscribeDateItem();
+    unsubscribeDateCommitted();
+    unsubscribeDateScoreRefresh();
   });
 
   const computedStatusMessage = $derived(
@@ -405,14 +516,20 @@
           payloadErrorMessage(payload, "Reading history could not be loaded."),
         );
       }
-      const syncedItems = applyRatingOverrides(
-        payload.items,
-        untrack(() => historyRatingOverrides),
+      const syncedItems = applyDateOverrides(
+        applyRatingOverrides(
+          payload.items,
+          untrack(() => historyRatingOverrides),
+        ),
+        untrack(() => historyDateOverrides),
       );
       readingHistory = syncedItems;
       immediate = true;
       readingHistoryState = "ready";
       syncCacheSnapshot();
+      getOrCreateReadingHistoryCacheEntry(
+        activeCacheKey,
+      ).appliedScoreRefreshVersion = untrack(() => scoreRefreshVersion);
       if (scoreGeneration === controller.getGeneration()) {
         void controller.onHistoryLoaded(syncedItems, scoreGeneration);
       } else {
@@ -435,95 +552,80 @@
   function invalidateReadingHistoryScores() {
     const entry = getOrCreateReadingHistoryCacheEntry(activeCacheKey);
     entry.needsScoreRefresh = false;
+    entry.appliedScoreRefreshVersion = untrack(() => scoreRefreshVersion);
     void activeScoreBundle.controller.invalidate();
+  }
+
+  function ensureReadHistoryItemVisible(itemId: number) {
+    const sortedIndex = filteredReadingHistory.findIndex((entry) => entry.id === itemId);
+    if (sortedIndex >= visibleCount) visibleCount = sortedIndex + 1;
   }
 
   async function saveReadHistoryDate(
     item: ReadingHistoryItem,
     explicitReadAt?: string | null,
+    triggerElement: unknown = null,
   ) {
     if (pendingReadDateIds.has(item.id)) return;
+    const savedInput = toReadAtInputValue(item.read_at);
+    const hasDraft = Object.prototype.hasOwnProperty.call(
+      readDateDrafts,
+      item.id,
+    );
     const rawDraft =
       explicitReadAt !== undefined
         ? explicitReadAt
-        : (readDateDrafts[item.id] ?? toDateInputValue(item.read_at)).trim();
-    const nextReadAt = rawDraft === null || rawDraft === "" ? null : rawDraft;
-    if (nextReadAt !== null) {
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(nextReadAt)) {
-        announceActionError("Enter a valid completion date (YYYY-MM-DD).");
-        return;
-      }
-      if (nextReadAt > todayIsoDate) {
-        announceActionError("Completion date cannot be in the future.");
-        return;
-      }
+        : (hasDraft ? readDateDrafts[item.id] : savedInput).trim();
+    if (explicitReadAt === undefined && rawDraft === savedInput) {
+      return;
     }
-    const snapshot = { ...item };
-    const nextPending = new Set(pendingReadDateIds);
-    nextPending.add(item.id);
-    pendingReadDateIds = nextPending;
-    readingHistory = readingHistory.map((entry) =>
-      entry.id === item.id ? { ...entry, read_at: nextReadAt } : entry,
+    onRefreshToday?.();
+    const timeZone = resolveBrowserTimeZone() || browserTimeZone;
+    const parsedReadAt =
+      rawDraft === null || rawDraft === ""
+        ? ({ ok: true, value: null } as const)
+        : parseReadAtUpdatePayload(rawDraft, timeZone);
+    if (!parsedReadAt.ok) {
+      announceActionError(parsedReadAt.message);
+      return;
+    }
+    const nextReadAt = parsedReadAt.value;
+    const doc = typeof document !== "undefined" ? document : null;
+    const focusTargetKind = captureReadHistoryDateFocus(doc, item.id);
+    const updatePromise = dateSession.controller.update(
+      item,
+      nextReadAt,
+      triggerElement,
+      explicitReadAt === null,
     );
-    syncCacheSnapshot();
-    try {
-      const response = await fetch(`/api/reading-history/${item.id}`, {
-        method: "PUT",
-        headers: { "content-type": "application/json", ...profileHeaders },
-        body: JSON.stringify({ read_at: nextReadAt }),
+    if (focusTargetKind) {
+      ensureReadHistoryItemVisible(item.id);
+      void tick().then(() => {
+        reconcileReadHistoryDateFocus({
+          doc,
+          itemId: item.id,
+          targetKind: focusTargetKind,
+        });
       });
-      const payload = (await response.json().catch(() => ({}))) as {
-        item?: Partial<ReadingHistoryItem> & { id: number };
-        message?: string;
-        detail?: string;
-      };
-      if (!response.ok) {
-        throw new Error(
-          payloadErrorMessage(payload, "Completion date could not be saved."),
-        );
-      }
-      const committed = payload.item;
-      readingHistory = readingHistory.map((entry) =>
-        entry.id === item.id
-          ? {
-              ...entry,
-              read_at:
-                committed && "read_at" in committed
-                  ? (committed.read_at ?? null)
-                  : nextReadAt,
-              ...(committed?.source ? { source: committed.source } : {}),
-            }
-          : entry,
-      );
-      syncCacheSnapshot();
-      const nextDrafts = { ...readDateDrafts };
-      delete nextDrafts[item.id];
-      readDateDrafts = nextDrafts;
-      announceActionSuccess(
-        nextReadAt === null
-          ? `Cleared completion date for "${item.title}".`
-          : `Updated completion date for "${item.title}" to ${nextReadAt}.`,
-      );
-      invalidateReadingHistoryScores();
-    } catch (error) {
-      readingHistory = readingHistory.map((entry) =>
-        entry.id === item.id ? snapshot : entry,
-      );
-      syncCacheSnapshot();
-      announceActionError(
-        error instanceof Error
-          ? error.message
-          : "Completion date could not be saved. Your change was reverted.",
-      );
+    }
+    try {
+      await updatePromise;
     } finally {
-      const donePending = new Set(pendingReadDateIds);
-      donePending.delete(item.id);
-      pendingReadDateIds = donePending;
+      if (focusTargetKind) {
+        ensureReadHistoryItemVisible(item.id);
+        await tick();
+        reconcileReadHistoryDateFocus({
+          doc,
+          itemId: item.id,
+          targetKind: focusTargetKind,
+        });
+      }
     }
   }
 
   $effect(() => {
     const nextCacheKey = cacheKey;
+    const currentRefreshVersion = scoreRefreshVersion;
     if (nextCacheKey !== activeCacheKey) {
       detachScoreHost();
       activeScoreBundle.controller.reset();
@@ -532,8 +634,11 @@
       const entry = getOrCreateReadingHistoryCacheEntry(nextCacheKey);
       activeScoreBundle = getOrCreateScoreBundle(entry);
       readingHistory = entry.items;
+      readDateDrafts = {};
       readingHistoryState = entry.state === "loading" ? "idle" : entry.state;
       readingHistoryError = entry.error;
+      expandedReadingDetails = [];
+      readDateDrafts = {};
       detachScoreHost = activeScoreBundle.attach(mountedScoreHost);
     }
 
@@ -544,8 +649,12 @@
 
     if (readingHistoryState === "ready") {
       const entry = getOrCreateReadingHistoryCacheEntry(activeCacheKey);
-      if (entry.needsScoreRefresh) {
+      if (
+        entry.needsScoreRefresh ||
+        entry.appliedScoreRefreshVersion !== currentRefreshVersion
+      ) {
         entry.needsScoreRefresh = false;
+        entry.appliedScoreRefreshVersion = currentRefreshVersion;
         void activeScoreBundle.controller.invalidate();
       }
     }
@@ -674,11 +783,18 @@
               <input
                 id={`read-date-${item.id}`}
                 class="input min-h-9 w-auto min-w-[9.5rem] flex-1 px-2.5 py-1 text-xs preset-tonal-surface"
-                type="date"
-                max={todayIsoDate}
-                value={readDateDrafts[item.id] ?? toDateInputValue(item.read_at)}
-                disabled={pendingReadDateIds.has(item.id)}
+                type="text"
+                inputmode="numeric"
+                autocomplete="off"
+                placeholder="YYYY, YYYY-MM, or YYYY-MM-DD"
+                aria-describedby={`read-date-hint-${item.id}`}
+                value={readDateDrafts[item.id] ?? toReadAtInputValue(item.read_at)}
+                readonly={pendingReadDateIds.has(item.id)}
+                aria-disabled={pendingReadDateIds.has(item.id)}
+                aria-busy={pendingReadDateIds.has(item.id)}
+                onfocus={() => onRefreshToday?.()}
                 oninput={(event) =>
+                  !pendingReadDateIds.has(item.id) &&
                   (readDateDrafts = {
                     ...readDateDrafts,
                     [item.id]: (event.currentTarget as HTMLInputElement).value,
@@ -688,7 +804,14 @@
                 type="button"
                 class="btn btn-xs btn-reflow min-h-9 preset-tonal-secondary"
                 aria-label={`Save completion date for ${item.title}`}
-                disabled={pendingReadDateIds.has(item.id)}
+                data-save-read-date={item.id}
+                disabled={isReadDateSaveDisabled({
+                  savedReadAt: item.read_at,
+                  draftValue: readDateDrafts[item.id],
+                  pending: false,
+                }) && !pendingReadDateIds.has(item.id)}
+                aria-disabled={pendingReadDateIds.has(item.id)}
+                aria-busy={pendingReadDateIds.has(item.id)}
                 onclick={() => void saveReadHistoryDate(item)}
               >Save date</button>
               {#if item.read_at}
@@ -696,15 +819,46 @@
                   type="button"
                   class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
                   aria-label={`Clear completion date for ${item.title}`}
-                  disabled={pendingReadDateIds.has(item.id)}
-                  onclick={() => void saveReadHistoryDate(item, null)}
+                  data-clear-read-date={item.id}
+                  aria-disabled={pendingReadDateIds.has(item.id)}
+                  aria-busy={pendingReadDateIds.has(item.id)}
+                  onclick={(event) =>
+                    void saveReadHistoryDate(item, null, event.currentTarget)}
                 >Clear date</button>
               {/if}
             </div>
+            <p id={`read-date-hint-${item.id}`} class="mt-1 text-[11px] leading-4 text-surface-600-400">
+              Enter a year, month, or exact day.
+            </p>
             {#if item.source === "goodreads_rss"}
               <p class="text-[11px] leading-4 text-surface-600-400">
                 Synced from Goodreads RSS — future feed syncs may overwrite changes if Goodreads differs.
               </p>
+            {/if}
+            {#if onRequestRemoveRead}
+              <div class="flex flex-wrap items-center justify-end pt-0.5">
+                <button
+                  type="button"
+                  data-remove-read-trigger={`history-${item.id}`}
+                  class="btn btn-xs btn-reflow min-h-9 preset-tonal-error"
+                  aria-label={`Remove from read: ${item.title} by ${item.author}`}
+                  onclick={(event) =>
+                    onRequestRemoveRead({
+                      item: {
+                        id: item.id,
+                        title: item.title,
+                        author: item.author,
+                        source: item.source,
+                      },
+                      surface: "history",
+                      listIds: visibleReadingHistory.map((entry) => entry.id),
+                      opener: event.currentTarget,
+                      modalComponent: RemoveReadModal,
+                    })}
+                >
+                  <Trash size={13} /> Remove from read
+                </button>
+              </div>
             {/if}
           </div>
           <details
@@ -762,7 +916,7 @@
       <span class="grid size-12 place-items-center rounded-full preset-tonal-primary"><BookOpen size={22} /></span>
       <div>
         <h2 class="font-semibold text-surface-950-50">{decisionsSearch || readingHistoryRatingFilter !== "all" || readingHistorySourceFilter !== "all" ? "No read books match these filters" : "No read books yet"}</h2>
-        <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{decisionsSearch || readingHistoryRatingFilter !== "all" || readingHistorySourceFilter !== "all" ? "Change the search, rating, or source filter to see more books." : "Import a Goodreads or StoryGraph CSV, or a Goodreads read-shelf feed, in Settings to see your reading history here."}</p>
+        <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{decisionsSearch || readingHistoryRatingFilter !== "all" || readingHistorySourceFilter !== "all" ? "Change the search, rating, or source filter to see more books." : "Import a Goodreads, StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing export in Settings, or add a Goodreads read-shelf feed, to see your reading history here."}</p>
       </div>
     </div>
   {/if}

@@ -4,7 +4,8 @@ import hashlib
 import json
 import re
 import unicodedata
-from dataclasses import dataclass
+from collections.abc import Iterable
+from dataclasses import dataclass, field
 from functools import lru_cache
 from urllib.parse import urlparse
 
@@ -576,6 +577,18 @@ def book_catalog_title_identity_key(value: object) -> str:
     ``Heartstopper (Vol. 2)``) to a shared volume-scoped key.
     """
 
+    text = str(value or "")
+    if len(text) <= 512:
+        return _cached_catalog_title_identity_key(text)
+    return _book_catalog_title_identity_key(text)
+
+
+@lru_cache(maxsize=4096)
+def _cached_catalog_title_identity_key(value: str) -> str:
+    return _book_catalog_title_identity_key(value)
+
+
+def _book_catalog_title_identity_key(value: str) -> str:
     series_info = extract_series_info(value)
     if (
         series_info.volume
@@ -586,6 +599,20 @@ def book_catalog_title_identity_key(value: object) -> str:
         if base_canon:
             return canonical_part(f"{base_canon} volume {series_info.volume}")
     return canonical_part(_title_without_format_suffix(value))
+
+
+def book_canonical_author_key(value: object) -> str:
+    """Return the canonical author component shared with ``book_identity``."""
+
+    text = str(value or "")
+    if len(text) <= 512:
+        return _cached_canonical_author(text)
+    return _canonical_author(text)
+
+
+@lru_cache(maxsize=4096)
+def _cached_canonical_author(value: str) -> str:
+    return _canonical_author(value)
 
 
 def _canonical_author(value: object) -> str:
@@ -600,15 +627,27 @@ def _canonical_author(value: object) -> str:
     return " ".join(tokens)
 
 
-def _author_match_key(value: object) -> str:
-    """Normalize harmless generational suffix differences in author names."""
+@lru_cache(maxsize=4096)
+def _cached_author_match_key(value: str) -> str:
+    return _uncached_author_match_key(value)
 
-    tokens = _canonical_author(value).split()
+
+def _uncached_author_match_key(value: object) -> str:
+    tokens = book_canonical_author_key(value).split()
     while len(tokens) >= 2 and tokens[-2:] == ["et", "al"]:
         tokens = tokens[:-2]
     while tokens and tokens[-1] in _AUTHOR_SUFFIXES:
         tokens.pop()
     return " ".join(tokens)
+
+
+def _author_match_key(value: object) -> str:
+    """Normalize harmless generational suffix differences in author names."""
+
+    text = str(value or "")
+    if len(text) <= 512:
+        return _cached_author_match_key(text)
+    return _uncached_author_match_key(text)
 
 
 def book_author_identity_key(value: object) -> str:
@@ -670,6 +709,88 @@ def book_author_identity_keys(*values: object) -> set[str]:
     return set(_author_identity_keys_readonly(*values))
 
 
+def _clean_author_display(value: object) -> str:
+    """Return a display-safe contributor string without role notes or trailing et al."""
+
+    text = unicodedata.normalize("NFKC", str(value or "")).strip()
+    if not text:
+        return ""
+    text = _AUTHOR_ROLE_NOTE.sub("", text).strip()
+    text = re.sub(r"(?:\s*,?\s*\bet\s+al\.?)+\s*$", "", text, flags=re.IGNORECASE).strip()
+    return " ".join(text.split())
+
+
+def _single_author_display_pairs_uncached(
+    raw_value: object,
+) -> tuple[tuple[str, str], ...]:
+    text = _clean_author_display(raw_value)
+    if not text:
+        return ()
+    segments = [
+        cleaned
+        for part in _AUTHOR_SEPARATOR.split(text)
+        if (cleaned := _clean_author_display(part))
+    ]
+    segment_pairs = [
+        (key, segment)
+        for segment in segments
+        if (key := _author_match_key(segment)) and key not in _NON_AUTHOR_KEYS
+    ]
+    if not segment_pairs:
+        return ()
+    if len(segment_pairs) == 1:
+        return (segment_pairs[0],)
+    full_pairs = [
+        (key, label) for key, label in segment_pairs if len(key.split()) >= 2
+    ]
+    if full_pairs:
+        return tuple(full_pairs)
+    fallback = _author_match_key(text)
+    if fallback and fallback not in _NON_AUTHOR_KEYS:
+        return ((fallback, text),)
+    return ()
+
+
+@lru_cache(maxsize=4096)
+def _cached_single_author_display_pairs(value: str) -> tuple[tuple[str, str], ...]:
+    return _single_author_display_pairs_uncached(value)
+
+
+def book_author_display_map(*values: object) -> dict[str, str]:
+    """Map normalized contributor keys to clean human-readable contributor names."""
+
+    labels: dict[str, str] = {}
+    for raw_value in values:
+        if raw_value is None or raw_value == "":
+            continue
+        pairs = (
+            _cached_single_author_display_pairs(raw_value)
+            if type(raw_value) is str and len(raw_value) <= 512
+            else _single_author_display_pairs_uncached(raw_value)
+        )
+        for key, label in pairs:
+            labels.setdefault(key, label)
+    return labels
+
+
+def book_row_author_display_map(item) -> dict[str, str]:
+    """Return normalized contributor key -> clean display name for a book row."""
+
+    return book_author_display_map(
+        _row_value(item, "author"),
+        _row_value(item, "additional_authors"),
+    )
+
+
+def book_row_author_identity_keys_readonly(item) -> frozenset[str] | set[str]:
+    """Return read-only normalized contributor keys for a book row from the bounded cache."""
+
+    return _author_identity_keys_readonly(
+        _row_value(item, "author"),
+        _row_value(item, "additional_authors"),
+    )
+
+
 def book_row_author_identity_keys(item) -> set[str]:
     """Return normalized contributor keys for a read, shelf, or candidate row.
 
@@ -681,10 +802,7 @@ def book_row_author_identity_keys(item) -> set[str]:
     ``candidates.author`` or the rows match by ISBN or verified work ID.
     """
 
-    return book_author_identity_keys(
-        _row_value(item, "author"),
-        _row_value(item, "additional_authors"),
-    )
+    return set(book_row_author_identity_keys_readonly(item))
 
 
 def _is_explicit_genre_or_edition_subtitle(subtitle: str) -> bool:
@@ -933,11 +1051,14 @@ def _work_match_keys(item) -> set[tuple[str, str, str]]:
     """
 
     keys: set[tuple[str, str, str]] = set()
-    for field in ("openlibrary_work_id", "quality_openlibrary_work_id"):
+    for field in (
+        "openlibrary_work_id",
+        "quality_openlibrary_work_id",
+        "publication_work_id",
+    ):
         token = _extract_openlibrary_work_token(_row_value(item, field), allow_bare=True)
         if token:
             keys.add(("work", "openlibrary", token))
-
     quality_provider = (
         str(_row_value(item, "quality_provider") or "")
         .strip()
@@ -1116,17 +1237,158 @@ def book_row_exact_and_prefix_match_keys(
     return exact_keys, prefix_keys
 
 
-def book_row_identity_match_keys(item) -> set[tuple[str, ...]]:
-    """Return title and stable catalog keys for a read or candidate row."""
+@dataclass(slots=True)
+class WorkIdentityIndex:
+    """Two-tier work identity index separating exact keys from prefix keys.
+
+    Exact keys match both exact keys and omitted-subtitle prefix keys, while two
+    prefix keys never match each other. This matches a bare title to a subtitled
+    edition by the same author while keeping distinct sequels separate.
+    """
+
+    exact_keys: set[tuple[str, ...]] = field(default_factory=set)
+    prefix_keys: set[tuple[str, ...]] = field(default_factory=set)
+
+    @classmethod
+    def from_items(cls, items) -> "WorkIdentityIndex":
+        index = cls()
+        for item in items:
+            index.add(item)
+        return index
+
+    def copy(self) -> "WorkIdentityIndex":
+        return WorkIdentityIndex(
+            exact_keys=set(self.exact_keys),
+            prefix_keys=set(self.prefix_keys),
+        )
+
+    def add(self, item) -> None:
+        exact, prefix = book_row_exact_and_prefix_match_keys(item)
+        self.add_keys(exact, prefix)
+
+    def add_keys(
+        self,
+        exact_keys: Iterable[tuple[str, ...]],
+        prefix_keys: Iterable[tuple[str, ...]] = (),
+    ) -> None:
+        self.exact_keys.update(exact_keys)
+        for key in prefix_keys:
+            if key not in self.exact_keys:
+                self.prefix_keys.add(key)
+        if exact_keys and self.prefix_keys:
+            self.prefix_keys.difference_update(self.exact_keys)
+
+    def update(self, other) -> None:
+        if isinstance(other, WorkIdentityIndex):
+            self.add_keys(other.exact_keys, other.prefix_keys)
+            return
+        self.add_keys(other)
+
+    def matches_keys(
+        self,
+        exact_keys: set[tuple[str, ...]] | frozenset[tuple[str, ...]],
+        prefix_keys: set[tuple[str, ...]] | frozenset[tuple[str, ...]] = frozenset(),
+    ) -> bool:
+        return bool(
+            (exact_keys & self.exact_keys)
+            or (exact_keys & self.prefix_keys)
+            or (prefix_keys & self.exact_keys)
+        )
+
+    def matches_index(self, other: "WorkIdentityIndex") -> bool:
+        return self.matches_keys(other.exact_keys, other.prefix_keys)
+
+    def matches(
+        self,
+        item,
+        *,
+        candidate_keys: "tuple[set[tuple[str, ...]], set[tuple[str, ...]]] | WorkIdentityIndex | None" = None,
+    ) -> bool:
+        if candidate_keys is not None:
+            if isinstance(candidate_keys, WorkIdentityIndex):
+                return self.matches_index(candidate_keys)
+            exact, prefix = candidate_keys
+            return self.matches_keys(exact, prefix)
+        if isinstance(item, WorkIdentityIndex):
+            return self.matches_index(item)
+        exact, prefix = book_row_exact_and_prefix_match_keys(item)
+        return self.matches_keys(exact, prefix)
+
+    def covers(self, item) -> bool:
+        if isinstance(item, WorkIdentityIndex):
+            exact, prefix = item.exact_keys, item.prefix_keys
+        else:
+            exact, prefix = book_row_exact_and_prefix_match_keys(item)
+        return exact.issubset(self.exact_keys) and prefix.issubset(
+            self.prefix_keys | self.exact_keys
+        )
+
+    def __and__(self, other) -> set[tuple[str, ...]]:
+        if isinstance(other, WorkIdentityIndex):
+            return (
+                (self.exact_keys & other.exact_keys)
+                | (self.exact_keys & other.prefix_keys)
+                | (self.prefix_keys & other.exact_keys)
+            )
+        if isinstance(other, (set, frozenset)):
+            return (self.exact_keys | self.prefix_keys) & other
+        return NotImplemented
+
+    def __rand__(self, other) -> set[tuple[str, ...]]:
+        if isinstance(other, (set, frozenset)):
+            return other & (self.exact_keys | self.prefix_keys)
+        return NotImplemented
+
+    def __or__(self, other) -> "WorkIdentityIndex":
+        if isinstance(other, WorkIdentityIndex):
+            merged = self.copy()
+            merged.update(other)
+            return merged
+        if isinstance(other, (set, frozenset)):
+            merged = self.copy()
+            merged.add_keys(other)
+            return merged
+        return NotImplemented
+
+    def __ior__(self, other) -> "WorkIdentityIndex":
+        self.update(other)
+        return self
+
+    def __bool__(self) -> bool:
+        return bool(self.exact_keys or self.prefix_keys)
+
+    def __len__(self) -> int:
+        return len(self.exact_keys) + len(self.prefix_keys)
+
+    def __iter__(self):
+        yield from self.exact_keys
+        yield from self.prefix_keys
+
+    def __contains__(self, key: object) -> bool:
+        return key in self.exact_keys or key in self.prefix_keys
+
+
+def book_rows_match_identity(left, right) -> bool:
+    """Return whether two rows describe the same work under two-tier matching."""
+
+    return book_rows_match_asymmetrically(left, right)
+
+
+def book_row_identity_match_keys(item) -> WorkIdentityIndex:
+    """Return two-tier exact and prefix identity keys for a read, shelf, or candidate row."""
 
     exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(item)
-    return exact_keys | prefix_keys
+    return WorkIdentityIndex(exact_keys=exact_keys, prefix_keys=prefix_keys)
 
 
 def book_openlibrary_work_id(item) -> str:
     """Return a normalized Open Library work URL when the row has one."""
 
-    for field in ("openlibrary_work_id", "quality_openlibrary_work_id"):
+    for field in (
+        "openlibrary_work_id",
+        "quality_openlibrary_work_id",
+        "publication_work_id",
+    ):
         token = _extract_openlibrary_work_token(_row_value(item, field), allow_bare=True)
         if token:
             return f"/works/{token}"
@@ -1250,35 +1512,82 @@ class AsymmetricIdentityLookup:
             rows_by_any_key={key: tuple(rows) for key, rows in by_any.items()},
         )
 
+    @classmethod
+    def from_precomputed_keys(
+        cls,
+        key_pairs: Iterable[
+            tuple[
+                set[tuple[str, ...]] | frozenset[tuple[str, ...]],
+                set[tuple[str, ...]] | frozenset[tuple[str, ...]],
+            ]
+        ],
+    ) -> "AsymmetricIdentityLookup":
+        exact_keys_set: set[tuple[str, ...]] = set()
+        any_keys_set: set[tuple[str, ...]] = set()
+        for item_exact, item_prefix in key_pairs:
+            exact_keys_set.update(item_exact)
+            any_keys_set.update(item_exact)
+            any_keys_set.update(item_prefix)
+        return cls(
+            exact_match_keys=frozenset(exact_keys_set),
+            any_match_keys=frozenset(any_keys_set),
+            rows_by_exact_key={},
+            rows_by_any_key={},
+        )
+
     def __bool__(self) -> bool:
         return bool(self.any_match_keys)
 
-    def matches(
+    def matches_keys(
         self,
-        item,
-        *,
-        candidate_keys: tuple[set[tuple[str, ...]], set[tuple[str, ...]]] | None = None,
+        query_exact: set[tuple[str, ...]] | frozenset[tuple[str, ...]],
+        query_prefix: set[tuple[str, ...]] | frozenset[tuple[str, ...]] = frozenset(),
     ) -> bool:
-        """Return whether ``item`` matches any indexed row asymmetrically."""
+        """Return whether precomputed ``(query_exact, query_prefix)`` match any indexed row."""
 
         if not self.any_match_keys:
             return False
-        query_exact, query_prefix = (
-            book_row_exact_and_prefix_match_keys(item)
-            if candidate_keys is None
-            else candidate_keys
-        )
         return bool(
             (query_exact & self.any_match_keys)
             or (query_prefix & self.exact_match_keys)
         )
 
-    def matching_rows(self, item) -> list[object]:
+    def matches(
+        self,
+        item,
+        *,
+        candidate_keys=None,
+    ) -> bool:
+        """Return whether ``item`` matches any indexed row asymmetrically."""
+
+        if not self.any_match_keys:
+            return False
+        if candidate_keys is None:
+            query_exact, query_prefix = book_row_exact_and_prefix_match_keys(item)
+        elif hasattr(candidate_keys, "exact_keys") and hasattr(
+            candidate_keys, "prefix_keys"
+        ):
+            query_exact = candidate_keys.exact_keys
+            query_prefix = candidate_keys.prefix_keys
+        else:
+            query_exact, query_prefix = candidate_keys
+        return self.matches_keys(query_exact, query_prefix)
+
+    def matching_rows(
+        self,
+        item,
+        *,
+        candidate_keys: (
+            tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
+            | WorkIdentityIndex
+            | None
+        ) = None,
+    ) -> list[object]:
         """Return deduplicated indexed rows matching ``item`` in insertion order."""
 
         if not self.any_match_keys:
             return []
-        query_exact, query_prefix = book_row_exact_and_prefix_match_keys(item)
+        query_exact, query_prefix = _unpack_candidate_keys(item, candidate_keys)
         seen_object_ids: set[int] = set()
         matched: list[object] = []
         for key in query_exact:
@@ -1296,13 +1605,10 @@ class AsymmetricIdentityLookup:
         return matched
 
 
-def book_identity_match_index(items) -> set[tuple[str, ...]]:
-    """Build a lookup index for a collection of title/author rows."""
+def book_identity_match_index(items) -> WorkIdentityIndex:
+    """Build a two-tier lookup index for a collection of bibliographic rows."""
 
-    index: set[tuple[str, ...]] = set()
-    for item in items:
-        index.update(book_row_identity_match_keys(item))
-    return index
+    return WorkIdentityIndex.from_items(items)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1328,7 +1634,12 @@ class ReadIdentityIndex:
     unknown_author_exact_title_keys: frozenset[str] = frozenset()
 
     @classmethod
-    def from_reads(cls, reads) -> "ReadIdentityIndex":
+    def from_reads(
+        cls,
+        reads,
+        *,
+        row_keys_out: list[tuple[set[tuple[str, ...]], set[tuple[str, ...]]]] | None = None,
+    ) -> "ReadIdentityIndex":
         all_match_keys: set[tuple[str, ...]] = set()
         exact_match_keys: set[tuple[str, ...]] = set()
         all_title_keys: set[str] = set()
@@ -1344,6 +1655,8 @@ class ReadIdentityIndex:
                 _author_keys,
                 unknown_author_key,
             ) = _parse_row_identity(read)
+            if row_keys_out is not None:
+                row_keys_out.append((read_exact, read_prefix))
             exact_match_keys.update(read_exact)
             all_match_keys.update(read_exact)
             all_match_keys.update(read_prefix)
@@ -1367,7 +1680,11 @@ class ReadIdentityIndex:
         self,
         candidate,
         *,
-        candidate_keys: tuple[set[tuple[str, ...]], set[tuple[str, ...]]] | None = None,
+        candidate_keys: (
+            tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
+            | WorkIdentityIndex
+            | None
+        ) = None,
     ) -> bool:
         """Return whether a provider result identifies a known read."""
 
@@ -1394,7 +1711,13 @@ class ReadIdentityIndex:
                 )
             return False
 
-        cand_exact, cand_prefix = candidate_keys
+        if isinstance(candidate_keys, WorkIdentityIndex):
+            cand_exact, cand_prefix = (
+                candidate_keys.exact_keys,
+                candidate_keys.prefix_keys,
+            )
+        else:
+            cand_exact, cand_prefix = candidate_keys
         if (cand_exact & self.match_keys) or (cand_prefix & self.exact_match_keys):
             return True
         if not self.title_keys:
@@ -1422,10 +1745,17 @@ class ReadIdentityIndex:
         return False
 
 
+def book_identity_and_author_key(title: object, author: object) -> tuple[str, str]:
+    """Return ``(book_identity(title, author), book_canonical_author_key(author))``."""
+
+    author_key = book_canonical_author_key(author)
+    return f"{book_catalog_title_identity_key(title)}\x1f{author_key}", author_key
+
+
 def book_identity(title: object, author: object) -> str:
     """Return a conservative, deterministic title/author identity."""
 
-    return f"{book_catalog_title_identity_key(title)}\x1f{_canonical_author(author)}"
+    return f"{book_catalog_title_identity_key(title)}\x1f{book_canonical_author_key(author)}"
 
 
 def book_identity_matches(
@@ -1457,3 +1787,143 @@ def book_identity_matches(
     if left_authors == right_authors:
         return bool((left_exact & right_prefix) or (left_prefix & right_exact))
     return False
+
+
+def _unpack_candidate_keys(
+    query,
+    candidate_keys=None,
+) -> tuple[set[tuple[str, ...]] | frozenset[tuple[str, ...]], set[tuple[str, ...]] | frozenset[tuple[str, ...]]]:
+    if candidate_keys is None:
+        return book_row_exact_and_prefix_match_keys(query)
+    if hasattr(candidate_keys, "exact_keys") and hasattr(candidate_keys, "prefix_keys"):
+        return candidate_keys.exact_keys, candidate_keys.prefix_keys
+    return candidate_keys
+
+
+def _book_row_matcher_keys(
+    query,
+    candidate_keys=None,
+) -> tuple[
+    set[tuple[str, ...]] | frozenset[tuple[str, ...]],
+    set[tuple[str, ...]] | frozenset[tuple[str, ...]],
+]:
+    exact_keys, prefix_keys = _unpack_candidate_keys(query, candidate_keys)
+    if exact_keys or prefix_keys or query is None:
+        return exact_keys, prefix_keys
+    title_key = book_catalog_title_identity_key(_row_value(query, "title"))
+    author_key = book_canonical_author_key(_row_value(query, "author"))
+    if not title_key and not author_key:
+        return exact_keys, prefix_keys
+    return {("identity_fallback", f"{title_key}\x1f{author_key}")}, prefix_keys
+
+
+class BookRowIdentityMatcher:
+    """Mutable two-tier exact/prefix work-identity matcher over a sequence of book rows."""
+
+    __slots__ = ("_items", "_by_any_key", "_by_exact_key")
+
+    def __init__(self, items=()):
+        self._items: list[object] = []
+        self._by_any_key: dict[tuple[str, ...], list[int]] = {}
+        self._by_exact_key: dict[tuple[str, ...], list[int]] = {}
+        for item in items:
+            self.add(item)
+
+    @classmethod
+    def from_rows(cls, items=()) -> "BookRowIdentityMatcher":
+        return cls(items)
+
+    def add(self, item, *, candidate_keys=None) -> int:
+        index = len(self._items)
+        self._items.append(item)
+        exact_keys, prefix_keys = _book_row_matcher_keys(item, candidate_keys)
+        for key in exact_keys:
+            self._by_exact_key.setdefault(key, []).append(index)
+            self._by_any_key.setdefault(key, []).append(index)
+        for key in prefix_keys:
+            self._by_any_key.setdefault(key, []).append(index)
+        return index
+
+    def update(self, index: int, item, *, candidate_keys=None) -> None:
+        self._items[index] = item
+        exact_keys, prefix_keys = _book_row_matcher_keys(item, candidate_keys)
+        for key in exact_keys:
+            exact_bucket = self._by_exact_key.setdefault(key, [])
+            if index not in exact_bucket:
+                exact_bucket.append(index)
+            any_bucket = self._by_any_key.setdefault(key, [])
+            if index not in any_bucket:
+                any_bucket.append(index)
+        for key in prefix_keys:
+            any_bucket = self._by_any_key.setdefault(key, [])
+            if index not in any_bucket:
+                any_bucket.append(index)
+
+    def matching_indices(self, query, *, candidate_keys=None) -> list[int]:
+        query_exact, query_prefix = _book_row_matcher_keys(query, candidate_keys)
+        matched: set[int] = set()
+        for key in query_exact:
+            matched.update(self._by_any_key.get(key, ()))
+        for key in query_prefix:
+            matched.update(self._by_exact_key.get(key, ()))
+        return sorted(matched)
+
+    def matching_rows(self, query, *, candidate_keys=None) -> list[object]:
+        return [
+            self._items[index]
+            for index in self.matching_indices(query, candidate_keys=candidate_keys)
+        ]
+
+    def matches(self, query, *, candidate_keys=None) -> bool:
+        query_exact, query_prefix = _book_row_matcher_keys(query, candidate_keys)
+        for key in query_exact:
+            if key in self._by_any_key:
+                return True
+        for key in query_prefix:
+            if key in self._by_exact_key:
+                return True
+        return False
+
+
+def candidate_quality_identity_projection(
+    connection=None,
+    *,
+    exclude_quarantined: bool = False,
+) -> str:
+    """Return SQL SELECT expressions projecting ``candidate_quality`` identity fields."""
+
+    if connection is None:
+        ol_expr = "q.openlibrary_work_id"
+        provider_id_expr = "q.provider_id"
+        verified_expr = "COALESCE(q.isbn_verified,0)"
+        version_expr = "q.audit_version"
+    else:
+        available = {
+            str(col[1])
+            for col in connection.execute("PRAGMA table_info(candidate_quality)").fetchall()
+        }
+        ol_expr = "q.openlibrary_work_id" if "openlibrary_work_id" in available else "''"
+        provider_id_expr = "q.provider_id" if "provider_id" in available else "''"
+        verified_expr = "COALESCE(q.isbn_verified,0)" if "isbn_verified" in available else "0"
+        version_expr = "q.audit_version" if "audit_version" in available else "''"
+
+    if exclude_quarantined:
+        return (
+            f"CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN {ol_expr} ELSE '' END AS quality_openlibrary_work_id,"
+            "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.work_id ELSE '' END AS quality_work_id,"
+            "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.provider ELSE '' END AS quality_provider,"
+            f"CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN {provider_id_expr} ELSE '' END AS quality_provider_id,"
+            "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.isbn13 ELSE '' END AS quality_isbn13,"
+            "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.isbn10 ELSE '' END AS quality_isbn10,"
+            f"CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN {verified_expr} ELSE 0 END AS quality_isbn_verified,"
+            f"q.quality_status quality_status,{version_expr} quality_audit_version"
+        )
+
+    return (
+        f"{ol_expr} quality_openlibrary_work_id,"
+        "q.work_id quality_work_id,q.provider quality_provider,"
+        f"{provider_id_expr} AS quality_provider_id,"
+        "q.isbn13 quality_isbn13,q.isbn10 quality_isbn10,"
+        f"{verified_expr} quality_isbn_verified,"
+        f"q.quality_status quality_status,{version_expr} quality_audit_version"
+    )

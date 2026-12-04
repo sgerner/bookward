@@ -4,11 +4,17 @@ import {
 	ENGINE_UNAVAILABLE_MESSAGE,
 	EngineError,
 	SELF_DELETE_DEFERRED_MESSAGE,
+	SERVICE_AUTH_MISMATCH_CODE,
+	SERVICE_AUTH_MISMATCH_MESSAGE,
+	SERVICE_AUTH_WARN_COOLDOWN_MS,
 	engine,
+	engineFetch,
 	engineStatus,
 	engineStream,
-	engineWithHeaders,
 	isEngineUnavailable,
+	isServiceAuthMismatch,
+	resetServiceAuthWarningState,
+	resolveDeferredSessionUser,
 	sanitizeEngineCode,
 	sanitizeEngineMessage,
 	validateClientIpConfig
@@ -16,6 +22,7 @@ import {
 import {
 	ALLOWED_CLIENT_LABELS,
 	DEFAULT_CLIENT_LABEL,
+	type EngineVerificationTracker,
 	parseClientLabel,
 	resolveClientLabel,
 	withRequestContext,
@@ -23,6 +30,9 @@ import {
 } from './request-context';
 
 afterEach(() => {
+	resetServiceAuthWarningState();
+	vi.useRealTimers();
+	vi.restoreAllMocks();
 	vi.unstubAllGlobals();
 	vi.unstubAllEnvs();
 });
@@ -46,27 +56,6 @@ describe('private engine client', () => {
 		const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
 		const headers = new Headers(init.headers);
 		expect(headers.get('x-bookward-session')).toBe('server-session-token');
-	});
-
-	it('returns parsed JSON data alongside upstream response headers in engineWithHeaders', async () => {
-		const fetchMock = vi.fn().mockResolvedValue(
-			new Response(JSON.stringify([{ id: 7, title: 'Piranesi' }]), {
-				status: 200,
-				headers: {
-					'content-type': 'application/json',
-					'x-bookward-has-more': 'true',
-					'x-bookward-recommendation-run': 'run-42'
-				}
-			})
-		);
-		vi.stubGlobal('fetch', fetchMock);
-
-		const { data, headers } = await engineWithHeaders<Array<{ id: number; title: string }>>(
-			'/api/recommendations?status=recommended&limit=8'
-		);
-		expect(data).toEqual([{ id: 7, title: 'Piranesi' }]);
-		expect(headers.get('x-bookward-has-more')).toBe('true');
-		expect(headers.get('x-bookward-recommendation-run')).toBe('run-42');
 	});
 
 	it('classifies upstream connection failures as 503 EngineError without leaking low-level fetch details', async () => {
@@ -171,12 +160,30 @@ describe('private engine client', () => {
 		expect(sanitizeEngineMessage('Unable to fetch models.dev catalog: timed out', 502)).toBe(
 			'Unable to fetch models.dev catalog: timed out'
 		);
+		expect(
+			sanitizeEngineMessage('Unable to fetch models from ollama endpoint: connection refused', 502)
+		).toBe('Unable to fetch models from ollama endpoint: connection refused');
 		expect(sanitizeEngineMessage('The SSO provider could not be reached', 502)).toBe(
 			'The SSO provider could not be reached'
 		);
 		expect(sanitizeEngineMessage('Google Books preview failed: HTTP 503', 502)).toBe(
 			'Google Books preview failed: HTTP 503'
 		);
+		expect(
+			sanitizeEngineMessage('LLM connection check failed: HTTP 401: Incorrect API key [redacted]', 502)
+		).toBe('LLM connection check failed: HTTP 401: Incorrect API key [redacted]');
+		expect(
+			sanitizeEngineMessage('LLM connection test failed: HTTP 401: Incorrect API key [redacted]', 502)
+		).toBe('LLM connection test failed: HTTP 401: Incorrect API key [redacted]');
+		expect(
+			sanitizeEngineMessage('LLM connection verification failed: timed out after 8s', 502)
+		).toBe('LLM connection verification failed: timed out after 8s');
+		expect(
+			sanitizeEngineMessage('LLM connection check failed: sqlite3.OperationalError /var/lib/engine.db', 502)
+		).toBe(ENGINE_UNAVAILABLE_MESSAGE);
+		expect(
+			sanitizeEngineMessage('LLM connection test failed: sqlite3.OperationalError /var/lib/engine.db', 502)
+		).toBe(ENGINE_UNAVAILABLE_MESSAGE);
 		expect(
 			sanitizeEngineMessage('Librarr request failed: FileNotFoundError /var/run/librarr.sock', 502)
 		).toBe(ENGINE_UNAVAILABLE_MESSAGE);
@@ -217,15 +224,29 @@ describe('private engine client', () => {
 		expect(headers.get('x-bookward-service')).toBeNull();
 	});
 
-	it('captures Retry-After seconds on HTTP 429 EngineError responses', async () => {
+	it('captures Retry-After seconds on HTTP 429 and HTTP 503 EngineError responses', async () => {
 		vi.stubGlobal(
 			'fetch',
-			vi.fn().mockResolvedValue(
-				new Response(JSON.stringify({ detail: 'Too many failed password attempts.' }), {
-					status: 429,
-					headers: { 'content-type': 'application/json', 'retry-after': '840' }
-				})
-			)
+			vi.fn()
+				.mockResolvedValueOnce(
+					new Response(JSON.stringify({ detail: 'Too many failed password attempts.' }), {
+						status: 429,
+						headers: { 'content-type': 'application/json', 'retry-after': '840' }
+					})
+				)
+				.mockResolvedValueOnce(
+					new Response(
+						JSON.stringify({ detail: 'Password verification is busy. Try again shortly.' }),
+						{
+							status: 503,
+							headers: {
+								'content-type': 'application/json',
+								'cache-control': 'no-store',
+								'retry-after': '1'
+							}
+						}
+					)
+				)
 		);
 
 		expect(
@@ -234,6 +255,12 @@ describe('private engine client', () => {
 			status: 429,
 			retryAfterSeconds: 840,
 			message: 'Too many failed password attempts.'
+		} satisfies Partial<EngineError>);
+
+		await expect(engine('/auth/login', { method: 'POST', body: '{}' })).rejects.toMatchObject({
+			status: 503,
+			retryAfterSeconds: 1,
+			message: 'Password verification is busy. Try again shortly.'
 		} satisfies Partial<EngineError>);
 	});
 
@@ -347,6 +374,97 @@ describe('private engine client', () => {
 		await expect(engine('/auth/config')).rejects.toThrow(/ENGINE_SERVICE_SECRET must be set/);
 	});
 
+	it('maps HTTP 403 service_auth_mismatch responses to 503 EngineError, trims headers, and rate-limits warnings', async () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(new Date('2026-11-28T12:00:00Z'));
+		const webSecret = ['web', 'secret', 'fixture'].join('-');
+		const engineSecret = ['engine', 'secret', 'fixture'].join('-');
+		vi.stubEnv('ENGINE_SERVICE_SECRET', `  ${webSecret}  `);
+		vi.stubEnv('AFTERWORD_SERVICE_SECRET', engineSecret);
+		const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+		const fetchMock = vi.fn().mockImplementation(() =>
+			Promise.resolve(
+				new Response(
+					JSON.stringify({
+						detail: 'Engine service authentication mismatch.',
+						code: SERVICE_AUTH_MISMATCH_CODE
+					}),
+					{
+						status: 403,
+						headers: {
+							'content-type': 'application/json',
+							'x-bookward-error-code': SERVICE_AUTH_MISMATCH_CODE
+						}
+					}
+				)
+			)
+		);
+		vi.stubGlobal('fetch', fetchMock);
+
+		for (let attempt = 0; attempt < 4; attempt += 1) {
+			let caught: unknown;
+			try {
+				await engine('/auth/me');
+			} catch (error) {
+				caught = error;
+			}
+			expect(caught).toBeInstanceOf(EngineError);
+			expect((caught as EngineError).status).toBe(503);
+			expect((caught as EngineError).message).toBe(SERVICE_AUTH_MISMATCH_MESSAGE);
+			expect(isServiceAuthMismatch(caught)).toBe(true);
+			expect(isEngineUnavailable(caught)).toBe(true);
+			expect(engineStatus(caught)).toBe(503);
+		}
+
+		const [, firstInit] = fetchMock.mock.calls[0] as [string, RequestInit];
+		expect(new Headers(firstInit.headers).get('x-bookward-service')).toBe(webSecret);
+		expect(warnSpy).toHaveBeenCalledTimes(1);
+		expect(warnSpy.mock.calls[0]?.[0]).toContain('ENGINE_SERVICE_SECRET');
+		expect(warnSpy.mock.calls[0]?.[0]).toContain('AFTERWORD_SERVICE_SECRET');
+		expect(warnSpy.mock.calls[0]?.[0]).not.toContain(webSecret);
+		expect(warnSpy.mock.calls[0]?.[0]).not.toContain(engineSecret);
+
+		// Advance past cooldown; next stream mismatch logs suppressed count.
+		vi.advanceTimersByTime(SERVICE_AUTH_WARN_COOLDOWN_MS + 1_000);
+		await expect(engineStream('/api/librarr/search/stream?q=dune')).rejects.toMatchObject({
+			status: 503,
+			code: SERVICE_AUTH_MISMATCH_CODE
+		});
+		expect(warnSpy).toHaveBeenCalledTimes(2);
+		expect(warnSpy.mock.calls[1]?.[0]).toContain('(3 mismatched requests suppressed)');
+		expect(sanitizeEngineMessage(`Leaked ${engineSecret}`, 403)).toBe('Leaked [redacted]');
+
+		// Non-mismatch 403 errors (e.g. must_change_password) stay 403 without triggering mismatch handling.
+		vi.stubGlobal(
+			'fetch',
+			vi.fn().mockResolvedValueOnce(
+				new Response(
+					JSON.stringify({
+						detail: 'Password change required before continuing.',
+						code: 'must_change_password'
+					}),
+					{
+						status: 403,
+						headers: { 'content-type': 'application/json' }
+					}
+				)
+			)
+		);
+		let domainForbidden: unknown;
+		try {
+			await engine('/api/overview');
+		} catch (error) {
+			domainForbidden = error;
+		}
+		expect(domainForbidden).toBeInstanceOf(EngineError);
+		expect((domainForbidden as EngineError).status).toBe(403);
+		expect((domainForbidden as EngineError).code).toBe('must_change_password');
+		expect(isServiceAuthMismatch(domainForbidden)).toBe(false);
+		expect(isEngineUnavailable(domainForbidden)).toBe(false);
+		expect(warnSpy).toHaveBeenCalledTimes(2);
+	});
+
 	it('maps User-Agent strings to allowlisted coarse labels and strips spoofed client label headers', async () => {
 		expect(
 			parseClientLabel(
@@ -441,5 +559,192 @@ describe('private engine client', () => {
 		expect(timeoutSpy).toHaveBeenNthCalledWith(1, 30_000);
 		expect(timeoutSpy).toHaveBeenNthCalledWith(2, 120_000);
 		timeoutSpy.mockRestore();
+	});
+
+	it('propagates x-bookward-profile from request context and records verification outcomes across engine, engineStream, and engineFetch', async () => {
+		const fetchMock = vi
+			.fn()
+			.mockResolvedValueOnce(
+				new Response(JSON.stringify({ ok: true }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				})
+			)
+			.mockResolvedValueOnce(
+				new Response('<opml></opml>', {
+					status: 200,
+					headers: { 'content-type': 'application/xml' }
+				})
+			)
+			.mockResolvedValueOnce(
+				new Response(
+					JSON.stringify({
+						detail: 'This page belongs to a different profile. Reload before continuing.',
+						code: 'profile_mismatch'
+					}),
+					{ status: 409, headers: { 'content-type': 'application/json' } }
+				)
+			)
+			.mockResolvedValueOnce(
+				new Response(JSON.stringify({ ok: true }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				})
+			);
+		vi.stubGlobal('fetch', fetchMock);
+
+		const tracker: EngineVerificationTracker = { outcome: 'not_called' };
+		await withRequestContext(
+			{
+				sessionToken: 'session-1',
+				expectedProfileId: 'alice-profile',
+				verification: tracker
+			},
+			async () => {
+				await engine('/api/candidates/quality', {
+					headers: { 'x-bookward-profile': 'caller-spoofed' }
+				});
+				expect(tracker.outcome).toBe('authenticated');
+
+				const xmlRes = await engineFetch('/api/sources/opml', undefined, 'application/xml');
+				expect(await xmlRes.text()).toBe('<opml></opml>');
+
+				await expect(engineStream('/api/librarr/search/stream')).rejects.toMatchObject({
+					status: 409,
+					code: 'profile_mismatch'
+				});
+				expect(tracker.outcome).toBe('profile_mismatch');
+
+				// Subsequent 200 cannot overwrite a recorded auth failure outcome.
+				await engine('/api/overview');
+				expect(tracker.outcome).toBe('profile_mismatch');
+
+				// Deferred load helper short-circuits without an extra /auth/me fetch when auth failed.
+				const deferred = await resolveDeferredSessionUser({});
+				expect(deferred).toBe('failed');
+			}
+		);
+
+		expect(fetchMock).toHaveBeenCalledTimes(4);
+		for (const [, init] of fetchMock.mock.calls as Array<[string, RequestInit]>) {
+			const headers = new Headers(init.headers);
+			expect(headers.get('x-bookward-session')).toBe('session-1');
+			expect(headers.get('x-bookward-profile')).toBe('alice-profile');
+		}
+
+		// Concurrent resolveDeferredSessionUser calls (e.g. +layout.server.ts + +page.server.ts) share one /auth/me fetch.
+		fetchMock.mockReset();
+		fetchMock.mockResolvedValue(
+			new Response(
+				JSON.stringify({
+					id: 'u1',
+					profile_id: 'alice-profile',
+					username: 'alice',
+					display_name: 'Alice',
+					role: 'user',
+					must_change_password: false
+				}),
+				{ status: 200, headers: { 'content-type': 'application/json' } }
+			)
+		);
+		const sharedLocals: App.Locals = {};
+		await withRequestContext(
+			{
+				sessionToken: 'session-1',
+				expectedProfileId: 'alice-profile',
+				verification: { outcome: 'authenticated' }
+			},
+			async () => {
+				const [layoutStatus, pageStatus] = await Promise.all([
+					resolveDeferredSessionUser(sharedLocals),
+					resolveDeferredSessionUser(sharedLocals)
+				]);
+				expect(layoutStatus).toBe('ready');
+				expect(pageStatus).toBe('ready');
+				expect(sharedLocals.user?.profile_id).toBe('alice-profile');
+			}
+		);
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+
+		// Upstream 5xx outages without post-auth markers record 'unavailable', whereas #437 restore_fence and private-scoped 5xx errors record 'authenticated'.
+		fetchMock.mockReset();
+		fetchMock
+			.mockResolvedValueOnce(
+				new Response(JSON.stringify({ detail: 'Bad Gateway' }), {
+					status: 502,
+					headers: { 'content-type': 'application/json' }
+				})
+			)
+			.mockResolvedValueOnce(
+				new Response(
+					JSON.stringify({
+						detail:
+							'Profile database is unavailable because an interrupted restore has not been recovered. Restore a valid backup or ask an administrator to clear the restore journal.',
+						code: 'restore_fence'
+					}),
+					{
+						status: 503,
+						headers: {
+							'content-type': 'application/json',
+							'cache-control': 'private, no-store'
+						}
+					}
+				)
+			);
+
+		const outageTracker: EngineVerificationTracker = { outcome: 'not_called' };
+		await withRequestContext(
+			{ sessionToken: 'session-1', verification: outageTracker },
+			async () => {
+				await expect(engine('/api/telemetry/events')).rejects.toMatchObject({ status: 502 });
+			}
+		);
+		expect(outageTracker.outcome).toBe('unavailable');
+
+		const fenceTracker: EngineVerificationTracker = { outcome: 'not_called' };
+		await withRequestContext(
+			{ sessionToken: 'session-1', verification: fenceTracker },
+			async () => {
+				await expect(engine('/api/overview')).rejects.toMatchObject({
+					status: 503,
+					code: 'restore_fence'
+				});
+			}
+		);
+		expect(fenceTracker.outcome).toBe('authenticated');
+
+		const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+		fetchMock.mockReset();
+		fetchMock.mockResolvedValue(
+			new Response(
+				JSON.stringify({
+					detail: 'Engine service authentication mismatch.',
+					code: SERVICE_AUTH_MISMATCH_CODE
+				}),
+				{
+					status: 403,
+					headers: {
+						'content-type': 'application/json',
+						'x-bookward-error-code': SERVICE_AUTH_MISMATCH_CODE
+					}
+				}
+			)
+		);
+		const mismatchTracker: EngineVerificationTracker = { outcome: 'not_called' };
+		const mismatchLocals: App.Locals = {};
+		await withRequestContext(
+			{ sessionToken: 'session-1', verification: mismatchTracker },
+			async () => {
+				await expect(engineFetch('/api/sources/opml', undefined, 'application/xml')).rejects.toMatchObject({
+					status: 503,
+					code: SERVICE_AUTH_MISMATCH_CODE
+				});
+				expect(await resolveDeferredSessionUser(mismatchLocals)).toBe('failed');
+			}
+		);
+		expect(mismatchTracker.outcome).toBe('unavailable');
+		expect(mismatchTracker.unavailableReason).toBe(SERVICE_AUTH_MISMATCH_CODE);
+		expect(mismatchLocals.engineUnavailableReason).toBe(SERVICE_AUTH_MISMATCH_CODE);
+		expect(warnSpy).toHaveBeenCalledTimes(1);
 	});
 });

@@ -14,6 +14,7 @@ const SVELTEKIT_SHIMS: Record<string, string> = {
 	'$app/state': `
 		export const page = {
 			url: new URL('http://bookward.test/'),
+			shallow: null,
 			params: {},
 			route: { id: '/' },
 			status: 200,
@@ -25,7 +26,11 @@ const SVELTEKIT_SHIMS: Record<string, string> = {
 	`,
 	'$app/navigation': `
 		import { page } from '$app/state';
-		export async function refreshAll() {}
+		export async function refreshAll() {
+			if (typeof window !== 'undefined' && typeof window.__mockRefreshAll === 'function') {
+				await window.__mockRefreshAll();
+			}
+		}
 		export async function goto(url, opts = {}) {
 			if (typeof window !== 'undefined' && url) {
 				const resolved = new URL(String(url), window.location.href);
@@ -36,6 +41,9 @@ const SVELTEKIT_SHIMS: Record<string, string> = {
 					window.history.pushState(state, '', resolved);
 				}
 				page.url = resolved;
+			}
+			if (typeof window !== 'undefined' && typeof window.__mockGoto === 'function') {
+				await window.__mockGoto(url, opts);
 			}
 		}
 	`,
@@ -112,12 +120,10 @@ export async function compileSvelteClientBundle(options: {
 	entryFile: string;
 	files: VirtualFiles;
 	includeTailwindAndLayoutCss?: boolean;
-	shims?: Record<string, string>;
 	plugins?: Plugin[];
 }): Promise<{ js: string; css: string }> {
 	resolveChromeBinary();
 	const rootDir = process.cwd();
-	const activeShims = { ...SVELTEKIT_SHIMS, ...(options.shims ?? {}) };
 	const virtualMap = new Map<string, string>();
 	for (const [relPath, code] of Object.entries(options.files)) {
 		virtualMap.set(join(rootDir, relPath), code);
@@ -128,7 +134,7 @@ export async function compileSvelteClientBundle(options: {
 		name: 'bookward-virtual-svelte-dom-harness',
 		enforce: 'pre',
 		resolveId(source, importer) {
-			if (source in activeShims) {
+			if (source in SVELTEKIT_SHIMS) {
 				return `\0shim:${source}`;
 			}
 			if (source === '#lib') {
@@ -168,7 +174,7 @@ export async function compileSvelteClientBundle(options: {
 		},
 		load(id) {
 			if (id.startsWith('\0shim:$app/')) {
-				return activeShims[id.slice('\0shim:'.length)];
+				return SVELTEKIT_SHIMS[id.slice('\0shim:'.length)];
 			}
 			if (id === '\0shim:svg') {
 				return 'export default "data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27/%3E";';
@@ -504,6 +510,40 @@ export class CdpBrowserSession {
 			y,
 			button: 'left',
 			clickCount: 1,
+		});
+	}
+
+	async pressKey(
+		key: 'Tab' | 'Enter' | ' ' | 'Escape',
+		options: { shiftKey?: boolean } = {},
+	) {
+		const keyMap: Record<
+			'Tab' | 'Enter' | ' ' | 'Escape',
+			{ code: string; vk: number; text?: string }
+		> = {
+			Tab: { code: 'Tab', vk: 9 },
+			Enter: { code: 'Enter', vk: 13, text: '\r' },
+			' ': { code: 'Space', vk: 32, text: ' ' },
+			Escape: { code: 'Escape', vk: 27 },
+		};
+		const spec = keyMap[key];
+		const modifiers = options.shiftKey ? 8 : 0;
+		await this.send('Input.dispatchKeyEvent', {
+			type: 'keyDown',
+			key,
+			code: spec.code,
+			windowsVirtualKeyCode: spec.vk,
+			nativeVirtualKeyCode: spec.vk,
+			modifiers,
+			...(spec.text ? { text: spec.text, unmodifiedText: spec.text } : {}),
+		});
+		await this.send('Input.dispatchKeyEvent', {
+			type: 'keyUp',
+			key,
+			code: spec.code,
+			windowsVirtualKeyCode: spec.vk,
+			nativeVirtualKeyCode: spec.vk,
+			modifiers,
 		});
 	}
 

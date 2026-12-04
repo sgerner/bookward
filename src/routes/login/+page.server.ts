@@ -1,13 +1,17 @@
 const env = process.env;
-import { error as httpError, fail, redirect } from '@sveltejs/kit';
+import { fail, redirect } from '@sveltejs/kit';
 import type { Actions, PageServerLoad } from './$types';
 import { SESSION_COOKIE, sessionCookieOptions } from '#lib/server/cookies.js';
 import {
 	EngineError,
 	SELF_DELETE_DEFERRED_MESSAGE,
-	engine
+	SERVICE_AUTH_MISMATCH_CODE,
+	engine,
+	isServiceAuthMismatch,
+	throwEngineUnavailable
 } from '#lib/server/engine.js';
 import { formatWaitDuration } from '#lib/lockout-ui.js';
+import { authenticatedLoginRedirectTarget } from '#lib/server/oidc-recovery.js';
 import {
 	currentClientIp,
 	currentClientLabel,
@@ -15,22 +19,26 @@ import {
 	resolveClientLabel,
 	withRequestContext
 } from '#lib/server/request-context.js';
-import { safeNext } from '#lib/server/safe-next.js';
+import { forcedPasswordLocation, safeNext } from '#lib/server/safe-next.js';
 
 type AuthConfig = { setup_required: boolean; local_login_enabled: boolean; oidc_enabled: boolean };
-type SessionResult = { session_token: string; max_age: number };
+type SessionResult = {
+	session_token: string;
+	max_age: number;
+	account?: { must_change_password?: boolean };
+};
 
 export const load: PageServerLoad = async ({ url, locals }) => {
 	if (locals?.engineUnavailable) {
-		throw httpError(503, "Bookward's recommendation engine is unavailable.");
+		throwEngineUnavailable(locals.engineUnavailableReason);
 	}
 	let config: AuthConfig;
 	try {
 		config = await engine<AuthConfig>('/auth/config');
-	} catch {
-		throw httpError(503, "Bookward's recommendation engine is unavailable.");
+	} catch (error) {
+		throwEngineUnavailable(error);
 	}
-	const next = safeNext(url.searchParams.get('next'));
+	const next = authenticatedLoginRedirectTarget(url);
 	const errorCode = url.searchParams.get('error');
 	const error =
 		errorCode === 'disabled'
@@ -61,14 +69,16 @@ const formFail = (
 	formId: 'login' | 'setup',
 	message: string,
 	fieldErrors: Record<string, string> = {},
-	values?: Record<string, string>
+	values?: Record<string, string>,
+	code?: typeof SERVICE_AUTH_MISMATCH_CODE
 ) =>
 	fail(status, {
 		formId,
 		error: true as const,
 		message,
 		fieldErrors,
-		...(values ? { values } : {})
+		...(values ? { values } : {}),
+		...(code ? { code } : {})
 	});
 
 const hasControlCharacters = (value: string) =>
@@ -125,19 +135,31 @@ export const actions: Actions = {
 					values: { username: cleanUsername }
 				});
 			}
+			if (error instanceof EngineError && error.retryAfterSeconds !== undefined) {
+				setHeaders?.({ 'retry-after': String(error.retryAfterSeconds) });
+			}
 			return formFail(
 				error instanceof EngineError ? error.status : 503,
 				'login',
 				error instanceof Error ? error.message : 'Sign-in is unavailable.',
 				{},
-				{ username: cleanUsername }
+				{ username: cleanUsername },
+				isServiceAuthMismatch(error) ? SERVICE_AUTH_MISMATCH_CODE : undefined
 			);
 		}
 		cookies.set(SESSION_COOKIE, result.session_token, sessionCookieOptions(url, result.max_age));
-		throw redirect(303, safeNext(form.get('next')));
+		const rawNext = safeNext(form.get('next'));
+		const next =
+			rawNext === '/login' || rawNext.startsWith('/login?') || rawNext.startsWith('/login/')
+				? '/'
+				: rawNext;
+		if (result.account?.must_change_password) {
+			throw redirect(303, forcedPasswordLocation(next));
+		}
+		throw redirect(303, next);
 	},
 	setup: async (event) => {
-		const { request, cookies, url } = event;
+		const { request, cookies, url, setHeaders } = event;
 		const form = await request.formData();
 		const username = String(form.get('username') || '');
 		const cleanUsername = username.trim();
@@ -171,6 +193,9 @@ export const actions: Actions = {
 				})
 			);
 		} catch (error) {
+			if (error instanceof EngineError && error.retryAfterSeconds !== undefined) {
+				setHeaders?.({ 'retry-after': String(error.retryAfterSeconds) });
+			}
 			const status = error instanceof EngineError ? error.status : 503;
 			const msg = error instanceof Error ? error.message : 'Account setup is unavailable.';
 			const mappedFieldErrors: Record<string, string> =
@@ -181,7 +206,14 @@ export const actions: Actions = {
 							? { password: msg }
 							: {}
 					: {};
-			return formFail(status, 'setup', msg, mappedFieldErrors, { username: cleanUsername });
+			return formFail(
+				status,
+				'setup',
+				msg,
+				mappedFieldErrors,
+				{ username: cleanUsername },
+				isServiceAuthMismatch(error) ? SERVICE_AUTH_MISMATCH_CODE : undefined
+			);
 		}
 		cookies.set(SESSION_COOKIE, result.session_token, sessionCookieOptions(url, result.max_age));
 		throw redirect(303, '/');

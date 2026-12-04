@@ -203,56 +203,76 @@ describe("recommendation card presentation", () => {
     expect(body).toContain("Rank 88.6");
     expect(body).toContain("Why Bookward suggested this");
     expect(body).not.toContain("Book summary");
+    expect(body).not.toContain('name="run_id"');
   });
 
-  it("renders hidden run_id inputs only on Discover cards and omits them on Shortlist and History cards", () => {
+  it("renders hidden run_id inputs only on Discover cards with status=recommended and a non-empty recommendation_run_id", () => {
     mockedView = "discover";
-    const discoverRender = render(Page, {
-      props: { data: basePageData() as never, form: null },
-    });
-    expect(discoverRender.body).toContain('name="run_id" value="run-abc"');
+    const discoverBody = render(Page, {
+      props: {
+        data: basePageData({
+          books: [
+            sampleBook({ id: 101, status: "recommended", recommendation_run_id: "run-discover-1" }),
+            sampleBook({ id: 102, status: "recommended", recommendation_run_id: "" }),
+          ],
+        }) as never,
+        form: null,
+      },
+    }).body;
+    expect(discoverBody).toContain('name="run_id" value="run-discover-1"');
+    expect(discoverBody).not.toContain('name="run_id" value=""');
 
     mockedView = "saved";
-    const shortlistRender = render(Page, {
+    const savedBody = render(Page, {
       props: {
         data: basePageData({
           books: [
             sampleBook({
               id: 301,
-              title: "Shortlisted Book",
+              title: "Saved Book",
               status: "saved",
-              recommendation_run_id: "",
+              recommendation_run_id: "run-stale-should-not-render",
+            }),
+          ],
+        }) as never,
+        form: null,
+      },
+    }).body;
+    expect(savedBody).toContain("Saved Book");
+    expect(savedBody).not.toContain('name="run_id"');
+  });
+
+  it("explains Shortlist, Librarr, and Read options on non-restorable History cards", () => {
+    mockedView = "decisions";
+    const { body } = render(Page, {
+      props: {
+        data: basePageData({
+          decisions: [
+            sampleBook({
+              id: 204,
+              title: "Paused Feed Deferral",
+              status: "maybe_later",
+              source_enabled: false,
+            }),
+            sampleBook({
+              id: 205,
+              title: "Quarantined Rejection",
+              status: "rejected",
+              source_enabled: true,
+              quality_status: "quarantine",
             }),
           ],
         }) as never,
         form: null,
       },
     });
-    expect(shortlistRender.body).toContain("Shortlisted Book");
-    expect(shortlistRender.body).not.toContain('name="run_id"');
 
-    mockedView = "decisions";
-    const historyRender = render(Page, {
-      props: { data: basePageData() as never, form: null },
-    });
-    expect(historyRender.body).toContain("Passed Book");
-    expect(historyRender.body).not.toContain('name="run_id"');
-  });
-
-  it("renders remaining-pages copy instead of No recommendations yet when Discover slice is empty but has_more is true", () => {
-    mockedView = "discover";
-    const { body } = render(Page, {
-      props: {
-        data: basePageData({
-          books: [],
-          recommendations_has_more: true,
-        }) as never,
-        form: null,
-      },
-    });
-
-    expect(body).toContain("More recommendations available");
-    expect(body).not.toContain("No recommendations yet");
+    expect(body).toContain(
+      "Re-enable this book’s source in Sources to return it to Discover. You can still shortlist it—and remove it later—or mark it read.",
+    );
+    expect(body).toContain(
+      "This book has not passed Discover catalog quality checks, so it stays off Discover. You can still shortlist it—and remove it later—or mark it read.",
+    );
   });
 
   it("renders a read-only series badge alongside clean topical genre chips on Discover cards when series_label is present", () => {

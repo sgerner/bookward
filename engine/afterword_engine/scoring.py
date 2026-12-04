@@ -1,21 +1,136 @@
+import asyncio
+import itertools
 import json
 import logging
+import time
 import uuid
 from datetime import UTC, datetime
 
 import numpy as np
 
-from .database import fenced_async, rows, transaction, connect
-from .embeddings import get_embedder, content_hash, vector_blob
-from .ranking import rank_candidates
+from .database import (
+    JobClaimError,
+    RestoreEpochError,
+    SupersededEmbeddingTargetError,
+    connect,
+    fenced_async,
+    rows,
+    verify_connection_restore_fence,
+    verify_restore_fence,
+)
+from .embeddings import (
+    EmbeddingTargetFence,
+    EmbeddingTargetSupersededError,
+    LocalHashingEmbedder,
+    active_embedding_target_fence,
+    content_hash,
+    embedding_target_fence_scope,
+    get_embedder,
+    read_embedding_target_fence,
+    vector_blob,
+    verify_embedding_target_fence,
+)
 from .identity import (
     AsymmetricIdentityLookup,
     ReadIdentityIndex,
+    book_openlibrary_work_id,
     book_row_exact_and_prefix_match_keys,
 )
+from .jobs import (
+    fenced_write_transaction,
+    run_fenced_write_stage,
+    verify_active_job_claim,
+)
+from .ranking import (
+    calibrate_publication_era_with_profile,
+    rank_candidates,
+    rank_candidates_with_profile,
+)
+from .read_profile import ReadProfile, prepare_read_profile
+from .read_dates import normalized_date_sql
 from .subjects import normalize_subjects
+from .tenancy import ProfileDeletedError
+
 SCORING_BATCH_SIZE = 256
 LOGGER = logging.getLogger(__name__)
+GOODREADS_TO_READ_EXPLANATION = "On your Goodreads to-read shelf"
+STORYGRAPH_TO_READ_EXPLANATION = "On your StoryGraph to-read shelf"
+COMBINED_TO_READ_EXPLANATION = "On your Goodreads and StoryGraph to-read shelves"
+TO_READ_SHELF_PROVIDER_ORDER: tuple[tuple[str, str], ...] = (
+    ("goodreads", "Goodreads"),
+    ("storygraph", "StoryGraph"),
+    ("bookwyrm", "BookWyrm"),
+    ("calibre", "Calibre"),
+    ("openlibrary", "Open Library"),
+    ("openreads", "OpenReads"),
+    ("librarything", "LibraryThing"),
+)
+TO_READ_SHELF_PROVIDER_LABELS: dict[str, str] = dict(TO_READ_SHELF_PROVIDER_ORDER)
+VALID_TO_READ_SHELF_PROVIDERS: frozenset[str] = frozenset(TO_READ_SHELF_PROVIDER_LABELS)
+SHELF_SOURCE_TO_PROVIDER: dict[str, str] = {
+    "goodreads_csv": "goodreads",
+    "goodreads_rss": "goodreads",
+    "legacy": "goodreads",
+    "storygraph_csv": "storygraph",
+    "bookwyrm_csv": "bookwyrm",
+    "calibre_csv": "calibre",
+    "openlibrary_csv": "openlibrary",
+    "openreads_csv": "openreads",
+    "librarything_tsv": "librarything",
+}
+
+
+def to_read_shelf_provider(raw_source: object) -> str:
+    source_key = str(raw_source or "").strip()
+    return SHELF_SOURCE_TO_PROVIDER.get(source_key, "goodreads")
+
+
+def format_to_read_shelf_explanation(providers) -> str:
+    provider_set = {
+        str(item)
+        for item in providers
+        if str(item) in VALID_TO_READ_SHELF_PROVIDERS
+    }
+    ordered_labels = [
+        label
+        for slug, label in TO_READ_SHELF_PROVIDER_ORDER
+        if slug in provider_set
+    ]
+    if not ordered_labels:
+        return GOODREADS_TO_READ_EXPLANATION
+    if len(ordered_labels) == 1:
+        return f"On your {ordered_labels[0]} to-read shelf"
+    if len(ordered_labels) == 2:
+        return f"On your {ordered_labels[0]} and {ordered_labels[1]} to-read shelves"
+    leading = ", ".join(ordered_labels[:-1])
+    return f"On your {leading}, and {ordered_labels[-1]} to-read shelves"
+
+
+def _build_to_read_shelf_explanation_map() -> dict[str, tuple[str, ...]]:
+    slugs = [slug for slug, _label in TO_READ_SHELF_PROVIDER_ORDER]
+    mapping: dict[str, tuple[str, ...]] = {}
+    for size in range(1, len(slugs) + 1):
+        for combo in itertools.combinations(slugs, size):
+            canonical = tuple(sorted(combo))
+            mapping[format_to_read_shelf_explanation(combo)] = canonical
+    return mapping
+
+
+TO_READ_SHELF_EXPLANATION_PROVIDERS: dict[str, tuple[str, ...]] = (
+    _build_to_read_shelf_explanation_map()
+)
+TO_READ_SHELF_EXPLANATIONS: frozenset[str] = frozenset(
+    TO_READ_SHELF_EXPLANATION_PROVIDERS
+)
+
+
+async def _checkpoint_stage(*, for_write: bool = True) -> None:
+    """Yield to the event loop and enforce cancellation, claim, and restore fencing."""
+    await asyncio.sleep(0)
+    verify_restore_fence(for_write=for_write)
+    if for_write:
+        verify_active_job_claim()
+
 
 def document(item):
     # Read embeddings already exist in production with this exact representation.
@@ -38,6 +153,7 @@ def document(item):
         )
         if str(value or "").strip()
     )
+
 
 class _CachedVectorList(list):
     """Vector list carrying precomputed document hashes and SQLite cache metadata."""
@@ -71,42 +187,46 @@ class _CachedVectorList(list):
         self.queried_ids = queried_ids if queried_ids is not None else frozenset()
 
 
-@fenced_async
-async def cached_vectors(
-    embedder,
+def _lookup_cached_vectors_stage(
     entity_type,
+    backend_name,
+    model_name,
     items,
     *,
     force=False,
     persist=True,
     expected_dimensions=None,
+    as_numpy=False,
 ):
-    if expected_dimensions is not None and (
-        isinstance(expected_dimensions, bool)
-        or not isinstance(expected_dimensions, int)
-        or expected_dimensions <= 0
-    ):
-        raise ValueError("Expected embedding dimensions must be a positive integer")
+    verify_restore_fence(for_write=bool(force and persist and items))
+    if persist:
+        verify_active_job_claim()
     vectors, missing = [None] * len(items), []
 
     cached_by_id = {}
     embedding_rows: dict[int, tuple[str, int]] = {}
     entity_ids = [int(item["id"]) for item in items]
+    select_cols = (
+        "entity_id,dimensions,content_hash"
+        if force
+        else "entity_id,vector,dimensions,content_hash"
+    )
     # Keep the lookup bounded for large Goodreads imports while replacing the
     # per-item connection/query loop with a small number of batch reads.
     for start in range(0, len(entity_ids), 500):
-        batch_ids = entity_ids[start:start + 500]
+        batch_ids = entity_ids[start : start + 500]
         if not batch_ids:
             continue
         placeholders = ",".join("?" for _ in batch_ids)
         for cached in rows(
-            f"SELECT entity_id,vector,dimensions,content_hash FROM embeddings "
+            f"SELECT {select_cols} FROM embeddings "
             f"WHERE entity_type=? AND backend=? AND model=? "
             f"AND entity_id IN ({placeholders})",
-            (entity_type, embedder.name, embedder.model, *batch_ids),
+            (entity_type, backend_name, model_name, *batch_ids),
         ):
             entity_id = int(cached["entity_id"])
-            cached_by_id[entity_id] = cached
+            if not force:
+                cached_by_id[entity_id] = cached
             try:
                 stored_dims = (
                     0
@@ -119,16 +239,23 @@ async def cached_vectors(
                 str(cached["content_hash"] or ""),
                 stored_dims,
             )
+    if force and items and persist:
+        with connect() as con:
+            verify_connection_restore_fence(con, for_write=True)
+            verify_active_job_claim(con)
 
     document_hashes: dict[int, str] = {}
     cached_dimensions = set()
     for index, item in enumerate(items):
+        if index and index % 64 == 0:
+            time.sleep(0)
         entity_id = int(item["id"])
-        text = document(item); digest = content_hash(text)
+        text = document(item)
+        digest = content_hash(text)
         document_hashes[entity_id] = digest
         cached = None if force else cached_by_id.get(entity_id)
         if cached and cached["content_hash"] == digest:
-            vector = _cached_vector_values(cached)
+            vector = _cached_vector_values(cached, as_numpy=as_numpy)
             if vector is not None:
                 if expected_dimensions is not None and len(vector) != expected_dimensions:
                     raise ValueError(
@@ -138,54 +265,204 @@ async def cached_vectors(
                 vectors[index] = vector
                 cached_dimensions.add(len(vector))
                 continue
-        missing.append((index,item,text,digest))
+        missing.append((index, item, text, digest))
     if len(cached_dimensions) > 1:
         raise ValueError("Cached embedding dimensions are inconsistent; rebuild the affected cache")
-    if missing:
-        generated = []
-        for start in range(0, len(missing), 64):
-            generated.extend(await embedder.embed([entry[2] for entry in missing[start:start + 64]]))
-        if len(generated) != len(missing): raise ValueError("Embedding provider returned the wrong number of vectors")
-        generated, dimensions = _provider_vector_values(generated)
-        if not dimensions:
-            raise ValueError("Embedding provider returned invalid or inconsistent vectors")
-        if expected_dimensions is not None and dimensions != expected_dimensions:
-            raise ValueError(
-                "Embedding provider dimensions differ from expected dimensions; "
-                "rebuild the affected cache"
+    return (
+        vectors,
+        missing,
+        cached_dimensions,
+        document_hashes,
+        embedding_rows,
+        frozenset(entity_ids),
+    )
+
+
+def _finalize_cached_vectors_stage(
+    entity_type,
+    backend_name,
+    model_name,
+    vectors,
+    missing,
+    generated,
+    cached_dimensions,
+    embedding_rows=None,
+    *,
+    persist=True,
+    expected_dimensions=None,
+    as_numpy=False,
+    expected_fence: EmbeddingTargetFence | None = None,
+):
+    verify_restore_fence(for_write=bool(persist))
+    if persist:
+        verify_active_job_claim()
+    raw_generated = generated
+    if len(raw_generated) != len(missing):
+        raise ValueError("Embedding provider returned the wrong number of vectors")
+    if persist:
+        validated_generated, dimensions, blobs = _provider_vector_values(
+            raw_generated, include_blobs=True, as_numpy=as_numpy
+        )
+    else:
+        validated_generated, dimensions = _provider_vector_values(
+            raw_generated, as_numpy=as_numpy
+        )
+        blobs = None
+    if isinstance(raw_generated, list):
+        while raw_generated:
+            del raw_generated[-128:]
+            if raw_generated:
+                time.sleep(0)
+    if not dimensions:
+        raise ValueError("Embedding provider returned invalid or inconsistent vectors")
+    if expected_dimensions is not None and dimensions != expected_dimensions:
+        raise ValueError(
+            "Embedding provider dimensions differ from expected dimensions; "
+            "rebuild the affected cache"
+        )
+    if cached_dimensions and dimensions not in cached_dimensions:
+        raise ValueError(
+            "Embedding provider dimensions differ from valid cached vectors; rebuild the full cache"
+        )
+    if persist:
+        cache_rows = []
+        persisted_rows: dict[int, tuple[str, int]] = {}
+        for (index, item, _text, digest), vector, blob in zip(
+            missing, validated_generated, blobs
+        ):
+            entity_id = int(item["id"])
+            vectors[index] = vector
+            cache_rows.append(
+                (
+                    entity_type,
+                    item["id"],
+                    backend_name,
+                    model_name,
+                    blob,
+                    len(vector),
+                    digest,
+                )
             )
-        if cached_dimensions and dimensions not in cached_dimensions:
-            raise ValueError("Embedding provider dimensions differ from valid cached vectors; rebuild the full cache")
-        if persist:
-            cache_rows = []
-            persisted_rows: dict[int, tuple[str, int]] = {}
-            with transaction() as con:
-                for (index,item,_text,digest), vector in zip(missing,generated):
-                    entity_id = int(item["id"])
-                    vectors[index] = vector
-                    cache_rows.append(
-                        (
-                            entity_type,
-                            item["id"],
-                            embedder.name,
-                            embedder.model,
-                            vector_blob(vector),
-                            len(vector),
-                            digest,
-                        )
-                    )
-                    persisted_rows[entity_id] = (digest, len(vector))
+            persisted_rows[entity_id] = (digest, len(vector))
+        with fenced_write_transaction(
+            expected_fence=expected_fence,
+            check_embedding_target=True,
+        ) as con:
+            for start in range(0, len(cache_rows), 128):
+                if start:
+                    verify_active_job_claim(con)
                 con.executemany(
                     "INSERT INTO embeddings(entity_type,entity_id,backend,model,vector,dimensions,content_hash) "
                     "VALUES(?,?,?,?,?,?,?) ON CONFLICT(entity_type,entity_id,backend,model) "
                     "DO UPDATE SET vector=excluded.vector,dimensions=excluded.dimensions,"
                     "content_hash=excluded.content_hash,updated_at=CURRENT_TIMESTAMP",
-                    cache_rows,
+                    cache_rows[start : start + 128],
                 )
+        if isinstance(embedding_rows, dict):
             embedding_rows.update(persisted_rows)
+    else:
+        for (index, _item, _text, _digest), vector in zip(missing, validated_generated):
+            vectors[index] = vector
+    return vectors
+
+
+@fenced_async
+async def cached_vectors(
+    embedder,
+    entity_type,
+    items,
+    *,
+    force=False,
+    persist=True,
+    expected_dimensions=None,
+    expected_fence: EmbeddingTargetFence | None = None,
+    _as_numpy=False,
+):
+    if expected_dimensions is not None and (
+        isinstance(expected_dimensions, bool)
+        or not isinstance(expected_dimensions, int)
+        or expected_dimensions <= 0
+    ):
+        raise ValueError("Expected embedding dimensions must be a positive integer")
+    if persist:
+        verify_active_job_claim()
+    if not items:
+        return _CachedVectorList(
+            [],
+            entity_type=entity_type,
+            embedding_backend=embedder.name,
+            embedding_model=embedder.model,
+        )
+
+    (
+        vectors,
+        missing,
+        cached_dimensions,
+        document_hashes,
+        embedding_rows,
+        queried_ids,
+    ) = await asyncio.to_thread(
+        _lookup_cached_vectors_stage,
+        entity_type,
+        embedder.name,
+        embedder.model,
+        items,
+        force=force,
+        persist=persist,
+        expected_dimensions=expected_dimensions,
+        as_numpy=_as_numpy,
+    )
+    if missing:
+        use_numpy_embed = (
+            bool(_as_numpy)
+            and isinstance(embedder, LocalHashingEmbedder)
+            and "embed" not in embedder.__dict__
+            and "_embed_sync" not in embedder.__dict__
+            and type(embedder).embed is LocalHashingEmbedder.embed
+        )
+        generated = []
+        for start in range(0, len(missing), 64):
+            await _checkpoint_stage(for_write=bool(persist))
+            batch_texts = [entry[2] for entry in missing[start : start + 64]]
+            generated.extend(
+                await (
+                    embedder._embed_numpy(batch_texts)
+                    if use_numpy_embed
+                    else embedder.embed(batch_texts)
+                )
+            )
+        await _checkpoint_stage(for_write=bool(persist))
+        if persist:
+            vectors = await run_fenced_write_stage(
+                _finalize_cached_vectors_stage,
+                entity_type,
+                embedder.name,
+                embedder.model,
+                vectors,
+                missing,
+                generated,
+                cached_dimensions,
+                embedding_rows,
+                persist=persist,
+                expected_dimensions=expected_dimensions,
+                as_numpy=_as_numpy,
+                expected_fence=expected_fence,
+            )
         else:
-            for (index,_item,_text,_digest), vector in zip(missing,generated):
-                vectors[index] = vector
+            vectors = await asyncio.to_thread(
+                _finalize_cached_vectors_stage,
+                entity_type,
+                embedder.name,
+                embedder.model,
+                vectors,
+                missing,
+                generated,
+                cached_dimensions,
+                embedding_rows,
+                persist=persist,
+                expected_dimensions=expected_dimensions,
+                as_numpy=_as_numpy,
+            )
     return _CachedVectorList(
         vectors,
         entity_type=entity_type,
@@ -193,7 +470,7 @@ async def cached_vectors(
         embedding_model=embedder.model,
         document_hashes=document_hashes,
         embedding_rows=embedding_rows,
-        queried_ids=frozenset(entity_ids),
+        queried_ids=queried_ids,
     )
 
 
@@ -207,7 +484,7 @@ def _vector_dimensions(vectors):
     return next(iter(dimensions))
 
 
-def _cached_vector_values(cached):
+def _cached_vector_values(cached, *, as_numpy: bool = False):
     """Decode a cached float32 vector only when its stored shape is trustworthy."""
     try:
         raw = bytes(cached["vector"])
@@ -220,16 +497,22 @@ def _cached_vector_values(cached):
         if len(vector) != dimensions or not np.isfinite(vector).all():
             return None
         # Detach from SQLite's buffer and preserve intentional zero vectors.
-        return vector.copy().tolist()
+        copied = vector.copy()
+        return copied if as_numpy else copied.tolist()
     except (KeyError, TypeError, ValueError, OverflowError):
         return None
 
 
-def _provider_vector_values(vectors):
+def _provider_vector_values(
+    vectors, *, include_blobs: bool = False, as_numpy: bool = False
+):
     """Validate and canonicalize provider output before any vector is persisted."""
     validated = []
+    blobs = [] if include_blobs else None
     dimensions = None
-    for vector in vectors:
+    for idx, vector in enumerate(vectors):
+        if idx and idx % 64 == 0:
+            time.sleep(0)
         try:
             with np.errstate(over="ignore", invalid="ignore"):
                 array = np.asarray(vector, dtype=np.float32)
@@ -241,19 +524,36 @@ def _provider_vector_values(vectors):
             dimensions = len(array)
         elif len(array) != dimensions:
             raise ValueError("Embedding provider returned invalid or inconsistent vectors")
-        validated.append(array.tolist())
+        if blobs is not None:
+            blobs.append(array.tobytes())
+        validated.append(array.copy() if as_numpy else array.tolist())
+    if include_blobs:
+        return validated, dimensions, blobs
     return validated, dimensions
 
 
-@fenced_async
-async def score_all(backend=None, model=None, url=None, api_key=None, embedder=None):
+def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = None):
+    verify_restore_fence(for_write=True)
+    verify_active_job_claim()
+    with connect() as con:
+        verify_connection_restore_fence(con, for_write=True)
+        verify_active_job_claim(con)
+        fence = (
+            expected_fence
+            if expected_fence is not None
+            else active_embedding_target_fence()
+        )
+        if fence is None:
+            fence = read_embedding_target_fence(con)
+        else:
+            verify_embedding_target_fence(con, fence)
     read_history = rows("SELECT * FROM reads ORDER BY id")
     reads = [
         dict(row)
         for row in read_history
         if isinstance(row.get("rating"), (int, float))
         and not isinstance(row.get("rating"), bool)
-        and 1 <= row["rating"] <= 5
+        and 0 < row["rating"] <= 5
     ]
     read_metadata_rows = rows(
         "SELECT read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash "
@@ -265,11 +565,25 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
         read_identity_rows_with_current_verified_work_ids,
         resolve_eligible_candidate_sources,
     )
+    from .event_reversals import (
+        active_rejected_candidate_sql,
+        event_active_embedding_signal_sql,
+        feedback_active_sql,
+    )
+    from .quality import active_decision_identity_index, recover_stale_hidden_candidates
 
     read_identity_history = read_identity_rows_with_current_verified_work_ids(
         read_history, read_metadata_rows
     )
-    read_identity_index = ReadIdentityIndex.from_reads(read_identity_history)
+    read_history_keys: list[tuple[set[tuple[str, ...]], set[tuple[str, ...]]]] = []
+    read_identity_index = ReadIdentityIndex.from_reads(
+        read_identity_history, row_keys_out=read_history_keys
+    )
+    with fenced_write_transaction(
+        expected_fence=fence,
+        check_embedding_target=True,
+    ) as con:
+        recover_stale_hidden_candidates(con)
     cs_enabled_clause = (
         "    OR EXISTS ("
         "        SELECT 1 FROM candidate_sources cs "
@@ -280,31 +594,52 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
         else ""
     )
     candidates = rows(
-        "SELECT c.*, s.name source_name, COALESCE(s.weight, 1.0) source_weight, "
-        "q.openlibrary_work_id quality_openlibrary_work_id,"
-        "q.work_id quality_work_id,q.provider quality_provider,"
-        "q.provider_id AS quality_provider_id,"
-        "q.isbn13 quality_isbn13,q.isbn10 quality_isbn10,"
-        "COALESCE(q.isbn_verified,0) quality_isbn_verified,"
-        "q.quality_status quality_status,q.audit_version quality_audit_version,"
-        "CASE WHEN q.quality_score>0 THEN q.quality_score "
+        "SELECT c.*, COALESCE(s.name, '') AS source_name, "
+        "COALESCE(s.weight, 1.0) AS source_weight, "
+        "COALESCE(q.openlibrary_work_id, '') AS quality_openlibrary_work_id, "
+        "COALESCE(q.work_id, '') AS quality_work_id, "
+        "COALESCE(q.provider, '') AS quality_provider, "
+        "COALESCE(q.provider_id, '') AS quality_provider_id, "
+        "COALESCE(q.isbn13, '') AS quality_isbn13, "
+        "COALESCE(q.isbn10, '') AS quality_isbn10, "
+        "COALESCE(q.isbn_verified, 0) AS quality_isbn_verified, "
+        "COALESCE(q.quality_status, '') AS quality_status, "
+        "COALESCE(q.audit_version, '') AS quality_audit_version, "
+        "CASE WHEN COALESCE(q.quality_score, 0)>0 THEN q.quality_score "
         "WHEN q.quality_status='accepted' THEN 0.85 ELSE 0 END AS catalog_confidence "
-        "FROM candidates c LEFT JOIN sources s ON s.id=c.source_id "
-        "JOIN candidate_quality q ON q.candidate_id=c.id "
-        "WHERE c.status IN ('new','recommended','maybe_later') AND q.quality_status='accepted' "
-        "AND ("
-        f"    COALESCE(s.enabled, 0)=1 {cs_enabled_clause}"
-        ")"
+        "FROM candidates c "
+        "LEFT JOIN sources s ON s.id=c.source_id "
+        "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+        "WHERE c.status IN ('saved','imported') "
+        "OR (c.status IN ('new','recommended','maybe_later') "
+        "    AND q.quality_status='accepted' "
+        f"    AND (COALESCE(s.enabled, 0)=1 {cs_enabled_clause})) "
+        f"OR ({active_rejected_candidate_sql('c', 'f')} "
+        "    AND q.quality_status='accepted' "
+        f"    AND (COALESCE(s.enabled, 0)=1 {cs_enabled_clause}))"
     )
-    eligible_sources = resolve_eligible_candidate_sources(candidates)
-    eligible_ids = set(eligible_sources.keys())
+    source_gated_candidates = [
+        item
+        for item in candidates
+        if item["status"] in {"new", "recommended", "maybe_later", "rejected"}
+    ]
+    eligible_sources = resolve_eligible_candidate_sources(source_gated_candidates)
+    discover_eligible_ids = {
+        int(item["id"])
+        for item in candidates
+        if item["status"] in {"new", "recommended", "maybe_later"}
+        and int(item["id"]) in eligible_sources
+    }
     demote_ids = [
         int(item["id"])
         for item in rows("SELECT id FROM candidates WHERE status='recommended'")
-        if int(item["id"]) not in eligible_ids
+        if int(item["id"]) not in discover_eligible_ids
     ]
     if demote_ids:
-        with transaction() as con:
+        with fenced_write_transaction(
+            expected_fence=fence,
+            check_embedding_target=True,
+        ) as con:
             for start in range(0, len(demote_ids), 400):
                 batch = demote_ids[start : start + 400]
                 placeholders = ",".join("?" for _ in batch)
@@ -314,37 +649,86 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
                     WHERE status='recommended' AND id IN ({placeholders})""",
                     batch,
                 )
-    candidate_keys_by_id: dict[
+    precomputed_candidate_keys: dict[
         int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
     ] = {}
-    eligible_candidates = []
-    for item in candidates:
-        eligible_source = eligible_sources.get(int(item["id"]))
-        if eligible_source is None:
+    batch_index_keys_by_id: dict[
+        int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
+    ] = {}
+    unread_candidates = []
+    for idx, item in enumerate(candidates):
+        if idx and idx % 128 == 0:
+            time.sleep(0)
+        is_saved_or_imported = item["status"] in {"saved", "imported"}
+        eligible_source = (
+            None
+            if is_saved_or_imported
+            else eligible_sources.get(int(item["id"]))
+        )
+        if not is_saved_or_imported and eligible_source is None:
             continue
         candidate_keys = book_row_exact_and_prefix_match_keys(item)
         if read_identity_index.matches(item, candidate_keys=candidate_keys):
             continue
-        candidate_keys_by_id[int(item["id"])] = candidate_keys
-        eligible_candidates.append(
-            apply_eligible_source_attribution(dict(item), eligible_source)
+        precomputed_candidate_keys[int(item["id"])] = candidate_keys
+        unread_candidates.append((item, is_saved_or_imported, eligible_source, candidate_keys))
+    decision_index = active_decision_identity_index(
+        precomputed_keys=precomputed_candidate_keys
+    )
+    candidate_keys_by_id: dict[
+        int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
+    ] = {}
+    eligible_candidates = []
+    for idx, (
+        item,
+        is_saved_or_imported,
+        eligible_source,
+        candidate_keys,
+    ) in enumerate(unread_candidates):
+        if idx and idx % 128 == 0:
+            time.sleep(0)
+        if item.get("status") == "new" and decision_index.matches_keys(
+            *candidate_keys
+        ):
+            continue
+        cid = int(item["id"])
+        candidate_keys_by_id[cid] = candidate_keys
+        attributed_item = (
+            dict(item)
+            if is_saved_or_imported
+            else apply_eligible_source_attribution(dict(item), eligible_source)
         )
+        if attributed_item.get("source_url") == item.get("source_url") or "/works/ol" not in (
+            str(attributed_item.get("source_url") or "") + str(item.get("source_url") or "")
+        ).casefold():
+            batch_index_keys_by_id[cid] = candidate_keys
+        eligible_candidates.append(attributed_item)
     candidates = eligible_candidates
-    if not candidates: return 0
+    if not candidates:
+        return None
     interaction_candidates = rows(
-        """SELECT DISTINCT c.* FROM candidates c WHERE c.id IN (
+        f"""SELECT DISTINCT c.* FROM candidates c WHERE c.id IN (
             SELECT candidate_id FROM (
-                SELECT candidate_id,occurred_at FROM recommendation_events
-                WHERE event_type IN ('save','reject','restore','read','librarr_import')
+                SELECT e.candidate_id,
+                       COALESCE(
+                           CASE
+                               WHEN e.event_type='read' AND e.metadata IS NOT NULL AND json_valid(e.metadata)
+                               THEN datetime(json_extract(e.metadata, '$.rated_at'))
+                           END,
+                           e.occurred_at
+                       ) AS occurred_at
+                FROM recommendation_events e
+                WHERE e.event_type IN ('save','reject','restore','read','librarr_import')
+                  AND {event_active_embedding_signal_sql('e', 'uf', 'en', 'ufn')}
                 UNION ALL
-                SELECT f.candidate_id,f.created_at FROM feedback f
+                SELECT f.candidate_id,f.created_at AS occurred_at FROM feedback f
                 WHERE f.action IN ('save','reject','restore')
-                  AND f.undone_at IS NULL
+                  AND {feedback_active_sql('f')}
                   AND NOT EXISTS (
                     SELECT 1 FROM recommendation_events e
                     WHERE e.event_key='feedback:' || f.id
                   )
-            ) ORDER BY datetime(occurred_at) DESC LIMIT 5000
+            ) ORDER BY datetime({normalized_date_sql('occurred_at')}) DESC LIMIT 5000
         ) ORDER BY c.id"""
     )
     candidate_items_by_id = {int(item["id"]): item for item in candidates}
@@ -352,70 +736,338 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
         candidate_items_by_id.setdefault(int(item["id"]), item)
     candidate_items = list(candidate_items_by_id.values())
     from .publication_year_metadata import attach_publication_years
+
     with connect() as con:
+        verify_connection_restore_fence(con, for_write=True)
+        verify_active_job_claim(con)
         attach_publication_years(con, reads, candidates)
-    embedder = embedder or get_embedder(backend, model, url, api_key)
-    read_vectors = await cached_vectors(embedder,"read",reads)
-    all_candidate_vectors = await cached_vectors(
-        embedder,
-        "candidate",
+        shelf_rows = con.execute(
+            "SELECT shelf, source, title, author, additional_authors, isbn, openlibrary_work_id "
+            "FROM goodreads_shelf_items"
+        ).fetchall()
+    currently_reading_rows: list[dict] = []
+    to_read_rows: list[dict] = []
+    for srow in shelf_rows:
+        sdict = dict(srow)
+        if srow["shelf"] in {"currently-reading", "did-not-finish"}:
+            currently_reading_rows.append(sdict)
+        elif srow["shelf"] == "to-read":
+            to_read_rows.append(sdict)
+    currently_reading_lookup = AsymmetricIdentityLookup.from_rows(currently_reading_rows)
+    to_read_lookup = AsymmetricIdentityLookup.from_rows(to_read_rows)
+
+    projected_by_id = {
+        int(projected_row["id"]): (projected_row, row_keys)
+        for projected_row, row_keys in zip(read_identity_history, read_history_keys)
+    }
+    for read_item in reads:
+        projected_entry = projected_by_id.get(int(read_item["id"]))
+        if projected_entry is None:
+            continue
+        projected_row, row_keys = projected_entry
+        for field in (
+            "quality_work_id",
+            "quality_provider",
+            "read_metadata_work_id",
+            "read_metadata_identity_provider",
+            "read_metadata_identity_provider_id",
+            "read_metadata_identity_hash",
+        ):
+            if field in projected_row and field not in read_item:
+                read_item[field] = projected_row[field]
+        pub_work_id = book_openlibrary_work_id(
+            {"publication_work_id": read_item.get("publication_work_id")}
+        )
+        pub_work_token = pub_work_id.removeprefix("/works/") if pub_work_id else ""
+        if pub_work_token and ("work", "openlibrary", pub_work_token) not in row_keys[0]:
+            row_keys = (
+                {*row_keys[0], ("work", "openlibrary", pub_work_token)},
+                row_keys[1],
+            )
+        read_item["_precomputed_identity_keys"] = row_keys
+
+    return (
+        fence,
+        reads,
+        read_identity_history,
+        candidates,
         candidate_items,
-        expected_dimensions=_vector_dimensions(read_vectors),
+        candidate_keys_by_id,
+        batch_index_keys_by_id,
+        to_read_lookup,
+        currently_reading_lookup,
     )
+
+
+def _calibrate_scoring_era_stage(reads, read_vectors, candidates):
+    verify_restore_fence(for_write=True)
+    read_profile = prepare_read_profile(reads, read_vectors)
+    era_fit = calibrate_publication_era_with_profile(read_profile, candidates)
+    return read_profile, era_fit
+
+
+def _rank_scoring_candidates_stage(
+    reads,
+    read_vectors,
+    candidates,
+    candidate_items,
+    all_candidate_vectors,
+    era_fit,
+    to_read_lookup,
+    currently_reading_lookup,
+    candidate_keys_by_id=None,
+):
+    verify_restore_fence(for_write=True)
+
+    if (
+        isinstance(era_fit, tuple)
+        and len(era_fit) == 2
+        and isinstance(era_fit[0], ReadProfile)
+    ):
+        read_profile, resolved_era_fit = era_fit
+    else:
+        read_profile = prepare_read_profile(reads, read_vectors)
+        resolved_era_fit = era_fit
+
     vectors_by_id = {
         int(item["id"]): vector
         for item, vector in zip(candidate_items, all_candidate_vectors)
     }
     candidate_vectors = [vectors_by_id[int(item["id"])] for item in candidates]
-    with connect() as con:
-        shelf_rows = con.execute(
-            "SELECT shelf, title, author, additional_authors, isbn, openlibrary_work_id FROM goodreads_shelf_items"
-        ).fetchall()
-    currently_reading_rows: list[dict] = []
-    to_read_rows: list[dict] = []
-    for srow in shelf_rows:
-        target = currently_reading_rows if srow["shelf"] == "currently-reading" else to_read_rows
-        target.append(dict(srow))
-    currently_reading_lookup = AsymmetricIdentityLookup.from_rows(currently_reading_rows)
-    to_read_lookup = AsymmetricIdentityLookup.from_rows(to_read_rows)
-
-    ranked = rank_candidates(reads, read_vectors, candidates, candidate_vectors)
+    ranked = rank_candidates_with_profile(
+        read_profile,
+        candidates,
+        candidate_vectors,
+        era_fit=resolved_era_fit,
+    )
     candidate_inputs_by_id = {int(item["id"]): item for item in candidates}
-    batch_id = uuid.uuid4().hex
-    captured_at = datetime.now(UTC).isoformat()
-    with transaction() as con:
+    resolved_keys = candidate_keys_by_id if isinstance(candidate_keys_by_id, dict) else {}
+    hidden_ids: list[int] = []
+    scored_updates: list[tuple[dict, str, bool, list[str]]] = []
+    planned_written: list[dict] = []
+    planned_to_read_ids: list[int] = []
+    planned_to_read_sources: dict[int, list[str]] = {}
+
+    for idx, candidate in enumerate(ranked):
+        if idx and idx % 128 == 0:
+            time.sleep(0)
+        candidate_keys = resolved_keys.get(int(candidate["id"]))
+        if candidate_keys is None:
+            candidate_keys = book_row_exact_and_prefix_match_keys(candidate)
+        if (
+            currently_reading_lookup.matches(candidate, candidate_keys=candidate_keys)
+            and candidate.get("status") in {"new", "recommended"}
+        ):
+            hidden_ids.append(int(candidate["id"]))
+            continue
+        base_score = float(candidate["score"])
+        matched_to_read_rows = to_read_lookup.matching_rows(
+            candidate, candidate_keys=candidate_keys
+        )
+        on_to_read = bool(matched_to_read_rows)
+        matched_providers: list[str] = []
+        if on_to_read:
+            matched_providers = sorted(
+                {
+                    to_read_shelf_provider(srow.get("source"))
+                    for srow in matched_to_read_rows
+                }
+            )
+            shelf_explanation = format_to_read_shelf_explanation(matched_providers)
+            candidate["score"] = round(min(100.0, base_score + 10.0), 1)
+            explanation = [
+                item
+                for item in (candidate.get("explanation") or [])
+                if item not in TO_READ_SHELF_EXPLANATIONS
+            ]
+            explanation.insert(0, shelf_explanation)
+            candidate["explanation"] = explanation
+        candidate["base_score"] = base_score
+        candidate["shelf_boost"] = round(float(candidate["score"]) - base_score, 1)
+        candidate["on_goodreads_to_read"] = on_to_read
+        scored_updates.append(
+            (candidate, json.dumps(candidate["explanation"]), on_to_read, matched_providers)
+        )
+        planned_written.append(candidate)
+        if on_to_read:
+            cid = int(candidate["id"])
+            planned_to_read_ids.append(cid)
+            planned_to_read_sources[cid] = matched_providers
+
+    return (
+        vectors_by_id,
+        candidate_inputs_by_id,
+        hidden_ids,
+        scored_updates,
+        planned_written,
+        planned_to_read_ids,
+        planned_to_read_sources,
+    )
+
+
+def _evidence_cache_kwargs(
+    read_vectors,
+    all_candidate_vectors,
+    backend_name: str,
+    model_name: str,
+) -> dict[str, object]:
+    read_cache_matches = (
+        getattr(read_vectors, "embedding_backend", None) == backend_name
+        and getattr(read_vectors, "embedding_model", None) == model_name
+    )
+    candidate_cache_matches = (
+        getattr(all_candidate_vectors, "embedding_backend", None) == backend_name
+        and getattr(all_candidate_vectors, "embedding_model", None) == model_name
+    )
+    return {
+        "read_document_hashes": getattr(read_vectors, "document_hashes", None),
+        "candidate_document_hashes": getattr(
+            all_candidate_vectors, "document_hashes", None
+        ),
+        "read_embedding_rows": (
+            getattr(read_vectors, "embedding_rows", None)
+            if read_cache_matches
+            else None
+        ),
+        "candidate_embedding_rows": (
+            getattr(all_candidate_vectors, "embedding_rows", None)
+            if candidate_cache_matches
+            else None
+        ),
+        "queried_read_ids": (
+            getattr(read_vectors, "queried_ids", None)
+            if read_cache_matches
+            else None
+        ),
+        "queried_candidate_ids": (
+            getattr(all_candidate_vectors, "queried_ids", None)
+            if candidate_cache_matches
+            else None
+        ),
+    }
+
+
+def _compress_scoring_evidence_stage(
+    *,
+    captured_at: str,
+    read_identity_history,
+    reads,
+    candidate_inputs_by_id,
+    vectors_by_id,
+    planned_written,
+    planned_to_read_ids,
+    planned_to_read_sources=None,
+    read_vectors,
+    all_candidate_vectors=None,
+    backend_name: str,
+    model_name: str,
+):
+    verify_restore_fence(for_write=True)
+    if not planned_written:
+        return None, set(), False
+    planned_written_ids = {int(item["id"]) for item in planned_written}
+    written_inputs = [
+        candidate_inputs_by_id[candidate_id]
+        for candidate_id in candidate_inputs_by_id
+        if candidate_id in planned_written_ids
+    ]
+    written_vectors = {
+        candidate_id: vectors_by_id[candidate_id]
+        for candidate_id in planned_written_ids
+    }
+    try:
+        from .scoring_evidence import (
+            build_scoring_batch_evidence,
+            compress_scoring_batch_evidence,
+        )
+
+        evidence = build_scoring_batch_evidence(
+            None,
+            captured_at=captured_at,
+            read_history=read_identity_history,
+            rated_reads=reads,
+            candidates=written_inputs,
+            ranked=planned_written,
+            read_vectors=read_vectors,
+            candidate_vectors=written_vectors,
+            backend=backend_name,
+            model=model_name,
+            scoring_batch_size=SCORING_BATCH_SIZE,
+            to_read_candidate_ids=planned_to_read_ids,
+            to_read_candidate_sources=planned_to_read_sources,
+            **_evidence_cache_kwargs(
+                read_vectors,
+                all_candidate_vectors,
+                backend_name,
+                model_name,
+            ),
+        )
+        compress_scoring_batch_evidence(evidence)
+        return evidence, planned_written_ids, False
+    except (
+        RestoreEpochError,
+        ProfileDeletedError,
+        JobClaimError,
+        EmbeddingTargetSupersededError,
+        SupersededEmbeddingTargetError,
+    ):
+        raise
+    except Exception:
+        return None, planned_written_ids, True
+
+
+def _persist_scores_stage(
+    *,
+    batch_id: str,
+    captured_at: str,
+    hidden_ids: list[int],
+    scored_updates: list[tuple[dict, str, bool]],
+    precompressed_evidence,
+    planned_written_ids: set[int],
+    evidence_failed: bool,
+    read_identity_history,
+    reads,
+    candidate_inputs_by_id,
+    vectors_by_id,
+    read_vectors,
+    all_candidate_vectors=None,
+    backend_name: str,
+    model_name: str,
+    batch_index_keys_by_id=None,
+    expected_fence: EmbeddingTargetFence | None = None,
+) -> None:
+    verify_restore_fence(for_write=True)
+    verify_active_job_claim()
+    with fenced_write_transaction(
+        expected_fence=expected_fence,
+        check_embedding_target=True,
+    ) as con:
+        for hid_idx, hidden_id in enumerate(hidden_ids):
+            if hid_idx and hid_idx % 64 == 0:
+                verify_active_job_claim(con)
+            con.execute(
+                "UPDATE candidates SET status='hidden', score=0, explanation='[]', score_batch_id=NULL, "
+                "updated_at=CURRENT_TIMESTAMP WHERE id=? AND status IN ('new', 'recommended')",
+                (hidden_id,),
+            )
         written = []
         to_read_written_ids: list[int] = []
-        for candidate in ranked:
-            candidate_keys = candidate_keys_by_id.get(int(candidate["id"]))
-            if candidate_keys is None:
-                candidate_keys = book_row_exact_and_prefix_match_keys(candidate)
-            if (
-                currently_reading_lookup.matches(candidate, candidate_keys=candidate_keys)
-                and candidate.get("status") in {"new", "recommended"}
-            ):
-                con.execute(
-                    "UPDATE candidates SET status='hidden', score=0, explanation='[]', score_batch_id=NULL, "
-                    "updated_at=CURRENT_TIMESTAMP WHERE id=? AND status IN ('new', 'recommended')",
-                    (candidate["id"],),
-                )
-                continue
-            base_score = float(candidate["score"])
-            on_to_read = to_read_lookup.matches(candidate, candidate_keys=candidate_keys)
-            if on_to_read:
-                candidate["score"] = round(min(100.0, base_score + 10.0), 1)
-                explanation = list(candidate.get("explanation") or [])
-                if "On your Goodreads to-read shelf" not in explanation:
-                    explanation.insert(0, "On your Goodreads to-read shelf")
-                candidate["explanation"] = explanation
-            candidate["base_score"] = base_score
-            candidate["shelf_boost"] = round(float(candidate["score"]) - base_score, 1)
-            candidate["on_goodreads_to_read"] = on_to_read
+        to_read_written_sources: dict[int, list[str]] = {}
+        for upd_idx, entry in enumerate(scored_updates):
+            if len(entry) == 4:
+                candidate, explanation_json, on_to_read, matched_providers = entry
+            else:
+                candidate, explanation_json, on_to_read = entry
+                matched_providers = ["goodreads"] if on_to_read else []
+            if upd_idx and upd_idx % 64 == 0:
+                verify_active_job_claim(con)
+                if upd_idx % 128 == 0:
+                    time.sleep(0)
             cursor = con.execute(
                 "UPDATE candidates SET score=?, explanation=?, score_batch_id=NULL, "
                 "status=CASE WHEN status='new' THEN 'recommended' ELSE status END, "
                 "updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                (candidate["score"], json.dumps(candidate["explanation"]), candidate["id"]),
+                (candidate["score"], explanation_json, candidate["id"]),
             )
             if cursor.rowcount != 1:
                 continue
@@ -425,75 +1077,61 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
             )
             written.append(candidate)
             if on_to_read:
-                to_read_written_ids.append(int(candidate["id"]))
+                cid = int(candidate["id"])
+                to_read_written_ids.append(cid)
+                to_read_written_sources[cid] = matched_providers
         if written:
+            verify_active_job_claim(con)
+            if evidence_failed:
+                LOGGER.warning("Could not persist base-score evidence; scores were still written")
+                return
             written_ids = {int(item["id"]) for item in written}
-            written_inputs = [
-                candidate_inputs_by_id[candidate_id]
-                for candidate_id in candidate_inputs_by_id
-                if candidate_id in written_ids
-            ]
-            written_vectors = {
-                candidate_id: vectors_by_id[candidate_id]
-                for candidate_id in written_ids
-            }
             try:
                 from .scoring_evidence import (
                     build_scoring_batch_evidence,
                     persist_scoring_batch,
                 )
 
-                read_cache_matches = (
-                    getattr(read_vectors, "embedding_backend", None) == embedder.name
-                    and getattr(read_vectors, "embedding_model", None) == embedder.model
-                )
-                candidate_cache_matches = (
-                    getattr(all_candidate_vectors, "embedding_backend", None)
-                    == embedder.name
-                    and getattr(all_candidate_vectors, "embedding_model", None)
-                    == embedder.model
-                )
                 con.execute("SAVEPOINT scoring_batch_evidence")
-                evidence = build_scoring_batch_evidence(
-                    con,
-                    captured_at=captured_at,
-                    read_history=read_identity_history,
-                    rated_reads=reads,
-                    candidates=written_inputs,
-                    ranked=written,
-                    read_vectors=read_vectors,
-                    candidate_vectors=written_vectors,
-                    backend=embedder.name,
-                    model=embedder.model,
-                    scoring_batch_size=SCORING_BATCH_SIZE,
-                    to_read_candidate_ids=to_read_written_ids,
-                    read_document_hashes=getattr(read_vectors, "document_hashes", None),
-                    candidate_document_hashes=getattr(
-                        all_candidate_vectors, "document_hashes", None
-                    ),
-                    read_embedding_rows=(
-                        getattr(read_vectors, "embedding_rows", None)
-                        if read_cache_matches
-                        else None
-                    ),
-                    candidate_embedding_rows=(
-                        getattr(all_candidate_vectors, "embedding_rows", None)
-                        if candidate_cache_matches
-                        else None
-                    ),
-                    queried_read_ids=(
-                        getattr(read_vectors, "queried_ids", None)
-                        if read_cache_matches
-                        else None
-                    ),
-                    queried_candidate_ids=(
-                        getattr(all_candidate_vectors, "queried_ids", None)
-                        if candidate_cache_matches
-                        else None
-                    ),
-                )
+                if precompressed_evidence is not None and written_ids == planned_written_ids:
+                    evidence = precompressed_evidence
+                else:
+                    written_inputs = [
+                        candidate_inputs_by_id[candidate_id]
+                        for candidate_id in candidate_inputs_by_id
+                        if candidate_id in written_ids
+                    ]
+                    written_vectors = {
+                        candidate_id: vectors_by_id[candidate_id]
+                        for candidate_id in written_ids
+                    }
+                    evidence = build_scoring_batch_evidence(
+                        con,
+                        captured_at=captured_at,
+                        read_history=read_identity_history,
+                        rated_reads=reads,
+                        candidates=written_inputs,
+                        ranked=written,
+                        read_vectors=read_vectors,
+                        candidate_vectors=written_vectors,
+                        backend=backend_name,
+                        model=model_name,
+                        scoring_batch_size=SCORING_BATCH_SIZE,
+                        to_read_candidate_ids=to_read_written_ids,
+                        to_read_candidate_sources=to_read_written_sources,
+                        **_evidence_cache_kwargs(
+                            read_vectors,
+                            all_candidate_vectors,
+                            backend_name,
+                            model_name,
+                        ),
+                    )
+                verify_active_job_claim(con)
                 capture_status = persist_scoring_batch(
-                    con, batch_id=batch_id, evidence=evidence
+                    con,
+                    batch_id=batch_id,
+                    evidence=evidence,
+                    candidate_match_keys=batch_index_keys_by_id,
                 )
                 if capture_status in {"complete", "incomplete"}:
                     marks = ",".join("?" for _ in written_ids)
@@ -502,6 +1140,14 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
                         (batch_id, *sorted(written_ids)),
                     )
                 con.execute("RELEASE SAVEPOINT scoring_batch_evidence")
+            except (
+                RestoreEpochError,
+                ProfileDeletedError,
+                JobClaimError,
+                EmbeddingTargetSupersededError,
+                SupersededEmbeddingTargetError,
+            ):
+                raise
             except Exception:
                 try:
                     con.execute("ROLLBACK TO SAVEPOINT scoring_batch_evidence")
@@ -509,11 +1155,258 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
                 except Exception:
                     pass
                 LOGGER.warning("Could not persist base-score evidence; scores were still written")
-    return len(candidates)
 
 
 @fenced_async
-async def rebuild_all_embeddings(backend=None, model=None, url=None, api_key=None):
+async def score_all(
+    backend=None,
+    model=None,
+    url=None,
+    api_key=None,
+    embedder=None,
+    *,
+    expected_fence: EmbeddingTargetFence | None = None,
+):
+    loaded = await run_fenced_write_stage(
+        _load_scoring_inputs_stage,
+        expected_fence=expected_fence,
+    )
+    if loaded is None:
+        return 0
+    (
+        fence,
+        reads,
+        read_identity_history,
+        candidates,
+        candidate_items,
+        candidate_keys_by_id,
+        batch_index_keys_by_id,
+        to_read_lookup,
+        currently_reading_lookup,
+    ) = loaded
+    await _checkpoint_stage()
+
+    if embedder is None:
+        embedder = await asyncio.to_thread(
+            lambda: get_embedder(backend, model, url, api_key)
+        )
+        await _checkpoint_stage()
+
+    with embedding_target_fence_scope(fence):
+        read_vectors = await cached_vectors(
+            embedder,
+            "read",
+            reads,
+            expected_fence=fence,
+            _as_numpy=True,
+        )
+        await _checkpoint_stage()
+        expected_dimensions = await asyncio.to_thread(_vector_dimensions, read_vectors)
+        all_candidate_vectors = await cached_vectors(
+            embedder,
+            "candidate",
+            candidate_items,
+            expected_dimensions=expected_dimensions,
+            expected_fence=fence,
+            _as_numpy=True,
+        )
+    await _checkpoint_stage()
+
+    era_fit = await asyncio.to_thread(
+        _calibrate_scoring_era_stage,
+        reads,
+        read_vectors,
+        candidates,
+    )
+    await _checkpoint_stage()
+
+    (
+        vectors_by_id,
+        candidate_inputs_by_id,
+        hidden_ids,
+        scored_updates,
+        planned_written,
+        planned_to_read_ids,
+        planned_to_read_sources,
+    ) = await asyncio.to_thread(
+        _rank_scoring_candidates_stage,
+        reads,
+        read_vectors,
+        candidates,
+        candidate_items,
+        all_candidate_vectors,
+        era_fit,
+        to_read_lookup,
+        currently_reading_lookup,
+        candidate_keys_by_id,
+    )
+    await _checkpoint_stage()
+
+    batch_id = uuid.uuid4().hex
+    captured_at = datetime.now(UTC).isoformat()
+    precompressed_evidence, planned_written_ids, evidence_failed = await asyncio.to_thread(
+        lambda: _compress_scoring_evidence_stage(
+            captured_at=captured_at,
+            read_identity_history=read_identity_history,
+            reads=reads,
+            candidate_inputs_by_id=candidate_inputs_by_id,
+            vectors_by_id=vectors_by_id,
+            planned_written=planned_written,
+            planned_to_read_ids=planned_to_read_ids,
+            planned_to_read_sources=planned_to_read_sources,
+            read_vectors=read_vectors,
+            all_candidate_vectors=all_candidate_vectors,
+            backend_name=embedder.name,
+            model_name=embedder.model,
+        )
+    )
+    await _checkpoint_stage()
+
+    await run_fenced_write_stage(
+        _persist_scores_stage,
+        batch_id=batch_id,
+        captured_at=captured_at,
+        hidden_ids=hidden_ids,
+        scored_updates=scored_updates,
+        precompressed_evidence=precompressed_evidence,
+        planned_written_ids=planned_written_ids,
+        evidence_failed=evidence_failed,
+        read_identity_history=read_identity_history,
+        reads=reads,
+        candidate_inputs_by_id=candidate_inputs_by_id,
+        vectors_by_id=vectors_by_id,
+        read_vectors=read_vectors,
+        all_candidate_vectors=all_candidate_vectors,
+        backend_name=embedder.name,
+        model_name=embedder.model,
+        batch_index_keys_by_id=batch_index_keys_by_id,
+        expected_fence=fence,
+    )
+    return len(candidates)
+
+
+def _load_rebuild_inputs_stage(
+    backend,
+    model,
+    url,
+    api_key,
+    *,
+    expected_fence: EmbeddingTargetFence | None = None,
+):
+    verify_restore_fence(for_write=True)
+    verify_active_job_claim()
+    with connect() as con:
+        verify_connection_restore_fence(con, for_write=True)
+        verify_active_job_claim(con)
+        fence = (
+            expected_fence
+            if expected_fence is not None
+            else active_embedding_target_fence()
+        )
+        if fence is None:
+            fence = read_embedding_target_fence(con)
+        else:
+            verify_embedding_target_fence(con, fence)
+    embedder = get_embedder(backend, model, url, api_key)
+    reads = rows("SELECT * FROM reads")
+    candidates = rows("SELECT * FROM candidates")
+    return fence, embedder, reads, candidates
+
+
+def _prepare_rebuild_rows_stage(
+    backend_name: str,
+    model_name: str,
+    reads,
+    read_vectors,
+    candidates,
+    candidate_vectors,
+):
+    verify_restore_fence(for_write=True)
+    verify_active_job_claim()
+    replacement_rows = []
+    keep_keys: set[tuple[str, int]] = set()
+    doc_hashes_by_type = {
+        "read": getattr(read_vectors, "document_hashes", None),
+        "candidate": getattr(candidate_vectors, "document_hashes", None),
+    }
+    for entity_type, items, vectors in (
+        ("read", reads, read_vectors),
+        ("candidate", candidates, candidate_vectors),
+    ):
+        known_hashes = doc_hashes_by_type[entity_type]
+        for idx, (item, vector) in enumerate(zip(items, vectors)):
+            if idx and idx % 64 == 0:
+                time.sleep(0)
+            entity_id = int(item["id"])
+            keep_keys.add((entity_type, entity_id))
+            digest = (
+                known_hashes.get(entity_id)
+                if isinstance(known_hashes, dict)
+                else None
+            )
+            if not digest:
+                digest = content_hash(document(item))
+            replacement_rows.append(
+                (
+                    entity_type,
+                    entity_id,
+                    backend_name,
+                    model_name,
+                    vector_blob(vector),
+                    len(vector),
+                    digest,
+                )
+            )
+    return replacement_rows, keep_keys
+
+
+def _persist_rebuilt_embeddings_stage(
+    backend_name: str,
+    model_name: str,
+    replacement_rows: list[tuple],
+    keep_keys: set[tuple[str, int]],
+    *,
+    expected_fence: EmbeddingTargetFence | None = None,
+) -> None:
+    verify_restore_fence(for_write=True)
+    verify_active_job_claim()
+    with fenced_write_transaction(
+        expected_fence=expected_fence,
+        check_embedding_target=True,
+    ) as con:
+        if replacement_rows:
+            for start in range(0, len(replacement_rows), 128):
+                if start:
+                    verify_active_job_claim(con)
+                con.executemany(
+                    "INSERT INTO embeddings(entity_type,entity_id,backend,model,vector,dimensions,content_hash) "
+                    "VALUES(?,?,?,?,?,?,?) ON CONFLICT(entity_type,entity_id,backend,model) "
+                    "DO UPDATE SET vector=excluded.vector,dimensions=excluded.dimensions,"
+                    "content_hash=excluded.content_hash,updated_at=CURRENT_TIMESTAMP",
+                    replacement_rows[start : start + 128],
+                )
+        verify_active_job_claim(con)
+        stale_rowids = [
+            (int(existing["rowid"]),)
+            for existing in con.execute(
+                "SELECT rowid, entity_type, entity_id FROM embeddings WHERE backend=? AND model=?",
+                (backend_name, model_name),
+            ).fetchall()
+            if (existing["entity_type"], int(existing["entity_id"])) not in keep_keys
+        ]
+        if stale_rowids:
+            con.executemany("DELETE FROM embeddings WHERE rowid=?", stale_rowids)
+
+
+@fenced_async
+async def rebuild_all_embeddings(
+    backend=None,
+    model=None,
+    url=None,
+    api_key=None,
+    *,
+    expected_fence: EmbeddingTargetFence | None = None,
+):
     """Generate a fresh embedding set for every stored read and candidate.
 
     Scoring intentionally embeds only rated reads and active candidates for
@@ -522,43 +1415,60 @@ async def rebuild_all_embeddings(backend=None, model=None, url=None, api_key=Non
     vectors for the selected provider are replaced only after the complete
     replacement set has been generated successfully.
     """
-    embedder = get_embedder(backend, model, url, api_key)
-    reads = rows("SELECT * FROM reads")
-    candidates = rows("SELECT * FROM candidates")
+    fence, embedder, reads, candidates = await run_fenced_write_stage(
+        _load_rebuild_inputs_stage,
+        backend,
+        model,
+        url,
+        api_key,
+        expected_fence=expected_fence,
+    )
+    await _checkpoint_stage()
     # Generate off to the side first. A provider failure must leave both the
     # current provider cache and caches for other providers untouched.
-    read_vectors = await cached_vectors(embedder, "read", reads, force=True, persist=False)
+    read_vectors = await cached_vectors(
+        embedder, "read", reads, force=True, persist=False, _as_numpy=True
+    )
+    await _checkpoint_stage()
+    expected_dimensions = await asyncio.to_thread(_vector_dimensions, read_vectors)
     candidate_vectors = await cached_vectors(
         embedder,
         "candidate",
         candidates,
         force=True,
         persist=False,
-        expected_dimensions=_vector_dimensions(read_vectors),
+        expected_dimensions=expected_dimensions,
+        _as_numpy=True,
     )
-    with transaction() as con:
-        con.execute(
-            "DELETE FROM embeddings WHERE backend=? AND model=?",
-            (embedder.name, embedder.model),
+    await _checkpoint_stage()
+    replacement_rows, keep_keys = await asyncio.to_thread(
+        _prepare_rebuild_rows_stage,
+        embedder.name,
+        embedder.model,
+        reads,
+        read_vectors,
+        candidates,
+        candidate_vectors,
+    )
+    await _checkpoint_stage()
+    await run_fenced_write_stage(
+        _persist_rebuilt_embeddings_stage,
+        embedder.name,
+        embedder.model,
+        replacement_rows,
+        keep_keys,
+        expected_fence=fence,
+    )
+    await _checkpoint_stage()
+    with embedding_target_fence_scope(fence):
+        scored = await score_all(
+            backend,
+            model,
+            url,
+            api_key,
+            embedder=embedder,
+            expected_fence=fence,
         )
-        for entity_type, items, vectors in (
-            ("read", reads, read_vectors),
-            ("candidate", candidates, candidate_vectors),
-        ):
-            for item, vector in zip(items, vectors):
-                con.execute(
-                    "INSERT INTO embeddings(entity_type,entity_id,backend,model,vector,dimensions,content_hash) VALUES(?,?,?,?,?,?,?)",
-                    (
-                        entity_type,
-                        item["id"],
-                        embedder.name,
-                        embedder.model,
-                        vector_blob(vector),
-                        len(vector),
-                        content_hash(document(item)),
-                    ),
-                )
-    scored = await score_all(backend, model, url, api_key, embedder=embedder)
     return {
         "embeddings": len(reads) + len(candidates),
         "scored": scored,

@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 
@@ -31,9 +32,9 @@ def _seed_candidate(
     description: str = "A richly drawn speculative novel.",
     status: str = "recommended",
     source_id: int = 1,
-    source_url: str | None = None,
 ) -> int:
     key = normalize_key(title, author)
+    work_num = int.from_bytes(hashlib.sha256(key.encode("utf-8")).digest()[:6], "big") + 100000
     cursor = con.execute(
         """
         INSERT INTO candidates (
@@ -51,7 +52,7 @@ def _seed_candidate(
             "2026-10-01",
             "day",
             json.dumps(genres),
-            source_url or f"https://openlibrary.org/works/OL{abs(hash(key)) % 900000 + 100000}W",
+            f"https://openlibrary.org/works/OL{work_num}W",
             score,
             json.dumps(["Strong thematic alignment"]),
             status,
@@ -155,6 +156,49 @@ def test_overview_exposes_full_pool_genres_and_server_filters_beyond_page_one(da
             offset += len(batch)
         assert len(collected_ids) == 20
         assert len(set(collected_ids)) == 20
+
+
+def test_filtered_discover_applies_full_pool_cache_before_pagination(database, monkeypatch):
+    from afterword_engine import llm_reranker
+
+    monkeypatch.setattr(settings, "exploration_enabled", False)
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        base_first = _seed_candidate(
+            con, title="Quasar Cipher", author="A. Reader", score=100, genres=["Sci-fi"]
+        )
+        cached_first = _seed_candidate(
+            con, title="Quasar Beacon", author="B. Reader", score=99.5, genres=["Sci-fi"]
+        )
+        unmatched = _seed_candidate(
+            con, title="Distant Station", author="C. Reader", score=98, genres=["Sci-fi"]
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO settings(key, value) VALUES ('llm_rerank_enabled', '1')"
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO settings(key, value) VALUES ('llm_rerank_api_key', ?)",
+            (seal("test-cache-key"),),
+        )
+
+    def cached_rerank(reads, candidates, **kwargs):
+        by_id = {item["id"]: item for item in candidates}
+        assert set(by_id) == {base_first, cached_first, unmatched}
+        return [by_id[unmatched], by_id[cached_first], by_id[base_first]], {
+            "applied": True,
+            "cached": True,
+        }
+
+    monkeypatch.setattr(llm_reranker, "try_cached_rerank", cached_rerank)
+    with TestClient(app, headers=authenticated_headers()) as client:
+        for offset, expected in enumerate([cached_first, base_first]):
+            response = client.get(
+                "/api/recommendations",
+                params={"status": "recommended", "search": "quasar", "limit": 1, "offset": offset},
+            )
+            assert response.status_code == 200
+            assert [item["id"] for item in response.json()] == [expected]
+            assert response.headers["X-Bookward-Has-More"] == ("true" if offset == 0 else "false")
 
 
 def test_filtered_recommendations_skip_llm_reranker_and_full_slate_evidence(
@@ -434,289 +478,656 @@ def test_decision_archive_orders_newest_active_decision_first_and_filters_by_sta
         assert [item["id"] for item in searched_decisions] == [low_score_id]
 
 
-def test_genre_filter_runs_diversification_after_filtering_without_stale_global_swaps(
-    database,
+def test_filtered_recommendations_diversify_after_filtering_preserve_pagination_and_omit_excluded_genre_variety_notes(
+    database, monkeypatch
 ):
+    from afterword_engine.identity import book_row_author_identity_keys
+    from afterword_engine.main import tracked_recommendations
+
     with transaction() as con:
         con.execute("DELETE FROM candidates")
         con.execute("DELETE FROM candidate_quality")
-        # Seed 3 high-scoring Space Opera books by one author so an unfiltered global pass
-        # would swap "High Fantasy Gem" (93.5) ahead of "Global Repeat 3" (94.0) with a variety note.
-        _seed_candidate(
+        # Seed 3 top-scoring Cyber Noir books by the same author so unfiltered global
+        # diversification swaps the highest-scoring Space Opera book (Book 4) into rank 3
+        # with an author-repeat variety note on unfiltered views.
+        c1 = _seed_candidate(
             con,
-            title="Higher Fantasy Leader",
-            author="Fantasy Leader Author",
-            score=96.0,
-            genres=["Fantasy"],
+            title="Noir Repeat One",
+            author="Noir Crowder",
+            score=99.0,
+            genres=["Cyber Noir"],
         )
-        _seed_candidate(
+        c2 = _seed_candidate(
             con,
-            title="Global Repeat 1",
-            author="Global Repeat Author",
+            title="Noir Repeat Two",
+            author="Noir Crowder",
+            score=98.5,
+            genres=["Cyber Noir"],
+        )
+        c3 = _seed_candidate(
+            con,
+            title="Noir Repeat Three",
+            author="Noir Crowder",
+            score=98.0,
+            genres=["Cyber Noir"],
+        )
+        # Seed Space Opera books: 3 books sharing contributor "A. B. Spacer" across initials,
+        # role notes, and co-authors, followed by distinct Space Opera authors so post-filter
+        # diversification caps A. B. Spacer at 2 in the Space Opera top-8 without giving the
+        # first Space Opera book a stale Cyber Noir variety note!
+        s1 = _seed_candidate(
+            con,
+            title="Starlight Frontier One",
+            author="A. B. Spacer (Goodreads Author)",
+            score=97.5,
+            genres=["Space Opera"],
+            description="Galactic armada expedition alpha.",
+        )
+        s2 = _seed_candidate(
+            con,
+            title="Starlight Frontier Two",
+            author="A.B. Spacer & CoPilot One",
+            score=97.0,
+            genres=["Space Opera"],
+            description="Galactic armada expedition beta.",
+        )
+        s3 = _seed_candidate(
+            con,
+            title="Starlight Frontier Three",
+            author="A. B. Spacer, Jr.",
+            score=96.2,
+            genres=["Space Opera"],
+            description="Galactic armada expedition gamma.",
+        )
+        orbit_scores = (97.2, 96.8, 96.6, 96.4, 96.0, 95.8, 95.6)
+        others = []
+        for idx, orbit_score in enumerate(orbit_scores, start=1):
+            others.append(
+                _seed_candidate(
+                    con,
+                    title=f"Independent Orbit {idx}",
+                    author=f"Orbit Writer {idx}",
+                    score=orbit_score,
+                    genres=["Space Opera"],
+                    description=f"Galactic armada independent voyage {idx}.",
+                )
+            )
+        all_ids = [c1, c2, c3, s1, s2, s3, *others]
+
+    # Orthogonal cached vectors ensure only contributor-repeat swaps occur, with zero embedder calls.
+    vectors = {cid: [0.0] * len(all_ids) for cid in all_ids}
+    for pos, cid in enumerate(all_ids):
+        vectors[cid][pos] = 1.0
+    monkeypatch.setattr(
+        "afterword_engine.main.load_cached_candidate_vectors",
+        lambda items, connection=None: vectors,
+    )
+    monkeypatch.setattr(
+        "afterword_engine.main.get_embedder",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("Serving must never instantiate an embedder")
+        ),
+    )
+
+    # Unfiltered slate promotes s1 into slot 3 with a variety note because Noir Crowder had 3 books.
+    unfiltered, _ = tracked_recommendations(status="recommended", limit=8, offset=0)
+    unfiltered_s1 = next(item for item in unfiltered if item["id"] == s1)
+    assert any("Moved up for variety" in line for line in unfiltered_s1["explanation"])
+
+    # Enable LLM reranking in settings and guard httpx clients so filtered queries prove zero external LLM calls.
+    import httpx
+
+    with transaction() as con:
+        for key, value, secret in (
+            ("llm_rerank_enabled", "1", 0),
+            ("llm_rerank_api_url", "https://api.openai.com/v1", 0),
+            ("llm_rerank_model", "gpt-4o-mini", 0),
+            ("llm_rerank_api_key", seal("sk-test-filtered-never-called"), 1),
+        ):
+            con.execute(
+                "INSERT INTO settings(key, value, secret) VALUES(?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value, secret=excluded.secret",
+                (key, value, secret),
+            )
+    monkeypatch.setattr(
+        httpx,
+        "Client",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("Filtered serving must never call external LLM reranker")
+        ),
+    )
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("Filtered serving must never call external LLM reranker")
+        ),
+    )
+
+    # Filtered genre query computes full-pool summary BEFORE filtering and diversifies AFTER filtering.
+    pool_summary: dict = {}
+    filtered_full, _ = tracked_recommendations(
+        status="recommended",
+        limit=20,
+        offset=0,
+        genre="Space Opera",
+        pool_summary=pool_summary,
+    )
+    assert pool_summary["recommended_total"] == len(all_ids)
+    assert pool_summary["recommendation_genres"] == ["Cyber Noir", "Space Opera"]
+
+    # s1 is #1 in Space Opera, so it was NOT moved up in Space Opera and carries ZERO excluded-genre variety notes!
+    assert filtered_full[0]["id"] == s1
+    assert not any(
+        "Moved up for variety" in line for line in filtered_full[0]["explanation"]
+    )
+
+    # Filtered top-8 caps normalized contributor "ab spacer" at 2 (pushing s3 out of top-8 within MAX_DISPLACEMENT=3)
+    # and promotes Independent Orbit 5 & 6 with variety notes.
+    top_eight = filtered_full[:8]
+    spacer_in_top_eight = [
+        item["id"]
+        for item in top_eight
+        if "ab spacer" in book_row_author_identity_keys(item)
+    ]
+    assert spacer_in_top_eight == [s1, s2]
+    assert top_eight[6]["id"] == others[4]
+    assert top_eight[7]["id"] == others[5]
+    assert any("Moved up for variety" in line for line in top_eight[6]["explanation"])
+
+    # Filtered pagination matches the diversified filtered order across page boundaries.
+    page_one, _ = tracked_recommendations(
+        status="recommended", limit=4, offset=0, genre="Space Opera"
+    )
+    page_two, _ = tracked_recommendations(
+        status="recommended", limit=4, offset=4, genre="Space Opera"
+    )
+    assert [item["id"] for item in page_one] + [item["id"] for item in page_two] == [
+        item["id"] for item in top_eight
+    ]
+
+    # Search filter also diversifies matching results after filtering.
+    searched, _ = tracked_recommendations(
+        status="recommended", limit=8, offset=0, search="galactic armada"
+    )
+    assert [item["id"] for item in searched] == [item["id"] for item in top_eight]
+
+
+def test_filtered_slate_maintains_stable_rank_and_diversity_with_mixed_coauthor_identities(
+    database, monkeypatch
+):
+    from afterword_engine.identity import book_row_author_identity_keys
+    from afterword_engine.main import tracked_recommendations
+
+    monkeypatch.setattr(settings, "exploration_enabled", False)
+
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM candidate_quality")
+
+        # Higher-scoring Cyber Noir books by A. B. Meridian should not consume
+        # Meridian's 2-book cap inside the Space Opera filtered slate.
+        n1 = _seed_candidate(
+            con,
+            title="Noir Prologue 1",
+            author="A. B. Meridian",
+            score=99.5,
+            genres=["Cyber Noir"],
+            description="Rain-slicked neon investigation.",
+        )
+        n2 = _seed_candidate(
+            con,
+            title="Noir Prologue 2",
+            author="A.B. Meridian & V. K. Cipher",
+            score=99.0,
+            genres=["Cyber Noir"],
+            description="Rain-slicked neon investigation.",
+        )
+
+        # Space Opera pool with mixed co-author spellings, secondary co-author
+        # saturation ("cd relay" reaches 2 books via m2 + r1), and tied scores.
+        m1 = _seed_candidate(
+            con,
+            title="Meridian Drift 1",
+            author="A. B. Meridian (Goodreads Author)",
+            score=98.0,
+            genres=["Space Opera"],
+            description="Deep fleet expedition across uncharted relays.",
+        )
+        m2 = _seed_candidate(
+            con,
+            title="Relay Horizon",
+            author="C. D. Relay & A.B. Meridian",
+            score=97.5,
+            genres=["Space Opera"],
+            description="Deep fleet expedition across uncharted relays.",
+        )
+        r1 = _seed_candidate(
+            con,
+            title="Relay Solo Command",
+            author="C.D. Relay (Author)",
+            score=97.0,
+            genres=["Space Opera"],
+            description="Deep fleet expedition across uncharted relays.",
+        )
+        lead_1 = _seed_candidate(
+            con,
+            title="Anchor Station",
+            author="U. V. Anchor",
+            score=96.8,
+            genres=["Space Opera"],
+            description="Deep fleet expedition across uncharted relays.",
+        )
+        lead_2 = _seed_candidate(
+            con,
+            title="Harbor Array",
+            author="W. X. Harbor",
+            score=96.6,
+            genres=["Space Opera"],
+            description="Deep fleet expedition across uncharted relays.",
+        )
+        lead_3 = _seed_candidate(
+            con,
+            title="Citadel Ring",
+            author="Y. Z. Citadel",
+            score=96.4,
+            genres=["Space Opera"],
+            description="Deep fleet expedition across uncharted relays.",
+        )
+        # Slot 7 (index 6): 3rd book for "ab meridian" -> swaps out of top-8.
+        m3 = _seed_candidate(
+            con,
+            title="Meridian Beacon",
+            author="A. B. Meridian, Jr. with E. F. Beacon",
+            score=96.2,
+            genres=["Space Opera"],
+            description="Deep fleet expedition across uncharted relays.",
+        )
+        # Slot 8 (index 7): 3rd book for "cd relay" -> must NOT be chosen to
+        # replace m3, and must itself swap out when slot 8 is evaluated.
+        r2 = _seed_candidate(
+            con,
+            title="Relay Prism Accord",
+            author="G. H. Prism & C. D. Relay",
+            score=96.0,
+            genres=["Space Opera"],
+            description="Deep fleet expedition across uncharted relays.",
+        )
+        # Tied-score eligible replacements to verify deterministic rank order.
+        tie_a = _seed_candidate(
+            con,
+            title="Independent Starlane Alpha",
+            author="H. J. Solis",
             score=95.0,
             genres=["Space Opera"],
+            description="Deep fleet expedition across uncharted relays.",
         )
-        _seed_candidate(
+        tie_b = _seed_candidate(
             con,
-            title="Global Repeat 2",
-            author="Global Repeat Author",
+            title="Independent Starlane Beta",
+            author="K. L. Vance & M. N. Tor",
+            score=95.0,
+            genres=["Space Opera"],
+            description="Deep fleet expedition across uncharted relays.",
+        )
+        tail_1 = _seed_candidate(
+            con,
+            title="Independent Starlane Gamma",
+            author="P. Q. Arden",
             score=94.5,
             genres=["Space Opera"],
-        )
-        _seed_candidate(
-            con,
-            title="Global Repeat 3",
-            author="Global Repeat Author",
-            score=94.0,
-            genres=["Space Opera"],
-        )
-        _seed_candidate(
-            con,
-            title="High Fantasy Gem",
-            author="Distinct Fantasy Author",
-            score=93.5,
-            genres=["Fantasy"],
-        )
-        _seed_candidate(
-            con,
-            title="Lower Fantasy Tail",
-            author="Third Fantasy Author",
-            score=82.0,
-            genres=["Fantasy"],
+            description="Deep fleet expedition across uncharted relays.",
         )
 
-        # Seed a Cyberpunk subset where 3 books share one author and a distinct author sits within
-        # MAX_DISPLACEMENT=3 and MAX_SCORE_SACRIFICE=5.0 so filtered diversification swaps it in.
-        _seed_candidate(
-            con,
-            title="Cyber Repeat 1",
-            author="Cyber Prolific",
-            score=91.0,
-            genres=["Cyberpunk"],
-        )
-        _seed_candidate(
-            con,
-            title="Cyber Repeat 2",
-            author="Cyber Prolific",
-            score=90.5,
-            genres=["Cyberpunk"],
-        )
-        _seed_candidate(
-            con,
-            title="Cyber Repeat 3",
-            author="Cyber Prolific",
-            score=90.0,
-            genres=["Cyberpunk"],
-        )
-        _seed_candidate(
-            con,
-            title="Cyber Diverse Pick",
-            author="Distinct Cyber Author",
-            score=88.5,
-            genres=["Cyberpunk"],
-        )
+    all_ids = [
+        n1,
+        n2,
+        m1,
+        m2,
+        r1,
+        lead_1,
+        lead_2,
+        lead_3,
+        m3,
+        r2,
+        tie_a,
+        tie_b,
+        tail_1,
+    ]
+    vectors = {cid: [0.0] * len(all_ids) for cid in all_ids}
+    for pos, cid in enumerate(all_ids):
+        vectors[cid][pos] = 1.0
+    monkeypatch.setattr(
+        "afterword_engine.main.load_cached_candidate_vectors",
+        lambda items, connection=None: vectors,
+    )
 
-    with TestClient(app, headers=authenticated_headers()) as client:
-        # Unfiltered Discover swaps High Fantasy Gem ahead of Global Repeat 3 and attaches variety note.
-        unfiltered = client.get(
-            "/api/recommendations", params={"status": "recommended", "limit": 8}
-        )
-        assert unfiltered.status_code == 200
-        unfiltered_by_title = {item["title"]: item for item in unfiltered.json()}
-        assert any(
-            "Moved up for variety so one author does not crowd your top picks" in note
-            for note in unfiltered_by_title["High Fantasy Gem"]["explanation"]
-        )
+    first_full, _ = tracked_recommendations(
+        status="recommended", limit=20, offset=0, genre="Space Opera"
+    )
+    second_full, _ = tracked_recommendations(
+        status="recommended", limit=20, offset=0, genre="Space Opera"
+    )
+    full_ids = [item["id"] for item in first_full]
+    assert full_ids == [item["id"] for item in second_full]
+    assert len(full_ids) == 11
 
-        # Filtering by Fantasy ranks strictly by score and omits variety notes when no filtered swap occurs.
-        fantasy_res = client.get(
-            "/api/recommendations",
-            params={"status": "recommended", "genre": "Fantasy", "limit": 8},
-        )
-        assert fantasy_res.status_code == 200
-        assert fantasy_res.headers.get("x-bookward-has-more") == "false"
-        fantasy_items = fantasy_res.json()
-        assert [item["title"] for item in fantasy_items] == [
-            "Higher Fantasy Leader",
-            "High Fantasy Gem",
-            "Lower Fantasy Tail",
+    # Meridian's first two Space Opera books stay at #1 and #2 despite n1/n2 in Cyber Noir;
+    # m3 and r2 at indices 6 and 7 swap out for tie_b and tie_a (recommendation_list breaks
+    # tied scores by id DESC, and diversify_discovery_slate preserves that input order)
+    # without promoting r2 (saturated "cd relay") into slot 7.
+    assert full_ids[:8] == [m1, m2, r1, lead_1, lead_2, lead_3, tie_b, tie_a]
+    assert full_ids[8:] == [m3, r2, tail_1]
+
+    top_eight = first_full[:8]
+    contributor_counts: dict[str, int] = {}
+    for item in top_eight:
+        for key in book_row_author_identity_keys(item):
+            contributor_counts[key] = contributor_counts.get(key, 0) + 1
+    assert contributor_counts["ab meridian"] == 2
+    assert contributor_counts["cd relay"] == 2
+    assert all(count <= 2 for count in contributor_counts.values())
+
+    # Paginated filtered slates preserve exact rank stability and contiguous impression positions.
+    page_1, run_1 = tracked_recommendations(
+        status="recommended", limit=4, offset=0, genre="Space Opera"
+    )
+    page_2, run_2 = tracked_recommendations(
+        status="recommended", limit=4, offset=4, genre="Space Opera"
+    )
+    page_3, run_3 = tracked_recommendations(
+        status="recommended", limit=4, offset=8, genre="Space Opera"
+    )
+    paged_ids = [item["id"] for item in [*page_1, *page_2, *page_3]]
+    assert paged_ids == full_ids
+
+    with transaction() as con:
+        ranks_1 = [
+            r["rank"]
+            for r in con.execute(
+                "SELECT rank FROM recommendation_impressions WHERE run_id=? ORDER BY rank",
+                (run_1,),
+            ).fetchall()
         ]
-        for item in fantasy_items:
-            assert all(
-                "Moved up for variety" not in note
-                for note in item["explanation"]
-            )
-
-        # Filtering by Cyberpunk runs bounded diversification on the filtered slate and attaches variety note.
-        cyber_res = client.get(
-            "/api/recommendations",
-            params={"status": "recommended", "genre": "Cyberpunk", "limit": 8},
-        )
-        assert cyber_res.status_code == 200
-        assert cyber_res.headers.get("x-bookward-has-more") == "false"
-        cyber_items = cyber_res.json()
-        assert [item["title"] for item in cyber_items] == [
-            "Cyber Repeat 1",
-            "Cyber Repeat 2",
-            "Cyber Diverse Pick",
-            "Cyber Repeat 3",
+        ranks_2 = [
+            r["rank"]
+            for r in con.execute(
+                "SELECT rank FROM recommendation_impressions WHERE run_id=? ORDER BY rank",
+                (run_2,),
+            ).fetchall()
         ]
-        assert sum(1 for item in cyber_items[:3] if item["author"] == "Cyber Prolific") == 2
-        assert any(
-            "Moved up for variety so one author does not crowd your top picks" in note
-            for note in cyber_items[2]["explanation"]
-        )
+        ranks_3 = [
+            r["rank"]
+            for r in con.execute(
+                "SELECT rank FROM recommendation_impressions WHERE run_id=? ORDER BY rank",
+                (run_3,),
+            ).fetchall()
+        ]
+    assert ranks_1 == [1, 2, 3, 4]
+    assert ranks_2 == [5, 6, 7, 8]
+    assert ranks_3 == [9, 10, 11]
 
 
-def test_recommendations_header_pagination_and_offset_impression_ranks_across_private_and_v1_endpoints(
-    database,
-):
-    from afterword_engine.database import rows
-    from afterword_engine.evaluation import ips_ndcg_at_k, ips_precision_at_k, load_rows
+def test_rescored_additional_authors_candidates_update_weekly_digest_preview(database):
+    import asyncio
+    from afterword_engine.digest import digest_preview
+    from afterword_engine.scoring import score_all
 
     with transaction() as con:
         con.execute("DELETE FROM candidates")
         con.execute("DELETE FROM candidate_quality")
-        for idx in range(1, 36):
-            _seed_candidate(
-                con,
-                title=f"Discover Slate {idx:02d}",
-                author=f"Distinct Author {idx:02d}",
-                score=float(100 - idx * 0.5),
-                genres=["Science Fiction"],
-                status="recommended",
-                source_url=f"https://openlibrary.org/works/OL810{idx:03d}W",
+        con.execute("DELETE FROM reads")
+        con.execute(
+            "INSERT INTO reads(title, author, additional_authors, rating, read_at, source) "
+            "VALUES('Good Omens', 'Neil Gaiman', 'Terry Pratchett', 5, '2026-05-01', 'goodreads_csv')"
+        )
+        for idx in range(1, 5):
+            con.execute(
+                "INSERT INTO reads(title, author, rating, read_at, source) VALUES(?, ?, 3, '2026-04-01', 'goodreads_csv')",
+                (f"Neutral Read {idx}", f"Neutral Author {idx}"),
             )
-        _seed_candidate(
+        coauthor_cid = _seed_candidate(
             con,
-            title="Shortlisted Entry",
-            author="Saved Author",
-            score=91.0,
+            title="Going Postal",
+            author="Terry Pratchett (Goodreads Author)",
+            score=0.0,
             genres=["Fantasy"],
-            status="saved",
-            source_url="https://openlibrary.org/works/OL810901W",
+            status="new",
         )
-        _seed_candidate(
+        other_cid = _seed_candidate(
             con,
-            title="Imported Entry",
-            author="Imported Author",
-            score=90.0,
+            title="Unrelated Fantasy",
+            author="Different Fantasy Writer",
+            score=0.0,
             genres=["Fantasy"],
-            status="imported",
-            source_url="https://openlibrary.org/works/OL810902W",
+            status="new",
         )
 
-    headers = authenticated_headers()
-    with TestClient(app, headers=headers) as client:
-        # Page 1 (offset=0, limit=8): exact 8 items, X-Bookward-Has-More: true, 8 impressions ranked 1..8.
-        page_one = client.get(
-            "/api/recommendations",
-            params={"status": "recommended", "limit": 8, "offset": 0},
-        )
-        assert page_one.status_code == 200
-        assert page_one.headers.get("x-bookward-has-more") == "true"
-        page_one_items = page_one.json()
-        assert isinstance(page_one_items, list)
-        assert len(page_one_items) == 8
-        run_page_one = page_one.headers.get("x-bookward-recommendation-run")
-        assert run_page_one
-        assert all(item["recommendation_run_id"] == run_page_one for item in page_one_items)
+    class _ConstantEmbedder:
+        name = "local"
+        model = "digest-coauthor-test"
 
-        p1_impressions = rows(
-            "SELECT candidate_id, rank FROM recommendation_impressions WHERE run_id=? ORDER BY rank",
-            (run_page_one,),
-        )
-        assert len(p1_impressions) == 8
-        assert [imp["rank"] for imp in p1_impressions] == list(range(1, 9))
+        async def embed(self, texts):
+            return [[1.0, 0.0] for _ in texts]
 
-        # Page 4 (offset=24, limit=8): exact 8 items, X-Bookward-Has-More: true, 8 impressions ranked 25..32.
-        page_four = client.get(
-            "/api/recommendations",
-            params={"status": "recommended", "limit": 8, "offset": 24},
-        )
-        assert page_four.status_code == 200
-        assert page_four.headers.get("x-bookward-has-more") == "true"
-        page_four_items = page_four.json()
-        assert len(page_four_items) == 8
-        run_page_four = page_four.headers.get("x-bookward-recommendation-run")
-        assert run_page_four and run_page_four != run_page_one
+    assert asyncio.run(score_all(embedder=_ConstantEmbedder())) == 2
 
-        p4_impressions = rows(
-            "SELECT candidate_id, rank FROM recommendation_impressions WHERE run_id=? ORDER BY rank",
-            (run_page_four,),
-        )
-        assert len(p4_impressions) == 8
-        assert [imp["rank"] for imp in p4_impressions] == list(range(25, 33))
-        p4_archived = rows(
-            "SELECT candidate_id, rank FROM recommendation_evidence_exposures WHERE run_id=? ORDER BY rank",
-            (run_page_four,),
-        )
-        assert [exp["rank"] for exp in p4_archived] == list(range(25, 33))
+    preview = digest_preview(
+        {
+            "digest_minimum_score": 0,
+            "digest_maximum_books": 5,
+            "digest_only_new": False,
+        }
+    )
+    assert [item["id"] for item in preview["items"][:2]] == [coauthor_cid, other_cid]
+    assert preview["items"][0]["score"] > preview["items"][1]["score"]
+    assert "You rated a book by this author highly" in preview["items"][0]["explanation"]
 
-        # Verify evaluation.py computes positive IPS metrics at k=32 (and None/0 at k=8) for rank 26!
-        rank_26_candidate_id = int(page_four_items[1]["id"])
-        fb_res = client.post(
-            f"/api/recommendations/{rank_26_candidate_id}/feedback",
-            json={"action": "save", "run_id": run_page_four},
+
+def test_digest_review_mints_personalized_run_and_replays_evidence(database):
+    from afterword_engine.database import connect, rows
+    from afterword_engine.decision_evidence import (
+        load_decision_evidence,
+        verify_decision_evidence_replay,
+    )
+    from afterword_engine.main import tracked_recommendations
+
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM candidate_quality")
+        seeded_ids: list[int] = []
+        for idx in range(1, 31):
+            is_boosted_digest_pick = idx in {2, 30}
+            cid = _seed_candidate(
+                con,
+                title=f"Digest Catalog {idx:02d}",
+                author=(
+                    "Beloved Digest Author"
+                    if is_boosted_digest_pick
+                    else f"Catalog Writer {idx:02d}"
+                ),
+                score=float(100 - idx),
+                genres=(
+                    ["Xenolinguistics", "Space Opera"]
+                    if is_boosted_digest_pick
+                    else ["Contemporary Fiction"]
+                ),
+            )
+            seeded_ids.append(cid)
+        # Seed mixed positive and negative interaction history so empirical-Bayes
+        # personalization adjusts Digest Review scores relative to raw SQL scores.
+        for hist_idx in range(1, 9):
+            hist_id = _seed_candidate(
+                con,
+                title=f"Prior Favorite {hist_idx:02d}",
+                author="Beloved Digest Author",
+                score=82.0,
+                genres=["Science Fiction", "Space Opera"],
+                status="saved",
+            )
+            con.execute(
+                "INSERT INTO recommendation_events("
+                "event_key,candidate_id,event_type,source,occurred_at"
+                ") VALUES(?,?,?,?,CURRENT_TIMESTAMP)",
+                (f"seed-save:{hist_idx}", hist_id, "save", "ui"),
+            )
+        for rej_idx in range(1, 9):
+            rej_id = _seed_candidate(
+                con,
+                title=f"Prior Reject {rej_idx:02d}",
+                author=f"Disliked Writer {rej_idx:02d}",
+                score=65.0,
+                genres=["Mystery", "Thriller"],
+                status="rejected",
+            )
+            con.execute(
+                "INSERT INTO recommendation_events("
+                "event_key,candidate_id,event_type,source,occurred_at"
+                ") VALUES(?,?,?,?,CURRENT_TIMESTAMP)",
+                (f"seed-reject:{rej_idx}", rej_id, "reject", "ui"),
+            )
+        already_shortlisted_id = seeded_ids[4]
+        con.execute(
+            "UPDATE candidates SET status='saved' WHERE id=?",
+            (already_shortlisted_id,),
         )
-        assert fb_res.status_code == 200
-        p4_eval_rows = [
-            item for item in load_rows(database) if item["run_id"] == run_page_four
+        digest_pick_ids = [seeded_ids[1], already_shortlisted_id, seeded_ids[29]]
+        con.execute(
+            "INSERT INTO notification_deliveries("
+            "id,period_key,channel,status,recipient,candidate_ids"
+            ") VALUES(?,?,?,?,?,?)",
+            (
+                "delivery-2026-w39",
+                "2026-W39",
+                "discord",
+                "sent",
+                "webhook",
+                json.dumps(digest_pick_ids),
+            ),
+        )
+        con.execute(
+            "INSERT INTO notification_deliveries("
+            "id,period_key,channel,status,recipient,candidate_ids"
+            ") VALUES(?,?,?,?,?,?)",
+            (
+                "delivery-2026-w40-resolved",
+                "2026-W40",
+                "discord",
+                "sent",
+                "webhook",
+                json.dumps([already_shortlisted_id]),
+            ),
+        )
+
+    expected_items, _ = tracked_recommendations(
+        status="recommended",
+        limit=len(digest_pick_ids),
+        candidate_ids=digest_pick_ids,
+        surface="digest_review",
+        track=False,
+    )
+    expected_by_id = {item["id"]: item["score"] for item in expected_items}
+    assert set(expected_by_id) == {seeded_ids[1], seeded_ids[29]}
+    assert expected_by_id[seeded_ids[29]] != 70.0
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        # Pure preview requests stay strictly read-only (#394 coordination).
+        preview_res = client.get("/api/digest/preview")
+        assert preview_res.status_code == 200
+        assert row("SELECT COUNT(*) count FROM recommendation_runs")["count"] == 0
+        assert row("SELECT COUNT(*) count FROM recommendation_impressions")["count"] == 0
+
+        for view_param in (None, "discover"):
+            for flag_name in ("track_recommendations", "track_impressions"):
+                overview_params: dict[str, object] = {
+                    "recommendation_limit": 24,
+                    "decision_limit": 24,
+                    flag_name: "false",
+                }
+                if view_param is not None:
+                    overview_params["view"] = view_param
+                untracked = client.get("/api/overview", params=overview_params)
+                assert untracked.status_code == 200
+                untracked_payload = untracked.json()
+                assert untracked_payload["recommendation_run_id"] == ""
+                if view_param == "discover":
+                    assert untracked_payload["hydrated"]["discover"] is False
+                assert all(
+                    item["recommendation_run_id"] == ""
+                    for item in untracked_payload["recommendations"]
+                )
+                assert row("SELECT COUNT(*) count FROM recommendation_runs")["count"] == 0
+                assert row("SELECT COUNT(*) count FROM recommendation_impressions")["count"] == 0
+
+        # A resolved digest period with zero unread recommended books mints zero runs.
+        resolved_review = client.get("/api/digest/review", params={"period": "2026-W40"})
+        assert resolved_review.status_code == 200
+        assert resolved_review.json() == {
+            "period": "2026-W40",
+            "ids": [already_shortlisted_id],
+            "found": True,
+            "recommendation_run_id": "",
+            "items": [],
+        }
+        assert row("SELECT COUNT(*) count FROM recommendation_runs")["count"] == 0
+
+        review_res = client.get("/api/digest/review", params={"period": "2026-W39"})
+        assert review_res.status_code == 200
+        review = review_res.json()
+        run_id = review["recommendation_run_id"]
+        assert review["found"] is True
+        assert review["ids"] == digest_pick_ids
+        assert isinstance(run_id, str) and len(run_id) >= 8
+        assert [item["id"] for item in review["items"]] == [
+            item["id"] for item in expected_items
         ]
-        assert ips_precision_at_k(p4_eval_rows, 8) is None
-        assert (ips_precision_at_k(p4_eval_rows, 32) or 0.0) > 0.0
-        assert (ips_ndcg_at_k(p4_eval_rows, 32) or 0.0) > 0.0
+        for item in review["items"]:
+            assert item["status"] == "recommended"
+            assert item["recommendation_run_id"] == run_id
+            assert item["score"] == pytest.approx(expected_by_id[item["id"]])
+            assert item["explanation"]
 
-        # Terminal page (offset=32, limit=8): remaining 2 items (35 seeded - 1 saved above = 34), X-Bookward-Has-More: false.
-        last_page = client.get(
-            "/api/recommendations",
-            params={"status": "recommended", "limit": 8, "offset": 32},
+        runs = rows("SELECT id, metadata FROM recommendation_runs")
+        assert len(runs) == 1
+        assert runs[0]["id"] == run_id
+        assert json.loads(runs[0]["metadata"])["surface"] == "digest_review"
+        impressions = rows(
+            "SELECT candidate_id FROM recommendation_impressions WHERE run_id=? ORDER BY rank",
+            (run_id,),
         )
-        assert last_page.status_code == 200
-        assert last_page.headers.get("x-bookward-has-more") == "false"
-        assert len(last_page.json()) == 2
+        assert [item["candidate_id"] for item in impressions] == [
+            item["id"] for item in review["items"]
+        ]
 
-        # Non-discovery status ("saved") logs zero runs/impressions and omits run IDs.
-        runs_before_saved = row("SELECT COUNT(*) count FROM recommendation_runs")["count"]
-        saved_res = client.get(
-            "/api/recommendations",
-            params={"status": "saved", "limit": 8, "offset": 0},
+        with connect() as con:
+            evidence = load_decision_evidence(con, run_id)
+            assert evidence is not None
+            assert evidence["decision"]["request_context"]["surface"] == "digest_review"
+            replay = verify_decision_evidence_replay(evidence)
+            assert replay["matches_archived"] is True
+
+        token = client.post(
+            "/api/settings/api-tokens", json={"name": "Automation Reader"}
+        ).json()["token"]
+        v1_overview = client.get(
+            "/api/v1/overview",
+            headers={"Authorization": f"Bearer {token}"},
         )
-        assert saved_res.status_code == 200
-        assert saved_res.headers.get("x-bookward-has-more") == "false"
-        assert saved_res.headers.get("x-bookward-recommendation-run") is None
-        saved_items = saved_res.json()
-        assert len(saved_items) == 3
-        assert all(item["recommendation_run_id"] == "" for item in saved_items)
-        assert row("SELECT COUNT(*) count FROM recommendation_runs")["count"] == runs_before_saved
-
-        # Public /api/v1/recommendations preserves JSON array contract + X-Bookward-Has-More header.
-        tok_res = client.post("/api/settings/api-tokens", json={"name": "pagination-spec"})
-        assert tok_res.status_code == 200
-        api_token = tok_res.json()["token"]
-
-    with TestClient(app, headers={"Authorization": f"Bearer {api_token}"}) as v1_client:
-        v1_p1 = v1_client.get(
-            "/api/v1/recommendations",
-            params={"status": "recommended", "limit": 8, "offset": 0},
+        assert v1_overview.status_code == 200
+        v1_payload = v1_overview.json()
+        v1_run_id = v1_payload["recommendation_run_id"]
+        assert isinstance(v1_run_id, str) and len(v1_run_id) >= 8
+        assert any(
+            item["status"] == "recommended" for item in v1_payload["recommendations"]
         )
-        assert v1_p1.status_code == 200
-        assert v1_p1.headers.get("x-bookward-has-more") == "true"
-        assert v1_p1.headers.get("x-bookward-recommendation-run")
-        v1_items = v1_p1.json()
-        assert isinstance(v1_items, list)
-        assert len(v1_items) == 8
-
-        runs_before_v1_saved = row("SELECT COUNT(*) count FROM recommendation_runs")["count"]
-        v1_saved = v1_client.get(
-            "/api/v1/recommendations",
-            params={"status": "saved", "limit": 8, "offset": 0},
+        assert any(
+            item["status"] == "saved" for item in v1_payload["recommendations"]
         )
-        assert v1_saved.status_code == 200
-        assert v1_saved.headers.get("x-bookward-has-more") == "false"
-        assert v1_saved.headers.get("x-bookward-recommendation-run") is None
-        assert v1_saved.json()[0]["recommendation_run_id"] == ""
-        assert row("SELECT COUNT(*) count FROM recommendation_runs")["count"] == runs_before_v1_saved
+        assert all(
+            item["recommendation_run_id"]
+            == (v1_run_id if item["status"] == "recommended" else "")
+            for item in v1_payload["recommendations"]
+        )
 
 
 def test_overview_decision_archive_summarizes_visible_rows_beyond_the_page(database):
@@ -785,332 +1196,3 @@ def test_overview_decision_archive_summarizes_visible_rows_beyond_the_page(datab
         assert payload["decision_genres"] == [
             f"Archive Genre {idx:02d}" for idx in range(4, 29)
         ]
-
-
-def test_post_rerank_filtering_is_decoupled_from_pagination_and_transport():
-    from fastapi import Response
-    import afterword_engine.main as main_module
-
-    raw_pool = [
-        {
-            "id": 1,
-            "title": "Nebula Archive",
-            "author": "Writer One",
-            "status": "recommended",
-            "score": 92.0,
-            "genres": ["Space Opera", "Mystery"],
-            "explanation": ["Base"],
-            "cover_url": "",
-            "source_url": "https://example.com/1",
-        },
-        {
-            "id": 2,
-            "title": "Harbor Cipher",
-            "author": "Writer Two",
-            "status": "recommended",
-            "score": 90.0,
-            "genres": ["Mystery"],
-            "explanation": ["Base"],
-            "cover_url": "",
-            "source_url": "https://example.com/2",
-        },
-        {
-            "id": 3,
-            "title": "Lantern Protocol",
-            "author": "Writer Three",
-            "status": "recommended",
-            "score": 88.0,
-            "genres": ["Mystery"],
-            "explanation": ["Base"],
-            "cover_url": "",
-            "source_url": "https://example.com/3",
-        },
-        {
-            "id": 4,
-            "title": "Saved Mystery",
-            "author": "Writer Four",
-            "status": "saved",
-            "score": 85.0,
-            "genres": ["Mystery"],
-            "explanation": ["Base"],
-            "cover_url": "",
-            "source_url": "https://example.com/4",
-        },
-        {
-            "id": 5,
-            "title": "New Mystery",
-            "author": "Writer Five",
-            "status": "new",
-            "score": 81.0,
-            "genres": ["Mystery"],
-            "explanation": ["Base"],
-            "cover_url": "",
-            "source_url": "https://example.com/5",
-        },
-    ]
-
-    pool_summary: dict[str, object] = {}
-    filtered_stage = main_module._rank_and_filter_discovery_pool(
-        raw_pool,
-        status=None,
-        is_filtered=True,
-        search=None,
-        genre="Mystery",
-        cached_vectors={},
-        learning_metadata={"mode": "confidence_gated_live", "applied": False},
-        exploration_scope="legacy:sess-stage",
-        exploration_seed="run-seed-stage",
-        pool_summary=pool_summary,
-    )
-    # Pool summary captures full pre-filter discovery counts/genres while filtering happens before pagination.
-    assert pool_summary == {
-        "recommended_total": 3,
-        "recommendation_genres": ["Mystery", "Space Opera"],
-    }
-    assert [item["id"] for item in filtered_stage["recommended"]] == [1, 2, 3]
-    assert [item["id"] for item in filtered_stage["non_recommended"]] == [4, 5]
-    assert all("recommendation_run_id" not in item for item in filtered_stage["recommended"])
-
-    # Stage 2 (_paginate_discovery_pool) slices exact pages without touching run persistence or HTTP headers.
-    p1_items, p1_disc, p1_more, p1_off, p1_lim = main_module._paginate_discovery_pool(
-        recommended=filtered_stage["recommended"],
-        non_recommended=filtered_stage["non_recommended"],
-        status=None,
-        limit=2,
-        offset=0,
-        recommended_limit=None,
-    )
-    assert [item["id"] for item in p1_items] == [1, 2]
-    assert [item["id"] for item in p1_disc] == [1, 2]
-    assert (p1_more, p1_off, p1_lim) == (True, 0, 2)
-
-    p2_items, p2_disc, p2_more, p2_off, _ = main_module._paginate_discovery_pool(
-        recommended=filtered_stage["recommended"],
-        non_recommended=filtered_stage["non_recommended"],
-        status=None,
-        limit=2,
-        offset=2,
-        recommended_limit=None,
-    )
-    assert [(item["id"], item["status"]) for item in p2_items] == [
-        (3, "recommended"),
-        (4, "saved"),
-    ]
-    assert [item["id"] for item in p2_disc] == [3]
-    assert (p2_more, p2_off) == (True, 2)
-
-    p3_items, p3_disc, p3_more, p3_off, _ = main_module._paginate_discovery_pool(
-        recommended=filtered_stage["recommended"],
-        non_recommended=filtered_stage["non_recommended"],
-        status=None,
-        limit=2,
-        offset=4,
-        recommended_limit=None,
-    )
-    assert [(item["id"], item["status"]) for item in p3_items] == [(5, "new")]
-    assert p3_disc == []
-    assert (p3_more, p3_off) == (False, 4)
-
-    # Exact-limit terminal page on recommended pool (3 items, offset=1, limit=2 -> has_more=False).
-    exact_items, exact_disc, exact_more, exact_off, _ = main_module._paginate_discovery_pool(
-        recommended=filtered_stage["recommended"],
-        non_recommended=[],
-        status="recommended",
-        limit=2,
-        offset=1,
-        recommended_limit=None,
-    )
-    assert [item["id"] for item in exact_items] == [2, 3]
-    assert [item["id"] for item in exact_disc] == [2, 3]
-    assert (exact_more, exact_off) == (False, 1)
-
-    # Stage 3 (_persist_discovery_page_run) skips persistence when zero discovery exposures, track_impressions=False, or boundary invalid.
-    from datetime import UTC, datetime
-
-    assert (
-        main_module._persist_discovery_page_run(
-            p3_disc,
-            ranking_at=datetime.now(UTC),
-        )
-        == ""
-    )
-    assert (
-        main_module._persist_discovery_page_run(
-            p1_disc,
-            track_impressions=False,
-            ranking_at=datetime.now(UTC),
-        )
-        == ""
-    )
-    assert (
-        main_module._persist_discovery_page_run(
-            p1_disc,
-            completion_boundary_valid=False,
-            ranking_at=datetime.now(UTC),
-        )
-        == ""
-    )
-
-    # Stage 4 (_attach_recommendations_transport) attaches headers & per-item run IDs strictly for discovery exposures.
-    mixed_resp = Response()
-    mixed_payload = main_module._attach_recommendations_transport(
-        mixed_resp,
-        p2_items,
-        run_id="run-stage-mixed",
-        has_more=p2_more,
-    )
-    assert mixed_resp.headers["X-Bookward-Has-More"] == "true"
-    assert mixed_resp.headers["X-Bookward-Recommendation-Run"] == "run-stage-mixed"
-    assert [(item["id"], item["recommendation_run_id"]) for item in mixed_payload] == [
-        (3, "run-stage-mixed"),
-        (4, ""),
-    ]
-
-    tail_resp = Response()
-    tail_payload = main_module._attach_recommendations_transport(
-        tail_resp,
-        p3_items,
-        run_id="run-should-not-leak",
-        has_more=p3_more,
-    )
-    assert tail_resp.headers["X-Bookward-Has-More"] == "false"
-    assert tail_resp.headers.get("X-Bookward-Recommendation-Run") is None
-    assert [(item["id"], item["recommendation_run_id"]) for item in tail_payload] == [
-        (5, ""),
-    ]
-
-
-def test_mixed_and_exact_limit_terminal_pages_preserve_exposure_contract(database):
-    from afterword_engine.database import row, rows
-
-    with transaction() as con:
-        con.execute("DELETE FROM candidates")
-        con.execute("DELETE FROM candidate_quality")
-        con.execute("DELETE FROM recommendation_runs")
-        con.execute("DELETE FROM recommendation_impressions")
-        con.execute("DELETE FROM recommendation_evidence_exposures")
-        rec_ids = [
-            _seed_candidate(
-                con,
-                title=f"Mixed Rec {idx}",
-                author=f"Mixed Author {idx}",
-                score=float(96 - idx),
-                genres=["Literary Fiction"],
-            )
-            for idx in range(1, 5)
-        ]
-        saved_id = _seed_candidate(
-            con,
-            title="Mixed Saved",
-            author="Saved Writer",
-            score=75.0,
-            genres=["Literary Fiction"],
-        )
-        imported_id = _seed_candidate(
-            con,
-            title="Mixed Imported",
-            author="Imported Writer",
-            score=74.0,
-            genres=["Literary Fiction"],
-        )
-        new_id = _seed_candidate(
-            con,
-            title="Mixed New",
-            author="New Writer",
-            score=73.0,
-            genres=["Literary Fiction"],
-        )
-        con.execute("UPDATE candidates SET status='saved' WHERE id=?", (saved_id,))
-        con.execute("UPDATE candidates SET status='imported' WHERE id=?", (imported_id,))
-        con.execute("UPDATE candidates SET status='new' WHERE id=?", (new_id,))
-
-    with TestClient(app, headers=authenticated_headers()) as client:
-        # 1. Exact-limit terminal page on status=recommended (4 items total, limit=2 -> page 2 has 2 items and has_more=false).
-        rec_p1 = client.get(
-            "/api/recommendations",
-            params={"status": "recommended", "limit": 2, "offset": 0},
-        )
-        assert rec_p1.status_code == 200
-        assert rec_p1.headers.get("x-bookward-has-more") == "true"
-        run_rec_p1 = rec_p1.headers.get("x-bookward-recommendation-run")
-        assert run_rec_p1
-
-        rec_p2 = client.get(
-            "/api/recommendations",
-            params={
-                "status": "recommended",
-                "limit": 2,
-                "offset": 2,
-                "seed_run_id": run_rec_p1,
-            },
-        )
-        assert rec_p2.status_code == 200
-        assert rec_p2.headers.get("x-bookward-has-more") == "false"
-        run_rec_p2 = rec_p2.headers.get("x-bookward-recommendation-run")
-        assert run_rec_p2 and run_rec_p2 != run_rec_p1
-        assert len(rec_p2.json()) == 2
-        assert [
-            r["rank"]
-            for r in rows(
-                "SELECT rank FROM recommendation_impressions WHERE run_id=? ORDER BY rank",
-                (run_rec_p2,),
-            )
-        ] == [3, 4]
-        assert [
-            r["rank"]
-            for r in rows(
-                "SELECT rank FROM recommendation_evidence_exposures WHERE run_id=? ORDER BY rank",
-                (run_rec_p2,),
-            )
-        ] == [3, 4]
-
-        # 2. Mixed page (status=all, offset=2, limit=3): contains 2 recommended + 1 non-recommended.
-        mixed_mid = client.get(
-            "/api/recommendations",
-            params={"status": "all", "limit": 3, "offset": 2, "seed_run_id": run_rec_p1},
-        )
-        assert mixed_mid.status_code == 200
-        assert mixed_mid.headers.get("x-bookward-has-more") == "true"
-        run_mixed = mixed_mid.headers.get("x-bookward-recommendation-run")
-        assert run_mixed
-        mixed_items = mixed_mid.json()
-        assert len(mixed_items) == 3
-        rec_on_mixed = [item for item in mixed_items if item["status"] == "recommended"]
-        non_rec_on_mixed = [item for item in mixed_items if item["status"] != "recommended"]
-        assert len(rec_on_mixed) == 2
-        assert len(non_rec_on_mixed) == 1
-        assert all(item["recommendation_run_id"] == run_mixed for item in rec_on_mixed)
-        assert all(item["recommendation_run_id"] == "" for item in non_rec_on_mixed)
-        assert [
-            (r["candidate_id"], r["rank"])
-            for r in rows(
-                "SELECT candidate_id, rank FROM recommendation_impressions WHERE run_id=? ORDER BY rank",
-                (run_mixed,),
-            )
-        ] == [(rec_on_mixed[0]["id"], 3), (rec_on_mixed[1]["id"], 4)]
-        assert [
-            (r["candidate_id"], r["rank"])
-            for r in rows(
-                "SELECT candidate_id, rank FROM recommendation_evidence_exposures WHERE run_id=? ORDER BY rank",
-                (run_mixed,),
-            )
-        ] == [(rec_on_mixed[0]["id"], 3), (rec_on_mixed[1]["id"], 4)]
-
-        # 3. Exact-limit mixed terminal page with ZERO recommended items (offset=5, limit=2 on 7-item pool):
-        #    X-Bookward-Has-More is false, X-Bookward-Recommendation-Run is omitted, and zero runs are created.
-        runs_before_tail = row("SELECT COUNT(*) count FROM recommendation_runs")["count"]
-        mixed_tail = client.get(
-            "/api/recommendations",
-            params={"status": "all", "limit": 2, "offset": 5, "seed_run_id": run_mixed},
-        )
-        assert mixed_tail.status_code == 200
-        assert mixed_tail.headers.get("x-bookward-has-more") == "false"
-        assert mixed_tail.headers.get("x-bookward-recommendation-run") is None
-        tail_items = mixed_tail.json()
-        assert len(tail_items) == 2
-        assert all(item["status"] != "recommended" for item in tail_items)
-        assert all(item["recommendation_run_id"] == "" for item in tail_items)
-        assert row("SELECT COUNT(*) count FROM recommendation_runs")["count"] == runs_before_tail
-        assert set(rec_ids) == {
-            item["id"] for item in (rec_p1.json() + rec_p2.json())
-        }

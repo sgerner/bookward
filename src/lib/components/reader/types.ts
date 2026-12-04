@@ -6,9 +6,11 @@ import type {
 } from "#lib/catalog-quality.js";
 import type {
   BookStatusDelta,
+  CandidateEligibilityPatch,
   ReadHistoryDelta,
   SourceToggleDelta,
 } from "#lib/page-state.js";
+import type { ActionResultLike } from "#lib/reader-form-actions.js";
 import type { PageServerData } from "../../../routes/$types.js";
 
 export type OptimisticContext = {
@@ -20,7 +22,9 @@ export type ReaderPageData = PageServerData;
 export type PageBook = ReaderPageData["books"][number];
 export type PageSource = ReaderPageData["sources"][number];
 export type PageHistoryItem = ReaderPageData["history"][number];
-export type PageProfile = ReaderPageData["profile"];
+export type PageProfile = Omit<ReaderPageData["profile"], "default_source_id"> & {
+  default_source_id?: number | null;
+};
 export type PageBackupStatus = BackupStatus;
 export type ApiTokenEntry = PageProfile["api_tokens"][number];
 
@@ -30,6 +34,7 @@ export type ActionDeltaPayload = {
   sourceUpsert?: PageSource;
   sourcePatch?: Partial<PageSource> & { id: number };
   sourceToggle?: SourceToggleDelta;
+  candidateEligibility?: CandidateEligibilityPatch[];
   apiTokenAdded?: ApiTokenEntry;
   apiTokenRevokedId?: number;
   profile?: Partial<PageProfile>;
@@ -42,6 +47,10 @@ export type ActionResponseData = {
   message?: string;
   delta?: ActionDeltaPayload;
   reloadWorkspace?: boolean;
+  job_id?: string;
+  job_ids?: string[] | Record<string, string | null>;
+  source_id?: number;
+  pending?: boolean;
 };
 
 export type MediaType = "ebook" | "audiobook";
@@ -50,6 +59,11 @@ export type FormState =
   | {
       message?: string;
       error?: boolean;
+      pending?: boolean;
+      job_id?: string;
+      job_ids?: string[];
+      source_id?: number;
+      status?: string;
       token?: string;
       id?: number;
       undo_id?: number;
@@ -112,8 +126,15 @@ export type ReadingHistoryItem = {
   metadata_confidence: number | null;
 };
 
+export type RemoveReadBookItem = {
+  id: number;
+  title: string;
+  author: string;
+  source?: string;
+};
+
 export type OptimisticChange = {
-  commit?: () => void;
+  commit?: (result?: ActionResultLike) => void;
   rollback?: () => void;
 };
 

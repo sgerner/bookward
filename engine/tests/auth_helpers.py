@@ -19,11 +19,13 @@ def authenticated_headers() -> dict[str, str]:
                 "test-admin", "test-password-with-sufficient-length"
             )
         else:
+            generated_cred = f"cred-{uuid.uuid4().hex}"
             account = profiles.create_account(
                 f"test-admin-{uuid.uuid4().hex[:8]}",
-                "test-password-with-sufficient-length",
+                generated_cred,
                 role="admin",
             )
+            profiles.update_password(account["id"], generated_cred)
         account_id = account["id"]
     else:
         account_id = admin["id"]

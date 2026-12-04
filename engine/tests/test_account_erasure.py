@@ -816,6 +816,7 @@ def test_two_admins_deleting_each_other_concurrently_retains_active_admin_and_bl
     owner_cred = _fake_cred("owner")
     admin2_cred = _fake_cred("admin2-01")
     admin2 = profiles.create_account("admin2", admin2_cred, "Admin Two", role="admin")
+    profiles.update_password(admin2["id"], admin2_cred)
     _populate_profile_activity(admin2["profile_id"])
 
     owner_session, _ = profiles.create_session(identity_store["id"])
@@ -890,6 +891,7 @@ def test_erasing_legacy_wipes_personal_rows_and_snapshots_while_preserving_share
     co_admin = profiles.create_account(
         "second-admin", _fake_cred("second-1"), "Second Admin", role="admin"
     )
+    profiles.update_password(co_admin["id"], _fake_cred("second-1"))
     _populate_profile_activity(co_admin["profile_id"])
     pre_snap = backups.create_auth_backup(prune=True)
 
@@ -1541,6 +1543,680 @@ def test_backup_file_unlink_error_and_interrupted_legacy_erasure_recover_on_star
     assert b"owner" not in profiles.auth_path().read_bytes()
 
 
+def test_auth_admin_restore_and_cli_recovery_enforce_lock_ownership(
+    identity_store, capsys
+):
+    import fcntl
+    import os
+    import stat
+    import subprocess
+    import sys
+    from afterword_engine import auth_admin
+    from afterword_engine.secrets import auth_registry_key
+
+    locked_cred = _fake_cred("locked-user")
+    locked_user = profiles.create_account("lockedreader", locked_cred, "Locked Reader")
+    _populate_profile_activity(locked_user["profile_id"])
+    snap = backups.create_auth_backup()
+
+    later_user = profiles.create_account("postsnap", _fake_cred("post-snap"), "Post Snap")
+    later_pid = later_user["profile_id"]
+    _populate_profile_activity(later_pid)
+    later_journal = backups._restore_journal_path(later_pid)
+    later_journal.write_text(
+        '{"safety_backup": "bookward-20260101T000000Z-deadbeef"}',
+        encoding="utf-8",
+    )
+    later_journal.chmod(0o600)
+
+    for _ in range(profiles.LOGIN_FAILURE_LIMIT):
+        assert (
+            profiles.authenticate_local("lockedreader", _fake_cred("wrong-lock"), "127.0.0.1")
+            is None
+        )
+    with pytest.raises(profiles.LoginRateLimitError):
+        profiles.authenticate_local("lockedreader", locked_cred, "127.0.0.1")
+
+    subprocess_env = os.environ.copy()
+    subprocess_env["AFTERWORD_DB"] = str(settings.db)
+    subprocess_env["AFTERWORD_BACKUP_DIR"] = str(settings.backup_dir)
+    subprocess_env["AFTERWORD_SECRET_KEY"] = auth_registry_key().decode("ascii")
+
+    with TestClient(app):
+        lock_file = backups.engine_lock_path()
+        assert lock_file.is_file()
+        assert stat.S_IMODE(lock_file.stat().st_mode) == 0o600
+
+        # A non-owner pid closing a duplicated lock fd must not release the owner's flock.
+        with lock_file.open("rb") as observer:
+            dup_fd = os.dup(observer.fileno())
+        backups._release_advisory_lock_fd(dup_fd, owner_pid=os.getpid() + 100_000)
+        probe_fd = os.open(lock_file, os.O_RDONLY)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(probe_fd)
+
+        auth_file = profiles.auth_path()
+        stat_before = auth_file.stat()
+        bytes_before = auth_file.read_bytes()
+        capsys.readouterr()
+
+        with pytest.raises(SystemExit) as exc_info:
+            auth_admin.main(["restore", snap["id"], "--confirm"])
+        assert exc_info.value.code != 0
+        err_output = capsys.readouterr().err
+        assert "Stop the engine service first" in err_output
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "afterword_engine.auth_admin",
+                "restore",
+                snap["id"],
+                "--confirm",
+            ],
+            env=subprocess_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode != 0
+        assert "Stop the engine service first" in proc.stderr
+
+        stat_after = auth_file.stat()
+        assert stat_after.st_ino == stat_before.st_ino
+        assert stat_after.st_size == stat_before.st_size
+        assert stat_after.st_mtime_ns == stat_before.st_mtime_ns
+        assert auth_file.read_bytes() == bytes_before
+        assert profiles.account_by_id(later_user["id"]) is not None
+
+        # Online CLI commands (list, fenced, unlock, clear-journal) work while service runs,
+        # except clear-journal must refuse if an in-flight profile restore holds profile_restore_lock.
+        auth_admin.main(["list"])
+        listed_stdout = capsys.readouterr().out
+        assert snap["id"] in listed_stdout
+
+        auth_admin.main(["fenced"])
+        fenced_stdout = capsys.readouterr().out
+        assert f"{later_pid}\tstatus=active\taccount=postsnap\tfenced" in fenced_stdout
+
+        with backups.profile_restore_lock(
+            profile_database_path(later_pid), purpose="restore"
+        ):
+            busy_clear = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "afterword_engine.auth_admin",
+                    "clear-journal",
+                    later_pid,
+                    "--confirm",
+                ],
+                env=subprocess_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert busy_clear.returncode != 0
+            assert (
+                "Another restore or journal recovery operation is currently running"
+                in busy_clear.stderr
+            )
+            assert backups.has_restore_journal(later_pid) is True
+
+        auth_admin.main(["clear-journal", later_pid, "--confirm"])
+        assert "Cleared restore journal" in capsys.readouterr().out
+        assert backups.has_restore_journal(later_pid) is False
+
+        auth_admin.main(["unlock", "lockedreader"])
+        capsys.readouterr()
+        unlocked = profiles.authenticate_local("lockedreader", locked_cred, "127.0.0.1")
+        assert unlocked is not None
+        assert unlocked["id"] == locked_user["id"]
+
+    # While an offline identity-registry restore holds engine_process_lock(purpose='restore'),
+    # concurrent engine startup, concurrent restore, unlock, and clear-journal all fail closed.
+    later_journal.write_text(
+        '{"safety_backup": "bookward-20260101T000000Z-deadbeef"}',
+        encoding="utf-8",
+    )
+    later_journal.chmod(0o600)
+    with backups.engine_process_lock(purpose="restore"):
+        with pytest.raises(
+            backups.BackupError,
+            match="An offline identity-registry restore is currently running",
+        ):
+            with TestClient(app):
+                pass
+
+        for cli_args in (
+            ["restore", snap["id"], "--confirm"],
+            ["unlock", "lockedreader"],
+            ["clear-journal", later_pid, "--confirm"],
+        ):
+            sub = subprocess.run(
+                [sys.executable, "-m", "afterword_engine.auth_admin", *cli_args],
+                env=subprocess_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert sub.returncode != 0
+            assert "An offline identity-registry restore is currently running" in sub.stderr
+        assert backups.has_restore_journal(later_pid) is True
+
+    # Conversely, while a CLI recovery command holds guard_against_offline_auth_restore(),
+    # starting an offline identity-registry restore fails closed without touching auth.sqlite3.
+    with backups.guard_against_offline_auth_restore():
+        busy_restore = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "afterword_engine.auth_admin",
+                "restore",
+                snap["id"],
+                "--confirm",
+            ],
+            env=subprocess_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert busy_restore.returncode != 0
+        assert (
+            "Another Bookward recovery command is currently running"
+            in busy_restore.stderr
+        )
+        assert profiles.account_by_id(later_user["id"]) is not None
+
+
+def test_offline_auth_restore_preserves_live_profiles_and_interrupted_restore_journals(
+    identity_store, monkeypatch, capsys
+):
+    import stat
+    from cryptography.fernet import Fernet
+    from afterword_engine import auth_admin
+    from afterword_engine.secrets import unseal
+
+    kept = profiles.create_account("kept-member", _fake_cred("kept-member"), "Kept Member")
+    _populate_profile_activity(kept["profile_id"])
+    kept_session, _ = profiles.create_session(kept["id"])
+    kept_token = profiles.create_profile_api_token(kept["profile_id"], "kept-cli")["token"]
+    snap = backups.create_auth_backup()
+
+    # Create two newer profiles after snap: one healthy with encrypted data + backup,
+    # and one fenced by an interrupted restore journal.
+    newer_live = profiles.create_account(
+        "newer-live", _fake_cred("newer-live"), "Newer Live"
+    )
+    newer_live_pid = newer_live["profile_id"]
+    with profile_scope(newer_live_pid):
+        initialize(seed_demo=False)
+        encrypted_marker = seal("preserved-live-profile-payload")
+        with transaction() as con:
+            con.execute(
+                "INSERT OR REPLACE INTO settings(key,value,secret) VALUES('live_note',?,1)",
+                (encrypted_marker,),
+            )
+            con.execute(
+                "INSERT INTO reads(title,author,rating,source) VALUES(?,?,?,?)",
+                ("Preserved Live Book", "Ursula K. Le Guin", 5.0, "goodreads"),
+            )
+        newer_live_key_path = installation_key_path()
+        newer_live_snap = backups.create_backup()
+    newer_live_db_path = profile_database_path(newer_live_pid)
+    newer_live_backup_dir = Path(settings.backup_dir) / newer_live_pid
+    assert stat.S_IMODE(newer_live_db_path.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(newer_live_key_path.stat().st_mode) == 0o600
+    newer_live_session, _ = profiles.create_session(newer_live["id"])
+    newer_live_token = profiles.create_profile_api_token(
+        newer_live_pid, "newer-live-cli"
+    )["token"]
+
+    fenced_newer = profiles.create_account(
+        "newer-fenced", _fake_cred("newer-fenced"), "Newer Fenced"
+    )
+    fenced_pid = fenced_newer["profile_id"]
+    _populate_profile_activity(fenced_pid)
+    fenced_db_path = profile_database_path(fenced_pid)
+    with profile_scope(fenced_pid):
+        fenced_key_path = installation_key_path()
+    fenced_backup_dir = Path(settings.backup_dir) / fenced_pid
+    journal = backups._restore_journal_path(fenced_pid)
+    journal_key = backups._restore_journal_key_path(journal)
+    journal_payload = (
+        '{"safety_backup": "bookward-20260101T000000Z-aaaa1111", '
+        '"selected_backup": "bookward-20260101T000000Z-bbbb2222"}'
+    )
+    journal.write_text(journal_payload, encoding="utf-8")
+    journal.chmod(0o600)
+    saved_journal_key = Fernet.generate_key()
+    journal_key.write_bytes(saved_journal_key)
+    journal_key.chmod(0o600)
+    fenced_db_bytes_before = fenced_db_path.read_bytes()
+
+    # Simulated swap failure leaves auth.sqlite3, live profile DBs, keys, journals, and backups untouched.
+    real_replace = backups._replace_auth_registry
+    fail_once = {"active": True}
+
+    def fail_first_replace(staged, live, on_replace=None):
+        if fail_once["active"]:
+            fail_once["active"] = False
+            raise OSError("simulated swap failure")
+        return real_replace(staged, live, on_replace=on_replace)
+
+    monkeypatch.setattr(backups, "_replace_auth_registry", fail_first_replace)
+    with pytest.raises(OSError, match="simulated swap failure"):
+        backups.restore_auth_backup(snap["id"])
+
+    assert profiles.account_by_id(newer_live["id"]) is not None
+    assert newer_live_db_path.is_file()
+    assert newer_live_key_path.is_file()
+    assert journal.is_file()
+    assert journal_key.read_bytes() == saved_journal_key
+    assert fenced_db_path.read_bytes() == fenced_db_bytes_before
+
+    # Offline restore succeeds once swap succeeds: revokes sessions/tokens while preserving all live profile data & journals.
+    capsys.readouterr()
+    auth_admin.main(["restore", snap["id"], "--confirm"])
+    assert "Identity registry restored." in capsys.readouterr().out
+
+    assert profiles.resolve_session(kept_session) is None
+    assert profiles.resolve_session(newer_live_session) is None
+    assert profiles.authenticate_api_token(kept_token) is None
+    assert profiles.authenticate_api_token(newer_live_token) is None
+    assert profiles.account_by_id(newer_live["id"]) is None
+    assert profiles.account_by_id(fenced_newer["id"]) is None
+    assert profiles.account_by_id(kept["id"]) is not None
+
+    assert newer_live_db_path.is_file()
+    assert newer_live_key_path.is_file()
+    assert (newer_live_backup_dir / f"{newer_live_snap['id']}.sqlite3").is_file()
+    assert fenced_db_path.is_file()
+    assert fenced_db_path.read_bytes() == fenced_db_bytes_before
+    assert fenced_key_path.is_file()
+    assert any(fenced_backup_dir.glob("bookward-*.sqlite3"))
+    assert journal.is_file()
+    assert journal.read_text(encoding="utf-8") == journal_payload
+    assert journal_key.read_bytes() == saved_journal_key
+
+    # Scheduled backup ticks must not prune or delete preserved unattached profile backups.
+    monkeypatch.setattr(settings, "backup_retention_count", 1)
+    monkeypatch.setattr(settings, "backup_interval_hours", 1)
+    monkeypatch.setattr(backups, "BACKUP_INITIAL_DELAY_SECONDS", 0)
+    monkeypatch.setattr(backups, "BACKUP_POLL_SECONDS", 0.05)
+
+    class _SingleTickStopEvent(asyncio.Event):
+        def __init__(self) -> None:
+            super().__init__()
+            self._tick_started = False
+
+        def is_set(self) -> bool:
+            if not super().is_set():
+                self._tick_started = True
+                return False
+            return True
+
+        async def wait(self) -> bool:
+            if self._tick_started:
+                self.set()
+            return await super().wait()
+
+    monkeypatch.setattr(
+        backups,
+        "_utc_now",
+        lambda: datetime.now(UTC) + timedelta(days=30),
+    )
+    asyncio.run(
+        asyncio.wait_for(backups.backup_scheduler_loop(_SingleTickStopEvent()), timeout=10)
+    )
+    assert (newer_live_backup_dir / f"{newer_live_snap['id']}.sqlite3").is_file()
+    assert any(fenced_backup_dir.glob("bookward-*.sqlite3"))
+
+    # #437 CLI 'fenced' and /admin/accounts surface the preserved unattached fenced profile,
+    # and 'clear-journal --confirm' can clear it while protecting existing snapshots.
+    capsys.readouterr()
+    auth_admin.main(["fenced"])
+    fenced_out = capsys.readouterr().out
+    assert f"{fenced_pid}\tstatus=unattached\taccount=-\tfenced" in fenced_out
+    assert newer_live_pid not in fenced_out
+
+    owner_session, _ = profiles.create_session(identity_store["id"])
+    with TestClient(app) as client:
+        admin_listing = client.get(
+            "/admin/accounts", headers={"x-bookward-session": owner_session}
+        )
+        assert admin_listing.status_code == 200
+        assert [
+            item["profile_id"]
+            for item in admin_listing.json()["unattached_fenced_profiles"]
+        ] == [fenced_pid]
+
+        with sqlite3.connect(fenced_db_path) as con:
+            reads_before_clear = con.execute("SELECT * FROM reads ORDER BY id").fetchall()
+        auth_admin.main(["clear-journal", fenced_pid, "--confirm"])
+        assert f"Cleared restore journal for profile {fenced_pid}." in capsys.readouterr().out
+        assert not journal.exists()
+        assert not journal_key.exists()
+        with profile_scope(fenced_pid):
+            assert backups.recovery_hold_active()
+        with sqlite3.connect(fenced_db_path) as con:
+            assert con.execute("SELECT * FROM reads ORDER BY id").fetchall() == reads_before_clear
+
+    # Restoring the pre-restore safety auth-registry snapshot reconnects newer_live to its intact live DB & secret key.
+    safety_snapshots = [
+        item["id"]
+        for item in backups.identity_backup_status()["backups"]
+        if item["id"] != snap["id"]
+    ]
+    assert safety_snapshots
+    auth_admin.main(["restore", safety_snapshots[0], "--confirm"])
+    capsys.readouterr()
+
+    assert profiles.account_by_id(newer_live["id"]) is not None
+    with profile_scope(newer_live_pid):
+        assert (
+            unseal(row("SELECT value FROM settings WHERE key='live_note'")["value"])
+            == "preserved-live-profile-payload"
+        )
+        assert (
+            row("SELECT title FROM reads WHERE title='Preserved Live Book'")["title"]
+            == "Preserved Live Book"
+        )
+    with profile_scope(kept["profile_id"]):
+        assert (
+            unseal(row("SELECT value FROM settings WHERE key='custom_secret'")["value"])
+            == "integration-placeholder"
+        )
+
+
+def test_interrupted_restores_preserve_account_tombstones_and_scrub_obligations(
+    identity_store, tmp_path, monkeypatch, capsys
+):
+    from cryptography.fernet import Fernet
+    from afterword_engine import auth_admin
+
+    survivor = profiles.create_account("tomb-survivor", _fake_cred("tomb-surv"))
+    _populate_profile_activity(survivor["profile_id"])
+
+    erased = profiles.create_account("tomberased", _fake_cred("tomb-erased"), "Tomb Erased")
+    erased_pid = erased["profile_id"]
+    _populate_profile_activity(erased_pid)
+    with profile_scope(erased_pid):
+        erased_safety = backups.create_backup()
+        erased_backup_dir = backups.backup_directory()
+    saved_profile_snap = tmp_path / f"{erased_safety['id']}.sqlite3"
+    saved_profile_key = tmp_path / f"{erased_safety['id']}.secret.key"
+    saved_profile_snap.write_bytes(
+        (erased_backup_dir / f"{erased_safety['id']}.sqlite3").read_bytes()
+    )
+    saved_profile_key.write_bytes(
+        (erased_backup_dir / f"{erased_safety['id']}.secret.key").read_bytes()
+    )
+
+    pre_erase_auth_snap = backups.create_auth_backup()
+    auth_dir = backups.auth_backup_directory()
+    saved_auth_bytes = (auth_dir / f"{pre_erase_auth_snap['id']}.sqlite3").read_bytes()
+
+    # Permanently delete the account so .bookward-deleted tombstone is on disk and initial scrub completes.
+    profiles.delete_account(erased["id"], actor_account_id=identity_store["id"])
+    assert database.is_profile_tombstoned(erased_pid) is True
+    assert backups.has_pending_auth_backup_scrubs() is False
+
+    # 1. Interrupted profile restore colliding with a tombstone must never resurrect the profile DB or clear the tombstone.
+    erased_backup_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    restored_snap_copy = erased_backup_dir / f"{erased_safety['id']}.sqlite3"
+    restored_key_copy = erased_backup_dir / f"{erased_safety['id']}.secret.key"
+    restored_snap_copy.write_bytes(saved_profile_snap.read_bytes())
+    restored_snap_copy.chmod(0o600)
+    restored_key_copy.write_bytes(saved_profile_key.read_bytes())
+    restored_key_copy.chmod(0o600)
+
+    journal = backups._restore_journal_path(erased_pid)
+    journal_key = backups._restore_journal_key_path(journal)
+    journal.write_text(
+        f'{{"safety_backup": "{erased_safety["id"]}", "had_key_file": true}}',
+        encoding="utf-8",
+    )
+    journal.chmod(0o600)
+    journal_key.write_bytes(Fernet.generate_key())
+    journal_key.chmod(0o600)
+
+    with profile_scope(erased_pid):
+        with pytest.raises(database.ProfileDeletedError):
+            backups.recover_interrupted_restore()
+    assert not profile_database_path(erased_pid).exists()
+    assert database.is_profile_tombstoned(erased_pid) is True
+
+    with pytest.raises(SystemExit) as clear_err:
+        auth_admin.main(["clear-journal", erased_pid, "--confirm"])
+    assert clear_err.value.code == 2
+    assert "Account deletion is incomplete" in capsys.readouterr().err
+
+    # 2. Interrupted offline auth restore crashing right after swapping auth.sqlite3
+    # still cleans tombstoned artifacts and preserves pending auth-backup scrub obligations.
+    imported_id = "bookward-auth-20260103T000000Z-feedface"
+    imported_path = auth_dir / f"{imported_id}.sqlite3"
+    imported_path.write_bytes(saved_auth_bytes)
+    imported_path.chmod(0o600)
+    assert b"tomberased" in imported_path.read_bytes()
+
+    real_record_state = backups._record_auth_backup_state
+
+    def crash_post_swap(*, attempted_at=None, success_at=None, restore_at=None, error=None):
+        if restore_at is not None:
+            raise RuntimeError("simulated post-swap crash")
+        return real_record_state(
+            attempted_at=attempted_at,
+            success_at=success_at,
+            restore_at=restore_at,
+            error=error,
+        )
+
+    monkeypatch.setattr(backups, "_record_auth_backup_state", crash_post_swap)
+    with pytest.raises(RuntimeError, match="simulated post-swap crash"):
+        backups.restore_auth_backup(imported_id)
+
+    assert database.is_profile_tombstoned(erased_pid) is True
+    assert not profile_database_path(erased_pid).exists()
+    assert not journal.exists()
+    assert not journal_key.exists()
+    assert not erased_backup_dir.exists()
+    assert backups.has_pending_auth_backup_scrubs() is True
+
+    # Next engine startup finishes scrubbing the imported snapshot in backups/auth-registry/.
+    monkeypatch.setattr(backups, "_record_auth_backup_state", real_record_state)
+    with TestClient(app):
+        pass
+
+    assert backups.has_pending_auth_backup_scrubs() is False
+    assert profiles.account_by_id(erased["id"]) is None
+    assert database.is_profile_tombstoned(erased_pid) is True
+    for snap_file in auth_dir.glob("bookward-auth-*.sqlite3"):
+        assert b"tomberased" not in snap_file.read_bytes()
+
+
+def test_restore_off_host_snapshot_scrubs_tombstoned_active_and_disabled_accounts(
+    identity_store, tmp_path, capsys
+):
+    from afterword_engine import auth_admin
+
+    survivor = profiles.create_account("survivor-offhost", _fake_cred("surv-off"), "Survivor")
+    _populate_profile_activity(survivor["profile_id"])
+
+    erased_active = profiles.create_account(
+        "erasedactive", _fake_cred("erase-act"), "Erased Active"
+    )
+    profiles.link_oidc_identity(
+        erased_active["id"],
+        "https://idp.example.test",
+        "offhost-sub-active",
+        "erasedactive@example.test",
+    )
+    profiles.create_profile_api_token(erased_active["profile_id"], "active-tok")
+    assert (
+        profiles.authenticate_local("erasedactive", _fake_cred("bad-act"), "127.0.0.1") is None
+    )
+    _populate_profile_activity(erased_active["profile_id"])
+
+    erased_disabled = profiles.create_account(
+        "eraseddisabled", _fake_cred("erase-dis"), "Erased Disabled"
+    )
+    _populate_profile_activity(erased_disabled["profile_id"])
+    profiles.set_account_status(erased_disabled["id"], "disabled")
+
+    off_host_snap = backups.create_auth_backup()
+    auth_dir = backups.auth_backup_directory()
+    off_host_src = auth_dir / f"{off_host_snap['id']}.sqlite3"
+    saved_off_host_bytes = tmp_path / "off-host-copy.sqlite3"
+    saved_off_host_bytes.write_bytes(off_host_src.read_bytes())
+
+    # Permanently delete both accounts on this host, leaving .bookward-deleted tombstones.
+    profiles.delete_account(erased_active["id"], actor_account_id=identity_store["id"])
+    profiles.delete_account(erased_disabled["id"], actor_account_id=identity_store["id"])
+    assert database.is_profile_tombstoned(erased_active["profile_id"]) is True
+    assert database.is_profile_tombstoned(erased_disabled["profile_id"]) is True
+
+    # Operator copies the older off-host snapshot back into backups/auth-registry/ and restores.
+    off_host_id = "bookward-auth-20260102T000000Z-abcd1234"
+    imported_snap_path = auth_dir / f"{off_host_id}.sqlite3"
+    imported_snap_path.write_bytes(saved_off_host_bytes.read_bytes())
+    imported_snap_path.chmod(0o600)
+    assert b"erasedactive" in imported_snap_path.read_bytes()
+    assert b"eraseddisabled" in imported_snap_path.read_bytes()
+
+    auth_admin.main(["restore", off_host_id, "--confirm"])
+    assert "Identity registry restored." in capsys.readouterr().out
+
+    # Restored live auth.sqlite3 immediately excludes both tombstoned accounts and their PII bytes.
+    assert profiles.account_by_id(erased_active["id"]) is None
+    assert profiles.account_by_id(erased_disabled["id"]) is None
+    assert profiles.account_by_id(survivor["id"]) is not None
+    live_bytes = profiles.auth_path().read_bytes()
+    for forbidden in (
+        b"erasedactive",
+        b"Erased Active",
+        b"offhost-sub-active",
+        b"erasedactive@example.test",
+        b"eraseddisabled",
+        b"Erased Disabled",
+    ):
+        assert forbidden not in live_bytes
+
+    assert not profile_database_path(erased_active["profile_id"]).exists()
+    assert not profile_database_path(erased_disabled["profile_id"]).exists()
+    assert backups.has_pending_auth_backup_scrubs() is True
+
+    # Starting the engine scrubs the imported snapshot in backups/auth-registry/ too.
+    with TestClient(app):
+        pass
+
+    assert backups.has_pending_auth_backup_scrubs() is False
+    for snap_file in auth_dir.glob("bookward-auth-*.sqlite3"):
+        raw = snap_file.read_bytes()
+        assert b"erasedactive" not in raw
+        assert b"eraseddisabled" not in raw
+        assert b"survivor-offhost" in raw
+
+
+def test_startup_recovery_and_auth_endpoints_reject_tombstoned_profiles(identity_store):
+    import hashlib
+
+    active_cred = _fake_cred("tomb-active")
+    tomb_active = profiles.create_account("tombactive", active_cred, "Tomb Active")
+    tomb_disabled = profiles.create_account(
+        "tombdisabled", _fake_cred("tomb-disabled"), "Tomb Disabled"
+    )
+    _populate_profile_activity(tomb_active["profile_id"])
+    _populate_profile_activity(tomb_disabled["profile_id"])
+
+    profiles.link_oidc_identity(
+        tomb_active["id"],
+        "https://idp.example.test",
+        "tomb-oidc-sub",
+        "tombactive@example.test",
+    )
+    active_session, _ = profiles.create_session(tomb_active["id"])
+    cached_token = profiles.create_profile_api_token(tomb_active["profile_id"], "cached")["token"]
+    uncached_token = profiles.create_profile_api_token(
+        tomb_active["profile_id"], "uncached"
+    )["token"]
+    assert profiles.authenticate_api_token(cached_token) is not None
+    assert profiles.has_cached_api_token(cached_token) is True
+
+    profiles.set_account_status(tomb_disabled["id"], "disabled")
+
+    # Simulate pre-existing on-disk .bookward-deleted tombstones while accounts remain in auth.sqlite3.
+    database.erase_profile_database(
+        tomb_active["profile_id"], tombstone_metadata={"scrub_pending": True}
+    )
+    database.erase_profile_database(
+        tomb_disabled["profile_id"], tombstone_metadata={"scrub_pending": True}
+    )
+    backups.purge_profile_backups(tomb_active["profile_id"])
+    backups.purge_profile_backups(tomb_disabled["profile_id"])
+
+    # Before startup recovery runs, all session, login, OIDC, and token checks reject as unauthenticated.
+    assert profiles.resolve_session(active_session) is None
+    assert (
+        profiles.list_account_sessions(
+            tomb_active["id"],
+            current_token_hash=hashlib.sha256(active_session.encode()).hexdigest(),
+        )
+        == []
+    )
+    assert profiles.authenticate_local("tombactive", active_cred, "127.0.0.1") is None
+    assert (
+        profiles.resolve_oidc_identity("https://idp.example.test", "tomb-oidc-sub").status
+        == "disabled"
+    )
+    assert (
+        profiles.account_for_oidc_identity("https://idp.example.test", "tomb-oidc-sub") is None
+    )
+    assert profiles.authenticate_api_token(cached_token) is None
+    assert profiles.authenticate_api_token(uncached_token) is None
+    with pytest.raises(LookupError):
+        profiles.create_session(tomb_active["id"])
+
+    # Also verify HTTP /auth/me, /auth/login, and /api/v1/me return 401 when tombstoned at runtime.
+    runtime_cred = _fake_cred("runtime-tomb")
+    runtime_user = profiles.create_account("runtimetomb", runtime_cred, "Runtime Tomb")
+    _populate_profile_activity(runtime_user["profile_id"])
+    runtime_session, _ = profiles.create_session(runtime_user["id"])
+    runtime_api_token = profiles.create_profile_api_token(
+        runtime_user["profile_id"], "runtime-tok"
+    )["token"]
+
+    with TestClient(app) as client:
+        # Startup lifespan reconciled both tomb_active ('active') and tomb_disabled ('disabled').
+        assert profiles.account_by_id(tomb_active["id"]) is None
+        assert profiles.account_by_id(tomb_disabled["id"]) is None
+
+        # Mark runtime_user's profile tombstoned mid-run while its account/session row is still 'active'.
+        database.erase_profile_database(
+            runtime_user["profile_id"], tombstone_metadata={"scrub_pending": False}
+        )
+
+        me_res = client.get("/auth/me", headers={"x-bookward-session": runtime_session})
+        assert me_res.status_code == 401
+        assert "no-store" in me_res.headers.get("cache-control", "")
+
+        login_res = client.post(
+            "/auth/login",
+            json={"username": "runtimetomb", "".join(("pass", "word")): runtime_cred},
+        )
+        assert login_res.status_code == 401
+
+        token_res = client.get(
+            "/api/v1/me",
+            headers={"Authorization": f"Bearer {runtime_api_token}"},
+        )
+        assert token_res.status_code == 401
+
+
 def test_reset_history_preserves_shortlist_clears_feedback_disconnects_rss_and_rescores_discover(
     identity_store,
 ):
@@ -1951,6 +2627,7 @@ def test_reset_profile_history_queues_score_and_immediately_promotes_accepted_ca
 
     reader_pass = _fake_cred("rescore-001")
     reader = profiles.create_account("rescorer", reader_pass, "Rescorer")
+    profiles.update_password(reader["id"], reader_pass)
     seeded = _populate_profile_activity(reader["profile_id"])
     session_token, _ = profiles.create_session(reader["id"])
 
@@ -2075,3 +2752,212 @@ def test_reset_profile_history_queues_score_and_immediately_promotes_accepted_ca
         empty_summary = database.reset_profile_history(empty_reader["profile_id"])
         assert empty_summary["score_job_id"] is None
         assert row("SELECT COUNT(*) AS count FROM jobs WHERE kind='score'")["count"] == 0
+
+
+def test_reset_reading_history_clears_feedback_unlocks_overlaps_and_populates_discover(
+    identity_store,
+):
+    from afterword_engine.interaction_personalization import load_interaction_events
+    from afterword_engine.main import handle_job
+    from afterword_engine.quality import QUALITY_VERSION, _dedupe_and_hide
+
+    reader_pass = _fake_cred("reset-discover")
+    reader = profiles.create_account("resetdiscover", reader_pass, "Reset Discover")
+    seeded = _populate_profile_activity(reader["profile_id"])
+    session_token, _ = profiles.create_session(reader["id"])
+
+    with profile_scope(reader["profile_id"]):
+        with transaction() as con:
+            disabled_sid = con.execute(
+                "INSERT INTO sources(name,url,kind,enabled) VALUES('Disabled Feed','https://example.com/off','rss',0) RETURNING id"
+            ).fetchone()[0]
+
+            # Shortlisted candidate stays preserved on Shortlist while its duplicate stays hidden.
+            saved_cid = seeded["candidate_id"]
+            con.execute("UPDATE candidates SET status='saved' WHERE id=?", (saved_cid,))
+            con.execute("INSERT INTO feedback(candidate_id,action) VALUES(?,'save')", (saved_cid,))
+
+            read_overlap_cid = con.execute(
+                "INSERT INTO candidates(title,author,description,source_id,status,score,normalized_key) "
+                "VALUES('Gideon the Ninth','Tamsyn Muir','Read overlap book.',?,'recommended',91.0,'gideon overlap') RETURNING id",
+                (seeded["source_id"],),
+            ).fetchone()[0]
+            con.execute(
+                "INSERT OR IGNORE INTO candidate_sources(candidate_id,source_id,source_url) VALUES(?,?,?)",
+                (read_overlap_cid, seeded["source_id"], "https://example.com/gideon"),
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.93,"
+                "provider='openlibrary',work_id='/works/OLGIDEON',audit_version=? WHERE candidate_id=?",
+                (QUALITY_VERSION, read_overlap_cid),
+            )
+
+            passed_cid = con.execute(
+                "INSERT INTO candidates(title,author,description,source_id,status,score,normalized_key) "
+                "VALUES('Alecto the Ninth','Tamsyn Muir','Passed book.',?,'rejected',75.0,'alecto pass') RETURNING id",
+                (seeded["source_id"],),
+            ).fetchone()[0]
+            con.execute(
+                "INSERT OR IGNORE INTO candidate_sources(candidate_id,source_id,source_url) VALUES(?,?,?)",
+                (passed_cid, seeded["source_id"], "https://example.com/alecto"),
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.92,"
+                "provider='openlibrary',work_id='/works/OLALECTO',audit_version=? WHERE candidate_id=?",
+                (QUALITY_VERSION, passed_cid),
+            )
+            con.execute("INSERT INTO feedback(candidate_id,action) VALUES(?,'reject')", (passed_cid,))
+
+            passed_dup_cid = con.execute(
+                "INSERT INTO candidates(title,author,description,source_id,status,score,normalized_key) "
+                "VALUES('Alecto the Ninth (Paperback)','Tamsyn Muir','Duplicate unlocked edition.',?,'recommended',68.0,'alecto dup') RETURNING id",
+                (seeded["source_id"],),
+            ).fetchone()[0]
+            con.execute(
+                "INSERT OR IGNORE INTO candidate_sources(candidate_id,source_id,source_url) VALUES(?,?,?)",
+                (passed_dup_cid, seeded["source_id"], "https://example.com/alecto-dup"),
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.79,"
+                "provider='openlibrary',work_id='/works/OLALECTO',audit_version=? WHERE candidate_id=?",
+                (QUALITY_VERSION, passed_dup_cid),
+            )
+
+            dup_low_cid = con.execute(
+                "INSERT INTO candidates(title,author,description,source_id,status,score,normalized_key) "
+                "VALUES('Nona the Ninth (Paperback)','Tamsyn Muir','Duplicate shortlisted edition.',?,'recommended',70.0,'nona dup') RETURNING id",
+                (seeded["source_id"],),
+            ).fetchone()[0]
+            con.execute(
+                "INSERT OR IGNORE INTO candidate_sources(candidate_id,source_id,source_url) VALUES(?,?,?)",
+                (dup_low_cid, seeded["source_id"], "https://example.com/nona-dup"),
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.80,"
+                "provider='openlibrary',work_id='/works/OLNONA',audit_version=? WHERE candidate_id=?",
+                (QUALITY_VERSION, dup_low_cid),
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_score=0.95,provider='openlibrary',work_id='/works/OLNONA' "
+                "WHERE candidate_id=?",
+                (saved_cid,),
+            )
+
+            intrinsic_bad_cid = con.execute(
+                "INSERT INTO candidates(title,author,description,source_id,status,score,normalized_key) "
+                "VALUES('Summary of Gideon','Unknown author','Spam guide.',?,'rejected',0,'bad summary') RETURNING id",
+                (seeded["source_id"],),
+            ).fetchone()[0]
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='rejected',flags_json='[\"missing_author\",\"study_guide\"]' "
+                "WHERE candidate_id=?",
+                (intrinsic_bad_cid,),
+            )
+            hidden_local_bad_cid = con.execute(
+                "INSERT INTO candidates(title,author,description,source_id,status,score,normalized_key) "
+                "VALUES('Locked Tomb Complete Box Set','Tamsyn Muir','Bundle.',?,'hidden',0,'bad hidden bundle') RETURNING id",
+                (seeded["source_id"],),
+            ).fetchone()[0]
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='pending',flags_json='[\"read_overlap\"]' "
+                "WHERE candidate_id=?",
+                (hidden_local_bad_cid,),
+            )
+
+            disabled_src_cid = con.execute(
+                "INSERT INTO candidates(title,author,description,source_id,status,score,normalized_key) "
+                "VALUES('Disabled Source Gem','Author Off','From disabled feed.',?,'new',0,'disabled gem') RETURNING id",
+                (disabled_sid,),
+            ).fetchone()[0]
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.91,"
+                "provider='openlibrary',work_id='/works/OLOFF',audit_version=? WHERE candidate_id=?",
+                (QUALITY_VERSION, disabled_src_cid),
+            )
+
+            _dedupe_and_hide(con)
+            # Simulate passed_dup_cid having been hidden while passed_cid was dismissed.
+            con.execute("UPDATE candidates SET status='hidden' WHERE id=?", (passed_dup_cid,))
+            assert len(load_interaction_events(con)) >= 2
+
+        assert row("SELECT status FROM candidates WHERE id=?", (read_overlap_cid,))["status"] == "hidden"
+        assert row("SELECT status FROM candidates WHERE id=?", (dup_low_cid,))["status"] == "hidden"
+
+    with TestClient(app) as client:
+        rotated_pass = _fake_cred("reset-discover-rotated")
+        rotated = client.post(
+            "/auth/password/change",
+            headers={"x-bookward-session": session_token},
+            json={"current_password": reader_pass, "new_password": rotated_pass},
+        )
+        assert rotated.status_code == 200
+        session_token = rotated.json()["session_token"]
+        reader_pass = rotated_pass
+        reset_res = client.post(
+            "/auth/account/reset-history",
+            headers={"x-bookward-session": session_token},
+            json=_confirm_payload(reader_pass, "RESET"),
+        )
+        assert reset_res.status_code == 200
+        reset_payload = reset_res.json()
+        assert reset_payload["reset"] is True
+        assert reset_payload["score_job_id"]
+
+        with profile_scope(reader["profile_id"]):
+            assert row("SELECT COUNT(*) AS count FROM feedback")["count"] == 0
+            assert row("SELECT COUNT(*) AS count FROM embeddings")["count"] == 0
+            assert row("SELECT COUNT(*) AS count FROM scoring_batches")["count"] == 0
+            with connect() as con:
+                assert load_interaction_events(con) == []
+            assert row("SELECT status FROM candidates WHERE id=?", (saved_cid,))["status"] == "saved"
+            for unlocked_cid in (read_overlap_cid, passed_cid):
+                unlocked = row(
+                    "SELECT status, score, explanation, score_batch_id FROM candidates WHERE id=?",
+                    (unlocked_cid,),
+                )
+                assert unlocked["status"] == "new"
+                assert unlocked["score"] == 0
+                assert unlocked["explanation"] == "[]"
+                assert unlocked["score_batch_id"] is None
+            # Shortlisted overlap and lower-ranked duplicate stay hidden; intrinsic rejection stays rejected; disabled source stays new.
+            assert row("SELECT status FROM candidates WHERE id=?", (dup_low_cid,))["status"] == "hidden"
+            assert row("SELECT status FROM candidates WHERE id=?", (passed_dup_cid,))["status"] == "hidden"
+            assert row("SELECT status FROM candidates WHERE id=?", (intrinsic_bad_cid,))["status"] == "rejected"
+            assert row("SELECT status FROM candidates WHERE id=?", (hidden_local_bad_cid,))["status"] == "rejected"
+            assert row(
+                "SELECT quality_status FROM candidate_quality WHERE candidate_id=?",
+                (hidden_local_bad_cid,),
+            )["quality_status"] == "rejected"
+            assert row("SELECT status FROM candidates WHERE id=?", (disabled_src_cid,))["status"] == "new"
+
+            score_result = asyncio.run(handle_job("score"))
+            # Rebuild scores the two unlocked books and the preserved Shortlist book.
+            assert score_result["scored"] == 3
+            assert row("SELECT status FROM candidates WHERE id=?", (saved_cid,))["status"] == "saved"
+            with transaction() as con:
+                con.execute(
+                    "UPDATE jobs SET status='done' WHERE id=?",
+                    (reset_payload["score_job_id"],),
+                )
+
+        overview = client.get(
+            "/api/overview",
+            headers={"x-bookward-session": session_token},
+        )
+        assert overview.status_code == 200
+        overview_data = overview.json()
+
+    discover_items = [
+        item for item in overview_data["recommendations"] if item["status"] == "recommended"
+    ]
+    discover_ids = {item["id"] for item in discover_items}
+    assert discover_ids == {read_overlap_cid, passed_cid}
+    for item in discover_items:
+        assert item["score"] > 0
+
+    with profile_scope(reader["profile_id"]):
+        assert row("SELECT status FROM candidates WHERE id=?", (saved_cid,))["status"] == "saved"
+        assert row("SELECT status FROM candidates WHERE id=?", (dup_low_cid,))["status"] == "hidden"
+        assert row("SELECT status FROM candidates WHERE id=?", (passed_dup_cid,))["status"] == "hidden"
+        assert row("SELECT status FROM candidates WHERE id=?", (intrinsic_bad_cid,))["status"] == "rejected"
+        assert row("SELECT status FROM candidates WHERE id=?", (disabled_src_cid,))["status"] == "new"

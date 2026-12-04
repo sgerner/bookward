@@ -9,6 +9,7 @@ ranking.
 """
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -39,6 +40,7 @@ MIN_FOLD_GROUPS = 8
 MIN_FOLD_AUTHOR_COVERAGE = 0.80
 BOOTSTRAP_REPLICATES = 2_000
 BOOTSTRAP_SEED = 20261003
+_VERIFIED_WORK_ID_RE = re.compile(r"/works/OL[0-9]+W")
 
 
 BaselineScorer = Callable[
@@ -180,7 +182,7 @@ def _rating(row: Mapping[str, Any]) -> float | None:
         value = float(row.get("rating"))
     except (TypeError, ValueError):
         return None
-    return value if math.isfinite(value) and 1.0 <= value <= 5.0 else None
+    return value if math.isfinite(value) and 0.0 < value <= 5.0 else None
 
 
 def _row_day(row: Mapping[str, Any]) -> date | None:
@@ -258,13 +260,20 @@ def _spread_sample(indices: Sequence[int], maximum: int) -> list[int]:
     return [indices[int(position)] for position in positions]
 
 
-def _boundaries(rows: Sequence[Mapping[str, Any]], target_indices: Sequence[int]) -> list[int]:
+def _boundaries(
+    rows: Sequence[Mapping[str, Any]],
+    target_indices: Sequence[int],
+    *,
+    row_days: Sequence[date | None] | None = None,
+) -> list[int]:
     """Return row offsets for a 40% seed and three whole-day test blocks."""
     groups: list[list[int]] = []
+    last_day: date | None = None
     for index in target_indices:
-        day = _row_day(rows[index])
-        if not groups or _row_day(rows[groups[-1][0]]) != day:
+        day = row_days[index] if row_days is not None else _row_day(rows[index])
+        if not groups or last_day != day:
             groups.append([])
+            last_day = day
         groups[-1].append(index)
     if len(groups) < 4:
         return []
@@ -286,9 +295,21 @@ def _boundaries(rows: Sequence[Mapping[str, Any]], target_indices: Sequence[int]
     return chosen
 
 
-def _history_before(rows: Sequence[Mapping[str, Any]], cutoff: date) -> list[int]:
+def _history_before(
+    rows: Sequence[Mapping[str, Any]],
+    cutoff: date,
+    *,
+    row_ratings: Sequence[float | None] | None = None,
+    row_days: Sequence[date | None] | None = None,
+) -> list[int]:
     # Unknown-date labels cannot be proven earlier than a held-out query, so
     # they are never admitted into chronological callback history.
+    if row_ratings is not None and row_days is not None:
+        return [
+            index
+            for index, (rating, day) in enumerate(zip(row_ratings, row_days))
+            if rating is not None and day is not None and day < cutoff
+        ]
     return [
         index for index, row in enumerate(rows)
         if _rating(row) is not None and (day := _row_day(row)) is not None and day < cutoff
@@ -300,23 +321,35 @@ def _residuals_for_training(
     ratings: np.ndarray,
     indices: Sequence[int],
     rows: Sequence[Mapping[str, Any]],
+    *,
+    row_days: Sequence[date | None] | None = None,
+    target_years: Mapping[int, int | None] | None = None,
 ) -> tuple[list[int], np.ndarray]:
     """Day-LOO calibrated residuals for a training partition."""
     result_indices: list[int] = []
     residuals: list[float] = []
     by_day: dict[date, list[int]] = defaultdict(list)
+    index_days: list[tuple[int, date | None]] = []
     for index in indices:
-        if (day := _row_day(rows[index])) is not None:
+        day = row_days[index] if row_days is not None else _row_day(rows[index])
+        index_days.append((index, day))
+        if day is not None:
             by_day[day].append(index)
     for day in sorted(by_day):
         day_indices = by_day[day]
-        calibration_indices = [index for index in indices if _row_day(rows[index]) != day]
+        calibration_indices = [
+            index for index, item_day in index_days if item_day != day
+        ]
         if len(calibration_indices) < MIN_BASELINE_CALIBRATION_ROWS:
             continue
         calibrator = _calibration(scores[calibration_indices], ratings[calibration_indices])
         for index in day_indices:
             prediction = float(calibrator.predict(scores[index]))
-            year = _trusted_year(rows[index].get("first_publication_year"))
+            year = (
+                target_years[index]
+                if target_years is not None and index in target_years
+                else _trusted_year(rows[index].get("first_publication_year"))
+            )
             if year is None or year > day.year:
                 continue
             result_indices.append(index)
@@ -325,7 +358,13 @@ def _residuals_for_training(
 
 
 def _make_model(
-    residual_indices: Sequence[int], residuals: np.ndarray, rows: Sequence[Mapping[str, Any]]
+    residual_indices: Sequence[int],
+    residuals: np.ndarray,
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    row_days: Sequence[date | None] | None = None,
+    target_years: Mapping[int, int | None] | None = None,
+    target_authors: Mapping[int, str | None] | None = None,
 ) -> tuple[_EraModel | None, str]:
     selected: list[int] = []
     years: list[int] = []
@@ -334,9 +373,17 @@ def _make_model(
     values: list[float] = []
     for index, residual in zip(residual_indices, residuals):
         row = rows[index]
-        year = _trusted_year(row.get("first_publication_year"))
-        day = _row_day(row)
-        author = _author(row)
+        year = (
+            target_years[index]
+            if target_years is not None and index in target_years
+            else _trusted_year(row.get("first_publication_year"))
+        )
+        day = row_days[index] if row_days is not None else _row_day(row)
+        author = (
+            target_authors[index]
+            if target_authors is not None and index in target_authors
+            else _author(row)
+        )
         if (year is None or day is None or year > day.year or author is None
                 or not math.isfinite(float(residual))):
             continue
@@ -413,18 +460,32 @@ def fit_publication_era_signal(
     seen_work_ids = set()
     for row, vector in zip(rated_rows, vectors):
         work_id = str(row.get("publication_work_id") or row.get("openlibrary_work_id") or "")
-        verified_work = bool(re.fullmatch(r"/works/OL[0-9]+W", work_id))
-        if verified_work and work_id in seen_work_ids:
-            continue
-        if verified_work:
+        if work_id and _VERIFIED_WORK_ID_RE.fullmatch(work_id):
+            if work_id in seen_work_ids:
+                continue
             seen_work_ids.add(work_id)
         rows.append(row)
         vector_list.append(vector)
+
+    parsed_ratings: list[float | None] = [_rating(row) for row in rows]
+    parsed_days: list[date | None] = [
+        _row_day(row) if rating is not None else None
+        for row, rating in zip(rows, parsed_ratings)
+    ]
     chronological = sorted(
-        (index for index, row in enumerate(rows) if _rating(row) is not None and _row_day(row) is not None),
-        key=lambda index: (_row_day(rows[index]), index),
+        (
+            index
+            for index, (rating, day) in enumerate(zip(parsed_ratings, parsed_days))
+            if rating is not None and day is not None
+        ),
+        key=lambda index: (parsed_days[index], index),  # type: ignore[index]
     )
+    chronological_days: list[date] = [parsed_days[index] for index in chronological]  # type: ignore[misc]
     targets = _spread_sample(chronological, limit)
+    target_years = {
+        index: _trusted_year(rows[index].get("first_publication_year"))
+        for index in targets
+    }
     diagnostics: dict[str, Any] = {
         "status": "abstained",
         "reason": "insufficient_chronological_rows",
@@ -461,11 +522,11 @@ def fit_publication_era_signal(
         "dated_rated_history_rows": len(chronological),
         "calibration_targets": len(targets),
         "calibration_target_years": sum(
-            _trusted_year(rows[index].get("first_publication_year")) is not None for index in targets
+            target_years[index] is not None for index in targets
         ),
         "folds": [],
     }
-    boundaries = _boundaries(rows, targets)
+    boundaries = _boundaries(rows, targets, row_days=parsed_days)
     if len(targets) < MIN_SEED_ROWS or not boundaries:
         return _neutral("insufficient_chronological_rows", diagnostics)
 
@@ -479,7 +540,7 @@ def fit_publication_era_signal(
         for block_number, block in enumerate(blocks):
             if not block:
                 return _neutral("empty_chronological_fold", diagnostics)
-            first_query_day = _row_day(rows[block[0]])
+            first_query_day = parsed_days[block[0]]
             if first_query_day is None:
                 return _neutral("unknown_fold_day", diagnostics)
             # Seed scores are training-only calibration evidence.  Score them
@@ -489,11 +550,12 @@ def fit_publication_era_signal(
             # labels are not described as causal predictions.  Every held-out
             # block still uses only history before its own first day.
             history_cutoff = (
-                _row_day(rows[blocks[1][0]]) if block_number == 0 else first_query_day
+                parsed_days[blocks[1][0]] if block_number == 0 else first_query_day
             )
             if history_cutoff is None:
                 return _neutral("unknown_fold_day", diagnostics)
-            history_indices = _history_before(rows, history_cutoff)
+            cutoff_pos = bisect_left(chronological_days, history_cutoff)
+            history_indices = sorted(chronological[:cutoff_pos])
             block_scores = _call_baseline(
                 baseline_score, rows, vector_list, history_indices, block
             )
@@ -502,7 +564,14 @@ def fit_publication_era_signal(
         diagnostics["baseline_error"] = type(exc).__name__
         return _neutral("baseline_scoring_failed", diagnostics)
 
-    target_ratings = np.asarray([float(_rating(rows[index])) for index in targets], dtype=np.float64)
+    target_authors = {index: _author(rows[index]) for index in targets}
+    target_day_strings = {
+        index: parsed_days[index].isoformat() if parsed_days[index] is not None else None
+        for index in targets
+    }
+    target_ratings = np.asarray(
+        [float(parsed_ratings[index]) for index in targets], dtype=np.float64  # type: ignore[arg-type]
+    )
     target_scores = np.asarray([score_by_index[index] for index in targets], dtype=np.float64)
     row_scores = np.full(len(rows), np.nan, dtype=np.float64)
     row_ratings = np.full(len(rows), np.nan, dtype=np.float64)
@@ -525,9 +594,21 @@ def fit_publication_era_signal(
         train_rating_values = target_ratings[train_positions]
         calibrator = _calibration(train_score_values, train_rating_values)
         residual_indices, residual_values = _residuals_for_training(
-            row_scores, row_ratings, train_indices, rows
+            row_scores,
+            row_ratings,
+            train_indices,
+            rows,
+            row_days=parsed_days,
+            target_years=target_years,
         )
-        model, model_reason = _make_model(residual_indices, residual_values, rows)
+        model, model_reason = _make_model(
+            residual_indices,
+            residual_values,
+            rows,
+            row_days=parsed_days,
+            target_years=target_years,
+            target_authors=target_authors,
+        )
         result: dict[str, Any] = {
             "fold": fold_number + 1,
             "training_rows": len(train_indices),
@@ -548,10 +629,11 @@ def fit_publication_era_signal(
         support_count = 0
         for position, index in zip(validation_positions, validation_indices):
             score = round(float(target_scores[position]), 1)
-            year = _trusted_year(rows[index].get("first_publication_year"))
+            year = target_years[index]
             base_prediction = float(calibrator.predict(score))
             delta_score = 0.0
-            if year is not None and (day := _row_day(rows[index])) is not None and year <= day.year:
+            day = parsed_days[index]
+            if year is not None and day is not None and year <= day.year:
                 residual, local = model.estimate(year)
                 if local["supported"]:
                     delta_score = float(np.clip(
@@ -567,10 +649,10 @@ def fit_publication_era_signal(
             ))
             adjusted_score = round(adjusted_score, 1)
             corrected_prediction = float(calibrator.predict(adjusted_score))
-            actual = float(_rating(rows[index]))
+            actual = float(parsed_ratings[index])  # type: ignore[arg-type]
             improvements.append((actual - base_prediction) ** 2 - (actual - corrected_prediction) ** 2)
-            paired_days.append(_row_day(rows[index]).isoformat() if _row_day(rows[index]) else None)
-            paired_authors.append(_author(rows[index]))
+            paired_days.append(target_day_strings[index])
+            paired_authors.append(target_authors[index])
 
         improvement_array = np.asarray(improvements, dtype=np.float64)
         day_lower, day_group_count = _cluster_lower_bound(
@@ -610,9 +692,21 @@ def fit_publication_era_signal(
 
     final_calibration = _calibration(target_scores, target_ratings)
     final_indices, final_residuals = _residuals_for_training(
-        row_scores, row_ratings, targets, rows
+        row_scores,
+        row_ratings,
+        targets,
+        rows,
+        row_days=parsed_days,
+        target_years=target_years,
     )
-    final_model, final_reason = _make_model(final_indices, final_residuals, rows)
+    final_model, final_reason = _make_model(
+        final_indices,
+        final_residuals,
+        rows,
+        row_days=parsed_days,
+        target_years=target_years,
+        target_authors=target_authors,
+    )
     if final_model is None or final_calibration.slope <= 0:
         diagnostics["reason"] = final_reason if final_model is None else "nonpositive_calibration_slope"
         return _neutral(diagnostics["reason"], diagnostics)

@@ -1,12 +1,16 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   HISTORY_ID_VALIDATION_MESSAGE,
+  QUARTER_STAR_RATINGS,
   RATING_VALIDATION_MESSAGE,
   applyRatingOverrides,
   createReadingHistoryRatingController,
   effectiveBookRating,
   formatRatingConfirmation,
+  isQuarterStarRating,
+  parseQuarterStarRating,
   parseReadingHistoryId,
+  parseStarRating,
   parseWholeStarRating,
   preserveRatingFocusAfterUpdate,
   starButtonLabel,
@@ -25,31 +29,44 @@ function deferred<T>() {
 }
 
 describe("reading history rating helpers", () => {
-  it("accepts whole numbers 1 through 5 and explicit null for unrated", () => {
-    for (const rating of [1, 2, 3, 4, 5]) {
-      expect(parseWholeStarRating(rating)).toEqual({ ok: true, value: rating });
+  it("accepts quarter-star increments 0.25 through 5.0 and explicit null for unrated", () => {
+    expect(QUARTER_STAR_RATINGS).toHaveLength(20);
+    expect(QUARTER_STAR_RATINGS[0]).toBe(0.25);
+    expect(QUARTER_STAR_RATINGS[19]).toBe(5);
+    for (const rating of QUARTER_STAR_RATINGS) {
+      expect(isQuarterStarRating(rating)).toBe(true);
+      expect(parseStarRating(rating)).toEqual({ ok: true, value: rating });
       expect(parseWholeStarRating(String(rating))).toEqual({ ok: true, value: rating });
-      expect(parseWholeStarRating(` ${rating} `)).toEqual({ ok: true, value: rating });
+      expect(parseQuarterStarRating(` ${rating.toFixed(2)} `)).toEqual({ ok: true, value: rating });
     }
-    expect(parseWholeStarRating(null)).toEqual({ ok: true, value: null });
+    expect(isQuarterStarRating(3.33)).toBe(false);
+    expect(isQuarterStarRating(0)).toBe(false);
+    expect(parseStarRating(null)).toEqual({ ok: true, value: null });
   });
 
-  it("rejects missing (undefined), empty strings, out-of-range, fractional, boolean, and malformed rating values", () => {
+  it("rejects missing (undefined), empty strings, out-of-range, non-quarter fractional, boolean, and malformed rating values", () => {
     for (const invalid of [
       undefined,
       "",
       "   ",
       0,
+      0.1,
+      0.24,
+      -0.25,
       -1,
+      5.25,
       6,
-      3.5,
+      3.3,
+      3.125,
       Number.NaN,
       Number.POSITIVE_INFINITY,
       true,
       false,
       "0",
+      "0.0",
       "6",
-      "4.5",
+      "3.3",
+      "1e0",
       "five",
       {},
       [],
@@ -299,6 +316,95 @@ describe("reading history rating controller — per-id serialization & rollback"
     expect(controller.getState().committed[10]).toBe(2);
     expect(rollbacks).toEqual([
       { revertedRating: 2, serverMutatedBeforeFailure: true },
+    ]);
+  });
+
+  it("propagates promoted source and latest jobId across serialized edits and partial-commit rollbacks", async () => {
+    const firstPut = deferred<{ rating: number | null; source?: string; job_id?: string | null }>();
+    const secondPut = deferred<{ rating: number | null; source?: string; job_id?: string | null }>();
+    const thirdPut = deferred<{ rating: number | null; source?: string; job_id?: string | null }>();
+    let callCount = 0;
+    const successes: Array<{
+      id: number;
+      title: string;
+      rating: number | null;
+      source?: string;
+      jobId?: string | null;
+    }> = [];
+    const rollbacks: Array<{
+      id: number;
+      revertedRating: number | null;
+      serverMutatedBeforeFailure: boolean;
+      committedSource?: string;
+      jobId?: string | null;
+    }> = [];
+
+    const controller = createReadingHistoryRatingController({
+      saveRating: vi.fn(() => {
+        callCount += 1;
+        if (callCount === 1) return firstPut.promise;
+        if (callCount === 2) return secondPut.promise;
+        return thirdPut.promise;
+      }),
+      onCommittedSuccess: (res) => successes.push(res),
+      onRollbackError: ({ id, revertedRating, serverMutatedBeforeFailure, committedSource, jobId }) => {
+        rollbacks.push({ id, revertedRating, serverMutatedBeforeFailure, committedSource, jobId });
+      },
+      doc: null,
+    });
+
+    const starterBook = { id: 7, title: "Piranesi", rating: 4 };
+    const u1 = controller.update(starterBook, 5);
+    const u2 = controller.update(starterBook, 3);
+
+    firstPut.resolve({ rating: 5, source: "manual_history", job_id: "job-score-1" });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    secondPut.resolve({ rating: 3, source: "manual_history", job_id: "job-score-2" });
+    await Promise.all([u1, u2]);
+
+    expect(successes).toEqual([
+      {
+        id: 7,
+        title: "Piranesi",
+        rating: 3,
+        source: "manual_history",
+        jobId: "job-score-2",
+      },
+    ]);
+
+    // Partial commit followed by failure preserves committedSource and jobId from the committed step
+    const firstRetry = deferred<{ rating: number | null; source?: string; job_id?: string | null }>();
+    const secondRetry = deferred<{ rating: number | null; source?: string; job_id?: string | null }>();
+    let retryCount = 0;
+    const partialController = createReadingHistoryRatingController({
+      saveRating: vi.fn(() => {
+        retryCount += 1;
+        return retryCount === 1 ? firstRetry.promise : secondRetry.promise;
+      }),
+      onRollbackError: ({ id, revertedRating, serverMutatedBeforeFailure, committedSource, jobId }) => {
+        rollbacks.push({ id, revertedRating, serverMutatedBeforeFailure, committedSource, jobId });
+      },
+      doc: null,
+    });
+
+    const p1 = partialController.update({ id: 8, title: "Sea of Tranquility", rating: 5 }, 4);
+    const p2 = partialController.update({ id: 8, title: "Sea of Tranquility", rating: 5 }, 1);
+    firstRetry.resolve({ rating: 4, source: "manual_history", job_id: "job-score-9" });
+    await Promise.resolve();
+    await Promise.resolve();
+    secondRetry.reject(new Error("Engine busy"));
+    await Promise.all([p1, p2]);
+
+    expect(rollbacks).toEqual([
+      {
+        id: 8,
+        revertedRating: 4,
+        serverMutatedBeforeFailure: true,
+        committedSource: "manual_history",
+        jobId: "job-score-9",
+      },
     ]);
   });
 });

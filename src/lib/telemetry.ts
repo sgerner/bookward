@@ -126,3 +126,60 @@ export function createTelemetryClient(options: TelemetryOptions = {}) {
 }
 
 export type TelemetryClient = ReturnType<typeof createTelemetryClient>;
+
+import { onceVisible } from "./actions/once-visible.js";
+
+export type VisibilityTrackingOptions = {
+  candidateId: number;
+  runId?: string;
+  enabled?: boolean;
+  onVisible: (candidateId: number) => void;
+};
+
+export function observeRecommendationVisibility(
+  node: HTMLElement,
+  initialDetail: VisibilityTrackingOptions,
+) {
+  let detail = initialDetail;
+  const sentRuns = new Set<string | undefined>();
+  let subscription: ReturnType<typeof onceVisible> | undefined;
+
+  const markVisible = () => {
+    if (sentRuns.has(detail.runId) || detail.enabled === false) return;
+    sentRuns.add(detail.runId);
+    subscription = undefined;
+    detail.onVisible(detail.candidateId);
+  };
+
+  function startObserving() {
+    if (sentRuns.has(detail.runId) || detail.enabled === false || subscription) return;
+    subscription = onceVisible(node, markVisible);
+  }
+
+  function stopObserving() {
+    if (!subscription) return;
+    const active = subscription;
+    subscription = undefined;
+    active.destroy();
+  }
+
+  startObserving();
+
+  return {
+    update(nextDetail: VisibilityTrackingOptions) {
+      const candidateChanged = nextDetail.candidateId !== detail.candidateId;
+      const runChanged = nextDetail.runId !== detail.runId;
+      detail = nextDetail;
+      if (candidateChanged) sentRuns.clear();
+      if (candidateChanged || runChanged) stopObserving();
+      if (detail.enabled === false) {
+        stopObserving();
+      } else {
+        startObserving();
+      }
+    },
+    destroy() {
+      stopObserving();
+    },
+  };
+}

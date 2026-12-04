@@ -45,6 +45,7 @@
     setPending,
     withPending,
     isPending,
+    isSourceScanning = () => false,
     announceActionError,
     onSourceEditSuccess,
     motionDuration,
@@ -63,8 +64,9 @@
     setPending: SetPendingFn;
     withPending: (key: string, add: boolean) => void;
     isPending: (key: string) => boolean;
+    isSourceScanning?: (source: PageSource) => boolean;
     announceActionError: (message: string) => void;
-    onSourceEditSuccess: (data?: ActionResponseData) => void;
+    onSourceEditSuccess: (data?: ActionResponseData, sourceId?: number) => void;
     motionDuration: (duration: number) => number;
     motionDelay: (index: number, step?: number) => number;
   } = $props();
@@ -133,8 +135,16 @@
     },
   ]);
 
-  function formatSourceScan(value: string | null, status: string | null) {
-    return formatSourceScanStatus(value, status);
+  function formatSourceScan(source: PageSource) {
+    return formatSourceScanStatus(source.last_scanned_at, source.last_status, {
+      scanning: isSourceScanning(source),
+    });
+  }
+
+  function sourceCardScanTone(source: PageSource) {
+    return sourceScanTone(source.last_scanned_at, source.last_status, {
+      scanning: isSourceScanning(source),
+    });
   }
 
   function optimisticSourceSchedule(formData: FormData) {
@@ -188,6 +198,7 @@
   function enhanceSourceEdit(sourceId: number): SubmitFunction {
     return createSourceEditSubmit<ActionResponseData>({
       sourceId,
+      isPending,
       setPending: withPending,
       saveDraft: (id, draft) => {
         sourceEditDrafts = {
@@ -203,7 +214,7 @@
       setOpen: setSourceEditOpen,
       announceError: announceActionError,
       onSuccess: (responseData) => {
-        onSourceEditSuccess(responseData);
+        onSourceEditSuccess(responseData, sourceId);
       },
     });
   }
@@ -319,13 +330,12 @@
             action="?/toggleDefault"
             use:enhance={setPending("toggle-default", () => optimisticDefaultToggle())}
           >
-            <ProfileField profileId={data.user?.profile_id} />
+            <ProfileField profileId={data.user?.profile_id} view={activeView} />
             <SwitchControl
               type="submit"
               tone="primary"
               checked={defaultSourceEnabled}
               ariaLabel="Toggle Bookward demo books"
-              disabled={isPending("toggle-default")}
               busy={isPending("toggle-default")}
             />
           </form>
@@ -381,25 +391,26 @@
                             action="?/switchSourceLifecycle"
                             use:enhance={setPending(`source-lifecycle-${source.id}`)}
                           >
-                            <ProfileField profileId={data.user?.profile_id} />
+                            <ProfileField profileId={data.user?.profile_id} view={activeView} />
                             <input type="hidden" name="id" value={source.id} />
                             <input type="hidden" name="lifecycle" value="permanent" />
                             <button
-                              class="inline-flex min-h-8 items-center text-left font-medium text-secondary-600-400 underline decoration-secondary-500/50 underline-offset-2 hover:text-secondary-500-300 disabled:opacity-50"
+                              class="inline-flex min-h-8 items-center text-left font-medium text-secondary-600-400 underline decoration-secondary-500/50 underline-offset-2 hover:text-secondary-800-200 aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
                               type="submit"
-                              disabled={isPending(`source-lifecycle-${source.id}`)}
+                              data-source-lifecycle={source.id}
+                              aria-disabled={isPending(`source-lifecycle-${source.id}`)}
                               aria-busy={isPending(`source-lifecycle-${source.id}`)}
                             >Switch to Permanent Feed</button>
                           </form>
                         {/if}
                         <span aria-hidden="true"> · </span>
                         <span
-                          class={sourceScanTone(source.last_scanned_at, source.last_status) === "error"
+                          class={sourceCardScanTone(source) === "error"
                             ? "font-medium text-error-600-400"
-                            : sourceScanTone(source.last_scanned_at, source.last_status) === "warning"
+                            : sourceCardScanTone(source) === "warning"
                               ? "font-medium text-warning-700-300"
                               : ""}
-                        >{formatSourceScan(source.last_scanned_at, source.last_status)}</span>
+                        >{formatSourceScan(source)}</span>
                       {:else}
                         Permanent feed
                         {#if source.kind !== "association" && source.kind !== "builtin"}
@@ -410,25 +421,26 @@
                             action="?/switchSourceLifecycle"
                             use:enhance={setPending(`source-lifecycle-${source.id}`)}
                           >
-                            <ProfileField profileId={data.user?.profile_id} />
+                            <ProfileField profileId={data.user?.profile_id} view={activeView} />
                             <input type="hidden" name="id" value={source.id} />
                             <input type="hidden" name="lifecycle" value="one_time" />
                             <button
-                              class="inline-flex min-h-8 items-center text-left font-medium text-secondary-600-400 underline decoration-secondary-500/50 underline-offset-2 hover:text-secondary-500-300 disabled:opacity-50"
+                              class="inline-flex min-h-8 items-center text-left font-medium text-secondary-600-400 underline decoration-secondary-500/50 underline-offset-2 hover:text-secondary-800-200 aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
                               type="submit"
-                              disabled={isPending(`source-lifecycle-${source.id}`)}
+                              data-source-lifecycle={source.id}
+                              aria-disabled={isPending(`source-lifecycle-${source.id}`)}
                               aria-busy={isPending(`source-lifecycle-${source.id}`)}
                             >Switch to One-Time Import</button>
                           </form>
                         {/if}
                         <span aria-hidden="true"> · </span>
                         <span
-                          class={sourceScanTone(source.last_scanned_at, source.last_status) === "error"
+                          class={sourceCardScanTone(source) === "error"
                             ? "font-medium text-error-600-400"
-                            : sourceScanTone(source.last_scanned_at, source.last_status) === "warning"
+                            : sourceCardScanTone(source) === "warning"
                               ? "font-medium text-warning-700-300"
                               : ""}
-                        >{formatSourceScan(source.last_scanned_at, source.last_status)}</span>
+                        >{formatSourceScan(source)}</span>
                       {/if}
                     </span>
                     <div class="mt-2 flex flex-col gap-1">
@@ -441,7 +453,7 @@
                             setSourceEditOpen(source.id, isOpen);
                           }}
                         >
-                          <summary class="min-h-8 cursor-pointer py-2 text-xs font-medium text-secondary-600-400 hover:text-secondary-500-300">
+                          <summary class="min-h-8 cursor-pointer py-2 text-xs font-medium text-secondary-600-400 hover:text-secondary-800-200">
                             Edit source
                           </summary>
                           <form
@@ -450,7 +462,7 @@
                             action="?/editSource"
                             use:enhance={enhanceSourceEdit(source.id)}
                           >
-                            <ProfileField profileId={data.user?.profile_id} />
+                            <ProfileField profileId={data.user?.profile_id} view={activeView} />
                             <input type="hidden" name="id" value={source.id} />
                             <label class="block text-xs font-medium text-surface-800-200">
                               Name
@@ -496,7 +508,7 @@
                                   type="submit"
                                   name="confirmZeroMatch"
                                   value="1"
-                                  disabled={isPending(`edit-source-${source.id}`)}
+                                  aria-disabled={isPending(`edit-source-${source.id}`)}
                                   aria-busy={isPending(`edit-source-${source.id}`)}
                                 ><TriangleAlert size={14} /> Confirm &amp; save zero-match source</button>
                               </div>
@@ -504,7 +516,7 @@
                             <button
                               class="btn btn-sm btn-reflow min-h-9 preset-tonal-secondary"
                               type="submit"
-                              disabled={isPending(`edit-source-${source.id}`)}
+                              aria-disabled={isPending(`edit-source-${source.id}`)}
                               aria-busy={isPending(`edit-source-${source.id}`)}
                             >{#if isPending(`edit-source-${source.id}`)}<RefreshCw size={14} class="animate-spin" />{:else}<Check size={14} />{/if} Save source</button>
                           </form>
@@ -515,7 +527,7 @@
                           class="w-full max-w-full"
                           open={formState?.sourcePreview?.id === source.id || formState?.zeroMatchConfirm?.id === source.id || undefined}
                         >
-                          <summary class="min-h-8 cursor-pointer py-2 text-xs font-medium text-secondary-600-400 hover:text-secondary-500-300">
+                          <summary class="min-h-8 cursor-pointer py-2 text-xs font-medium text-secondary-600-400 hover:text-secondary-800-200">
                             Filters{source.filters.include_genres.length || source.filters.exclude_genres.length
                               ? ` · ${source.filters.include_genres.length + source.filters.exclude_genres.length} set`
                               : ""}
@@ -526,7 +538,7 @@
                             action="?/configureSourceFilters"
                             use:enhance={setPending(`source-filters-${source.id}`)}
                           >
-                            <ProfileField profileId={data.user?.profile_id} />
+                            <ProfileField profileId={data.user?.profile_id} view={activeView} />
                             <input type="hidden" name="id" value={source.id} />
                             <input type="hidden" name="url" value={source.url} />
                             <input type="hidden" name="currentUrl" value={source.url} />
@@ -579,7 +591,7 @@
                                   type="submit"
                                   name="confirmZeroMatch"
                                   value="1"
-                                  disabled={isPending(`source-filters-${source.id}`)}
+                                  aria-disabled={isPending(`source-filters-${source.id}`)}
                                   aria-busy={isPending(`source-filters-${source.id}`)}
                                 ><TriangleAlert size={14} /> Confirm & save zero-match filters</button>
                               </div>
@@ -590,7 +602,7 @@
                                 type="submit"
                                 name="intent"
                                 value="preview"
-                                disabled={isPending(`source-filters-${source.id}`)}
+                                aria-disabled={isPending(`source-filters-${source.id}`)}
                                 aria-busy={isPending(`source-filters-${source.id}`)}
                               ><Search size={14} /> Preview matches</button>
                               <button
@@ -598,7 +610,7 @@
                                 type="submit"
                                 name="intent"
                                 value="save"
-                                disabled={isPending(`source-filters-${source.id}`)}
+                                aria-disabled={isPending(`source-filters-${source.id}`)}
                                 aria-busy={isPending(`source-filters-${source.id}`)}
                               >{#if isPending(`source-filters-${source.id}`)}<RefreshCw size={14} class="animate-spin" />{:else}<Check size={14} />{/if} Save filters</button>
                             </div>
@@ -614,19 +626,19 @@
                         action="?/refreshSource"
                         use:enhance={setPending(`refresh-source-${source.id}`)}
                       >
-                        <ProfileField profileId={data.user?.profile_id} />
+                        <ProfileField profileId={data.user?.profile_id} view={activeView} />
                         <input type="hidden" name="id" value={source.id} />
                         <button
                           type="submit"
                           class="btn btn-icon btn-sm min-h-10 min-w-10 preset-tonal-secondary"
                           aria-label={`Refresh ${source.label}`}
                           title={`Refresh ${source.label}`}
-                          disabled={isPending(`refresh-source-${source.id}`)}
-                          aria-busy={isPending(`refresh-source-${source.id}`)}
+                          aria-disabled={isPending(`refresh-source-${source.id}`) || isSourceScanning(source)}
+                          aria-busy={isPending(`refresh-source-${source.id}`) || isSourceScanning(source)}
                         >
                           <RefreshCw
                             size={15}
-                            class={isPending(`refresh-source-${source.id}`) ? "animate-spin" : ""}
+                            class={isPending(`refresh-source-${source.id}`) || isSourceScanning(source) ? "animate-spin" : ""}
                           />
                         </button>
                       </form>
@@ -637,7 +649,7 @@
                       action="?/toggleSource"
                       use:enhance={setPending(`toggle-source-${source.id}`, optimisticSourceToggle)}
                     >
-                      <ProfileField profileId={data.user?.profile_id} />
+                      <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <input
                         type="hidden"
                         name="id"
@@ -647,7 +659,6 @@
                         tone="primary"
                         checked={sourceEnabled(source)}
                         ariaLabel={`Toggle ${source.label}`}
-                        disabled={isPending(`toggle-source-${source.id}`)}
                         busy={isPending(`toggle-source-${source.id}`)}
                       />
                     </form>
@@ -677,7 +688,7 @@
       action="?/configureSourceSchedule"
       use:enhance={setPending("source-schedule", optimisticSourceSchedule)}
     >
-      <ProfileField profileId={data.user?.profile_id} />
+      <ProfileField profileId={data.user?.profile_id} view={activeView} />
       <div class="mb-4 flex items-center gap-3">
         <span
           class="grid size-10 shrink-0 place-items-center preset-tonal-secondary"
@@ -710,7 +721,7 @@
       <button
         class="btn btn-reflow mt-4 min-h-11 w-full preset-filled-secondary-500"
         type="submit"
-        disabled={isPending("source-schedule")}
+        aria-disabled={isPending("source-schedule")}
         aria-busy={isPending("source-schedule")}
         >{#if isPending("source-schedule")}<RefreshCw
             size={16}
@@ -729,7 +740,7 @@
       action="?/source"
       use:enhance={setPending("source")}
     >
-      <ProfileField profileId={data.user?.profile_id} />
+      <ProfileField profileId={data.user?.profile_id} view={activeView} />
       <div class="flex items-center gap-3">
         <span
           class="grid size-10 shrink-0 place-items-center preset-tonal-tertiary"
@@ -767,7 +778,7 @@
         class="mt-4 border-l-2 border-tertiary-500/30 pl-3"
         open={Boolean(formState?.sourceZeroMatchConfirm) || undefined}
       >
-        <summary class="min-h-8 cursor-pointer py-2 text-sm font-medium text-tertiary-600-400 hover:text-tertiary-500-300">
+        <summary class="min-h-8 cursor-pointer py-2 text-sm font-medium text-tertiary-600-400 hover:text-tertiary-800-200">
           Optional filters
         </summary>
         <div class="mt-3 space-y-3">
@@ -806,13 +817,13 @@
             type="submit"
             name="confirmZeroMatch"
             value="1"
-            disabled={isPending("source")}
+            aria-disabled={isPending("source")}
             aria-busy={isPending("source")}
           ><TriangleAlert size={16} /> Confirm &amp; add zero-match source</button>
         </div>{/if}<button
         class="btn btn-reflow mt-5 min-h-11 w-full preset-filled-tertiary-500"
         type="submit"
-        disabled={isPending("source")}
+        aria-disabled={isPending("source")}
         aria-busy={isPending("source")}
         >{#if isPending("source")}<RefreshCw
             size={16}
@@ -848,7 +859,7 @@
         enctype="multipart/form-data"
         use:enhance={setPending("opml-import")}
       >
-        <ProfileField profileId={data.user?.profile_id} />
+        <ProfileField profileId={data.user?.profile_id} view={activeView} />
         <label
           class="block min-w-0 text-sm font-medium text-surface-800-200"
           >OPML or XML file<input
@@ -868,7 +879,7 @@
             <option value="one_time">One-time import · scan once</option>
           </select></label
         ><details class="mt-4 border-l-2 border-secondary-500/30 pl-3">
-          <summary class="min-h-8 cursor-pointer py-2 text-sm font-medium text-secondary-600-400 hover:text-secondary-500-300">
+          <summary class="min-h-8 cursor-pointer py-2 text-sm font-medium text-secondary-600-400 hover:text-secondary-800-200">
             Optional filters
           </summary>
           <div class="mt-3 space-y-3">
@@ -895,7 +906,7 @@
         </details><button
           class="btn btn-reflow mt-5 min-h-11 w-full preset-filled-secondary-500"
           type="submit"
-          disabled={isPending("opml-import")}
+          aria-disabled={isPending("opml-import")}
           aria-busy={isPending("opml-import")}
           >{#if isPending("opml-import")}<RefreshCw
               size={16}

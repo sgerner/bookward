@@ -2,7 +2,7 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
-from datetime import datetime
+from datetime import UTC, datetime
 import zlib
 
 import numpy as np
@@ -440,7 +440,7 @@ def test_capture_caps_and_storage_quota_fail_open_with_explicit_incomplete_marke
     with transaction() as con:
         con.execute(
             "UPDATE recommendation_evidence_budget SET used_bytes=? WHERE id=1",
-            (512 * 1024 * 1024,),
+            (2 * 1024 * 1024 * 1024,),
         )
         candidate = dict(candidate)
         candidate["id"] = int(candidate["id"])
@@ -769,7 +769,12 @@ def test_purge_orphan_sweep_is_scoped_to_purged_runs(database):
             ).fetchone()[0]
             == 2
         )
-        assert load_decision_evidence(con, run_second)["outcomes"] == []
+        loaded_second = load_decision_evidence(con, run_second)
+        assert loaded_second["outcomes"] == []
+        assert [
+            (item["event_key"], item["revision"])
+            for item in loaded_second["events"]
+        ] == [(key_shared, 2), (key_shared, 3)]
         # Unrelated run-less evidence row is untouched because the sweep is scoped to run_first's keys.
         assert (
             con.execute(
@@ -1475,7 +1480,7 @@ def test_impression_fatigue_and_llm_reranker_replay_without_network_or_secret_le
         )
 
 
-def test_runtime_source_lineage_covers_all_twenty_one_modules_and_tracks_stage_edits(
+def test_runtime_source_lineage_covers_all_twenty_three_modules_and_tracks_stage_edits(
     tmp_path: Path, monkeypatch
 ):
     import shutil
@@ -1483,11 +1488,13 @@ def test_runtime_source_lineage_covers_all_twenty_one_modules_and_tracks_stage_e
     decision_evidence_module._runtime_source_lineage.cache_clear()
     try:
         lineage = decision_evidence_module._runtime_source_lineage()
-        assert len(lineage["source_hashes"]) == 21
+        assert len(lineage["source_hashes"]) == 23
         assert {
             "impression_fatigue.py",
             "llm_reranker.py",
+            "read_profile.py",
             "read_dates.py",
+            "run_metadata.py",
             "evidence_archive.py",
             "decision_evidence.py",
             "scoring_evidence.py",
@@ -1696,9 +1703,9 @@ def test_tracked_recommendations_skips_llm_settings_lookup_when_recommended_empt
         _set_embeddings(con, [saved], {saved["id"]: vector})
 
     with connect() as con:
-        runs_before = con.execute(
-            "SELECT COUNT(*) count FROM recommendation_runs"
-        ).fetchone()["count"]
+        runs_before = con.execute("SELECT COUNT(*) count FROM recommendation_runs").fetchone()[
+            "count"
+        ]
         prepared = main_module._prepare_tracked_recommendations(
             status="recommended", limit=10, offset=0, connection=con
         )
@@ -1722,9 +1729,9 @@ def test_tracked_recommendations_skips_llm_settings_lookup_when_recommended_empt
         saved_items, saved_run = tracked_recommendations(
             status="saved", limit=10, offset=0, connection=con
         )
-        runs_after = con.execute(
-            "SELECT COUNT(*) count FROM recommendation_runs"
-        ).fetchone()["count"]
+        runs_after = con.execute("SELECT COUNT(*) count FROM recommendation_runs").fetchone()[
+            "count"
+        ]
         persisted_empty_evidence = load_decision_evidence(con, empty_run)
 
     assert empty_recommended == []
@@ -1862,6 +1869,337 @@ def test_llm_rerank_precedes_discovery_slate_diversification_in_replay(
     assert [item["id"] for item in replayed["pools"]["served"]] == [
         item["id"] for item in served
     ]
+
+
+def test_decision_evidence_replay_matches_archived_for_v3_and_legacy_v2_contributor_policies(
+    database,
+):
+    from afterword_engine.decision_evidence import POLICY_VERSION
+    from afterword_engine.discovery_slate import POLICY_VERSION as SLATE_POLICY_VERSION
+
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM candidate_quality")
+        c1 = _candidate(con, "Excession", "Iain M. Banks", score=88.0)
+        c2 = _candidate(con, "Use of Weapons", "Iain M Banks (Goodreads Author)", score=87.0)
+        c3 = _candidate(con, "Surface Detail", "Iain M. Banks & Coauthor", score=86.0)
+        alt = _candidate(con, "Ancillary Justice", "Ann Leckie", score=85.2)
+
+    with connect() as con:
+        served_v3, run_id_v3 = tracked_recommendations(
+            status="recommended", limit=10, offset=0, connection=con
+        )
+        record_v3 = load_decision_evidence(con, run_id_v3)
+
+    assert record_v3["decision"]["policy"]["version"] == POLICY_VERSION
+    assert (
+        record_v3["decision"]["policy"]["discovery_slate"]["policy_version"]
+        == SLATE_POLICY_VERSION
+    )
+    # v3 contributor keys recognize all 3 Iain M. Banks variants and swap Ann Leckie into rank 3.
+    assert [item["id"] for item in served_v3] == [
+        c1["id"],
+        c2["id"],
+        alt["id"],
+        c3["id"],
+    ]
+    verify_v3 = verify_decision_evidence_replay(record_v3)
+    assert verify_v3["matches_archived"] is True
+    assert verify_v3["max_score_drift"] == 0.0
+
+    # Construct a legacy v2 decision archive where unsplit raw casefold keys did NOT swap c3.
+    legacy_decision = json.loads(
+        json.dumps(
+            {
+                k: v
+                for k, v in record_v3["decision"].items()
+                if k != "vectors" and not k.startswith("_")
+            }
+        )
+    )
+    legacy_decision["policy"]["version"] = (
+        "rating-kernel-recency-era-confidence-interaction-installation-slate-v2"
+    )
+    legacy_decision["policy"]["discovery_slate"] = {
+        **legacy_decision["policy"]["discovery_slate"],
+        "policy_version": "discovery-slate-v1",
+        "applied": False,
+        "author_repeat_swaps": 0,
+        "swaps": [],
+    }
+    legacy_pool = legacy_decision["pools"]["personalized"]
+    legacy_decision["pools"]["final"] = json.loads(json.dumps(legacy_pool))
+    legacy_decision["vectors"] = record_v3["decision"]["vectors"]
+
+    verify_legacy = verify_decision_evidence_replay(legacy_decision)
+    assert verify_legacy["matches_archived"] is True
+    assert verify_legacy["max_score_drift"] == 0.0
+
+
+def test_undo_feedback_archiving_unlinked_revisions_replay_parity_and_scoped_purge(
+    database,
+):
+    from fastapi.testclient import TestClient
+    from auth_helpers import authenticated_headers
+    from afterword_engine.main import app
+
+    assert "event_key" not in decision_evidence_module.PROFILE_FIELDS
+    assert "source" not in decision_evidence_module.PROFILE_FIELDS
+
+    previous_exploration = settings.exploration_enabled
+    settings.exploration_enabled = False
+    try:
+        vec = np.asarray([0.6, 0.2, -0.4], dtype=np.float32)
+        with transaction() as con:
+            con.execute("UPDATE candidates SET status='excluded'")
+            unexposed = _candidate(con, "Never Exposed Candidate", "U. Writer", score=65.0)
+            con.execute(
+                "UPDATE candidates SET status='saved' WHERE id=?", (unexposed["id"],)
+            )
+            # Unlinked undo-feedback on a candidate with zero archived run evidence is ignored.
+            assert (
+                decision_evidence_module.archive_recommendation_event(
+                    con,
+                    event_key="undo-feedback:999999",
+                    run_id=None,
+                    candidate_id=unexposed["id"],
+                    event_type="save",
+                    value=None,
+                    source="ui_undo",
+                    occurred_at="2026-10-01T00:00:00+00:00",
+                )
+                is None
+            )
+
+            # Seed 6 5-star reads on Solar myth and 6 1-star reads on Dark thriller so personalization applies,
+            # then add an accidental shortlist + undo on each 1-star book to ensure PROFILE_FIELDS replay parity
+            # keeps negative-id undo compensations strictly below the 1-star read signal.
+            seeded_cands = []
+            for idx in range(6):
+                pos_cand = _candidate(con, f"Positive Read {idx}", f"Solar Writer {idx}", score=70.0)
+                neg_cand = _candidate(con, f"Negative Read {idx}", f"Dark Writer {idx}", score=70.0)
+                con.execute(
+                    "UPDATE candidates SET status='excluded', genres=? WHERE id=?",
+                    (json.dumps(["Solar myth"]), pos_cand["id"]),
+                )
+                con.execute(
+                    "UPDATE candidates SET status='saved', genres=? WHERE id=?",
+                    (json.dumps(["Dark thriller"]), neg_cand["id"]),
+                )
+                con.execute(
+                    "INSERT INTO recommendation_events(event_key,candidate_id,event_type,value,source,occurred_at) "
+                    "VALUES(?,?,'read',5.0,'read_import','2026-10-01T10:00:00+00:00')",
+                    (f"seed-pos-read:{idx}", pos_cand["id"]),
+                )
+                con.execute(
+                    "INSERT INTO recommendation_events(event_key,candidate_id,event_type,value,source,occurred_at) "
+                    "VALUES(?,?,'read',1.0,'read_import','2026-10-01T10:00:00+00:00')",
+                    (f"seed-neg-read:{idx}", neg_cand["id"]),
+                )
+                # Newer undo-feedback save compensation on the 1-star book must not flip Dark thriller positive!
+                con.execute(
+                    "INSERT INTO recommendation_events(event_key,candidate_id,event_type,value,source,occurred_at) "
+                    "VALUES(?,?,'save',NULL,'ui_undo','2026-10-15T10:00:00+00:00')",
+                    (f"undo-feedback:seed-{idx}", neg_cand["id"]),
+                )
+                seeded_cands.extend((pos_cand, neg_cand))
+
+            live_dark = _candidate(con, "Live Dark Candidate", "L. Dark", score=80.0)
+            live_solar = _candidate(con, "Live Solar Candidate", "L. Solar", score=79.5)
+            shared_cand = _candidate(con, "Shared Undo Candidate", "S. Shared", score=78.0)
+            con.execute(
+                "UPDATE candidates SET genres=? WHERE id=?",
+                (json.dumps(["Dark thriller"]), live_dark["id"]),
+            )
+            con.execute(
+                "UPDATE candidates SET genres=? WHERE id=?",
+                (json.dumps(["Solar myth"]), live_solar["id"]),
+            )
+            all_cands = [*seeded_cands, live_dark, live_solar, shared_cand]
+            _set_embeddings(con, all_cands, {item["id"]: vec for item in all_cands})
+
+        with connect() as con:
+            served_one, run_one = tracked_recommendations(
+                status="recommended", limit=10, offset=0, connection=con
+            )
+        # Solar myth outranks Dark thriller despite newer undo-feedback 'save' compensations on Dark thriller!
+        assert served_one[0]["id"] == live_solar["id"]
+
+        with connect() as con:
+            record_one_initial = load_decision_evidence(con, run_one)
+        replayed_one = replay_decision_evidence(record_one_initial)
+        assert replayed_one["verification"]["matches_archived"] is True
+        assert replayed_one["verification"]["max_score_drift"] == 0.0
+        assert any(
+            int(item["id"]) < 0
+            for item in record_one_initial["decision"]["interaction_profile"]
+        )
+
+        # Also verify legacy pre-existing PROFILE_FIELDS snapshots (with positive ids) maintain exact replay parity.
+        legacy_snapshot_events = [
+            {
+                "id": 900 + i,
+                "candidate_id": seeded_cands[i]["id"],
+                "event_type": "save" if i % 2 == 0 else "reject",
+                "value": None,
+                "occurred_at": "2026-10-05T12:00:00+00:00",
+                "title": seeded_cands[i]["title"],
+                "author": seeded_cands[i]["author"],
+                "genres": json.dumps(["Solar myth" if i % 2 == 0 else "Dark thriller"]),
+                "description": seeded_cands[i]["description"],
+                "release_date": "2026-11-01",
+            }
+            for i in range(12)
+        ]
+        legacy_pool_in = [dict(live_dark), dict(live_solar)]
+        legacy_pers, legacy_diag = personalize_recommendations(
+            legacy_pool_in,
+            legacy_snapshot_events,
+            now=datetime.fromisoformat("2026-10-20T12:00:00+00:00"),
+        )
+        with connect() as con:
+            legacy_ev = build_decision_evidence(
+                con,
+                base_pool=legacy_pool_in,
+                personalized_pool=legacy_pers,
+                final_pool=legacy_pers,
+                interaction_events=legacy_snapshot_events,
+                cached_vectors={live_dark["id"]: vec, live_solar["id"]: vec},
+                ranking_metadata=legacy_diag,
+                discovery_slate_metadata={"applied": False, "reason": "no_qualifying_swaps"},
+                request_context={
+                    "status": "recommended",
+                    "limit": 10,
+                    "offset": 0,
+                    "ranking_at": "2026-10-20T12:00:00+00:00",
+                    "exploration_enabled": False,
+                },
+            )
+        legacy_run = create_recommendation_run(legacy_pers, decision_evidence=legacy_ev)
+        with connect() as con:
+            assert verify_decision_evidence_replay(load_decision_evidence(con, legacy_run))[
+                "matches_archived"
+            ] is True
+
+        # Serve a second run exposing shared_cand and live_dark to test run-scoped vs shared unlinked undos.
+        with transaction() as con:
+            ev_two = _build(
+                con,
+                [shared_cand, live_dark],
+                [],
+                {shared_cand["id"]: vec, live_dark["id"]: vec},
+            )
+        run_two = create_recommendation_run([shared_cand, live_dark], decision_evidence=ev_two)
+
+        with TestClient(app, headers=authenticated_headers()) as client:
+            # 1. Run-linked save -> restore -> undo on live_dark in run_one
+            save_one = client.post(
+                f"/api/recommendations/{live_dark['id']}/feedback",
+                json={"action": "save", "run_id": run_one},
+            ).json()
+            restore_one = client.post(
+                f"/api/recommendations/{live_dark['id']}/feedback",
+                json={"action": "restore"},
+            ).json()
+            assert (
+                client.post(
+                    f"/api/recommendations/{live_dark['id']}/undo",
+                    json={"decision_id": restore_one["decision_id"]},
+                ).status_code
+                == 200
+            )
+
+            # 2. Unlinked save -> undo on shared_cand (exposed in both run_one and run_two)
+            unlinked_save = client.post(
+                f"/api/recommendations/{shared_cand['id']}/feedback",
+                json={"action": "save"},
+            ).json()
+            assert (
+                client.post(
+                    f"/api/recommendations/{shared_cand['id']}/undo",
+                    json={"decision_id": unlinked_save["decision_id"]},
+                ).status_code
+                == 200
+            )
+
+            # 3. Run-linked save in run_one -> unlinked undo recorded directly to verify targeted purge
+            targeted_save = client.post(
+                f"/api/recommendations/{live_solar['id']}/feedback",
+                json={"action": "save", "run_id": run_one},
+            ).json()
+            with transaction() as con:
+                record_event_in_connection(
+                    con,
+                    event_key=f"undo-feedback:{targeted_save['decision_id']}",
+                    candidate_id=live_solar["id"],
+                    event_type="restore",
+                    run_id=None,
+                    source="ui_undo",
+                )
+
+        undo_restore_key = f"undo-feedback:{restore_one['decision_id']}"
+        undo_shared_key = f"undo-feedback:{unlinked_save['decision_id']}"
+        undo_targeted_key = f"undo-feedback:{targeted_save['decision_id']}"
+        save_one_key = f"feedback:{save_one['decision_id']}"
+
+        with connect() as con:
+            ev_run_one = load_decision_evidence(con, run_one)
+            ev_run_two = load_decision_evidence(con, run_two)
+
+        run_one_event_pairs = [
+            (item["event_key"], item["revision"], item["source"])
+            for item in ev_run_one["events"]
+        ]
+        # Includes run_one's save (rev 1), its run_id IS NULL retraction (rev 2), restored undo-feedback,
+        # shared unlinked undo-feedback, and targeted unlinked undo-feedback.
+        assert (save_one_key, 1, "ui") in run_one_event_pairs
+        assert (save_one_key, 2, "ui") in run_one_event_pairs
+        assert (undo_restore_key, 1, "ui_undo") in run_one_event_pairs
+        assert (undo_shared_key, 1, "ui_undo") in run_one_event_pairs
+        assert (undo_targeted_key, 1, "ui_undo") in run_one_event_pairs
+
+        run_two_event_keys = {item["event_key"] for item in ev_run_two["events"]}
+        assert undo_shared_key in run_two_event_keys
+        assert undo_restore_key not in run_two_event_keys
+        assert undo_targeted_key not in run_two_event_keys
+
+        # Purging run_one removes run_one's targeted undo-feedback rows, keeps shared_cand's unlinked undo for run_two,
+        # and purging the remaining runs returns recommendation_evidence_budget.used_bytes to 0.
+        with transaction() as con:
+            purge_recommendation_evidence(con, run_ids=[run_one])
+            assert (
+                con.execute(
+                    "SELECT COUNT(*) FROM recommendation_evidence_events WHERE event_key IN (?,?)",
+                    (undo_restore_key, undo_targeted_key),
+                ).fetchone()[0]
+                == 0
+            )
+            assert (
+                con.execute(
+                    "SELECT COUNT(*) FROM recommendation_evidence_events WHERE event_key=?",
+                    (undo_shared_key,),
+                ).fetchone()[0]
+                == 1
+            )
+            purge_recommendation_evidence(
+                con,
+                run_ids=[run_two, legacy_run],
+                clear_scoring_batches=True,
+            )
+            assert (
+                con.execute(
+                    "SELECT COUNT(*) FROM recommendation_evidence_events"
+                ).fetchone()[0]
+                == 0
+            )
+            assert (
+                con.execute(
+                    "SELECT used_bytes FROM recommendation_evidence_budget WHERE id=1"
+                ).fetchone()["used_bytes"]
+                == 0
+            )
+    finally:
+        settings.exploration_enabled = previous_exploration
 
 
 def test_unfiltered_requests_reuse_document_hashes_and_embedding_queries_with_direct_fallback(
@@ -2090,12 +2428,17 @@ def test_identity_hash_computed_once_per_candidate_across_provenance_manifest_an
 def test_archived_exposures_skip_noop_rotation_setting_lookup_and_reuse_budget_result(
     database, monkeypatch
 ):
+    run_id = "quota-fast-path-run"
     with transaction() as con:
         candidates = [
             _candidate(con, f"Quota Fast Path {index}", f"Author {index}")
             for index in range(3)
         ]
-    run_id = create_recommendation_run([], status="recommended")
+        con.execute(
+            "INSERT INTO recommendation_runs(id,policy,policy_version,candidate_count,metadata) "
+            "VALUES(?,?,?,?,?)",
+            (run_id, "fixture", "fixture-v1", len(candidates), '{"status":"recommended","offset":0}'),
+        )
 
     budget_reads = 0
     setting_reads = 0
@@ -2153,16 +2496,21 @@ def test_archived_exposures_still_rotate_at_high_watermark(database, monkeypatch
     monkeypatch.setattr(
         decision_evidence_module, "is_evidence_rotation_enabled", lambda _con=None: False
     )
+    run_id = "quota-high-watermark-run"
     with transaction() as con:
         candidates = [
             _candidate(con, f"Quota Threshold {index}", f"Author {index}")
             for index in range(2)
         ]
         con.execute(
+            "INSERT INTO recommendation_runs(id,policy,policy_version,candidate_count,metadata) "
+            "VALUES(?,?,?,?,?)",
+            (run_id, "fixture", "fixture-v1", len(candidates), '{"status":"recommended","offset":0}'),
+        )
+        con.execute(
             "UPDATE recommendation_evidence_budget SET used_bytes=? WHERE id=1",
             (decision_evidence_module.evidence_high_watermark_bytes(),),
         )
-    run_id = create_recommendation_run([], status="recommended")
 
     rotation_calls = 0
     real_rotate = decision_evidence_module.rotate_recommendation_evidence_if_needed
@@ -2364,6 +2712,221 @@ def test_base_snapshot_indexing_reuses_pool_pass_and_keeps_duplicate_ids(databas
             "input_freshness": "unknown",
         }
     ]
+
+
+def test_shelf_match_indexing_hydrates_compact_deltas_without_mutating_tracked_state_or_decompressing_on_purge(
+    database, monkeypatch
+):
+    canonical_calls: list[int] = []
+    real_canonical_json = decision_evidence_module._canonical_json
+
+    def _counting_canonical_json(value) -> bytes:
+        encoded = real_canonical_json(value)
+        canonical_calls.append(len(encoded))
+        return encoded
+
+    identity_calls: list[tuple[str, str]] = []
+    real_identity_hash = decision_evidence_module._identity_hash
+
+    def _counting_identity_hash(title, author) -> str:
+        identity_calls.append((str(title or ""), str(author or "")))
+        return real_identity_hash(title, author)
+
+    content_hash_calls: list[str] = []
+    real_content_hash = decision_evidence_module.content_hash
+
+    def _counting_content_hash(text: str) -> str:
+        content_hash_calls.append(text)
+        return real_content_hash(text)
+
+    monkeypatch.setattr(decision_evidence_module, "_canonical_json", _counting_canonical_json)
+    monkeypatch.setattr(decision_evidence_module, "_identity_hash", _counting_identity_hash)
+    monkeypatch.setattr(decision_evidence_module, "content_hash", _counting_content_hash)
+
+    vector = np.asarray([0.6, 0.8, 0.0], dtype=np.float32)
+    with transaction() as con:
+        shelf_cand = _candidate(
+            con,
+            "Compact Delta Shelf Book: The Hidden Chapters",
+            "Delta Writer",
+            score=89.0,
+        )
+        shelf_cand["explanation"] = json.dumps(
+            ["Strong match", "On your Goodreads to-read shelf"]
+        )
+        shelf_cand["shelf_boost"] = 10.0
+        shelf_cand["on_goodreads_to_read"] = True
+        con.execute(
+            "UPDATE candidates SET explanation=? WHERE id=?",
+            (shelf_cand["explanation"], int(shelf_cand["id"])),
+        )
+        stage_only_cand = _candidate(
+            con,
+            "Stage Delta Hydrated Book: The Lost Notebooks",
+            "Stage Writer",
+            score=84.0,
+        )
+        other_cand = _candidate(con, "Non Shelf Companion", "Other Writer", score=81.0)
+        _set_embeddings(
+            con,
+            [shelf_cand, stage_only_cand, other_cand],
+            {
+                int(shelf_cand["id"]): vector,
+                int(stage_only_cand["id"]): vector,
+                int(other_cand["id"]): vector,
+            },
+        )
+
+        # Build v2 evidence where personalized & final pools have modified scores (compact stage deltas),
+        # and stage_only_cand gains shelf explanation only in final_pool's compact stage delta.
+        personalized_shelf = dict(shelf_cand, score=90.5)
+        final_shelf = dict(shelf_cand, score=91.0)
+        final_stage_only = dict(
+            stage_only_cand,
+            score=86.0,
+            explanation=["On your Goodreads to-read shelf", "Stage boost"],
+        )
+        ev = decision_evidence_module.build_decision_evidence(
+            con,
+            base_pool=[shelf_cand, stage_only_cand, other_cand],
+            personalized_pool=[personalized_shelf, stage_only_cand, other_cand],
+            final_pool=[final_shelf, final_stage_only, other_cand],
+            interaction_events=[],
+            cached_vectors={
+                int(shelf_cand["id"]): vector,
+                int(stage_only_cand["id"]): vector,
+                int(other_cand["id"]): vector,
+            },
+            ranking_metadata={},
+            discovery_slate_metadata={},
+            request_context={},
+        )
+        assert ev["schema_version"] == 2
+        assert isinstance(ev["pools"], decision_evidence_module._TrackedDict)
+        assert isinstance(ev["pools"]["final"], decision_evidence_module._TrackedList)
+        assert "title" not in ev["pools"]["final"][0]
+        assert "title" not in ev["pools"]["final"][1]
+        assert ev["_raw_json_state"].dirty is False
+
+        canonical_calls.clear()
+        identity_calls.clear()
+        content_hash_calls.clear()
+
+        con.execute(
+            "INSERT INTO recommendation_runs(id, policy, policy_version, candidate_count) "
+            "VALUES('compact-shelf-run', 'p', 'v1', 3)"
+        )
+        decision_evidence_module.archive_served_exposures(
+            con,
+            run_id="compact-shelf-run",
+            recommendations=[final_shelf, other_cand],
+            presented_at="2026-10-02T19:37:00+00:00",
+            identity_hashes=ev.get("_identity_hashes"),
+        )
+        # Exactly 2 _canonical_json calls for the 2 exposure snapshots, zero extra for shelf match keys.
+        assert len(canonical_calls) == 2
+        assert identity_calls == []
+        assert content_hash_calls == []
+
+        canonical_calls.clear()
+        assert persist_run_evidence(con, run_id="compact-shelf-run", evidence=ev) == "complete"
+
+        # Shelf-key indexing must not dirty _raw_json_state or invoke canonical/hash helpers.
+        assert ev["_raw_json_state"].dirty is False
+        assert canonical_calls == []
+        assert identity_calls == []
+        assert content_hash_calls == []
+
+        run_kinds = {
+            str(r[0])
+            for r in con.execute(
+                "SELECT DISTINCT key_kind FROM recommendation_run_shelf_matches WHERE run_id='compact-shelf-run'"
+            ).fetchall()
+        }
+        exposure_kinds = {
+            str(r[0])
+            for r in con.execute(
+                "SELECT DISTINCT key_kind FROM recommendation_exposure_shelf_matches WHERE run_id='compact-shelf-run'"
+            ).fetchall()
+        }
+        from afterword_engine.shelf_evidence_index import encode_shelf_match_key
+
+        assert run_kinds == {"exact", "prefix", "candidate"}
+        assert exposure_kinds == {"exact", "prefix", "candidate"}
+        assert {
+            str(r[0])
+            for r in con.execute(
+                "SELECT DISTINCT shelf_provider FROM recommendation_run_shelf_matches "
+                "WHERE run_id='compact-shelf-run'"
+            ).fetchall()
+        } == {"goodreads"}
+        assert {
+            str(r[0])
+            for r in con.execute(
+                "SELECT DISTINCT shelf_provider FROM recommendation_exposure_shelf_matches "
+                "WHERE run_id='compact-shelf-run'"
+            ).fetchall()
+        } == {"goodreads"}
+
+        # Verify stage_only_cand's compact delta in final_pool was hydrated from pools["base"]!
+        stage_prefix_key = encode_shelf_match_key(
+            ("set:stage writer", "stage delta hydrated book")
+        )
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_run_shelf_matches "
+                "WHERE run_id='compact-shelf-run' AND key_kind='prefix' AND match_key=?",
+                (stage_prefix_key,),
+            ).fetchone()
+            is not None
+        )
+
+        # Delete candidates so purge relies solely on archived shelf match index keys (bare prefix match!).
+        con.execute(
+            "DELETE FROM candidates WHERE id IN (?, ?)",
+            (int(shelf_cand["id"]), int(stage_only_cand["id"])),
+        )
+
+    monkeypatch.setattr(
+        zlib,
+        "decompress",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("zlib.decompress must not be called during indexed shelf purge")
+        ),
+    )
+    with transaction() as con:
+        purged = decision_evidence_module.purge_recommendation_evidence(
+            con,
+            shelf_items=[{"title": "Compact Delta Shelf Book", "author": "Delta Writer"}],
+        )
+        assert purged["runs_removed"] == 1
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_runs WHERE id='compact-shelf-run'"
+            ).fetchone()
+            is not None
+        )
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_run_evidence WHERE run_id='compact-shelf-run'"
+            ).fetchone()
+            is None
+        )
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_evidence_exposures "
+                "WHERE run_id='compact-shelf-run' AND candidate_id=?",
+                (int(shelf_cand["id"]),),
+            ).fetchone()
+            is None
+        )
+        assert (
+            con.execute(
+                "SELECT COUNT(*) FROM recommendation_exposure_shelf_matches "
+                "WHERE run_id='compact-shelf-run'"
+            ).fetchone()[0]
+            == 0
+        )
 
 
 def test_compact_stage_deltas_and_legacy_v1_v2_replay_parity(database):
@@ -2647,4 +3210,194 @@ def test_three_thousand_candidates_overview_and_tracked_recommendations_complete
             verification = verify_decision_evidence_replay(loaded)
             assert verification["matches_archived"] is True
             assert verification["max_score_drift"] == 0.0
+
+
+def test_one_star_shortlisted_read_keeps_negative_personalization_label_across_shelf_and_read_purges(
+    database,
+):
+    from afterword_engine import interaction_personalization
+    from afterword_engine.ingestion import purge_deleted_shelf_evidence
+
+    vec = np.asarray([0.5, 0.25, -0.25], dtype=np.float32)
+    with transaction() as con:
+        cand_disliked = _candidate(con, "Shortlisted Disliked Book", "Author OneStar")
+        cand_shelf = _candidate(con, "Unread Shelf Candidate", "Author Shelf")
+        cand_deleted_read = _candidate(con, "Later Deleted Read", "Author Deleted")
+        cand_librarr = _candidate(con, "Librarr Kept Candidate", "Author Librarr")
+        con.execute(
+            "UPDATE candidates SET explanation=? WHERE id=?",
+            (
+                json.dumps(["On your Goodreads to-read shelf", "Matches your sci-fi taste"]),
+                cand_shelf["id"],
+            ),
+        )
+        cand_shelf["explanation"] = json.dumps(
+            ["On your Goodreads to-read shelf", "Matches your sci-fi taste"]
+        )
+        cands = [cand_disliked, cand_shelf, cand_deleted_read, cand_librarr]
+        vec_map = {item["id"]: vec for item in cands}
+        _set_embeddings(con, cands, vec_map)
+        evidence = _build(con, cands, [], vec_map)
+
+        disliked_read_id = int(
+            con.execute(
+                "INSERT INTO reads(title, author, rating, read_at, source) "
+                "VALUES('Shortlisted Disliked Book', 'Author OneStar', 1.0, '2026-03-01', 'manual')"
+            ).lastrowid
+        )
+        deleted_read_id = int(
+            con.execute(
+                "INSERT INTO reads(title, author, rating, read_at, source) "
+                "VALUES('Later Deleted Read', 'Author Deleted', 4.0, '2026-03-02', 'goodreads_csv')"
+            ).lastrowid
+        )
+        con.execute("UPDATE candidates SET status='read' WHERE id=?", (cand_disliked["id"],))
+        con.execute(
+            "INSERT INTO feedback(candidate_id, action, previous_status, created_at) "
+            "VALUES(?, 'save', 'recommended', '2026-02-28T12:00:00+00:00')",
+            (cand_disliked["id"],),
+        )
+
+    shared_run = create_recommendation_run(cands, decision_evidence=evidence)
+
+    disliked_key = f"manual-read:{cand_disliked['id']}:{disliked_read_id:08d}"
+    deleted_key = f"read:{deleted_read_id:08d}:{cand_deleted_read['id']}"
+    librarr_key = f"librarr:{cand_librarr['id']}"
+
+    with transaction() as con:
+        record_event_in_connection(
+            con,
+            event_key=disliked_key,
+            candidate_id=cand_disliked["id"],
+            event_type="read",
+            run_id=shared_run,
+            value=1.0,
+            source="manual_read",
+            occurred_at="2026-03-01T12:00:00+00:00",
+            label=0.0,
+            label_kind="rating_negative",
+            confidence=1.0,
+            read_id=disliked_read_id,
+        )
+        record_event_in_connection(
+            con,
+            event_key=deleted_key,
+            candidate_id=cand_deleted_read["id"],
+            event_type="read",
+            run_id=shared_run,
+            value=4.0,
+            source="read_import",
+            occurred_at="2026-03-02T12:00:00+00:00",
+            label=1.0,
+            label_kind="rating_positive",
+            confidence=0.85,
+            read_id=deleted_read_id,
+        )
+        record_event_in_connection(
+            con,
+            event_key=librarr_key,
+            candidate_id=cand_librarr["id"],
+            event_type="librarr_import",
+            run_id=shared_run,
+            value=1.0,
+            source="librarr",
+            occurred_at="2026-03-02T13:00:00+00:00",
+            label=1.0,
+            label_kind="acquisition_intent",
+            confidence=0.7,
+        )
+
+        # 1. Removing the unread shelf item keeps `shared_run`, outcomes, and the 1-star negative read event.
+        purge_deleted_shelf_evidence(
+            con,
+            [
+                {
+                    "shelf": "to-read",
+                    "source": "goodreads_csv",
+                    "title": "Unread Shelf Candidate",
+                    "author": "Author Shelf",
+                }
+            ],
+        )
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_runs WHERE id=?", (shared_run,)
+            ).fetchone()
+            is not None
+        )
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_run_evidence WHERE run_id=?", (shared_run,)
+            ).fetchone()
+            is None
+        )
+        assert json.loads(
+            con.execute(
+                "SELECT explanation FROM candidates WHERE id=?", (cand_shelf["id"],)
+            ).fetchone()[0]
+        ) == ["Matches your sci-fi taste"]
+
+        eval_now = datetime(2026, 3, 5, tzinfo=UTC)
+        events_after_shelf_purge = interaction_personalization.load_interaction_events(con)
+        disliked_events = [
+            ev
+            for ev in events_after_shelf_purge
+            if int(ev["candidate_id"]) == int(cand_disliked["id"])
+            and ev["event_type"] == "read"
+        ]
+        assert len(disliked_events) == 1
+        assert interaction_personalization._event_label(disliked_events[0]) == (0.0, 1.0)
+        observations = {
+            int(obs["candidate_id"]): (obs["label"], obs["reliability"])
+            for obs in interaction_personalization._latest_observations(
+                events_after_shelf_purge, now=eval_now
+            )
+        }
+        assert observations[int(cand_disliked["id"])] == (0.0, 1.0)
+
+        # 2. Deleting the unrelated completed read (`deleted_read_id`) removes its events/outcomes
+        #    and `shared_run`, while detaching `recommendation_events.run_id` to NULL for
+        #    `cand_disliked` and `cand_librarr` instead of deleting their event rows!
+        purge_recommendation_evidence(con, read_ids=[deleted_read_id])
+        con.execute("DELETE FROM reads WHERE id=?", (deleted_read_id,))
+
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_runs WHERE id=?", (shared_run,)
+            ).fetchone()
+            is None
+        )
+        assert (
+            con.execute(
+                "SELECT COUNT(*) FROM recommendation_events WHERE event_key=?",
+                (deleted_key,),
+            ).fetchone()[0]
+            == 0
+        )
+        disliked_row = con.execute(
+            "SELECT run_id, event_type, value FROM recommendation_events WHERE event_key=?",
+            (disliked_key,),
+        ).fetchone()
+        assert disliked_row is not None
+        assert disliked_row["run_id"] is None
+        assert disliked_row["event_type"] == "read"
+        assert float(disliked_row["value"]) == 1.0
+
+        librarr_row = con.execute(
+            "SELECT run_id, event_type FROM recommendation_events WHERE event_key=?",
+            (librarr_key,),
+        ).fetchone()
+        assert librarr_row is not None
+        assert librarr_row["run_id"] is None
+        assert librarr_row["event_type"] == "librarr_import"
+
+        events_after_read_delete = interaction_personalization.load_interaction_events(con)
+        observations_after_read_delete = {
+            int(obs["candidate_id"]): (obs["label"], obs["reliability"])
+            for obs in interaction_personalization._latest_observations(
+                events_after_read_delete, now=eval_now
+            )
+        }
+        assert observations_after_read_delete[int(cand_disliked["id"])] == (0.0, 1.0)
+        assert observations_after_read_delete[int(cand_librarr["id"])] == (1.0, 0.7)
 

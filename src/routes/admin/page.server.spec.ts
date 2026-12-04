@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
+import { render } from 'svelte/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { PageData } from './$types';
 
 const { engine } = vi.hoisted(() => ({
 	engine: vi.fn()
@@ -20,6 +22,7 @@ import {
 	withSessionToken
 } from '#lib/server/request-context.js';
 import { actions, load } from './+page.server';
+import AdminPage from './+page.svelte';
 
 describe('admin page loader', () => {
 	beforeEach(() => engine.mockReset());
@@ -78,6 +81,139 @@ function assertNoPasswordEcho(result: unknown, submitted: string) {
 	}
 	expect(JSON.stringify(result)).not.toContain(submitted);
 }
+
+describe('admin identity backup recovery hold', () => {
+	beforeEach(() => {
+		engine.mockReset();
+	});
+
+	it('loads read-only identity recovery hold status with CLI release guidance and exposes no browser dismiss action', async () => {
+		const accounts = {
+			accounts: [
+				{
+					id: 'admin-1',
+					profile_id: 'legacy',
+					username: 'owner',
+					display_name: 'Owner',
+					role: 'admin',
+					status: 'active'
+				}
+			]
+		};
+		const identityBackup = {
+			enabled: true,
+			interval_hours: 24,
+			retention_count: 7,
+			recovery_hold: true,
+			recovery_hold_at: '2026-11-21T20:00:00+00:00',
+			last_success_at: '2026-11-20T19:00:00+00:00',
+			last_attempt_at: null,
+			last_error: null,
+			last_restore_at: null,
+			backups: [
+				{
+					id: 'bookward-auth-20261120T190000Z-aaaa1111',
+					created_at: '2026-11-20T19:00:00+00:00',
+					size_bytes: 32768
+				},
+				{
+					id: 'bookward-auth-20261119T190000Z-bbbb2222',
+					created_at: '2026-11-19T19:00:00+00:00',
+					size_bytes: 30720
+				}
+			]
+		};
+
+		engine.mockImplementation((path: string) =>
+			Promise.resolve(
+				path.includes('/admin/auth-backups')
+					? identityBackup
+					: path.includes('/auth/identities')
+						? { password_enabled: true }
+						: accounts
+			)
+		);
+
+		const data = (await load({
+			locals: {
+				user: {
+					id: 'admin-1',
+					profile_id: 'legacy',
+					username: 'owner',
+					display_name: 'Owner',
+					role: 'admin',
+					must_change_password: false
+				}
+			}
+		} as never)) as Omit<PageData, 'user'>;
+
+		expect(data.identityBackup?.recovery_hold).toBe(true);
+		expect(data.identityBackup?.backups[0].id).toBe(
+			'bookward-auth-20261120T190000Z-aaaa1111'
+		);
+		expect('dismissIdentityHold' in actions).toBe(false);
+
+		const rendered = render(AdminPage, {
+			props: {
+				data: {
+					...data,
+					user: {
+						id: 'admin-1',
+						profile_id: 'legacy',
+						username: 'owner',
+						display_name: 'Owner',
+						role: 'admin',
+						must_change_password: false
+					}
+				},
+				form: null
+			}
+		});
+		expect(rendered.body).toContain('Scheduled identity-registry snapshots and retention pruning are paused');
+		expect(rendered.body).toContain(
+			'Recovery hold active — scheduled identity backups are paused'
+		);
+		expect(rendered.body).toContain(
+			'afterword_engine.auth_admin release-hold auth --confirm'
+		);
+		expect(rendered.body).not.toContain('?/dismissIdentityHold');
+		expect(rendered.body).not.toContain('identityBackupId');
+
+		const unreadableRendered = render(AdminPage, {
+			props: {
+				data: {
+					...data,
+					identityBackup: {
+						...identityBackup,
+						recovery_hold: true,
+						recovery_hold_at: null,
+						last_error: 'Identity backup status is temporarily unavailable.'
+					},
+					user: {
+						id: 'admin-1',
+						profile_id: 'legacy',
+						username: 'owner',
+						display_name: 'Owner',
+						role: 'admin',
+						must_change_password: false
+					}
+				},
+				form: null
+			}
+		});
+		expect(unreadableRendered.body).toContain('Scheduled identity-registry snapshots and retention pruning are paused');
+		expect(unreadableRendered.body).toContain(
+			'Scheduled identity backups paused — recovery hold status could not be read'
+		);
+		expect(unreadableRendered.body).toContain(
+			'Bookward could not read recovery-hold status from the account registry'
+		);
+		expect(unreadableRendered.body).not.toContain(
+			'Recovery hold active — scheduled identity backups are paused'
+		);
+		expect(unreadableRendered.body).not.toContain('?/dismissIdentityHold');
+	});
+});
 
 describe('admin page load and actions', () => {
 	beforeEach(() => {
@@ -622,6 +758,112 @@ describe('admin page load and actions', () => {
 		expect(ssoUnlocked).toEqual({
 			formId: 'unlock-acc-sso',
 			message: 'Unlocked SSO Reader (3 failed sign-in attempts cleared).'
+		});
+	});
+
+	it('forwards Retry-After headers when admin password routes return HTTP 503', async () => {
+		const busyMessage = 'Password verification is busy. Try again shortly.';
+		const candidate = makeLongInput();
+
+		const createHeaders = vi.fn();
+		const createForm = new FormData();
+		createForm.set('username', 'newreader');
+		createForm.set('display_name', 'New Reader');
+		createForm.set('password', candidate);
+		createForm.set('role', 'user');
+		engine.mockRejectedValueOnce(new EngineError(busyMessage, 503, 1));
+		const createBusy = await actions.create!({
+			request: new Request('https://bookward.test/admin?/create', {
+				method: 'POST',
+				body: createForm
+			}),
+			setHeaders: createHeaders
+		} as never);
+		expect(createHeaders).toHaveBeenCalledWith({ 'retry-after': '1' });
+		expect(createBusy).toMatchObject({
+			status: 503,
+			data: { formId: 'create', error: true, message: busyMessage }
+		});
+		assertNoPasswordEcho(createBusy, candidate);
+
+		const resetHeaders = vi.fn();
+		const resetForm = new FormData();
+		resetForm.set('account_id', 'acc-1');
+		resetForm.set('password', candidate);
+		engine.mockRejectedValueOnce(new EngineError(busyMessage, 503, 1));
+		const resetBusy = await actions.resetPassword!({
+			request: new Request('https://bookward.test/admin?/resetPassword', {
+				method: 'POST',
+				body: resetForm
+			}),
+			setHeaders: resetHeaders
+		} as never);
+		expect(resetHeaders).toHaveBeenCalledWith({ 'retry-after': '1' });
+		expect(resetBusy).toMatchObject({
+			status: 503,
+			data: { formId: 'resetPassword-acc-1', error: true, message: busyMessage }
+		});
+		assertNoPasswordEcho(resetBusy, candidate);
+
+		const deleteHeaders = vi.fn();
+		const deleteForm = new FormData();
+		deleteForm.set('account_id', 'acc-1');
+		deleteForm.set('confirm_username', 'reader');
+		deleteForm.set('current_password', candidate);
+		engine.mockRejectedValueOnce(new EngineError(busyMessage, 503, 1));
+		const deleteBusy = await actions.deleteAccount!({
+			request: new Request('https://bookward.test/admin?/deleteAccount', {
+				method: 'POST',
+				body: deleteForm
+			}),
+			locals: { user: { id: 'admin-1', role: 'admin', profile_id: 'legacy' } },
+			setHeaders: deleteHeaders
+		} as never);
+		expect(deleteHeaders).toHaveBeenCalledWith({ 'retry-after': '1' });
+		expect(deleteBusy).toMatchObject({
+			status: 503,
+			data: { formId: 'deleteAccount-acc-1', error: true, message: busyMessage }
+		});
+		assertNoPasswordEcho(deleteBusy, candidate);
+	});
+
+	it('creates manual account-registry backups and scopes failures to createAuthBackup', async () => {
+		engine.mockResolvedValueOnce({
+			backup: {
+				id: 'bookward-auth-20261128T220000Z-a1b2c3d4',
+				created_at: '2026-11-28T22:00:00+00:00',
+				size_bytes: 32768
+			},
+			status: {
+				enabled: true,
+				interval_hours: 24,
+				backups: []
+			}
+		});
+
+		const created = await actions.createAuthBackup!({} as never);
+		expect(engine).toHaveBeenCalledWith(
+			'/admin/auth-backups/create',
+			{ method: 'POST', body: '{}' },
+			10 * 60_000
+		);
+		expect(created).toEqual({
+			formId: 'createAuthBackup',
+			backupId: 'bookward-auth-20261128T220000Z-a1b2c3d4',
+			message: 'Account registry snapshot bookward-auth-20261128T220000Z-a1b2c3d4 created.'
+		});
+
+		engine.mockRejectedValueOnce(
+			new EngineError('Account registry backup is waiting for a pending erasure scrub.', 400)
+		);
+		const failed = await actions.createAuthBackup!({} as never);
+		expect(failed).toMatchObject({
+			status: 400,
+			data: {
+				formId: 'createAuthBackup',
+				error: true,
+				message: 'Account registry backup is waiting for a pending erasure scrub.'
+			}
 		});
 	});
 

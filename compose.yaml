@@ -2,7 +2,7 @@ services:
   afterword:
     build: .
     restart: unless-stopped
-    ports: ["${BIND_ADDRESS:-127.0.0.1}:3000:3000"]
+    ports: ["${BIND_ADDRESS:-127.0.0.1}:${HOST_PORT:-3000}:3000"]
     environment:
       ORIGIN: ${ORIGIN:-}
       PROTOCOL_HEADER: ${PROTOCOL_HEADER:-}
@@ -13,6 +13,9 @@ services:
       ADDRESS_HEADER: ${ADDRESS_HEADER:-}
       XFF_DEPTH: ${XFF_DEPTH:-1}
       BODY_SIZE_LIMIT: ${BODY_SIZE_LIMIT:-12M}
+    healthcheck:
+      start_period: 10s
+      start_interval: 2s
     depends_on:
       engine:
         condition: service_healthy
@@ -51,13 +54,18 @@ services:
       AFTERWORD_EXPLORATION_EPSILON: ${EXPLORATION_EPSILON:-0.15}
       AFTERWORD_EXPLORATION_STABLE_TOP_K: ${EXPLORATION_STABLE_TOP_K:-8}
       AFTERWORD_LLM_RERANK_ENABLED: ${LLM_RERANK_ENABLED:-false}
+      AFTERWORD_LLM_RERANK_MODE: ${LLM_RERANK_MODE:-}
       AFTERWORD_LLM_RERANK_API_URL: ${LLM_RERANK_API_URL:-https://api.openai.com/v1/chat/completions}
       AFTERWORD_LLM_RERANK_API_KEY: ${LLM_RERANK_API_KEY:-}
       AFTERWORD_LLM_RERANK_MODEL: ${LLM_RERANK_MODEL:-gpt-4o-mini}
+      AFTERWORD_LLM_RERANK_ALLOWED_HOSTS: ${LLM_RERANK_ALLOWED_HOSTS:-}
       AFTERWORD_LLM_RERANK_TOP_K: ${LLM_RERANK_TOP_K:-24}
     volumes: ["afterword-data:/data", "afterword-backups:/backups"]
     expose: ["8000"]
     extra_hosts: ["host.docker.internal:host-gateway"]
+    healthcheck:
+      start_period: 10s
+      start_interval: 2s
     networks: ["books"]
 
   ollama:

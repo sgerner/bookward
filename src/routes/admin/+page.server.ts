@@ -1,6 +1,6 @@
-import { error as httpError, fail, redirect } from '@sveltejs/kit';
+import { fail, redirect } from '@sveltejs/kit';
 import type { Actions, PageServerLoad } from './$types';
-import { EngineError, engine } from '#lib/server/engine.js';
+import { EngineError, engine, throwEngineUnavailable } from '#lib/server/engine.js';
 import { runPasswordConfirmedAction } from '#lib/server/password-reauth.js';
 
 type Account = {
@@ -25,6 +25,9 @@ type UnattachedFencedProfile = {
 type IdentityBackupStatus = {
 	enabled: boolean;
 	interval_hours: number;
+	retention_count?: number;
+	recovery_hold: boolean;
+	recovery_hold_at?: string | null;
 	last_success_at: string | null;
 	last_attempt_at: string | null;
 	last_error: string | null;
@@ -37,20 +40,52 @@ const hasControlCharacters = (value: string) =>
 const failure = (
 	formId: string,
 	error: unknown,
+	setHeaders?: (headers: Record<string, string>) => void,
 	fieldErrors: Record<string, string> = {},
 	values?: Record<string, string>
-) =>
-	fail(error instanceof EngineError ? error.status : 503, {
+) => {
+	if (error instanceof EngineError && error.retryAfterSeconds !== undefined) {
+		setHeaders?.({ 'retry-after': String(error.retryAfterSeconds) });
+	}
+	return fail(error instanceof EngineError ? error.status : 503, {
 		formId,
 		message: error instanceof Error ? error.message : 'Account operation failed.',
 		error: true as const,
 		fieldErrors,
-		...(values ? { values } : {})
+		...(values ? { values } : {}),
+		...(error instanceof EngineError && error.code ? { code: error.code } : {})
 	});
+};
 
-export const load: PageServerLoad = async ({ locals }) => {
+export type AdminEnrollErrorCode =
+	| '1'
+	| 'no_identity'
+	| 'mismatch'
+	| 'stale_auth'
+	| 'expired'
+	| 'rate_limited'
+	| 'unavailable';
+
+const ADMIN_ENROLL_ERROR_CODES = new Set<AdminEnrollErrorCode>([
+	'1',
+	'no_identity',
+	'mismatch',
+	'stale_auth',
+	'expired',
+	'rate_limited',
+	'unavailable'
+]);
+
+function parseAdminEnrollError(raw: string | null): AdminEnrollErrorCode | false {
+	if (!raw) return false;
+	return ADMIN_ENROLL_ERROR_CODES.has(raw as AdminEnrollErrorCode)
+		? (raw as AdminEnrollErrorCode)
+		: '1';
+}
+
+export const load: PageServerLoad = async ({ locals, url }) => {
 	if (locals?.engineUnavailable) {
-		throw httpError(503, "Bookward's recommendation engine is unavailable.");
+		throwEngineUnavailable(locals.engineUnavailableReason);
 	}
 	if (!locals.user) throw redirect(303, '/login');
 	if (locals.user.role !== 'admin') throw redirect(303, '/');
@@ -58,24 +93,35 @@ export const load: PageServerLoad = async ({ locals }) => {
 		accounts: Account[];
 		unattached_fenced_profiles?: UnattachedFencedProfile[];
 	};
-	let identityBackup: IdentityBackupStatus | null;
-	let methods: { password_enabled: boolean };
+	let rawIdentityBackup: IdentityBackupStatus | null;
+	let methods: {
+		password_enabled: boolean;
+		enrollment_verified?: boolean;
+		recent_auth_verified?: boolean;
+	};
 	try {
-		[result, identityBackup, methods] = await Promise.all([
+		[result, rawIdentityBackup, methods] = await Promise.all([
 			engine<{
 				accounts: Account[];
 				unattached_fenced_profiles?: UnattachedFencedProfile[];
 			}>('/admin/accounts'),
 			engine<IdentityBackupStatus>('/admin/auth-backups').catch(() => null),
-			engine<{ password_enabled: boolean }>('/auth/identities').catch(() => ({
+			engine<{
+				password_enabled: boolean;
+				enrollment_verified?: boolean;
+				recent_auth_verified?: boolean;
+			}>('/auth/identities').catch(() => ({
 				password_enabled: true
 			}))
 		]);
 	} catch (error) {
 		if (error instanceof EngineError && error.status === 401) throw redirect(303, '/login');
 		if (error instanceof EngineError && error.status === 403) throw redirect(303, '/');
-		throw httpError(503, "Bookward's recommendation engine is unavailable.");
+		throwEngineUnavailable(error);
 	}
+	const identityBackup = rawIdentityBackup
+		? { ...rawIdentityBackup, recovery_hold: Boolean(rawIdentityBackup.recovery_hold) }
+		: null;
 	const accounts = result.accounts.map((account) => {
 		const hasLocal =
 			typeof account.has_local_username === 'boolean'
@@ -92,17 +138,23 @@ export const load: PageServerLoad = async ({ locals }) => {
 				Boolean(item?.profile_id && item.has_restore_journal)
 			)
 		: [];
+	const enrollmentVerified = Boolean(methods.enrollment_verified);
+	const recentAuthVerified = Boolean(methods.recent_auth_verified ?? enrollmentVerified);
 	return {
 		accounts,
 		...(unattached_fenced_profiles.length > 0 ? { unattached_fenced_profiles } : {}),
 		current_user_id: locals.user.id,
 		identityBackup,
-		password_enabled: methods.password_enabled
+		password_enabled: methods.password_enabled,
+		enrollment_verified: enrollmentVerified,
+		recent_auth_verified: recentAuthVerified,
+		enrollConfirmed: url?.searchParams.get('enroll') === '1',
+		enrollError: parseAdminEnrollError(url?.searchParams.get('enroll_error') ?? null)
 	};
 };
 
 export const actions: Actions = {
-	create: async ({ request }) => {
+	create: async ({ request, setHeaders }) => {
 		const form = await request.formData();
 		const username = String(form.get('username') || '').trim();
 		const display_name = String(form.get('display_name') || '').trim();
@@ -148,10 +200,10 @@ export const actions: Actions = {
 						: status === 400 && /role/i.test(msg)
 							? { role: msg }
 							: {};
-			return failure('create', error, mappedFieldErrors, values);
+			return failure('create', error, setHeaders, mappedFieldErrors, values);
 		}
 	},
-	setStatus: async ({ request }) => {
+	setStatus: async ({ request, setHeaders }) => {
 		const form = await request.formData();
 		const account_id = String(form.get('account_id') || '').trim();
 		const status = form.get('status') === 'active' ? 'active' : 'disabled';
@@ -167,9 +219,9 @@ export const actions: Actions = {
 		try {
 			await engine(`/admin/accounts/${encodeURIComponent(account_id)}/status`, { method: 'PUT', body: JSON.stringify({ status }) });
 			return { formId, message: status === 'active' ? 'Account enabled.' : 'Account disabled.' };
-		} catch (error) { return failure(formId, error); }
+		} catch (error) { return failure(formId, error, setHeaders); }
 	},
-	resetPassword: async ({ request }) => {
+	resetPassword: async ({ request, setHeaders }) => {
 		const form = await request.formData();
 		const account_id = String(form.get('account_id') || '').trim();
 		const password = String(form.get('password') || '');
@@ -199,10 +251,10 @@ export const actions: Actions = {
 				error instanceof EngineError && error.status === 400 && /password/i.test(msg)
 					? { password: msg }
 					: {};
-			return failure(formId, error, mappedFieldErrors);
+			return failure(formId, error, setHeaders, mappedFieldErrors);
 		}
 	},
-	unlock: async ({ request }) => {
+	unlock: async ({ request, setHeaders }) => {
 		const form = await request.formData();
 		const account_id = String(form.get('account_id') || '').trim();
 		const formId = account_id ? `unlock-${account_id}` : 'unlock';
@@ -239,7 +291,7 @@ export const actions: Actions = {
 						: `Sign-in lockouts cleared for ${label}.`
 			};
 		} catch (error) {
-			return failure(formId, error);
+			return failure(formId, error, setHeaders);
 		}
 	},
 	deleteAccount: async (event) => {
@@ -303,5 +355,23 @@ export const actions: Actions = {
 			formId: 'deleteAccount',
 			message: `Account ${deletedLabel} deleted.`
 		};
+	},
+	createAuthBackup: async ({ setHeaders }) => {
+		try {
+			const result = await engine<{
+				backup: { id: string; created_at: string; size_bytes: number };
+			}>(
+				'/admin/auth-backups/create',
+				{ method: 'POST', body: '{}' },
+				10 * 60_000
+			);
+			return {
+				formId: 'createAuthBackup',
+				backupId: result.backup.id,
+				message: `Account registry snapshot ${result.backup.id} created.`
+			};
+		} catch (error) {
+			return failure('createAuthBackup', error, setHeaders);
+		}
 	}
 };

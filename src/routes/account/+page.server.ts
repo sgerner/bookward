@@ -1,4 +1,4 @@
-import { error as httpError, fail as kitFail, redirect } from '@sveltejs/kit';
+import { fail as kitFail, redirect } from '@sveltejs/kit';
 import type { Actions, PageServerLoad } from './$types';
 import {
 	SESSION_COOKIE,
@@ -8,13 +8,20 @@ import {
 import {
 	EngineError,
 	SELF_DELETE_DEFERRED_MESSAGE,
-	engine
+	engine,
+	throwEngineUnavailable
 } from '#lib/server/engine.js';
 import {
-	runPasswordConfirmedAction,
-	validateCurrentPassword
-} from '#lib/server/password-reauth.js';
+	parseEnrollError,
+	parseLinkError,
+	type EnrollErrorCode,
+	type LinkErrorCode
+} from '#lib/server/oidc-recovery.js';
+import { runPasswordConfirmedAction } from '#lib/server/password-reauth.js';
 import { setCurrentSessionToken } from '#lib/server/request-context.js';
+import { safePostPasswordChangeTarget } from '#lib/server/safe-next.js';
+
+export type { EnrollErrorCode, LinkErrorCode };
 
 type IdentityInfo = { id: number; issuer: string; email: string; created_at: string };
 export type ActiveSession = {
@@ -32,45 +39,10 @@ type AuthMethods = {
 	password_enabled: boolean;
 	has_local_username?: boolean;
 	enrollment_verified?: boolean;
+	recent_auth_verified?: boolean;
 	oidc_identities: IdentityInfo[];
 };
 type AuthConfig = { oidc_enabled: boolean };
-export type LinkErrorCode = '1' | 'conflict' | 'expired' | 'rate_limited' | 'unavailable';
-export type EnrollErrorCode =
-	| '1'
-	| 'no_identity'
-	| 'mismatch'
-	| 'stale_auth'
-	| 'expired'
-	| 'rate_limited'
-	| 'unavailable';
-
-const LINK_ERROR_CODES = new Set<LinkErrorCode>([
-	'1',
-	'conflict',
-	'expired',
-	'rate_limited',
-	'unavailable'
-]);
-const ENROLL_ERROR_CODES = new Set<EnrollErrorCode>([
-	'1',
-	'no_identity',
-	'mismatch',
-	'stale_auth',
-	'expired',
-	'rate_limited',
-	'unavailable'
-]);
-
-function parseLinkError(raw: string | null): LinkErrorCode | false {
-	if (!raw) return false;
-	return LINK_ERROR_CODES.has(raw as LinkErrorCode) ? (raw as LinkErrorCode) : '1';
-}
-
-function parseEnrollError(raw: string | null): EnrollErrorCode | false {
-	if (!raw) return false;
-	return ENROLL_ERROR_CODES.has(raw as EnrollErrorCode) ? (raw as EnrollErrorCode) : '1';
-}
 const hasControlCharacters = (value: string) =>
 	[...value].some((character) => character.charCodeAt(0) < 32);
 
@@ -81,6 +53,7 @@ const fail = (
 		message: string;
 		fieldErrors?: Record<string, string>;
 		values?: Record<string, string>;
+		code?: string;
 		rateLimited?: true;
 		retryAfterSeconds?: number;
 	}
@@ -94,7 +67,7 @@ function ownsLocalUsername(username: string | undefined, explicitFlag?: boolean)
 
 export const load: PageServerLoad = async ({ locals, url }) => {
 	if (locals?.engineUnavailable) {
-		throw httpError(503, "Bookward's recommendation engine is unavailable.");
+		throwEngineUnavailable(locals.engineUnavailableReason);
 	}
 	if (!locals.user) throw redirect(303, '/login');
 	let methods: AuthMethods;
@@ -108,7 +81,7 @@ export const load: PageServerLoad = async ({ locals, url }) => {
 		]);
 	} catch (error) {
 		if (error instanceof EngineError && error.status === 401) throw redirect(303, '/login');
-		throw httpError(503, "Bookward's recommendation engine is unavailable.");
+		throwEngineUnavailable(error);
 	}
 	const sessions = Array.isArray(sessionsPayload?.sessions) ? sessionsPayload.sessions : [];
 	const hasLocalUsername = ownsLocalUsername(
@@ -116,22 +89,33 @@ export const load: PageServerLoad = async ({ locals, url }) => {
 		methods.has_local_username ?? locals.user.has_local_username
 	);
 	const enrollmentVerified = Boolean(methods.enrollment_verified);
+	const recentAuthVerified = Boolean(methods.recent_auth_verified ?? enrollmentVerified);
+	const forcePasswordChange = Boolean(locals.user.must_change_password);
+	const next = safePostPasswordChangeTarget(url.searchParams.get('next'));
 	return {
 		user: {
 			...locals.user,
 			username: hasLocalUsername ? locals.user.username : '',
 			has_local_username: hasLocalUsername
 		},
-		methods: { ...methods, has_local_username: hasLocalUsername, enrollment_verified: enrollmentVerified },
+		methods: {
+			...methods,
+			has_local_username: hasLocalUsername,
+			enrollment_verified: enrollmentVerified,
+			recent_auth_verified: recentAuthVerified
+		},
 		sessions,
 		oidcEnabled: config.oidc_enabled,
 		enrollmentVerified,
-		forcePasswordChange: url.searchParams.get('force_password_change') === '1',
+		recentAuthVerified,
+		forcePasswordChange,
+		next,
 		reauthenticationRequired: url.searchParams.get('reauth') === '1',
 		identityLinked: url.searchParams.get('linked') === '1',
 		linkError: parseLinkError(url.searchParams.get('link_error')),
 		enrollConfirmed: url.searchParams.get('enroll') === '1',
-		enrollError: parseEnrollError(url.searchParams.get('enroll_error'))
+		enrollError: parseEnrollError(url.searchParams.get('enroll_error')),
+		staleProfile: url.searchParams.get('stale_profile') === '1'
 	};
 };
 
@@ -160,7 +144,6 @@ export const actions: Actions = {
 		) {
 			fieldErrors.username = 'Username cannot be changed once set.';
 		}
-		validateCurrentPassword(form, fieldErrors, hasLocalUsername);
 		if (!new_password) {
 			fieldErrors.new_password = 'Enter a new password.';
 		} else if (new_password.length < 12 || new_password.length > 1024) {
@@ -172,6 +155,11 @@ export const actions: Actions = {
 			formId: 'changePassword',
 			requireCurrentPassword: hasLocalUsername,
 			fieldErrors,
+			validationMessage: (errors) =>
+				errors.username ??
+				errors.current_password ??
+				errors.new_password ??
+				'Password could not be updated.',
 			values: !hasLocalUsername ? { username } : undefined,
 			fallbackMessage: 'Password could not be updated.',
 			errorMatchers: [
@@ -195,6 +183,7 @@ export const actions: Actions = {
 				})
 		});
 		if (!outcome.ok) return outcome.failure;
+		const wasForced = Boolean(locals?.user?.must_change_password);
 		const result = outcome.data;
 		cookies.set(SESSION_COOKIE, result.session_token, sessionCookieOptions(url, result.max_age));
 		setCurrentSessionToken(result.session_token);
@@ -208,9 +197,43 @@ export const actions: Actions = {
 					: {})
 			};
 		}
+		if (wasForced) {
+			throw redirect(
+				303,
+				safePostPasswordChangeTarget(form.get('next') ?? url.searchParams.get('next'))
+			);
+		}
 		return { formId: 'changePassword', message: 'Password updated.' };
 	},
-	unlink: async ({ request }) => {
+	confirmReauth: async (event) => {
+		const form = await event.request.formData();
+		const rawPassword = form.get('current_password');
+		const fieldErrors: Record<string, string> = {};
+		if (typeof rawPassword !== 'string' || !rawPassword) {
+			fieldErrors.current_password = 'Enter your current password.';
+		}
+		const outcome = await runPasswordConfirmedAction({
+			event,
+			form,
+			formId: 'confirmReauth',
+			requireCurrentPassword: true,
+			fieldErrors,
+			validationMessage: (errors) =>
+				errors.current_password ?? 'Identity could not be confirmed.',
+			fallbackMessage: 'Identity could not be confirmed.',
+			execute: (current_password) =>
+				engine('/auth/reauth', {
+					method: 'POST',
+					body: JSON.stringify({ current_password })
+				})
+		});
+		if (!outcome.ok) return outcome.failure;
+		return {
+			formId: 'confirmReauth',
+			message: 'Password confirmed for the next 10 minutes.'
+		};
+	},
+	unlink: async ({ request, setHeaders }) => {
 		const form = await request.formData();
 		const id = Number(form.get('id'));
 		if (!Number.isSafeInteger(id) || id <= 0) {
@@ -220,9 +243,13 @@ export const actions: Actions = {
 			await engine(`/auth/identities/${id}`, { method: 'DELETE' });
 			return { formId: 'unlink', message: 'SSO login disconnected.' };
 		} catch (error) {
+			if (error instanceof EngineError && error.retryAfterSeconds !== undefined) {
+				setHeaders?.({ 'retry-after': String(error.retryAfterSeconds) });
+			}
 			return fail(error instanceof EngineError ? error.status : 503, {
 				formId: 'unlink',
-				message: error instanceof Error ? error.message : 'Login method could not be removed.'
+				message: error instanceof Error ? error.message : 'Login method could not be removed.',
+				...(error instanceof EngineError && error.code ? { code: error.code } : {})
 			});
 		}
 	},
@@ -238,7 +265,8 @@ export const actions: Actions = {
 		} catch (error) {
 			return fail(error instanceof EngineError ? error.status : 503, {
 				formId: 'revokeSession',
-				message: error instanceof Error ? error.message : 'Session could not be signed out.'
+				message: error instanceof Error ? error.message : 'Session could not be signed out.',
+				...(error instanceof EngineError && error.code ? { code: error.code } : {})
 			});
 		}
 	},
@@ -259,7 +287,8 @@ export const actions: Actions = {
 		} catch (error) {
 			return fail(error instanceof EngineError ? error.status : 503, {
 				formId: 'revokeOtherSessions',
-				message: error instanceof Error ? error.message : 'Other sessions could not be signed out.'
+				message: error instanceof Error ? error.message : 'Other sessions could not be signed out.',
+				...(error instanceof EngineError && error.code ? { code: error.code } : {})
 			});
 		}
 	},

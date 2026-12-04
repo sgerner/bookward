@@ -1,12 +1,29 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+	createLibrarrWaitlistSubmit,
 	createMarkReadSubmit,
 	createPendingActionSubmit,
 	createSourceEditSubmit,
 	createUndoDecisionSubmit,
+	isTerminalUndoErrorStatus,
+	parseUndoFormIds,
 	shouldReloadPendingAction,
 	shouldResetPendingForm
 } from './reader-form-actions';
+
+function runUndoSubmit(
+	handler: ReturnType<typeof createUndoDecisionSubmit>,
+	formData: FormData
+) {
+	return handler({
+		formData,
+		action: new URL('http://bookward.test/?/undoDecision'),
+		formElement: {} as HTMLFormElement,
+		submitter: null,
+		cancel: vi.fn(),
+		controller: new AbortController()
+	} as never);
+}
 
 describe('reader-form-actions enhancers and reload policy', () => {
 	it('reloads only catalog-wide actions, non-empty Goodreads RSS syncs, candidate-owning source disables, or completed audits', () => {
@@ -43,6 +60,7 @@ describe('reader-form-actions enhancers and reload policy', () => {
 			'embeddings',
 			'google-books',
 			'llm-rerank',
+			'llm-rerank-test',
 			'create-api-token',
 			'revoke-api-token-4',
 			'digest-settings',
@@ -196,7 +214,7 @@ describe('reader-form-actions enhancers and reload policy', () => {
 		expect(commit).toHaveBeenCalledTimes(1);
 		expect(rollback).not.toHaveBeenCalled();
 
-		// 409 failure rolls back optimistic restore and skips invalidateAll.
+		// 409 failure rolls back optimistic restore, dismisses the stale Undo banner, and skips invalidateAll.
 		const updateFailure = vi.fn().mockResolvedValue(undefined);
 		const runFailure = submit({ formData: new FormData() } as never);
 		await (runFailure as (arg: unknown) => Promise<void>)({
@@ -214,7 +232,7 @@ describe('reader-form-actions enhancers and reload policy', () => {
 			navigate: false,
 			invalidateAll: false
 		});
-		expect(clearedKeys).toEqual(['undo-decision-9']);
+		expect(clearedKeys).toEqual(['undo-decision-9', 'undo-decision-9']);
 
 		// Unexpected error announces error without calling update().
 		const updateError = vi.fn();
@@ -358,6 +376,61 @@ describe('reader-form-actions enhancers and reload policy', () => {
 			navigate: false,
 			invalidateAll: true
 		});
+
+		// testLlmRerank uses llm-rerank-test pending key, skips startOptimistic, and preserves unsaved password inputs.
+		pendingCalls.length = 0;
+		const llmOptimistic = vi.fn();
+		const llmOnSuccess = vi.fn();
+		const llmPasswordInput = { value: 'sk-unsaved-draft' };
+		const llmClearCheckbox = { checked: true };
+		const llmFormElement = {
+			querySelectorAll: (selector: string) => {
+				if (selector === 'input[type="password"]') return [llmPasswordInput];
+				if (selector.includes('input[type="checkbox"]')) return [llmClearCheckbox];
+				return [];
+			}
+		} as unknown as HTMLFormElement;
+		const llmSubmit = createPendingActionSubmit({
+			key: 'llm-rerank',
+			setPending: (key, val) => pendingCalls.push([key, val]),
+			startOptimistic: llmOptimistic,
+			announceError,
+			onSuccess: llmOnSuccess
+		});
+		const llmTestUpdate = vi.fn().mockResolvedValue(undefined);
+		const llmTestCallback = llmSubmit({
+			action: new URL('http://bookward.test/?/testLlmRerank'),
+			formData: new FormData(),
+			formElement: llmFormElement,
+			submitter: null
+		} as never);
+		expect(pendingCalls).toEqual([['llm-rerank-test', true]]);
+		expect(llmOptimistic).not.toHaveBeenCalled();
+		await (llmTestCallback as (arg: unknown) => Promise<void>)({
+			update: llmTestUpdate,
+			result: {
+				type: 'success',
+				status: 200,
+				data: { message: 'LLM connection verified (gpt-4o-mini).' }
+			}
+		});
+		expect(llmTestUpdate).toHaveBeenCalledWith({
+			reset: false,
+			navigate: false,
+			invalidateAll: false
+		});
+		expect(llmPasswordInput.value).toBe('sk-unsaved-draft');
+		expect(llmClearCheckbox.checked).toBe(true);
+		expect(llmOnSuccess).toHaveBeenCalledWith(
+			expect.objectContaining({
+				key: 'llm-rerank-test',
+				reloadedWorkspace: false
+			})
+		);
+		expect(pendingCalls).toEqual([
+			['llm-rerank-test', true],
+			['llm-rerank-test', false]
+		]);
 	});
 
 	it('preserves draft and open panel on createSourceEditSubmit failure and applies delta without reload on success', async () => {
@@ -545,5 +618,808 @@ describe('reader-form-actions enhancers and reload policy', () => {
 			'pending:false',
 			'finally:true:42'
 		]);
+	});
+
+	it('delegates workspace reloads to options.reloadWorkspace and passes invalidateAll: false to update()', async () => {
+		for (const [key, actionPath, hasResultReloadFlag, expectsReset] of [
+			['csv-import', '/?/importCsv', false, true],
+			['source-opml', '/?/importOpml', true, false],
+			['restore-backup', '/?/restoreBackup', false, true],
+			['goodreads-rss', '/?/connectGoodreads', true, false],
+			['rebuild-embeddings', '/?/rebuildEmbeddings', false, false],
+			['sync', '/?/runSync', false, false],
+			['audit-catalog', '/?/auditCatalog', true, false],
+			['retry-catalog-audit', '/?/retryCatalogAudit', true, false]
+		] as const) {
+			const order: string[] = [];
+			const reloadWorkspace = vi.fn(async () => {
+				order.push('reloadWorkspace');
+			});
+			const update = vi.fn(async (opts: unknown) => {
+				order.push(`update:${JSON.stringify(opts)}`);
+			});
+			const onSuccess = vi.fn(({ reloadedWorkspace }: { reloadedWorkspace: boolean }) => {
+				order.push(`onSuccess:${reloadedWorkspace}`);
+			});
+			const submit = createPendingActionSubmit<Record<string, unknown>>({
+				key,
+				setPending: () => {},
+				announceError: () => {},
+				reloadWorkspace,
+				onSuccess
+			});
+
+			const run = submit({
+				action: new URL(`http://bookward.test${actionPath}`),
+				formData: new FormData(),
+				formElement: { querySelectorAll: () => [], reset: () => {} } as never,
+				submitter: null
+			} as never);
+			await (run as (arg: unknown) => Promise<void>)({
+				update,
+				result: {
+					type: 'success',
+					status: 200,
+					data: {
+						message: 'Done',
+						...(hasResultReloadFlag ? { reloadWorkspace: true } : {})
+					}
+				}
+			});
+
+			expect(reloadWorkspace).toHaveBeenCalledTimes(1);
+			expect(order[0]).toBe('reloadWorkspace');
+			expect(update).toHaveBeenCalledWith({
+				reset: expectsReset,
+				navigate: false,
+				invalidateAll: false
+			});
+			expect(order.at(-1)).toBe('onSuccess:true');
+		}
+	});
+
+	it('cancels duplicate submissions across all enhancers while pending and recovers pending state after failure so retries succeed', async () => {
+		const pendingKeys = new Set<string>();
+		const setPending = (key: string, pending: boolean) => {
+			if (pending) pendingKeys.add(key);
+			else pendingKeys.delete(key);
+		};
+		const isPending = (key: string) => pendingKeys.has(key);
+
+		// 1. createMarkReadSubmit: blocks repeated activation while in flight, recovers after failure, and succeeds on retry
+		const markReadErrors: string[] = [];
+		const markReadSuccess = vi.fn();
+		const markReadSubmit = createMarkReadSubmit({
+			bookId: 77,
+			isPending,
+			setError: (msg) => markReadErrors.push(msg),
+			setPending,
+			startOptimistic: () => ({}),
+			onSuccess: markReadSuccess
+		});
+
+		const inFlightMarkRead = markReadSubmit({
+			formData: new FormData(),
+			submitter: null
+		} as never);
+		expect(pendingKeys.has('shortlist-read-77')).toBe(true);
+
+		const cancelMarkReadDup = vi.fn();
+		expect(
+			markReadSubmit({
+				formData: new FormData(),
+				submitter: null,
+				cancel: cancelMarkReadDup
+			} as never)
+		).toBeUndefined();
+		expect(cancelMarkReadDup).toHaveBeenCalledTimes(1);
+
+		await (inFlightMarkRead as (arg: unknown) => Promise<void>)({
+			update: vi.fn(),
+			result: { type: 'failure', status: 500, data: { message: 'Database locked' } }
+		});
+		expect(pendingKeys.has('shortlist-read-77')).toBe(false);
+		expect(markReadErrors.at(-1)).toBe('Database locked');
+
+		// Retry after failure succeeds cleanly
+		const retryMarkRead = markReadSubmit({
+			formData: new FormData(),
+			submitter: null
+		} as never);
+		await (retryMarkRead as (arg: unknown) => Promise<void>)({
+			update: vi.fn().mockResolvedValue(undefined),
+			result: { type: 'success', status: 200, data: { message: 'Marked Read.' } }
+		});
+		expect(pendingKeys.has('shortlist-read-77')).toBe(false);
+		expect(markReadSuccess).toHaveBeenCalledTimes(1);
+
+		// 2. createUndoDecisionSubmit: blocks duplicate activation while pending and recovers after error
+		const undoSubmit = createUndoDecisionSubmit({
+			key: 'undo-77',
+			isPending,
+			setPending,
+			startOptimistic: () => ({}),
+			clearUndoKey: () => {},
+			announceError: () => {}
+		});
+		const inFlightUndo = undoSubmit({ formData: new FormData(), submitter: null } as never);
+		expect(pendingKeys.has('undo-77')).toBe(true);
+		const cancelUndoDup = vi.fn();
+		expect(
+			undoSubmit({ formData: new FormData(), submitter: null, cancel: cancelUndoDup } as never)
+		).toBeUndefined();
+		expect(cancelUndoDup).toHaveBeenCalledTimes(1);
+		await (inFlightUndo as (arg: unknown) => Promise<void>)({
+			update: vi.fn(),
+			result: { type: 'error', error: new Error('Offline') }
+		});
+		expect(pendingKeys.has('undo-77')).toBe(false);
+
+		// 3. createPendingActionSubmit: blocks duplicate activation, recovers after thrown update(), and allows retry
+		const syncSuccess = vi.fn();
+		const syncSubmit = createPendingActionSubmit({
+			key: 'sync',
+			isPending,
+			setPending,
+			announceError: () => {},
+			onSuccess: syncSuccess
+		});
+		const inFlightSync = syncSubmit({
+			action: new URL('http://bookward.test/?/runSync'),
+			formData: new FormData(),
+			submitter: null
+		} as never);
+		expect(pendingKeys.has('sync')).toBe(true);
+
+		const cancelPending = vi.fn();
+		expect(
+			syncSubmit({
+				action: new URL('http://bookward.test/?/runSync'),
+				formData: new FormData(),
+				submitter: null,
+				cancel: cancelPending
+			} as never)
+		).toBeUndefined();
+		expect(cancelPending).toHaveBeenCalledTimes(1);
+
+		await (inFlightSync as (arg: unknown) => Promise<void>)({
+			update: vi.fn().mockRejectedValue(new Error('Invalidate failed')),
+			result: { type: 'success', status: 200, data: { reloadWorkspace: true } }
+		});
+		expect(pendingKeys.has('sync')).toBe(false);
+		expect(syncSuccess).not.toHaveBeenCalled();
+
+		const retrySync = syncSubmit({
+			action: new URL('http://bookward.test/?/runSync'),
+			formData: new FormData(),
+			submitter: null
+		} as never);
+		await (retrySync as (arg: unknown) => Promise<void>)({
+			update: vi.fn().mockResolvedValue(undefined),
+			result: { type: 'success', status: 200, data: { reloadWorkspace: true } }
+		});
+		expect(pendingKeys.has('sync')).toBe(false);
+		expect(syncSuccess).toHaveBeenCalledTimes(1);
+
+		// 3b. llm-rerank / llm-rerank-test mutually block duplicate submissions while either action is pending
+		const llmSubmit = createPendingActionSubmit({
+			key: 'llm-rerank',
+			isPending,
+			setPending,
+			announceError: () => {}
+		});
+		const inFlightLlmTest = llmSubmit({
+			action: new URL('http://bookward.test/?/testLlmRerank'),
+			formData: new FormData(),
+			submitter: null
+		} as never);
+		expect(pendingKeys.has('llm-rerank-test')).toBe(true);
+		const cancelDupTest = vi.fn();
+		expect(
+			llmSubmit({
+				action: new URL('http://bookward.test/?/testLlmRerank'),
+				formData: new FormData(),
+				submitter: null,
+				cancel: cancelDupTest
+			} as never)
+		).toBeUndefined();
+		expect(cancelDupTest).toHaveBeenCalledTimes(1);
+		const cancelConcurrentSave = vi.fn();
+		expect(
+			llmSubmit({
+				action: new URL('http://bookward.test/?/configureLlmRerank'),
+				formData: new FormData(),
+				submitter: null,
+				cancel: cancelConcurrentSave
+			} as never)
+		).toBeUndefined();
+		expect(cancelConcurrentSave).toHaveBeenCalledTimes(1);
+		await (inFlightLlmTest as (arg: unknown) => Promise<void>)({
+			update: vi.fn().mockResolvedValue(undefined),
+			result: { type: 'success', status: 200, data: { message: 'Verified.' } }
+		});
+		expect(pendingKeys.has('llm-rerank-test')).toBe(false);
+
+		// 4. createSourceEditSubmit: blocks aria-disabled="true" or isPending duplicate submits and recovers after error
+		const ariaDisabledSubmitter = {
+			getAttribute: (name: string) => (name === 'aria-disabled' ? 'true' : null)
+		} as unknown as HTMLElement;
+		const cancelEdit = vi.fn();
+		const editSubmit = createSourceEditSubmit({
+			sourceId: 5,
+			isPending,
+			setPending,
+			saveDraft: () => {},
+			clearDraft: () => {},
+			setOpen: () => {},
+			announceError: () => {}
+		});
+		expect(
+			editSubmit({
+				formData: new FormData(),
+				submitter: ariaDisabledSubmitter,
+				cancel: cancelEdit
+			} as never)
+		).toBeUndefined();
+		expect(cancelEdit).toHaveBeenCalledTimes(1);
+		expect(pendingKeys.has('edit-source-5')).toBe(false);
+
+		const inFlightEdit = editSubmit({ formData: new FormData(), submitter: null } as never);
+		expect(pendingKeys.has('edit-source-5')).toBe(true);
+		const cancelEditInFlight = vi.fn();
+		expect(
+			editSubmit({ formData: new FormData(), submitter: null, cancel: cancelEditInFlight } as never)
+		).toBeUndefined();
+		expect(cancelEditInFlight).toHaveBeenCalledTimes(1);
+		await (inFlightEdit as (arg: unknown) => Promise<void>)({
+			update: vi.fn(),
+			result: { type: 'error', error: new Error('Feed check timed out') }
+		});
+		expect(pendingKeys.has('edit-source-5')).toBe(false);
+	});
+
+	it('forwards HTTP failure status and payload to onFailure in createUndoDecisionSubmit', async () => {
+		const onFailure = vi.fn();
+		const rollback = vi.fn();
+		const formData = new FormData();
+		formData.set('id', '17');
+
+		const submit = createUndoDecisionSubmit({
+			key: 'undo-decision-17-1',
+			setPending: () => {},
+			startOptimistic: () => ({ rollback }),
+			clearUndoKey: () => {},
+			announceError: () => {},
+			onFailure
+		});
+
+		const runFailure = submit({ formData, submitter: null } as never);
+		await (runFailure as (arg: unknown) => Promise<void>)({
+			update: vi.fn().mockResolvedValue(undefined),
+			result: {
+				type: 'failure',
+				status: 409,
+				data: { message: 'Only the latest decision can be undone', error: true }
+			}
+		});
+
+		expect(rollback).toHaveBeenCalledTimes(1);
+		expect(onFailure).toHaveBeenCalledWith(expect.objectContaining({
+			status: 409,
+			terminalConflict: true,
+			ids: [17],
+			data: { message: 'Only the latest decision can be undone', error: true },
+			formData
+		}));
+	});
+
+	it('parses batch decisions JSON IDs and distinguishes terminal 404/409 Undo conflicts from retryable 500 errors', async () => {
+		const clearUndoKey = vi.fn();
+		const clearUndoSnapshots = vi.fn();
+		const beforeOptimisticIds: number[][] = [];
+		const formData = new FormData();
+		formData.set(
+			'decisions',
+			JSON.stringify([
+				{ id: 17, decision_id: 91 },
+				{ id: 18, decision_id: 92 }
+			])
+		);
+
+		expect(parseUndoFormIds(formData)).toEqual([17, 18]);
+
+		const submit = createUndoDecisionSubmit({
+			key: 'undo-decision-91-92',
+			setPending: () => {},
+			startOptimistic: () => ({ rollback: () => {} }),
+			clearUndoKey,
+			announceError: () => {},
+			onBeforeOptimistic: ({ ids }) => {
+				beforeOptimisticIds.push(ids);
+			},
+			onFailure: ({ status, formData: failedForm }) => {
+				if (isTerminalUndoErrorStatus(status)) {
+					clearUndoSnapshots(parseUndoFormIds(failedForm));
+					clearUndoKey('undo-decision-91-92');
+				}
+			}
+		});
+
+		// Transient 500 failure keeps banner and snapshots intact so the reader can retry Undo.
+		const run500 = submit({ formData, submitter: null } as never);
+		await (run500 as (arg: unknown) => Promise<void>)({
+			update: vi.fn().mockResolvedValue(undefined),
+			result: {
+				type: 'failure',
+				status: 500,
+				data: { message: 'Engine temporarily unavailable', error: true }
+			}
+		});
+		expect(beforeOptimisticIds).toEqual([[17, 18]]);
+		expect(clearUndoKey).not.toHaveBeenCalled();
+		expect(clearUndoSnapshots).not.toHaveBeenCalled();
+
+		// Terminal 409 conflict drops the un-undoable banner and snapshots immediately.
+		const run409 = submit({ formData, submitter: null } as never);
+		await (run409 as (arg: unknown) => Promise<void>)({
+			update: vi.fn().mockResolvedValue(undefined),
+			result: {
+				type: 'failure',
+				status: 409,
+				data: { message: 'Only the latest decision can be undone', error: true }
+			}
+		});
+		expect(clearUndoSnapshots).toHaveBeenCalledWith([17, 18]);
+		expect(clearUndoKey).toHaveBeenCalledWith('undo-decision-91-92');
+	});
+});
+
+describe('Undo decision form enhancement', () => {
+	it('treats HTTP 404 and 409 as terminal stale Undo statuses and 5xx as transient', () => {
+		expect(isTerminalUndoErrorStatus(404)).toBe(true);
+		expect(isTerminalUndoErrorStatus(409)).toBe(true);
+		expect(isTerminalUndoErrorStatus(400)).toBe(false);
+		expect(isTerminalUndoErrorStatus(500)).toBe(false);
+		expect(isTerminalUndoErrorStatus(502)).toBe(false);
+		expect(isTerminalUndoErrorStatus(503)).toBe(false);
+		expect(isTerminalUndoErrorStatus(undefined)).toBe(false);
+	});
+
+	it('commits optimistic state and clears Undo banner on 200 success', async () => {
+		const commit = vi.fn();
+		const rollback = vi.fn();
+		const clearUndoKey = vi.fn();
+		const clearUndoSnapshots = vi.fn();
+		const setPending = vi.fn();
+		const announceError = vi.fn();
+		const update = vi.fn().mockResolvedValue(undefined);
+
+		const submit = createUndoDecisionSubmit({
+			key: 'undo-12-88',
+			setPending,
+			startOptimistic: () => ({ commit, rollback }),
+			clearUndoKey,
+			clearUndoSnapshots,
+			announceError
+		});
+
+		const formData = new FormData();
+		formData.append('id', '12');
+		formData.append('decision_id', '88');
+
+		const callback = await runUndoSubmit(submit, formData);
+		await callback!({
+			result: {
+				type: 'success',
+				status: 200,
+				data: { message: 'Decision undone.' }
+			},
+			update,
+			action: new URL('http://bookward.test/?/undoDecision'),
+			formData,
+			formElement: {} as HTMLFormElement
+		} as never);
+
+		expect(setPending).toHaveBeenNthCalledWith(1, 'undo-12-88', true);
+		expect(setPending).toHaveBeenNthCalledWith(2, 'undo-12-88', false);
+		expect(update).toHaveBeenCalledWith({
+			reset: false,
+			navigate: false,
+			invalidateAll: false
+		});
+		expect(commit).toHaveBeenCalledTimes(1);
+		expect(rollback).not.toHaveBeenCalled();
+		expect(clearUndoKey).toHaveBeenCalledWith('undo-12-88');
+		expect(announceError).not.toHaveBeenCalled();
+	});
+
+	it.each([404, 409])(
+		'rolls back optimistic state and dismisses the Undo banner on terminal HTTP %i failure',
+		async (status) => {
+			const commit = vi.fn();
+			const rollback = vi.fn();
+			const clearUndoKey = vi.fn();
+			const clearUndoSnapshots = vi.fn();
+			const announceError = vi.fn();
+			const update = vi.fn().mockResolvedValue(undefined);
+
+			const submit = createUndoDecisionSubmit({
+				key: 'undo-7-21-8-22',
+				setPending: vi.fn(),
+				startOptimistic: () => ({ commit, rollback }),
+				clearUndoKey,
+				clearUndoSnapshots,
+				announceError
+			});
+
+			const formData = new FormData();
+			formData.append('id', '7');
+			formData.append('id', '8');
+			formData.append('decision_id', '21');
+			formData.append('decision_id', '22');
+
+			const callback = await runUndoSubmit(submit, formData);
+			await callback!({
+				result: {
+					type: 'failure',
+					status,
+					data: { message: 'Only the latest decision can be undone' }
+				},
+				update,
+				action: new URL('http://bookward.test/?/undoDecision'),
+				formData,
+				formElement: {} as HTMLFormElement
+			} as never);
+
+			expect(rollback).toHaveBeenCalledTimes(1);
+			expect(commit).not.toHaveBeenCalled();
+			expect(clearUndoKey).toHaveBeenCalledWith('undo-7-21-8-22');
+			expect(clearUndoSnapshots).toHaveBeenCalledWith([7, 8]);
+			expect(update).toHaveBeenCalledWith({
+				reset: false,
+				navigate: false,
+				invalidateAll: false
+			});
+		}
+	);
+
+	it('rolls back optimistic state and dismisses the Undo banner on terminal HTTP 409 error result', async () => {
+		const rollback = vi.fn();
+		const clearUndoKey = vi.fn();
+		const clearUndoSnapshots = vi.fn();
+		const announceError = vi.fn();
+		const update = vi.fn();
+
+		const submit = createUndoDecisionSubmit({
+			key: 'undo-15-91',
+			setPending: vi.fn(),
+			startOptimistic: () => ({ rollback }),
+			clearUndoKey,
+			clearUndoSnapshots,
+			announceError
+		});
+
+		const formData = new FormData();
+		formData.append('id', '15');
+		formData.append('decision_id', '91');
+
+		const callback = await runUndoSubmit(submit, formData);
+		await callback!({
+			result: {
+				type: 'error',
+				status: 409,
+				error: { message: 'Candidate moved since decision.' }
+			},
+			update,
+			action: new URL('http://bookward.test/?/undoDecision'),
+			formData,
+			formElement: {} as HTMLFormElement
+		} as never);
+
+		expect(rollback).toHaveBeenCalledTimes(1);
+		expect(clearUndoKey).toHaveBeenCalledWith('undo-15-91');
+		expect(clearUndoSnapshots).toHaveBeenCalledWith([15]);
+		expect(announceError).toHaveBeenCalledWith('Candidate moved since decision.');
+		expect(update).not.toHaveBeenCalled();
+	});
+
+	it.each([500, 502, 503])(
+		'rolls back optimistic state while keeping the Undo banner mounted on transient HTTP %i failure',
+		async (status) => {
+			const rollback = vi.fn();
+			const clearUndoKey = vi.fn();
+			const clearUndoSnapshots = vi.fn();
+			const announceError = vi.fn();
+			const update = vi.fn().mockResolvedValue(undefined);
+
+			const submit = createUndoDecisionSubmit({
+				key: 'undo-19-105',
+				setPending: vi.fn(),
+				startOptimistic: () => ({ rollback }),
+				clearUndoKey,
+				clearUndoSnapshots,
+				announceError
+			});
+
+			const formData = new FormData();
+			formData.append('id', '19');
+			formData.append('decision_id', '105');
+
+			const callback = await runUndoSubmit(submit, formData);
+			await callback!({
+				result: {
+					type: 'failure',
+					status,
+					data: { message: 'Recommendation engine temporarily unavailable.' }
+				},
+				update,
+				action: new URL('http://bookward.test/?/undoDecision'),
+				formData,
+				formElement: {} as HTMLFormElement
+			} as never);
+
+			expect(rollback).toHaveBeenCalledTimes(1);
+			expect(clearUndoKey).not.toHaveBeenCalled();
+			expect(clearUndoSnapshots).not.toHaveBeenCalled();
+			expect(update).toHaveBeenCalledWith({
+				reset: false,
+				navigate: false,
+				invalidateAll: false
+			});
+		}
+	);
+
+	it('rolls back optimistic state and keeps the Undo banner mounted on thrown network errors', async () => {
+		const rollback = vi.fn();
+		const clearUndoKey = vi.fn();
+		const clearUndoSnapshots = vi.fn();
+		const announceError = vi.fn();
+
+		const submit = createUndoDecisionSubmit({
+			key: 'undo-23-114',
+			setPending: vi.fn(),
+			startOptimistic: () => ({ rollback }),
+			clearUndoKey,
+			clearUndoSnapshots,
+			announceError
+		});
+
+		const formData = new FormData();
+		formData.append('id', '23');
+		formData.append('decision_id', '114');
+
+		const callback = await runUndoSubmit(submit, formData);
+		await callback!({
+			result: {
+				type: 'success',
+				status: 200
+			},
+			update: vi.fn().mockRejectedValue(new Error('Network connection lost.')),
+			action: new URL('http://bookward.test/?/undoDecision'),
+			formData,
+			formElement: {} as HTMLFormElement
+		} as never);
+
+		expect(rollback).toHaveBeenCalledTimes(1);
+		expect(clearUndoKey).not.toHaveBeenCalled();
+		expect(clearUndoSnapshots).not.toHaveBeenCalled();
+		expect(announceError).toHaveBeenCalledWith('Network connection lost.');
+	});
+
+	it('runs onBeforeOptimistic with parsed ids before optimistic mutation and reports failed/terminalConflict outcomes after setPending(false)', async () => {
+		const events: string[] = [];
+		const submitter = {} as HTMLElement;
+
+		const submit = createUndoDecisionSubmit<Record<string, unknown>, { token: string }>({
+			key: 'undo-31-140',
+			setPending: (_key, pending) => {
+				events.push(`pending:${pending}`);
+			},
+			onBeforeOptimistic: ({ ids, submitter: receivedSubmitter }) => {
+				expect(ids).toEqual([31]);
+				expect(receivedSubmitter).toBe(submitter);
+				events.push('onBeforeOptimistic');
+				return { token: 'handoff-31' };
+			},
+			startOptimistic: () => {
+				events.push('startOptimistic');
+				return {
+					rollback: () => {
+						events.push('rollback');
+					}
+				};
+			},
+			onAfterOptimistic: (state) => {
+				events.push(`onAfterOptimistic:${state.token}`);
+			},
+			clearUndoKey: () => {
+				events.push('clearUndoKey');
+			},
+			clearUndoSnapshots: () => {
+				events.push('clearUndoSnapshots');
+			},
+			announceError: vi.fn(),
+			onFailure: ({ status, terminalConflict, ids }) => {
+				events.push(`onFailure:${status}:${terminalConflict}:${ids.join(',')}`);
+			},
+			onFinally: async ({ failed, terminalConflict, submitter: finalSubmitter, state }) => {
+				expect(finalSubmitter).toBe(submitter);
+				events.push(`onFinally:${failed}:${terminalConflict}:${state.token}`);
+			}
+		});
+
+		const formData = new FormData();
+		formData.append('id', '31');
+		formData.append('decision_id', '140');
+
+		const callback = await submit({
+			formData,
+			action: new URL('http://bookward.test/?/undoDecision'),
+			formElement: {} as HTMLFormElement,
+			submitter,
+			cancel: vi.fn(),
+			controller: new AbortController()
+		} as never);
+
+		await callback!({
+			result: {
+				type: 'failure',
+				status: 409,
+				data: { message: 'Only the latest decision can be undone' }
+			},
+			update: vi.fn().mockResolvedValue(undefined),
+			action: new URL('http://bookward.test/?/undoDecision'),
+			formData,
+			formElement: {} as HTMLFormElement
+		} as never);
+
+		expect(events).toEqual([
+			'onBeforeOptimistic',
+			'pending:true',
+			'startOptimistic',
+			'onAfterOptimistic:handoff-31',
+			'rollback',
+			'clearUndoSnapshots',
+			'clearUndoKey',
+			'onFailure:409:true:31',
+			'pending:false',
+			'onFinally:true:true:handoff-31'
+		]);
+	});
+
+	it('updates client state in memory, forwards fresh and duplicate messages, and rolls back on failure in createLibrarrWaitlistSubmit', async () => {
+		const pendingCalls: Array<[string, boolean]> = [];
+		const errors: string[] = [];
+		const messages: string[] = [];
+		const commit = vi.fn();
+		const rollback = vi.fn();
+		const onSuccess = vi.fn();
+		const flushTelemetry = vi.fn().mockResolvedValue(undefined);
+		let currentlyPending = false;
+
+		const submit = createLibrarrWaitlistSubmit({
+			bookId: 42,
+			isPending: (key) => key === 'import-42' && currentlyPending,
+			setError: (msg) => errors.push(msg),
+			setMessage: (msg) => messages.push(msg),
+			setPending: (key, pending) => {
+				currentlyPending = pending;
+				pendingCalls.push([key, pending]);
+			},
+			startOptimistic: () => ({ commit, rollback }),
+			flushTelemetry,
+			onSuccess
+		});
+
+		const formData = new FormData();
+		formData.set('id', '42');
+		formData.set('media_type', 'ebook');
+
+		const updateSuccess = vi.fn().mockResolvedValue(undefined);
+		const runFirst = submit({
+			action: new URL('http://bookward.test/?/importLibrar'),
+			formData,
+			formElement: {} as HTMLFormElement,
+			submitter: null,
+			cancel: vi.fn(),
+			controller: new AbortController()
+		} as never);
+
+		// Duplicate click while in flight cancels immediately.
+		const cancelDuplicate = vi.fn();
+		const blockedWhilePending = submit({
+			action: new URL('http://bookward.test/?/importLibrar'),
+			formData,
+			formElement: {} as HTMLFormElement,
+			submitter: null,
+			cancel: cancelDuplicate,
+			controller: new AbortController()
+		} as never);
+		expect(blockedWhilePending).toBeUndefined();
+		expect(cancelDuplicate).toHaveBeenCalledTimes(1);
+
+		await (runFirst as (arg: unknown) => Promise<void>)({
+			update: updateSuccess,
+			result: {
+				type: 'success',
+				status: 200,
+				data: {
+					message: 'Book added to the Librarr wishlist.',
+					delta: { books: [{ id: 42, status: 'imported' }] }
+				}
+			}
+		});
+
+		expect(updateSuccess).toHaveBeenCalledWith({
+			reset: false,
+			navigate: false,
+			invalidateAll: false
+		});
+		expect(messages).toEqual(['', 'Book added to the Librarr wishlist.']);
+		expect(onSuccess).toHaveBeenCalledWith(
+			{
+				message: 'Book added to the Librarr wishlist.',
+				delta: { books: [{ id: 42, status: 'imported' }] }
+			},
+			formData
+		);
+		expect(flushTelemetry).toHaveBeenCalledTimes(1);
+		expect(commit).toHaveBeenCalledTimes(1);
+		expect(commit).toHaveBeenCalledWith(
+			expect.objectContaining({
+				type: 'success',
+				status: 200
+			})
+		);
+		expect(rollback).not.toHaveBeenCalled();
+
+		// Duplicate server response forwards the non-deceptive duplicate status message.
+		const updateDuplicate = vi.fn().mockResolvedValue(undefined);
+		const runDuplicate = submit({
+			action: new URL('http://bookward.test/?/importLibrar'),
+			formData,
+			formElement: {} as HTMLFormElement,
+			submitter: null,
+			cancel: vi.fn(),
+			controller: new AbortController()
+		} as never);
+		await (runDuplicate as (arg: unknown) => Promise<void>)({
+			update: updateDuplicate,
+			result: {
+				type: 'success',
+				status: 200,
+				data: {
+					message: 'Book is already on the Librarr wishlist for this format.',
+					delta: { books: [{ id: 42, status: 'imported' }] }
+				}
+			}
+		});
+		expect(messages.slice(-2)).toEqual([
+			'',
+			'Book is already on the Librarr wishlist for this format.'
+		]);
+
+		// Failure rolls back optimistic state without calling update() or reloading workspace.
+		const updateFailure = vi.fn();
+		const runFailure = submit({
+			action: new URL('http://bookward.test/?/importLibrar'),
+			formData,
+			formElement: {} as HTMLFormElement,
+			submitter: null,
+			cancel: vi.fn(),
+			controller: new AbortController()
+		} as never);
+		await (runFailure as (arg: unknown) => Promise<void>)({
+			update: updateFailure,
+			result: {
+				type: 'failure',
+				status: 502,
+				data: { message: 'Librarr request failed: upstream unavailable', error: true }
+			}
+		});
+		expect(rollback).toHaveBeenCalledTimes(1);
+		expect(updateFailure).not.toHaveBeenCalled();
+		expect(errors.at(-1)).toBe('Librarr request failed: upstream unavailable');
+		expect(pendingCalls.at(-1)).toEqual(['import-42', false]);
 	});
 });

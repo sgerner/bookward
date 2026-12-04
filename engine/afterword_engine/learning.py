@@ -16,38 +16,48 @@ import sqlite3
 import uuid
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from .database import transaction
-from .tenancy import current_profile_id
+from .database import (
+    IMPRESSION_EFFECTIVE_US_SQL,
+    IMPRESSION_PRESENTED_US_SQL,
+    transaction,
+)
+from .event_reversals import (
+    event_not_undo_compensation_sql,
+    event_not_undone_feedback_sql,
+)
 from .decision_evidence import (
-    DISCOVERY_RUN_STATUSES,
-    NON_DISCOVERY_ITEM_STATUSES,
     POLICY,
     POLICY_VERSION,
     archive_recommendation_event,
     archive_recommendation_outcome,
     archive_served_exposures,
-    build_decision_evidence,
-    is_discovery_exposure_item,
-    is_discovery_exposure_snapshot,
-    is_discovery_run_metadata,
-    parse_run_metadata,
     persist_run_evidence,
     purge_recommendation_evidence,
+    build_decision_evidence,
 )
 from .identity import (
     AsymmetricIdentityLookup,
     _isbn_match_keys,
     book_identity,
-    book_row_identity_match_keys,
-    book_rows_match_asymmetrically,
+    book_row_exact_and_prefix_match_keys,
+    candidate_quality_identity_projection,
 )
+from .read_dates import normalized_date_sql
+from .run_metadata import (
+    DISCOVERY_RUN_STATUSES,
+    NON_DISCOVERY_ITEM_STATUSES,
+    is_discovery_exposure_item,
+    is_discovery_exposure_snapshot,
+    is_discovery_run_metadata,
+)
+from .tenancy import current_profile_id
 
 
 LOGGER = logging.getLogger(__name__)
-IMPRESSION_QUERY_CHUNK_SIZE = 500
+_UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 EVENT_TYPES = {
     "visible",
     "detail_open",
@@ -60,7 +70,18 @@ EVENT_TYPES = {
     "restore",
     "read",
 }
-HISTORICAL_READ_SOURCES = frozenset({"manual_history", "goodreads_csv", "storygraph_csv"})
+HISTORICAL_READ_SOURCES = frozenset(
+    {
+        "manual_history",
+        "goodreads_csv",
+        "storygraph_csv",
+        "bookwyrm_csv",
+        "calibre_csv",
+        "openlibrary_csv",
+        "openreads_csv",
+        "librarything_tsv",
+    }
+)
 INACTIVE_CANDIDATE_STATUSES = frozenset({"rejected", "maybe_later", "hidden"})
 READ_OUTCOME_LABEL_KINDS = (
     "completed_unrated",
@@ -142,15 +163,30 @@ def _discover_impression_sql(alias: str = "recommendation_impressions") -> str:
         f"SELECT CASE "
         f"WHEN r.metadata IS NULL OR r.metadata = '' THEN 'recommended' "
         f"WHEN json_valid(r.metadata) AND json_type(r.metadata) = 'object' "
-        f"THEN COALESCE(json_extract(r.metadata, '$.status'), 'recommended') "
+        f"THEN CASE "
+        f"WHEN json_type(r.metadata, '$.status') IS NULL "
+        f"OR json_type(r.metadata, '$.status') = 'null' THEN 'recommended' "
+        f"WHEN json_type(r.metadata, '$.status') = 'text' "
+        f"THEN TRIM(json_extract(r.metadata, '$.status')) "
+        f"ELSE '__invalid__' END "
         f"ELSE '__invalid__' END "
         f"FROM recommendation_runs r WHERE r.id = {alias}.run_id"
         f"), '__invalid__')"
     )
     snapshot_status_expr = (
         f"COALESCE(("
-        f"SELECT CASE WHEN json_valid(e.candidate_snapshot_json) "
-        f"THEN json_extract(e.candidate_snapshot_json, '$.status') END "
+        f"SELECT CASE "
+        f"WHEN e.candidate_snapshot_json IS NULL OR e.candidate_snapshot_json = '' "
+        f"THEN 'recommended' "
+        f"WHEN json_valid(e.candidate_snapshot_json) "
+        f"AND json_type(e.candidate_snapshot_json) = 'object' "
+        f"THEN CASE "
+        f"WHEN json_type(e.candidate_snapshot_json, '$.status') IS NULL "
+        f"OR json_type(e.candidate_snapshot_json, '$.status') = 'null' THEN 'recommended' "
+        f"WHEN json_type(e.candidate_snapshot_json, '$.status') = 'text' "
+        f"THEN TRIM(json_extract(e.candidate_snapshot_json, '$.status')) "
+        f"ELSE '__invalid__' END "
+        f"ELSE '__invalid__' END "
         f"FROM recommendation_evidence_exposures e "
         f"WHERE e.run_id = {alias}.run_id "
         f"AND e.candidate_id = {alias}.candidate_id"
@@ -161,24 +197,27 @@ def _discover_impression_sql(alias: str = "recommendation_impressions") -> str:
         f"AND {snapshot_status_expr} IN ('', 'recommended') "
         f"AND NOT ("
         f"{run_status_expr} != 'recommended' "
-        f"AND NOT EXISTS ("
+        f"AND ("
         f"SELECT 1 FROM recommendation_evidence_exposures e "
         f"WHERE e.run_id = {alias}.run_id "
-        f"AND e.candidate_id = {alias}.candidate_id"
-        f") "
-        f"AND EXISTS ("
+        f"AND e.candidate_id = {alias}.candidate_id "
+        f"LIMIT 1"
+        f") IS NULL "
+        f"AND ("
         f"SELECT 1 FROM recommendation_events pe "
         f"WHERE pe.candidate_id = {alias}.candidate_id "
         f"AND pe.event_type IN ('save', 'reject', 'maybe_later', 'librarr_import') "
         f"AND julianday(pe.occurred_at) < julianday({alias}.presented_at) "
-        f"AND NOT EXISTS ("
+        f"AND ("
         f"SELECT 1 FROM recommendation_events re "
         f"WHERE re.candidate_id = {alias}.candidate_id "
         f"AND re.event_type = 'restore' "
         f"AND julianday(re.occurred_at) > julianday(pe.occurred_at) "
-        f"AND julianday(re.occurred_at) <= julianday({alias}.presented_at)"
-        f")"
-        f")"
+        f"AND julianday(re.occurred_at) <= julianday({alias}.presented_at) "
+        f"LIMIT 1"
+        f") IS NULL "
+        f"LIMIT 1"
+        f") IS NOT NULL"
         f") "
         f"THEN 1 ELSE 0 END"
     )
@@ -197,9 +236,11 @@ def create_recommendation_run(
     status: str | None = None,
     limit: int | None = None,
     offset: int = 0,
+    surface: str | None = None,
     ranking_metadata: dict[str, Any] | None = None,
     discovery_slate_metadata: dict[str, Any] | None = None,
     decision_evidence: dict[str, Any] | None = None,
+    candidate_match_keys: Mapping[int, Any] | None = None,
 ) -> str:
     """Persist a ranked discovery slate and return its opaque run identifier.
 
@@ -223,35 +264,33 @@ def create_recommendation_run(
         _validate_identifier(exploration_seed, "exploration seed")
     if isinstance(offset, bool) or int(offset) < 0:
         raise ValueError("Recommendation offset must be a non-negative integer")
+    if surface is not None:
+        if not isinstance(surface, str) or not re.fullmatch(
+            r"[A-Za-z][A-Za-z0-9_.:-]{0,31}", surface
+        ):
+            raise ValueError("Invalid recommendation surface")
     if status is not None and (
         not isinstance(status, str) or status.strip() not in DISCOVERY_RUN_STATUSES
     ):
         raise ValueError("Recommendation runs may only be created for discovery slates")
     items = list(recommendations)
     for item in items:
-        item_status = item.get("status")
-        if item_status is None:
-            continue
-        if not isinstance(item_status, str):
+        if not is_discovery_exposure_item(item):
             raise ValueError(
                 "Recommendation exposure runs may not log shortlist, imported, or archived items"
             )
-        cleaned_item_status = item_status.strip()
-        if cleaned_item_status in NON_DISCOVERY_ITEM_STATUSES or (
-            cleaned_item_status and cleaned_item_status != "recommended"
-        ):
-            raise ValueError(
-                "Recommendation exposure runs may not log shortlist, imported, or archived items"
-            )
+    if not items:
+        raise ValueError("Recommendation exposure runs require at least one discovery candidate")
     resolved_run_id = run_id or str(uuid.uuid4())
     page_offset = int(offset)
-    start_rank = page_offset + 1
     normalized_status = status.strip() if isinstance(status, str) else ""
     metadata: dict[str, Any] = {"status": "recommended", "offset": page_offset}
     if resolved_profile_id:
         metadata["profile_id"] = resolved_profile_id
     if exploration_seed:
         metadata["exploration_seed"] = exploration_seed
+    if surface:
+        metadata["surface"] = surface
     if normalized_status and normalized_status != "recommended":
         metadata["request_status"] = normalized_status
     if limit is not None:
@@ -275,7 +314,7 @@ def create_recommendation_run(
                 now,
             ),
         )
-        for rank, item in enumerate(items, start_rank):
+        for rank, item in enumerate(items, page_offset + 1):
             try:
                 propensity = float(item.get("propensity", 1.0))
             except (TypeError, ValueError) as exc:
@@ -287,6 +326,11 @@ def create_recommendation_run(
                 "VALUES(?,?,?,?,?,?)",
                 (resolved_run_id, int(item["id"]), rank, float(item.get("score") or 0), propensity, now),
             )
+        shared_match_keys: dict[int, Any] = (
+            dict(candidate_match_keys)
+            if isinstance(candidate_match_keys, Mapping)
+            else {}
+        )
         try:
             con.execute("SAVEPOINT archive_served_exposures")
             precomputed_identities = (
@@ -301,6 +345,7 @@ def create_recommendation_run(
                 presented_at=now,
                 offset=page_offset,
                 identity_hashes=precomputed_identities,
+                candidate_match_keys=shared_match_keys,
             )
             con.execute("RELEASE SAVEPOINT archive_served_exposures")
         except Exception:
@@ -310,7 +355,12 @@ def create_recommendation_run(
         if decision_evidence is not None:
             try:
                 con.execute("SAVEPOINT persist_decision_evidence")
-                persist_run_evidence(con, run_id=resolved_run_id, evidence=decision_evidence)
+                persist_run_evidence(
+                    con,
+                    run_id=resolved_run_id,
+                    evidence=decision_evidence,
+                    candidate_match_keys=shared_match_keys,
+                )
                 con.execute("RELEASE SAVEPOINT persist_decision_evidence")
             except Exception:
                 con.execute("ROLLBACK TO SAVEPOINT persist_decision_evidence")
@@ -343,7 +393,7 @@ def _values_equal(left: Any, right: float | None) -> bool:
 
 
 def validate_candidate_run_id(con, candidate_id: int | None, run_id: str | None) -> str | None:
-    if run_id is None:
+    if run_id is None or (isinstance(run_id, str) and not run_id.strip()):
         return None
     if isinstance(run_id, str):
         run_id = run_id.strip()
@@ -392,9 +442,9 @@ def _find_latest_impression(con, candidate_id: int, run_id: str | None = None):
     return con.execute(
         f"SELECT id,run_id,rank,score,propensity,presented_at,visible_at,"
         f"{_DISCOVER_IMPRESSION_SQL} AS is_discover "
-        f"FROM recommendation_impressions "
-        f"WHERE candidate_id=? AND {_DISCOVER_IMPRESSION_SQL} = 1 "
-        "ORDER BY COALESCE(visible_at,presented_at) DESC, id DESC LIMIT 1",
+        "FROM recommendation_impressions WHERE candidate_id=?1 "
+        f"AND {_DISCOVER_IMPRESSION_SQL} = 1 "
+        f"ORDER BY {IMPRESSION_EFFECTIVE_US_SQL} DESC, id DESC LIMIT 1",
         (candidate_id,),
     ).fetchone()
 
@@ -484,12 +534,18 @@ def record_event_in_connection(
     read_changed = False
     effective_run_id = run_id
     active_import = None
-    if not existing and event_type == "librarr_import":
+    if (
+        not existing
+        and event_type == "librarr_import"
+        and not event_key.startswith("undo-feedback:")
+    ):
         latest_lifecycle = con.execute(
-            "SELECT id,event_key,run_id,event_type FROM recommendation_events "
-            "WHERE candidate_id=? AND event_type IN "
+            "SELECT e.id,e.event_key,e.run_id,e.event_type FROM recommendation_events e "
+            "WHERE e.candidate_id=? AND e.event_type IN "
             "('save','reject','maybe_later','restore','read','librarr_import') "
-            "ORDER BY datetime(occurred_at) DESC, id DESC LIMIT 1",
+            f"AND {event_not_undo_compensation_sql('e')} "
+            f"AND {event_not_undone_feedback_sql('e', 'f')} "
+            f"ORDER BY datetime({normalized_date_sql('e.occurred_at')}) DESC, e.id DESC LIMIT 1",
             (candidate_id,),
         ).fetchone()
         if latest_lifecycle and latest_lifecycle["event_type"] == "librarr_import":
@@ -555,8 +611,8 @@ def record_event_in_connection(
         duplicate = False
     if event_type == "visible" and run_id is not None:
         con.execute(
-            "UPDATE recommendation_impressions SET visible_at=COALESCE(visible_at,?) "
-            "WHERE run_id=? AND candidate_id=?",
+            f"UPDATE recommendation_impressions SET visible_at=COALESCE(visible_at,?) "
+            f"WHERE run_id=? AND candidate_id=? AND {_DISCOVER_IMPRESSION_SQL} = 1",
             (timestamp, run_id, candidate_id),
         )
     impression = None
@@ -631,26 +687,19 @@ def record_event_in_connection(
             occurred_at=timestamp,
         )
     elif active_import is not None and outcome_status in {"created", "updated"}:
-        rev_row = con.execute(
-            "SELECT MAX(revision) revision FROM recommendation_evidence_events WHERE event_key=?",
-            (event_key,),
-        ).fetchone()
-        archived_revision = (
-            int(rev_row["revision"])
-            if rev_row and rev_row["revision"] is not None
-            else archive_recommendation_event(
-                con,
-                event_key=event_key,
-                run_id=effective_run_id,
-                candidate_id=candidate_id,
-                event_type=event_type,
-                value=value,
-                source=source,
-                occurred_at=timestamp,
-            )
+        archived_revision = archive_recommendation_event(
+            con,
+            event_key=event_key,
+            run_id=effective_run_id,
+            candidate_id=candidate_id,
+            event_type=event_type,
+            value=value,
+            source=source,
+            occurred_at=timestamp,
         )
     if (
         archived_revision is not None
+        and effective_run_id is not None
         and impression is not None
         and label is not None
         and (read_changed or outcome_status in {"created", "updated"})
@@ -691,17 +740,55 @@ def _read_time(value: Any):
     raw = str(value or "").strip()
     if not raw:
         return None, False
+    if len(raw) == 4 and raw.isdigit():
+        year = int(raw)
+        if 1000 <= year <= 9999:
+            return datetime(year, 1, 1, tzinfo=UTC), True
+        return None, False
+    if len(raw) == 7 and raw[4] in {"-", "/"}:
+        try:
+            year = int(raw[:4])
+            month = int(raw[5:])
+        except ValueError:
+            return None, False
+        if 1000 <= year <= 9999 and 1 <= month <= 12:
+            return datetime(year, month, 1, tzinfo=UTC), True
+        return None, False
+    if len(raw) >= 10 and raw[4:5] == "/" and raw[7:8] == "/":
+        raw = f"{raw[:4]}-{raw[5:7]}-{raw[8:]}"
     try:
         if len(raw) == 10:
-            try:
-                parsed = datetime.fromisoformat(raw)
-            except ValueError:
-                parsed = datetime.strptime(raw, "%Y/%m/%d")
+            if raw[4:5] != "-" or raw[7:8] != "-":
+                return None, False
+            parsed = datetime.strptime(raw, "%Y-%m-%d")
             return parsed.replace(tzinfo=UTC), True
-        try:
-            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-        except ValueError:
+        if "/" in raw and " " not in raw and "T" not in raw and "t" not in raw:
             parsed = datetime.strptime(raw, "%Y/%m/%d")
+            return parsed.replace(tzinfo=UTC), False
+        if (
+            len(raw) < 16
+            or raw[4:5] != "-"
+            or raw[7:8] != "-"
+            or raw[10:11] not in ("T", "t", " ")
+            or raw[13:14] != ":"
+        ):
+            return None, False
+        if len(raw) > 19 and raw[19:20] in (".", ",") and not raw[20:21].isdigit():
+            return None, False
+        if raw[-1:] in ("Z", "z"):
+            raw = f"{raw[:-1]}+00:00"
+        time_part = raw[11:]
+        tz_pos = max(time_part.find("+"), time_part.find("-"))
+        if tz_pos != -1:
+            tz_body = time_part[tz_pos + 1 :]
+            tz_parts = tz_body.split(":") if ":" in tz_body else [tz_body[:2], tz_body[2:4], tz_body[4:]]
+            if (
+                len(tz_parts) >= 2
+                and tz_parts[1]
+                and int(tz_parts[1]) >= 60
+            ) or (len(tz_parts) >= 3 and tz_parts[2] not in ("", "00")):
+                return None, False
+        parsed = datetime.fromisoformat(raw)
     except (TypeError, ValueError):
         return None, False
     return parsed.replace(tzinfo=parsed.tzinfo or UTC).astimezone(UTC), False
@@ -711,9 +798,49 @@ def _impression_precedes(impression, read_time: datetime, day_precision: bool) -
     impression_time, _ = _read_time(impression["presented_at"])
     if impression_time is None:
         return False
-    # A Goodreads date without a time is deliberately strict: an exposure on
-    # the same date could have happened after the book was finished.
-    return impression_time.date() < read_time.date() if day_precision else impression_time < read_time
+    return _impression_cutoff_us(impression_time, False) < _impression_cutoff_us(
+        read_time, day_precision
+    )
+
+
+def _impression_cutoff_us(read_time: datetime, day_precision: bool) -> int:
+    utc_time = read_time.astimezone(UTC)
+    if day_precision:
+        # A Goodreads date without a time is deliberately strict: an exposure on
+        # the same date could have happened after the book was finished.
+        utc_time = datetime(
+            utc_time.year,
+            utc_time.month,
+            utc_time.day,
+            tzinfo=UTC,
+        )
+    return (utc_time - _UNIX_EPOCH) // timedelta(microseconds=1)
+
+
+def _latest_preceding_impression_before_cutoff(
+    con,
+    candidate_id: int,
+    cutoff_us: int,
+):
+    return con.execute(
+        "SELECT id,run_id,rank,score,propensity,presented_at,visible_at,1 AS is_discover FROM ("
+        "SELECT id,run_id,rank,score,propensity,presented_at,visible_at "
+        "FROM recommendation_impressions "
+        f"WHERE candidate_id=?1 AND {IMPRESSION_EFFECTIVE_US_SQL} >= ?2 "
+        f"AND {IMPRESSION_PRESENTED_US_SQL} < ?2 "
+        f"AND {_DISCOVER_IMPRESSION_SQL} = 1 "
+        f"ORDER BY {IMPRESSION_EFFECTIVE_US_SQL} DESC, id DESC LIMIT 1"
+        ") UNION ALL "
+        "SELECT id,run_id,rank,score,propensity,presented_at,visible_at,1 AS is_discover FROM ("
+        "SELECT id,run_id,rank,score,propensity,presented_at,visible_at "
+        "FROM recommendation_impressions "
+        f"WHERE candidate_id=?1 AND {IMPRESSION_EFFECTIVE_US_SQL} < ?2 "
+        f"AND {IMPRESSION_PRESENTED_US_SQL} < ?2 "
+        f"AND {_DISCOVER_IMPRESSION_SQL} = 1 "
+        f"ORDER BY {IMPRESSION_EFFECTIVE_US_SQL} DESC, id DESC LIMIT 1"
+        ") LIMIT 1",
+        (candidate_id, cutoff_us),
+    ).fetchone()
 
 
 def _latest_preceding_impression(
@@ -724,40 +851,48 @@ def _latest_preceding_impression(
 ):
     if read_time is None:
         return None
-    impression_rows = con.execute(
-        f"SELECT id,run_id,rank,score,propensity,presented_at,visible_at,"
-        f"{_DISCOVER_IMPRESSION_SQL} AS is_discover "
-        f"FROM recommendation_impressions "
-        f"WHERE candidate_id=? AND {_DISCOVER_IMPRESSION_SQL} = 1 "
-        "ORDER BY COALESCE(visible_at,presented_at) DESC, id DESC",
-        (candidate_id,),
+    return _latest_preceding_impression_before_cutoff(
+        con,
+        candidate_id,
+        _impression_cutoff_us(read_time, day_precision),
     )
-    return next(
-        (item for item in impression_rows.fetchall() if _impression_precedes(item, read_time, day_precision)),
-        None,
-    )
+
+
+def _normalized_read_rating(raw_rating: Any) -> float | None:
+    if raw_rating is None or isinstance(raw_rating, bool):
+        return None
+    try:
+        rating = float(raw_rating)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(rating) or rating <= 0 or rating > 5:
+        return None
+    return rating
 
 
 def _read_label(read: dict[str, Any]):
-    rating = read.get("rating")
+    rating = _normalized_read_rating(read.get("rating"))
     if rating is None:
-        return 0.75, "completed_unrated", 0.4
-    try:
-        rating = float(rating)
-    except (TypeError, ValueError):
-        return 0.75, "completed_unrated", 0.4
-    if not math.isfinite(rating) or rating <= 0:
         return 0.75, "completed_unrated", 0.4
     if rating >= 4:
         return 1.0, "rating_positive", 1.0
     if 0 < rating <= 2:
         return 0.0, "rating_negative", 1.0
-    return 0.5, "rating_neutral", 0.25
+    if rating == 3:
+        return 0.5, "rating_neutral", 0.25
+    label = 0.5 + (rating - 3.0) / 2.0
+    confidence = 0.25 + 0.75 * abs(rating - 3.0)
+    if rating >= 3.5:
+        return label, "rating_positive", confidence
+    if rating <= 2.5:
+        return label, "rating_negative", confidence
+    return label, "rating_neutral", confidence
 
 
 def _impression_sort_key(impression) -> tuple[int, datetime, int]:
-    raw_time = impression["visible_at"] or impression["presented_at"]
-    parsed, _ = _read_time(raw_time)
+    parsed, _ = _read_time(impression["visible_at"])
+    if parsed is None:
+        parsed, _ = _read_time(impression["presented_at"])
     if parsed is None:
         parsed = datetime.min.replace(tzinfo=UTC)
     is_discover = (
@@ -769,45 +904,13 @@ def _impression_sort_key(impression) -> tuple[int, datetime, int]:
 
 
 def _candidate_quality_attribution_projection(con) -> str:
-    available_quality_cols = {
-        str(col[1])
-        for col in con.execute("PRAGMA table_info(candidate_quality)").fetchall()
-    }
-    ol_expr = "q.openlibrary_work_id" if "openlibrary_work_id" in available_quality_cols else "''"
-    provider_id_expr = "q.provider_id" if "provider_id" in available_quality_cols else "''"
-    verified_expr = "COALESCE(q.isbn_verified,0)" if "isbn_verified" in available_quality_cols else "0"
-    version_expr = "q.audit_version" if "audit_version" in available_quality_cols else "''"
-    return (
-        f"CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN {ol_expr} ELSE '' END AS quality_openlibrary_work_id,"
-        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.work_id ELSE '' END AS quality_work_id,"
-        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.provider ELSE '' END AS quality_provider,"
-        f"CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN {provider_id_expr} ELSE '' END AS quality_provider_id,"
-        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.isbn13 ELSE '' END AS quality_isbn13,"
-        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.isbn10 ELSE '' END AS quality_isbn10,"
-        f"CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN {verified_expr} ELSE 0 END AS quality_isbn_verified,"
-        f"q.quality_status quality_status,{version_expr} quality_audit_version"
-    )
+    return candidate_quality_identity_projection(con, exclude_quarantined=True)
 
 
 def _attribute_read_outcomes_in_connection(con) -> dict[str, int]:
     from .ingestion import read_identity_rows_with_current_verified_work_ids
 
     scanned = created = updated = attributed = 0
-    raw_reads = [dict(item) for item in con.execute("SELECT * FROM reads ORDER BY id").fetchall()]
-    try:
-        read_metadata_rows = [
-            dict(item)
-            for item in con.execute(
-                "SELECT read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash "
-                "FROM read_metadata WHERE verified_work_id!=''"
-            ).fetchall()
-        ]
-    except sqlite3.OperationalError as exc:
-        if "no such table: read_metadata" not in str(exc).casefold():
-            raise
-        read_metadata_rows = []
-    reads = read_identity_rows_with_current_verified_work_ids(raw_reads, read_metadata_rows)
-
     quality_projection = _candidate_quality_attribution_projection(con)
     candidates = [
         dict(item)
@@ -819,8 +922,6 @@ def _attribute_read_outcomes_in_connection(con) -> dict[str, int]:
             "ORDER BY c.id"
         ).fetchall()
     ]
-    candidate_lookup = AsymmetricIdentityLookup.from_rows(candidates)
-
     existing_read_events_by_read_id: dict[int, list[dict[str, Any]]] = defaultdict(list)
     for event_row in con.execute(
         "SELECT id,event_key,run_id,candidate_id,occurred_at,metadata "
@@ -836,21 +937,47 @@ def _attribute_read_outcomes_in_connection(con) -> dict[str, int]:
         elif len(parts) == 3 and parts[0] == "manual-read" and parts[2].isdigit():
             existing_read_events_by_read_id[int(parts[2])].append(event_dict)
 
-    eligible_reads: list[
-        tuple[
-            dict[str, Any],
-            int,
-            datetime,
-            bool,
-            dict[int, dict[str, Any]],
-            list[dict[str, Any]],
-            dict[str, str],
-            float | None,
-            Any,
-        ]
-    ] = []
-    needed_candidate_ids: set[int] = set()
-    for read in reads:
+    if not candidates and not existing_read_events_by_read_id:
+        scanned = int(con.execute("SELECT COUNT(*) FROM reads").fetchone()[0])
+        return {
+            "reads_scanned": scanned,
+            "outcomes_created": 0,
+            "outcomes_updated": 0,
+            "reads_attributed": 0,
+        }
+
+    candidate_lookup = AsymmetricIdentityLookup.from_rows(candidates)
+    read_cursor = con.execute("SELECT * FROM reads ORDER BY id")
+    metadata_by_read_id: dict[int, dict[str, Any]] = {}
+    try:
+        for meta_row in con.execute(
+            "SELECT read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash "
+            "FROM read_metadata WHERE verified_work_id!=''"
+        ):
+            try:
+                metadata_by_read_id[int(meta_row["read_id"])] = dict(meta_row)
+            except (KeyError, TypeError, ValueError, OverflowError):
+                continue
+    except sqlite3.OperationalError as exc:
+        if "no such table: read_metadata" not in str(exc).casefold():
+            raise
+
+    def _iter_projected_reads():
+        while batch := read_cursor.fetchmany(500):
+            raw_batch = [dict(row) for row in batch]
+            batch_meta = [
+                meta
+                for row in raw_batch
+                if (meta := metadata_by_read_id.get(int(row["id"]))) is not None
+            ]
+            yield from read_identity_rows_with_current_verified_work_ids(
+                raw_batch, batch_meta
+            )
+
+    latest_impression_by_candidate_cutoff: dict[
+        tuple[int, int], sqlite3.Row | None
+    ] = {}
+    for read in _iter_projected_reads():
         scanned += 1
         read_id = int(read["id"])
         matched_by_id: dict[int, dict[str, Any]] = {
@@ -863,11 +990,17 @@ def _attribute_read_outcomes_in_connection(con) -> dict[str, int]:
             read_time, day_precision = _read_time(read.get("created_at"))
 
         existing_events = existing_read_events_by_read_id.get(read_id, [])
-        metadata = {
+        existing_rated_at = next(
+            (ts for ev in existing_events if (ts := _event_rated_at(ev.get("metadata")))),
+            None,
+        )
+        metadata: dict[str, Any] = {
             "read_source": str(read.get("source") or "unknown")[:32],
             "time_precision": "day" if day_precision else "timestamp",
         }
-        read_value = float(read["rating"]) if read.get("rating") is not None else None
+        read_value = _normalized_read_rating(read.get("rating"))
+        if existing_rated_at and read_value is not None:
+            metadata["rated_at"] = existing_rated_at
         occurred_at = read.get("read_at") or read.get("created_at") or utc_now()
 
         # Candidate foreign keys cascade on delete, so any surviving read event
@@ -901,60 +1034,23 @@ def _attribute_read_outcomes_in_connection(con) -> dict[str, int]:
         if read_time is None:
             continue
 
-        eligible_reads.append(
-            (
-                read,
-                read_id,
-                read_time,
-                day_precision,
-                matched_by_id,
-                existing_events,
-                metadata,
-                read_value,
-                occurred_at,
-            )
-        )
-        needed_candidate_ids.update(matched_by_id)
-
-    impression_rows_by_candidate: dict[int, list[sqlite3.Row]] = {}
-    sorted_candidate_ids = sorted(needed_candidate_ids)
-    for start in range(0, len(sorted_candidate_ids), IMPRESSION_QUERY_CHUNK_SIZE):
-        chunk = sorted_candidate_ids[start : start + IMPRESSION_QUERY_CHUNK_SIZE]
-        placeholders = ",".join("?" for _ in chunk)
-        for item in con.execute(
-            f"SELECT id,run_id,candidate_id,rank,score,propensity,presented_at,visible_at,"
-            f"{_DISCOVER_IMPRESSION_SQL} AS is_discover "
-            f"FROM recommendation_impressions WHERE candidate_id IN ({placeholders}) "
-            "ORDER BY candidate_id, COALESCE(visible_at,presented_at) DESC, id DESC",
-            chunk,
-        ).fetchall():
-            if int(item["is_discover"]) == 1:
-                impression_rows_by_candidate.setdefault(int(item["candidate_id"]), []).append(item)
-
-    for (
-        read,
-        read_id,
-        read_time,
-        day_precision,
-        matched_by_id,
-        existing_events,
-        metadata,
-        read_value,
-        occurred_at,
-    ) in eligible_reads:
         exact_identity = book_identity(read["title"], read["author"])
         read_isbn_keys = _isbn_match_keys(read)
-        impressions_by_candidate: dict[int, Any] = {
-            cand_id: next(
-                (
-                    item
-                    for item in impression_rows_by_candidate.get(cand_id, ())
-                    if _impression_precedes(item, read_time, day_precision)
-                ),
-                None,
+        cutoff_us = _impression_cutoff_us(read_time, day_precision)
+        impressions_by_candidate: dict[int, Any] = {}
+        for cand_id in matched_by_id:
+            cache_key = (cand_id, cutoff_us)
+            if cache_key not in latest_impression_by_candidate_cutoff:
+                latest_impression_by_candidate_cutoff[cache_key] = (
+                    _latest_preceding_impression_before_cutoff(
+                        con,
+                        cand_id,
+                        cutoff_us,
+                    )
+                )
+            impressions_by_candidate[cand_id] = (
+                latest_impression_by_candidate_cutoff[cache_key]
             )
-            for cand_id in matched_by_id
-        }
 
         def _candidate_rank_key(item: dict[str, Any]):
             cand_id = int(item["id"])
@@ -965,9 +1061,9 @@ def _attribute_read_outcomes_in_connection(con) -> dict[str, int]:
                 else (0, datetime.min.replace(tzinfo=UTC), 0)
             )
             return (
+                1 if imp is not None else 0,
                 1 if book_identity(item["title"], item["author"]) == exact_identity else 0,
                 1 if bool(read_isbn_keys and (_isbn_match_keys(item) & read_isbn_keys)) else 0,
-                1 if imp is not None else 0,
                 1 if str(item.get("status") or "") not in INACTIVE_CANDIDATE_STATUSES else 0,
                 float(item.get("score") or 0.0),
                 imp_sort,
@@ -1058,6 +1154,147 @@ def _event_marked_historical(raw_metadata: Any) -> bool:
     return isinstance(parsed, dict) and parsed.get("historical") is True
 
 
+def _event_rated_at(raw_metadata: Any) -> str | None:
+    if isinstance(raw_metadata, Mapping):
+        parsed = raw_metadata
+    else:
+        try:
+            parsed = json.loads(raw_metadata or "{}")
+        except (TypeError, ValueError):
+            return None
+    if not isinstance(parsed, Mapping):
+        return None
+    rated_at = parsed.get("rated_at")
+    if isinstance(rated_at, str) and rated_at.strip():
+        return rated_at.strip()
+    return None
+
+
+def _read_event_key_for_candidate(
+    read_id: int,
+    candidate_id: int,
+    existing_events: Iterable[Mapping[str, Any]],
+) -> str:
+    manual_event_key = f"manual-read:{candidate_id}:{read_id:08d}"
+    default_event_key = f"read:{read_id:08d}"
+    existing_list = list(existing_events)
+    existing_by_key = {str(item["event_key"]): item for item in existing_list}
+    if manual_event_key in existing_by_key:
+        return manual_event_key
+    for item in existing_list:
+        if int(item["candidate_id"]) == int(candidate_id):
+            return str(item["event_key"])
+    if (
+        default_event_key not in existing_by_key
+        or int(existing_by_key[default_event_key]["candidate_id"]) == int(candidate_id)
+    ):
+        return default_event_key
+    return f"read:{read_id:08d}:{candidate_id}"
+
+
+def _enrich_single_read_identity_row(con, read_row: Mapping[str, Any]) -> dict[str, Any]:
+    from .ingestion import read_identity_rows_with_current_verified_work_ids
+
+    projected = dict(read_row)
+    read_id = projected.get("id")
+    if read_id is None:
+        return projected
+    try:
+        metadata_rows = [
+            dict(item)
+            for item in con.execute(
+                "SELECT read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash "
+                "FROM read_metadata WHERE read_id=? AND verified_work_id!=''",
+                (int(read_id),),
+            ).fetchall()
+        ]
+    except sqlite3.OperationalError as exc:
+        if "no such table: read_metadata" not in str(exc).casefold():
+            raise
+        metadata_rows = []
+    return read_identity_rows_with_current_verified_work_ids([projected], metadata_rows)[0]
+
+
+def select_best_candidate_for_read_in_connection(
+    con,
+    read_row: Mapping[str, Any],
+    *,
+    read_time: datetime | None,
+    day_precision: bool,
+    preferred_candidate_id: int | None = None,
+    extra_match_rows: Iterable[Mapping[str, Any]] = (),
+) -> tuple[dict[str, Any] | None, Any]:
+    enriched_read = _enrich_single_read_identity_row(con, read_row)
+    exact_identity = book_identity(
+        enriched_read.get("title", ""), enriched_read.get("author", "")
+    )
+    read_isbn_keys = _isbn_match_keys(enriched_read)
+    read_exact, read_prefix = book_row_exact_and_prefix_match_keys(enriched_read)
+    for extra in extra_match_rows:
+        if not extra:
+            continue
+        extra_exact, extra_prefix = book_row_exact_and_prefix_match_keys(extra)
+        read_exact = read_exact | extra_exact
+        read_prefix = read_prefix | extra_prefix
+    matched_by_id: dict[int, dict[str, Any]] = {}
+    quality_projection = _candidate_quality_attribution_projection(con)
+    for item in con.execute(
+        "SELECT c.id,c.title,c.author,c.source_url,c.status,c.score,c.isbn13,c.isbn10,"
+        f"{quality_projection} "
+        "FROM candidates c "
+        "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+        "ORDER BY c.id ASC"
+    ).fetchall():
+        row_dict = dict(item)
+        cand_exact, cand_prefix = book_row_exact_and_prefix_match_keys(row_dict)
+        if (
+            (
+                exact_identity != "\x1f"
+                and book_identity(row_dict["title"], row_dict["author"]) == exact_identity
+            )
+            or bool(read_exact & (cand_exact | cand_prefix))
+            or bool(read_prefix & cand_exact)
+        ):
+            matched_by_id[int(row_dict["id"])] = row_dict
+
+    if not matched_by_id:
+        return None, None
+
+    impressions_by_candidate: dict[int, Any] = {
+        cand_id: (
+            _latest_preceding_impression(con, cand_id, read_time, day_precision)
+            if read_time is not None
+            else None
+        )
+        for cand_id in matched_by_id
+    }
+
+    def _candidate_rank_key(item: dict[str, Any]):
+        cand_id = int(item["id"])
+        imp = impressions_by_candidate[cand_id]
+        imp_sort = (
+            _impression_sort_key(imp)
+            if imp is not None
+            else (datetime.min.replace(tzinfo=UTC), 0)
+        )
+        return (
+            1 if imp is not None else 0,
+            1 if preferred_candidate_id is not None and cand_id == preferred_candidate_id else 0,
+            1
+            if exact_identity != "\x1f"
+            and book_identity(item["title"], item["author"]) == exact_identity
+            else 0,
+            1 if bool(read_isbn_keys and (_isbn_match_keys(item) & read_isbn_keys)) else 0,
+            1 if str(item.get("status") or "") not in INACTIVE_CANDIDATE_STATUSES else 0,
+            float(item.get("score") or 0.0),
+            imp_sort,
+            -cand_id,
+        )
+
+    best_candidate = max(matched_by_id.values(), key=_candidate_rank_key)
+    return best_candidate, impressions_by_candidate[int(best_candidate["id"])]
+
+
 def attribute_read_outcomes(connection=None) -> dict[str, int]:
     """Join imported reads to the latest preceding recommendation exposure.
 
@@ -1077,13 +1314,28 @@ def attribute_read_outcomes(connection=None) -> dict[str, int]:
         return _attribute_read_outcomes_in_connection(con)
 
 
-def sync_read_rating_in_connection(con, read: dict[str, Any]) -> dict[str, int]:
+def sync_read_rating_in_connection(
+    con,
+    read: dict[str, Any],
+    *,
+    rated_at: str | None = None,
+    preserve_only: bool = False,
+) -> dict[str, int]:
     """Synchronize read telemetry and attributed outcomes after an inline rating edit."""
 
     read_id = int(read["id"])
-    rating_raw = read.get("rating")
-    rating_value = _validate_value(float(rating_raw) if rating_raw is not None else None)
+    rating_value = _validate_value(_normalized_read_rating(read.get("rating")))
     label, label_kind, confidence = _read_label(read)
+    effective_rated_at = (
+        None
+        if preserve_only or rating_value is None
+        else (rated_at or utc_now())
+    )
+
+    read_time, day_precision = _read_time(read.get("read_at"))
+    source = str(read.get("source") or "").strip().casefold()
+    if read_time is None and source not in HISTORICAL_READ_SOURCES:
+        read_time, day_precision = _read_time(read.get("created_at"))
 
     existing_events = [
         dict(item)
@@ -1104,12 +1356,19 @@ def sync_read_rating_in_connection(con, read: dict[str, Any]) -> dict[str, int]:
 
     events_updated = outcomes_created = outcomes_updated = 0
     if existing_events:
+        historical_triage = any(
+            _event_marked_historical(ev.get("metadata")) for ev in existing_events
+        )
+        valid_events: list[dict[str, Any]] = []
+        resolved_impressions: dict[int, Any] = {}
+        resolved_discovery_run_ids: dict[int, str | None] = {}
+        any_prelinked = False
         for ev in existing_events:
             event_id = int(ev["id"])
-            event_key = str(ev["event_key"])
             candidate_id = int(ev["candidate_id"])
             if not _candidate_exists(con, candidate_id):
                 continue
+            valid_events.append(ev)
             run_id = str(ev["run_id"]) if ev.get("run_id") is not None else None
             impression = (
                 _run_impression(con, run_id, candidate_id)
@@ -1130,33 +1389,106 @@ def sync_read_rating_in_connection(con, read: dict[str, Any]) -> dict[str, int]:
                 ).fetchone()
                 if impression is not None and int(impression["is_discover"]) != 1:
                     impression = None
+            discovery_run_id = run_id
+            if discovery_run_id is not None:
+                run_meta_row = con.execute(
+                    "SELECT metadata FROM recommendation_runs WHERE id=?",
+                    (discovery_run_id,),
+                ).fetchone()
+                if run_meta_row is not None and not is_discovery_run_metadata(
+                    run_meta_row["metadata"]
+                ):
+                    discovery_run_id = None
+                if discovery_run_id is not None:
+                    exp_row = con.execute(
+                        "SELECT candidate_snapshot_json FROM recommendation_evidence_exposures "
+                        "WHERE run_id=? AND candidate_id=?",
+                        (discovery_run_id, candidate_id),
+                    ).fetchone()
+                    if exp_row is not None and not is_discovery_exposure_snapshot(
+                        exp_row["candidate_snapshot_json"]
+                    ):
+                        discovery_run_id = None
+            if discovery_run_id is not None or impression is not None:
+                any_prelinked = True
+            resolved_impressions[event_id] = impression
+            resolved_discovery_run_ids[event_id] = discovery_run_id
+
+        fallback_best: tuple[dict[str, Any], Any] | None = None
+        if not any_prelinked and not historical_triage and read_time is not None:
+            best_cand, best_imp = select_best_candidate_for_read_in_connection(
+                con,
+                read,
+                read_time=read_time,
+                day_precision=day_precision,
+            )
+            if best_cand is not None and best_imp is not None:
+                best_cid = int(best_cand["id"])
+                matching_ev = next(
+                    (ev for ev in valid_events if int(ev["candidate_id"]) == best_cid),
+                    None,
+                )
+                if matching_ev is not None:
+                    resolved_impressions[int(matching_ev["id"])] = best_imp
+                else:
+                    fallback_best = (best_cand, best_imp)
+
+        for ev in valid_events:
+            event_id = int(ev["id"])
+            event_key = str(ev["event_key"])
+            candidate_id = int(ev["candidate_id"])
+            run_id = str(ev["run_id"]) if ev.get("run_id") is not None else None
+            impression = resolved_impressions.get(event_id)
+            discovery_run_id = resolved_discovery_run_ids.get(event_id)
             existing_value = ev.get("value")
             value_changed = (existing_value is None) != (rating_value is None) or (
                 existing_value is not None
                 and rating_value is not None
                 and float(existing_value) != float(rating_value)
             )
+            try:
+                parsed_ev_meta = json.loads(ev.get("metadata") or "{}")
+            except (TypeError, ValueError):
+                parsed_ev_meta = {}
+            ev_meta: dict[str, Any] = (
+                dict(parsed_ev_meta) if isinstance(parsed_ev_meta, dict) else {}
+            )
+            current_read_source = str(read.get("source") or "").strip()[:32]
+            if not ev_meta:
+                ev_meta = {
+                    "read_source": current_read_source or "unknown",
+                    "time_precision": (
+                        "unknown"
+                        if read_time is None
+                        else ("day" if day_precision else "timestamp")
+                    ),
+                }
+            elif current_read_source:
+                ev_meta["read_source"] = current_read_source
+            if rating_value is None:
+                ev_meta.pop("rated_at", None)
+            elif effective_rated_at is not None:
+                ev_meta["rated_at"] = effective_rated_at
+            encoded_ev_meta = _json_metadata(ev_meta)
+            meta_changed = ev.get("metadata") != encoded_ev_meta
+            target_ev_run_id = (
+                str(impression["run_id"])
+                if impression is not None and discovery_run_id is None
+                else run_id
+            )
+            run_changed = target_ev_run_id != run_id
             timestamp = str(ev["occurred_at"]) if ev.get("occurred_at") else utc_now()
             archived_revision = None
-            if value_changed:
+            if value_changed or meta_changed or run_changed:
                 con.execute(
-                    "UPDATE recommendation_events SET value=?,occurred_at=? WHERE id=?",
-                    (rating_value, timestamp, event_id),
+                    "UPDATE recommendation_events SET run_id=?,value=?,occurred_at=?,metadata=? WHERE id=?",
+                    (target_ev_run_id, rating_value, timestamp, encoded_ev_meta, event_id),
                 )
-                fallback_run_id = run_id
-                if fallback_run_id:
-                    run_meta_row = con.execute(
-                        "SELECT metadata FROM recommendation_runs WHERE id=?",
-                        (fallback_run_id,),
-                    ).fetchone()
-                    if run_meta_row is None or not is_discovery_run_metadata(
-                        run_meta_row["metadata"]
-                    ):
-                        fallback_run_id = None
+            if value_changed or run_changed:
                 archive_run_id = (
                     str(impression["run_id"])
                     if impression is not None and impression["run_id"] is not None
-                    else fallback_run_id
+                    else discovery_run_id
                 )
                 if archive_run_id:
                     archived_revision = archive_recommendation_event(
@@ -1186,7 +1518,7 @@ def sync_read_rating_in_connection(con, read: dict[str, Any]) -> dict[str, int]:
                     outcomes_created += 1
                 elif outcome_status == "updated":
                     outcomes_updated += 1
-                if outcome_status in {"created", "updated"}:
+                if outcome_status in {"created", "updated"} or archived_revision is not None:
                     if archived_revision is None:
                         archived_revision = archive_recommendation_event(
                             con,
@@ -1210,23 +1542,63 @@ def sync_read_rating_in_connection(con, read: dict[str, Any]) -> dict[str, int]:
                             confidence=float(confidence),
                             attributed_at=outcome_at,
                         )
+        if fallback_best is not None:
+            best_cand, best_imp = fallback_best
+            fallback_meta: dict[str, Any] = {
+                "read_source": str(read.get("source") or "unknown")[:32],
+                "time_precision": "day" if day_precision else "timestamp",
+            }
+            saved_rated_at = (
+                None
+                if rating_value is None
+                else (
+                    effective_rated_at
+                    or next(
+                        (
+                            ts
+                            for ev in existing_events
+                            if (ts := _event_rated_at(ev.get("metadata")))
+                        ),
+                        None,
+                    )
+                )
+            )
+            if saved_rated_at:
+                fallback_meta["rated_at"] = saved_rated_at
+            best_cid = int(best_cand["id"])
+            result = record_event_in_connection(
+                con,
+                event_key=_read_event_key_for_candidate(
+                    read_id, best_cid, existing_events
+                ),
+                candidate_id=best_cid,
+                event_type="read",
+                run_id=str(best_imp["run_id"]),
+                value=rating_value,
+                source="read_import",
+                metadata=fallback_meta,
+                occurred_at=read.get("read_at") or read.get("created_at") or utc_now(),
+                label=label,
+                label_kind=label_kind,
+                confidence=confidence,
+                read_id=read_id,
+            )
+            events_updated += 1
+            if result["outcome"] == "created":
+                outcomes_created += 1
+            elif result["outcome"] == "updated":
+                outcomes_updated += 1
         return {
             "events_updated": events_updated,
             "outcomes_created": outcomes_created,
             "outcomes_updated": outcomes_updated,
         }
 
-    target_identity = book_identity(read["title"], read["author"])
-    candidates = [
-        dict(item) for item in con.execute("SELECT id,title,author FROM candidates").fetchall()
-    ]
-    candidate = next(
-        (
-            item
-            for item in candidates
-            if book_identity(item["title"], item["author"]) == target_identity
-        ),
-        None,
+    candidate, impression = select_best_candidate_for_read_in_connection(
+        con,
+        read,
+        read_time=read_time,
+        day_precision=day_precision,
     )
     if not candidate:
         return {
@@ -1234,44 +1606,38 @@ def sync_read_rating_in_connection(con, read: dict[str, Any]) -> dict[str, int]:
             "outcomes_created": 0,
             "outcomes_updated": 0,
         }
-
-    read_time, day_precision = _read_time(read.get("read_at"))
-    source = str(read.get("source") or "").strip().casefold()
-    if read_time is None and source not in HISTORICAL_READ_SOURCES:
-        read_time, day_precision = _read_time(read.get("created_at"))
-    if read_time is None:
+    if impression is None and preserve_only:
         return {
             "events_updated": 0,
             "outcomes_created": 0,
             "outcomes_updated": 0,
         }
 
-    impression = _latest_preceding_impression(con, int(candidate["id"]), read_time, day_precision)
-    if impression is None:
-        return {
-            "events_updated": 0,
-            "outcomes_created": 0,
-            "outcomes_updated": 0,
-        }
-
-    metadata = {
+    metadata: dict[str, Any] = {
         "read_source": str(read.get("source") or "unknown")[:32],
-        "time_precision": "day" if day_precision else "timestamp",
+        "time_precision": (
+            "unknown"
+            if read_time is None
+            else ("day" if day_precision else "timestamp")
+        ),
     }
+    if effective_rated_at is not None:
+        metadata["rated_at"] = effective_rated_at
     result = record_event_in_connection(
         con,
         event_key=f"read:{read_id:08d}",
         candidate_id=int(candidate["id"]),
         event_type="read",
-        run_id=str(impression["run_id"]),
+        run_id=str(impression["run_id"]) if impression is not None else None,
         value=rating_value,
         source="read_import",
         metadata=metadata,
         occurred_at=read.get("read_at") or read.get("created_at") or utc_now(),
-        label=label,
-        label_kind=label_kind,
-        confidence=confidence,
-        read_id=read_id,
+        label=label if impression is not None else None,
+        label_kind=label_kind if impression is not None else None,
+        confidence=confidence if impression is not None else None,
+        read_id=read_id if impression is not None else None,
+        clear_read_outcome=impression is None,
     )
     if result["outcome"] == "created":
         outcomes_created += 1
@@ -1289,7 +1655,9 @@ def reconcile_read_outcomes_in_connection(
     read: Mapping[str, Any],
     *,
     read_at_updated: bool = False,
+    rating_updated: bool = False,
     force_historical: bool = False,
+    rated_at: str | None = None,
 ) -> dict[str, Any]:
     """Reconcile linked recommendation_events and recommendation_outcomes for one read.
 
@@ -1301,7 +1669,12 @@ def reconcile_read_outcomes_in_connection(
 
     read_row = dict(read)
     if not read_at_updated and not force_historical:
-        synced = sync_read_rating_in_connection(con, read_row)
+        synced = sync_read_rating_in_connection(
+            con,
+            read_row,
+            rated_at=rated_at,
+            preserve_only=not rating_updated,
+        )
         if synced["outcomes_updated"]:
             outcome_state = "updated"
         elif synced["outcomes_created"]:
@@ -1333,11 +1706,20 @@ def reconcile_read_outcomes_in_connection(
             ),
         ).fetchall()
     ]
+    read_time, day_precision = _read_time(read_row.get("read_at"))
+    source_name = str(read_row.get("source") or "").strip().casefold()
+    if read_time is None and source_name not in HISTORICAL_READ_SOURCES:
+        read_time, day_precision = _read_time(read_row.get("created_at"))
+
     chosen: dict[str, Any] | None = None
     candidate_id: int | None = None
     event_key: str | None = None
     event_source = "read_import"
     existing_meta: dict[str, Any] = {}
+    existing_rated_at = next(
+        (ts for ev in existing_events if (ts := _event_rated_at(ev.get("metadata")))),
+        None,
+    )
     if existing_events:
         chosen = next(
             (item for item in existing_events if str(item["event_key"]).startswith("manual-read:")),
@@ -1347,41 +1729,13 @@ def reconcile_read_outcomes_in_connection(
         event_key = str(chosen["event_key"])
         event_source = str(chosen["source"] or "manual_read")
         try:
-            existing_meta = json.loads(chosen["metadata"] or "{}")
+            parsed_chosen_meta = json.loads(chosen["metadata"] or "{}")
+            existing_meta = parsed_chosen_meta if isinstance(parsed_chosen_meta, dict) else {}
         except (TypeError, ValueError):
             existing_meta = {}
         if not _candidate_exists(con, candidate_id):
             candidate_id = None
             chosen = None
-    if candidate_id is None:
-        target_identity = book_identity(read_row.get("title", ""), read_row.get("author", ""))
-        quality_projection = _candidate_quality_attribution_projection(con)
-        for item in con.execute(
-            "SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,"
-            f"{quality_projection} "
-            "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
-            "ORDER BY c.id ASC"
-        ).fetchall():
-            row_dict = dict(item)
-            if (
-                book_identity(row_dict["title"], row_dict["author"]) == target_identity
-                or book_rows_match_asymmetrically(read_row, row_dict)
-            ):
-                candidate_id = int(row_dict["id"])
-                event_key = f"read:{read_id:08d}"
-                event_source = "read_import"
-                break
-    if candidate_id is None or event_key is None:
-        removed = con.execute(
-            f"DELETE FROM recommendation_outcomes WHERE read_id=? AND label_kind IN ({label_placeholders})",
-            (read_id, *READ_OUTCOME_LABEL_KINDS),
-        ).rowcount
-        return {"outcome": "deleted" if removed else "none", "outcomes_deleted": max(0, int(removed))}
-
-    read_time, day_precision = _read_time(read_row.get("read_at"))
-    source_name = str(read_row.get("source") or "").strip().casefold()
-    if read_time is None and source_name not in HISTORICAL_READ_SOURCES:
-        read_time, day_precision = _read_time(read_row.get("created_at"))
 
     existing_outcomes = con.execute(
         f"SELECT id,impression_id,event_id FROM recommendation_outcomes "
@@ -1394,15 +1748,72 @@ def reconcile_read_outcomes_in_connection(
     )
 
     impression = None
-    if read_time is not None and not skip_attribution:
+    if candidate_id is not None and read_time is not None and not skip_attribution:
         impression = _latest_preceding_impression(con, candidate_id, read_time, day_precision)
+        is_manual_read_choice = chosen is not None and str(chosen["event_key"]).startswith(
+            "manual-read:"
+        )
+        if impression is None or (read_at_updated and not is_manual_read_choice):
+            best_cand, best_imp = select_best_candidate_for_read_in_connection(
+                con,
+                read_row,
+                read_time=read_time,
+                day_precision=day_precision,
+                preferred_candidate_id=candidate_id if impression is None else None,
+            )
+            if (
+                best_cand is not None
+                and best_imp is not None
+                and int(best_cand["id"]) != candidate_id
+            ):
+                best_cid = int(best_cand["id"])
+                matching_existing = next(
+                    (
+                        item
+                        for item in existing_events
+                        if int(item["candidate_id"]) == best_cid
+                    ),
+                    None,
+                )
+                chosen = matching_existing
+                candidate_id = best_cid
+                event_key = _read_event_key_for_candidate(
+                    read_id, best_cid, existing_events
+                )
+                event_source = (
+                    str(matching_existing["source"] or "read_import")
+                    if matching_existing is not None
+                    else "read_import"
+                )
+                impression = best_imp
+    if candidate_id is None:
+        best_cand, best_imp = select_best_candidate_for_read_in_connection(
+            con,
+            read_row,
+            read_time=None if skip_attribution else read_time,
+            day_precision=day_precision,
+        )
+        if best_cand is not None:
+            candidate_id = int(best_cand["id"])
+            event_key = _read_event_key_for_candidate(
+                read_id, candidate_id, existing_events
+            )
+            event_source = "read_import"
+            impression = best_imp
+    if candidate_id is None or event_key is None:
+        removed = con.execute(
+            f"DELETE FROM recommendation_outcomes WHERE read_id=? AND label_kind IN ({label_placeholders})",
+            (read_id, *READ_OUTCOME_LABEL_KINDS),
+        ).rowcount
+        return {"outcome": "deleted" if removed else "none", "outcomes_deleted": max(0, int(removed))}
 
-    rating_value = (
-        _validate_value(float(read_row["rating"]))
-        if read_row.get("rating") is not None
-        else None
-    )
+    rating_value = _validate_value(_normalized_read_rating(read_row.get("rating")))
     label, label_kind, confidence = _read_label(read_row)
+    effective_rated_at = (
+        None
+        if rating_value is None
+        else ((rated_at or utc_now()) if rating_updated else existing_rated_at)
+    )
     metadata: dict[str, Any] = {
         "read_source": str(read_row.get("source") or "unknown")[:32],
         "time_precision": (
@@ -1411,6 +1822,8 @@ def reconcile_read_outcomes_in_connection(
             else ("day" if day_precision else "timestamp")
         ),
     }
+    if effective_rated_at:
+        metadata["rated_at"] = effective_rated_at
     if skip_attribution:
         metadata["historical"] = True
     encoded_metadata = _json_metadata(metadata)
@@ -1451,7 +1864,7 @@ def reconcile_read_outcomes_in_connection(
                 source=event_source,
                 occurred_at=occurred_at,
             )
-    elif impression is not None:
+    elif impression is not None or rating_updated:
         _validate_event_key(event_key)
         cursor = con.execute(
             "INSERT INTO recommendation_events(event_key,run_id,candidate_id,event_type,value,source,occurred_at,metadata) "
@@ -1468,25 +1881,36 @@ def reconcile_read_outcomes_in_connection(
             ),
         )
         event_id = int(cursor.lastrowid)
-        archived_revision = archive_recommendation_event(
-            con,
-            event_key=event_key,
-            run_id=target_run_id,
-            candidate_id=candidate_id,
-            event_type="read",
-            value=rating_value,
-            source=event_source,
-            occurred_at=occurred_at,
-        )
+        if target_run_id:
+            archived_revision = archive_recommendation_event(
+                con,
+                event_key=event_key,
+                run_id=target_run_id,
+                candidate_id=candidate_id,
+                event_type="read",
+                value=rating_value,
+                source=event_source,
+                occurred_at=occurred_at,
+            )
 
     for other_event in existing_events:
         other_id = int(other_event["id"])
         if event_id is not None and other_id == event_id:
             continue
-        if other_event.get("run_id") is not None:
+        other_value_changed = not _values_equal(other_event.get("value"), rating_value)
+        other_run_changed = other_event.get("run_id") is not None
+        other_meta_changed = other_event.get("metadata") != encoded_metadata
+        other_occurred_changed = other_event.get("occurred_at") != occurred_at
+        if (
+            other_value_changed
+            or other_run_changed
+            or other_meta_changed
+            or other_occurred_changed
+        ):
             con.execute(
-                "UPDATE recommendation_events SET run_id=NULL,value=?,occurred_at=? WHERE id=?",
-                (rating_value, occurred_at, other_id),
+                "UPDATE recommendation_events "
+                "SET run_id=NULL,value=?,metadata=?,occurred_at=? WHERE id=?",
+                (rating_value, encoded_metadata, occurred_at, other_id),
             )
         archive_recommendation_event(
             con,
@@ -1534,7 +1958,7 @@ def reconcile_read_outcomes_in_connection(
         confidence=confidence,
         attributed_at=outcome_at,
     )
-    if result_outcome in {"created", "updated"}:
+    if result_outcome in {"created", "updated"} or archived_revision is not None:
         if archived_revision is None:
             archived_revision = archive_recommendation_event(
                 con,

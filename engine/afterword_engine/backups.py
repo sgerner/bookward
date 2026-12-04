@@ -1,6 +1,8 @@
 """Private, WAL-safe SQLite backups and guarded in-place recovery."""
 
 import asyncio
+import errno
+import fcntl
 import hashlib
 import json
 import logging
@@ -8,6 +10,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import tempfile
 import threading
 import uuid
@@ -17,7 +20,7 @@ from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from time import monotonic
-from typing import Any
+from typing import Any, Literal
 from cryptography.fernet import Fernet, InvalidToken
 
 from .config import settings
@@ -26,11 +29,14 @@ from .database import (
     RESTORE_EPOCH_KEY,
     TOMBSTONE_SUFFIX,
     _LockedConnection,
+    _is_tombstoned_on_disk,
     _restrict_database_files,
     connect,
     database_lock,
+    erase_profile_database,
     is_database_deleted,
     read_restore_epoch,
+    read_tombstone_marker,
     record_restore_epoch,
     recorded_restore_epoch,
     transaction,
@@ -50,8 +56,31 @@ from .maintenance import (
     MAINTENANCE_LAST_RUN_KEY,
     run_storage_maintenance,
 )
-from .secrets import clear_auth_registry_key_cache, installation_key, installation_key_path
+from .secret_migration import (
+    reseal_staged_database,
+    resolve_snapshot_key_sidecar,
+    validate_snapshot_secrets,
+)
+from .secrets import (
+    clear_auth_registry_key_cache,
+    configured_secret_key,
+    installation_key,
+    installation_key_path,
+)
 from .security import safe_error_message
+from .snapshot_manifests import (
+    BACKUP_TRIGGERS,
+    MANIFEST_MAX_BYTES,
+    MANIFEST_TEMP_PREFIX,
+    SAFETY_BACKUP_RETENTION_COUNT,
+    collect_snapshot_counts as _collect_snapshot_counts,
+    manifest_sidecar_path as _manifest_sidecar,
+    non_safety_backups,
+    partition_backups_for_retention,
+    read_snapshot_manifest as _read_snapshot_manifest,
+    remove_orphan_manifests,
+    write_snapshot_manifest as _write_snapshot_manifest,
+)
 from .tenancy import (
     ProfileDeletedError,
     allow_restore_database_access,
@@ -66,13 +95,16 @@ BACKUP_ID = re.compile(r"^bookward-(\d{8}T\d{6}Z)-([0-9a-f]{8})$")
 AUTH_BACKUP_ID = re.compile(r"^bookward-auth-(\d{8}T\d{6}Z)-([0-9a-f]{8})$")
 BACKUP_INTERVAL_MAX_HOURS = 24 * 30
 BACKUP_RETENTION_MAX = 100
+_SNAPSHOT_TRIGGER: ContextVar[str] = ContextVar("bookward_snapshot_trigger", default="manual")
 PROFILE_BACKUP_FAILURE_RETRY_SECONDS = 3600
 LAST_ERROR_KEY = "backup_last_error"
+RECOVERY_HOLD_KEY = "backup_recovery_hold"
 RESTORE_JOURNAL_NAME = ".bookward-restore-in-progress.json"
 AUTH_BACKUP_ERROR_KEY = "auth_backup_last_error"
 AUTH_BACKUP_ATTEMPT_KEY = "auth_backup_last_attempt_at"
 AUTH_BACKUP_SUCCESS_KEY = "auth_backup_last_success_at"
 AUTH_BACKUP_RESTORE_KEY = "auth_backup_last_restore_at"
+AUTH_BACKUP_HOLD_KEY = "auth_backup_recovery_hold"
 BACKUP_INITIAL_DELAY_SECONDS = 5
 BACKUP_POLL_SECONDS = 60
 _AUTH_BACKUP_LOCK = threading.RLock()
@@ -120,6 +152,10 @@ def _lockout_notice_username_sha256(key: object) -> str:
 
 class BackupError(ValueError):
     """A backup or restore could not be completed safely."""
+
+
+class RecoveryHoldError(BackupError):
+    """Clearing or overriding an active recovery hold requires confirmation."""
 
 
 class _ProfileBackupLock:
@@ -170,6 +206,298 @@ def _key_file_lock(path: Path) -> threading.RLock:
     key = str(path.resolve(strict=False))
     with _BACKUP_LOCKS_GUARD:
         return _KEY_FILE_LOCKS.setdefault(key, threading.RLock())
+
+
+ENGINE_RUNNING_RESTORE_ERROR = (
+    "The Bookward engine is currently running. Stop the engine service first "
+    "(for example: docker compose stop engine) before restoring the identity registry."
+)
+ENGINE_ALREADY_RUNNING_ERROR = (
+    "Another Bookward engine process or offline restore is already using this data directory."
+)
+OFFLINE_RESTORE_ALREADY_RUNNING_ERROR = (
+    "An offline identity-registry restore is currently running against this data directory."
+)
+RECOVERY_COMMAND_RUNNING_ERROR = (
+    "Another Bookward recovery command is currently running against this data directory."
+)
+PROFILE_RESTORE_LOCK_BUSY_ERROR = (
+    "Another restore or journal recovery operation is currently running for this profile."
+)
+_HELD_PROFILE_RESTORE_LOCKS = threading.local()
+
+
+def engine_lock_path() -> Path:
+    database = Path(settings.db)
+    return database.with_name(f".{database.name}.lock")
+
+
+def auth_restore_lock_path() -> Path:
+    database = Path(settings.db)
+    return database.with_name(f".{database.name}.auth.restore.lock")
+
+
+def profile_restore_lock_path(live_path: str | Path | None = None) -> Path:
+    target = Path(live_path) if live_path is not None else profile_database_path()
+    return target.with_name(f".{target.name}.restore.lock")
+
+
+def _read_advisory_lock_owner_fd(fd: int) -> dict[str, Any]:
+    try:
+        raw = os.pread(fd, 512, 0)
+    except (AttributeError, OSError):
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            raw = os.read(fd, 512)
+        except OSError:
+            return {}
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw.decode("utf-8").strip())
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _write_advisory_lock_owner_fd(fd: int, *, purpose: str) -> None:
+    payload = json.dumps(
+        {
+            "pid": os.getpid(),
+            "purpose": purpose,
+            "acquired_at": datetime.now(UTC).isoformat(timespec="seconds"),
+        },
+        sort_keys=True,
+    ).encode("utf-8")
+    os.ftruncate(fd, 0)
+    os.lseek(fd, 0, os.SEEK_SET)
+    os.write(fd, payload)
+    os.fsync(fd)
+
+
+def _acquire_advisory_lock_file(
+    lock_path: Path,
+    *,
+    lock_mode: int = fcntl.LOCK_EX,
+    invalid_path_message: str,
+    busy_message_for_owner,
+) -> int:
+    lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    open_flags = (
+        os.O_RDWR
+        | os.O_CREAT
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    for _ in range(3):
+        if lock_path.is_symlink():
+            raise BackupError(invalid_path_message)
+        try:
+            candidate_fd = os.open(lock_path, open_flags, 0o600)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise BackupError(invalid_path_message) from exc
+            raise
+        try:
+            fd_stat = os.fstat(candidate_fd)
+            if not stat.S_ISREG(fd_stat.st_mode):
+                raise BackupError(invalid_path_message)
+            try:
+                fcntl.flock(candidate_fd, lock_mode | fcntl.LOCK_NB)
+            except OSError as exc:
+                if exc.errno in {errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK}:
+                    owner = _read_advisory_lock_owner_fd(candidate_fd)
+                    raise BackupError(busy_message_for_owner(owner, candidate_fd)) from exc
+                raise
+            try:
+                path_stat = os.lstat(lock_path)
+            except FileNotFoundError:
+                fcntl.flock(candidate_fd, fcntl.LOCK_UN)
+                os.close(candidate_fd)
+                continue
+            if not stat.S_ISREG(path_stat.st_mode):
+                fcntl.flock(candidate_fd, fcntl.LOCK_UN)
+                raise BackupError(invalid_path_message)
+            if (fd_stat.st_dev, fd_stat.st_ino) != (
+                path_stat.st_dev,
+                path_stat.st_ino,
+            ):
+                fcntl.flock(candidate_fd, fcntl.LOCK_UN)
+                os.close(candidate_fd)
+                continue
+            os.fchmod(candidate_fd, 0o600)
+            return candidate_fd
+        except Exception:
+            os.close(candidate_fd)
+            raise
+    raise BackupError("Could not acquire the Bookward lockfile.")
+
+
+def _release_advisory_lock_fd(
+    fd: int, *, owner_pid: int, clear_metadata: bool = True
+) -> None:
+    try:
+        if os.getpid() == owner_pid:
+            if clear_metadata:
+                try:
+                    os.ftruncate(fd, 0)
+                except OSError:
+                    pass
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def _is_auth_restore_lock_exclusively_held() -> bool:
+    restore_lock = auth_restore_lock_path()
+    if restore_lock.is_symlink():
+        raise BackupError("The Bookward engine lockfile path is invalid.")
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        probe_fd = os.open(restore_lock, open_flags)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise BackupError("The Bookward engine lockfile path is invalid.") from exc
+        return False
+    try:
+        fd_stat = os.fstat(probe_fd)
+        if not stat.S_ISREG(fd_stat.st_mode):
+            raise BackupError("The Bookward engine lockfile path is invalid.")
+        try:
+            fcntl.flock(probe_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in {errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK}:
+                return True
+            return False
+        else:
+            fcntl.flock(probe_fd, fcntl.LOCK_UN)
+            return False
+    finally:
+        os.close(probe_fd)
+
+
+@contextmanager
+def engine_process_lock(
+    *, purpose: Literal["service", "restore"] = "service"
+):
+    """Hold an exclusive OS advisory lock across the engine lifetime or offline restore."""
+
+    lock_path = engine_lock_path()
+    owner_pid = os.getpid()
+    restore_fd: int | None = None
+    if purpose == "restore":
+        def _restore_gate_busy(_owner: dict[str, Any], candidate_fd: int) -> str:
+            try:
+                fcntl.flock(candidate_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except OSError:
+                return OFFLINE_RESTORE_ALREADY_RUNNING_ERROR
+            else:
+                fcntl.flock(candidate_fd, fcntl.LOCK_UN)
+                return RECOVERY_COMMAND_RUNNING_ERROR
+
+        restore_fd = _acquire_advisory_lock_file(
+            auth_restore_lock_path(),
+            invalid_path_message="The Bookward engine lockfile path is invalid.",
+            busy_message_for_owner=_restore_gate_busy,
+        )
+        _write_advisory_lock_owner_fd(restore_fd, purpose="restore")
+
+    def _busy_message(owner: dict[str, Any], _candidate_fd: int) -> str:
+        owner_purpose = owner.get("purpose")
+        if purpose == "restore":
+            if owner_purpose == "restore":
+                return OFFLINE_RESTORE_ALREADY_RUNNING_ERROR
+            return ENGINE_RUNNING_RESTORE_ERROR
+        if owner_purpose == "restore" or _is_auth_restore_lock_exclusively_held():
+            return OFFLINE_RESTORE_ALREADY_RUNNING_ERROR
+        return ENGINE_ALREADY_RUNNING_ERROR
+
+    try:
+        fd = _acquire_advisory_lock_file(
+            lock_path,
+            invalid_path_message="The Bookward engine lockfile path is invalid.",
+            busy_message_for_owner=_busy_message,
+        )
+        try:
+            _write_advisory_lock_owner_fd(fd, purpose=purpose)
+            yield lock_path
+        finally:
+            _release_advisory_lock_fd(fd, owner_pid=owner_pid)
+    finally:
+        if restore_fd is not None:
+            _release_advisory_lock_fd(restore_fd, owner_pid=owner_pid)
+
+
+@contextmanager
+def guard_against_offline_auth_restore():
+    """Hold a shared lock blocking concurrent offline registry restores during CLI recovery."""
+
+    restore_lock = auth_restore_lock_path()
+    owner_pid = os.getpid()
+    fd = _acquire_advisory_lock_file(
+        restore_lock,
+        lock_mode=fcntl.LOCK_SH,
+        invalid_path_message="The Bookward engine lockfile path is invalid.",
+        busy_message_for_owner=lambda _owner, _fd: OFFLINE_RESTORE_ALREADY_RUNNING_ERROR,
+    )
+    try:
+        yield restore_lock
+    finally:
+        _release_advisory_lock_fd(fd, owner_pid=owner_pid, clear_metadata=False)
+
+
+def ensure_no_offline_auth_restore() -> None:
+    """Reject online recovery CLI mutations while an offline registry restore holds the lock."""
+
+    with guard_against_offline_auth_restore():
+        return
+
+
+@contextmanager
+def profile_restore_lock(
+    live_path: str | Path | None = None,
+    *,
+    purpose: Literal["restore", "recover", "clear-journal"] = "restore",
+):
+    """Serialize profile restore and CLI journal recovery across processes."""
+
+    target = Path(live_path) if live_path is not None else profile_database_path()
+    lock_path = profile_restore_lock_path(target)
+    key = str(lock_path.resolve(strict=False))
+    held: dict[str, list[int]] | None = getattr(
+        _HELD_PROFILE_RESTORE_LOCKS, "locks", None
+    )
+    if held is None:
+        held = {}
+        _HELD_PROFILE_RESTORE_LOCKS.locks = held
+    current_pid = os.getpid()
+    existing = held.get(key)
+    if existing is not None and existing[0] == current_pid:
+        existing[2] += 1
+        try:
+            yield lock_path
+        finally:
+            existing[2] -= 1
+        return
+
+    fd = _acquire_advisory_lock_file(
+        lock_path,
+        invalid_path_message="The profile restore lockfile path is invalid.",
+        busy_message_for_owner=lambda _owner, _fd: PROFILE_RESTORE_LOCK_BUSY_ERROR,
+    )
+    held[key] = [current_pid, fd, 1]
+    try:
+        _write_advisory_lock_owner_fd(fd, purpose=purpose)
+        yield lock_path
+    finally:
+        held.pop(key, None)
+        _release_advisory_lock_fd(fd, owner_pid=current_pid)
 
 
 def _has_restore_journal(journal: Path | None = None) -> bool:
@@ -236,6 +564,54 @@ def _id_time(backup_id: str) -> datetime | None:
         return None
 
 
+def _auth_id_time(backup_id: str) -> datetime | None:
+    match = AUTH_BACKUP_ID.fullmatch(backup_id)
+    if not match:
+        return None
+    try:
+        return datetime.strptime(match.group(1), "%Y%m%dT%H%M%SZ").replace(
+            tzinfo=UTC
+        )
+    except ValueError:
+        return None
+
+
+def has_auth_backups() -> bool:
+    directory = auth_backup_directory()
+    if not directory.exists():
+        return False
+    if directory.is_symlink() or not directory.is_dir():
+        return True
+    try:
+        for path in directory.iterdir():
+            if path.is_symlink() or path.suffix != ".sqlite3":
+                continue
+            if _auth_id_time(path.stem) and path.is_file():
+                return True
+    except OSError:
+        LOGGER.exception("Could not inspect the identity-registry backup directory")
+        return True
+    return False
+
+
+def has_profile_backups() -> bool:
+    directory = backup_directory()
+    if not directory.exists():
+        return False
+    if directory.is_symlink() or not directory.is_dir():
+        return True
+    try:
+        for path in directory.iterdir():
+            if path.is_symlink() or path.suffix != ".sqlite3":
+                continue
+            if _id_time(path.stem) and path.is_file():
+                return True
+    except OSError:
+        LOGGER.exception("Could not inspect the private Bookward backup directory")
+        return True
+    return False
+
+
 def _backup_path(backup_id: str) -> Path:
     if not _id_time(backup_id):
         raise BackupError("Choose a valid Bookward backup.")
@@ -266,7 +642,7 @@ def _key_sidecar(backup_path: Path) -> Path:
 
 
 def _has_configured_key() -> bool:
-    return bool(os.getenv("AFTERWORD_SECRET_KEY", ""))
+    return configured_secret_key() is not None
 
 
 def _write_generated_key_sidecar(backup_path: Path) -> None:
@@ -319,21 +695,26 @@ def list_backups() -> list[dict]:
         if not created_at or not path.is_file():
             continue
         try:
+            stat_result = path.stat()
+            created_iso = created_at.isoformat()
             details = {
                 "id": backup_id,
-                "created_at": created_at.isoformat(),
-                "size_bytes": path.stat().st_size,
+                "created_at": created_iso,
+                "size_bytes": stat_result.st_size,
+                **_read_snapshot_manifest(path),
             }
             found.append(
                 (
-                    created_at.isoformat(),
-                    path.stat().st_mtime_ns,
+                    created_iso,
+                    stat_result.st_mtime_ns,
+                    backup_id,
                     details,
                 )
             )
         except OSError:
             continue
-    return [item[2] for item in sorted(found, reverse=True)]
+    found.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    return [item[3] for item in found]
 
 
 def _set_last_error(message: str) -> None:
@@ -344,8 +725,11 @@ def _set_last_error(message: str) -> None:
         else:
             _RESTORE_JOURNAL_ERRORS.pop(str(journal), None)
         return
+    live_path = profile_database_path()
+    if not live_path.is_file() or _file_size(live_path) == 0:
+        return
     try:
-        with database_lock(profile_database_path()).try_shared() as acquired:
+        with database_lock(live_path).try_shared() as acquired:
             if not acquired:
                 LOGGER.warning(
                     "Skipped persisting backup status while profile database is locked"
@@ -359,6 +743,247 @@ def _set_last_error(message: str) -> None:
         LOGGER.exception("Could not persist backup status")
 
 
+def _read_profile_restore_hold(
+    path: Path, *, treat_uninitialized_as_held: bool = True
+) -> str | bool | None:
+    con = None
+    try:
+        if not path.is_file() or path.stat().st_size == 0:
+            return (
+                _utc_now().isoformat(timespec="seconds")
+                if treat_uninitialized_as_held
+                else None
+            )
+        con = sqlite3.connect(
+            path.resolve().as_uri() + "?mode=ro", uri=True, timeout=30
+        )
+        tables = {
+            row[0]
+            for row in con.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            )
+        }
+        if "settings" in tables:
+            found = con.execute(
+                "SELECT value FROM settings WHERE key=?", (RECOVERY_HOLD_KEY,)
+            ).fetchone()
+            value = (found[0] or "").strip() if found else ""
+            if value:
+                return value
+        if treat_uninitialized_as_held:
+            applied = (
+                "schema_migrations" in tables
+                and con.execute(
+                    "SELECT 1 FROM schema_migrations LIMIT 1"
+                ).fetchone()
+                is not None
+            )
+            has_legacy_rows = any(
+                table in tables
+                and con.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone()
+                is not None
+                for table in ("reads", "candidates", "sources")
+            )
+            if not applied and not has_legacy_rows:
+                return _utc_now().isoformat(timespec="seconds")
+        return None
+    except (sqlite3.Error, OSError):
+        return True
+    finally:
+        if con is not None:
+            con.close()
+
+
+def _read_auth_restore_hold(path: Path) -> str | bool | None:
+    from .profiles import AUTH_SCHEMA_INITIALIZED_KEY
+
+    con = None
+    try:
+        if not path.is_file() or path.stat().st_size == 0:
+            return _utc_now().isoformat(timespec="seconds")
+        con = sqlite3.connect(
+            path.resolve().as_uri() + "?mode=ro", uri=True, timeout=30
+        )
+        tables = {
+            row[0]
+            for row in con.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            )
+        }
+        if "auth_meta" in tables:
+            found = con.execute(
+                "SELECT value FROM auth_meta WHERE key=?", (AUTH_BACKUP_HOLD_KEY,)
+            ).fetchone()
+            value = (found[0] or "").strip() if found else ""
+            if value:
+                return value
+        schema_initialized = (
+            "auth_meta" in tables
+            and con.execute(
+                "SELECT 1 FROM auth_meta WHERE key=?",
+                (AUTH_SCHEMA_INITIALIZED_KEY,),
+            ).fetchone()
+            is not None
+        )
+        has_existing_identities = any(
+            table in tables
+            and con.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone()
+            is not None
+            for table in ("accounts", "profiles")
+        )
+        if not schema_initialized and not has_existing_identities:
+            return _utc_now().isoformat(timespec="seconds")
+        return None
+    except (sqlite3.Error, OSError):
+        return True
+    finally:
+        if con is not None:
+            con.close()
+
+
+def _recovery_hold_value() -> str | bool | None:
+    if _has_restore_journal():
+        return True
+    path = profile_database_path()
+    if not path.is_file():
+        return True if has_profile_backups() else None
+    try:
+        with connect() as con:
+            found = con.execute(
+                "SELECT value FROM settings WHERE key=?", (RECOVERY_HOLD_KEY,)
+            ).fetchone()
+            value = (found["value"] or "").strip() if found else ""
+            return value or None
+    except (sqlite3.Error, OSError):
+        LOGGER.warning(
+            "Could not read profile recovery hold status; failing closed",
+            exc_info=True,
+        )
+        return True
+
+
+def recovery_hold_active() -> bool:
+    return bool(_recovery_hold_value())
+
+
+def dismiss_recovery_hold(*, confirm: bool = False) -> dict:
+    if not confirm:
+        raise RecoveryHoldError(
+            "Confirm keeping the current database before resuming scheduled backups."
+        )
+    live_path = profile_database_path()
+    released = False
+    with _profile_backup_lock(live_path), database_lock(live_path):
+        if _has_restore_journal():
+            raise BackupError(RESTORE_FENCE_DETAIL)
+        if not live_path.is_file() or _file_size(live_path) == 0:
+            raise BackupError(
+                "The profile database is not initialized; restore a snapshot or start Bookward before releasing the recovery hold."
+            )
+        try:
+            with unbind_restore_epoch(), transaction() as con:
+                has_settings = (
+                    con.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'"
+                    ).fetchone()
+                    is not None
+                )
+                if not has_settings:
+                    raise BackupError(
+                        "The profile database is not initialized; restore a snapshot or start Bookward before releasing the recovery hold."
+                    )
+                cursor = con.execute(
+                    "DELETE FROM settings WHERE key=?", (RECOVERY_HOLD_KEY,)
+                )
+                released = cursor.rowcount > 0
+        except BackupError:
+            raise
+        except (sqlite3.Error, OSError) as exc:
+            raise BackupError(
+                "The profile database is unavailable; restore a snapshot before releasing the recovery hold."
+            ) from exc
+    return {**backup_status(), "released": released}
+
+
+def _auth_recovery_hold_value() -> str | bool | None:
+    from .profiles import auth_path
+
+    registry = auth_path()
+    if not registry.is_file():
+        return True if has_auth_backups() else None
+    con = None
+    try:
+        con = sqlite3.connect(
+            registry.resolve().as_uri() + "?mode=ro", uri=True, timeout=30
+        )
+        found = con.execute(
+            "SELECT value FROM auth_meta WHERE key=?", (AUTH_BACKUP_HOLD_KEY,)
+        ).fetchone()
+        value = (found[0] or "").strip() if found else ""
+        return value or None
+    except (sqlite3.Error, OSError):
+        LOGGER.warning(
+            "Could not read identity-registry recovery hold status; failing closed",
+            exc_info=True,
+        )
+        return True
+    finally:
+        if con is not None:
+            con.close()
+
+
+def auth_recovery_hold_active() -> bool:
+    return bool(_auth_recovery_hold_value())
+
+
+def dismiss_auth_recovery_hold(*, confirm: bool = False) -> dict:
+    if not confirm:
+        raise RecoveryHoldError(
+            "Confirm keeping the current account registry before resuming scheduled backups."
+        )
+    from .profiles import auth_path
+
+    path = auth_path()
+    released = False
+    with _AUTH_BACKUP_LOCK, _profile_backup_lock(path), database_lock(path):
+        if not path.is_file() or _file_size(path) == 0:
+            raise BackupError("The Bookward identity registry is not available.")
+        try:
+            con = sqlite3.connect(path, timeout=30)
+        except sqlite3.Error as exc:
+            raise BackupError("The Bookward identity registry is not available.") from exc
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            has_meta = (
+                con.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='auth_meta'"
+                ).fetchone()
+                is not None
+            )
+            if not has_meta:
+                raise BackupError("The Bookward identity registry is not available.")
+            cursor = con.execute(
+                "DELETE FROM auth_meta WHERE key=?", (AUTH_BACKUP_HOLD_KEY,)
+            )
+            released = cursor.rowcount > 0
+            con.commit()
+        except BackupError:
+            if con.in_transaction:
+                con.rollback()
+            raise
+        except (sqlite3.Error, OSError) as exc:
+            if con.in_transaction:
+                con.rollback()
+            raise BackupError("The Bookward identity registry is not available.") from exc
+        except Exception:
+            if con.in_transaction:
+                con.rollback()
+            raise
+        finally:
+            con.close()
+    return {**identity_backup_status(), "released": released}
+
+
 def _file_size(path: Path) -> int:
     try:
         return path.stat().st_size if not path.is_symlink() and path.is_file() else 0
@@ -366,7 +991,11 @@ def _file_size(path: Path) -> int:
         return 0
 
 
-def database_storage_metrics(backups: list[dict] | None = None) -> dict:
+def database_storage_metrics(
+    backups: list[dict] | None = None,
+    *,
+    skip_database: bool = False,
+) -> dict:
     db_path = profile_database_path()
     if is_database_deleted(db_path):
         raise ProfileDeletedError("Profile has been deleted")
@@ -395,7 +1024,7 @@ def database_storage_metrics(backups: list[dict] | None = None) -> dict:
         "evidence_complete_runs": 0,
         "evidence_incomplete_runs": 0,
     }
-    if not db_path.is_file() or _has_restore_journal():
+    if skip_database or not db_path.is_file() or _has_restore_journal():
         return default_metrics
     try:
         with connect() as con:
@@ -426,36 +1055,58 @@ def database_storage_metrics(backups: list[dict] | None = None) -> dict:
                 "evidence_complete_runs": int(evidence["complete_runs"]),
                 "evidence_incomplete_runs": int(evidence["incomplete_runs"]),
             }
-    except sqlite3.Error:
+    except (sqlite3.Error, OSError):
         return default_metrics
 
 
 def backup_status() -> dict:
     backups = list_backups()
     last_error = None
+    hold_value = None
+    hold_active = False
+    status_read_failed = False
     journal = _restore_journal_path()
-    if _has_restore_journal(journal):
+    fenced = _has_restore_journal(journal)
+    if fenced:
         last_error = _RESTORE_JOURNAL_ERRORS.get(str(journal)) or RESTORE_FENCE_DETAIL
     else:
+        path = profile_database_path()
         try:
-            with connect() as con:
-                found = con.execute(
-                    "SELECT value FROM settings WHERE key=?", (LAST_ERROR_KEY,)
-                ).fetchone()
-                last_error = found["value"] if found else None
-        except sqlite3.Error:
+            if path.is_file():
+                with connect() as con:
+                    stored = dict(
+                        con.execute(
+                            "SELECT key,value FROM settings WHERE key IN (?,?)",
+                            (LAST_ERROR_KEY, RECOVERY_HOLD_KEY),
+                        ).fetchall()
+                    )
+                    last_error = stored.get(LAST_ERROR_KEY) or None
+                    hold_value = (stored.get(RECOVERY_HOLD_KEY) or "").strip() or None
+                    hold_active = bool(hold_value)
+        except (sqlite3.Error, OSError):
             last_error = "Backup status is temporarily unavailable."
-    storage = database_storage_metrics(backups)
+            hold_active = True
+            status_read_failed = True
+    storage = database_storage_metrics(
+        backups, skip_database=fenced or status_read_failed
+    )
     interval = backup_interval_hours()
-    last_success = backups[0]["created_at"] if backups else None
+    regular_backups = non_safety_backups(backups)
+    last_success = (
+        regular_backups[0]["created_at"]
+        if regular_backups
+        else (backups[0]["created_at"] if backups else None)
+    )
     next_backup = None
-    if interval and last_success:
+    if interval and last_success and not hold_active and not fenced:
         parsed = datetime.fromisoformat(last_success)
         next_backup = (parsed + timedelta(hours=interval)).isoformat()
     return {
         "enabled": interval > 0,
         "interval_hours": interval,
         "retention_count": backup_retention_count(),
+        "recovery_hold": hold_active,
+        "recovery_hold_at": hold_value,
         "last_success_at": last_success,
         "last_error": last_error,
         "next_backup_at": next_backup,
@@ -475,6 +1126,12 @@ def maintenance_is_due(now: datetime | None = None) -> bool:
         current = current.replace(tzinfo=UTC)
     try:
         with connect() as con:
+            hold_row = con.execute(
+                "SELECT value FROM settings WHERE key=?",
+                (RECOVERY_HOLD_KEY,),
+            ).fetchone()
+            if hold_row and (hold_row["value"] or "").strip():
+                return False
             if not is_storage_retention_enabled(con):
                 return False
             row = con.execute(
@@ -486,7 +1143,7 @@ def maintenance_is_due(now: datetime | None = None) -> bool:
             last_run = datetime.fromisoformat(str(row["value"]).replace("Z", "+00:00"))
             if last_run.tzinfo is None:
                 last_run = last_run.replace(tzinfo=UTC)
-    except (sqlite3.Error, ValueError):
+    except (sqlite3.Error, OSError, ValueError):
         LOGGER.warning(
             "Could not inspect storage maintenance schedule; failing closed",
             exc_info=True,
@@ -501,11 +1158,13 @@ def backup_is_due(now: datetime | None = None) -> bool:
     interval = backup_interval_hours()
     if interval <= 0:
         return False
-    backups = list_backups()
+    if recovery_hold_active():
+        return False
+    backups = non_safety_backups(list_backups())
     if not backups:
         return True
     latest = datetime.fromisoformat(backups[0]["created_at"])
-    current = now or datetime.now(UTC)
+    current = now or _utc_now()
     if current.tzinfo is None:
         current = current.replace(tzinfo=UTC)
     return current.astimezone(UTC) - latest >= timedelta(hours=interval)
@@ -515,24 +1174,48 @@ def auth_backup_is_due(now: datetime | None = None) -> bool:
     interval = backup_interval_hours()
     if interval <= 0:
         return False
+    if auth_recovery_hold_active():
+        return False
     directory = auth_backup_directory()
     if not directory.is_dir():
         return True
     snapshots = []
     for path in directory.iterdir():
-        if path.is_symlink() or not path.is_file() or not AUTH_BACKUP_ID.fullmatch(path.stem):
+        if path.is_symlink() or path.suffix != ".sqlite3" or not path.is_file():
             continue
-        match = AUTH_BACKUP_ID.fullmatch(path.stem)
-        try:
-            snapshots.append(datetime.strptime(match.group(1), "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC))
-        except ValueError:
-            continue
+        created = _auth_id_time(path.stem)
+        if created is not None:
+            snapshots.append(created)
     if not snapshots:
         return True
-    current = now or datetime.now(UTC)
+    latest = max(snapshots)
+    from .profiles import auth_path
+
+    registry = auth_path()
+    if registry.is_file():
+        con = None
+        try:
+            con = sqlite3.connect(
+                registry.resolve().as_uri() + "?mode=ro", uri=True, timeout=30
+            )
+            restored = con.execute(
+                "SELECT value FROM auth_meta WHERE key=?",
+                (AUTH_BACKUP_RESTORE_KEY,),
+            ).fetchone()
+            if restored and restored[0]:
+                restored_at = datetime.fromisoformat(restored[0])
+                if restored_at.tzinfo is None:
+                    restored_at = restored_at.replace(tzinfo=UTC)
+                latest = max(latest, restored_at.astimezone(UTC))
+        except (sqlite3.Error, ValueError):
+            pass
+        finally:
+            if con is not None:
+                con.close()
+    current = now or _utc_now()
     if current.tzinfo is None:
         current = current.replace(tzinfo=UTC)
-    return current.astimezone(UTC) - max(snapshots) >= timedelta(hours=interval)
+    return current.astimezone(UTC) - latest >= timedelta(hours=interval)
 
 
 def _record_auth_backup_state(*, attempted_at=None, success_at=None, restore_at=None, error=None) -> None:
@@ -577,25 +1260,28 @@ def identity_backup_status() -> dict:
 
     state = {}
     registry = auth_path()
+    hold_read_failed = False
     try:
         if registry.is_file():
             con = sqlite3.connect(registry.resolve().as_uri() + "?mode=ro", uri=True, timeout=30)
             try:
                 state = dict(
                     con.execute(
-                        "SELECT key,value FROM auth_meta WHERE key IN (?,?,?,?)",
+                        "SELECT key,value FROM auth_meta WHERE key IN (?,?,?,?,?)",
                         (
                             AUTH_BACKUP_ERROR_KEY,
                             AUTH_BACKUP_ATTEMPT_KEY,
                             AUTH_BACKUP_SUCCESS_KEY,
                             AUTH_BACKUP_RESTORE_KEY,
+                            AUTH_BACKUP_HOLD_KEY,
                         ),
                     ).fetchall()
                 )
             finally:
                 con.close()
-    except sqlite3.Error:
+    except (sqlite3.Error, OSError):
         state[AUTH_BACKUP_ERROR_KEY] = "Identity backup status is temporarily unavailable."
+        hold_read_failed = True
 
     directory = auth_backup_directory()
     backups = []
@@ -622,10 +1308,13 @@ def identity_backup_status() -> dict:
         if not state.get(AUTH_BACKUP_ERROR_KEY):
             state[AUTH_BACKUP_ERROR_KEY] = "Identity backup files are temporarily unavailable."
     backups.sort(key=lambda item: item["created_at"], reverse=True)
+    hold_value = (state.get(AUTH_BACKUP_HOLD_KEY) or "").strip() or None
     return {
         "enabled": backup_interval_hours() > 0,
         "interval_hours": backup_interval_hours(),
         "retention_count": backup_retention_count(),
+        "recovery_hold": hold_read_failed or bool(hold_value),
+        "recovery_hold_at": hold_value,
         "last_success_at": state.get(AUTH_BACKUP_SUCCESS_KEY)
         or (backups[0]["created_at"] if backups else None),
         "last_attempt_at": state.get(AUTH_BACKUP_ATTEMPT_KEY),
@@ -731,9 +1420,15 @@ def pending_auth_backup_scrub_account_ids() -> set[str]:
 
 
 def record_pending_auth_backup_scrub(
-    account_id: str, profile_id: str, normalized_username: str
+    account_id: str,
+    profile_id: str,
+    normalized_username: str = "",
+    *,
+    username_sha256: str = "",
 ) -> str:
-    username_sha256 = _sha256_hex(normalized_username)
+    resolved_hash = username_sha256 or (
+        _sha256_hex(normalized_username) if normalized_username else ""
+    )
     with _AUTH_BACKUP_LOCK:
         entries = [
             item
@@ -744,7 +1439,7 @@ def record_pending_auth_backup_scrub(
             {
                 "account_id": account_id,
                 "profile_id": profile_id,
-                "username_sha256": username_sha256,
+                "username_sha256": resolved_hash,
             }
         )
         _save_pending_auth_backup_scrubs_unlocked(entries)
@@ -753,9 +1448,9 @@ def record_pending_auth_backup_scrub(
                 profile_id,
                 scrub_pending=True,
                 account_id=account_id,
-                username_sha256=username_sha256,
+                username_sha256=resolved_hash,
             )
-    return username_sha256
+    return resolved_hash
 
 
 def complete_auth_backup_scrub(
@@ -766,14 +1461,16 @@ def complete_auth_backup_scrub(
     username_sha256: str = "",
     create_snapshot: bool = True,
 ) -> None:
-    with _AUTH_BACKUP_LOCK:
+    from .profiles import auth_path
+
+    with _AUTH_BACKUP_LOCK, _profile_backup_lock(auth_path()):
         scrub_account_from_auth_backups(
             account_id,
             profile_id,
             normalized_username,
             username_sha256=username_sha256,
         )
-        if create_snapshot:
+        if create_snapshot and not auth_recovery_hold_active():
             _create_auth_backup_unlocked(prune=True)
         remaining = [
             item
@@ -788,12 +1485,12 @@ def complete_auth_backup_scrub(
 def retry_pending_auth_backup_scrubs(*, create_snapshot: bool = True) -> int:
     from .profiles import auth_path
 
-    with _AUTH_BACKUP_LOCK:
+    registry = auth_path()
+    with _AUTH_BACKUP_LOCK, _profile_backup_lock(registry):
         entries = _load_pending_auth_backup_scrubs_unlocked()
         if not entries:
             return 0
         live_account_ids: set[str] = set()
-        registry = auth_path()
         if registry.is_file():
             con = sqlite3.connect(
                 registry.resolve().as_uri() + "?mode=ro", uri=True, timeout=30
@@ -826,7 +1523,7 @@ def retry_pending_auth_backup_scrubs(*, create_snapshot: bool = True) -> int:
                     item["profile_id"],
                     username_sha256=item.get("username_sha256", ""),
                 )
-            if create_snapshot and not still_pending:
+            if create_snapshot and not still_pending and not auth_recovery_hold_active():
                 _create_auth_backup_unlocked(prune=True)
         except (BackupError, OSError) as exc:
             _record_auth_backup_state(error=exc)
@@ -840,7 +1537,9 @@ def retry_pending_auth_backup_scrubs(*, create_snapshot: bool = True) -> int:
 
 def create_auth_backup(*, prune: bool = True) -> dict:
     """Snapshot the account/profile registry alongside personal database backups."""
-    with _AUTH_BACKUP_LOCK:
+    from .profiles import auth_path
+
+    with _AUTH_BACKUP_LOCK, _profile_backup_lock(auth_path()):
         if _load_pending_auth_backup_scrubs_unlocked():
             retry_pending_auth_backup_scrubs(create_snapshot=False)
         return _create_auth_backup_unlocked(prune=prune)
@@ -886,7 +1585,7 @@ def _create_auth_backup_unlocked(*, prune: bool = True) -> dict:
             os.fsync(directory_fd)
         finally:
             os.close(directory_fd)
-        if prune:
+        if prune and not auth_recovery_hold_active():
             retention = backup_retention_count()
             snapshots = sorted(
                 (path for path in directory.iterdir() if path.is_file() and not path.is_symlink() and AUTH_BACKUP_ID.fullmatch(path.stem)),
@@ -913,6 +1612,172 @@ def _create_auth_backup_unlocked(*, prune: bool = True) -> dict:
             source.close()
 
 
+def _register_auth_scrub_functions(con: sqlite3.Connection) -> None:
+    con.create_function("sha256_hex", 1, _sha256_hex, deterministic=True)
+    con.create_function(
+        "lockout_username_sha256",
+        1,
+        _lockout_notice_username_sha256,
+        deterministic=True,
+    )
+
+
+def _scrub_account_rows_in_connection(
+    con: sqlite3.Connection,
+    *,
+    account_id: str = "",
+    profile_id: str = "",
+    normalized_username: str = "",
+    username_sha256: str = "",
+    tables: set[str] | None = None,
+) -> int:
+    target_hash = username_sha256 or (
+        _sha256_hex(normalized_username) if normalized_username else ""
+    )
+    resolved_tables = (
+        tables
+        if tables is not None
+        else {
+            item[0]
+            for item in con.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+    )
+    changed = 0
+    if "login_attempts" in resolved_tables:
+        if normalized_username:
+            changed += max(
+                0,
+                con.execute(
+                    "DELETE FROM login_attempts WHERE normalized_username=?",
+                    (normalized_username,),
+                ).rowcount,
+            )
+        elif target_hash:
+            changed += max(
+                0,
+                con.execute(
+                    "DELETE FROM login_attempts WHERE sha256_hex(normalized_username)=?",
+                    (target_hash,),
+                ).rowcount,
+            )
+    if account_id:
+        if "oidc_identities" in resolved_tables:
+            changed += max(
+                0,
+                con.execute(
+                    "DELETE FROM oidc_identities WHERE account_id=?",
+                    (account_id,),
+                ).rowcount,
+            )
+        if "auth_sessions" in resolved_tables:
+            changed += max(
+                0,
+                con.execute(
+                    "DELETE FROM auth_sessions WHERE account_id=?",
+                    (account_id,),
+                ).rowcount,
+            )
+        if "auth_transactions" in resolved_tables:
+            changed += max(
+                0,
+                con.execute(
+                    "DELETE FROM auth_transactions WHERE account_id=?",
+                    (account_id,),
+                ).rowcount,
+            )
+        if "accounts" in resolved_tables:
+            changed += max(
+                0,
+                con.execute(
+                    "DELETE FROM accounts WHERE id=?",
+                    (account_id,),
+                ).rowcount,
+            )
+    if "auth_meta" in resolved_tables:
+        if account_id:
+            changed += max(
+                0,
+                con.execute(
+                    "DELETE FROM auth_meta WHERE key=?",
+                    (f"erasure_pending:{account_id}",),
+                ).rowcount,
+            )
+        if normalized_username:
+            notice_prefix = (
+                f"lockout_notice:{len(normalized_username)}:{normalized_username}:"
+            )
+            notice_end = (
+                f"lockout_notice:{len(normalized_username)}:{normalized_username};"
+            )
+            changed += max(
+                0,
+                con.execute(
+                    "DELETE FROM auth_meta WHERE key>=? AND key<?",
+                    (notice_prefix, notice_end),
+                ).rowcount,
+            )
+        elif target_hash:
+            changed += max(
+                0,
+                con.execute(
+                    "DELETE FROM auth_meta WHERE key>='lockout_notice:' AND key<'lockout_notice;' "
+                    "AND lockout_username_sha256(key)=?",
+                    (target_hash,),
+                ).rowcount,
+            )
+    if profile_id and "api_tokens" in resolved_tables:
+        changed += max(
+            0,
+            con.execute(
+                "DELETE FROM api_tokens WHERE profile_id=?",
+                (profile_id,),
+            ).rowcount,
+        )
+    if profile_id and "profiles" in resolved_tables:
+        if profile_id != "legacy":
+            has_other_account = (
+                "accounts" in resolved_tables
+                and con.execute(
+                    "SELECT 1 FROM accounts WHERE profile_id=? LIMIT 1",
+                    (profile_id,),
+                ).fetchone()
+                is not None
+            )
+            if not has_other_account:
+                changed += max(
+                    0,
+                    con.execute(
+                        "DELETE FROM profiles WHERE id=?",
+                        (profile_id,),
+                    ).rowcount,
+                )
+        else:
+            has_legacy_account = (
+                "accounts" in resolved_tables
+                and con.execute(
+                    "SELECT 1 FROM accounts WHERE profile_id='legacy' LIMIT 1"
+                ).fetchone()
+                is not None
+            )
+            if not has_legacy_account:
+                row_state = con.execute(
+                    "SELECT status,display_name FROM profiles WHERE id='legacy'"
+                ).fetchone()
+                if row_state and (
+                    row_state[0] != "disabled"
+                    or row_state[1] != "My profile"
+                ):
+                    changed += max(
+                        0,
+                        con.execute(
+                            "UPDATE profiles SET status='disabled',display_name='My profile' WHERE id='legacy'"
+                        ).rowcount,
+                    )
+    return changed
+
+
 def scrub_account_from_auth_backups(
     account_id: str,
     profile_id: str,
@@ -922,10 +1787,12 @@ def scrub_account_from_auth_backups(
 ) -> int:
     """Remove an erased account's rows and vacuum older auth-registry snapshots."""
 
+    from .profiles import auth_path
+
     target_hash = username_sha256 or (
         _sha256_hex(normalized_username) if normalized_username else ""
     )
-    with _AUTH_BACKUP_LOCK:
+    with _AUTH_BACKUP_LOCK, _profile_backup_lock(auth_path()):
         directory = auth_backup_directory()
         if directory.is_symlink():
             raise BackupError("The identity-registry backup directory is invalid.")
@@ -959,13 +1826,7 @@ def scrub_account_from_auth_backups(
                 os.chmod(staged, 0o600)
 
                 con = sqlite3.connect(staged, timeout=30)
-                con.create_function("sha256_hex", 1, _sha256_hex, deterministic=True)
-                con.create_function(
-                    "lockout_username_sha256",
-                    1,
-                    _lockout_notice_username_sha256,
-                    deterministic=True,
-                )
+                _register_auth_scrub_functions(con)
                 con.execute("PRAGMA foreign_keys=ON")
                 con.execute("PRAGMA busy_timeout=5000")
                 con.execute("PRAGMA secure_delete=ON")
@@ -975,136 +1836,15 @@ def scrub_account_from_auth_backups(
                         "SELECT name FROM sqlite_master WHERE type='table'"
                     )
                 }
-                changed = 0
                 con.execute("BEGIN IMMEDIATE")
-                if "login_attempts" in tables:
-                    if normalized_username:
-                        changed += max(
-                            0,
-                            con.execute(
-                                "DELETE FROM login_attempts WHERE normalized_username=?",
-                                (normalized_username,),
-                            ).rowcount,
-                        )
-                    elif target_hash:
-                        changed += max(
-                            0,
-                            con.execute(
-                                "DELETE FROM login_attempts WHERE sha256_hex(normalized_username)=?",
-                                (target_hash,),
-                            ).rowcount,
-                        )
-                if "oidc_identities" in tables:
-                    changed += max(
-                        0,
-                        con.execute(
-                            "DELETE FROM oidc_identities WHERE account_id=?",
-                            (account_id,),
-                        ).rowcount,
-                    )
-                if "auth_sessions" in tables:
-                    changed += max(
-                        0,
-                        con.execute(
-                            "DELETE FROM auth_sessions WHERE account_id=?",
-                            (account_id,),
-                        ).rowcount,
-                    )
-                if "auth_transactions" in tables:
-                    changed += max(
-                        0,
-                        con.execute(
-                            "DELETE FROM auth_transactions WHERE account_id=?",
-                            (account_id,),
-                        ).rowcount,
-                    )
-                if "accounts" in tables:
-                    changed += max(
-                        0,
-                        con.execute(
-                            "DELETE FROM accounts WHERE id=?",
-                            (account_id,),
-                        ).rowcount,
-                    )
-                if "auth_meta" in tables:
-                    changed += max(
-                        0,
-                        con.execute(
-                            "DELETE FROM auth_meta WHERE key=?",
-                            (f"erasure_pending:{account_id}",),
-                        ).rowcount,
-                    )
-                    if normalized_username:
-                        notice_prefix = (
-                            f"lockout_notice:{len(normalized_username)}:{normalized_username}:"
-                        )
-                        notice_end = (
-                            f"lockout_notice:{len(normalized_username)}:{normalized_username};"
-                        )
-                        changed += max(
-                            0,
-                            con.execute(
-                                "DELETE FROM auth_meta WHERE key>=? AND key<?",
-                                (notice_prefix, notice_end),
-                            ).rowcount,
-                        )
-                    elif target_hash:
-                        changed += max(
-                            0,
-                            con.execute(
-                                "DELETE FROM auth_meta WHERE key>='lockout_notice:' AND key<'lockout_notice;' "
-                                "AND lockout_username_sha256(key)=?",
-                                (target_hash,),
-                            ).rowcount,
-                        )
-                if "api_tokens" in tables:
-                    changed += max(
-                        0,
-                        con.execute(
-                            "DELETE FROM api_tokens WHERE profile_id=?",
-                            (profile_id,),
-                        ).rowcount,
-                    )
-                if "profiles" in tables:
-                    if profile_id != "legacy":
-                        has_other_account = (
-                            "accounts" in tables
-                            and con.execute(
-                                "SELECT 1 FROM accounts WHERE profile_id=? LIMIT 1",
-                                (profile_id,),
-                            ).fetchone()
-                            is not None
-                        )
-                        if not has_other_account:
-                            changed += max(
-                                0,
-                                con.execute(
-                                    "DELETE FROM profiles WHERE id=?",
-                                    (profile_id,),
-                                ).rowcount,
-                            )
-                    else:
-                        has_legacy_account = (
-                            "accounts" in tables
-                            and con.execute(
-                                "SELECT 1 FROM accounts WHERE profile_id='legacy' LIMIT 1"
-                            ).fetchone()
-                            is not None
-                        )
-                        if not has_legacy_account:
-                            row_state = con.execute(
-                                "SELECT status,display_name FROM profiles WHERE id='legacy'"
-                            ).fetchone()
-                            if row_state and (
-                                row_state[0] != "disabled"
-                                or row_state[1] != "My profile"
-                            ):
-                                changed += max(
-                                    0,
-                                    con.execute(
-                                        "UPDATE profiles SET status='disabled',display_name='My profile' WHERE id='legacy'"
-                                    ).rowcount,
-                                )
+                changed = _scrub_account_rows_in_connection(
+                    con,
+                    account_id=account_id,
+                    profile_id=profile_id,
+                    normalized_username=normalized_username,
+                    username_sha256=target_hash,
+                    tables=tables,
+                )
                 con.commit()
                 con.close()
                 con = None
@@ -1221,13 +1961,178 @@ def _replace_auth_registry(staged: Path, live: Path, on_replace=None) -> None:
         os.close(directory_fd)
 
 
+def _scrub_tombstoned_entries_from_staged_auth(
+    staged: Path,
+) -> list[dict[str, str]]:
+    pending_by_account = {
+        item["account_id"]: item
+        for item in _load_pending_auth_backup_scrubs_unlocked()
+    }
+    scrubbed_entries: list[dict[str, str]] = []
+    changed = 0
+    con = sqlite3.connect(staged, timeout=30)
+    try:
+        _register_auth_scrub_functions(con)
+        con.execute("PRAGMA foreign_keys=ON")
+        con.execute("PRAGMA busy_timeout=5000")
+        con.execute("PRAGMA secure_delete=ON")
+        tables = {
+            item[0]
+            for item in con.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+        con.execute("BEGIN IMMEDIATE")
+        staged_pending_ids: set[str] = set()
+        if "auth_meta" in tables:
+            for (meta_key,) in con.execute(
+                "SELECT key FROM auth_meta WHERE key LIKE 'erasure_pending:%'"
+            ):
+                acct_id = str(meta_key).removeprefix("erasure_pending:").strip()
+                if acct_id:
+                    staged_pending_ids.add(acct_id)
+
+        handled_profiles: set[str] = set()
+        if "accounts" in tables:
+            account_rows = [
+                (str(r[0]), str(r[1]), str(r[2] or ""))
+                for r in con.execute(
+                    "SELECT id, profile_id, normalized_username FROM accounts"
+                )
+            ]
+            for acct_id, prof_id, norm_user in account_rows:
+                tombstoned = (
+                    prof_id != "legacy"
+                    and _is_tombstoned_on_disk(profile_database_path(prof_id))
+                )
+                if (
+                    not tombstoned
+                    and acct_id not in pending_by_account
+                    and acct_id not in staged_pending_ids
+                ):
+                    continue
+                pending_info = pending_by_account.get(acct_id, {})
+                marker = read_tombstone_marker(prof_id) or {}
+                uhash = (
+                    (_sha256_hex(norm_user) if norm_user else "")
+                    or str(pending_info.get("username_sha256") or "").strip()
+                    or str(marker.get("username_sha256") or "").strip()
+                )
+                changed += _scrub_account_rows_in_connection(
+                    con,
+                    account_id=acct_id,
+                    profile_id=prof_id,
+                    normalized_username=norm_user,
+                    username_sha256=uhash,
+                    tables=tables,
+                )
+                handled_profiles.add(prof_id)
+                scrubbed_entries.append(
+                    {
+                        "account_id": acct_id,
+                        "profile_id": prof_id,
+                        "normalized_username": norm_user,
+                        "username_sha256": uhash,
+                    }
+                )
+
+        if "profiles" in tables:
+            orphan_prof_ids = [
+                str(r[0])
+                for r in con.execute("SELECT id FROM profiles WHERE id!='legacy'")
+                if str(r[0]) not in handled_profiles
+            ]
+            for prof_id in orphan_prof_ids:
+                if not _is_tombstoned_on_disk(profile_database_path(prof_id)):
+                    continue
+                marker = read_tombstone_marker(prof_id) or {}
+                marker_acct = str(marker.get("account_id") or "").strip()
+                marker_hash = str(marker.get("username_sha256") or "").strip()
+                changed += _scrub_account_rows_in_connection(
+                    con,
+                    account_id=marker_acct,
+                    profile_id=prof_id,
+                    normalized_username="",
+                    username_sha256=marker_hash,
+                    tables=tables,
+                )
+                scrubbed_entries.append(
+                    {
+                        "account_id": marker_acct,
+                        "profile_id": prof_id,
+                        "normalized_username": "",
+                        "username_sha256": marker_hash,
+                    }
+                )
+
+        con.commit()
+    finally:
+        con.close()
+
+    if changed > 0:
+        vacuum_con = sqlite3.connect(staged, timeout=30, isolation_level=None)
+        try:
+            vacuum_con.execute("PRAGMA busy_timeout=5000")
+            vacuum_con.execute("VACUUM")
+            vacuum_con.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        finally:
+            vacuum_con.close()
+    return scrubbed_entries
+
+
+def _profile_id_from_profiles_entry(name: str) -> str | None:
+    if name.startswith(".") and name.endswith(f".sqlite3{TOMBSTONE_SUFFIX}"):
+        candidate = name[1:].removesuffix(f".sqlite3{TOMBSTONE_SUFFIX}")
+        return candidate if re.fullmatch(r"[0-9a-f]{32}", candidate) else None
+    for suffix in (
+        ".sqlite3.secret.key",
+        ".sqlite3-wal",
+        ".sqlite3-shm",
+        ".sqlite3-journal",
+        ".sqlite3",
+    ):
+        if name.endswith(suffix):
+            candidate = name.removesuffix(suffix)
+            return candidate if re.fullmatch(r"[0-9a-f]{32}", candidate) else None
+    for suffix in (
+        f"{RESTORE_JOURNAL_NAME}.key",
+        RESTORE_JOURNAL_NAME,
+        ".sqlite3.restore.lock",
+    ):
+        if name.startswith(".") and name.endswith(suffix):
+            candidate = name[1:].removesuffix(suffix)
+            return candidate if re.fullmatch(r"[0-9a-f]{32}", candidate) else None
+    return None
+
+
+def _collect_tombstoned_profile_ids() -> list[str]:
+    profiles_dir = Path(settings.db).parent / "profiles"
+    if not profiles_dir.exists():
+        return []
+    if profiles_dir.is_symlink() or not profiles_dir.is_dir():
+        raise BackupError("The profile database directory is invalid.")
+    _ensure_private_directory(profiles_dir)
+    tombstoned: set[str] = set()
+    for entry in profiles_dir.iterdir():
+        pid = _profile_id_from_profiles_entry(entry.name)
+        if pid and _is_tombstoned_on_disk(profile_database_path(pid)):
+            tombstoned.add(pid)
+    return sorted(tombstoned)
+
+
 def restore_auth_backup(backup_id: str) -> dict:
     """Restore a staged registry, retaining a pre-restore safety snapshot.
 
     This is an operator recovery action and must only run with the engine
     stopped. It is intentionally not exposed as a browser route.
     """
-    with _AUTH_BACKUP_LOCK:
+    from .profiles import auth_path
+
+    with (
+        engine_process_lock(purpose="restore"),
+        _AUTH_BACKUP_LOCK,
+        _profile_backup_lock(auth_path()),
+    ):
         return _restore_auth_backup_unlocked(backup_id)
 
 
@@ -1239,9 +2144,11 @@ def _restore_auth_backup_unlocked(backup_id: str) -> dict:
     if path.is_symlink() or not path.is_file() or path.resolve().parent != directory.resolve():
         raise BackupError("That identity-registry snapshot is unavailable.")
     _validate_auth_snapshot(path)
-    from .profiles import auth_path
+    from .auth_retention import prune_auth_registry
+    from .profiles import AUTH_SCHEMA_INITIALIZED_KEY, auth_path, iso, utc_now
 
     live = auth_path()
+    live_hold = _read_auth_restore_hold(live)
     live.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     descriptor, name = tempfile.mkstemp(
         prefix=".bookward-auth-restore-", suffix=".sqlite3", dir=live.parent
@@ -1259,26 +2166,105 @@ def _restore_auth_backup_unlocked(backup_id: str) -> dict:
     try:
         shutil.copyfile(path, staged)
         os.chmod(staged, 0o600)
+        now_dt = utc_now()
+        now_iso = iso(now_dt)
         con = sqlite3.connect(staged, timeout=30)
         try:
             con.execute("PRAGMA foreign_keys=ON")
             con.execute("BEGIN IMMEDIATE")
-            con.execute("UPDATE auth_sessions SET revoked_at=COALESCE(revoked_at,CURRENT_TIMESTAMP)")
-            con.execute("UPDATE api_tokens SET revoked_at=COALESCE(revoked_at,CURRENT_TIMESTAMP)")
+            staged_hold_row = con.execute(
+                "SELECT value FROM auth_meta WHERE key=?",
+                (AUTH_BACKUP_HOLD_KEY,),
+            ).fetchone()
+            staged_hold = (
+                (staged_hold_row[0] or "").strip() if staged_hold_row else ""
+            )
+            hold_to_keep: str | None = None
+            if isinstance(live_hold, str):
+                hold_to_keep = live_hold
+            elif live_hold is True:
+                hold_to_keep = staged_hold or now_iso
+            con.execute("UPDATE api_tokens SET revoked_at=COALESCE(revoked_at,?)", (now_iso,))
             con.execute("DELETE FROM auth_transactions")
             con.execute("DELETE FROM login_attempts")
-            con.execute("DELETE FROM auth_meta WHERE key='setup_token_hash' OR (key>='lockout_notice:' AND key<'lockout_notice;')")
+            con.execute(
+                "DELETE FROM auth_meta WHERE key='setup_token_hash' OR (key>='lockout_notice:' AND key<'lockout_notice;')"
+            )
+            if hold_to_keep is not None:
+                con.execute(
+                    "INSERT INTO auth_meta(key,value) VALUES(?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (AUTH_BACKUP_HOLD_KEY, hold_to_keep),
+                )
+            else:
+                con.execute(
+                    "DELETE FROM auth_meta WHERE key=?",
+                    (AUTH_BACKUP_HOLD_KEY,),
+                )
+            con.execute(
+                "INSERT OR IGNORE INTO auth_meta(key,value) VALUES(?,?)",
+                (AUTH_SCHEMA_INITIALIZED_KEY, "1"),
+            )
             con.commit()
-            integrity = con.execute("PRAGMA integrity_check").fetchone()
-            if not integrity or integrity[0] != "ok" or con.execute("PRAGMA foreign_key_check").fetchone():
-                raise BackupError("The restored identity registry failed integrity checks.")
         finally:
             con.close()
+        prune_auth_registry(now=now_dt, db_path=staged, purge_all_sessions=True)
+        scrubbed_tombstones = _scrub_tombstoned_entries_from_staged_auth(staged)
+        check_con = sqlite3.connect(staged, timeout=30)
+        try:
+            check_con.execute("PRAGMA foreign_keys=ON")
+            integrity = check_con.execute("PRAGMA integrity_check").fetchone()
+            if (
+                not integrity
+                or integrity[0] != "ok"
+                or check_con.execute("PRAGMA foreign_key_check").fetchone()
+            ):
+                raise BackupError("The restored identity registry failed integrity checks.")
+        finally:
+            check_con.close()
         with staged.open("rb") as handle:
             os.fsync(handle.fileno())
+        tombstoned_on_disk = _collect_tombstoned_profile_ids()
         # Protect the selected snapshot from retention pruning before taking
         # the safety copy, and preserve the operator safety copy itself.
-        safety_backup = create_auth_backup(prune=False) if live.is_file() else None
+        can_snapshot_live = (
+            live.is_file() and _file_size(live) > 0 and live_hold is not True
+        )
+        safety_backup = create_auth_backup(prune=False) if can_snapshot_live else None
+        # Persist account tombstones and pending auth-backup scrub obligations
+        # before swapping auth.sqlite3 so an interrupted restore never loses
+        # tombstone markers or leaves imported snapshots unscrubbed; live
+        # non-tombstoned profile databases, keys, restore journals, and backups
+        # stay untouched on disk.
+        tombstone_meta_by_profile: dict[str, dict[str, Any]] = {}
+        for item in scrubbed_tombstones:
+            prof_id = item["profile_id"]
+            if prof_id and prof_id != "legacy" and item["account_id"]:
+                tombstone_meta_by_profile[prof_id] = {
+                    "scrub_pending": True,
+                    "account_id": item["account_id"],
+                    "profile_id": prof_id,
+                    "username_sha256": item["username_sha256"],
+                }
+        tombstoned_profiles_to_clean = set(tombstoned_on_disk) | {
+            item["profile_id"]
+            for item in scrubbed_tombstones
+            if item["profile_id"] and item["profile_id"] != "legacy"
+        }
+        for profile_id in sorted(tombstoned_profiles_to_clean):
+            erase_profile_database(
+                profile_id,
+                tombstone_metadata=tombstone_meta_by_profile.get(profile_id),
+            )
+            purge_profile_backups(profile_id)
+        for item in scrubbed_tombstones:
+            if item["account_id"]:
+                record_pending_auth_backup_scrub(
+                    item["account_id"],
+                    item["profile_id"],
+                    item["normalized_username"],
+                    username_sha256=item["username_sha256"],
+                )
         _replace_auth_registry(staged, live, on_replace=mark_replaced)
         _record_auth_backup_state(restore_at=datetime.now(UTC).isoformat(timespec="seconds"))
         return {"restored": True, "sessions_revoked": True, "api_tokens_revoked": True}
@@ -1302,7 +2288,19 @@ def _restore_auth_backup_unlocked(backup_id: str) -> dict:
         _remove_sidecars(staged)
 
 
-def _create_snapshot_unlocked() -> Path:
+@contextmanager
+def _snapshot_trigger_scope(trigger: str):
+    token = _SNAPSHOT_TRIGGER.set(trigger)
+    try:
+        yield
+    finally:
+        _SNAPSHOT_TRIGGER.reset(token)
+
+
+def _create_snapshot_unlocked(*, trigger: str | None = None) -> Path:
+    resolved_trigger = _SNAPSHOT_TRIGGER.get() if trigger is None else trigger
+    if resolved_trigger not in BACKUP_TRIGGERS:
+        raise ValueError(f"Unsupported backup trigger: {resolved_trigger}")
     if _has_restore_journal():
         raise BackupError(
             "Backup cannot run while an interrupted restore is awaiting recovery."
@@ -1312,7 +2310,8 @@ def _create_snapshot_unlocked() -> Path:
         raise BackupError("The Bookward database is not available for backup.")
     directory = backup_directory()
     _ensure_private_directory(directory)
-    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    created_dt = datetime.now(UTC).replace(microsecond=0)
+    stamp = created_dt.strftime("%Y%m%dT%H%M%SZ")
     backup_id = f"bookward-{stamp}-{uuid.uuid4().hex[:8]}"
     destination = directory / f"{backup_id}.sqlite3"
     descriptor, temporary_name = tempfile.mkstemp(
@@ -1332,6 +2331,7 @@ def _create_snapshot_unlocked() -> Path:
             raise BackupError("SQLite could not verify the completed backup.")
         if target.execute("PRAGMA foreign_key_check").fetchone():
             raise BackupError("The database has unresolved references; backup stopped.")
+        counts = _collect_snapshot_counts(target)
         target.commit()
         target.close()
         target = None
@@ -1341,6 +2341,12 @@ def _create_snapshot_unlocked() -> Path:
         with temporary.open("rb") as handle:
             os.fsync(handle.fileno())
         _write_generated_key_sidecar(destination)
+        _write_snapshot_manifest(
+            destination,
+            trigger=resolved_trigger,
+            created_at=created_dt.isoformat(),
+            counts=counts,
+        )
         os.replace(temporary, destination)
         os.chmod(destination, 0o600)
         directory_fd = os.open(directory, os.O_RDONLY)
@@ -1353,6 +2359,7 @@ def _create_snapshot_unlocked() -> Path:
         LOGGER.exception("SQLite backup creation failed")
         destination.unlink(missing_ok=True)
         _key_sidecar(destination).unlink(missing_ok=True)
+        _manifest_sidecar(destination).unlink(missing_ok=True)
         raise
     finally:
         if target is not None:
@@ -1371,10 +2378,15 @@ def _backup_record(path: Path) -> dict:
         "id": backup_id,
         "created_at": created_at.isoformat(),
         "size_bytes": path.stat().st_size,
+        **_read_snapshot_manifest(path),
     }
 
 
-def _prune_backups(*, expire_before: datetime | None = None) -> None:
+def _prune_backups(
+    *,
+    preserve_ids: set[str] | None = None,
+    expire_before: datetime | None = None,
+) -> None:
     journal = _restore_journal_path()
     protected_ids: set[str] = set()
     if _has_restore_journal(journal):
@@ -1387,21 +2399,18 @@ def _prune_backups(*, expire_before: datetime | None = None) -> None:
         protected_ids.add(safety_id)
         if selected_id:
             protected_ids.add(selected_id)
+    if recovery_hold_active() or auth_recovery_hold_active():
+        return
+    if preserve_ids:
+        protected_ids.update(preserve_ids)
     retained = list_backups()
-    keep = []
-    expired = []
-    retention = backup_retention_count()
-    for index, item in enumerate(retained):
-        if item["id"] in protected_ids:
-            keep.append(item)
-            continue
-        created_at = datetime.fromisoformat(item["created_at"])
-        if index >= retention or (
-            expire_before is not None and created_at <= expire_before
-        ):
-            expired.append(item)
-        else:
-            keep.append(item)
+    keep, expired = partition_backups_for_retention(
+        retained,
+        regular_limit=backup_retention_count(),
+        safety_limit=SAFETY_BACKUP_RETENTION_COUNT,
+        protected_ids=protected_ids,
+        expire_before=expire_before,
+    )
     retained_ids = {item["id"] for item in keep} | protected_ids
     for old in expired:
         if old["id"] in retained_ids:
@@ -1409,12 +2418,26 @@ def _prune_backups(*, expire_before: datetime | None = None) -> None:
         try:
             path = _backup_path(old["id"])
             path.unlink()
+            _remove_sidecars(path)
             _key_sidecar(path).unlink(missing_ok=True)
+            _manifest_sidecar(path).unlink(missing_ok=True)
         except (OSError, BackupError):
             LOGGER.warning("Could not remove an expired Bookward backup")
     directory = backup_directory()
     if not directory.is_dir():
         return
+    for suffix in ("-wal", "-shm", "-journal"):
+        for wal_sidecar in directory.glob(f"bookward-*.sqlite3{suffix}"):
+            backup_id = wal_sidecar.name.removesuffix(f".sqlite3{suffix}")
+            if (
+                BACKUP_ID.fullmatch(backup_id)
+                and backup_id not in retained_ids
+                and not wal_sidecar.is_symlink()
+            ):
+                try:
+                    wal_sidecar.unlink(missing_ok=True)
+                except OSError:
+                    LOGGER.warning("Could not remove an orphaned Bookward SQLite sidecar")
     for sidecar in directory.glob("bookward-*.secret.key"):
         backup_id = sidecar.name.removesuffix(".secret.key")
         if backup_id not in retained_ids and not sidecar.is_symlink():
@@ -1422,6 +2445,7 @@ def _prune_backups(*, expire_before: datetime | None = None) -> None:
                 sidecar.unlink(missing_ok=True)
             except OSError:
                 LOGGER.warning("Could not remove an orphaned Bookward key recovery file")
+    remove_orphan_manifests(directory, retained_ids)
 
 
 def purge_profile_backups(profile_id: str | None = None) -> int:
@@ -1444,6 +2468,7 @@ def purge_profile_backups(profile_id: str | None = None) -> int:
                     (name.startswith("bookward-") and not name.startswith("bookward-auth-"))
                     or name.startswith(".bookward-backup-")
                     or name.startswith(".bookward-key-")
+                    or name.startswith(MANIFEST_TEMP_PREFIX)
                 ):
                     try:
                         entry.unlink(missing_ok=True)
@@ -1692,8 +2717,16 @@ def compact_database() -> dict:
         raise BackupError(f"Storage compaction failed: {detail}") from exc
 
 
-def create_backup() -> dict:
+def create_backup(
+    *,
+    trigger: str = "manual",
+    confirm_clear_hold: bool = False,
+    confirm_recovery_hold: bool = False,
+) -> dict:
+    if trigger not in {"manual", "scheduled"}:
+        raise ValueError(f"Unsupported backup trigger: {trigger}")
     live_path = profile_database_path()
+    confirmed_hold = bool(confirm_recovery_hold or confirm_clear_hold)
     try:
         with _profile_backup_lock(live_path):
             if _has_restore_journal():
@@ -1705,12 +2738,23 @@ def create_backup() -> dict:
                     raise BackupError(
                         "Backup cannot run while an interrupted restore is awaiting recovery."
                     )
-                path = _create_snapshot_unlocked()
+                if not live_path.is_file():
+                    raise BackupError(
+                        "The Bookward database is not available for backup."
+                    )
+                hold_was_active = recovery_hold_active()
+                if hold_was_active and not confirmed_hold:
+                    raise RecoveryHoldError(
+                        "Scheduled backups are paused to protect existing snapshots. Confirm creating a manual backup while recovery hold remains active, or release the recovery hold first."
+                    )
+                with _snapshot_trigger_scope(trigger):
+                    path = _create_snapshot_unlocked()
             _set_last_error("")
             record = _backup_record(path)
-            _prune_backups()
+            if not hold_was_active:
+                _prune_backups()
         return record
-    except ProfileDeletedError:
+    except (RecoveryHoldError, ProfileDeletedError):
         raise
     except BackupError as exc:
         if not _has_restore_journal():
@@ -1781,19 +2825,27 @@ def _restore_journal_key_path(journal: Path | None = None) -> Path:
 
 
 def _write_restore_journal(
-    safety_backup: Path, selected_backup: Path, preserve_live_key: bool = True
+    safety_backup: Path,
+    selected_backup: Path,
+    preserve_live_key: bool = True,
+    preserved_key_bytes: bytes | None = None,
 ) -> None:
     journal = _restore_journal_path()
     journal.parent.mkdir(parents=True, exist_ok=True)
     journal_key = _restore_journal_key_path(journal)
     live_key = installation_key_path()
     live_key_bytes: bytes | None = None
-    with _key_file_lock(live_key):
-        had_key_file = bool(
-            preserve_live_key and live_key.is_file() and not live_key.is_symlink()
-        )
+    if preserved_key_bytes is not None:
+        had_key_file = bool(preserve_live_key)
         if had_key_file:
-            live_key_bytes = live_key.read_bytes()
+            live_key_bytes = preserved_key_bytes
+    else:
+        with _key_file_lock(live_key):
+            had_key_file = bool(
+                preserve_live_key and live_key.is_file() and not live_key.is_symlink()
+            )
+            if had_key_file:
+                live_key_bytes = live_key.read_bytes()
     if had_key_file and live_key_bytes is not None:
         key_fd, key_tmp_name = tempfile.mkstemp(
             prefix=".bookward-restore-key-", suffix=".tmp", dir=journal.parent
@@ -1853,16 +2905,62 @@ def _clear_restore_journal() -> None:
 
 
 def clear_interrupted_restore_journal() -> bool:
-    live_path = profile_database_path()
-    lock = database_lock(live_path)
-    with (
-        _profile_backup_lock(live_path),
-        lock.quiesce() as deadline,
-        lock.exclusive(deadline),
-    ):
-        existed = _has_restore_journal()
-        _clear_restore_journal()
-        return existed
+    with guard_against_offline_auth_restore():
+        live_path = profile_database_path()
+        lock = database_lock(live_path)
+        if lock.is_deleted:
+            raise ProfileDeletedError("Profile has been deleted")
+        with _profile_backup_lock(live_path).try_acquire() as acquired:
+            if not acquired:
+                raise BackupError(PROFILE_RESTORE_LOCK_BUSY_ERROR)
+            with (
+                profile_restore_lock(live_path, purpose="clear-journal"),
+                unbind_restore_epoch(),
+                lock.quiesce() as deadline,
+                lock.exclusive(deadline),
+            ):
+                existed = _has_restore_journal()
+                has_backups = has_profile_backups() if existed else False
+                if (
+                    existed
+                    and _file_size(live_path) > 0
+                    and (has_backups or _has_configured_key())
+                ):
+                    journal_key = _restore_journal_key_path()
+                    valid_journal_key = (
+                        journal_key
+                        if _read_valid_key_bytes_if_present(journal_key) is not None
+                        else None
+                    )
+                    try:
+                        with allow_restore_database_access(), transaction() as con:
+                            tables = {
+                                row[0]
+                                for row in con.execute(
+                                    "SELECT name FROM sqlite_master WHERE type='table'"
+                                )
+                            }
+                            if has_backups and "settings" in tables:
+                                con.execute(
+                                    "INSERT OR IGNORE INTO settings(key,value,secret) VALUES(?,?,0)",
+                                    (
+                                        RECOVERY_HOLD_KEY,
+                                        _utc_now().isoformat(timespec="seconds"),
+                                    ),
+                                )
+                            if _has_configured_key():
+                                reseal_staged_database(
+                                    con,
+                                    tables,
+                                    valid_journal_key,
+                                    allow_unreadable=True,
+                                )
+                    except (sqlite3.Error, OSError) as exc:
+                        raise BackupError(
+                            "Could not safely update profile recovery state. The restore journal was retained."
+                        ) from exc
+                _clear_restore_journal()
+                return existed
 
 
 def _read_restore_journal_meta(journal: Path) -> tuple[str, str | None, bool]:
@@ -1901,20 +2999,32 @@ def _rollback_key_for_snapshot(
     sidecar = _key_sidecar(safety_path)
     if not sidecar.is_symlink() and sidecar.is_file():
         _validate_key_file(sidecar)
-        _validate_snapshot_key(
-            safety_path, None if _has_configured_key() else sidecar
-        )
-        return sidecar, False
+        _validate_snapshot_key(safety_path, sidecar)
+        return sidecar, _has_configured_key() and not had_key_file
     journal_key = _restore_journal_key_path(journal)
     if not journal_key.is_symlink() and journal_key.is_file():
         _validate_key_file(journal_key)
-        _validate_snapshot_key(
-            safety_path, None if _has_configured_key() else journal_key
-        )
+        if _has_configured_key():
+            try:
+                _validate_snapshot_key(safety_path, journal_key)
+            except BackupError:
+                _validate_snapshot_key(safety_path, None, allow_unreadable=True)
+            return journal_key, not had_key_file
+        _validate_snapshot_key(safety_path, journal_key)
         return journal_key, False
     key_source = _restore_key_sidecar(safety_path)
-    _validate_snapshot_key(safety_path, key_source)
-    return key_source, key_source is None and not had_key_file
+    _validate_snapshot_key(
+        safety_path,
+        key_source,
+        allow_unreadable=_has_configured_key() and key_source is None,
+    )
+    return key_source, (key_source is None or _has_configured_key()) and not had_key_file
+
+
+def _clear_active_llm_rerank_cache() -> None:
+    from .llm_reranker import clear_llm_rerank_cache
+
+    clear_llm_rerank_cache(current_profile_id() or "legacy")
 
 
 def recover_interrupted_restore() -> bool:
@@ -1925,119 +3035,113 @@ def recover_interrupted_restore() -> bool:
         return False
     live_path = profile_database_path()
     lock = database_lock(live_path)
-    try:
-        with (
-            _profile_backup_lock(live_path),
-            unbind_restore_epoch(),
-            lock.quiesce() as deadline,
-            lock.exclusive(deadline),
-        ):
-            journal = _restore_journal_path()
-            if not _has_restore_journal(journal):
-                return False
-            safety_id, _, had_key_file = _read_restore_journal_meta(journal)
-            safety_path = _backup_path(safety_id)
-            _validate_snapshot(safety_path)
-            safety_key, clear_key = _rollback_key_for_snapshot(
-                safety_path, journal, had_key_file
-            )
-            live_parent = live_path.parent
-            live_parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            staged, next_epoch = _stage_restored_database(
-                safety_path,
-                live_parent,
-                minimum_epoch=_read_file_restore_epoch(live_path),
-                migrate=True,
-            )
-            try:
-                if clear_key:
-                    _replace_live_database(
-                        staged, safety_key, rollback=True, clear_generated_key=True
-                    )
-                else:
-                    _replace_live_database(staged, safety_key, rollback=True)
-                staged = None
-            finally:
-                if staged is not None:
-                    staged.unlink(missing_ok=True)
-                    _remove_sidecars(staged)
-            record_restore_epoch(next_epoch, live_path)
-            with allow_restore_database_access():
-                _clear_restore_journal()
-                _set_last_error(
-                    "An interrupted restore was rolled back to its safety backup."
+    if lock.is_deleted:
+        raise ProfileDeletedError("Profile has been deleted")
+    with (
+        _profile_backup_lock(live_path),
+        profile_restore_lock(live_path, purpose="recover"),
+    ):
+        try:
+            with (
+                unbind_restore_epoch(),
+                lock.quiesce() as deadline,
+                lock.exclusive(deadline),
+            ):
+                _clear_active_llm_rerank_cache()
+                journal = _restore_journal_path()
+                if not _has_restore_journal(journal):
+                    return False
+                safety_id, _, had_key_file = _read_restore_journal_meta(journal)
+                safety_path = _backup_path(safety_id)
+                _validate_snapshot(safety_path)
+                safety_key, clear_key = _rollback_key_for_snapshot(
+                    safety_path, journal, had_key_file
                 )
-        return True
-    except ProfileDeletedError:
-        raise
-    except BackupError as exc:
-        _set_last_error(safe_error_message(exc, limit=200))
-        LOGGER.exception("Could not recover an interrupted Bookward restore")
-        raise
-    except Exception as exc:
-        message = (
-            "An interrupted restore needs its safety backup and matching encryption key."
-        )
-        _set_last_error(message)
-        LOGGER.exception("Could not recover an interrupted Bookward restore")
-        raise BackupError(message) from exc
+                existing_live_hold = _read_profile_restore_hold(
+                    live_path, treat_uninitialized_as_held=False
+                )
+                safety_hold = _read_profile_restore_hold(
+                    safety_path, treat_uninitialized_as_held=False
+                )
+                if isinstance(existing_live_hold, str):
+                    rollback_hold_at = existing_live_hold
+                elif isinstance(safety_hold, str):
+                    rollback_hold_at = safety_hold
+                else:
+                    rollback_hold_at = _utc_now().isoformat(timespec="seconds")
+                live_parent = live_path.parent
+                live_parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                staged, next_epoch = _stage_restored_database(
+                    safety_path,
+                    live_parent,
+                    minimum_epoch=_read_file_restore_epoch(live_path),
+                    migrate=True,
+                    source_key_sidecar=safety_key,
+                    allow_unreadable_secrets=_has_configured_key()
+                    and not _key_sidecar(safety_path).is_file(),
+                    recovery_hold_at=rollback_hold_at,
+                )
+                live_safety_key = (
+                    None
+                    if (clear_key or (_has_configured_key() and not had_key_file))
+                    else safety_key
+                )
+                try:
+                    if clear_key:
+                        _replace_live_database(
+                            staged,
+                            live_safety_key,
+                            rollback=True,
+                            clear_generated_key=True,
+                        )
+                    else:
+                        _replace_live_database(staged, live_safety_key, rollback=True)
+                    staged = None
+                finally:
+                    if staged is not None:
+                        staged.unlink(missing_ok=True)
+                        _remove_sidecars(staged)
+                record_restore_epoch(next_epoch, live_path)
+                _clear_active_llm_rerank_cache()
+                with allow_restore_database_access():
+                    _clear_restore_journal()
+                    _set_last_error(
+                        "An interrupted restore was rolled back to its safety backup."
+                    )
+            return True
+        except ProfileDeletedError:
+            raise
+        except BackupError as exc:
+            _set_last_error(safe_error_message(exc, limit=200))
+            LOGGER.exception("Could not recover an interrupted Bookward restore")
+            raise
+        except Exception as exc:
+            message = (
+                "An interrupted restore needs its safety backup and matching encryption key."
+            )
+            _set_last_error(message)
+            LOGGER.exception("Could not recover an interrupted Bookward restore")
+            raise BackupError(message) from exc
 
 
 def _restore_key_sidecar(backup_path: Path) -> Path | None:
-    if _has_configured_key():
-        return None
-    sidecar = _key_sidecar(backup_path)
-    if sidecar.is_symlink() or not sidecar.is_file():
-        raise BackupError(
-            "This backup has no generated encryption key. Restore it with the original data volume or configured key."
-        )
-    try:
-        key = sidecar.read_bytes().strip()
-        Fernet(key)
-        sidecar.chmod(0o600)
-    except (OSError, ValueError) as exc:
-        raise BackupError("This backup's generated encryption key is invalid.") from exc
-    return sidecar
+    return resolve_snapshot_key_sidecar(backup_path, error_cls=BackupError)
 
 
-def _validate_snapshot_key(backup_path: Path, key_sidecar: Path | None) -> None:
+def _validate_snapshot_key(
+    backup_path: Path,
+    key_sidecar: Path | None,
+    *,
+    allow_unreadable: bool = False,
+) -> None:
     """Catch mismatched recovery keys before touching the live installation."""
 
-    con = None
-    try:
-        raw_key = (
-            key_sidecar.read_bytes().strip()
-            if key_sidecar is not None
-            else os.getenv("AFTERWORD_SECRET_KEY", "").encode()
-        )
-        cipher = Fernet(raw_key)
-        uri = backup_path.resolve().as_uri() + "?mode=ro"
-        con = sqlite3.connect(uri, uri=True, timeout=30)
-        tables = {
-            item[0]
-            for item in con.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'"
-            )
-        }
-        queries = []
-        if "settings" in tables:
-            queries.append(
-                "SELECT value FROM settings WHERE secret=1 AND value LIKE 'fernet:%'"
-            )
-        if "llm_connections" in tables:
-            queries.append(
-                "SELECT secret FROM llm_connections WHERE secret LIKE 'fernet:%'"
-            )
-        for query in queries:
-            for (value,) in con.execute(query):
-                cipher.decrypt(value.removeprefix("fernet:").encode())
-    except (InvalidToken, ValueError, OSError, sqlite3.Error) as exc:
-        raise BackupError(
-            "The encryption key for this backup is missing or does not match its stored secrets."
-        ) from exc
-    finally:
-        if con is not None:
-            con.close()
+    validate_snapshot_secrets(
+        backup_path,
+        key_sidecar,
+        error_cls=BackupError,
+        allow_unreadable=allow_unreadable,
+    )
 
 
 def _is_sqlite_lock_error(exc: sqlite3.Error) -> bool:
@@ -2052,7 +3156,11 @@ def _is_sqlite_lock_error(exc: sqlite3.Error) -> bool:
 
 
 def _is_lock_backup_error(exc: BackupError) -> bool:
-    return str(exc) == "The active database could not be safely closed for restore."
+    return str(exc) in {
+        "The active database could not be safely closed for restore.",
+        PROFILE_RESTORE_LOCK_BUSY_ERROR,
+        "The profile restore lockfile path is invalid.",
+    }
 
 
 def _replace_live_database(
@@ -2161,8 +3269,6 @@ def _replace_live_database(
                 LOGGER.exception("Failed to restore previous installation key")
         raise
     finally:
-        if key_mutated:
-            clear_auth_registry_key_cache()
         if staged_key is not None:
             staged_key.unlink(missing_ok=True)
 
@@ -2207,6 +3313,10 @@ def _stage_restored_database(
     *,
     minimum_epoch: int,
     migrate: bool = True,
+    source_key_sidecar: Path | None = None,
+    allow_unreadable_secrets: bool = False,
+    recovery_hold_at: str | None = None,
+    preserve_recovery_hold: bool = True,
 ) -> tuple[Path, int]:
     staged = _copy_to_stage(source, directory)
     try:
@@ -2250,17 +3360,37 @@ def _stage_restored_database(
                 "secret INTEGER NOT NULL DEFAULT 0, "
                 "updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
             )
+            tables.add("settings")
+            reseal_staged_database(
+                con,
+                tables,
+                source_key_sidecar,
+                allow_unreadable=allow_unreadable_secrets,
+            )
             staged_epoch = read_restore_epoch(con)
             next_epoch = max(minimum_epoch, staged_epoch) + 1
             setting_columns = {
                 item[1] for item in con.execute("PRAGMA table_info(settings)")
             }
+            include_updated_at = "updated_at" in setting_columns
             upsert_setting(
                 RESTORE_EPOCH_KEY,
                 str(next_epoch),
                 connection=con,
-                include_updated_at="updated_at" in setting_columns,
+                include_updated_at=include_updated_at,
             )
+            if recovery_hold_at is not None:
+                upsert_setting(
+                    RECOVERY_HOLD_KEY,
+                    recovery_hold_at,
+                    connection=con,
+                    include_updated_at=include_updated_at,
+                )
+            elif not preserve_recovery_hold:
+                con.execute(
+                    "DELETE FROM settings WHERE key=?",
+                    (RECOVERY_HOLD_KEY,),
+                )
             con.commit()
             mode = con.execute("PRAGMA journal_mode").fetchone()
             if mode and str(mode[0]).lower() == "wal":
@@ -2280,6 +3410,17 @@ def _stage_restored_database(
         raise
 
 
+def _read_valid_key_bytes_if_present(path: Path) -> bytes | None:
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        raw = path.read_bytes()
+        Fernet(raw.strip())
+        return raw
+    except (OSError, ValueError):
+        return None
+
+
 def restore_backup(backup_id: str) -> dict:
     selected_key = None
     safety_backup = None
@@ -2297,12 +3438,67 @@ def restore_backup(backup_id: str) -> dict:
             selected_key = _restore_key_sidecar(source)
             _validate_snapshot_key(source, selected_key)
             with (
+                profile_restore_lock(live_path, purpose="restore"),
                 unbind_restore_epoch(),
                 lock.quiesce() as deadline,
                 lock.exclusive(deadline),
             ):
+                _clear_active_llm_rerank_cache()
+                hold_timestamp: str | None = None
                 try:
-                    if _has_restore_journal():
+                    prior_had_key_file = False
+                    prior_fallback_key_bytes: bytes | None = None
+                    had_journal_before = _has_restore_journal()
+                    pre_hold = _read_profile_restore_hold(
+                        live_path,
+                        treat_uninitialized_as_held=not had_journal_before,
+                    )
+                    if had_journal_before and pre_hold is True:
+                        pre_hold = None
+                    if had_journal_before:
+                        journal_path = _restore_journal_path()
+                        journal_key = _restore_journal_key_path(journal_path)
+                        prior_safety_id: str | None = None
+                        try:
+                            prior_safety_id, _, prior_had_key_file = (
+                                _read_restore_journal_meta(journal_path)
+                            )
+                        except BackupError:
+                            with _key_file_lock(installation_key_path()):
+                                live_key = installation_key_path()
+                                prior_had_key_file = (
+                                    live_key.is_file() and not live_key.is_symlink()
+                                ) or (
+                                    journal_key.is_file()
+                                    and not journal_key.is_symlink()
+                                )
+                        if _has_configured_key() and prior_had_key_file:
+                            prior_fallback_key_bytes = _read_valid_key_bytes_if_present(
+                                journal_key
+                            )
+                            if (
+                                prior_fallback_key_bytes is None
+                                and prior_safety_id is not None
+                            ):
+                                try:
+                                    prior_safety_sidecar = _key_sidecar(
+                                        _backup_path(prior_safety_id)
+                                    )
+                                except BackupError:
+                                    prior_safety_sidecar = None
+                                if prior_safety_sidecar is not None:
+                                    prior_fallback_key_bytes = (
+                                        _read_valid_key_bytes_if_present(
+                                            prior_safety_sidecar
+                                        )
+                                    )
+                            if prior_fallback_key_bytes is None:
+                                with _key_file_lock(installation_key_path()):
+                                    prior_fallback_key_bytes = (
+                                        _read_valid_key_bytes_if_present(
+                                            installation_key_path()
+                                        )
+                                    )
                         try:
                             recover_interrupted_restore()
                         except BackupError as exc:
@@ -2313,6 +3509,30 @@ def restore_backup(backup_id: str) -> dict:
                     _validate_snapshot(source)
                     selected_key = _restore_key_sidecar(source)
                     _validate_snapshot_key(source, selected_key)
+                    live_hold = (
+                        None
+                        if had_unrecoverable_journal
+                        else _read_profile_restore_hold(live_path)
+                    )
+                    source_hold = _read_profile_restore_hold(
+                        source, treat_uninitialized_as_held=False
+                    )
+                    if isinstance(pre_hold, str):
+                        hold_timestamp = pre_hold
+                    elif isinstance(live_hold, str):
+                        hold_timestamp = live_hold
+                    elif had_unrecoverable_journal:
+                        hold_timestamp = (
+                            source_hold
+                            if isinstance(source_hold, str)
+                            else _utc_now().isoformat(timespec="seconds")
+                        )
+                    elif pre_hold is True or live_hold is True:
+                        hold_timestamp = (
+                            source_hold
+                            if isinstance(source_hold, str)
+                            else _utc_now().isoformat(timespec="seconds")
+                        )
                     live_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                     # Apply this release's migrations, requeue any orphaned running
                     # jobs while keeping queued work intact, and advance
@@ -2323,30 +3543,52 @@ def restore_backup(backup_id: str) -> dict:
                         live_path.parent,
                         minimum_epoch=_read_file_restore_epoch(live_path),
                         migrate=True,
+                        source_key_sidecar=selected_key,
+                        recovery_hold_at=hold_timestamp,
+                        preserve_recovery_hold=False,
                     )
+                    live_selected_key = None if _has_configured_key() else selected_key
 
                     if had_unrecoverable_journal:
                         safety_backup = source
-                        _write_restore_journal(safety_backup, source, False)
+                        _write_restore_journal(
+                            safety_backup,
+                            source,
+                            prior_had_key_file,
+                            preserved_key_bytes=prior_fallback_key_bytes,
+                        )
+                        unfence_journal_key = _restore_journal_key_path()
+                        unfence_live_key = (
+                            unfence_journal_key
+                            if (
+                                _has_configured_key()
+                                and prior_had_key_file
+                                and unfence_journal_key.is_file()
+                                and not unfence_journal_key.is_symlink()
+                            )
+                            else live_selected_key
+                        )
                         replaced = True
-                        if selected_key is None:
+                        if unfence_live_key is None and not prior_had_key_file:
                             _replace_live_database(
                                 staged,
-                                selected_key,
+                                unfence_live_key,
                                 rollback=True,
                                 clear_generated_key=True,
                             )
                         else:
                             _replace_live_database(
-                                staged, selected_key, rollback=True
+                                staged, unfence_live_key, rollback=True
                             )
                     else:
-                        safety_backup = _create_snapshot_unlocked()
+                        with _snapshot_trigger_scope("safety"):
+                            safety_backup = _create_snapshot_unlocked()
                         _write_restore_journal(safety_backup, source)
                         replaced = True
-                        _replace_live_database(staged, selected_key)
+                        _replace_live_database(staged, live_selected_key)
                     staged = None
                     record_restore_epoch(next_epoch, live_path)
+                    _clear_active_llm_rerank_cache()
                     with allow_restore_database_access():
                         with transaction() as con:
                             con.execute(
@@ -2377,22 +3619,35 @@ def restore_backup(backup_id: str) -> dict:
                                     live_path.parent,
                                     minimum_epoch=_read_file_restore_epoch(live_path),
                                     migrate=True,
+                                    source_key_sidecar=safety_key,
+                                    allow_unreadable_secrets=_has_configured_key()
+                                    and not _key_sidecar(safety_backup).is_file(),
+                                    recovery_hold_at=hold_timestamp,
+                                )
+                                live_safety_key = (
+                                    None
+                                    if (
+                                        clear_key
+                                        or (_has_configured_key() and not had_key_file)
+                                    )
+                                    else safety_key
                                 )
                                 if clear_key:
                                     _replace_live_database(
                                         rollback,
-                                        safety_key,
+                                        live_safety_key,
                                         rollback=True,
                                         clear_generated_key=True,
                                     )
                                 else:
                                     _replace_live_database(
                                         rollback,
-                                        safety_key,
+                                        live_safety_key,
                                         rollback=True,
                                     )
                                 rollback = None
                                 record_restore_epoch(rollback_epoch, live_path)
+                                _clear_active_llm_rerank_cache()
                                 _clear_restore_journal()
                             except Exception:
                                 rollback_failed = True
@@ -2407,7 +3662,8 @@ def restore_backup(backup_id: str) -> dict:
                             rollback_failed = True
                     raise
             safety_record = _backup_record(safety_backup)
-            _prune_backups()
+            if hold_timestamp is None:
+                _prune_backups(preserve_ids={backup_id, safety_backup.stem})
             return {
                 "restored_backup": backup_id,
                 "safety_backup": safety_record,
@@ -2415,6 +3671,11 @@ def restore_backup(backup_id: str) -> dict:
         except ProfileDeletedError:
             raise
         except Exception as exc:
+            if isinstance(exc, BackupError) and str(exc) in {
+                PROFILE_RESTORE_LOCK_BUSY_ERROR,
+                "The profile restore lockfile path is invalid.",
+            }:
+                raise
             if not isinstance(exc, BackupError):
                 LOGGER.exception("Bookward restore failed")
             detail = safe_error_message(exc, limit=200)
@@ -2437,14 +3698,55 @@ def restore_backup(backup_id: str) -> dict:
 
 
 def _run_scheduled_auth_backup(stop: Any = None) -> dict | None:
+    from .auth_retention import prune_auth_registry
+    from .profiles import auth_path, profiles_journal_summary
+
+    if _backup_stop_requested(stop):
+        return None
+    auth_hold: str | bool | None = False
+    if auth_path().is_file():
+        auth_hold = _auth_recovery_hold_value()
+        if not auth_hold:
+            try:
+                prune_auth_registry()
+            except Exception:
+                LOGGER.exception("Scheduled Bookward identity-registry pruning failed")
+    if _backup_stop_requested(stop):
+        return None
+    scrubbed_pending = False
     if has_pending_auth_backup_scrubs():
         retry_pending_auth_backup_scrubs()
+        scrubbed_pending = True
+    if backup_interval_hours() <= 0:
+        return None
+    if auth_hold is False:
+        auth_hold = _auth_recovery_hold_value()
+    if isinstance(auth_hold, str):
+        LOGGER.warning(
+            "Scheduled identity-registry backup skipped while recovery hold is active; "
+            "new account-registry changes are not backed up until the recovery hold is released"
+        )
+        return None
+    if auth_hold is True:
+        LOGGER.warning(
+            "Scheduled identity-registry backup skipped because recovery hold status could not be read"
+        )
+        return None
+    if scrubbed_pending:
         return None
     if _backup_stop_requested(stop):
         return None
-    if auth_backup_is_due():
-        return create_auth_backup()
-    return None
+    if not auth_backup_is_due():
+        return None
+    if any(
+        profile["has_recovery_hold"] or profile["has_restore_journal"]
+        for profile in profiles_journal_summary(include_recovery_hold=True)
+    ):
+        LOGGER.warning(
+            "Scheduled identity-registry backup skipped while a profile recovery hold is active"
+        )
+        return None
+    return create_auth_backup()
 
 
 def _run_scheduled_profile_backup(
@@ -2459,6 +3761,7 @@ def _run_scheduled_profile_backup(
             raise ProfileDeletedError("Profile has been deleted")
         if _has_restore_journal() or lock.is_locked():
             return None
+        interval_enabled = backup_interval_hours() > 0
         with lock.scheduler_guard() as can_schedule:
             if (
                 not can_schedule
@@ -2466,6 +3769,20 @@ def _run_scheduled_profile_backup(
                 or _has_restore_journal()
                 or lock.is_locked()
             ):
+                return None
+            profile_hold = _recovery_hold_value() if interval_enabled else None
+            if isinstance(profile_hold, str):
+                LOGGER.warning(
+                    "Scheduled Bookward backup skipped for profile %s while recovery hold is active; "
+                    "new profile data is not backed up until the recovery hold is released",
+                    profile_id,
+                )
+                return None
+            if profile_hold is True:
+                LOGGER.warning(
+                    "Scheduled Bookward backup skipped for profile %s because recovery hold status could not be read",
+                    profile_id,
+                )
                 return None
             try:
                 if maintenance_is_due():
@@ -2477,7 +3794,7 @@ def _run_scheduled_profile_backup(
                     "Scheduled Bookward storage maintenance failed for profile %s",
                     profile_id,
                 )
-        if _backup_stop_requested(stop):
+        if not interval_enabled or _backup_stop_requested(stop):
             return None
         with _profile_backup_lock(live_path).try_acquire() as acquired:
             if not acquired:
@@ -2491,7 +3808,14 @@ def _run_scheduled_profile_backup(
                 or not backup_is_due()
             ):
                 return None
-            return create_backup()
+            try:
+                return create_backup(trigger="scheduled")
+            except RecoveryHoldError:
+                LOGGER.info(
+                    "Scheduled Bookward backup skipped for profile %s while recovery hold is active",
+                    profile_id,
+                )
+                return None
 
 
 def _prune_disabled_profile_backups(
@@ -2506,9 +3830,33 @@ def _prune_disabled_profile_backups(
         with _profile_backup_lock(live_path).try_acquire() as acquired:
             if not acquired:
                 return
-            if is_database_deleted(live_path):
-                raise ProfileDeletedError("Profile has been deleted")
-            _prune_backups(expire_before=expire_before)
+            with database_lock(live_path).try_shared() as db_shared:
+                if not db_shared or _has_restore_journal():
+                    return
+                if is_database_deleted(live_path):
+                    raise ProfileDeletedError("Profile has been deleted")
+                try:
+                    db_missing = (
+                        not live_path.is_file() or live_path.stat().st_size == 0
+                    )
+                except OSError:
+                    LOGGER.warning(
+                        "Scheduled Bookward backup pruning skipped for disabled profile %s "
+                        "because profile database status could not be read",
+                        profile_id,
+                    )
+                    return
+                if db_missing:
+                    if list_backups():
+                        LOGGER.warning(
+                            "Scheduled Bookward backup pruning skipped for disabled profile %s "
+                            "while profile database is missing and surviving snapshots exist",
+                            profile_id,
+                        )
+                    return
+                if recovery_hold_active() or auth_recovery_hold_active():
+                    return
+                _prune_backups(expire_before=expire_before)
 
 
 async def backup_scheduler_loop(stop: asyncio.Event) -> None:
@@ -2552,6 +3900,11 @@ async def backup_scheduler_loop(stop: asyncio.Event) -> None:
                         await asyncio.to_thread(_run_scheduled_profile_backup, profile_id)
                 except ProfileDeletedError:
                     continue
+                except RecoveryHoldError:
+                    LOGGER.info(
+                        "Scheduled Bookward backup skipped for profile %s while recovery hold is active",
+                        profile_id,
+                    )
                 except Exception:
                     profile_retry_at[profile_id] = monotonic() + PROFILE_BACKUP_FAILURE_RETRY_SECONDS
                     LOGGER.exception("Scheduled Bookward backup failed for profile %s", profile_id)

@@ -20,7 +20,9 @@ from .decision_evidence import (
     _unreferenced_scoring_batch_ids,
     is_storage_retention_enabled,
 )
-from .embeddings import resolve_embedding_target
+from .embeddings import read_embedding_target_fence
+from .jobs import verify_active_job_claim
+from .read_dates import normalized_date_sql
 
 
 TELEMETRY_RETENTION_DAYS = 90
@@ -117,7 +119,9 @@ class _BatchRunner:
                 self.batches_committed += 1
             return deleted
         with transaction() as con:
+            verify_active_job_claim(con)
             deleted = max(0, int(fn(con, step_limit) or 0))
+            verify_active_job_claim(con)
         if deleted > 0:
             self.batches_committed += 1
         return deleted
@@ -335,20 +339,8 @@ def prune_stale_and_dismissed_embeddings(
             "removed_dismissed": 0,
         }
 
-    configured = _read_with_connection(
-        connection,
-        lambda con: {
-            str(row["key"]): str(row["value"])
-            for row in con.execute(
-                "SELECT key, value FROM settings "
-                "WHERE key IN ('embedding_backend', 'embedding_model')"
-            ).fetchall()
-        },
-    )
-    backend, model = resolve_embedding_target(
-        configured.get("embedding_backend") or settings.embedding_backend,
-        configured.get("embedding_model") or settings.embedding_model,
-    )
+    initial_fence = _read_with_connection(connection, read_embedding_target_fence)
+    backend, model = initial_fence.backend, initial_fence.model
 
     removed_virtual_or_orphan = runner.drain(
         lambda con, limit: con.execute(
@@ -379,39 +371,43 @@ def prune_stale_and_dismissed_embeddings(
         ).rowcount
     )
 
-    # Guard against cache thrashing: only remove vectors from other backend/model
-    # pairs once the resolved active target is actually populated in `embeddings`.
+    # Guard against cache thrashing and settings supersession: verify inside
+    # each write transaction that the active configuration has not changed and
+    # that the resolved active target is already populated in `embeddings`.
     removed_stale_model = 0
     if not runner.budget_exhausted() and backend and model:
-        has_active_embeddings = _read_with_connection(
-            connection,
-            lambda con: (
+        def _delete_stale_model_batch(con, limit: int) -> int:
+            if read_embedding_target_fence(con) != initial_fence:
+                return 0
+            has_active = (
                 con.execute(
                     "SELECT 1 FROM embeddings WHERE backend = ? AND model = ? LIMIT 1",
                     (backend, model),
                 ).fetchone()
                 is not None
-            ),
-        )
-        if has_active_embeddings:
-            removed_stale_model = runner.drain(
-                lambda con, limit: con.execute(
-                    """
-                    DELETE FROM embeddings
-                    WHERE rowid IN (
-                        SELECT rowid
-                        FROM embeddings
-                        WHERE backend != ? OR model != ?
-                        LIMIT ?
-                    )
-                    """,
-                    (backend, model, limit),
-                ).rowcount
             )
+            if not has_active:
+                return 0
+            return con.execute(
+                """
+                DELETE FROM embeddings
+                WHERE rowid IN (
+                    SELECT rowid
+                    FROM embeddings
+                    WHERE backend != ? OR model != ?
+                    LIMIT ?
+                )
+                """,
+                (backend, model, limit),
+            ).rowcount
+
+        removed_stale_model = runner.drain(_delete_stale_model_batch)
+
+    from .event_reversals import event_active_embedding_signal_sql, feedback_active_sql
 
     removed_dismissed = runner.drain(
         lambda con, limit: con.execute(
-            """
+            f"""
             DELETE FROM embeddings
             WHERE rowid IN (
                 SELECT rowid
@@ -428,19 +424,30 @@ def prune_stale_and_dismissed_embeddings(
                   )
                   AND entity_id NOT IN (
                       SELECT candidate_id FROM (
-                          SELECT candidate_id, occurred_at
-                          FROM recommendation_events
-                          WHERE event_type IN ('save', 'reject', 'maybe_later', 'restore', 'read', 'librarr_import')
+                          SELECT e.candidate_id,
+                                 COALESCE(
+                                     CASE
+                                         WHEN e.event_type = 'read'
+                                          AND e.metadata IS NOT NULL
+                                          AND json_valid(e.metadata)
+                                         THEN datetime(json_extract(e.metadata, '$.rated_at'))
+                                     END,
+                                     e.occurred_at
+                                 ) AS occurred_at
+                          FROM recommendation_events e
+                          WHERE e.event_type IN ('save', 'reject', 'maybe_later', 'restore', 'read', 'librarr_import')
+                            AND {event_active_embedding_signal_sql('e', 'uf', 'en', 'ufn')}
                           UNION ALL
                           SELECT f.candidate_id, f.created_at AS occurred_at
                           FROM feedback f
                           WHERE f.action IN ('save', 'reject', 'maybe_later', 'restore')
+                            AND {feedback_active_sql('f')}
                             AND NOT EXISTS (
                                 SELECT 1 FROM recommendation_events e
                                 WHERE e.event_key = 'feedback:' || f.id
                             )
                       )
-                      ORDER BY datetime(occurred_at) DESC
+                      ORDER BY datetime({normalized_date_sql("occurred_at")}) DESC
                       LIMIT 5000
                   )
                 LIMIT ?
@@ -588,15 +595,21 @@ def prune_operational_tables(
                     FROM notification_deliveries d
                     WHERE d.status IN ('sent', 'failed')
                       AND d.period_key != ?
-                      AND datetime(COALESCE(d.sent_at, d.updated_at, d.created_at)) < datetime(?)
-                      AND d.id NOT IN (
-                          SELECT kept.id
-                          FROM notification_deliveries kept
-                          WHERE kept.channel = d.channel
-                            AND kept.status IN ('sent', 'failed')
-                          ORDER BY datetime(COALESCE(kept.sent_at, kept.updated_at, kept.created_at)) DESC,
-                                   kept.rowid DESC
-                          LIMIT ?
+                      AND (
+                          d.period_key LIKE 'test-%'
+                          OR (
+                              datetime(COALESCE(d.sent_at, d.updated_at, d.created_at)) < datetime(?)
+                              AND d.id NOT IN (
+                                  SELECT kept.id
+                                  FROM notification_deliveries kept
+                                  WHERE kept.channel = d.channel
+                                    AND kept.status IN ('sent', 'failed')
+                                    AND kept.period_key NOT LIKE 'test-%'
+                                  ORDER BY datetime(COALESCE(kept.sent_at, kept.updated_at, kept.created_at)) DESC,
+                                           kept.rowid DESC
+                                  LIMIT ?
+                              )
+                          )
                       )
                     LIMIT ?
                 )

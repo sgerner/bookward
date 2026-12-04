@@ -1,6 +1,12 @@
 const env = process.env;
 import type { RequestEvent } from "@sveltejs/kit";
-import { sanitizeEngineMessage, validateClientIpConfig } from "#lib/server/engine.js";
+import {
+  SERVICE_AUTH_MISMATCH_CODE,
+  isServiceAuthMismatchResponse,
+  recordServiceAuthMismatchWarning,
+  sanitizeEngineMessage,
+  validateClientIpConfig,
+} from "#lib/server/engine.js";
 import { currentClientIp, resolveClientAddress } from "#lib/server/request-context.js";
 
 const engineBase = (env.ENGINE_URL || "http://127.0.0.1:8000").replace(/\/$/, "");
@@ -62,7 +68,8 @@ export async function proxyApi(event: RequestEvent) {
     const value = event.request.headers.get(name);
     if (value) headers.set(name, value);
   }
-  if (env.ENGINE_SERVICE_SECRET?.trim()) headers.set("x-bookward-service", env.ENGINE_SERVICE_SECRET);
+  const serviceSecret = env.ENGINE_SERVICE_SECRET?.trim();
+  if (serviceSecret) headers.set("x-bookward-service", serviceSecret);
   const clientIp = currentClientIp() ?? resolveClientAddress(event);
   if (clientIp) headers.set("x-bookward-client-ip", clientIp);
 
@@ -89,32 +96,56 @@ export async function proxyApi(event: RequestEvent) {
 
   const responseHeaders = corsHeaders(event.request, methods);
   if (!upstream.ok) {
-    for (const name of ["etag", "location", "retry-after", "www-authenticate"]) {
-      const value = upstream.headers.get(name);
-      if (value) responseHeaders.set(name, value);
-    }
     responseHeaders.set("content-type", "application/json");
     responseHeaders.set("cache-control", "no-store");
     if (event.request.method === "HEAD") {
+      const headerMismatch = isServiceAuthMismatchResponse(upstream.status, upstream.headers);
+      if (headerMismatch) {
+        recordServiceAuthMismatchWarning("API proxy");
+      } else {
+        for (const name of ["etag", "location", "retry-after", "www-authenticate"]) {
+          const value = upstream.headers.get(name);
+          if (value) responseHeaders.set(name, value);
+        }
+      }
       await upstream.body?.cancel().catch(() => {});
       return new Response(null, {
-        status: upstream.status,
-        statusText: upstream.statusText,
+        status: headerMismatch ? 503 : upstream.status,
+        statusText: headerMismatch ? "Service Unavailable" : upstream.statusText,
         headers: responseHeaders,
       });
     }
     const rawBody = await upstream.text().catch(() => "");
+    let parsedBody: unknown = undefined;
     let rawDetail: unknown = rawBody || undefined;
     if (rawBody.trim()) {
       try {
-        const parsed = JSON.parse(rawBody) as unknown;
+        parsedBody = JSON.parse(rawBody) as unknown;
         rawDetail =
-          parsed && typeof parsed === "object" && "detail" in parsed
-            ? (parsed as { detail?: unknown }).detail
-            : parsed;
+          parsedBody && typeof parsedBody === "object" && "detail" in parsedBody
+            ? (parsedBody as { detail?: unknown }).detail
+            : parsedBody;
       } catch {
         rawDetail = rawBody;
       }
+    }
+    if (isServiceAuthMismatchResponse(upstream.status, upstream.headers, parsedBody)) {
+      recordServiceAuthMismatchWarning("API proxy");
+      return new Response(
+        JSON.stringify({
+          detail: "Bookward API is unavailable",
+          code: SERVICE_AUTH_MISMATCH_CODE,
+        }),
+        {
+          status: 503,
+          statusText: "Service Unavailable",
+          headers: responseHeaders,
+        },
+      );
+    }
+    for (const name of ["etag", "location", "retry-after", "www-authenticate"]) {
+      const value = upstream.headers.get(name);
+      if (value) responseHeaders.set(name, value);
     }
     const sanitizedDetail =
       upstream.status < 500 &&
@@ -156,14 +187,14 @@ export async function proxyApi(event: RequestEvent) {
     const value = upstream.headers.get(name);
     if (value) responseHeaders.set(name, value);
   }
-  const exposedHeaders = [
-    responseHeaders.has("x-bookward-has-more") ? "X-Bookward-Has-More" : null,
+  if (
+    responseHeaders.has("x-bookward-has-more") ||
     responseHeaders.has("x-bookward-recommendation-run")
-      ? "X-Bookward-Recommendation-Run"
-      : null,
-  ].filter(Boolean);
-  if (exposedHeaders.length > 0) {
-    responseHeaders.set("access-control-expose-headers", exposedHeaders.join(", "));
+  ) {
+    responseHeaders.set(
+      "access-control-expose-headers",
+      "X-Bookward-Has-More, X-Bookward-Recommendation-Run",
+    );
   }
   return new Response(upstream.body, {
     status: upstream.status,

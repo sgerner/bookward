@@ -3013,7 +3013,6 @@ def test_upsert_settings_seals_all_registered_keys_and_clears_empty_values(
             "digest_smtp_password",
             "digest_smtp_username",
             "embedding_api_key",
-            "goodreads_rss_url",
             "librarr_api_key",
             "llm_rerank_api_key",
             "nyt_api_key",
@@ -3642,6 +3641,67 @@ def test_tracked_recommendations_defers_url_formatting_until_after_pagination(da
     overview_slice, _ = main_module.tracked_recommendations(limit=24, recommended_limit=4)
     assert len(overview_slice) == 5
     assert urlparse_calls == 5
+
+    # Paginated discovery slice (offset=24, limit=8) formats only the 8 returned items
+    httpx_calls = 0
+    urlparse_calls = 0
+    paged_slice, paged_run_id, paged_has_more = main_module.tracked_recommendations_page(
+        status="recommended", limit=8, offset=24
+    )
+    assert len(paged_slice) == 8
+    assert paged_run_id
+    assert paged_has_more is True
+    assert urlparse_calls == 8
+
+    # Non-discovery +1 lookahead formats only the returned cap, never the extra lookahead row
+    with main_module.transaction() as con:
+        extra_rejected = con.execute(
+            """INSERT INTO candidates(
+                title,author,description,cover_url,source_url,source_id,
+                genres,score,explanation,status,normalized_key,isbn13
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                "Second Rejected Book",
+                "Rejected Writer Two",
+                "Description",
+                "",
+                "https://openlibrary.org/people/reader/lists/OL99L",
+                source_id,
+                '["Fiction"]',
+                12.0,
+                '["Rejected"]',
+                "rejected",
+                "second-rejected-book::rejected-writer-two",
+                "",
+            ),
+        )
+        con.execute(
+            """INSERT OR REPLACE INTO candidate_quality(
+                candidate_id,quality_status,quality_score,audit_version,metadata_version,work_id,provider
+            ) VALUES(?,?,?,?,?,?,?)""",
+            (
+                extra_rejected.lastrowid,
+                "accepted",
+                1.0,
+                "builtin-curated-v1",
+                "catalog-metadata-v1",
+                "/works/OL901W",
+                "openlibrary",
+            ),
+        )
+        con.execute(
+            "INSERT INTO feedback(candidate_id,action) VALUES(?,?)",
+            (extra_rejected.lastrowid, "reject"),
+        )
+    httpx_calls = 0
+    urlparse_calls = 0
+    rejected_page, rejected_run_id, rejected_has_more = main_module.tracked_recommendations_page(
+        status="decisions", limit=1, offset=0
+    )
+    assert len(rejected_page) == 1
+    assert rejected_run_id == ""
+    assert rejected_has_more is True
+    assert urlparse_calls == 1
 
     # Personalization failure fallback still formats URLs for the returned slice
     def broken_personalize(*_args, **_kwargs):
@@ -6796,48 +6856,261 @@ def test_invalid_storygraph_rating_rolls_back_all_rows(database):
 
 
 def test_unsupported_csv_headers_name_supported_formats(database):
+    expected = (
+        r"Goodreads.*StoryGraph.*BookWyrm.*Calibre.*Open Library.*OpenReads.*LibraryThing"
+    )
     payload = b"Heading,Writer,Rating\nSome Book,Someone,4\n"
-    with pytest.raises(ValueError, match="Goodreads.*StoryGraph"):
+    with pytest.raises(ValueError, match=expected):
         import_csv(payload)
-    calibre_like = b"Title,Authors,Publisher\nSome Book,Someone,Press\n"
-    with pytest.raises(ValueError, match="Goodreads.*StoryGraph"):
-        import_csv(calibre_like)
+    unidentified_authors = b"Title,Authors,Publisher\nSome Book,Someone,Press\n"
+    with pytest.raises(ValueError, match=expected):
+        import_csv(unidentified_authors)
+    bad_tsv = b"Item\tCost\nNotebook\t12\n"
+    with pytest.raises(ValueError, match=expected):
+        import_csv(bad_tsv)
 
 
-def test_csv_upload_routes_handle_storygraph_and_goodreads(database):
-    storygraph_csv = (
-        "Title,Authors,ISBN/UID,Read Status,Last Date Read,Star Rating\n"
-        "Piranesi,Susanna Clarke,9781635575637,read,2025/08/12,4.75\n"
+def test_open_tracker_csv_and_tsv_formats_normalize_fields_and_scale_calibre_ratings(
+    database,
+):
+    bookwyrm_csv = (
+        "remote_id,title,author_text,isbn_13,isbn_10,shelf_name,rating,finish_dates,stopped_dates\n"
+        'https://bookwyrm.example/book/1,"The Dispossessed",Ursula K. Le Guin,9780061054884,,Read,4.5,"2023-01-10, 2025-02-14",\n'
+        'https://bookwyrm.example/book/2,"Good Omens","Neil Gaiman, Terry Pratchett",,0060853980,to-read,,2024-01-01,\n'
+        'https://bookwyrm.example/book/3,"Dropped Novel",Some Writer,,,,2.0,,2024-04-01\n'
     ).encode("utf-8")
-    goodreads_csv_bytes = (
-        "Title,Author,My Rating,Date Read,Exclusive Shelf\n"
-        "Dune,Frank Herbert,5,2025/07/01,read\n"
+    assert import_csv(bookwyrm_csv) == {"imported": 1, "source": "bookwyrm_csv"}
+    assert row(
+        "SELECT title, author, additional_authors, rating, read_at, isbn, source "
+        "FROM reads WHERE title='The Dispossessed'"
+    ) == {
+        "title": "The Dispossessed",
+        "author": "Ursula K. Le Guin",
+        "additional_authors": "",
+        "rating": 4.5,
+        "read_at": "2025-02-14",
+        "isbn": "9780061054884",
+        "source": "bookwyrm_csv",
+    }
+
+    calibre_cli_csv = (
+        "id,title,authors,author_sort,isbn,identifiers,rating,tags,timestamp,#date_read,uuid\n"
+        '1,"Ancillary Justice",Ann Leckie,"Leckie, Ann",,isbn:031624662X,9,"Science Fiction, read",2025-01-01T00:00:00+00:00,2025-03-10,uuid-1\n'
+        '2,"Two Star Book","Amal El-Mohtar & Max Gladstone","El-Mohtar, Amal & Gladstone, Max",9781534431003,,4,"Fiction",2025-01-02T00:00:00+00:00,,uuid-2\n'
+        '3,"Unread Queue",Queued Writer,"Writer, Queued",9780441172719,,8,"to-read",2025-01-03T00:00:00+00:00,,uuid-3\n'
+        '4,"Abandoned Ebook",Skip Writer,"Writer, Skip",,,6,"dnf",2025-01-04T00:00:00+00:00,,uuid-4\n'
     ).encode("utf-8")
+    assert import_csv(calibre_cli_csv) == {"imported": 2, "source": "calibre_csv"}
+    assert row(
+        "SELECT author, rating, read_at, isbn, source FROM reads WHERE title='Ancillary Justice'"
+    ) == {
+        "author": "Ann Leckie",
+        "rating": 4.5,
+        "read_at": "2025-03-10",
+        "isbn": "9780316246620",
+        "source": "calibre_csv",
+    }
+    assert row(
+        "SELECT author, additional_authors, rating, read_at, isbn, source "
+        "FROM reads WHERE title='Two Star Book'"
+    ) == {
+        "author": "Amal El-Mohtar",
+        "additional_authors": "Max Gladstone",
+        "rating": 2.0,
+        "read_at": None,
+        "isbn": "9781534431003",
+        "source": "calibre_csv",
+    }
+
+    calibre_gui_csv = (
+        "Title,Authors,Author Sort,ISBN,Rating,Tags,Timestamp,UUID\n"
+        '"Parable of the Sower","Octavia E. Butler","Butler, Octavia E.",9780446675505,10,"Read",2025-04-01,uuid-gui\n'
+    ).encode("utf-8-sig")
+    assert import_csv(calibre_gui_csv) == {"imported": 1, "source": "calibre_csv"}
+    assert row(
+        "SELECT rating, read_at, isbn, source FROM reads WHERE title='Parable of the Sower'"
+    ) == {
+        "rating": 5.0,
+        "read_at": None,
+        "isbn": "9780446675505",
+        "source": "calibre_csv",
+    }
+
+    invalid_calibre = (
+        "title,authors,rating,isbn\n"
+        "Valid Calibre Book,Writer One,8,\n"
+        "Too High Rating,Writer Two,12,\n"
+    ).encode("utf-8")
+    with pytest.raises(ValueError, match="CSV row 3.*Too High Rating.*No books were imported"):
+        import_csv(invalid_calibre)
+    assert row("SELECT COUNT(*) count FROM reads WHERE title='Valid Calibre Book'")["count"] == 0
+
+    openlibrary_csv = (
+        "Work ID,Title,Authors,First Publish Year,Edition ID,ISBN,Bookshelf,My Ratings,RatingsDate\n"
+        'OL45804W,"Left Hand of Darkness",Ursula K. Le Guin,1969,OL7353617M,0441478123,Already Read,5,2024-11-20\n'
+        'OL99999W,"Queued OL Book",Another Author,2020,OL1111111M,,Want to Read,0,2025-01-05\n'
+    ).encode("utf-8")
+    assert import_csv(openlibrary_csv) == {"imported": 1, "source": "openlibrary_csv"}
+    assert row(
+        "SELECT author, rating, read_at, isbn, source FROM reads WHERE title='Left Hand of Darkness'"
+    ) == {
+        "author": "Ursula K. Le Guin",
+        "rating": 5.0,
+        "read_at": "2024-11-20",
+        "isbn": "9780441478125",
+        "source": "openlibrary_csv",
+    }
+
+    openreads_csv = (
+        "title,subtitle,author,isbn,olid,tags,my_review,book_format,status,rating,readings\n"
+        '"Station Eleven",,Emily St. John Mandel,9780385353304,OL16805660W,sci-fi|||||post-apocalyptic,,paperback,finished,4.5,2024-06-01|2024-06-14|0\n'
+        '"Unfinished OpenReads",,Some Author,,,dnf,,ebook,unfinished,2.0,\n'
+    ).encode("utf-8")
+    assert import_csv(openreads_csv) == {"imported": 1, "source": "openreads_csv"}
+    assert row(
+        "SELECT author, rating, read_at, isbn, source FROM reads WHERE title='Station Eleven'"
+    ) == {
+        "author": "Emily St. John Mandel",
+        "rating": 4.5,
+        "read_at": "2024-06-14",
+        "isbn": "9780385353304",
+        "source": "openreads_csv",
+    }
+
+    librarything_tsv = (
+        "Book ID\tTitle\tAuthor (First, Last)\tAuthor (Last, First)\tOther Authors\tISBNs\tStars\tCollections\tDate Read\n"
+        "101\tKindred\t\tButler, Octavia E.\t\t[0807083690]\t4.5\tYour library\tMay 12, 2024\n"
+        "102\tCustom Shelf Only\t\tWriter, Custom\t\t\t\tReference\t\n"
+    ).encode("utf-8")
+    assert import_csv(librarything_tsv) == {"imported": 1, "source": "librarything_tsv"}
+    assert row(
+        "SELECT author, rating, read_at, isbn, source FROM reads WHERE title='Kindred'"
+    ) == {
+        "author": "Octavia E. Butler",
+        "rating": 4.5,
+        "read_at": "2024-05-12",
+        "isbn": "9780807083697",
+        "source": "librarything_tsv",
+    }
+    assert row("SELECT COUNT(*) count FROM reads WHERE title='Custom Shelf Only'")["count"] == 0
+
+
+def test_csv_upload_routes_handle_all_seven_trackers_and_clear_demo_reads(database):
+    samples = [
+        (
+            "goodreads.csv",
+            "text/csv",
+            "goodreads_csv",
+            (
+                "Title,Author,My Rating,Date Read,Exclusive Shelf\n"
+                "Dune,Frank Herbert,5,2025/07/01,read\n"
+            ).encode("utf-8"),
+        ),
+        (
+            "storygraph.csv",
+            "text/csv",
+            "storygraph_csv",
+            (
+                "Title,Authors,ISBN/UID,Read Status,Last Date Read,Star Rating\n"
+                "Piranesi,Susanna Clarke,9781635575637,read,2025/08/12,4.75\n"
+            ).encode("utf-8"),
+        ),
+        (
+            "bookwyrm.csv",
+            "text/csv",
+            "bookwyrm_csv",
+            (
+                "remote_id,title,author_text,isbn_13,shelf_name,rating,finish_dates\n"
+                "https://bw.example/1,Hyperion,Dan Simmons,9780553283686,Read,4.5,2025-03-01\n"
+            ).encode("utf-8"),
+        ),
+        (
+            "calibre-cli.csv",
+            "text/csv",
+            "calibre_csv",
+            (
+                "id,title,authors,author_sort,isbn,rating,tags,timestamp,uuid\n"
+                '1, Solaris,Stanislaw Lem,"Lem, Stanislaw",9780156027601,8,read,2025-01-01,u1\n'
+            ).encode("utf-8"),
+        ),
+        (
+            "calibre-gui.csv",
+            "text/csv",
+            "calibre_csv",
+            (
+                "Title,Authors,Author Sort,ISBN,Rating,Tags,UUID\n"
+                'Foundation,Isaac Asimov,"Asimov, Isaac",9780553293357,10,Read,u2\n'
+            ).encode("utf-8"),
+        ),
+        (
+            "openlibrary.csv",
+            "text/csv",
+            "openlibrary_csv",
+            (
+                "Work ID,Title,Authors,First Publish Year,Bookshelf,My Ratings,RatingsDate\n"
+                "OL1W,Neuromancer,William Gibson,1984,Already Read,4,2025-02-10\n"
+            ).encode("utf-8"),
+        ),
+        (
+            "openreads.csv",
+            "text/csv",
+            "openreads_csv",
+            (
+                "title,author,isbn,olid,status,rating,finish_date\n"
+                "Children of Time,Adrian Tchaikovsky,9780316452502,OL2W,finished,5,2025-04-12\n"
+            ).encode("utf-8"),
+        ),
+        (
+            "librarything.tsv",
+            "text/tab-separated-values",
+            "librarything_tsv",
+            (
+                "Book Id\tTitle\tPrimary Author\tISBNs\tRating\tCollections\tDate Read\n"
+                "1\tBinti\tOkorafor, Nnedi\t[9780765385253]\t4.5\tYour library\t2025-05-09\n"
+            ).encode("utf-8"),
+        ),
+    ]
 
     with TestClient(app, headers=authenticated_headers()) as client:
-        sg_res = client.post(
-            "/api/import/csv",
-            files={"file": ("storygraph.csv", storygraph_csv, "text/csv")},
-        )
-        assert sg_res.status_code == 200
-        assert sg_res.json()["imported"] == 1
-        assert sg_res.json()["source"] == "storygraph_csv"
-        assert sg_res.json()["job_id"]
-
-        gr_res = client.post(
-            "/api/import/goodreads/csv",
-            files={"file": ("goodreads.csv", goodreads_csv_bytes, "text/csv")},
-        )
-        assert gr_res.status_code == 200
-        assert gr_res.json()["imported"] == 1
-        assert gr_res.json()["source"] == "goodreads_csv"
-
         bad_res = client.post(
             "/api/import/csv",
             files={"file": ("other.csv", b"Name,Price\nTea,5\n", "text/csv")},
         )
         assert bad_res.status_code == 400
-        assert "StoryGraph" in bad_res.json()["detail"]
+        for tracker_name in (
+            "Goodreads",
+            "The StoryGraph",
+            "BookWyrm",
+            "Calibre",
+            "Open Library",
+            "OpenReads",
+            "LibraryThing",
+        ):
+            assert tracker_name in bad_res.json()["detail"]
+        assert row("SELECT COUNT(*) count FROM reads WHERE source='demo'")["count"] > 0
+
+        for filename, media_type, expected_source, payload in samples:
+            with transaction() as con:
+                con.execute(
+                    "INSERT INTO reads(title, author, rating, source) "
+                    "VALUES('Seed Demo Read', 'Demo Author', 4, 'demo') "
+                    "ON CONFLICT(title, author) DO NOTHING"
+                )
+            endpoint = (
+                "/api/import/goodreads/csv"
+                if filename == "goodreads.csv"
+                else "/api/import/csv"
+            )
+            res = client.post(
+                endpoint,
+                files={"file": (filename, payload, media_type)},
+            )
+            assert res.status_code == 200, (filename, res.text)
+            body = res.json()
+            assert body["imported"] == 1
+            assert body["source"] == expected_source
+            assert body["job_id"]
+            assert row("SELECT COUNT(*) count FROM reads WHERE source='demo'")["count"] == 0
 
 
 @respx.mock
@@ -7250,3 +7523,1089 @@ def test_jsonld_entity_genres_deduplicate_with_catalog_and_suffixed_audiobooks_s
     ]
     filtered_bio = ingestion.filter_source_items(enriched, {"include_genres": "Biography"})
     assert [item["title"] for item in filtered_bio] == ["Greenlights (Unabridged)"]
+
+
+def test_lossless_arbitrary_imported_fractional_ratings_and_zero_conflict_preservation(database):
+    from afterword_engine.main import reading_history_scores
+
+    client = TestClient(app, headers=authenticated_headers())
+
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM goodreads_shelf_items")
+        con.execute(
+            "INSERT INTO reads(title, author, rating, read_at, source) VALUES(?, ?, ?, ?, ?)",
+            ("Manual Rated Classic", "Walter M. Miller, Jr.", 5, "2024-01-10", "manual"),
+        )
+        con.execute(
+            "INSERT INTO reads(title, author, rating, read_at, source) VALUES(?, ?, ?, ?, ?)",
+            ("Updated Rating Book", "Robert Jordan", 2, "2024-01-11", "manual"),
+        )
+        source_id = con.execute("SELECT id FROM sources WHERE is_default=1 LIMIT 1").fetchone()[0]
+        existing_cid = con.execute(
+            "INSERT INTO candidates(title,author,genres,description,score,status,source_id,normalized_key) "
+            "VALUES('Arbitrary Decimal Import','Writer Two','[\"fiction\"]','Imported decimal work.',50,'saved',?,?)",
+            (source_id, "arbitrary decimal import::writer two"),
+        ).lastrowid
+        new_cid = con.execute(
+            "INSERT INTO candidates(title,author,genres,description,score,status,source_id,normalized_key) "
+            "VALUES('Fresh Candidate','Writer Three','[\"fiction\"]','Unread candidate.',50,'saved',?,?)",
+            (source_id, "fresh candidate::writer three"),
+        ).lastrowid
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.95,metadata_confidence=1.0 "
+            "WHERE candidate_id IN (?,?)",
+            (existing_cid, new_cid),
+        )
+
+    # Arbitrary valid imported fractional values in (0, 5] (including <0.25 and non-quarter decimals)
+    # are ingested losslessly, while 0 maps to None and preserves existing ratings on conflict.
+    payload = (
+        "Title,Authors,Read Status,Last Date Read,Star Rating\n"
+        '"Manual Rated Classic","Walter M. Miller, Jr.",read,2024/02/05,0\n'
+        '"Updated Rating Book","Robert Jordan",read,2024/02/06,3.75\n'
+        '"Tiny Star","Writer One",read,2024/03/01,0.1\n'
+        '"Arbitrary Decimal Import","Writer Two",read,2024/03/05,3.33\n'
+        '"Goodreads Custom Decimal","Writer Four",read,2024/03/08,4.3\n'
+    ).encode("utf-8")
+
+    assert import_csv(payload) == {"imported": 5, "source": "storygraph_csv"}
+
+    imported_rows = {
+        item["title"]: item
+        for item in rows("SELECT id, title, rating, read_at FROM reads ORDER BY id")
+    }
+    assert imported_rows["Manual Rated Classic"]["rating"] == 5.0
+    assert imported_rows["Updated Rating Book"]["rating"] == 3.75
+    assert imported_rows["Tiny Star"]["rating"] == pytest.approx(0.1)
+    assert imported_rows["Arbitrary Decimal Import"]["rating"] == pytest.approx(3.33)
+    assert imported_rows["Goodreads Custom Decimal"]["rating"] == pytest.approx(4.3)
+
+    # GET /api/reading-history and date-only PUT preserve arbitrary imported fractional values losslessly.
+    arb_id = int(imported_rows["Arbitrary Decimal Import"]["id"])
+    history_items = {item["id"]: item for item in client.get("/api/reading-history").json()}
+    assert history_items[arb_id]["rating"] == pytest.approx(3.33)
+
+    date_only = client.put(
+        f"/api/reading-history/{arb_id}",
+        json={"read_at": "2024-04-01"},
+    )
+    assert date_only.status_code == 200
+    assert date_only.json()["rating"] == pytest.approx(3.33)
+    assert date_only.json()["read_at"] == "2024-04-01"
+
+    # Unrated Mark Read on an already-present imported read preserves 3.33, while explicit rating=None clears it.
+    preserved_mark = client.post(f"/api/recommendations/{existing_cid}/read", json={})
+    assert preserved_mark.status_code == 200
+    assert preserved_mark.json()["already_present"] is True
+    assert preserved_mark.json()["rating"] == pytest.approx(3.33)
+
+    # Interactive Mark Read and history PUT both accept 0.25 steps and reject non-quarter decimals.
+    for invalid_step in (0.1, 3.33, 4.3, 0, 5.25):
+        assert client.post(f"/api/recommendations/{new_cid}/read", json={"rating": invalid_step}).status_code == 422
+        assert client.put(f"/api/reading-history/{arb_id}", json={"rating": invalid_step}).status_code == 422
+    assert client.post(f"/api/recommendations/{new_cid}/read", json={"rating": ""}).status_code == 400
+
+    quarter_mark = client.post(f"/api/recommendations/{new_cid}/read", json={"rating": 4.25})
+    assert quarter_mark.status_code == 200
+    assert quarter_mark.json()["rating"] == 4.25
+
+    # Scoring and reading_history_scores include arbitrary imported fractional reads in (0, 5].
+    asyncio.run(score_all())
+    scored_history = asyncio.run(reading_history_scores(offset=0, limit=20))
+    assert len(scored_history) == 6
+    assert all(entry["algorithm_score"] is not None for entry in scored_history)
+
+    # Out-of-bounds CSV ratings (<0 or >5) still fail closed and roll back.
+    for bad_csv_rating in ("-0.25", "5.5"):
+        bad_csv = (
+            "Title,Authors,Read Status,Star Rating\n"
+            f"Out Of Range,Writer Five,read,{bad_csv_rating}\n"
+        ).encode("utf-8")
+        with pytest.raises(ValueError, match="CSV row 2.*Out Of Range.*No books were imported"):
+            import_csv(bad_csv)
+
+
+def test_sub_one_star_storygraph_dislikes_enter_scoring_era_history_scores_and_replay_with_whole_star_parity(
+    database,
+):
+    from pathlib import Path
+    import sys
+    from afterword_engine.embeddings import content_hash, get_embedder
+    from afterword_engine.main import _rated_publication_years, reading_history_scores
+    from afterword_engine.publication_era_signal import _rating as era_rating
+    from afterword_engine.ranking import rank_candidates
+    from afterword_engine.scoring import document, score_all
+
+    scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import evaluate_ranking
+
+    # 1. Whole-star parity check: rank_candidates produces identical scores and 1-2★ explanation.
+    whole_reads = [
+        {"id": 1, "title": "Loved Space Opera", "author": "Star Author", "rating": 5, "read_at": "2025-01-01"},
+        {"id": 2, "title": "Disliked Noir", "author": "Noir Author", "rating": 1, "read_at": "2025-01-02"},
+        {"id": 3, "title": "Neutral Mystery", "author": "Mid Author", "rating": 3, "read_at": "2025-01-03"},
+    ]
+    read_vecs = [
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+    ]
+    cand = [{"id": 10, "title": "Another Noir", "author": "Other Writer", "source_weight": 1.0}]
+    cand_vecs = [[0.0, 0.98, 0.02]]
+    whole_ranked = rank_candidates(whole_reads, read_vecs, cand, cand_vecs)[0]
+    assert "Reduced: similar to a 1–2★ book — Disliked Noir" in whole_ranked["explanation"]
+
+    # Grounded <1★ neighbor explanation for sub-1-star negative neighbors.
+    sub_reads = [
+        whole_reads[0],
+        {**whole_reads[1], "rating": 0.5},
+        whole_reads[2],
+    ]
+    sub_ranked = rank_candidates(sub_reads, read_vecs, cand, cand_vecs)[0]
+    assert "Reduced: similar to a 0.5★ book — Disliked Noir" in sub_ranked["explanation"]
+    assert all("1–2★" not in reason for reason in sub_ranked["explanation"])
+
+    # Verify >30-point disliked-author score inflation is removed when 0.25, 0.5, 0.75 dislikes are retained.
+    anchor_reads = [
+        {"id": 1, "title": "Early Hit", "author": "Disliked Author", "rating": 4.5, "read_at": "2025-01-01"},
+        *[
+            {"id": i, "title": f"Loved Sci-Fi {i}", "author": f"Great Author {i}", "rating": 5.0, "read_at": f"2025-01-0{i}"}
+            for i in range(2, 6)
+        ],
+    ]
+    sub_one_dislikes = [
+        {"id": 10 + i, "title": f"Bad Sci-Fi {i}", "author": "Disliked Author", "rating": r, "read_at": f"2025-02-0{i + 1}"}
+        for i, r in enumerate([0.25, 0.5, 0.75])
+    ]
+    same_topic_vecs = [[0.6, 0.8, 0.0], *([[1.0, 0.0, 0.0]] * 4)]
+    dislike_vecs = [[0.0, 1.0, 0.0]] * len(sub_one_dislikes)
+    inflated_cand = [{"id": 77, "title": "Next Book", "author": "Disliked Author", "source_weight": 1.0}]
+    inflated_without_sub_one = rank_candidates(anchor_reads, same_topic_vecs, inflated_cand, [[0.0, 1.0, 0.0]])[0]["score"]
+    corrected_with_sub_one = rank_candidates(
+        anchor_reads + sub_one_dislikes,
+        same_topic_vecs + dislike_vecs,
+        inflated_cand,
+        [[0.0, 1.0, 0.0]],
+    )[0]["score"]
+    assert inflated_without_sub_one - corrected_with_sub_one > 30.0
+
+    # 2. End-to-end StoryGraph import of 0.25, 0.5, 0.75 dislikes penalizes the disliked author in score_all.
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+        con.execute("DELETE FROM candidates")
+        source_id = con.execute("SELECT id FROM sources WHERE is_default=1 LIMIT 1").fetchone()[0]
+        cid = con.execute(
+            "INSERT INTO candidates(title,author,genres,description,score,status,source_id,normalized_key) "
+            "VALUES('New Flop','Disliked Author','[\"fiction\"]','Another book by the disliked author.',50,'recommended',?,?)",
+            (source_id, "new flop::disliked author"),
+        ).lastrowid
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.95,metadata_confidence=1.0 "
+            "WHERE candidate_id=?",
+            (cid,),
+        )
+
+    baseline_csv = (
+        "Title,Authors,Read Status,Last Date Read,Star Rating\n"
+        "Loved Anchor 1,Beloved Writer A,read,2025/01/01,5.0\n"
+        "Loved Anchor 2,Beloved Writer B,read,2025/01/02,5.0\n"
+        "Loved Anchor 3,Beloved Writer C,read,2025/01/03,4.75\n"
+        "Loved Anchor 4,Beloved Writer D,read,2025/01/04,5.0\n"
+        "Loved Anchor 5,Beloved Writer E,read,2025/01/05,4.75\n"
+    ).encode("utf-8")
+    import_csv(baseline_csv)
+    asyncio.run(score_all())
+    unpenalized_score = row("SELECT score FROM candidates WHERE id=?", (cid,))["score"]
+
+    dislikes_csv = (
+        "Title,Authors,Read Status,Last Date Read,Star Rating\n"
+        "New Flop Prequel,Disliked Author,read,2025/02/01,0.25\n"
+        "Another Flop by Author,Disliked Author,read,2025/02/02,0.5\n"
+        "Third Flop by Author,Disliked Author,read,2025/02/03,0.75\n"
+    ).encode("utf-8")
+    assert import_csv(dislikes_csv) == {"imported": 3, "source": "storygraph_csv"}
+
+    # All 3 sub-1-star dislikes are included in era signal, _rated_publication_years, score_all, and reading_history_scores.
+    all_reads = rows("SELECT * FROM reads ORDER BY id")
+    assert [era_rating(r) for r in all_reads] == [5.0, 5.0, 4.75, 5.0, 4.75, 0.25, 0.5, 0.75]
+    assert len(_rated_publication_years()) == 8
+
+    asyncio.run(score_all())
+    penalized = row("SELECT score, explanation FROM candidates WHERE id=?", (cid,))
+    assert penalized["score"] < unpenalized_score - 12.0
+    assert "Reduced: you rated books by this author poorly" in penalized["explanation"]
+
+    history_scores = asyncio.run(reading_history_scores(offset=0, limit=20))
+    assert len(history_scores) == 8
+    assert all(entry["algorithm_score"] is not None for entry in history_scores)
+
+    # Verify evaluate_ranking.prepare retains 0.25, 0.5, and 0.75 reads without dropping them as unrated.
+    embedder = get_embedder("local", "local-hash-v1", "", "")
+    synth_reads = []
+    synth_embeddings = []
+    vec_bytes = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32).tobytes()
+    for idx in range(1, 105):
+        rating_val = [0.25, 0.5, 0.75, 4.5][idx % 4]
+        item = {
+            "id": idx,
+            "title": f"Chrono Book {idx}",
+            "author": f"Chrono Author {idx}",
+            "rating": rating_val,
+            "read_at": f"2024-{(idx % 12) + 1:02d}-{(idx % 28) + 1:02d}",
+            "genres": "[]",
+            "description": "",
+        }
+        synth_reads.append(item)
+        synth_embeddings.append(
+            {
+                "entity_type": "read",
+                "entity_id": idx,
+                "backend": embedder.name,
+                "model": embedder.model,
+                "dimensions": 4,
+                "content_hash": content_hash(document(item)),
+                "vector": vec_bytes,
+            }
+        )
+    prepared_records, _, excluded = evaluate_ranking.prepare(
+        {"reads": synth_reads, "read_metadata": [], "embeddings": synth_embeddings},
+        embedder.name,
+        embedder.model,
+    )
+    assert excluded["unrated"] == 0
+    assert len(prepared_records) == 104
+
+
+@respx.mock
+def test_fetch_bytes_tracks_final_and_consecutive_permanent_redirect_urls(monkeypatch):
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))
+        ],
+    )
+    xml_body = '<?xml version="1.0"?><rss version="2.0"><channel></channel></rss>'
+
+    # 301 -> 308: both hops are permanent, so permanent_url reaches the final URL.
+    respx.get("https://93.184.216.34/perm-start").mock(
+        return_value=httpx.Response(
+            301, headers={"location": "https://step1.example.test/perm-mid"}
+        )
+    )
+    respx.get("https://93.184.216.34/perm-mid").mock(
+        return_value=httpx.Response(
+            308, headers={"location": "https://final.example.test/perm-end"}
+        )
+    )
+    respx.get("https://93.184.216.34/perm-end").mock(
+        return_value=httpx.Response(
+            200, text=xml_body, headers={"content-type": "application/rss+xml"}
+        )
+    )
+
+    two_tuple = asyncio.run(fetch_bytes("https://start.example.test/perm-start"))
+    assert len(two_tuple) == 2
+
+    three_tuple = asyncio.run(
+        fetch_bytes("https://start.example.test/perm-start", return_url=True)
+    )
+    assert len(three_tuple) == 3
+    assert three_tuple[2] == "https://final.example.test/perm-end"
+
+    _, _, final_url, permanent_url = asyncio.run(
+        fetch_bytes(
+            "https://start.example.test/perm-start", return_permanent_url=True
+        )
+    )
+    assert final_url == "https://final.example.test/perm-end"
+    assert permanent_url == "https://final.example.test/perm-end"
+
+    # 301 -> 302: permanent_url stops at the 301 target while final_url reaches the 302 target.
+    respx.get("https://93.184.216.34/mixed-start").mock(
+        return_value=httpx.Response(
+            301, headers={"location": "https://canonical.example.test/mixed-mid"}
+        )
+    )
+    respx.get("https://93.184.216.34/mixed-mid").mock(
+        return_value=httpx.Response(
+            302, headers={"location": "https://edge.example.test/mixed-end"}
+        )
+    )
+    respx.get("https://93.184.216.34/mixed-end").mock(
+        return_value=httpx.Response(
+            200, text=xml_body, headers={"content-type": "application/rss+xml"}
+        )
+    )
+    _, _, mixed_final, mixed_perm = asyncio.run(
+        fetch_bytes(
+            "https://start.example.test/mixed-start", return_permanent_url=True
+        )
+    )
+    assert mixed_final == "https://edge.example.test/mixed-end"
+    assert mixed_perm == "https://canonical.example.test/mixed-mid"
+
+    # 307 -> 301: once a temporary hop occurs, later 301 hops do not advance permanent_url.
+    respx.get("https://93.184.216.34/temp-first").mock(
+        return_value=httpx.Response(
+            307, headers={"location": "https://temp.example.test/after-307"}
+        )
+    )
+    respx.get("https://93.184.216.34/after-307").mock(
+        return_value=httpx.Response(
+            301, headers={"location": "https://later-perm.example.test/final"}
+        )
+    )
+    respx.get("https://93.184.216.34/final").mock(
+        return_value=httpx.Response(
+            200, text=xml_body, headers={"content-type": "application/rss+xml"}
+        )
+    )
+    _, _, temp_final, temp_perm = asyncio.run(
+        fetch_bytes(
+            "https://start.example.test/temp-first", return_permanent_url=True
+        )
+    )
+    assert temp_final == "https://later-perm.example.test/final"
+    assert temp_perm == "https://start.example.test/temp-first"
+
+
+@respx.mock
+def test_cover_host_matching_supports_www_and_feed_urls_while_rejecting_trackers_and_cross_tenants():
+    # Bare <-> www multi-label domain equivalence.
+    assert (
+        safe_cover_url(
+            "https://www.bookseller.example/covers/dune.jpg#frag",
+            "https://bookseller.example/books/dune",
+        )
+        == "https://www.bookseller.example/covers/dune.jpg"
+    )
+    assert (
+        safe_cover_url(
+            "https://bookseller.example/covers/dune.jpg",
+            "https://www.bookseller.example/books/dune",
+        )
+        == "https://bookseller.example/covers/dune.jpg"
+    )
+
+    # External item link + feed-hosted cover succeeds when feed_url is provided.
+    assert (
+        safe_cover_url(
+            "https://www.newsletter.example/assets/cover.jpg",
+            "https://bookshop.org/p/books/some-book",
+            "https://newsletter.example/feed.xml",
+        )
+        == "https://www.newsletter.example/assets/cover.jpg"
+    )
+    assert (
+        fallback_cover_url(
+            "Some Book",
+            "Jane Writer",
+            "https://www.newsletter.example/assets/cover.jpg",
+            "https://bookshop.org/p/books/some-book",
+            "https://newsletter.example/feed.xml",
+        )
+        == "https://www.newsletter.example/assets/cover.jpg"
+    )
+
+    # Trackers, cross-tenant subdomains, single-label hosts, and IP literals are rejected.
+    assert (
+        safe_cover_url(
+            "https://tracker.adnetwork.example/pixel.jpg",
+            "https://bookseller.example/books/dune",
+            "https://newsletter.example/feed.xml",
+        )
+        == ""
+    )
+    assert (
+        safe_cover_url(
+            "https://other.substack.com/image/cover.jpg",
+            "https://author.substack.com/p/review",
+            "https://substack.com/feed",
+        )
+        == ""
+    )
+    assert (
+        safe_cover_url(
+            "https://www.localhost/cover.jpg",
+            "https://localhost/books/1",
+        )
+        == ""
+    )
+    assert (
+        safe_cover_url(
+            "https://www.com/cover.jpg",
+            "https://com/books/1",
+        )
+        == ""
+    )
+    assert (
+        safe_cover_url(
+            "https://www.93.184.216.34/cover.jpg",
+            "https://93.184.216.34/books/1",
+        )
+        == ""
+    )
+
+    for host in ("localhost", "books.local", "127.0.0.1", "[::1]"):
+        assert safe_cover_url(f"https://{host}/cover.jpg", f"https://{host}/books/1") == ""
+
+    # resolve_book_metadata preserves a feed-hosted cover when catalog lookups return empty.
+    respx.get(OPEN_LIBRARY_SEARCH).mock(
+        return_value=httpx.Response(200, json={"docs": []})
+    )
+    respx.get(GOOGLE_BOOKS_SEARCH).mock(
+        return_value=httpx.Response(200, json={"items": []})
+    )
+    resolved = asyncio.run(
+        resolve_book_metadata(
+            "The Dispossessed",
+            "Ursula K. Le Guin",
+            "https://www.newsletter.example/covers/dispossessed.jpg",
+            "https://bookshop.org/p/books/the-dispossessed",
+            feed_url="https://newsletter.example/feed.xml",
+        )
+    )
+    assert (
+        resolved["cover_url"]
+        == "https://www.newsletter.example/covers/dispossessed.jpg"
+    )
+
+    # JSON Feed covers are scoped to the feed host, including its www alias.
+    json_feed = json.dumps(
+        {
+            "version": "https://jsonfeed.org/version/1.1",
+            "title": "Curated Reads",
+            "home_page_url": "https://magazine.example/books/",
+            "feed_url": "https://magazine.example/books.json",
+            "items": [
+                {
+                    "id": "1",
+                    "title": "Piranesi by Susanna Clarke",
+                    "url": "https://bookshop.org/p/books/piranesi",
+                    "image": "https://www.magazine.example/images/piranesi.jpg",
+                },
+                {
+                    "id": "2",
+                    "title": " Jonathan Strange & Mr Norrell by Susanna Clarke",
+                    "url": "https://retailer.example/books/strange-norrell",
+                    "banner_image": "https://www.retailer.example/covers/strange.jpg",
+                },
+            ],
+        }
+    ).encode("utf-8")
+    parsed_items = parse_book_items(
+        json_feed,
+        "application/feed+json",
+        "https://magazine.example/books.json",
+    )
+    assert [item["cover_url"] for item in parsed_items] == [
+        "https://www.magazine.example/images/piranesi.jpg",
+        "",
+    ]
+    parsed_without_source_url = parse_book_items(
+        json_feed,
+        "application/feed+json",
+        "",
+    )
+    assert [item["cover_url"] for item in parsed_without_source_url] == [
+        "https://www.magazine.example/images/piranesi.jpg",
+        "",
+    ]
+
+
+@respx.mock
+def test_redirected_feeds_propagate_canonical_urls_and_preserve_covers_across_preview_scan_and_serving(
+    database, monkeypatch
+):
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))
+        ],
+    )
+
+    def open_library_without_cover(request):
+        query_text = " ".join(
+            value
+            for values in parse_qs(request.url.query.decode("utf-8")).values()
+            for value in values
+        ).lower()
+        if "memory called empire" in query_text:
+            return httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "/works/OL20090884W",
+                            "title": "A Memory Called Empire",
+                            "author_name": ["Arkady Martine"],
+                            "first_publish_year": 2019,
+                            "subject": ["Science fiction"],
+                        }
+                    ]
+                },
+            )
+        if "desolation called peace" in query_text:
+            return httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "/works/OL21636496W",
+                            "title": "A Desolation Called Peace",
+                            "author_name": ["Arkady Martine"],
+                            "first_publish_year": 2021,
+                            "subject": ["Science fiction"],
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"docs": []})
+
+    respx.get(OPEN_LIBRARY_SEARCH).mock(side_effect=open_library_without_cover)
+    respx.get(GOOGLE_BOOKS_SEARCH).mock(
+        return_value=httpx.Response(200, json={"items": []})
+    )
+
+    # 1. HTTP 301 permanent redirect with relative links, www covers, and an external retailer item link.
+    respx.get("https://93.184.216.34/old-feed.xml").mock(
+        return_value=httpx.Response(
+            301, headers={"location": "https://publisher.example.test/feeds/books.xml#top"}
+        )
+    )
+    respx.get("https://93.184.216.34/feeds/books.xml").mock(
+        return_value=httpx.Response(
+            200,
+            text="""<?xml version="1.0" encoding="UTF-8"?>
+            <rss version="2.0">
+              <channel>
+                <title>Publisher Dispatches</title>
+                <item>
+                  <title>A Memory Called Empire by Arkady Martine</title>
+                  <link>/titles/memory-called-empire</link>
+                  <description>An ambassador arrives at the heart of an interstellar empire in crisis.</description>
+                  <enclosure url="https://www.publisher.example.test/covers/empire.jpg" type="image/jpeg" />
+                </item>
+                <item>
+                  <title>A Desolation Called Peace by Arkady Martine</title>
+                  <link>https://bookshop.org/p/books/desolation-called-peace</link>
+                  <description>A first-contact sequel on the edge of Teixcalaanli space.</description>
+                  <enclosure url="https://www.publisher.example.test/covers/peace.jpg" type="image/jpeg" />
+                </item>
+              </channel>
+            </rss>""",
+            headers={"content-type": "application/rss+xml"},
+        )
+    )
+
+    preview_301 = asyncio.run(preview_source("https://legacy.example.test/old-feed.xml"))
+    assert preview_301["url"] == "https://publisher.example.test/feeds/books.xml"
+    assert preview_301["count"] == 2
+    assert (
+        preview_301["sample"][0]["source_url"]
+        == "https://publisher.example.test/titles/memory-called-empire"
+    )
+    assert (
+        preview_301["sample"][0]["cover_url"]
+        == "https://www.publisher.example.test/covers/empire.jpg"
+    )
+    assert (
+        preview_301["sample"][1]["source_url"]
+        == "https://bookshop.org/p/books/desolation-called-peace"
+    )
+    assert (
+        preview_301["sample"][1]["cover_url"]
+        == "https://www.publisher.example.test/covers/peace.jpg"
+    )
+
+    with transaction() as con:
+        con.execute("UPDATE sources SET enabled=0")
+        con.execute("DELETE FROM candidates")
+        source_301_id = con.execute(
+            "INSERT INTO sources(name, url, kind, enabled, is_default) VALUES(?, ?, 'web', 1, 0)",
+            ("Publisher 301", "https://legacy.example.test/old-feed.xml"),
+        ).lastrowid
+
+    job_res = asyncio.run(handle_job(f"source:{source_301_id}"))
+    assert job_res["collected"] == 2
+    stored_301 = row("SELECT * FROM sources WHERE id=?", (source_301_id,))
+    assert stored_301["url"] == "https://publisher.example.test/feeds/books.xml"
+    assert stored_301["last_status"] == "ok:2"
+    assert stored_301["last_scanned_at"] is not None
+    assert stored_301["last_attempted_at"] is not None
+    assert (
+        row(
+            "SELECT COUNT(*) count FROM jobs WHERE kind=? AND status='queued'",
+            (f"source:{source_301_id}",),
+        )["count"]
+        == 0
+    )
+
+    headers = authenticated_headers()
+    with TestClient(app) as client:
+        recs_resp = client.get("/api/recommendations?limit=10", headers=headers)
+        assert recs_resp.status_code == 200
+        recs_by_title = {item["title"]: item for item in recs_resp.json()}
+        assert (
+            recs_by_title["A Memory Called Empire"]["cover_url"]
+            == "https://www.publisher.example.test/covers/empire.jpg"
+        )
+        assert (
+            recs_by_title["A Desolation Called Peace"]["cover_url"]
+            == "https://www.publisher.example.test/covers/peace.jpg"
+        )
+        digest_candidate_ids = [
+            recs_by_title["A Memory Called Empire"]["id"],
+            recs_by_title["A Desolation Called Peace"]["id"],
+        ]
+        with transaction() as con:
+            con.execute(
+                "INSERT INTO notification_deliveries ("
+                "id, period_key, channel, status, recipient, candidate_ids, attempts, sent_at"
+                ") VALUES ('deliv-redirect-w49', '2026-W49', 'discord', 'sent', 'webhook', ?, 1, CURRENT_TIMESTAMP)",
+                (json.dumps(digest_candidate_ids),),
+            )
+        digest_resp = client.get(
+            "/api/digest/review", params={"period": "2026-W49"}, headers=headers
+        )
+        assert digest_resp.status_code == 200
+        digest_payload = digest_resp.json()
+        assert digest_payload["found"] is True
+        assert digest_payload["recommendation_run_id"]
+        digest_by_title = {item["title"]: item for item in digest_payload["items"]}
+        assert (
+            digest_by_title["A Desolation Called Peace"]["cover_url"]
+            == "https://www.publisher.example.test/covers/peace.jpg"
+        )
+
+    # 2. HTTP 308 permanent redirect promotes sources.url as well.
+    respx.get("https://93.184.216.34/moved-308.xml").mock(
+        return_value=httpx.Response(
+            308, headers={"location": "https://permanent308.example.test/atom.xml"}
+        )
+    )
+    respx.get("https://93.184.216.34/atom.xml").mock(
+        return_value=httpx.Response(
+            200,
+            text="""<?xml version="1.0" encoding="UTF-8"?>
+            <feed xmlns="http://www.w3.org/2005/Atom">
+              <title>308 Books</title>
+              <entry>
+                <title>Ancillary Justice</title>
+                <author><name>Ann Leckie</name></author>
+                <link rel="alternate" href="/books/ancillary-justice" />
+                <summary>A starship AI inhabiting a single human body seeks justice.</summary>
+              </entry>
+            </feed>""",
+            headers={"content-type": "application/atom+xml"},
+        )
+    )
+    with transaction() as con:
+        source_308_id = con.execute(
+            "INSERT INTO sources(name, url, kind, enabled, is_default) VALUES(?, ?, 'web', 1, 0)",
+            ("Publisher 308", "https://old308.example.test/moved-308.xml"),
+        ).lastrowid
+    asyncio.run(handle_job(f"source:{source_308_id}"))
+    assert (
+        row("SELECT url FROM sources WHERE id=?", (source_308_id,))["url"]
+        == "https://permanent308.example.test/atom.xml"
+    )
+
+    # 3. HTTP 302 and 307 temporary redirects parse against final_url but keep original url.
+    for status_code, slug, title in (
+        (302, "temp-302", "Children of Time"),
+        (307, "temp-307", "Children of Ruin"),
+    ):
+        respx.get(f"https://93.184.216.34/{slug}.xml").mock(
+            return_value=httpx.Response(
+                status_code,
+                headers={"location": f"https://cdn-{slug}.example.test/live/feed.xml"},
+            )
+        )
+        respx.get("https://93.184.216.34/live/feed.xml").mock(
+            return_value=httpx.Response(
+                200,
+                text=f"""<?xml version="1.0" encoding="UTF-8"?>
+                <rss version="2.0"><channel><title>Temp Feed</title>
+                  <item>
+                    <title>{title} by Adrian Tchaikovsky</title>
+                    <link>/books/{slug}</link>
+                    <description>Far-future evolution aboard a terraformed world.</description>
+                    <enclosure url="https://cdn-{slug}.example.test/covers/{slug}.jpg" type="image/jpeg" />
+                  </item>
+                </channel></rss>""",
+                headers={"content-type": "application/rss+xml"},
+            )
+        )
+        orig_temp_url = f"https://short.example.test/{slug}.xml"
+        temp_preview = asyncio.run(preview_source(orig_temp_url))
+        assert temp_preview["url"] == orig_temp_url
+        assert (
+            temp_preview["sample"][0]["source_url"]
+            == f"https://cdn-{slug}.example.test/books/{slug}"
+        )
+        assert (
+            temp_preview["sample"][0]["cover_url"]
+            == f"https://cdn-{slug}.example.test/covers/{slug}.jpg"
+        )
+        with transaction() as con:
+            temp_id = con.execute(
+                "INSERT INTO sources(name, url, kind, enabled, is_default) VALUES(?, ?, 'web', 1, 0)",
+                (f"Temp {status_code}", orig_temp_url),
+            ).lastrowid
+        asyncio.run(handle_job(f"source:{temp_id}"))
+        assert row("SELECT url FROM sources WHERE id=?", (temp_id,))["url"] == orig_temp_url
+
+    # 4. Mixed 301 -> 302 chain persists only the 301 canonical URL while parsing the 302 response.
+    respx.get("https://93.184.216.34/chain-start.xml").mock(
+        return_value=httpx.Response(
+            301, headers={"location": "https://canonical-chain.example.test/rss.xml"}
+        )
+    )
+    respx.get("https://93.184.216.34/rss.xml").mock(
+        return_value=httpx.Response(
+            302, headers={"location": "https://mirror-edge.example.test/current/rss.xml"}
+        )
+    )
+    respx.get("https://93.184.216.34/current/rss.xml").mock(
+        return_value=httpx.Response(
+            200,
+            text="""<?xml version="1.0" encoding="UTF-8"?>
+            <rss version="2.0"><channel><title>Mixed Chain</title>
+              <item>
+                <title>Blindsight by Peter Watts</title>
+                <link>/books/blindsight</link>
+                <description>First contact with a radically non-conscious alien intelligence.</description>
+                <enclosure url="https://mirror-edge.example.test/covers/blindsight.jpg" type="image/jpeg" />
+              </item>
+            </channel></rss>""",
+            headers={"content-type": "application/rss+xml"},
+        )
+    )
+    chain_preview = asyncio.run(preview_source("https://old-chain.example.test/chain-start.xml"))
+    assert chain_preview["url"] == "https://canonical-chain.example.test/rss.xml"
+    assert (
+        chain_preview["sample"][0]["source_url"]
+        == "https://mirror-edge.example.test/books/blindsight"
+    )
+    assert (
+        chain_preview["sample"][0]["cover_url"]
+        == "https://mirror-edge.example.test/covers/blindsight.jpg"
+    )
+    with transaction() as con:
+        chain_id = con.execute(
+            "INSERT INTO sources(name, url, kind, enabled, is_default) VALUES(?, ?, 'web', 1, 0)",
+            ("Mixed Chain", "https://old-chain.example.test/chain-start.xml"),
+        ).lastrowid
+    asyncio.run(handle_job(f"source:{chain_id}"))
+    assert (
+        row("SELECT url FROM sources WHERE id=?", (chain_id,))["url"]
+        == "https://canonical-chain.example.test/rss.xml"
+    )
+
+    # 5. HTML autodiscovery promotes the discovered feed URL (stopping before any 302 hop on the feed).
+    respx.get("https://93.184.216.34/home").mock(
+        return_value=httpx.Response(
+            301, headers={"location": "https://www.indiepress.example.test/news/"}
+        )
+    )
+    respx.get("https://93.184.216.34/news/").mock(
+        return_value=httpx.Response(
+            200,
+            text="""<html><head>
+              <link rel="alternate" type="application/rss+xml" href="/feeds/catalog.xml" />
+            </head><body><p>Welcome to Indie Press.</p></body></html>""",
+            headers={"content-type": "text/html; charset=utf-8"},
+        )
+    )
+    respx.get("https://93.184.216.34/feeds/catalog.xml").mock(
+        return_value=httpx.Response(
+            302, headers={"location": "https://temp-cdn.example.test/indie/catalog.xml"}
+        )
+    )
+    respx.get("https://93.184.216.34/indie/catalog.xml").mock(
+        return_value=httpx.Response(
+            200,
+            text="""<?xml version="1.0" encoding="UTF-8"?>
+            <rss version="2.0"><channel><title>Indie Catalog</title>
+              <item>
+                <title>The Spear Cuts Through Water by Simon Jimenez</title>
+                <link>/books/spear-cuts</link>
+                <description>A mythic fantasy told across nested frames of oral storytelling.</description>
+              </item>
+            </channel></rss>""",
+            headers={"content-type": "application/rss+xml"},
+        )
+    )
+    with transaction() as con:
+        discover_id = con.execute(
+            "INSERT INTO sources(name, url, kind, enabled, is_default) VALUES(?, ?, 'web', 1, 0)",
+            ("Indie Press", "https://indiepress.example.test/home"),
+        ).lastrowid
+    asyncio.run(handle_job(f"source:{discover_id}"))
+    assert (
+        row("SELECT url FROM sources WHERE id=?", (discover_id,))["url"]
+        == "https://www.indiepress.example.test/feeds/catalog.xml"
+    )
+
+
+@respx.mock
+def test_scan_source_url_promotion_enforces_security_uniqueness_rewrite_and_concurrency_guardrails(
+    database, monkeypatch
+):
+    dns_map: dict[str, str] = {}
+
+    def dynamic_getaddrinfo(host, port, *args, **kwargs):
+        normalized = host.lower().rstrip(".")
+        ip = dns_map.get(normalized, "93.184.216.34")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", dynamic_getaddrinfo)
+    respx.get(OPEN_LIBRARY_SEARCH).mock(
+        return_value=httpx.Response(200, json={"docs": []})
+    )
+    respx.get(GOOGLE_BOOKS_SEARCH).mock(
+        return_value=httpx.Response(200, json={"items": []})
+    )
+
+    with transaction() as con:
+        con.execute("UPDATE sources SET enabled=0")
+        con.execute("DELETE FROM candidates")
+
+    # 1. SSRF redirect hop to loopback is blocked at fetch time; post-fetch rebind fails validate_public_url
+    # in _finalize_scanned_source_items while keeping the original URL and saving parsed books.
+    dns_map["private-hop.example.test"] = "127.0.0.1"
+    respx.get("https://93.184.216.34/ssrf-hop.xml").mock(
+        return_value=httpx.Response(
+            301, headers={"location": "https://private-hop.example.test/internal.xml"}
+        )
+    )
+    with pytest.raises(ValueError, match="Private, loopback, and link-local"):
+        asyncio.run(preview_source("https://public.example.test/ssrf-hop.xml"))
+
+    respx.get("https://93.184.216.34/rebind-start.xml").mock(
+        return_value=httpx.Response(
+            301, headers={"location": "https://rebind-target.example.test/feed.xml"}
+        )
+    )
+
+    def flip_rebind_after_fetch(_request):
+        dns_map["rebind-target.example.test"] = "127.0.0.1"
+        return httpx.Response(
+            200,
+            text="""<?xml version="1.0"?><rss version="2.0"><channel>
+              <item><title>Neuromancer by William Gibson</title><link>/books/neuromancer</link></item>
+            </channel></rss>""",
+            headers={"content-type": "application/rss+xml"},
+        )
+
+    respx.get("https://93.184.216.34/feed.xml").mock(side_effect=flip_rebind_after_fetch)
+    with transaction() as con:
+        rebind_id = con.execute(
+            "INSERT INTO sources(name, url, kind, enabled, is_default) VALUES(?, ?, 'web', 1, 0)",
+            ("Rebind Source", "https://public.example.test/rebind-start.xml"),
+        ).lastrowid
+    rebind_source = dict(row("SELECT * FROM sources WHERE id=?", (rebind_id,)))
+    assert asyncio.run(scan_source(rebind_source)) == 1
+    assert (
+        row("SELECT url FROM sources WHERE id=?", (rebind_id,))["url"]
+        == "https://public.example.test/rebind-start.xml"
+    )
+    assert row("SELECT id FROM candidates WHERE title='Neuromancer'") is not None
+
+    # 2. Inline NYT api-key redirect, internal NYT rewrite, Apple .rss -> .json rewrite, DEFAULT_SOURCE_URLS, and empty feeds.
+    engine_database.upsert_setting("nyt_api_key", "secret-nyt-key")
+    nyt_clean_url = "https://api.nytimes.com/svc/books/v3/lists/current/paperback-nonfiction.json"
+    respx.get("https://93.184.216.34/svc/books/v3/lists/current/paperback-nonfiction.json").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "results": {
+                    "books": [
+                        {
+                            "title": "THE WAGER",
+                            "author": "David Grann",
+                            "description": "A tale of shipwreck, mutiny, and murder.",
+                            "primary_isbn13": "9780385534260",
+                        }
+                    ]
+                }
+            },
+            headers={"content-type": "application/json"},
+        )
+    )
+    nyt_preview = asyncio.run(preview_source(nyt_clean_url))
+    assert nyt_preview["url"] == nyt_clean_url
+    assert "api-key" not in nyt_preview["url"]
+
+    respx.get("https://93.184.216.34/leak-nyt.xml").mock(
+        return_value=httpx.Response(
+            301,
+            headers={
+                "location": "https://api.nytimes.com/svc/books/v3/lists/current/paperback-nonfiction.json?api-key=leaked"
+            },
+        )
+    )
+    with transaction() as con:
+        leak_nyt_id = con.execute(
+            "INSERT INTO sources(name, url, kind, enabled, is_default) VALUES(?, ?, 'web', 1, 0)",
+            ("Leak NYT", "https://custom.example.test/leak-nyt.xml"),
+        ).lastrowid
+    assert asyncio.run(scan_source(dict(row("SELECT * FROM sources WHERE id=?", (leak_nyt_id,))))) == 1
+    assert (
+        row("SELECT url FROM sources WHERE id=?", (leak_nyt_id,))["url"]
+        == "https://custom.example.test/leak-nyt.xml"
+    )
+
+    apple_rss_url = "https://rss.marketingtools.apple.com/api/v2/us/books/top-free/10/books.rss"
+    respx.get("https://93.184.216.34/api/v2/us/books/top-free/10/books.json").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "feed": {
+                    "results": [
+                        {
+                            "name": "Project Hail Mary",
+                            "artistName": "Andy Weir",
+                            "url": "https://books.apple.com/us/book/project-hail-mary/id1",
+                        }
+                    ]
+                }
+            },
+            headers={"content-type": "application/json"},
+        )
+    )
+    apple_preview = asyncio.run(preview_source(apple_rss_url))
+    assert apple_preview["url"] == apple_rss_url
+    with transaction() as con:
+        apple_id = con.execute(
+            "INSERT INTO sources(name, url, kind, enabled, is_default) VALUES(?, ?, 'web', 1, 0)",
+            ("Apple Top Free", apple_rss_url),
+        ).lastrowid
+    assert asyncio.run(scan_source(dict(row("SELECT * FROM sources WHERE id=?", (apple_id,))))) == 1
+    assert row("SELECT url FROM sources WHERE id=?", (apple_id,))["url"] == apple_rss_url
+
+    default_target_url = next(iter(engine_database.DEFAULT_SOURCE_URLS))
+    default_path = urlparse(default_target_url).path
+    respx.get("https://93.184.216.34/to-default.xml").mock(
+        return_value=httpx.Response(301, headers={"location": default_target_url})
+    )
+    respx.get(f"https://93.184.216.34{default_path}").mock(
+        return_value=httpx.Response(
+            200,
+            text="""<?xml version="1.0"?><rss version="2.0"><channel>
+              <item><title>Station Eleven by Emily St. John Mandel</title><link>/books/station-eleven</link></item>
+            </channel></rss>""",
+            headers={"content-type": "application/rss+xml"},
+        )
+    )
+    with transaction() as con:
+        to_default_id = con.execute(
+            "INSERT INTO sources(name, url, kind, enabled, is_default) VALUES(?, ?, 'web', 1, 0)",
+            ("To Default", "https://custom.example.test/to-default.xml"),
+        ).lastrowid
+    assert asyncio.run(scan_source(dict(row("SELECT * FROM sources WHERE id=?", (to_default_id,))))) == 1
+    assert (
+        row("SELECT url FROM sources WHERE id=?", (to_default_id,))["url"]
+        == "https://custom.example.test/to-default.xml"
+    )
+
+    respx.get("https://93.184.216.34/empty-301.xml").mock(
+        return_value=httpx.Response(
+            301, headers={"location": "https://canonical-empty.example.test/empty.xml"}
+        )
+    )
+    respx.get("https://93.184.216.34/empty.xml").mock(
+        return_value=httpx.Response(
+            200,
+            text='<?xml version="1.0"?><rss version="2.0"><channel></channel></rss>',
+            headers={"content-type": "application/rss+xml"},
+        )
+    )
+    with transaction() as con:
+        empty_id = con.execute(
+            "INSERT INTO sources(name, url, kind, enabled, is_default) VALUES(?, ?, 'web', 1, 0)",
+            ("Empty 301", "https://custom.example.test/empty-301.xml"),
+        ).lastrowid
+    assert asyncio.run(scan_source(dict(row("SELECT * FROM sources WHERE id=?", (empty_id,))))) == 0
+    assert (
+        row("SELECT url FROM sources WHERE id=?", (empty_id,))["url"]
+        == "https://custom.example.test/empty-301.xml"
+    )
+
+    # 3. UNIQUE(url) collision keeps the original URL and still saves parsed books.
+    respx.get("https://93.184.216.34/dup-start.xml").mock(
+        return_value=httpx.Response(
+            301, headers={"location": "https://existing.example.test/shared.xml"}
+        )
+    )
+    respx.get("https://93.184.216.34/shared.xml").mock(
+        return_value=httpx.Response(
+            200,
+            text="""<?xml version="1.0"?><rss version="2.0"><channel>
+              <item><title>Hyperion by Dan Simmons</title><link>/books/hyperion</link></item>
+            </channel></rss>""",
+            headers={"content-type": "application/rss+xml"},
+        )
+    )
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO sources(name, url, kind, enabled, is_default) VALUES(?, ?, 'web', 1, 0)",
+            ("Existing Canonical", "https://existing.example.test/shared.xml"),
+        )
+        dup_id = con.execute(
+            "INSERT INTO sources(name, url, kind, enabled, is_default) VALUES(?, ?, 'web', 1, 0)",
+            ("Duplicate Redirect", "https://legacy.example.test/dup-start.xml"),
+        ).lastrowid
+    assert asyncio.run(scan_source(dict(row("SELECT * FROM sources WHERE id=?", (dup_id,))))) == 1
+    assert (
+        row("SELECT url FROM sources WHERE id=?", (dup_id,))["url"]
+        == "https://legacy.example.test/dup-start.xml"
+    )
+    assert row("SELECT id FROM candidates WHERE title='Hyperion'") is not None
+
+    # 4. Concurrent mid-scan edit is NOT overwritten by WHERE id=? AND url=? and still triggers rescan.
+    with transaction() as con:
+        concurrent_id = con.execute(
+            "INSERT INTO sources(name, url, kind, enabled, is_default) VALUES(?, ?, 'web', 1, 0)",
+            ("Concurrent Source", "https://concurrent.example.test/u1.xml"),
+        ).lastrowid
+
+    respx.get("https://93.184.216.34/u1.xml").mock(
+        return_value=httpx.Response(
+            301, headers={"location": "https://concurrent.example.test/u2.xml"}
+        )
+    )
+
+    def simulate_mid_scan_user_edit(_request):
+        with transaction() as con:
+            con.execute(
+                "UPDATE sources SET url=? WHERE id=?",
+                ("https://user-edited.example.test/u3.xml", concurrent_id),
+            )
+        return httpx.Response(
+            200,
+            text="""<?xml version="1.0"?><rss version="2.0"><channel>
+              <item><title>Solaris by Stanislaw Lem</title><link>/books/solaris</link></item>
+            </channel></rss>""",
+            headers={"content-type": "application/rss+xml"},
+        )
+
+    respx.get("https://93.184.216.34/u2.xml").mock(side_effect=simulate_mid_scan_user_edit)
+    asyncio.run(handle_job(f"source:{concurrent_id}"))
+    after_concurrent = row("SELECT * FROM sources WHERE id=?", (concurrent_id,))
+    assert after_concurrent["url"] == "https://user-edited.example.test/u3.xml"
+    assert after_concurrent["last_scanned_at"] is None
+    assert (
+        row(
+            "SELECT COUNT(*) count FROM jobs WHERE kind=? AND status='queued'",
+            (f"source:{concurrent_id}",),
+        )["count"]
+        == 1
+    )

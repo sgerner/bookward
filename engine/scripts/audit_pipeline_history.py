@@ -14,17 +14,29 @@ import math
 import os
 import re
 import statistics
+import sys
 from collections import Counter, defaultdict
 from collections.abc import Mapping
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
+_ENGINE_ROOT = str(Path(__file__).resolve().parents[1])
+if _ENGINE_ROOT not in sys.path:
+    sys.path.insert(0, _ENGINE_ROOT)
+
+from afterword_engine.event_reversals import (
+    filter_active_embedding_signal_events,
+    is_feedback_undone,
+)
+
 
 LEARNING_EVENT_TYPES = {
     "save", "reject", "maybe_later", "restore", "read", "librarr_import",
 }
 FEEDBACK_EVENT_PREFIX = "feedback:"
+YEAR_ONLY_RE = re.compile(r"^(\d{4})$")
+YEAR_MONTH_RE = re.compile(r"^(\d{4})[-/](0[1-9]|1[0-2])$")
 DATE_ONLY_RE = re.compile(r"^\d{4}(?:-|/)\d{2}(?:-|/)\d{2}$")
 
 
@@ -51,14 +63,30 @@ def _parse_time(value: Any) -> tuple[datetime | None, bool, bool]:
         day_precision = True
     elif isinstance(value, str) and value.strip():
         raw = value.strip()
-        day_precision = bool(DATE_ONLY_RE.fullmatch(raw))
-        try:
-            if day_precision and "/" in raw:
-                parsed = datetime.strptime(raw, "%Y/%m/%d")
-            else:
-                parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-        except ValueError:
-            return None, day_precision, False
+        year_match = YEAR_ONLY_RE.fullmatch(raw)
+        month_match = YEAR_MONTH_RE.fullmatch(raw)
+        if year_match:
+            year = int(year_match.group(1))
+            if not 1000 <= year <= 9999:
+                return None, True, False
+            parsed = datetime(year, 1, 1)
+            day_precision = True
+        elif month_match:
+            year = int(month_match.group(1))
+            month = int(month_match.group(2))
+            if not 1000 <= year <= 9999:
+                return None, True, False
+            parsed = datetime(year, month, 1)
+            day_precision = True
+        else:
+            day_precision = bool(DATE_ONLY_RE.fullmatch(raw))
+            try:
+                if day_precision and "/" in raw:
+                    parsed = datetime.strptime(raw, "%Y/%m/%d")
+                else:
+                    parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            except ValueError:
+                return None, day_precision, False
     else:
         return None, False, False
 
@@ -110,16 +138,20 @@ def _event_sources(data: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Return action-log rows that can feed the learner, without identities."""
 
     events = _rows(data, "recommendation_events")
+    feedback_rows = _rows(data, "feedback")
+    active_events = filter_active_embedding_signal_events(events, feedback_rows)
     result = [
         {"created_at": row.get("created_at"), "event_type": row.get("event_type")}
-        for row in events
+        for row in active_events
         if str(row.get("event_type") or "").casefold() in LEARNING_EVENT_TYPES
     ]
 
     # Legacy feedback participates in learning only when its equivalent
-    # recommendation event has not already been recorded.
+    # recommendation event has not already been recorded and it has not been undone.
     event_keys = {str(row.get("event_key") or "") for row in events}
-    for row in _rows(data, "feedback"):
+    for row in feedback_rows:
+        if is_feedback_undone(row):
+            continue
         action = str(row.get("action") or "").casefold()
         event_key = f"{FEEDBACK_EVENT_PREFIX}{row.get('id')}"
         if action in {"save", "reject", "maybe_later", "restore"} and event_key not in event_keys:

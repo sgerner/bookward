@@ -1,14 +1,48 @@
-"""Pure, bounded recommendation ranking from read and candidate embeddings."""
+"""Pure, bounded vectorized recommendation ranking over precomputed read profiles."""
 
+import math
 import re
-from collections.abc import Sequence
+import threading
+import time
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import numpy as np
 
-from .identity import book_author_identity_key, book_identity
-from .read_dates import read_day as _read_day
+from .identity import (
+    _author_identity_keys_readonly,
+    _clean_author_display,
+    book_author_display_map,
+    book_canonical_author_key,
+    book_identity,
+    book_identity_and_author_key,
+    book_row_author_identity_keys_readonly,
+)
+from .read_dates import read_day as _read_day  # noqa: F401 - re-exported for callers/tests
+from .read_profile import (
+    ReadProfile,
+    empty_read_profile,
+    is_usable_embedding_vector,
+    normalized_vector_matrix,
+    prepare_read_profile,
+    rehydrate_read_profile_rows,
+)
 from .subjects import normalize_subjects, resolve_subject_label, subject_display_map
+
+
+__all__ = [
+    "ReadProfile",
+    "calibrate_publication_era",
+    "calibrate_publication_era_with_profile",
+    "empty_read_profile",
+    "format_era_explanation",
+    "is_caveat_explanation",
+    "normalize_explanation_items",
+    "normalized_vector_matrix",
+    "prepare_read_profile",
+    "rank_candidates",
+    "rank_candidates_with_profile",
+]
 
 
 _BATCH_SIZE = 64
@@ -36,7 +70,7 @@ def _normalize_feature_token(
     token: str,
     *,
     subject_labels: dict[str, str],
-    candidate_author: str,
+    author_labels: dict[str, str],
 ) -> str:
     stripped = token.strip()
     if stripped.startswith("subject "):
@@ -45,9 +79,14 @@ def _normalize_feature_token(
         return f"subject {display_subject}" if display_subject else stripped
     if stripped.startswith("author "):
         raw_author = stripped[len("author "):].strip()
-        candidate_key = book_author_identity_key(candidate_author)
-        if candidate_author and candidate_key and book_author_identity_key(raw_author) == candidate_key:
-            return f"author {candidate_author}"
+        raw_keys = _author_identity_keys_readonly(raw_author)
+        if len(raw_keys) == 1:
+            raw_key = next(iter(raw_keys))
+            if raw_key in author_labels:
+                return f"author {author_labels[raw_key]}"
+        cleaned_raw = _clean_author_display(raw_author)
+        if cleaned_raw and cleaned_raw != raw_author:
+            return f"author {cleaned_raw}"
         return stripped
     return stripped
 
@@ -95,14 +134,15 @@ def normalize_explanation_items(
     *,
     genres: object = None,
     author: object = None,
+    additional_authors: object = None,
     release_date: object = None,
     first_publication_year: object = None,
 ) -> list[str]:
     """Rewrite stale stored jargon and order positive reasons ahead of source and caveats."""
     if not isinstance(explanation, list):
         return []
-    subject_labels = subject_display_map(genres, limit=8) if genres is not None else {}
-    candidate_author = str(author or "").strip()
+    subject_labels: dict[str, str] | None = None
+    author_labels: dict[str, str] | None = None
     year_hint = first_publication_year if first_publication_year is not None else release_date
 
     positives: list[str] = []
@@ -131,12 +171,18 @@ def normalize_explanation_items(
 
         paren_match = _PAREN_DETAILS_RE.match(item)
         if paren_match:
+            if subject_labels is None:
+                subject_labels = (
+                    subject_display_map(genres, limit=8) if genres is not None else {}
+                )
+            if author_labels is None:
+                author_labels = book_author_display_map(author, additional_authors)
             prefix, raw_details, suffix = paren_match.groups()
             normalized_tokens = [
                 _normalize_feature_token(
                     part,
                     subject_labels=subject_labels,
-                    candidate_author=candidate_author,
+                    author_labels=author_labels,
                 )
                 for part in raw_details.split(",")
             ]
@@ -159,31 +205,6 @@ def normalize_explanation_items(
     return [*positives, *sources, *serving_notes, *caveats]
 
 
-def normalized_vector_matrix(vectors: Sequence[Sequence[float]], dimensions: int | None = None) -> np.ndarray:
-    """Validate vectors and return row-normalized float32 vectors."""
-    if len(vectors) == 0:
-        return np.empty((0, dimensions or 0), dtype=np.float32)
-    try:
-        with np.errstate(over="ignore", invalid="ignore"):
-            matrix = np.asarray(vectors, dtype=np.float64)
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError("embedding vectors must contain numeric rows") from exc
-    if matrix.ndim != 2 or not matrix.shape[1]:
-        raise ValueError("embedding vectors must be non-empty, equally sized rows")
-    if dimensions is not None and matrix.shape[1] != dimensions:
-        raise ValueError("embedding dimensions do not match")
-    if not np.isfinite(matrix).all():
-        raise ValueError("embedding vectors must contain only finite values")
-    # Scale before taking the norm: direct float32 or float64 squaring can
-    # overflow for large but finite provider vectors and silently turn them
-    # into zero vectors.
-    scales = np.max(np.abs(matrix), axis=1, keepdims=True)
-    scaled = np.divide(matrix, scales, out=np.zeros_like(matrix), where=scales != 0)
-    norms = np.linalg.norm(scaled, axis=1, keepdims=True)
-    normalized = np.divide(scaled, norms, out=np.zeros_like(scaled), where=norms != 0)
-    return normalized.astype(np.float32)
-
-
 def _top_weighted(values: np.ndarray, default: float = 0.0) -> np.ndarray:
     if values.shape[1] == 0:
         return np.full(values.shape[0], default, dtype=np.float32)
@@ -193,7 +214,25 @@ def _top_weighted(values: np.ndarray, default: float = 0.0) -> np.ndarray:
     return (top * weights).sum(axis=1) / weights.sum(axis=1)
 
 
-def _metadata_confidence(candidate: dict[str, Any]) -> float:
+def _select_top_neighbors(row_all: np.ndarray, k: int, *, unmasked: bool) -> np.ndarray:
+    """Select the top-k neighbor indices sorted by (-similarity, index)."""
+    n_total = len(row_all)
+    if unmasked and n_total <= _KERNEL_NEIGHBORS:
+        selected = np.arange(n_total, dtype=np.int64)
+    else:
+        pivot = n_total - k
+        part = np.argpartition(row_all, pivot)
+        above = part[pivot:]
+        cutoff = row_all[part[pivot]]
+        greater = above[row_all[above] > cutoff]
+        needed = k - len(greater)
+        tied = np.flatnonzero(row_all == cutoff)[:needed]
+        selected = np.concatenate((greater, tied)) if len(greater) else tied
+    order = np.lexsort((selected, -row_all[selected]))
+    return selected[order]
+
+
+def _metadata_confidence(candidate: Mapping[str, Any]) -> float:
     """Estimate how much catalog evidence supports the candidate text."""
 
     identity = candidate.get("catalog_confidence", candidate.get("quality_score"))
@@ -217,154 +256,536 @@ def _metadata_confidence(candidate: dict[str, Any]) -> float:
     )
 
 
-def _duplicate_read_sort_key(read: dict[str, Any]) -> tuple[int, int, Any]:
-    day = _read_day(read.get("read_at"))
-    read_id = read.get("id", 0)
-    return (
-        0 if day is not None else 1,
-        -day.toordinal() if day is not None else 0,
-        0 if read_id is None else read_id,
-    )
+_UNSET = object()
 
 
-def rank_candidates(
-    reads: Sequence[dict[str, Any]],
-    read_vectors: Sequence[Sequence[float]],
+def _resolve_candidate_inputs(
     candidates: Sequence[dict[str, Any]],
-    candidate_vectors: Sequence[Sequence[float]],
+    candidate_vectors: Sequence[Sequence[float] | None] | Mapping[int, Sequence[float] | None],
+    *,
+    skip_missing_vectors: bool,
+    expected_dimensions: int | None = None,
+) -> tuple[Sequence[dict[str, Any]], Sequence[Sequence[float]]]:
+    if isinstance(candidate_vectors, Mapping):
+        filtered_candidates: list[dict[str, Any]] = []
+        filtered_vectors: list[Sequence[float]] = []
+        if not skip_missing_vectors:
+            for candidate in candidates:
+                raw_id = candidate.get("id")
+                if raw_id is None or isinstance(raw_id, bool):
+                    raise ValueError("missing candidate embedding vector")
+                vec = candidate_vectors.get(int(raw_id))
+                if vec is None or len(vec) == 0:
+                    raise ValueError(f"missing candidate embedding vector for id={int(raw_id)}")
+                filtered_candidates.append(candidate)
+                filtered_vectors.append(vec)
+            return filtered_candidates, filtered_vectors
+
+        target_dims = expected_dimensions
+        for candidate in candidates:
+            raw_id = candidate.get("id")
+            if raw_id is None or isinstance(raw_id, bool):
+                continue
+            vec = candidate_vectors.get(int(raw_id))
+            usable, dims = is_usable_embedding_vector(vec, target_dims)
+            if not usable:
+                continue
+            if target_dims is None:
+                target_dims = dims
+            filtered_candidates.append(candidate)
+            filtered_vectors.append(vec)  # type: ignore[arg-type]
+        return filtered_candidates, filtered_vectors
+
+    if len(candidates) != len(candidate_vectors):
+        raise ValueError("items and embedding vectors must have equal lengths")
+    if not skip_missing_vectors:
+        return candidates, candidate_vectors  # type: ignore[return-value]
+
+    filtered_candidates = []
+    filtered_vectors = []
+    target_dims = expected_dimensions
+    for candidate, vec in zip(candidates, candidate_vectors):
+        usable, dims = is_usable_embedding_vector(vec, target_dims)
+        if not usable:
+            continue
+        if target_dims is None:
+            target_dims = dims
+        filtered_candidates.append(candidate)
+        filtered_vectors.append(vec)  # type: ignore[arg-type]
+    return filtered_candidates, filtered_vectors
+
+
+def _fit_publication_era_for_profile(
+    read_profile: ReadProfile,
+    resolved_candidates: Sequence[dict[str, Any]],
     *,
     exclude_candidate_identity: bool = False,
     publication_era: bool = True,
-) -> list[dict[str, Any]]:
-    """Rank candidates using positive/negative neighborhoods and author affinity.
-
-    The returned rows contain the original candidate fields plus ``score`` and
-    ``explanation``. Duplicate read identities are deterministically reduced to
-    the newest valid completion day (falling back to the lowest read id), which
-    keeps repeated imports from overweighting history.
-    ``exclude_candidate_identity`` supports leave-one-out scoring for books that
-    are already in the read history.
-    """
-    if len(reads) != len(read_vectors) or len(candidates) != len(candidate_vectors):
-        raise ValueError("items and embedding vectors must have equal lengths")
-    if not candidates:
-        return []
-    read_matrix = normalized_vector_matrix(read_vectors)
-    dimensions = read_matrix.shape[1]
-    candidate_matrix = normalized_vector_matrix(candidate_vectors, dimensions or None)
-    unique: dict[str, tuple[dict[str, Any], np.ndarray]] = {}
-    for read, vector in zip(reads, read_matrix):
-        if not 1 <= float(read.get("rating") or 0) <= 5:
-            continue
-        identity = book_identity(read.get("title", ""), read.get("author", ""))
-        previous = unique.get(identity)
-        if previous is None or _duplicate_read_sort_key(read) < _duplicate_read_sort_key(previous[0]):
-            unique[identity] = (read, vector)
-    # Ignore unrated/out-of-range values and resolve similarity ties by read id.
-    history = sorted(unique.values(), key=lambda pair: pair[0].get("id", 0))
-    positives = [(item, vector) for item, vector in history if float(item.get("rating") or 0) >= 4]
-    negatives = [(item, vector) for item, vector in history if 0 < float(item.get("rating") or 0) <= 2]
-    all_ratings = history
-    rating_values = np.asarray([float(item.get("rating") or 0) for item, _ in all_ratings], dtype=np.float64)
-    read_ordinals = np.asarray([day.toordinal() if (day := _read_day(item.get("read_at"))) else np.nan
-                                for item, _ in all_ratings], dtype=np.float64)
-    pos_matrix = np.stack([v for _, v in positives]) if positives else np.empty((0, dimensions), dtype=np.float32)
-    neg_matrix = np.stack([v for _, v in negatives]) if negatives else np.empty((0, dimensions), dtype=np.float32)
-    all_matrix = np.stack([v for _, v in all_ratings]) if all_ratings else np.empty((0, dimensions), dtype=np.float32)
-    history_identities = [book_identity(item.get("title", ""), item.get("author", "")) for item, _ in all_ratings]
-    history_index_by_identity = {identity: index for index, identity in enumerate(history_identities)}
-    all_history_indices = np.arange(len(all_ratings), dtype=np.int64)
-    positive_history_indices = np.asarray([
-        index for index, (item, _) in enumerate(all_ratings)
-        if float(item.get("rating") or 0) >= 4
-    ], dtype=np.int64)
-    negative_history_indices = np.asarray([
-        index for index, (item, _) in enumerate(all_ratings)
-        if 0 < float(item.get("rating") or 0) <= 2
-    ], dtype=np.int64)
-    all_positive_columns = np.arange(len(positives), dtype=np.int64)
-    all_negative_columns = np.arange(len(negatives), dtype=np.int64)
-    positive_column_by_history_index = {
-        int(history_index): column
-        for column, history_index in enumerate(positive_history_indices)
-    }
-    negative_column_by_history_index = {
-        int(history_index): column
-        for column, history_index in enumerate(negative_history_indices)
-    }
-    author_history_indices: dict[str, list[int]] = {}
-    for index, (item, _) in enumerate(all_ratings):
-        author_history_indices.setdefault(
-            book_identity("", item.get("author", "")), []
-        ).append(index)
-    era_fit = None
+):
     # History diagnostics deliberately omit this fitted feature: fitting its
     # gates with the target's own rating would leak the leave-one-out label.
     # Prediction validation inside the era model also uses the baseline only.
-    if publication_era and not exclude_candidate_identity and any(
-        item.get("first_publication_year") is not None for item in candidates
-    ):
-        from .publication_era_signal import fit_publication_era_signal
-
-        def baseline_score(history_rows, history_vectors, query_rows, query_vectors):
-            return [item["score"] for item in rank_candidates(
-                history_rows, history_vectors, query_rows, query_vectors,
-                exclude_candidate_identity=True, publication_era=False,
-            )]
-
-        era_fit = fit_publication_era_signal(
-            [item for item, _ in history],
-            [vector for _, vector in history],
-            baseline_score,
+    if (
+        not resolved_candidates
+        or not publication_era
+        or exclude_candidate_identity
+        or not any(
+            item.get("first_publication_year") is not None for item in resolved_candidates
         )
-    results: list[dict[str, Any]] = []
-    for start in range(0, len(candidates), _BATCH_SIZE):
-        batch = candidates[start : start + _BATCH_SIZE]
-        vectors = candidate_matrix[start : start + len(batch)]
-        positive_sim = vectors @ pos_matrix.T if len(pos_matrix) else np.empty((len(batch), 0), dtype=np.float32)
-        negative_sim = vectors @ neg_matrix.T if len(neg_matrix) else np.empty((len(batch), 0), dtype=np.float32)
-        all_sim = vectors @ all_matrix.T if len(all_matrix) else np.empty((len(batch), 0), dtype=np.float32)
-        for offset, candidate in enumerate(batch):
-            author = book_identity("", candidate.get("author", ""))
-            excluded_index = (
-                history_index_by_identity.get(book_identity(candidate.get("title", ""), candidate.get("author", "")))
-                if exclude_candidate_identity
-                else None
-            )
-            profile_indices = (
-                np.delete(all_history_indices, excluded_index)
-                if excluded_index is not None
-                else all_history_indices
-            )
-            excluded_positive_column = positive_column_by_history_index.get(excluded_index)
-            positive_columns = (
-                np.delete(all_positive_columns, excluded_positive_column)
-                if excluded_positive_column is not None
-                else all_positive_columns
-            )
-            excluded_negative_column = negative_column_by_history_index.get(excluded_index)
-            negative_columns = (
-                np.delete(all_negative_columns, excluded_negative_column)
-                if excluded_negative_column is not None
-                else all_negative_columns
-            )
-            positive_values = positive_sim[offset, positive_columns]
-            negative_values = negative_sim[offset, negative_columns]
-            positive_max = float(positive_values.max()) if len(positive_values) else .25
-            negative_max = float(negative_values.max()) if len(negative_values) else 0.0
-            positive_top = float(_top_weighted(positive_values.reshape(1, -1), default=.25)[0])
+    ):
+        return None
 
-            author_ratings = [
-                float(all_ratings[index][0].get("rating") or 0)
-                for index in author_history_indices.get(author, [])
-                if index != excluded_index
+    from .publication_era_signal import fit_publication_era_signal
+
+    if read_profile.history_rows is None and read_profile.size > 0:
+        raise ValueError(
+            "read_profile must retain full rows when publication_era is enabled"
+        )
+    era_profile = read_profile
+
+    era_rows = list(era_profile.history_rows or ())
+    era_vector_rows = [era_profile.all_matrix[idx] for idx in range(era_profile.size)]
+    row_index_by_obj_id = {id(row): idx for idx, row in enumerate(era_rows)}
+    era_titles = [row.get("title", "") for row in era_rows]
+    era_authors = [row.get("author", "") for row in era_rows]
+    era_read_ats = [row.get("read_at") for row in era_rows]
+    era_ratings = era_profile.rating_values
+    in_worker = threading.current_thread() is not threading.main_thread()
+    fold_counter = 0
+
+    def baseline_score(history_rows, history_vectors, query_rows, query_vectors):
+        nonlocal fold_counter
+        fold_counter += 1
+        if in_worker and fold_counter % 8 == 0:
+            time.sleep(0)
+        subset_indices: list[int] | None = None
+        if len(history_rows) == len(history_vectors):
+            if len(history_rows) == 0:
+                subset_indices = []
+            else:
+                matched: list[int] = []
+                prev_idx = -1
+                for h_row, h_vec in zip(history_rows, history_vectors):
+                    idx = row_index_by_obj_id.get(id(h_row))
+                    if (
+                        idx is None
+                        or idx <= prev_idx
+                        or h_vec is not era_vector_rows[idx]
+                        or h_row.get("title", "") != era_titles[idx]
+                        or h_row.get("author", "") != era_authors[idx]
+                        or h_row.get("read_at") != era_read_ats[idx]
+                        or float(h_row.get("rating") or 0) != float(era_ratings[idx])
+                    ):
+                        matched = []
+                        break
+                    prev_idx = idx
+                    matched.append(idx)
+                if matched:
+                    subset_indices = matched
+
+        if subset_indices is not None:
+            fold_profile = era_profile.subset(subset_indices, retain_full_rows=False)
+            return [
+                item["score"]
+                for item in rank_candidates_with_profile(
+                    fold_profile,
+                    query_rows,
+                    query_vectors,
+                    exclude_candidate_identity=True,
+                    publication_era=False,
+                )
             ]
+        return [
+            item["score"]
+            for item in rank_candidates(
+                history_rows,
+                history_vectors,
+                query_rows,
+                query_vectors,
+                exclude_candidate_identity=True,
+                publication_era=False,
+                legacy_author_keys=read_profile.legacy_author_keys,
+                legacy_read_identity=read_profile.legacy_read_identity,
+            )
+        ]
+
+    return fit_publication_era_signal(
+        era_rows,
+        era_vector_rows,
+        baseline_score,
+    )
+
+
+def calibrate_publication_era_with_profile(
+    read_profile: ReadProfile,
+    candidates: Sequence[dict[str, Any]],
+    *,
+    exclude_candidate_identity: bool = False,
+    publication_era: bool = True,
+):
+    """Fit the optional publication-era signal against a precomputed ``ReadProfile``."""
+    if not isinstance(read_profile, ReadProfile):
+        raise TypeError("read_profile must be a ReadProfile instance")
+    return _fit_publication_era_for_profile(
+        read_profile,
+        candidates,
+        exclude_candidate_identity=exclude_candidate_identity,
+        publication_era=publication_era,
+    )
+
+
+def calibrate_publication_era(
+    reads: Sequence[dict[str, Any]],
+    read_vectors: Sequence[Sequence[float] | None] | Mapping[int, Sequence[float] | None],
+    candidates: Sequence[dict[str, Any]],
+    *,
+    exclude_candidate_identity: bool = False,
+    publication_era: bool = True,
+    skip_missing_vectors: bool = False,
+):
+    """Fit the optional publication-era signal for a candidate ranking pass."""
+    if not isinstance(read_vectors, Mapping) and len(reads) != len(read_vectors):
+        raise ValueError("items and embedding vectors must have equal lengths")
+    if (
+        not candidates
+        or not publication_era
+        or exclude_candidate_identity
+        or not any(item.get("first_publication_year") is not None for item in candidates)
+    ):
+        return None
+    profile = prepare_read_profile(
+        reads,
+        read_vectors,
+        retain_full_rows=True,
+        skip_missing_vectors=skip_missing_vectors,
+    )
+    return _fit_publication_era_for_profile(
+        profile,
+        candidates,
+        exclude_candidate_identity=exclude_candidate_identity,
+        publication_era=publication_era,
+    )
+
+
+def rank_candidates_with_profile(
+    read_profile: ReadProfile,
+    candidates: Sequence[dict[str, Any]],
+    candidate_vectors: Sequence[Sequence[float] | None] | Mapping[int, Sequence[float] | None],
+    *,
+    exclude_candidate_identity: bool = False,
+    publication_era: bool = True,
+    skip_missing_vectors: bool = False,
+    era_fit: Any = _UNSET,
+) -> list[dict[str, Any]]:
+    """Vectorized candidate ranker operating on a precomputed ``ReadProfile``."""
+    if not isinstance(read_profile, ReadProfile):
+        raise TypeError("read_profile must be a ReadProfile instance")
+
+    dimensions = read_profile.dimensions
+    resolved_candidates, resolved_vectors = _resolve_candidate_inputs(
+        candidates,
+        candidate_vectors,
+        skip_missing_vectors=skip_missing_vectors,
+        expected_dimensions=dimensions or None,
+    )
+    if len(resolved_candidates) == 0:
+        return []
+
+    candidate_matrix = normalized_vector_matrix(resolved_vectors, dimensions or None)
+
+    if era_fit is _UNSET:
+        era_fit = _fit_publication_era_for_profile(
+            read_profile,
+            resolved_candidates,
+            exclude_candidate_identity=exclude_candidate_identity,
+            publication_era=publication_era,
+        )
+    n_total = read_profile.size
+    rating_values = read_profile.rating_values
+    rating_sum = read_profile.rating_sum
+    profile_global_mean = (rating_sum / n_total) if n_total else 3.0
+    read_ordinals = read_profile.read_ordinals
+    all_matrix = read_profile.all_matrix
+    pos_matrix = read_profile.pos_matrix
+    neg_matrix = read_profile.neg_matrix
+    pos_count = int(pos_matrix.shape[0])
+    neg_count = int(neg_matrix.shape[0])
+    negative_history_indices = read_profile.negative_history_indices
+    non_negative_history_indices = read_profile.non_negative_history_indices
+    pos_col_by_idx = read_profile.positive_column_by_history_index
+    neg_col_by_idx = read_profile.negative_column_by_history_index
+    history_index_by_identity = read_profile.history_index_by_identity
+    history_matcher = read_profile.history_matcher
+    author_history_indices = read_profile.author_history_indices
+    positive_titles = read_profile.positive_titles
+    negative_titles = read_profile.negative_titles
+    use_legacy_authors = read_profile.legacy_author_keys
+
+    in_worker = threading.current_thread() is not threading.main_thread()
+    results: list[dict[str, Any]] = []
+    for start in range(0, len(resolved_candidates), _BATCH_SIZE):
+        if in_worker and start:
+            time.sleep(0)
+        batch = resolved_candidates[start : start + _BATCH_SIZE]
+        batch_len = len(batch)
+        vectors = candidate_matrix[start : start + batch_len]
+        positive_sim = (
+            vectors @ pos_matrix.T
+            if pos_count
+            else np.empty((batch_len, 0), dtype=np.float32)
+        )
+        negative_sim = (
+            vectors @ neg_matrix.T
+            if neg_count
+            else np.empty((batch_len, 0), dtype=np.float32)
+        )
+        all_sim = (
+            vectors @ all_matrix.T
+            if n_total
+            else np.empty((batch_len, 0), dtype=np.float32)
+        )
+        if pos_count:
+            batch_pos_argmax = np.argmax(positive_sim, axis=1)
+            batch_pos_max = positive_sim[np.arange(batch_len), batch_pos_argmax]
+            batch_pos_top = _top_weighted(positive_sim, default=0.25)
+        if neg_count:
+            batch_neg_argmax = np.argmax(negative_sim, axis=1)
+            batch_neg_max = negative_sim[np.arange(batch_len), batch_neg_argmax]
+
+        for offset, candidate in enumerate(batch):
+            raw_author = candidate.get("author", "")
+            excluded_indices: list[int] = []
+            if exclude_candidate_identity:
+                if use_legacy_authors:
+                    candidate_identity, legacy_author_key = book_identity_and_author_key(
+                        candidate.get("title", ""), raw_author
+                    )
+                else:
+                    candidate_identity = (
+                        ""
+                        if history_matcher is not None
+                        else book_identity(candidate.get("title", ""), raw_author)
+                    )
+                    legacy_author_key = ""
+                if history_matcher is not None:
+                    excluded_indices = history_matcher.matching_indices(candidate)
+                else:
+                    single_idx = history_index_by_identity.get(candidate_identity)
+                    if single_idx is not None:
+                        excluded_indices = [single_idx]
+            else:
+                legacy_author_key = (
+                    book_canonical_author_key(raw_author)
+                    if use_legacy_authors
+                    else ""
+                )
+
+            multi_excluded = len(excluded_indices) > 1
+            excluded_index = excluded_indices[0] if len(excluded_indices) == 1 else None
+            excluded_index_set = set(excluded_indices) if multi_excluded else None
+
+            if not multi_excluded:
+                excluded_pos_col = (
+                    int(pos_col_by_idx[excluded_index])
+                    if excluded_index is not None
+                    else -1
+                )
+                if pos_count == 0:
+                    has_positives = False
+                    positive_nearest_col = -1
+                    actual_positive_max = 0.0
+                    positive_top = 0.25
+                elif excluded_pos_col < 0:
+                    has_positives = True
+                    positive_nearest_col = int(batch_pos_argmax[offset])
+                    actual_positive_max = float(batch_pos_max[offset])
+                    positive_top = float(batch_pos_top[offset])
+                else:
+                    pos_eff = pos_count - 1
+                    if pos_eff <= 0:
+                        has_positives = False
+                        positive_nearest_col = -1
+                        actual_positive_max = 0.0
+                        positive_top = 0.25
+                    else:
+                        has_positives = True
+                        row_pos = positive_sim[offset]
+                        saved_pos = row_pos[excluded_pos_col]
+                        row_pos[excluded_pos_col] = -np.inf
+                        try:
+                            positive_nearest_col = int(np.argmax(row_pos))
+                            actual_positive_max = float(row_pos[positive_nearest_col])
+                            top_count = min(5, pos_eff)
+                            top = np.partition(row_pos, -top_count)[-top_count:]
+                            weights = np.maximum(top, 0) + 1e-4
+                            positive_top = float((top * weights).sum() / weights.sum())
+                        finally:
+                            row_pos[excluded_pos_col] = saved_pos
+
+                excluded_neg_col = (
+                    int(neg_col_by_idx[excluded_index])
+                    if excluded_index is not None
+                    else -1
+                )
+                if neg_count == 0:
+                    has_negatives = False
+                    negative_nearest_col = -1
+                    negative_max = 0.0
+                elif excluded_neg_col < 0:
+                    has_negatives = True
+                    negative_nearest_col = int(batch_neg_argmax[offset])
+                    negative_max = float(batch_neg_max[offset])
+                else:
+                    neg_eff = neg_count - 1
+                    if neg_eff <= 0:
+                        has_negatives = False
+                        negative_nearest_col = -1
+                        negative_max = 0.0
+                    else:
+                        has_negatives = True
+                        row_neg = negative_sim[offset]
+                        saved_neg = row_neg[excluded_neg_col]
+                        row_neg[excluded_neg_col] = -np.inf
+                        try:
+                            negative_nearest_col = int(np.argmax(row_neg))
+                            negative_max = float(row_neg[negative_nearest_col])
+                        finally:
+                            row_neg[excluded_neg_col] = saved_neg
+            else:
+                excluded_pos_cols = [
+                    int(pos_col_by_idx[idx])
+                    for idx in excluded_indices
+                    if int(pos_col_by_idx[idx]) >= 0
+                ]
+                pos_eff = pos_count - len(excluded_pos_cols)
+                if pos_count == 0 or pos_eff <= 0:
+                    has_positives = False
+                    positive_nearest_col = -1
+                    actual_positive_max = 0.0
+                    positive_top = 0.25
+                elif not excluded_pos_cols:
+                    has_positives = True
+                    positive_nearest_col = int(batch_pos_argmax[offset])
+                    actual_positive_max = float(batch_pos_max[offset])
+                    positive_top = float(batch_pos_top[offset])
+                else:
+                    has_positives = True
+                    row_pos = positive_sim[offset]
+                    saved_pos_multi = row_pos[excluded_pos_cols].copy()
+                    row_pos[excluded_pos_cols] = -np.inf
+                    try:
+                        positive_nearest_col = int(np.argmax(row_pos))
+                        actual_positive_max = float(row_pos[positive_nearest_col])
+                        top_count = min(5, pos_eff)
+                        top = np.partition(row_pos, -top_count)[-top_count:]
+                        weights = np.maximum(top, 0) + 1e-4
+                        positive_top = float((top * weights).sum() / weights.sum())
+                    finally:
+                        row_pos[excluded_pos_cols] = saved_pos_multi
+
+                excluded_neg_cols = [
+                    int(neg_col_by_idx[idx])
+                    for idx in excluded_indices
+                    if int(neg_col_by_idx[idx]) >= 0
+                ]
+                neg_eff = neg_count - len(excluded_neg_cols)
+                if neg_count == 0 or neg_eff <= 0:
+                    has_negatives = False
+                    negative_nearest_col = -1
+                    negative_max = 0.0
+                elif not excluded_neg_cols:
+                    has_negatives = True
+                    negative_nearest_col = int(batch_neg_argmax[offset])
+                    negative_max = float(batch_neg_max[offset])
+                else:
+                    has_negatives = True
+                    row_neg = negative_sim[offset]
+                    saved_neg_multi = row_neg[excluded_neg_cols].copy()
+                    row_neg[excluded_neg_cols] = -np.inf
+                    try:
+                        negative_nearest_col = int(np.argmax(row_neg))
+                        negative_max = float(row_neg[negative_nearest_col])
+                    finally:
+                        row_neg[excluded_neg_cols] = saved_neg_multi
+
+            if use_legacy_authors:
+                author_indices = author_history_indices.get(legacy_author_key)
+                if author_indices:
+                    if excluded_index_set is not None:
+                        author_ratings = [
+                            float(rating_values[index])
+                            for index in author_indices
+                            if index not in excluded_index_set
+                        ]
+                    else:
+                        author_ratings = [
+                            float(rating_values[index])
+                            for index in author_indices
+                            if index != excluded_index
+                        ]
+                else:
+                    author_ratings = []
+            else:
+                candidate_authors = book_row_author_identity_keys_readonly(candidate)
+                if not candidate_authors:
+                    author_ratings = []
+                elif len(candidate_authors) == 1:
+                    only_author = next(iter(candidate_authors))
+                    author_indices = author_history_indices.get(only_author)
+                    if author_indices:
+                        if excluded_index_set is not None:
+                            author_ratings = [
+                                float(rating_values[index])
+                                for index in author_indices
+                                if index not in excluded_index_set
+                            ]
+                        else:
+                            author_ratings = [
+                                float(rating_values[index])
+                                for index in author_indices
+                                if index != excluded_index
+                            ]
+                    else:
+                        author_ratings = []
+                else:
+                    if excluded_index_set is not None:
+                        matched_indices = sorted(
+                            {
+                                index
+                                for author_key in candidate_authors
+                                for index in author_history_indices.get(author_key, ())
+                                if index not in excluded_index_set
+                            }
+                        )
+                    else:
+                        matched_indices = sorted(
+                            {
+                                index
+                                for author_key in candidate_authors
+                                for index in author_history_indices.get(author_key, ())
+                                if index != excluded_index
+                            }
+                        )
+                    author_ratings = [
+                        float(rating_values[index]) for index in matched_indices
+                    ]
             if author_ratings:
                 author_mean = sum(author_ratings) / len(author_ratings)
             else:
                 author_mean = 0.0
-            effective_ratings = rating_values[profile_indices]
-            global_mean = float(effective_ratings.mean()) if len(effective_ratings) else 3.0
+
+            n_eff = n_total - len(excluded_indices)
+            if n_eff <= 0:
+                global_mean = 3.0
+            elif not excluded_indices:
+                global_mean = profile_global_mean
+            elif excluded_index is not None:
+                global_mean = (rating_sum - float(rating_values[excluded_index])) / n_eff
+            else:
+                global_mean = (
+                    rating_sum - sum(float(rating_values[idx]) for idx in excluded_indices)
+                ) / n_eff
+
             author_delta = (
                 (len(author_ratings) * author_mean + 5 * global_mean)
                 / (len(author_ratings) + 5)
@@ -372,44 +793,85 @@ def rank_candidates(
                 if author_ratings
                 else 0.0
             )
-            profile_similarities = all_sim[offset, profile_indices]
+
+            row_all = all_sim[offset]
             kernel_effective_sample_size = 0.0
-            if len(profile_similarities) and np.any(profile_similarities > 0):
-                neighbor_positions = np.argsort(-profile_similarities, kind="stable")[:min(_KERNEL_NEIGHBORS, len(profile_indices))]
-                neighbors = np.asarray([profile_indices[position] for position in neighbor_positions], dtype=np.int64)
-                similarities = np.maximum(all_sim[offset, neighbors].astype(np.float64), 0)
+            neighbors: np.ndarray | None = None
+            if n_eff > 0:
+                saved_all = None
+                saved_all_multi = None
+                if excluded_index is not None:
+                    saved_all = row_all[excluded_index]
+                    row_all[excluded_index] = -np.inf
+                elif multi_excluded:
+                    saved_all_multi = row_all[excluded_indices].copy()
+                    row_all[excluded_indices] = -np.inf
+                try:
+                    if float(row_all.max()) > 0.0:
+                        k = min(_KERNEL_NEIGHBORS, n_eff)
+                        neighbors = _select_top_neighbors(
+                            row_all, k, unmasked=not excluded_indices
+                        )
+                finally:
+                    if excluded_index is not None:
+                        row_all[excluded_index] = saved_all
+                    elif saved_all_multi is not None:
+                        row_all[excluded_indices] = saved_all_multi
+
+            if neighbors is not None:
+                similarities = np.maximum(row_all[neighbors].astype(np.float64), 0)
                 kernel_weights = (similarities + 1e-8) ** _KERNEL_POWER
-                kernel_rating = float(np.dot(kernel_weights, rating_values[neighbors]) / kernel_weights.sum())
+                neighbor_ratings = rating_values[neighbors]
+                kernel_weight_sum = kernel_weights.sum()
+                kernel_rating = float(
+                    np.dot(kernel_weights, neighbor_ratings) / kernel_weight_sum
+                )
                 kernel_effective_sample_size = float(
-                    kernel_weights.sum() ** 2 / np.dot(kernel_weights, kernel_weights)
+                    kernel_weight_sum ** 2 / np.dot(kernel_weights, kernel_weights)
                 )
                 neighbor_days = read_ordinals[neighbors]
                 known = np.isfinite(neighbor_days)
                 if known.any():
                     # The query-date factor cancels after normalization; only
                     # relative ages among these neighbors affect the rating.
-                    ages = np.maximum(0, (neighbor_days[known].max() - neighbor_days) / 365.25)
+                    ages = np.maximum(
+                        0, (neighbor_days[known].max() - neighbor_days) / 365.25
+                    )
                     ages[~known] = np.median(ages[known])
-                    recent_weights = kernel_weights * np.exp(-ages / _RECENCY_TIMESCALE_YEARS)
-                    recent_rating = float(np.dot(recent_weights, rating_values[neighbors]) / recent_weights.sum())
+                    recent_weights = kernel_weights * np.exp(
+                        -ages / _RECENCY_TIMESCALE_YEARS
+                    )
+                    recent_rating = float(
+                        np.dot(recent_weights, neighbor_ratings) / recent_weights.sum()
+                    )
                 else:
                     recent_rating = kernel_rating
-                local = neighbors[:min(5, len(neighbors))]
-                weights = np.maximum(all_sim[offset, local], 0) + 1e-4
-                local_rating = float(np.dot(weights, rating_values[local]) / weights.sum())
+                local = neighbors[: min(5, len(neighbors))]
+                weights = np.maximum(row_all[local], 0) + 1e-4
+                local_rating = float(
+                    np.dot(weights, rating_values[local]) / weights.sum()
+                )
             else:
                 local_rating = 3.0
                 kernel_rating = global_mean
                 recent_rating = global_mean
-            score = 42 + 48 * positive_top - 24 * negative_max + 3.5 * (local_rating - 3) + 3.5 * author_delta
+
+            score = (
+                42
+                + 48 * positive_top
+                - 24 * negative_max
+                + 3.5 * (local_rating - 3)
+                + 3.5 * author_delta
+            )
             # The historical comparison begins at 100 reads. Ramp in the new
             # term for smaller libraries, where one neighbor is weak evidence.
-            kernel_strength = _KERNEL_SCORE_PER_STAR * min(1.0, len(profile_indices) / _KERNEL_FULL_HISTORY)
+            history_scale = min(1.0, n_eff / _KERNEL_FULL_HISTORY)
+            kernel_strength = _KERNEL_SCORE_PER_STAR * history_scale
             kernel_confidence = kernel_effective_sample_size / (
                 kernel_effective_sample_size + _KERNEL_ESS_PRIOR
             )
             score += kernel_strength * (kernel_rating - global_mean) * kernel_confidence
-            recency_strength = _RECENCY_SCORE_PER_STAR * min(1.0, len(profile_indices) / _KERNEL_FULL_HISTORY)
+            recency_strength = _RECENCY_SCORE_PER_STAR * history_scale
             score += recency_strength * (recent_rating - kernel_rating)
             score += (float(candidate.get("source_weight") or 1) - 1) * 5
             metadata_confidence = _metadata_confidence(candidate)
@@ -419,7 +881,8 @@ def rank_candidates(
             score = 50 + metadata_confidence * (score - 50)
             era_adjustment = (
                 era_fit.adjustment(candidate.get("first_publication_year"))
-                if era_fit is not None else 0.0
+                if era_fit is not None
+                else 0.0
             )
             if era_adjustment:
                 # Validate and deploy the same one-decimal baseline scale.
@@ -429,14 +892,16 @@ def rank_candidates(
             source_reasons: list[str] = []
             caveat_reasons: list[str] = []
 
-            if any(rating >= 4 for rating in author_ratings):
-                if any(rating <= 2 for rating in author_ratings):
-                    caveat_reasons.append("This author has mixed ratings in your reading history")
+            if any(rating >= 3.5 for rating in author_ratings):
+                if any(rating <= 2.5 for rating in author_ratings):
+                    caveat_reasons.append(
+                        "This author has mixed ratings in your reading history"
+                    )
                 else:
                     positive_reasons.append("You rated a book by this author highly")
             elif (
                 author_ratings
-                and all(rating <= 2 for rating in author_ratings)
+                and all(rating <= 2.5 for rating in author_ratings)
                 and author_delta < 0
             ):
                 caveat_reasons.append(
@@ -445,42 +910,88 @@ def rank_candidates(
                     else "Reduced: you rated books by this author poorly"
                 )
 
-            actual_positive_max = float(positive_values.max()) if len(positive_values) else 0.0
-            if len(positive_values) and actual_positive_max > _POSITIVE_EXPLANATION_MIN_SIMILARITY:
-                nearest = positive_columns[int(np.argmax(positive_values))]
+            if has_positives and actual_positive_max > _POSITIVE_EXPLANATION_MIN_SIMILARITY:
                 positive_reasons.append(
-                    f"Closest highly rated title: {positives[nearest][0].get('title', 'a highly rated book')}"
+                    f"Closest highly rated title: {positive_titles[positive_nearest_col]}"
                 )
-
-            non_negative_similarities = np.asarray(
-                [
-                    all_sim[offset, int(index)]
-                    for index in profile_indices
-                    if float(all_ratings[int(index)][0].get("rating") or 0) > 2
-                ],
-                dtype=np.float32,
-            )
-            if len(profile_similarities) > 1 and len(non_negative_similarities):
-                baseline_similarity = max(
-                    0.0,
-                    min(
-                        float(np.median(profile_similarities)),
-                        float(np.median(non_negative_similarities)),
-                    ),
-                )
-            else:
-                baseline_similarity = 0.0
 
             if (
-                len(negative_values)
+                has_negatives
                 and negative_max > _NEGATIVE_EXPLANATION_MIN_SIMILARITY
-                and negative_max > baseline_similarity + _NEGATIVE_EXPLANATION_MEDIAN_MARGIN
                 and (negative_max >= actual_positive_max or score < 50.0)
             ):
-                nearest = negative_columns[int(np.argmax(negative_values))]
-                caveat_reasons.append(
-                    f"Reduced: similar to a 1–2★ book — {negatives[nearest][0].get('title', 'a low-rated book')}"
-                )
+                if n_eff > 1 and len(non_negative_history_indices):
+                    if not excluded_indices:
+                        unmasked_all = row_all
+                        non_neg_sims = row_all[non_negative_history_indices]
+                    elif excluded_index is not None:
+                        unmasked_all = np.concatenate(
+                            (row_all[:excluded_index], row_all[excluded_index + 1 :])
+                        )
+                        if rating_values[excluded_index] > 2.5:
+                            excl_pos = int(
+                                np.searchsorted(
+                                    non_negative_history_indices, excluded_index
+                                )
+                            )
+                            if len(non_negative_history_indices) > 1:
+                                non_neg_sims = np.concatenate(
+                                    (
+                                        row_all[
+                                            non_negative_history_indices[:excl_pos]
+                                        ],
+                                        row_all[
+                                            non_negative_history_indices[excl_pos + 1 :]
+                                        ],
+                                    )
+                                )
+                            else:
+                                non_neg_sims = np.empty(0, dtype=np.float32)
+                        else:
+                            non_neg_sims = row_all[non_negative_history_indices]
+                    else:
+                        keep_mask = np.ones(n_total, dtype=bool)
+                        keep_mask[excluded_indices] = False
+                        unmasked_all = row_all[keep_mask]
+                        kept_non_neg = [
+                            int(i)
+                            for i in non_negative_history_indices
+                            if excluded_index_set is None or int(i) not in excluded_index_set
+                        ]
+                        non_neg_sims = (
+                            row_all[kept_non_neg]
+                            if kept_non_neg
+                            else np.empty(0, dtype=np.float32)
+                        )
+                    if len(non_neg_sims):
+                        baseline_similarity = max(
+                            0.0,
+                            min(
+                                float(np.median(unmasked_all)),
+                                float(np.median(non_neg_sims)),
+                            ),
+                        )
+                    else:
+                        baseline_similarity = 0.0
+                else:
+                    baseline_similarity = 0.0
+
+                if (
+                    negative_max
+                    > baseline_similarity + _NEGATIVE_EXPLANATION_MEDIAN_MARGIN
+                ):
+                    nearest_history_idx = int(
+                        negative_history_indices[negative_nearest_col]
+                    )
+                    nearest_rating = float(rating_values[nearest_history_idx])
+                    negative_label = (
+                        "1–2★"
+                        if 1.0 <= nearest_rating <= 2.0 and nearest_rating.is_integer()
+                        else f"{nearest_rating:g}★"
+                    )
+                    caveat_reasons.append(
+                        f"Reduced: similar to a {negative_label} book — {negative_titles[negative_nearest_col]}"
+                    )
 
             if era_adjustment:
                 era_reason = format_era_explanation(
@@ -504,11 +1015,112 @@ def rank_candidates(
                     **candidate,
                     "score": round(score, 1),
                     "metadata_confidence": metadata_confidence,
-                    **({"publication_era": {
-                        **era_fit.diagnostics,
-                        "score_adjustment": round(era_adjustment, 4),
-                    }} if era_fit is not None else {}),
+                    **(
+                        {
+                            "publication_era": {
+                                **era_fit.diagnostics,
+                                "score_adjustment": round(era_adjustment, 4),
+                            }
+                        }
+                        if era_fit is not None
+                        else {}
+                    ),
                     "explanation": explanation,
                 }
             )
     return results
+
+
+def rank_candidates(
+    reads: Sequence[dict[str, Any]],
+    read_vectors: Sequence[Sequence[float] | None] | Mapping[int, Sequence[float] | None],
+    candidates: Sequence[dict[str, Any]],
+    candidate_vectors: Sequence[Sequence[float] | None] | Mapping[int, Sequence[float] | None],
+    *,
+    exclude_candidate_identity: bool = False,
+    publication_era: bool = True,
+    read_profile: ReadProfile | None = None,
+    skip_missing_vectors: bool = False,
+    read_keys: Sequence[tuple[set[tuple[str, ...]], set[tuple[str, ...]]]] | None = None,
+    legacy_author_keys: bool = False,
+    legacy_read_identity: bool = False,
+    era_fit: Any = _UNSET,
+) -> list[dict[str, Any]]:
+    """Rank candidates using positive/negative neighborhoods and author affinity.
+
+    The returned rows contain the original candidate fields plus ``score`` and
+    ``explanation``. Duplicate and variant read identities are deterministically
+    reduced to the newest valid completion day (falling back to the lowest read
+    id), which keeps repeated imports from overweighting history while
+    reflecting updated ratings. ``exclude_candidate_identity`` supports
+    leave-one-out scoring for books that are already in the read history.
+    """
+    needs_era_rows = (
+        era_fit is _UNSET and publication_era and not exclude_candidate_identity
+    )
+    if read_profile is None:
+        if not isinstance(read_vectors, Mapping) and len(reads) != len(read_vectors):
+            raise ValueError("items and embedding vectors must have equal lengths")
+        if read_keys is not None and len(read_keys) != len(reads):
+            raise ValueError("reads and precomputed read_keys must have equal lengths")
+        if not isinstance(candidate_vectors, Mapping) and len(candidates) != len(
+            candidate_vectors
+        ):
+            raise ValueError("items and embedding vectors must have equal lengths")
+        if len(candidates) == 0:
+            return []
+        profile = prepare_read_profile(
+            reads,
+            read_vectors,
+            retain_full_rows=needs_era_rows,
+            skip_missing_vectors=skip_missing_vectors,
+            read_keys=read_keys,
+            legacy_author_keys=legacy_author_keys,
+            legacy_read_identity=legacy_read_identity,
+        )
+    else:
+        if not isinstance(read_profile, ReadProfile):
+            raise TypeError("read_profile must be a ReadProfile instance")
+        if (
+            len(read_vectors) > 0
+            and not isinstance(read_vectors, Mapping)
+            and len(reads) != len(read_vectors)
+        ):
+            raise ValueError("items and embedding vectors must have equal lengths")
+        if read_keys is not None and len(reads) > 0 and len(read_keys) != len(reads):
+            raise ValueError("reads and precomputed read_keys must have equal lengths")
+        profile = read_profile
+        if (
+            needs_era_rows
+            and profile.history_rows is None
+            and profile.size > 0
+            and any(item.get("first_publication_year") is not None for item in candidates)
+        ):
+            if len(reads) == 0:
+                raise ValueError(
+                    "read_profile must retain full rows when publication_era is enabled"
+                )
+            if isinstance(read_vectors, Mapping) or (
+                len(read_vectors) > 0 and len(reads) == len(read_vectors)
+            ):
+                profile = prepare_read_profile(
+                    reads,
+                    read_vectors,
+                    retain_full_rows=True,
+                    skip_missing_vectors=skip_missing_vectors,
+                    read_keys=read_keys,
+                    legacy_author_keys=profile.legacy_author_keys,
+                    legacy_read_identity=profile.legacy_read_identity,
+                )
+            else:
+                profile = rehydrate_read_profile_rows(profile, reads)
+
+    return rank_candidates_with_profile(
+        profile,
+        candidates,
+        candidate_vectors,
+        exclude_candidate_identity=exclude_candidate_identity,
+        publication_era=publication_era,
+        skip_missing_vectors=skip_missing_vectors,
+        era_fit=era_fit,
+    )

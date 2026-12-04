@@ -8,12 +8,13 @@ time, so a newly confident signal affects the next recommendation response.
 
 from __future__ import annotations
 
+import json
 import math
 import re
 import sqlite3
 import unicodedata
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from datetime import UTC, date, datetime
 from typing import Any
 
@@ -21,8 +22,20 @@ import numpy as np
 
 from .config import settings
 from .database import rows
-from .embeddings import content_hash
-from .identity import book_identity
+from .embeddings import content_hash, resolve_embedding_target
+from .event_reversals import (
+    event_not_undone_feedback_sql,
+    feedback_active_sql,
+    filter_active_interaction_events,
+    is_undo_compensation_event,
+    normalize_event_order_id,
+)
+from .identity import (
+    book_identity,
+    book_row_author_display_map,
+    book_row_author_identity_keys_readonly,
+)
+from .ranking import is_caveat_explanation
 from .scoring import document
 from .subjects import (
     NOISE_SUBJECTS,
@@ -120,28 +133,37 @@ def load_interaction_events(
     profile across browsers and devices.
     """
     values: tuple[Any, ...] = (max(1, min(MAX_INTERACTION_EVENTS, int(limit))),)
-    query = """
-        SELECT id,candidate_id,event_type,value,occurred_at,title,author,genres,description,release_date,metadata
+    from .read_dates import normalized_date_sql
+
+    query = f"""
+        SELECT id,event_key,candidate_id,event_type,value,occurred_at,title,author,genres,description,release_date,metadata
         FROM (
-            SELECT e.id,e.candidate_id,e.event_type,e.value,e.occurred_at,
+            SELECT e.id,e.event_key,e.candidate_id,e.event_type,e.value,e.occurred_at,
                    c.title,c.author,c.genres,c.description,c.release_date,e.metadata
             FROM recommendation_events e
             JOIN candidates c ON c.id=e.candidate_id
             WHERE e.event_type IN ('save','reject','maybe_later','restore','read','librarr_import')
+              AND {event_not_undone_feedback_sql('e', 'f')}
             UNION ALL
-            SELECT 1000000000+f.id AS id,f.candidate_id,f.action AS event_type,
+            SELECT 1000000000+f.id AS id,NULL AS event_key,f.candidate_id,f.action AS event_type,
                    NULL AS value,f.created_at AS occurred_at,
                    c.title,c.author,c.genres,c.description,c.release_date,NULL AS metadata
             FROM feedback f
             JOIN candidates c ON c.id=f.candidate_id
             WHERE f.action IN ('save','reject','maybe_later','restore')
-              AND f.undone_at IS NULL
+              AND {feedback_active_sql('f')}
               AND NOT EXISTS (
                   SELECT 1 FROM recommendation_events e
                   WHERE e.event_key='feedback:' || f.id
               )
         )
-        ORDER BY datetime(occurred_at) DESC,id DESC
+        ORDER BY COALESCE(
+            CASE
+                WHEN event_type='read' AND metadata IS NOT NULL AND json_valid(metadata)
+                THEN datetime(json_extract(metadata, '$.rated_at'))
+            END,
+            datetime({normalized_date_sql('occurred_at')})
+        ) DESC,id DESC
         LIMIT ?
     """
     if connection is not None:
@@ -179,9 +201,14 @@ class _CachedCandidateVectorMap(dict[int, np.ndarray]):
 
 
 def load_cached_candidate_vectors(items, connection=None) -> dict[int, np.ndarray]:
-    """Load current-model vectors only when their content hashes still match."""
+    """Load valid current-model vectors, retaining same-model fallbacks when text hashes lag."""
 
     item_by_id = {int(item["id"]): item for item in items if item.get("id") is not None}
+    item_by_id = {
+        item_id: item
+        for item_id, item in item_by_id.items()
+        if item.get("candidate_id") is None or int(item["candidate_id"]) == item_id
+    }
     if not item_by_id:
         return _CachedCandidateVectorMap()
     if connection is not None:
@@ -198,17 +225,22 @@ def load_cached_candidate_vectors(items, connection=None) -> dict[int, np.ndarra
                 "SELECT key,value FROM settings WHERE key IN ('embedding_backend','embedding_model')"
             )
         }
-    backend = str(configured.get("embedding_backend", settings.embedding_backend))
-    model = str(configured.get("embedding_model", settings.embedding_model))
     hashes = {item_id: content_hash(document(item)) for item_id, item in item_by_id.items()}
-    embedding_rows: dict[int, tuple[str, int]] = {}
-    result = _CachedCandidateVectorMap(
-        embedding_backend=backend,
-        embedding_model=model,
-        document_hashes=hashes,
-        embedding_rows=embedding_rows,
-        queried_ids=frozenset(item_by_id),
+    backend, model = resolve_embedding_target(
+        configured.get("embedding_backend", settings.embedding_backend),
+        configured.get("embedding_model", settings.embedding_model),
     )
+    if not backend or not model:
+        return _CachedCandidateVectorMap(
+            embedding_backend=backend,
+            embedding_model=model,
+            document_hashes=hashes,
+            embedding_rows={},
+            queried_ids=frozenset(item_by_id),
+        )
+    embedding_rows: dict[int, tuple[str, int]] = {}
+    fresh: dict[int, np.ndarray] = {}
+    fallback: dict[int, np.ndarray] = {}
     item_ids = list(item_by_id)
     has_dimensions_column = True
     for start in range(0, len(item_ids), 500):
@@ -263,13 +295,72 @@ def load_cached_candidate_vectors(items, connection=None) -> dict[int, np.ndarra
                     if isinstance(raw_vector, (bytes, bytearray, memoryview))
                     else 0
                 )
+            stored_hash = str(item["content_hash"] or "").strip()
             embedding_rows[item_id] = (str(item["content_hash"] or ""), stored_dims)
-            if item["content_hash"] != hashes.get(item_id):
+            if not stored_hash:
                 continue
-            vector = np.frombuffer(raw_vector, dtype=np.float32)
-            if vector.size and np.isfinite(vector).all() and np.linalg.norm(vector) > 0:
-                result[item_id] = vector
-    return result
+            raw = bytes(raw_vector or b"")
+            if not raw or len(raw) % np.dtype(np.float32).itemsize:
+                continue
+            vector = np.frombuffer(raw, dtype=np.float32).copy()
+            vec_dims = int(vector.size)
+            if (
+                vec_dims <= 0
+                or vec_dims > 8192
+                or (has_dimensions_column and stored_dims != vec_dims)
+            ):
+                continue
+            if np.isfinite(vector).all() and np.linalg.norm(vector) > 0:
+                if stored_hash == hashes.get(item_id):
+                    fresh[item_id] = vector
+                else:
+                    fallback[item_id] = vector
+    if fresh:
+        fresh_dims = {int(vec.size) for vec in fresh.values()}
+        if len(fresh_dims) != 1:
+            selected = {}
+        elif not fallback:
+            selected = fresh
+        else:
+            expected_dim = next(iter(fresh_dims))
+            compatible_fallback = {
+                item_id: vec
+                for item_id, vec in fallback.items()
+                if int(vec.size) == expected_dim
+            }
+            selected = {**compatible_fallback, **fresh}
+    elif fallback:
+        fallback_dims = {int(vec.size) for vec in fallback.values()}
+        if len(fallback_dims) != 1:
+            selected = {}
+        elif has_dimensions_column:
+            expected_dim = next(iter(fallback_dims))
+            dim_query = (
+                "SELECT DISTINCT dimensions FROM embeddings "
+                "WHERE entity_type IN ('read','candidate') "
+                "AND backend=? AND model=? AND dimensions > 0 LIMIT 2"
+            )
+            model_dims = {
+                int(row["dimensions"])
+                for row in (
+                    connection.execute(dim_query, (backend, model)).fetchall()
+                    if connection is not None
+                    else rows(dim_query, (backend, model))
+                )
+            }
+            selected = fallback if model_dims == {expected_dim} else {}
+        else:
+            selected = fallback
+    else:
+        selected = {}
+    return _CachedCandidateVectorMap(
+        selected,
+        embedding_backend=backend,
+        embedding_model=model,
+        document_hashes=hashes,
+        embedding_rows=embedding_rows,
+        queried_ids=frozenset(item_by_id),
+    )
 
 
 def _parse_datetime(value: object) -> datetime | None:
@@ -278,16 +369,34 @@ def _parse_datetime(value: object) -> datetime | None:
     elif isinstance(value, date):
         parsed = datetime.combine(value, datetime.min.time())
     elif isinstance(value, str) and value.strip():
+        raw = value.strip()
         try:
-            parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
         except ValueError:
-            try:
-                parsed = datetime.strptime(value.strip(), "%Y/%m/%d")
-            except ValueError:
+            if len(raw) == 4 and raw.isdigit():
+                year = int(raw)
+                return datetime(year, 1, 1, tzinfo=UTC) if 1000 <= year <= 9999 else None
+            if len(raw) == 7 and raw[4] in ("-", "/"):
                 try:
-                    parsed = datetime.strptime(value.strip(), "%Y-%m-%d %H:%M:%S")
+                    year = int(raw[:4])
+                    month = int(raw[5:])
                 except ValueError:
                     return None
+                if 1000 <= year <= 9999 and 1 <= month <= 12:
+                    return datetime(year, month, 1, tzinfo=UTC)
+                return None
+            try:
+                parsed = datetime.strptime(raw, "%Y/%m/%d")
+            except ValueError:
+                try:
+                    parsed = datetime.strptime(raw, "%Y-%m-%d %H:%M:%S")
+                except ValueError:
+                    from .read_dates import read_day
+
+                    parsed_day = read_day(value)
+                    if parsed_day is None:
+                        return None
+                    parsed = datetime.combine(parsed_day, datetime.min.time())
     else:
         return None
     return parsed.replace(tzinfo=parsed.tzinfo or UTC).astimezone(UTC)
@@ -297,6 +406,77 @@ _ELIGIBLE_EVENT_TYPES = frozenset(
     {"save", "reject", "maybe_later", "restore", "read", "librarr_import"}
 )
 _UNSET = object()
+_DAY_ONLY_DATE_RE = re.compile(r"^\d{4}[-/]\d{2}[-/]\d{2}$")
+_PARTIAL_DATE_RE = re.compile(r"^\d{4}(?:[-/](?:0[1-9]|1[0-2]))?$")
+
+
+def _extract_read_event_metadata(raw_metadata: object) -> tuple[str | None, str | None]:
+    if not raw_metadata:
+        return None, None
+    parsed: Any = raw_metadata
+    if isinstance(raw_metadata, str):
+        text = raw_metadata.strip()
+        if not text or ("rated_at" not in text and "time_precision" not in text):
+            return None, None
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            return None, None
+    if not isinstance(parsed, Mapping):
+        return None, None
+    rated_raw = parsed.get("rated_at")
+    rated_at = str(rated_raw).strip() if isinstance(rated_raw, str) and rated_raw.strip() else None
+    precision_raw = parsed.get("time_precision")
+    precision = (
+        str(precision_raw).strip().casefold()
+        if isinstance(precision_raw, str) and precision_raw.strip()
+        else None
+    )
+    return rated_at, precision
+
+
+def _is_day_precision_timestamp(raw_occurred: object, time_precision: str | None) -> bool:
+    if isinstance(raw_occurred, str) and _PARTIAL_DATE_RE.match(raw_occurred.strip()):
+        return False
+    if time_precision in {"year", "month"}:
+        return False
+    if time_precision == "day":
+        return True
+    if time_precision == "timestamp":
+        return False
+    if isinstance(raw_occurred, date) and not isinstance(raw_occurred, datetime):
+        return True
+    if isinstance(raw_occurred, str):
+        return bool(_DAY_ONLY_DATE_RE.match(raw_occurred.strip()))
+    return False
+
+
+def _effective_event_datetime(
+    event: Mapping[str, Any],
+    *,
+    event_type: str | None = None,
+) -> datetime | None:
+    resolved_type = (
+        event_type
+        if event_type is not None
+        else str(event.get("event_type") or "").casefold()
+    )
+    raw_occurred = event.get("occurred_at")
+    if resolved_type != "read":
+        return _parse_datetime(raw_occurred)
+    rated_at_str, time_precision = _extract_read_event_metadata(event.get("metadata"))
+    if rated_at_str:
+        rated_dt = _parse_datetime(rated_at_str)
+        if rated_dt is not None:
+            return rated_dt
+    occurred = _parse_datetime(raw_occurred)
+    if occurred is not None and _is_day_precision_timestamp(raw_occurred, time_precision):
+        return occurred.replace(hour=23, minute=59, second=59, microsecond=999999)
+    return occurred
+
+
+def _is_undo_compensation(event: Mapping[str, Any]) -> bool:
+    return is_undo_compensation_event(event)
 
 
 def _event_order(
@@ -308,14 +488,11 @@ def _event_order(
     if not isinstance(event, dict):
         event = dict(event)
     if occurred is _UNSET:
-        occurred = _parse_datetime(event.get("occurred_at"))
+        occurred = _effective_event_datetime(event)
     # Stable event ids and input order break timestamp ties. Missing timestamps
     # sort before dated events, allowing a later known action to supersede them.
     timestamp = occurred.timestamp() if isinstance(occurred, datetime) else float("-inf")
-    try:
-        event_id = int(event.get("id") or 0)
-    except (TypeError, ValueError):
-        event_id = 0
+    event_id = normalize_event_order_id(event.get("id"))
     return timestamp, event_id, input_index
 
 
@@ -340,12 +517,20 @@ def _event_label(event: dict[str, Any]) -> tuple[float | None, float]:
             rating = float(event.get("value"))
         except (TypeError, ValueError):
             return None, 0.0
-        if not math.isfinite(rating):
+        if not math.isfinite(rating) or rating <= 0:
             return None, 0.0
-        if rating >= 4:
-            return 1.0, 1.0 if rating >= 5 else 0.85
-        if 0 < rating <= 2:
-            return 0.0, 1.0 if rating <= 1 else 0.85
+        if rating >= 3.5:
+            if rating >= 5:
+                return 1.0, 1.0
+            if rating >= 4:
+                return 1.0, 0.85
+            return 1.0, 0.7
+        if rating <= 2.5:
+            if rating <= 1:
+                return 0.0, 1.0
+            if rating <= 2:
+                return 0.0, 0.85
+            return 0.0, 0.7
     # Three-star and unrated reads are neutral. Opens, searches, and missing
     # actions are not satisfaction labels.
     return None, 0.0
@@ -362,13 +547,20 @@ def _feature_key(value: object) -> str:
     return " ".join("".join(chars).split())
 
 
-def _book_features(item: dict[str, Any]) -> set[str]:
+def _book_features(
+    item: dict[str, Any],
+    *,
+    legacy_author_keys: bool = False,
+) -> set[str]:
     keys: set[str] = set()
-    author = str(item.get("author") or "").strip()
-    normalized_author = _author_key(author)
-    if normalized_author:
-        key = f"author:{normalized_author}"
-        keys.add(key)
+    if legacy_author_keys:
+        author = str(item.get("author") or "").strip()
+        normalized_author = _author_key(author)
+        if normalized_author:
+            keys.add(f"author:{normalized_author}")
+    else:
+        for normalized_author in book_row_author_identity_keys_readonly(item):
+            keys.add(f"author:{normalized_author}")
 
     for subject in normalize_subjects(item.get("genres"), limit=12):
         normalized_subject = _feature_key(subject)
@@ -403,21 +595,26 @@ def _latest_observations(
     *,
     now: datetime,
     interaction_vectors: dict[int, np.ndarray] | None = None,
+    legacy_author_keys: bool = False,
 ) -> list[dict[str, Any]]:
     deduped: dict[str, list[Any]] = {}
-    for input_index, raw_event in enumerate(events):
-        event = dict(raw_event)
+    for input_index, event in enumerate(filter_active_interaction_events(events)):
         event_type = str(event.get("event_type") or "").casefold()
         if event_type not in _ELIGIBLE_EVENT_TYPES:
             continue
         identity = book_identity(event.get("title", ""), event.get("author", ""))
         if identity == "\x1f":
             continue
-        occurred = _parse_datetime(event.get("occurred_at"))
-        order_key = _event_order(event, input_index, occurred=occurred)
+        is_fallback = _is_undo_compensation(event)
         existing = deduped.get(identity)
+        if existing is not None and not existing[5] and is_fallback:
+            continue
+        occurred = _effective_event_datetime(event, event_type=event_type)
+        order_key = _event_order(event, input_index, occurred=occurred)
         if existing is None:
-            deduped[identity] = [order_key, order_key, identity, event, occurred]
+            deduped[identity] = [order_key, order_key, identity, event, occurred, is_fallback]
+        elif existing[5] and not is_fallback:
+            existing[:] = [order_key, order_key, identity, event, occurred, False]
         else:
             if order_key < existing[0]:
                 existing[0] = order_key
@@ -428,7 +625,7 @@ def _latest_observations(
 
     vectors = interaction_vectors or {}
     observations: list[dict[str, Any]] = []
-    for _first_key, _winner_key, identity, event, occurred in sorted(
+    for _first_key, _winner_key, identity, event, occurred, _is_fallback in sorted(
         deduped.values(), key=lambda entry: entry[0]
     ):
         label, reliability = _event_label(event)
@@ -438,7 +635,11 @@ def _latest_observations(
         weight = reliability * (0.5 ** (age_days / DECAY_HALF_LIFE_DAYS))
         if weight < 0.05:
             continue
-        features = _book_features(event)
+        features = (
+            _book_features(event, legacy_author_keys=True)
+            if legacy_author_keys
+            else _book_features(event)
+        )
         if not features:
             continue
         try:
@@ -717,8 +918,14 @@ def _learn_semantic_adjustments(
     return adjustments, len(vector_observations)
 
 
-def _aggregate_feature_delta(feature_keys: set[str], effects: dict[str, float]) -> float:
+def _aggregate_feature_delta(
+    feature_keys: set[str],
+    effects: dict[str, float],
+    *,
+    legacy_author_keys: bool = False,
+) -> float:
     delta = 0.0
+    author_delta = 0.0
     subject_deltas: list[float] = []
     for feature in feature_keys:
         effect = effects.get(feature, 0.0)
@@ -726,8 +933,12 @@ def _aggregate_feature_delta(feature_keys: set[str], effects: dict[str, float]) 
             continue
         if feature.startswith("subject:"):
             subject_deltas.append(effect)
+        elif feature.startswith("author:") and not legacy_author_keys:
+            author_delta += effect
         else:
             delta += effect
+    if author_delta:
+        delta += max(-MAX_AUTHOR_ADJUSTMENT, min(MAX_AUTHOR_ADJUSTMENT, author_delta))
     if subject_deltas:
         subject_deltas.sort(key=abs, reverse=True)
         delta += sum(
@@ -737,6 +948,34 @@ def _aggregate_feature_delta(feature_keys: set[str], effects: dict[str, float]) 
     return delta
 
 
+def _insert_personalization_explanation(
+    existing_list: list[str],
+    message: str,
+    *,
+    positive: bool,
+    legacy_append: bool = False,
+) -> list[str]:
+    if message in existing_list:
+        return existing_list
+    if legacy_append or not positive or not existing_list:
+        return [*existing_list, message]
+    insert_at = next(
+        (
+            idx
+            for idx, line in enumerate(existing_list)
+            if line.strip().casefold().startswith("from ")
+            or line.strip().casefold().startswith("moved up ")
+            or is_caveat_explanation(line)
+        ),
+        len(existing_list),
+    )
+    return [
+        *existing_list[:insert_at],
+        message,
+        *existing_list[insert_at:],
+    ]
+
+
 def personalize_recommendations(
     recommendations: list[dict[str, Any]],
     events: Iterable[dict[str, Any]],
@@ -744,6 +983,7 @@ def personalize_recommendations(
     now: datetime | None = None,
     interaction_vectors: dict[int, np.ndarray] | None = None,
     candidate_vectors: dict[int, np.ndarray] | None = None,
+    legacy_author_keys: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Apply bounded live score adjustments and return aggregate diagnostics.
 
@@ -753,10 +993,19 @@ def personalize_recommendations(
 
     current_time = now or datetime.now(UTC)
     current_time = current_time.replace(tzinfo=current_time.tzinfo or UTC).astimezone(UTC)
-    observations = _latest_observations(
-        events,
-        now=current_time,
-        interaction_vectors=interaction_vectors,
+    observations = (
+        _latest_observations(
+            events,
+            now=current_time,
+            interaction_vectors=interaction_vectors,
+            legacy_author_keys=True,
+        )
+        if legacy_author_keys
+        else _latest_observations(
+            events,
+            now=current_time,
+            interaction_vectors=interaction_vectors,
+        )
     )
     effects = _learn_feature_effects(observations)
     semantic_adjustments, semantic_evidence_books = _learn_semantic_adjustments(
@@ -771,8 +1020,14 @@ def personalize_recommendations(
         if item.get("status") != "recommended":
             adjusted.append(item)
             continue
-        feature_keys = _book_features(item)
-        delta = _aggregate_feature_delta(feature_keys, effects)
+        feature_keys = (
+            _book_features(item, legacy_author_keys=True)
+            if legacy_author_keys
+            else _book_features(item)
+        )
+        delta = _aggregate_feature_delta(
+            feature_keys, effects, legacy_author_keys=legacy_author_keys
+        )
         try:
             candidate_id = int(item["id"])
         except (KeyError, TypeError, ValueError, OverflowError):
@@ -814,7 +1069,13 @@ def personalize_recommendations(
             if contributing:
                 feature = contributing[0]
                 if feature.startswith("author:"):
-                    detail = f"author {item.get('author')}"
+                    if legacy_author_keys:
+                        detail = f"author {item.get('author')}"
+                    else:
+                        author_key = feature.removeprefix("author:")
+                        author_labels = book_row_author_display_map(item)
+                        author_label = author_labels.get(author_key) or author_key
+                        detail = f"author {author_label}"
                 elif feature.startswith("era:"):
                     detail = "publication era"
                 else:
@@ -824,7 +1085,12 @@ def personalize_recommendations(
                     detail = f"subject {subject_label}"
                 message += f" ({detail})"
             if message not in explanation:
-                item["explanation"] = [*explanation, message]
+                item["explanation"] = _insert_personalization_explanation(
+                    explanation,
+                    message,
+                    positive=delta > 0,
+                    legacy_append=legacy_author_keys,
+                )
             adjusted_count += 1
             max_movement = max(max_movement, abs(delta))
         adjusted.append(item)

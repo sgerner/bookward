@@ -3,25 +3,35 @@ import {
   READING_HISTORY_SCORE_BATCH_SIZE,
   appendPagedBooks,
   applyBookStatusDeltas,
+  applyCandidateEligibilityToBookSlices,
   applyReadHistoryDelta,
   applyReadingHistoryScores,
   applySourceEnabledToBookSlices,
+  buildActiveWorkspaceReloadUrl,
   buildRecommendationsSearchParams,
   buildViewUrl,
   clearReadingHistoryScores,
+  collectShortlistBookIds,
+  computeShortlistTotalCount,
   createReadingHistoryScoreController,
   createUrlNavigationController,
   fetchRecommendationsPage,
   isSameNavigationUrl,
   mergeLoadedBooks,
+  normalizeHydratedSlices,
   parseReadingHistoryScoreIds,
   readUrlViewState,
   reconcileBookMutation,
   reconcilePagedBooks,
+  resolveNeededHydrationTarget,
   runPagedRecommendationsRequest,
   runReadingHistoryScoreIdBatches,
+  shouldNavigateForWorkspaceReload,
+  shouldRefillDrainedSlice,
   shouldReloadForSourceToggle,
+  shouldResetReadingHistoryAfterAction,
   sortReadingHistory,
+  splitOverviewBooks,
   type DecisionFilter,
   type ReadingHistoryScoreControllerState,
   type ReadingHistoryScorePatch,
@@ -441,6 +451,20 @@ describe("paged card reconciliation past item 24", () => {
     expect(afterPass.additionalDecisionBooks.map((item) => item.id)).toEqual([
       125, 126, 26,
     ]);
+    const trackedPass = reconcileBookMutation({
+      serverBooks: [],
+      serverDecisions: [],
+      additionalDiscoverBooks: [
+        { ...book(26, "recommended"), recommendation_run_id: "run-page-2" },
+      ],
+      additionalDecisionBooks: [],
+      id: 26,
+      nextStatus: "rejected",
+      snapshot: { ...book(26, "recommended"), recommendation_run_id: "run-page-2" },
+    });
+    expect(trackedPass.additionalDecisionBooks).toEqual([
+      { ...book(26, "rejected"), recommendation_run_id: "" },
+    ]);
 
     // Undo restores item #26 back to its exact index (1) in additionalDiscoverBooks.
     const afterUndo = reconcileBookMutation({
@@ -503,6 +527,285 @@ describe("paged card reconciliation past item 24", () => {
     expect(reconciled.additionalDiscoverBooks).toEqual([
       book(26, "recommended"),
     ]);
+  });
+
+  it("reconciles filtered Discover Librarr acquisitions and Shortlist Undo via applyBookStatusDeltas and reconcileBookMutation", () => {
+    const serverBooks = [book(1, "recommended")];
+    const additionalDiscoverBooks = [
+      book(25, "recommended"),
+      book(26, "recommended"),
+    ];
+    const filteredDiscoverBooks = [
+      book(1, "recommended"),
+      book(25, "recommended"),
+      book(99, "recommended"),
+    ];
+
+    const applied = applyBookStatusDeltas(
+      {
+        serverBooks,
+        serverDecisions: [],
+        digestReviewBooks: [],
+        additionalDiscoverBooks,
+        additionalDecisionBooks: [],
+        filteredDiscoverBooks,
+        queriedDecisionBooks: [],
+        detachedBooks: new Map<number, TestBook>(),
+      },
+      [{ id: 99, status: "imported" }],
+    );
+    expect(
+      applied.filteredDiscoverBooks
+        .filter((item) => item.status === "recommended")
+        .map((item) => item.id),
+    ).toEqual([1, 25]);
+    expect(applied.filteredDiscoverOffset).toBe(2);
+    expect(applied.detachedBooks.get(99)).toEqual(book(99, "imported"));
+
+    // Once server overview refreshes with the newly imported shortlist card,
+    // additionalDiscoverBooks drops any stale Discover entry while Shortlist shows it as imported.
+    const refreshedServerBooks = [...serverBooks, book(99, "imported")];
+    const reconciled = reconcileBookMutation({
+      serverBooks: refreshedServerBooks,
+      serverDecisions: [],
+      additionalDiscoverBooks: [...additionalDiscoverBooks, book(99, "recommended")],
+      additionalDecisionBooks: [],
+      id: 99,
+      nextStatus: "imported",
+      snapshot: book(99, "recommended"),
+    });
+    expect(reconciled.additionalDiscoverBooks.map((item) => item.id)).toEqual([
+      25,
+      26,
+    ]);
+    const merged = mergeLoadedBooks(
+      refreshedServerBooks,
+      [],
+      reconciled.additionalDiscoverBooks,
+      reconciled.additionalDecisionBooks,
+    );
+    expect(merged.find((item) => item.id === 99)).toEqual(
+      book(99, "imported"),
+    );
+
+    // Status-aware inServerSlice check: if serverDecisions still carries a stale 'rejected' row
+    // while Undo restores 'recommended', reconcileBookMutation preserves the restored 'recommended' snapshot;
+    // when Undo restores 'saved', additionalDiscoverBooks stays clean while applyBookStatusDeltas patches Shortlist.
+    const restoredDiscover = reconcileBookMutation({
+      serverBooks: [book(1, "recommended")],
+      serverDecisions: [book(99, "rejected")],
+      additionalDiscoverBooks: [],
+      additionalDecisionBooks: [],
+      id: 99,
+      nextStatus: "recommended",
+      snapshot: book(99, "recommended"),
+    });
+    expect(restoredDiscover.additionalDiscoverBooks).toEqual([
+      book(99, "recommended"),
+    ]);
+    const restoredShortlist = reconcileBookMutation({
+      serverBooks: [book(1, "recommended")],
+      serverDecisions: [],
+      additionalDiscoverBooks: [book(99, "recommended")],
+      additionalDecisionBooks: [],
+      id: 99,
+      nextStatus: "saved",
+      snapshot: book(99, "saved"),
+    });
+    expect(restoredShortlist.additionalDiscoverBooks).toEqual([]);
+  });
+
+  it("keeps dormant 'new' Shortlist removals out of Discover, History, and detached slices, then restores on Undo", () => {
+    const reconciled = reconcileBookMutation({
+      serverBooks: [book(1, "recommended")],
+      serverDecisions: [],
+      additionalDiscoverBooks: [book(42, "saved")],
+      additionalDecisionBooks: [],
+      id: 42,
+      nextStatus: "new",
+      snapshot: book(42, "saved"),
+    });
+    expect(reconciled.additionalDiscoverBooks).toEqual([]);
+    expect(reconciled.additionalDecisionBooks).toEqual([]);
+
+    const afterRemove = applyBookStatusDeltas(
+      {
+        serverBooks: [book(1, "recommended")],
+        serverDecisions: [],
+        digestReviewBooks: [],
+        additionalDiscoverBooks: [],
+        additionalDecisionBooks: [],
+        filteredDiscoverBooks: [book(1, "recommended")],
+        queriedDecisionBooks: [book(200, "maybe_later")],
+        detachedBooks: new Map<number, TestBook>([[42, book(42, "imported")]]),
+      },
+      [{ id: 42, status: "new" }],
+      {
+        queriedDecisionApiStatus: "decisions",
+        hasLoadedQueriedDecisions: true,
+      },
+    );
+    expect(afterRemove.detachedBooks.has(42)).toBe(false);
+    expect(afterRemove.filteredDiscoverBooks).toEqual([book(1, "recommended")]);
+    expect(afterRemove.queriedDecisionBooks).toEqual([book(200, "maybe_later")]);
+
+    const afterUndo = applyBookStatusDeltas(
+      afterRemove,
+      [{ id: 42, status: "imported" }],
+      {
+        fallbackSnapshots: new Map([[42, book(42, "imported")]]),
+      },
+    );
+    expect(afterUndo.detachedBooks.get(42)).toEqual(book(42, "imported"));
+  });
+
+  it("restores a paged History card past item 24 to its exact index when undoing Return to Discover", () => {
+    const serverBooks = Array.from({ length: 24 }, (_, idx) =>
+      book(idx + 1, "recommended"),
+    );
+    const serverDecisions = Array.from({ length: 24 }, (_, idx) =>
+      book(101 + idx, "rejected"),
+    );
+    const additionalDecisions = [
+      book(125, "rejected"),
+      book(126, "maybe_later"),
+      book(127, "rejected"),
+    ];
+
+    // Step 1: Return paged History card #126 (index 1 in additionalDecisionBooks) to Discover.
+    // Suppose #126 scored into top-24 serverBooks as "recommended" after server refresh.
+    const serverBooksAfterRestore = [
+      book(126, "recommended"),
+      ...serverBooks.slice(0, 23),
+    ];
+    const afterRestoreToDiscover = reconcileBookMutation({
+      serverBooks: serverBooksAfterRestore,
+      serverDecisions,
+      additionalDiscoverBooks: [],
+      additionalDecisionBooks: additionalDecisions,
+      id: 126,
+      nextStatus: "recommended",
+      snapshot: book(126, "maybe_later"),
+    });
+    expect(
+      afterRestoreToDiscover.additionalDecisionBooks.map((item) => item.id),
+    ).toEqual([125, 127]);
+
+    // Step 2: Undo "Return to Discover" restores #126 back to "maybe_later" at index 1
+    // in additionalDecisionBooks, even if serverDecisions only holds the newest 24 items
+    // or if called before serverBooks drops #126.
+    const afterUndoWhileStaleServerBooks = reconcileBookMutation({
+      serverBooks: serverBooksAfterRestore,
+      serverDecisions,
+      additionalDiscoverBooks: afterRestoreToDiscover.additionalDiscoverBooks,
+      additionalDecisionBooks: afterRestoreToDiscover.additionalDecisionBooks,
+      id: 126,
+      nextStatus: "maybe_later",
+      snapshot: book(126, "maybe_later"),
+      restoreDecisionIndex: 1,
+    });
+    expect(afterUndoWhileStaleServerBooks.additionalDecisionBooks).toEqual([
+      book(125, "rejected"),
+      book(126, "maybe_later"),
+      book(127, "rejected"),
+    ]);
+
+    const afterUndoRefreshed = reconcileBookMutation({
+      serverBooks,
+      serverDecisions,
+      additionalDiscoverBooks: afterRestoreToDiscover.additionalDiscoverBooks,
+      additionalDecisionBooks: afterRestoreToDiscover.additionalDecisionBooks,
+      id: 126,
+      nextStatus: "maybe_later",
+      snapshot: book(126, "maybe_later"),
+      restoreDecisionIndex: 1,
+    });
+    expect(afterUndoRefreshed.additionalDecisionBooks).toEqual([
+      book(125, "rejected"),
+      book(126, "maybe_later"),
+      book(127, "rejected"),
+    ]);
+  });
+
+  it("reconciles consecutive actions and LIFO Undo transitions on a single paged book without duplicates", () => {
+    const serverBooks = Array.from({ length: 24 }, (_, idx) =>
+      book(idx + 1, "recommended"),
+    );
+    const serverDecisions = Array.from({ length: 24 }, (_, idx) =>
+      book(101 + idx, "rejected"),
+    );
+
+    // Book #25 starts on page 2 of Discover: recommended -> saved -> rejected -> Undo(saved) -> Undo(recommended)
+    const initialDiscover = [book(25, "recommended"), book(26, "recommended")];
+
+    // Step 1: Shortlist Book #25 -> removed from paged Discover slice while shortlist holds Book #25 as 'saved'
+    const serverBooksWithSaved = [...serverBooks, book(25, "saved")];
+    const afterSave = reconcileBookMutation({
+      serverBooks: serverBooksWithSaved,
+      serverDecisions,
+      additionalDiscoverBooks: initialDiscover,
+      additionalDecisionBooks: [],
+      id: 25,
+      nextStatus: "saved",
+      snapshot: book(25, "recommended"),
+    });
+    expect(afterSave.additionalDiscoverBooks).toEqual([
+      book(26, "recommended"),
+    ]);
+    expect(
+      mergeLoadedBooks(
+        serverBooksWithSaved,
+        serverDecisions,
+        afterSave.additionalDiscoverBooks,
+        afterSave.additionalDecisionBooks,
+        {},
+      ).filter((item) => item.id === 25),
+    ).toEqual([book(25, "saved")]);
+
+    // Step 2: Pass on Book #25 -> moves into paged History decisions slice without duplicating
+    const afterReject = reconcileBookMutation({
+      serverBooks,
+      serverDecisions,
+      additionalDiscoverBooks: afterSave.additionalDiscoverBooks,
+      additionalDecisionBooks: afterSave.additionalDecisionBooks,
+      id: 25,
+      nextStatus: "rejected",
+      snapshot: book(25, "saved"),
+    });
+    expect(afterReject.additionalDiscoverBooks).toEqual([book(26, "recommended")]);
+    expect(afterReject.additionalDecisionBooks).toEqual([book(25, "rejected")]);
+
+    // Step 3: LIFO Undo #1 (rejected -> saved) -> leaves History decisions slice and returns to Shortlist
+    const afterUndoRejectToSaved = reconcileBookMutation({
+      serverBooks: serverBooksWithSaved,
+      serverDecisions,
+      additionalDiscoverBooks: afterReject.additionalDiscoverBooks,
+      additionalDecisionBooks: afterReject.additionalDecisionBooks,
+      id: 25,
+      nextStatus: "saved",
+      snapshot: book(25, "saved"),
+    });
+    expect(afterUndoRejectToSaved.additionalDecisionBooks).toEqual([]);
+    expect(afterUndoRejectToSaved.additionalDiscoverBooks).toEqual([
+      book(26, "recommended"),
+    ]);
+
+    // Step 4: LIFO Undo #2 (saved -> recommended at index 0 of paged Discover)
+    const afterUndoSaveToRecommended = reconcileBookMutation({
+      serverBooks,
+      serverDecisions,
+      additionalDiscoverBooks: afterUndoRejectToSaved.additionalDiscoverBooks,
+      additionalDecisionBooks: afterUndoRejectToSaved.additionalDecisionBooks,
+      id: 25,
+      nextStatus: "recommended",
+      snapshot: book(25, "recommended"),
+      restoreDiscoverIndex: 0,
+    });
+    expect(afterUndoSaveToRecommended.additionalDiscoverBooks).toEqual([
+      book(25, "recommended"),
+      book(26, "recommended"),
+    ]);
+    expect(afterUndoSaveToRecommended.additionalDecisionBooks).toEqual([]);
   });
 });
 
@@ -632,6 +935,32 @@ describe("batched reading-history score buffering and sorting", () => {
     expect(
       sortReadingHistory(items, "score_high", true).map((item) => item.id),
     ).toEqual([12, 11, 10, 13]);
+  });
+
+  it("sorts partial read dates by the start of their represented period", () => {
+    const items = ["2024", "2024-06", "2024-06-15", "2024-05-31"].map(
+      (read_at, index) => ({
+        id: index + 1,
+        title: `Read ${read_at}`,
+        rating: null,
+        read_at,
+        created_at: "2026-01-01T00:00:00Z",
+        algorithm_score: null,
+      }),
+    );
+
+    expect(sortReadingHistory(items, "recent").map((item) => item.id)).toEqual([
+      3,
+      2,
+      4,
+      1,
+    ]);
+    expect(sortReadingHistory(items, "oldest").map((item) => item.id)).toEqual([
+      1,
+      4,
+      2,
+      3,
+    ]);
   });
 });
 
@@ -915,6 +1244,24 @@ describe("paged recommendation fetch, abort, and deduplication helpers", () => {
     ).toBe(
       "status=maybe_later&limit=24&offset=48&search=solarpunk&genre=Science+Fiction",
     );
+
+    expect(
+      buildRecommendationsSearchParams({
+        status: "recommended",
+        limit: 8,
+        offset: 24,
+        seedRunId: "  run-root-1234  ",
+      }).toString(),
+    ).toBe("status=recommended&limit=8&offset=24&seed_run_id=run-root-1234");
+
+    expect(
+      buildRecommendationsSearchParams({
+        status: "recommended",
+        limit: 8,
+        offset: 24,
+        seedRunId: "short",
+      }).toString(),
+    ).toBe("status=recommended&limit=8&offset=24");
   });
 
   it("forwards profileHeaders and AbortSignal, normalizes has_more, and retains recommendation_run_id", async () => {
@@ -987,6 +1334,33 @@ describe("paged recommendation fetch, abort, and deduplication helpers", () => {
     });
     expect(nonBooleanHasMore.hasMore).toBe(false);
     expect(nonBooleanHasMore.recommendationRunId).toBe("");
+
+    // Header fallback when body omits recommendation_run_id, and exact-limit terminal page (8 items for limit=8, has_more: false).
+    fetchMock.mockResolvedValueOnce(
+      Response.json(
+        {
+          items: Array.from({ length: 8 }, (_, idx) =>
+            trackedBook(25 + idx, "recommended", "run-header-only"),
+          ),
+          has_more: false,
+        },
+        {
+          headers: { "x-bookward-recommendation-run": "run-header-only" },
+        },
+      ),
+    );
+    const exactTerminalPage = await fetchRecommendationsPage<TrackedTestBook>({
+      query: {
+        status: "recommended",
+        limit: 8,
+        offset: 24,
+        seedRunId: "run-discover-001",
+      },
+      fetchFn: fetchMock,
+    });
+    expect(exactTerminalPage.items).toHaveLength(8);
+    expect(exactTerminalPage.hasMore).toBe(false);
+    expect(exactTerminalPage.recommendationRunId).toBe("run-header-only");
   });
 
   it("parses message, detail, malformed items, and non-JSON error fallbacks via payloadErrorMessage", async () => {
@@ -1289,6 +1663,95 @@ describe("paged recommendation fetch, abort, and deduplication helpers", () => {
     });
     expect(errorMessage).toBe("Database locked");
     expect(loadedCards).toEqual([]);
+  });
+
+  it("serializes seed_run_id, reads recommendation headers, and clears recommendation_run_id on non-recommended deltas", async () => {
+    expect(
+      buildRecommendationsSearchParams({
+        status: "recommended",
+        limit: 8,
+        offset: 24,
+        seedRunId: "  run-session-42  ",
+      }).toString(),
+    ).toBe("status=recommended&limit=8&offset=24&seed_run_id=run-session-42");
+
+    expect(
+      buildRecommendationsSearchParams({
+        status: "recommended",
+        limit: 24,
+        offset: 0,
+        seedRunId: "short",
+      }).toString(),
+    ).toBe("status=recommended&limit=24&offset=0");
+
+    expect(
+      buildRecommendationsSearchParams({
+        status: "recommended",
+        limit: 8,
+        offset: 0,
+        seedRunId: "run-session-42",
+        search: "dune",
+      }).toString(),
+    ).toBe(
+      "status=recommended&limit=8&offset=0&seed_run_id=run-session-42&search=dune",
+    );
+
+    let controller: AbortController | null = null;
+    const outcome = await runPagedRecommendationsRequest<TrackedTestBook>({
+      query: {
+        status: "recommended",
+        limit: 8,
+        offset: 24,
+        seedRunId: "run-session-42",
+      },
+      fetchFn: vi.fn<typeof fetch>().mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            items: [trackedBook(25, "recommended", "run-session-42")],
+          }),
+          {
+            status: 200,
+            headers: {
+              "content-type": "application/json",
+              "x-bookward-has-more": "false",
+              "x-bookward-recommendation-run": "run-session-42",
+            },
+          },
+        ),
+      ),
+      getController: () => controller,
+      setController: (next) => {
+        controller = next;
+      },
+    });
+    expect(outcome).toEqual({
+      status: "ready",
+      items: [trackedBook(25, "recommended", "run-session-42")],
+      hasMore: false,
+      recommendationRunId: "run-session-42",
+    });
+
+    const applied = applyBookStatusDeltas(
+      {
+        serverBooks: [
+          trackedBook(1, "recommended", "run-session-42"),
+          trackedBook(2, "recommended", "run-session-42"),
+        ],
+        serverDecisions: [],
+        digestReviewBooks: [trackedBook(1, "recommended", "run-session-42")],
+        additionalDiscoverBooks: [],
+        additionalDecisionBooks: [],
+        filteredDiscoverBooks: [],
+        queriedDecisionBooks: [],
+        detachedBooks: new Map(),
+      },
+      [{ id: 1, status: "saved" }],
+    );
+    expect(applied.serverBooks.find((b) => b.id === 1)?.recommendation_run_id).toBe("");
+    expect(applied.serverBooks.find((b) => b.id === 2)?.recommendation_run_id).toBe(
+      "run-session-42",
+    );
+    expect(applied.unfilteredDiscoverOffset).toBe(1);
   });
 });
 
@@ -1792,18 +2255,599 @@ describe("on-demand reading-history score controller and ID batching", () => {
   });
 });
 
-describe("applyBookStatusDeltas recommendation_run_id scoping", () => {
-  it("clears recommendation_run_id when leaving recommended and restores undo snapshot run_id", () => {
-    const initialCard = {
-      id: 7,
-      title: "Book 7",
-      status: "recommended",
-      score: 91,
-      recommendation_run_id: "run-disc-7",
-    };
-    const triaged = applyBookStatusDeltas(
+describe("scoped overview hydration, shortlist delta counts, and active-view reload URLs", () => {
+  it("normalizes hydration flags and resolves needed hydration targets per active view and filter", () => {
+    expect(normalizeHydratedSlices(undefined)).toEqual({
+      discover: true,
+      saved: true,
+      decisions: true,
+      history: true,
+    });
+    const unhydrated = normalizeHydratedSlices({
+      discover: false,
+      saved: false,
+      decisions: false,
+      history: false,
+    });
+    expect(
+      resolveNeededHydrationTarget({
+        activeView: "discover",
+        decisionFilter: "all",
+        hydrated: unhydrated,
+      }),
+    ).toBe("discover");
+    expect(
+      resolveNeededHydrationTarget({
+        activeView: "saved",
+        decisionFilter: "all",
+        hydrated: unhydrated,
+      }),
+    ).toBe("saved");
+    expect(
+      resolveNeededHydrationTarget({
+        activeView: "decisions",
+        decisionFilter: "all",
+        hydrated: unhydrated,
+      }),
+    ).toBe("decisions");
+    expect(
+      resolveNeededHydrationTarget({
+        activeView: "decisions",
+        decisionFilter: "read",
+        hydrated: unhydrated,
+      }),
+    ).toBeNull();
+    expect(
+      resolveNeededHydrationTarget({
+        activeView: "settings",
+        decisionFilter: "all",
+        hydrated: unhydrated,
+      }),
+    ).toBe("settings");
+    expect(
+      resolveNeededHydrationTarget({
+        activeView: "sources",
+        decisionFilter: "all",
+        hydrated: unhydrated,
+      }),
+    ).toBeNull();
+    expect(
+      resolveNeededHydrationTarget({
+        activeView: "discover",
+        decisionFilter: "all",
+        hydrated: unhydrated,
+        restoreFenced: true,
+      }),
+    ).toBeNull();
+  });
+
+  it("keeps shortlistTotalCount exact across optimistic and committed triage deltas before and after Shortlist hydration", () => {
+    const split = splitOverviewBooks([
+      book(1, "recommended"),
+      book(2, "saved"),
+      book(3, "imported"),
+    ]);
+    expect(split.discoverBooks.map((b) => b.id)).toEqual([1]);
+    expect(split.shortlistBooks.map((b) => b.id)).toEqual([2, 3]);
+
+    // Initial load on History (?view=decisions): 4 items shortlisted on server, Shortlist unhydrated.
+    let discoverSlice: TestBook[] = [];
+    let shortlistSlice: TestBook[] = [];
+    let decisionSlice: TestBook[] = [
+      book(10, "rejected"),
+      book(11, "maybe_later"),
+    ];
+    let detached = new Map<number, TestBook>();
+    const serverShortlistCount = 4;
+    const baselineShortlistIds = collectShortlistBookIds([
+      shortlistSlice,
+      discoverSlice,
+      decisionSlice,
+    ]);
+    expect(baselineShortlistIds.size).toBe(0);
+
+    expect(
+      computeShortlistTotalCount({
+        hydratedSaved: false,
+        serverShortlistCount,
+        baselineShortlistIds,
+        effectiveBooks: decisionSlice,
+      }),
+    ).toBe(4);
+
+    // Optimistic save of rejected book 10 from History -> badge becomes 5 immediately.
+    expect(
+      computeShortlistTotalCount({
+        hydratedSaved: false,
+        serverShortlistCount,
+        baselineShortlistIds,
+        effectiveBooks: [book(10, "saved"), book(11, "maybe_later")],
+      }),
+    ).toBe(5);
+
+    // Committed save delta stores book 10 in serverShortlistBooks without double-counting.
+    const afterSave = applyBookStatusDeltas(
       {
-        serverBooks: [initialCard],
+        serverBooks: discoverSlice,
+        serverShortlistBooks: shortlistSlice,
+        serverDecisions: decisionSlice,
+        digestReviewBooks: [],
+        additionalDiscoverBooks: [],
+        additionalDecisionBooks: [],
+        filteredDiscoverBooks: [],
+        queriedDecisionBooks: [],
+        detachedBooks: detached,
+      },
+      [{ id: 10, status: "saved" }],
+    );
+    discoverSlice = afterSave.serverBooks;
+    shortlistSlice = afterSave.serverShortlistBooks;
+    decisionSlice = afterSave.serverDecisions;
+    detached = afterSave.detachedBooks;
+
+    expect(shortlistSlice.map((b) => b.id)).toEqual([10]);
+    expect(
+      computeShortlistTotalCount({
+        hydratedSaved: false,
+        serverShortlistCount,
+        baselineShortlistIds,
+        effectiveBooks: [...shortlistSlice, ...decisionSlice],
+      }),
+    ).toBe(5);
+
+    // Undo restores book 10 back to rejected -> badge returns to 4.
+    const afterUndo = applyBookStatusDeltas(
+      {
+        serverBooks: discoverSlice,
+        serverShortlistBooks: shortlistSlice,
+        serverDecisions: decisionSlice,
+        digestReviewBooks: [],
+        additionalDiscoverBooks: [],
+        additionalDecisionBooks: [],
+        filteredDiscoverBooks: [],
+        queriedDecisionBooks: [],
+        detachedBooks: detached,
+      },
+      [{ id: 10, status: "rejected" }],
+    );
+    expect(
+      computeShortlistTotalCount({
+        hydratedSaved: false,
+        serverShortlistCount,
+        baselineShortlistIds,
+        effectiveBooks: [
+          ...afterUndo.serverShortlistBooks,
+          ...afterUndo.serverDecisions,
+        ],
+      }),
+    ).toBe(4);
+
+    // Once Shortlist hydrates with all 4 saved/imported books, count uses hydrated books directly.
+    const hydratedBooks = [
+      book(20, "saved"),
+      book(21, "imported"),
+      book(22, "saved"),
+      book(23, "saved"),
+    ];
+    expect(
+      computeShortlistTotalCount({
+        hydratedSaved: true,
+        serverShortlistCount: 4,
+        baselineShortlistIds: collectShortlistBookIds([hydratedBooks]),
+        effectiveBooks: hydratedBooks,
+      }),
+    ).toBe(4);
+    expect(
+      computeShortlistTotalCount({
+        hydratedSaved: true,
+        serverShortlistCount: 4,
+        baselineShortlistIds: collectShortlistBookIds([hydratedBooks]),
+        effectiveBooks: [
+          book(20, "read"),
+          book(21, "imported"),
+          book(22, "saved"),
+          book(23, "saved"),
+        ],
+      }),
+    ).toBe(3);
+  });
+
+  it("builds active-view reload URLs and navigates when shallow URL diverges from routed page.url", () => {
+    const targetSettings = buildActiveWorkspaceReloadUrl({
+      baseUrl: new URL("http://bookward.test/?view=settings"),
+      activeView: "settings",
+      decisionFilter: "all",
+      decisionFilterHint: undefined,
+      digestMode: false,
+    } as never);
+    expect(targetSettings.href).toBe("http://bookward.test/?view=settings");
+    expect(
+      shouldNavigateForWorkspaceReload({
+        routedUrl: new URL("http://bookward.test/"),
+        shallowUrl: new URL("http://bookward.test/?view=settings"),
+        targetUrl: targetSettings,
+      }),
+    ).toBe(true);
+    expect(
+      shouldNavigateForWorkspaceReload({
+        routedUrl: new URL("http://bookward.test/?view=settings"),
+        shallowUrl: null,
+        targetUrl: targetSettings,
+      }),
+    ).toBe(false);
+  });
+
+  it("refills drained slices only when committed items are zero, hasMore is true, loading is idle, and no load error exists", () => {
+    expect(
+      shouldRefillDrainedSlice({
+        loadedCount: 0,
+        visibleCount: 0,
+        hasMore: true,
+        loading: false,
+      }),
+    ).toBe(true);
+
+    // Non-zero committed items (e.g., optimistic override hid last card before server action committed) blocks refill.
+    expect(
+      shouldRefillDrainedSlice({
+        loadedCount: 1,
+        visibleCount: 0,
+        hasMore: true,
+        loading: false,
+      }),
+    ).toBe(false);
+
+    // Non-zero visible items (e.g., optimistic undo restored a card) or uncommitted overrides block refill.
+    expect(
+      shouldRefillDrainedSlice({
+        loadedCount: 0,
+        visibleCount: 1,
+        hasMore: true,
+        loading: false,
+      }),
+    ).toBe(false);
+    expect(
+      shouldRefillDrainedSlice({
+        loadedCount: 0,
+        visibleCount: 0,
+        hasMore: true,
+        loading: false,
+        hasUncommittedOverrides: true,
+      }),
+    ).toBe(false);
+
+    // Exhausted server pagination, active/pending loading, unhydrated slices, and non-empty load errors block refill.
+    expect(
+      shouldRefillDrainedSlice({
+        loadedCount: 0,
+        hasMore: false,
+        loading: false,
+      }),
+    ).toBe(false);
+    expect(
+      shouldRefillDrainedSlice({
+        loadedCount: 0,
+        hasMore: true,
+        loading: true,
+      }),
+    ).toBe(false);
+    expect(
+      shouldRefillDrainedSlice({
+        loadedCount: 0,
+        hasMore: true,
+        loading: false,
+        pending: true,
+      }),
+    ).toBe(false);
+    expect(
+      shouldRefillDrainedSlice({
+        loadedCount: 0,
+        hasMore: true,
+        loading: false,
+        hydrated: false,
+      }),
+    ).toBe(false);
+    expect(
+      shouldRefillDrainedSlice({
+        loadedCount: 0,
+        hasMore: true,
+        loading: false,
+        loadError: "Recommendations could not be loaded.",
+      }),
+    ).toBe(false);
+    expect(
+      shouldRefillDrainedSlice({
+        loadedCount: 0,
+        hasMore: true,
+        loading: false,
+        loadError: "   ",
+      }),
+    ).toBe(true);
+
+    // Draining Discover and History slices via applyBookStatusDeltas recomputes post-triage offsets to 0 before refill.
+    const initialSlices = {
+      serverBooks: [book(1, "recommended"), book(2, "recommended")],
+      serverShortlistBooks: [] as TestBook[],
+      serverDecisions: [book(10, "maybe_later")],
+      digestReviewBooks: [] as TestBook[],
+      additionalDiscoverBooks: [] as TestBook[],
+      additionalDecisionBooks: [] as TestBook[],
+      filteredDiscoverBooks: [book(2, "recommended")],
+      queriedDecisionBooks: [book(10, "maybe_later")],
+      detachedBooks: new Map<number, TestBook>(),
+    };
+
+    const afterFirstDiscoverTriage = applyBookStatusDeltas(
+      initialSlices,
+      [{ id: 1, status: "saved" }],
+      { queriedDecisionApiStatus: "maybe_later", hasLoadedQueriedDecisions: true },
+    );
+    expect(afterFirstDiscoverTriage.unfilteredDiscoverOffset).toBe(1);
+    expect(
+      shouldRefillDrainedSlice({
+        loadedCount: afterFirstDiscoverTriage.unfilteredDiscoverOffset,
+        hasMore: true,
+        loading: false,
+      }),
+    ).toBe(false);
+
+    const afterDrainingDiscover = applyBookStatusDeltas(
+      afterFirstDiscoverTriage,
+      [{ id: 2, status: "rejected" }],
+      { queriedDecisionApiStatus: "maybe_later", hasLoadedQueriedDecisions: true },
+    );
+    expect(afterDrainingDiscover.unfilteredDiscoverOffset).toBe(0);
+    expect(afterDrainingDiscover.filteredDiscoverOffset).toBe(0);
+    expect(
+      shouldRefillDrainedSlice({
+        loadedCount: afterDrainingDiscover.unfilteredDiscoverOffset,
+        hasMore: true,
+        loading: false,
+      }),
+    ).toBe(true);
+
+    const afterDrainingMaybeLater = applyBookStatusDeltas(
+      afterDrainingDiscover,
+      [{ id: 10, status: "recommended" }],
+      { queriedDecisionApiStatus: "maybe_later", hasLoadedQueriedDecisions: true },
+    );
+    expect(afterDrainingMaybeLater.queriedDecisionOffset).toBe(0);
+    expect(
+      shouldRefillDrainedSlice({
+        loadedCount: afterDrainingMaybeLater.queriedDecisionOffset,
+        hasMore: true,
+        loading: false,
+      }),
+    ).toBe(true);
+  });
+});
+
+it("clears cached reading history scores after embedding actions and preserves existing reset rules", () => {
+  expect(shouldResetReadingHistoryAfterAction("embeddings", false)).toBe(true);
+  expect(shouldResetReadingHistoryAfterAction("rebuild-embeddings", false)).toBe(true);
+  expect(shouldResetReadingHistoryAfterAction("read-42", false)).toBe(true);
+  expect(shouldResetReadingHistoryAfterAction("shortlist-read-7", false)).toBe(true);
+  expect(shouldResetReadingHistoryAfterAction("goodreads-rss", true)).toBe(true);
+  expect(shouldResetReadingHistoryAfterAction("goodreads-rss", false)).toBe(false);
+  expect(shouldResetReadingHistoryAfterAction("save-42", true)).toBe(false);
+});
+
+it("patches candidate eligibility and source attribution across all loaded book slices while preserving unchanged books", () => {
+  type EligibleBook = TestBook & {
+    source_id?: number | null;
+    source_name?: string | null;
+    source_enabled?: boolean;
+    source_filter_eligible?: boolean;
+    quality_status?: string | null;
+    explanation?: string[];
+    reason?: string;
+  };
+  const untouched: EligibleBook = {
+    ...book(1, "recommended"),
+    source_id: 10,
+    source_name: "Primary Feed",
+    source_enabled: true,
+    source_filter_eligible: true,
+    quality_status: "accepted",
+    explanation: ["From Primary Feed"],
+    reason: "From Primary Feed",
+  };
+  const strasseBook: EligibleBook = {
+    ...book(2, "rejected"),
+    source_id: 11,
+    source_name: "Berliner Literatur",
+    source_enabled: true,
+    source_filter_eligible: true,
+    quality_status: "accepted",
+    explanation: ["From Berliner Literatur", "Matches your reading taste"],
+    reason: "From Berliner Literatur · Matches your reading taste",
+  };
+  const sharedShortlist: EligibleBook = {
+    ...book(3, "saved"),
+    source_id: 11,
+    source_name: "Berliner Literatur",
+    source_enabled: false,
+    source_filter_eligible: false,
+    quality_status: "accepted",
+    explanation: ["From Berliner Literatur"],
+    reason: "From Berliner Literatur",
+  };
+
+  const patched = applyCandidateEligibilityToBookSlices(
+    {
+      serverBooks: [untouched],
+      serverShortlistBooks: [sharedShortlist],
+      serverDecisions: [strasseBook],
+      digestReviewBooks: [],
+      additionalDiscoverBooks: [],
+      additionalDecisionBooks: [strasseBook],
+      filteredDiscoverBooks: [untouched],
+      queriedDecisionBooks: [strasseBook],
+      detachedBooks: new Map([[3, sharedShortlist]]),
+    },
+    [
+      {
+        id: 2,
+        source_filter_eligible: false,
+      },
+      {
+        id: 3,
+        source_id: 12,
+        source_name: "Zweite Quelle",
+        source_enabled: true,
+        source_filter_eligible: true,
+        explanation: ["From Zweite Quelle"],
+      },
+    ],
+  );
+
+  expect(patched.serverBooks[0]).toBe(untouched);
+  expect(patched.filteredDiscoverBooks[0]).toBe(untouched);
+  expect(patched.serverDecisions[0].source_filter_eligible).toBe(false);
+  expect(patched.additionalDecisionBooks[0].source_filter_eligible).toBe(false);
+  expect(patched.queriedDecisionBooks[0].source_filter_eligible).toBe(false);
+  expect(patched.serverShortlistBooks[0]).toMatchObject({
+    id: 3,
+    source_id: 12,
+    source_name: "Zweite Quelle",
+    source_enabled: true,
+    source_filter_eligible: true,
+    explanation: ["From Zweite Quelle"],
+    reason: "From Zweite Quelle",
+  });
+  expect(patched.detachedBooks.get(3)).toMatchObject({
+    source_id: 12,
+    source_name: "Zweite Quelle",
+    source_enabled: true,
+    source_filter_eligible: true,
+    reason: "From Zweite Quelle",
+  });
+});
+
+describe("per-slice Undo recommendation_run_id restoration and cross-filter isolation", () => {
+  type RunScopedBook = TestBook & {
+    score: number;
+    genres: string[];
+    recommendation_run_id?: string;
+  };
+
+  const scopedBook = (
+    id: number,
+    status: string,
+    score: number,
+    genres: string[],
+    runId = "",
+  ): RunScopedBook => ({
+    id,
+    title: `Book ${id}`,
+    status,
+    score,
+    genres,
+    recommendation_run_id: status === "recommended" ? runId : "",
+  });
+
+  it("restores distinct unfiltered, filtered, and digest run IDs per slice and clears run IDs on non-recommended transitions", () => {
+    const sliceRunIds = new Map([
+      [
+        10,
+        {
+          unfilteredRunId: "run-unfiltered-10",
+          filteredRunId: "run-filtered-scifi",
+          filteredKey: "::science fiction",
+          digestRunId: "run-digest-w49",
+        },
+      ],
+    ]);
+
+    const restored = applyBookStatusDeltas<RunScopedBook>(
+      {
+        serverBooks: [scopedBook(10, "rejected", 94, ["Science Fiction"])],
+        serverShortlistBooks: [],
+        serverDecisions: [scopedBook(10, "rejected", 94, ["Science Fiction"])],
+        digestReviewBooks: [scopedBook(10, "rejected", 94, ["Science Fiction"])],
+        additionalDiscoverBooks: [
+          scopedBook(10, "rejected", 94, ["Science Fiction"]),
+        ],
+        additionalDecisionBooks: [],
+        filteredDiscoverBooks: [
+          scopedBook(10, "rejected", 94, ["Science Fiction"]),
+        ],
+        queriedDecisionBooks: [],
+        detachedBooks: new Map([
+          [10, scopedBook(10, "rejected", 94, ["Science Fiction"])],
+        ]),
+      },
+      [{ id: 10, status: "recommended" }],
+      {
+        sliceRunIds,
+        activeFilteredKey: "::science fiction",
+        hasLoadedActiveFilter: true,
+        activeFilterMatcher: (item) => item.genres.includes("Science Fiction"),
+      },
+    );
+
+    expect(restored.serverBooks[0].recommendation_run_id).toBe(
+      "run-unfiltered-10",
+    );
+    expect(restored.additionalDiscoverBooks[0].recommendation_run_id).toBe(
+      "run-unfiltered-10",
+    );
+    expect(restored.filteredDiscoverBooks[0].recommendation_run_id).toBe(
+      "run-filtered-scifi",
+    );
+    expect(restored.digestReviewBooks[0].recommendation_run_id).toBe(
+      "run-digest-w49",
+    );
+    expect(restored.detachedBooks.get(10)?.recommendation_run_id).toBe("");
+
+    const resaved = applyBookStatusDeltas<RunScopedBook>(
+      restored,
+      [{ id: 10, status: "saved" }],
+      {
+        sliceRunIds,
+        activeFilteredKey: "::science fiction",
+        hasLoadedActiveFilter: true,
+      },
+    );
+    expect(resaved.serverBooks[0].recommendation_run_id).toBe("");
+    expect(resaved.filteredDiscoverBooks[0]).toMatchObject({
+      id: 10,
+      status: "saved",
+      recommendation_run_id: "",
+    });
+    expect(resaved.filteredDiscoverOffset).toBe(0);
+    expect(resaved.digestReviewBooks[0].recommendation_run_id).toBe("");
+    expect(resaved.serverShortlistBooks[0].recommendation_run_id).toBe("");
+  });
+
+  it("isolates run IDs and active-filter membership when Undoing after switching filters", () => {
+    // 1. Triaged in Filter A (Science Fiction) -> switched to Unfiltered Discover -> Undo
+    const filterAToUnfilteredRunIds = new Map([
+      [
+        21,
+        {
+          unfilteredRunId: "run-unfiltered-seed",
+          filteredRunId: "run-filter-scifi",
+          filteredKey: "::science fiction",
+        },
+      ],
+      [
+        22,
+        {
+          // Filtered-only card that had not been exposed in the unfiltered slice
+          filteredRunId: "run-filter-scifi",
+          filteredKey: "::science fiction",
+        },
+      ],
+    ]);
+
+    const undoneInUnfiltered = applyBookStatusDeltas<RunScopedBook>(
+      {
+        serverBooks: [scopedBook(21, "saved", 93, ["Science Fiction", "Fantasy"])],
+        serverShortlistBooks: [
+          scopedBook(21, "saved", 93, ["Science Fiction", "Fantasy"]),
+          scopedBook(22, "saved", 91, ["Science Fiction"]),
+        ],
         serverDecisions: [],
         digestReviewBooks: [],
         additionalDiscoverBooks: [],
@@ -1812,165 +2856,137 @@ describe("applyBookStatusDeltas recommendation_run_id scoping", () => {
         queriedDecisionBooks: [],
         detachedBooks: new Map(),
       },
-      [{ id: 7, status: "saved" }],
-    );
-
-    expect(triaged.serverBooks[0]).toEqual({
-      ...initialCard,
-      status: "saved",
-      recommendation_run_id: "",
-    });
-
-    const undone = applyBookStatusDeltas(
+      [
+        { id: 21, status: "recommended" },
+        { id: 22, status: "recommended" },
+      ],
       {
-        serverBooks: triaged.serverBooks,
-        serverDecisions: triaged.serverDecisions,
-        digestReviewBooks: triaged.digestReviewBooks,
-        additionalDiscoverBooks: triaged.additionalDiscoverBooks,
-        additionalDecisionBooks: triaged.additionalDecisionBooks,
-        filteredDiscoverBooks: triaged.filteredDiscoverBooks,
-        queriedDecisionBooks: triaged.queriedDecisionBooks,
-        detachedBooks: triaged.detachedBooks,
+        sliceRunIds: filterAToUnfilteredRunIds,
+        activeFilteredKey: "::",
+        hasLoadedActiveFilter: false,
       },
-      [{ id: 7, status: "recommended" }],
-      { fallbackSnapshots: new Map([[7, initialCard]]) },
     );
-
-    expect(undone.serverBooks[0]).toEqual(initialCard);
-
-    const restoredWithoutUndo = applyBookStatusDeltas(
-      {
-        serverBooks: triaged.serverBooks,
-        serverDecisions: triaged.serverDecisions,
-        digestReviewBooks: triaged.digestReviewBooks,
-        additionalDiscoverBooks: triaged.additionalDiscoverBooks,
-        additionalDecisionBooks: triaged.additionalDecisionBooks,
-        filteredDiscoverBooks: triaged.filteredDiscoverBooks,
-        queriedDecisionBooks: triaged.queriedDecisionBooks,
-        detachedBooks: triaged.detachedBooks,
-      },
-      [{ id: 7, status: "recommended" }],
-    );
-
-    expect(restoredWithoutUndo.serverBooks[0]).toEqual({
-      ...initialCard,
-      status: "recommended",
-      recommendation_run_id: "",
-    });
-  });
-
-  it("serializes valid seed_run_id, scopes recommendationRunId to discovery exposures, and restores per-slice run_ids on Undo", async () => {
-    expect(
-      buildRecommendationsSearchParams({
-        status: "recommended",
-        limit: 8,
-        offset: 8,
-        seedRunId: "run-seed-1234",
-      }).toString(),
-    ).toBe("status=recommended&limit=8&offset=8&seed_run_id=run-seed-1234");
 
     expect(
-      buildRecommendationsSearchParams({
-        status: "recommended",
-        limit: 8,
-        offset: 8,
-        seedRunId: "bad",
-      }).toString(),
-    ).toBe("status=recommended&limit=8&offset=8");
+      undoneInUnfiltered.serverBooks.find((b) => b.id === 21)
+        ?.recommendation_run_id,
+    ).toBe("run-unfiltered-seed");
+    expect(
+      undoneInUnfiltered.serverBooks.find((b) => b.id === 22)
+        ?.recommendation_run_id,
+    ).toBe("");
+    expect(undoneInUnfiltered.filteredDiscoverBooks).toEqual([]);
 
-    const fetchMock = vi
-      .fn<typeof fetch>()
-      .mockResolvedValueOnce(
-        Response.json(
-          {
-            items: [{ id: 1, title: "Saved Only", status: "saved", recommendation_run_id: "" }],
-            has_more: false,
-            recommendation_run_id: "run-should-clear",
-          },
-          { headers: { "x-bookward-recommendation-run": "run-should-clear" } },
-        ),
-      )
-      .mockResolvedValueOnce(
-        Response.json(
-          {
-            items: [{ id: 2, title: "Rec Card", status: "recommended", recommendation_run_id: "run-header-only" }],
-            has_more: false,
-          },
-          { headers: { "x-bookward-recommendation-run": "run-header-only" } },
-        ),
-      );
-
-    const zeroExposure = await fetchRecommendationsPage({
-      query: { status: "all", limit: 8, offset: 8, seedRunId: "run-seed-1234" },
-      fetchFn: fetchMock,
-    });
-    expect(zeroExposure.recommendationRunId).toBe("");
-
-    const headerFallback = await fetchRecommendationsPage({
-      query: { status: "recommended", limit: 8, offset: 0 },
-      fetchFn: fetchMock,
-    });
-    expect(headerFallback.recommendationRunId).toBe("run-header-only");
-
-    // Verify per-slice run_id preservation across Undo when a card belongs to both serverBooks and filteredDiscoverBooks.
-    const unfilteredCard = {
-      id: 15,
-      title: "Shared Book 15",
-      status: "recommended",
-      score: 93,
-      recommendation_run_id: "run-unfiltered-ssr",
-    };
-    const filteredCard = {
-      ...unfilteredCard,
-      recommendation_run_id: "run-filtered-a1",
-    };
-
-    const afterSave = applyBookStatusDeltas(
+    // 2. Triaged in Filter A (Science Fiction) -> switched to Filter B (Fantasy) -> Undo
+    const fantasyAnchor = scopedBook(
+      30,
+      "recommended",
+      92,
+      ["Fantasy"],
+      "run-filter-fantasy",
+    );
+    const undoneInFilterB = applyBookStatusDeltas<RunScopedBook>(
       {
-        serverBooks: [unfilteredCard],
-        serverDecisions: [],
+        serverBooks: [
+          scopedBook(21, "rejected", 95, ["Science Fiction", "Fantasy"]),
+          scopedBook(22, "rejected", 94, ["Science Fiction"]),
+        ],
+        serverShortlistBooks: [],
+        serverDecisions: [
+          scopedBook(21, "rejected", 95, ["Science Fiction", "Fantasy"]),
+          scopedBook(22, "rejected", 94, ["Science Fiction"]),
+        ],
         digestReviewBooks: [],
         additionalDiscoverBooks: [],
         additionalDecisionBooks: [],
-        filteredDiscoverBooks: [filteredCard],
+        filteredDiscoverBooks: [fantasyAnchor],
         queriedDecisionBooks: [],
         detachedBooks: new Map(),
       },
-      [{ id: 15, status: "saved" }],
+      [
+        { id: 21, status: "recommended" },
+        { id: 22, status: "recommended" },
+      ],
+      {
+        sliceRunIds: filterAToUnfilteredRunIds,
+        activeFilteredKey: "::fantasy",
+        hasLoadedActiveFilter: true,
+        activeFilterMatcher: (item) => item.genres.includes("Fantasy"),
+      },
     );
-    expect(afterSave.serverBooks[0].recommendation_run_id).toBe("");
-    expect(afterSave.filteredDiscoverBooks[0].recommendation_run_id).toBe("");
 
-    const afterPerSliceUndo = applyBookStatusDeltas(
-      {
-        serverBooks: afterSave.serverBooks,
-        serverDecisions: afterSave.serverDecisions,
-        digestReviewBooks: afterSave.digestReviewBooks,
-        additionalDiscoverBooks: afterSave.additionalDiscoverBooks,
-        additionalDecisionBooks: afterSave.additionalDecisionBooks,
-        filteredDiscoverBooks: afterSave.filteredDiscoverBooks,
-        queriedDecisionBooks: afterSave.queriedDecisionBooks,
-        detachedBooks: afterSave.detachedBooks,
-      },
-      [{ id: 15, status: "recommended" }],
-      {
-        fallbackSnapshots: new Map([[15, filteredCard]]),
-        sliceRunIds: new Map([
-          [
-            15,
-            {
-              unfilteredRunId: "run-unfiltered-ssr",
-              filteredRunId: "run-filtered-a1",
-            },
-          ],
-        ]),
-      },
+    // Book 21 matches Fantasy and inserts in score order above Book 30 without leaking Filter A's run ID;
+    // Book 22 (Science Fiction only) stays out of Filter B.
+    expect(undoneInFilterB.filteredDiscoverBooks.map((b) => b.id)).toEqual([
+      21,
+      30,
+    ]);
+    expect(undoneInFilterB.filteredDiscoverBooks[0].recommendation_run_id).toBe(
+      "",
     );
-    expect(afterPerSliceUndo.serverBooks[0].recommendation_run_id).toBe(
-      "run-unfiltered-ssr",
+    expect(undoneInFilterB.filteredDiscoverBooks[1].recommendation_run_id).toBe(
+      "run-filter-fantasy",
     );
     expect(
-      afterPerSliceUndo.filteredDiscoverBooks[0].recommendation_run_id,
-    ).toBe("run-filtered-a1");
+      undoneInFilterB.serverBooks.find((b) => b.id === 21)
+        ?.recommendation_run_id,
+    ).toBe("run-unfiltered-seed");
+    expect(
+      undoneInFilterB.serverBooks.find((b) => b.id === 22)
+        ?.recommendation_run_id,
+    ).toBe("");
+
+    // 3. Triaged in Unfiltered -> switched to Filter A (Science Fiction) -> Undo
+    const unfilteredToFilterARunIds = new Map([
+      [
+        40,
+        {
+          unfilteredRunId: "run-unfiltered-40",
+        },
+      ],
+    ]);
+    const scifiAnchor = scopedBook(
+      41,
+      "recommended",
+      90,
+      ["Science Fiction"],
+      "run-filter-scifi-2",
+    );
+    const undoneInFilterA = applyBookStatusDeltas<RunScopedBook>(
+      {
+        serverBooks: [scopedBook(40, "maybe_later", 96, ["Science Fiction"])],
+        serverShortlistBooks: [],
+        serverDecisions: [
+          scopedBook(40, "maybe_later", 96, ["Science Fiction"]),
+        ],
+        digestReviewBooks: [],
+        additionalDiscoverBooks: [],
+        additionalDecisionBooks: [],
+        filteredDiscoverBooks: [scifiAnchor],
+        queriedDecisionBooks: [],
+        detachedBooks: new Map(),
+      },
+      [{ id: 40, status: "recommended" }],
+      {
+        sliceRunIds: unfilteredToFilterARunIds,
+        activeFilteredKey: "::science fiction",
+        hasLoadedActiveFilter: true,
+        activeFilterMatcher: (item) => item.genres.includes("Science Fiction"),
+      },
+    );
+
+    expect(undoneInFilterA.serverBooks[0].recommendation_run_id).toBe(
+      "run-unfiltered-40",
+    );
+    expect(undoneInFilterA.filteredDiscoverBooks.map((b) => b.id)).toEqual([
+      40,
+      41,
+    ]);
+    expect(undoneInFilterA.filteredDiscoverBooks[0].recommendation_run_id).toBe(
+      "",
+    );
+    expect(undoneInFilterA.filteredDiscoverBooks[1].recommendation_run_id).toBe(
+      "run-filter-scifi-2",
+    );
   });
 });

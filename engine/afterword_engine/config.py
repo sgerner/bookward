@@ -1,12 +1,39 @@
+import os
+
+from cryptography.fernet import Fernet
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+FERNET_KEY_VALIDATION_MESSAGE = (
+    "AFTERWORD_SECRET_KEY must be a valid URL-safe base64-encoded 32-byte Fernet key. "
+    "Generate one with: openssl rand -base64 32 | tr '+/' '-_'"
+)
+_INITIAL_ENV_SECRET_KEY = os.environ.get("AFTERWORD_SECRET_KEY")
+
+
+def validate_fernet_secret_key(value: str | None) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(FERNET_KEY_VALIDATION_MESSAGE)
+    cleaned = value.strip()
+    if not cleaned:
+        return ""
+    try:
+        Fernet(cleaned.encode("ascii"))
+    except (UnicodeEncodeError, ValueError):
+        raise ValueError(FERNET_KEY_VALIDATION_MESSAGE) from None
+    return cleaned
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="AFTERWORD_", extra="ignore")
     db: str = "/data/afterword.db"
+    secret_key: str = ""
     backup_dir: str = ""
     backup_interval_hours: int = 24
     backup_retention_count: int = 7
-    # Scheduled background row retention and 512 MiB replay-evidence watermark
+    # Scheduled background row retention and 2 GiB replay-evidence watermark
     # rotation are opt-in by default; operators can enable them globally via env
     # or per profile in Settings -> Backup & recovery.
     retention_enabled: bool = False
@@ -51,9 +78,11 @@ class Settings(BaseSettings):
     impression_fatigue_penalty_per_day: float = 0.75
     impression_fatigue_max_penalty: float = 4.5
     llm_rerank_enabled: bool = False
+    llm_rerank_mode: str = ""
     llm_rerank_api_url: str = "https://api.openai.com/v1/chat/completions"
     llm_rerank_api_key: str = ""
     llm_rerank_model: str = "gpt-4o-mini"
+    llm_rerank_allowed_hosts: str = ""
     llm_rerank_top_k: int = 24
     llm_rerank_timeout_seconds: float = 25.0
     llm_rerank_max_delta: float = 1.2
@@ -66,4 +95,25 @@ class Settings(BaseSettings):
     oidc_redirect_uri: str = ""
     oidc_auto_provision: bool = False
 
+    @field_validator("secret_key", mode="before")
+    @classmethod
+    def _validate_secret_key(cls, value: str | None) -> str:
+        return validate_fernet_secret_key(value)
+
+
 settings = Settings()
+
+
+def configured_secret_key() -> bytes | None:
+    """Return the validated root AFTERWORD_SECRET_KEY bytes when configured."""
+    if "AFTERWORD_SECRET_KEY" in os.environ:
+        raw = os.environ["AFTERWORD_SECRET_KEY"]
+    elif (
+        settings.secret_key
+        and settings.secret_key != (_INITIAL_ENV_SECRET_KEY or "").strip()
+    ):
+        raw = settings.secret_key
+    else:
+        raw = ""
+    cleaned = validate_fernet_secret_key(raw)
+    return cleaned.encode("ascii") if cleaned else None

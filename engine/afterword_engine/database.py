@@ -10,7 +10,8 @@ import time
 import weakref
 from collections.abc import Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from pathlib import Path
 from datetime import UTC, date, datetime, timedelta
 from .config import settings
@@ -22,12 +23,28 @@ from .covers import (
 )
 from .identity import ReadIdentityIndex, book_identity, book_identity_matches, normalize_key
 from .isbn import isbn_parts_from_amazon_url
-from .secrets import installation_key_path, seal, unseal
+from .secret_diagnostics import decode_setting_value, diagnose_private_settings
+from .overlap_migration import (
+    REVERSIBLE_OVERLAP_MIGRATION_MARKER,
+    REVERSIBLE_OVERLAP_MIGRATION_VERSION,
+)
+from .scoring_batch_lineage import (
+    SCORING_BATCH_LINEAGE_MIGRATION_MARKER,
+    SCORING_BATCH_LINEAGE_MIGRATION_VERSION,
+)
+from .secrets import (
+    auth_registry_key_path,
+    installation_key_path,
+    root_profile_key_path,
+    seal,
+    unseal,
+)
 from .tenancy import (
     ProfileDeletedError,
     active_restore_epoch_binding,
     bound_restore_epoch,
     current_profile_id,
+    has_database_path_override,
     profile_database_path,
     profile_scope,
     restore_epoch_latch_scope,
@@ -49,7 +66,6 @@ SECRET_SETTING_KEYS: frozenset[str] = frozenset(
         "digest_smtp_password",
         "digest_smtp_username",
         "embedding_api_key",
-        "goodreads_rss_url",
         "librarr_api_key",
         "llm_rerank_api_key",
         "nyt_api_key",
@@ -59,6 +75,15 @@ SECRET_SETTING_KEYS: frozenset[str] = frozenset(
 
 class RestoreEpochError(RuntimeError):
     """Raised when a pre-restore task attempts to write after profile recovery."""
+
+
+class JobClaimError(RuntimeError):
+    """Raised when a worker write stage has been cancelled or lost its job lease."""
+
+
+class SupersededEmbeddingTargetError(RuntimeError):
+    """Raised when the active embedding target changes before a background write commits."""
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, secret INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
@@ -73,6 +98,51 @@ CREATE INDEX IF NOT EXISTS idx_candidates_status_score ON candidates(status, sco
 CREATE INDEX IF NOT EXISTS idx_candidates_source ON candidates(source_id);
 CREATE INDEX IF NOT EXISTS idx_reads_rating ON reads(rating);
 """
+IMPRESSION_EFFECTIVE_TIME_INDEX_MIGRATION_VERSION = 38
+SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION = 39
+LLM_RERANK_SETTINGS_MIGRATION_VERSION = 40
+
+
+def sql_impression_timestamp_us(column_expr: str) -> str:
+    """Build a deterministic SQLite UTC-microsecond expression matching ``_read_time``."""
+    s = f"upper(replace(replace(trim({column_expr}), '/', '-'), ',', '.'))"
+    rest = f"substr({s}, 21)"
+    tz_dot = f"ltrim({rest}, '0123456789')"
+    frac = f"substr({rest}, 1, length({rest}) - length({tz_dot}))"
+    whole = (
+        f"CASE "
+        f"WHEN substr({s}, 20, 1) = '.' THEN "
+        f"CASE WHEN length({frac}) = 0 THEN NULL "
+        f"ELSE substr({s}, 1, 19) || (CASE "
+        f"WHEN {tz_dot} GLOB '[+-][0-9][0-9][0-9][0-9]' THEN substr({tz_dot}, 1, 3) || ':' || substr({tz_dot}, 4, 2) "
+        f"WHEN {tz_dot} GLOB '[+-][0-9][0-9]' THEN {tz_dot} || ':00' "
+        f"WHEN {tz_dot} GLOB '[+-][0-9][0-9]:[0-9][0-9]:00' THEN substr({tz_dot}, 1, 6) "
+        f"ELSE {tz_dot} END) END "
+        f"WHEN {s} GLOB '????-??-??[T ]??:??:??[+-][0-9][0-9][0-9][0-9]' THEN substr({s}, 1, 22) || ':' || substr({s}, 23, 2) "
+        f"WHEN {s} GLOB '????-??-??[T ]??:??:??[+-][0-9][0-9]' THEN {s} || ':00' "
+        f"WHEN {s} GLOB '????-??-??[T ]??:??:??[+-][0-9][0-9]:[0-9][0-9]:00' THEN substr({s}, 1, 25) "
+        f"WHEN {s} GLOB '????-??-??[T ]??:??[+-][0-9][0-9][0-9][0-9]' THEN substr({s}, 1, 19) || ':' || substr({s}, 20, 2) "
+        f"WHEN {s} GLOB '????-??-??[T ]??:??[+-][0-9][0-9]' THEN {s} || ':00' "
+        f"WHEN {s} GLOB '????-??-??[T ]??:??[+-][0-9][0-9]:[0-9][0-9]:00' THEN substr({s}, 1, 22) "
+        f"ELSE {s} END"
+    )
+    micros = (
+        f"CASE WHEN substr({s}, 20, 1) = '.' AND length({frac}) > 0 "
+        f"THEN CAST(substr({frac} || '000000', 1, 6) AS INTEGER) ELSE 0 END"
+    )
+    return (
+        f"(CASE WHEN date(substr({s}, 1, 10)) = substr({s}, 1, 10) "
+        f"AND substr({s}, 12, 2) != '24' "
+        f"THEN unixepoch({whole}) * 1000000 + {micros} ELSE NULL END)"
+    )
+
+
+IMPRESSION_PRESENTED_US_SQL = sql_impression_timestamp_us("presented_at")
+IMPRESSION_VISIBLE_US_SQL = sql_impression_timestamp_us("NULLIF(trim(visible_at), '')")
+IMPRESSION_EFFECTIVE_US_SQL = (
+    f"COALESCE({IMPRESSION_VISIBLE_US_SQL}, {IMPRESSION_PRESENTED_US_SQL})"
+)
+
 MIGRATIONS = [
     (1, SCHEMA),
     (
@@ -1557,7 +1627,7 @@ MIGRATIONS = [
         CREATE TABLE goodreads_shelf_items_v2 (
             id INTEGER PRIMARY KEY,
             shelf TEXT NOT NULL CHECK(shelf IN ('to-read', 'currently-reading')),
-            source TEXT NOT NULL DEFAULT 'goodreads_csv' CHECK(source IN ('goodreads_csv', 'goodreads_rss', 'legacy')),
+            source TEXT NOT NULL DEFAULT 'goodreads_csv' CHECK(source IN ('goodreads_csv', 'goodreads_rss', 'storygraph_csv', 'legacy')),
             title TEXT NOT NULL,
             author TEXT NOT NULL,
             isbn TEXT,
@@ -1977,6 +2047,170 @@ MIGRATIONS = [
         END;
         """,
     ),
+    (
+        37,
+        """
+        -- DYNAMIC_SHELF_ITEMS_MULTI_TRACKER_V37
+        DROP TABLE IF EXISTS goodreads_shelf_items_v3;
+        CREATE TABLE goodreads_shelf_items_v3 (
+            id INTEGER PRIMARY KEY,
+            shelf TEXT NOT NULL CHECK(shelf IN ('to-read', 'currently-reading', 'did-not-finish')),
+            source TEXT NOT NULL DEFAULT 'goodreads_csv' CHECK(source IN ('goodreads_csv', 'goodreads_rss', 'storygraph_csv', 'bookwyrm_csv', 'calibre_csv', 'openlibrary_csv', 'openreads_csv', 'librarything_tsv', 'legacy')),
+            title TEXT NOT NULL,
+            author TEXT NOT NULL,
+            isbn TEXT,
+            openlibrary_work_id TEXT,
+            added_at TEXT,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            additional_authors TEXT NOT NULL DEFAULT '',
+            UNIQUE(source, title, author)
+        );
+        INSERT INTO goodreads_shelf_items_v3(
+            shelf, source, title, author, isbn, openlibrary_work_id, added_at, updated_at, additional_authors
+        )
+        SELECT
+            shelf,
+            CASE WHEN source IN ('goodreads_csv', 'goodreads_rss', 'storygraph_csv', 'bookwyrm_csv', 'calibre_csv', 'openlibrary_csv', 'openreads_csv', 'librarything_tsv', 'legacy') THEN source ELSE 'legacy' END,
+            title,
+            author,
+            isbn,
+            openlibrary_work_id,
+            added_at,
+            updated_at,
+            additional_authors
+        FROM (
+            SELECT shelf, source, title, author, isbn, openlibrary_work_id, added_at, updated_at, additional_authors
+            FROM goodreads_shelf_items
+            WHERE shelf IN ('to-read', 'currently-reading', 'did-not-finish')
+            ORDER BY updated_at ASC, id ASC
+            LIMIT -1
+        )
+        WHERE 1=1
+        ON CONFLICT(source, title, author) DO UPDATE SET
+            shelf=excluded.shelf,
+            isbn=COALESCE(excluded.isbn, goodreads_shelf_items_v3.isbn),
+            openlibrary_work_id=COALESCE(NULLIF(excluded.openlibrary_work_id, ''), goodreads_shelf_items_v3.openlibrary_work_id),
+            added_at=COALESCE(excluded.added_at, goodreads_shelf_items_v3.added_at),
+            updated_at=excluded.updated_at,
+            additional_authors=COALESCE(NULLIF(excluded.additional_authors, ''), goodreads_shelf_items_v3.additional_authors, excluded.additional_authors);
+        DROP INDEX IF EXISTS idx_goodreads_shelf_items_shelf;
+        DROP INDEX IF EXISTS idx_goodreads_shelf_items_source_shelf;
+        DROP INDEX IF EXISTS idx_goodreads_shelf_items_title_author;
+        DROP TABLE goodreads_shelf_items;
+        ALTER TABLE goodreads_shelf_items_v3 RENAME TO goodreads_shelf_items;
+        CREATE INDEX idx_goodreads_shelf_items_shelf
+            ON goodreads_shelf_items(shelf, updated_at DESC);
+        CREATE INDEX idx_goodreads_shelf_items_source_shelf
+            ON goodreads_shelf_items(source, shelf);
+        CREATE INDEX idx_goodreads_shelf_items_title_author
+            ON goodreads_shelf_items(title, author);
+        """,
+    ),
+    (
+        IMPRESSION_EFFECTIVE_TIME_INDEX_MIGRATION_VERSION,
+        f"""
+        -- CREATE_IMPRESSION_EFFECTIVE_TIME_INDEX
+        DROP INDEX IF EXISTS idx_recommendation_impressions_effective_time;
+        CREATE INDEX idx_recommendation_impressions_effective_time
+            ON recommendation_impressions(
+                candidate_id,
+                {IMPRESSION_EFFECTIVE_US_SQL} DESC,
+                id DESC,
+                {IMPRESSION_PRESENTED_US_SQL}
+            );
+        ANALYZE recommendation_impressions;
+        """,
+    ),
+    (
+        SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION,
+        """
+        -- DYNAMIC_BACKFILL_SHELF_EVIDENCE_MATCHES
+        ALTER TABLE scoring_batches
+            ADD COLUMN shelf_evidence_indexed INTEGER NOT NULL DEFAULT 0
+                CHECK(shelf_evidence_indexed IN (0, 1));
+        ALTER TABLE recommendation_run_evidence
+            ADD COLUMN shelf_evidence_indexed INTEGER NOT NULL DEFAULT 0
+                CHECK(shelf_evidence_indexed IN (0, 1));
+        ALTER TABLE recommendation_evidence_exposures
+            ADD COLUMN shelf_evidence_indexed INTEGER NOT NULL DEFAULT 0
+                CHECK(shelf_evidence_indexed IN (0, 1));
+
+        CREATE TABLE IF NOT EXISTS scoring_batch_shelf_matches (
+            key_kind TEXT NOT NULL CHECK(key_kind IN ('exact', 'prefix', 'candidate')),
+            match_key TEXT NOT NULL,
+            shelf_provider TEXT NOT NULL DEFAULT 'goodreads' CHECK(length(shelf_provider) > 0),
+            batch_id TEXT NOT NULL REFERENCES scoring_batches(id) ON DELETE CASCADE,
+            candidate_id INTEGER NOT NULL,
+            PRIMARY KEY (key_kind, match_key, shelf_provider, batch_id, candidate_id)
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS idx_scoring_batch_shelf_matches_batch
+            ON scoring_batch_shelf_matches(batch_id);
+        CREATE TRIGGER IF NOT EXISTS scoring_batch_shelf_matches_immutable
+        BEFORE UPDATE ON scoring_batch_shelf_matches
+        BEGIN SELECT RAISE(ABORT,'scoring batch shelf matches are immutable'); END;
+
+        CREATE TABLE IF NOT EXISTS recommendation_run_shelf_matches (
+            key_kind TEXT NOT NULL CHECK(key_kind IN ('exact', 'prefix', 'candidate')),
+            match_key TEXT NOT NULL,
+            shelf_provider TEXT NOT NULL DEFAULT 'goodreads' CHECK(length(shelf_provider) > 0),
+            run_id TEXT NOT NULL REFERENCES recommendation_run_evidence(run_id) ON DELETE CASCADE,
+            PRIMARY KEY (key_kind, match_key, shelf_provider, run_id)
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS idx_recommendation_run_shelf_matches_run
+            ON recommendation_run_shelf_matches(run_id);
+        CREATE TRIGGER IF NOT EXISTS recommendation_run_shelf_matches_immutable
+        BEFORE UPDATE ON recommendation_run_shelf_matches
+        BEGIN SELECT RAISE(ABORT,'recommendation run shelf matches are immutable'); END;
+
+        CREATE TABLE IF NOT EXISTS recommendation_exposure_shelf_matches (
+            key_kind TEXT NOT NULL CHECK(key_kind IN ('exact', 'prefix', 'candidate')),
+            match_key TEXT NOT NULL,
+            shelf_provider TEXT NOT NULL DEFAULT 'goodreads' CHECK(length(shelf_provider) > 0),
+            run_id TEXT NOT NULL,
+            candidate_id INTEGER NOT NULL,
+            PRIMARY KEY (key_kind, match_key, shelf_provider, run_id, candidate_id),
+            FOREIGN KEY (run_id, candidate_id)
+                REFERENCES recommendation_evidence_exposures(run_id, candidate_id)
+                ON DELETE CASCADE
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS idx_recommendation_exposure_shelf_matches_exposure
+            ON recommendation_exposure_shelf_matches(run_id, candidate_id);
+        CREATE TRIGGER IF NOT EXISTS recommendation_exposure_shelf_matches_immutable
+        BEFORE UPDATE ON recommendation_exposure_shelf_matches
+        BEGIN SELECT RAISE(ABORT,'recommendation exposure shelf matches are immutable'); END;
+
+        CREATE INDEX IF NOT EXISTS idx_scoring_batches_shelf_unindexed
+            ON scoring_batches(capture_status, id)
+            WHERE shelf_evidence_indexed = 0;
+        CREATE INDEX IF NOT EXISTS idx_recommendation_run_evidence_shelf_unindexed
+            ON recommendation_run_evidence(capture_status, run_id)
+            WHERE shelf_evidence_indexed = 0;
+        CREATE INDEX IF NOT EXISTS idx_recommendation_evidence_exposures_shelf_unindexed
+            ON recommendation_evidence_exposures(run_id, candidate_id)
+            WHERE shelf_evidence_indexed = 0;
+        """,
+    ),
+    (
+        LLM_RERANK_SETTINGS_MIGRATION_VERSION,
+        """
+        -- DYNAMIC_MIGRATE_LLM_RERANK_SETTINGS
+        SELECT 1;
+        """,
+    ),
+    (
+        SCORING_BATCH_LINEAGE_MIGRATION_VERSION,
+        f"""
+        {SCORING_BATCH_LINEAGE_MIGRATION_MARKER}
+        ALTER TABLE scoring_batches ADD COLUMN embedding_backend TEXT NOT NULL DEFAULT '';
+        ALTER TABLE scoring_batches ADD COLUMN embedding_model TEXT NOT NULL DEFAULT '';
+        """,
+    ),
+    (
+        REVERSIBLE_OVERLAP_MIGRATION_VERSION,
+        f"""
+        {REVERSIBLE_OVERLAP_MIGRATION_MARKER}
+        """,
+    ),
 ]
 
 # Digest settings are stored in the same encrypted key/value store as the
@@ -2033,6 +2267,88 @@ class _ActiveWorkerJob:
     cancel: object
     loop_thread_id: int
     done: threading.Event
+
+
+@dataclass(eq=False)
+class _ActiveWriteStage:
+    cancelled: threading.Event
+    done: threading.Event
+    owner_thread_id: int | None = None
+    drain_deadline: float | None = None
+
+    def cancel(self) -> None:
+        self.cancelled.set()
+
+
+@dataclass(eq=False)
+class _ActiveJobClaim:
+    profile_id: str
+    db_path: str
+    job_id: str
+    lease_token: str
+    epoch: int | None = None
+    generation: int | None = None
+    stop_event: object = None
+    cancelled: threading.Event = field(default_factory=threading.Event)
+    lease_lost: threading.Event = field(default_factory=threading.Event)
+    closed: threading.Event = field(default_factory=threading.Event)
+    _guard: threading.Lock = field(default_factory=threading.Lock)
+    _active_write_stages: set[_ActiveWriteStage] = field(default_factory=set)
+
+    def mark_cancelled(
+        self, *, lease_lost: bool = False, lost_lease: bool = False
+    ) -> None:
+        if lease_lost or lost_lease:
+            self.lease_lost.set()
+        self.cancelled.set()
+        with self._guard:
+            stages = list(self._active_write_stages)
+        for stage in stages:
+            stage.cancel()
+
+    def mark_closed(self) -> None:
+        self.closed.set()
+        with self._guard:
+            stages = list(self._active_write_stages)
+        for stage in stages:
+            stage.cancel()
+
+    def register_write_stage(self, stage: _ActiveWriteStage) -> None:
+        with self._guard:
+            if self.cancelled.is_set() or self.closed.is_set():
+                stage.cancel()
+            self._active_write_stages.add(stage)
+
+    def unregister_write_stage(self, stage: _ActiveWriteStage) -> None:
+        with self._guard:
+            self._active_write_stages.discard(stage)
+
+    def active_write_stages(self) -> list[_ActiveWriteStage]:
+        with self._guard:
+            return list(self._active_write_stages)
+
+
+_CURRENT_WRITE_STAGE: ContextVar[_ActiveWriteStage | None] = ContextVar(
+    "afterword_current_write_stage", default=None
+)
+_ACTIVE_JOB_CLAIM: ContextVar[_ActiveJobClaim | None] = ContextVar(
+    "afterword_active_job_claim", default=None
+)
+
+
+def current_write_stage() -> _ActiveWriteStage | None:
+    return _CURRENT_WRITE_STAGE.get()
+
+
+def _is_current_write_stage_cancelled() -> bool:
+    stage = _CURRENT_WRITE_STAGE.get()
+    if stage is not None and stage.cancelled.is_set():
+        return True
+    claim = _ACTIVE_JOB_CLAIM.get()
+    return bool(
+        claim is not None
+        and (claim.cancelled.is_set() or claim.closed.is_set())
+    )
 
 
 TOMBSTONE_SUFFIX = ".bookward-deleted"
@@ -2150,8 +2466,25 @@ class _ProfileDatabaseLock:
         self._deleted = False
         self._restoring_count = 0
         self._quiesce_deadlines: dict[int, list[float]] = {}
+        self._quiesce_cleanup_by_thread: dict[int, int] = {}
         self._active_jobs: set[_ActiveWorkerJob] = set()
+        self._active_write_stages: set[_ActiveWriteStage] = set()
         self._active_schedulers: set[tuple[object, int]] = set()
+
+    def notify_waiters(self) -> None:
+        with self._condition:
+            self._condition.notify_all()
+
+    def register_write_stage(self, stage: _ActiveWriteStage) -> None:
+        with self._condition:
+            if self._deleted or self._closing_for_delete or self._restoring_count > 0:
+                stage.cancel()
+            self._active_write_stages.add(stage)
+
+    def unregister_write_stage(self, stage: _ActiveWriteStage) -> None:
+        with self._condition:
+            self._active_write_stages.discard(stage)
+            self._condition.notify_all()
 
     def _mark_deleted(self) -> None:
         with self._condition:
@@ -2254,14 +2587,38 @@ class _ProfileDatabaseLock:
             self._restoring_count += 1
             self._quiesce_deadlines.setdefault(current_thread, []).append(deadline)
             jobs_to_cancel = list(self._active_jobs)
+            stages_to_cancel = list(self._active_write_stages)
         try:
+            for stage in stages_to_cancel:
+                stage.cancel()
             for job_handle in jobs_to_cancel:
                 job_handle.cancel()
+            if stages_to_cancel or jobs_to_cancel:
+                with self._condition:
+                    self._condition.notify_all()
             for job_handle in jobs_to_cancel:
                 if job_handle.loop_thread_id == current_thread:
                     continue
                 remaining = max(0.0, deadline - time.monotonic())
                 job_handle.done.wait(timeout=remaining)
+            with self._condition:
+                while True:
+                    for stage in self._active_write_stages:
+                        if stage.owner_thread_id != current_thread:
+                            stage.cancel()
+                    connected_stage_active = any(
+                        stage.owner_thread_id is not None
+                        and stage.owner_thread_id != current_thread
+                        and self._connections_by_thread.get(stage.owner_thread_id, 0)
+                        > 0
+                        for stage in self._active_write_stages
+                    )
+                    if not connected_stage_active:
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self._condition.wait(timeout=remaining)
             with self._condition:
                 while any(
                     thread_id != current_thread
@@ -2290,8 +2647,14 @@ class _ProfileDatabaseLock:
             owns_connection = self._connections_by_thread.get(owner, 0) > 0
             if self._closing_for_delete and self._writer != owner and not owns_connection:
                 raise ProfileDeletedError("Profile has been deleted")
+            if not owns_connection and _is_current_write_stage_cancelled():
+                _verify_active_write_context()
+                raise JobClaimError(
+                    "Write stage cancelled before opening database connection"
+                )
             while (
                 not self._deleted
+                and not (not owns_connection and _is_current_write_stage_cancelled())
                 and (
                     self._writer not in (None, owner)
                     or (
@@ -2306,6 +2669,11 @@ class _ProfileDatabaseLock:
                 self._closing_for_delete and self._writer != owner and not owns_connection
             ):
                 raise ProfileDeletedError("Profile has been deleted")
+            if not owns_connection and _is_current_write_stage_cancelled():
+                _verify_active_write_context()
+                raise JobClaimError(
+                    "Write stage cancelled while waiting for profile lock"
+                )
             self._connections += 1
             self._connections_by_thread[owner] = (
                 self._connections_by_thread.get(owner, 0) + 1
@@ -2335,16 +2703,22 @@ class _ProfileDatabaseLock:
     @contextmanager
     def try_shared(self, *, allow_during_quiesce: bool = False):
         owner = threading.get_ident()
+        quiesce_cleanup = False
         with self._condition:
             if self._deleted:
                 raise ProfileDeletedError("Profile has been deleted")
             owns_connection = self._connections_by_thread.get(owner, 0) > 0
             if self._closing_for_delete and self._writer != owner and not owns_connection:
                 raise ProfileDeletedError("Profile has been deleted")
+            quiesce_expired = bool(self._quiesce_deadlines) and not any(
+                stack[-1] > time.monotonic()
+                for stack in self._quiesce_deadlines.values()
+                if stack
+            )
             restoring_blocked = (
                 self._restoring_count > 0
                 and self._writer != owner
-                and not allow_during_quiesce
+                and (not allow_during_quiesce or quiesce_expired)
             )
             if (
                 restoring_blocked
@@ -2362,10 +2736,26 @@ class _ProfileDatabaseLock:
                 self._connections_by_thread[owner] = (
                     self._connections_by_thread.get(owner, 0) + 1
                 )
+                if (
+                    self._restoring_count > 0
+                    and allow_during_quiesce
+                    and self._writer != owner
+                ):
+                    quiesce_cleanup = True
+                    self._quiesce_cleanup_by_thread[owner] = (
+                        self._quiesce_cleanup_by_thread.get(owner, 0) + 1
+                    )
         try:
             yield acquired
         finally:
             if acquired:
+                if quiesce_cleanup:
+                    with self._condition:
+                        cleanup_count = self._quiesce_cleanup_by_thread.get(owner, 0)
+                        if cleanup_count <= 1:
+                            self._quiesce_cleanup_by_thread.pop(owner, None)
+                        else:
+                            self._quiesce_cleanup_by_thread[owner] = cleanup_count - 1
                 self.release_connection(owner)
 
     def acquire(self, deadline: float | None = None) -> None:
@@ -2383,6 +2773,9 @@ class _ProfileDatabaseLock:
                 stack = self._quiesce_deadlines.get(owner)
                 if stack:
                     effective_deadline = stack[-1]
+            cleanup_grace_deadline = (
+                effective_deadline + 1.0 if effective_deadline is not None else None
+            )
             self._waiting_writers += 1
             try:
                 while (
@@ -2391,7 +2784,20 @@ class _ProfileDatabaseLock:
                     and (self._writer is not None or self._connections)
                 ):
                     if effective_deadline is not None:
-                        remaining = effective_deadline - time.monotonic()
+                        only_quiesce_cleanup = (
+                            self._writer is None
+                            and bool(self._connections_by_thread)
+                            and all(
+                                thread_id in self._quiesce_cleanup_by_thread
+                                for thread_id in self._connections_by_thread
+                            )
+                        )
+                        active_deadline = (
+                            cleanup_grace_deadline
+                            if only_quiesce_cleanup and cleanup_grace_deadline is not None
+                            else effective_deadline
+                        )
+                        remaining = active_deadline - time.monotonic()
                         if remaining <= 0:
                             from .backups import BackupError
 
@@ -2433,15 +2839,20 @@ class _ProfileDatabaseLock:
         owner = threading.get_ident()
         with self._condition:
             jobs_to_cancel = list(self._active_jobs)
+            stages_to_cancel = list(self._active_write_stages)
             if self._writer == owner:
                 self._write_depth += 1
                 self._closing_for_delete = True
                 self._deleted = True
+                for stage in stages_to_cancel:
+                    stage.cancel()
                 for job_handle in jobs_to_cancel:
                     job_handle.cancel()
             else:
                 self._closing_for_delete = True
                 self._waiting_writers += 1
+                for stage in stages_to_cancel:
+                    stage.cancel()
                 self._condition.notify_all()
                 try:
                     for job_handle in jobs_to_cancel:
@@ -2565,6 +2976,11 @@ def connect():
     if database_lock(db_path).is_deleted:
         raise ProfileDeletedError("Profile has been deleted")
     if not restore_fence_bypassed():
+        if (
+            _CURRENT_WRITE_STAGE.get() is not None
+            or _ACTIVE_JOB_CLAIM.get() is not None
+        ):
+            _verify_active_write_context(db_path)
         from .backups import has_restore_journal
 
         if has_restore_journal():
@@ -2719,6 +3135,125 @@ def bind_request_restore_epoch(path: str | Path | None = None):
         yield binding
 
 
+def _verify_active_write_context(path: str | Path | None = None) -> None:
+    resolved_path = str(Path(path) if path is not None else profile_database_path())
+    claim = _ACTIVE_JOB_CLAIM.get()
+    if (
+        claim is not None
+        and resolved_path == claim.db_path
+        and not restore_fence_bypassed()
+    ):
+        if (
+            claim.generation is not None
+            and profile_restore_generation(resolved_path) != claim.generation
+        ):
+            actual_epoch = recorded_restore_epoch(resolved_path)
+            raise RestoreEpochError(
+                f"Profile restore generation changed during operation (epoch -> {actual_epoch})"
+            )
+        if claim.epoch is not None:
+            recorded = recorded_restore_epoch(resolved_path)
+            if recorded > claim.epoch:
+                raise RestoreEpochError(
+                    f"Profile restore epoch changed ({claim.epoch} -> {recorded})"
+                )
+    stage = _CURRENT_WRITE_STAGE.get()
+    if stage is not None and stage.cancelled.is_set():
+        raise JobClaimError("Active write stage was cancelled before publication")
+    if claim is None:
+        return
+    if claim.cancelled.is_set():
+        if claim.lease_lost.is_set():
+            raise JobClaimError(
+                f"Job {claim.job_id} lost its lease before publication"
+            )
+        raise JobClaimError(f"Job {claim.job_id} was cancelled before publication")
+    if claim.closed.is_set():
+        raise JobClaimError(
+            f"Job {claim.job_id} is no longer active before publication"
+        )
+
+
+def verify_restore_fence(
+    path: str | Path | None = None, *, for_write: bool = False
+) -> None:
+    resolved_path = Path(path) if path is not None else profile_database_path()
+    if database_lock(resolved_path).is_deleted:
+        raise ProfileDeletedError("Profile has been deleted")
+    if restore_fence_bypassed():
+        return
+    binding = active_restore_epoch_binding(resolved_path)
+    if binding is not None:
+        if (
+            (for_write or binding.epoch is not None)
+            and binding.generation is not None
+            and profile_restore_generation(resolved_path) != binding.generation
+        ):
+            actual_epoch = recorded_restore_epoch(resolved_path)
+            raise RestoreEpochError(
+                f"Profile restore generation changed during operation (epoch -> {actual_epoch})"
+            )
+        if binding.epoch is not None:
+            recorded = recorded_restore_epoch(resolved_path)
+            if recorded > binding.epoch:
+                raise RestoreEpochError(
+                    f"Profile restore epoch changed ({binding.epoch} -> {recorded})"
+                )
+    if for_write:
+        _verify_active_write_context(resolved_path)
+
+
+def verify_connection_restore_fence(
+    con: sqlite3.Connection,
+    path: str | Path | None = None,
+    *,
+    for_write: bool = False,
+) -> None:
+    resolved_path = Path(path) if path is not None else profile_database_path()
+    if database_lock(resolved_path).is_deleted:
+        raise ProfileDeletedError("Profile has been deleted")
+    if restore_fence_bypassed():
+        return
+    binding = active_restore_epoch_binding(resolved_path)
+    actual_epoch: int | None = None
+    if binding is not None:
+        actual_epoch = read_restore_epoch(con)
+        if (
+            (for_write or binding.epoch is not None)
+            and binding.generation is not None
+            and profile_restore_generation(resolved_path) != binding.generation
+        ):
+            raise RestoreEpochError(
+                f"Profile restore generation changed during operation (epoch -> {actual_epoch})"
+            )
+        if binding.epoch is not None and actual_epoch != binding.epoch:
+            raise RestoreEpochError(
+                f"Profile restore epoch changed ({binding.epoch} -> {actual_epoch})"
+            )
+    if for_write:
+        claim = _ACTIVE_JOB_CLAIM.get()
+        if (
+            claim is not None
+            and str(resolved_path) == claim.db_path
+            and claim.epoch is not None
+        ):
+            claim_actual_epoch = (
+                actual_epoch if actual_epoch is not None else read_restore_epoch(con)
+            )
+            if claim_actual_epoch != claim.epoch:
+                raise RestoreEpochError(
+                    f"Profile restore epoch changed ({claim.epoch} -> {claim_actual_epoch})"
+                )
+        _verify_active_write_context(resolved_path)
+    if binding is not None and (
+        for_write
+        or binding.generation is None
+        or profile_restore_generation(resolved_path) == binding.generation
+    ):
+        assert actual_epoch is not None
+        binding.epoch = actual_epoch
+
+
 def fenced_async(fn):
     @functools.wraps(fn)
     async def wrapper(*args, **kwargs):
@@ -2745,15 +3280,30 @@ def scheduler_fenced(*, default=None):
 
 @contextmanager
 def transaction():
+    db_path = profile_database_path()
+    verify_restore_fence(db_path, for_write=True)
     con = connect()
     try:
         con.execute("BEGIN IMMEDIATE")
-        binding = active_restore_epoch_binding()
+        binding = active_restore_epoch_binding(db_path)
+        if not restore_fence_bypassed():
+            _verify_active_write_context(db_path)
+            claim = _ACTIVE_JOB_CLAIM.get()
+            if (
+                claim is not None
+                and str(db_path) == claim.db_path
+                and claim.epoch is not None
+            ):
+                claim_actual_epoch = read_restore_epoch(con)
+                if claim_actual_epoch != claim.epoch:
+                    raise RestoreEpochError(
+                        f"Profile restore epoch changed ({claim.epoch} -> {claim_actual_epoch})"
+                    )
         if binding is not None:
             actual_epoch = read_restore_epoch(con)
             if (
                 binding.generation is not None
-                and profile_restore_generation() != binding.generation
+                and profile_restore_generation(db_path) != binding.generation
             ):
                 raise RestoreEpochError(
                     f"Profile restore generation changed during operation (epoch -> {actual_epoch})"
@@ -2764,6 +3314,32 @@ def transaction():
                 )
             binding.epoch = actual_epoch
         yield con
+        if not restore_fence_bypassed():
+            _verify_active_write_context(db_path)
+            claim = _ACTIVE_JOB_CLAIM.get()
+            if (
+                claim is not None
+                and str(db_path) == claim.db_path
+                and claim.epoch is not None
+            ):
+                claim_actual_epoch = read_restore_epoch(con)
+                if claim_actual_epoch != claim.epoch:
+                    raise RestoreEpochError(
+                        f"Profile restore epoch changed ({claim.epoch} -> {claim_actual_epoch})"
+                    )
+        if binding is not None:
+            actual_epoch = read_restore_epoch(con)
+            if (
+                binding.generation is not None
+                and profile_restore_generation(db_path) != binding.generation
+            ):
+                raise RestoreEpochError(
+                    f"Profile restore generation changed during operation (epoch -> {actual_epoch})"
+                )
+            if binding.epoch is not None and actual_epoch != binding.epoch:
+                raise RestoreEpochError(
+                    f"Profile restore epoch changed ({binding.epoch} -> {actual_epoch})"
+                )
         con.commit()
     except Exception:
         con.rollback()
@@ -2922,13 +3498,32 @@ def _rebuild_goodreads_shelf_items_migration(con: sqlite3.Connection) -> None:
     extra_ddl_clause = (
         ",\n            " + ",\n            ".join(extra_ddls) if extra_ddls else ""
     )
+    existing_table_sql_row = con.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='goodreads_shelf_items'"
+    ).fetchone()
+    existing_table_sql = str(existing_table_sql_row[0] or "") if existing_table_sql_row else ""
+    is_multi_tracker_schema = (
+        "'bookwyrm_csv'" in existing_table_sql or "'did-not-finish'" in existing_table_sql
+    )
+    allowed_shelves = (
+        GOODREADS_SHELF_NAMES
+        if is_multi_tracker_schema
+        else ("to-read", "currently-reading")
+    )
+    allowed_sources = (
+        GOODREADS_SHELF_SOURCES
+        if is_multi_tracker_schema
+        else ("goodreads_csv", "goodreads_rss", "storygraph_csv", "legacy")
+    )
+    allowed_shelves_sql = ", ".join(f"'{name}'" for name in allowed_shelves)
+    allowed_sources_sql = ", ".join(f"'{name}'" for name in allowed_sources)
     con.execute("DROP TABLE IF EXISTS goodreads_shelf_items_v2")
     con.execute(
         f"""
         CREATE TABLE goodreads_shelf_items_v2 (
             id INTEGER PRIMARY KEY,
-            shelf TEXT NOT NULL CHECK(shelf IN ('to-read', 'currently-reading')),
-            source TEXT NOT NULL DEFAULT 'goodreads_csv' CHECK(source IN ('goodreads_csv', 'goodreads_rss', 'legacy')),
+            shelf TEXT NOT NULL CHECK(shelf IN ({allowed_shelves_sql})),
+            source TEXT NOT NULL DEFAULT 'goodreads_csv' CHECK(source IN ({allowed_sources_sql})),
             title TEXT NOT NULL,
             author TEXT NOT NULL,
             isbn TEXT,
@@ -2950,7 +3545,7 @@ def _rebuild_goodreads_shelf_items_migration(con: sqlite3.Connection) -> None:
     outer_select_cols = [
         "shelf",
         (
-            "CASE WHEN source IN ('goodreads_csv', 'goodreads_rss', 'legacy') THEN source ELSE 'legacy' END"
+            f"CASE WHEN source IN ({allowed_sources_sql}) THEN source ELSE 'legacy' END"
             if has_source
             else "'legacy'"
         ),
@@ -3015,10 +3610,79 @@ def _rebuild_goodreads_shelf_items_migration(con: sqlite3.Connection) -> None:
     )
     for index_sql in extra_index_sqls:
         con.execute(index_sql)
+    existing_tables = {
+        str(item[0])
+        for item in con.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ).fetchall()
+    }
+    if "candidates" in existing_tables and "candidate_quality" in existing_tables:
+        from .quality import DYNAMIC_OVERLAP_FLAGS, _parse_flags_list, intrinsic_local_rejection_flags
+
+        cand_cols = {
+            str(col[1])
+            for col in con.execute("PRAGMA table_info(candidates)").fetchall()
+        }
+        isbn13_col = "c.isbn13" if "isbn13" in cand_cols else "''"
+        isbn10_col = "c.isbn10" if "isbn10" in cand_cols else "''"
+        genres_col = "c.genres" if "genres" in cand_cols else "'[]'"
+        source_url_col = "c.source_url" if "source_url" in cand_cols else "''"
+        for hidden_item in con.execute(
+            f"""
+            SELECT c.id, c.title, c.author,
+                   {source_url_col} AS source_url,
+                   {isbn13_col} AS isbn13,
+                   {isbn10_col} AS isbn10,
+                   {genres_col} AS genres,
+                   q.quality_status, q.flags_json
+            FROM candidates c
+            LEFT JOIN candidate_quality q ON q.candidate_id = c.id
+            WHERE c.status = 'hidden'
+              AND COALESCE(q.quality_status, '') != 'rejected'
+            """
+        ).fetchall():
+            item_dict = {
+                "id": hidden_item[0],
+                "title": hidden_item[1],
+                "author": hidden_item[2],
+                "source_url": hidden_item[3],
+                "isbn13": hidden_item[4],
+                "isbn10": hidden_item[5],
+                "genres": hidden_item[6],
+                "quality_status": hidden_item[7],
+                "flags_json": hidden_item[8],
+            }
+            local_reject = intrinsic_local_rejection_flags(item_dict)
+            if local_reject:
+                merged = [
+                    flag
+                    for flag in _parse_flags_list(item_dict["flags_json"])
+                    if flag not in DYNAMIC_OVERLAP_FLAGS
+                ]
+                for flag in local_reject:
+                    if flag not in merged:
+                        merged.append(flag)
+                con.execute(
+                    "INSERT INTO candidate_quality("
+                    "candidate_id, quality_status, quality_score, flags_json, updated_at"
+                    ") VALUES(?, 'rejected', 0, ?, CURRENT_TIMESTAMP) "
+                    "ON CONFLICT(candidate_id) DO UPDATE SET "
+                    "quality_status='rejected', quality_score=0, "
+                    "flags_json=excluded.flags_json, updated_at=CURRENT_TIMESTAMP",
+                    (int(item_dict["id"]), json.dumps(merged, separators=(",", ":"))),
+                )
     con.execute(
         """
         UPDATE candidates
-        SET status='new', score=0, explanation='[]', score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP
+        SET status=CASE
+                WHEN EXISTS (
+                    SELECT 1 FROM candidate_quality q
+                    WHERE q.candidate_id = candidates.id
+                      AND q.quality_status = 'rejected'
+                ) THEN 'rejected'
+                ELSE 'new'
+            END,
+            score=0, explanation='[]', score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP
         WHERE status='hidden'
           AND NOT EXISTS (
               SELECT 1 FROM feedback f
@@ -3042,6 +3706,216 @@ def _rebuild_goodreads_shelf_items_migration(con: sqlite3.Connection) -> None:
           )
         """
     )
+
+
+GOODREADS_SHELF_NAMES = (
+    "to-read",
+    "currently-reading",
+    "did-not-finish",
+)
+GOODREADS_SHELF_SOURCES = (
+    "goodreads_csv",
+    "goodreads_rss",
+    "storygraph_csv",
+    "bookwyrm_csv",
+    "calibre_csv",
+    "openlibrary_csv",
+    "openreads_csv",
+    "librarything_tsv",
+    "legacy",
+)
+
+
+def _widen_goodreads_shelf_items_multi_tracker_migration(con: sqlite3.Connection) -> None:
+    """Widen goodreads_shelf_items source and shelf constraints across supported trackers while preserving rows, extra columns, and indexes."""
+
+    allowed_shelves_sql = "(" + ", ".join(f"'{item}'" for item in GOODREADS_SHELF_NAMES) + ")"
+    allowed_sources_sql = "(" + ", ".join(f"'{item}'" for item in GOODREADS_SHELF_SOURCES) + ")"
+
+    table_exists = con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='goodreads_shelf_items'"
+    ).fetchone()
+    if table_exists is None:
+        con.execute(
+            f"""
+            CREATE TABLE goodreads_shelf_items (
+                id INTEGER PRIMARY KEY,
+                shelf TEXT NOT NULL CHECK(shelf IN {allowed_shelves_sql}),
+                source TEXT NOT NULL DEFAULT 'goodreads_csv' CHECK(source IN {allowed_sources_sql}),
+                title TEXT NOT NULL,
+                author TEXT NOT NULL,
+                isbn TEXT,
+                openlibrary_work_id TEXT,
+                added_at TEXT,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                additional_authors TEXT NOT NULL DEFAULT '',
+                UNIQUE(source, title, author)
+            )
+            """
+        )
+        con.execute(
+            "CREATE INDEX IF NOT EXISTS idx_goodreads_shelf_items_shelf "
+            "ON goodreads_shelf_items(shelf, updated_at DESC)"
+        )
+        con.execute(
+            "CREATE INDEX IF NOT EXISTS idx_goodreads_shelf_items_source_shelf "
+            "ON goodreads_shelf_items(source, shelf)"
+        )
+        con.execute(
+            "CREATE INDEX IF NOT EXISTS idx_goodreads_shelf_items_title_author "
+            "ON goodreads_shelf_items(title, author)"
+        )
+        return
+
+    table_info = con.execute("PRAGMA table_info(goodreads_shelf_items)").fetchall()
+    existing_names = {str(col[1]) for col in table_info}
+    core_columns = {
+        "id",
+        "shelf",
+        "source",
+        "title",
+        "author",
+        "isbn",
+        "openlibrary_work_id",
+        "added_at",
+        "updated_at",
+    }
+    extra_cols = [col for col in table_info if str(col[1]) not in core_columns]
+    extra_ddls = []
+    extra_quoted = []
+    extra_conflict_updates = []
+    for col in extra_cols:
+        col_name = str(col[1])
+        col_type = str(col[2] or "").strip()
+        notnull = bool(col[3])
+        dflt_value = col[4]
+        qname = _quote_sqlite_ident(col_name)
+        parts = [qname]
+        if col_type:
+            parts.append(col_type)
+        if notnull:
+            parts.append("NOT NULL")
+        if dflt_value is not None:
+            parts.append(f"DEFAULT {dflt_value}")
+        extra_ddls.append(" ".join(parts))
+        extra_quoted.append(qname)
+        extra_conflict_updates.append(
+            f"{qname}=COALESCE(NULLIF(excluded.{qname}, ''), goodreads_shelf_items_v3.{qname}, excluded.{qname})"
+        )
+    if "additional_authors" not in existing_names:
+        extra_ddls.append('"additional_authors" TEXT NOT NULL DEFAULT \'\'')
+
+    canonical_index_names = {
+        "idx_goodreads_shelf_items_shelf",
+        "idx_goodreads_shelf_items_source_shelf",
+        "idx_goodreads_shelf_items_title_author",
+    }
+    extra_index_sqls = [
+        str(idx_row[1])
+        for idx_row in con.execute(
+            "SELECT name, sql FROM sqlite_master "
+            "WHERE type='index' AND tbl_name='goodreads_shelf_items' AND sql IS NOT NULL"
+        ).fetchall()
+        if str(idx_row[0]) not in canonical_index_names
+    ]
+
+    extra_ddl_clause = (
+        ",\n            " + ",\n            ".join(extra_ddls) if extra_ddls else ""
+    )
+    con.execute("DROP TABLE IF EXISTS goodreads_shelf_items_v3")
+    con.execute(
+        f"""
+        CREATE TABLE goodreads_shelf_items_v3 (
+            id INTEGER PRIMARY KEY,
+            shelf TEXT NOT NULL CHECK(shelf IN {allowed_shelves_sql}),
+            source TEXT NOT NULL DEFAULT 'goodreads_csv' CHECK(source IN {allowed_sources_sql}),
+            title TEXT NOT NULL,
+            author TEXT NOT NULL,
+            isbn TEXT,
+            openlibrary_work_id TEXT,
+            added_at TEXT,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP{extra_ddl_clause},
+            UNIQUE(source, title, author)
+        )
+        """
+    )
+
+    has_source = "source" in existing_names
+    inner_cols = ["shelf"]
+    if has_source:
+        inner_cols.append("source")
+    inner_cols.extend(
+        ["title", "author", "isbn", "openlibrary_work_id", "added_at", "updated_at", *extra_quoted]
+    )
+    outer_select_cols = [
+        "shelf",
+        (
+            f"CASE WHEN source IN {allowed_sources_sql} THEN source ELSE 'legacy' END"
+            if has_source
+            else "'legacy'"
+        ),
+        "title",
+        "author",
+        "isbn",
+        "openlibrary_work_id",
+        "added_at",
+        "updated_at",
+        *extra_quoted,
+    ]
+    target_cols = [
+        "shelf",
+        "source",
+        "title",
+        "author",
+        "isbn",
+        "openlibrary_work_id",
+        "added_at",
+        "updated_at",
+        *extra_quoted,
+    ]
+    conflict_updates = [
+        "shelf=excluded.shelf",
+        "isbn=COALESCE(excluded.isbn, goodreads_shelf_items_v3.isbn)",
+        "openlibrary_work_id=COALESCE(NULLIF(excluded.openlibrary_work_id, ''), goodreads_shelf_items_v3.openlibrary_work_id)",
+        "added_at=COALESCE(excluded.added_at, goodreads_shelf_items_v3.added_at)",
+        "updated_at=excluded.updated_at",
+        *extra_conflict_updates,
+    ]
+    con.execute(
+        f"""
+        INSERT INTO goodreads_shelf_items_v3({", ".join(target_cols)})
+        SELECT {", ".join(outer_select_cols)}
+        FROM (
+            SELECT {", ".join(inner_cols)}
+            FROM goodreads_shelf_items
+            WHERE shelf IN {allowed_shelves_sql}
+            ORDER BY updated_at ASC, id ASC
+            LIMIT -1
+        )
+        WHERE 1=1
+        ON CONFLICT(source, title, author) DO UPDATE SET
+            {", ".join(conflict_updates)}
+        """
+    )
+    con.execute("DROP INDEX IF EXISTS idx_goodreads_shelf_items_shelf")
+    con.execute("DROP INDEX IF EXISTS idx_goodreads_shelf_items_source_shelf")
+    con.execute("DROP INDEX IF EXISTS idx_goodreads_shelf_items_title_author")
+    con.execute("DROP TABLE goodreads_shelf_items")
+    con.execute("ALTER TABLE goodreads_shelf_items_v3 RENAME TO goodreads_shelf_items")
+    con.execute(
+        "CREATE INDEX idx_goodreads_shelf_items_shelf "
+        "ON goodreads_shelf_items(shelf, updated_at DESC)"
+    )
+    con.execute(
+        "CREATE INDEX idx_goodreads_shelf_items_source_shelf "
+        "ON goodreads_shelf_items(source, shelf)"
+    )
+    con.execute(
+        "CREATE INDEX idx_goodreads_shelf_items_title_author "
+        "ON goodreads_shelf_items(title, author)"
+    )
+    for index_sql in extra_index_sqls:
+        con.execute(index_sql)
 
 
 def _repair_zero_read_ratings_migration(con: sqlite3.Connection) -> None:
@@ -3154,6 +4028,16 @@ def purge_demo_reads(con: sqlite3.Connection) -> int:
 
     from .decision_evidence import purge_recommendation_evidence
     from .ingestion import read_identity_rows_with_current_verified_work_ids
+    from .quality import (
+        DYNAMIC_OVERLAP_FLAGS,
+        _HIDDEN_USER_DISMISSAL_GUARD_SQL,
+        _parse_flags_list,
+        _projected_verified_identity_row,
+        _strip_dynamic_flags,
+        intrinsic_local_rejection_flags,
+        is_intrinsically_rejected_candidate,
+        reconcile_hidden_candidates,
+    )
 
     demo_ids = [int(item["id"]) for item in demo_rows]
     real_rows = [
@@ -3245,20 +4129,48 @@ def purge_demo_reads(con: sqlite3.Connection) -> int:
             "q.provider_id AS quality_provider_id, "
             "q.isbn13 quality_isbn13, q.isbn10 quality_isbn10, "
             f"{verified_expr} AS quality_isbn_verified, "
+            "q.flags_json AS quality_flags_json, "
             "COALESCE(q.quality_status, 'pending') AS quality_status, "
             f"{version_expr} AS quality_audit_version, "
             "COALESCE(s.enabled, 0) AS source_enabled "
             "FROM candidates c "
             "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
             "LEFT JOIN sources s ON s.id=c.source_id "
-            "WHERE c.status='read'"
+            f"WHERE c.status='read' OR (c.status='hidden' AND {_HIDDEN_USER_DISMISSAL_GUARD_SQL})"
         ).fetchall()
     ]
     for cand in read_candidates:
         cid = int(cand["id"])
-        matched_demo = cid in demo_linked_candidate_ids or demo_index.matches(cand)
-        matched_real = cid in real_linked_candidate_ids or real_index.matches(cand)
+        projected_cand = _projected_verified_identity_row(cand)
+        matched_demo = cid in demo_linked_candidate_ids or demo_index.matches(projected_cand)
+        matched_real = cid in real_linked_candidate_ids or real_index.matches(projected_cand)
         if matched_demo and not matched_real:
+            local_reject = intrinsic_local_rejection_flags(cand)
+            if is_intrinsically_rejected_candidate(cand, check_local_defects=True):
+                con.execute(
+                    "UPDATE candidates SET status='rejected', score=0, explanation='[]', "
+                    "score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    (cid,),
+                )
+                merged_reject = [
+                    flag
+                    for flag in _parse_flags_list(cand.get("quality_flags_json"))
+                    if flag not in DYNAMIC_OVERLAP_FLAGS
+                ]
+                for flag in local_reject:
+                    if flag not in merged_reject:
+                        merged_reject.append(flag)
+                encoded_reject = json.dumps(merged_reject, separators=(",", ":"))
+                con.execute(
+                    "INSERT INTO candidate_quality("
+                    "candidate_id, quality_status, quality_score, flags_json, updated_at"
+                    ") VALUES(?, 'rejected', 0, ?, CURRENT_TIMESTAMP) "
+                    "ON CONFLICT(candidate_id) DO UPDATE SET "
+                    "quality_status='rejected', quality_score=0, "
+                    "flags_json=excluded.flags_json, updated_at=CURRENT_TIMESTAMP",
+                    (cid, encoded_reject),
+                )
+                continue
             if int(cand["source_enabled"]) and str(cand["quality_status"]) == "accepted":
                 con.execute(
                     "UPDATE candidates SET status='recommended', score_batch_id=NULL, "
@@ -3270,6 +4182,13 @@ def purge_demo_reads(con: sqlite3.Connection) -> int:
                     "UPDATE candidates SET status='new', score=0, explanation='[]', "
                     "score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=?",
                     (cid,),
+                )
+            stripped_flags = _strip_dynamic_flags(cand.get("quality_flags_json"))
+            if stripped_flags != str(cand.get("quality_flags_json") or "[]"):
+                con.execute(
+                    "UPDATE candidate_quality SET flags_json=?, updated_at=CURRENT_TIMESTAMP "
+                    "WHERE candidate_id=?",
+                    (stripped_flags, cid),
                 )
 
     orphan_run_ids = sorted(
@@ -3329,17 +4248,73 @@ def purge_demo_reads(con: sqlite3.Connection) -> int:
             pass
 
     deleted = max(0, int(con.execute("DELETE FROM reads WHERE source='demo'").rowcount))
+    reconcile_hidden_candidates(con)
     return deleted or len(orphan_demo_events)
+
+
+def _backfill_shelf_evidence_matches_migration(con: sqlite3.Connection) -> None:
+    """Create shelf-match index tables and backfill existing archive rows via streaming cursors."""
+
+    from .shelf_evidence_index import backfill_shelf_evidence_matches
+
+    backfill_shelf_evidence_matches(con)
+
+
+def _migrate_llm_rerank_settings_migration(con: sqlite3.Connection) -> None:
+    """Backfill and normalize legacy LLM reranker settings without rebinding secret keys."""
+
+    from .llm_reranker import migrate_llm_rerank_settings_rows
+
+    raw_rows = {
+        str(item[0]): str(item[1] or "")
+        for item in con.execute(
+            "SELECT key, value FROM settings WHERE key LIKE 'llm_rerank_%'"
+        ).fetchall()
+    }
+    updates = migrate_llm_rerank_settings_rows(raw_rows)
+    for key, value in updates.items():
+        con.execute(
+            "INSERT INTO settings(key, value, secret, updated_at) "
+            "VALUES(?, ?, 0, CURRENT_TIMESTAMP) "
+            "ON CONFLICT(key) DO UPDATE SET "
+            "value=excluded.value, secret=0, updated_at=CURRENT_TIMESTAMP",
+            (key, value),
+        )
+
+
+def _apply_scoring_batch_lineage_columns_migration(con: sqlite3.Connection) -> None:
+    """Idempotently add scoring-batch embedding lineage columns."""
+
+    from .scoring_batch_lineage import apply_scoring_batch_lineage_columns_migration
+
+    apply_scoring_batch_lineage_columns_migration(con)
 
 
 def _execute_migration_script(con: sqlite3.Connection, script: str) -> None:
     """Execute complete SQL statements on the caller's active transaction."""
 
+    if "-- DYNAMIC_SHELF_ITEMS_MULTI_TRACKER_V37" in script:
+        _widen_goodreads_shelf_items_multi_tracker_migration(con)
+        return
     if "-- DYNAMIC_GOODREADS_SHELF_ITEMS_REBUILD" in script:
         _rebuild_goodreads_shelf_items_migration(con)
         return
     if "-- DYNAMIC_REPAIR_ZERO_READ_RATINGS" in script:
         _repair_zero_read_ratings_migration(con)
+        return
+    if "-- DYNAMIC_BACKFILL_SHELF_EVIDENCE_MATCHES" in script:
+        _backfill_shelf_evidence_matches_migration(con)
+        return
+    if "-- DYNAMIC_MIGRATE_LLM_RERANK_SETTINGS" in script:
+        _migrate_llm_rerank_settings_migration(con)
+        return
+    if SCORING_BATCH_LINEAGE_MIGRATION_MARKER in script:
+        _apply_scoring_batch_lineage_columns_migration(con)
+        return
+    if REVERSIBLE_OVERLAP_MIGRATION_MARKER in script:
+        from .overlap_migration import migrate_reversible_overlap_rejections
+
+        migrate_reversible_overlap_rejections(con)
         return
     start = 0
     for index, character in enumerate(script):
@@ -3382,6 +4357,37 @@ def initialize(*, seed_demo: bool = True):
                 if already_applied:
                     con.commit()
                     continue
+                if version == 1 and not has_database_path_override():
+                    existing_tables = {
+                        item[0]
+                        for item in con.execute(
+                            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+                        )
+                    }
+                    has_legacy_rows = any(
+                        table in existing_tables
+                        and con.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() is not None
+                        for table in ("reads", "candidates", "sources")
+                    )
+                    if not has_legacy_rows:
+                        from . import backups
+
+                        if backups.has_profile_backups():
+                            con.execute(
+                                "CREATE TABLE IF NOT EXISTS settings ("
+                                "key TEXT PRIMARY KEY, "
+                                "value TEXT NOT NULL, "
+                                "secret INTEGER NOT NULL DEFAULT 0, "
+                                "updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP"
+                                ")"
+                            )
+                            con.execute(
+                                "INSERT OR IGNORE INTO settings(key,value,secret) VALUES(?,?,0)",
+                                (
+                                    backups.RECOVERY_HOLD_KEY,
+                                    datetime.now(UTC).isoformat(timespec="seconds"),
+                                ),
+                            )
                 _execute_migration_script(con, script)
                 con.execute(
                     "INSERT INTO schema_migrations(version) VALUES(?)", (version,)
@@ -3678,7 +4684,12 @@ def demote_orphaned_recommended_candidates(
     *,
     source_id: int | None = None,
 ) -> int:
-    """Reset recommended rows that lack any remaining enabled owner."""
+    """Reset recommended rows that lack any remaining enabled owner and reconcile hidden editions."""
+
+    if candidate_ids is None and source_id is None:
+        raise ValueError("Specify candidate_ids or source_id")
+
+    from .quality import reconcile_hidden_candidates
 
     no_enabled_owner = (
         "NOT EXISTS ("
@@ -3700,20 +4711,21 @@ def demote_orphaned_recommended_candidates(
                 f"WHERE id IN ({marks}) AND status='recommended' AND {no_enabled_owner}",
                 batch,
             ).rowcount
+        reconcile_hidden_candidates(con)
         return max(0, demoted)
-    if source_id is not None:
-        return max(
-            0,
-            con.execute(
-                "UPDATE candidates SET status='new', score=0, explanation='[]', "
-                "score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP "
-                "WHERE status='recommended' "
-                "AND (id IN (SELECT candidate_id FROM candidate_sources WHERE source_id=?) OR source_id=?) "
-                f"AND {no_enabled_owner}",
-                (int(source_id), int(source_id)),
-            ).rowcount,
-        )
-    raise ValueError("Specify candidate_ids or source_id")
+    demoted = max(
+        0,
+        con.execute(
+            "UPDATE candidates SET status='new', score=0, explanation='[]', "
+            "score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP "
+            "WHERE status='recommended' "
+            "AND (id IN (SELECT candidate_id FROM candidate_sources WHERE source_id=?) OR source_id=?) "
+            f"AND {no_enabled_owner}",
+            (int(source_id), int(source_id)),
+        ).rowcount,
+    )
+    reconcile_hidden_candidates(con)
+    return demoted
 
 
 def rows(query: str, params=()):
@@ -3731,33 +4743,36 @@ def private_setting(key: str, default: str = "", connection=None) -> str:
         if not found:
             return default
         if isinstance(found, Mapping):
-            value, secret = found["value"], found["secret"]
+            raw_value, secret = found["value"], found["secret"]
         else:
-            value, secret = found[0], found[1]
-        return unseal(value) if secret else value
-    found = row("SELECT value,secret FROM settings WHERE key=?", (key,))
-    if not found:
-        return default
-    return unseal(found["value"]) if found["secret"] else found["value"]
+            raw_value, secret = found[0], found[1]
+    else:
+        found = row("SELECT value,secret FROM settings WHERE key=?", (key,))
+        if not found:
+            return default
+        raw_value, secret = found["value"], found["secret"]
+    decoded, _ = decode_setting_value(
+        key, raw_value, secret, default=default, unseal_fn=unseal
+    )
+    return decoded
+
+
+def load_private_settings(connection=None) -> tuple[dict[str, str], list[str]]:
+    """Read all settings, returning decoded values and sorted unreadable secret keys."""
+
+    items = (
+        connection.execute("SELECT key,value,secret FROM settings").fetchall()
+        if connection is not None
+        else rows("SELECT key,value,secret FROM settings")
+    )
+    return diagnose_private_settings(items, unseal_fn=unseal)
 
 
 def private_settings(connection=None) -> dict[str, str]:
     """Read all settings, decrypting rows that the database marks secret."""
 
-    if connection is not None:
-        items = connection.execute("SELECT key,value,secret FROM settings").fetchall()
-        result: dict[str, str] = {}
-        for item in items:
-            if isinstance(item, Mapping):
-                key, value, secret = item["key"], item["value"], item["secret"]
-            else:
-                key, value, secret = item[0], item[1], item[2]
-            result[key] = unseal(value) if secret else value
-        return result
-    return {
-        item["key"]: unseal(item["value"]) if item["secret"] else item["value"]
-        for item in rows("SELECT key,value,secret FROM settings")
-    }
+    decoded, _ = load_private_settings(connection)
+    return decoded
 
 
 def _upsert_settings_on_connection(
@@ -3825,7 +4840,10 @@ _LEGACY_PERSONAL_TABLES = (
     "recommendation_outcomes",
     "recommendation_events",
     "recommendation_impressions",
+    "recommendation_exposure_shelf_matches",
+    "recommendation_run_shelf_matches",
     "recommendation_runs",
+    "scoring_batch_shelf_matches",
     "scoring_batch_reads",
     "scoring_batch_candidates",
     "scoring_batch_vectors",
@@ -3889,6 +4907,7 @@ def erase_profile_database(
         _remove_sidecars,
         _restore_journal_key_path,
         _restore_journal_path,
+        profile_restore_lock_path,
     )
     from .decision_evidence import purge_recommendation_evidence
     from .llm_reranker import clear_llm_rerank_cache
@@ -3915,10 +4934,11 @@ def erase_profile_database(
             journal = _restore_journal_path(db_path)
             journal.unlink(missing_ok=True)
             _restore_journal_key_path(journal).unlink(missing_ok=True)
+            profile_restore_lock_path(db_path).unlink(missing_ok=True)
             _RESTORE_JOURNAL_ERRORS.pop(str(journal), None)
             with profile_scope(profile_id):
                 key_path = installation_key_path()
-            if key_path != Path(settings.db).with_name("secret.key"):
+            if key_path not in {root_profile_key_path(), auth_registry_key_path()}:
                 key_path.unlink(missing_ok=True)
             record_restore_epoch(0, db_path)
             _fsync_directory_if_present(db_path.parent)
@@ -3975,6 +4995,13 @@ def reset_profile_history(
 
     from .decision_evidence import purge_recommendation_evidence
     from .llm_reranker import clear_llm_rerank_cache
+    from .quality import (
+        DYNAMIC_OVERLAP_FLAGS,
+        _parse_flags_list,
+        _strip_dynamic_flags,
+        intrinsic_local_rejection_flags,
+        reconcile_hidden_candidates,
+    )
 
     selected = profile_id if profile_id is not None else (current_profile_id() or "legacy")
     score_job_id: str | None = None
@@ -4021,6 +5048,46 @@ def reset_profile_history(
                     "attempts=CASE WHEN COALESCE(attempts, 0) > 0 THEN attempts - 1 ELSE 0 END "
                     "WHERE status='running'"
                 )
+                for q_row in con.execute(
+                    "SELECT candidate_id, flags_json FROM candidate_quality "
+                    "WHERE flags_json LIKE '%read_overlap%' "
+                    "OR flags_json LIKE '%shortlisted_overlap%' "
+                    "OR flags_json LIKE '%duplicate_identity%'"
+                ).fetchall():
+                    stripped_flags = _strip_dynamic_flags(q_row["flags_json"])
+                    if stripped_flags != str(q_row["flags_json"] or "[]"):
+                        con.execute(
+                            "UPDATE candidate_quality SET flags_json=?, updated_at=CURRENT_TIMESTAMP "
+                            "WHERE candidate_id=?",
+                            (stripped_flags, int(q_row["candidate_id"])),
+                        )
+                for cand_row in con.execute(
+                    "SELECT c.id, c.title, c.author, c.source_url, c.isbn13, c.isbn10, c.genres, "
+                    "q.quality_status, q.flags_json "
+                    "FROM candidates c "
+                    "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+                    "WHERE c.status NOT IN ('saved','imported') "
+                    "AND COALESCE(q.quality_status, '')!='rejected'"
+                ).fetchall():
+                    local_reject = intrinsic_local_rejection_flags(cand_row)
+                    if local_reject:
+                        merged = [
+                            flag
+                            for flag in _parse_flags_list(cand_row["flags_json"])
+                            if flag not in DYNAMIC_OVERLAP_FLAGS
+                        ]
+                        for flag in local_reject:
+                            if flag not in merged:
+                                merged.append(flag)
+                        con.execute(
+                            "INSERT INTO candidate_quality("
+                            "candidate_id, quality_status, quality_score, flags_json, updated_at"
+                            ") VALUES(?, 'rejected', 0, ?, CURRENT_TIMESTAMP) "
+                            "ON CONFLICT(candidate_id) DO UPDATE SET "
+                            "quality_status='rejected', quality_score=0, "
+                            "flags_json=excluded.flags_json, updated_at=CURRENT_TIMESTAMP",
+                            (int(cand_row["id"]), json.dumps(merged, separators=(",", ":"))),
+                        )
                 candidates_reset = con.execute(
                     """UPDATE candidates
                     SET score=0,
@@ -4037,6 +5104,7 @@ def reset_profile_history(
                         END,
                         updated_at=CURRENT_TIMESTAMP"""
                 ).rowcount
+                reconcile_hidden_candidates(con)
                 con.execute(
                     "UPDATE recommendation_evidence_budget SET used_bytes=0 WHERE id=1"
                 )
@@ -4045,11 +5113,21 @@ def reset_profile_history(
                         """
                         SELECT 1
                         FROM candidates c
-                        JOIN candidate_quality q ON q.candidate_id=c.id
-                        JOIN sources s ON s.id=c.source_id
-                        WHERE c.status='new'
-                          AND q.quality_status='accepted'
-                          AND s.enabled=1
+                        LEFT JOIN candidate_quality q ON q.candidate_id=c.id
+                        LEFT JOIN sources s ON s.id=c.source_id
+                        WHERE c.status IN ('saved','imported')
+                           OR (
+                               c.status='new'
+                               AND q.quality_status='accepted'
+                               AND (
+                                   COALESCE(s.enabled, 0)=1
+                                   OR EXISTS (
+                                       SELECT 1 FROM candidate_sources cs
+                                       JOIN sources s2 ON s2.id=cs.source_id
+                                       WHERE cs.candidate_id=c.id AND s2.enabled=1
+                                   )
+                               )
+                           )
                         LIMIT 1
                         """
                     ).fetchone()

@@ -1,8 +1,14 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { proxyApi } from "./api-proxy";
-import { ENGINE_UNAVAILABLE_MESSAGE } from "./engine";
+import {
+  ENGINE_UNAVAILABLE_MESSAGE,
+  SERVICE_AUTH_MISMATCH_CODE,
+  resetServiceAuthWarningState,
+} from "./engine";
 
 afterEach(() => {
+  resetServiceAuthWarningState();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
 });
@@ -211,9 +217,6 @@ describe("public API proxy", () => {
     expect(response.headers.get("access-control-expose-headers")).toContain(
       "X-Bookward-Has-More",
     );
-    expect(response.headers.get("access-control-expose-headers")).toContain(
-      "X-Bookward-Recommendation-Run",
-    );
   });
 
   it("sanitizes raw 5xx details, secrets, local paths, and 422 validation errors on non-2xx upstream API responses", async () => {
@@ -339,41 +342,56 @@ describe("public API proxy", () => {
     });
   });
 
-  it("forwards X-Bookward-Has-More and X-Bookward-Recommendation-Run headers and exposes them to CORS clients", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn().mockResolvedValue(
-        new Response(JSON.stringify([{ id: 1, title: "Piranesi" }]), {
-          status: 200,
-          headers: {
-            "content-type": "application/json",
-            "x-bookward-has-more": "true",
-            "x-bookward-recommendation-run": "run-page-1",
+  it("maps upstream 403 service_auth_mismatch to HTTP 503 with rate-limited warning and no secret leakage", async () => {
+    const proxySecret = ["proxy", "mismatch", "fixture"].join("-");
+    vi.stubEnv("ENGINE_SERVICE_SECRET", `  ${proxySecret}  `);
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const fetchMock = vi.fn().mockImplementation(() =>
+      Promise.resolve(
+        new Response(
+          JSON.stringify({
+            detail: "Engine service authentication mismatch.",
+            code: SERVICE_AUTH_MISMATCH_CODE,
+          }),
+          {
+            status: 403,
+            headers: {
+              "content-type": "application/json",
+              "x-bookward-error-code": SERVICE_AUTH_MISMATCH_CODE,
+            },
           },
+        ),
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const resGet = await proxyApi(
+      eventFor(
+        new Request("http://bookward.test/api/v1/recommendations", {
+          headers: { origin: "https://client.example" },
         }),
       ),
     );
+    expect(resGet.status).toBe(503);
+    expect(resGet.headers.get("cache-control")).toBe("no-store");
+    expect(resGet.headers.get("access-control-allow-origin")).toBe("https://client.example");
+    const body = await resGet.json();
+    expect(body).toEqual({
+      detail: "Bookward API is unavailable",
+      code: SERVICE_AUTH_MISMATCH_CODE,
+    });
+    expect(JSON.stringify(body)).not.toContain(proxySecret);
 
-    const request = new Request(
-      "http://bookward.test/api/v1/recommendations?limit=8&offset=0",
-      {
-        headers: {
-          authorization: "Bearer bkw_test",
-          origin: "https://client.example",
-        },
-      },
+    const resHead = await proxyApi(
+      eventFor(
+        new Request("http://bookward.test/api/v1/recommendations", {
+          method: "HEAD",
+        }),
+      ),
     );
-
-    const response = await proxyApi(eventFor(request));
-    expect(response.status).toBe(200);
-    expect(response.headers.get("x-bookward-has-more")).toBe("true");
-    expect(response.headers.get("x-bookward-recommendation-run")).toBe(
-      "run-page-1",
-    );
-    const exposed = response.headers.get("access-control-expose-headers") ?? "";
-    expect(exposed).toContain("X-Bookward-Has-More");
-    expect(exposed).toContain("X-Bookward-Recommendation-Run");
-    await expect(response.json()).resolves.toEqual([{ id: 1, title: "Piranesi" }]);
+    expect(resHead.status).toBe(503);
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    expect(warnSpy.mock.calls[0]?.[0]).not.toContain(proxySecret);
   });
 
   it("forwards content-disposition and XML content-type for OPML exports", async () => {

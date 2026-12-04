@@ -1,0 +1,1516 @@
+import {
+  appendPagedBooks,
+  applyBookStatusDeltas,
+  fetchRecommendationsPage,
+  runPagedRecommendationsRequest,
+  type BookStatusDelta,
+  type PagedRecommendationsOutcome,
+  type SliceRecommendationRunIds,
+  type WorkspaceBookSlices,
+} from "./page-state.js";
+
+export type ReconcilableBook = {
+  id: number;
+  status: string;
+  score?: number;
+  recommendation_run_id?: string;
+};
+
+export type DiscoverRunRetryMode =
+  | "none"
+  | "initial"
+  | "refresh"
+  | "pagination"
+  | "filtered"
+  | "filtered-pagination";
+
+function clearNonRecommendedRunId<T extends ReconcilableBook>(book: T): T {
+  if (book.status === "recommended" || !book.recommendation_run_id) {
+    return book;
+  }
+  return { ...book, recommendation_run_id: "" };
+}
+
+function countDistinctRecommended<T extends ReconcilableBook>(
+  ...lists: ReadonlyArray<readonly T[]>
+): number {
+  const seen = new Set<number>();
+  let count = 0;
+  for (const list of lists) {
+    for (const book of list) {
+      if (seen.has(book.id)) continue;
+      seen.add(book.id);
+      if (book.status === "recommended") count += 1;
+    }
+  }
+  return count;
+}
+
+function isAbortError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "name" in error &&
+    (error as { name?: unknown }).name === "AbortError"
+  );
+}
+
+export function replaceRecommendedWorkspaceBooks<T extends ReconcilableBook>(
+  workspaceBooks: readonly T[],
+  nextRecommendedItems: readonly T[],
+  extraNonRecommendedSources: ReadonlyArray<readonly T[]> = [],
+): T[] {
+  const normalizedIncoming = nextRecommendedItems.map(clearNonRecommendedRunId);
+  const seenIds = new Set(normalizedIncoming.map((book) => book.id));
+  const preservedNonRecommended: T[] = [];
+  for (const source of [workspaceBooks, ...extraNonRecommendedSources]) {
+    for (const book of source) {
+      if (book.status === "recommended" || seenIds.has(book.id)) continue;
+      seenIds.add(book.id);
+      preservedNonRecommended.push(clearNonRecommendedRunId(book));
+    }
+  }
+  return [...normalizedIncoming, ...preservedNonRecommended];
+}
+
+export function overlayDigestRunIds<T extends ReconcilableBook>(
+  digestBooks: readonly T[],
+  workspaceBooks: readonly T[],
+): T[] {
+  if (digestBooks.length === 0) return [];
+  const runByBookId = new Map<number, string>();
+  for (const book of workspaceBooks) {
+    if (book.status === "recommended" && book.recommendation_run_id) {
+      runByBookId.set(book.id, book.recommendation_run_id);
+    }
+  }
+  if (runByBookId.size === 0) return [...digestBooks];
+  return digestBooks.map((book) => {
+    if (book.status !== "recommended") {
+      return clearNonRecommendedRunId(book);
+    }
+    const freshRunId = runByBookId.get(book.id);
+    return !book.recommendation_run_id && freshRunId
+      ? { ...book, recommendation_run_id: freshRunId }
+      : book;
+  });
+}
+
+export type DiscoverWorkspaceReloadParams<T extends ReconcilableBook> = {
+  previousBooksSnapshot: readonly T[] | null;
+  priorRunId: string;
+  activeRunIdOverride: string | null;
+  discoverSessionInitializedOverride: boolean;
+  workspaceBooks: readonly T[];
+  additionalDiscoverBooks: readonly T[];
+  bookStatusOverrides: Readonly<Record<number, string>>;
+  pendingOverrideIds?: ReadonlySet<number>;
+  unfilteredDiscoverOffset: number;
+  unfilteredDiscoverHasMore: boolean;
+  nextBooks: readonly T[];
+  nextDecisions: readonly T[];
+  nextRunId: string;
+  nextRecommendationsHasMore: boolean;
+};
+
+export type DiscoverWorkspaceReloadResult<T extends ReconcilableBook> = {
+  activeRunIdOverride: string | null;
+  discoverSessionInitializedOverride: boolean;
+  workspaceBooks: T[];
+  additionalDiscoverBooks: T[];
+  bookStatusOverrides: Record<number, string>;
+  unfilteredDiscoverOffset: number;
+  unfilteredDiscoverHasMore: boolean;
+  discoverLoadError?: string;
+};
+
+function retainPendingOverrides(
+  overrides: Readonly<Record<number, string>>,
+  pendingIds?: ReadonlySet<number>,
+): Record<number, string> {
+  if (!pendingIds || pendingIds.size === 0) return {};
+  const retained: Record<number, string> = {};
+  for (const id of pendingIds) {
+    if (overrides[id] !== undefined) {
+      retained[id] = overrides[id];
+    }
+  }
+  return retained;
+}
+
+export function reconcileDiscoverWorkspaceReload<T extends ReconcilableBook>(
+  params: DiscoverWorkspaceReloadParams<T>,
+): DiscoverWorkspaceReloadResult<T> | null {
+  const {
+    previousBooksSnapshot,
+    priorRunId,
+    activeRunIdOverride,
+    discoverSessionInitializedOverride,
+    workspaceBooks,
+    additionalDiscoverBooks,
+    bookStatusOverrides,
+    pendingOverrideIds,
+    unfilteredDiscoverOffset,
+    unfilteredDiscoverHasMore,
+    nextBooks,
+    nextDecisions,
+    nextRunId,
+    nextRecommendationsHasMore,
+  } = params;
+
+  if (previousBooksSnapshot === null) {
+    return null;
+  }
+
+  const nextRetainedOverrides = retainPendingOverrides(
+    bookStatusOverrides,
+    pendingOverrideIds,
+  );
+
+  if (!nextRunId) {
+    // Non-Discover and client-invalidation reloads use `track_impressions=false`.
+    // Clear stale overrides (retaining only active in-flight actions) so fresh
+    // server truth in `nextBooks` / `nextDecisions` is never shadowed, while
+    // preserving any active Discover session's remaining recommended slate.
+    const preservedRunId =
+      activeRunIdOverride !== null ? activeRunIdOverride : priorRunId;
+
+    const nextRecommendedCount = countDistinctRecommended(nextBooks);
+
+    if (!preservedRunId) {
+      return {
+        activeRunIdOverride,
+        discoverSessionInitializedOverride:
+          unfilteredDiscoverOffset === 0 && nextRecommendedCount > 0
+            ? false
+            : discoverSessionInitializedOverride,
+        workspaceBooks: nextBooks.map(clearNonRecommendedRunId),
+        additionalDiscoverBooks: [],
+        bookStatusOverrides: nextRetainedOverrides,
+        unfilteredDiscoverOffset: nextRecommendedCount,
+        unfilteredDiscoverHasMore: nextRecommendationsHasMore,
+      };
+    }
+
+    const serverNonRecommendedIds = new Set<number>();
+    for (const book of nextBooks) {
+      if (book.status !== "recommended") {
+        serverNonRecommendedIds.add(book.id);
+      }
+    }
+    for (const book of nextDecisions) {
+      serverNonRecommendedIds.add(book.id);
+    }
+
+    const effectiveBeforeReload = (book: T) =>
+      nextRetainedOverrides[book.id] ?? book.status;
+
+    const preservedWorkspaceRecommended = workspaceBooks.filter(
+      (book) =>
+        book.status === "recommended" &&
+        effectiveBeforeReload(book) === "recommended" &&
+        !serverNonRecommendedIds.has(book.id),
+    );
+    const preservedIds = new Set(
+      preservedWorkspaceRecommended.map((book) => book.id),
+    );
+    const preservedAdditionalDiscover = additionalDiscoverBooks.filter(
+      (book) =>
+        !preservedIds.has(book.id) &&
+        book.status === "recommended" &&
+        effectiveBeforeReload(book) === "recommended" &&
+        !serverNonRecommendedIds.has(book.id),
+    );
+
+    if (
+      countDistinctRecommended(previousBooksSnapshot) === 0 &&
+      !unfilteredDiscoverHasMore &&
+      preservedWorkspaceRecommended.length === 0 &&
+      preservedAdditionalDiscover.length === 0 &&
+      nextRecommendedCount > 0
+    ) {
+      return {
+        activeRunIdOverride: null,
+        discoverSessionInitializedOverride: false,
+        workspaceBooks: nextBooks.map(clearNonRecommendedRunId),
+        additionalDiscoverBooks: [],
+        bookStatusOverrides: nextRetainedOverrides,
+        unfilteredDiscoverOffset: nextRecommendedCount,
+        unfilteredDiscoverHasMore: nextRecommendationsHasMore,
+      };
+    }
+    const freshNonRecommended = nextBooks
+      .filter(
+        (book) => book.status !== "recommended" && !preservedIds.has(book.id),
+      )
+      .map(clearNonRecommendedRunId);
+
+    const reconciledWorkspaceBooks = [
+      ...preservedWorkspaceRecommended,
+      ...freshNonRecommended,
+    ];
+    const liveRecommendedCount = countDistinctRecommended(
+      reconciledWorkspaceBooks,
+      preservedAdditionalDiscover,
+    );
+
+    return {
+      activeRunIdOverride: preservedRunId,
+      discoverSessionInitializedOverride: true,
+      workspaceBooks: reconciledWorkspaceBooks,
+      additionalDiscoverBooks: preservedAdditionalDiscover,
+      bookStatusOverrides: nextRetainedOverrides,
+      unfilteredDiscoverOffset: liveRecommendedCount,
+      unfilteredDiscoverHasMore,
+    };
+  }
+
+  const normalizedNextBooks = nextBooks.map(clearNonRecommendedRunId);
+  return {
+    activeRunIdOverride: null,
+    discoverSessionInitializedOverride: true,
+    workspaceBooks: normalizedNextBooks,
+    additionalDiscoverBooks: [],
+    bookStatusOverrides: nextRetainedOverrides,
+    unfilteredDiscoverOffset: countDistinctRecommended(normalizedNextBooks),
+    unfilteredDiscoverHasMore: nextRecommendationsHasMore,
+    discoverLoadError: "",
+  };
+}
+
+export function mergeDiscoverPaginationSlice<T extends ReconcilableBook>(params: {
+  existingBooks: readonly T[];
+  additionalDiscoverBooks: readonly T[];
+  incomingItems: readonly T[];
+  hasMore: boolean;
+  responseRunId?: string;
+  activeRunId: string;
+  unfilteredDiscoverOffset: number;
+  discoverVisibleCount: number;
+  priorFilteredCount: number;
+  pageSize: number;
+  visibleBooksCount?: number;
+  excludedIds?: Iterable<number>;
+}): {
+  additionalDiscoverBooks: T[];
+  unfilteredDiscoverOffset: number;
+  unfilteredDiscoverHasMore: boolean;
+  discoverVisibleCount: number;
+  activeRunIdOverride?: string;
+  discoverSessionInitializedOverride?: boolean;
+} {
+  const {
+    existingBooks,
+    additionalDiscoverBooks,
+    incomingItems,
+    hasMore,
+    responseRunId,
+    activeRunId,
+    discoverVisibleCount,
+    priorFilteredCount,
+    pageSize,
+    visibleBooksCount,
+    excludedIds,
+  } = params;
+  const seenIds = new Set<number>();
+  for (const book of existingBooks) seenIds.add(book.id);
+  for (const book of additionalDiscoverBooks) seenIds.add(book.id);
+  if (excludedIds) {
+    for (const id of excludedIds) seenIds.add(id);
+  }
+
+  const newItems: T[] = [];
+  for (const rawBook of incomingItems) {
+    const book = clearNonRecommendedRunId(rawBook);
+    if (seenIds.has(book.id)) continue;
+    seenIds.add(book.id);
+    newItems.push(book);
+  }
+
+  const nextAdditional = [...additionalDiscoverBooks, ...newItems];
+  const liveOffset = Math.max(countDistinctRecommended(existingBooks, nextAdditional), params.unfilteredDiscoverOffset + newItems.length);
+
+  const nextRunPatch =
+    responseRunId && !activeRunId
+      ? {
+          activeRunIdOverride: responseRunId,
+          discoverSessionInitializedOverride: true,
+        }
+      : {};
+
+  return {
+    ...nextRunPatch,
+    additionalDiscoverBooks: nextAdditional,
+    unfilteredDiscoverOffset: liveOffset,
+    unfilteredDiscoverHasMore: hasMore,
+    discoverVisibleCount:
+      visibleBooksCount !== undefined
+        ? Math.max(pageSize, visibleBooksCount + pageSize)
+        : Math.max(
+            discoverVisibleCount + pageSize,
+            priorFilteredCount + newItems.length,
+          ),
+  };
+}
+
+export function resolveLibrarrDownloadReconciliation(
+  payload: { candidate?: { id?: unknown; status?: unknown } } | null | undefined,
+): {
+  candidateId?: number;
+  candidateStatus?: string;
+  shouldInvalidate: boolean;
+} {
+  const rawId = payload?.candidate?.id;
+  const candidateId =
+    typeof rawId === "number" && Number.isInteger(rawId) && rawId > 0
+      ? rawId
+      : undefined;
+  const rawStatus = payload?.candidate?.status;
+  const candidateStatus =
+    typeof rawStatus === "string" && rawStatus.trim()
+      ? rawStatus.trim()
+      : undefined;
+  return {
+    candidateId,
+    candidateStatus,
+    shouldInvalidate: candidateId === undefined || !candidateStatus,
+  };
+}
+
+export type DiscoverSessionContext = {
+  profileId: string;
+  headers?: HeadersInit;
+  activeView: string;
+  hasActiveFilter: boolean;
+  activeFilterKey: string;
+  search: string;
+  genre: string;
+  digestRequested: boolean;
+  ssrRunId: string;
+};
+
+export type DiscoverSessionSlices<T extends ReconcilableBook> = {
+  workspaceBooks: readonly T[];
+  workspaceShortlistBooks?: readonly T[];
+  workspaceDecisions: readonly T[];
+  workspaceDigestBooks: readonly T[] | undefined;
+  additionalDiscoverBooks: readonly T[];
+  additionalDecisionBooks: readonly T[];
+  filteredDiscoverBooks: readonly T[];
+  queriedDecisionBooks: readonly T[];
+  detachedBooks: Map<number, T>;
+  unfilteredDiscoverOffset: number;
+  unfilteredDiscoverHasMore: boolean;
+  filteredDiscoverOffset: number;
+  filteredDiscoverHasMore: boolean;
+  filteredDiscoverLoadedKey: string;
+  discoverVisibleCount: number;
+  discoverViewCount: number;
+  discoverVisibleBooksCount?: number;
+  activeRunIdOverride: string | null;
+  discoverSessionInitializedOverride: boolean;
+  discoverLoading: boolean;
+  filteredDiscoverPending: boolean;
+  bookStatusOverrides?: Readonly<Record<number, string>>;
+  pendingOverrideIds?: ReadonlySet<number>;
+  activeFilterMatcher?: (book: T) => boolean;
+  queriedDecisionApiStatus?: "decisions" | "rejected" | "maybe_later";
+  hasLoadedQueriedDecisions?: boolean;
+};
+
+export type DiscoverSessionStatePatch<T extends ReconcilableBook> = {
+  workspaceBooks: T[];
+  workspaceShortlistBooks: T[];
+  workspaceDecisions: T[];
+  workspaceDigestBooks: T[] | undefined;
+  additionalDiscoverBooks: T[];
+  additionalDecisionBooks: T[];
+  filteredDiscoverBooks: T[];
+  queriedDecisionBooks: T[];
+  detachedBooks: Map<number, T>;
+  bookStatusOverrides: Record<number, string>;
+  unfilteredDiscoverOffset: number;
+  unfilteredDiscoverHasMore: boolean;
+  filteredDiscoverOffset: number;
+  filteredDiscoverHasMore: boolean;
+  filteredDiscoverLoadedKey: string;
+  filteredDiscoverPending: boolean;
+  discoverVisibleCount: number;
+  activeRunIdOverride: string | null;
+  discoverSessionInitializedOverride: boolean;
+  discoverSessionStarting: boolean;
+  discoverLoading: boolean;
+  discoverLoadError: string;
+  discoverRunRetryMode: DiscoverRunRetryMode;
+  recommendationsImmediate: boolean;
+};
+
+export type DiscoverRunOutcome<T> =
+  | {
+      status: "ready";
+      items: T[];
+      hasMore: boolean;
+      recommendationRunId: string;
+    }
+  | { status: "aborted" }
+  | { status: "stale" }
+  | { status: "error"; message: string };
+
+export type DiscoverSessionController<T extends ReconcilableBook> = {
+  getEpoch: () => number;
+  getInFlightFilterKey: () => string;
+  recordCommittedDeltas: (
+    updates: readonly BookStatusDelta[],
+    fallbackSnapshots?: ReadonlyMap<number, T>,
+    sliceRunIds?: ReadonlyMap<number, SliceRecommendationRunIds>,
+  ) => void;
+  beginReload: () => number;
+  notifyFreshServerRun: () => void;
+  reapplyCommittedDeltasAfter: (requestSeq: number) => void;
+  resetForProfile: () => void;
+  abortFiltered: () => void;
+  destroy: () => void;
+  startOrRefreshRun: (forceNew?: boolean) => Promise<DiscoverRunOutcome<T>>;
+  fetchInitialFiltered: (
+    key: string,
+    searchQuery: string,
+    selectedGenre: string,
+  ) => Promise<PagedRecommendationsOutcome<T>>;
+  reloadFiltered: () => Promise<PagedRecommendationsOutcome<T> | undefined>;
+  loadMore: () => Promise<PagedRecommendationsOutcome<T> | undefined>;
+  retry: () => Promise<unknown>;
+};
+
+export function createDiscoverSessionController<
+  T extends ReconcilableBook,
+>(options: {
+  pageSize?: number;
+  initialLimit?: number;
+  fallbackError?: string;
+  fetchFn?: typeof fetch;
+  onRefreshReady?: () => void;
+  getContext: () => DiscoverSessionContext;
+  getSlices: () => DiscoverSessionSlices<T>;
+  applyState: (patch: Partial<DiscoverSessionStatePatch<T>>) => void;
+}): DiscoverSessionController<T> {
+  const pageSize = options.pageSize ?? 8;
+  const initialLimit = options.initialLimit ?? 24;
+  const fallbackError =
+    options.fallbackError ?? "Recommendations could not be loaded.";
+
+  let sessionEpoch = 0;
+  let runGeneration = 0;
+  let sessionClock = 0;
+  let runAbortController: AbortController | null = null;
+  let paginationAbortController: AbortController | null = null;
+  let filterAbortController: AbortController | null = null;
+  let inFlightFilterKey = "";
+  let filteredContinuationSeed = "";
+  let retryMode: DiscoverRunRetryMode = "none";
+
+  const committedDeltas = new Map<
+    number,
+    {
+      id: number;
+      status: string;
+      seq: number;
+      snapshot?: T;
+      sliceRunIds?: SliceRecommendationRunIds;
+    }
+  >();
+
+  function getActiveRunId(
+    slices: DiscoverSessionSlices<T>,
+    ctx: DiscoverSessionContext,
+  ): string {
+    return (slices.activeRunIdOverride ?? ctx.ssrRunId ?? "").trim();
+  }
+
+  function isSessionInitialized(
+    slices: DiscoverSessionSlices<T>,
+    ctx: DiscoverSessionContext,
+  ): boolean {
+    return slices.discoverSessionInitializedOverride || Boolean(ctx.ssrRunId);
+  }
+
+  function buildNonRecommendedExcludeIds(
+    slices: DiscoverSessionSlices<T>,
+  ): Set<number> {
+    const excluded = new Set<number>();
+    const restored = new Set<number>();
+    for (const entry of committedDeltas.values()) {
+      if (entry.status === "recommended") {
+        restored.add(entry.id);
+      } else {
+        excluded.add(entry.id);
+      }
+    }
+    for (const list of [
+      slices.workspaceBooks,
+      slices.workspaceShortlistBooks ?? [],
+      slices.workspaceDecisions,
+      slices.additionalDiscoverBooks,
+      slices.additionalDecisionBooks,
+    ]) {
+      for (const book of list) {
+        if (restored.has(book.id)) continue;
+        if (book.status !== "recommended") {
+          excluded.add(book.id);
+        }
+      }
+    }
+    for (const [id, book] of slices.detachedBooks.entries()) {
+      if (restored.has(id)) continue;
+      if (book.status !== "recommended") {
+        excluded.add(id);
+      }
+    }
+    return excluded;
+  }
+
+  function applyDeltasAfterSeq(
+    requestSeq: number,
+    baseSlices: WorkspaceBookSlices<T>,
+    sliceOptions: {
+      activeFilteredKey?: string;
+      hasLoadedActiveFilter?: boolean;
+      activeFilterMatcher?: (book: T) => boolean;
+      stripUnfilteredRunIds?: boolean;
+      queriedDecisionApiStatus?: "decisions" | "rejected" | "maybe_later";
+      hasLoadedQueriedDecisions?: boolean;
+    },
+  ) {
+    const newerEntries = [...committedDeltas.values()]
+      .filter((entry) => entry.seq > requestSeq)
+      .sort((left, right) => left.seq - right.seq);
+    if (newerEntries.length === 0) {
+      return null;
+    }
+    const fallbackSnapshots = new Map<number, T>();
+    const sliceRunIds = new Map<number, SliceRecommendationRunIds>();
+    const updates: BookStatusDelta[] = [];
+    for (const entry of newerEntries) {
+      updates.push({ id: entry.id, status: entry.status });
+      if (entry.snapshot) {
+        fallbackSnapshots.set(
+          entry.id,
+          sliceOptions.stripUnfilteredRunIds && entry.snapshot.recommendation_run_id
+            ? { ...entry.snapshot, recommendation_run_id: "" }
+            : entry.snapshot,
+        );
+      }
+      if (entry.sliceRunIds) {
+        sliceRunIds.set(
+          entry.id,
+          sliceOptions.stripUnfilteredRunIds
+            ? { ...entry.sliceRunIds, unfilteredRunId: "" }
+            : entry.sliceRunIds,
+        );
+      } else if (sliceOptions.stripUnfilteredRunIds) {
+        sliceRunIds.set(entry.id, { unfilteredRunId: "" });
+      }
+    }
+    return applyBookStatusDeltas(baseSlices, updates, {
+      fallbackSnapshots,
+      ...(sliceRunIds.size > 0 ? { sliceRunIds } : {}),
+      activeFilteredKey: sliceOptions.activeFilteredKey,
+      hasLoadedActiveFilter: sliceOptions.hasLoadedActiveFilter,
+      activeFilterMatcher: sliceOptions.activeFilterMatcher,
+      queriedDecisionApiStatus: sliceOptions.queriedDecisionApiStatus,
+      hasLoadedQueriedDecisions: sliceOptions.hasLoadedQueriedDecisions,
+    });
+  }
+
+  function recordCommittedDeltas(
+    updates: readonly BookStatusDelta[],
+    fallbackSnapshots?: ReadonlyMap<number, T>,
+    sliceRunIds?: ReadonlyMap<number, SliceRecommendationRunIds>,
+  ) {
+    if (!updates.length) return;
+    const seq = ++sessionClock;
+    const slices = options.getSlices();
+    const knownById = new Map<number, T>();
+    for (const list of [
+      slices.workspaceBooks,
+      slices.workspaceShortlistBooks ?? [],
+      slices.workspaceDigestBooks ?? [],
+      slices.workspaceDecisions,
+      slices.additionalDiscoverBooks,
+      slices.filteredDiscoverBooks,
+      slices.additionalDecisionBooks,
+      slices.queriedDecisionBooks,
+      [...slices.detachedBooks.values()],
+    ]) {
+      for (const book of list) {
+        if (!knownById.has(book.id)) knownById.set(book.id, book);
+      }
+    }
+    for (const item of updates) {
+      if (!Number.isInteger(item.id) || item.id <= 0 || !item.status) continue;
+      const priorEntry = committedDeltas.get(item.id);
+      const prior = priorEntry?.snapshot;
+      const fallbackBook = fallbackSnapshots?.get(item.id);
+      const rawSnapshot = fallbackBook ?? knownById.get(item.id) ?? prior;
+      const explicitSliceIds = sliceRunIds?.get(item.id);
+      let resolvedSliceIds = explicitSliceIds ?? priorEntry?.sliceRunIds;
+      if (!resolvedSliceIds && fallbackBook?.recommendation_run_id) {
+        resolvedSliceIds = {
+          unfilteredRunId: fallbackBook.recommendation_run_id,
+        };
+      }
+      committedDeltas.set(item.id, {
+        id: item.id,
+        status: item.status,
+        seq,
+        ...(rawSnapshot
+          ? {
+              snapshot: {
+                ...rawSnapshot,
+                status: item.status,
+                ...(item.status !== "recommended" &&
+                "recommendation_run_id" in rawSnapshot
+                  ? { recommendation_run_id: "" }
+                  : {}),
+              },
+            }
+          : {}),
+        ...(resolvedSliceIds ? { sliceRunIds: resolvedSliceIds } : {}),
+      });
+    }
+  }
+
+  function beginReload(): number {
+    return ++sessionClock;
+  }
+
+  function notifyFreshServerRun() {
+    runGeneration += 1;
+    if (runAbortController) {
+      runAbortController.abort();
+      runAbortController = null;
+    }
+    if (paginationAbortController) {
+      paginationAbortController.abort();
+      paginationAbortController = null;
+    }
+    const ctx = options.getContext();
+    retryMode = "none";
+    options.applyState({
+      discoverSessionStarting: false,
+      ...(!ctx.hasActiveFilter ? { discoverLoading: false } : {}),
+      discoverLoadError: "",
+      discoverRunRetryMode: "none",
+    });
+  }
+
+  function reapplyCommittedDeltasAfter(requestSeq: number) {
+    const slices = options.getSlices();
+    const applied = applyDeltasAfterSeq(
+      requestSeq,
+      {
+        serverBooks: slices.workspaceBooks,
+        serverShortlistBooks: slices.workspaceShortlistBooks,
+        serverDecisions: slices.workspaceDecisions,
+        digestReviewBooks: slices.workspaceDigestBooks ?? [],
+        additionalDiscoverBooks: slices.additionalDiscoverBooks,
+        additionalDecisionBooks: slices.additionalDecisionBooks,
+        filteredDiscoverBooks: slices.filteredDiscoverBooks,
+        queriedDecisionBooks: slices.queriedDecisionBooks,
+        detachedBooks: slices.detachedBooks,
+      },
+      {
+        activeFilteredKey: slices.filteredDiscoverLoadedKey,
+        hasLoadedActiveFilter: slices.filteredDiscoverLoadedKey !== "",
+        activeFilterMatcher: slices.activeFilterMatcher,
+        queriedDecisionApiStatus: slices.queriedDecisionApiStatus,
+        hasLoadedQueriedDecisions: slices.hasLoadedQueriedDecisions,
+      },
+    );
+    if (!applied) return;
+    options.applyState({
+      workspaceBooks: applied.serverBooks,
+      ...(slices.workspaceShortlistBooks !== undefined
+        ? { workspaceShortlistBooks: applied.serverShortlistBooks }
+        : {}),
+      workspaceDecisions: applied.serverDecisions,
+      ...(Array.isArray(slices.workspaceDigestBooks)
+        ? { workspaceDigestBooks: applied.digestReviewBooks }
+        : {}),
+      additionalDiscoverBooks: applied.additionalDiscoverBooks,
+      additionalDecisionBooks: applied.additionalDecisionBooks,
+      filteredDiscoverBooks: applied.filteredDiscoverBooks,
+      queriedDecisionBooks: applied.queriedDecisionBooks,
+      detachedBooks: applied.detachedBooks,
+      unfilteredDiscoverOffset: applied.unfilteredDiscoverOffset,
+      ...(slices.filteredDiscoverLoadedKey !== ""
+        ? { filteredDiscoverOffset: applied.filteredDiscoverOffset }
+        : {}),
+    });
+  }
+
+  function resetForProfile() {
+    sessionEpoch += 1;
+    runGeneration += 1;
+    sessionClock += 1;
+    committedDeltas.clear();
+    runAbortController?.abort();
+    runAbortController = null;
+    paginationAbortController?.abort();
+    paginationAbortController = null;
+    filterAbortController?.abort();
+    filterAbortController = null;
+    inFlightFilterKey = "";
+    retryMode = "none";
+    options.applyState({
+      discoverSessionStarting: false,
+      discoverLoading: false,
+      filteredDiscoverPending: false,
+      discoverLoadError: "",
+      discoverRunRetryMode: "none",
+    });
+  }
+
+  function abortFiltered() {
+    filterAbortController?.abort();
+    filterAbortController = null;
+    inFlightFilterKey = "";
+    filteredContinuationSeed = "";
+    if (retryMode === "filtered" || retryMode === "filtered-pagination") {
+      retryMode = "none";
+    }
+  }
+
+  function destroy() {
+    sessionEpoch += 1;
+    runGeneration += 1;
+    runAbortController?.abort();
+    runAbortController = null;
+    paginationAbortController?.abort();
+    paginationAbortController = null;
+    filterAbortController?.abort();
+    filterAbortController = null;
+    inFlightFilterKey = "";
+  }
+
+  async function startOrRefreshRun(
+    forceNew = false,
+  ): Promise<DiscoverRunOutcome<T>> {
+    const ctx = options.getContext();
+    const slices = options.getSlices();
+    const currentRunId = getActiveRunId(slices, ctx);
+    const initialized = isSessionInitialized(slices, ctx);
+
+    if (!forceNew) {
+      if (runAbortController !== null) {
+        return { status: "aborted" };
+      }
+      if ((currentRunId || initialized) && retryMode !== "initial") {
+        return { status: "stale" };
+      }
+    } else {
+      runAbortController?.abort();
+      runAbortController = null;
+      paginationAbortController?.abort();
+      paginationAbortController = null;
+    }
+
+    const expectedEpoch = sessionEpoch;
+    const expectedProfileId = ctx.profileId;
+    const expectedRunGen = ++runGeneration;
+    const requestSeq = ++sessionClock;
+    const nonRecommendedAtRequestStart = buildNonRecommendedExcludeIds(slices);
+    const controller = new AbortController();
+    runAbortController = controller;
+    retryMode = "none";
+
+    options.applyState({
+      discoverSessionStarting: true,
+      ...(!ctx.hasActiveFilter ? { discoverLoading: false } : {}),
+      discoverLoadError: "",
+      discoverRunRetryMode: "none",
+    });
+
+    try {
+      const result = await fetchRecommendationsPage<T>({
+        query: {
+          status: "recommended",
+          limit: initialLimit,
+          offset: 0,
+        },
+        headers: ctx.headers,
+        signal: controller.signal,
+        fallbackError,
+        fetchFn: options.fetchFn,
+      });
+
+      if (
+        controller.signal.aborted ||
+        runAbortController !== controller
+      ) {
+        return { status: "aborted" };
+      }
+      const latestCtx = options.getContext();
+      if (
+        sessionEpoch !== expectedEpoch ||
+        runGeneration !== expectedRunGen ||
+        latestCtx.profileId !== expectedProfileId
+      ) {
+        return { status: "stale" };
+      }
+
+      const latestSlices = options.getSlices();
+      const nonRecommendedBeforeRequest = new Set(nonRecommendedAtRequestStart);
+      for (const list of [
+        latestSlices.workspaceBooks,
+        latestSlices.workspaceShortlistBooks ?? [],
+        latestSlices.workspaceDecisions,
+        latestSlices.additionalDiscoverBooks,
+        latestSlices.additionalDecisionBooks,
+        [...latestSlices.detachedBooks.values()],
+      ]) {
+        for (const book of list) {
+          if (book.status === "recommended") continue;
+          const delta = committedDeltas.get(book.id);
+          if (!delta || delta.seq <= requestSeq) {
+            nonRecommendedBeforeRequest.add(book.id);
+          }
+        }
+      }
+      for (const entry of committedDeltas.values()) {
+        if (entry.seq > requestSeq && entry.status === "recommended") {
+          nonRecommendedBeforeRequest.delete(entry.id);
+        }
+      }
+      const filteredIncoming = result.items
+        .map(clearNonRecommendedRunId)
+        .filter(
+          (book) =>
+            book.status === "recommended" &&
+            !nonRecommendedBeforeRequest.has(book.id),
+        );
+      const resolvedRunId =
+        (filteredIncoming.length > 0 ? result.recommendationRunId : "") ||
+        filteredIncoming
+          .find((item) => item.status === "recommended" && item.recommendation_run_id)
+          ?.recommendation_run_id?.trim() ||
+        "";
+
+      const baseWorkspaceBooks = replaceRecommendedWorkspaceBooks(
+        latestSlices.workspaceBooks,
+        filteredIncoming,
+        [latestSlices.additionalDiscoverBooks],
+      );
+      const baseDigestBooks = Array.isArray(latestSlices.workspaceDigestBooks)
+        ? overlayDigestRunIds(latestSlices.workspaceDigestBooks, filteredIncoming)
+        : undefined;
+      const baseDetached = new Map<number, T>();
+      for (const [id, book] of latestSlices.detachedBooks.entries()) {
+        if (forceNew && book.status === "recommended") continue;
+        baseDetached.set(id, clearNonRecommendedRunId(book));
+      }
+
+      const appliedNewer = applyDeltasAfterSeq(
+        requestSeq,
+        {
+          serverBooks: baseWorkspaceBooks,
+          serverShortlistBooks: latestSlices.workspaceShortlistBooks,
+          serverDecisions: latestSlices.workspaceDecisions,
+          digestReviewBooks: baseDigestBooks ?? [],
+          additionalDiscoverBooks: [],
+          additionalDecisionBooks: latestSlices.additionalDecisionBooks,
+          filteredDiscoverBooks: latestSlices.filteredDiscoverBooks,
+          queriedDecisionBooks: latestSlices.queriedDecisionBooks,
+          detachedBooks: baseDetached,
+        },
+        {
+          activeFilteredKey: latestSlices.filteredDiscoverLoadedKey,
+          hasLoadedActiveFilter: latestSlices.filteredDiscoverLoadedKey !== "",
+          activeFilterMatcher: latestSlices.activeFilterMatcher,
+          stripUnfilteredRunIds: forceNew,
+          queriedDecisionApiStatus: latestSlices.queriedDecisionApiStatus,
+          hasLoadedQueriedDecisions: latestSlices.hasLoadedQueriedDecisions,
+        },
+      );
+
+      runAbortController = null;
+      retryMode = "none";
+
+      const finalWorkspaceBooks = appliedNewer
+        ? appliedNewer.serverBooks
+        : baseWorkspaceBooks;
+      const finalAdditionalDiscover = appliedNewer
+        ? appliedNewer.additionalDiscoverBooks
+        : [];
+      const nextUnfilteredOffset = appliedNewer
+        ? appliedNewer.unfilteredDiscoverOffset
+        : countDistinctRecommended(finalWorkspaceBooks, finalAdditionalDiscover);
+
+      options.applyState({
+        workspaceBooks: finalWorkspaceBooks,
+        ...(appliedNewer
+          ? {
+              ...(latestSlices.workspaceShortlistBooks !== undefined
+                ? { workspaceShortlistBooks: appliedNewer.serverShortlistBooks }
+                : {}),
+              workspaceDecisions: appliedNewer.serverDecisions,
+              additionalDecisionBooks: appliedNewer.additionalDecisionBooks,
+              filteredDiscoverBooks: appliedNewer.filteredDiscoverBooks,
+              queriedDecisionBooks: appliedNewer.queriedDecisionBooks,
+              detachedBooks: appliedNewer.detachedBooks,
+              ...(latestSlices.filteredDiscoverLoadedKey !== ""
+                ? { filteredDiscoverOffset: appliedNewer.filteredDiscoverOffset }
+                : {}),
+            }
+          : forceNew
+            ? { detachedBooks: baseDetached }
+            : {}),
+        ...(forceNew && latestSlices.bookStatusOverrides
+          ? {
+              bookStatusOverrides: retainPendingOverrides(
+                latestSlices.bookStatusOverrides,
+                latestSlices.pendingOverrideIds,
+              ),
+            }
+          : {}),
+        ...(baseDigestBooks !== undefined
+          ? {
+              workspaceDigestBooks: appliedNewer
+                ? appliedNewer.digestReviewBooks
+                : baseDigestBooks,
+            }
+          : {}),
+        additionalDiscoverBooks: finalAdditionalDiscover,
+        unfilteredDiscoverOffset: nextUnfilteredOffset,
+        unfilteredDiscoverHasMore: result.hasMore,
+        discoverVisibleCount: pageSize,
+        activeRunIdOverride: resolvedRunId || null,
+        discoverSessionInitializedOverride: true,
+        discoverSessionStarting: false,
+        discoverLoadError: "",
+        discoverRunRetryMode: "none",
+        ...(latestCtx.activeView === "discover"
+          ? { recommendationsImmediate: true }
+          : {}),
+      });
+
+      if (forceNew) {
+        options.onRefreshReady?.();
+      }
+
+      return {
+        status: "ready",
+        items: filteredIncoming,
+        hasMore: result.hasMore,
+        recommendationRunId: resolvedRunId,
+      };
+    } catch (error) {
+      if (
+        controller.signal.aborted ||
+        isAbortError(error) ||
+        runAbortController !== controller
+      ) {
+        return { status: "aborted" };
+      }
+      const latestCtx = options.getContext();
+      if (
+        sessionEpoch !== expectedEpoch ||
+        runGeneration !== expectedRunGen ||
+        latestCtx.profileId !== expectedProfileId
+      ) {
+        return { status: "stale" };
+      }
+
+      runAbortController = null;
+      const nextRetryMode: DiscoverRunRetryMode = forceNew
+        ? "refresh"
+        : "initial";
+      retryMode = nextRetryMode;
+      const message =
+        error instanceof Error && error.message ? error.message : fallbackError;
+      options.applyState({
+        discoverSessionStarting: false,
+        discoverLoadError: message,
+        discoverRunRetryMode: nextRetryMode,
+      });
+      return { status: "error", message };
+    }
+  }
+
+  async function fetchInitialFiltered(
+    key: string,
+    searchQuery: string,
+    selectedGenre: string,
+  ): Promise<PagedRecommendationsOutcome<T>> {
+    const ctx = options.getContext();
+    const slices = options.getSlices();
+    const expectedEpoch = sessionEpoch;
+    const expectedProfileId = ctx.profileId;
+    const requestSeq = ++sessionClock;
+    const seedRunId = getActiveRunId(slices, ctx);
+    inFlightFilterKey = key;
+
+    try {
+      return await runPagedRecommendationsRequest<T>({
+        query: {
+          status: "recommended",
+          limit: pageSize,
+          offset: 0,
+          ...(seedRunId ? { seedRunId } : {}),
+          search: searchQuery,
+          genre: selectedGenre,
+        },
+        headers: ctx.headers,
+        fallbackError,
+        fetchFn: options.fetchFn,
+        getController: () => filterAbortController,
+        setController: (next) => {
+          filterAbortController = next;
+        },
+        setLoading: (loading) => {
+          options.applyState({ discoverLoading: loading });
+        },
+        setError: (message) => {
+          options.applyState({ discoverLoadError: message });
+        },
+        isCurrent: () => {
+          const latest = options.getContext();
+          return (
+            sessionEpoch === expectedEpoch &&
+            latest.profileId === expectedProfileId &&
+            latest.hasActiveFilter &&
+            latest.activeFilterKey === key
+          );
+        },
+        onSuccess: (result) => {
+          retryMode = "none";
+          const latestCtx = options.getContext();
+          const latestSlices = options.getSlices();
+          const excludedIds = buildNonRecommendedExcludeIds(latestSlices);
+          const reconciledFiltered = result.items
+            .map(clearNonRecommendedRunId)
+            .filter(
+              (book) =>
+                book.status === "recommended" && !excludedIds.has(book.id),
+            );
+          const appliedNewer = applyDeltasAfterSeq(
+            requestSeq,
+            {
+              serverBooks: latestSlices.workspaceBooks,
+              serverShortlistBooks: latestSlices.workspaceShortlistBooks,
+              serverDecisions: latestSlices.workspaceDecisions,
+              digestReviewBooks: latestSlices.workspaceDigestBooks ?? [],
+              additionalDiscoverBooks: latestSlices.additionalDiscoverBooks,
+              additionalDecisionBooks: latestSlices.additionalDecisionBooks,
+              filteredDiscoverBooks: reconciledFiltered,
+              queriedDecisionBooks: latestSlices.queriedDecisionBooks,
+              detachedBooks: latestSlices.detachedBooks,
+            },
+            {
+              queriedDecisionApiStatus: latestSlices.queriedDecisionApiStatus,
+              hasLoadedQueriedDecisions: latestSlices.hasLoadedQueriedDecisions,
+              activeFilteredKey: key,
+              hasLoadedActiveFilter: true,
+              activeFilterMatcher: latestSlices.activeFilterMatcher,
+            },
+          );
+          filteredContinuationSeed = result.recommendationRunId;
+          const finalFiltered = appliedNewer
+            ? appliedNewer.filteredDiscoverBooks.filter(
+                (book) => book.status === "recommended",
+              )
+            : reconciledFiltered;
+          options.applyState({
+            ...(appliedNewer
+              ? {
+                  workspaceBooks: appliedNewer.serverBooks,
+                  ...(latestSlices.workspaceShortlistBooks !== undefined
+                    ? {
+                        workspaceShortlistBooks:
+                          appliedNewer.serverShortlistBooks,
+                      }
+                    : {}),
+                  workspaceDecisions: appliedNewer.serverDecisions,
+                  ...(Array.isArray(latestSlices.workspaceDigestBooks)
+                    ? { workspaceDigestBooks: appliedNewer.digestReviewBooks }
+                    : {}),
+                  additionalDiscoverBooks: appliedNewer.additionalDiscoverBooks,
+                  additionalDecisionBooks: appliedNewer.additionalDecisionBooks,
+                  queriedDecisionBooks: appliedNewer.queriedDecisionBooks,
+                  detachedBooks: appliedNewer.detachedBooks,
+                  unfilteredDiscoverOffset: appliedNewer.unfilteredDiscoverOffset,
+                }
+              : {}),
+            filteredDiscoverBooks: finalFiltered,
+            filteredDiscoverOffset: countDistinctRecommended(finalFiltered),
+            filteredDiscoverHasMore: result.hasMore,
+            filteredDiscoverLoadedKey: key,
+            filteredDiscoverPending: false,
+            discoverRunRetryMode: "none",
+            discoverVisibleCount: pageSize,
+            ...(latestCtx.activeView === "discover"
+              ? { recommendationsImmediate: true }
+              : {}),
+          });
+        },
+        onError: () => {
+          retryMode = "filtered";
+          options.applyState({
+            filteredDiscoverBooks: [],
+            filteredDiscoverOffset: 0,
+            filteredDiscoverHasMore: false,
+            filteredDiscoverLoadedKey: key,
+            filteredDiscoverPending: false,
+            discoverRunRetryMode: "filtered",
+          });
+        },
+      });
+    } finally {
+      if (inFlightFilterKey === key) {
+        inFlightFilterKey = "";
+      }
+    }
+  }
+
+  async function reloadFiltered(): Promise<
+    PagedRecommendationsOutcome<T> | undefined
+  > {
+    const ctx = options.getContext();
+    if (!ctx.hasActiveFilter) return undefined;
+    options.applyState({
+      filteredDiscoverPending: true,
+      discoverLoadError: "",
+      ...(ctx.activeView === "discover"
+        ? { recommendationsImmediate: true }
+        : {}),
+    });
+    return fetchInitialFiltered(
+      ctx.activeFilterKey,
+      ctx.search.trim(),
+      ctx.genre.trim(),
+    );
+  }
+
+  async function loadMore(): Promise<
+    PagedRecommendationsOutcome<T> | undefined
+  > {
+    const ctx = options.getContext();
+    const slices = options.getSlices();
+    if (
+      slices.discoverLoading ||
+      slices.filteredDiscoverPending ||
+      ctx.digestRequested
+    ) {
+      return undefined;
+    }
+    if (!ctx.hasActiveFilter && runAbortController !== null) {
+      return undefined;
+    }
+    if (slices.discoverVisibleCount < slices.discoverViewCount) {
+      retryMode = "none";
+      const baseVisible =
+        slices.discoverVisibleBooksCount ?? slices.discoverVisibleCount;
+      options.applyState({
+        discoverVisibleCount: Math.min(
+          Math.max(pageSize, baseVisible + pageSize),
+          slices.discoverViewCount,
+        ),
+        discoverLoadError: "",
+        discoverRunRetryMode: "none",
+        ...(ctx.activeView === "discover"
+          ? { recommendationsImmediate: true }
+          : {}),
+      });
+      return undefined;
+    }
+
+    const filteredMode = ctx.hasActiveFilter;
+    const effectiveHasMore = filteredMode
+      ? slices.filteredDiscoverLoadedKey === ctx.activeFilterKey &&
+        slices.filteredDiscoverHasMore
+      : slices.unfilteredDiscoverHasMore;
+    if (!effectiveHasMore) return undefined;
+
+    const expectedEpoch = sessionEpoch;
+    const expectedProfileId = ctx.profileId;
+    const expectedFilterKey = ctx.activeFilterKey;
+    const expectedRunGen = runGeneration;
+    const expectedRunId = getActiveRunId(slices, ctx);
+    const seedRunId = filteredMode ? filteredContinuationSeed || expectedRunId : expectedRunId;
+    const requestSeq = ++sessionClock;
+    const offset = filteredMode
+      ? slices.filteredDiscoverOffset
+      : slices.unfilteredDiscoverOffset;
+
+    return runPagedRecommendationsRequest<T>({
+      query: {
+        status: "recommended",
+        limit: pageSize,
+        offset,
+        ...(seedRunId ? { seedRunId } : {}),
+        ...(filteredMode
+          ? {
+              search: ctx.search.trim(),
+              genre: ctx.genre.trim(),
+            }
+          : {}),
+      },
+      headers: ctx.headers,
+      fallbackError,
+      fetchFn: options.fetchFn,
+      getController: () =>
+        filteredMode ? filterAbortController : paginationAbortController,
+      setController: (next) => {
+        if (filteredMode) {
+          filterAbortController = next;
+        } else {
+          paginationAbortController = next;
+        }
+      },
+      setLoading: (loading) => {
+        options.applyState({ discoverLoading: loading });
+      },
+      setError: (message) => {
+        options.applyState({ discoverLoadError: message });
+      },
+      isCurrent: () => {
+        const latestCtx = options.getContext();
+        const latestSlices = options.getSlices();
+        if (
+          sessionEpoch !== expectedEpoch ||
+          latestCtx.profileId !== expectedProfileId
+        ) {
+          return false;
+        }
+        if (filteredMode) {
+          return (
+            latestCtx.hasActiveFilter &&
+            latestCtx.activeFilterKey === expectedFilterKey
+          );
+        }
+        return (
+          !latestCtx.hasActiveFilter &&
+          runGeneration === expectedRunGen &&
+          getActiveRunId(latestSlices, latestCtx) === expectedRunId
+        );
+      },
+      onSuccess: (result) => {
+        retryMode = "none";
+        const latestCtx = options.getContext();
+        const latestSlices = options.getSlices();
+        const excludedIds = buildNonRecommendedExcludeIds(latestSlices);
+
+        if (filteredMode) {
+          const eligibleIncoming = result.items
+            .map(clearNonRecommendedRunId)
+            .filter(
+              (book) =>
+                book.status === "recommended" && !excludedIds.has(book.id),
+            );
+          const appended = appendPagedBooks({
+            current: latestSlices.filteredDiscoverBooks,
+            incoming: eligibleIncoming,
+            offset,
+          });
+          const appliedNewer = applyDeltasAfterSeq(
+            requestSeq,
+            {
+              serverBooks: latestSlices.workspaceBooks,
+              serverShortlistBooks: latestSlices.workspaceShortlistBooks,
+              serverDecisions: latestSlices.workspaceDecisions,
+              digestReviewBooks: latestSlices.workspaceDigestBooks ?? [],
+              additionalDiscoverBooks: latestSlices.additionalDiscoverBooks,
+              additionalDecisionBooks: latestSlices.additionalDecisionBooks,
+              filteredDiscoverBooks: appended.items,
+              queriedDecisionBooks: latestSlices.queriedDecisionBooks,
+              detachedBooks: latestSlices.detachedBooks,
+            },
+            {
+              queriedDecisionApiStatus: latestSlices.queriedDecisionApiStatus,
+              hasLoadedQueriedDecisions: latestSlices.hasLoadedQueriedDecisions,
+              activeFilteredKey: expectedFilterKey,
+              hasLoadedActiveFilter: true,
+              activeFilterMatcher: latestSlices.activeFilterMatcher,
+            },
+          );
+          filteredContinuationSeed ||= result.recommendationRunId;
+          const finalFiltered = appliedNewer
+            ? appliedNewer.filteredDiscoverBooks.filter(
+                (book) => book.status === "recommended",
+              )
+            : appended.items;
+          options.applyState({
+            ...(appliedNewer
+              ? {
+                  workspaceBooks: appliedNewer.serverBooks,
+                  ...(latestSlices.workspaceShortlistBooks !== undefined
+                    ? {
+                        workspaceShortlistBooks:
+                          appliedNewer.serverShortlistBooks,
+                      }
+                    : {}),
+                  workspaceDecisions: appliedNewer.serverDecisions,
+                  ...(Array.isArray(latestSlices.workspaceDigestBooks)
+                    ? { workspaceDigestBooks: appliedNewer.digestReviewBooks }
+                    : {}),
+                  additionalDiscoverBooks: appliedNewer.additionalDiscoverBooks,
+                  additionalDecisionBooks: appliedNewer.additionalDecisionBooks,
+                  queriedDecisionBooks: appliedNewer.queriedDecisionBooks,
+                  detachedBooks: appliedNewer.detachedBooks,
+                  unfilteredDiscoverOffset: appliedNewer.unfilteredDiscoverOffset,
+                }
+              : {}),
+            filteredDiscoverBooks: finalFiltered,
+            filteredDiscoverOffset: countDistinctRecommended(finalFiltered),
+            filteredDiscoverHasMore: result.hasMore,
+            discoverRunRetryMode: "none",
+            discoverVisibleCount:
+              latestSlices.discoverVisibleBooksCount !== undefined
+                ? Math.max(
+                    pageSize,
+                    latestSlices.discoverVisibleBooksCount + pageSize,
+                  )
+                : latestSlices.discoverVisibleCount + pageSize,
+            ...(latestCtx.activeView === "discover"
+              ? { recommendationsImmediate: true }
+              : {}),
+          });
+          return;
+        }
+
+        const merged = mergeDiscoverPaginationSlice({
+          existingBooks: latestSlices.workspaceBooks,
+          additionalDiscoverBooks: latestSlices.additionalDiscoverBooks,
+          incomingItems: result.items,
+          hasMore: result.hasMore,
+          responseRunId: result.recommendationRunId,
+          activeRunId: expectedRunId,
+          unfilteredDiscoverOffset: offset,
+          discoverVisibleCount: latestSlices.discoverVisibleCount,
+          priorFilteredCount: latestSlices.discoverViewCount,
+          pageSize,
+          visibleBooksCount: latestSlices.discoverVisibleBooksCount,
+          excludedIds,
+        });
+
+        const appliedNewer = applyDeltasAfterSeq(
+          requestSeq,
+          {
+            serverBooks: latestSlices.workspaceBooks,
+            serverShortlistBooks: latestSlices.workspaceShortlistBooks,
+            serverDecisions: latestSlices.workspaceDecisions,
+            digestReviewBooks: latestSlices.workspaceDigestBooks ?? [],
+            additionalDiscoverBooks: merged.additionalDiscoverBooks,
+            additionalDecisionBooks: latestSlices.additionalDecisionBooks,
+            filteredDiscoverBooks: latestSlices.filteredDiscoverBooks,
+            queriedDecisionBooks: latestSlices.queriedDecisionBooks,
+            detachedBooks: latestSlices.detachedBooks,
+          },
+          {
+            activeFilteredKey: latestSlices.filteredDiscoverLoadedKey,
+            hasLoadedActiveFilter: latestSlices.filteredDiscoverLoadedKey !== "",
+            activeFilterMatcher: latestSlices.activeFilterMatcher,
+            queriedDecisionApiStatus: latestSlices.queriedDecisionApiStatus,
+            hasLoadedQueriedDecisions: latestSlices.hasLoadedQueriedDecisions,
+          },
+        );
+
+        options.applyState({
+          ...(merged.activeRunIdOverride !== undefined
+            ? { activeRunIdOverride: merged.activeRunIdOverride }
+            : {}),
+          ...(merged.discoverSessionInitializedOverride !== undefined
+            ? {
+                discoverSessionInitializedOverride:
+                  merged.discoverSessionInitializedOverride,
+              }
+            : {}),
+          ...(appliedNewer
+            ? {
+                workspaceBooks: appliedNewer.serverBooks,
+                ...(latestSlices.workspaceShortlistBooks !== undefined
+                  ? {
+                      workspaceShortlistBooks:
+                        appliedNewer.serverShortlistBooks,
+                    }
+                  : {}),
+                workspaceDecisions: appliedNewer.serverDecisions,
+                ...(Array.isArray(latestSlices.workspaceDigestBooks)
+                  ? { workspaceDigestBooks: appliedNewer.digestReviewBooks }
+                  : {}),
+                additionalDiscoverBooks: appliedNewer.additionalDiscoverBooks,
+                additionalDecisionBooks: appliedNewer.additionalDecisionBooks,
+                filteredDiscoverBooks: appliedNewer.filteredDiscoverBooks,
+                queriedDecisionBooks: appliedNewer.queriedDecisionBooks,
+                detachedBooks: appliedNewer.detachedBooks,
+                unfilteredDiscoverOffset: appliedNewer.unfilteredDiscoverOffset,
+                ...(latestSlices.filteredDiscoverLoadedKey !== ""
+                  ? { filteredDiscoverOffset: appliedNewer.filteredDiscoverOffset }
+                  : {}),
+              }
+            : {
+                additionalDiscoverBooks: merged.additionalDiscoverBooks,
+                unfilteredDiscoverOffset: merged.unfilteredDiscoverOffset,
+              }),
+          unfilteredDiscoverHasMore: merged.unfilteredDiscoverHasMore,
+          discoverRunRetryMode: "none",
+          discoverVisibleCount: merged.discoverVisibleCount,
+          ...(latestCtx.activeView === "discover"
+            ? { recommendationsImmediate: true }
+            : {}),
+        });
+      },
+      onError: () => {
+        const nextRetryMode: DiscoverRunRetryMode = filteredMode
+          ? "filtered-pagination"
+          : "pagination";
+        retryMode = nextRetryMode;
+        options.applyState({
+          discoverRunRetryMode: nextRetryMode,
+        });
+      },
+    });
+  }
+
+  async function retry(): Promise<unknown> {
+    const ctx = options.getContext();
+    const slices = options.getSlices();
+    if (retryMode === "refresh") {
+      return startOrRefreshRun(true);
+    }
+    if (
+      retryMode === "initial" ||
+      (!getActiveRunId(slices, ctx) && !isSessionInitialized(slices, ctx))
+    ) {
+      return startOrRefreshRun(false);
+    }
+    if (ctx.hasActiveFilter) {
+      if (
+        retryMode === "filtered-pagination" ||
+        retryMode === "pagination" ||
+        (slices.filteredDiscoverLoadedKey === ctx.activeFilterKey &&
+          slices.filteredDiscoverOffset > 0)
+      ) {
+        return loadMore();
+      }
+      return reloadFiltered();
+    }
+    return loadMore();
+  }
+
+  return {
+    getEpoch: () => sessionEpoch,
+    getInFlightFilterKey: () => inFlightFilterKey,
+    recordCommittedDeltas,
+    beginReload,
+    notifyFreshServerRun,
+    reapplyCommittedDeltasAfter,
+    resetForProfile,
+    abortFiltered,
+    destroy,
+    startOrRefreshRun,
+    fetchInitialFiltered,
+    reloadFiltered,
+    loadMore,
+    retry,
+  };
+}

@@ -1,5 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
+import {
+  CdpBrowserSession,
+  compileSvelteClientBundle,
+} from "../lib/components/svelte-dom-test-harness";
+import { shouldResetReadingHistoryAfterAction } from "../lib/page-state";
 
 const { mockPage } = vi.hoisted(() => ({
   mockPage: {
@@ -45,12 +50,18 @@ const createPageData = () => ({
     enabled: false,
     interval_hours: 24,
     retention_count: 14,
+    recovery_hold: false,
+    recovery_hold_at: null,
     last_success_at: null,
     last_error: null,
     next_backup_at: null,
     backups: [],
   },
-  digestReview: { requested: false, ids: [], books: [] },
+  digestReview: {
+    requested: false,
+    ids: [] as number[],
+    books: [] as Array<Record<string, unknown>>,
+  },
   sources: [],
   profile: {
     goodreads_url: "",
@@ -106,10 +117,64 @@ const createPageData = () => ({
       model: "",
     },
     api_tokens: [],
+    unreadable_secrets: [] as string[],
   },
 });
 
 describe("+page.svelte URL state & Read history initial render", () => {
+  it("renders a status-filtered Past decisions SSR slice before client pagination starts", async () => {
+    mockPage.url = new URL("http://bookward.test/?view=decisions&filter=maybe_later");
+    mockPage.shallow = null;
+    const data = await load({
+      url: mockPage.url,
+      data: {
+        ...createPageData(),
+        decisions: [],
+        decisions_has_more: false,
+        decision_slice: {
+          status: "maybe_later",
+          items: [
+            {
+              id: 9401,
+              recommendation_run_id: "",
+              title: "SSR Deferred Book",
+              author: "Reader",
+              cover_url: "",
+              source_url: "https://example.com/ssr-deferred",
+              source_id: null,
+              source_name: "Curated",
+              source_enabled: true,
+              quality_status: "accepted",
+              published_on: "2024-03-01",
+              published_kind: "publication",
+              genres: ["Fantasy"],
+              series_label: null,
+              score: 40,
+              metadata_confidence: 0.9,
+              synopsis: "",
+              explanation: [],
+              reason: "Deferred by the reader",
+              status: "maybe_later",
+            },
+          ],
+          has_more: true,
+        },
+      } as never,
+    } as never);
+
+    const { body } = render(Page, {
+      props: {
+        data: data as never,
+        form: null,
+      },
+    });
+
+    expect(body).toContain("SSR Deferred Book");
+    expect(body).toContain("Load more decisions");
+    expect(body).not.toContain("No deferred books");
+    expect(body).not.toContain("Loading past decisions");
+  });
+
   it("restores ?view=decisions&filter=read with a loading state instead of a false empty state", async () => {
     mockPage.url = new URL("http://bookward.test/?view=decisions&filter=read");
     mockPage.shallow = null;
@@ -148,6 +213,665 @@ describe("+page.svelte URL state & Read history initial render", () => {
     expect(body).toContain("Your shortlist.");
     expect(body).toContain('aria-label="Search shortlist"');
   });
+
+  it("distinguishes persisted recovery hold banner copy from unreadable hold status in Settings", async () => {
+    mockPage.url = new URL("http://bookward.test/?view=settings");
+    mockPage.shallow = null;
+
+    const persistedRaw = createPageData();
+    Object.assign(persistedRaw.backupStatus, {
+      enabled: true,
+      recovery_hold: true,
+      recovery_hold_at: "2026-11-21T20:00:00+00:00",
+      backups: [
+        {
+          id: "bookward-20261120T190000Z-aaaa1111",
+          created_at: "2026-11-20T19:00:00+00:00",
+          size_bytes: 65536,
+        },
+      ],
+    });
+    const persistedData = await load({
+      url: mockPage.url,
+      data: persistedRaw as never,
+    } as never);
+    const persistedRender = render(Page, {
+      props: {
+        data: persistedData as never,
+        form: null,
+      },
+    });
+    expect(persistedRender.body).toContain("Recovery hold · backups paused");
+    expect(persistedRender.body).toContain(
+      "Recovery hold active — scheduled backups are paused",
+    );
+    expect(persistedRender.body).toContain(
+      "afterword_engine.auth_admin release-hold",
+    );
+    expect(persistedRender.body).toContain(
+      "Snapshot this current database while keeping the recovery hold active",
+    );
+    expect(persistedRender.body).toContain('name="confirmRecoveryHold"');
+    expect(persistedRender.body).not.toContain("?/dismissRecoveryHold");
+
+    const unreadableRaw = createPageData();
+    Object.assign(unreadableRaw.backupStatus, {
+      enabled: true,
+      recovery_hold: true,
+      recovery_hold_at: null,
+      last_error: "Backup status is temporarily unavailable.",
+      backups: [
+        {
+          id: "bookward-20261120T190000Z-aaaa1111",
+          created_at: "2026-11-20T19:00:00+00:00",
+          size_bytes: 65536,
+        },
+      ],
+    });
+    const unreadableData = await load({
+      url: mockPage.url,
+      data: unreadableRaw as never,
+    } as never);
+    const unreadableRender = render(Page, {
+      props: {
+        data: unreadableData as never,
+        form: null,
+      },
+    });
+    expect(unreadableRender.body).toContain("Recovery hold · backups paused");
+    expect(unreadableRender.body).toContain(
+      "Scheduled backups paused — recovery hold status could not be read",
+    );
+    expect(unreadableRender.body).toContain(
+      "Bookward could not read recovery-hold status from the current profile database",
+    );
+    expect(unreadableRender.body).not.toContain(
+      "Recovery hold active — recovery hold status",
+    );
+    expect(unreadableRender.body).not.toContain(
+      "Recovery hold active — scheduled backups are paused",
+    );
+    expect(unreadableRender.body).toContain('name="confirmRecoveryHold"');
+    expect(unreadableRender.body).not.toContain("?/dismissRecoveryHold");
+  });
+
+  it("renders Weekly digest preview action, off-schedule channel controls, and per-channel delivery statuses", async () => {
+    mockPage.url = new URL("http://bookward.test/?view=settings");
+    mockPage.shallow = null;
+
+    const rawData = createPageData();
+    rawData.profile.digest = {
+      ...rawData.profile.digest,
+      channels: ["discord"],
+      discord_webhook_set: true,
+      email_to: "reader@example.com",
+      email_from: "bookward@example.com",
+      smtp_host: "smtp.example.com",
+      last_period: "2026-W47",
+      last_delivery: {
+        id: "deliv-email-1",
+        period_key: "2026-W47",
+        channel: "email",
+        status: "failed",
+        error: "SMTP timeout",
+        updated_at: "2026-11-28 09:00:00",
+      },
+      channel_deliveries: {
+        discord: {
+          id: "deliv-discord-1",
+          period_key: "2026-W47",
+          channel: "discord",
+          status: "sent",
+          error: null,
+          updated_at: "2026-11-28 08:59:00",
+        },
+        email: {
+          id: "deliv-email-1",
+          period_key: "2026-W47",
+          channel: "email",
+          status: "failed",
+          error: "SMTP timeout",
+          updated_at: "2026-11-28 09:00:00",
+        },
+      },
+    } as never;
+
+    const data = await load({
+      url: mockPage.url,
+      data: rawData as never,
+    } as never);
+
+    const { body } = render(Page, {
+      props: {
+        data: data as never,
+        form: null,
+      },
+    });
+
+    expect(body).toContain("Preview matching books");
+    expect(body).toContain("SMTP saved · off schedule");
+    expect(body).toContain("Edit SMTP settings");
+    expect(body).toContain("Send discord test");
+    expect(body).toContain("Send email test");
+    expect(body).toContain("Discord weekly delivery");
+    expect(body).toContain("Email weekly delivery");
+    expect(body).toContain("(2026-W47)");
+    expect(body).toContain("<strong>sent</strong>");
+    expect(body).toContain("<strong>failed</strong>");
+    expect(body).toContain("SMTP timeout");
+    expect(body).toContain('value="deliv-email-1"');
+    expect(body).toContain('aria-label="Retry email delivery"');
+  });
+
+  it("renders Settings backup origin badges, manifest item counts, human timestamps, registry-scope note, and preserves all 10 Settings cards in order", async () => {
+    mockPage.url = new URL("http://bookward.test/?view=settings");
+    mockPage.shallow = null;
+
+    const rawData = createPageData();
+    rawData.backupStatus = {
+      enabled: true,
+      interval_hours: 24,
+      retention_count: 7,
+      last_success_at: "2026-11-28T15:45:00+00:00",
+      last_error: null,
+      next_backup_at: "2026-11-29T15:45:00+00:00",
+      backups: [
+        {
+          id: "bookward-20261128T160000Z-aaaa1111",
+          created_at: "2026-11-28T16:00:00+00:00",
+          size_bytes: 524288,
+          trigger: "safety",
+          reads_count: 14,
+          shortlist_count: 5,
+          sources_count: 3,
+        },
+        {
+          id: "bookward-20261128T154500Z-bbbb2222",
+          created_at: "2026-11-28T15:45:00+00:00",
+          size_bytes: 512000,
+          trigger: "manual",
+          reads_count: 12,
+          shortlist_count: 4,
+          sources_count: 1,
+        },
+        {
+          id: "bookward-20261127T154500Z-cccc3333",
+          created_at: "2026-11-27T15:45:00+00:00",
+          size_bytes: 491520,
+          trigger: "scheduled",
+          reads_count: 1,
+          shortlist_count: 0,
+          sources_count: 2,
+        },
+        {
+          id: "bookward-20251201T000000Z-dddd4444",
+          created_at: "2025-12-01T00:00:00+00:00",
+          size_bytes: 409600,
+          trigger: "unknown",
+          reads_count: null,
+          shortlist_count: null,
+          sources_count: null,
+        },
+      ],
+    } as never;
+
+    const data = await load({
+      url: mockPage.url,
+      data: rawData as never,
+    } as never);
+
+    const { body } = render(Page, {
+      props: {
+        data: data as never,
+        form: null,
+      },
+    });
+
+    expect(body).toContain("Nov 28, 2026, 3:45 PM UTC");
+    expect(body).toContain("Nov 28, 2026, 4:00 PM UTC");
+    expect(body).toContain("Pre-restore safety");
+    expect(body).toContain("Manual");
+    expect(body).toContain("Scheduled");
+    expect(body).toContain("Saved snapshot");
+    expect(body).toContain("14 reads · 5 shortlisted · 3 sources");
+    expect(body).toContain("12 reads · 4 shortlisted · 1 source");
+    expect(body).toContain("1 read · 0 shortlisted · 2 sources");
+    expect(body).toContain("Dec 1, 2025, 12:00 AM UTC · Saved snapshot · 400 KB");
+    expect(body).not.toContain("null read");
+    expect(body).not.toContain("undefined");
+    expect(body).toContain("central account registry");
+    expect(body).toContain("bkw_");
+
+    const expectedHeadings = [
+      "Backup &amp; recovery",
+      "Goodreads RSS",
+      "CSV or TSV library export",
+      "Librarr",
+      "Embedding provider",
+      "Google Books API",
+      "Catalog audit",
+      "LLM reranker",
+      "API access",
+      "Weekly digest",
+    ];
+    let previousIndex = -1;
+    for (const heading of expectedHeadings) {
+      const idx = body.indexOf(heading);
+      expect(idx).toBeGreaterThan(previousIndex);
+      previousIndex = idx;
+    }
+  });
+
+  it("resets readingHistory, readingHistoryState, score state, and paged lists after a restore-backup action", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { resolve } = await import("node:path");
+    const pageSource = readFileSync(resolve(process.cwd(), "src/routes/+page.svelte"), "utf8");
+    const settingsSource = readFileSync(
+      resolve(process.cwd(), "src/lib/components/reader/SettingsView.svelte"),
+      "utf8",
+    );
+    const historySource = readFileSync(
+      resolve(process.cwd(), "src/lib/components/reader/ReadingHistoryPanel.svelte"),
+      "utf8",
+    );
+
+    expect(settingsSource).toContain('use:enhance={setPending("restore-backup")}');
+    expect(shouldResetReadingHistoryAfterAction("restore-backup", true)).toBe(true);
+    expect(shouldResetReadingHistoryAfterAction("restore-backup", false)).toBe(true);
+    expect(pageSource).toMatch(
+      /if\s*\(\s*\(\s*actionKey\s*===\s*"sync"\s*&&\s*reloadedWorkspace\s*\)\s*\|\|\s*actionKey\s*===\s*"restore-backup"\s*\)\s*\{\s*resetClientPagination\(\);/s,
+    );
+    expect(pageSource).toMatch(
+      /if\s*\(\s*shouldResetReadingHistoryAfterAction\(\s*actionKey\s*,\s*reloadedWorkspace\s*\)\s*\)\s*\{\s*resetReadingHistory\(\);/s,
+    );
+    expect(pageSource).toMatch(
+      /if\s*\(\s*actionKey\s*===\s*"restore-backup"\s*\)\s*\{[\s\S]*?reconcileServerHistory\(\);/s,
+    );
+    expect(pageSource).toMatch(
+      /function resetReadingHistory\(\)\s*\{[\s\S]*?readingHistoryCacheKey\s*=\s*\{\};/,
+    );
+    expect(historySource).toMatch(
+      /if\s*\(\s*nextCacheKey\s*!==\s*activeCacheKey\s*\)\s*\{[\s\S]*?activeScoreBundle\.controller\.reset\(\);[\s\S]*?readingHistory\s*=\s*entry\.items;[\s\S]*?readingHistoryState\s*=\s*entry\.state\s*===\s*"loading"\s*\?\s*"idle"\s*:\s*entry\.state;/,
+    );
+  });
+
+  it("renders personalized Digest Review picks beyond Discover's first page on ?view=discover&digest=1&digest_period=...", async () => {
+    mockPage.url = new URL(
+      "http://bookward.test/?view=discover&digest=1&digest_period=2026-W39",
+    );
+    mockPage.shallow = null;
+    const rawData = createPageData();
+    rawData.digestReview = {
+      requested: true,
+      ids: [1, 30],
+      books: [
+        {
+          id: 1,
+          recommendation_run_id: "run-digest-2026w39",
+          title: "Digest Orbit One",
+          author: "Writer One",
+          cover_url: null,
+          source_url: "https://books.example/1",
+          source_id: 1,
+          source_name: "Feed A",
+          source_enabled: true,
+          quality_status: "accepted",
+          published_on: "2026-09-01",
+          published_kind: "day",
+          genres: ["Space Opera"],
+          score: 96,
+          metadata_confidence: 0.92,
+          synopsis: "Personalized top pick",
+          explanation: ["Matches rated books"],
+          reason: "Matches rated books",
+          status: "recommended",
+        },
+        {
+          id: 30,
+          recommendation_run_id: "run-digest-2026w39",
+          title: "Rank Thirty Digest Gem",
+          author: "Writer Thirty",
+          cover_url: null,
+          source_url: "https://books.example/30",
+          source_id: 1,
+          source_name: "Feed B",
+          source_enabled: true,
+          quality_status: "accepted",
+          published_on: "2026-09-15",
+          published_kind: "day",
+          genres: ["Xenolinguistics"],
+          score: 89,
+          metadata_confidence: 0.9,
+          synopsis: "Ranked outside top 24",
+          explanation: ["Shared subject affinity"],
+          reason: "Shared subject affinity",
+          status: "recommended",
+        },
+      ] as never,
+    };
+
+    const data = await load({
+      url: mockPage.url,
+      data: rawData as never,
+    } as never);
+
+    const { body } = render(Page, {
+      props: {
+        data: data as never,
+        form: null,
+      },
+    });
+
+    expect(body).toContain("Digest Orbit One");
+    expect(body).toContain("Rank Thirty Digest Gem");
+  });
+
+  it(
+    "emits per-item run_ids for mixed Digest Review batch selections and avoids duplicate librarr_import browser telemetry",
+    async () => {
+      const baseData = createPageData();
+      const domData = {
+        ...baseData,
+        hydrated: {
+          discover: false,
+          saved: true,
+          decisions: false,
+          history: false,
+        },
+        profile: {
+          ...baseData.profile,
+          librar_url: "http://librarr.local:5000",
+          librar_connected: 1,
+          librarr_url: "http://librarr.local:5000",
+          librarr_api_key_set: true,
+        },
+        books: [
+          {
+            id: 77,
+            recommendation_run_id: "run-shortlist-7777",
+            title: "Shortlisted Acquisition Pick",
+            author: "Archive Author",
+            cover_url: null,
+            source_url: "https://books.example/77",
+            source_id: 1,
+            source_name: "Feed S",
+            source_enabled: true,
+            quality_status: "accepted",
+            published_on: "2026-08-10",
+            published_kind: "day",
+            genres: ["Science Fiction"],
+            score: 92,
+            metadata_confidence: 0.91,
+            synopsis: "Ready to acquire via Librarr",
+            explanation: ["Trusted list"],
+            reason: "Trusted list",
+            status: "saved",
+          },
+        ],
+        digestReview: {
+          requested: true,
+          ids: [1, 30, 42],
+          books: [
+            {
+              id: 1,
+              recommendation_run_id: "run-digest-1111",
+              title: "Digest Pick Alpha",
+              author: "Writer Alpha",
+              cover_url: null,
+              source_url: "https://books.example/1",
+              source_id: 1,
+              source_name: "Feed A",
+              source_enabled: true,
+              quality_status: "accepted",
+              published_on: "2026-09-01",
+              published_kind: "day",
+              genres: ["Space Opera"],
+              score: 96,
+              metadata_confidence: 0.92,
+              synopsis: "Alpha synopsis",
+              explanation: ["Matches rated books"],
+              reason: "Matches rated books",
+              status: "recommended",
+            },
+            {
+              id: 30,
+              recommendation_run_id: "run-digest-2222",
+              title: "Digest Pick Beta",
+              author: "Writer Beta",
+              cover_url: null,
+              source_url: "https://books.example/30",
+              source_id: 1,
+              source_name: "Feed B",
+              source_enabled: true,
+              quality_status: "accepted",
+              published_on: "2026-09-15",
+              published_kind: "day",
+              genres: ["Xenolinguistics"],
+              score: 88,
+              metadata_confidence: 0.9,
+              synopsis: "Beta synopsis",
+              explanation: ["Matches rated books"],
+              reason: "Matches rated books",
+              status: "recommended",
+            },
+            {
+              id: 42,
+              recommendation_run_id: "",
+              title: "Legacy Unattributed Pick",
+              author: "Writer Gamma",
+              cover_url: null,
+              source_url: "https://books.example/42",
+              source_id: 1,
+              source_name: "Feed C",
+              source_enabled: true,
+              quality_status: "accepted",
+              published_on: "2026-09-20",
+              published_kind: "day",
+              genres: ["Fantasy"],
+              score: 84,
+              metadata_confidence: 0.88,
+              synopsis: "Unattributed synopsis",
+              explanation: ["Trusted list"],
+              reason: "Trusted list",
+              status: "recommended",
+            },
+          ],
+        },
+      };
+
+      const bundle = await compileSvelteClientBundle({
+        entryFile: "src/routes/__digest_provenance_entry.ts",
+        files: {
+          "src/routes/__digest_provenance_entry.ts": `
+            import { mount } from 'svelte';
+            import { page } from '$app/state';
+            import Page from './+page.svelte';
+
+            window.__recordedRequests = [];
+            window.fetch = async (input, init = {}) => {
+              const url = typeof input === 'string' ? input : input.url;
+              const method = (init.method || 'GET').toUpperCase();
+              const rawBody = typeof init.body === 'string' ? init.body : null;
+              window.__recordedRequests.push({ url, method, body: rawBody });
+              if (url.includes('/api/librarr/search/stream')) {
+                return new Response(null, { status: 404 });
+              }
+              if (url.includes('/api/librarr/search')) {
+                const isDigestPick = url.includes('Digest+Pick+Alpha') || url.includes('Digest%20Pick%20Alpha');
+                return new Response(
+                  JSON.stringify({
+                    results: [
+                      isDigestPick
+                        ? {
+                            id: 'remote-book-1',
+                            title: 'Digest Pick Alpha',
+                            author: 'Writer Alpha',
+                            format: 'audiobook',
+                            score: 97,
+                          }
+                        : {
+                            id: 'remote-book-77',
+                            title: 'Shortlisted Acquisition Pick',
+                            author: 'Archive Author',
+                            format: 'audiobook',
+                            score: 95,
+                          },
+                    ],
+                  }),
+                  { status: 200, headers: { 'content-type': 'application/json' } },
+                );
+              }
+              if (url.includes('/api/librarr/download')) {
+                return new Response(
+                  JSON.stringify({ message: 'Sent to Librarr', status: 'imported' }),
+                  { status: 200, headers: { 'content-type': 'application/json' } },
+                );
+              }
+              return new Response('{}', {
+                status: 202,
+                headers: { 'content-type': 'application/json' },
+              });
+            };
+            navigator.sendBeacon = (url, data) => {
+              window.__recordedRequests.push({
+                url: String(url),
+                method: 'BEACON',
+                body: typeof data === 'string' ? data : null,
+              });
+              return true;
+            };
+
+            const initialUrl = new URL('http://bookward.test/?view=discover&digest=1&digest_period=2026-W39');
+            window.history.replaceState({}, '', initialUrl.toString());
+            page.url = initialUrl;
+            page.data = ${JSON.stringify(domData)};
+            mount(Page, {
+              target: document.getElementById('app'),
+              props: { data: page.data, form: null },
+            });
+          `,
+        },
+      });
+
+      const session = await CdpBrowserSession.launch({ width: 1280, height: 900 });
+      try {
+        await session.loadBundle(bundle);
+        const batchInputs = await session.evaluate<{
+          ids: string[];
+          runIds: string[];
+          scalarRunIds: string[];
+        }>(`
+          (async () => {
+            const checkboxes = Array.from(
+              document.querySelectorAll('input[type="checkbox"][aria-label*="Select "]'),
+            );
+            for (const box of checkboxes) {
+              box.click();
+            }
+            await new Promise((r) => setTimeout(r, 50));
+            const form = document.querySelector('form[action="?/shortlistBulk"]');
+            if (!form) throw new Error('shortlistBulk form not rendered');
+            return {
+              ids: Array.from(form.querySelectorAll('input[name="ids"]')).map((el) => el.value),
+              runIds: Array.from(form.querySelectorAll('input[name="run_ids"]')).map((el) => el.value),
+              scalarRunIds: Array.from(form.querySelectorAll('input[name="run_id"]')).map((el) => el.value),
+            };
+          })()
+        `);
+
+        expect(batchInputs.ids).toEqual(["1", "30", "42"]);
+        expect(batchInputs.runIds).toEqual([
+          "1:run-digest-1111",
+          "30:run-digest-2222",
+        ]);
+        expect(batchInputs.scalarRunIds).toEqual([]);
+
+        const librarrRequests = await session.evaluate<
+          Array<{ url: string; method: string; body: string | null }>
+        >(`
+          (async () => {
+            const digestSearchTrigger = document.querySelector(
+              'button[aria-label="Find in Librarr: Digest Pick Alpha by Writer Alpha"]',
+            );
+            if (!digestSearchTrigger) throw new Error('Digest Librarr search trigger not found');
+            digestSearchTrigger.click();
+            let digestAddBtn = null;
+            for (let i = 0; i < 40; i++) {
+              digestAddBtn = document.querySelector(
+                'button[aria-label="Add Digest Pick Alpha to Librarr"]',
+              );
+              if (digestAddBtn) break;
+              await new Promise((r) => setTimeout(r, 20));
+            }
+            if (!digestAddBtn) throw new Error('Digest Librarr Add button not found');
+            digestAddBtn.click();
+            await new Promise((r) => setTimeout(r, 120));
+
+            const shortlistNav = Array.from(document.querySelectorAll('button')).find((btn) =>
+              (btn.textContent || '').includes('Shortlist'),
+            );
+            if (!shortlistNav) throw new Error('Shortlist nav button not found');
+            shortlistNav.click();
+            await new Promise((r) => setTimeout(r, 100));
+
+            const searchTrigger = document.querySelector(
+              'button[aria-label="Find in Librarr: Shortlisted Acquisition Pick by Archive Author"]',
+            );
+            if (!searchTrigger) throw new Error('Shortlist Librarr search trigger not found');
+            searchTrigger.click();
+            let addBtn = null;
+            for (let i = 0; i < 40; i++) {
+              addBtn = document.querySelector(
+                'button[aria-label="Add Shortlisted Acquisition Pick to Librarr"]',
+              );
+              if (addBtn) break;
+              await new Promise((r) => setTimeout(r, 20));
+            }
+            if (!addBtn) throw new Error('Librarr Add button not found');
+            addBtn.click();
+            await new Promise((r) => setTimeout(r, 100));
+
+            window.dispatchEvent(new Event('pagehide'));
+            await new Promise((r) => setTimeout(r, 1200));
+            return window.__recordedRequests;
+          })()
+        `);
+
+        expect(
+          librarrRequests.filter((req) => req.url.includes("/api/overview")),
+        ).toEqual([]);
+        const downloads = librarrRequests.filter((req) =>
+          req.url.includes("/api/librarr/download"),
+        );
+        expect(downloads).toHaveLength(2);
+        expect(JSON.parse(String(downloads[0].body))).toMatchObject({
+          candidate_id: 1,
+          run_id: "run-digest-1111",
+        });
+        const shortlistDownloadPayload = JSON.parse(String(downloads[1].body)) as Record<
+          string,
+          unknown
+        >;
+        expect(shortlistDownloadPayload.candidate_id).toBe(77);
+        expect(shortlistDownloadPayload).not.toHaveProperty("run_id");
+
+        const telemetryEvents = librarrRequests
+          .filter((req) => req.url.includes("/api/telemetry/events") && req.body)
+          .flatMap((req) => {
+            const parsed = JSON.parse(String(req.body)) as {
+              events?: Array<{ event_type?: string }>;
+            };
+            return parsed.events ?? [];
+          });
+        expect(
+          telemetryEvents.filter((ev) => ev.event_type === "librarr_import"),
+        ).toEqual([]);
+      } finally {
+        await session.close();
+      }
+    },
+    30_000,
+  );
 
   it("renders Librarr disconnect and embedding key clear controls only when configured and restores Set up Librarr when disconnected", async () => {
     mockPage.url = new URL("http://bookward.test/?view=settings");
@@ -373,6 +1097,29 @@ describe("+page.svelte URL state & Read history initial render", () => {
     expect(body).toContain("Only public HTTPS feed URLs are allowed.");
   });
 
+  it("renders an In progress notice and keeps the header refresh button disabled when a sync form action is still running", () => {
+    mockPage.url = new URL("http://bookward.test/");
+    mockPage.shallow = null;
+
+    const { body } = render(Page, {
+      props: {
+        data: createPageData() as never,
+        form: {
+          message: "Refresh is still running (550e8400).",
+          job_id: "550e8400-e29b-41d4-a716-446655440000",
+          pending: true,
+        } as never,
+      },
+    });
+
+    expect(body).toContain("In progress");
+    expect(body).toContain("Refresh is still running (550e8400).");
+    expect(body).not.toContain("All set");
+    expect(body).toMatch(
+      /<button[^>]*aria-disabled="true"[^>]*aria-label="Refresh recommendations"[^>]*aria-busy="true"/,
+    );
+  });
+
   it("shows cold-start setup guidance with import and source actions on empty Discover when readCount is 0 and no prior decisions exist", () => {
     mockPage.url = new URL("http://bookward.test/");
     mockPage.shallow = null;
@@ -499,5 +1246,536 @@ describe("+page.svelte URL state & Read history initial render", () => {
     });
     expect(settingsRender.body).toContain('id="csv-import-settings"');
     expect(settingsRender.body).toContain('action="?/importCsv"');
+  });
+
+  it("renders SSR pending action notices as 'In progress' and marks matching header and Settings controls busy", async () => {
+    mockPage.url = new URL("http://bookward.test/");
+    mockPage.shallow = null;
+    const discoverData = await load({
+      url: mockPage.url,
+      data: createPageData() as never,
+    } as never);
+    const pendingSyncRender = render(Page, {
+      props: {
+        data: discoverData as never,
+        form: {
+          pending: true,
+          message: "Refresh is still running. Recommendations will update automatically.",
+          job_id: "00000000-0000-4000-8000-000000000001",
+        } as never,
+      },
+    });
+    expect(pendingSyncRender.body).toContain("In progress");
+    expect(pendingSyncRender.body).toContain(
+      "Refresh is still running. Recommendations will update automatically.",
+    );
+    expect(pendingSyncRender.body).toMatch(
+      /aria-label="Refresh recommendations"[^>]*aria-busy="true"|disabled[^>]*aria-label="Refresh recommendations"[^>]*aria-busy="true"/,
+    );
+
+    mockPage.url = new URL("http://bookward.test/?view=settings");
+    mockPage.shallow = null;
+    const rawSettings = createPageData();
+    rawSettings.profile.digest.channels = ["discord"];
+    rawSettings.profile.digest.discord_webhook_set = true;
+    const settingsData = await load({
+      url: mockPage.url,
+      data: rawSettings as never,
+    } as never);
+    const pendingDiscordRender = render(Page, {
+      props: {
+        data: settingsData as never,
+        form: {
+          pending: true,
+          message: "Sending Discord test…",
+          job_id: "00000000-0000-4000-8000-000000000002",
+        } as never,
+      },
+    });
+    expect(pendingDiscordRender.body).toContain("In progress");
+    expect(pendingDiscordRender.body).toContain("Sending Discord test…");
+    expect(pendingDiscordRender.body).toContain("Send discord test");
+    expect(pendingDiscordRender.body).toMatch(
+      /action="\?\/sendDigestTest"[\s\S]*?disabled[\s\S]*?aria-busy="true"[\s\S]*?Send discord test/,
+    );
+  });
+
+  it("renders accessible loading states and exact server shortlist badge counts for unhydrated views without flashing false empty states", async () => {
+    const unhydratedBase = () => ({
+      ...createPageData(),
+      books: [],
+      decisions: [],
+      history: [],
+      shortlistCount: 7,
+      hydrated: {
+        discover: false,
+        saved: false,
+        decisions: false,
+        history: false,
+      },
+    });
+
+    mockPage.url = new URL("http://bookward.test/?view=discover");
+    mockPage.shallow = null;
+    const discoverSsr = render(Page, {
+      props: {
+        data: (await load({ url: mockPage.url, data: unhydratedBase() as never } as never)) as never,
+        form: null,
+      },
+    }).body;
+    expect(discoverSsr).toContain("Loading recommendations…");
+    expect(discoverSsr).toContain('aria-busy="true"');
+    expect(discoverSsr).not.toContain("Set up your recommendations");
+    expect(discoverSsr).not.toContain("You are all caught up");
+    expect(discoverSsr).toContain(">7<");
+
+    mockPage.url = new URL("http://bookward.test/?view=saved");
+    mockPage.shallow = null;
+    const savedSsr = render(Page, {
+      props: {
+        data: (await load({ url: mockPage.url, data: unhydratedBase() as never } as never)) as never,
+        form: null,
+      },
+    }).body;
+    expect(savedSsr).toContain("Loading your shortlist…");
+    expect(savedSsr).not.toContain("Your shortlist is empty");
+    expect(savedSsr).toContain(">7<");
+
+    mockPage.url = new URL("http://bookward.test/?view=decisions");
+    mockPage.shallow = null;
+    const decisionsSsr = render(Page, {
+      props: {
+        data: (await load({ url: mockPage.url, data: unhydratedBase() as never } as never)) as never,
+        form: null,
+      },
+    }).body;
+    expect(decisionsSsr).toContain("Loading past decisions…");
+    expect(decisionsSsr).not.toContain("No past decisions");
+    expect(decisionsSsr).toContain(">7<");
+
+    mockPage.url = new URL("http://bookward.test/?view=settings");
+    mockPage.shallow = null;
+    const settingsSsr = render(Page, {
+      props: {
+        data: (await load({ url: mockPage.url, data: unhydratedBase() as never } as never)) as never,
+        form: null,
+      },
+    }).body;
+    expect(settingsSsr).toContain("Loading recent reads…");
+    expect(settingsSsr).not.toContain("No read books imported yet");
+    expect(settingsSsr).toContain(">7<");
+  });
+
+  it("renders neutral continuation cards and load-more controls instead of false empty states during SSR when recommendations_has_more or decisions_has_more is true", async () => {
+    mockPage.url = new URL("http://bookward.test/");
+    mockPage.shallow = null;
+    const discoverPagedSsr = render(Page, {
+      props: {
+        data: (await load({
+          url: mockPage.url,
+          data: {
+            ...createPageData(),
+            books: [],
+            recommendations_has_more: true,
+            readCount: 12,
+            priorDecisionCount: 4,
+            preparation: { active: false, scanning: false, scoring: false },
+          } as never,
+        } as never)) as never,
+        form: null,
+      },
+    }).body;
+    expect(discoverPagedSsr).toContain("More recommendations available");
+    expect(discoverPagedSsr).toContain("Load more");
+    expect(discoverPagedSsr).not.toContain("You are all caught up");
+    expect(discoverPagedSsr).not.toContain("Set up your recommendations");
+
+    mockPage.url = new URL("http://bookward.test/?view=decisions");
+    mockPage.shallow = null;
+    const decisionsAllPagedSsr = render(Page, {
+      props: {
+        data: (await load({
+          url: mockPage.url,
+          data: {
+            ...createPageData(),
+            decisions: [],
+            decisions_has_more: true,
+            decision_slice: {
+              status: "maybe_later",
+              items: [],
+              has_more: true,
+            },
+          } as never,
+        } as never)) as never,
+        form: null,
+      },
+    }).body;
+    expect(decisionsAllPagedSsr).toContain("More past decisions available");
+    expect(decisionsAllPagedSsr).toContain("Load more decisions");
+    expect(decisionsAllPagedSsr).not.toContain("No past decisions");
+
+    mockPage.url = new URL("http://bookward.test/?view=decisions&filter=maybe_later");
+    mockPage.shallow = null;
+    const deferredPagedSsr = render(Page, {
+      props: {
+        data: (await load({
+          url: mockPage.url,
+          data: {
+            ...createPageData(),
+            decisions: [],
+            decisions_has_more: true,
+            decision_slice: {
+              status: "maybe_later",
+              items: [],
+              has_more: true,
+            },
+          } as never,
+        } as never)) as never,
+        form: null,
+      },
+    }).body;
+    expect(deferredPagedSsr).toContain("More deferred books available");
+    expect(deferredPagedSsr).toContain("Load more decisions");
+    expect(deferredPagedSsr).not.toContain("No deferred books");
+
+    mockPage.url = new URL("http://bookward.test/?view=decisions&filter=rejected");
+    mockPage.shallow = null;
+    const rejectedPagedSsr = render(Page, {
+      props: {
+        data: (await load({
+          url: mockPage.url,
+          data: {
+            ...createPageData(),
+            decisions: [],
+            decisions_has_more: true,
+            decision_slice: {
+              status: "rejected",
+              items: [],
+              has_more: true,
+            },
+          } as never,
+        } as never)) as never,
+        form: null,
+      },
+    }).body;
+    expect(rejectedPagedSsr).toContain("More passed books available");
+    expect(rejectedPagedSsr).toContain("Load more decisions");
+    expect(rejectedPagedSsr).not.toContain("No passed books");
+  });
+
+  it(
+    "does not steal focus to card #1 on passive Discover scroll pagination and keeps focused pagination controls in view when InlineAlert mounts",
+    async () => {
+      mockPage.url = new URL("http://bookward.test/");
+      mockPage.shallow = null;
+      const rawData = createPageData();
+      rawData.books = [
+        {
+          id: 1,
+          recommendation_run_id: "run-1",
+          title: "First Discover Book",
+          author: "Writer One",
+          cover_url: null,
+          source_url: "https://books.example/1",
+          source_id: 1,
+          source_name: "Feed",
+          source_enabled: true,
+          quality_status: "accepted",
+          published_on: "2026-09-15",
+          published_kind: "day",
+          genres: ["Sci-Fi"],
+          score: 91,
+          metadata_confidence: 0.9,
+          synopsis: "First synopsis",
+          explanation: ["Matches rated books"],
+          reason: "Matches rated books",
+          status: "recommended",
+        },
+        {
+          id: 2,
+          recommendation_run_id: "run-1",
+          title: "Second Discover Book",
+          author: "Writer Two",
+          cover_url: null,
+          source_url: "https://books.example/2",
+          source_id: 1,
+          source_name: "Feed",
+          source_enabled: true,
+          quality_status: "accepted",
+          published_on: "2026-09-16",
+          published_kind: "day",
+          genres: ["Fantasy"],
+          score: 89,
+          metadata_confidence: 0.9,
+          synopsis: "Second synopsis",
+          explanation: ["Matches rated books"],
+          reason: "Matches rated books",
+          status: "recommended",
+        },
+      ] as never;
+      rawData.recommendations_has_more = true;
+      const domData = await load({
+        url: mockPage.url,
+        data: rawData as never,
+      } as never);
+
+      const bundle = await compileSvelteClientBundle({
+        entryFile: "src/routes/__passive_pagination_focus_entry.ts",
+        includeTailwindAndLayoutCss: false,
+        files: {
+          "src/routes/__passive_pagination_focus_entry.ts": `
+            import { mount } from 'svelte';
+            import Page from './+page.svelte';
+            import { page } from '$app/state';
+
+            const styleEl = document.createElement('style');
+            styleEl.textContent = 'body { margin: 0; } [data-book-card] { min-height: 420px; display: block; } [role="alert"] { min-height: 140px; display: block; }';
+            document.head.appendChild(styleEl);
+
+            let releaseRecommendations = null;
+            window.__paginationFetchCount = 0;
+            window.__releaseRecommendations = () => {
+              if (releaseRecommendations) {
+                const resolve = releaseRecommendations;
+                releaseRecommendations = null;
+                resolve();
+              }
+            };
+
+            let sentinelCallback = null;
+            window.__triggerSentinelIntersect = () => {
+              if (sentinelCallback) {
+                sentinelCallback([{ isIntersecting: true, intersectionRatio: 1 }]);
+              }
+            };
+            window.IntersectionObserver = class {
+              constructor(cb) {
+                sentinelCallback = cb;
+              }
+              observe() {}
+              unobserve() {}
+              disconnect() {}
+            };
+
+            window.__nextRecommendationsPayload = null;
+            window.fetch = async (input) => {
+              const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+              if (url.includes('/api/recommendations')) {
+                window.__paginationFetchCount += 1;
+                await new Promise((resolve) => {
+                  releaseRecommendations = resolve;
+                });
+                if (window.__nextRecommendationsPayload) {
+                  const payload = window.__nextRecommendationsPayload;
+                  window.__nextRecommendationsPayload = null;
+                  return new Response(JSON.stringify(payload), {
+                    status: 200,
+                    headers: { 'content-type': 'application/json' },
+                  });
+                }
+                return new Response(JSON.stringify({ detail: 'Not found' }), {
+                  status: 404,
+                  headers: { 'content-type': 'application/json' },
+                });
+              }
+              return new Response('{}', {
+                status: 202,
+                headers: { 'content-type': 'application/json' },
+              });
+            };
+            navigator.sendBeacon = () => true;
+
+            const initialUrl = new URL('http://bookward.test/');
+            window.history.replaceState({}, '', initialUrl.toString());
+            page.url = initialUrl;
+            page.data = ${JSON.stringify(domData)};
+            mount(Page, {
+              target: document.getElementById('app'),
+              props: { data: page.data, form: null },
+            });
+          `,
+        },
+      });
+
+      const session = await CdpBrowserSession.launch({ width: 320, height: 568 });
+      try {
+        await session.loadBundle(bundle);
+        const focusResult = await session.evaluate<{
+          fetchCount: number;
+          activeAfterBodyStart: string;
+          activeAfterFocusWrapToBody: string;
+          tryAgainFocusedAfterAlert: boolean;
+          tryAgainVisibleAfterAlert: boolean;
+          activeAfterExplicitButtonUnmount: string;
+        }>(`
+          (async () => {
+            await new Promise((r) => setTimeout(r, 25));
+
+            // Case 1: passive sentinel fires while focus is already on document.body.
+            document.activeElement?.blur?.();
+            window.__triggerSentinelIntersect();
+            await new Promise((r) => setTimeout(r, 15));
+            window.__releaseRecommendations();
+            await new Promise((r) => setTimeout(r, 30));
+            const activeAfterBodyStart = document.activeElement?.tagName ?? 'NONE';
+
+            // Clear error by switching away and back to Discover, then focus card #2, trigger passive sentinel,
+            // and blur to document.body (simulating Tab wrap at bottom of document) before fetch settles.
+            const settingsBtn = Array.from(document.querySelectorAll('header nav button')).find((b) =>
+              (b.textContent ?? '').includes('Settings'),
+            );
+            const discoverBtn = Array.from(document.querySelectorAll('header nav button')).find((b) =>
+              (b.textContent ?? '').includes('Discover'),
+            );
+            settingsBtn?.click();
+            await new Promise((r) => setTimeout(r, 20));
+            discoverBtn?.click();
+            await new Promise((r) => setTimeout(r, 20));
+
+            const secondCardPass = document.querySelector('[data-book-card="2"] [data-card-action="pass"]');
+            secondCardPass?.focus();
+            window.__triggerSentinelIntersect();
+            await new Promise((r) => setTimeout(r, 15));
+            document.activeElement?.blur?.();
+            window.__releaseRecommendations();
+            await new Promise((r) => setTimeout(r, 30));
+            const activeAfterFocusWrapToBody = document.activeElement?.tagName ?? 'NONE';
+
+            // Case 3: passive sentinel starts while focusing Card #2, then user Tabs onto Load more at bottom edge
+            // of viewport before fetch fails and mounts InlineAlert above the focused button.
+            settingsBtn?.click();
+            await new Promise((r) => setTimeout(r, 20));
+            discoverBtn?.click();
+            await new Promise((r) => setTimeout(r, 20));
+
+            secondCardPass?.focus();
+            window.__triggerSentinelIntersect();
+            await new Promise((r) => setTimeout(r, 15));
+            const footerBtn = document.querySelector('[data-pagination-footer] button');
+            footerBtn?.focus({ preventScroll: true });
+            if (footerBtn) {
+              const preRect = footerBtn.getBoundingClientRect();
+              window.scrollTo(0, Math.max(0, window.scrollY + preRect.bottom - window.innerHeight));
+            }
+            window.__releaseRecommendations();
+            await new Promise((r) => setTimeout(r, 30));
+            const postRect = footerBtn?.getBoundingClientRect();
+            const tryAgainFocusedAfterAlert = document.activeElement === footerBtn;
+            const tryAgainVisibleAfterAlert = Boolean(
+              postRect && postRect.top >= 0 && postRect.bottom <= window.innerHeight,
+            );
+
+            // Case 4: user focuses and clicks Try again; response returns book #3 with has_more=false,
+            // unmounting the footer button and handing focus to newly loaded card #3 rather than card #1.
+            window.__nextRecommendationsPayload = {
+              items: [
+                {
+                  id: 3,
+                  recommendation_run_id: 'run-1',
+                  title: 'Third Discover Book',
+                  author: 'Writer Three',
+                  cover_url: null,
+                  source_url: 'https://books.example/3',
+                  source_id: 1,
+                  source_name: 'Feed',
+                  source_enabled: true,
+                  quality_status: 'accepted',
+                  published_on: '2026-09-17',
+                  published_kind: 'day',
+                  genres: ['Mystery'],
+                  score: 87,
+                  metadata_confidence: 0.9,
+                  synopsis: 'Third synopsis',
+                  explanation: ['Matches rated books'],
+                  reason: 'Matches rated books',
+                  status: 'recommended',
+                },
+              ],
+              has_more: false,
+            };
+            const tryAgainBtn = Array.from(document.querySelectorAll('main button')).find(
+              (b) => (b.textContent ?? '').trim() === 'Try again',
+            );
+            tryAgainBtn?.focus();
+            tryAgainBtn?.click();
+            await new Promise((r) => setTimeout(r, 15));
+            window.__releaseRecommendations();
+            await new Promise((r) => setTimeout(r, 30));
+            const activeEl = document.activeElement;
+            const activeCard = activeEl?.closest?.('[data-book-card]')?.getAttribute('data-book-card') ?? 'NONE';
+            const activeAction = activeEl?.getAttribute?.('data-card-action') ?? 'NONE';
+            const activeAfterExplicitButtonUnmount = activeCard + ':' + activeAction;
+
+            return {
+              fetchCount: window.__paginationFetchCount,
+              activeAfterBodyStart,
+              activeAfterFocusWrapToBody,
+              tryAgainFocusedAfterAlert,
+              tryAgainVisibleAfterAlert,
+              activeAfterExplicitButtonUnmount,
+            };
+          })()
+        `);
+
+        expect(focusResult.fetchCount).toBe(4);
+        expect(focusResult.activeAfterBodyStart).toBe("BODY");
+        expect(focusResult.activeAfterFocusWrapToBody).toBe("BODY");
+        expect(focusResult.tryAgainFocusedAfterAlert).toBe(true);
+        expect(focusResult.tryAgainVisibleAfterAlert).toBe(true);
+        expect(focusResult.activeAfterExplicitButtonUnmount).toBe("3:save");
+      } finally {
+        await session.close();
+      }
+    },
+    30_000,
+  );
+
+  it("renders contextual recovery alerts and existing clear controls for unreadable_secrets in Settings", async () => {
+    mockPage.url = new URL("http://bookward.test/?view=settings");
+    mockPage.shallow = null;
+
+    const raw = createPageData();
+    raw.profile.unreadable_secrets = [
+      "goodreads_rss_url",
+      "librarr_api_key",
+      "embedding_api_key",
+      "association_google_books_api_key",
+      "llm_rerank_api_key",
+      "digest_discord_webhook_url",
+      "digest_smtp_password",
+    ];
+    const data = await load({
+      url: mockPage.url,
+      data: raw as never,
+    } as never);
+    const { body } = render(Page, {
+      props: {
+        data: data as never,
+        form: null,
+      },
+    });
+
+    expect(body).toContain(
+      "Saved Goodreads RSS feed could not be decrypted with the current encryption key.",
+    );
+    expect(body).toContain('formaction="?/disconnectGoodreads"');
+    expect(body).toContain(
+      "Saved Librarr API key could not be decrypted with the current encryption key.",
+    );
+    expect(body).toContain('formaction="?/disconnectLibrar"');
+    expect(body).toContain(
+      "Saved embedding API key could not be decrypted with the current encryption key.",
+    );
+    expect(body).toContain(
+      "Saved Google Books API key could not be decrypted with the current encryption key.",
+    );
+    expect(body).toContain(
+      "Saved LLM API key could not be decrypted with the current encryption key.",
+    );
+    expect(body).toContain(
+      "Saved digest delivery credentials could not be decrypted with the current encryption key.",
+    );
+    expect(body).toContain('name="clearDiscord"');
+    expect(body).toContain('name="clearSmtpCredentials"');
   });
 });

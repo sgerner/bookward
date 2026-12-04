@@ -65,4 +65,89 @@ describe("recommendation telemetry client", () => {
     expect(fetchMock).not.toHaveBeenCalled();
     client.destroy();
   });
+
+  it("emits visible events only when discovery tracking is enabled and shares one observer", async () => {
+    const { observeRecommendationVisibility } = await import("./telemetry");
+    const instances: FakeObserver[] = [];
+    const observed: HTMLElement[] = [];
+    const unobserved: HTMLElement[] = [];
+    const disconnectMock = vi.fn();
+    class FakeObserver {
+      readonly callback: IntersectionObserverCallback;
+      constructor(cb: IntersectionObserverCallback) {
+        this.callback = cb;
+        instances.push(this);
+      }
+      observe(target: Element) {
+        observed.push(target as HTMLElement);
+      }
+      unobserve(target: Element) {
+        unobserved.push(target as HTMLElement);
+      }
+      disconnect() {
+        disconnectMock();
+      }
+      trigger(target: Element, isIntersecting = true) {
+        this.callback(
+          [{ target, isIntersecting } as IntersectionObserverEntry],
+          this as unknown as IntersectionObserver,
+        );
+      }
+    }
+    vi.stubGlobal("IntersectionObserver", FakeObserver);
+    try {
+      const visibleIds: number[] = [];
+      const shortlistNode = {} as HTMLElement;
+      const secondDiscoverNode = {} as HTMLElement;
+      const shortlistAction = observeRecommendationVisibility(shortlistNode, {
+        candidateId: 42,
+        enabled: false,
+        onVisible: (id) => visibleIds.push(id),
+      });
+      expect(instances).toHaveLength(0);
+      expect(observed).toHaveLength(0);
+      expect(visibleIds).toEqual([]);
+
+      // Switching the card to discover and adding a second discover card shares one observer.
+      shortlistAction.update({
+        candidateId: 42,
+        enabled: true,
+        onVisible: (id) => visibleIds.push(id),
+      });
+      const secondAction = observeRecommendationVisibility(secondDiscoverNode, {
+        candidateId: 99,
+        enabled: true,
+        onVisible: (id) => visibleIds.push(id),
+      });
+      expect(instances).toHaveLength(1);
+      expect(observed).toEqual([shortlistNode, secondDiscoverNode]);
+      instances[0].trigger(shortlistNode, true);
+      instances[0].trigger(shortlistNode, true);
+      expect(visibleIds).toEqual([42]);
+      expect(unobserved).toEqual([shortlistNode]);
+      expect(disconnectMock).toHaveBeenCalledTimes(0);
+
+      const refreshed = {
+        candidateId: 42,
+        enabled: true,
+        runId: "fresh-run",
+        onVisible: (id: number) => visibleIds.push(id),
+      };
+      shortlistAction.update(refreshed);
+      instances[0].trigger(shortlistNode, true);
+      expect(visibleIds).toEqual([42, 42]);
+      shortlistAction.update({ ...refreshed, enabled: false });
+      shortlistAction.update(refreshed);
+      shortlistAction.update({ ...refreshed, runId: undefined });
+      instances[0].trigger(shortlistNode, true);
+      expect(visibleIds).toEqual([42, 42]);
+
+      secondAction.destroy();
+      expect(unobserved).toEqual([shortlistNode, shortlistNode, secondDiscoverNode]);
+      expect(disconnectMock).toHaveBeenCalledTimes(1);
+      shortlistAction.destroy();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

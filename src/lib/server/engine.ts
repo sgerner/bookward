@@ -1,10 +1,15 @@
 const env = process.env;
+import { error as httpError } from '@sveltejs/kit';
 import { RESTORE_FENCE_DETAIL } from '#lib/restore-fence.js';
 import {
 	ALLOWED_CLIENT_LABELS,
 	currentClientIp,
 	currentClientLabel,
-	currentSessionToken
+	currentEngineUnavailableReason,
+	currentEngineVerification,
+	currentExpectedProfileId,
+	currentSessionToken,
+	recordEngineVerification
 } from '#lib/server/request-context.js';
 
 const base = (env.ENGINE_URL || 'http://127.0.0.1:8000').replace(/\/$/, '');
@@ -47,9 +52,13 @@ function internalHeaders(headers?: HeadersInit, accept = 'application/json') {
   merged.delete('x-bookward-service');
   merged.delete('x-bookward-client-ip');
   merged.delete('x-bookward-client-label');
-  if (env.ENGINE_SERVICE_SECRET?.trim()) merged.set('x-bookward-service', env.ENGINE_SERVICE_SECRET);
+  merged.delete('x-bookward-profile');
+  const serviceSecret = env.ENGINE_SERVICE_SECRET?.trim();
+  if (serviceSecret) merged.set('x-bookward-service', serviceSecret);
   const session = currentSessionToken();
   if (session) merged.set('x-bookward-session', session);
+  const expectedProfile = currentExpectedProfileId();
+  if (expectedProfile) merged.set('x-bookward-profile', expectedProfile);
   const clientIp = currentClientIp();
   if (clientIp) merged.set('x-bookward-client-ip', clientIp);
   const clientLabel = currentClientLabel();
@@ -58,7 +67,44 @@ function internalHeaders(headers?: HeadersInit, accept = 'application/json') {
   }
   return merged;
 }
+export const SERVICE_AUTH_MISMATCH_CODE = 'service_auth_mismatch' as const;
+export type EngineErrorCode = typeof SERVICE_AUTH_MISMATCH_CODE;
+export type EngineUnavailableReason = 'unreachable' | typeof SERVICE_AUTH_MISMATCH_CODE;
+
 export const ENGINE_UNAVAILABLE_MESSAGE = "Bookward's recommendation engine is unavailable.";
+export const SERVICE_AUTH_MISMATCH_MESSAGE =
+  'Bookward is temporarily unavailable due to a server configuration mismatch. Ask an administrator to verify the service secret settings.';
+export const SERVICE_AUTH_WARN_COOLDOWN_MS = 60_000;
+
+let lastServiceAuthWarnAtMs: number | null = null;
+let suppressedServiceAuthMismatchCount = 0;
+
+export function resetServiceAuthWarningState(): void {
+  lastServiceAuthWarnAtMs = null;
+  suppressedServiceAuthMismatchCount = 0;
+}
+
+export function recordServiceAuthMismatchWarning(
+  context = 'request',
+  options: { now?: number; warn?: (message: string) => void } = {}
+): void {
+  const now = options.now ?? Date.now();
+  if (
+    lastServiceAuthWarnAtMs !== null &&
+    now - lastServiceAuthWarnAtMs < SERVICE_AUTH_WARN_COOLDOWN_MS
+  ) {
+    suppressedServiceAuthMismatchCount += 1;
+    return;
+  }
+  const suppressed = suppressedServiceAuthMismatchCount;
+  suppressedServiceAuthMismatchCount = 0;
+  lastServiceAuthWarnAtMs = now;
+  const warn = options.warn ?? console.warn;
+  const suffix = suppressed > 0 ? ` (${suppressed} mismatched requests suppressed).` : '.';
+  warn(
+    `[bookward] Engine service authentication mismatch (${SERVICE_AUTH_MISMATCH_CODE}) during ${context}: verify ENGINE_SERVICE_SECRET on the web server matches AFTERWORD_SERVICE_SECRET on the engine${suffix}`
+  );
+}
 
 function parseRetryAfter(headers: Headers): number | undefined {
   const raw = headers.get('retry-after')?.trim();
@@ -101,6 +147,53 @@ export class EngineError extends Error {
   }
 }
 
+export function isServiceAuthMismatch(
+  error: unknown
+): error is EngineError & { code: typeof SERVICE_AUTH_MISMATCH_CODE } {
+  return error instanceof EngineError && error.code === SERVICE_AUTH_MISMATCH_CODE;
+}
+
+export function isServiceAuthMismatchResponse(
+  status: number,
+  headers: Headers,
+  payload?: unknown
+): boolean {
+  if (status !== 403) return false;
+  if (headers.get('x-bookward-error-code') === SERVICE_AUTH_MISMATCH_CODE) return true;
+  return Boolean(
+    payload &&
+      typeof payload === 'object' &&
+      'code' in payload &&
+      (payload as { code?: unknown }).code === SERVICE_AUTH_MISMATCH_CODE
+  );
+}
+
+export function throwEngineUnavailable(
+  reasonOrError?: EngineUnavailableReason | unknown
+): never {
+  if (
+    reasonOrError === SERVICE_AUTH_MISMATCH_CODE ||
+    isServiceAuthMismatch(reasonOrError)
+  ) {
+    httpError(503, SERVICE_AUTH_MISMATCH_MESSAGE, {
+      code: SERVICE_AUTH_MISMATCH_CODE
+    });
+  }
+  httpError(503, ENGINE_UNAVAILABLE_MESSAGE);
+}
+
+function toServiceAuthMismatchError(context: string): EngineError {
+  recordServiceAuthMismatchWarning(context);
+  recordEngineVerification('unavailable', SERVICE_AUTH_MISMATCH_CODE);
+  return new EngineError(
+    SERVICE_AUTH_MISMATCH_MESSAGE,
+    503,
+    undefined,
+    true,
+    SERVICE_AUTH_MISMATCH_CODE
+  );
+}
+
 export function isEngineUnavailable(error: unknown): boolean {
   return !(error instanceof EngineError) || error.unavailable || error.status >= 500;
 }
@@ -113,6 +206,7 @@ export const ADMIN_DELETE_DEFERRED_MESSAGE =
 const SAFE_EXACT_5XX_MESSAGES = new Set([
   RESTORE_FENCE_DETAIL,
   'API token verification is busy. Try again shortly.',
+  'Password verification is busy. Try again shortly.',
   'Your Bookward profile is temporarily unavailable. Please try again.',
   'The account was created but its profile could not be initialized',
   SELF_DELETE_DEFERRED_MESSAGE,
@@ -122,7 +216,7 @@ const SAFE_EXACT_5XX_MESSAGES = new Set([
 ]);
 
 const SAFE_INTEGRATION_502_PREFIX =
-  /^(?:Librarr (?:request|search|download) failed:|Unable to fetch models\.dev catalog:|The SSO provider\b|Google Books preview failed:)/;
+  /^(?:Librarr (?:request|search|download) failed:|Unable to fetch models\.dev catalog:|Unable to fetch models from (?:ollama|openai-compatible) endpoint:|The SSO provider\b|Google Books preview failed:|LLM connection (?:check|test|verification) failed:)/;
 
 /**
  * Scrubs upstream error payloads before returning them to browsers or `/api/v1`
@@ -132,7 +226,8 @@ const SAFE_INTEGRATION_502_PREFIX =
  *   exception strings, proxy gateway messages, or upstream hostnames never leak
  *   through; only explicit user-facing recovery/config messages and `502`
  *   third-party integration prefixes (Librarr, models.dev, OIDC discovery,
- *   Google Books) are preserved when free of internal leaks.
+ *   Google Books, LLM reranker connection probes) are preserved when free of
+ *   internal leaks.
  * - `status < 500` preserves user-actionable validation/auth messages after
  *   redacting configured secrets, API/Bearer tokens, and URL credentials, while
  *   replacing stack traces, driver/OS exception names, and local filesystem
@@ -147,7 +242,11 @@ export function sanitizeEngineMessage(detail: unknown, status: number): string {
   if (!detail.trim()) return fallback;
 
   let cleaned = detail.trim();
-  for (const rawSecret of [env.ENGINE_SERVICE_SECRET, env.AFTERWORD_SECRET_KEY]) {
+  for (const rawSecret of [
+    env.ENGINE_SERVICE_SECRET,
+    env.AFTERWORD_SERVICE_SECRET,
+    env.AFTERWORD_SECRET_KEY
+  ]) {
     const secret = rawSecret?.trim();
     if (secret && cleaned.includes(secret)) {
       cleaned = cleaned.replaceAll(secret, '[redacted]');
@@ -186,9 +285,55 @@ export function sanitizeEngineMessage(detail: unknown, status: number): string {
   return cleaned;
 }
 
+export function sanitizeJobError(detail: unknown): string | null {
+  if (detail === undefined || detail === null) return null;
+  if (typeof detail === 'string' && !detail.trim()) return null;
+  return sanitizeEngineMessage(detail, 400);
+}
+
+function sanitizeJobValue(value: unknown, depth = 0): unknown {
+  if (depth > 6 || value === null || value === undefined) return value ?? null;
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeJobValue(item, depth + 1));
+  }
+  if (typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      if (key === 'lease_token' || key === 'heartbeat_at') continue;
+      if ((key === 'error' || key === 'last_error') && entry !== null && entry !== undefined) {
+        out[key] = sanitizeJobError(entry);
+      } else if (key === 'last_status' && typeof entry === 'string' && entry.startsWith('error:')) {
+        out[key] = `error:${sanitizeJobError(entry.slice('error:'.length)) ?? ''}`;
+      } else {
+        out[key] = sanitizeJobValue(entry, depth + 1);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+export function sanitizeJobResult(rawResult: unknown): Record<string, unknown> | null {
+  if (rawResult === undefined || rawResult === null) return null;
+  let parsed: unknown = rawResult;
+  if (typeof rawResult === 'string') {
+    const trimmed = rawResult.trim();
+    if (!trimmed) return null;
+    try {
+      parsed = JSON.parse(trimmed) as unknown;
+    } catch {
+      return null;
+    }
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return null;
+  }
+  return sanitizeJobValue(parsed) as Record<string, unknown>;
+}
+
 export const GOODREADS_CSV_MAX_BYTES = 10_000_000;
 export const GOODREADS_CSV_LIMIT_MESSAGE =
-  'Goodreads or StoryGraph CSV exports must be 10 MB or smaller (up to 20,000 books). Choose a smaller CSV file and try again.';
+  'CSV or TSV library exports must be 10 MB or smaller (up to 20,000 books). Choose a smaller file and try again.';
 export const OPML_MAX_BYTES = 2_000_000;
 export const OPML_LIMIT_MESSAGE =
   'OPML files must be 2 MB or smaller (up to 250 feeds). Choose a smaller OPML file and try again.';
@@ -222,20 +367,44 @@ export function engineStatus(error: unknown, passthroughStatus?: number): number
   return 503;
 }
 
-export type EngineResponse<T> = {
-  data: T;
-  headers: Headers;
-};
+function recordResponseVerification(
+  response: Response,
+  sanitizedMessage: string,
+  code?: string
+): void {
+  const { status } = response;
+  if (status === 401) {
+    recordEngineVerification('unauthenticated');
+    return;
+  }
+  if (status === 409 && code === 'profile_mismatch') {
+    recordEngineVerification('profile_mismatch');
+    return;
+  }
+  if (status === 403 && code === 'must_change_password') {
+    recordEngineVerification('must_change_password');
+    return;
+  }
+  if (status >= 500) {
+    const cacheControl = response.headers.get('cache-control')?.toLowerCase() ?? '';
+    const postAuthError =
+      code === 'restore_fence' ||
+      sanitizedMessage !== ENGINE_UNAVAILABLE_MESSAGE ||
+      cacheControl.includes('private');
+    recordEngineVerification(postAuthError ? 'authenticated' : 'unavailable');
+    return;
+  }
+  recordEngineVerification('authenticated');
+}
 
-export async function engineWithHeaders<T>(
+export async function engineFetch(
   path: string,
   init?: RequestInit,
+  accept = 'application/json',
   timeoutMs = 30_000
-): Promise<EngineResponse<T>> {
+): Promise<Response> {
   const timeout = AbortSignal.timeout(timeoutMs);
-  const headers = new Headers(init?.headers);
-  if (!(init?.body instanceof FormData) && !headers.has('content-type')) headers.set('content-type', 'application/json');
-  const requestHeaders = internalHeaders(headers);
+  const requestHeaders = internalHeaders(init?.headers, accept);
   let response: Response;
   try {
     response = await fetch(`${base}${path}`, {
@@ -245,6 +414,7 @@ export async function engineWithHeaders<T>(
     });
   } catch (error) {
     if (init?.signal?.aborted) throw error;
+    recordEngineVerification('unavailable');
     throw new EngineError(ENGINE_UNAVAILABLE_MESSAGE, 503, true);
   }
   if (!response.ok) {
@@ -252,26 +422,103 @@ export async function engineWithHeaders<T>(
       detail?: unknown;
       code?: unknown;
     };
+    if (isServiceAuthMismatchResponse(response.status, response.headers, payload)) {
+      throw toServiceAuthMismatchError(path === '/api/sources/opml' ? 'OPML export' : 'engine request');
+    }
+    const cleanCode = sanitizeEngineCode(payload.code);
+    const cleanMessage = sanitizeEngineMessage(payload.detail, response.status);
+    recordResponseVerification(response, cleanMessage, cleanCode);
     throw new EngineError(
-      sanitizeEngineMessage(payload.detail, response.status),
+      cleanMessage,
       response.status,
       parseRetryAfter(response.headers),
       undefined,
-      sanitizeEngineCode(payload.code)
+      cleanCode
     );
   }
+  recordEngineVerification('authenticated');
+  return response;
+}
+
+const deferredSessionLookups = new WeakMap<object, Promise<'ready' | 'failed'>>();
+
+export async function resolveDeferredSessionUser(
+  locals: App.Locals | undefined
+): Promise<'ready' | 'failed'> {
+  if (!locals || locals.engineUnavailable) return 'ready';
+  const verification = currentEngineVerification();
+  if (
+    verification === 'unauthenticated' ||
+    verification === 'profile_mismatch' ||
+    verification === 'must_change_password' ||
+    verification === 'unavailable'
+  ) {
+    if (verification === 'unavailable' && !locals.engineUnavailableReason) {
+      locals.engineUnavailableReason = currentEngineUnavailableReason() ?? 'unreachable';
+    }
+    return 'failed';
+  }
+  if (locals.user) {
+    if (locals.user.must_change_password) {
+      recordEngineVerification('must_change_password');
+      return 'failed';
+    }
+    return 'ready';
+  }
+  if (!currentSessionToken()) return 'ready';
+  const existing = deferredSessionLookups.get(locals);
+  if (existing) return existing;
+  const pending = (async (): Promise<'ready' | 'failed'> => {
+    try {
+      const user = await engine<NonNullable<App.Locals['user']>>('/auth/me');
+      locals.user = user;
+      if (user.must_change_password) {
+        recordEngineVerification('must_change_password');
+        return 'failed';
+      }
+      return 'ready';
+    } catch (error) {
+      if (!(error instanceof EngineError && error.status === 401)) {
+        locals.engineUnavailableReason = isServiceAuthMismatch(error)
+          ? SERVICE_AUTH_MISMATCH_CODE
+          : 'unreachable';
+      }
+      return 'failed';
+    } finally {
+      deferredSessionLookups.delete(locals);
+    }
+  })();
+  deferredSessionLookups.set(locals, pending);
+  return pending;
+}
+
+export async function engineWithHeaders<T>(
+  path: string,
+  init?: RequestInit,
+  timeoutMs = 30_000,
+): Promise<{ data: T; headers: Headers }> {
+  const headers = new Headers(init?.headers);
+  if (!(init?.body instanceof FormData) && !headers.has('content-type')) {
+    headers.set('content-type', 'application/json');
+  }
+  const response = await engineFetch(
+    path,
+    { ...init, headers },
+    'application/json',
+    timeoutMs,
+  );
   try {
-    return {
-      data: (await response.json()) as T,
-      headers: response.headers
-    };
+    const data = (await response.json()) as T;
+    return { data, headers: response.headers };
   } catch {
+    recordEngineVerification('unavailable');
     throw new EngineError(ENGINE_UNAVAILABLE_MESSAGE, 503, true);
   }
 }
 
 export async function engine<T>(path: string, init?: RequestInit, timeoutMs = 30_000): Promise<T> {
-  return (await engineWithHeaders<T>(path, init, timeoutMs)).data;
+  const { data } = await engineWithHeaders<T>(path, init, timeoutMs);
+  return data;
 }
 
 export async function engineStream(path: string, init?: RequestInit): Promise<Response> {
@@ -287,6 +534,7 @@ export async function engineStream(path: string, init?: RequestInit): Promise<Re
     });
   } catch (error) {
     if (init?.signal?.aborted) throw error;
+    recordEngineVerification('unavailable');
     throw new EngineError(ENGINE_UNAVAILABLE_MESSAGE, 503, true);
   }
   if (!response.ok) {
@@ -294,14 +542,21 @@ export async function engineStream(path: string, init?: RequestInit): Promise<Re
       detail?: unknown;
       code?: unknown;
     };
+    if (isServiceAuthMismatchResponse(response.status, response.headers, payload)) {
+      throw toServiceAuthMismatchError('engine stream');
+    }
+    const cleanCode = sanitizeEngineCode(payload.code);
+    const cleanMessage = sanitizeEngineMessage(payload.detail, response.status);
+    recordResponseVerification(response, cleanMessage, cleanCode);
     throw new EngineError(
-      sanitizeEngineMessage(payload.detail, response.status),
+      cleanMessage,
       response.status,
       parseRetryAfter(response.headers),
       undefined,
-      sanitizeEngineCode(payload.code)
+      cleanCode
     );
   }
+  recordEngineVerification('authenticated');
   if (!response.headers.get('content-type')?.toLowerCase().startsWith('text/event-stream')) {
     await response.body?.cancel();
     throw new EngineError('Engine did not return a Librarr event stream.', 501);

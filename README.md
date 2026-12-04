@@ -41,7 +41,7 @@ Choose the feeds that shape your recommendations. A permanent source can refresh
 
 - **Your data stays with you.** Bookward is self-hosted, uses SQLite, and does not ask for Goodreads or StoryGraph credentials. The default Docker binding is localhost.
 - **Recommendations are explainable.** Each book includes a match score, source, and plain-language reasons instead of an unexplained ranking.
-- **You control the inputs.** Import your Goodreads or The StoryGraph history, keep or disable the bundled upcoming-book sample, and add public lists from publishers, booksellers, newsletters, or other trusted sources.
+- **You control the inputs.** Import your history from Goodreads, The StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing, keep or disable the bundled upcoming-book sample, and add public lists from publishers, booksellers, newsletters, or other trusted sources.
 - **Discovery stays focused.** Shortlist recommendations, mark books Read to add them to your history, or find them in Librarr. Bookward does not track reading progress.
 - **Automation is optional and gentle.** Scheduled source refreshes and weekly Discord or email digests are off until you choose them. Delivery is recorded and retryable.
 - **It is comfortable to use.** The responsive interface includes keyboard-friendly controls, a skip-to-content link, accessible labels, light/dark/system modes, and reduced-motion support.
@@ -50,7 +50,7 @@ Choose the feeds that shape your recommendations. A permanent source can refresh
 
 ### For readers
 
-- Import a complete Goodreads or The StoryGraph CSV export (up to 10 MB or 20,000 books), including fractional ratings and read dates.
+- Import a complete CSV or TSV export (up to 10 MB or 20,000 books) from Goodreads, The StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing, including fractional ratings, read dates, and unread shelves.
 - Refresh recent Goodreads reads through a public read-shelf RSS feed.
 - Combine reading history with author, subject, and text-similarity signals.
 - Review recommendations in Discover, then shortlist, pass, or set one aside for later. Undo a recent choice, or revisit passed and deferred books from Past decisions. Mark a shortlisted book Read to add it to your history, with an optional rating.
@@ -112,7 +112,7 @@ Keep the engine port private; the versioned web proxy is the intended external A
 
 Bookward ranks books that it can find through your enabled sources; it does not invent titles or search every book in print. The ranking process is:
 
-1. **Build a candidate pool.** The bundled demo list, public feeds, and one-time imports provide books to consider. Goodreads and StoryGraph CSV exports and Goodreads RSS imports describe what you have read and how you rated it.
+1. **Build a candidate pool.** The bundled demo list, public feeds, and one-time imports provide books to consider. CSV and TSV exports (Goodreads, The StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, and LibraryThing) and Goodreads RSS imports describe what you have read and how you rated it.
 2. **Fill in available details.** The engine checks catalog sources for descriptions, subjects, publication dates, and covers. It prefers a synopsis over an opening sentence, checks returned identifiers, and combines useful fields from verified records. Rated reads with valid ISBNs also receive a separate metadata cache. It removes books it recognizes as already read or already shortlisted from the recommendation feed.
 3. **Compare book text.** The engine turns each book's title, author, description, and available subjects into a numeric representation called an *embedding*. For the default local provider, similar representations mainly reflect shared words and two-word phrases. Optional model-based providers can also match related wording. Read documents retain their existing title/author, stored genres and description template; the separate enriched-read metadata cache is not injected into those documents. Candidate documents use their available description and up to eight normalized subjects. Representations are cached and refreshed when source text changes.
    Before reuse, the engine also checks that a matching cache entry decodes to its declared, finite float32 vector shape. Each scoring pass carries the validated read-vector dimension into its separate candidate-vector lookup, so cached or newly generated candidates with a different dimension are rejected before cache writes. Forced rebuilds apply the same cross-set check before replacing the active vectors.
@@ -154,7 +154,7 @@ The default hashing provider runs on the Bookward engine host. If you choose a r
 ## How the app fits together
 
 ~~~
-Goodreads / StoryGraph CSV / RSS + trusted public lists
+CSV / TSV exports + Goodreads RSS + trusted public lists
                     |
                     v
           FastAPI engine + SQLite
@@ -231,7 +231,7 @@ On a new install, open `/login` and choose a username and password for the first
 
 ### 4. Make it yours
 
-1. Open **Settings** and import a full Goodreads or StoryGraph CSV export. RSS is useful for incremental Goodreads refreshes, but a CSV export is the way to bring in your complete history.
+1. Open **Settings** and import a full CSV or TSV export from Goodreads, The StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing. RSS is useful for incremental Goodreads refreshes, while a file export brings in your completed read history and syncs `to-read` and `currently-reading` shelf priors (kept outside Read History and Shortlist).
 2. Open **Sources** and keep only the public lists you trust. Add your own permanent feeds or one-time imports when you find a good list.
 3. Review the explanation on each recommendation, then shortlist the books you want to keep.
 4. Optionally connect Librarr under **Settings** and choose ebook or audiobook as the default waitlist format.
@@ -259,7 +259,7 @@ docker compose down
 
 Bookward creates an online backup for each active profile every 24 hours and keeps the latest 7 profile snapshots in the separate `afterword-backups` Docker volume. It also backs up the account registry under `auth-registry/`. Each profile snapshot has a matching generated-key recovery file beside it; both files are owner-only in private directories. Settings shows the current profile's last successful backup, lets that profile create a snapshot, and restores only that profile after you type `RESTORE`. Restore makes an extra safety snapshot first. Configure `BACKUP_INTERVAL_HOURS=0` to disable scheduled snapshots; `BACKUP_RETENTION_COUNT` changes how many scheduled or manual snapshots are kept. Set `BACKUP_DIR` only to a directory mounted persistently into the engine container. For disaster recovery, preserve the `afterword-backups` volume separately from `afterword-data`; `docker compose down -v` removes both.
 
-Profile snapshots include that profile's data and encrypted integration credentials. To clear a rate-limited sign-in lockout without restoring a snapshot, open **Manage accounts** and select **Unlock**, or run `docker compose exec engine python -m afterword_engine.auth_admin unlock <username>` (pass `--all` to clear every active lockout). The shared identity registry also has a separate operator disaster-recovery command. Stop the engine before restoring it: `docker compose run --rm engine python -m afterword_engine.auth_admin list`, then `docker compose run --rm engine python -m afterword_engine.auth_admin restore <snapshot-id> --confirm`. Restore revokes all restored sessions and API tokens; users sign in again and integrations need new tokens. When Bookward generated the Fernet key, the private backup volume keeps a matching `secret.key` recovery file for each profile snapshot; restoring a snapshot restores its generated key too. If you set `AFTERWORD_SECRET_KEY` yourself, that value is not copied into backups and must be restored from your deployment's secret store. Snapshot and key files never appear in browser responses. Keep both Docker volumes or copy the private backup directory to secure storage outside the host.
+Profile snapshots include that profile's data and encrypted integration credentials. If Bookward starts on a missing data volume while snapshots already exist in `afterword-backups`, or rolls back an interrupted restore, it places a persistent recovery hold on that profile database or account registry, pausing scheduled snapshots and retention pruning—even across restores and confirmed manual backups—until a host operator inspects holds with `docker compose exec engine python -m afterword_engine.auth_admin holds` and explicitly releases the hold with `docker compose exec engine python -m afterword_engine.auth_admin release-hold <profile-id|auth> --confirm`. To clear a rate-limited sign-in lockout without restoring a snapshot, open **Manage accounts** and select **Unlock**, or run `docker compose exec engine python -m afterword_engine.auth_admin unlock <username>` (pass `--ip <ip-or-/24-or-/48-cidr>` to target a specific client address or logged subnet, `--sessions` to clear only `/account` session confirmation lockouts, or `--all` to clear every active lockout). If an interrupted profile restore cannot automatically roll back to its safety snapshot, **Manage accounts** surfaces the fenced profile ID and a host operator can inspect or unfence it via CLI with `docker compose exec engine python -m afterword_engine.auth_admin fenced` and `docker compose exec engine python -m afterword_engine.auth_admin clear-journal <profile-id> --confirm`. The shared identity registry also has a separate operator disaster-recovery command. Stop the engine before restoring it: `docker compose run --rm engine python -m afterword_engine.auth_admin list`, then `docker compose run --rm engine python -m afterword_engine.auth_admin restore <snapshot-id> --confirm`. Restore refuses to run while the engine holds its process lock, revokes all restored sessions and API tokens, preserves newer live profile databases, keys, backups, and interrupted-restore journals on disk, and scrubs accounts marked as deleted; users sign in again and integrations need new tokens. When Bookward generated the Fernet key, the private backup volume keeps a matching `secret.key` recovery file for each profile snapshot; restoring a snapshot restores that profile's generated key without touching the dedicated `auth_registry.secret.key` signing key (and if `AFTERWORD_SECRET_KEY` was configured later, Bookward still accepts a valid snapshot `.secret.key` sidecar and re-seals restored integration secrets under the active profile key). If you set `AFTERWORD_SECRET_KEY` yourself, generate a valid 32-byte urlsafe base64 Fernet key with `openssl rand -base64 32 | tr '+/' '-_'`: Bookward uses the raw key for the shared auth registry and `legacy` profile, derives isolated `HKDF-SHA256` Fernet keys per secondary profile, and atomically migrates (while keeping read/restore compatibility fallbacks for) pre-HKDF `AFTERWORD_SECRET_KEY` ciphertexts and pre-existing `.secret.key` files. That root key value is not copied into backups and must be restored from your deployment's secret store. Snapshot and key files never appear in browser responses. Keep both Docker volumes or copy the private backup directory to secure storage outside the host.
 
 ### Accounts and single sign-on
 
@@ -299,8 +299,9 @@ Copy `.env.example` to `.env` for Docker, or export variables in the shell for a
 | `PROTOCOL_HEADER` / `HOST_HEADER` | Optional reverse-proxy header names (such as `x-forwarded-proto` and `x-forwarded-host`) read at runtime when `ORIGIN` is blank. Must **only** be set behind a proxy that strips/overwrites client-supplied copies without direct port access (otherwise a client could send `x-forwarded-proto: http` and make login/OIDC cookies lose `Secure`). Untrusted `X-Forwarded-*` headers are stripped unless configured here. |
 | `AFTERWORD_PUBLIC_URL` | Base URL included in Discord and email digest links. |
 | `BIND_ADDRESS` | Host interface for the Docker web port; keep `127.0.0.1` unless you have a secured deployment. |
+| `HOST_PORT` | Host TCP port mapped to container port `3000` in Docker Compose; defaults to `3000`. Update `ORIGIN` and `AFTERWORD_PUBLIC_URL` to match when changing it for direct HTTP access. |
 | `ADDRESS_HEADER` / `XFF_DEPTH` | Optional reverse-proxy client IP header (such as `x-forwarded-for`) and trusted proxy hop count for the web container (`ENGINE_SERVICE_SECRET` is required when `ADDRESS_HEADER` is set). Leave `ADDRESS_HEADER` blank for direct socket detection. In the default configuration (no `ADDRESS_HEADER` and no `ENGINE_SERVICE_SECRET`), **everyone shares ONE lockout bucket** (ten bad passwords for an account lock that account for everyone for 15 minutes, repeatably). |
-| `BODY_SIZE_LIMIT` | Maximum HTTP request body accepted by the Node web server; defaults to `12M` so Goodreads or StoryGraph CSV exports up to 10 MB (20,000 books) can upload. |
+| `BODY_SIZE_LIMIT` | Maximum HTTP request body accepted by the Node web server; defaults to `12M` so CSV and TSV library exports up to 10 MB (20,000 books) can upload. |
 | `AFTERWORD_AUTH_USERNAME` / `AFTERWORD_AUTH_PASSWORD` | Optional one-time bootstrap credentials for the first administrator, or compatibility migration from existing Basic authentication. |
 | `ENGINE_SERVICE_SECRET` | Private credential shared by the web and engine containers; required for the engine to accept forwarded client IPs and required when `ADDRESS_HEADER` is configured. When unset, all requests through the web container share one lockout bucket. |
 | `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` | Optional OpenID Connect provider configuration. |
@@ -311,14 +312,15 @@ Copy `.env.example` to `.env` for Docker, or export variables in the shell for a
 | `EMBEDDING_BACKEND` / `EMBEDDING_MODEL` | Provider and model selected by the engine. |
 | `EMBEDDING_URL` / `EMBEDDING_API_KEY` | Endpoint and optional key for remote or Ollama providers. |
 | `SOURCE_SYNC_INTERVAL_HOURS` | First-install default for permanent-source polling; the UI can change it later. |
-| `AFTERWORD_SECRET_KEY` | Optional Fernet key; if omitted, Docker generates one in its data volume. |
+| `AFTERWORD_SECRET_KEY` | Optional 32-byte urlsafe base64 Fernet root key (`openssl rand -base64 32 | tr '+/' '-_'`). Validated at startup with whitespace trimmed; uses the raw key for the shared auth registry and `legacy`, derives per-profile `HKDF-SHA256` Fernet keys for secondary profiles, and migrates/falls back from pre-HKDF `AFTERWORD_SECRET_KEY` ciphertexts and pre-existing `.secret.key` files. If omitted, Docker manages dedicated key files in its data volume. |
 | `BACKUP_INTERVAL_HOURS` | Scheduled SQLite snapshot cadence; set `0` to disable. Defaults to 24 hours. |
 | `BACKUP_RETENTION_COUNT` | Number of newest automatic and manual snapshots to retain. Defaults to 7. |
-| `BACKUP_DIR` | Optional backup path inside the engine container; mount it persistently when set. Defaults to `/backups`, on its own `afterword-backups` Docker volume. |
+| `BACKUP_DIR` | Optional backup path inside the engine container for Docker Compose (`compose.yaml` maps `BACKUP_DIR` to `AFTERWORD_BACKUP_DIR=${BACKUP_DIR:-/backups}` on the `afterword-backups` Docker volume); mount it persistently when set. Standalone `bookward-engine` containers (defaulting to `/backups`) and local engine runs (defaulting to `<AFTERWORD_DB parent>/backups`) read `AFTERWORD_BACKUP_DIR` directly — `Settings` (`env_prefix="AFTERWORD_"`, `extra="ignore"`) ignores unprefixed `BACKUP_DIR` outside Compose. |
 | `RETENTION_ENABLED` | Default for scheduled background pruning of aged unattributed telemetry, dismissed/stale embeddings, and terminal operational rows (`AFTERWORD_RETENTION_ENABLED` for local engine runs); defaults conservatively to `false` and can be toggled per profile in Settings. |
-| `EVIDENCE_ROTATION_ENABLED` | Default for rotating unreferenced scoring batches and oldest unattributed replay snapshots when the 512 MiB evidence budget crosses 80% (`AFTERWORD_EVIDENCE_ROTATION_ENABLED` for local engine runs); defaults conservatively to `false` and can be toggled per profile in Settings. |
+| `EVIDENCE_ROTATION_ENABLED` | Default for rotating unreferenced scoring batches and oldest unattributed replay snapshots when the 2 GiB evidence budget crosses 80% (`AFTERWORD_EVIDENCE_ROTATION_ENABLED` for local engine runs); defaults conservatively to `false` and can be toggled per profile in Settings. |
 | `EMBEDDING_ALLOWED_HOSTS` | Comma-separated private hostnames allowed to receive embedding requests; defaults to `ollama`. |
 | `LIBRARR_ALLOWED_HOSTS` | Comma-separated private hostnames allowed to receive the Librarr API key. |
+| `LLM_RERANK_ALLOWED_HOSTS` | Optional comma-separated local runtime hostnames explicitly opted in for LLM reranking (`AFTERWORD_LLM_RERANK_ALLOWED_HOSTS` for local engine runs; empty by default). If an API key is configured for an allowlisted `http://` host, the key is sent unencrypted over HTTP. |
 
 The engine also persists source cadence and application settings in SQLite, so changes made in the UI survive restarts.
 
@@ -345,14 +347,21 @@ uv run --project engine python scripts/community_smoke.py
 # (omit BOOKWARD_SMOKE_FULL_STACK=1 for lightweight external/mock smoke checks)
 docker compose --profile ollama -f compose.yaml config --quiet
 docker compose --profile ollama -f compose.yaml -f compose.gpu.yaml config --quiet
-ORIGIN=http://127.0.0.1:3000 ADDRESS_HEADER=x-forwarded-for XFF_DEPTH=1 \
+SMOKE_PORT="${SMOKE_PORT:-13000}"
+BIND_ADDRESS=127.0.0.1 HOST_PORT="$SMOKE_PORT" \
+  ORIGIN="http://127.0.0.1:$SMOKE_PORT" \
+  AFTERWORD_PUBLIC_URL="http://127.0.0.1:$SMOKE_PORT" \
+  PROTOCOL_HEADER= HOST_HEADER= \
+  ADDRESS_HEADER=x-forwarded-for XFF_DEPTH=1 \
+  OIDC_AUTO_LOGIN=false AFTERWORD_AUTH_PASSWORD= OIDC_ISSUER= \
+  EMBEDDING_BACKEND=local EMBEDDING_MODEL=hashing-768 \
   BACKUP_INTERVAL_HOURS=0 SOURCE_SYNC_INTERVAL_HOURS=0 \
   ENGINE_SERVICE_SECRET="$(openssl rand -hex 32)" \
-  docker compose -p bookward-smoke up --build -d --wait
-BOOKWARD_SMOKE_URL=http://127.0.0.1:3000 BOOKWARD_SMOKE_FULL_STACK=1 \
+  docker compose --env-file /dev/null -p bookward-smoke up --build -d --wait
+BOOKWARD_SMOKE_URL="http://127.0.0.1:$SMOKE_PORT" BOOKWARD_SMOKE_FULL_STACK=1 \
   uv run --project engine python scripts/community_smoke.py
-test "$(docker compose -p bookward-smoke logs engine 2>&1 | grep -c 'Rate-limited login password verification')" -eq 2
-docker compose -p bookward-smoke down -v
+test "$(docker compose --env-file /dev/null -p bookward-smoke logs engine 2>&1 | grep -c 'Rate-limited login password verification')" -eq 2
+docker compose --env-file /dev/null -p bookward-smoke down -v
 ~~~
 
 The frontend suite covers Svelte/type checks, Node unit tests, and real headless Chrome/Chromium DOM tests (set `CHROME_BIN` to use a specific browser binary when Chrome or Chromium is not at a standard OS path, on `PATH`, or in `~/.cache/ms-playwright`); `npm run check` fails on Svelte warnings (compiler, accessibility, and CSS).
@@ -401,13 +410,13 @@ The UI intentionally shows a retryable 503 page when the engine is unavailable. 
 
 The default local embedder is intentionally small and predictable. FastEmbed, Ollama, and remote providers may download a model or take longer during their first indexing pass. Check **Settings** and the engine terminal for progress.
 
-### CSV or Goodreads import is incomplete
+### CSV, TSV, or Goodreads import is incomplete
 
-Use a full Goodreads or StoryGraph CSV export for historical data. The Goodreads RSS feed is designed for incremental refreshes of recent reads, not for reconstructing an entire library.
+Use a full CSV or TSV export from Goodreads, The StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing for historical data. The Goodreads RSS feed is designed for incremental refreshes of recent reads, not for reconstructing an entire library.
 
-Goodreads CSV imports also store `Additional Authors` on completed reads and `to-read` / `currently-reading` shelf items for co-author matching. Upgrading an existing database adds empty `additional_authors` columns without a backfill, so previously imported reads and shelves match no secondary co-authors until you re-import your Goodreads CSV export (Goodreads RSS feeds only include the primary author). Because `candidates` has no `additional_authors` column, structured co-author matching is read/shelf-side only: a read with `additional_authors` hides a candidate credited to that co-author, whereas a single-author read only matches a co-authored candidate when both contributors appear in `candidates.author` or the records share a valid ISBN or verified work ID. Partial contributor overlap requires an exact/genre-edition title match (intentionally matching co-credited editions of the same title while requiring the full contributor set to match before applying omitted-subtitle prefix matching).
+Goodreads, The StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, and LibraryThing exports also store secondary co-authors on completed reads and `to-read` / `currently-reading` shelf items for co-author matching. Upgrading an existing database adds empty `additional_authors` columns without a backfill, so previously imported reads and shelves match no secondary co-authors until you re-import your library export (Goodreads RSS feeds only include the primary author). Because `candidates` has no `additional_authors` column, structured co-author matching is read/shelf-side only: a read with `additional_authors` hides a candidate credited to that co-author, whereas a single-author read only matches a co-authored candidate when both contributors appear in `candidates.author` or the records share a valid ISBN or verified work ID. Partial contributor overlap requires an exact/genre-edition title match (intentionally matching co-credited editions of the same title while requiring the full contributor set to match before applying omitted-subtitle prefix matching).
 
-Goodreads CSV, StoryGraph CSV, and manual historical imports contribute time-based read outcomes only when they include a valid completion date. Their import time is not treated as the date the book was read; current manual read marks still use their creation time when no date is supplied.
+CSV and TSV historical imports (Goodreads, StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, and LibraryThing) and manual historical imports contribute time-based read outcomes only when they include a valid completion date. Their import time is not treated as the date the book was read; current manual read marks still use their creation time when no date is supplied.
 
 ### Librarr works in Docker but not locally (or vice versa)
 

@@ -7,6 +7,7 @@ import argparse
 import base64
 from bisect import bisect_left
 from collections import defaultdict
+from collections.abc import Mapping
 from datetime import UTC, date, datetime
 from email.utils import parsedate_to_datetime
 import json
@@ -19,6 +20,10 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from afterword_engine.embeddings import content_hash
+from afterword_engine.event_reversals import (
+    is_feedback_undone,
+    parse_undo_feedback_event_id,
+)
 from afterword_engine.identity import ReadIdentityIndex, book_identity
 from afterword_engine.ingestion import read_identity_rows_with_current_verified_work_ids
 from afterword_engine.scoring import document
@@ -322,6 +327,15 @@ def load_corpus(path):
                 if "metadata_field_provenance" in tables
                 else []
             ),
+            **(
+                {
+                    "recommendation_events": [
+                        dict(r) for r in con.execute("SELECT * FROM recommendation_events")
+                    ]
+                }
+                if "recommendation_events" in tables
+                else {}
+            ),
         }
         return _normalize_loaded_corpus(
             raw_data,
@@ -347,7 +361,7 @@ def prepare(data, backend, model):
     valid = []
     excluded = {"unrated": 0, "undated": 0, "missing_or_stale_vector": 0, "duplicate_work": 0}
     for item in projected_reads:
-        if item.get("rating") is None or not 1 <= float(item["rating"]) <= 5:
+        if item.get("rating") is None or not 0 < float(item["rating"]) <= 5:
             excluded["unrated"] += 1
             continue
         date = read_time(item.get("read_at"))
@@ -469,11 +483,11 @@ def baseline(reads, vectors, candidates, candidate_vectors):
     history = vectors / np.maximum(norms, 1e-12)
     query = candidate_vectors / np.maximum(np.linalg.norm(candidate_vectors, axis=1, keepdims=True), 1e-12)
     similarities = query @ history.T
-    positive = np.array([r["rating"] >= 4 for r in reads])
-    negative = np.array([r["rating"] <= 2 for r in reads])
+    positive = np.array([float(r["rating"]) >= 3.5 for r in reads])
+    negative = np.array([0 < float(r["rating"]) <= 2.5 for r in reads])
     best_positive = similarities[:, positive].max(axis=1) if positive.any() else np.full(len(candidates), .25)
     best_negative = similarities[:, negative].max(axis=1) if negative.any() else np.zeros(len(candidates))
-    authors = {r["author"].casefold() for r in reads if r["rating"] >= 4}
+    authors = {r["author"].casefold() for r in reads if float(r["rating"]) >= 3.5}
     bonus = np.array([7 if c["author"].casefold() in authors else 0 for c in candidates])
     return np.round(np.clip(42 + 48 * best_positive - 24 * best_negative + bonus, 0, 100), 1)
 
@@ -527,10 +541,23 @@ def prepare_feedback_streaks(data):
     library imports cannot leak into the history available when the user decided.
     """
     normalized = _normalize_loaded_corpus(data) if "feedback" in data else {"feedback": []}
+    undone_from_events: set[int] = set()
+    for ev in data.get("recommendation_events", ()) if isinstance(data, Mapping) else ():
+        if isinstance(ev, Mapping):
+            target = parse_undo_feedback_event_id(ev.get("event_key"))
+            if target is not None:
+                undone_from_events.add(target)
     dated_events = []
     for index, raw in enumerate(normalized.get("feedback", [])):
-        if raw.get("undone_at"):
+        if is_feedback_undone(raw):
             continue
+        raw_id = raw.get("id")
+        if raw_id is not None and not isinstance(raw_id, bool):
+            try:
+                if int(raw_id) in undone_from_events:
+                    continue
+            except (TypeError, ValueError, OverflowError):
+                pass
         when = read_time(raw.get("created_at"))
         if when is None:
             continue

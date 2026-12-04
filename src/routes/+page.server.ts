@@ -1,4 +1,4 @@
-import { error as httpError, fail as kitFail } from "@sveltejs/kit";
+import { fail as kitFail, redirect } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
 import {
   normalizeCatalogQuality,
@@ -6,22 +6,60 @@ import {
   type CatalogQuality,
 } from "#lib/catalog-quality.js";
 import {
+  SESSION_COOKIE,
+  sessionCookieDeleteOptions,
+} from "#lib/server/cookies.js";
+import {
   EngineError,
   GOODREADS_CSV_LIMIT_MESSAGE,
   GOODREADS_CSV_MAX_BYTES,
   OPML_LIMIT_MESSAGE,
   OPML_MAX_BYTES,
   engine,
+  engineWithHeaders,
   engineStatus,
   isPayloadTooLarge,
+  resolveDeferredSessionUser,
+  sanitizeJobError,
+  throwEngineUnavailable,
 } from "#lib/server/engine.js";
+import { formatReadingSourceProvider } from "#lib/reading-sources.js";
 import {
   RESTORE_FENCE_DETAIL,
   isRestoreFenceMessage,
 } from "#lib/restore-fence.js";
-import { toPageBook } from "#lib/server/recommendations.js";
+import {
+  readDecisionFilter,
+  readView,
+  type CandidateEligibilityPatch,
+  type HydratedOverviewSlices,
+} from "#lib/page-state.js";
+import {
+  RATING_VALIDATION_MESSAGE,
+  isQuarterStarRating,
+  parseStarRating,
+} from "#lib/reading-history-ratings.js";
+import {
+  normalizeIanaTimeZone,
+  parseOptionalReadAtInput,
+} from "#lib/reading-history-dates.js";
+import {
+  buildEngineOverviewPath,
+  mapOverviewSlicePayload,
+} from "#lib/server/overview.js";
+import {
+  toPageBook,
+  toRecommendationsPage,
+  type UpstreamRecommendationsPage,
+} from "#lib/server/recommendations.js";
+import { hasCachedFormData, requestFormData } from "#lib/server/request-context.js";
 import { z } from "zod";
 import { fallbackBackupStatus, type BackupStatus } from "#lib/backup-status.js";
+import {
+  INVALID_LLM_RERANK_MODE_MESSAGE,
+  parseLlmRerankMode,
+} from "#lib/llm-rerank.js";
+import { IDLE_OVERVIEW_JOBS } from "#lib/job-tracker.js";
 
 type SourceFilters = {
   include_genres: string[];
@@ -36,15 +74,20 @@ type Overview = {
     accepted_candidates?: number;
     recommended_candidates?: number;
     decision_candidates?: number;
+    shortlist_candidates?: number;
   };
+  hydrated?: Partial<HydratedOverviewSlices>;
   preparation?: {
     active?: boolean;
     scanning?: boolean;
     scoring?: boolean;
   };
+  jobs?: unknown;
   recommendation_run_id?: string;
+  recommendations_has_more?: boolean;
   recommendations: Array<{
     id: number;
+    recommendation_run_id?: string;
     title: string;
     author: string;
     description: string;
@@ -62,7 +105,6 @@ type Overview = {
     source_enabled?: boolean;
     quality_status?: string | null;
   }>;
-  recommendations_has_more?: boolean;
   recommendation_genres?: string[];
   decisions?: Overview["recommendations"];
   decisions_has_more?: boolean;
@@ -73,6 +115,8 @@ type Overview = {
     author: string;
     rating: number | null;
     read_at: string | null;
+    source?: string;
+    created_at?: string;
   }>;
   sources: Array<{
     id: number;
@@ -107,10 +151,16 @@ type Overview = {
     digest: DigestSettings;
     llm_rerank?: {
       enabled: boolean;
+      mode?: string;
       provider: string;
       api_url: string;
       model: string;
       api_key_set: boolean;
+      last_status?: string;
+      last_error?: string;
+      last_attempt_at?: string;
+      last_success_at?: string;
+      cooldown_until?: string;
     };
     api_tokens: Array<{
       id: number;
@@ -120,7 +170,19 @@ type Overview = {
       last_used_at: string | null;
       revoked_at: string | null;
     }>;
+    unreadable_secrets?: string[];
   };
+};
+
+type DigestDelivery = {
+  id: string;
+  period_key: string;
+  channel: "discord" | "email";
+  status: "pending" | "sent" | "failed";
+  error: string | null;
+  created_at: string;
+  updated_at: string;
+  sent_at: string | null;
 };
 
 type DigestSettings = {
@@ -142,63 +204,180 @@ type DigestSettings = {
   smtp_username_set: boolean;
   smtp_password_set: boolean;
   last_period: string;
-  last_delivery: {
-    id: string;
-    period_key: string;
-    channel: "discord" | "email";
-    status: "pending" | "sent" | "failed";
-    error: string | null;
-    created_at: string;
-    updated_at: string;
-    sent_at: string | null;
-  } | null;
+  last_delivery: DigestDelivery | null;
+  channel_deliveries?: {
+    discord: DigestDelivery | null;
+    email: DigestDelivery | null;
+  };
 };
 
-const distinctGenres = (items: Array<{ genres: string[] }>) => {
-  const seen = new Map<string, string>();
-  for (const item of items) {
-    for (const raw of item.genres ?? []) {
-      const cleaned = String(raw ?? "").trim();
-      if (cleaned && !seen.has(cleaned.toLowerCase())) {
-        seen.set(cleaned.toLowerCase(), cleaned);
+const toProfileLlmRerank = (
+  raw: Overview["settings"]["llm_rerank"] | undefined,
+  fallback?: {
+    enabled?: boolean;
+    mode?: string;
+    provider?: string;
+    api_url?: string;
+    model?: string;
+    api_key_set?: boolean;
+    last_status?: string;
+  },
+) => ({
+  enabled: raw?.enabled ?? fallback?.enabled ?? false,
+  mode: raw?.mode ?? fallback?.mode ?? "",
+  provider: raw?.provider ?? fallback?.provider ?? "",
+  api_url:
+    raw?.api_url ??
+    fallback?.api_url ??
+    "https://api.openai.com/v1/chat/completions",
+  model: raw?.model ?? fallback?.model ?? "gpt-4o-mini",
+  api_key_set: raw?.api_key_set ?? fallback?.api_key_set ?? false,
+  last_status: raw?.last_status ?? fallback?.last_status ?? "",
+  last_error: raw?.last_error ?? "",
+  last_attempt_at: raw?.last_attempt_at ?? "",
+  last_success_at: raw?.last_success_at ?? "",
+  cooldown_until: raw?.cooldown_until ?? "",
+});
+
+const NON_DISCOVER_VIEWS = new Set(["saved", "decisions", "sources", "settings"]);
+
+async function resolveExplicitLoadView(
+  url: URL,
+  request: Request | undefined,
+): Promise<string | null> {
+  const explicitView = url.searchParams.get("view")?.trim() || null;
+  if (explicitView) return explicitView;
+  if (request?.method === "POST") {
+    const contentType = request.headers?.get("content-type") || "";
+    const isFormBody =
+      contentType.includes("multipart/form-data") ||
+      contentType.includes("application/x-www-form-urlencoded");
+    if (isFormBody && (!request.bodyUsed || hasCachedFormData(request))) {
+      try {
+        const form = await requestFormData(request);
+        const submittedView = form.get("view");
+        if (typeof submittedView === "string" && submittedView.trim()) {
+          return submittedView.trim();
+        }
+      } catch {
+        return null;
       }
     }
   }
-  return [...seen.values()].sort((left, right) => left.localeCompare(right));
-};
+  return null;
+}
 
-export const load: PageServerLoad = async ({ url, locals }) => {
-  if (locals?.engineUnavailable) {
-    throw httpError(503, "Bookward's recommendation engine is unavailable.");
+function shouldTrackDiscoverImpressions(
+  explicitView: string | null,
+  url: URL,
+  request: Request | undefined,
+): boolean {
+  const isInvalidatedDataRequest = (() => {
+    if (url.searchParams.has("x-sveltekit-invalidated")) return true;
+    if (request?.headers?.get("x-sveltekit-invalidated")?.trim()) return true;
+    if (!request?.url) return false;
+    try {
+      return new URL(request.url).searchParams.has("x-sveltekit-invalidated");
+    } catch {
+      return false;
+    }
+  })();
+  const isMutationOrRevalidation =
+    Boolean(request?.method && !["GET", "HEAD"].includes(request.method)) ||
+    isInvalidatedDataRequest;
+  if (explicitView) {
+    if (explicitView === "discover") return true;
+    if (NON_DISCOVER_VIEWS.has(explicitView)) return false;
+    return !isMutationOrRevalidation;
   }
-  const overviewRequest = engine<Overview>(
-    "/api/overview?recommendation_limit=24&decision_limit=24",
+  return !isMutationOrRevalidation;
+}
+
+export const load: PageServerLoad = async ({ url, request, isDataRequest, locals, cookies }) => {
+  if (locals?.engineUnavailable) {
+    throwEngineUnavailable(locals.engineUnavailableReason);
+  }
+  if ((await resolveDeferredSessionUser(locals)) === "failed") {
+    if (locals?.user?.must_change_password) {
+      throw redirect(303, "/account?force_password_change=1");
+    }
+    throwEngineUnavailable(locals?.engineUnavailableReason);
+  }
+  type DigestReviewResponse = {
+    ids?: unknown[];
+    items?: Overview["recommendations"];
+    found?: boolean;
+    recommendation_run_id?: string;
+  };
+  const explicitView = await resolveExplicitLoadView(url, request);
+  const activeView = readView(explicitView);
+  const trackImpressions = shouldTrackDiscoverImpressions(
+    explicitView,
+    url,
+    request,
   );
+  const decisionFilter =
+    activeView === "decisions"
+      ? readDecisionFilter(url.searchParams.get("filter"))
+      : undefined;
+  const initialDecisionStatus =
+    activeView === "decisions" &&
+    (decisionFilter === "maybe_later" || decisionFilter === "rejected")
+      ? decisionFilter
+      : null;
+  const decisionSliceRequest = initialDecisionStatus
+    ? engineWithHeaders<UpstreamRecommendationsPage>(
+        `/api/recommendations?status=${initialDecisionStatus}&limit=24&offset=0`,
+      ).catch(() => null)
+    : Promise.resolve(null);
   const fetchBackupStatus = () =>
     engine<BackupStatus>("/api/backups")
-      .then((status) => ({ ...fallbackBackupStatus, ...status }))
+      .then((status) => ({
+        ...fallbackBackupStatus,
+        ...status,
+        recovery_hold: Boolean(status.recovery_hold),
+        recovery_hold_at: status.recovery_hold_at ?? null,
+      }))
       .catch(() => fallbackBackupStatus);
-  const isSettings = url.searchParams.get("view") === "settings";
+  let digestPeriod =
+    activeView === "discover" ? url.searchParams.get("digest_period") : null;
+  let review: DigestReviewResponse | null = null;
+  if (digestPeriod) {
+    review = await engine<DigestReviewResponse>(
+      `/api/digest/review?period=${encodeURIComponent(digestPeriod)}`,
+    ).catch(() => null);
+    if (review?.found === false) {
+      digestPeriod = null;
+    }
+  }
+  const hasDigestReview = Boolean(digestPeriod && review);
+  const shouldTrackDiscoverRun =
+    activeView === "discover" && !hasDigestReview && !isDataRequest && trackImpressions;
+  const overviewPath = buildEngineOverviewPath({
+    view: activeView,
+    filter: decisionFilter,
+    recommendationLimit: 24,
+    decisionLimit: 24,
+    trackImpressions: activeView === "discover" && !hasDigestReview ? shouldTrackDiscoverRun : undefined,
+    trackRecommendations: !(digestPeriod && review),
+  });
+  const overviewRequest = engine<Overview>(overviewPath);
+  const isSettings = activeView === "settings";
   const backupStatusRequest = isSettings
     ? fetchBackupStatus()
     : Promise.resolve(null);
   const catalogQualityRequest = isSettings
     ? engine<unknown>("/api/candidates/quality").catch(() => null)
     : Promise.resolve(null);
-  let digestPeriod = url.searchParams.get("digest_period");
-  const digestReviewRequest = digestPeriod
-    ? engine<{
-        ids?: unknown[];
-        items?: Overview["recommendations"];
-        found?: boolean;
-      }>(`/api/digest/review?period=${encodeURIComponent(digestPeriod)}`).catch(
-        () => null,
-      )
-    : Promise.resolve(null);
   let overview: Overview;
   try {
     overview = await overviewRequest;
   } catch (error) {
+    if (error instanceof EngineError && error.status === 401) {
+      cookies?.delete(SESSION_COOKIE, sessionCookieDeleteOptions(url));
+      const next = `${url.pathname}${url.search}`;
+      throw redirect(303, `/login?next=${encodeURIComponent(next)}`);
+    }
     if (
       error instanceof EngineError &&
       error.status === 503 &&
@@ -207,7 +386,7 @@ export const load: PageServerLoad = async ({ url, locals }) => {
       const [initialBackupStatus] = await Promise.all([
         backupStatusRequest,
         catalogQualityRequest,
-        digestReviewRequest,
+        decisionSliceRequest,
       ]);
       const backupStatus = initialBackupStatus ?? (await fetchBackupStatus());
       const defaultDigest: DigestSettings = {
@@ -242,8 +421,17 @@ export const load: PageServerLoad = async ({ url, locals }) => {
         decisions: [],
         decisions_has_more: false,
         decision_genres: [],
+        decision_slice: null,
         history: [],
         readCount: 0,
+        shortlistCount: 0,
+        overviewJobs: IDLE_OVERVIEW_JOBS,
+        hydrated: {
+          discover: false,
+          saved: false,
+          decisions: false,
+          history: false,
+        },
         backupStatus,
         catalogQuality: normalizeCatalogQuality(null),
         digestReview: {
@@ -258,6 +446,7 @@ export const load: PageServerLoad = async ({ url, locals }) => {
           goodreads_rss_last_status: "",
           goodreads_rss_last_attempt_at: "",
           goodreads_rss_last_error: "",
+          default_source_id: null as number | null,
           default_source_enabled: 1,
           librar_url: "",
           librar_connected: 0,
@@ -272,109 +461,98 @@ export const load: PageServerLoad = async ({ url, locals }) => {
           google_books_api_key_set: false,
           source_sync_interval_hours: 24,
           digest: defaultDigest,
-          llm_rerank: {
-            enabled: false,
-            provider: "",
-            api_url: "",
-            model: "",
-            api_key_set: false,
-          },
+          llm_rerank: toProfileLlmRerank(undefined),
           api_tokens: [],
+          unreadable_secrets: [] as string[],
         },
       };
     }
-    throw httpError(503, "Bookward's recommendation engine is unavailable.");
+    throwEngineUnavailable(error);
   }
-  const [backupStatus, rawCatalogQuality] = await Promise.all([
+  const [rawBackupStatus, rawCatalogQuality, rawDecisionSlice] = await Promise.all([
     backupStatusRequest,
     catalogQualityRequest,
+    decisionSliceRequest,
   ]);
+  const backupStatus: BackupStatus | null = rawBackupStatus
+    ? {
+        ...rawBackupStatus,
+        recovery_hold: Boolean(rawBackupStatus.recovery_hold),
+        recovery_hold_at: rawBackupStatus.recovery_hold_at ?? null,
+      }
+    : null;
   const catalogQuality = isSettings ? normalizeCatalogQuality(rawCatalogQuality) : null;
   const builtIn = overview.sources.find((source) => source.is_default);
-  const rawRunId = overview.recommendation_run_id ?? "";
-  const books = overview.recommendations.map((book) =>
-    toPageBook({
-      ...book,
-      recommendation_run_id: book.status === "recommended" ? rawRunId : "",
-    }),
-  );
-  const runId = books.some((book) => book.status === "recommended")
-    ? rawRunId
-    : "";
+  const mappedOverview = mapOverviewSlicePayload(overview, {
+    trackDiscoverRun: shouldTrackDiscoverRun,
+  });
+  const { books } = mappedOverview;
+  const mappedDecisionSlice =
+    initialDecisionStatus && rawDecisionSlice
+      ? toRecommendationsPage({
+          data: rawDecisionSlice.data,
+          headers: rawDecisionSlice.headers,
+          limit: 24,
+        })
+      : null;
+  const decisionSlice = mappedDecisionSlice
+    ? {
+        status: initialDecisionStatus!,
+        items: mappedDecisionSlice.items,
+        has_more: mappedDecisionSlice.has_more,
+      }
+    : null;
   const overviewBooksById = new Map(books.map((book) => [book.id, book]));
-  const decisions = (overview.decisions ?? []).map((book) =>
-    toPageBook({ ...book, recommendation_run_id: "" }),
-  );
   let digestReviewIds: number[] = [];
   let digestReviewBooks: typeof books = [];
-  if (digestPeriod) {
-    const review = await digestReviewRequest;
-    if (review) {
-      digestReviewIds = Array.isArray(review.ids)
-        ? review.ids.filter((value): value is number => Number.isInteger(value))
-        : [];
-      if (review.found === false) {
-        digestPeriod = null;
-        digestReviewIds = [];
-      } else if (Array.isArray(review.items)) {
-        digestReviewBooks = review.items.map((item) => {
-          const existing = overviewBooksById.get(item.id);
-          return existing ?? toPageBook({ ...item, recommendation_run_id: "" });
-        });
-      } else {
-        digestReviewBooks = digestReviewIds
-          .map((id) => overviewBooksById.get(id))
-          .filter((item): item is (typeof books)[number] => Boolean(item && item.status === "recommended"));
-      }
+  if (digestPeriod && review) {
+    digestReviewIds = Array.isArray(review.ids)
+      ? review.ids.filter((value): value is number => Number.isInteger(value))
+      : [];
+    const digestRunId =
+      typeof review.recommendation_run_id === "string"
+        ? review.recommendation_run_id.trim()
+        : "";
+    if (Array.isArray(review.items)) {
+      digestReviewBooks = review.items.map((item) =>
+        toPageBook({
+          ...item,
+          recommendation_run_id:
+            item.status === "recommended"
+              ? item.recommendation_run_id?.trim() || digestRunId
+              : "",
+        }),
+      );
+    } else {
+      digestReviewBooks = digestReviewIds
+        .map((id) => overviewBooksById.get(id))
+        .filter((item): item is (typeof books)[number] => Boolean(item && item.status === "recommended"));
     }
   }
-  const recommendationGenres = Array.isArray(overview.recommendation_genres)
-    ? distinctGenres([{ genres: overview.recommendation_genres }])
-    : distinctGenres(books.filter((book) => book.status === "recommended"));
-  const decisionGenres = Array.isArray(overview.decision_genres)
-    ? distinctGenres([{ genres: overview.decision_genres }])
-    : distinctGenres(decisions);
-  const fallbackDecisionCount =
-    books.filter((book) => book.status === "saved" || book.status === "imported")
-      .length + decisions.length;
-  const candidateCount =
-    typeof overview.counts?.candidates === "number"
-      ? overview.counts.candidates
-      : books.length + decisions.length;
-  const acceptedCandidateCount =
-    typeof overview.counts?.accepted_candidates === "number"
-      ? overview.counts.accepted_candidates
-      : books.length + decisions.length;
-  const priorDecisionCount =
-    typeof overview.counts?.decision_candidates === "number"
-      ? overview.counts.decision_candidates
-      : fallbackDecisionCount;
-  const preparationScanning = Boolean(overview.preparation?.scanning);
-  const preparationScoring = Boolean(overview.preparation?.scoring);
-  const preparation = {
-    active: Boolean(
-      overview.preparation?.active || preparationScanning || preparationScoring,
-    ),
-    scanning: preparationScanning,
-    scoring: preparationScoring,
-  };
   return {
     user: locals.user,
     restoreFenced: false,
     restoreFenceDetail: "",
-    recommendation_run_id: runId,
+    recommendation_run_id: mappedOverview.recommendation_run_id,
     books,
-    recommendations_has_more: overview.recommendations_has_more === true,
-    recommendation_genres: recommendationGenres,
-    decisions,
-    decisions_has_more: overview.decisions_has_more === true,
-    decision_genres: decisionGenres,
-    history: overview.history,
-    readCount: overview.counts?.reads ?? overview.history.length,
-    candidateCount,
-    acceptedCandidateCount,
-    priorDecisionCount,
-    preparation,
+    recommendations_has_more: mappedOverview.recommendations_has_more,
+    recommendation_genres: mappedOverview.recommendation_genres,
+    decisions: mappedOverview.decisions,
+    decisions_has_more: mappedOverview.decisions_has_more,
+    decision_genres: mappedOverview.decision_genres,
+    decision_slice: decisionSlice,
+    history: mappedOverview.history,
+    readCount: mappedOverview.readCount,
+    shortlistCount: mappedOverview.shortlistCount,
+    candidateCount: mappedOverview.candidateCount,
+    acceptedCandidateCount: mappedOverview.acceptedCandidateCount,
+    priorDecisionCount: mappedOverview.priorDecisionCount,
+    preparation: mappedOverview.preparation,
+    overviewJobs: mappedOverview.overviewJobs,
+    hydrated:
+      activeView === "discover" && !hasDigestReview && !shouldTrackDiscoverRun
+        ? { ...mappedOverview.hydrated, discover: true }
+        : mappedOverview.hydrated,
     backupStatus,
     catalogQuality,
     digestReview: {
@@ -386,6 +564,9 @@ export const load: PageServerLoad = async ({ url, locals }) => {
       .filter((source) => !source.is_default)
       .map((source) => ({
         ...source,
+        last_status: source.last_status?.startsWith("error:")
+          ? `error:${sanitizeJobError(source.last_status.slice("error:".length)) ?? ""}`
+          : source.last_status,
         label: source.name,
         is_custom: source.is_custom ?? source.kind === "web",
       })),
@@ -395,16 +576,21 @@ export const load: PageServerLoad = async ({ url, locals }) => {
       goodreads_rss_last_status: overview.settings.goodreads_rss_last_status ?? "",
       goodreads_rss_last_attempt_at: overview.settings.goodreads_rss_last_attempt_at ?? "",
       goodreads_rss_last_error: overview.settings.goodreads_rss_last_error ?? "",
+      default_source_id: builtIn?.id ?? null,
       default_source_enabled: builtIn?.enabled ?? 1,
       librar_url: overview.settings.librarr_url,
       librar_connected: overview.settings.librarr_api_key_set ? 1 : 0,
       ...overview.settings,
+      llm_rerank: toProfileLlmRerank(overview.settings.llm_rerank),
       source_sync_interval_hours: overview.settings.source_sync_interval_hours ?? 24,
       digest: overview.settings.digest,
       // Keep the UI compatible while an already-running engine is being
       // restarted onto the API-token migration.
       api_tokens: Array.isArray(overview.settings.api_tokens)
         ? overview.settings.api_tokens
+        : [],
+      unreadable_secrets: Array.isArray(overview.settings.unreadable_secrets)
+        ? overview.settings.unreadable_secrets
         : [],
     },
   };
@@ -414,6 +600,40 @@ const idSchema = z.coerce.number().int().positive();
 const urlSchema = z.url();
 const fail = <T extends { message: string }>(statusCode: number, data: T) =>
   kitFail(statusCode, { ...data, error: true as const });
+const normalizeQueuedJobId = (value: unknown): string | null => {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return trimmed ? trimmed : null;
+  }
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return String(value);
+  }
+  return null;
+};
+const collectQueuedJobIds = (...values: unknown[]): string[] => {
+  const ids: string[] = [];
+  for (const value of values) {
+    const normalized = normalizeQueuedJobId(value);
+    if (normalized && !ids.includes(normalized)) ids.push(normalized);
+  }
+  return ids;
+};
+const withQueuedJobId = <T extends Record<string, unknown>>(
+  payload: T,
+  rawJobId: unknown,
+) => {
+  const jobId = normalizeQueuedJobId(rawJobId);
+  return jobId ? { ...payload, job_id: jobId } : payload;
+};
+const withQueuedJobIds = <T extends Record<string, unknown>>(
+  payload: T,
+  rawJobIds: readonly unknown[],
+) => {
+  const ids = collectQueuedJobIds(...rawJobIds);
+  if (ids.length === 0) return payload;
+  if (ids.length === 1) return { ...payload, job_id: ids[0] };
+  return { ...payload, job_id: ids[0], job_ids: ids };
+};
 const comparableSourceUrl = (value: string) => {
   try {
     return new URL(value).href;
@@ -449,33 +669,67 @@ const optionalFormText = (data: FormData, key: string) => {
 };
 const parseReadAtDateInput = (
   raw: string,
-): { ok: true; value: string | undefined } | { ok: false; message: string } => {
-  const cleaned = raw.trim();
-  if (!cleaned) return { ok: true, value: undefined };
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(cleaned)) {
-    return { ok: false, message: "Enter a valid completion date (YYYY-MM-DD)." };
-  }
-  const [year, month, day] = cleaned.split("-").map(Number);
-  const parsed = new Date(Date.UTC(year, month - 1, day));
-  if (
-    Number.isNaN(parsed.valueOf()) ||
-    parsed.getUTCFullYear() !== year ||
-    parsed.getUTCMonth() + 1 !== month ||
-    parsed.getUTCDate() !== day
-  ) {
-    return { ok: false, message: "Enter a valid completion date (YYYY-MM-DD)." };
-  }
-  const todayUtc = new Date().toISOString().slice(0, 10);
-  if (cleaned > todayUtc) {
-    return { ok: false, message: "Completion date cannot be in the future." };
-  }
-  return { ok: true, value: cleaned };
-};
+  timezone?: unknown,
+) => parseOptionalReadAtInput(raw, timezone);
 const toPageSource = (source: Overview["sources"][number]) => ({
   ...source,
+  ...(source.last_status !== undefined
+    ? {
+        last_status: source.last_status?.startsWith("error:")
+          ? `error:${sanitizeJobError(source.last_status.slice("error:".length)) ?? ""}`
+          : source.last_status,
+      }
+    : {}),
   label: source.name,
   is_custom: source.is_custom ?? source.kind === "web",
 });
+type EngineCandidateEligibilityItem = {
+  id?: unknown;
+  source_id?: unknown;
+  source_name?: unknown;
+  source_enabled?: unknown;
+  source_filter_eligible?: unknown;
+  quality_status?: unknown;
+  explanation?: unknown;
+};
+const toCandidateEligibilityDelta = (
+  raw: unknown,
+): CandidateEligibilityPatch[] | undefined => {
+  if (!Array.isArray(raw)) return undefined;
+  const patches: CandidateEligibilityPatch[] = [];
+  for (const entry of raw as EngineCandidateEligibilityItem[]) {
+    const id = Number(entry?.id);
+    if (!Number.isInteger(id) || id <= 0) continue;
+    const explanation = Array.isArray(entry?.explanation)
+      ? entry.explanation.filter((item): item is string => typeof item === "string")
+      : undefined;
+    patches.push({
+      id,
+      ...(entry?.source_id === null || typeof entry?.source_id === "number"
+        ? { source_id: entry.source_id }
+        : {}),
+      ...(entry?.source_name === null || typeof entry?.source_name === "string"
+        ? { source_name: entry.source_name }
+        : {}),
+      ...(typeof entry?.source_enabled === "boolean"
+        ? { source_enabled: entry.source_enabled }
+        : {}),
+      ...(typeof entry?.source_filter_eligible === "boolean"
+        ? { source_filter_eligible: entry.source_filter_eligible }
+        : {}),
+      ...(entry?.quality_status === null || typeof entry?.quality_status === "string"
+        ? { quality_status: entry.quality_status }
+        : {}),
+      ...(explanation
+        ? {
+            explanation,
+            reason: explanation.join(" · "),
+          }
+        : {}),
+    });
+  }
+  return patches;
+};
 const updateSourceLifecycle = async (
   rawId: FormDataEntryValue | null,
   rawLifecycle: FormDataEntryValue | null,
@@ -486,32 +740,72 @@ const updateSourceLifecycle = async (
     return fail(400, { message: "Invalid source." });
   try {
     const updated = await engine<{
+      job_id?: string | number | null;
       source?: Overview["sources"][number] | null;
+      candidate_eligibility?: unknown;
     }>(`/api/sources/${id.data}`, {
       method: "PUT",
       body: JSON.stringify({ lifecycle: lifecycle.data }),
     });
-    return {
-      message:
-        lifecycle.data === "one_time"
-          ? "Source changed to a one-time import."
-          : "Source restored to a permanent feed.",
-      delta: updated?.source
-        ? { sourceUpsert: toPageSource(updated.source) }
-        : {
-            sourcePatch: {
-              id: id.data,
-              lifecycle: lifecycle.data,
-              ...(lifecycle.data === "one_time"
-                ? { last_scanned_at: null, last_attempted_at: null }
-                : {}),
-            },
+    const candidateEligibility = toCandidateEligibilityDelta(
+      updated?.candidate_eligibility,
+    );
+    const jobId = normalizeQueuedJobId(updated?.job_id);
+    const scanSuffix = jobId ? "; a fresh scan is queued." : ".";
+    return withQueuedJobId(
+      {
+        message:
+          lifecycle.data === "one_time"
+            ? `Source changed to a one-time import${scanSuffix}`
+            : `Source restored to a permanent feed${scanSuffix}`,
+        delta: {
+          ...(updated?.source
+          ? { sourceUpsert: toPageSource(updated.source) }
+          : {
+              sourcePatch: {
+                id: id.data,
+                lifecycle: lifecycle.data,
+                ...(lifecycle.data === "one_time"
+                  ? { last_scanned_at: null, last_attempted_at: null }
+                  : {}),
+              },
+            }),
+            ...(candidateEligibility ? { candidateEligibility } : {}),
           },
-    };
+        },
+        jobId,
+      );
   } catch (error) {
     return fail(engineStatus(error), { message: message(error) });
   }
 };
+type SyncedShelves = Partial<Record<"to-read" | "currently-reading", number>>;
+
+function formatSyncedShelvesSummary(
+  shelves?: SyncedShelves | null,
+  shelfItems?: number | null,
+): string | null {
+  if (shelves) {
+    const toRead = Math.max(0, Math.trunc(Number(shelves["to-read"] ?? 0) || 0));
+    const currentlyReading = Math.max(
+      0,
+      Math.trunc(Number(shelves["currently-reading"] ?? 0) || 0),
+    );
+    const total = toRead + currentlyReading;
+    if (total > 0) {
+      const parts: string[] = [];
+      if (toRead > 0) parts.push(`${toRead} to-read`);
+      if (currentlyReading > 0) parts.push(`${currentlyReading} currently-reading`);
+      const shelfNoun = total === 1 ? "shelf book" : "shelf books";
+      return `${total} ${shelfNoun} (${parts.join(", ")})`;
+    }
+  }
+  const fallbackTotal = Math.max(0, Math.trunc(Number(shelfItems ?? 0) || 0));
+  if (fallbackTotal === 0) return null;
+  const fallbackNoun = fallbackTotal === 1 ? "shelf book" : "shelf books";
+  return `${fallbackTotal} ${fallbackNoun}`;
+}
+
 async function handleCsvImport(request: Request) {
   let incoming: FormData;
   try {
@@ -524,21 +818,58 @@ async function handleCsvImport(request: Request) {
   }
   const file = incoming.get("file");
   if (!(file instanceof File) || file.size === 0)
-    return fail(400, { message: "Choose a Goodreads or StoryGraph CSV export." });
+    return fail(400, { message: "Choose a CSV or TSV library export." });
   if (file.size > GOODREADS_CSV_MAX_BYTES)
     return fail(413, { message: GOODREADS_CSV_LIMIT_MESSAGE });
   const body = new FormData();
   body.set("file", file, file.name);
   try {
-    const result = await engine<{ imported: number; source?: string }>(
+    const result = await engine<{
+      imported: number;
+      source?: string;
+      shelves?: SyncedShelves;
+      shelf_items?: number;
+      job_id?: string | number | null;
+    }>(
       "/api/import/csv",
       { method: "POST", body },
     );
-    const provider =
-      result.source === "storygraph_csv" ? "The StoryGraph" : "Goodreads";
+    const provider = formatReadingSourceProvider(result.source);
     const noun = result.imported === 1 ? "book" : "books";
+    const shelfSummary = formatSyncedShelvesSummary(
+      result.shelves,
+      result.shelf_items,
+    );
+    const importSummary = shelfSummary
+      ? result.imported === 0
+        ? `Synced ${shelfSummary} from ${provider}`
+        : `Imported ${result.imported} ${noun} and synced ${shelfSummary} from ${provider}`
+      : `Imported ${result.imported} ${noun} from ${provider}`;
+    const jobId = normalizeQueuedJobId(result.job_id);
+    if (jobId) {
+      const job = await waitForJob(jobId, 20);
+      if (job.status === "complete") {
+        return {
+          message: `${importSummary} and refreshed recommendations.`,
+          reloadWorkspace: true,
+        };
+      }
+      if (job.status === "failed") {
+        return fail(502, {
+          message:
+            sanitizeJobError(job.error) ||
+            `${importSummary}, but recommendation refresh failed.`,
+        });
+      }
+      return {
+        message: `${importSummary}. Recommendation refresh is still running (${jobId.slice(0, 8)}).`,
+        reloadWorkspace: true,
+        job_id: jobId,
+        pending: true,
+      };
+    }
     return {
-      message: `Imported ${result.imported} ${noun} from ${provider}.`,
+      message: `${importSummary}.`,
       reloadWorkspace: true,
     };
   } catch (error) {
@@ -612,35 +943,71 @@ async function handleOpmlImport(request: Request) {
       imported > 0
         ? `Added ${imported} ${noun}${suffix}; background scan queued.`
         : `No new sources added${suffix}.`;
-    return {
-      message: summary,
-      ...(imported > 0 ? { reloadWorkspace: true } : {}),
-      opmlImport: {
-        imported,
-        duplicates,
-        skipped,
-        skipReasons,
+    return withQueuedJobId(
+      {
+        message: summary,
+        ...(imported > 0 ? { reloadWorkspace: true } : {}),
+        opmlImport: {
+          imported,
+          duplicates,
+          skipped,
+          skipReasons,
+        },
       },
-    };
+      result.job_id,
+    );
   } catch (error) {
     return fail(engineStatus(error), { message: message(error) });
   }
 }
+const backupNoticeFormatter = new Intl.DateTimeFormat("en", {
+  dateStyle: "medium",
+  timeStyle: "short",
+  timeZone: "UTC",
+});
+
+function formatBackupNoticeTimestamp(value: string): string {
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.valueOf())) return "just now";
+  return `${backupNoticeFormatter.format(parsed)} UTC`;
+}
+
 export const actions: Actions = {
-  createBackup: async () => {
+  createBackup: async ({ request }) => {
+    const data = request ? await request.formData().catch(() => new FormData()) : new FormData();
+    const confirmHold =
+      formText(data, "confirmRecoveryHold") === "CONFIRM" ||
+      formText(data, "confirmClearHold") === "CONFIRM";
     try {
       const result = await engine<{
         backup: { created_at: string };
         status?: Partial<BackupStatus>;
       }>(
         "/api/backups/create",
-        { method: "POST", body: "{}" },
+        {
+          method: "POST",
+          body: JSON.stringify(
+            confirmHold ? { confirm_recovery_hold: true } : {},
+          ),
+        },
         10 * 60_000,
       );
       return {
-        message: `Backup created at ${result.backup.created_at}.`,
+        message: `Backup created (${formatBackupNoticeTimestamp(result.backup.created_at)}).`,
         ...(result.status && typeof result.status === "object"
-          ? { delta: { backupStatus: result.status } }
+          ? {
+              delta: {
+                backupStatus: {
+                  ...result.status,
+                  ...(typeof result.status.recovery_hold === "boolean"
+                    ? { recovery_hold: Boolean(result.status.recovery_hold) }
+                    : {}),
+                  ...("recovery_hold_at" in result.status
+                    ? { recovery_hold_at: result.status.recovery_hold_at ?? null }
+                    : {}),
+                },
+              },
+            }
           : {}),
       };
     } catch (error) {
@@ -758,10 +1125,15 @@ export const actions: Actions = {
       const result = await engine<{
         restored_backup?: string;
         safety_backup?: { id?: string } | null;
-      }>(`/api/backups/${encodeURIComponent(id.data)}/restore`, {
-        method: "POST",
-        body: "{}",
-      }, 10 * 60_000);
+        status?: Partial<BackupStatus>;
+      }>(
+        `/api/backups/${encodeURIComponent(id.data)}/restore`,
+        {
+          method: "POST",
+          body: "{}",
+        },
+        10 * 60_000,
+      );
       const recoveredWithoutSafetySnapshot =
         Boolean(result?.restored_backup) &&
         result?.safety_backup?.id === result?.restored_backup;
@@ -770,6 +1142,9 @@ export const actions: Actions = {
           ? "Database restored from snapshot and recovery mode cleared."
           : "Database restored. A safety backup of the previous database was created first.",
         reloadWorkspace: true,
+        ...(result?.status && typeof result.status === "object"
+          ? { delta: { backupStatus: result.status } }
+          : {}),
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
@@ -875,24 +1250,31 @@ export const actions: Actions = {
         typeof result?.status === "string" && result.status
           ? result.status
           : status.data;
+      const movedToDormantNew =
+        status.data === "recommended" && effectiveStatus === "new";
       const messages = {
         saved: "Saved to your shortlist.",
         rejected: "Passed on this recommendation.",
         maybe_later: "Set aside for later.",
-        recommended: "Returned to Discover.",
+        recommended: movedToDormantNew
+          ? "Removed from your shortlist."
+          : "Returned to Discover.",
       };
       return {
         message: messages[status.data],
+        ...(movedToDormantNew ? { status: "new" as const } : {}),
         ...(result.decision_id
           ? {
               undo_id: result.decision_id,
               id: id.data,
-              undo_label: {
-                saved: "shortlisting this book",
-                rejected: "passing on this book",
-                maybe_later: "setting this book aside",
-                recommended: "restoring this book",
-              }[status.data],
+              undo_label: movedToDormantNew
+                ? "removing this book from your shortlist"
+                : {
+                    saved: "shortlisting this book",
+                    rejected: "passing on this book",
+                    maybe_later: "setting this book aside",
+                    recommended: "restoring this book",
+                  }[status.data],
             }
           : {}),
         delta: {
@@ -923,37 +1305,59 @@ export const actions: Actions = {
     }
     try {
       if (decisions.length === 1) {
-        const result = await engine<{ id?: number; status?: string }>(
+        const result = await engine<{ id?: unknown; status?: unknown }>(
           `/api/recommendations/${decisions[0].id}/undo`,
           {
             method: "POST",
             body: JSON.stringify({ decision_id: decisions[0].decision_id }),
           },
         );
+        const restoredId = Number(result?.id);
+        const resolvedId =
+          Number.isInteger(restoredId) && restoredId > 0
+            ? restoredId
+            : decisions[0].id;
         const effectiveStatus =
-          typeof result?.status === "string" && result.status
-            ? result.status
+          typeof result?.status === "string" && result.status.trim()
+            ? result.status.trim()
             : "recommended";
         return {
           message: "Decision undone.",
           delta: {
-            books: [{ id: decisions[0].id, status: effectiveStatus }],
+            books: [{ id: resolvedId, status: effectiveStatus }],
           },
+          ...(effectiveStatus !== "recommended"
+            ? { undone_items: [{ id: resolvedId, status: effectiveStatus }] }
+            : {}),
         };
       }
       const result = await engine<{
-        items?: Array<{ id: number; status: string }>;
+        items?: Array<{ id?: unknown; status?: unknown }>;
       }>("/api/recommendations/bulk-undo", {
         method: "POST",
         body: JSON.stringify({ decisions }),
       });
+      const parsedItems = Array.isArray(result?.items)
+        ? result.items
+            .map((item) => ({
+              id: Number(item?.id),
+              status:
+                typeof item?.status === "string" ? item.status.trim() : "",
+            }))
+            .filter(
+              (item) => Number.isInteger(item.id) && item.id > 0 && item.status,
+            )
+        : [];
       const books =
-        Array.isArray(result?.items) && result.items.length > 0
-          ? result.items.map((item) => ({ id: item.id, status: item.status }))
+        parsedItems.length > 0
+          ? parsedItems
           : decisions.map((item) => ({ id: item.id, status: "recommended" }));
       return {
         message: "Decisions undone.",
         delta: { books },
+        ...(parsedItems.some((item) => item.status !== "recommended")
+          ? { undone_items: parsedItems }
+          : {}),
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
@@ -962,17 +1366,36 @@ export const actions: Actions = {
   markRead: async ({ request }) => {
     const data = await request.formData();
     const id = idSchema.safeParse(data.get("id"));
-    const rawRating = formText(data, "rating");
-    const rating = rawRating ? Number(rawRating) : undefined;
+    const rawRatingEntry = data.get("rating");
+    const rawRating =
+      typeof rawRatingEntry === "string" ? rawRatingEntry.trim() : "";
+    const parsedRating =
+      rawRatingEntry instanceof File
+        ? ({ ok: false, message: RATING_VALIDATION_MESSAGE } as const)
+        : rawRating
+          ? parseStarRating(rawRating)
+          : ({ ok: true, value: null } as const);
+    const rating =
+      parsedRating.ok && parsedRating.value !== null
+        ? parsedRating.value
+        : undefined;
     const historical = ["1", "true", "on"].includes(
       formText(data, "historical").toLowerCase(),
     );
-    const parsedReadAt = parseReadAtDateInput(formText(data, "read_at"));
+    const callerTimezone = normalizeIanaTimeZone(formText(data, "timezone"));
+    const parsedReadAt = parseReadAtDateInput(
+      formText(data, "read_at"),
+      callerTimezone,
+    );
     if (
       !id.success ||
-      (rating !== undefined && (!Number.isInteger(rating) || rating < 1 || rating > 5))
+      !parsedRating.ok ||
+      (rating !== undefined && !isQuarterStarRating(rating))
     ) {
-      return fail(400, { message: "Choose a valid book and an optional rating from 1 to 5." });
+      return fail(400, {
+        message:
+          "Choose a valid book and an optional rating in 0.25-star increments from 0.25 to 5.",
+      });
     }
     if (!parsedReadAt.ok) {
       return fail(400, { message: parsedReadAt.message });
@@ -988,16 +1411,43 @@ export const actions: Actions = {
         source?: string;
         created_at?: string;
         already_present?: boolean;
+        transitioned_shortlist_ids?: number[];
+        job_id?: string | number | null;
+        read_work_identities_job_id?: string | number | null;
+        read_metadata_job_id?: string | number | null;
       }>(`/api/recommendations/${id.data}/read`, {
         method: "POST",
         body: JSON.stringify({
           ...(rating === undefined ? {} : { rating }),
           ...(historical ? { historical: true } : {}),
           ...(parsedReadAt.value === undefined ? {} : { read_at: parsedReadAt.value }),
+          ...(callerTimezone ? { timezone: callerTimezone } : {}),
         }),
       });
+      const siblingIds = Array.isArray(result?.transitioned_shortlist_ids)
+        ? [
+            ...new Set(
+              result.transitioned_shortlist_ids.filter(
+                (cid): cid is number =>
+                  typeof cid === "number" &&
+                  Number.isInteger(cid) &&
+                  cid > 0 &&
+                  cid !== id.data,
+              ),
+            ),
+          ]
+        : [];
+      const primaryJobId = normalizeQueuedJobId(result?.job_id);
+      const allJobIds = collectQueuedJobIds(
+        result?.job_id,
+        result?.read_work_identities_job_id,
+        result?.read_metadata_job_id,
+      );
       const delta = {
-        books: [{ id: id.data, status: "read" }],
+        books: [
+          { id: id.data, status: "read" },
+          ...siblingIds.map((cid) => ({ id: cid, status: "read" })),
+        ],
         ...(typeof result?.read_id === "number"
           ? {
               read: {
@@ -1021,19 +1471,18 @@ export const actions: Actions = {
             }
           : {}),
       };
-      if (historical) {
-        return {
-          message: rating === undefined
-            ? "Added past read to your reading history."
-            : `Added past read to your reading history with a ${rating}-star rating.`,
-          delta,
-        };
-      }
-      return {
-        message: rating === undefined
+      const messageText = historical
+        ? rating === undefined
+          ? "Added past read to your reading history."
+          : `Added past read to your reading history with a ${rating}-star rating.`
+        : rating === undefined
           ? "Marked Read and added to your history."
-          : `Marked Read and added to your history with a ${rating}-star rating.`,
+          : `Marked Read and added to your history with a ${rating}-star rating.`;
+      return {
+        message: messageText,
         delta,
+        ...(primaryJobId ? { job_id: primaryJobId } : {}),
+        ...(allJobIds.length > (primaryJobId ? 1 : 0) ? { job_ids: allJobIds } : {}),
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
@@ -1104,6 +1553,7 @@ export const actions: Actions = {
           : url.data;
       const created = await engine<{
         id?: number;
+        job_id?: string | number | null;
         source?: Overview["sources"][number] | null;
       }>("/api/sources", {
         method: "POST",
@@ -1114,6 +1564,7 @@ export const actions: Actions = {
           filters,
         }),
       });
+      const jobId = normalizeQueuedJobId(created?.job_id);
       const detectedSummary =
         filters.include_genres.length > 0 && untaggedCount > 0
           ? preview.count > 0
@@ -1138,15 +1589,14 @@ export const actions: Actions = {
               last_attempted_at: null,
             })
           : null;
-      if (zeroMatch) {
-        return {
-          message: `Zero-match ${lifecycle === "one_time" ? "one-time import" : "permanent source"} confirmed and added; its first scan is queued (0 of ${rawCount} book${rawCount === 1 ? "" : "s"} matched).`,
-          ...(sourceUpsert ? { delta: { sourceUpsert } } : {}),
-        };
-      }
+      const messageText = zeroMatch
+        ? `Zero-match ${lifecycle === "one_time" ? "one-time import" : "permanent source"} confirmed and added; its first scan is queued (0 of ${rawCount} book${rawCount === 1 ? "" : "s"} matched).`
+        : `${lifecycle === "one_time" ? "One-time import" : "Permanent source"} added; its first scan is queued (${detectedSummary}).`;
       return {
-        message: `${lifecycle === "one_time" ? "One-time import" : "Permanent source"} added; its first scan is queued (${detectedSummary}).`,
+        message: messageText,
         ...(sourceUpsert ? { delta: { sourceUpsert } } : {}),
+        ...(jobId ? { job_id: jobId } : {}),
+        ...(jobId && typeof created?.id === "number" ? { source_id: created.id } : {}),
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
@@ -1269,11 +1719,16 @@ export const actions: Actions = {
             editSource: editState,
           });
         const updated = await engine<{
+          job_id?: string | number | null;
           source?: Overview["sources"][number] | null;
+          candidate_eligibility?: unknown;
         }>(`/api/sources/${id.data}`, {
           method: "PUT",
           body: JSON.stringify({ name: label.data, url: resolvedUrl, ...(submittedFilters ? { filters: submittedFilters } : {}) }),
         });
+        const candidateEligibility = toCandidateEligibilityDelta(
+          updated?.candidate_eligibility,
+        );
         const resolvedUrlChanged =
           resolvedComparable !== comparableSourceUrl(current.url);
         const provenanceNote = resolvedUrlChanged
@@ -1290,33 +1745,54 @@ export const actions: Actions = {
         const statusMessage = zeroMatch
           ? `Zero-match source update confirmed and saved${scanQueued ? "; a fresh scan is queued" : ""} (${zeroMatchSummary}).`
           : `Source updated${scanQueued ? "; a fresh scan is queued" : ""} (${detectedSummary}).`;
-        return {
-          message: statusMessage + provenanceNote,
-          delta: {
-            sourceUpsert: updated?.source
-              ? toPageSource(updated.source)
-              : toPageSource({
-                  ...current, name: label.data, url: resolvedUrl,
-                  ...(submittedFilters ? { filters: submittedFilters } : {}),
-                  ...(resolvedUrlChanged ? { last_scanned_at: null, last_attempted_at: null } : {}),
-                }),
+        return withQueuedJobId(
+          {
+            message: statusMessage + provenanceNote,
+            delta: {
+              sourceUpsert: updated?.source
+                ? toPageSource(updated.source)
+                : toPageSource({
+                    ...current,
+                    name: label.data,
+                    url: resolvedUrl,
+                    ...(submittedFilters ? { filters: submittedFilters } : {}),
+                    ...(resolvedUrlChanged
+                      ? { last_scanned_at: null, last_attempted_at: null }
+                      : {}),
+                  }),
+              ...(candidateEligibility ? { candidateEligibility } : {}),
+            },
           },
-        };
+          updated?.job_id,
+        );
       }
       const updated = await engine<{
+        job_id?: string | number | null;
         source?: Overview["sources"][number] | null;
+        candidate_eligibility?: unknown;
       }>(`/api/sources/${id.data}`, {
         method: "PUT",
         body: JSON.stringify({ name: label.data, ...(submittedFilters ? { filters: submittedFilters } : {}) }),
       });
-      return {
-        message: "Source updated.",
-        delta: {
-          sourceUpsert: updated?.source
-            ? toPageSource(updated.source)
-            : toPageSource({ ...current, name: label.data, ...(submittedFilters ? { filters: submittedFilters } : {}) }),
+      const candidateEligibility = toCandidateEligibilityDelta(
+        updated?.candidate_eligibility,
+      );
+      return withQueuedJobId(
+        {
+          message: "Source updated.",
+          delta: {
+            sourceUpsert: updated?.source
+              ? toPageSource(updated.source)
+              : toPageSource({
+                  ...current,
+                  name: label.data,
+                  ...(submittedFilters ? { filters: submittedFilters } : {}),
+                }),
+            ...(candidateEligibility ? { candidateEligibility } : {}),
+          },
         },
-      };
+        updated?.job_id,
+      );
     } catch (error) {
       return fail(engineStatus(error), {
         message: message(error),
@@ -1461,6 +1937,7 @@ export const actions: Actions = {
       const updated = await engine<{
         job_id?: string | number | null;
         source?: Overview["sources"][number] | null;
+        candidate_eligibility?: unknown;
       }>(
         `/api/sources/${id.data}`,
         {
@@ -1468,17 +1945,23 @@ export const actions: Actions = {
           body: JSON.stringify(updatePayload),
         },
       );
-      const sourceDelta = updated?.source
-        ? { sourceUpsert: toPageSource(updated.source) }
-        : {
-            sourcePatch: {
-              id: id.data,
-              filters,
-              ...(updatePayload.url ? { url: updatePayload.url } : {}),
-              last_scanned_at: null,
-              last_attempted_at: null,
-            },
-          };
+      const candidateEligibility = toCandidateEligibilityDelta(
+        updated?.candidate_eligibility,
+      );
+      const sourceDelta = {
+        ...(updated?.source
+          ? { sourceUpsert: toPageSource(updated.source) }
+          : {
+              sourcePatch: {
+                id: id.data,
+                filters,
+                ...(updatePayload.url ? { url: updatePayload.url } : {}),
+                last_scanned_at: null,
+                last_attempted_at: null,
+              },
+            }),
+        ...(candidateEligibility ? { candidateEligibility } : {}),
+      };
       const scanSuffix =
         !("job_id" in updated) || Boolean(updated.job_id)
           ? "; a fresh scan is queued."
@@ -1492,27 +1975,36 @@ export const actions: Actions = {
               : `${previewUntaggedCount} untagged book${previewUntaggedCount === 1 ? "" : "s"} queued for catalog verification`
             : `${previewCount} book${previewCount === 1 ? "" : "s"} matched`;
       if (updatePayload.url) {
-        return {
-          message:
-            matchSummary === null
-              ? `Source URL and filters updated${scanSuffix}`
-              : `Source updated (${matchSummary})${scanSuffix}`,
-          delta: sourceDelta,
-        };
+        return withQueuedJobId(
+          {
+            message:
+              matchSummary === null
+                ? `Source URL and filters updated${scanSuffix}`
+                : `Source updated (${matchSummary})${scanSuffix}`,
+            delta: sourceDelta,
+          },
+          updated?.job_id,
+        );
       }
       if (previewCount === 0 && !(hasIncludeGenres && previewUntaggedCount > 0)) {
-        return {
-          message: `Zero-match source filters confirmed and saved${scanSuffix}`,
-          delta: sourceDelta,
-        };
+        return withQueuedJobId(
+          {
+            message: `Zero-match source filters confirmed and saved${scanSuffix}`,
+            delta: sourceDelta,
+          },
+          updated?.job_id,
+        );
       }
-      return {
-        message:
-          matchSummary === null
-            ? `Source filters updated${scanSuffix}`
-            : `Source filters updated (${matchSummary})${scanSuffix}`,
-        delta: sourceDelta,
-      };
+      return withQueuedJobId(
+        {
+          message:
+            matchSummary === null
+              ? `Source filters updated${scanSuffix}`
+              : `Source filters updated (${matchSummary})${scanSuffix}`,
+          delta: sourceDelta,
+        },
+        updated?.job_id,
+      );
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }
@@ -1528,17 +2020,21 @@ export const actions: Actions = {
     if (!id.success) return fail(400, { message: "Invalid source." });
     try {
       const refreshed = await engine<{
+        job_id?: string | number | null;
         source?: Overview["sources"][number] | null;
       }>(`/api/sources/${id.data}/refresh`, {
         method: "POST",
         body: "{}",
       });
-      return {
-        message: "Source refresh queued.",
-        delta: refreshed?.source
-          ? { sourceUpsert: toPageSource(refreshed.source) }
-          : { sourcePatch: { id: id.data } },
-      };
+      return withQueuedJobId(
+        {
+          message: "Source refresh queued.",
+          delta: refreshed?.source
+            ? { sourceUpsert: toPageSource(refreshed.source) }
+            : { sourcePatch: { id: id.data } },
+        },
+        refreshed?.job_id,
+      );
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }
@@ -1550,6 +2046,7 @@ export const actions: Actions = {
       const updated = await engine<{
         job_id?: string | number | null;
         source?: Overview["sources"][number] | null;
+        candidate_eligibility?: unknown;
       }>(
         `/api/sources/${id.data}`,
         {
@@ -1557,16 +2054,25 @@ export const actions: Actions = {
           body: JSON.stringify({ lifecycle: "permanent" }),
         },
       );
+      const candidateEligibility = toCandidateEligibilityDelta(
+        updated?.candidate_eligibility,
+      );
       const scanSuffix =
         !("job_id" in updated) || Boolean(updated.job_id)
           ? "; a fresh scan is queued."
           : ".";
-      return {
-        message: `Source changed to a permanent feed${scanSuffix}`,
-        delta: updated?.source
-          ? { sourceUpsert: toPageSource(updated.source) }
-          : { sourcePatch: { id: id.data, lifecycle: "permanent" as const } },
-      };
+      return withQueuedJobId(
+        {
+          message: `Source changed to a permanent feed${scanSuffix}`,
+          delta: {
+            ...(updated?.source
+              ? { sourceUpsert: toPageSource(updated.source) }
+              : { sourcePatch: { id: id.data, lifecycle: "permanent" as const } }),
+            ...(candidateEligibility ? { candidateEligibility } : {}),
+          },
+        },
+        updated?.job_id,
+      );
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }
@@ -1581,11 +2087,16 @@ export const actions: Actions = {
         demoted_candidates?: number;
         affected_recommended?: number;
         purged_demo?: number;
+        job_id?: string | number | null;
         source?: Overview["sources"][number] | null;
+        candidate_eligibility?: unknown;
       }>(`/api/sources/${id.data}/toggle`, {
         method: "PUT",
         body: "{}",
       });
+      const candidateEligibility = toCandidateEligibilityDelta(
+        toggled?.candidate_eligibility,
+      );
       const hasEnabled = typeof toggled?.enabled === "number";
       const enabledNum = hasEnabled ? Number(Boolean(toggled.enabled)) : undefined;
       const reloadWorkspace = hasEnabled
@@ -1594,33 +2105,37 @@ export const actions: Actions = {
             (toggled.affected_recommended ?? 0) > 0 ||
             (toggled.purged_demo ?? 0) > 0)
         : undefined;
-      return {
-        message: "Source preference updated.",
-        ...(reloadWorkspace !== undefined ? { reloadWorkspace } : {}),
-        ...(hasEnabled || toggled?.source
-          ? {
-              delta: {
-                ...(toggled?.source && !toggled.source.is_default
-                  ? { sourceUpsert: toPageSource(toggled.source) }
-                  : enabledNum !== undefined
-                    ? { sourcePatch: { id: id.data, enabled: enabledNum } }
+      return withQueuedJobId(
+        {
+          message: "Source preference updated.",
+          ...(reloadWorkspace !== undefined ? { reloadWorkspace } : {}),
+          ...(hasEnabled || toggled?.source || candidateEligibility
+            ? {
+                delta: {
+                  ...(toggled?.source && !toggled.source.is_default
+                    ? { sourceUpsert: toPageSource(toggled.source) }
+                    : enabledNum !== undefined
+                      ? { sourcePatch: { id: id.data, enabled: enabledNum } }
+                      : {}),
+                  ...(enabledNum !== undefined
+                    ? {
+                        sourceToggle: {
+                          id: id.data,
+                          enabled: enabledNum,
+                          isDefault: false,
+                          demotedCandidates: toggled?.demoted_candidates ?? 0,
+                          affectedRecommended: toggled?.affected_recommended ?? 0,
+                          purgedDemo: toggled?.purged_demo ?? 0,
+                        },
+                      }
                     : {}),
-                ...(enabledNum !== undefined
-                  ? {
-                      sourceToggle: {
-                        id: id.data,
-                        enabled: enabledNum,
-                        isDefault: false,
-                        demotedCandidates: toggled?.demoted_candidates ?? 0,
-                        affectedRecommended: toggled?.affected_recommended ?? 0,
-                        purgedDemo: toggled?.purged_demo ?? 0,
-                      },
-                    }
-                  : {}),
-              },
-            }
-          : {}),
-      };
+                  ...(candidateEligibility ? { candidateEligibility } : {}),
+                },
+              }
+            : {}),
+        },
+        toggled?.job_id,
+      );
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }
@@ -1669,10 +2184,15 @@ export const actions: Actions = {
         demoted_candidates?: number;
         affected_recommended?: number;
         purged_demo?: number;
+        candidate_eligibility?: unknown;
+        job_id?: string | number | null;
       }>("/api/sources/default/toggle", {
         method: "PUT",
         body: "{}",
       });
+      const candidateEligibility = toCandidateEligibilityDelta(
+        toggled?.candidate_eligibility,
+      );
       const hasEnabled = typeof toggled?.enabled === "number";
       const enabledNum = hasEnabled ? Number(Boolean(toggled.enabled)) : undefined;
       const reloadWorkspace = hasEnabled
@@ -1681,25 +2201,33 @@ export const actions: Actions = {
             (toggled.affected_recommended ?? 0) > 0 ||
             (toggled.purged_demo ?? 0) > 0)
         : undefined;
-      return {
-        message: "Upcoming-book source updated.",
-        ...(reloadWorkspace !== undefined ? { reloadWorkspace } : {}),
-        ...(enabledNum !== undefined
-          ? {
-              delta: {
-                profile: { default_source_enabled: enabledNum },
-                sourceToggle: {
-                  id: toggled?.id ?? 0,
-                  enabled: enabledNum,
-                  isDefault: true,
-                  demotedCandidates: toggled?.demoted_candidates ?? 0,
-                  affectedRecommended: toggled?.affected_recommended ?? 0,
-                  purgedDemo: toggled?.purged_demo ?? 0,
+      return withQueuedJobId(
+        {
+          message: "Upcoming-book source updated.",
+          ...(reloadWorkspace !== undefined ? { reloadWorkspace } : {}),
+          ...(enabledNum !== undefined || candidateEligibility
+            ? {
+                delta: {
+                  ...(enabledNum !== undefined
+                    ? {
+                        profile: { default_source_enabled: enabledNum },
+                        sourceToggle: {
+                          id: toggled?.id ?? 0,
+                          enabled: enabledNum,
+                          isDefault: true,
+                          demotedCandidates: toggled?.demoted_candidates ?? 0,
+                          affectedRecommended: toggled?.affected_recommended ?? 0,
+                          purgedDemo: toggled?.purged_demo ?? 0,
+                        },
+                      }
+                    : {}),
+                  ...(candidateEligibility ? { candidateEligibility } : {}),
                 },
-              },
-            }
-          : {}),
-      };
+              }
+            : {}),
+        },
+        toggled?.job_id,
+      );
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }
@@ -1746,14 +2274,28 @@ export const actions: Actions = {
       return fail(engineStatus(error), { message: message(error) });
     }
     try {
-      const result = await engine<{ imported: number }>(
-        "/api/import/goodreads/rss",
-        { method: "POST", body: JSON.stringify({ url: url.data }) },
+      const result = await engine<{
+        imported: number;
+        shelves?: SyncedShelves;
+        job_id?: string | number | null;
+      }>("/api/import/goodreads/rss", {
+        method: "POST",
+        body: JSON.stringify({ url: url.data }),
+      });
+      const noun = result.imported === 1 ? "book" : "books";
+      const shelfSummary = formatSyncedShelvesSummary(result.shelves);
+      const syncMessage = shelfSummary
+        ? result.imported === 0
+          ? `Saved and synced ${shelfSummary} from Goodreads. Automatic sync runs nightly at 02:00 UTC.`
+          : `Saved and synced ${result.imported} ${noun} and ${shelfSummary} from Goodreads. Automatic sync runs nightly at 02:00 UTC.`
+        : `Saved and synced ${result.imported} ${noun} from Goodreads. Automatic sync runs nightly at 02:00 UTC.`;
+      return withQueuedJobId(
+        {
+          message: syncMessage,
+          reloadWorkspace: true,
+        },
+        result.job_id,
       );
-      return {
-        message: `Saved and synced ${result.imported} books from Goodreads. Automatic sync runs nightly at 02:00 UTC.`,
-        reloadWorkspace: true,
-      };
     } catch (error) {
       return fail(502, {
         message: `The feed was saved for nightly sync, but this sync failed: ${message(error)}`,
@@ -1893,13 +2435,25 @@ export const actions: Actions = {
       .or(z.literal(""))
       .catch("")
       .parse(data.get("run_id"));
+    const mediaType = z
+      .enum(["ebook", "audiobook"])
+      .optional()
+      .catch(undefined)
+      .parse(data.get("media_type") || undefined);
     if (!id.success) return fail(400, { message: "Invalid book." });
     try {
-      const result = await engine<{ id?: number; status?: string }>(
+      const payload: Record<string, string> = {};
+      if (runId) payload.run_id = runId;
+      if (mediaType) payload.media_type = mediaType;
+      const result = await engine<{
+        id?: number;
+        status?: string;
+        duplicate?: boolean;
+      }>(
         `/api/recommendations/${id.data}/import`,
         {
           method: "POST",
-          body: JSON.stringify(runId ? { run_id: runId } : {}),
+          body: JSON.stringify(payload),
         },
       );
       const effectiveStatus =
@@ -1907,7 +2461,9 @@ export const actions: Actions = {
           ? result.status
           : "imported";
       return {
-        message: "Book added to the Librarr wishlist.",
+        message: result.duplicate
+          ? "Book is already on the Librarr wishlist for this format."
+          : "Book added to the Librarr wishlist.",
         delta: {
           books: [{ id: id.data, status: effectiveStatus }],
         },
@@ -1929,6 +2485,9 @@ export const actions: Actions = {
     const submittedKey = clearApiKey ? "" : String(data.get("apiKey") || "");
     try {
       const saved = await engine<{
+        saved?: boolean;
+        rebuild_job_id?: string | number | null;
+        job_id?: string | number | null;
         embedding?: { model?: string };
         settings?: {
           embedding_backend?: string;
@@ -1963,20 +2522,28 @@ export const actions: Actions = {
             : submittedKey.trim()
               ? true
               : undefined;
-      return {
-        message: "Embedding provider saved and checked.",
-        delta: {
-          profile: {
-            embedding_backend:
-              saved?.settings?.embedding_backend ?? backend.data,
-            embedding_model: resolvedModel,
-            embedding_url: saved?.settings?.embedding_url ?? submittedUrl,
-            ...(apiKeySet !== undefined
-              ? { embedding_api_key_set: apiKeySet }
-              : {}),
+      const rebuildJobId = normalizeQueuedJobId(
+        saved?.rebuild_job_id ?? saved?.job_id,
+      );
+      return withQueuedJobId(
+        {
+          message: rebuildJobId
+            ? "Embedding provider saved and checked. Embedding rebuild queued."
+            : "Embedding provider saved and checked.",
+          delta: {
+            profile: {
+              embedding_backend:
+                saved?.settings?.embedding_backend ?? backend.data,
+              embedding_model: resolvedModel,
+              embedding_url: saved?.settings?.embedding_url ?? submittedUrl,
+              ...(apiKeySet !== undefined
+                ? { embedding_api_key_set: apiKeySet }
+                : {}),
+            },
           },
         },
-      };
+        rebuildJobId,
+      );
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }
@@ -2013,17 +2580,23 @@ export const actions: Actions = {
       if (!apiKey) {
         return { message: "Existing Google Books API key kept.", delta };
       }
+      const queuedIds = collectQueuedJobIds(
+        result.job_ids?.metadata,
+        result.job_ids?.read_metadata,
+      );
       if (result.validation_status === "deferred") {
         return {
           message: result.validation_warning
             ? `${result.validation_warning} Metadata refresh queued.`
             : "Google Books API key saved (live verification deferred); metadata refresh queued.",
           delta,
+          ...(queuedIds.length ? { job_ids: queuedIds } : {}),
         };
       }
       return {
         message: "Google Books API key verified and saved; metadata refresh queued.",
         delta,
+        ...(queuedIds.length ? { job_ids: queuedIds } : {}),
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
@@ -2032,8 +2605,18 @@ export const actions: Actions = {
   configureLlmRerank: async ({ request }) => {
     const data = await request.formData();
     const enabled = data.get("enabled") === "on";
+    const rawMode = data.get("mode");
+    const trimmedMode = rawMode !== null ? String(rawMode).trim() : "";
+    const parsedMode = trimmedMode ? parseLlmRerankMode(trimmedMode) : null;
+    if (trimmedMode && !parsedMode) {
+      return fail(400, {
+        message: INVALID_LLM_RERANK_MODE_MESSAGE,
+      });
+    }
     const provider = String(data.get("provider") || "").trim();
-    const apiUrl = String(data.get("apiUrl") || "").trim();
+    const rawApiUrl = String(data.get("apiUrl") || "").trim();
+    const apiUrl =
+      parsedMode === "ollama" && !rawApiUrl ? "http://ollama:11434" : rawApiUrl;
     const model = String(data.get("model") || "").trim();
     const apiKey = String(data.get("apiKey") || "").trim();
     const clearApiKey = data.get("clearApiKey") === "on";
@@ -2043,12 +2626,80 @@ export const actions: Actions = {
       });
     }
     try {
-      const saved = await engine<{
+      const response = await engine<{
+        saved?: boolean;
+        checked?: boolean;
         llm_rerank?: Overview["settings"]["llm_rerank"];
       }>("/api/settings/llm-rerank", {
         method: "PUT",
         body: JSON.stringify({
           enabled,
+          ...(rawMode !== null ? { mode: parsedMode ?? "" } : {}),
+          provider,
+          api_url: apiUrl,
+          model,
+          api_key: apiKey || null,
+          clear_api_key: clearApiKey,
+        }),
+      });
+      const fallbackProvider =
+        provider ||
+        (parsedMode === "ollama" || parsedMode === "openai-compatible"
+          ? parsedMode
+          : "");
+      return {
+        message: response?.checked
+          ? "LLM reranker settings saved and verified."
+          : "LLM reranker settings saved.",
+        delta: {
+          profile: {
+            llm_rerank: toProfileLlmRerank(response?.llm_rerank, {
+              enabled,
+              mode: parsedMode ?? "",
+              provider: fallbackProvider,
+              api_url: apiUrl,
+              model,
+              api_key_set: clearApiKey ? false : Boolean(apiKey),
+              last_status: response?.checked ? "succeeded" : "",
+            }),
+          },
+        },
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
+  testLlmRerank: async ({ request }) => {
+    const data = await request.formData();
+    const rawMode = data.get("mode");
+    const trimmedMode = rawMode !== null ? String(rawMode).trim() : "";
+    const parsedMode = trimmedMode ? parseLlmRerankMode(trimmedMode) : null;
+    if (trimmedMode && !parsedMode) {
+      return fail(400, {
+        message: INVALID_LLM_RERANK_MODE_MESSAGE,
+      });
+    }
+    const provider = String(data.get("provider") || "").trim();
+    const rawApiUrl = String(data.get("apiUrl") || "").trim();
+    const apiUrl =
+      parsedMode === "ollama" && !rawApiUrl ? "http://ollama:11434" : rawApiUrl;
+    const model = String(data.get("model") || "").trim();
+    const apiKey = String(data.get("apiKey") || "").trim();
+    const clearApiKey = data.get("clearApiKey") === "on";
+    if (!apiUrl || !model) {
+      return fail(400, {
+        message: "Select or enter both an LLM API URL and model.",
+      });
+    }
+    try {
+      const result = await engine<{
+        ok: boolean;
+        model?: string;
+        llm_rerank?: Overview["settings"]["llm_rerank"];
+      }>("/api/settings/llm-rerank/test", {
+        method: "POST",
+        body: JSON.stringify({
+          ...(rawMode !== null ? { mode: parsedMode ?? "" } : {}),
           provider,
           api_url: apiUrl,
           model,
@@ -2057,18 +2708,16 @@ export const actions: Actions = {
         }),
       });
       return {
-        message: "LLM reranker settings saved.",
-        delta: {
-          profile: {
-            llm_rerank: saved?.llm_rerank ?? {
-              enabled,
-              provider,
-              api_url: apiUrl,
-              model,
-              api_key_set: clearApiKey ? false : Boolean(apiKey),
-            },
-          },
-        },
+        message: `LLM connection verified (${result.model || model}).`,
+        ...(result.llm_rerank
+          ? {
+              delta: {
+                profile: {
+                  llm_rerank: toProfileLlmRerank(result.llm_rerank),
+                },
+              },
+            }
+          : {}),
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
@@ -2088,11 +2737,13 @@ export const actions: Actions = {
         };
       if (job.status === "failed")
         return fail(502, {
-          message: job.error || "Embedding rebuild failed.",
+          message: sanitizeJobError(job.error) || "Embedding rebuild failed.",
         });
       return {
         message: `Embedding rebuild is still running (${result.job_id.slice(0, 8)}).`,
-        reloadWorkspace: true,
+        job_id: result.job_id,
+        pending: true,
+        reloadWorkspace: false,
       };
     } catch (error) {
       return fail(502, { message: message(error) });
@@ -2124,11 +2775,13 @@ export const actions: Actions = {
       }
       if (job.status === "failed")
         return fail(502, {
-          message: job.error || "Recommendation refresh failed.",
+          message: sanitizeJobError(job.error) || "Recommendation refresh failed.",
         });
       return {
         message: `Refresh is still running (${result.job_id.slice(0, 8)}).`,
-        reloadWorkspace: true,
+        job_id: result.job_id,
+        pending: true,
+        reloadWorkspace: false,
       };
     } catch (error) {
       return fail(502, { message: message(error) });
@@ -2156,7 +2809,7 @@ export const actions: Actions = {
       const job = await waitForJob(queued.job_id, 2, 250);
       if (job.status === "failed")
         return fail(502, {
-          message: job.error || `${modeLabel} failed.`,
+          message: sanitizeJobError(job.error) || `${modeLabel} failed.`,
         });
       const qualityDelta = extractAuditQualityDelta(
         job.result,
@@ -2164,28 +2817,35 @@ export const actions: Actions = {
       );
       if (job.status === "complete") {
         const remaining = parseAuditRemaining(job.result);
+        const followupJobIds = parseAuditFollowupJobIds(job.result);
         if (remaining !== null && remaining > 0)
-          return {
-            message: `${modeLabel} batch finished; ${remaining} book${remaining === 1 ? "" : "s"} remaining in the background.`,
-            reloadWorkspace: false,
-            delta: qualityDelta
-              ? { catalogQuality: qualityDelta }
-              : {
-                  catalogAuditPatch: {
-                    status: "queued" as const,
-                    active: true,
-                    mode,
-                    remaining,
-                    job_id: queued.job_id,
-                    last_error: null,
+          return withQueuedJobIds(
+            {
+              message: `${modeLabel} batch finished; ${remaining} book${remaining === 1 ? "" : "s"} remaining in the background.`,
+              reloadWorkspace: false,
+              delta: qualityDelta
+                ? { catalogQuality: qualityDelta }
+                : {
+                    catalogAuditPatch: {
+                      status: "queued" as const,
+                      active: true,
+                      mode,
+                      remaining,
+                      job_id: queued.job_id,
+                      last_error: null,
+                    },
                   },
-                },
-          };
-        return {
-          message: `${modeLabel} complete and recommendations queued for refresh.`,
-          reloadWorkspace: true,
-          ...(qualityDelta ? { delta: { catalogQuality: qualityDelta } } : {}),
-        };
+            },
+            followupJobIds,
+          );
+        return withQueuedJobIds(
+          {
+            message: `${modeLabel} complete and recommendations queued for refresh.`,
+            reloadWorkspace: true,
+            ...(qualityDelta ? { delta: { catalogQuality: qualityDelta } } : {}),
+          },
+          followupJobIds,
+        );
       }
       const remainingSuffix =
         typeof queued.remaining === "number" && queued.remaining > 0
@@ -2193,6 +2853,8 @@ export const actions: Actions = {
           : "";
       return {
         message: `${modeLabel} queued in bounded 50-book batches${remainingSuffix}.`,
+        job_id: queued.job_id,
+        pending: true,
         reloadWorkspace: false,
         delta: qualityDelta
           ? { catalogQuality: qualityDelta }
@@ -2230,7 +2892,7 @@ export const actions: Actions = {
       const job = await waitForJob(queued.job_id, 2, 250);
       if (job.status === "failed")
         return fail(502, {
-          message: job.error || "Catalog audit retry failed.",
+          message: sanitizeJobError(job.error) || "Catalog audit retry failed.",
         });
       const qualityDelta = extractAuditQualityDelta(
         job.result,
@@ -2239,32 +2901,41 @@ export const actions: Actions = {
       const retryMode = queued.mode === "full" ? ("full" as const) : ("incremental" as const);
       if (job.status === "complete") {
         const remaining = parseAuditRemaining(job.result);
+        const followupJobIds = parseAuditFollowupJobIds(job.result);
         if (remaining !== null && remaining > 0)
-          return {
-            message: `Catalog audit retry batch finished; ${remaining} book${remaining === 1 ? "" : "s"} remaining in the background.`,
-            reloadWorkspace: false,
-            delta: qualityDelta
-              ? { catalogQuality: qualityDelta }
-              : {
-                  catalogAuditPatch: {
-                    status: "queued" as const,
-                    active: true,
-                    mode: retryMode,
-                    remaining,
-                    job_id: queued.job_id,
-                    last_error: null,
-                    can_retry: false,
+          return withQueuedJobIds(
+            {
+              message: `Catalog audit retry batch finished; ${remaining} book${remaining === 1 ? "" : "s"} remaining in the background.`,
+              reloadWorkspace: false,
+              delta: qualityDelta
+                ? { catalogQuality: qualityDelta }
+                : {
+                    catalogAuditPatch: {
+                      status: "queued" as const,
+                      active: true,
+                      mode: retryMode,
+                      remaining,
+                      job_id: queued.job_id,
+                      last_error: null,
+                      can_retry: false,
+                    },
                   },
-                },
-          };
-        return {
-          message: "Catalog audit complete and recommendations queued for refresh.",
-          reloadWorkspace: true,
-          ...(qualityDelta ? { delta: { catalogQuality: qualityDelta } } : {}),
-        };
+            },
+            followupJobIds,
+          );
+        return withQueuedJobIds(
+          {
+            message: "Catalog audit complete and recommendations queued for refresh.",
+            reloadWorkspace: true,
+            ...(qualityDelta ? { delta: { catalogQuality: qualityDelta } } : {}),
+          },
+          followupJobIds,
+        );
       }
       return {
         message: `Catalog audit retry queued (${queued.job_id.slice(0, 8)}).`,
+        job_id: queued.job_id,
+        pending: true,
         reloadWorkspace: false,
         delta: qualityDelta
           ? { catalogQuality: qualityDelta }
@@ -2400,16 +3071,27 @@ export const actions: Actions = {
       });
       const job = await waitForJob(queued.job_id);
       if (job.status === "failed")
-        return fail(502, { message: job.error || "Digest test failed." });
+        return fail(502, {
+          message: sanitizeJobError(job.error) || "Digest test failed.",
+        });
       const parsed = parseDigestJobResult(job.result);
       const digestDelta =
         parsed?.digest && typeof parsed.digest === "object"
           ? { delta: { profile: { digest: parsed.digest } } }
           : {};
       const deliveryError = digestJobFailure(job.result);
-      if (deliveryError) return fail(502, { message: deliveryError, ...digestDelta });
+      if (deliveryError)
+        return fail(502, {
+          message: sanitizeJobError(deliveryError) || "Digest test failed.",
+          ...digestDelta,
+        });
       if (job.status !== "complete")
-        return { message: `${channel.data === "discord" ? "Discord" : "Email"} test is still running (${queued.job_id.slice(0, 8)}).` };
+        return {
+          message: `${channel.data === "discord" ? "Discord" : "Email"} test is still running (${queued.job_id.slice(0, 8)}).`,
+          job_id: queued.job_id,
+          pending: true,
+          ...digestDelta,
+        };
       return {
         message: `${channel.data === "discord" ? "Discord" : "Email"} test sent.`,
         ...digestDelta,
@@ -2426,16 +3108,31 @@ export const actions: Actions = {
       });
       const job = await waitForJob(queued.job_id);
       if (job.status === "failed")
-        return fail(502, { message: job.error || "Digest could not be delivered." });
+        return fail(502, {
+          message: sanitizeJobError(job.error) || "Digest could not be delivered.",
+        });
       const parsed = parseDigestJobResult(job.result);
       const digestDelta =
         parsed?.digest && typeof parsed.digest === "object"
           ? { delta: { profile: { digest: parsed.digest } } }
           : {};
       const deliveryError = digestJobFailure(job.result);
-      if (deliveryError) return fail(502, { message: deliveryError, ...digestDelta });
+      if (deliveryError)
+        return fail(502, {
+          message: sanitizeJobError(deliveryError) || "Digest could not be delivered.",
+          ...digestDelta,
+        });
+      const runMessage = digestRunMessage(job.result, queued.job_id, job.status);
+      if (job.status !== "complete") {
+        return {
+          message: runMessage,
+          job_id: queued.job_id,
+          pending: true,
+          ...digestDelta,
+        };
+      }
       return {
-        message: digestRunMessage(job.result, queued.job_id, job.status),
+        message: runMessage,
         ...digestDelta,
       };
     } catch (error) {
@@ -2452,16 +3149,27 @@ export const actions: Actions = {
       );
       const job = await waitForJob(queued.job_id);
       if (job.status === "failed")
-        return fail(502, { message: job.error || "Digest retry failed." });
+        return fail(502, {
+          message: sanitizeJobError(job.error) || "Digest retry failed.",
+        });
       const parsed = parseDigestJobResult(job.result);
       const digestDelta =
         parsed?.digest && typeof parsed.digest === "object"
           ? { delta: { profile: { digest: parsed.digest } } }
           : {};
       const deliveryError = digestJobFailure(job.result);
-      if (deliveryError) return fail(502, { message: deliveryError, ...digestDelta });
+      if (deliveryError)
+        return fail(502, {
+          message: sanitizeJobError(deliveryError) || "Digest retry failed.",
+          ...digestDelta,
+        });
       if (job.status !== "complete")
-        return { message: `Digest retry is still running (${queued.job_id.slice(0, 8)}).` };
+        return {
+          message: `Digest retry is still running (${queued.job_id.slice(0, 8)}).`,
+          job_id: queued.job_id,
+          pending: true,
+          ...digestDelta,
+        };
       if (parsed?.duplicate)
         return { message: "Digest delivery was already sent.", ...digestDelta };
       return { message: "Digest delivery sent.", ...digestDelta };
@@ -2485,6 +3193,19 @@ export const actions: Actions = {
       .map((result) => result.data);
     const uniqueIds = [...new Set(ids)];
     if (!uniqueIds.length) return fail(400, { message: "Select at least one book first." });
+    const uniqueIdSet = new Set(uniqueIds);
+    const runIds: Record<number, string> = {};
+    for (const rawEntry of formData.getAll("run_ids")) {
+      if (typeof rawEntry !== "string") continue;
+      const separatorIndex = rawEntry.indexOf(":");
+      if (separatorIndex <= 0) continue;
+      const parsedId = idSchema.safeParse(rawEntry.slice(0, separatorIndex).trim());
+      if (!parsedId.success || !uniqueIdSet.has(parsedId.data)) continue;
+      const itemRunId = rawEntry.slice(separatorIndex + 1).trim();
+      if (itemRunId.length >= 8 && itemRunId.length <= 128) {
+        runIds[parsedId.data] = itemRunId;
+      }
+    }
     try {
       const result = await engine<{
         updated?: number;
@@ -2497,6 +3218,7 @@ export const actions: Actions = {
             ids: uniqueIds,
             action: "save",
             ...(runId ? { run_id: runId } : {}),
+            ...(Object.keys(runIds).length ? { run_ids: runIds } : {}),
           }),
         },
       );
@@ -2568,7 +3290,7 @@ function digestRunMessage(result: string | null, jobId: string, jobStatus: strin
   const parsed = parseDigestJobResult(result);
   if (parsed?.status === "skipped") {
     if (parsed.reason === "no_new_recommendations") {
-      return "Digest skipped: no new recommendations matched your minimum score.";
+      return "Digest skipped: no new recommendations matched your minimum score. Your weekly schedule stays armed.";
     }
     if (parsed.reason === "already_delivered") {
       return parsed.period
@@ -2617,6 +3339,19 @@ function parseAuditRemaining(result: string | null): number | null {
       : null;
   } catch {
     return null;
+  }
+}
+
+function parseAuditFollowupJobIds(result: string | null): string[] {
+  if (!result) return [];
+  try {
+    const parsed = JSON.parse(result) as {
+      followup_job_id?: unknown;
+      score_job_id?: unknown;
+    };
+    return collectQueuedJobIds(parsed?.followup_job_id, parsed?.score_job_id);
+  } catch {
+    return [];
   }
 }
 
