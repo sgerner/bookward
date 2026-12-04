@@ -37,8 +37,8 @@ export const GET: RequestHandler = async ({ url }) => {
     status: parsed.data.status,
     limit: String(parsed.data.limit),
     offset: String(parsed.data.offset),
+    ...(parsed.data.seed_run_id ? { seed_run_id: parsed.data.seed_run_id } : {}),
   });
-  if (parsed.data.seed_run_id) params.set("seed_run_id", parsed.data.seed_run_id);
   if (parsed.data.search) params.set("search", parsed.data.search);
   if (parsed.data.genre) params.set("genre", parsed.data.genre);
   try {

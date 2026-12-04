@@ -750,7 +750,7 @@ async function buildTriagePageBundle(): Promise<{ js: string; css: string }> {
               window.__failNextAction = false;
               return { type: 'failure', status: 500, data: { message: 'Simulated server failure.', error: true } };
             }
-            const act = actionUrl.search;
+            const act = decodeURIComponent(actionUrl.search);
             if (act.includes('/decide')) {
               const id = Number(formData.get('id'));
               const status = String(formData.get('status') || '');

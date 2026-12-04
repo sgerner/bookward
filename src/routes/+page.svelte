@@ -7,8 +7,6 @@
   import { flip } from "svelte/animate";
   import { SvelteMap } from "svelte/reactivity";
   import { fade, fly, scale } from "svelte/transition";
-  import { onceVisible } from "#lib/actions/once-visible.js";
-
   import {
     ArrowRight,
     Bell,
@@ -108,7 +106,10 @@
     motionDuration,
     motionScrollBehavior,
   } from "#lib/motion.js";
-  import { createTelemetryClient } from "#lib/telemetry.js";
+  import {
+    createTelemetryClient,
+    observeRecommendationVisibility,
+  } from "#lib/telemetry.js";
   import {
     appendPagedBooks,
     applyBookStatusDeltas,
@@ -1348,7 +1349,7 @@
           workspaceDiscoverBooks = split.discoverBooks;
           additionalDiscoverBooks = [];
           discoverSeedRunId =
-            (payload.recommendation_run_id ?? "").trim() ||
+            payload.recommendation_run_id?.trim() ||
             split.discoverBooks
               .find(
                 (book) =>
@@ -1820,6 +1821,20 @@
       },
     };
   }
+  function ensureDiscoverRunLoaded() {
+    if (
+      typeof window !== "undefined" &&
+      activeView === "discover" &&
+      hydratedSlices.discover &&
+      !discoverSeedRunId &&
+      !data.recommendation_run_id &&
+      workspaceDiscoverBooks.some((book) => book.status === "recommended")
+    ) {
+      const trackedUrl = new URL(window.location.href);
+      trackedUrl.searchParams.set("view", "discover");
+      void goto(trackedUrl, { replace: true, reset: false, refreshAll: true });
+    }
+  }
   function go(view: View, nextDecisionFilter?: DecisionFilter) {
     if (restoreFenced && view !== "settings") {
       activeView = "settings";
@@ -1829,6 +1844,7 @@
       return;
     }
     urlNavigation.go(view, nextDecisionFilter);
+    ensureDiscoverRunLoaded();
   }
   function onHomeClick(event: MouseEvent) {
     if (
@@ -1852,6 +1868,14 @@
       return;
     }
     urlNavigation.goHome();
+    ensureDiscoverRunLoaded();
+  }
+  async function refreshCurrentView() {
+    if (typeof window === "undefined") return;
+    const refreshUrl = new URL(window.location.href);
+    refreshUrl.searchParams.set("view", activeView);
+    if (activeView !== "discover") refreshUrl.searchParams.delete("digest");
+    await goto(refreshUrl, { replace: true, reset: false, refreshAll: true });
   }
   async function jumpToSettingsSection(
     sectionId: "librarr-settings" | "csv-import-settings",
@@ -2614,6 +2638,7 @@
         }
       },
       announceError: announceActionError,
+      getView: () => activeView,
       onBeforeOptimistic: ({ ids: restoredIds }) => {
         const preUndoSnapshot =
           restoredIds
@@ -2851,6 +2876,7 @@
     return createMarkReadSubmit<ActionResponseData>({
       bookId,
       isPending,
+      getView: () => activeView,
       setError: (message) => {
         markReadError = message;
       },
@@ -2964,6 +2990,7 @@
       setPending: withPending,
       startOptimistic: optimistic,
       announceError: announceActionError,
+      getView: () => activeView,
       onBeforeOptimistic: ({ formData, submitter, formElement }) => {
         if (key.startsWith("catalog-audit-")) {
           catalogPollerControls?.abortInFlight();
@@ -3625,7 +3652,11 @@
     selectedGenre: string,
   ) {
     const capturedProfileId = data.user?.profile_id ?? "";
-    const seedRunId = (discoverSeedRunId || data.recommendation_run_id || "").trim();
+    const seedRunId = (
+      discoverSeedRunId ||
+      data.recommendation_run_id ||
+      ""
+    ).trim();
     await runPagedRecommendationsRequest<PageBook>({
       query: {
         status: "recommended",
@@ -3658,7 +3689,9 @@
         filteredDiscoverSeedRunId =
           result.recommendationRunId ||
           result.items
-            .find((book) => book.status === "recommended" && book.recommendation_run_id)
+            .find(
+              (book) => book.status === "recommended" && book.recommendation_run_id,
+            )
             ?.recommendation_run_id?.trim() ||
           seedRunId;
         filteredDiscoverLoadedKey = key;
@@ -3818,11 +3851,24 @@
     const offset = filteredMode
       ? filteredDiscoverOffset
       : unfilteredDiscoverOffset;
-    const seedRunId = filteredMode
-      ? filteredDiscoverSeedRunId
-      : offset > 0
-        ? discoverSeedRunId
-        : "";
+    const seedRunId = (
+      filteredMode
+        ? filteredDiscoverSeedRunId ||
+          filteredDiscoverBooks.find(
+            (book) => book.status === "recommended" && book.recommendation_run_id,
+          )?.recommendation_run_id ||
+          discoverSeedRunId ||
+          data.recommendation_run_id ||
+          ""
+        : offset > 0
+          ? discoverSeedRunId ||
+            data.recommendation_run_id ||
+            additionalDiscoverBooks.find(
+              (book) => book.status === "recommended" && book.recommendation_run_id,
+            )?.recommendation_run_id ||
+            ""
+          : ""
+    ).trim();
     const focusContext = capturePostPaginationFocusContext(options);
     const outcome = await runPagedRecommendationsRequest<PageBook>({
       query: {
@@ -4493,35 +4539,12 @@
 
   function trackRecommendation(
     node: HTMLElement,
-    detail: { candidateId: number; view: FilterableView; status: string },
+    detail: { candidateId: number; enabled?: boolean },
   ) {
-    let currentDetail = detail;
-    let handle: ReturnType<typeof onceVisible> | null = null;
-    const isEligible = () =>
-      currentDetail.view === "discover" && currentDetail.status === "recommended";
-    const ensureObserved = () => {
-      if (handle || !isEligible()) return;
-      handle = onceVisible(node, () => {
-        if (isEligible()) {
-          recordBookEvent(currentDetail.candidateId, "visible");
-        }
-      });
-    };
-    const cleanup = () => {
-      handle?.destroy();
-      handle = null;
-    };
-    ensureObserved();
-    return {
-      update(nextDetail: { candidateId: number; view: FilterableView; status: string }) {
-        currentDetail = nextDetail;
-        if (isEligible()) ensureObserved();
-        else cleanup();
-      },
-      destroy() {
-        cleanup();
-      },
-    };
+    return observeRecommendationVisibility(node, {
+      ...detail,
+      onVisible: (candidateId) => recordBookEvent(candidateId, "visible"),
+    });
   }
 
   $effect(() => {
@@ -4790,6 +4813,8 @@
         nextHydrated.discover ? prevDiscover : [],
         nextHydrated.decisions ? prevDecisions : [],
       );
+      additionalDiscoverBooks = reconciled.additionalDiscoverBooks;
+      additionalDecisionBooks = reconciled.additionalDecisionBooks;
       discoverSeedRunId = nextHydrated.discover
         ? nextRecommendationRunId ||
           reconciled.additionalDiscoverBooks
@@ -4798,10 +4823,14 @@
                 book.status === "recommended" && book.recommendation_run_id,
             )
             ?.recommendation_run_id?.trim() ||
+          split.discoverBooks
+            .find(
+              (book) =>
+                book.status === "recommended" && book.recommendation_run_id,
+            )
+            ?.recommendation_run_id?.trim() ||
           ""
         : "";
-      additionalDiscoverBooks = reconciled.additionalDiscoverBooks;
-      additionalDecisionBooks = reconciled.additionalDecisionBooks;
       unfilteredDiscoverOffset = nextHydrated.discover
         ? split.discoverBooks.filter((book) => book.status === "recommended")
             .length + reconciled.additionalDiscoverBooks.length
@@ -4819,9 +4848,9 @@
           ? false
           : null;
     } else {
-      discoverSeedRunId = "";
       additionalDiscoverBooks = [];
       additionalDecisionBooks = [];
+      discoverSeedRunId = "";
       unfilteredDiscoverOffset = 0;
       unfilteredDiscoverHasMore = false;
       unfilteredDecisionOffset = 0;
@@ -5205,11 +5234,12 @@
               );
               if (!Number.isInteger(id) || !targetBook)
                 throw new Error("Choose a current recommendation ID.");
-              const targetRunId = String(targetBook.recommendation_run_id || "").trim();
+              const runId = String(targetBook.recommendation_run_id || "").trim();
               const body = new URLSearchParams({
                 id: String(id),
                 status: "saved",
-                ...(targetRunId ? { run_id: targetRunId } : {}),
+                view: activeView,
+                ...(runId ? { run_id: runId } : {}),
                 ...(data.user?.profile_id
                   ? { __profile_id: data.user.profile_id }
                   : {}),
@@ -5217,7 +5247,9 @@
               const snapshot = { ...targetBook };
               const change = optimisticBookStatus(id, "saved");
               try {
-                const response = await fetch("?/decide", {
+                const actionUrl = new URL("?/decide", window.location.href);
+                actionUrl.searchParams.set("view", activeView);
+                const response = await fetch(actionUrl, {
                   method: "POST",
                   headers: {
                     accept: "application/json",
@@ -5357,7 +5389,7 @@
             in:fade={{ duration: motionDuration(180) }}
             out:fade={{ duration: motionDuration(120) }}
           >
-          <ProfileField profileId={data.user?.profile_id} />
+          <ProfileField profileId={data.user?.profile_id} view={activeView} />
             <button
               class="btn btn-icon min-h-11 min-w-11 preset-tonal-primary"
               type="submit"
@@ -5477,7 +5509,7 @@
                       class="mt-3"
                       use:enhance={submitUndoDecision(banner.key)}
                     >
-                      <ProfileField profileId={banner.profileId ?? data.user?.profile_id} />
+                      <ProfileField profileId={banner.profileId ?? data.user?.profile_id} view={activeView} />
                       {#each banner.decisions as item (`${item.id}-${item.decision_id}`)}
                         <input type="hidden" name="id" value={item.id} />
                         <input type="hidden" name="decision_id" value={item.decision_id} />
@@ -5773,7 +5805,7 @@
               <button type="button" class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" onclick={() => selectVisibleDigestBooks(viewVisibleBooks)}>Select all visible</button>
               {#if selectedDigestCount > 0}
                 <form method="POST" action="?/shortlistBulk" use:enhance={setPendingDigestBulk()}>
-                  <ProfileField profileId={data.user?.profile_id} />
+                  <ProfileField profileId={data.user?.profile_id} view={activeView} />
                   {#each selectedDigestEntries as entry (entry.id)}<input type="hidden" name="ids" value={entry.id} />{#if entry.runId}<input type="hidden" name="run_ids" value={`${entry.id}:${entry.runId}`} />{/if}{/each}
                   <button type="submit" class="btn btn-sm btn-reflow min-h-10 preset-filled-secondary-500" aria-disabled={isPending("shortlist-bulk")} aria-busy={isPending("shortlist-bulk")}>
                     {#if isPending("shortlist-bulk")}<RefreshCw size={15} class="animate-spin" />{:else}<Bookmark size={15} />{/if} Add {selectedDigestCount} to shortlist
@@ -5833,7 +5865,10 @@
             {@const formattedRank = Number(book.score).toFixed(1)}
             <article
               data-book-card={book.id}
-              use:trackRecommendation={{ candidateId: book.id, view, status: book.status }}
+              use:trackRecommendation={{
+                candidateId: book.id,
+                enabled: view === "discover" && book.status === "recommended",
+              }}
               out:fade={{ duration: motionDuration(160) }}
               animate:flip={{ duration: motionDuration(360) }}
               class={`relative isolate card group grid min-w-0 grid-cols-1 bg-gradient-to-br from-primary-500/8 via-transparent to-secondary-500/8 ${view === "decisions" ? decisionVariant : "preset-tonal-surface"} shadow-lg shadow-primary-500/5 transition duration-300 hover:-translate-y-1 hover:shadow-2xl hover:shadow-primary-500/10 overflow-hidden sm:grid-cols-[10rem_minmax(0,1fr)] ${index === 0 && view === "discover" ? "lg:col-span-2 lg:grid-cols-[12rem_minmax(0,1fr)]" : ""}`}
@@ -5941,15 +5976,15 @@
                   {#if book.status === "recommended"}
                     {#if librarrConnected}<button in:fly={{ y: 8, duration: motionDuration(180) }} type="button" data-card-action="librarr" class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" aria-label={`Find in Librarr: ${book.title} by ${book.author}`} aria-busy={librarrChunkLoadingBookId === book.id || undefined} onclick={() => openLibrarrSearch(book)}>{#if librarrChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Search size={15} />{/if} Find in Librarr</button>{/if}
                     <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(1, 20) }} method="POST" action="?/decide" use:enhance={setPending(`save-${book.id}`, optimisticDecision)}>
-                      <ProfileField profileId={data.user?.profile_id} />
+                      <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="saved" />{#if view === "discover" && book.recommendation_run_id}<input type="hidden" name="run_id" value={book.recommendation_run_id} />{/if}<button type="submit" data-card-action="save" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" aria-label={`Shortlist: ${book.title} by ${book.author}`} aria-busy={isPending(`save-${book.id}`)}>{#if isPending(`save-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<Bookmark size={15} />{/if} Shortlist</button>
                     </form>
                     <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(2, 20) }} method="POST" action="?/decide" use:enhance={setPending(`pass-${book.id}`, optimisticDecision)}>
-                      <ProfileField profileId={data.user?.profile_id} />
+                      <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="rejected" />{#if view === "discover" && book.recommendation_run_id}<input type="hidden" name="run_id" value={book.recommendation_run_id} />{/if}<button type="submit" data-card-action="pass" class="btn btn-icon btn-sm min-h-10 min-w-10 preset-tonal-surface" aria-label={`Pass on ${book.title}`} title="Pass" aria-busy={isPending(`pass-${book.id}`)}>{#if isPending(`pass-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ThumbsDown size={16} />{/if}</button>
                     </form>
                     <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(3, 20) }} method="POST" action="?/decide" use:enhance={setPending(`later-${book.id}`, optimisticDecision)}>
-                      <ProfileField profileId={data.user?.profile_id} />
+                      <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="maybe_later" />{#if view === "discover" && book.recommendation_run_id}<input type="hidden" name="run_id" value={book.recommendation_run_id} />{/if}<button type="submit" data-card-action="later" class="btn btn-icon btn-sm min-h-10 min-w-10 preset-tonal-surface" aria-label={`Maybe later on ${book.title}`} title="Maybe later — never expires; hides from Discover and digests until you act on it in History" aria-busy={isPending(`later-${book.id}`)}>{#if isPending(`later-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<Clock size={16} />{/if}</button>
                     </form>
                     <PopoverDialog
@@ -5990,7 +6025,7 @@
                       <button in:fly={{ y: 8, duration: motionDuration(180) }} type="button" data-card-action="librarr" class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" aria-label={`Find in Librarr: ${book.title} by ${book.author}`} aria-busy={librarrChunkLoadingBookId === book.id || undefined} onclick={() => openLibrarrSearch(book)}>{#if librarrChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Search size={15} />{/if} Find in Librarr</button>
                       {#if book.status === "saved"}
                         <form in:fly={{ y: 8, duration: motionDuration(180) }} method="POST" action="?/importLibrar" use:enhance={setPending(`import-${book.id}`, optimisticImport)}>
-                          <ProfileField profileId={data.user?.profile_id} />
+                          <ProfileField profileId={data.user?.profile_id} view={activeView} />
                           <input type="hidden" name="id" value={book.id} /><button type="submit" data-card-action="import" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" aria-label={`Add ${configuredLibrarrMediaType === "ebook" ? "ebook" : "audiobook"} to waitlist: ${book.title} by ${book.author}`} aria-disabled={isPending(`import-${book.id}`)} aria-busy={isPending(`import-${book.id}`)}>{#if isPending(`import-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<Library size={15} />{/if} Add {configuredLibrarrMediaType === "ebook" ? "ebook" : "audiobook"} to waitlist</button>
                         </form>
                       {/if}
@@ -6007,12 +6042,12 @@
                       onclick={() => openMarkRead(book)}
                     >{#if markReadChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Check size={15} />{/if} Mark Read</button>
                     <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(2, 20) }} method="POST" action="?/decide" use:enhance={setPending(`restore-${book.id}`, optimisticDecision)}>
-                      <ProfileField profileId={data.user?.profile_id} />
+                      <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="recommended" /><button type="submit" data-card-action="restore" class="btn btn-sm min-h-10 preset-tonal-surface" aria-label={`Remove ${book.title} from your shortlist`} aria-busy={isPending(`restore-${book.id}`)}>Remove</button>
                     </form>
                   {:else if book.status === "maybe_later"}
                     <form in:fly={{ y: 8, duration: motionDuration(180) }} method="POST" action="?/decide" use:enhance={setPending(`save-${book.id}`, optimisticDecision)}>
-                      <ProfileField profileId={data.user?.profile_id} />
+                      <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="saved" /><button type="submit" data-card-action="save" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" aria-label={`Shortlist: ${book.title} by ${book.author}`} aria-disabled={isPending(`save-${book.id}`)} aria-busy={isPending(`save-${book.id}`)}>{#if isPending(`save-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<Bookmark size={15} />{/if} Shortlist</button>
                     </form>
                     <button
@@ -6025,11 +6060,11 @@
                       onclick={() => openMarkRead(book)}
                     >{#if markReadChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Check size={15} />{/if} Mark Read</button>
                     <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(2, 20) }} method="POST" action="?/decide" use:enhance={setPending(`pass-${book.id}`, optimisticDecision)}>
-                      <ProfileField profileId={data.user?.profile_id} />
+                      <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="rejected" /><button type="submit" data-card-action="pass" class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface" aria-label={`Pass on ${book.title}`} aria-disabled={isPending(`pass-${book.id}`)} aria-busy={isPending(`pass-${book.id}`)}>{#if isPending(`pass-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ThumbsDown size={15} />{/if} Pass</button>
                     </form>
                     <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(3, 20) }} method="POST" action="?/decide" use:enhance={setPending(`restore-${book.id}`, optimisticDecision)}>
-                      <ProfileField profileId={data.user?.profile_id} />
+                      <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="recommended" /><button type="submit" data-card-action="restore" class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface" aria-label={`Return to Discover: ${book.title}`} disabled={!isBookRestorable(book)} aria-disabled={isPending(`restore-${book.id}`)} aria-busy={isPending(`restore-${book.id}`)}>{#if isPending(`restore-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ArrowRight size={15} />{/if} Return to Discover</button>
                     </form>
                     {#if !isBookRestorable(book)}
@@ -6039,7 +6074,7 @@
                     {/if}
                   {:else if book.status === "rejected"}
                     <form in:fly={{ y: 8, duration: motionDuration(180) }} method="POST" action="?/decide" use:enhance={setPending(`save-${book.id}`, optimisticDecision)}>
-                      <ProfileField profileId={data.user?.profile_id} />
+                      <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="saved" /><button type="submit" data-card-action="save" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" aria-label={`Shortlist: ${book.title} by ${book.author}`} aria-disabled={isPending(`save-${book.id}`)} aria-busy={isPending(`save-${book.id}`)}>{#if isPending(`save-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<Bookmark size={15} />{/if} Shortlist</button>
                     </form>
                     <button
@@ -6052,7 +6087,7 @@
                       onclick={() => openMarkRead(book)}
                     >{#if markReadChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Check size={15} />{/if} Mark Read</button>
                     <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(2, 20) }} method="POST" action="?/decide" use:enhance={setPending(`restore-${book.id}`, optimisticDecision)}>
-                      <ProfileField profileId={data.user?.profile_id} />
+                      <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="recommended" /><button type="submit" data-card-action="restore" class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface" aria-label={`Return to Discover: ${book.title}`} disabled={!isBookRestorable(book)} aria-disabled={isPending(`restore-${book.id}`)} aria-busy={isPending(`restore-${book.id}`)}>{#if isPending(`restore-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ArrowRight size={15} />{/if} Return to Discover</button>
                     </form>
                     {#if !isBookRestorable(book)}
@@ -6132,7 +6167,7 @@
                       </button>
                       {#if !isPreparingDiscover}
                         <form method="POST" action="?/runSync" use:enhance={setPending("sync")}>
-                          <ProfileField profileId={data.user?.profile_id} />
+                          <ProfileField profileId={data.user?.profile_id} view={activeView} />
                           <button type="submit" class="btn btn-reflow min-h-11 preset-tonal-surface" aria-disabled={isPending("sync")} aria-busy={isPending("sync")}>
                             {#if isPending("sync")}<RefreshCw size={15} class="animate-spin" />{:else}<RefreshCw size={15} />{/if} Scan feeds
                           </button>
@@ -6145,7 +6180,7 @@
                     </button>
                   {:else}
                     <form method="POST" action="?/runSync" use:enhance={setPending("sync")}>
-                      <ProfileField profileId={data.user?.profile_id} />
+                      <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <button type="submit" class="btn btn-reflow preset-filled-primary-500" aria-disabled={isPending("sync")} aria-busy={isPending("sync")}>
                         {#if isPending("sync")}<RefreshCw size={15} class="animate-spin" />{:else}<RefreshCw size={15} />{/if} Refresh recommendations
                       </button>
@@ -6432,6 +6467,7 @@
       opener={markReadOpener}
       {resolveMarkReadFallback}
       profileId={data.user?.profile_id}
+      view={activeView}
       onRefreshToday={refreshLocalToday}
       {isPending}
       {submitMarkRead}
@@ -6449,6 +6485,7 @@
       opener={librarrOpener}
       {resolveLibrarrFallback}
       profileId={data.user?.profile_id}
+      view={activeView}
       {profileHeaders}
       getRunId={getBookRunId}
       {isPending}

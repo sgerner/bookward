@@ -650,6 +650,60 @@ def ips_ndcg_at_k(
     return sum(per_run) / len(per_run) if per_run else None
 
 
+def ips_rank_concordance(
+    rows: Iterable[Mapping[str, Any]],
+    *,
+    score_key: str = "score",
+    positive_threshold: float = 0.5,
+    min_propensity: float = DEFAULT_MIN_PROPENSITY,
+    full_rating_certainty: bool = False,
+) -> float | None:
+    """Compute within-run pairwise rank concordance as a macro-average over runs.
+
+    Logged slate ``rank`` orders candidates within each discovery run (smaller
+    rank means presented earlier), while unlabeled slots remain censored.  This
+    measures concordance of the served slate order even when local diversity
+    swaps reorder close-scoring candidates without mutating raw scores.
+    """
+
+    per_run: list[float] = []
+    for values in _ranked_runs(rows).values():
+        usable: list[tuple[int, float, float]] = []
+        for row, rank in values:
+            item = _weighted_item(
+                row,
+                score_key=score_key,
+                min_propensity=min_propensity,
+                full_rating_certainty=full_rating_certainty,
+            )
+            if item is not None:
+                _score, label, weight = item
+                usable.append((rank, label, weight))
+        positives = [
+            (rank, weight) for rank, label, weight in usable if label > positive_threshold
+        ]
+        negatives = [
+            (rank, weight) for rank, label, weight in usable if label < positive_threshold
+        ]
+        denominator = sum(
+            left_weight * right_weight
+            for _, left_weight in positives
+            for _, right_weight in negatives
+        )
+        if not positives or not negatives or denominator <= 0:
+            continue
+        numerator = 0.0
+        for positive_rank, positive_weight in positives:
+            for negative_rank, negative_weight in negatives:
+                pair_weight = positive_weight * negative_weight
+                if positive_rank < negative_rank:
+                    numerator += pair_weight
+                elif positive_rank == negative_rank:
+                    numerator += pair_weight * 0.5
+        per_run.append(numerator / denominator)
+    return sum(per_run) / len(per_run) if per_run else None
+
+
 def _metric_bundle(
     rows: Sequence[Mapping[str, Any]],
     *,
@@ -665,6 +719,11 @@ def _metric_bundle(
     labels = [label for _, _, label, _ in usable]
     return {
         "auc": ips_auc(
+            rows,
+            score_key=score_key,
+            full_rating_certainty=full_rating_certainty,
+        ),
+        "rank_concordance": ips_rank_concordance(
             rows,
             score_key=score_key,
             full_rating_certainty=full_rating_certainty,
@@ -732,6 +791,7 @@ def cluster_bootstrap(
     extra = {"full_rating_certainty": True} if full_rating_certainty else {}
     metric_fn = {
         "auc": lambda sample: ips_auc(sample, score_key=score_key, **extra),
+        "rank_concordance": lambda sample: ips_rank_concordance(sample, score_key=score_key, **extra),
         "grade_concordance": lambda sample: ips_grade_concordance(sample, score_key=score_key, **extra),
         "precision_at_20": lambda sample: ips_precision_at_k(sample, k, score_key=score_key, **extra),
         "ndcg_at_20": lambda sample: ips_ndcg_at_k(sample, k, score_key=score_key, **extra),
@@ -1744,10 +1804,13 @@ def _read_json_or_sqlite(path: Path) -> dict[str, Any]:
                 "recommendation_runs",
                 "recommendation_impressions",
                 "recommendation_outcomes",
-                "recommendation_evidence_exposures",
             )
         }
         optional_queries = {
+            "recommendation_evidence_exposures": (
+                "SELECT run_id,candidate_id,candidate_snapshot_json "
+                "FROM recommendation_evidence_exposures"
+            ),
             "recommendation_events": "SELECT * FROM recommendation_events",
             "feedback": "SELECT * FROM feedback",
             "reads": "SELECT * FROM reads",
@@ -2306,6 +2369,14 @@ def build_report(
             split_rows,
             score_key="score",
             metric="auc",
+            k=k,
+            iterations=bootstrap_iterations,
+            seed=bootstrap_seed,
+        )
+        champion["rank_concordance_bootstrap"] = cluster_bootstrap(
+            split_rows,
+            score_key="score",
+            metric="rank_concordance",
             k=k,
             iterations=bootstrap_iterations,
             seed=bootstrap_seed,

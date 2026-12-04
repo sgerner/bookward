@@ -764,6 +764,8 @@ export type RecommendationsStatus =
   | "rejected"
   | "maybe_later";
 
+const SEED_RUN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/;
+
 export type PagedRecommendationsQuery = {
   status: RecommendationsStatus;
   limit: number;
@@ -776,7 +778,7 @@ export type PagedRecommendationsQuery = {
 export type PagedRecommendationsResult<T> = {
   items: T[];
   hasMore: boolean;
-  recommendationRunId?: string;
+  recommendationRunId: string;
 };
 
 export type PagedRecommendationsOutcome<T> =
@@ -784,7 +786,7 @@ export type PagedRecommendationsOutcome<T> =
       status: "ready";
       items: T[];
       hasMore: boolean;
-      recommendationRunId?: string;
+      recommendationRunId: string;
     }
   | { status: "aborted" }
   | { status: "stale" }
@@ -798,8 +800,6 @@ function isAbortError(error: unknown): boolean {
     (error as { name?: unknown }).name === "AbortError"
   );
 }
-
-const SEED_RUN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/;
 
 export function buildRecommendationsSearchParams(
   query: PagedRecommendationsQuery,
@@ -860,11 +860,7 @@ export async function fetchRecommendationsPage<T>(params: {
   const hasMore =
     typeof payload.has_more === "boolean"
       ? payload.has_more
-      : headerHasMore === "true"
-        ? true
-        : headerHasMore === "false"
-          ? false
-          : false;
+      : headerHasMore === "true";
   const hasAnyStatusField = payload.items.some(
     (item) => typeof item === "object" && item !== null && "status" in item,
   );
@@ -876,21 +872,24 @@ export async function fetchRecommendationsPage<T>(params: {
           (item as { status?: unknown }).status === "recommended",
       )
     : payload.items.length > 0;
-  const hasRunHeader = Boolean(
-    response.headers?.has?.("x-bookward-recommendation-run"),
-  );
-  const hasRunSignal = "recommendation_run_id" in payload || hasRunHeader;
-  const rawRunId =
-    typeof payload.recommendation_run_id === "string" &&
-    payload.recommendation_run_id.trim()
+  const bodyRunId =
+    typeof payload.recommendation_run_id === "string"
       ? payload.recommendation_run_id.trim()
-      : (response.headers?.get?.("x-bookward-recommendation-run")?.trim() ?? "");
+      : "";
+  const headerRunId =
+    response.headers?.get?.("x-bookward-recommendation-run")?.trim() ?? "";
+  const recommendationRunId =
+    !hasEligibleExposure || payload.recommendation_run_id === ""
+      ? ""
+      : bodyRunId && SEED_RUN_ID_PATTERN.test(bodyRunId)
+        ? bodyRunId
+        : headerRunId && SEED_RUN_ID_PATTERN.test(headerRunId)
+          ? headerRunId
+          : "";
   return {
     items: payload.items,
     hasMore,
-    ...(hasRunSignal
-      ? { recommendationRunId: hasEligibleExposure ? rawRunId : "" }
-      : {}),
+    recommendationRunId,
   };
 }
 
@@ -934,9 +933,7 @@ export async function runPagedRecommendationsRequest<T>(params: {
       status: "ready",
       items: result.items,
       hasMore: result.hasMore,
-      ...(result.recommendationRunId !== undefined
-        ? { recommendationRunId: result.recommendationRunId }
-        : {}),
+      recommendationRunId: result.recommendationRunId,
     };
   } catch (error) {
     if (

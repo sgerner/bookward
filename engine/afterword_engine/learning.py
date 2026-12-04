@@ -92,7 +92,6 @@ EVENT_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$")
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$")
 PROFILE_ID_RE = re.compile(r"^(?:legacy|[0-9a-f]{32})$")
 MAX_METADATA_BYTES = 4096
-NON_DISCOVERY_CANDIDATE_STATUSES = NON_DISCOVERY_ITEM_STATUSES
 
 
 def utc_now() -> str:
@@ -124,6 +123,12 @@ def _validate_identifier(value: str, label: str) -> str:
     return value
 
 
+def _validate_profile_id(value: str) -> str:
+    if not isinstance(value, str) or not PROFILE_ID_RE.fullmatch(value):
+        raise ValueError("Invalid profile identifier")
+    return value
+
+
 def _validate_event_key(value: str) -> str:
     if not isinstance(value, str) or not EVENT_KEY_RE.fullmatch(value):
         raise ValueError("Invalid event key")
@@ -148,78 +153,84 @@ def _validate_value(value: float | None) -> float | None:
     return number
 
 
-def _validate_profile_id(value: str) -> str:
-    if not isinstance(value, str) or not PROFILE_ID_RE.fullmatch(value):
-        raise ValueError("Invalid profile identifier")
-    return value
+NON_DISCOVERY_CANDIDATE_STATUSES = NON_DISCOVERY_ITEM_STATUSES
 
 
-def _discover_impression_sql(
-    impression_alias: str = "i",
-    run_alias: str = "r",
-    *,
-    check_evidence: bool = True,
-) -> str:
-    non_discovery_sql = ",".join(
-        f"'{status_name}'" for status_name in sorted(NON_DISCOVERY_ITEM_STATUSES)
+def _discover_impression_sql(alias: str = "recommendation_impressions") -> str:
+    run_status_expr = (
+        f"COALESCE(("
+        f"SELECT CASE "
+        f"WHEN r.metadata IS NULL OR r.metadata = '' THEN 'recommended' "
+        f"WHEN json_valid(r.metadata) AND json_type(r.metadata) = 'object' "
+        f"THEN CASE "
+        f"WHEN json_type(r.metadata, '$.status') IS NULL "
+        f"OR json_type(r.metadata, '$.status') = 'null' THEN 'recommended' "
+        f"WHEN json_type(r.metadata, '$.status') = 'text' "
+        f"THEN TRIM(json_extract(r.metadata, '$.status')) "
+        f"ELSE '__invalid__' END "
+        f"ELSE '__invalid__' END "
+        f"FROM recommendation_runs r WHERE r.id = {alias}.run_id"
+        f"), '__invalid__')"
     )
-    discovery_run_sql = ",".join(
-        f"'{status_name}'" for status_name in sorted(DISCOVERY_RUN_STATUSES)
+    snapshot_status_expr = (
+        f"COALESCE(("
+        f"SELECT CASE "
+        f"WHEN e.candidate_snapshot_json IS NULL OR e.candidate_snapshot_json = '' "
+        f"THEN 'recommended' "
+        f"WHEN json_valid(e.candidate_snapshot_json) "
+        f"AND json_type(e.candidate_snapshot_json) = 'object' "
+        f"THEN CASE "
+        f"WHEN json_type(e.candidate_snapshot_json, '$.status') IS NULL "
+        f"OR json_type(e.candidate_snapshot_json, '$.status') = 'null' THEN 'recommended' "
+        f"WHEN json_type(e.candidate_snapshot_json, '$.status') = 'text' "
+        f"THEN TRIM(json_extract(e.candidate_snapshot_json, '$.status')) "
+        f"ELSE '__invalid__' END "
+        f"ELSE '__invalid__' END "
+        f"FROM recommendation_evidence_exposures e "
+        f"WHERE e.run_id = {alias}.run_id "
+        f"AND e.candidate_id = {alias}.candidate_id"
+        f"), 'recommended')"
     )
-    clause = (
-        f"({run_alias}.metadata IS NULL OR {run_alias}.metadata='' OR ("
-        f"json_valid({run_alias}.metadata)=1 "
-        f"AND json_type({run_alias}.metadata)='object' "
-        f"AND (json_type({run_alias}.metadata,'$.status') IS NULL "
-        f"OR (json_type({run_alias}.metadata,'$.status')='text' "
-        f"AND TRIM(json_extract({run_alias}.metadata,'$.status')) IN ({discovery_run_sql})))))"
+    return (
+        f"CASE WHEN {run_status_expr} IN ('', 'recommended', 'all') "
+        f"AND {snapshot_status_expr} IN ('', 'recommended') "
+        f"AND NOT ("
+        f"{run_status_expr} != 'recommended' "
+        f"AND ("
+        f"SELECT 1 FROM recommendation_evidence_exposures e "
+        f"WHERE e.run_id = {alias}.run_id "
+        f"AND e.candidate_id = {alias}.candidate_id "
+        f"LIMIT 1"
+        f") IS NULL "
+        f"AND ("
+        f"SELECT 1 FROM recommendation_events pe "
+        f"WHERE pe.candidate_id = {alias}.candidate_id "
+        f"AND pe.event_type IN ('save', 'reject', 'maybe_later', 'librarr_import') "
+        f"AND julianday(pe.occurred_at) < julianday({alias}.presented_at) "
+        f"AND ("
+        f"SELECT 1 FROM recommendation_events re "
+        f"WHERE re.candidate_id = {alias}.candidate_id "
+        f"AND re.event_type = 'restore' "
+        f"AND julianday(re.occurred_at) > julianday(pe.occurred_at) "
+        f"AND julianday(re.occurred_at) <= julianday({alias}.presented_at) "
+        f"LIMIT 1"
+        f") IS NULL "
+        f"LIMIT 1"
+        f") IS NOT NULL"
+        f") "
+        f"THEN 1 ELSE 0 END"
     )
-    if check_evidence:
-        clause += (
-            f" AND NOT EXISTS ("
-            f"SELECT 1 FROM recommendation_evidence_exposures e "
-            f"WHERE e.run_id={impression_alias}.run_id "
-            f"AND e.candidate_id={impression_alias}.candidate_id "
-            f"AND e.candidate_snapshot_json IS NOT NULL "
-            f"AND e.candidate_snapshot_json!='' "
-            f"AND (json_valid(e.candidate_snapshot_json)=0 "
-            f"OR json_type(e.candidate_snapshot_json)!='object' "
-            f"OR (json_type(e.candidate_snapshot_json,'$.status') IS NOT NULL "
-            f"AND (json_type(e.candidate_snapshot_json,'$.status')!='text' "
-            f"OR TRIM(json_extract(e.candidate_snapshot_json,'$.status')) NOT IN ('','recommended') "
-            f"OR LOWER(TRIM(json_extract(e.candidate_snapshot_json,'$.status'))) IN ({non_discovery_sql})))))"
-        )
-    return clause
 
 
 _DISCOVER_IMPRESSION_SQL = _discover_impression_sql()
-
-
-def _has_exposure_evidence_table(con) -> bool:
-    return (
-        con.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='recommendation_evidence_exposures'"
-        ).fetchone()
-        is not None
-    )
-
-
-def _discover_impression_sql_for(
-    con, impression_alias: str = "i", run_alias: str = "r"
-) -> str:
-    return _discover_impression_sql(
-        impression_alias,
-        run_alias,
-        check_evidence=_has_exposure_evidence_table(con),
-    )
 
 
 def create_recommendation_run(
     recommendations: Iterable[dict[str, Any]],
     *,
     run_id: str | None = None,
-    session_id: str = "",
     profile_id: str | None = None,
+    session_id: str = "",
     exploration_seed: str | None = None,
     status: str | None = None,
     limit: int | None = None,
@@ -238,15 +249,16 @@ def create_recommendation_run(
 
     if run_id is not None:
         _validate_identifier(run_id, "recommendation run")
+    raw_profile_id = (
+        profile_id.strip()
+        if isinstance(profile_id, str) and profile_id.strip()
+        else (current_profile_id() or "").strip()
+    )
+    resolved_profile_id = (
+        _validate_profile_id(raw_profile_id) if raw_profile_id else ""
+    )
     if session_id:
         _validate_identifier(session_id, "session identifier")
-    resolved_profile_id = (
-        profile_id.strip()
-        if isinstance(profile_id, str)
-        else (current_profile_id() or "")
-    )
-    if resolved_profile_id:
-        _validate_profile_id(resolved_profile_id)
     if exploration_seed:
         _validate_identifier(exploration_seed, "exploration seed")
     if isinstance(offset, bool) or int(offset) < 0:
@@ -266,19 +278,20 @@ def create_recommendation_run(
             raise ValueError(
                 "Recommendation exposure runs may not log shortlist, imported, or archived items"
             )
+    if not items:
+        raise ValueError("Recommendation exposure runs require at least one discovery candidate")
     resolved_run_id = run_id or str(uuid.uuid4())
     page_offset = int(offset)
     normalized_status = status.strip() if isinstance(status, str) else ""
-    metadata: dict[str, Any] = {
-        "status": normalized_status or "all",
-        "offset": page_offset,
-    }
-    if surface:
-        metadata["surface"] = surface
+    metadata: dict[str, Any] = {"status": "recommended", "offset": page_offset}
     if resolved_profile_id:
         metadata["profile_id"] = resolved_profile_id
     if exploration_seed:
         metadata["exploration_seed"] = exploration_seed
+    if surface:
+        metadata["surface"] = surface
+    if normalized_status and normalized_status != "recommended":
+        metadata["request_status"] = normalized_status
     if limit is not None:
         metadata["limit"] = int(limit)
     if ranking_metadata:
@@ -360,13 +373,10 @@ def _candidate_exists(con, candidate_id: int) -> bool:
 
 
 def _run_impression(con, run_id: str, candidate_id: int):
-    discover_clause = _discover_impression_sql_for(con)
     return con.execute(
-        "SELECT i.id,i.run_id,i.rank,i.score,i.propensity,i.presented_at,i.visible_at,"
-        "r.metadata AS run_metadata "
-        "FROM recommendation_impressions i "
-        "JOIN recommendation_runs r ON r.id=i.run_id "
-        f"WHERE i.run_id=? AND i.candidate_id=? AND {discover_clause}",
+        f"SELECT id,run_id,rank,score,propensity,presented_at,visible_at,"
+        f"{_DISCOVER_IMPRESSION_SQL} AS is_discover "
+        "FROM recommendation_impressions WHERE run_id=? AND candidate_id=?",
         (run_id, candidate_id),
     ).fetchone()
 
@@ -421,39 +431,21 @@ def _existing_event_matches(
     )
 
 
-def _fetchone_with_discovery_impression_guard(
-    con,
-    build_sql,
-    params: tuple[Any, ...],
-):
-    try:
-        return con.execute(build_sql(True), params).fetchone()
-    except sqlite3.OperationalError as exc:
-        if "no such table: recommendation_evidence_exposures" not in str(exc).casefold():
-            raise
-        return con.execute(build_sql(False), params).fetchone()
-
-
 def _find_latest_impression(con, candidate_id: int, run_id: str | None = None):
     normalized_run_id = run_id.strip() if isinstance(run_id, str) else run_id
-    if normalized_run_id:
-        return _run_impression(con, str(normalized_run_id), candidate_id)
-
-    def _sql(check_evidence: bool) -> str:
-        discover_clause = _discover_impression_sql(
-            impression_alias="recommendation_impressions",
-            run_alias="r",
-            check_evidence=check_evidence,
-        )
-        return (
-            "SELECT id,run_id,rank,score,propensity,presented_at,visible_at "
-            "FROM recommendation_impressions WHERE candidate_id=?1 "
-            f"AND EXISTS (SELECT 1 FROM recommendation_runs r "
-            f"WHERE r.id=recommendation_impressions.run_id AND {discover_clause}) "
-            f"ORDER BY {IMPRESSION_EFFECTIVE_US_SQL} DESC, id DESC LIMIT 1"
-        )
-
-    return _fetchone_with_discovery_impression_guard(con, _sql, (candidate_id,))
+    if normalized_run_id is not None and normalized_run_id != "":
+        matched = _run_impression(con, str(normalized_run_id), candidate_id)
+        if matched is not None and int(matched["is_discover"]) == 1:
+            return matched
+        return None
+    return con.execute(
+        f"SELECT id,run_id,rank,score,propensity,presented_at,visible_at,"
+        f"{_DISCOVER_IMPRESSION_SQL} AS is_discover "
+        "FROM recommendation_impressions WHERE candidate_id=?1 "
+        f"AND {_DISCOVER_IMPRESSION_SQL} = 1 "
+        f"ORDER BY {IMPRESSION_EFFECTIVE_US_SQL} DESC, id DESC LIMIT 1",
+        (candidate_id,),
+    ).fetchone()
 
 
 def _record_outcome(
@@ -618,8 +610,8 @@ def record_event_in_connection(
         duplicate = False
     if event_type == "visible" and run_id is not None:
         con.execute(
-            "UPDATE recommendation_impressions SET visible_at=COALESCE(visible_at,?) "
-            "WHERE run_id=? AND candidate_id=?",
+            f"UPDATE recommendation_impressions SET visible_at=COALESCE(visible_at,?) "
+            f"WHERE run_id=? AND candidate_id=? AND {_DISCOVER_IMPRESSION_SQL} = 1",
             (timestamp, run_id, candidate_id),
         )
     impression = None
@@ -829,36 +821,25 @@ def _latest_preceding_impression_before_cutoff(
     candidate_id: int,
     cutoff_us: int,
 ):
-    def _sql(check_evidence: bool) -> str:
-        discover_clause = _discover_impression_sql(
-            impression_alias="recommendation_impressions",
-            run_alias="r",
-            check_evidence=check_evidence,
-        )
-        guard = (
-            f"EXISTS (SELECT 1 FROM recommendation_runs r "
-            f"WHERE r.id=recommendation_impressions.run_id AND {discover_clause})"
-        )
-        return (
-            "SELECT id,run_id,rank,score,propensity,presented_at,visible_at FROM ("
-            "SELECT id,run_id,rank,score,propensity,presented_at,visible_at "
-            "FROM recommendation_impressions "
-            f"WHERE candidate_id=?1 AND {IMPRESSION_EFFECTIVE_US_SQL} >= ?2 "
-            f"AND {IMPRESSION_PRESENTED_US_SQL} < ?2 AND {guard} "
-            f"ORDER BY {IMPRESSION_EFFECTIVE_US_SQL} DESC, id DESC LIMIT 1"
-            ") UNION ALL "
-            "SELECT id,run_id,rank,score,propensity,presented_at,visible_at FROM ("
-            "SELECT id,run_id,rank,score,propensity,presented_at,visible_at "
-            "FROM recommendation_impressions "
-            f"WHERE candidate_id=?1 AND {IMPRESSION_EFFECTIVE_US_SQL} < ?2 "
-            f"AND {IMPRESSION_PRESENTED_US_SQL} < ?2 AND {guard} "
-            f"ORDER BY {IMPRESSION_EFFECTIVE_US_SQL} DESC, id DESC LIMIT 1"
-            ") LIMIT 1"
-        )
-
-    return _fetchone_with_discovery_impression_guard(
-        con, _sql, (candidate_id, cutoff_us)
-    )
+    return con.execute(
+        "SELECT id,run_id,rank,score,propensity,presented_at,visible_at,1 AS is_discover FROM ("
+        "SELECT id,run_id,rank,score,propensity,presented_at,visible_at "
+        "FROM recommendation_impressions "
+        f"WHERE candidate_id=?1 AND {IMPRESSION_EFFECTIVE_US_SQL} >= ?2 "
+        f"AND {IMPRESSION_PRESENTED_US_SQL} < ?2 "
+        f"AND {_DISCOVER_IMPRESSION_SQL} = 1 "
+        f"ORDER BY {IMPRESSION_EFFECTIVE_US_SQL} DESC, id DESC LIMIT 1"
+        ") UNION ALL "
+        "SELECT id,run_id,rank,score,propensity,presented_at,visible_at,1 AS is_discover FROM ("
+        "SELECT id,run_id,rank,score,propensity,presented_at,visible_at "
+        "FROM recommendation_impressions "
+        f"WHERE candidate_id=?1 AND {IMPRESSION_EFFECTIVE_US_SQL} < ?2 "
+        f"AND {IMPRESSION_PRESENTED_US_SQL} < ?2 "
+        f"AND {_DISCOVER_IMPRESSION_SQL} = 1 "
+        f"ORDER BY {IMPRESSION_EFFECTIVE_US_SQL} DESC, id DESC LIMIT 1"
+        ") LIMIT 1",
+        (candidate_id, cutoff_us),
+    ).fetchone()
 
 
 def _latest_preceding_impression(
@@ -907,13 +888,18 @@ def _read_label(read: dict[str, Any]):
     return label, "rating_neutral", confidence
 
 
-def _impression_sort_key(impression) -> tuple[datetime, int]:
+def _impression_sort_key(impression) -> tuple[int, datetime, int]:
     parsed, _ = _read_time(impression["visible_at"])
     if parsed is None:
         parsed, _ = _read_time(impression["presented_at"])
     if parsed is None:
         parsed = datetime.min.replace(tzinfo=UTC)
-    return (parsed, int(impression["id"]))
+    is_discover = (
+        int(impression["is_discover"])
+        if hasattr(impression, "keys") and "is_discover" in impression.keys()
+        else 1
+    )
+    return (is_discover, parsed, int(impression["id"]))
 
 
 def _candidate_quality_attribution_projection(con) -> str:
@@ -1088,7 +1074,7 @@ def _attribute_read_outcomes_in_connection(con) -> dict[str, int]:
             imp_sort = (
                 _impression_sort_key(imp)
                 if imp is not None
-                else (datetime.min.replace(tzinfo=UTC), 0)
+                else (0, datetime.min.replace(tzinfo=UTC), 0)
             )
             return (
                 1 if imp is not None else 0,
@@ -1384,6 +1370,7 @@ def sync_read_rating_in_connection(
         )
         valid_events: list[dict[str, Any]] = []
         resolved_impressions: dict[int, Any] = {}
+        resolved_discovery_run_ids: dict[int, str | None] = {}
         any_prelinked = False
         for ev in existing_events:
             event_id = int(ev["id"])
@@ -1397,25 +1384,44 @@ def sync_read_rating_in_connection(
                 if run_id is not None
                 else None
             )
-            if impression is not None and not is_discovery_run_metadata(
-                impression["run_metadata"]
-            ):
+            if impression is not None and int(impression["is_discover"]) != 1:
                 impression = None
             if impression is None:
-                discover_clause = _discover_impression_sql_for(con)
                 impression = con.execute(
-                    "SELECT i.id,i.run_id,i.rank,i.score,i.propensity,i.presented_at,i.visible_at,"
-                    "r.metadata AS run_metadata "
+                    f"SELECT i.id,i.run_id,i.rank,i.score,i.propensity,i.presented_at,i.visible_at,"
+                    f"{_discover_impression_sql('i')} AS is_discover "
                     "FROM recommendation_outcomes o "
                     "JOIN recommendation_impressions i ON i.id=o.impression_id "
-                    "JOIN recommendation_runs r ON r.id=i.run_id "
-                    f"WHERE o.event_id=? AND o.read_id=? AND {discover_clause} "
+                    "WHERE o.event_id=? AND o.read_id=? "
                     "ORDER BY o.id DESC LIMIT 1",
                     (event_id, read_id),
                 ).fetchone()
-            if run_id is not None or impression is not None:
+                if impression is not None and int(impression["is_discover"]) != 1:
+                    impression = None
+            discovery_run_id = run_id
+            if discovery_run_id is not None:
+                run_meta_row = con.execute(
+                    "SELECT metadata FROM recommendation_runs WHERE id=?",
+                    (discovery_run_id,),
+                ).fetchone()
+                if run_meta_row is not None and not is_discovery_run_metadata(
+                    run_meta_row["metadata"]
+                ):
+                    discovery_run_id = None
+                if discovery_run_id is not None:
+                    exp_row = con.execute(
+                        "SELECT candidate_snapshot_json FROM recommendation_evidence_exposures "
+                        "WHERE run_id=? AND candidate_id=?",
+                        (discovery_run_id, candidate_id),
+                    ).fetchone()
+                    if exp_row is not None and not is_discovery_exposure_snapshot(
+                        exp_row["candidate_snapshot_json"]
+                    ):
+                        discovery_run_id = None
+            if discovery_run_id is not None or impression is not None:
                 any_prelinked = True
             resolved_impressions[event_id] = impression
+            resolved_discovery_run_ids[event_id] = discovery_run_id
 
         fallback_best: tuple[dict[str, Any], Any] | None = None
         if not any_prelinked and not historical_triage and read_time is not None:
@@ -1442,6 +1448,7 @@ def sync_read_rating_in_connection(
             candidate_id = int(ev["candidate_id"])
             run_id = str(ev["run_id"]) if ev.get("run_id") is not None else None
             impression = resolved_impressions.get(event_id)
+            discovery_run_id = resolved_discovery_run_ids.get(event_id)
             existing_value = ev.get("value")
             value_changed = (existing_value is None) != (rating_value is None) or (
                 existing_value is not None
@@ -1472,7 +1479,7 @@ def sync_read_rating_in_connection(
             meta_changed = ev.get("metadata") != encoded_ev_meta
             target_ev_run_id = (
                 str(impression["run_id"])
-                if impression is not None and run_id is None
+                if impression is not None and discovery_run_id is None
                 else run_id
             )
             run_changed = target_ev_run_id != run_id
@@ -1484,33 +1491,10 @@ def sync_read_rating_in_connection(
                     (target_ev_run_id, rating_value, timestamp, encoded_ev_meta, event_id),
                 )
             if value_changed or run_changed:
-                fallback_run_id = target_ev_run_id
-                if fallback_run_id:
-                    run_meta_row = con.execute(
-                        "SELECT metadata FROM recommendation_runs WHERE id=?",
-                        (fallback_run_id,),
-                    ).fetchone()
-                    if run_meta_row is None or not is_discovery_run_metadata(
-                        run_meta_row["metadata"]
-                    ):
-                        fallback_run_id = None
-                    elif _has_exposure_evidence_table(con):
-                        snap_rows = con.execute(
-                            "SELECT candidate_snapshot_json FROM recommendation_evidence_exposures "
-                            "WHERE run_id=? AND candidate_id=?",
-                            (fallback_run_id, candidate_id),
-                        ).fetchall()
-                        if any(
-                            not is_discovery_exposure_snapshot(
-                                snap_row["candidate_snapshot_json"]
-                            )
-                            for snap_row in snap_rows
-                        ):
-                            fallback_run_id = None
                 archive_run_id = (
                     str(impression["run_id"])
                     if impression is not None and impression["run_id"] is not None
-                    else fallback_run_id
+                    else discovery_run_id
                 )
                 if archive_run_id:
                     archived_revision = archive_recommendation_event(

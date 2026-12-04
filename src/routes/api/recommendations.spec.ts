@@ -3,7 +3,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 const { engineWithHeadersMock } = vi.hoisted(() => ({
   engineWithHeadersMock: vi.fn(),
 }));
-
 const enginePage = (
   data: unknown,
   headerInit: Record<string, string> = {},
@@ -61,59 +60,62 @@ const PAGE_BOOK_KEYS = [
 ];
 
 describe("recommendations endpoint", () => {
-  it("loads the requested page without a device cookie and maps the response for the browser", async () => {
-    engineWithHeadersMock.mockResolvedValue(
-      enginePage(
-        [
-          {
-            id: 7,
-            title: "A Book",
-            author: "A Writer",
-            description: "A description",
-            cover_url: "https://covers.example/book.jpg",
-            source_url: "https://books.example/book",
-            source_id: 3,
-            release_date: "2026-10-01",
-            date_kind: "day",
-            genres: ["Fantasy"],
-            score: 91,
-            explanation: ["A good match"],
-            status: "recommended",
-            normalized_key: "a-book::a-writer",
-            created_at: "2026-09-01 00:00:00",
-            updated_at: "2026-09-02 00:00:00",
-            isbn13: "9780000000007",
-            isbn10: "0000000007",
-            score_batch_id: "batch-7",
-            source_name: "A source",
-            quality_work_id: "/works/OL7W",
-            quality_provider: "openlibrary",
-            quality_isbn13: "9780000000007",
-            quality_isbn10: "0000000007",
-          },
-        ],
-        { "x-bookward-has-more": "false" },
-      ),
-    );
+  it("loads the exact requested page without lookahead and maps explicit UI fields for the browser", async () => {
+    engineWithHeadersMock.mockResolvedValue({
+      data: [
+        {
+          id: 7,
+          title: "A Book",
+          author: "A Writer",
+          description: "A description",
+          cover_url: "https://covers.example/book.jpg",
+          source_url: "https://books.example/book",
+          source_id: 3,
+          release_date: "2026-10-01",
+          date_kind: "day",
+          genres: ["Fantasy"],
+          score: 91,
+          explanation: ["A good match"],
+          status: "recommended",
+          recommendation_run_id: "run-page-2",
+          normalized_key: "a-book::a-writer",
+          created_at: "2026-09-01 00:00:00",
+          updated_at: "2026-09-02 00:00:00",
+          isbn13: "9780000000007",
+          isbn10: "0000000007",
+          score_batch_id: "batch-7",
+          source_name: "A source",
+          quality_work_id: "/works/OL7W",
+          quality_provider: "openlibrary",
+          quality_isbn13: "9780000000007",
+          quality_isbn10: "0000000007",
+        },
+      ],
+      headers: new Headers({
+        "x-bookward-has-more": "false",
+        "x-bookward-recommendation-run": "run-page-2",
+      }),
+    });
 
     const response = await GET({
       url: new URL(
-        "http://bookward.test/api/recommendations?status=recommended&limit=2&offset=4",
+        "http://bookward.test/api/recommendations?status=recommended&limit=8&offset=24",
       ),
     } as never);
     const payload = await response.json();
 
     expect(response.status).toBe(200);
-    expect(response.headers.get("x-bookward-has-more")).toBe("false");
     expect(engineWithHeadersMock).toHaveBeenCalledWith(
-      "/api/recommendations?status=recommended&limit=2&offset=4",
+      "/api/recommendations?status=recommended&limit=8&offset=24",
     );
+    expect(response.headers.get("X-Bookward-Has-More")).toBe("false");
+    expect(response.headers.get("X-Bookward-Recommendation-Run")).toBe("run-page-2");
     expect(Object.keys(payload.items[0]).sort()).toEqual(PAGE_BOOK_KEYS);
     expect(payload).toEqual({
       items: [
         {
           id: 7,
-          recommendation_run_id: "",
+          recommendation_run_id: "run-page-2",
           title: "A Book",
           author: "A Writer",
           cover_url: "https://covers.example/book.jpg",
@@ -135,37 +137,36 @@ describe("recommendations endpoint", () => {
         },
       ],
       has_more: false,
-      recommendation_run_id: "",
+      recommendation_run_id: "run-page-2",
     });
   });
 
   it("sanitizes non-HTTP URLs and joins multiple explanation items", async () => {
-    engineWithHeadersMock.mockResolvedValue(
-      enginePage(
-        [
-          {
-            id: 11,
-            title: "Unsafe Link Book",
-            author: "A Writer",
-            description: "Summary text",
-            cover_url: "javascript:alert(1)",
-            source_url: "ftp://files.example/book",
-            release_date: null,
-            date_kind: "unknown",
-            genres: ["Mystery"],
-            score: 77,
-            metadata_confidence: 0.52,
-            explanation: ["Similar to a 5-star read", "Trusted source"],
-            status: "recommended",
-            source_name: "A source",
-          },
-        ],
+    engineWithHeadersMock.mockResolvedValue({
+      data: [
         {
-          "x-bookward-has-more": "false",
-          "x-bookward-recommendation-run": "run-abcd1234",
+          id: 11,
+          recommendation_run_id: "run-abcd1234",
+          title: "Unsafe Link Book",
+          author: "A Writer",
+          description: "Summary text",
+          cover_url: "javascript:alert(1)",
+          source_url: "ftp://files.example/book",
+          release_date: null,
+          date_kind: "unknown",
+          genres: ["Mystery"],
+          score: 77,
+          metadata_confidence: 0.52,
+          explanation: ["Similar to a 5-star read", "Trusted source"],
+          status: "recommended",
+          source_name: "A source",
         },
-      ),
-    );
+      ],
+      headers: new Headers({
+        "x-bookward-has-more": "false",
+        "x-bookward-recommendation-run": "run-abcd1234",
+      }),
+    });
 
     const response = await GET({
       url: new URL("http://bookward.test/api/recommendations?status=recommended&limit=1"),
@@ -208,9 +209,9 @@ describe("recommendations endpoint", () => {
     expect(engineWithHeadersMock).not.toHaveBeenCalled();
   });
 
-  it("maps shortlist books without reading-progress fields", async () => {
-    engineWithHeadersMock.mockResolvedValue(
-      enginePage([
+  it("maps shortlist books without reading-progress fields or run headers", async () => {
+    engineWithHeadersMock.mockResolvedValue({
+      data: [
         {
           id: 8,
           title: "A Saved Book",
@@ -241,8 +242,9 @@ describe("recommendations endpoint", () => {
           status: "imported",
           source_name: "A source",
         },
-      ]),
-    );
+      ],
+      headers: new Headers({ "x-bookward-has-more": "false" }),
+    });
 
     const response = await GET({
       url: new URL("http://bookward.test/api/recommendations?status=saved"),
@@ -250,16 +252,21 @@ describe("recommendations endpoint", () => {
     } as never);
 
     expect(response.status).toBe(200);
-    expect(response.headers.get("X-Bookward-Has-More")).toBeNull();
-    expect((await response.json()).items).toEqual([
-      expect.objectContaining({ id: 8, status: "saved" }),
-      expect.objectContaining({ id: 9, status: "imported" }),
+    expect(engineWithHeadersMock).toHaveBeenCalledWith(
+      "/api/recommendations?status=saved&limit=8&offset=0",
+    );
+    expect(response.headers.get("X-Bookward-Recommendation-Run")).toBeNull();
+    const payload = await response.json();
+    expect(payload.recommendation_run_id).toBe("");
+    expect(payload.items).toEqual([
+      expect.objectContaining({ id: 8, status: "saved", recommendation_run_id: "" }),
+      expect.objectContaining({ id: 9, status: "imported", recommendation_run_id: "" }),
     ]);
   });
 
   it("allows filtering shortlist books by status=imported", async () => {
-    engineWithHeadersMock.mockResolvedValue(
-      enginePage([
+    engineWithHeadersMock.mockResolvedValue({
+      data: [
         {
           id: 9,
           title: "An Imported Book",
@@ -275,8 +282,9 @@ describe("recommendations endpoint", () => {
           status: "imported",
           source_name: "A source",
         },
-      ]),
-    );
+      ],
+      headers: new Headers({ "x-bookward-has-more": "false" }),
+    });
 
     const response = await GET({
       url: new URL("http://bookward.test/api/recommendations?status=imported&limit=8&offset=0"),
@@ -286,13 +294,17 @@ describe("recommendations endpoint", () => {
     expect(engineWithHeadersMock).toHaveBeenCalledWith(
       "/api/recommendations?status=imported&limit=8&offset=0",
     );
+    expect(response.headers.get("X-Bookward-Recommendation-Run")).toBeNull();
     expect((await response.json()).items).toEqual([
-      expect.objectContaining({ id: 9, status: "imported" }),
+      expect.objectContaining({ id: 9, status: "imported", recommendation_run_id: "" }),
     ]);
   });
 
-  it("allows the browser to request the past decisions archive", async () => {
-    engineWithHeadersMock.mockResolvedValue(enginePage([]));
+  it("allows the browser to request the past decisions archive with exact limit", async () => {
+    engineWithHeadersMock.mockResolvedValue({
+      data: [],
+      headers: new Headers({ "x-bookward-has-more": "false" }),
+    });
     const response = await GET({
       url: new URL(
         "http://bookward.test/api/recommendations?status=decisions&limit=8&offset=0",
@@ -305,44 +317,11 @@ describe("recommendations endpoint", () => {
     );
   });
 
-  it("reports no next page when an exact-full Discover or decisions page is terminal", async () => {
-    engineWithHeadersMock.mockResolvedValueOnce(
-      enginePage(
-        Array.from({ length: 8 }, (_, index) => ({
-          ...recommendation(index + 1),
-          status: "recommended",
-        })),
-        {
-          "x-bookward-has-more": "false",
-          "x-bookward-recommendation-run": "run-exact-final-8",
-        },
-      ),
-    );
-
-    const discoverFinal = await GET({
-      url: new URL(
-        "http://bookward.test/api/recommendations?status=recommended&limit=8&offset=8&seed_run_id=run-ssr-0001",
-      ),
-    } as never);
-    const discoverPayload = await discoverFinal.json();
-    expect(discoverFinal.status).toBe(200);
-    expect(discoverFinal.headers.get("X-Bookward-Has-More")).toBe("false");
-    expect(discoverFinal.headers.get("X-Bookward-Recommendation-Run")).toBe(
-      "run-exact-final-8",
-    );
-    expect(engineWithHeadersMock).toHaveBeenCalledWith(
-      "/api/recommendations?status=recommended&limit=8&offset=8&seed_run_id=run-ssr-0001",
-    );
-    expect(discoverPayload.items).toHaveLength(8);
-    expect(discoverPayload.has_more).toBe(false);
-    expect(discoverPayload.recommendation_run_id).toBe("run-exact-final-8");
-
-    engineWithHeadersMock.mockResolvedValueOnce(
-      enginePage(
-        Array.from({ length: 24 }, (_, index) => recommendation(index + 1)),
-        { "x-bookward-has-more": "false" },
-      ),
-    );
+  it("reports no next page when X-Bookward-Has-More is false on a full page", async () => {
+    engineWithHeadersMock.mockResolvedValue({
+      data: Array.from({ length: 24 }, (_, index) => recommendation(index + 1)),
+      headers: new Headers({ "x-bookward-has-more": "false" }),
+    });
 
     const response = await GET({
       url: new URL(
@@ -359,13 +338,11 @@ describe("recommendations endpoint", () => {
     expect(payload.has_more).toBe(false);
   });
 
-  it("requests exact page sizes and forwards server next-page availability", async () => {
-    engineWithHeadersMock.mockResolvedValue(
-      enginePage(
-        Array.from({ length: 24 }, (_, index) => recommendation(index + 1)),
-        { "x-bookward-has-more": "true" },
-      ),
-    );
+  it("reports another page when X-Bookward-Has-More is true without requesting an extra row", async () => {
+    engineWithHeadersMock.mockResolvedValue({
+      data: Array.from({ length: 24 }, (_, index) => recommendation(index + 1)),
+      headers: new Headers({ "x-bookward-has-more": "true" }),
+    });
 
     const response = await GET({
       url: new URL(
@@ -384,12 +361,93 @@ describe("recommendations endpoint", () => {
       Array.from({ length: 24 }, (_, index) => index + 1),
     );
     expect(payload.has_more).toBe(true);
+  });
+
+  it("defensively trims items to limit if an upstream response returns extra rows", async () => {
+    engineWithHeadersMock.mockResolvedValue({
+      data: Array.from({ length: 25 }, (_, index) => recommendation(index + 1)),
+      headers: new Headers({ "x-bookward-has-more": "true" }),
+    });
+
+    const response = await GET({
+      url: new URL(
+        "http://bookward.test/api/recommendations?status=decisions&limit=24&offset=0",
+      ),
+    } as never);
+    const payload = await response.json();
+
+    expect(response.status).toBe(200);
+    expect(payload.items).toHaveLength(24);
+    expect(payload.items.map((item: { id: number }) => item.id)).toEqual(
+      Array.from({ length: 24 }, (_, index) => index + 1),
+    );
+    expect(payload.has_more).toBe(true);
     expect(payload.recommendation_run_id).toBe("");
   });
 
+  it("falls back to page-size comparison when X-Bookward-Has-More header is absent", async () => {
+    engineWithHeadersMock.mockResolvedValueOnce({
+      data: Array.from({ length: 8 }, (_, index) => recommendation(index + 1)),
+      headers: new Headers(),
+    });
+
+    const fullPage = await GET({
+      url: new URL(
+        "http://bookward.test/api/recommendations?status=recommended&limit=8&offset=24",
+      ),
+    } as never);
+    const fullPayload = await fullPage.json();
+    expect(fullPage.status).toBe(200);
+    expect(fullPage.headers.get("X-Bookward-Has-More")).toBeNull();
+    expect(fullPayload.items).toHaveLength(8);
+    expect(fullPayload.has_more).toBe(true);
+
+    engineWithHeadersMock.mockResolvedValueOnce({
+      data: Array.from({ length: 3 }, (_, index) => recommendation(index + 1)),
+      headers: new Headers(),
+    });
+
+    const partialPage = await GET({
+      url: new URL(
+        "http://bookward.test/api/recommendations?status=recommended&limit=8&offset=32",
+      ),
+    } as never);
+    const partialPayload = await partialPage.json();
+    expect(partialPage.status).toBe(200);
+    expect(partialPage.headers.get("X-Bookward-Has-More")).toBeNull();
+    expect(partialPayload.items).toHaveLength(3);
+    expect(partialPayload.has_more).toBe(false);
+  });
+
+  it("forwards valid seed_run_id to the engine and rejects malformed seed_run_id", async () => {
+    engineWithHeadersMock.mockResolvedValue({
+      data: [],
+      headers: new Headers({ "x-bookward-has-more": "false" }),
+    });
+
+    const okResponse = await GET({
+      url: new URL(
+        "http://bookward.test/api/recommendations?status=recommended&limit=8&offset=24&seed_run_id=run-root-1234",
+      ),
+    } as never);
+    expect(okResponse.status).toBe(200);
+    expect(engineWithHeadersMock).toHaveBeenCalledWith(
+      "/api/recommendations?status=recommended&limit=8&offset=24&seed_run_id=run-root-1234",
+    );
+
+    engineWithHeadersMock.mockClear();
+    const badResponse = await GET({
+      url: new URL(
+        "http://bookward.test/api/recommendations?status=recommended&limit=8&offset=24&seed_run_id=bad",
+      ),
+    } as never);
+    expect(badResponse.status).toBe(400);
+    expect(engineWithHeadersMock).not.toHaveBeenCalled();
+  });
+
   it("maps maybe_later slice items and preserves source_enabled flags", async () => {
-    engineWithHeadersMock.mockResolvedValue(
-      enginePage([
+    engineWithHeadersMock.mockResolvedValue({
+      data: [
         {
           ...recommendation(12),
           status: "maybe_later",
@@ -400,8 +458,9 @@ describe("recommendations endpoint", () => {
           status: "maybe_later",
           source_enabled: true,
         },
-      ]),
-    );
+      ],
+      headers: new Headers({ "x-bookward-has-more": "false" }),
+    });
 
     const response = await GET({
       url: new URL(
@@ -414,6 +473,7 @@ describe("recommendations endpoint", () => {
     expect(engineWithHeadersMock).toHaveBeenCalledWith(
       "/api/recommendations?status=maybe_later&limit=24&offset=0",
     );
+    expect(payload.has_more).toBe(false);
     expect(payload.items).toEqual([
       expect.objectContaining({
         id: 12,
@@ -567,9 +627,113 @@ describe("recommendations endpoint", () => {
     expect(engineWithHeadersMock).not.toHaveBeenCalled();
   });
 
+  it("scopes recommendation_run_id strictly to eligible recommended rows on mixed pages and omits it when no eligible exposures exist", async () => {
+    engineWithHeadersMock.mockResolvedValueOnce({
+      data: [
+        { ...recommendation(1), status: "saved", recommendation_run_id: "run-mixed-1" },
+        { ...recommendation(2), status: "recommended", recommendation_run_id: "" },
+        { ...recommendation(3), status: "imported", recommendation_run_id: "run-mixed-1" },
+      ],
+      headers: new Headers({
+        "x-bookward-has-more": "true",
+        "x-bookward-recommendation-run": "run-mixed-1",
+      }),
+    });
+
+    const mixedRes = await GET({
+      url: new URL(
+        "http://bookward.test/api/recommendations?status=all&limit=3&offset=0&seed_run_id=run-ssr-root",
+      ),
+    } as never);
+    const mixedPayload = await mixedRes.json();
+
+    expect(mixedRes.status).toBe(200);
+    expect(engineWithHeadersMock).toHaveBeenLastCalledWith(
+      "/api/recommendations?status=all&limit=3&offset=0&seed_run_id=run-ssr-root",
+    );
+    expect(mixedRes.headers.get("X-Bookward-Has-More")).toBe("true");
+    expect(mixedRes.headers.get("X-Bookward-Recommendation-Run")).toBe("run-mixed-1");
+    expect(mixedPayload.has_more).toBe(true);
+    expect(mixedPayload.recommendation_run_id).toBe("run-mixed-1");
+    expect(mixedPayload.items.map((item: { id: number; status: string; recommendation_run_id: string }) => ({
+      id: item.id,
+      status: item.status,
+      recommendation_run_id: item.recommendation_run_id,
+    }))).toEqual([
+      { id: 1, status: "saved", recommendation_run_id: "" },
+      { id: 2, status: "recommended", recommendation_run_id: "run-mixed-1" },
+      { id: 3, status: "imported", recommendation_run_id: "" },
+    ]);
+
+    // Tail page without eligible exposures (even if an upstream header were present) omits run ID and header.
+    engineWithHeadersMock.mockResolvedValueOnce({
+      data: [
+        { ...recommendation(4), status: "saved", recommendation_run_id: "run-bogus-1" },
+        { ...recommendation(5), status: "imported", recommendation_run_id: "run-bogus-1" },
+      ],
+      headers: new Headers({
+        "x-bookward-has-more": "false",
+        "x-bookward-recommendation-run": "run-bogus-1",
+      }),
+    });
+
+    const tailRes = await GET({
+      url: new URL(
+        "http://bookward.test/api/recommendations?status=all&limit=2&offset=3&seed_run_id=run-ssr-root",
+      ),
+    } as never);
+    const tailPayload = await tailRes.json();
+
+    expect(tailRes.status).toBe(200);
+    expect(tailRes.headers.get("X-Bookward-Has-More")).toBe("false");
+    expect(tailRes.headers.get("X-Bookward-Recommendation-Run")).toBeNull();
+    expect(tailPayload.has_more).toBe(false);
+    expect(tailPayload.recommendation_run_id).toBe("");
+    expect(tailPayload.items.map((item: { recommendation_run_id: string }) => item.recommendation_run_id)).toEqual([
+      "",
+      "",
+    ]);
+  });
+
+  it("handles a Discover continuation terminal page that exactly fills the limit", async () => {
+    engineWithHeadersMock.mockResolvedValueOnce({
+      data: Array.from({ length: 8 }, (_, idx) => ({
+        ...recommendation(25 + idx),
+        status: "recommended",
+        recommendation_run_id: "run-cont-terminal",
+      })),
+      headers: new Headers({
+        "x-bookward-has-more": "false",
+        "x-bookward-recommendation-run": "run-cont-terminal",
+      }),
+    });
+
+    const response = await GET({
+      url: new URL(
+        "http://bookward.test/api/recommendations?status=recommended&limit=8&offset=24&seed_run_id=run-ssr-root",
+      ),
+    } as never);
+    const payload = await response.json();
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("X-Bookward-Has-More")).toBe("false");
+    expect(response.headers.get("X-Bookward-Recommendation-Run")).toBe(
+      "run-cont-terminal",
+    );
+    expect(payload.items).toHaveLength(8);
+    expect(payload.has_more).toBe(false);
+    expect(payload.recommendation_run_id).toBe("run-cont-terminal");
+    expect(
+      payload.items.every(
+        (item: { recommendation_run_id: string }) =>
+          item.recommendation_run_id === "run-cont-terminal",
+      ),
+    ).toBe(true);
+  });
+
   it("maps stateless series_label and strips raw series: tags from genres without guessing unnumbered order", async () => {
-    engineWithHeadersMock.mockResolvedValue(
-      enginePage([
+    engineWithHeadersMock.mockResolvedValue({
+      data: [
         {
           ...recommendation(41),
           status: "recommended",
@@ -589,8 +753,12 @@ describe("recommendations endpoint", () => {
           title: "Foundation (Foundation, #2)",
           genres: ["Science Fiction"],
         },
-      ]),
-    );
+      ],
+      headers: new Headers({
+        "x-bookward-has-more": "false",
+        "x-bookward-recommendation-run": "run-series",
+      }),
+    });
 
     const response = await GET({
       url: new URL("http://bookward.test/api/recommendations?status=recommended&limit=8"),

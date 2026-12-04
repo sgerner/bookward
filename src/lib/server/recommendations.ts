@@ -441,9 +441,10 @@ export function toRecommendationsPage(options: {
     });
   });
   const recommendationRunId = hasEligibleExposure
-    ? (fallbackRunId ||
-        items.find((item) => item.status === "recommended" && item.recommendation_run_id)
-          ?.recommendation_run_id ||
+    ? (items.find(
+        (item) => item.status === "recommended" && item.recommendation_run_id,
+      )?.recommendation_run_id ||
+        fallbackRunId ||
         "")
     : "";
   return {

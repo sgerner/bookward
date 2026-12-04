@@ -109,6 +109,7 @@ export function buildEngineOverviewPath(
     filter?: DecisionFilter;
     recommendationLimit?: number;
     decisionLimit?: number;
+    trackImpressions?: boolean;
     trackRecommendations?: boolean;
   } = {},
 ): string {
@@ -122,6 +123,9 @@ export function buildEngineOverviewPath(
       params.set("filter", options.filter);
     }
   }
+  if (options.trackImpressions === false) {
+    params.set("track_impressions", "false");
+  }
   if (options.trackRecommendations === false) {
     params.set("track_recommendations", "false");
   }
@@ -131,22 +135,30 @@ export function buildEngineOverviewPath(
 export function mapOverviewSlicePayload(
   overview: EngineOverviewSlicePayload,
 ): MappedOverviewSlicePayload {
-  const rawRecommendations = overview.recommendations ?? [];
-  const hasRecommendedOverview = rawRecommendations.some(
-    (book) => book.status === "recommended",
-  );
-  const runId = hasRecommendedOverview
-    ? (overview.recommendation_run_id?.trim() ?? "")
-    : "";
-  const books = rawRecommendations.map((book) =>
-    toPageBook({
+  const rawRunId = overview.recommendation_run_id?.trim() ?? "";
+  const books = (overview.recommendations ?? []).map((book) => {
+    const pageBook = toPageBook({
       ...book,
       recommendation_run_id:
         book.status === "recommended"
-          ? (book.recommendation_run_id?.trim() || runId)
+          ? (book as { recommendation_run_id?: string }).recommendation_run_id?.trim() ||
+            rawRunId
           : "",
-    }),
-  );
+    });
+    return {
+      ...pageBook,
+      recommendation_run_id:
+        pageBook.status === "recommended"
+          ? pageBook.recommendation_run_id.trim() || rawRunId
+          : "",
+    };
+  });
+  const hasEligibleExposure = books.some((book) => book.status === "recommended");
+  const runId = hasEligibleExposure
+    ? books.find(
+        (book) => book.status === "recommended" && book.recommendation_run_id,
+      )?.recommendation_run_id || rawRunId
+    : "";
   const decisions = (overview.decisions ?? []).map((book) =>
     toPageBook({ ...book, recommendation_run_id: "" }),
   );

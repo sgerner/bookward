@@ -186,14 +186,13 @@ from .learning import (
     select_best_candidate_for_read_in_connection,
     sync_read_rating_in_connection,
     validate_candidate_run_id,
-    _discover_impression_sql_for,
     _event_marked_historical,
+    _find_latest_impression,
     _impression_cutoff_us,
+    _impression_precedes,
     _impression_sort_key,
     _latest_preceding_impression,
     _latest_preceding_impression_before_cutoff,
-    _find_latest_impression,
-    _impression_precedes,
     _normalized_read_rating,
     _read_label,
     _read_time,
@@ -2028,11 +2027,11 @@ async def authenticate_engine_request(request: Request, call_next):
                     status_code=503,
                     headers={"cache-control": "private, no-store"},
                 )
-        api_session_id = f"api-token:{int(token['id']):06d}"
+        derived_session_id = f"api-token:{int(token['id']):06d}"
         try:
             with (
                 profile_scope(token["profile_id"]),
-                session_scope(api_session_id),
+                session_scope(derived_session_id),
                 bind_request_restore_epoch(),
             ):
                 response = await call_next(request)
@@ -2063,8 +2062,9 @@ async def authenticate_engine_request(request: Request, call_next):
         response.headers["cache-control"] = "no-store"
         return response
 
+    raw_session = request.headers.get("x-bookward-session") or ""
     account = await asyncio.to_thread(
-        identity_store.resolve_session, request.headers.get("x-bookward-session")
+        identity_store.resolve_session, raw_session or None
     )
     if not account or await asyncio.to_thread(is_profile_tombstoned, account["profile_id"]):
         if path == "/auth/oidc/start":
@@ -2122,7 +2122,6 @@ async def authenticate_engine_request(request: Request, call_next):
                     status_code=503,
                     headers={"cache-control": "private, no-store"},
                 )
-    raw_session = request.headers.get("x-bookward-session") or ""
     derived_session_id = (
         f"sess:{hashlib.sha256(raw_session.encode('utf-8')).hexdigest()[:24]}"
         if raw_session
@@ -3478,53 +3477,6 @@ def _format_recommendation_item(
     return formatted
 
 
-def _load_llm_rerank_inputs(
-    connection, interaction_events: list[dict[str, Any]], *, projected_reads=None
-):
-    fetch = (
-        (lambda sql, values=(): [dict(item) for item in connection.execute(sql, values).fetchall()])
-        if connection is not None
-        else rows
-    )
-    if projected_reads is None:
-        _, projected_reads = _load_recommendation_read_context(connection)
-    read_rows = [dict(item) for item in projected_reads]
-
-    event_cids = sorted(
-        {
-            int(ev["candidate_id"])
-            for ev in interaction_events
-            if ev.get("candidate_id") is not None
-        }
-    )
-    candidate_identities: dict[int, dict[str, Any]] = {}
-    for start in range(0, len(event_cids), 500):
-        batch = event_cids[start : start + 500]
-        if not batch:
-            continue
-        marks = ",".join("?" for _ in batch)
-        projection = _candidate_quality_identity_projection(connection)
-        try:
-            found = fetch(
-                f"SELECT c.id,c.source_url,c.isbn13,c.isbn10,{projection} "
-                "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
-                f"WHERE c.id IN ({marks})",
-                batch,
-            )
-            for item in found:
-                candidate_identities[int(item["id"])] = dict(item)
-        except sqlite3.OperationalError:
-            break
-
-    llm_events = [
-        {**candidate_identities.get(int(ev["candidate_id"]), {}), **ev}
-        if ev.get("candidate_id") is not None
-        else dict(ev)
-        for ev in interaction_events
-    ]
-    return read_rows, llm_events
-
-
 def _slice_discovery_pool(
     *,
     recommended: list[dict[str, Any]],
@@ -3552,7 +3504,7 @@ def _slice_discovery_pool(
     discovery_slice = [
         item for item in recommendations if item.get("status") == "recommended"
     ]
-    has_more = end is not None and len(ranked) > end
+    has_more = bool(end is not None and len(ranked) > end)
     return recommendations, discovery_slice, has_more, start, limit
 
 
@@ -3584,7 +3536,6 @@ def _extract_owned_discovery_seed(
     *,
     caller_profile_id: str,
     caller_session_id: str,
-    exclude_surfaces: Sequence[str] = (),
 ) -> str | None:
     if run_row is None or not caller_profile_id or not caller_session_id:
         return None
@@ -3606,8 +3557,6 @@ def _extract_owned_discovery_seed(
     except (TypeError, ValueError):
         return None
     if not isinstance(parsed, dict):
-        return None
-    if exclude_surfaces and parsed.get("surface") in exclude_surfaces:
         return None
     if "profile_id" in parsed:
         stored_profile = parsed.get("profile_id")
@@ -3718,7 +3667,6 @@ def _resolve_exploration_seed(
             candidate_run,
             caller_profile_id=caller_profile_id,
             caller_session_id=caller_session_id,
-            exclude_surfaces=("digest_review",),
         )
         if owned_seed is None:
             continue
@@ -3737,6 +3685,53 @@ def _exploration_rng(scope: str, exploration_seed: str) -> random.Random:
         f"bookward-tail-explore:v1:{scope}:{exploration_seed}".encode("utf-8")
     ).digest()
     return random.Random(int.from_bytes(digest, "big"))
+
+
+def _load_llm_rerank_inputs(
+    connection, interaction_events: list[dict[str, Any]], *, projected_reads=None
+):
+    fetch = (
+        (lambda sql, values=(): [dict(item) for item in connection.execute(sql, values).fetchall()])
+        if connection is not None
+        else rows
+    )
+    if projected_reads is None:
+        _, projected_reads = _load_recommendation_read_context(connection)
+    read_rows = [dict(item) for item in projected_reads]
+
+    event_cids = sorted(
+        {
+            int(ev["candidate_id"])
+            for ev in interaction_events
+            if ev.get("candidate_id") is not None
+        }
+    )
+    candidate_identities: dict[int, dict[str, Any]] = {}
+    for start in range(0, len(event_cids), 500):
+        batch = event_cids[start : start + 500]
+        if not batch:
+            continue
+        marks = ",".join("?" for _ in batch)
+        projection = _candidate_quality_identity_projection(connection)
+        try:
+            found = fetch(
+                f"SELECT c.id,c.source_url,c.isbn13,c.isbn10,{projection} "
+                "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+                f"WHERE c.id IN ({marks})",
+                batch,
+            )
+            for item in found:
+                candidate_identities[int(item["id"])] = dict(item)
+        except sqlite3.OperationalError:
+            break
+
+    llm_events = [
+        {**candidate_identities.get(int(ev["candidate_id"]), {}), **ev}
+        if ev.get("candidate_id") is not None
+        else dict(ev)
+        for ev in interaction_events
+    ]
+    return read_rows, llm_events
 
 
 STAGE_POOL_FIELDS = (
@@ -3771,9 +3766,6 @@ def _prepare_tracked_recommendations(
     offset: int = 0,
     search: str | None = None,
     genre: str | None = None,
-    seed_run_id: str | None = None,
-    track_impressions: bool = True,
-    session_id: str = "",
     connection=None,
     recommended_limit: int | None = None,
     identity_context=None,
@@ -3786,6 +3778,9 @@ def _prepare_tracked_recommendations(
     candidate_ids: Sequence[int] | None = None,
     surface: str | None = None,
     track: bool = True,
+    track_impressions: bool = True,
+    session_id: str = "",
+    seed_run_id: str | None = None,
 ) -> dict[str, Any]:
     effective_track = bool(track and track_impressions)
     if isinstance(status, str):
@@ -4021,6 +4016,8 @@ def _prepare_tracked_recommendations(
                     llm_active = False
                     llm_needs_network = False
         except Exception:
+            # Personalization must never take the recommendation service down.
+            # On malformed legacy evidence, return the existing champion order.
             LOGGER.exception(
                 "Interaction personalization failed; serving the base ranking"
             )
@@ -4048,13 +4045,8 @@ def _prepare_tracked_recommendations(
                 candidate_match_keys=candidate_match_keys,
             )
     else:
-        non_ranking_summary: dict[str, Any] = {}
-        fetch_limit = (
-            None
-            if limit is None or recommended_limit is not None
-            else max(0, int(limit)) + 1
-        )
-        rows = recommendation_list(
+        fetch_limit = None if limit is None else max(0, int(limit)) + 1
+        batch = recommendation_list(
             connection,
             status=status,
             limit=fetch_limit,
@@ -4067,16 +4059,14 @@ def _prepare_tracked_recommendations(
             include_imported=include_imported,
             candidate_ids=candidate_ids,
             format_urls=False,
-            page_summary=non_ranking_summary,
         )
-        if limit is not None and recommended_limit is None:
-            cap = max(0, int(limit))
-            has_more = len(rows) > cap
-            recommendations = rows[:cap]
-        else:
-            recommendations = rows
+        if limit is None:
+            recommendations = _format_recommendation_urls(batch)
             has_more = False
-        _format_recommendation_urls(recommendations)
+        else:
+            cap = max(0, int(limit))
+            recommendations = _format_recommendation_urls(batch[:cap])
+            has_more = len(batch) > cap
         if page_summary is not None:
             page_summary["has_more"] = has_more
 
@@ -4093,24 +4083,22 @@ def _prepare_tracked_recommendations(
         "identity_context": identity_context,
         "decision_index": decision_index,
         "include_imported": include_imported,
-        "candidate_ids": candidate_ids,
-        "surface": surface,
-        "ranking_at": ranking_at,
-        "can_personalize": can_personalize,
-        "track": track,
-        "track_impressions": track_impressions,
+        "track_impressions": effective_track,
         "planned_run_id": planned_run_id,
         "exploration_seed": exploration_seed,
         "run_session_id": run_session_id,
         "exploration_scope": exploration_scope,
-        "authenticated_profile_id": authenticated_profile_id,
+        "candidate_ids": candidate_ids,
+        "surface": surface,
+        "ranking_at": ranking_at,
+        "can_personalize": can_personalize,
         "fallback_triggered": fallback_triggered,
         "fallback_pool": fallback_pool,
+        "has_more": has_more,
         "base_pool": base_pool,
         "personalized_pool": personalized_pool,
         "ranked": ranked,
         "recommendations": recommendations,
-        "has_more": has_more,
         "candidate_match_keys": candidate_match_keys,
         "interaction_events": interaction_events,
         "cached_vectors": cached_vectors,
@@ -4130,6 +4118,7 @@ def _prepare_tracked_recommendations(
         "read_rows": read_rows,
         "llm_events": llm_events,
         "profile_id": profile_id,
+        "authenticated_profile_id": authenticated_profile_id,
         "profile_key": profile_key,
         "top_k": top_k,
         "private": private,
@@ -4140,16 +4129,13 @@ def _complete_tracked_recommendations(
     prepared: dict[str, Any],
     *,
     connection=None,
-    track: bool | None = None,
-    track_impressions: bool | None = None,
+    track: bool = True,
+    track_impressions: bool = True,
     _return_has_more: bool = False,
 ):
     page_summary = prepared.get("page_summary")
-    pool_summary = prepared["pool_summary"]
 
     def _result(items: list[dict[str, Any]], active_run_id: str, more: bool):
-        if pool_summary is not None:
-            pool_summary["has_more"] = bool(more)
         if page_summary is not None:
             page_summary["has_more"] = bool(more)
         if _return_has_more:
@@ -4162,28 +4148,23 @@ def _complete_tracked_recommendations(
     search = prepared["search"]
     genre = prepared["genre"]
     is_filtered = prepared["is_filtered"]
+    pool_summary = prepared["pool_summary"]
     recommended_limit = prepared["recommended_limit"]
+    effective_track = bool(
+        track and track_impressions and prepared.get("track_impressions", True)
+    )
+    planned_run_id = prepared["planned_run_id"]
+    exploration_seed = prepared["exploration_seed"]
+    run_session_id = prepared["run_session_id"]
+    exploration_scope = prepared["exploration_scope"]
     candidate_ids = prepared.get("candidate_ids")
     surface = prepared.get("surface")
     ranking_at = prepared["ranking_at"]
     can_personalize = prepared["can_personalize"]
-    resolved_track = bool(prepared.get("track", True)) if track is None else bool(track)
-    resolved_track_impressions = (
-        bool(prepared.get("track_impressions", True))
-        if track_impressions is None
-        else bool(track_impressions)
-    )
-    effective_track = bool(resolved_track and resolved_track_impressions)
-    planned_run_id = str(prepared.get("planned_run_id") or "")
-    exploration_seed = str(prepared.get("exploration_seed") or "")
-    run_session_id = str(prepared.get("run_session_id") or "")
-    exploration_scope = str(prepared.get("exploration_scope") or "")
-    authenticated_profile_id = str(prepared.get("authenticated_profile_id") or "")
     base_pool = prepared["base_pool"]
     personalized_pool = prepared["personalized_pool"]
     ranked = prepared["ranked"]
     recommendations = prepared["recommendations"]
-    has_more = bool(prepared.get("has_more", False))
     interaction_events = prepared["interaction_events"]
     cached_vectors = prepared["cached_vectors"]
     visible_day_counts = prepared["visible_day_counts"]
@@ -4194,14 +4175,11 @@ def _complete_tracked_recommendations(
     llm_rerank_output: dict[str, Any] | None = None
     performance_logger = logging.getLogger("uvicorn.error.bookward.performance")
     final_pool = None
-    discovery_slice: list[dict[str, Any]] = []
-    exposure_offset = max(0, int(offset))
-    run_limit: int | None = limit
 
     if not can_personalize:
         # Non-ranking requests (shortlist, history, decisions) never create a
         # recommendation run or explore the tail.
-        return _result(recommendations, "", has_more)
+        return _result(recommendations, "", prepared["has_more"])
 
     def _assemble_fallback_slate(raw_pool: list[dict[str, Any]]):
         fallback_recommended = [
@@ -4212,9 +4190,7 @@ def _complete_tracked_recommendations(
         ]
         if pool_summary is not None:
             pool_summary["recommended_total"] = len(fallback_recommended)
-            pool_summary["recommendation_genres"] = _distinct_genres(
-                fallback_recommended
-            )
+            pool_summary["recommendation_genres"] = _distinct_genres(fallback_recommended)
         if is_filtered:
             fallback_recommended = [
                 item
@@ -4226,7 +4202,7 @@ def _complete_tracked_recommendations(
                 for item in fallback_other
                 if _matches_recommendation_filter(item, search=search, genre=genre)
             ]
-        if effective_track and settings.exploration_enabled and fallback_recommended:
+        if settings.exploration_enabled and fallback_recommended:
             fallback_recommended = epsilon_tail_explore(
                 fallback_recommended,
                 epsilon=settings.exploration_epsilon,
@@ -4367,21 +4343,33 @@ def _complete_tracked_recommendations(
             if pool_summary is not None:
                 pool_summary["recommended_total"] = len(recommended)
                 pool_summary["recommendation_genres"] = _distinct_genres(recommended)
+            non_recommended = [
+                item for item in ranked if item.get("status") != "recommended"
+            ]
             if is_filtered:
                 recommended = [
-                    item
-                    for item in recommended
+                    item for item in recommended
                     if _matches_recommendation_filter(item, search=search, genre=genre)
                 ]
                 non_recommended = [
-                    item
-                    for item in non_recommended
+                    item for item in non_recommended
                     if _matches_recommendation_filter(item, search=search, genre=genre)
                 ]
             if recommended:
-                recommended, discovery_metadata = diversify_discovery_slate(
+                diversified, discovery_metadata = diversify_discovery_slate(
                     recommended, cached_vectors
                 )
+                # Sample the discovery pool before pagination so shortlist/imported
+                # candidates never inflate tail_size and paginated discovery slices
+                # retain true pool marginal propensities.
+                if settings.exploration_enabled:
+                    diversified = epsilon_tail_explore(
+                        diversified,
+                        epsilon=settings.exploration_epsilon,
+                        stable_top_k=settings.exploration_stable_top_k,
+                        rng=_exploration_rng(exploration_scope, exploration_seed),
+                    )
+                recommended = diversified
             else:
                 discovery_metadata = empty_discovery_slate_diagnostics(
                     "no_recommended_candidates"
@@ -4393,16 +4381,6 @@ def _complete_tracked_recommendations(
                     else recommended + non_recommended
                 )
                 final_pool = _project_stage_pool(ranked_pool)
-            # Sample the discovery pool before pagination so shortlist/imported
-            # candidates never inflate tail_size and paginated discovery slices
-            # retain true pool marginal propensities.
-            if recommended and effective_track and settings.exploration_enabled:
-                recommended = epsilon_tail_explore(
-                    recommended,
-                    epsilon=settings.exploration_epsilon,
-                    stable_top_k=settings.exploration_stable_top_k,
-                    rng=_exploration_rng(exploration_scope, exploration_seed),
-                )
             (
                 recommendations,
                 discovery_slice,
@@ -4424,9 +4402,9 @@ def _complete_tracked_recommendations(
             )
             base_pool = personalized_pool = final_pool = None
             llm_rerank_output = None
-            def _load_fallback_pool(fallback_con):
-                return recommendation_list(
-                    fallback_con,
+            if connection is not None:
+                post_fallback_pool = recommendation_list(
+                    connection,
                     status=status,
                     limit=None,
                     offset=0,
@@ -4435,14 +4413,20 @@ def _complete_tracked_recommendations(
                     include_imported=prepared["include_imported"],
                     candidate_ids=candidate_ids,
                     format_urls=False,
-                    candidate_match_keys=prepared.get("candidate_match_keys"),
                 )
-
-            if connection is not None:
-                post_fallback_pool = _load_fallback_pool(connection)
             else:
                 with connect() as fallback_con:
-                    post_fallback_pool = _load_fallback_pool(fallback_con)
+                    post_fallback_pool = recommendation_list(
+                        fallback_con,
+                        status=status,
+                        limit=None,
+                        offset=0,
+                        identity_context=prepared["identity_context"],
+                        decision_index=prepared.get("decision_index"),
+                        include_imported=prepared["include_imported"],
+                        candidate_ids=candidate_ids,
+                        format_urls=False,
+                    )
             (
                 recommendations,
                 discovery_slice,
@@ -4492,6 +4476,7 @@ def _complete_tracked_recommendations(
                 "exploration_enabled": settings.exploration_enabled,
                 "exploration_epsilon": settings.exploration_epsilon,
                 "exploration_stable_top_k": settings.exploration_stable_top_k,
+                "exploration_seed": exploration_seed,
                 **({"surface": surface} if surface else {}),
             },
             visible_day_counts=visible_day_counts,
@@ -4515,8 +4500,8 @@ def _complete_tracked_recommendations(
     run_id = create_recommendation_run(
         discovery_slice,
         run_id=planned_run_id or None,
+        profile_id=prepared.get("authenticated_profile_id") or None,
         session_id=run_session_id,
-        profile_id=authenticated_profile_id or None,
         exploration_seed=exploration_seed or None,
         decision_evidence=decision_evidence,
         status=status,
@@ -4605,100 +4590,6 @@ def _normalize_read_at_input(
     return parsed_day.isoformat()
 
 
-def tracked_recommendations(
-    *,
-    status: str | None = None,
-    limit: int | None = 100,
-    offset: int = 0,
-    search: str | None = None,
-    genre: str | None = None,
-    seed_run_id: str | None = None,
-    track_impressions: bool = True,
-    session_id: str = "",
-    connection=None,
-    recommended_limit: int | None = None,
-    identity_context=None,
-    include_imported: bool = False,
-    private: dict | None = None,
-    projected_reads=None,
-    pool_summary: dict[str, Any] | None = None,
-    page_summary: dict[str, Any] | None = None,
-    candidate_ids: Sequence[int] | None = None,
-    surface: str | None = None,
-    track: bool = True,
-    _return_has_more: bool = False,
-):
-    effective_track = bool(track and track_impressions)
-    if connection is not None:
-        prepared = _prepare_tracked_recommendations(
-            status=status,
-            limit=limit,
-            offset=offset,
-            search=search,
-            genre=genre,
-            seed_run_id=seed_run_id,
-            track_impressions=track_impressions,
-            session_id=session_id,
-            connection=connection,
-            recommended_limit=recommended_limit,
-            identity_context=identity_context,
-            include_imported=include_imported,
-            private=private,
-            projected_reads=projected_reads,
-            pool_summary=pool_summary,
-            page_summary=page_summary,
-            candidate_ids=candidate_ids,
-            surface=surface,
-            track=effective_track,
-        )
-        return _complete_tracked_recommendations(
-            prepared,
-            connection=connection,
-            track=effective_track,
-            track_impressions=track_impressions,
-            _return_has_more=_return_has_more,
-        )
-
-    with connect() as read_con:
-        prepared = _prepare_tracked_recommendations(
-            status=status,
-            limit=limit,
-            offset=offset,
-            search=search,
-            genre=genre,
-            seed_run_id=seed_run_id,
-            track_impressions=track_impressions,
-            session_id=session_id,
-            connection=read_con,
-            recommended_limit=recommended_limit,
-            identity_context=identity_context,
-            include_imported=include_imported,
-            private=private,
-            projected_reads=projected_reads,
-            pool_summary=pool_summary,
-            page_summary=page_summary,
-            candidate_ids=candidate_ids,
-            surface=surface,
-            track=effective_track,
-        )
-        if not prepared["llm_needs_network"]:
-            return _complete_tracked_recommendations(
-                prepared,
-                connection=read_con,
-                track=effective_track,
-                track_impressions=track_impressions,
-                _return_has_more=_return_has_more,
-            )
-    # Release _LockedConnection before executing outbound LLM network I/O.
-    return _complete_tracked_recommendations(
-        prepared,
-        connection=None,
-        track=effective_track,
-        track_impressions=track_impressions,
-        _return_has_more=_return_has_more,
-    )
-
-
 def tracked_recommendations_page(
     *,
     status: str | None = None,
@@ -4706,9 +4597,6 @@ def tracked_recommendations_page(
     offset: int = 0,
     search: str | None = None,
     genre: str | None = None,
-    seed_run_id: str | None = None,
-    track_impressions: bool = True,
-    session_id: str = "",
     connection=None,
     recommended_limit: int | None = None,
     identity_context=None,
@@ -4720,16 +4608,16 @@ def tracked_recommendations_page(
     candidate_ids: Sequence[int] | None = None,
     surface: str | None = None,
     track: bool = True,
+    track_impressions: bool = True,
+    session_id: str = "",
+    seed_run_id: str | None = None,
 ) -> tuple[list[dict[str, Any]], str, bool]:
-    values, run_id, has_more = tracked_recommendations(
+    recommendations, run_id, has_more = tracked_recommendations(
         status=status,
         limit=limit,
         offset=offset,
         search=search,
         genre=genre,
-        seed_run_id=seed_run_id,
-        track_impressions=track_impressions,
-        session_id=session_id,
         connection=connection,
         recommended_limit=recommended_limit,
         identity_context=identity_context,
@@ -4741,9 +4629,106 @@ def tracked_recommendations_page(
         candidate_ids=candidate_ids,
         surface=surface,
         track=track,
+        track_impressions=track_impressions,
+        session_id=session_id,
+        seed_run_id=seed_run_id,
         _return_has_more=True,
     )
-    return values, run_id, has_more
+    return recommendations, run_id, has_more
+
+
+def tracked_recommendations(
+    *,
+    status: str | None = None,
+    limit: int | None = 100,
+    offset: int = 0,
+    search: str | None = None,
+    genre: str | None = None,
+    connection=None,
+    recommended_limit: int | None = None,
+    identity_context=None,
+    include_imported: bool = False,
+    private: dict | None = None,
+    projected_reads=None,
+    pool_summary: dict[str, Any] | None = None,
+    page_summary: dict[str, Any] | None = None,
+    candidate_ids: Sequence[int] | None = None,
+    surface: str | None = None,
+    track: bool = True,
+    track_impressions: bool = True,
+    session_id: str = "",
+    seed_run_id: str | None = None,
+    _return_has_more: bool = False,
+):
+    effective_track = bool(track and track_impressions)
+    if connection is not None:
+        prepared = _prepare_tracked_recommendations(
+            status=status,
+            limit=limit,
+            offset=offset,
+            search=search,
+            genre=genre,
+            connection=connection,
+            recommended_limit=recommended_limit,
+            identity_context=identity_context,
+            include_imported=include_imported,
+            private=private,
+            projected_reads=projected_reads,
+            pool_summary=pool_summary,
+            page_summary=page_summary,
+            candidate_ids=candidate_ids,
+            surface=surface,
+            track=effective_track,
+            track_impressions=effective_track,
+            session_id=session_id,
+            seed_run_id=seed_run_id,
+        )
+        return _complete_tracked_recommendations(
+            prepared,
+            connection=connection,
+            track=effective_track,
+            track_impressions=effective_track,
+            _return_has_more=_return_has_more,
+        )
+
+    with connect() as read_con:
+        prepared = _prepare_tracked_recommendations(
+            status=status,
+            limit=limit,
+            offset=offset,
+            search=search,
+            genre=genre,
+            connection=read_con,
+            recommended_limit=recommended_limit,
+            identity_context=identity_context,
+            include_imported=include_imported,
+            private=private,
+            projected_reads=projected_reads,
+            pool_summary=pool_summary,
+            page_summary=page_summary,
+            candidate_ids=candidate_ids,
+            surface=surface,
+            track=effective_track,
+            track_impressions=effective_track,
+            session_id=session_id,
+            seed_run_id=seed_run_id,
+        )
+        if not prepared["llm_needs_network"]:
+            return _complete_tracked_recommendations(
+                prepared,
+                connection=read_con,
+                track=effective_track,
+                track_impressions=effective_track,
+                _return_has_more=_return_has_more,
+            )
+    # Release _LockedConnection before executing outbound LLM network I/O.
+    return _complete_tracked_recommendations(
+        prepared,
+        connection=None,
+        track=effective_track,
+        track_impressions=effective_track,
+        _return_has_more=_return_has_more,
+    )
 
 
 OverviewView = Literal["discover", "saved", "decisions", "sources", "settings"]
@@ -4988,6 +4973,7 @@ def overview_payload(
     deferred_prepared = None
     recommendations: list[dict[str, Any]] = []
     run_id = ""
+    recommendations_has_more = False
     pool_summary: dict[str, Any] = {}
     decisions: list[dict[str, Any]] = []
     decisions_has_more = False
@@ -5077,16 +5063,19 @@ def overview_payload(
                 projected_reads=projected_reads,
                 pool_summary=pool_summary,
                 track=effective_track,
-                track_impressions=track_impressions,
+                track_impressions=effective_track,
             )
             if prepared["llm_needs_network"]:
                 deferred_prepared = prepared
             else:
-                recommendations, run_id = _complete_tracked_recommendations(
-                    prepared,
-                    connection=connection,
-                    track=effective_track,
-                    track_impressions=track_impressions,
+                recommendations, run_id, recommendations_has_more = (
+                    _complete_tracked_recommendations(
+                        prepared,
+                        connection=connection,
+                        track=effective_track,
+                        track_impressions=effective_track,
+                        _return_has_more=True,
+                    )
                 )
             history_list = [
                 dict(item)
@@ -5112,16 +5101,19 @@ def overview_payload(
                 projected_reads=projected_reads,
                 pool_summary=pool_summary,
                 track=effective_track,
-                track_impressions=track_impressions,
+                track_impressions=effective_track,
             )
             if prepared["llm_needs_network"]:
                 deferred_prepared = prepared
             else:
-                recommendations, run_id = _complete_tracked_recommendations(
-                    prepared,
-                    connection=connection,
-                    track=effective_track,
-                    track_impressions=track_impressions,
+                recommendations, run_id, recommendations_has_more = (
+                    _complete_tracked_recommendations(
+                        prepared,
+                        connection=connection,
+                        track=effective_track,
+                        track_impressions=effective_track,
+                        _return_has_more=True,
+                    )
                 )
             assert hydrated is not None
             hydrated["discover"] = effective_track
@@ -5179,11 +5171,12 @@ def overview_payload(
         )
 
     if deferred_prepared is not None:
-        recommendations, run_id = _complete_tracked_recommendations(
+        recommendations, run_id, recommendations_has_more = _complete_tracked_recommendations(
             deferred_prepared,
             connection=None,
             track=effective_track,
-            track_impressions=track_impressions,
+            track_impressions=effective_track,
+            _return_has_more=True,
         )
         settings_payload["llm_rerank"] = safe_llm_rerank_settings(connection=None)
     effective_run_id = str(run_id or "")
@@ -5206,13 +5199,6 @@ def overview_payload(
         for item in decisions
     ]
     if view in (None, "discover"):
-        served_recommended = sum(
-            1 for item in recommendations if item.get("status") == "recommended"
-        )
-        recommendations_has_more = (
-            int(pool_summary.get("recommended_total", served_recommended))
-            > served_recommended
-        )
         recommendation_genres = list(pool_summary.get("recommendation_genres") or [])
     else:
         recommendations_has_more = False
@@ -7541,12 +7527,10 @@ def _recommendation_rows(
             for item in visible
             if _matches_recommendation_filter(item, search=search, genre=genre)
         ]
-    start = max(0, int(offset))
-    end = None if limit is None else start + max(0, int(limit))
+    end = None if limit is None else offset + limit
     if page_summary is not None:
-        page_summary["total_visible"] = len(visible)
-        page_summary["has_more"] = end is not None and len(visible) > end
-    sliced = visible[start:end]
+        page_summary["has_more"] = bool(end is not None and len(visible) > end)
+    sliced = visible[offset:end]
     if is_decision_archive:
         return _enrich_decision_archive_rows(sliced, connection=connection)
     shortlist_indices = [
@@ -7654,7 +7638,6 @@ def recommendation_list(
     if identity_context is None and status not in {"saved", "imported"}:
         identity_context = _recommendation_identity_context(connection)
     if recommended_limit is not None and status is None and offset == 0:
-        rec_summary: dict[str, Any] = {}
         if decision_index is None:
             decision_index = active_decision_identity_index(connection)
         result = _recommendation_rows(
@@ -7665,7 +7648,7 @@ def recommendation_list(
             genre=genre,
             identity_context=identity_context,
             decision_index=decision_index,
-            page_summary=rec_summary,
+            page_summary=page_summary,
             candidate_match_keys=candidate_match_keys,
             candidate_ids=candidate_ids,
         )
@@ -7683,9 +7666,6 @@ def recommendation_list(
                 candidate_ids=candidate_ids,
             )
         )
-        if page_summary is not None:
-            page_summary["total_visible"] = len(result)
-            page_summary["has_more"] = bool(rec_summary.get("has_more", False))
     else:
         statuses = (
             ("rejected", "maybe_later")
@@ -7755,8 +7735,8 @@ def recommendations(
         offset=offset,
         search=search,
         genre=genre,
-        seed_run_id=seed_run_id,
         include_imported=status in {"saved", "imported", "all"},
+        seed_run_id=seed_run_id,
     )
     for item in values:
         item["recommendation_run_id"] = (
@@ -8574,15 +8554,11 @@ def _apply_bulk_feedback(
             unique_runs = list(dict.fromkeys(requested_runs.values()))
             run_marks = ",".join("?" for _ in unique_runs)
             cand_marks = ",".join("?" for _ in found)
-            discover_clause = _discover_impression_sql_for(con)
             valid_impressions = {
                 (str(item["run_id"]), int(item["candidate_id"]))
                 for item in con.execute(
-                    "SELECT i.run_id, i.candidate_id "
-                    "FROM recommendation_impressions i "
-                    "JOIN recommendation_runs r ON r.id=i.run_id "
-                    f"WHERE i.run_id IN ({run_marks}) AND i.candidate_id IN ({cand_marks}) "
-                    f"AND {discover_clause}",
+                    f"SELECT run_id, candidate_id FROM recommendation_impressions "
+                    f"WHERE run_id IN ({run_marks}) AND candidate_id IN ({cand_marks})",
                     (*unique_runs, *found),
                 ).fetchall()
             }
@@ -11288,6 +11264,11 @@ def delete_api_token(token_id: int):
 @app.post("/api/tokens/{token_id}/revoke")
 def revoke_api_token(token_id: int):
     return _revoke_api_token(token_id)
+
+@app.get("/api/settings")
+def get_settings():
+    return safe_settings(include_api_tokens=False)
+
 
 EMBEDDING_VERIFICATION_TIMEOUT_SECONDS = 90.0
 

@@ -492,58 +492,24 @@ export async function resolveDeferredSessionUser(
   return pending;
 }
 
-export type EngineResponse<T> = {
-  data: T;
-  headers: Headers;
-};
-
 export async function engineWithHeaders<T>(
   path: string,
   init?: RequestInit,
-  timeoutMs = 30_000
-): Promise<EngineResponse<T>> {
-  const timeout = AbortSignal.timeout(timeoutMs);
+  timeoutMs = 30_000,
+): Promise<{ data: T; headers: Headers }> {
   const headers = new Headers(init?.headers);
-  if (!(init?.body instanceof FormData) && !headers.has('content-type')) headers.set('content-type', 'application/json');
-  const requestHeaders = internalHeaders(headers);
-  let response: Response;
-  try {
-    response = await fetch(`${base}${path}`, {
-      ...init,
-      headers: requestHeaders,
-      signal: init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout
-    });
-  } catch (error) {
-    if (init?.signal?.aborted) throw error;
-    recordEngineVerification('unavailable');
-    throw new EngineError(ENGINE_UNAVAILABLE_MESSAGE, 503, true);
+  if (!(init?.body instanceof FormData) && !headers.has('content-type')) {
+    headers.set('content-type', 'application/json');
   }
-  if (!response.ok) {
-    const payload = (await response.json().catch(() => ({}))) as {
-      detail?: unknown;
-      code?: unknown;
-    };
-    if (isServiceAuthMismatchResponse(response.status, response.headers, payload)) {
-      throw toServiceAuthMismatchError('engine request');
-    }
-    const cleanCode = sanitizeEngineCode(payload.code);
-    const cleanMessage = sanitizeEngineMessage(payload.detail, response.status);
-    recordResponseVerification(response, cleanMessage, cleanCode);
-    throw new EngineError(
-      cleanMessage,
-      response.status,
-      parseRetryAfter(response.headers),
-      undefined,
-      cleanCode
-    );
-  }
+  const response = await engineFetch(
+    path,
+    { ...init, headers },
+    'application/json',
+    timeoutMs,
+  );
   try {
-    const parsed = (await response.json()) as T;
-    recordEngineVerification('authenticated');
-    return {
-      data: parsed,
-      headers: response.headers
-    };
+    const data = (await response.json()) as T;
+    return { data, headers: response.headers };
   } catch {
     recordEngineVerification('unavailable');
     throw new EngineError(ENGINE_UNAVAILABLE_MESSAGE, 503, true);
@@ -551,7 +517,8 @@ export async function engineWithHeaders<T>(
 }
 
 export async function engine<T>(path: string, init?: RequestInit, timeoutMs = 30_000): Promise<T> {
-  return (await engineWithHeaders<T>(path, init, timeoutMs)).data;
+  const { data } = await engineWithHeaders<T>(path, init, timeoutMs);
+  return data;
 }
 
 export async function engineStream(path: string, init?: RequestInit): Promise<Response> {

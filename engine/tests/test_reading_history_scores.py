@@ -608,10 +608,7 @@ def test_reading_history_attributes_rank_score_only_to_bounded_impressions_with_
             self._inner = inner
 
         def execute(self, sql: str, parameters=()):
-            if (
-                "FROM recommendation_impressions" in sql
-                and "FROM candidates" not in sql
-            ):
+            if "FROM recommendation_impressions" in sql and "EXISTS" not in sql:
                 impression_queries.append((sql, tuple(parameters)))
             return self._inner.execute(sql, parameters)
 
