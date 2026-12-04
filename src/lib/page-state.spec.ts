@@ -1736,6 +1736,95 @@ describe("paged recommendation fetch, abort, and deduplication helpers", () => {
     expect(errorMessage).toBe("Database locked");
     expect(loadedCards).toEqual([]);
   });
+
+  it("serializes seed_run_id, reads recommendation headers, and clears recommendation_run_id on non-recommended deltas", async () => {
+    expect(
+      buildRecommendationsSearchParams({
+        status: "recommended",
+        limit: 8,
+        offset: 24,
+        seedRunId: "  run-session-42  ",
+      }).toString(),
+    ).toBe("status=recommended&limit=8&offset=24&seed_run_id=run-session-42");
+
+    expect(
+      buildRecommendationsSearchParams({
+        status: "recommended",
+        limit: 24,
+        offset: 0,
+        seedRunId: "short",
+      }).toString(),
+    ).toBe("status=recommended&limit=24&offset=0");
+
+    expect(
+      buildRecommendationsSearchParams({
+        status: "recommended",
+        limit: 8,
+        offset: 0,
+        seedRunId: "run-session-42",
+        search: "dune",
+      }).toString(),
+    ).toBe(
+      "status=recommended&limit=8&offset=0&seed_run_id=run-session-42&search=dune",
+    );
+
+    let controller: AbortController | null = null;
+    const outcome = await runPagedRecommendationsRequest<TrackedTestBook>({
+      query: {
+        status: "recommended",
+        limit: 8,
+        offset: 24,
+        seedRunId: "run-session-42",
+      },
+      fetchFn: vi.fn<typeof fetch>().mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            items: [trackedBook(25, "recommended", "run-session-42")],
+          }),
+          {
+            status: 200,
+            headers: {
+              "content-type": "application/json",
+              "x-bookward-has-more": "false",
+              "x-bookward-recommendation-run": "run-session-42",
+            },
+          },
+        ),
+      ),
+      getController: () => controller,
+      setController: (next) => {
+        controller = next;
+      },
+    });
+    expect(outcome).toEqual({
+      status: "ready",
+      items: [trackedBook(25, "recommended", "run-session-42")],
+      hasMore: false,
+      recommendationRunId: "run-session-42",
+    });
+
+    const applied = applyBookStatusDeltas(
+      {
+        serverBooks: [
+          trackedBook(1, "recommended", "run-session-42"),
+          trackedBook(2, "recommended", "run-session-42"),
+        ],
+        serverDecisions: [],
+        digestReviewBooks: [trackedBook(1, "recommended", "run-session-42")],
+        additionalDiscoverBooks: [],
+        additionalDecisionBooks: [],
+        filteredDiscoverBooks: [],
+        queriedDecisionBooks: [],
+        detachedBooks: new Map(),
+      },
+      [{ id: 1, status: "saved" }],
+    );
+    expect(applied.serverBooks.find((b) => b.id === 1)?.recommendation_run_id).toBe("");
+    expect(applied.serverBooks.find((b) => b.id === 2)?.recommendation_run_id).toBe(
+      "run-session-42",
+    );
+    expect(applied.unfilteredDiscoverOffset).toBe(1);
+  });
 });
 
 describe("on-demand reading-history score controller and ID batching", () => {
@@ -2287,6 +2376,68 @@ describe("on-demand reading-history score controller and ID batching", () => {
     expect(exactFullFinal.items).toHaveLength(8);
     expect(exactFullFinal.hasMore).toBe(false);
     expect(exactFullFinal.recommendationRunId).toBe("run-final-003");
+
+    // 2b. Header and exact-limit fallback when boolean JSON has_more is omitted
+    const headerOnlyFinal = await fetchRecommendationsPage<{
+      id: number;
+      status: string;
+    }>({
+      query: { status: "recommended", limit: 4, offset: 0 },
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            items: Array.from({ length: 4 }, (_, idx) => ({
+              id: 40 + idx,
+              status: "recommended",
+            })),
+          }),
+          {
+            status: 200,
+            headers: {
+              "content-type": "application/json",
+              "x-bookward-has-more": "false",
+            },
+          },
+        ),
+    });
+    expect(headerOnlyFinal.hasMore).toBe(false);
+
+    const exactLimitFallbackFull = await fetchRecommendationsPage<{
+      id: number;
+      status: string;
+    }>({
+      query: { status: "decisions", limit: 4, offset: 0 },
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            items: Array.from({ length: 4 }, (_, idx) => ({
+              id: 50 + idx,
+              status: "rejected",
+            })),
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    });
+    expect(exactLimitFallbackFull.hasMore).toBe(true);
+    expect(exactLimitFallbackFull.recommendationRunId).toBe("");
+
+    const exactLimitFallbackShort = await fetchRecommendationsPage<{
+      id: number;
+      status: string;
+    }>({
+      query: { status: "decisions", limit: 4, offset: 4 },
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            items: Array.from({ length: 3 }, (_, idx) => ({
+              id: 60 + idx,
+              status: "rejected",
+            })),
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    });
+    expect(exactLimitFallbackShort.hasMore).toBe(false);
 
     // 3. Page with no new exposures (saved + imported items with has_more: true)
     const zeroExposurePage = await fetchRecommendationsPage<{

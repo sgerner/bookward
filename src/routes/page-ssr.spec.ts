@@ -117,10 +117,64 @@ const createPageData = () => ({
       model: "",
     },
     api_tokens: [],
+    unreadable_secrets: [] as string[],
   },
 });
 
 describe("+page.svelte URL state & Read history initial render", () => {
+  it("renders a status-filtered Past decisions SSR slice before client pagination starts", async () => {
+    mockPage.url = new URL("http://bookward.test/?view=decisions&filter=maybe_later");
+    mockPage.shallow = null;
+    const data = await load({
+      url: mockPage.url,
+      data: {
+        ...createPageData(),
+        decisions: [],
+        decisions_has_more: false,
+        decision_slice: {
+          status: "maybe_later",
+          items: [
+            {
+              id: 9401,
+              recommendation_run_id: "",
+              title: "SSR Deferred Book",
+              author: "Reader",
+              cover_url: "",
+              source_url: "https://example.com/ssr-deferred",
+              source_id: null,
+              source_name: "Curated",
+              source_enabled: true,
+              quality_status: "accepted",
+              published_on: "2024-03-01",
+              published_kind: "publication",
+              genres: ["Fantasy"],
+              series_label: null,
+              score: 40,
+              metadata_confidence: 0.9,
+              synopsis: "",
+              explanation: [],
+              reason: "Deferred by the reader",
+              status: "maybe_later",
+            },
+          ],
+          has_more: true,
+        },
+      } as never,
+    } as never);
+
+    const { body } = render(Page, {
+      props: {
+        data: data as never,
+        form: null,
+      },
+    });
+
+    expect(body).toContain("SSR Deferred Book");
+    expect(body).toContain("Load more decisions");
+    expect(body).not.toContain("No deferred books");
+    expect(body).not.toContain("Loading past decisions");
+  });
+
   it("restores ?view=decisions&filter=read with a loading state instead of a false empty state", async () => {
     mockPage.url = new URL("http://bookward.test/?view=decisions&filter=read");
     mockPage.shallow = null;
@@ -1468,6 +1522,11 @@ describe("+page.svelte URL state & Read history initial render", () => {
             ...createPageData(),
             decisions: [],
             decisions_has_more: true,
+            decision_slice: {
+              status: "maybe_later",
+              items: [],
+              has_more: true,
+            },
           } as never,
         } as never)) as never,
         form: null,
@@ -1487,6 +1546,11 @@ describe("+page.svelte URL state & Read history initial render", () => {
             ...createPageData(),
             decisions: [],
             decisions_has_more: true,
+            decision_slice: {
+              status: "maybe_later",
+              items: [],
+              has_more: true,
+            },
           } as never,
         } as never)) as never,
         form: null,
@@ -1506,6 +1570,11 @@ describe("+page.svelte URL state & Read history initial render", () => {
             ...createPageData(),
             decisions: [],
             decisions_has_more: true,
+            decision_slice: {
+              status: "rejected",
+              items: [],
+              has_more: true,
+            },
           } as never,
         } as never)) as never,
         form: null,
@@ -1782,4 +1851,53 @@ describe("+page.svelte URL state & Read history initial render", () => {
     },
     30_000,
   );
+
+  it("renders contextual recovery alerts and existing clear controls for unreadable_secrets in Settings", async () => {
+    mockPage.url = new URL("http://bookward.test/?view=settings");
+    mockPage.shallow = null;
+
+    const raw = createPageData();
+    raw.profile.unreadable_secrets = [
+      "goodreads_rss_url",
+      "librarr_api_key",
+      "embedding_api_key",
+      "association_google_books_api_key",
+      "llm_rerank_api_key",
+      "digest_discord_webhook_url",
+      "digest_smtp_password",
+    ];
+    const data = await load({
+      url: mockPage.url,
+      data: raw as never,
+    } as never);
+    const { body } = render(Page, {
+      props: {
+        data: data as never,
+        form: null,
+      },
+    });
+
+    expect(body).toContain(
+      "Saved Goodreads RSS feed could not be decrypted with the current encryption key.",
+    );
+    expect(body).toContain('formaction="?/disconnectGoodreads"');
+    expect(body).toContain(
+      "Saved Librarr API key could not be decrypted with the current encryption key.",
+    );
+    expect(body).toContain('formaction="?/disconnectLibrar"');
+    expect(body).toContain(
+      "Saved embedding API key could not be decrypted with the current encryption key.",
+    );
+    expect(body).toContain(
+      "Saved Google Books API key could not be decrypted with the current encryption key.",
+    );
+    expect(body).toContain(
+      "Saved LLM API key could not be decrypted with the current encryption key.",
+    );
+    expect(body).toContain(
+      "Saved digest delivery credentials could not be decrypted with the current encryption key.",
+    );
+    expect(body).toContain('name="clearDiscord"');
+    expect(body).toContain('name="clearSmtpCredentials"');
+  });
 });

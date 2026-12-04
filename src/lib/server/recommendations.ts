@@ -357,20 +357,6 @@ const publicUrl = (value: string) => {
   }
 };
 
-export type RecommendationsPagePayload = {
-  items: PageBook[];
-  has_more: boolean;
-  recommendation_run_id: string;
-};
-
-export type UpstreamRecommendationsPage =
-  | Recommendation[]
-  | {
-      items?: Recommendation[];
-      has_more?: boolean;
-      recommendation_run_id?: string;
-    };
-
 export function toPageBook(book: Recommendation): PageBook {
   const { genres, series_label } = normalizeGenresAndSeries(
     book.title,
@@ -404,6 +390,20 @@ export function toPageBook(book: Recommendation): PageBook {
   };
 }
 
+export type RecommendationsPagePayload = {
+  items: PageBook[];
+  has_more: boolean;
+  recommendation_run_id: string;
+};
+
+export type UpstreamRecommendationsPage =
+  | Recommendation[]
+  | {
+      items?: Recommendation[];
+      has_more?: boolean;
+      recommendation_run_id?: string;
+    };
+
 export function toRecommendationsPage(options: {
   data: UpstreamRecommendationsPage;
   headers: Pick<Headers, "get">;
@@ -429,23 +429,20 @@ export function toRecommendationsPage(options: {
   const envelopeRunId = isEnvelope ? (data.recommendation_run_id?.trim() ?? "") : "";
   const sliced = rawItems.slice(0, limit);
   const hasEligibleExposure = sliced.some((item) => item.status === "recommended");
-  const fallbackRunId = hasEligibleExposure ? (headerRunId || envelopeRunId) : "";
+  const fallbackRunId = hasEligibleExposure ? headerRunId || envelopeRunId : "";
   const items = sliced.map((item) => {
     const itemRunId =
       item.status === "recommended"
-        ? (item.recommendation_run_id?.trim() || fallbackRunId)
+        ? item.recommendation_run_id?.trim() || fallbackRunId
         : "";
-    return toPageBook({
-      ...item,
-      recommendation_run_id: itemRunId,
-    });
+    return toPageBook({ ...item, recommendation_run_id: itemRunId });
   });
   const recommendationRunId = hasEligibleExposure
-    ? (items.find(
+    ? items.find(
         (item) => item.status === "recommended" && item.recommendation_run_id,
       )?.recommendation_run_id ||
-        fallbackRunId ||
-        "")
+      fallbackRunId ||
+      ""
     : "";
   return {
     items,

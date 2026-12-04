@@ -1516,10 +1516,12 @@ describe("rejected lazy chunk imports across Reading History, Librarr, and view 
               initialLibrarrConnected = 0,
               showNotice = false,
               coldStart = false,
+              starterDemoRead = false,
             }: {
               initialLibrarrConnected?: number;
               showNotice?: boolean;
               coldStart?: boolean;
+              starterDemoRead?: boolean;
             } = $props();
 
             let librarrConnected = $derived(initialLibrarrConnected);
@@ -1586,10 +1588,20 @@ describe("rejected lazy chunk imports across Reading History, Librarr, and view 
                       author: 'Frank Herbert',
                       rating: 5,
                       read_at: '2026-01-15',
-                      source: 'manual',
+                      source: starterDemoRead ? 'demo' : 'manual',
                     },
                   ],
               readCount: coldStart ? 0 : 1,
+              ...(starterDemoRead
+                ? {
+                    hydrated: {
+                      discover: true,
+                      saved: true,
+                      decisions: true,
+                      history: true,
+                    },
+                  }
+                : {}),
               backupStatus: {
                 enabled: false,
                 interval_hours: 24,
@@ -1688,9 +1700,17 @@ describe("rejected lazy chunk imports across Reading History, Librarr, and view 
             );
           });
 
-          window.fetch = async (input) => {
+          let customFetchHandler:
+            | ((url: URL, init?: RequestInit) => Response | Promise<Response> | null)
+            | null = null;
+
+          window.fetch = async (input, init) => {
             const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
             const parsed = new URL(rawUrl, 'http://bookward.test');
+            if (customFetchHandler) {
+              const customResponse = await customFetchHandler(parsed, init);
+              if (customResponse) return customResponse;
+            }
             if (parsed.pathname === '/api/reading-history') {
               return new Response(
                 JSON.stringify({
@@ -1736,6 +1756,7 @@ describe("rejected lazy chunk imports across Reading History, Librarr, and view 
               initialLibrarrConnected?: number;
               showNotice?: boolean;
               coldStart?: boolean;
+              starterDemoRead?: boolean;
             } = {},
           ) {
             const target = document.getElementById('app')!;
@@ -1769,8 +1790,16 @@ describe("rejected lazy chunk imports across Reading History, Librarr, and view 
             __clearChunkFailures: () => {
               faultRules.clear();
             },
+            __setCustomFetch: (
+              handler:
+                | ((url: URL, init?: RequestInit) => Response | Promise<Response> | null)
+                | null,
+            ) => {
+              customFetchHandler = handler;
+            },
             __resetTelemetry: () => {
               faultRules.clear();
+              customFetchHandler = null;
               for (const key of Object.keys(chunkAttempts)) {
                 delete chunkAttempts[key];
               }
@@ -2413,6 +2442,174 @@ describe("rejected lazy chunk imports across Reading History, Librarr, and view 
       unhandled: [],
       alertText: "Settings could not be loaded.",
       focusedIdAfterRetry: "csv-import-settings",
+    });
+  });
+
+  it("promotes edited starter demo reads across Reading History and Settings and tracks history-delete score jobs", async () => {
+    const promotionAndDeleteOutcome = await session.evaluate<{
+      unhandled: string[];
+      initialSourceOptions: string[];
+      promotedSourceOptions: string[];
+      settingsRecentReadCountBeforeDelete: number;
+      polledJobIds: string[];
+      deletedFromHistory: boolean;
+    }>(`(async () => {
+      const RATING_JOB_UUID = '880e8400-e29b-41d4-a716-446655440003';
+      const DELETE_JOB_UUID = '990e8400-e29b-41d4-a716-446655440004';
+      const polledJobIds = [];
+      let historyItems = [
+        {
+          id: 11,
+          title: 'Dune',
+          author: 'Frank Herbert',
+          rating: 5,
+          read_at: '2026-01-15',
+          source: 'demo',
+          created_at: '2026-01-15T00:00:00Z',
+          rank_score: 90,
+          algorithm_score: 90,
+          algorithm_explanation: ['Classic sci-fi'],
+          metadata_confidence: 0.95,
+        },
+      ];
+
+      window.__resetTelemetry();
+      window.__setCustomFetch(async (parsed, init) => {
+        const method = (init?.method || 'GET').toUpperCase();
+        if (parsed.pathname === '/api/reading-history' && method === 'GET') {
+          return new Response(JSON.stringify({ items: historyItems }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (parsed.pathname === '/api/reading-history/11' && method === 'PUT') {
+          historyItems = historyItems.map((entry) => ({
+            ...entry,
+            rating: 4,
+            source: 'manual_history',
+          }));
+          return new Response(
+            JSON.stringify({
+              item: {
+                id: 11,
+                title: 'Dune',
+                author: 'Frank Herbert',
+                rating: 4,
+                read_at: '2026-01-15',
+                source: 'manual_history',
+              },
+              job_id: RATING_JOB_UUID,
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (parsed.pathname === '/api/reading-history/11' && method === 'DELETE') {
+          historyItems = [];
+          return new Response(
+            JSON.stringify({
+              deleted_id: 11,
+              target_status: 'new',
+              updated_candidate_ids: [],
+              restored_candidates: [],
+              still_suppressed_by_other_read: false,
+              job_id: DELETE_JOB_UUID,
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (parsed.pathname.startsWith('/api/jobs/')) {
+          const jobId = parsed.pathname.slice('/api/jobs/'.length);
+          polledJobIds.push(jobId);
+          return new Response(
+            JSON.stringify({
+              id: jobId,
+              kind: 'score',
+              status: 'complete',
+              progress: 1,
+              result: { scored: 2 },
+              error: null,
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return null;
+      });
+
+      window.__remount('http://bookward.test/?view=decisions&filter=read', {
+        starterDemoRead: true,
+      });
+
+      for (let i = 0; i < 40 && !document.querySelector('section[aria-label="Read books"] article'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+
+      const readSection = () => document.querySelector('section[aria-label="Read books"]');
+      const getSourceFilterLabels = () => {
+        const sourceSelect = readSection()?.querySelectorAll('select')[1];
+        return Array.from(sourceSelect?.querySelectorAll('option') ?? [])
+          .map((opt) => opt.textContent?.trim() ?? '')
+          .filter((label) => label && label !== 'All sources');
+      };
+
+      const initialSourceOptions = getSourceFilterLabels();
+
+      // Edit starter read rating inline (5 -> 4 stars) -> server promotes demo -> manual_history and queues RATING_JOB_UUID:
+      const fourStarBtn = readSection()?.querySelector('[role="radio"][aria-label*="4"]');
+      fourStarBtn?.click();
+
+      for (let i = 0; i < 40 && !getSourceFilterLabels().includes('Past read added in Bookward'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      const promotedSourceOptions = getSourceFilterLabels();
+
+      // Wait for bounded tracker poll on RATING_JOB_UUID (1500ms interval):
+      for (let i = 0; i < 45 && !polledJobIds.includes(RATING_JOB_UUID); i++) {
+        await new Promise((r) => setTimeout(r, 60));
+      }
+
+      // Switch to Settings (pre-hydrated, so workspaceHistory reflects subscribeItemSource) and remove the read:
+      const settingsNavBtn = Array.from(document.querySelectorAll('header nav button')).find(
+        (b) => b.textContent?.includes('Settings'),
+      );
+      settingsNavBtn?.click();
+      window.__flush();
+      for (let i = 0; i < 40 && !document.querySelector('[data-remove-read-trigger="recent-11"]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      const settingsRecentReadCountBeforeDelete = document.querySelectorAll('[data-remove-read-trigger^="recent-"]').length;
+
+      // Trigger Remove Read from Settings -> confirm removal -> verify DELETE_JOB_UUID is tracked and polled:
+      document.querySelector('[data-remove-read-trigger="recent-11"]')?.click();
+      for (let i = 0; i < 40 && !document.querySelector('[data-remove-read-submit]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      document.querySelector('[data-remove-read-submit]')?.click();
+
+      for (let i = 0; i < 45 && !polledJobIds.includes(DELETE_JOB_UUID); i++) {
+        await new Promise((r) => setTimeout(r, 60));
+      }
+      const deletedFromHistory = !document.querySelector('[data-remove-read-trigger="recent-11"]');
+
+      return {
+        unhandled: [...window.__unhandledRejections],
+        initialSourceOptions,
+        promotedSourceOptions,
+        settingsRecentReadCountBeforeDelete,
+        polledJobIds: [...new Set(polledJobIds)],
+        deletedFromHistory,
+      };
+    })()`);
+
+    expect(promotionAndDeleteOutcome).toEqual({
+      unhandled: [],
+      initialSourceOptions: ["Demo data"],
+      promotedSourceOptions: ["Past read added in Bookward"],
+      settingsRecentReadCountBeforeDelete: 1,
+      polledJobIds: [
+        "880e8400-e29b-41d4-a716-446655440003",
+        "990e8400-e29b-41d4-a716-446655440004",
+      ],
+      deletedFromHistory: true,
     });
   });
 });

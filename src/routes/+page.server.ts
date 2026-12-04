@@ -16,8 +16,8 @@ import {
   OPML_LIMIT_MESSAGE,
   OPML_MAX_BYTES,
   engine,
-  engineStatus,
   engineWithHeaders,
+  engineStatus,
   isPayloadTooLarge,
   resolveDeferredSessionUser,
   sanitizeJobError,
@@ -175,6 +175,7 @@ type Overview = {
       last_used_at: string | null;
       revoked_at: string | null;
     }>;
+    unreadable_secrets?: string[];
   };
 };
 
@@ -297,7 +298,7 @@ function shouldTrackDiscoverImpressions(
   return !isMutationOrRevalidation;
 }
 
-export const load: PageServerLoad = async ({ url, request, locals, cookies }) => {
+export const load: PageServerLoad = async ({ url, request, isDataRequest, locals, cookies }) => {
   if (locals?.engineUnavailable) {
     throwEngineUnavailable(locals.engineUnavailableReason);
   }
@@ -354,12 +355,15 @@ export const load: PageServerLoad = async ({ url, request, locals, cookies }) =>
       digestPeriod = null;
     }
   }
+  const hasDigestReview = Boolean(digestPeriod && review);
+  const shouldTrackDiscoverRun =
+    activeView === "discover" && !hasDigestReview && !isDataRequest && trackImpressions;
   const overviewPath = buildEngineOverviewPath({
     view: activeView,
     filter: decisionFilter,
     recommendationLimit: 24,
     decisionLimit: 24,
-    trackImpressions: activeView === "discover" ? trackImpressions : undefined,
+    trackImpressions: activeView === "discover" && !hasDigestReview ? shouldTrackDiscoverRun : undefined,
     trackRecommendations: !(digestPeriod && review),
   });
   const overviewRequest = engine<Overview>(overviewPath);
@@ -477,6 +481,7 @@ export const load: PageServerLoad = async ({ url, request, locals, cookies }) =>
           digest: defaultDigest,
           llm_rerank: toProfileLlmRerank(undefined),
           api_tokens: [],
+          unreadable_secrets: [] as string[],
         },
       };
     }
@@ -496,8 +501,25 @@ export const load: PageServerLoad = async ({ url, request, locals, cookies }) =>
     : null;
   const catalogQuality = isSettings ? normalizeCatalogQuality(rawCatalogQuality) : null;
   const builtIn = overview.sources.find((source) => source.is_default);
-  const mappedOverview = mapOverviewSlicePayload(overview);
+  const mappedOverview = mapOverviewSlicePayload(overview, {
+    trackDiscoverRun: shouldTrackDiscoverRun,
+  });
   const { books } = mappedOverview;
+  const mappedDecisionSlice =
+    initialDecisionStatus && rawDecisionSlice
+      ? toRecommendationsPage({
+          data: rawDecisionSlice.data,
+          headers: rawDecisionSlice.headers,
+          limit: 24,
+        })
+      : null;
+  const decisionSlice = mappedDecisionSlice
+    ? {
+        status: initialDecisionStatus!,
+        items: mappedDecisionSlice.items,
+        has_more: mappedDecisionSlice.has_more,
+      }
+    : null;
   const overviewBooksById = new Map(books.map((book) => [book.id, book]));
   let digestReviewIds: number[] = [];
   let digestReviewBooks: typeof books = [];
@@ -525,21 +547,6 @@ export const load: PageServerLoad = async ({ url, request, locals, cookies }) =>
         .filter((item): item is (typeof books)[number] => Boolean(item && item.status === "recommended"));
     }
   }
-  const mappedDecisionSlice =
-    initialDecisionStatus && rawDecisionSlice
-      ? toRecommendationsPage({
-          data: rawDecisionSlice.data,
-          headers: rawDecisionSlice.headers,
-          limit: 24,
-        })
-      : null;
-  const decisionSlice = mappedDecisionSlice
-    ? {
-        status: initialDecisionStatus!,
-        items: mappedDecisionSlice.items,
-        has_more: mappedDecisionSlice.has_more,
-      }
-    : null;
   return {
     user: locals.user,
     restoreFenced: false,
@@ -561,7 +568,10 @@ export const load: PageServerLoad = async ({ url, request, locals, cookies }) =>
     priorDecisionCount: mappedOverview.priorDecisionCount,
     preparation: mappedOverview.preparation,
     overviewJobs: mappedOverview.overviewJobs,
-    hydrated: mappedOverview.hydrated,
+    hydrated:
+      activeView === "discover" && !hasDigestReview && !shouldTrackDiscoverRun
+        ? { ...mappedOverview.hydrated, discover: true }
+        : mappedOverview.hydrated,
     backupStatus,
     catalogQuality,
     digestReview: {
@@ -597,6 +607,9 @@ export const load: PageServerLoad = async ({ url, request, locals, cookies }) =>
       // restarted onto the API-token migration.
       api_tokens: Array.isArray(overview.settings.api_tokens)
         ? overview.settings.api_tokens
+        : [],
+      unreadable_secrets: Array.isArray(overview.settings.unreadable_secrets)
+        ? overview.settings.unreadable_secrets
         : [],
     },
   };
@@ -1417,6 +1430,7 @@ export const actions: Actions = {
         source?: string;
         created_at?: string;
         already_present?: boolean;
+        transitioned_shortlist_ids?: number[];
         job_id?: string | number | null;
         read_work_identities_job_id?: string | number | null;
         read_metadata_job_id?: string | number | null;
@@ -1429,6 +1443,19 @@ export const actions: Actions = {
           ...(callerTimezone ? { timezone: callerTimezone } : {}),
         }),
       });
+      const siblingIds = Array.isArray(result?.transitioned_shortlist_ids)
+        ? [
+            ...new Set(
+              result.transitioned_shortlist_ids.filter(
+                (cid): cid is number =>
+                  typeof cid === "number" &&
+                  Number.isInteger(cid) &&
+                  cid > 0 &&
+                  cid !== id.data,
+              ),
+            ),
+          ]
+        : [];
       const primaryJobId = normalizeQueuedJobId(result?.job_id);
       const allJobIds = collectQueuedJobIds(
         result?.job_id,
@@ -1436,7 +1463,10 @@ export const actions: Actions = {
         result?.read_metadata_job_id,
       );
       const delta = {
-        books: [{ id: id.data, status: "read" }],
+        books: [
+          { id: id.data, status: "read" },
+          ...siblingIds.map((cid) => ({ id: cid, status: "read" })),
+        ],
         ...(typeof result?.read_id === "number"
           ? {
               read: {
@@ -2474,6 +2504,9 @@ export const actions: Actions = {
     const submittedKey = clearApiKey ? "" : String(data.get("apiKey") || "");
     try {
       const saved = await engine<{
+        saved?: boolean;
+        rebuild_job_id?: string | number | null;
+        job_id?: string | number | null;
         embedding?: { model?: string };
         settings?: {
           embedding_backend?: string;
@@ -2508,20 +2541,28 @@ export const actions: Actions = {
             : submittedKey.trim()
               ? true
               : undefined;
-      return {
-        message: "Embedding provider saved and checked.",
-        delta: {
-          profile: {
-            embedding_backend:
-              saved?.settings?.embedding_backend ?? backend.data,
-            embedding_model: resolvedModel,
-            embedding_url: saved?.settings?.embedding_url ?? submittedUrl,
-            ...(apiKeySet !== undefined
-              ? { embedding_api_key_set: apiKeySet }
-              : {}),
+      const rebuildJobId = normalizeQueuedJobId(
+        saved?.rebuild_job_id ?? saved?.job_id,
+      );
+      return withQueuedJobId(
+        {
+          message: rebuildJobId
+            ? "Embedding provider saved and checked. Embedding rebuild queued."
+            : "Embedding provider saved and checked.",
+          delta: {
+            profile: {
+              embedding_backend:
+                saved?.settings?.embedding_backend ?? backend.data,
+              embedding_model: resolvedModel,
+              embedding_url: saved?.settings?.embedding_url ?? submittedUrl,
+              ...(apiKeySet !== undefined
+                ? { embedding_api_key_set: apiKeySet }
+                : {}),
+            },
           },
         },
-      };
+        rebuildJobId,
+      );
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }

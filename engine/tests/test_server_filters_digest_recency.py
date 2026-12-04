@@ -162,6 +162,49 @@ def test_overview_exposes_full_pool_genres_and_server_filters_beyond_page_one(da
         assert len(set(collected_ids)) == 20
 
 
+def test_filtered_discover_applies_full_pool_cache_before_pagination(database, monkeypatch):
+    from afterword_engine import llm_reranker
+
+    monkeypatch.setattr(settings, "exploration_enabled", False)
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        base_first = _seed_candidate(
+            con, title="Quasar Cipher", author="A. Reader", score=100, genres=["Sci-fi"]
+        )
+        cached_first = _seed_candidate(
+            con, title="Quasar Beacon", author="B. Reader", score=99.5, genres=["Sci-fi"]
+        )
+        unmatched = _seed_candidate(
+            con, title="Distant Station", author="C. Reader", score=98, genres=["Sci-fi"]
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO settings(key, value) VALUES ('llm_rerank_enabled', '1')"
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO settings(key, value) VALUES ('llm_rerank_api_key', ?)",
+            (seal("test-cache-key"),),
+        )
+
+    def cached_rerank(reads, candidates, **kwargs):
+        by_id = {item["id"]: item for item in candidates}
+        assert set(by_id) == {base_first, cached_first, unmatched}
+        return [by_id[unmatched], by_id[cached_first], by_id[base_first]], {
+            "applied": True,
+            "cached": True,
+        }
+
+    monkeypatch.setattr(llm_reranker, "try_cached_rerank", cached_rerank)
+    with TestClient(app, headers=authenticated_headers()) as client:
+        for offset, expected in enumerate([cached_first, base_first]):
+            response = client.get(
+                "/api/recommendations",
+                params={"status": "recommended", "search": "quasar", "limit": 1, "offset": offset},
+            )
+            assert response.status_code == 200
+            assert [item["id"] for item in response.json()] == [expected]
+            assert response.headers["X-Bookward-Has-More"] == ("true" if offset == 0 else "false")
+
+
 def test_filtered_recommendations_skip_llm_reranker_and_full_slate_evidence(
     database, monkeypatch
 ):

@@ -1294,6 +1294,7 @@ describe('Undo decision form enhancement', () => {
 		const commit = vi.fn();
 		const rollback = vi.fn();
 		const onSuccess = vi.fn();
+		const flushTelemetry = vi.fn().mockResolvedValue(undefined);
 		let currentlyPending = false;
 
 		const submit = createLibrarrWaitlistSubmit({
@@ -1306,6 +1307,7 @@ describe('Undo decision form enhancement', () => {
 				pendingCalls.push([key, pending]);
 			},
 			startOptimistic: () => ({ commit, rollback }),
+			flushTelemetry,
 			onSuccess
 		});
 
@@ -1361,7 +1363,14 @@ describe('Undo decision form enhancement', () => {
 			},
 			formData
 		);
+		expect(flushTelemetry).toHaveBeenCalledTimes(1);
 		expect(commit).toHaveBeenCalledTimes(1);
+		expect(commit).toHaveBeenCalledWith(
+			expect.objectContaining({
+				type: 'success',
+				status: 200
+			})
+		);
 		expect(rollback).not.toHaveBeenCalled();
 
 		// Duplicate server response forwards the non-deceptive duplicate status message.

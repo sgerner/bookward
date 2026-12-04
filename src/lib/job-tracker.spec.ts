@@ -775,4 +775,200 @@ describe('job-tracker', () => {
 			{ catalogAuditPatch: { status: 'idle', active: false, job_id: null } }
 		]);
 	});
+
+	it('skips out-of-order stale score completions and suppresses superseded score failure notices while surfacing latest failures', async () => {
+		const { createActionJobCoordinator, createEmptyJobTrackerSnapshot } = await import(
+			'./job-tracker'
+		);
+
+		const discoverRefreshes: Array<{ resetPagination: boolean; refreshDecisions: boolean }> = [];
+		let scoreInvalidations = 0;
+
+		const coordinator = createActionJobCoordinator({
+			getActiveView: () => 'discover',
+			getTrackerState: () => createEmptyJobTrackerSnapshot(),
+			applyDelta: () => {},
+			refreshDiscoverWorkspace: async (opts) => {
+				discoverRefreshes.push(opts);
+			},
+			invalidateReadingHistoryScores: () => {
+				scoreInvalidations += 1;
+			}
+		});
+
+		const firstFence = coordinator.beginScoreMutation('history-rating');
+		firstFence.finish();
+		const secondFence = coordinator.beginScoreMutation('history-date');
+		secondFence.finish();
+
+		// Newer score job (seq = secondFence.seq) settles and flushes first:
+		await coordinator.handleSettledBatch({
+			completed: [
+				{
+					id: REBUILD_UUID,
+					kind: 'score',
+					actionKey: 'history-date',
+					sourceId: null,
+					announceCompletion: false,
+					trackedSeq: secondFence.seq,
+					result: { scored: 18 },
+					error: null
+				}
+			],
+			failed: [],
+			dropped: []
+		});
+		expect(discoverRefreshes).toEqual([{ resetPagination: true, refreshDecisions: false }]);
+		expect(scoreInvalidations).toBe(1);
+
+		// Older score job (seq = firstFence.seq) arriving out of order after secondFence flushed
+		// must NOT trigger a redundant Discover refresh, pagination reset, or score invalidation:
+		await coordinator.handleSettledBatch({
+			completed: [
+				{
+					id: SCORE_UUID,
+					kind: 'score',
+					actionKey: 'history-rating',
+					sourceId: null,
+					announceCompletion: false,
+					trackedSeq: firstFence.seq,
+					result: { scored: 18 },
+					error: null
+				}
+			],
+			failed: [],
+			dropped: []
+		});
+		expect(discoverRefreshes).toHaveLength(1);
+		expect(scoreInvalidations).toBe(1);
+		expect(coordinator.hasPendingDiscoverRefresh()).toBe(false);
+
+		// Superseded score failure is suppressed, whereas the latest score failure and non-score failures still surface:
+		expect(
+			coordinator.isSupersededScoreFailure({
+				id: SCORE_UUID,
+				kind: 'score',
+				actionKey: 'history-rating',
+				sourceId: null,
+				announceCompletion: false,
+				trackedSeq: firstFence.seq,
+				result: null,
+				error: 'Worker restarted'
+			})
+		).toBe(true);
+		expect(
+			coordinator.isSupersededScoreFailure({
+				id: REBUILD_UUID,
+				kind: 'score',
+				actionKey: 'history-date',
+				sourceId: null,
+				announceCompletion: false,
+				trackedSeq: secondFence.seq,
+				result: null,
+				error: 'Scoring failed'
+			})
+		).toBe(false);
+		expect(
+			coordinator.isSupersededScoreFailure({
+				id: SYNC_UUID,
+				kind: 'sync',
+				actionKey: 'sync',
+				sourceId: null,
+				announceCompletion: true,
+				trackedSeq: firstFence.seq,
+				result: null,
+				error: 'Feed error'
+			})
+		).toBe(false);
+	});
+
+	it('tracks history-delete score jobs with pagination reset and polls active score jobs before Discover pagination', async () => {
+		const { createActionJobCoordinator } = await import('./job-tracker');
+
+		const discoverRefreshes: Array<{ resetPagination: boolean; refreshDecisions: boolean }> = [];
+		let scoreInvalidations = 0;
+
+		const fetchMock = vi.fn().mockResolvedValueOnce(
+			Response.json({
+				id: SCORE_UUID,
+				kind: 'score',
+				status: 'complete',
+				progress: 1,
+				result: { scored: 12 },
+				error: null
+			})
+		);
+
+		let coordinator!: ReturnType<typeof createActionJobCoordinator>;
+		const tracker = createJobTracker({
+			fetchImpl: fetchMock as unknown as typeof fetch,
+			onSettled: async (batch) => {
+				await coordinator.handleSettledBatch(batch);
+			}
+		});
+
+		coordinator = createActionJobCoordinator({
+			getActiveView: () => 'discover',
+			getTrackerState: () => tracker.getState(),
+			pollActiveJobs: () => tracker.pollNow(),
+			applyDelta: () => {},
+			refreshDiscoverWorkspace: async (opts) => {
+				discoverRefreshes.push(opts);
+			},
+			invalidateReadingHistoryScores: () => {
+				scoreInvalidations += 1;
+			}
+		});
+
+		const deleteFence = coordinator.beginScoreMutation('history-delete');
+		tracker.track({
+			jobIds: [SCORE_UUID],
+			actionKey: 'history-delete',
+			trackedSeq: deleteFence.seq
+		});
+		deleteFence.finish();
+
+		expect(tracker.getState().scoringActive).toBe(true);
+		expect(fetchMock).toHaveBeenCalledTimes(0);
+
+		// Paginating on Discover while a score job is active polls tracker immediately and flushes before loading stale offsets:
+		const flushed = await coordinator.flushBeforeDiscoverPagination();
+		expect(flushed).toBe(true);
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		expect(tracker.getState().scoringActive).toBe(false);
+		expect(discoverRefreshes).toEqual([{ resetPagination: true, refreshDecisions: false }]);
+		expect(scoreInvalidations).toBe(1);
+
+		// If an earlier job settles while a follow-up mutation HTTP request is in flight and that request fails without queueing a job,
+		// finishing the fence flushes the deferred Discover refresh cleanly:
+		const firstEditFence = coordinator.beginScoreMutation('history-rating');
+		firstEditFence.finish();
+		const failedFollowupFence = coordinator.beginScoreMutation('history-rating');
+		await coordinator.handleSettledBatch({
+			completed: [
+				{
+					id: REBUILD_UUID,
+					kind: 'score',
+					actionKey: 'history-rating',
+					sourceId: null,
+					announceCompletion: false,
+					trackedSeq: firstEditFence.seq,
+					result: { scored: 12 },
+					error: null
+				}
+			],
+			failed: [],
+			dropped: []
+		});
+		expect(discoverRefreshes).toHaveLength(1);
+		expect(coordinator.hasPendingDiscoverRefresh()).toBe(true);
+
+		failedFollowupFence.finish();
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(discoverRefreshes).toHaveLength(2);
+		expect(coordinator.hasPendingDiscoverRefresh()).toBe(false);
+
+		tracker.destroy();
+	});
 });

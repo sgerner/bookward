@@ -43,6 +43,7 @@ from .identity import (
     _isbn_match_keys,
     book_identity,
     book_row_exact_and_prefix_match_keys,
+    candidate_quality_identity_projection,
 )
 from .read_dates import normalized_date_sql
 from .run_metadata import (
@@ -903,24 +904,7 @@ def _impression_sort_key(impression) -> tuple[int, datetime, int]:
 
 
 def _candidate_quality_attribution_projection(con) -> str:
-    available_quality_cols = {
-        str(col[1])
-        for col in con.execute("PRAGMA table_info(candidate_quality)").fetchall()
-    }
-    ol_expr = "q.openlibrary_work_id" if "openlibrary_work_id" in available_quality_cols else "''"
-    provider_id_expr = "q.provider_id" if "provider_id" in available_quality_cols else "''"
-    verified_expr = "COALESCE(q.isbn_verified,0)" if "isbn_verified" in available_quality_cols else "0"
-    version_expr = "q.audit_version" if "audit_version" in available_quality_cols else "''"
-    return (
-        f"CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN {ol_expr} ELSE '' END AS quality_openlibrary_work_id,"
-        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.work_id ELSE '' END AS quality_work_id,"
-        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.provider ELSE '' END AS quality_provider,"
-        f"CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN {provider_id_expr} ELSE '' END AS quality_provider_id,"
-        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.isbn13 ELSE '' END AS quality_isbn13,"
-        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.isbn10 ELSE '' END AS quality_isbn10,"
-        f"CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN {verified_expr} ELSE 0 END AS quality_isbn_verified,"
-        f"q.quality_status quality_status,{version_expr} quality_audit_version"
-    )
+    return candidate_quality_identity_projection(con, exclude_quarantined=True)
 
 
 def _attribute_read_outcomes_in_connection(con) -> dict[str, int]:
@@ -1238,6 +1222,7 @@ def select_best_candidate_for_read_in_connection(
     read_time: datetime | None,
     day_precision: bool,
     preferred_candidate_id: int | None = None,
+    extra_match_rows: Iterable[Mapping[str, Any]] = (),
 ) -> tuple[dict[str, Any] | None, Any]:
     enriched_read = _enrich_single_read_identity_row(con, read_row)
     exact_identity = book_identity(
@@ -1245,6 +1230,12 @@ def select_best_candidate_for_read_in_connection(
     )
     read_isbn_keys = _isbn_match_keys(enriched_read)
     read_exact, read_prefix = book_row_exact_and_prefix_match_keys(enriched_read)
+    for extra in extra_match_rows:
+        if not extra:
+            continue
+        extra_exact, extra_prefix = book_row_exact_and_prefix_match_keys(extra)
+        read_exact = read_exact | extra_exact
+        read_prefix = read_prefix | extra_prefix
     matched_by_id: dict[int, dict[str, Any]] = {}
     quality_projection = _candidate_quality_attribution_projection(con)
     for item in con.execute(
@@ -1462,15 +1453,18 @@ def sync_read_rating_in_connection(
             ev_meta: dict[str, Any] = (
                 dict(parsed_ev_meta) if isinstance(parsed_ev_meta, dict) else {}
             )
+            current_read_source = str(read.get("source") or "").strip()[:32]
             if not ev_meta:
                 ev_meta = {
-                    "read_source": str(read.get("source") or "unknown")[:32],
+                    "read_source": current_read_source or "unknown",
                     "time_precision": (
                         "unknown"
                         if read_time is None
                         else ("day" if day_precision else "timestamp")
                     ),
                 }
+            elif current_read_source:
+                ev_meta["read_source"] = current_read_source
             if rating_value is None:
                 ev_meta.pop("rated_at", None)
             elif effective_rated_at is not None:

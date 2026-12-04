@@ -860,7 +860,13 @@ export async function fetchRecommendationsPage<T>(params: {
   const hasMore =
     typeof payload.has_more === "boolean"
       ? payload.has_more
-      : headerHasMore === "true";
+      : headerHasMore === "true"
+        ? true
+        : headerHasMore === "false"
+          ? false
+          : !("has_more" in payload)
+            ? payload.items.length >= params.query.limit
+            : false;
   const hasAnyStatusField = payload.items.some(
     (item) => typeof item === "object" && item !== null && "status" in item,
   );

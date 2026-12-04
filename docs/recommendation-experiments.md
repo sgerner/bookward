@@ -102,11 +102,13 @@ series suffixes account for many of these matches. Excluding these books
 leaves 167 candidates. This measures removal of known repeats, not a gain in
 predicted enjoyment or a guarantee that every remaining edition is novel.
 
-Discovery, scoring, and digest selection now exclude known reads, including
-unrated reads, before applying result limits. Saved and imported records
-remain accessible. This is a query-time rule: a newly imported reading entry
-takes effect without waiting for a scoring job, and no candidate feedback or
-status is rewritten.
+Discovery, shortlist (`saved` and `imported`), scoring, and digest selection
+exclude known reads, including unrated reads, before applying result limits.
+At query time, an already-present or newly imported reading entry hides
+matching shortlist and discovery editions without waiting for a scoring job; at
+write time, marking a recommendation read or importing completed reads from CSV
+or Goodreads RSS also transitions matching `saved` and `imported` candidates to
+`read`.
 
 <a id="recommendation-quality--evidence-constraints"></a>
 #### Evidence constraints

@@ -134,13 +134,17 @@ export function buildEngineOverviewPath(
 
 export function mapOverviewSlicePayload(
   overview: EngineOverviewSlicePayload,
+  options: {
+    trackDiscoverRun?: boolean;
+  } = {},
 ): MappedOverviewSlicePayload {
-  const rawRunId = overview.recommendation_run_id?.trim() ?? "";
+  const tracked = options.trackDiscoverRun !== false;
+  const rawRunId = tracked ? overview.recommendation_run_id?.trim() ?? "" : "";
   const books = (overview.recommendations ?? []).map((book) => {
     const pageBook = toPageBook({
       ...book,
       recommendation_run_id:
-        book.status === "recommended"
+        tracked && book.status === "recommended"
           ? (book as { recommendation_run_id?: string }).recommendation_run_id?.trim() ||
             rawRunId
           : "",
@@ -155,9 +159,9 @@ export function mapOverviewSlicePayload(
   });
   const hasEligibleExposure = books.some((book) => book.status === "recommended");
   const runId = hasEligibleExposure
-    ? books.find(
+    ? rawRunId || books.find(
         (book) => book.status === "recommended" && book.recommendation_run_id,
-      )?.recommendation_run_id || rawRunId
+      )?.recommendation_run_id || ""
     : "";
   const decisions = (overview.decisions ?? []).map((book) =>
     toPageBook({ ...book, recommendation_run_id: "" }),

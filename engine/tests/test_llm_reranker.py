@@ -1525,7 +1525,7 @@ def test_rerank_with_llm_sync_caches_clamps_timeout_and_disables_redirects(monke
     assert [c["id"] for c in r2] == [2, 1]
 
 
-def test_cache_key_excludes_sensitive_api_key_material() -> None:
+def test_cache_key_excludes_sensitive_api_key_material(tmp_path) -> None:
     import inspect
     from afterword_engine.llm_reranker import _build_cache_key, build_rerank_prompt
 
@@ -1550,6 +1550,10 @@ def test_cache_key_excludes_sensitive_api_key_material() -> None:
         interaction_events=None,
     )
     k1 = _build_cache_key(**base_kwargs)
+    from afterword_engine.tenancy import database_path_override
+
+    with database_path_override(tmp_path / "isolated.sqlite3"):
+        assert k1 != _build_cache_key(**base_kwargs)
     assert k1 == _build_cache_key(**base_kwargs)
     assert k1 != _build_cache_key(**{**base_kwargs, "profile_scope": "profile:beta"})
     assert k1 != _build_cache_key(**{**base_kwargs, "model": "gpt-4.1-mini"})
@@ -1626,7 +1630,7 @@ def test_background_refresh_is_nonblocking_singleflight_and_fenced(monkeypatch) 
             llm_reranker.clear_llm_rerank_cache("background-test")
 
 
-def test_filtered_views_skip_llm_reranker(tmp_path: Path, monkeypatch) -> None:
+def test_filtered_views_do_not_run_llm_reranker_on_cache_miss(tmp_path: Path, monkeypatch) -> None:
     from fastapi.testclient import TestClient
     from afterword_engine import profiles
     from afterword_engine.config import settings
@@ -1705,14 +1709,14 @@ def test_filtered_views_skip_llm_reranker(tmp_path: Path, monkeypatch) -> None:
     assert load_input_calls == 1
     assert rerank_calls == 1
 
-    # Search-filtered and genre-filtered views MUST skip LLM input loading and reranking.
+    # Filtered views load inputs for cache lookup and never call the live reranker on a miss.
     by_search = client.get(
         "/api/recommendations",
         params={"status": "recommended", "search": "piranesi"},
     )
     assert by_search.status_code == 200
     assert [item["title"] for item in by_search.json()] == ["Piranesi"]
-    assert load_input_calls == 1
+    assert load_input_calls == 2
     assert rerank_calls == 1
     search_run_id = by_search.headers["X-Bookward-Recommendation-Run"]
     search_meta = json.loads(
@@ -1726,7 +1730,7 @@ def test_filtered_views_skip_llm_reranker(tmp_path: Path, monkeypatch) -> None:
     )
     assert by_genre.status_code == 200
     assert [item["title"] for item in by_genre.json()] == ["Hyperion"]
-    assert load_input_calls == 1
+    assert load_input_calls == 3
     assert rerank_calls == 1
     genre_run_id = by_genre.headers["X-Bookward-Recommendation-Run"]
     genre_meta = json.loads(

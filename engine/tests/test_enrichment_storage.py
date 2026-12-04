@@ -2756,12 +2756,34 @@ def test_migration_33_decouples_work_ids_verifies_source_isbns_and_requeues_only
         "INSERT INTO reads(title,author,rating,isbn,source) VALUES('Different Read Title','Different Author',5,'9780143127550','goodreads_csv')"
     )
     con.commit()
+
+    # Verify Migration 33 standalone SQL requeues only unverified catalog-ISBN overlaps before Migration 36 runs.
+    _execute_migration_script(con, dict(MIGRATIONS)[33])
+    con.execute("INSERT INTO schema_migrations(version) VALUES(33)")
+    con.commit()
+    for still_rejected_after_m33 in (
+        hard_flag_overlap,
+        no_quality_isbn_overlap,
+        source_isbn_overlap,
+        user_rejected,
+        user_maybe_later_feedback,
+        event_only_rejected,
+        event_only_maybe_later,
+    ):
+        assert con.execute(
+            "SELECT status FROM candidates WHERE id=?", (still_rejected_after_m33,)
+        ).fetchone()[0] == "rejected"
+        assert con.execute(
+            "SELECT quality_status FROM candidate_quality WHERE candidate_id=?",
+            (still_rejected_after_m33,),
+        ).fetchone()[0] == "rejected"
     con.close()
 
     initialize(seed_demo=False)
 
     assert row("SELECT version FROM schema_migrations WHERE version=32") == {"version": 32}
     assert row("SELECT version FROM schema_migrations WHERE version=33") == {"version": 33}
+    assert row("SELECT version FROM schema_migrations WHERE version=36") == {"version": 36}
     quality_columns = {
         col["name"]: col for col in rows("PRAGMA table_info(candidate_quality)")
     }
@@ -2855,22 +2877,46 @@ def test_migration_33_decouples_work_ids_verifies_source_isbns_and_requeues_only
         "flags_json": "[]",
     }
 
-    for still_rejected_cid in (
-        hard_flag_overlap,
-        no_quality_isbn_overlap,
-        source_isbn_overlap,
+    # Hard intrinsic local reject flag remains rejected in both candidates and candidate_quality.
+    assert row("SELECT status FROM candidates WHERE id=?", (hard_flag_overlap,)) == {
+        "status": "rejected"
+    }
+    assert row(
+        "SELECT quality_status FROM candidate_quality WHERE candidate_id=?",
+        (hard_flag_overlap,),
+    ) == {"quality_status": "rejected"}
+
+    # Migration 36 recovers non-user-dismissed prior read_overlap rows out of permanent rejection.
+    for recovered_overlap_cid, expected_verified in (
+        (no_quality_isbn_overlap, 0),
+        (source_isbn_overlap, 1),
+    ):
+        assert row("SELECT status FROM candidates WHERE id=?", (recovered_overlap_cid,)) == {
+            "status": "new"
+        }
+        assert row(
+            "SELECT quality_status,isbn_verified,flags_json FROM candidate_quality WHERE candidate_id=?",
+            (recovered_overlap_cid,),
+        ) == {
+            "quality_status": "pending",
+            "isbn_verified": expected_verified,
+            "flags_json": "[]",
+        }
+
+    # Explicit user dismissals stay rejected in candidates while candidate_quality separates overlap status.
+    for user_dismissed_cid in (
         user_rejected,
         user_maybe_later_feedback,
         event_only_rejected,
         event_only_maybe_later,
     ):
-        assert row("SELECT status FROM candidates WHERE id=?", (still_rejected_cid,)) == {
+        assert row("SELECT status FROM candidates WHERE id=?", (user_dismissed_cid,)) == {
             "status": "rejected"
         }
         assert row(
-            "SELECT quality_status FROM candidate_quality WHERE candidate_id=?",
-            (still_rejected_cid,),
-        ) == {"quality_status": "rejected"}
+            "SELECT quality_status,flags_json FROM candidate_quality WHERE candidate_id=?",
+            (user_dismissed_cid,),
+        ) == {"quality_status": "pending", "flags_json": "[]"}
 
     assert row("SELECT status FROM candidates WHERE id=?", (saved_row,)) == {"status": "saved"}
     assert row("SELECT status FROM candidates WHERE id=?", (imported_row,)) == {"status": "imported"}

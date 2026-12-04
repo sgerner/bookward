@@ -46,6 +46,7 @@
     recordBookEvent,
     announceActionSuccess,
     onBookImported,
+    onBulkFinished,
     motionDuration,
     motionDelay,
     onClose,
@@ -72,9 +73,11 @@
       candidateId: number,
       eventType: "librarr_search",
       metadata?: Record<string, unknown>,
+      explicitRunId?: string,
     ) => void;
     announceActionSuccess: (message: string) => void;
     onBookImported?: (candidate?: { id?: unknown; status?: unknown }) => void;
+    onBulkFinished?: () => void;
     motionDuration: (duration: number) => number;
     motionDelay: (index: number, step?: number) => number;
     onClose: () => void;
@@ -395,6 +398,7 @@
     librarrWaitlistError = "";
     setLibrarrModalMessage("");
     try {
+      const expectedProfile = profileHeaders["x-bookward-profile"] ?? "";
       const runId = book ? getRunId(book.id) : "";
       const response = await fetch("/api/librarr/download", {
         method: "POST",
@@ -413,6 +417,9 @@
         message?: string;
         detail?: string;
       };
+      if ((profileHeaders["x-bookward-profile"] ?? "") !== expectedProfile) {
+        return false;
+      }
       if (!response.ok)
         throw new Error(payloadErrorMessage(payload, "Librarr could not add that book."));
       onBookImported?.(payload.candidate);
@@ -463,6 +470,9 @@
           : "No high-confidence matches were added.",
       );
       librarrSearchError = `${failed} match${failed === 1 ? "" : "es"} could not be added. Review the remaining results and try again.`;
+      if (added) {
+        onBulkFinished?.();
+      }
     } else if (added) {
       announceActionSuccess(
         `${added} high-confidence match${added === 1 ? "" : "es"} added to Librarr.`,
