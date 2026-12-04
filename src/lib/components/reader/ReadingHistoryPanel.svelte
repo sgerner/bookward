@@ -297,6 +297,11 @@
       entry.id === id ? { ...entry, rating } : entry,
     );
   });
+  const unsubscribeSource = ratingSession.subscribeItemSource((id, source) => {
+    readingHistory = readingHistory.map((entry) =>
+      entry.id === id ? { ...entry, source } : entry,
+    );
+  });
   const unsubscribeRemoved = ratingSession.subscribeItemRemoved((deletedId) => {
     const beforeLen = readingHistory.length;
     readingHistory = readingHistory.filter((entry) => entry.id !== deletedId);
@@ -461,6 +466,7 @@
     detachScoreHost();
     unsubscribeState();
     unsubscribeItem();
+    unsubscribeSource();
     unsubscribeRemoved();
     unsubscribeScoreRefresh();
     unsubscribeDateState();

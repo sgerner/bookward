@@ -405,6 +405,7 @@ def _fit_publication_era_for_profile(
                 exclude_candidate_identity=True,
                 publication_era=False,
                 legacy_author_keys=read_profile.legacy_author_keys,
+                legacy_read_identity=read_profile.legacy_read_identity,
             )
         ]
 
@@ -514,6 +515,7 @@ def rank_candidates_with_profile(
     pos_col_by_idx = read_profile.positive_column_by_history_index
     neg_col_by_idx = read_profile.negative_column_by_history_index
     history_index_by_identity = read_profile.history_index_by_identity
+    history_matcher = read_profile.history_matcher
     author_history_indices = read_profile.author_history_indices
     positive_titles = read_profile.positive_titles
     negative_titles = read_profile.negative_titles
@@ -552,52 +554,125 @@ def rank_candidates_with_profile(
 
         for offset, candidate in enumerate(batch):
             raw_author = candidate.get("author", "")
+            excluded_indices: list[int] = []
             if exclude_candidate_identity:
                 if use_legacy_authors:
                     candidate_identity, legacy_author_key = book_identity_and_author_key(
                         candidate.get("title", ""), raw_author
                     )
                 else:
-                    candidate_identity = book_identity(
-                        candidate.get("title", ""), raw_author
+                    candidate_identity = (
+                        ""
+                        if history_matcher is not None
+                        else book_identity(candidate.get("title", ""), raw_author)
                     )
                     legacy_author_key = ""
-                excluded_index = history_index_by_identity.get(candidate_identity)
+                if history_matcher is not None:
+                    excluded_indices = history_matcher.matching_indices(candidate)
+                else:
+                    single_idx = history_index_by_identity.get(candidate_identity)
+                    if single_idx is not None:
+                        excluded_indices = [single_idx]
             else:
                 legacy_author_key = (
                     book_canonical_author_key(raw_author)
                     if use_legacy_authors
                     else ""
                 )
-                excluded_index = None
 
-            excluded_pos_col = (
-                int(pos_col_by_idx[excluded_index])
-                if excluded_index is not None
-                else -1
-            )
-            if pos_count == 0:
-                has_positives = False
-                positive_nearest_col = -1
-                actual_positive_max = 0.0
-                positive_top = 0.25
-            elif excluded_pos_col < 0:
-                has_positives = True
-                positive_nearest_col = int(batch_pos_argmax[offset])
-                actual_positive_max = float(batch_pos_max[offset])
-                positive_top = float(batch_pos_top[offset])
-            else:
-                pos_eff = pos_count - 1
-                if pos_eff <= 0:
+            multi_excluded = len(excluded_indices) > 1
+            excluded_index = excluded_indices[0] if len(excluded_indices) == 1 else None
+            excluded_index_set = set(excluded_indices) if multi_excluded else None
+
+            if not multi_excluded:
+                excluded_pos_col = (
+                    int(pos_col_by_idx[excluded_index])
+                    if excluded_index is not None
+                    else -1
+                )
+                if pos_count == 0:
                     has_positives = False
                     positive_nearest_col = -1
                     actual_positive_max = 0.0
                     positive_top = 0.25
+                elif excluded_pos_col < 0:
+                    has_positives = True
+                    positive_nearest_col = int(batch_pos_argmax[offset])
+                    actual_positive_max = float(batch_pos_max[offset])
+                    positive_top = float(batch_pos_top[offset])
+                else:
+                    pos_eff = pos_count - 1
+                    if pos_eff <= 0:
+                        has_positives = False
+                        positive_nearest_col = -1
+                        actual_positive_max = 0.0
+                        positive_top = 0.25
+                    else:
+                        has_positives = True
+                        row_pos = positive_sim[offset]
+                        saved_pos = row_pos[excluded_pos_col]
+                        row_pos[excluded_pos_col] = -np.inf
+                        try:
+                            positive_nearest_col = int(np.argmax(row_pos))
+                            actual_positive_max = float(row_pos[positive_nearest_col])
+                            top_count = min(5, pos_eff)
+                            top = np.partition(row_pos, -top_count)[-top_count:]
+                            weights = np.maximum(top, 0) + 1e-4
+                            positive_top = float((top * weights).sum() / weights.sum())
+                        finally:
+                            row_pos[excluded_pos_col] = saved_pos
+
+                excluded_neg_col = (
+                    int(neg_col_by_idx[excluded_index])
+                    if excluded_index is not None
+                    else -1
+                )
+                if neg_count == 0:
+                    has_negatives = False
+                    negative_nearest_col = -1
+                    negative_max = 0.0
+                elif excluded_neg_col < 0:
+                    has_negatives = True
+                    negative_nearest_col = int(batch_neg_argmax[offset])
+                    negative_max = float(batch_neg_max[offset])
+                else:
+                    neg_eff = neg_count - 1
+                    if neg_eff <= 0:
+                        has_negatives = False
+                        negative_nearest_col = -1
+                        negative_max = 0.0
+                    else:
+                        has_negatives = True
+                        row_neg = negative_sim[offset]
+                        saved_neg = row_neg[excluded_neg_col]
+                        row_neg[excluded_neg_col] = -np.inf
+                        try:
+                            negative_nearest_col = int(np.argmax(row_neg))
+                            negative_max = float(row_neg[negative_nearest_col])
+                        finally:
+                            row_neg[excluded_neg_col] = saved_neg
+            else:
+                excluded_pos_cols = [
+                    int(pos_col_by_idx[idx])
+                    for idx in excluded_indices
+                    if int(pos_col_by_idx[idx]) >= 0
+                ]
+                pos_eff = pos_count - len(excluded_pos_cols)
+                if pos_count == 0 or pos_eff <= 0:
+                    has_positives = False
+                    positive_nearest_col = -1
+                    actual_positive_max = 0.0
+                    positive_top = 0.25
+                elif not excluded_pos_cols:
+                    has_positives = True
+                    positive_nearest_col = int(batch_pos_argmax[offset])
+                    actual_positive_max = float(batch_pos_max[offset])
+                    positive_top = float(batch_pos_top[offset])
                 else:
                     has_positives = True
                     row_pos = positive_sim[offset]
-                    saved_pos = row_pos[excluded_pos_col]
-                    row_pos[excluded_pos_col] = -np.inf
+                    saved_pos_multi = row_pos[excluded_pos_cols].copy()
+                    row_pos[excluded_pos_cols] = -np.inf
                     try:
                         positive_nearest_col = int(np.argmax(row_pos))
                         actual_positive_max = float(row_pos[positive_nearest_col])
@@ -606,46 +681,48 @@ def rank_candidates_with_profile(
                         weights = np.maximum(top, 0) + 1e-4
                         positive_top = float((top * weights).sum() / weights.sum())
                     finally:
-                        row_pos[excluded_pos_col] = saved_pos
+                        row_pos[excluded_pos_cols] = saved_pos_multi
 
-            excluded_neg_col = (
-                int(neg_col_by_idx[excluded_index])
-                if excluded_index is not None
-                else -1
-            )
-            if neg_count == 0:
-                has_negatives = False
-                negative_nearest_col = -1
-                negative_max = 0.0
-            elif excluded_neg_col < 0:
-                has_negatives = True
-                negative_nearest_col = int(batch_neg_argmax[offset])
-                negative_max = float(batch_neg_max[offset])
-            else:
-                neg_eff = neg_count - 1
-                if neg_eff <= 0:
+                excluded_neg_cols = [
+                    int(neg_col_by_idx[idx])
+                    for idx in excluded_indices
+                    if int(neg_col_by_idx[idx]) >= 0
+                ]
+                neg_eff = neg_count - len(excluded_neg_cols)
+                if neg_count == 0 or neg_eff <= 0:
                     has_negatives = False
                     negative_nearest_col = -1
                     negative_max = 0.0
+                elif not excluded_neg_cols:
+                    has_negatives = True
+                    negative_nearest_col = int(batch_neg_argmax[offset])
+                    negative_max = float(batch_neg_max[offset])
                 else:
                     has_negatives = True
                     row_neg = negative_sim[offset]
-                    saved_neg = row_neg[excluded_neg_col]
-                    row_neg[excluded_neg_col] = -np.inf
+                    saved_neg_multi = row_neg[excluded_neg_cols].copy()
+                    row_neg[excluded_neg_cols] = -np.inf
                     try:
                         negative_nearest_col = int(np.argmax(row_neg))
                         negative_max = float(row_neg[negative_nearest_col])
                     finally:
-                        row_neg[excluded_neg_col] = saved_neg
+                        row_neg[excluded_neg_cols] = saved_neg_multi
 
             if use_legacy_authors:
                 author_indices = author_history_indices.get(legacy_author_key)
                 if author_indices:
-                    author_ratings = [
-                        float(rating_values[index])
-                        for index in author_indices
-                        if index != excluded_index
-                    ]
+                    if excluded_index_set is not None:
+                        author_ratings = [
+                            float(rating_values[index])
+                            for index in author_indices
+                            if index not in excluded_index_set
+                        ]
+                    else:
+                        author_ratings = [
+                            float(rating_values[index])
+                            for index in author_indices
+                            if index != excluded_index
+                        ]
                 else:
                     author_ratings = []
             else:
@@ -656,22 +733,39 @@ def rank_candidates_with_profile(
                     only_author = next(iter(candidate_authors))
                     author_indices = author_history_indices.get(only_author)
                     if author_indices:
-                        author_ratings = [
-                            float(rating_values[index])
-                            for index in author_indices
-                            if index != excluded_index
-                        ]
+                        if excluded_index_set is not None:
+                            author_ratings = [
+                                float(rating_values[index])
+                                for index in author_indices
+                                if index not in excluded_index_set
+                            ]
+                        else:
+                            author_ratings = [
+                                float(rating_values[index])
+                                for index in author_indices
+                                if index != excluded_index
+                            ]
                     else:
                         author_ratings = []
                 else:
-                    matched_indices = sorted(
-                        {
-                            index
-                            for author_key in candidate_authors
-                            for index in author_history_indices.get(author_key, ())
-                            if index != excluded_index
-                        }
-                    )
+                    if excluded_index_set is not None:
+                        matched_indices = sorted(
+                            {
+                                index
+                                for author_key in candidate_authors
+                                for index in author_history_indices.get(author_key, ())
+                                if index not in excluded_index_set
+                            }
+                        )
+                    else:
+                        matched_indices = sorted(
+                            {
+                                index
+                                for author_key in candidate_authors
+                                for index in author_history_indices.get(author_key, ())
+                                if index != excluded_index
+                            }
+                        )
                     author_ratings = [
                         float(rating_values[index]) for index in matched_indices
                     ]
@@ -680,13 +774,17 @@ def rank_candidates_with_profile(
             else:
                 author_mean = 0.0
 
-            n_eff = n_total - (1 if excluded_index is not None else 0)
+            n_eff = n_total - len(excluded_indices)
             if n_eff <= 0:
                 global_mean = 3.0
-            elif excluded_index is None:
+            elif not excluded_indices:
                 global_mean = profile_global_mean
-            else:
+            elif excluded_index is not None:
                 global_mean = (rating_sum - float(rating_values[excluded_index])) / n_eff
+            else:
+                global_mean = (
+                    rating_sum - sum(float(rating_values[idx]) for idx in excluded_indices)
+                ) / n_eff
 
             author_delta = (
                 (len(author_ratings) * author_mean + 5 * global_mean)
@@ -701,18 +799,24 @@ def rank_candidates_with_profile(
             neighbors: np.ndarray | None = None
             if n_eff > 0:
                 saved_all = None
+                saved_all_multi = None
                 if excluded_index is not None:
                     saved_all = row_all[excluded_index]
                     row_all[excluded_index] = -np.inf
+                elif multi_excluded:
+                    saved_all_multi = row_all[excluded_indices].copy()
+                    row_all[excluded_indices] = -np.inf
                 try:
                     if float(row_all.max()) > 0.0:
                         k = min(_KERNEL_NEIGHBORS, n_eff)
                         neighbors = _select_top_neighbors(
-                            row_all, k, unmasked=excluded_index is None
+                            row_all, k, unmasked=not excluded_indices
                         )
                 finally:
                     if excluded_index is not None:
                         row_all[excluded_index] = saved_all
+                    elif saved_all_multi is not None:
+                        row_all[excluded_indices] = saved_all_multi
 
             if neighbors is not None:
                 similarities = np.maximum(row_all[neighbors].astype(np.float64), 0)
@@ -817,10 +921,10 @@ def rank_candidates_with_profile(
                 and (negative_max >= actual_positive_max or score < 50.0)
             ):
                 if n_eff > 1 and len(non_negative_history_indices):
-                    if excluded_index is None:
+                    if not excluded_indices:
                         unmasked_all = row_all
                         non_neg_sims = row_all[non_negative_history_indices]
-                    else:
+                    elif excluded_index is not None:
                         unmasked_all = np.concatenate(
                             (row_all[:excluded_index], row_all[excluded_index + 1 :])
                         )
@@ -845,6 +949,20 @@ def rank_candidates_with_profile(
                                 non_neg_sims = np.empty(0, dtype=np.float32)
                         else:
                             non_neg_sims = row_all[non_negative_history_indices]
+                    else:
+                        keep_mask = np.ones(n_total, dtype=bool)
+                        keep_mask[excluded_indices] = False
+                        unmasked_all = row_all[keep_mask]
+                        kept_non_neg = [
+                            int(i)
+                            for i in non_negative_history_indices
+                            if excluded_index_set is None or int(i) not in excluded_index_set
+                        ]
+                        non_neg_sims = (
+                            row_all[kept_non_neg]
+                            if kept_non_neg
+                            else np.empty(0, dtype=np.float32)
+                        )
                     if len(non_neg_sims):
                         baseline_similarity = max(
                             0.0,
@@ -923,17 +1041,19 @@ def rank_candidates(
     publication_era: bool = True,
     read_profile: ReadProfile | None = None,
     skip_missing_vectors: bool = False,
+    read_keys: Sequence[tuple[set[tuple[str, ...]], set[tuple[str, ...]]]] | None = None,
     legacy_author_keys: bool = False,
+    legacy_read_identity: bool = False,
     era_fit: Any = _UNSET,
 ) -> list[dict[str, Any]]:
     """Rank candidates using positive/negative neighborhoods and author affinity.
 
     The returned rows contain the original candidate fields plus ``score`` and
-    ``explanation``. Duplicate read identities are deterministically reduced to
-    the newest valid completion day (falling back to the lowest read id), which
-    keeps repeated imports from overweighting history.
-    ``exclude_candidate_identity`` supports leave-one-out scoring for books that
-    are already in the read history.
+    ``explanation``. Duplicate and variant read identities are deterministically
+    reduced to the newest valid completion day (falling back to the lowest read
+    id), which keeps repeated imports from overweighting history while
+    reflecting updated ratings. ``exclude_candidate_identity`` supports
+    leave-one-out scoring for books that are already in the read history.
     """
     needs_era_rows = (
         era_fit is _UNSET and publication_era and not exclude_candidate_identity
@@ -941,6 +1061,8 @@ def rank_candidates(
     if read_profile is None:
         if not isinstance(read_vectors, Mapping) and len(reads) != len(read_vectors):
             raise ValueError("items and embedding vectors must have equal lengths")
+        if read_keys is not None and len(read_keys) != len(reads):
+            raise ValueError("reads and precomputed read_keys must have equal lengths")
         if not isinstance(candidate_vectors, Mapping) and len(candidates) != len(
             candidate_vectors
         ):
@@ -952,7 +1074,9 @@ def rank_candidates(
             read_vectors,
             retain_full_rows=needs_era_rows,
             skip_missing_vectors=skip_missing_vectors,
+            read_keys=read_keys,
             legacy_author_keys=legacy_author_keys,
+            legacy_read_identity=legacy_read_identity,
         )
     else:
         if not isinstance(read_profile, ReadProfile):
@@ -963,6 +1087,8 @@ def rank_candidates(
             and len(reads) != len(read_vectors)
         ):
             raise ValueError("items and embedding vectors must have equal lengths")
+        if read_keys is not None and len(reads) > 0 and len(read_keys) != len(reads):
+            raise ValueError("reads and precomputed read_keys must have equal lengths")
         profile = read_profile
         if (
             needs_era_rows
@@ -982,7 +1108,9 @@ def rank_candidates(
                     read_vectors,
                     retain_full_rows=True,
                     skip_missing_vectors=skip_missing_vectors,
+                    read_keys=read_keys,
                     legacy_author_keys=profile.legacy_author_keys,
+                    legacy_read_identity=profile.legacy_read_identity,
                 )
             else:
                 profile = rehydrate_read_profile_rows(profile, reads)

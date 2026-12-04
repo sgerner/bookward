@@ -1480,7 +1480,7 @@ def test_impression_fatigue_and_llm_reranker_replay_without_network_or_secret_le
         )
 
 
-def test_runtime_source_lineage_covers_all_twenty_one_modules_and_tracks_stage_edits(
+def test_runtime_source_lineage_covers_all_twenty_three_modules_and_tracks_stage_edits(
     tmp_path: Path, monkeypatch
 ):
     import shutil
@@ -1488,12 +1488,13 @@ def test_runtime_source_lineage_covers_all_twenty_one_modules_and_tracks_stage_e
     decision_evidence_module._runtime_source_lineage.cache_clear()
     try:
         lineage = decision_evidence_module._runtime_source_lineage()
-        assert len(lineage["source_hashes"]) == 22
+        assert len(lineage["source_hashes"]) == 23
         assert {
             "impression_fatigue.py",
             "llm_reranker.py",
             "read_profile.py",
             "read_dates.py",
+            "run_metadata.py",
             "evidence_archive.py",
             "decision_evidence.py",
             "scoring_evidence.py",
@@ -1702,23 +1703,49 @@ def test_tracked_recommendations_skips_llm_settings_lookup_when_recommended_empt
         _set_embeddings(con, [saved], {saved["id"]: vector})
 
     with connect() as con:
+        runs_before = con.execute("SELECT COUNT(*) count FROM recommendation_runs").fetchone()[
+            "count"
+        ]
+        prepared = main_module._prepare_tracked_recommendations(
+            status="recommended", limit=10, offset=0, connection=con
+        )
+        empty_evidence = build_decision_evidence(
+            con,
+            base_pool=prepared["base_pool"],
+            personalized_pool=prepared["personalized_pool"],
+            final_pool=[],
+            interaction_events=prepared["interaction_events"],
+            cached_vectors=prepared["cached_vectors"],
+            ranking_metadata=prepared["learning_metadata"],
+            discovery_slate_metadata=prepared["discovery_metadata"],
+            request_context={"status": "recommended", "limit": 10, "offset": 0},
+            visible_day_counts=prepared["visible_day_counts"],
+            impression_fatigue_settings=prepared["fatigue_settings"],
+            llm_rerank_settings=prepared["llm_cfg"],
+        )
         empty_recommended, empty_run = tracked_recommendations(
             status="recommended", limit=10, offset=0, connection=con
         )
         saved_items, saved_run = tracked_recommendations(
             status="saved", limit=10, offset=0, connection=con
         )
-        empty_evidence = load_decision_evidence(con, empty_run)
+        runs_after = con.execute("SELECT COUNT(*) count FROM recommendation_runs").fetchone()[
+            "count"
+        ]
+        persisted_empty_evidence = load_decision_evidence(con, empty_run)
 
     assert empty_recommended == []
-    assert empty_run is not None
+    assert empty_run == ""
+    assert persisted_empty_evidence is None
+    assert prepared["llm_cfg"] == {}
     assert empty_evidence["capture_status"] == "complete"
     assert (
-        empty_evidence["decision"]["stage_inputs"]["llm_rerank"]["settings"]["enabled"]
+        empty_evidence["stage_inputs"]["llm_rerank"]["settings"]["enabled"]
         is False
     )
     assert [item["id"] for item in saved_items] == [saved["id"]]
-    assert saved_run is not None
+    assert saved_run == ""
+    assert runs_after == runs_before
 
 
 def test_llm_rerank_precedes_discovery_slate_diversification_in_replay(
@@ -2401,12 +2428,17 @@ def test_identity_hash_computed_once_per_candidate_across_provenance_manifest_an
 def test_archived_exposures_skip_noop_rotation_setting_lookup_and_reuse_budget_result(
     database, monkeypatch
 ):
+    run_id = "quota-fast-path-run"
     with transaction() as con:
         candidates = [
             _candidate(con, f"Quota Fast Path {index}", f"Author {index}")
             for index in range(3)
         ]
-    run_id = create_recommendation_run([], status="recommended")
+        con.execute(
+            "INSERT INTO recommendation_runs(id,policy,policy_version,candidate_count,metadata) "
+            "VALUES(?,?,?,?,?)",
+            (run_id, "fixture", "fixture-v1", len(candidates), '{"status":"recommended","offset":0}'),
+        )
 
     budget_reads = 0
     setting_reads = 0
@@ -2464,16 +2496,21 @@ def test_archived_exposures_still_rotate_at_high_watermark(database, monkeypatch
     monkeypatch.setattr(
         decision_evidence_module, "is_evidence_rotation_enabled", lambda _con=None: False
     )
+    run_id = "quota-high-watermark-run"
     with transaction() as con:
         candidates = [
             _candidate(con, f"Quota Threshold {index}", f"Author {index}")
             for index in range(2)
         ]
         con.execute(
+            "INSERT INTO recommendation_runs(id,policy,policy_version,candidate_count,metadata) "
+            "VALUES(?,?,?,?,?)",
+            (run_id, "fixture", "fixture-v1", len(candidates), '{"status":"recommended","offset":0}'),
+        )
+        con.execute(
             "UPDATE recommendation_evidence_budget SET used_bytes=? WHERE id=1",
             (decision_evidence_module.evidence_high_watermark_bytes(),),
         )
-    run_id = create_recommendation_run([], status="recommended")
 
     rotation_calls = 0
     real_rotate = decision_evidence_module.rotate_recommendation_evidence_if_needed

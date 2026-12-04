@@ -318,6 +318,95 @@ describe("reading history rating controller — per-id serialization & rollback"
       { revertedRating: 2, serverMutatedBeforeFailure: true },
     ]);
   });
+
+  it("propagates promoted source and latest jobId across serialized edits and partial-commit rollbacks", async () => {
+    const firstPut = deferred<{ rating: number | null; source?: string; job_id?: string | null }>();
+    const secondPut = deferred<{ rating: number | null; source?: string; job_id?: string | null }>();
+    const thirdPut = deferred<{ rating: number | null; source?: string; job_id?: string | null }>();
+    let callCount = 0;
+    const successes: Array<{
+      id: number;
+      title: string;
+      rating: number | null;
+      source?: string;
+      jobId?: string | null;
+    }> = [];
+    const rollbacks: Array<{
+      id: number;
+      revertedRating: number | null;
+      serverMutatedBeforeFailure: boolean;
+      committedSource?: string;
+      jobId?: string | null;
+    }> = [];
+
+    const controller = createReadingHistoryRatingController({
+      saveRating: vi.fn(() => {
+        callCount += 1;
+        if (callCount === 1) return firstPut.promise;
+        if (callCount === 2) return secondPut.promise;
+        return thirdPut.promise;
+      }),
+      onCommittedSuccess: (res) => successes.push(res),
+      onRollbackError: ({ id, revertedRating, serverMutatedBeforeFailure, committedSource, jobId }) => {
+        rollbacks.push({ id, revertedRating, serverMutatedBeforeFailure, committedSource, jobId });
+      },
+      doc: null,
+    });
+
+    const starterBook = { id: 7, title: "Piranesi", rating: 4 };
+    const u1 = controller.update(starterBook, 5);
+    const u2 = controller.update(starterBook, 3);
+
+    firstPut.resolve({ rating: 5, source: "manual_history", job_id: "job-score-1" });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    secondPut.resolve({ rating: 3, source: "manual_history", job_id: "job-score-2" });
+    await Promise.all([u1, u2]);
+
+    expect(successes).toEqual([
+      {
+        id: 7,
+        title: "Piranesi",
+        rating: 3,
+        source: "manual_history",
+        jobId: "job-score-2",
+      },
+    ]);
+
+    // Partial commit followed by failure preserves committedSource and jobId from the committed step
+    const firstRetry = deferred<{ rating: number | null; source?: string; job_id?: string | null }>();
+    const secondRetry = deferred<{ rating: number | null; source?: string; job_id?: string | null }>();
+    let retryCount = 0;
+    const partialController = createReadingHistoryRatingController({
+      saveRating: vi.fn(() => {
+        retryCount += 1;
+        return retryCount === 1 ? firstRetry.promise : secondRetry.promise;
+      }),
+      onRollbackError: ({ id, revertedRating, serverMutatedBeforeFailure, committedSource, jobId }) => {
+        rollbacks.push({ id, revertedRating, serverMutatedBeforeFailure, committedSource, jobId });
+      },
+      doc: null,
+    });
+
+    const p1 = partialController.update({ id: 8, title: "Sea of Tranquility", rating: 5 }, 4);
+    const p2 = partialController.update({ id: 8, title: "Sea of Tranquility", rating: 5 }, 1);
+    firstRetry.resolve({ rating: 4, source: "manual_history", job_id: "job-score-9" });
+    await Promise.resolve();
+    await Promise.resolve();
+    secondRetry.reject(new Error("Engine busy"));
+    await Promise.all([p1, p2]);
+
+    expect(rollbacks).toEqual([
+      {
+        id: 8,
+        revertedRating: 4,
+        serverMutatedBeforeFailure: true,
+        committedSource: "manual_history",
+        jobId: "job-score-9",
+      },
+    ]);
+  });
 });
 
 describe("reading history rating focus handling", () => {

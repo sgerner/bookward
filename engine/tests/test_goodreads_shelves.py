@@ -1096,8 +1096,8 @@ def test_migration_32_recovers_hidden_rows_preserving_user_feedback_dedupes_shel
         finally:
             con_a.close()
         assert rescored[50][0] == "recommended" and rescored[50][1] > 0
-        assert rescored[51] == ("rejected", 79.5)
-        # #309 rescores deferred candidates; the migration must only preserve the user status.
+        # Eager batch rescoring refreshes restorable rejected and deferred scores while preserving user status.
+        assert rescored[51][0] == "rejected" and rescored[51][1] > 0
         assert rescored[52][0] == "maybe_later"
         assert rescored[53] == ("hidden", 0.0)
         assert rescored[54][0] == "recommended" and rescored[54][1] > 0
@@ -1439,6 +1439,14 @@ def test_initialize_rejects_duplicate_migration_version_numbers(tmp_path: Path, 
     with pytest.raises(RuntimeError, match="unique sequential versions"):
         initialize(seed_demo=False)
 
+    monkeypatch.setattr(
+        db_module,
+        "MIGRATIONS",
+        [*MIGRATIONS, (latest_version - 1, "SELECT 1;")],
+    )
+    with pytest.raises(RuntimeError, match="unique sequential versions"):
+        initialize(seed_demo=False)
+
 
 def test_rss_url_switch_and_404_clear_stale_rss_preserving_csv_and_undo_hidden(
     tmp_path: Path, monkeypatch
@@ -1632,7 +1640,9 @@ def test_source_scoped_shelf_deletes_purge_only_removed_source_evidence(
     assert csv_removed_run is not None
     assert csv_removed_batch is not None
     with transaction() as con:
-        con.execute("UPDATE candidates SET status='saved' WHERE id=101")
+        # Transition 101 out of active rescoring statuses so Step 2's score_all()
+        # creates an isolated RSS-only batch (saved candidates are eagerly rescored).
+        con.execute("UPDATE candidates SET status='read' WHERE id=101")
         con.execute(
             "INSERT INTO feedback(candidate_id, action, previous_status) "
             "VALUES(101, 'save', 'recommended')"
@@ -5106,7 +5116,7 @@ def test_shared_digest_and_discover_runs_preserve_outcomes_and_events_across_she
                 (digest_run_id,),
             ).fetchone()[0]
         )
-        assert discover_meta["status"] == "all"
+        assert discover_meta["status"] == "recommended"
         assert digest_meta["surface"] == "digest_review"
 
         assert (
@@ -5177,3 +5187,118 @@ def test_shared_digest_and_discover_runs_preserve_outcomes_and_events_across_she
             ).fetchone()[0]
             == 1
         )
+
+def test_mark_read_and_csv_shelf_sync_reconcile_hidden_overlaps_and_guard_unaccepted_work_ids(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from afterword_engine.database import connect, row, transaction
+    from afterword_engine.ingestion import import_csv
+
+    db_path = tmp_path / "mark_read_and_csv_overlap_reconcile.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=False)
+
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO sources(id, name, url, kind, weight, enabled) "
+            "VALUES(998, 'Reconcile Feed', 'https://example.com/reconcile.xml', 'rss', 1.0, 1)"
+        )
+        # Accepted primary + alternate edition + distinct sequel
+        con.executemany(
+            "INSERT INTO candidates(id, source_id, title, author, status, score, explanation, normalized_key) "
+            "VALUES(?, 998, ?, ?, ?, ?, '[]', ?)",
+            [
+                (401, "Piranesi", "Susanna Clarke", "recommended", 92.0, "piranesi-primary"),
+                (402, "Piranesi: A Novel", "Susanna Clarke", "recommended", 88.0, "piranesi-alt"),
+                (403, "The Dark Tower: The Drawing of the Three", "Stephen King", "recommended", 90.0, "dt-2"),
+                (404, "Saved Unverified Candidate", "Author Q", "saved", 0.0, "saved-quarantine"),
+                (405, "Shelf Suppressed Candidate", "Writer C", "recommended", 86.0, "shelf-suppressed"),
+            ],
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted', provider='openlibrary', "
+            "work_id='/works/OL20856847W', openlibrary_work_id='/works/OL20856847W' "
+            "WHERE candidate_id IN (401, 402)"
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted', provider='openlibrary', "
+            "work_id='/works/OL10002W', openlibrary_work_id='/works/OL10002W' "
+            "WHERE candidate_id=403"
+        )
+        # Quarantined candidate carrying an unaccepted openlibrary_work_id must not delete unrelated shelf items
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='quarantine', "
+            "openlibrary_work_id='/works/OL_UNACCEPTED_999W', isbn13='9780307474278', isbn_verified=0 "
+            "WHERE candidate_id=404"
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted', provider='openlibrary', "
+            "work_id='/works/OL_SHELF_405W', openlibrary_work_id='/works/OL_SHELF_405W' "
+            "WHERE candidate_id=405"
+        )
+        con.executemany(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author, openlibrary_work_id) "
+            "VALUES(?, ?, ?, ?, ?)",
+            [
+                ("currently-reading", "storygraph_csv", "Piranesi (Audio)", "Susanna Clarke", "/works/OL20856847W"),
+                ("to-read", "goodreads_csv", "Unrelated Book With Colliding Work ID", "Different Author", "/works/OL_UNACCEPTED_999W"),
+            ],
+        )
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        assert client.post("/api/recommendations/401/read", json={"rating": 5}).status_code == 200
+        assert client.post("/api/recommendations/404/read", json={"rating": 4}).status_code == 200
+
+    # 402 is hidden as read_overlap with quality_status='accepted'; 403 remains recommended;
+    # Piranesi shelf item was promoted/deleted while the unrelated shelf item was NOT deleted by quarantined work ID.
+    assert row("SELECT status FROM candidates WHERE id=402")["status"] == "hidden"
+    assert row("SELECT quality_status, flags_json FROM candidate_quality WHERE candidate_id=402") == {
+        "quality_status": "accepted",
+        "flags_json": '["read_overlap"]',
+    }
+    assert row("SELECT status FROM candidates WHERE id=403")["status"] == "recommended"
+    assert (
+        row("SELECT openlibrary_work_id FROM reads WHERE title='Saved Unverified Candidate'")[
+            "openlibrary_work_id"
+        ]
+        == ""
+    )
+    with connect() as con:
+        remaining_titles = [
+            r["title"] for r in con.execute("SELECT title FROM goodreads_shelf_items").fetchall()
+        ]
+    assert remaining_titles == ["Unrelated Book With Colliding Work ID"]
+
+    # CSV import with include_shelves=True hides read overlaps immediately, returns synced shelf counts,
+    # and restores a score_all shelf-hidden candidate when a subsequent CSV clears currently-reading.
+    hide_csv = (
+        "Title,Author,My Rating,Date Read,Exclusive Shelf\n"
+        "The Dark Tower: The Drawing of the Three,Stephen King,5,2026/02/15,read\n"
+        "Shelf Suppressed Candidate,Writer C,0,,currently-reading\n"
+    ).encode("utf-8")
+    assert import_csv(hide_csv, include_shelves=True) == {
+        "imported": 1,
+        "source": "goodreads_csv",
+        "shelves": {"to-read": 0, "currently-reading": 1},
+    }
+    assert row("SELECT status FROM candidates WHERE id=403")["status"] == "hidden"
+    assert row("SELECT quality_status, flags_json FROM candidate_quality WHERE candidate_id=403") == {
+        "quality_status": "accepted",
+        "flags_json": '["read_overlap"]',
+    }
+    asyncio.run(score_all("local", "hashing-768"))
+    assert row("SELECT status FROM candidates WHERE id=405")["status"] == "hidden"
+    assert row("SELECT quality_status FROM candidate_quality WHERE candidate_id=405")["quality_status"] == "accepted"
+
+    clear_csv = (
+        "Title,Author,My Rating,Date Read,Exclusive Shelf\n"
+        "AnotherQueuedBook,Writer Z,0,,to-read\n"
+    ).encode("utf-8")
+    assert import_csv(clear_csv, include_shelves=True) == {
+        "imported": 0,
+        "source": "goodreads_csv",
+        "shelves": {"to-read": 1, "currently-reading": 0},
+    }
+    assert row("SELECT status FROM candidates WHERE id=405")["status"] == "new"
+    asyncio.run(score_all("local", "hashing-768"))
+    assert row("SELECT status FROM candidates WHERE id=405")["status"] == "recommended"

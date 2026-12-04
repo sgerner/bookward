@@ -159,7 +159,7 @@ def test_provider_default_resolution_matches_across_scoring_serving_maintenance_
 
     monkeypatch.setattr("afterword_engine.scoring.get_embedder", fake_get_embedder)
     scored = asyncio.run(score_all())
-    assert scored == 2
+    assert scored == 3
 
     # Serving paths must never instantiate an embedder and must reuse the single supplied connection.
     def fail_embedder(*_args, **_kwargs):
@@ -733,7 +733,7 @@ def test_replay_provenance_through_embedding_configuration_change(
         return _ConfigAEmbedder(resolved_b, resolved_m, default_dim=4)
 
     monkeypatch.setattr("afterword_engine.scoring.get_embedder", embedder_config_a)
-    assert asyncio.run(score_all("ollama", "qwen3-embedding:0.6b")) == 3
+    assert asyncio.run(score_all("ollama", "qwen3-embedding:0.6b")) == 8
 
     with transaction() as con:
         prior_prime_hash = con.execute(
@@ -808,7 +808,7 @@ def test_replay_provenance_through_embedding_configuration_change(
         return _ConfigBEmbedder(resolved_b, resolved_m, default_dim=6)
 
     monkeypatch.setattr("afterword_engine.scoring.get_embedder", embedder_config_b)
-    assert asyncio.run(score_all("fastembed", "hashing-768")) == 3
+    assert asyncio.run(score_all("fastembed", "hashing-768")) == 8
     pruned = prune_stale_and_dismissed_embeddings()
     assert pruned["removed_stale_model"] > 0
 
