@@ -34,6 +34,7 @@ from .covers import (
     wait_for_openlibrary_request_slot,
 )
 from .database import (
+    DEFAULT_SOURCE_URLS,
     demote_orphaned_recommended_candidates,
     normalize_key,
     persist_metadata_field_provenance,
@@ -68,6 +69,7 @@ from .http_bounds import (
 )
 from .isbn import canonical_isbn, isbn_parts, isbn_parts_from_source
 from .read_dates import read_day
+from . import security as _security_module
 from .security import (
     BLOCKED_HOSTS,
     redact_url,
@@ -75,6 +77,8 @@ from .security import (
     sanitize_pinned_error_message,
     validate_public_url,
 )
+
+_DEFAULT_VALIDATE_PUBLIC_URL = validate_public_url
 from .subjects import extract_series_subjects, normalize_subjects
 
 GOODREADS_TIP_RE = re.compile(
@@ -311,19 +315,20 @@ def resolve_eligible_candidate_sources(
     kind_expr = "s.kind" if "kind" in source_cols else "'web'"
     enabled_expr = "s.enabled" if "enabled" in source_cols else "1"
     filters_expr = "s.filters" if "filters" in source_cols else "'{}'"
+    url_expr = "s.url" if "url" in source_cols else "''"
 
     def _query_batch(batch_ids: list[int]) -> list[dict]:
         placeholders = ",".join("?" for _ in batch_ids)
         if has_cs:
             union_sql = (
-                "SELECT candidate_id, id, name, weight, kind, enabled, filters FROM ("
-                f"SELECT cs.candidate_id AS candidate_id, s.id, s.name, {weight_expr} AS weight, "
+                "SELECT candidate_id, id, name, url, weight, kind, enabled, filters FROM ("
+                f"SELECT cs.candidate_id AS candidate_id, s.id, s.name, {url_expr} AS url, {weight_expr} AS weight, "
                 f"{kind_expr} AS kind, {enabled_expr} AS enabled, {filters_expr} AS filters "
                 "FROM candidate_sources cs "
                 "JOIN sources s ON s.id = cs.source_id "
                 f"WHERE cs.candidate_id IN ({placeholders}) AND {enabled_expr} = 1 "
                 "UNION "
-                f"SELECT c.id AS candidate_id, s.id, s.name, {weight_expr} AS weight, "
+                f"SELECT c.id AS candidate_id, s.id, s.name, {url_expr} AS url, {weight_expr} AS weight, "
                 f"{kind_expr} AS kind, {enabled_expr} AS enabled, {filters_expr} AS filters "
                 "FROM candidates c "
                 "JOIN sources s ON s.id = c.source_id "
@@ -338,7 +343,7 @@ def resolve_eligible_candidate_sources(
                 return [dict(row_item) for row_item in con.execute(union_sql, params).fetchall()]
             return rows(union_sql, params)
         fallback_sql = (
-            f"SELECT c.id AS candidate_id, s.id, s.name, {weight_expr} AS weight, "
+            f"SELECT c.id AS candidate_id, s.id, s.name, {url_expr} AS url, {weight_expr} AS weight, "
             f"{kind_expr} AS kind, {enabled_expr} AS enabled, {filters_expr} AS filters "
             "FROM candidates c "
             "JOIN sources s ON s.id = c.source_id "
@@ -387,6 +392,8 @@ def apply_eligible_source_attribution(item: dict, eligible_source: dict) -> dict
     raw_weight = eligible_source.get("weight")
     item["source_weight"] = 1.0 if raw_weight is None else float(raw_weight)
     item["source_enabled"] = 1
+    if "_source_feed_url" in item and eligible_source.get("url"):
+        item["_eligible_source_feed_url"] = str(eligible_source.get("url") or "")
     raw_explanation = item.get("explanation")
     if next_name and raw_explanation and previous_name != next_name:
         was_string = isinstance(raw_explanation, str)
@@ -2139,7 +2146,10 @@ def _merge_csv_read_entry(existing: dict, incoming: dict) -> None:
     existing["read_at"] = merged_read_at
     if incoming.get("additional_authors"):
         existing["additional_authors"] = incoming["additional_authors"]
-    if not existing.get("isbn") and incoming.get("isbn"):
+    if incoming.get("allow_isbn_update") and incoming.get("isbn"):
+        existing["isbn"] = incoming["isbn"]
+        existing["allow_isbn_update"] = True
+    elif not existing.get("isbn") and incoming.get("isbn"):
         existing["isbn"] = incoming["isbn"]
 
 
@@ -2152,9 +2162,11 @@ def _storygraph_completion_date_from_entry(entry: str) -> str | None:
     )
     if explicit_range:
         return _read_date_value(explicit_range.group(2))
-    iso_range = re.fullmatch(r"\d{4}-\d{1,2}-\d{1,2}\s*-\s*(.*)", entry)
-    if iso_range:
-        return _read_date_value(iso_range.group(1))
+    date_prefix_range = re.fullmatch(
+        r"\d{4}(?:[-/]\d{1,2}(?:[-/]\d{1,2})?)?\s*-\s*(.*)", entry
+    )
+    if date_prefix_range:
+        return _read_date_value(date_prefix_range.group(1))
     if "-" in entry:
         return _read_date_value(entry.rsplit("-", 1)[1])
     return None
@@ -2681,6 +2693,9 @@ _ACTIVE_SOURCE_CLIENT: ContextVar[httpx.AsyncClient | None] = ContextVar(
 )
 _ACTIVE_SOURCE_SYNC_SLOT: ContextVar[_SourceSyncSlot | None] = ContextVar(
     "bookward_active_source_sync_slot", default=None
+)
+_LAST_SOURCE_PARSE_URL: ContextVar[str] = ContextVar(
+    "bookward_last_source_parse_url", default=""
 )
 
 
@@ -3823,9 +3838,16 @@ async def refresh_read_metadata(
     }
 
 async def _fetch_bytes_with_client(
-    client, url: str, allow_goodreads_http=False, *, return_url=False
+    client,
+    url: str,
+    allow_goodreads_http=False,
+    *,
+    return_url=False,
+    return_permanent_url=False,
 ):
     current_url = str(url)
+    permanent_url = current_url
+    still_permanent = True
     for _ in range(SOURCE_MAX_REDIRECTS + 1):
         async with _request_pinned(
             client,
@@ -3837,7 +3859,12 @@ async def _fetch_bytes_with_client(
                 location = response.headers.get("location")
                 if not location:
                     raise ValueError("Source returned an invalid redirect")
-                current_url = str(httpx.URL(current_url).join(location))
+                next_url = str(httpx.URL(current_url).join(location))
+                if still_permanent and response.status_code in {301, 308}:
+                    permanent_url = next_url
+                else:
+                    still_permanent = False
+                current_url = next_url
                 continue
             response.raise_for_status()
             content_type = validate_response_headers(
@@ -3856,21 +3883,38 @@ async def _fetch_bytes_with_client(
                 content_type_error="Source returned an unsupported content type",
                 size_error="Source response is too large",
             )
+            if return_permanent_url:
+                return content, content_type, current_url, permanent_url
             if return_url:
                 return content, content_type, current_url
             return content, content_type
     raise ValueError("Source returned too many redirects")
 
 
-async def fetch_bytes(url: str, allow_goodreads_http=False, client=None, *, return_url=False):
+async def fetch_bytes(
+    url: str,
+    allow_goodreads_http=False,
+    client=None,
+    *,
+    return_url=False,
+    return_permanent_url=False,
+):
     active_client = client if client is not None else _ACTIVE_SOURCE_CLIENT.get()
     if active_client is not None:
         return await _fetch_bytes_with_client(
-            active_client, url, allow_goodreads_http, return_url=return_url
+            active_client,
+            url,
+            allow_goodreads_http,
+            return_url=return_url,
+            return_permanent_url=return_permanent_url,
         )
     async with _source_client() as owned_client:
         return await _fetch_bytes_with_client(
-            owned_client, url, allow_goodreads_http, return_url=return_url
+            owned_client,
+            url,
+            allow_goodreads_http,
+            return_url=return_url,
+            return_permanent_url=return_permanent_url,
         )
 
 
@@ -3882,13 +3926,18 @@ async def _call_fetch_bytes(url: str, *, client=None):
     kwargs = {}
     if client is not None and ("client" in params or accepts_kwargs):
         kwargs["client"] = client
-    if "return_url" in params:
+    if "return_permanent_url" in params:
+        kwargs["return_permanent_url"] = True
+    elif "return_url" in params:
         kwargs["return_url"] = True
     result = await fetch_bytes(url, **kwargs)
-    if isinstance(result, tuple) and len(result) == 3:
+    if isinstance(result, tuple) and len(result) == 4:
         return result
+    if isinstance(result, tuple) and len(result) == 3:
+        content, content_type, final_url = result
+        return content, content_type, final_url, str(url)
     content, content_type = result
-    return content, content_type, str(url)
+    return content, content_type, str(url), str(url)
 
 
 def _goodreads_tooltip_params(resource_ids):
@@ -4041,26 +4090,64 @@ def _filter_resolvable_preview_items(items, fallback_source_url=""):
     ]
 
 
+def _validate_public_source_url(url: str) -> str:
+    validator = (
+        validate_public_url
+        if validate_public_url is not _DEFAULT_VALIDATE_PUBLIC_URL
+        else _security_module.validate_public_url
+    )
+    return validator(url)
+
+
+def _has_inline_nyt_api_key(url: str) -> bool:
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return True
+    return (parsed.hostname or "").casefold().rstrip(".") == "api.nytimes.com" and any(
+        key.casefold() == "api-key"
+        for key, _ in parse_qsl(parsed.query, keep_blank_values=True)
+    )
+
+
 async def _fetch_and_parse_source(url, *, include_resolved_url=False):
     request_url = _nyt_request_url(_apple_artwork_request_url(url))
     if _is_goodreads_blog_source(url):
         async with _source_client() as client:
-            content, content_type, _ = await _call_fetch_bytes(url, client=client)
-            items = parse_book_items(content, content_type, url)
+            content, content_type, final_url, permanent_url = await _call_fetch_bytes(
+                url, client=client
+            )
+            parse_url = _strip_url_fragment(final_url) or url
+            _LAST_SOURCE_PARSE_URL.set(parse_url)
+            items = parse_book_items(content, content_type, parse_url)
             items = await enrich_goodreads_blog_items(items, client)
             cleaned = _clean_parsed_subjects(items)
-            return (content_type, cleaned, url) if include_resolved_url else (content_type, cleaned)
+            resolved_url = (
+                (_strip_url_fragment(permanent_url) or url)
+                if _filter_resolvable_preview_items(cleaned, parse_url)
+                else url
+            )
+            return (
+                (content_type, cleaned, resolved_url)
+                if include_resolved_url
+                else (content_type, cleaned)
+            )
     used_transformed_url = request_url != url
     try:
-        content, content_type, final_url = await _call_fetch_bytes(request_url)
+        content, content_type, final_url, permanent_url = await _call_fetch_bytes(request_url)
     except (httpx.HTTPError, ValueError):
         if request_url == url:
             raise
         used_transformed_url = False
-        content, content_type, final_url = await _call_fetch_bytes(url)
-    items = _clean_parsed_subjects(parse_book_items(content, content_type, url))
-    page_url = url if used_transformed_url else final_url
-    if not items and _should_discover_html_feeds(content, content_type, url):
+        content, content_type, final_url, permanent_url = await _call_fetch_bytes(url)
+    parse_url = url if used_transformed_url else (_strip_url_fragment(final_url) or url)
+    _LAST_SOURCE_PARSE_URL.set(parse_url)
+    items = _clean_parsed_subjects(parse_book_items(content, content_type, parse_url))
+    if not used_transformed_url and _is_goodreads_blog_source(parse_url) and items:
+        async with _shared_or_owned_source_client() as client:
+            items = _clean_parsed_subjects(await enrich_goodreads_blog_items(items, client))
+    page_url = parse_url
+    if not items and _should_discover_html_feeds(content, content_type, parse_url):
         candidates = discover_feed_urls(content, page_url, original_url=url)
         if candidates:
             fetched_feeds = 0
@@ -4069,29 +4156,41 @@ async def _fetch_and_parse_source(url, *, include_resolved_url=False):
                     if fetched_feeds >= SOURCE_MAX_DISCOVERED_FEEDS:
                         break
                     try:
-                        validate_public_url(candidate_url)
+                        _validate_public_source_url(candidate_url)
                     except ValueError:
                         continue
                     fetched_feeds += 1
                     try:
-                        feed_content, feed_content_type, feed_final_url = await _call_fetch_bytes(
-                            candidate_url, client=client
-                        )
+                        (
+                            feed_content,
+                            feed_content_type,
+                            feed_final_url,
+                            feed_permanent_url,
+                        ) = await _call_fetch_bytes(candidate_url, client=client)
                     except (httpx.HTTPError, ValueError):
                         continue
                     if not _is_feed_response(feed_content, feed_content_type):
                         continue
-                    resolved_feed_url = _strip_url_fragment(feed_final_url) or candidate_url
+                    feed_parse_url = _strip_url_fragment(feed_final_url) or candidate_url
                     feed_items = _clean_parsed_subjects(
-                        parse_book_items(feed_content, feed_content_type, resolved_feed_url)
+                        parse_book_items(feed_content, feed_content_type, feed_parse_url)
                     )
-                    if _filter_resolvable_preview_items(feed_items, resolved_feed_url):
+                    if _filter_resolvable_preview_items(feed_items, feed_parse_url):
+                        _LAST_SOURCE_PARSE_URL.set(feed_parse_url)
+                        resolved_feed_url = (
+                            _strip_url_fragment(feed_permanent_url) or candidate_url
+                        )
                         return (
                             (feed_content_type, feed_items, resolved_feed_url)
                             if include_resolved_url
                             else (feed_content_type, feed_items)
                         )
-    return (content_type, items, url) if include_resolved_url else (content_type, items)
+    resolved_url = (
+        (_strip_url_fragment(permanent_url) or url)
+        if (not used_transformed_url and _filter_resolvable_preview_items(items, parse_url))
+        else url
+    )
+    return (content_type, items, resolved_url) if include_resolved_url else (content_type, items)
 
 def validate_goodreads_rss_url(url: str) -> str:
     try:
@@ -4151,7 +4250,7 @@ def _parse_goodreads_shelf_rows(shelf: str, content: bytes) -> list[GoodreadsShe
         ).strip()[:300]
         if not title:
             continue
-        isbn = str(entry.get("isbn13") or entry.get("isbn") or "").strip('="')[:32] or None
+        isbn = _goodreads_isbn(entry.get("isbn13"), entry.get("isbn"))
         shelf_rows.append(
             (
                 shelf,
@@ -4311,7 +4410,7 @@ def _csv_shelf_persistence_scope(
         or not re.search(r"\bsource\s+in\s*\(", lowered)
     ):
         return source, (source,)
-    return "goodreads_csv", ("goodreads_csv", "legacy")
+    return "goodreads_csv", ()
 
 
 def _upsert_goodreads_shelf_items(
@@ -4363,8 +4462,10 @@ def _reconcile_csv_read_rows(
     con,
     parsed_reads: dict[tuple[str, ...], dict],
     raw_read_keys: Iterable[tuple[str, str]],
+    *,
+    shelf_rows: Iterable[dict] = (),
 ) -> tuple[list[ImportedReadRow], list[tuple[str, str]]]:
-    """Reconcile parsed CSV read entries against existing ``reads`` rows and shelf delete keys."""
+    """Reconcile parsed read entries against existing ``reads`` rows and shelf delete keys."""
     if not parsed_reads:
         return [], []
     existing_by_work: dict[tuple[str, ...], dict] = {}
@@ -4392,11 +4493,14 @@ def _reconcile_csv_read_rows(
             target_title = matched["title"]
             target_author = matched["author"]
             existing_isbn = matched.get("isbn")
-            target_isbn = (
-                existing_isbn
-                if any(isbn_parts(existing_isbn))
-                else entry["isbn"]
-            )
+            if entry.get("allow_isbn_update") and entry.get("isbn"):
+                target_isbn = entry["isbn"]
+            else:
+                target_isbn = (
+                    existing_isbn
+                    if any(isbn_parts(existing_isbn))
+                    else entry["isbn"]
+                )
             if (target_title, target_author) not in seen_delete_keys:
                 seen_delete_keys.add((target_title, target_author))
                 shelf_delete_keys.append((target_title, target_author))
@@ -4415,6 +4519,24 @@ def _reconcile_csv_read_rows(
                 entry["source"],
             )
         )
+    for srow in shelf_rows:
+        shelf_title = str(srow.get("title") or "")
+        shelf_author = str(srow.get("author") or "")
+        if not shelf_title or (shelf_title, shelf_author) in seen_delete_keys:
+            continue
+        matched_entry = parsed_reads.get(_csv_read_work_key(shelf_title, shelf_author))
+        if matched_entry is None:
+            continue
+        if (
+            matched_entry.get("source") != "goodreads_rss"
+            and (shelf_title, shelf_author)
+            != (matched_entry["title"], matched_entry["author"])
+            and (shelf_title.casefold(), shelf_author.casefold())
+            == (matched_entry["title"].casefold(), matched_entry["author"].casefold())
+        ):
+            continue
+        seen_delete_keys.add((shelf_title, shelf_author))
+        shelf_delete_keys.append((shelf_title, shelf_author))
     return read_values, shelf_delete_keys
 
 
@@ -4429,10 +4551,13 @@ def _upsert_imported_reads(
     con,
     read_rows: Iterable[ImportedReadRow],
     *,
+    extra_read_identity_rows: Iterable[dict] = (),
     extra_shelf_delete_keys: Iterable[tuple[str, str]] = (),
     extra_shelf_delete_sources: Iterable[str] = (),
 ) -> None:
     """Delete only the promoted tracker shelves and upsert imported reads."""
+    from .identity import AsymmetricIdentityLookup
+
     normalized_rows = [
         (
             title,
@@ -4445,51 +4570,133 @@ def _upsert_imported_reads(
         )
         for title, author, additional_authors, rating, read_at, isbn, source in read_rows
     ]
+    if normalized_rows:
+        con.executemany(
+            "INSERT INTO reads("
+            "title,author,additional_authors,rating,read_at,isbn,source"
+            ") VALUES(?,?,?,?,?,?,?) "
+            "ON CONFLICT(title,author) DO UPDATE SET "
+            "additional_authors=COALESCE(NULLIF(excluded.additional_authors, ''), "
+            "reads.additional_authors),"
+            "rating=COALESCE(excluded.rating,reads.rating),"
+            "read_at=COALESCE(excluded.read_at,reads.read_at),"
+            "openlibrary_work_id=CASE WHEN excluded.isbn IS NOT NULL "
+            "AND excluded.isbn IS NOT reads.isbn THEN '' ELSE reads.openlibrary_work_id END,"
+            "openlibrary_lookup_attempted_at=CASE WHEN excluded.isbn IS NOT NULL "
+            "AND excluded.isbn IS NOT reads.isbn THEN NULL "
+            "ELSE reads.openlibrary_lookup_attempted_at END,"
+            "isbn=COALESCE(excluded.isbn,reads.isbn)",
+            normalized_rows,
+        )
+
     shelf_delete_keys_by_sources: dict[tuple[str, ...], list[tuple[str, str]]] = {}
+    identity_rows_by_sources: dict[tuple[str, ...], list[dict]] = {}
+
+    def _normalize_scope(sources: Iterable[str]) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(str(source) for source in sources if source))
 
     def add_shelf_delete_key(sources: Iterable[str], key: tuple[str, str]) -> None:
-        source_scope = tuple(dict.fromkeys(str(source) for source in sources if source))
+        source_scope = _normalize_scope(sources)
         if not source_scope:
             return
         keys = shelf_delete_keys_by_sources.setdefault(source_scope, [])
         if key not in keys:
             keys.append(key)
 
+    def add_identity_row(sources: Iterable[str], row_dict: dict) -> None:
+        source_scope = _normalize_scope(sources)
+        if not source_scope:
+            return
+        identity_rows_by_sources.setdefault(source_scope, []).append(row_dict)
+
     for item in normalized_rows:
-        add_shelf_delete_key(_read_promotion_shelf_sources(item[6]), (item[0], item[1]))
+        scope = _read_promotion_shelf_sources(item[6])
+        add_shelf_delete_key(scope, (item[0], item[1]))
+        add_identity_row(
+            scope,
+            {
+                "title": item[0],
+                "author": item[1],
+                "additional_authors": item[2],
+                "isbn": item[5],
+            },
+        )
     extra_sources = tuple(extra_shelf_delete_sources)
     for key in extra_shelf_delete_keys:
         add_shelf_delete_key(extra_sources, (str(key[0]), str(key[1])))
+        add_identity_row(extra_sources, {"title": str(key[0]), "author": str(key[1])})
+    for raw_entry in extra_read_identity_rows:
+        entry_sources = (
+            _read_promotion_shelf_sources(str(raw_entry.get("source") or ""))
+            or extra_sources
+        )
+        add_identity_row(entry_sources, dict(raw_entry))
 
-    for sources, shelf_delete_keys in shelf_delete_keys_by_sources.items():
+    all_scopes = tuple(
+        dict.fromkeys((*shelf_delete_keys_by_sources.keys(), *identity_rows_by_sources.keys()))
+    )
+    if not all_scopes:
+        return
+
+    persisted_by_exact: dict[tuple[str, str], dict] = {}
+    if normalized_rows:
+        all_persisted_reads = [
+            dict(row)
+            for row in con.execute(
+                "SELECT id, title, author, additional_authors, isbn, openlibrary_work_id "
+                "FROM reads"
+            ).fetchall()
+        ]
+        read_metadata_rows = [
+            dict(row)
+            for row in con.execute(
+                "SELECT read_id, verified_work_id, identity_provider, "
+                "identity_provider_id, identity_hash "
+                "FROM read_metadata WHERE verified_work_id != ''"
+            ).fetchall()
+        ]
+        for enriched in read_identity_rows_with_current_verified_work_ids(
+            all_persisted_reads, read_metadata_rows
+        ):
+            persisted_by_exact[(enriched["title"], enriched["author"])] = enriched
+
+    for sources in all_scopes:
         # Shelf-to-read promotion intentionally preserves prior scoring batches
         # and serving runs so `attribute_read_outcomes()` can link this completed
         # read to preceding impressions while the book remains in `reads`.
         source_marks = ",".join("?" for _ in sources)
-        con.executemany(
-            "DELETE FROM goodreads_shelf_items "
-            f"WHERE source IN ({source_marks}) AND title=? AND author=?",
-            [(*sources, title, author) for title, author in shelf_delete_keys],
-        )
-    if not normalized_rows:
-        return
-    con.executemany(
-        "INSERT INTO reads("
-        "title,author,additional_authors,rating,read_at,isbn,source"
-        ") VALUES(?,?,?,?,?,?,?) "
-        "ON CONFLICT(title,author) DO UPDATE SET "
-        "additional_authors=COALESCE(NULLIF(excluded.additional_authors, ''), "
-        "reads.additional_authors),"
-        "rating=COALESCE(excluded.rating,reads.rating),"
-        "read_at=COALESCE(excluded.read_at,reads.read_at),"
-        "openlibrary_work_id=CASE WHEN excluded.isbn IS NOT NULL "
-        "AND excluded.isbn IS NOT reads.isbn THEN '' ELSE reads.openlibrary_work_id END,"
-        "openlibrary_lookup_attempted_at=CASE WHEN excluded.isbn IS NOT NULL "
-        "AND excluded.isbn IS NOT reads.isbn THEN NULL "
-        "ELSE reads.openlibrary_lookup_attempted_at END,"
-        "isbn=COALESCE(excluded.isbn,reads.isbn)",
-        normalized_rows,
-    )
+        shelf_delete_keys = shelf_delete_keys_by_sources.get(sources, ())
+        if shelf_delete_keys:
+            con.executemany(
+                "DELETE FROM goodreads_shelf_items "
+                f"WHERE source IN ({source_marks}) AND title=? AND author=?",
+                [(*sources, title, author) for title, author in shelf_delete_keys],
+            )
+        scope_identity_rows = list(identity_rows_by_sources.get(sources, ()))
+        for title, author in shelf_delete_keys:
+            enriched = persisted_by_exact.get((title, author))
+            if enriched is not None:
+                scope_identity_rows.append(enriched)
+        if not scope_identity_rows:
+            continue
+        remaining_shelves = con.execute(
+            "SELECT id, title, author, additional_authors, isbn, openlibrary_work_id "
+            f"FROM goodreads_shelf_items WHERE source IN ({source_marks})",
+            sources,
+        ).fetchall()
+        if not remaining_shelves:
+            continue
+        completed_lookup = AsymmetricIdentityLookup.from_rows(scope_identity_rows)
+        matched_ids = [
+            (int(srow["id"]),)
+            for srow in remaining_shelves
+            if completed_lookup.matches(srow)
+        ]
+        if matched_ids:
+            con.executemany(
+                "DELETE FROM goodreads_shelf_items WHERE id=?",
+                matched_ids,
+            )
 
 
 def _persist_imported_history(
@@ -4537,7 +4744,11 @@ def _persist_imported_history(
         # module during application startup.
         from .learning import attribute_read_outcomes
 
-        if read_count > 0:
+        has_shelf_rows = any(
+            batch[0] == "shelf" and bool(batch[1] if len(batch) == 2 else batch[2])
+            for batch in batch_items
+        )
+        if read_count > 0 or has_shelf_rows:
             purge_demo_reads(con)
         scoped_source: str | None = None
         scoped_clear_sources: tuple[str, ...] = ()
@@ -4612,16 +4823,22 @@ def _persist_imported_history(
                 con,
                 parsed_reads,
                 raw_read_keys,
+                shelf_rows=previous_shelf_rows,
             )
             _upsert_imported_reads(
                 con,
                 read_values,
+                extra_read_identity_rows=list(parsed_reads.values()),
                 extra_shelf_delete_keys=shelf_delete_keys,
                 extra_shelf_delete_sources=_read_promotion_shelf_sources(
                     csv_source or shelf_source or resolved_shelf_source
                 ),
             )
-        purge_deleted_shelf_evidence(con, previous_shelf_rows)
+        purge_deleted_shelf_evidence(
+            con,
+            previous_shelf_rows,
+            extra_read_rows=list(parsed_reads.values()) if parsed_reads else (),
+        )
         attribute_read_outcomes(con)
         synced_shelves = {shelf: 0 for shelf in DEFAULT_GOODREADS_SHELVES}
         shelf_sources = tuple(
@@ -4644,20 +4861,59 @@ def _persist_imported_history(
         return synced_shelves
 
 
-def purge_deleted_shelf_evidence(con, previous_rows: list[dict]) -> None:
-    """Purge recommendation evidence for removed shelf rows not remaining on any shelf or in reads."""
-    if not previous_rows:
-        return
-    from .identity import AsymmetricIdentityLookup
+def purge_deleted_shelf_evidence(
+    con,
+    previous_rows: list[dict],
+    *,
+    extra_read_rows: Iterable[dict] = (),
+) -> dict[str, int] | None:
+    """Reconcile removed shelf rows against hidden candidates and provider-scoped shelf evidence.
 
+    Handles:
+    - Unhiding candidates previously suppressed by `currently-reading` / `did-not-finish`
+      when no longer on any suppressed shelf or in `reads` (unless guarded by active
+      `reject` / `maybe_later` feedback or events).
+    - Retaining shelf evidence when an item moves across shelves within the same
+      provider (`to-read` <-> `currently-reading` / `did-not-finish`) or remains on
+      another source of the same provider (`goodreads_rss` vs `goodreads_csv`).
+    - Provider-scoped shelf removal when an item is deleted from one provider's
+      shelves (e.g. StoryGraph) while still present on another provider's shelves
+      (e.g. Goodreads): purges only the removed provider's and combined archives
+      while preserving the remaining provider's archives.
+    - Full unscoped shelf removal when an item is removed from all shelves and is
+      not promoted into `reads`.
+    """
+    if not previous_rows:
+        return None
+    from .identity import AsymmetricIdentityLookup
+    from .shelf_evidence_index import shelf_provider_for_source
+
+    shelf_cols = {
+        str(col[1])
+        for col in con.execute("PRAGMA table_info(goodreads_shelf_items)").fetchall()
+    }
+    source_expr = "source" if "source" in shelf_cols else "'' AS source"
+    add_authors_expr = (
+        "additional_authors"
+        if "additional_authors" in shelf_cols
+        else "'' AS additional_authors"
+    )
+    shelf_ol_expr = (
+        "openlibrary_work_id"
+        if "openlibrary_work_id" in shelf_cols
+        else "'' AS openlibrary_work_id"
+    )
     remaining_rows = [
         dict(row)
         for row in con.execute(
-            "SELECT shelf, source, title, author, additional_authors, isbn, openlibrary_work_id "
+            f"SELECT shelf, {source_expr}, title, author, "
+            f"{add_authors_expr}, isbn, {shelf_ol_expr} "
             "FROM goodreads_shelf_items"
         ).fetchall()
     ]
-    remaining_lookup = AsymmetricIdentityLookup.from_rows(remaining_rows)
+    normalized_previous_rows = [
+        row if isinstance(row, dict) else dict(row) for row in previous_rows
+    ]
     remaining_suppressed_lookup = AsymmetricIdentityLookup.from_rows(
         row
         for row in remaining_rows
@@ -4665,31 +4921,99 @@ def purge_deleted_shelf_evidence(con, previous_rows: list[dict]) -> None:
     )
     previous_suppressed_candidates = [
         row
-        for row in previous_rows
+        for row in normalized_previous_rows
         if row.get("shelf") in {"currently-reading", "did-not-finish"}
         and not remaining_suppressed_lookup.matches(row)
     ]
-    removed_rows = [
-        row for row in previous_rows if not remaining_lookup.matches(row)
-    ]
-    if not previous_suppressed_candidates and not removed_rows:
-        return
+
+    remaining_all_lookup = AsymmetricIdentityLookup.from_rows(remaining_rows)
+    all_rows_by_provider: dict[str, list[dict]] = {}
+    for rrow in remaining_rows:
+        rprov = shelf_provider_for_source(
+            rrow.get("shelf_provider") or rrow.get("source")
+        )
+        if rprov is not None:
+            all_rows_by_provider.setdefault(rprov, []).append(rrow)
+    remaining_provider_all_lookups = {
+        rprov: AsymmetricIdentityLookup.from_rows(prows)
+        for rprov, prows in all_rows_by_provider.items()
+    }
+
+    stale_rows: list[dict] = []
+    for row in normalized_previous_rows:
+        prov = shelf_provider_for_source(
+            row.get("shelf_provider") or row.get("source")
+        )
+        if prov is not None:
+            prov_all_lookup = remaining_provider_all_lookups.get(prov)
+            if prov_all_lookup and prov_all_lookup.matches(row):
+                continue
+            candidate_row = dict(row)
+            if remaining_all_lookup and remaining_all_lookup.matches(row):
+                candidate_row["shelf_provider"] = prov
+            else:
+                candidate_row.pop("source", None)
+                candidate_row.pop("shelf_provider", None)
+            stale_rows.append(candidate_row)
+        else:
+            if remaining_all_lookup and remaining_all_lookup.matches(row):
+                continue
+            stale_rows.append(dict(row))
+
+    if not previous_suppressed_candidates and not stale_rows:
+        return None
     raw_reads = [
         dict(row)
         for row in con.execute(
             "SELECT id, title, author, additional_authors, isbn, openlibrary_work_id FROM reads"
         ).fetchall()
     ]
-    read_metadata_rows = [
-        dict(row)
-        for row in con.execute(
-            "SELECT read_id, verified_work_id, identity_provider, "
-            "identity_provider_id, identity_hash "
-            "FROM read_metadata WHERE verified_work_id != ''"
-        ).fetchall()
-    ]
+    has_read_meta = (
+        con.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='read_metadata'"
+        ).fetchone()
+        is not None
+    )
+    read_metadata_rows = (
+        [
+            dict(row)
+            for row in con.execute(
+                "SELECT read_id, verified_work_id, identity_provider, "
+                "identity_provider_id, identity_hash "
+                "FROM read_metadata WHERE verified_work_id != ''"
+            ).fetchall()
+        ]
+        if has_read_meta
+        else []
+    )
     read_lookup = AsymmetricIdentityLookup.from_rows(
-        read_identity_rows_with_current_verified_work_ids(raw_reads, read_metadata_rows)
+        [
+            *read_identity_rows_with_current_verified_work_ids(
+                raw_reads, read_metadata_rows
+            ),
+            *(dict(row) for row in extra_read_rows),
+        ]
+    )
+    should_rescore = False
+    available_quality_cols = {
+        str(col[1])
+        for col in con.execute("PRAGMA table_info(candidate_quality)").fetchall()
+    }
+    ol_expr = (
+        "q.openlibrary_work_id"
+        if "openlibrary_work_id" in available_quality_cols
+        else "''"
+    )
+    provider_id_expr = (
+        "q.provider_id" if "provider_id" in available_quality_cols else "''"
+    )
+    verified_expr = (
+        "COALESCE(q.isbn_verified, 0)"
+        if "isbn_verified" in available_quality_cols
+        else "0"
+    )
+    version_expr = (
+        "q.audit_version" if "audit_version" in available_quality_cols else "''"
     )
     cleared_suppressed_rows = [
         row for row in previous_suppressed_candidates if not read_lookup.matches(row)
@@ -4697,26 +5021,6 @@ def purge_deleted_shelf_evidence(con, previous_rows: list[dict]) -> None:
     if cleared_suppressed_rows:
         cleared_suppressed_lookup = AsymmetricIdentityLookup.from_rows(
             cleared_suppressed_rows
-        )
-        available_quality_cols = {
-            str(col[1])
-            for col in con.execute("PRAGMA table_info(candidate_quality)").fetchall()
-        }
-        ol_expr = (
-            "q.openlibrary_work_id"
-            if "openlibrary_work_id" in available_quality_cols
-            else "''"
-        )
-        provider_id_expr = (
-            "q.provider_id" if "provider_id" in available_quality_cols else "''"
-        )
-        verified_expr = (
-            "COALESCE(q.isbn_verified, 0)"
-            if "isbn_verified" in available_quality_cols
-            else "0"
-        )
-        version_expr = (
-            "q.audit_version" if "audit_version" in available_quality_cols else "''"
         )
         hidden_candidates = [
             dict(crow)
@@ -4740,7 +5044,7 @@ def purge_deleted_shelf_evidence(con, previous_rows: list[dict]) -> None:
         ]
         if unhide_ids:
             marks = ",".join("?" for _ in unhide_ids)
-            con.execute(
+            updated_hidden = con.execute(
                 f"""
                 UPDATE candidates
                 SET status='new', score=0, explanation='[]', score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP
@@ -4768,20 +5072,37 @@ def purge_deleted_shelf_evidence(con, previous_rows: list[dict]) -> None:
                   )
                 """,
                 unhide_ids,
-            )
-    if not removed_rows:
-        return
+            ).rowcount
+            if updated_hidden > 0:
+                should_rescore = True
+    if not stale_rows:
+        if should_rescore:
+            from .decision_evidence import _schedule_rescore_if_needed
+
+            _schedule_rescore_if_needed(con)
+        return None
     # Intentional: books promoted from shelves into `reads` remain part
     # of the user's library and retain prior batches/runs so read-outcome
     # attribution and score provenance stay intact (erased via `read_ids`
     # if the read row itself is later purged).
     deleted_shelf_rows = [
-        row for row in removed_rows if not read_lookup.matches(row)
+        row for row in stale_rows if not read_lookup.matches(row)
     ]
+    result: dict[str, int] | None = None
     if deleted_shelf_rows:
         from .decision_evidence import purge_recommendation_evidence
 
-        purge_recommendation_evidence(con, shelf_items=deleted_shelf_rows)
+        result = purge_recommendation_evidence(
+            con,
+            shelf_items=deleted_shelf_rows,
+            preserve_runs=True,
+        )
+        should_rescore = True
+    if should_rescore:
+        from .decision_evidence import _schedule_rescore_if_needed
+
+        _schedule_rescore_if_needed(con)
+    return result
 
 
 def _apply_goodreads_shelves(
@@ -4840,9 +5161,34 @@ async def import_goodreads_shelves(
     return _apply_goodreads_shelves(fetched_shelves, shelves=shelves)
 
 
+def _explicit_goodreads_isbn13(raw_value: object) -> str | None:
+    cleaned = str(raw_value or "").strip().strip('="').strip()
+    if not cleaned or not _STORYGRAPH_ISBN_CANDIDATE_RE.fullmatch(cleaned):
+        return None
+    digits = re.sub(r"[^0-9Xx]", "", cleaned)
+    if len(digits) != 13:
+        return None
+    return canonical_isbn(cleaned) or None
+
+
+def _parse_rss_star_rating(raw_rating: object) -> float | None:
+    try:
+        rating = (
+            float(raw_rating)
+            if raw_rating is not None and str(raw_rating).strip() != ""
+            else None
+        )
+    except (TypeError, ValueError):
+        return None
+    if rating is not None and (not math.isfinite(rating) or not 0 < rating <= 5):
+        return None
+    return rating
+
+
 def _apply_goodreads_read_rss(content: bytes, *, connection=None) -> int:
     feed = feedparser.parse(content)
-    read_rows: list[ImportedReadRow] = []
+    parsed_reads: dict[tuple[str, ...], dict] = {}
+    raw_read_keys: list[tuple[str, str]] = []
     for entry in feed.entries[:500]:
         title = str(entry.get("title", "")).strip()[:500]
         author = str(
@@ -4850,24 +5196,34 @@ def _apply_goodreads_read_rss(content: bytes, *, connection=None) -> int:
         ).strip()[:300]
         if not title:
             continue
-        raw_rating = entry.get("user_rating")
-        try:
-            rating = (
-                float(raw_rating)
-                if raw_rating is not None and str(raw_rating).strip() != ""
-                else None
-            )
-        except (TypeError, ValueError):
-            rating = None
-        if rating is not None and (not math.isfinite(rating) or not 0 < rating <= 5):
-            rating = None
+        rating = _parse_rss_star_rating(entry.get("user_rating"))
         read_at = _read_date_value(entry.get("user_read_at"))
-        isbn = str(entry.get("isbn13") or entry.get("isbn") or "").strip('="')[:32] or None
-        read_rows.append((title, author, "", rating, read_at, isbn, "goodreads_rss"))
-    count = len(read_rows)
+        explicit_isbn13 = _explicit_goodreads_isbn13(entry.get("isbn13"))
+        isbn = explicit_isbn13 or _goodreads_isbn(
+            entry.get("isbn13"), entry.get("isbn")
+        )
+        raw_read_keys.append((title, author))
+        work_key = _csv_read_work_key(title, author)
+        row_entry = {
+            "title": title,
+            "author": author,
+            "additional_authors": "",
+            "rating": rating,
+            "read_at": read_at,
+            "isbn": isbn,
+            "source": "goodreads_rss",
+            "allow_isbn_update": bool(explicit_isbn13),
+        }
+        if work_key in parsed_reads:
+            _merge_csv_read_entry(parsed_reads[work_key], row_entry)
+        else:
+            parsed_reads[work_key] = row_entry
+    count = len(parsed_reads)
     _persist_imported_history(
-        [("read", read_rows)] if read_rows else (),
         read_count=count,
+        shelf_source="goodreads_rss",
+        parsed_reads=parsed_reads,
+        raw_read_keys=raw_read_keys,
         connection=connection,
     )
     return count
@@ -5886,10 +6242,7 @@ def _parse_json_feed_items(payload: dict, source_url: str) -> list[dict]:
             if isinstance(raw_image, str) and raw_image.strip():
                 candidate_image = raw_image.strip()
                 if not candidate_image.startswith("data:"):
-                    cover_url = safe_cover_url(
-                        urljoin(base_url, candidate_image) if base_url else candidate_image,
-                        source_url,
-                    )
+                    cover_url = safe_cover_url(urljoin(base_url, candidate_image), base_url)
                     if cover_url:
                         break
         raw_tags = entry.get("tags")
@@ -5998,7 +6351,7 @@ def parse_book_items(content: bytes, content_type: str, source_url: str):
     return items[: settings.source_max_items]
 
 
-async def enrich_book_metadata(items):
+async def enrich_book_metadata(items, *, feed_url: str | Iterable[str] = ""):
     """Fill summaries and publication dates while preserving source metadata."""
 
     if not items:
@@ -6010,6 +6363,10 @@ async def enrich_book_metadata(items):
         if profile_database_path().exists()
         else ""
     ).strip()
+    resolve_params = inspect.signature(resolve_book_metadata).parameters
+    accepts_feed_url = "feed_url" in resolve_params or any(
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in resolve_params.values()
+    )
 
     async with metadata_client() as client:
         async def enrich(item):
@@ -6018,6 +6375,10 @@ async def enrich_book_metadata(items):
                     [item.get("isbn13"), item.get("isbn10"), item.get("isbn")],
                     item.get("source_url", ""),
                 )
+                item_feed_url = item.get("_feed_url") or feed_url
+                resolve_kwargs = {}
+                if accepts_feed_url and item_feed_url:
+                    resolve_kwargs["feed_url"] = item_feed_url
                 metadata = await resolve_book_metadata(
                     item["title"],
                     item.get("author", "Unknown author"),
@@ -6035,6 +6396,7 @@ async def enrich_book_metadata(items):
                     prefer_isbn_cover=bool(isbn13 or isbn10),
                     google_books_api_key=google_books_api_key,
                     prefer_catalog_synopsis=bool(item.get("_prefer_catalog_synopsis")),
+                    **resolve_kwargs,
                 )
                 enriched = {**item, "cover_url": metadata["cover_url"]}
                 resolved_author = _clean_text(metadata.get("resolved_author") or "", 300)
@@ -6763,13 +7125,16 @@ def _prepare_missing_candidate_metadata_inputs(
 
     candidates = rows(
         "SELECT c.id,c.title,c.author,c.description,c.cover_url,c.source_url,c.release_date,c.date_kind,c.genres,"
+        "COALESCE(s.url,'') AS _feed_url,"
         "COALESCE(NULLIF(c.isbn13,''),NULLIF(q.isbn13,''),'') AS isbn13,"
         "COALESCE(NULLIF(c.isbn10,''),NULLIF(q.isbn10,''),'') AS isbn10,"
         "q.provider AS _expected_provider,q.provider_id AS _expected_provider_id,"
         "q.metadata_provider AS _legacy_metadata_provider,"
         "q.metadata_provider_id AS _legacy_metadata_provider_id,"
         "q.metadata_version AS _metadata_version "
-        "FROM candidates c JOIN candidate_quality q ON q.candidate_id=c.id "
+        "FROM candidates c "
+        "LEFT JOIN sources s ON s.id=c.source_id "
+        "JOIN candidate_quality q ON q.candidate_id=c.id "
         "WHERE c.status!='rejected' AND q.quality_status='accepted' AND ("
         "q.metadata_version!=? OR cover_url='' OR cover_url LIKE '%/b/isbn/%' "
         "OR cover_url LIKE 'https://placehold.co/%' OR description='' OR release_date IS NULL "
@@ -7289,7 +7654,20 @@ def _load_stored_preview_candidates(possible_keys: list[str]) -> dict[str, dict]
         return {}
 
 
+async def _call_enrich_book_metadata(items, *, feed_url: str | Iterable[str] = ""):
+    if not feed_url:
+        return await enrich_book_metadata(items)
+    params = inspect.signature(enrich_book_metadata).parameters
+    accepts_feed_url = "feed_url" in params or any(
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+    )
+    if accepts_feed_url:
+        return await enrich_book_metadata(items, feed_url=feed_url)
+    return await enrich_book_metadata(items)
+
+
 async def preview_source(url, filters=None):
+    _LAST_SOURCE_PARSE_URL.set("")
     params = inspect.signature(_fetch_and_parse_source).parameters
     if "include_resolved_url" in params:
         content_type, items, resolved_url = await _fetch_and_parse_source(
@@ -7298,6 +7676,7 @@ async def preview_source(url, filters=None):
     else:
         content_type, items = await _fetch_and_parse_source(url)
         resolved_url = url
+    parse_url = _LAST_SOURCE_PARSE_URL.get() or resolved_url
 
     configured_filters = normalize_source_filters(filters)
     has_genre_filters = bool(
@@ -7354,9 +7733,21 @@ async def preview_source(url, filters=None):
                 5.0,
                 max(0.5, float(settings.source_timeout_seconds) * 0.5),
             )
+            preview_feed_urls = tuple(
+                dict.fromkeys(
+                    candidate_url
+                    for candidate_url in (parse_url, resolved_url, url)
+                    if candidate_url
+                )
+            )
             try:
                 enriched_sample = await asyncio.wait_for(
-                    enrich_book_metadata(sample_inputs),
+                    _call_enrich_book_metadata(
+                        sample_inputs,
+                        feed_url=preview_feed_urls[0]
+                        if len(preview_feed_urls) == 1
+                        else preview_feed_urls,
+                    ),
                     timeout=timeout_budget,
                 )
             except (asyncio.TimeoutError, httpx.HTTPError, OSError, ValueError):
@@ -7422,12 +7813,45 @@ def _persist_scanned_candidate_chunk(
         )
 
 
+def _can_promote_scanned_source_url(source: dict, resolved_url: str | None) -> str | None:
+    if (
+        not resolved_url
+        or source.get("kind", "web") != "web"
+        or bool(source.get("is_default"))
+    ):
+        return None
+    current_url = str(source.get("url") or "").strip()
+    if not current_url or current_url in DEFAULT_SOURCE_URLS:
+        return None
+    candidate_url = _strip_url_fragment(str(resolved_url).strip())
+    if (
+        not candidate_url
+        or len(candidate_url) > 2048
+        or candidate_url == current_url
+        or candidate_url in DEFAULT_SOURCE_URLS
+        or _has_inline_nyt_api_key(candidate_url)
+    ):
+        return None
+    try:
+        _validate_public_source_url(candidate_url)
+    except ValueError:
+        return None
+    return candidate_url
+
+
 def _finalize_scanned_source_items(
     source: dict,
     items: list[dict],
     remaining_items: list[dict],
     raw_count: int,
+    resolved_url: str | None = None,
 ) -> None:
+    candidate_url = (
+        _can_promote_scanned_source_url(source, resolved_url)
+        if raw_count > 0
+        else None
+    )
+    promoted_url: str | None = None
     with transaction() as con:
         _persist_scanned_candidate_items(con, source, remaining_items)
         seen = [
@@ -7490,11 +7914,32 @@ def _finalize_scanned_source_items(
                 "UPDATE sources SET last_status=?, last_attempted_at=CURRENT_TIMESTAMP WHERE id=?",
                 (status, source["id"]),
             )
+        if candidate_url:
+            try:
+                cursor = con.execute(
+                    "UPDATE sources SET url=? WHERE id=? AND url=? AND kind='web' AND is_default=0",
+                    (candidate_url, source["id"], source["url"]),
+                )
+                if cursor.rowcount:
+                    promoted_url = candidate_url
+            except sqlite3.IntegrityError:
+                promoted_url = None
+    if promoted_url and isinstance(source, dict):
+        source["_promoted_url"] = promoted_url
 
 
 async def scan_source(source):
+    _LAST_SOURCE_PARSE_URL.set("")
     async with _source_sync_fetch_scope():
-        _, items = await _fetch_and_parse_source(source["url"])
+        fetch_params = inspect.signature(_fetch_and_parse_source).parameters
+        if "include_resolved_url" in fetch_params:
+            _, items, resolved_url = await _fetch_and_parse_source(
+                source["url"], include_resolved_url=True
+            )
+        else:
+            _, items = await _fetch_and_parse_source(source["url"])
+            resolved_url = source["url"]
+    parse_url = _LAST_SOURCE_PARSE_URL.get() or resolved_url
     raw_count = len(items)
     configured_filters = normalize_source_filters(source.get("filters"))
     cleaned = _clean_parsed_subjects(items)
@@ -7623,12 +8068,27 @@ async def scan_source(source):
         allow_untagged=True,
     )
 
+    scan_feed_urls = tuple(
+        dict.fromkeys(
+            candidate_url
+            for candidate_url in (parse_url, resolved_url, source["url"])
+            if candidate_url
+        )
+    )
+    scan_feed_url = (
+        scan_feed_urls[0] if len(scan_feed_urls) == 1 else scan_feed_urls
+    )
+
     def enrichment_priority(item):
         isbn13, isbn10 = isbn_parts_from_source(
             [item.get("isbn13"), item.get("isbn10"), item.get("isbn")],
             item.get("source_url", source["url"]),
         )
-        source_cover = safe_cover_url(item.get("cover_url", ""), item.get("source_url", ""))
+        source_cover = safe_cover_url(
+            item.get("cover_url", ""),
+            item.get("source_url", ""),
+            scan_feed_url,
+        )
         return (
             bool(item.get("genres")) if configured_filters["include_genres"] else False,
             not bool(isbn13 or isbn10),
@@ -7650,7 +8110,10 @@ async def scan_source(source):
     for start in range(0, len(enrichment_pool), batch_size):
         batch = enrichment_pool[start : start + batch_size]
         publisher_batch = await enrich_penguin_random_house_items(batch)
-        enriched_batch = await enrich_book_metadata(_clean_parsed_subjects(publisher_batch))
+        enriched_batch = await _call_enrich_book_metadata(
+            _clean_parsed_subjects(publisher_batch),
+            feed_url=scan_feed_url,
+        )
         cleaned_chunk = _clean_parsed_subjects(enriched_batch)
         for source_item, enriched_item in zip(batch, cleaned_chunk):
             enrichment_id = enriched_item.get(
@@ -7696,11 +8159,26 @@ async def scan_source(source):
         configured_filters,
         allow_untagged=True,
     )
-    await asyncio.to_thread(
-        _finalize_scanned_source_items,
-        source,
-        items,
-        remaining_items,
-        raw_count,
+    finalize_params = inspect.signature(_finalize_scanned_source_items).parameters
+    accepts_resolved_url = "resolved_url" in finalize_params or any(
+        param.kind in {inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD}
+        for param in finalize_params.values()
     )
+    if accepts_resolved_url:
+        await asyncio.to_thread(
+            _finalize_scanned_source_items,
+            source,
+            items,
+            remaining_items,
+            raw_count,
+            resolved_url,
+        )
+    else:
+        await asyncio.to_thread(
+            _finalize_scanned_source_items,
+            source,
+            items,
+            remaining_items,
+            raw_count,
+        )
     return len(items)

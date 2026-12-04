@@ -1,4 +1,8 @@
 import {
+  normalizeOverviewJobs,
+  type OverviewJobSnapshot,
+} from "#lib/job-tracker.js";
+import {
   normalizeHydratedSlices,
   type DecisionFilter,
   type HydratedOverviewSlices,
@@ -16,6 +20,8 @@ export type OverviewHistoryItem = {
   author: string;
   rating: number | null;
   read_at: string | null;
+  source?: string;
+  created_at?: string;
 };
 
 export type EngineOverviewCounts = {
@@ -37,6 +43,7 @@ export type EngineOverviewPreparation = {
 export type EngineOverviewSlicePayload = {
   counts?: EngineOverviewCounts;
   preparation?: EngineOverviewPreparation;
+  jobs?: unknown;
   hydrated?: Partial<HydratedOverviewSlices>;
   recommendation_run_id?: string;
   recommendations: Recommendation[];
@@ -67,6 +74,7 @@ export type MappedOverviewSlicePayload = {
     scanning: boolean;
     scoring: boolean;
   };
+  overviewJobs: OverviewJobSnapshot;
   hydrated: HydratedOverviewSlices;
 };
 
@@ -91,6 +99,7 @@ export function buildEngineOverviewPath(
     filter?: DecisionFilter;
     recommendationLimit?: number;
     decisionLimit?: number;
+    trackRecommendations?: boolean;
   } = {},
 ): string {
   const params = new URLSearchParams({
@@ -103,6 +112,9 @@ export function buildEngineOverviewPath(
       params.set("filter", options.filter);
     }
   }
+  if (options.trackRecommendations === false) {
+    params.set("track_recommendations", "false");
+  }
   return `/api/overview?${params.toString()}`;
 }
 
@@ -113,7 +125,10 @@ export function mapOverviewSlicePayload(
   const books = (overview.recommendations ?? []).map((book) =>
     toPageBook({
       ...book,
-      recommendation_run_id: book.status === "recommended" ? runId : "",
+      recommendation_run_id:
+        book.status === "recommended"
+          ? (book.recommendation_run_id ?? runId)
+          : "",
     }),
   );
   const decisions = (overview.decisions ?? []).map((book) =>
@@ -175,6 +190,7 @@ export function mapOverviewSlicePayload(
     acceptedCandidateCount,
     priorDecisionCount,
     preparation,
+    overviewJobs: normalizeOverviewJobs(overview.jobs),
     hydrated,
   };
 }

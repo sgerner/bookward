@@ -7717,3 +7717,834 @@ def test_sub_one_star_storygraph_dislikes_enter_scoring_era_history_scores_and_r
     )
     assert excluded["unrated"] == 0
     assert len(prepared_records) == 104
+
+
+@respx.mock
+def test_fetch_bytes_tracks_final_and_consecutive_permanent_redirect_urls(monkeypatch):
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))
+        ],
+    )
+    xml_body = '<?xml version="1.0"?><rss version="2.0"><channel></channel></rss>'
+
+    # 301 -> 308: both hops are permanent, so permanent_url reaches the final URL.
+    respx.get("https://93.184.216.34/perm-start").mock(
+        return_value=httpx.Response(
+            301, headers={"location": "https://step1.example.test/perm-mid"}
+        )
+    )
+    respx.get("https://93.184.216.34/perm-mid").mock(
+        return_value=httpx.Response(
+            308, headers={"location": "https://final.example.test/perm-end"}
+        )
+    )
+    respx.get("https://93.184.216.34/perm-end").mock(
+        return_value=httpx.Response(
+            200, text=xml_body, headers={"content-type": "application/rss+xml"}
+        )
+    )
+
+    two_tuple = asyncio.run(fetch_bytes("https://start.example.test/perm-start"))
+    assert len(two_tuple) == 2
+
+    three_tuple = asyncio.run(
+        fetch_bytes("https://start.example.test/perm-start", return_url=True)
+    )
+    assert len(three_tuple) == 3
+    assert three_tuple[2] == "https://final.example.test/perm-end"
+
+    _, _, final_url, permanent_url = asyncio.run(
+        fetch_bytes(
+            "https://start.example.test/perm-start", return_permanent_url=True
+        )
+    )
+    assert final_url == "https://final.example.test/perm-end"
+    assert permanent_url == "https://final.example.test/perm-end"
+
+    # 301 -> 302: permanent_url stops at the 301 target while final_url reaches the 302 target.
+    respx.get("https://93.184.216.34/mixed-start").mock(
+        return_value=httpx.Response(
+            301, headers={"location": "https://canonical.example.test/mixed-mid"}
+        )
+    )
+    respx.get("https://93.184.216.34/mixed-mid").mock(
+        return_value=httpx.Response(
+            302, headers={"location": "https://edge.example.test/mixed-end"}
+        )
+    )
+    respx.get("https://93.184.216.34/mixed-end").mock(
+        return_value=httpx.Response(
+            200, text=xml_body, headers={"content-type": "application/rss+xml"}
+        )
+    )
+    _, _, mixed_final, mixed_perm = asyncio.run(
+        fetch_bytes(
+            "https://start.example.test/mixed-start", return_permanent_url=True
+        )
+    )
+    assert mixed_final == "https://edge.example.test/mixed-end"
+    assert mixed_perm == "https://canonical.example.test/mixed-mid"
+
+    # 307 -> 301: once a temporary hop occurs, later 301 hops do not advance permanent_url.
+    respx.get("https://93.184.216.34/temp-first").mock(
+        return_value=httpx.Response(
+            307, headers={"location": "https://temp.example.test/after-307"}
+        )
+    )
+    respx.get("https://93.184.216.34/after-307").mock(
+        return_value=httpx.Response(
+            301, headers={"location": "https://later-perm.example.test/final"}
+        )
+    )
+    respx.get("https://93.184.216.34/final").mock(
+        return_value=httpx.Response(
+            200, text=xml_body, headers={"content-type": "application/rss+xml"}
+        )
+    )
+    _, _, temp_final, temp_perm = asyncio.run(
+        fetch_bytes(
+            "https://start.example.test/temp-first", return_permanent_url=True
+        )
+    )
+    assert temp_final == "https://later-perm.example.test/final"
+    assert temp_perm == "https://start.example.test/temp-first"
+
+
+@respx.mock
+def test_cover_host_matching_supports_www_and_feed_urls_while_rejecting_trackers_and_cross_tenants():
+    # Bare <-> www multi-label domain equivalence.
+    assert (
+        safe_cover_url(
+            "https://www.bookseller.example/covers/dune.jpg#frag",
+            "https://bookseller.example/books/dune",
+        )
+        == "https://www.bookseller.example/covers/dune.jpg"
+    )
+    assert (
+        safe_cover_url(
+            "https://bookseller.example/covers/dune.jpg",
+            "https://www.bookseller.example/books/dune",
+        )
+        == "https://bookseller.example/covers/dune.jpg"
+    )
+
+    # External item link + feed-hosted cover succeeds when feed_url is provided.
+    assert (
+        safe_cover_url(
+            "https://www.newsletter.example/assets/cover.jpg",
+            "https://bookshop.org/p/books/some-book",
+            "https://newsletter.example/feed.xml",
+        )
+        == "https://www.newsletter.example/assets/cover.jpg"
+    )
+    assert (
+        fallback_cover_url(
+            "Some Book",
+            "Jane Writer",
+            "https://www.newsletter.example/assets/cover.jpg",
+            "https://bookshop.org/p/books/some-book",
+            "https://newsletter.example/feed.xml",
+        )
+        == "https://www.newsletter.example/assets/cover.jpg"
+    )
+
+    # Trackers, cross-tenant subdomains, single-label hosts, and IP literals are rejected.
+    assert (
+        safe_cover_url(
+            "https://tracker.adnetwork.example/pixel.jpg",
+            "https://bookseller.example/books/dune",
+            "https://newsletter.example/feed.xml",
+        )
+        == ""
+    )
+    assert (
+        safe_cover_url(
+            "https://other.substack.com/image/cover.jpg",
+            "https://author.substack.com/p/review",
+            "https://substack.com/feed",
+        )
+        == ""
+    )
+    assert (
+        safe_cover_url(
+            "https://www.localhost/cover.jpg",
+            "https://localhost/books/1",
+        )
+        == ""
+    )
+    assert (
+        safe_cover_url(
+            "https://www.com/cover.jpg",
+            "https://com/books/1",
+        )
+        == ""
+    )
+    assert (
+        safe_cover_url(
+            "https://www.93.184.216.34/cover.jpg",
+            "https://93.184.216.34/books/1",
+        )
+        == ""
+    )
+
+    for host in ("localhost", "books.local", "127.0.0.1", "[::1]"):
+        assert safe_cover_url(f"https://{host}/cover.jpg", f"https://{host}/books/1") == ""
+
+    # resolve_book_metadata preserves a feed-hosted cover when catalog lookups return empty.
+    respx.get(OPEN_LIBRARY_SEARCH).mock(
+        return_value=httpx.Response(200, json={"docs": []})
+    )
+    respx.get(GOOGLE_BOOKS_SEARCH).mock(
+        return_value=httpx.Response(200, json={"items": []})
+    )
+    resolved = asyncio.run(
+        resolve_book_metadata(
+            "The Dispossessed",
+            "Ursula K. Le Guin",
+            "https://www.newsletter.example/covers/dispossessed.jpg",
+            "https://bookshop.org/p/books/the-dispossessed",
+            feed_url="https://newsletter.example/feed.xml",
+        )
+    )
+    assert (
+        resolved["cover_url"]
+        == "https://www.newsletter.example/covers/dispossessed.jpg"
+    )
+
+    # JSON Feed covers are scoped to the feed host, including its www alias.
+    json_feed = json.dumps(
+        {
+            "version": "https://jsonfeed.org/version/1.1",
+            "title": "Curated Reads",
+            "home_page_url": "https://magazine.example/books/",
+            "feed_url": "https://magazine.example/books.json",
+            "items": [
+                {
+                    "id": "1",
+                    "title": "Piranesi by Susanna Clarke",
+                    "url": "https://bookshop.org/p/books/piranesi",
+                    "image": "https://www.magazine.example/images/piranesi.jpg",
+                },
+                {
+                    "id": "2",
+                    "title": " Jonathan Strange & Mr Norrell by Susanna Clarke",
+                    "url": "https://retailer.example/books/strange-norrell",
+                    "banner_image": "https://www.retailer.example/covers/strange.jpg",
+                },
+            ],
+        }
+    ).encode("utf-8")
+    parsed_items = parse_book_items(
+        json_feed,
+        "application/feed+json",
+        "https://magazine.example/books.json",
+    )
+    assert [item["cover_url"] for item in parsed_items] == [
+        "https://www.magazine.example/images/piranesi.jpg",
+        "",
+    ]
+    parsed_without_source_url = parse_book_items(
+        json_feed,
+        "application/feed+json",
+        "",
+    )
+    assert [item["cover_url"] for item in parsed_without_source_url] == [
+        "https://www.magazine.example/images/piranesi.jpg",
+        "",
+    ]
+
+
+@respx.mock
+def test_redirected_feeds_propagate_canonical_urls_and_preserve_covers_across_preview_scan_and_serving(
+    database, monkeypatch
+):
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))
+        ],
+    )
+
+    def open_library_without_cover(request):
+        query_text = " ".join(
+            value
+            for values in parse_qs(request.url.query.decode("utf-8")).values()
+            for value in values
+        ).lower()
+        if "memory called empire" in query_text:
+            return httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "/works/OL20090884W",
+                            "title": "A Memory Called Empire",
+                            "author_name": ["Arkady Martine"],
+                            "first_publish_year": 2019,
+                            "subject": ["Science fiction"],
+                        }
+                    ]
+                },
+            )
+        if "desolation called peace" in query_text:
+            return httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "/works/OL21636496W",
+                            "title": "A Desolation Called Peace",
+                            "author_name": ["Arkady Martine"],
+                            "first_publish_year": 2021,
+                            "subject": ["Science fiction"],
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"docs": []})
+
+    respx.get(OPEN_LIBRARY_SEARCH).mock(side_effect=open_library_without_cover)
+    respx.get(GOOGLE_BOOKS_SEARCH).mock(
+        return_value=httpx.Response(200, json={"items": []})
+    )
+
+    # 1. HTTP 301 permanent redirect with relative links, www covers, and an external retailer item link.
+    respx.get("https://93.184.216.34/old-feed.xml").mock(
+        return_value=httpx.Response(
+            301, headers={"location": "https://publisher.example.test/feeds/books.xml#top"}
+        )
+    )
+    respx.get("https://93.184.216.34/feeds/books.xml").mock(
+        return_value=httpx.Response(
+            200,
+            text="""<?xml version="1.0" encoding="UTF-8"?>
+            <rss version="2.0">
+              <channel>
+                <title>Publisher Dispatches</title>
+                <item>
+                  <title>A Memory Called Empire by Arkady Martine</title>
+                  <link>/titles/memory-called-empire</link>
+                  <description>An ambassador arrives at the heart of an interstellar empire in crisis.</description>
+                  <enclosure url="https://www.publisher.example.test/covers/empire.jpg" type="image/jpeg" />
+                </item>
+                <item>
+                  <title>A Desolation Called Peace by Arkady Martine</title>
+                  <link>https://bookshop.org/p/books/desolation-called-peace</link>
+                  <description>A first-contact sequel on the edge of Teixcalaanli space.</description>
+                  <enclosure url="https://www.publisher.example.test/covers/peace.jpg" type="image/jpeg" />
+                </item>
+              </channel>
+            </rss>""",
+            headers={"content-type": "application/rss+xml"},
+        )
+    )
+
+    preview_301 = asyncio.run(preview_source("https://legacy.example.test/old-feed.xml"))
+    assert preview_301["url"] == "https://publisher.example.test/feeds/books.xml"
+    assert preview_301["count"] == 2
+    assert (
+        preview_301["sample"][0]["source_url"]
+        == "https://publisher.example.test/titles/memory-called-empire"
+    )
+    assert (
+        preview_301["sample"][0]["cover_url"]
+        == "https://www.publisher.example.test/covers/empire.jpg"
+    )
+    assert (
+        preview_301["sample"][1]["source_url"]
+        == "https://bookshop.org/p/books/desolation-called-peace"
+    )
+    assert (
+        preview_301["sample"][1]["cover_url"]
+        == "https://www.publisher.example.test/covers/peace.jpg"
+    )
+
+    with transaction() as con:
+        con.execute("UPDATE sources SET enabled=0")
+        con.execute("DELETE FROM candidates")
+        source_301_id = con.execute(
+            "INSERT INTO sources(name, url, kind, enabled, is_default) VALUES(?, ?, 'web', 1, 0)",
+            ("Publisher 301", "https://legacy.example.test/old-feed.xml"),
+        ).lastrowid
+
+    job_res = asyncio.run(handle_job(f"source:{source_301_id}"))
+    assert job_res["collected"] == 2
+    stored_301 = row("SELECT * FROM sources WHERE id=?", (source_301_id,))
+    assert stored_301["url"] == "https://publisher.example.test/feeds/books.xml"
+    assert stored_301["last_status"] == "ok:2"
+    assert stored_301["last_scanned_at"] is not None
+    assert stored_301["last_attempted_at"] is not None
+    assert (
+        row(
+            "SELECT COUNT(*) count FROM jobs WHERE kind=? AND status='queued'",
+            (f"source:{source_301_id}",),
+        )["count"]
+        == 0
+    )
+
+    headers = authenticated_headers()
+    with TestClient(app) as client:
+        recs_resp = client.get("/api/recommendations?limit=10", headers=headers)
+        assert recs_resp.status_code == 200
+        recs_by_title = {item["title"]: item for item in recs_resp.json()}
+        assert (
+            recs_by_title["A Memory Called Empire"]["cover_url"]
+            == "https://www.publisher.example.test/covers/empire.jpg"
+        )
+        assert (
+            recs_by_title["A Desolation Called Peace"]["cover_url"]
+            == "https://www.publisher.example.test/covers/peace.jpg"
+        )
+        digest_candidate_ids = [
+            recs_by_title["A Memory Called Empire"]["id"],
+            recs_by_title["A Desolation Called Peace"]["id"],
+        ]
+        with transaction() as con:
+            con.execute(
+                "INSERT INTO notification_deliveries ("
+                "id, period_key, channel, status, recipient, candidate_ids, attempts, sent_at"
+                ") VALUES ('deliv-redirect-w49', '2026-W49', 'discord', 'sent', 'webhook', ?, 1, CURRENT_TIMESTAMP)",
+                (json.dumps(digest_candidate_ids),),
+            )
+        digest_resp = client.get(
+            "/api/digest/review", params={"period": "2026-W49"}, headers=headers
+        )
+        assert digest_resp.status_code == 200
+        digest_payload = digest_resp.json()
+        assert digest_payload["found"] is True
+        assert digest_payload["recommendation_run_id"]
+        digest_by_title = {item["title"]: item for item in digest_payload["items"]}
+        assert (
+            digest_by_title["A Desolation Called Peace"]["cover_url"]
+            == "https://www.publisher.example.test/covers/peace.jpg"
+        )
+
+    # 2. HTTP 308 permanent redirect promotes sources.url as well.
+    respx.get("https://93.184.216.34/moved-308.xml").mock(
+        return_value=httpx.Response(
+            308, headers={"location": "https://permanent308.example.test/atom.xml"}
+        )
+    )
+    respx.get("https://93.184.216.34/atom.xml").mock(
+        return_value=httpx.Response(
+            200,
+            text="""<?xml version="1.0" encoding="UTF-8"?>
+            <feed xmlns="http://www.w3.org/2005/Atom">
+              <title>308 Books</title>
+              <entry>
+                <title>Ancillary Justice</title>
+                <author><name>Ann Leckie</name></author>
+                <link rel="alternate" href="/books/ancillary-justice" />
+                <summary>A starship AI inhabiting a single human body seeks justice.</summary>
+              </entry>
+            </feed>""",
+            headers={"content-type": "application/atom+xml"},
+        )
+    )
+    with transaction() as con:
+        source_308_id = con.execute(
+            "INSERT INTO sources(name, url, kind, enabled, is_default) VALUES(?, ?, 'web', 1, 0)",
+            ("Publisher 308", "https://old308.example.test/moved-308.xml"),
+        ).lastrowid
+    asyncio.run(handle_job(f"source:{source_308_id}"))
+    assert (
+        row("SELECT url FROM sources WHERE id=?", (source_308_id,))["url"]
+        == "https://permanent308.example.test/atom.xml"
+    )
+
+    # 3. HTTP 302 and 307 temporary redirects parse against final_url but keep original url.
+    for status_code, slug, title in (
+        (302, "temp-302", "Children of Time"),
+        (307, "temp-307", "Children of Ruin"),
+    ):
+        respx.get(f"https://93.184.216.34/{slug}.xml").mock(
+            return_value=httpx.Response(
+                status_code,
+                headers={"location": f"https://cdn-{slug}.example.test/live/feed.xml"},
+            )
+        )
+        respx.get("https://93.184.216.34/live/feed.xml").mock(
+            return_value=httpx.Response(
+                200,
+                text=f"""<?xml version="1.0" encoding="UTF-8"?>
+                <rss version="2.0"><channel><title>Temp Feed</title>
+                  <item>
+                    <title>{title} by Adrian Tchaikovsky</title>
+                    <link>/books/{slug}</link>
+                    <description>Far-future evolution aboard a terraformed world.</description>
+                    <enclosure url="https://cdn-{slug}.example.test/covers/{slug}.jpg" type="image/jpeg" />
+                  </item>
+                </channel></rss>""",
+                headers={"content-type": "application/rss+xml"},
+            )
+        )
+        orig_temp_url = f"https://short.example.test/{slug}.xml"
+        temp_preview = asyncio.run(preview_source(orig_temp_url))
+        assert temp_preview["url"] == orig_temp_url
+        assert (
+            temp_preview["sample"][0]["source_url"]
+            == f"https://cdn-{slug}.example.test/books/{slug}"
+        )
+        assert (
+            temp_preview["sample"][0]["cover_url"]
+            == f"https://cdn-{slug}.example.test/covers/{slug}.jpg"
+        )
+        with transaction() as con:
+            temp_id = con.execute(
+                "INSERT INTO sources(name, url, kind, enabled, is_default) VALUES(?, ?, 'web', 1, 0)",
+                (f"Temp {status_code}", orig_temp_url),
+            ).lastrowid
+        asyncio.run(handle_job(f"source:{temp_id}"))
+        assert row("SELECT url FROM sources WHERE id=?", (temp_id,))["url"] == orig_temp_url
+
+    # 4. Mixed 301 -> 302 chain persists only the 301 canonical URL while parsing the 302 response.
+    respx.get("https://93.184.216.34/chain-start.xml").mock(
+        return_value=httpx.Response(
+            301, headers={"location": "https://canonical-chain.example.test/rss.xml"}
+        )
+    )
+    respx.get("https://93.184.216.34/rss.xml").mock(
+        return_value=httpx.Response(
+            302, headers={"location": "https://mirror-edge.example.test/current/rss.xml"}
+        )
+    )
+    respx.get("https://93.184.216.34/current/rss.xml").mock(
+        return_value=httpx.Response(
+            200,
+            text="""<?xml version="1.0" encoding="UTF-8"?>
+            <rss version="2.0"><channel><title>Mixed Chain</title>
+              <item>
+                <title>Blindsight by Peter Watts</title>
+                <link>/books/blindsight</link>
+                <description>First contact with a radically non-conscious alien intelligence.</description>
+                <enclosure url="https://mirror-edge.example.test/covers/blindsight.jpg" type="image/jpeg" />
+              </item>
+            </channel></rss>""",
+            headers={"content-type": "application/rss+xml"},
+        )
+    )
+    chain_preview = asyncio.run(preview_source("https://old-chain.example.test/chain-start.xml"))
+    assert chain_preview["url"] == "https://canonical-chain.example.test/rss.xml"
+    assert (
+        chain_preview["sample"][0]["source_url"]
+        == "https://mirror-edge.example.test/books/blindsight"
+    )
+    assert (
+        chain_preview["sample"][0]["cover_url"]
+        == "https://mirror-edge.example.test/covers/blindsight.jpg"
+    )
+    with transaction() as con:
+        chain_id = con.execute(
+            "INSERT INTO sources(name, url, kind, enabled, is_default) VALUES(?, ?, 'web', 1, 0)",
+            ("Mixed Chain", "https://old-chain.example.test/chain-start.xml"),
+        ).lastrowid
+    asyncio.run(handle_job(f"source:{chain_id}"))
+    assert (
+        row("SELECT url FROM sources WHERE id=?", (chain_id,))["url"]
+        == "https://canonical-chain.example.test/rss.xml"
+    )
+
+    # 5. HTML autodiscovery promotes the discovered feed URL (stopping before any 302 hop on the feed).
+    respx.get("https://93.184.216.34/home").mock(
+        return_value=httpx.Response(
+            301, headers={"location": "https://www.indiepress.example.test/news/"}
+        )
+    )
+    respx.get("https://93.184.216.34/news/").mock(
+        return_value=httpx.Response(
+            200,
+            text="""<html><head>
+              <link rel="alternate" type="application/rss+xml" href="/feeds/catalog.xml" />
+            </head><body><p>Welcome to Indie Press.</p></body></html>""",
+            headers={"content-type": "text/html; charset=utf-8"},
+        )
+    )
+    respx.get("https://93.184.216.34/feeds/catalog.xml").mock(
+        return_value=httpx.Response(
+            302, headers={"location": "https://temp-cdn.example.test/indie/catalog.xml"}
+        )
+    )
+    respx.get("https://93.184.216.34/indie/catalog.xml").mock(
+        return_value=httpx.Response(
+            200,
+            text="""<?xml version="1.0" encoding="UTF-8"?>
+            <rss version="2.0"><channel><title>Indie Catalog</title>
+              <item>
+                <title>The Spear Cuts Through Water by Simon Jimenez</title>
+                <link>/books/spear-cuts</link>
+                <description>A mythic fantasy told across nested frames of oral storytelling.</description>
+              </item>
+            </channel></rss>""",
+            headers={"content-type": "application/rss+xml"},
+        )
+    )
+    with transaction() as con:
+        discover_id = con.execute(
+            "INSERT INTO sources(name, url, kind, enabled, is_default) VALUES(?, ?, 'web', 1, 0)",
+            ("Indie Press", "https://indiepress.example.test/home"),
+        ).lastrowid
+    asyncio.run(handle_job(f"source:{discover_id}"))
+    assert (
+        row("SELECT url FROM sources WHERE id=?", (discover_id,))["url"]
+        == "https://www.indiepress.example.test/feeds/catalog.xml"
+    )
+
+
+@respx.mock
+def test_scan_source_url_promotion_enforces_security_uniqueness_rewrite_and_concurrency_guardrails(
+    database, monkeypatch
+):
+    dns_map: dict[str, str] = {}
+
+    def dynamic_getaddrinfo(host, port, *args, **kwargs):
+        normalized = host.lower().rstrip(".")
+        ip = dns_map.get(normalized, "93.184.216.34")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", dynamic_getaddrinfo)
+    respx.get(OPEN_LIBRARY_SEARCH).mock(
+        return_value=httpx.Response(200, json={"docs": []})
+    )
+    respx.get(GOOGLE_BOOKS_SEARCH).mock(
+        return_value=httpx.Response(200, json={"items": []})
+    )
+
+    with transaction() as con:
+        con.execute("UPDATE sources SET enabled=0")
+        con.execute("DELETE FROM candidates")
+
+    # 1. SSRF redirect hop to loopback is blocked at fetch time; post-fetch rebind fails validate_public_url
+    # in _finalize_scanned_source_items while keeping the original URL and saving parsed books.
+    dns_map["private-hop.example.test"] = "127.0.0.1"
+    respx.get("https://93.184.216.34/ssrf-hop.xml").mock(
+        return_value=httpx.Response(
+            301, headers={"location": "https://private-hop.example.test/internal.xml"}
+        )
+    )
+    with pytest.raises(ValueError, match="Private, loopback, and link-local"):
+        asyncio.run(preview_source("https://public.example.test/ssrf-hop.xml"))
+
+    respx.get("https://93.184.216.34/rebind-start.xml").mock(
+        return_value=httpx.Response(
+            301, headers={"location": "https://rebind-target.example.test/feed.xml"}
+        )
+    )
+
+    def flip_rebind_after_fetch(_request):
+        dns_map["rebind-target.example.test"] = "127.0.0.1"
+        return httpx.Response(
+            200,
+            text="""<?xml version="1.0"?><rss version="2.0"><channel>
+              <item><title>Neuromancer by William Gibson</title><link>/books/neuromancer</link></item>
+            </channel></rss>""",
+            headers={"content-type": "application/rss+xml"},
+        )
+
+    respx.get("https://93.184.216.34/feed.xml").mock(side_effect=flip_rebind_after_fetch)
+    with transaction() as con:
+        rebind_id = con.execute(
+            "INSERT INTO sources(name, url, kind, enabled, is_default) VALUES(?, ?, 'web', 1, 0)",
+            ("Rebind Source", "https://public.example.test/rebind-start.xml"),
+        ).lastrowid
+    rebind_source = dict(row("SELECT * FROM sources WHERE id=?", (rebind_id,)))
+    assert asyncio.run(scan_source(rebind_source)) == 1
+    assert (
+        row("SELECT url FROM sources WHERE id=?", (rebind_id,))["url"]
+        == "https://public.example.test/rebind-start.xml"
+    )
+    assert row("SELECT id FROM candidates WHERE title='Neuromancer'") is not None
+
+    # 2. Inline NYT api-key redirect, internal NYT rewrite, Apple .rss -> .json rewrite, DEFAULT_SOURCE_URLS, and empty feeds.
+    engine_database.upsert_setting("nyt_api_key", "secret-nyt-key")
+    nyt_clean_url = "https://api.nytimes.com/svc/books/v3/lists/current/paperback-nonfiction.json"
+    respx.get("https://93.184.216.34/svc/books/v3/lists/current/paperback-nonfiction.json").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "results": {
+                    "books": [
+                        {
+                            "title": "THE WAGER",
+                            "author": "David Grann",
+                            "description": "A tale of shipwreck, mutiny, and murder.",
+                            "primary_isbn13": "9780385534260",
+                        }
+                    ]
+                }
+            },
+            headers={"content-type": "application/json"},
+        )
+    )
+    nyt_preview = asyncio.run(preview_source(nyt_clean_url))
+    assert nyt_preview["url"] == nyt_clean_url
+    assert "api-key" not in nyt_preview["url"]
+
+    respx.get("https://93.184.216.34/leak-nyt.xml").mock(
+        return_value=httpx.Response(
+            301,
+            headers={
+                "location": "https://api.nytimes.com/svc/books/v3/lists/current/paperback-nonfiction.json?api-key=leaked"
+            },
+        )
+    )
+    with transaction() as con:
+        leak_nyt_id = con.execute(
+            "INSERT INTO sources(name, url, kind, enabled, is_default) VALUES(?, ?, 'web', 1, 0)",
+            ("Leak NYT", "https://custom.example.test/leak-nyt.xml"),
+        ).lastrowid
+    assert asyncio.run(scan_source(dict(row("SELECT * FROM sources WHERE id=?", (leak_nyt_id,))))) == 1
+    assert (
+        row("SELECT url FROM sources WHERE id=?", (leak_nyt_id,))["url"]
+        == "https://custom.example.test/leak-nyt.xml"
+    )
+
+    apple_rss_url = "https://rss.marketingtools.apple.com/api/v2/us/books/top-free/10/books.rss"
+    respx.get("https://93.184.216.34/api/v2/us/books/top-free/10/books.json").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "feed": {
+                    "results": [
+                        {
+                            "name": "Project Hail Mary",
+                            "artistName": "Andy Weir",
+                            "url": "https://books.apple.com/us/book/project-hail-mary/id1",
+                        }
+                    ]
+                }
+            },
+            headers={"content-type": "application/json"},
+        )
+    )
+    apple_preview = asyncio.run(preview_source(apple_rss_url))
+    assert apple_preview["url"] == apple_rss_url
+    with transaction() as con:
+        apple_id = con.execute(
+            "INSERT INTO sources(name, url, kind, enabled, is_default) VALUES(?, ?, 'web', 1, 0)",
+            ("Apple Top Free", apple_rss_url),
+        ).lastrowid
+    assert asyncio.run(scan_source(dict(row("SELECT * FROM sources WHERE id=?", (apple_id,))))) == 1
+    assert row("SELECT url FROM sources WHERE id=?", (apple_id,))["url"] == apple_rss_url
+
+    default_target_url = next(iter(engine_database.DEFAULT_SOURCE_URLS))
+    default_path = urlparse(default_target_url).path
+    respx.get("https://93.184.216.34/to-default.xml").mock(
+        return_value=httpx.Response(301, headers={"location": default_target_url})
+    )
+    respx.get(f"https://93.184.216.34{default_path}").mock(
+        return_value=httpx.Response(
+            200,
+            text="""<?xml version="1.0"?><rss version="2.0"><channel>
+              <item><title>Station Eleven by Emily St. John Mandel</title><link>/books/station-eleven</link></item>
+            </channel></rss>""",
+            headers={"content-type": "application/rss+xml"},
+        )
+    )
+    with transaction() as con:
+        to_default_id = con.execute(
+            "INSERT INTO sources(name, url, kind, enabled, is_default) VALUES(?, ?, 'web', 1, 0)",
+            ("To Default", "https://custom.example.test/to-default.xml"),
+        ).lastrowid
+    assert asyncio.run(scan_source(dict(row("SELECT * FROM sources WHERE id=?", (to_default_id,))))) == 1
+    assert (
+        row("SELECT url FROM sources WHERE id=?", (to_default_id,))["url"]
+        == "https://custom.example.test/to-default.xml"
+    )
+
+    respx.get("https://93.184.216.34/empty-301.xml").mock(
+        return_value=httpx.Response(
+            301, headers={"location": "https://canonical-empty.example.test/empty.xml"}
+        )
+    )
+    respx.get("https://93.184.216.34/empty.xml").mock(
+        return_value=httpx.Response(
+            200,
+            text='<?xml version="1.0"?><rss version="2.0"><channel></channel></rss>',
+            headers={"content-type": "application/rss+xml"},
+        )
+    )
+    with transaction() as con:
+        empty_id = con.execute(
+            "INSERT INTO sources(name, url, kind, enabled, is_default) VALUES(?, ?, 'web', 1, 0)",
+            ("Empty 301", "https://custom.example.test/empty-301.xml"),
+        ).lastrowid
+    assert asyncio.run(scan_source(dict(row("SELECT * FROM sources WHERE id=?", (empty_id,))))) == 0
+    assert (
+        row("SELECT url FROM sources WHERE id=?", (empty_id,))["url"]
+        == "https://custom.example.test/empty-301.xml"
+    )
+
+    # 3. UNIQUE(url) collision keeps the original URL and still saves parsed books.
+    respx.get("https://93.184.216.34/dup-start.xml").mock(
+        return_value=httpx.Response(
+            301, headers={"location": "https://existing.example.test/shared.xml"}
+        )
+    )
+    respx.get("https://93.184.216.34/shared.xml").mock(
+        return_value=httpx.Response(
+            200,
+            text="""<?xml version="1.0"?><rss version="2.0"><channel>
+              <item><title>Hyperion by Dan Simmons</title><link>/books/hyperion</link></item>
+            </channel></rss>""",
+            headers={"content-type": "application/rss+xml"},
+        )
+    )
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO sources(name, url, kind, enabled, is_default) VALUES(?, ?, 'web', 1, 0)",
+            ("Existing Canonical", "https://existing.example.test/shared.xml"),
+        )
+        dup_id = con.execute(
+            "INSERT INTO sources(name, url, kind, enabled, is_default) VALUES(?, ?, 'web', 1, 0)",
+            ("Duplicate Redirect", "https://legacy.example.test/dup-start.xml"),
+        ).lastrowid
+    assert asyncio.run(scan_source(dict(row("SELECT * FROM sources WHERE id=?", (dup_id,))))) == 1
+    assert (
+        row("SELECT url FROM sources WHERE id=?", (dup_id,))["url"]
+        == "https://legacy.example.test/dup-start.xml"
+    )
+    assert row("SELECT id FROM candidates WHERE title='Hyperion'") is not None
+
+    # 4. Concurrent mid-scan edit is NOT overwritten by WHERE id=? AND url=? and still triggers rescan.
+    with transaction() as con:
+        concurrent_id = con.execute(
+            "INSERT INTO sources(name, url, kind, enabled, is_default) VALUES(?, ?, 'web', 1, 0)",
+            ("Concurrent Source", "https://concurrent.example.test/u1.xml"),
+        ).lastrowid
+
+    respx.get("https://93.184.216.34/u1.xml").mock(
+        return_value=httpx.Response(
+            301, headers={"location": "https://concurrent.example.test/u2.xml"}
+        )
+    )
+
+    def simulate_mid_scan_user_edit(_request):
+        with transaction() as con:
+            con.execute(
+                "UPDATE sources SET url=? WHERE id=?",
+                ("https://user-edited.example.test/u3.xml", concurrent_id),
+            )
+        return httpx.Response(
+            200,
+            text="""<?xml version="1.0"?><rss version="2.0"><channel>
+              <item><title>Solaris by Stanislaw Lem</title><link>/books/solaris</link></item>
+            </channel></rss>""",
+            headers={"content-type": "application/rss+xml"},
+        )
+
+    respx.get("https://93.184.216.34/u2.xml").mock(side_effect=simulate_mid_scan_user_edit)
+    asyncio.run(handle_job(f"source:{concurrent_id}"))
+    after_concurrent = row("SELECT * FROM sources WHERE id=?", (concurrent_id,))
+    assert after_concurrent["url"] == "https://user-edited.example.test/u3.xml"
+    assert after_concurrent["last_scanned_at"] is None
+    assert (
+        row(
+            "SELECT COUNT(*) count FROM jobs WHERE kind=? AND status='queued'",
+            (f"source:{concurrent_id}",),
+        )["count"]
+        == 1
+    )

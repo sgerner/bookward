@@ -47,18 +47,9 @@ export function resolvePendingActionFallback(
 			() => formElement?.closest?.('details')?.querySelector<HTMLElement>('summary') ?? null
 		];
 	}
-	if (
-		key === 'goodreads-rss' ||
-		key === 'librarr' ||
-		key === 'embeddings' ||
-		key === 'digest-settings' ||
-		key === 'source'
-	) {
+	if (key === 'goodreads-rss' || key === 'librarr' || key === 'source') {
 		return () =>
 			formElement?.querySelector<HTMLElement>('button[type="submit"]:not(:disabled)') ?? null;
-	}
-	if (key === 'nyt-key' || key === 'librarything-key') {
-		return ['[data-view-heading]', '[role="tab"][aria-selected="true"]'];
 	}
 	return undefined;
 }

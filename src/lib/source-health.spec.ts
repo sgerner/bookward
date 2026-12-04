@@ -53,6 +53,37 @@ describe("source scan health formatting", () => {
     expect(sourceScanTone("2026-04-12T10:30:00Z", "filtered:0")).toBe("warning");
   });
 
+  it("displays Scanning… with idle tone while a tracked source scan is active", () => {
+    expect(formatSourceScanStatus(null, null, { scanning: true })).toBe("Scanning…");
+    expect(
+      formatSourceScanStatus("2026-04-12T10:30:00Z", "error:Host could not be resolved", {
+        scanning: true,
+      }),
+    ).toBe("Scanning…");
+    expect(sourceScanTone(null, null, { scanning: true })).toBe("idle");
+    expect(
+      sourceScanTone("2026-04-12T10:30:00Z", "error:Host could not be resolved", {
+        scanning: true,
+      }),
+    ).toBe("idle");
+  });
+
+  it("sanitizes leaked paths, stack traces, and URL credentials in source error statuses", () => {
+    expect(
+      formatSourceScanStatus(
+        null,
+        "error:sqlite3.OperationalError at /var/lib/bookward/afterword.db",
+      ),
+    ).toBe("Needs attention: The request could not be completed.");
+
+    const redactedUrl = formatSourceScanStatus(
+      null,
+      "error:Client error '401 Unauthorized' for url 'https://reader:secretpass@feeds.example.test/rss'",
+    );
+    expect(redactedUrl).not.toContain("secretpass");
+    expect(redactedUrl).toContain("https://[redacted]@feeds.example.test/rss");
+  });
+
   it("renders a warning tone and message when post-audit sync marks a source unverified:0", () => {
     const dated = formatSourceScanStatus("2026-04-12T10:30:00Z", "unverified:0");
     const undated = formatSourceScanStatus(null, "unverified:0");

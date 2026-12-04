@@ -1152,8 +1152,6 @@ describe('+page.svelte and layout.css narrowed pending-focus guardrails', () => 
 			'isPending("rebuild-embeddings")',
 			'isPending("google-books")',
 			'isPending("llm-rerank")',
-			'isPending("nyt-key")',
-			'isPending("librarything-key")',
 			'isPending("digest-settings")',
 			'digestPreviewLoading',
 			'isPending(`digest-test-${channel}`)',

@@ -56,14 +56,46 @@ from .evidence_archive import (
     validate_vector_artifacts,
     wrap_tracked as _wrap_tracked,
 )
-from .identity import book_identity
-from .scoring import TO_READ_SHELF_EXPLANATIONS, document
+from .scoring import (
+    TO_READ_SHELF_EXPLANATIONS,
+    document,
+    format_to_read_shelf_explanation,
+    to_read_shelf_provider,
+)
+from .shelf_evidence_index import (
+    ANY_SHELF_PROVIDER,
+    archive_snapshot_identity_row,
+    batch_payload_shelf_candidate_ids,
+    batch_shelf_providers_by_candidate,
+    candidate_has_shelf_evidence,
+    encode_shelf_candidate_key,
+    encode_shelf_match_key,
+    exposure_shelf_match_rows_with_status,
+    iter_run_shelf_evidenced_snapshots,
+    providers_match_filter,
+    query_exposure_shelf_matches,
+    query_run_shelf_matches_table,
+    query_scoring_batch_shelf_matches,
+    run_pools_shelf_match_rows_with_status,
+    shelf_provider_for_source,
+    snapshot_candidate_id,
+    snapshot_shelf_providers,
+)
 
 
 LOGGER = logging.getLogger(__name__)
 
 POLICY = "rating-neighborhood"
-POLICY_VERSION = "rating-kernel-recency-era-confidence-interaction-installation-slate-v2"
+POLICY_VERSION = "rating-kernel-recency-era-confidence-interaction-installation-slate-v3"
+_LEGACY_DECISION_POLICY_VERSIONS = frozenset(
+    {
+        "",
+        "v1",
+        "v2",
+        "rating-kernel-recency-interaction-installation-slate-v1",
+        "rating-kernel-recency-era-confidence-interaction-installation-slate-v2",
+    }
+)
 EVIDENCE_SCHEMA_VERSION = 2
 
 # Request-time caps keep evidence work predictable. Current recommendation
@@ -75,7 +107,7 @@ MAX_PROFILE_ITEMS = 5_000
 MAX_VECTOR_COUNT = 6_000
 MAX_VECTOR_BYTES = 32 * 1024 * 1024
 MAX_EVIDENCE_JSON_BYTES = 8 * 1024 * 1024
-MAX_STORED_EVIDENCE_BYTES = 512 * 1024 * 1024
+MAX_STORED_EVIDENCE_BYTES = 2 * 1024 * 1024 * 1024
 EVIDENCE_HIGH_WATERMARK_RATIO = 0.80
 EVIDENCE_LOW_WATERMARK_RATIO = 0.65
 EVIDENCE_ROTATION_ENABLED_KEY = "evidence_rotation_enabled"
@@ -85,11 +117,14 @@ MAX_ARCHIVED_EVENTS_PER_RUN = 2_000
 MAX_ARCHIVED_OUTCOMES_PER_RUN = 2_000
 
 POOL_FIELDS = (
-    "id", "title", "author", "description", "genres", "score", "explanation",
-    "status", "source_id", "source_name", "source_weight", "catalog_confidence",
-    "quality_score", "quality_status", "quality_work_id", "quality_provider", "quality_provider_id",
-    "quality_isbn13", "quality_isbn10", "score_batch_id", "metadata_confidence", "release_date",
-    "date_kind", "propensity", "first_publication_year", "publication_work_id", "publication_era",
+    "id", "title", "author", "additional_authors", "description", "genres", "score", "explanation",
+    "status", "source_id", "source_name", "source_weight",
+    "isbn13", "isbn10", "catalog_confidence",
+    "quality_score", "quality_status", "quality_work_id", "quality_openlibrary_work_id",
+    "quality_provider", "quality_provider_id", "quality_isbn13", "quality_isbn10",
+    "quality_isbn_verified", "quality_audit_version", "score_batch_id",
+    "metadata_confidence", "release_date", "date_kind", "propensity",
+    "first_publication_year", "publication_work_id", "publication_era",
     "fatigue_penalty",
 )
 STAGE_DELTA_FIELDS = (
@@ -101,11 +136,12 @@ _STAGE_DELTA_MUTABLE_FIELDS = (
 _STAGE_DELTA_KEY_SET = frozenset(STAGE_DELTA_FIELDS)
 PROFILE_FIELDS = (
     "id", "candidate_id", "event_type", "value", "occurred_at", "title",
-    "author", "genres", "description", "release_date", "date_kind",
+    "author", "additional_authors", "genres", "description", "release_date", "date_kind",
     "first_publication_year", "publication_work_id",
 )
+PROFILE_METADATA_FIELDS = ("rated_at", "time_precision", "read_source")
 REQUEST_FIELDS = (
-    "status", "limit", "offset", "recommended_limit", "build_id",
+    "status", "limit", "offset", "recommended_limit", "surface", "build_id",
     "engine_revision", "pipeline_version", "ranking_at", "exploration_enabled",
     "exploration_epsilon", "exploration_stable_top_k",
 )
@@ -246,6 +282,35 @@ def _profile_snapshot(
             else -1
         )
         dict.__setitem__(result, "id", neg_id)
+    raw_meta = item.get("metadata")
+    parsed_meta: Mapping[str, Any] | None = None
+    if isinstance(raw_meta, Mapping):
+        parsed_meta = raw_meta
+    elif isinstance(raw_meta, str):
+        text = raw_meta.strip()
+        if text:
+            if len(text.encode("utf-8")) > MAX_FIELD_BYTES:
+                raise _EvidenceLimitError("field_limit_exceeded")
+            try:
+                decoded = json.loads(text)
+            except ValueError:
+                decoded = None
+            if isinstance(decoded, Mapping):
+                parsed_meta = decoded
+    if parsed_meta is not None:
+        safe_pairs = [
+            (key, _json_value(parsed_meta[key], depth=1, state=state))
+            for key in PROFILE_METADATA_FIELDS
+            if key in parsed_meta and parsed_meta[key] is not None
+        ]
+        if safe_pairs:
+            dict.__setitem__(
+                result,
+                "metadata",
+                _TrackedDict(safe_pairs, state=state)
+                if state is not None
+                else dict(safe_pairs),
+            )
     return result
 
 
@@ -323,7 +388,7 @@ def _safe_context(context: Mapping[str, Any] | None) -> dict[str, Any]:
         if key not in context:
             continue
         value = context[key]
-        if key in {"build_id", "engine_revision", "pipeline_version"}:
+        if key in {"build_id", "engine_revision", "pipeline_version", "surface"}:
             output[key] = _safe_identifier(value)
         else:
             output[key] = _json_value(value)
@@ -655,7 +720,7 @@ def _read_bool_setting_fail_closed(
 
 
 def is_evidence_rotation_enabled(connection=None) -> bool:
-    """Return whether 512 MiB replay-evidence watermark rotation is enabled."""
+    """Return whether 2 GiB replay-evidence watermark rotation is enabled."""
 
     return _read_bool_setting_fail_closed(
         EVIDENCE_ROTATION_ENABLED_KEY,
@@ -1533,14 +1598,31 @@ def build_decision_evidence(
             owned_connection.close()
 
 
-def _candidate_snapshot_json(item: Mapping[str, Any]) -> tuple[str, str]:
-    """Build a compact served-card snapshot, falling back to safe identity fields."""
+def _sqlite_table_exists(connection, table_name: str) -> bool:
+    return (
+        connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1",
+            (table_name,),
+        ).fetchone()
+        is not None
+    )
+
+
+def _sqlite_table_columns(connection, table_name: str) -> set[str]:
+    return {
+        str(col[1])
+        for col in connection.execute(f"PRAGMA table_info({table_name})").fetchall()
+    }
+
+
+def _build_candidate_snapshot(item: Mapping[str, Any]) -> tuple[str, str, dict[str, Any]]:
+    """Build a compact served-card snapshot and return (json_str, status, snapshot_dict)."""
 
     try:
         candidate = _snapshot(item, POOL_FIELDS)
         payload = _canonical_json(candidate).decode("utf-8")
         if len(payload.encode("utf-8")) <= MAX_FIELD_BYTES:
-            return payload, "complete"
+            return payload, "complete", candidate
     except _EvidenceLimitError:
         pass
     minimal = {
@@ -1548,7 +1630,7 @@ def _candidate_snapshot_json(item: Mapping[str, Any]) -> tuple[str, str]:
         for key in ("id", "title", "author", "score", "status")
         if key in item
     }
-    return _canonical_json(minimal).decode("utf-8"), "minimal"
+    return _canonical_json(minimal).decode("utf-8"), "minimal", minimal
 
 
 def archive_served_exposures(
@@ -1558,6 +1640,7 @@ def archive_served_exposures(
     recommendations: Iterable[Mapping[str, Any]],
     presented_at: str,
     identity_hashes: Mapping[int, str] | None = None,
+    candidate_match_keys: dict[int, Any] | Mapping[int, Any] | None = None,
 ) -> int:
     """Copy actual returned slots into the cleanup-independent evidence tables."""
 
@@ -1565,6 +1648,14 @@ def archive_served_exposures(
     if len(items) > MAX_EXPOSURES_PER_RUN:
         LOGGER.warning("Recommendation evidence exposure cap exceeded")
         return 0
+    if not items:
+        return 0
+    exposure_cols = _sqlite_table_columns(connection, "recommendation_evidence_exposures")
+    has_exposure_index_col = "shelf_evidence_indexed" in exposure_cols
+    has_exposure_match_table = (
+        has_exposure_index_col
+        and _sqlite_table_exists(connection, "recommendation_exposure_shelf_matches")
+    )
     archived = 0
     for rank, item in enumerate(items, 1):
         try:
@@ -1577,7 +1668,19 @@ def archive_served_exposures(
                 continue
             if not 0 < propensity <= 1:
                 continue
-            payload, snapshot_status = _candidate_snapshot_json(item)
+            payload, snapshot_status, snapshot_dict = _build_candidate_snapshot(item)
+            exposure_match_rows, exposure_shelf_indexed = (
+                exposure_shelf_match_rows_with_status(
+                    run_id,
+                    candidate_id,
+                    snapshot_dict,
+                    source_item=item if isinstance(item, Mapping) else None,
+                    snapshot_status=snapshot_status,
+                    candidate_match_keys=candidate_match_keys,
+                )
+                if has_exposure_match_table
+                else ([], False)
+            )
             precomputed_identity = (
                 identity_hashes.get(candidate_id)
                 if isinstance(identity_hashes, Mapping)
@@ -1595,22 +1698,48 @@ def archive_served_exposures(
             ):
                 LOGGER.warning("Recommendation evidence storage quota reached for exposures")
                 break
-            connection.execute(
-                "INSERT INTO recommendation_evidence_exposures(" 
-                "run_id,candidate_id,identity_hash,rank,score,propensity,presented_at," 
-                "candidate_snapshot_json,snapshot_status) VALUES(?,?,?,?,?,?,?,?,?)",
-                (
-                    run_id,
-                    candidate_id,
-                    identity_hash,
-                    rank,
-                    score,
-                    propensity,
-                    presented_at,
-                    payload,
-                    snapshot_status,
-                ),
-            )
+            if has_exposure_index_col:
+                connection.execute(
+                    "INSERT INTO recommendation_evidence_exposures("
+                    "run_id,candidate_id,identity_hash,rank,score,propensity,presented_at,"
+                    "candidate_snapshot_json,snapshot_status,shelf_evidence_indexed) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        run_id,
+                        candidate_id,
+                        identity_hash,
+                        rank,
+                        score,
+                        propensity,
+                        presented_at,
+                        payload,
+                        snapshot_status,
+                        1 if (has_exposure_match_table and exposure_shelf_indexed) else 0,
+                    ),
+                )
+            else:
+                connection.execute(
+                    "INSERT INTO recommendation_evidence_exposures("
+                    "run_id,candidate_id,identity_hash,rank,score,propensity,presented_at,"
+                    "candidate_snapshot_json,snapshot_status) VALUES(?,?,?,?,?,?,?,?,?)",
+                    (
+                        run_id,
+                        candidate_id,
+                        identity_hash,
+                        rank,
+                        score,
+                        propensity,
+                        presented_at,
+                        payload,
+                        snapshot_status,
+                    ),
+                )
+            if exposure_match_rows:
+                connection.executemany(
+                    "INSERT OR IGNORE INTO recommendation_exposure_shelf_matches("
+                    "key_kind,match_key,shelf_provider,run_id,candidate_id) VALUES(?,?,?,?,?)",
+                    exposure_match_rows,
+                )
             archived += 1
         except Exception:
             # Serving telemetry is best-effort; the canonical impression insert
@@ -1620,14 +1749,30 @@ def archive_served_exposures(
 
 
 def _incomplete_row(connection, run_id: str, reason: str, captured_at: str) -> None:
+    if "shelf_evidence_indexed" in _sqlite_table_columns(
+        connection, "recommendation_run_evidence"
+    ):
+        connection.execute(
+            "INSERT INTO recommendation_run_evidence("
+            "run_id,schema_version,capture_status,reason,captured_at,shelf_evidence_indexed) "
+            "VALUES(?,?,?,?,?,1)",
+            (run_id, EVIDENCE_SCHEMA_VERSION, "incomplete", reason, captured_at),
+        )
+        return
     connection.execute(
-        "INSERT INTO recommendation_run_evidence(" 
+        "INSERT INTO recommendation_run_evidence("
         "run_id,schema_version,capture_status,reason,captured_at) VALUES(?,?,?,?,?)",
         (run_id, EVIDENCE_SCHEMA_VERSION, "incomplete", reason, captured_at),
     )
 
 
-def persist_run_evidence(connection, *, run_id: str, evidence: Mapping[str, Any]) -> str:
+def persist_run_evidence(
+    connection,
+    *,
+    run_id: str,
+    evidence: Mapping[str, Any],
+    candidate_match_keys: Mapping[int, Any] | None = None,
+) -> str:
     """Persist a complete snapshot atomically, or a small incomplete marker."""
 
     status = evidence.get("capture_status")
@@ -1754,6 +1899,22 @@ def persist_run_evidence(connection, *, run_id: str, evidence: Mapping[str, Any]
             exclude_run_ids=(run_id,),
             error_cls=_EvidenceLimitError,
         )
+        run_cols = _sqlite_table_columns(connection, "recommendation_run_evidence")
+        has_run_index_col = "shelf_evidence_indexed" in run_cols
+        has_run_match_table = (
+            has_run_index_col
+            and _sqlite_table_exists(connection, "recommendation_run_shelf_matches")
+        )
+        run_match_rows, run_shelf_indexed = (
+            run_pools_shelf_match_rows_with_status(
+                run_id,
+                pool_payload,
+                stage_delta_keys=_STAGE_DELTA_KEY_SET,
+                candidate_match_keys=candidate_match_keys if unmodified_raw_json else None,
+            )
+            if has_run_match_table
+            else ([], False)
+        )
     except _EvidenceLimitError as exc:
         _incomplete_row(connection, run_id, exc.reason, captured_at)
         return "incomplete"
@@ -1762,24 +1923,51 @@ def persist_run_evidence(connection, *, run_id: str, evidence: Mapping[str, Any]
         _incomplete_row(connection, run_id, "validation_failed", captured_at)
         return "incomplete"
 
-    connection.execute(
-        "INSERT INTO recommendation_run_evidence(" 
-        "run_id,schema_version,capture_status,reason,captured_at,payload_encoding," 
-        "payload,payload_sha256,payload_bytes,vector_count) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?)",
-        (
-            run_id,
-            schema_version,
-            "complete",
-            "",
-            captured_at,
-            "zlib-json",
-            packed_json,
-            payload_sha256,
-            len(raw_json),
-            len(vector_records),
-        ),
-    )
+    if has_run_index_col:
+        connection.execute(
+            "INSERT INTO recommendation_run_evidence("
+            "run_id,schema_version,capture_status,reason,captured_at,payload_encoding,"
+            "payload,payload_sha256,payload_bytes,vector_count,shelf_evidence_indexed) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                run_id,
+                schema_version,
+                "complete",
+                "",
+                captured_at,
+                "zlib-json",
+                packed_json,
+                payload_sha256,
+                len(raw_json),
+                len(vector_records),
+                1 if (has_run_match_table and run_shelf_indexed) else 0,
+            ),
+        )
+    else:
+        connection.execute(
+            "INSERT INTO recommendation_run_evidence("
+            "run_id,schema_version,capture_status,reason,captured_at,payload_encoding,"
+            "payload,payload_sha256,payload_bytes,vector_count) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (
+                run_id,
+                schema_version,
+                "complete",
+                "",
+                captured_at,
+                "zlib-json",
+                packed_json,
+                payload_sha256,
+                len(raw_json),
+                len(vector_records),
+            ),
+        )
+    if run_match_rows:
+        connection.executemany(
+            "INSERT OR IGNORE INTO recommendation_run_shelf_matches("
+            "key_kind,match_key,shelf_provider,run_id) VALUES(?,?,?,?)",
+            run_match_rows,
+        )
     persist_vector_artifacts(
         connection,
         owner_id=run_id,
@@ -1883,9 +2071,66 @@ def load_decision_evidence(connection, run_id: str) -> dict[str, Any] | None:
     result["events"] = [
         dict(item)
         for item in connection.execute(
-            "SELECT event_key,revision,candidate_id,event_type,value,source,occurred_at "
-            "FROM recommendation_evidence_events WHERE run_id=? ORDER BY id",
-            (run_id,),
+            """
+            SELECT e.event_key,e.revision,e.candidate_id,e.event_type,e.value,e.source,e.occurred_at
+            FROM recommendation_evidence_events e
+            WHERE e.run_id=?
+               OR (
+                   e.run_id IS NULL
+                   AND (
+                       EXISTS (
+                           SELECT 1 FROM recommendation_evidence_events e2
+                           WHERE e2.run_id=? AND e2.event_key=e.event_key
+                       )
+                       OR EXISTS (
+                           SELECT 1 FROM recommendation_evidence_outcomes o2
+                           WHERE o2.run_id=? AND o2.event_key=e.event_key
+                       )
+                       OR (
+                           e.event_key GLOB 'undo-feedback:*'
+                           AND (
+                               EXISTS (
+                                   SELECT 1 FROM recommendation_evidence_events ef
+                                   WHERE ef.run_id=?
+                                     AND ef.event_key='feedback:' || substr(e.event_key, 15)
+                               )
+                               OR EXISTS (
+                                   SELECT 1 FROM recommendation_evidence_outcomes ofb
+                                   WHERE ofb.run_id=?
+                                     AND ofb.event_key='feedback:' || substr(e.event_key, 15)
+                               )
+                               OR (
+                                   NOT EXISTS (
+                                       SELECT 1 FROM recommendation_evidence_events ef_any
+                                       WHERE ef_any.run_id IS NOT NULL
+                                         AND ef_any.event_key='feedback:' || substr(e.event_key, 15)
+                                   )
+                                   AND NOT EXISTS (
+                                       SELECT 1 FROM recommendation_evidence_outcomes ofb_any
+                                       WHERE ofb_any.event_key='feedback:' || substr(e.event_key, 15)
+                                   )
+                                   AND (
+                                       EXISTS (
+                                           SELECT 1 FROM recommendation_evidence_exposures ex
+                                           WHERE ex.run_id=? AND ex.candidate_id=e.candidate_id
+                                       )
+                                       OR EXISTS (
+                                           SELECT 1 FROM recommendation_evidence_events ec
+                                           WHERE ec.run_id=? AND ec.candidate_id=e.candidate_id
+                                       )
+                                       OR EXISTS (
+                                           SELECT 1 FROM recommendation_evidence_outcomes oc
+                                           WHERE oc.run_id=? AND oc.candidate_id=e.candidate_id
+                                       )
+                                   )
+                               )
+                           )
+                       )
+                   )
+               )
+            ORDER BY e.id
+            """,
+            (run_id, run_id, run_id, run_id, run_id, run_id, run_id, run_id),
         ).fetchall()
     ]
     result["outcomes"] = [
@@ -1944,6 +2189,27 @@ def replay_decision_evidence(record_or_decision: Mapping[str, Any]) -> dict[str,
         else None
     )
 
+    policy = decision.get("policy") or {}
+    policy_version = (
+        str(policy.get("version") or "").strip()
+        if isinstance(policy, Mapping)
+        else ""
+    )
+    use_legacy_policy = (
+        policy_version != POLICY_VERSION
+        and (
+            policy_version in _LEGACY_DECISION_POLICY_VERSIONS
+            or policy_version.endswith(("-v1", "-v2"))
+        )
+    )
+    slate_policy = policy.get("discovery_slate") if isinstance(policy, Mapping) else {}
+    slate_policy = slate_policy if isinstance(slate_policy, Mapping) else {}
+    slate_policy_version = str(slate_policy.get("policy_version") or "").strip()
+    use_legacy_slate = (
+        slate_policy_version == "discovery-slate-v1"
+        or (not slate_policy_version and use_legacy_policy)
+    )
+
     pools = decision.get("pools") or {}
     base_pool = [dict(item) for item in pools.get("base") or []]
     replayed_personalized, personalization_diag = personalize_recommendations(
@@ -1952,6 +2218,7 @@ def replay_decision_evidence(record_or_decision: Mapping[str, Any]) -> dict[str,
         now=ranking_at,
         interaction_vectors=interaction_vectors,
         candidate_vectors=vector_map,
+        legacy_author_keys=use_legacy_policy,
     )
 
     stage_inputs = decision.get("stage_inputs") if schema_version >= 2 else {}
@@ -1986,9 +2253,6 @@ def replay_decision_evidence(record_or_decision: Mapping[str, Any]) -> dict[str,
                 ),
             )
 
-    policy = decision.get("policy") or {}
-    slate_policy = policy.get("discovery_slate") if isinstance(policy, Mapping) else {}
-    slate_policy = slate_policy if isinstance(slate_policy, Mapping) else {}
     recommended = [
         item for item in replayed_personalized if item.get("status") == "recommended"
     ]
@@ -2026,12 +2290,16 @@ def replay_decision_evidence(record_or_decision: Mapping[str, Any]) -> dict[str,
             max_score_sacrifice=float(
                 slate_policy.get("max_score_sacrifice", MAX_SCORE_SACRIFICE)
             ),
+            legacy_author_keys=use_legacy_slate,
         )
         replayed_final = diversified + [
             item for item in replayed_personalized if item.get("status") != "recommended"
         ]
     else:
-        slate_diag = empty_slate_diagnostics("no_recommended_candidates")
+        slate_diag = empty_slate_diagnostics(
+            "no_recommended_candidates",
+            policy_version="discovery-slate-v1" if use_legacy_slate else "discovery-slate-v2",
+        )
         replayed_final = list(replayed_personalized)
 
     req_status = request_context.get("status")
@@ -2158,8 +2426,9 @@ def archive_recommendation_event(
     """
 
     if not run_id:
-        # Unlinked retraction/superseding revisions are not tied to one run_id;
-        # they bypass MAX_ARCHIVED_EVENTS_PER_RUN and rely on _budget_allows below.
+        # Unlinked retraction/superseding revisions and unlinked undo-feedback
+        # events are not tied to one run_id; they bypass MAX_ARCHIVED_EVENTS_PER_RUN
+        # and rely on _budget_allows below when prior archived run evidence exists.
         has_prior_evidence = (
             connection.execute(
                 "SELECT 1 FROM recommendation_evidence_events WHERE event_key=? LIMIT 1",
@@ -2172,6 +2441,28 @@ def archive_recommendation_event(
             ).fetchone()
             is not None
         )
+        if not has_prior_evidence and event_key.startswith("undo-feedback:"):
+            target_feedback_key = "feedback:" + event_key[len("undo-feedback:") :]
+            has_prior_evidence = (
+                connection.execute(
+                    "SELECT 1 FROM recommendation_evidence_events "
+                    "WHERE event_key=? OR (candidate_id=? AND run_id IS NOT NULL) LIMIT 1",
+                    (target_feedback_key, int(candidate_id)),
+                ).fetchone()
+                is not None
+                or connection.execute(
+                    "SELECT 1 FROM recommendation_evidence_outcomes "
+                    "WHERE event_key=? OR candidate_id=? LIMIT 1",
+                    (target_feedback_key, int(candidate_id)),
+                ).fetchone()
+                is not None
+                or connection.execute(
+                    "SELECT 1 FROM recommendation_evidence_exposures "
+                    "WHERE candidate_id=? LIMIT 1",
+                    (int(candidate_id),),
+                ).fetchone()
+                is not None
+            )
         if not has_prior_evidence:
             return None
     else:
@@ -2231,16 +2522,21 @@ def retract_recommendation_outcome_evidence(
     source: str,
     occurred_at: str,
     event_key: str | None = None,
+    label_kinds: Sequence[str] = ("explicit_feedback",),
 ) -> int:
-    """Append retraction revisions so replay hides retracted explicit feedback without deleting rows."""
+    """Append retraction revisions so replay hides retracted curation outcomes without deleting rows."""
 
+    normalized_kinds = tuple(dict.fromkeys(str(kind) for kind in label_kinds if kind))
+    if not normalized_kinds:
+        return 0
+    kind_placeholders = ",".join("?" for _ in normalized_kinds)
     params: tuple[Any, ...]
     if event_key is not None:
-        where_clause = "o.event_key=? AND o.label_kind='explicit_feedback'"
-        params = (event_key,)
+        where_clause = f"o.event_key=? AND o.label_kind IN ({kind_placeholders})"
+        params = (event_key, *normalized_kinds)
     else:
-        where_clause = "o.candidate_id=? AND o.label_kind='explicit_feedback'"
-        params = (int(candidate_id),)
+        where_clause = f"o.candidate_id=? AND o.label_kind IN ({kind_placeholders})"
+        params = (int(candidate_id), *normalized_kinds)
     active_keys = [
         str(item["event_key"])
         for item in connection.execute(
@@ -2341,69 +2637,196 @@ def archive_recommendation_outcome(
         return False
 
 
-def _candidate_has_shelf_evidence(item: Mapping[str, Any]) -> bool:
-    """Return whether a candidate row or snapshot carries reading shelf state."""
+# Backward-compatible aliases kept while `shelf_evidence_index` owns the indexing layer.
+_candidate_has_shelf_evidence = candidate_has_shelf_evidence
+_batch_payload_has_any_shelf_evidence = batch_payload_shelf_candidate_ids
+_encode_shelf_match_key = encode_shelf_match_key
+_encode_shelf_candidate_key = encode_shelf_candidate_key
+_query_scoring_batch_shelf_matches = query_scoring_batch_shelf_matches
+_query_run_shelf_matches_table = query_run_shelf_matches_table
 
-    if bool(item.get("on_goodreads_to_read")):
-        return True
-    try:
-        if float(item.get("shelf_boost") or 0.0) > 0:
-            return True
-    except (TypeError, ValueError, OverflowError):
-        pass
-    explanation = item.get("explanation")
-    if isinstance(explanation, str):
-        if "to-read shelf" not in explanation and "to-read shelves" not in explanation:
-            return False
-        try:
-            explanation = json.loads(explanation)
-        except (TypeError, ValueError):
-            return False
-    return (
-        isinstance(explanation, Sequence)
-        and not isinstance(explanation, (str, bytes))
-        and bool(TO_READ_SHELF_EXPLANATIONS.intersection(explanation))
+
+def _iter_live_candidate_identities(connection, existing_tables: set[str], cols_fn):
+    """Stream live candidate identity projections without `.fetchall()`."""
+
+    if "candidates" not in existing_tables:
+        return
+    cand_cols = cols_fn("candidates")
+    has_quality = "candidate_quality" in existing_tables
+    quality_cols = cols_fn("candidate_quality") if has_quality else set()
+    source_url_expr = "c.source_url" if "source_url" in cand_cols else "''"
+    score_batch_expr = "c.score_batch_id" if "score_batch_id" in cand_cols else "NULL"
+    c_isbn13_expr = "c.isbn13" if "isbn13" in cand_cols else "''"
+    c_isbn10_expr = "c.isbn10" if "isbn10" in cand_cols else "''"
+    explanation_expr = "c.explanation" if "explanation" in cand_cols else "'[]'"
+    if has_quality:
+        ol_expr = (
+            "q.openlibrary_work_id"
+            if "openlibrary_work_id" in quality_cols
+            else "''"
+        )
+        work_id_expr = "q.work_id" if "work_id" in quality_cols else "''"
+        provider_expr = "q.provider" if "provider" in quality_cols else "''"
+        provider_id_expr = "q.provider_id" if "provider_id" in quality_cols else "''"
+        q_isbn13_expr = "q.isbn13" if "isbn13" in quality_cols else "''"
+        q_isbn10_expr = "q.isbn10" if "isbn10" in quality_cols else "''"
+        verified_expr = (
+            "COALESCE(q.isbn_verified, 0)"
+            if "isbn_verified" in quality_cols
+            else "NULL"
+        )
+        status_expr = "q.quality_status" if "quality_status" in quality_cols else "NULL"
+        version_expr = "q.audit_version" if "audit_version" in quality_cols else "''"
+        join_clause = "LEFT JOIN candidate_quality q ON q.candidate_id=c.id"
+    else:
+        ol_expr = "''"
+        work_id_expr = "''"
+        provider_expr = "''"
+        provider_id_expr = "''"
+        q_isbn13_expr = "''"
+        q_isbn10_expr = "''"
+        verified_expr = "NULL"
+        status_expr = "NULL"
+        version_expr = "''"
+        join_clause = ""
+    cand_cursor = connection.execute(
+        f"SELECT c.id, c.title, c.author, {source_url_expr} AS source_url, "
+        f"{score_batch_expr} AS score_batch_id, "
+        f"{c_isbn13_expr} AS isbn13, {c_isbn10_expr} AS isbn10, "
+        f"{explanation_expr} AS explanation, "
+        f"{ol_expr} AS quality_openlibrary_work_id, "
+        f"{work_id_expr} AS quality_work_id, "
+        f"{provider_expr} AS quality_provider, "
+        f"{provider_id_expr} AS quality_provider_id, "
+        f"{q_isbn13_expr} AS quality_isbn13, "
+        f"{q_isbn10_expr} AS quality_isbn10, "
+        f"{verified_expr} AS quality_isbn_verified, "
+        f"{status_expr} AS quality_status, "
+        f"{version_expr} AS quality_audit_version "
+        f"FROM candidates c {join_clause}"
     )
+    col_names = [desc[0] for desc in cand_cursor.description]
+    for crow in cand_cursor:
+        yield (
+            dict(crow)
+            if isinstance(crow, Mapping)
+            else dict(zip(col_names, crow))
+        )
 
 
-def _batch_payload_has_any_shelf_evidence(payload: Mapping[str, Any]) -> set[int]:
-    """Return candidate IDs carrying reading shelf state inside a batch payload."""
+_archive_snapshot_identity_row = archive_snapshot_identity_row
 
-    matched_ids: set[int] = set()
-    input_selection = payload.get("input_selection")
-    if isinstance(input_selection, Mapping):
-        for manifest_key in (
-            "to_read_candidate_ids",
-            "goodreads_to_read_candidate_ids",
-            "storygraph_to_read_candidate_ids",
-        ):
-            for raw_cid in input_selection.get(manifest_key) or ():
-                if not isinstance(raw_cid, bool):
-                    try:
-                        matched_ids.add(int(raw_cid))
-                    except (TypeError, ValueError, OverflowError):
-                        pass
-        raw_sources = input_selection.get("to_read_candidate_sources")
-        if isinstance(raw_sources, Mapping):
-            for raw_cid in raw_sources:
-                if not isinstance(raw_cid, bool):
-                    try:
-                        matched_ids.add(int(raw_cid))
-                    except (TypeError, ValueError, OverflowError):
-                        pass
-    for item in payload.get("candidate_outputs") or ():
-        if not isinstance(item, Mapping):
-            continue
-        if (
-            _candidate_has_shelf_evidence(item)
-            and item.get("candidate_id") is not None
-            and not isinstance(item.get("candidate_id"), bool)
-        ):
+
+def _refresh_candidate_shelf_explanations(
+    connection,
+    matched_candidates: Sequence[Mapping[str, Any]],
+) -> bool:
+    """Clear or refresh stale to-read shelf explanations on live candidate rows."""
+
+    evidenced = [cdict for cdict in matched_candidates if _candidate_has_shelf_evidence(cdict)]
+    if not evidenced:
+        return False
+    from .identity import AsymmetricIdentityLookup
+
+    has_shelf_table = (
+        connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='goodreads_shelf_items'"
+        ).fetchone()
+        is not None
+    )
+    provider_rows: dict[str, list[dict[str, Any]]] = {}
+    if has_shelf_table:
+        shelf_cols = {
+            str(col[1])
+            for col in connection.execute("PRAGMA table_info(goodreads_shelf_items)").fetchall()
+        }
+        source_expr = "source" if "source" in shelf_cols else "'goodreads_csv' AS source"
+        add_authors_expr = (
+            "additional_authors"
+            if "additional_authors" in shelf_cols
+            else "'' AS additional_authors"
+        )
+        ol_shelf_expr = (
+            "openlibrary_work_id"
+            if "openlibrary_work_id" in shelf_cols
+            else "'' AS openlibrary_work_id"
+        )
+        for srow in connection.execute(
+            f"SELECT {source_expr}, title, author, {add_authors_expr}, isbn, {ol_shelf_expr} "
+            "FROM goodreads_shelf_items WHERE shelf='to-read'"
+        ).fetchall():
+            sdict = dict(srow)
+            provider = to_read_shelf_provider(sdict.get("source"))
+            provider_rows.setdefault(provider, []).append(sdict)
+    provider_lookups = {
+        provider: AsymmetricIdentityLookup.from_rows(items)
+        for provider, items in provider_rows.items()
+    }
+    changed = False
+    for cdict in evidenced:
+        raw_explanation = cdict.get("explanation")
+        parsed_explanation: list[Any] | None = None
+        if isinstance(raw_explanation, str):
             try:
-                matched_ids.add(int(item["candidate_id"]))
-            except (TypeError, ValueError, OverflowError):
-                pass
-    return matched_ids
+                decoded = json.loads(raw_explanation)
+                if isinstance(decoded, list):
+                    parsed_explanation = decoded
+            except (TypeError, ValueError):
+                parsed_explanation = None
+        elif isinstance(raw_explanation, list):
+            parsed_explanation = list(raw_explanation)
+        if parsed_explanation is None:
+            continue
+        remaining_providers = [
+            provider
+            for provider, lookup in provider_lookups.items()
+            if lookup.matches(cdict)
+        ]
+        replacement = (
+            format_to_read_shelf_explanation(remaining_providers)
+            if remaining_providers
+            else None
+        )
+        updated_explanation: list[Any] = []
+        inserted_replacement = False
+        for entry in parsed_explanation:
+            if entry in TO_READ_SHELF_EXPLANATIONS:
+                if replacement is not None and not inserted_replacement:
+                    updated_explanation.append(replacement)
+                    inserted_replacement = True
+                continue
+            updated_explanation.append(entry)
+        if updated_explanation != parsed_explanation:
+            connection.execute(
+                "UPDATE candidates SET explanation=?, score_batch_id=NULL WHERE id=?",
+                (json.dumps(updated_explanation), int(cdict["id"])),
+            )
+            changed = True
+    return changed
+
+
+def _schedule_rescore_if_needed(connection) -> None:
+    """Queue a deduped background score job when scorable candidates exist."""
+
+    has_jobs_table = (
+        connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='jobs'"
+        ).fetchone()
+        is not None
+    )
+    if not has_jobs_table:
+        return
+    has_candidates = (
+        connection.execute(
+            "SELECT 1 FROM candidates WHERE status IN ('new', 'recommended', 'maybe_later') LIMIT 1"
+        ).fetchone()
+        is not None
+    )
+    if not has_candidates:
+        return
+    from .jobs import enqueue_job
+
+    enqueue_job("score", dedupe=True, connection=connection)
 
 
 def purge_recommendation_evidence(
@@ -2415,7 +2838,7 @@ def purge_recommendation_evidence(
     shelf_items: Iterable[Mapping[str, Any]] = (),
     clear_scoring_batches: bool = False,
     clear_all_evidence: bool = False,
-    preserve_runs: bool = False,
+    preserve_runs: bool | None = None,
 ) -> dict[str, int]:
     """Explicitly erase archived and live evidence for selected identities.
 
@@ -2425,21 +2848,37 @@ def purge_recommendation_evidence(
     Read purge removes every scoring batch whose captured history included a
     read ID, every pre-promotion scoring batch that recorded a Goodreads shelf
     boost for that read's identity, and every served run with an attributed
-    outcome for that read. `shelf_items` removes scoring batches and serving
-    runs that recorded Goodreads shelf boosts or shelf-derived explanations for
-    deleted shelf items without deleting user feedback rows. `clear_scoring_batches=True`
-    removes every scorer batch, including one without candidate or read-reference
-    rows. Whole-profile history reset should use `clear_all_evidence=True` to
-    also remove run snapshots, archived events/outcomes/exposures, and live
-    `recommendation_events` while preserving user `feedback` curation rows.
-    Callers delete live library/profile rows (and `feedback`, if shortlist or
-    dismissed curation is also being reset) in the same outer transaction.
+    outcome for that read. `shelf_items` removes scoring batches, run replay
+    snapshots, and shelf-boosted exposure snapshots that recorded shelf boosts
+    or shelf-derived explanations for deleted shelf items while preserving
+    served `recommendation_runs`, impressions, outcomes, events, and user
+    feedback rows (unless `preserve_runs=False` is explicitly passed).
+    `clear_scoring_batches=True` removes every scorer batch, including one
+    without candidate or read-reference rows. Whole-profile history reset
+    should use `clear_all_evidence=True` to also remove run snapshots, archived
+    events/outcomes/exposures, and live `recommendation_events` while
+    preserving user `feedback` curation rows. Callers delete live
+    library/profile rows (and `feedback`, if shortlist or dismissed curation is
+    also being reset) in the same outer transaction.
     """
 
     candidates = sorted({int(item) for item in candidate_ids if int(item) > 0})
     reads = sorted({int(item) for item in read_ids if int(item) > 0})
-    selected_runs = {str(item) for item in run_ids if item}
+    explicit_runs = {str(item) for item in run_ids if item}
+    selected_runs = set(explicit_runs)
     shelf_rows = [dict(item) for item in shelf_items if isinstance(item, Mapping)]
+    should_preserve_runs = (
+        (
+            bool(shelf_rows)
+            and not candidates
+            and not reads
+            and not explicit_runs
+            and not clear_scoring_batches
+            and not clear_all_evidence
+        )
+        if preserve_runs is None
+        else bool(preserve_runs)
+    )
     if (
         not candidates
         and not reads
@@ -2452,287 +2891,718 @@ def purge_recommendation_evidence(
             "Candidate IDs, read IDs, run IDs, shelf items, "
             "or clear_scoring_batches are required"
         )
+
+    existing_tables = {
+        str(row[0])
+        for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ).fetchall()
+    }
+    column_cache: dict[str, set[str]] = {}
+
+    def _cols(table_name: str) -> set[str]:
+        if table_name not in existing_tables:
+            return set()
+        cached = column_cache.get(table_name)
+        if cached is None:
+            cached = _sqlite_table_columns(connection, table_name)
+            column_cache[table_name] = cached
+        return cached
+
     if clear_all_evidence:
-        selected_runs.update(
-            str(row["id"])
-            for row in connection.execute("SELECT id FROM recommendation_runs").fetchall()
-        )
+        if "recommendation_runs" in existing_tables:
+            selected_runs.update(
+                str(row[0])
+                for row in connection.execute("SELECT id FROM recommendation_runs")
+                if row[0]
+            )
         clear_scoring_batches = True
     marks = ",".join("?" for _ in candidates)
     if candidates:
-        rows = connection.execute(
-            "SELECT run_id FROM recommendation_run_evidence_candidates "
-            f"WHERE candidate_id IN ({marks}) UNION "
-            "SELECT run_id FROM recommendation_evidence_exposures "
-            f"WHERE candidate_id IN ({marks}) UNION "
-            "SELECT run_id FROM recommendation_impressions "
-            f"WHERE candidate_id IN ({marks})",
-            (*candidates, *candidates, *candidates),
-        ).fetchall()
-        selected_runs.update(str(row["run_id"]) for row in rows if row["run_id"])
+        cand_run_tables = [
+            table
+            for table in (
+                "recommendation_run_evidence_candidates",
+                "recommendation_evidence_exposures",
+                "recommendation_impressions",
+            )
+            if table in existing_tables
+        ]
+        if cand_run_tables:
+            union_sql = " UNION ".join(
+                f"SELECT run_id FROM {table} WHERE candidate_id IN ({marks})"
+                for table in cand_run_tables
+            )
+            selected_runs.update(
+                str(row[0])
+                for row in connection.execute(
+                    union_sql, tuple(candidates) * len(cand_run_tables)
+                )
+                if row[0]
+            )
     read_event_keys: list[str] = []
     if reads:
-        key_set = {f"read:{read_id:08d}" for read_id in reads}
-        for start in range(0, len(reads), 100):
-            batch = reads[start : start + 100]
-            glob_clauses = " OR ".join(
-                "event_key GLOB ? OR event_key GLOB ? OR event_key GLOB ?"
-                for _ in batch
-            )
-            patterns: list[str] = []
-            for read_id in batch:
-                patterns.append(f"read:{read_id:08d}:*")
-                patterns.append(f"manual-read:*:{read_id:08d}")
-                patterns.append(f"attribution:read:{read_id:08d}:*")
+        event_tables = [
+            table
             for table in (
                 "recommendation_events",
                 "recommendation_evidence_events",
                 "recommendation_evidence_outcomes",
-            ):
-                found = connection.execute(
-                    f"SELECT DISTINCT event_key FROM {table} WHERE {glob_clauses}",
-                    patterns,
-                ).fetchall()
-                key_set.update(str(row["event_key"]) for row in found if row["event_key"])
+            )
+            if table in existing_tables
+        ]
+        key_set = {f"read:{read_id:08d}" for read_id in reads}
+        if event_tables:
+            for start in range(0, len(reads), 100):
+                batch = reads[start : start + 100]
+                glob_clauses = " OR ".join(
+                    "event_key GLOB ? OR event_key GLOB ? OR event_key GLOB ?"
+                    for _ in batch
+                )
+                patterns: list[str] = []
+                for read_id in batch:
+                    patterns.append(f"read:{read_id:08d}:*")
+                    patterns.append(f"manual-read:*:{read_id:08d}")
+                    patterns.append(f"attribution:read:{read_id:08d}:*")
+                for table in event_tables:
+                    if "event_key" not in _cols(table):
+                        continue
+                    for row in connection.execute(
+                        f"SELECT DISTINCT event_key FROM {table} WHERE {glob_clauses}",
+                        patterns,
+                    ):
+                        if row[0]:
+                            key_set.add(str(row[0]))
         read_event_keys = sorted(key_set)
-        for start in range(0, len(reads), 400):
-            batch = reads[start : start + 400]
-            read_marks = ",".join("?" for _ in batch)
-            rows = connection.execute(
-                "SELECT i.run_id FROM recommendation_outcomes o "
-                "JOIN recommendation_impressions i ON i.id=o.impression_id "
-                f"WHERE o.read_id IN ({read_marks})",
-                batch,
-            ).fetchall()
-            selected_runs.update(str(row["run_id"]) for row in rows if row["run_id"])
-        for start in range(0, len(read_event_keys), 300):
-            batch = read_event_keys[start : start + 300]
-            event_marks = ",".join("?" for _ in batch)
-            rows = connection.execute(
-                "SELECT run_id FROM recommendation_events "
-                f"WHERE event_key IN ({event_marks}) UNION "
-                "SELECT run_id FROM recommendation_evidence_events "
-                f"WHERE event_key IN ({event_marks}) UNION "
-                "SELECT run_id FROM recommendation_evidence_outcomes "
-                f"WHERE event_key IN ({event_marks})",
-                (*batch, *batch, *batch),
-            ).fetchall()
-            selected_runs.update(str(row["run_id"]) for row in rows if row["run_id"])
+        if (
+            "recommendation_outcomes" in existing_tables
+            and "recommendation_impressions" in existing_tables
+        ):
+            for start in range(0, len(reads), 400):
+                batch = reads[start : start + 400]
+                read_marks = ",".join("?" for _ in batch)
+                for row in connection.execute(
+                    "SELECT i.run_id FROM recommendation_outcomes o "
+                    "JOIN recommendation_impressions i ON i.id=o.impression_id "
+                    f"WHERE o.read_id IN ({read_marks})",
+                    batch,
+                ):
+                    if row[0]:
+                        selected_runs.add(str(row[0]))
+        run_event_tables = [
+            table
+            for table in event_tables
+            if "run_id" in _cols(table) and "event_key" in _cols(table)
+        ]
+        if run_event_tables:
+            for start in range(0, len(read_event_keys), 300):
+                batch = read_event_keys[start : start + 300]
+                event_marks = ",".join("?" for _ in batch)
+                union_sql = " UNION ".join(
+                    f"SELECT run_id FROM {table} WHERE event_key IN ({event_marks})"
+                    for table in run_event_tables
+                )
+                for row in connection.execute(
+                    union_sql, tuple(batch) * len(run_event_tables)
+                ):
+                    if row[0]:
+                        selected_runs.add(str(row[0]))
 
     scoring_batch_ids: set[str] = set()
+    tainted_shelf_exposures: set[tuple[str, int]] = set()
+    shelf_explanation_cleared = False
     if shelf_rows and not clear_all_evidence:
         from .identity import AsymmetricIdentityLookup
 
-        shelf_lookup = AsymmetricIdentityLookup.from_rows(shelf_rows)
-        if shelf_lookup:
-            live_matched_shelf_cids: set[int] = set()
-            quality_cols = {
-                str(col[1])
-                for col in connection.execute("PRAGMA table_info(candidate_quality)").fetchall()
+        rows_by_scope: dict[str | None, list[dict[str, Any]]] = {}
+        for srow in shelf_rows:
+            raw_scope = (
+                srow.get("shelf_provider")
+                if "shelf_provider" in srow
+                else srow.get("source")
+            )
+            scope = shelf_provider_for_source(raw_scope)
+            rows_by_scope.setdefault(scope, []).append(srow)
+
+        lookup_scopes: list[tuple[str | None, AsymmetricIdentityLookup]] = []
+        for scope, sgroup in rows_by_scope.items():
+            lookup = AsymmetricIdentityLookup.from_rows(sgroup)
+            if lookup:
+                lookup_scopes.append((scope, lookup))
+
+        if lookup_scopes:
+            matched_cids_by_scope: dict[str | None, set[int]] = {
+                scope: set() for scope, _ in lookup_scopes
             }
-            ol_expr = (
-                "q.openlibrary_work_id"
-                if "openlibrary_work_id" in quality_cols
-                else "''"
-            )
-            provider_id_expr = (
-                "q.provider_id" if "provider_id" in quality_cols else "''"
-            )
-            verified_expr = (
-                "COALESCE(q.isbn_verified, 0)"
-                if "isbn_verified" in quality_cols
-                else "NULL"
-            )
-            version_expr = (
-                "q.audit_version" if "audit_version" in quality_cols else "''"
-            )
-            for crow in connection.execute(
-                "SELECT c.id, c.title, c.author, c.source_url, c.score_batch_id, "
-                "c.isbn13, c.isbn10, c.explanation, "
-                f"{ol_expr} AS quality_openlibrary_work_id, "
-                "q.work_id AS quality_work_id, q.provider AS quality_provider, "
-                f"{provider_id_expr} AS quality_provider_id, "
-                "q.isbn13 AS quality_isbn13, q.isbn10 AS quality_isbn10, "
-                f"{verified_expr} AS quality_isbn_verified, "
-                f"q.quality_status AS quality_status, {version_expr} AS quality_audit_version "
-                "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id"
-            ).fetchall():
-                cdict = dict(crow)
-                if shelf_lookup.matches(cdict):
-                    live_matched_shelf_cids.add(int(cdict["id"]))
-                    if cdict.get("score_batch_id") and _candidate_has_shelf_evidence(cdict):
-                        scoring_batch_ids.add(str(cdict["score_batch_id"]))
-            for brow in connection.execute(
-                "SELECT id, payload_encoding, payload FROM scoring_batches "
-                "WHERE capture_status='complete'"
-            ).fetchall():
-                bid = str(brow["id"])
-                if bid in scoring_batch_ids:
-                    continue
-                bpayload = read_zlib_json_mapping(brow["payload_encoding"], brow["payload"])
-                if bpayload is None:
-                    continue
-                boosted_ids = _batch_payload_has_any_shelf_evidence(bpayload)
-                if not boosted_ids:
-                    continue
-                for cinput in bpayload.get("candidate_inputs") or ():
-                    if (
-                        not isinstance(cinput, Mapping)
-                        or cinput.get("id") is None
-                        or isinstance(cinput.get("id"), bool)
-                    ):
-                        continue
-                    cid = int(cinput["id"])
-                    if cid in boosted_ids and (
-                        cid in live_matched_shelf_cids or shelf_lookup.matches(cinput)
-                    ):
-                        scoring_batch_ids.add(bid)
-                        live_matched_shelf_cids.add(cid)
-                        break
-            for erow in connection.execute(
-                "SELECT run_id, candidate_id, candidate_snapshot_json "
-                "FROM recommendation_evidence_exposures "
-                "WHERE candidate_snapshot_json LIKE '%to-read shelf%' "
-                "OR candidate_snapshot_json LIKE '%to-read shelves%' "
-                "OR candidate_snapshot_json LIKE '%shelf_boost%' "
-                "OR candidate_snapshot_json LIKE '%on_goodreads_to_read%'"
-            ).fetchall():
-                rid = str(erow["run_id"] or "")
-                if not rid or rid in selected_runs:
-                    continue
-                try:
-                    esnap = json.loads(erow["candidate_snapshot_json"] or "{}")
-                except Exception:
-                    continue
-                if not isinstance(esnap, Mapping) or not _candidate_has_shelf_evidence(esnap):
-                    continue
-                raw_cid = erow["candidate_id"]
-                cid = (
-                    int(raw_cid)
-                    if raw_cid is not None and not isinstance(raw_cid, bool)
-                    else None
+            newly_matched_cids_by_scope: dict[str | None, set[int]] = {
+                scope: set() for scope, _ in lookup_scopes
+            }
+            live_matched_shelf_candidates: list[dict[str, Any]] = []
+
+            for cdict in _iter_live_candidate_identities(
+                connection, existing_tables, _cols
+            ):
+                cid = int(cdict["id"])
+                cand_provs: frozenset[str] | None = None
+                matched_live_any_scope = False
+                for scope, shelf_lookup in lookup_scopes:
+                    if shelf_lookup.matches(cdict):
+                        matched_live_any_scope = True
+                        matched_cids_by_scope[scope].add(cid)
+                        if cdict.get("score_batch_id"):
+                            if cand_provs is None:
+                                cand_provs = snapshot_shelf_providers(cdict)
+                            if providers_match_filter(cand_provs, scope):
+                                scoring_batch_ids.add(str(cdict["score_batch_id"]))
+                if matched_live_any_scope:
+                    live_matched_shelf_candidates.append(cdict)
+
+            if live_matched_shelf_candidates:
+                shelf_explanation_cleared = _refresh_candidate_shelf_explanations(
+                    connection, live_matched_shelf_candidates
                 )
-                if (cid is not None and cid in live_matched_shelf_cids) or shelf_lookup.matches(esnap):
-                    selected_runs.add(rid)
-            for rrow in connection.execute(
-                "SELECT run_id, payload_encoding, payload FROM recommendation_run_evidence "
-                "WHERE capture_status='complete'"
-            ).fetchall():
-                rid = str(rrow["run_id"] or "")
-                if not rid or rid in selected_runs:
-                    continue
-                rpayload = read_zlib_json_mapping(
-                    rrow["payload_encoding"], rrow["payload"]
+
+            encoded_by_scope: dict[str | None, tuple[list[str], list[str], tuple[str, ...] | None]] = {}
+            for scope, shelf_lookup in lookup_scopes:
+                any_enc = sorted(
+                    encode_shelf_match_key(key) for key in shelf_lookup.any_match_keys
                 )
-                if rpayload is None:
-                    continue
-                pools = rpayload.get("pools")
-                if not isinstance(pools, Mapping):
-                    continue
-                resolved_pools = _resolve_pools(pools)
-                matched_in_run = False
-                for pool_key in ("base", "personalized", "final"):
-                    for pitem in resolved_pools.get(pool_key) or ():
-                        if not isinstance(pitem, Mapping) or not _candidate_has_shelf_evidence(pitem):
+                exact_enc = sorted(
+                    encode_shelf_match_key(key) for key in shelf_lookup.exact_match_keys
+                )
+                prov_filter = None if scope is None else (scope, ANY_SHELF_PROVIDER)
+                encoded_by_scope[scope] = (any_enc, exact_enc, prov_filter)
+
+            has_batch_match_table = (
+                "scoring_batch_shelf_matches" in existing_tables
+                and "shelf_provider" in _cols("scoring_batch_shelf_matches")
+            )
+            if has_batch_match_table:
+                for scope, _shelf_lookup in lookup_scopes:
+                    any_enc, exact_enc, prov_filter = encoded_by_scope[scope]
+                    initial_cand_encoded = sorted(
+                        encode_shelf_candidate_key(cid)
+                        for cid in matched_cids_by_scope[scope]
+                    )
+                    for kind, keys in (
+                        ("exact", any_enc),
+                        ("prefix", exact_enc),
+                        ("candidate", initial_cand_encoded),
+                    ):
+                        if not keys:
                             continue
-                        cid = _candidate_id(pitem) or _profile_candidate_id(pitem)
-                        if (cid is not None and cid in live_matched_shelf_cids) or shelf_lookup.matches(pitem):
-                            matched_in_run = True
-                            break
-                    if matched_in_run:
-                        selected_runs.add(rid)
-                        break
-    if candidates:
-        scoring_batch_ids.update(
-            str(row["batch_id"])
-            for row in connection.execute(
-                "SELECT batch_id FROM scoring_batch_candidates "
-                f"WHERE candidate_id IN ({marks})",
-                candidates,
-            ).fetchall()
-        )
-        scoring_batch_ids.update(
-            str(row["score_batch_id"])
-            for row in connection.execute(
-                "SELECT score_batch_id FROM candidates "
-                f"WHERE id IN ({marks}) AND score_batch_id IS NOT NULL",
-                candidates,
-            ).fetchall()
-        )
-    if reads:
-        for start in range(0, len(reads), 400):
-            batch = reads[start : start + 400]
-            read_marks = ",".join("?" for _ in batch)
-            scoring_batch_ids.update(
-                str(row["batch_id"])
-                for row in connection.execute(
-                    "SELECT DISTINCT batch_id FROM scoring_batch_reads "
-                    f"WHERE read_id IN ({read_marks})",
-                    batch,
-                ).fetchall()
+                        found_batches, found_cids = query_scoring_batch_shelf_matches(
+                            connection,
+                            key_kind=kind,
+                            encoded_keys=keys,
+                            providers=prov_filter,
+                        )
+                        scoring_batch_ids.update(found_batches)
+                        newly_matched_cids_by_scope[scope].update(
+                            found_cids - matched_cids_by_scope[scope]
+                        )
+
+            if "scoring_batches" in existing_tables:
+                batch_cols = _cols("scoring_batches")
+                if not has_batch_match_table or "shelf_evidence_indexed" not in batch_cols:
+                    batch_fallback_sql = (
+                        "SELECT id, payload_encoding, payload FROM scoring_batches "
+                        "WHERE capture_status='complete'"
+                    )
+                else:
+                    batch_fallback_sql = (
+                        "SELECT id, payload_encoding, payload FROM scoring_batches "
+                        "WHERE shelf_evidence_indexed=0 AND capture_status='complete'"
+                    )
+                known_cids_by_scope = {
+                    scope: matched_cids_by_scope[scope] | newly_matched_cids_by_scope[scope]
+                    for scope, _ in lookup_scopes
+                }
+                for brow in connection.execute(batch_fallback_sql):
+                    bid = str(brow[0])
+                    bpayload = read_zlib_json_mapping(brow[1], brow[2])
+                    if bpayload is None:
+                        continue
+                    providers_by_cid = batch_shelf_providers_by_candidate(bpayload)
+                    inputs_by_cid: dict[int, Mapping[str, Any]] = {}
+                    if providers_by_cid:
+                        for cinput in bpayload.get("candidate_inputs") or ():
+                            if isinstance(cinput, Mapping):
+                                cid = snapshot_candidate_id(cinput)
+                                if cid is not None and cid in providers_by_cid:
+                                    inputs_by_cid[cid] = cinput
+                        for cout in bpayload.get("candidate_outputs") or ():
+                            if isinstance(cout, Mapping):
+                                cid = snapshot_candidate_id(cout)
+                                if (
+                                    cid is not None
+                                    and cid in providers_by_cid
+                                    and cid not in inputs_by_cid
+                                ):
+                                    inputs_by_cid[cid] = cout
+                        for cid, item_provs in providers_by_cid.items():
+                            csnap = inputs_by_cid.get(cid)
+                            csnap_identity = (
+                                _archive_snapshot_identity_row(csnap)
+                                if csnap is not None
+                                else None
+                            )
+                            for scope, shelf_lookup in lookup_scopes:
+                                if not providers_match_filter(item_provs, scope):
+                                    continue
+                                if cid in known_cids_by_scope[scope] or (
+                                    csnap_identity is not None
+                                    and shelf_lookup.matches(csnap_identity)
+                                ):
+                                    scoring_batch_ids.add(bid)
+                                    if cid > 0 and cid not in matched_cids_by_scope[scope]:
+                                        newly_matched_cids_by_scope[scope].add(cid)
+                                        known_cids_by_scope[scope].add(cid)
+                    for cout in bpayload.get("candidate_outputs") or ():
+                        if (
+                            isinstance(cout, Mapping)
+                            and snapshot_candidate_id(cout) is None
+                        ):
+                            out_provs = snapshot_shelf_providers(cout)
+                            if not out_provs:
+                                continue
+                            cout_identity = _archive_snapshot_identity_row(cout)
+                            for scope, shelf_lookup in lookup_scopes:
+                                if providers_match_filter(
+                                    out_provs, scope
+                                ) and shelf_lookup.matches(cout_identity):
+                                    scoring_batch_ids.add(bid)
+
+            for scope, _shelf_lookup in lookup_scopes:
+                newly_cids = newly_matched_cids_by_scope[scope]
+                if not newly_cids:
+                    continue
+                matched_cids_by_scope[scope].update(newly_cids)
+                if has_batch_match_table:
+                    _, _, prov_filter = encoded_by_scope[scope]
+                    followup_cand_encoded = sorted(
+                        encode_shelf_candidate_key(cid) for cid in newly_cids
+                    )
+                    followup_batches, _ = query_scoring_batch_shelf_matches(
+                        connection,
+                        key_kind="candidate",
+                        encoded_keys=followup_cand_encoded,
+                        providers=prov_filter,
+                    )
+                    scoring_batch_ids.update(followup_batches)
+
+            has_exposure_match_table = (
+                "recommendation_exposure_shelf_matches" in existing_tables
+                and "shelf_provider" in _cols("recommendation_exposure_shelf_matches")
             )
-        if not clear_all_evidence:
+            if has_exposure_match_table:
+                for scope, _shelf_lookup in lookup_scopes:
+                    any_enc, exact_enc, prov_filter = encoded_by_scope[scope]
+                    cand_enc = sorted(
+                        encode_shelf_candidate_key(cid)
+                        for cid in matched_cids_by_scope[scope]
+                    )
+                    for kind, keys in (
+                        ("exact", any_enc),
+                        ("prefix", exact_enc),
+                        ("candidate", cand_enc),
+                    ):
+                        if not keys:
+                            continue
+                        exp_runs, exp_pairs, exp_cids = query_exposure_shelf_matches(
+                            connection,
+                            key_kind=kind,
+                            encoded_keys=keys,
+                            providers=prov_filter,
+                        )
+                        selected_runs.update(exp_runs)
+                        tainted_shelf_exposures.update(exp_pairs)
+                        matched_cids_by_scope[scope].update(exp_cids)
+
+            if "recommendation_evidence_exposures" in existing_tables:
+                exposure_cols = _cols("recommendation_evidence_exposures")
+                if (
+                    not has_exposure_match_table
+                    or "shelf_evidence_indexed" not in exposure_cols
+                ):
+                    exposure_fallback_sql = (
+                        "SELECT run_id, candidate_id, candidate_snapshot_json "
+                        "FROM recommendation_evidence_exposures "
+                        "WHERE candidate_snapshot_json LIKE '%to-read shelf%' "
+                        "OR candidate_snapshot_json LIKE '%to-read shelves%' "
+                        "OR candidate_snapshot_json LIKE '%shelf_boost%' "
+                        "OR candidate_snapshot_json LIKE '%on_goodreads_to_read%' "
+                        "OR candidate_snapshot_json LIKE '%on_storygraph_to_read%'"
+                    )
+                else:
+                    exposure_fallback_sql = (
+                        "SELECT run_id, candidate_id, candidate_snapshot_json "
+                        "FROM recommendation_evidence_exposures "
+                        "WHERE shelf_evidence_indexed=0"
+                    )
+                newly_exp_cids_by_scope: dict[str | None, set[int]] = {
+                    scope: set() for scope, _ in lookup_scopes
+                }
+                for erow in connection.execute(exposure_fallback_sql):
+                    rid = str(erow[0] or "")
+                    if not rid:
+                        continue
+                    try:
+                        esnap = json.loads(erow[2] or "{}")
+                    except Exception:
+                        continue
+                    if not isinstance(esnap, Mapping):
+                        continue
+                    exp_provs = snapshot_shelf_providers(esnap)
+                    if not exp_provs:
+                        continue
+                    raw_cid = erow[1]
+                    cid = (
+                        int(raw_cid)
+                        if raw_cid is not None and not isinstance(raw_cid, bool) and int(raw_cid) > 0
+                        else None
+                    )
+                    esnap_identity = _archive_snapshot_identity_row(esnap)
+                    for scope, shelf_lookup in lookup_scopes:
+                        if not providers_match_filter(exp_provs, scope):
+                            continue
+                        if (
+                            cid is not None and cid in matched_cids_by_scope[scope]
+                        ) or shelf_lookup.matches(esnap_identity):
+                            selected_runs.add(rid)
+                            if cid is not None:
+                                tainted_shelf_exposures.add((rid, cid))
+                                if cid not in matched_cids_by_scope[scope]:
+                                    matched_cids_by_scope[scope].add(cid)
+                                    newly_exp_cids_by_scope[scope].add(cid)
+                if has_exposure_match_table:
+                    for scope, _shelf_lookup in lookup_scopes:
+                        new_exp_cids = newly_exp_cids_by_scope[scope]
+                        if not new_exp_cids:
+                            continue
+                        _, _, prov_filter = encoded_by_scope[scope]
+                        exp_runs, exp_pairs, _ = query_exposure_shelf_matches(
+                            connection,
+                            key_kind="candidate",
+                            encoded_keys=sorted(
+                                encode_shelf_candidate_key(cid) for cid in new_exp_cids
+                            ),
+                            providers=prov_filter,
+                        )
+                        selected_runs.update(exp_runs)
+                        tainted_shelf_exposures.update(exp_pairs)
+
+            has_run_match_table = (
+                "recommendation_run_shelf_matches" in existing_tables
+                and "shelf_provider" in _cols("recommendation_run_shelf_matches")
+            )
+            if has_run_match_table:
+                for scope, _shelf_lookup in lookup_scopes:
+                    any_enc, exact_enc, prov_filter = encoded_by_scope[scope]
+                    cand_enc = sorted(
+                        encode_shelf_candidate_key(cid)
+                        for cid in matched_cids_by_scope[scope]
+                    )
+                    for kind, keys in (
+                        ("exact", any_enc),
+                        ("prefix", exact_enc),
+                        ("candidate", cand_enc),
+                    ):
+                        if not keys:
+                            continue
+                        selected_runs.update(
+                            query_run_shelf_matches_table(
+                                connection,
+                                "recommendation_run_shelf_matches",
+                                key_kind=kind,
+                                encoded_keys=keys,
+                                providers=prov_filter,
+                            )
+                        )
+
+            if "recommendation_run_evidence" in existing_tables:
+                run_cols = _cols("recommendation_run_evidence")
+                if not has_run_match_table or "shelf_evidence_indexed" not in run_cols:
+                    run_fallback_sql = (
+                        "SELECT run_id, payload_encoding, payload "
+                        "FROM recommendation_run_evidence "
+                        "WHERE capture_status='complete'"
+                    )
+                else:
+                    run_fallback_sql = (
+                        "SELECT run_id, payload_encoding, payload "
+                        "FROM recommendation_run_evidence "
+                        "WHERE shelf_evidence_indexed=0 AND capture_status='complete'"
+                    )
+                for rrow in connection.execute(run_fallback_sql):
+                    rid = str(rrow[0] or "")
+                    if not rid or rid in selected_runs:
+                        continue
+                    rpayload = read_zlib_json_mapping(rrow[1], rrow[2])
+                    if rpayload is None:
+                        continue
+                    pools = rpayload.get("pools")
+                    if not isinstance(pools, Mapping):
+                        continue
+                    matched_this_run = False
+                    for cid, pitem, pprovs in iter_run_shelf_evidenced_snapshots(
+                        pools, stage_delta_keys=_STAGE_DELTA_KEY_SET
+                    ):
+                        pitem_identity = _archive_snapshot_identity_row(pitem)
+                        for scope, shelf_lookup in lookup_scopes:
+                            if not providers_match_filter(pprovs, scope):
+                                continue
+                            if (
+                                cid is not None and cid in matched_cids_by_scope[scope]
+                            ) or shelf_lookup.matches(pitem_identity):
+                                selected_runs.add(rid)
+                                matched_this_run = True
+                                break
+                        if matched_this_run:
+                            break
+
+    if candidates:
+        if "scoring_batch_candidates" in existing_tables:
+            scoring_batch_ids.update(
+                str(row[0])
+                for row in connection.execute(
+                    "SELECT batch_id FROM scoring_batch_candidates "
+                    f"WHERE candidate_id IN ({marks})",
+                    candidates,
+                )
+                if row[0]
+            )
+        if "candidates" in existing_tables and "score_batch_id" in _cols("candidates"):
+            scoring_batch_ids.update(
+                str(row[0])
+                for row in connection.execute(
+                    "SELECT score_batch_id FROM candidates "
+                    f"WHERE id IN ({marks}) AND score_batch_id IS NOT NULL",
+                    candidates,
+                )
+                if row[0]
+            )
+    if reads:
+        if "scoring_batch_reads" in existing_tables:
+            for start in range(0, len(reads), 400):
+                batch = reads[start : start + 400]
+                read_marks = ",".join("?" for _ in batch)
+                scoring_batch_ids.update(
+                    str(row[0])
+                    for row in connection.execute(
+                        "SELECT DISTINCT batch_id FROM scoring_batch_reads "
+                        f"WHERE read_id IN ({read_marks})",
+                        batch,
+                    )
+                    if row[0]
+                )
+        if not clear_all_evidence and "reads" in existing_tables:
             from .identity import AsymmetricIdentityLookup
+
+            read_cols = _cols("reads")
+            has_read_meta = "read_metadata" in existing_tables
+            meta_cols = _cols("read_metadata") if has_read_meta else set()
+            add_authors_expr = (
+                "r.additional_authors" if "additional_authors" in read_cols else "''"
+            )
+            isbn_expr = "r.isbn" if "isbn" in read_cols else "''"
+            ol_expr = (
+                "r.openlibrary_work_id" if "openlibrary_work_id" in read_cols else "''"
+            )
+            if has_read_meta:
+                m_work_expr = (
+                    "m.verified_work_id" if "verified_work_id" in meta_cols else "''"
+                )
+                m_prov_expr = (
+                    "m.identity_provider"
+                    if "identity_provider" in meta_cols
+                    else "''"
+                )
+                m_prov_id_expr = (
+                    "m.identity_provider_id"
+                    if "identity_provider_id" in meta_cols
+                    else "''"
+                )
+                meta_join = "LEFT JOIN read_metadata m ON m.read_id=r.id"
+            else:
+                m_work_expr = "''"
+                m_prov_expr = "''"
+                m_prov_id_expr = "''"
+                meta_join = ""
 
             purged_read_rows: list[dict[str, Any]] = []
             for start in range(0, len(reads), 400):
                 batch = reads[start : start + 400]
                 read_marks = ",".join("?" for _ in batch)
-                for rrow in connection.execute(
-                    "SELECT r.title, r.author, r.additional_authors, r.isbn, r.openlibrary_work_id, "
-                    "m.verified_work_id AS quality_work_id, m.identity_provider AS quality_provider, "
-                    "m.identity_provider_id AS quality_provider_id "
-                    f"FROM reads r LEFT JOIN read_metadata m ON m.read_id=r.id "
+                rcursor = connection.execute(
+                    f"SELECT r.title, r.author, {add_authors_expr} AS additional_authors, "
+                    f"{isbn_expr} AS isbn, {ol_expr} AS openlibrary_work_id, "
+                    f"{m_work_expr} AS quality_work_id, "
+                    f"{m_prov_expr} AS quality_provider, "
+                    f"{m_prov_id_expr} AS quality_provider_id "
+                    f"FROM reads r {meta_join} "
                     f"WHERE r.id IN ({read_marks})",
                     batch,
-                ).fetchall():
-                    purged_read_rows.append(dict(rrow))
+                )
+                rcol_names = [desc[0] for desc in rcursor.description]
+                for rrow in rcursor:
+                    purged_read_rows.append(
+                        dict(rrow)
+                        if isinstance(rrow, Mapping)
+                        else dict(zip(rcol_names, rrow))
+                    )
             purged_read_lookup = AsymmetricIdentityLookup.from_rows(purged_read_rows)
             if purged_read_lookup:
-                for brow in connection.execute(
-                    "SELECT id, payload_encoding, payload FROM scoring_batches "
-                    "WHERE capture_status='complete'"
-                ).fetchall():
-                    bid = str(brow["id"])
-                    if bid in scoring_batch_ids:
-                        continue
-                    bpayload = read_zlib_json_mapping(brow["payload_encoding"], brow["payload"])
-                    if bpayload is None:
-                        continue
-                    boosted_ids = _batch_payload_has_any_shelf_evidence(bpayload)
-                    if not boosted_ids:
-                        continue
-                    for cinput in bpayload.get("candidate_inputs") or ():
-                        if (
-                            isinstance(cinput, Mapping)
-                            and cinput.get("id") is not None
-                            and not isinstance(cinput.get("id"), bool)
-                            and int(cinput["id"]) in boosted_ids
-                            and purged_read_lookup.matches(cinput)
-                        ):
-                            scoring_batch_ids.add(bid)
-                            break
-    if clear_scoring_batches:
+                live_matched_read_cids: set[int] = set()
+                for cdict in _iter_live_candidate_identities(
+                    connection, existing_tables, _cols
+                ):
+                    if purged_read_lookup.matches(cdict):
+                        live_matched_read_cids.add(int(cdict["id"]))
+                        if cdict.get("score_batch_id") and candidate_has_shelf_evidence(cdict):
+                            scoring_batch_ids.add(str(cdict["score_batch_id"]))
+
+                newly_matched_read_cids: set[int] = set()
+                has_batch_match_table = (
+                    "scoring_batch_shelf_matches" in existing_tables
+                    and "shelf_provider" in _cols("scoring_batch_shelf_matches")
+                )
+                if has_batch_match_table:
+                    read_any_encoded = sorted(
+                        encode_shelf_match_key(key)
+                        for key in purged_read_lookup.any_match_keys
+                    )
+                    read_exact_encoded = sorted(
+                        encode_shelf_match_key(key)
+                        for key in purged_read_lookup.exact_match_keys
+                    )
+                    read_cand_encoded = sorted(
+                        encode_shelf_candidate_key(cid)
+                        for cid in live_matched_read_cids
+                    )
+                    for kind, keys in (
+                        ("exact", read_any_encoded),
+                        ("prefix", read_exact_encoded),
+                        ("candidate", read_cand_encoded),
+                    ):
+                        if not keys:
+                            continue
+                        found_batches, found_cids = query_scoring_batch_shelf_matches(
+                            connection, key_kind=kind, encoded_keys=keys
+                        )
+                        scoring_batch_ids.update(found_batches)
+                        newly_matched_read_cids.update(
+                            found_cids - live_matched_read_cids
+                        )
+
+                if "scoring_batches" in existing_tables:
+                    batch_cols = _cols("scoring_batches")
+                    if (
+                        not has_batch_match_table
+                        or "shelf_evidence_indexed" not in batch_cols
+                    ):
+                        read_batch_fallback_sql = (
+                            "SELECT id, payload_encoding, payload FROM scoring_batches "
+                            "WHERE capture_status='complete'"
+                        )
+                    else:
+                        read_batch_fallback_sql = (
+                            "SELECT id, payload_encoding, payload FROM scoring_batches "
+                            "WHERE shelf_evidence_indexed=0 AND capture_status='complete'"
+                        )
+                    known_read_cids = live_matched_read_cids | newly_matched_read_cids
+                    for brow in connection.execute(read_batch_fallback_sql):
+                        bid = str(brow[0])
+                        if bid in scoring_batch_ids:
+                            continue
+                        bpayload = read_zlib_json_mapping(brow[1], brow[2])
+                        if bpayload is None:
+                            continue
+                        boosted_ids = batch_payload_shelf_candidate_ids(bpayload)
+                        if boosted_ids:
+                            inputs_by_cid: dict[int, Mapping[str, Any]] = {}
+                            for cinput in bpayload.get("candidate_inputs") or ():
+                                if isinstance(cinput, Mapping):
+                                    cid = snapshot_candidate_id(cinput)
+                                    if cid is not None and cid in boosted_ids:
+                                        inputs_by_cid[cid] = cinput
+                            for cout in bpayload.get("candidate_outputs") or ():
+                                if isinstance(cout, Mapping):
+                                    cid = snapshot_candidate_id(cout)
+                                    if (
+                                        cid is not None
+                                        and cid in boosted_ids
+                                        and cid not in inputs_by_cid
+                                    ):
+                                        inputs_by_cid[cid] = cout
+                            for cid in boosted_ids:
+                                csnap = inputs_by_cid.get(cid)
+                                if cid in known_read_cids or (
+                                    csnap is not None
+                                    and purged_read_lookup.matches(
+                                        _archive_snapshot_identity_row(csnap)
+                                    )
+                                ):
+                                    scoring_batch_ids.add(bid)
+                                    if cid > 0 and cid not in live_matched_read_cids:
+                                        newly_matched_read_cids.add(cid)
+                                        known_read_cids.add(cid)
+                        for cout in bpayload.get("candidate_outputs") or ():
+                            if (
+                                isinstance(cout, Mapping)
+                                and snapshot_candidate_id(cout) is None
+                                and candidate_has_shelf_evidence(cout)
+                                and purged_read_lookup.matches(
+                                    _archive_snapshot_identity_row(cout)
+                                )
+                            ):
+                                scoring_batch_ids.add(bid)
+                                break
+
+                if newly_matched_read_cids and has_batch_match_table:
+                    followup_read_cand_encoded = sorted(
+                        encode_shelf_candidate_key(cid)
+                        for cid in newly_matched_read_cids
+                    )
+                    followup_batches, _ = query_scoring_batch_shelf_matches(
+                        connection,
+                        key_kind="candidate",
+                        encoded_keys=followup_read_cand_encoded,
+                    )
+                    scoring_batch_ids.update(followup_batches)
+    if clear_scoring_batches and "scoring_batches" in existing_tables:
         scoring_batch_ids.update(
-            str(row["id"])
-            for row in connection.execute("SELECT id FROM scoring_batches").fetchall()
+            str(row[0])
+            for row in connection.execute("SELECT id FROM scoring_batches")
+            if row[0]
         )
-    if scoring_batch_ids:
+    if (
+        scoring_batch_ids
+        and "recommendation_run_evidence_scoring_batches" in existing_tables
+    ):
         ordered_batches = sorted(scoring_batch_ids)
         for start in range(0, len(ordered_batches), 400):
             batch = ordered_batches[start : start + 400]
             batch_marks = ",".join("?" for _ in batch)
             selected_runs.update(
-                str(row["run_id"])
+                str(row[0])
                 for row in connection.execute(
                     "SELECT run_id FROM recommendation_run_evidence_scoring_batches "
                     f"WHERE score_batch_id IN ({batch_marks})",
                     batch,
-                ).fetchall()
+                )
+                if row[0]
             )
     removed_scoring_batches = 0
-    if scoring_batch_ids:
+    if scoring_batch_ids and "scoring_batches" in existing_tables:
         score_batches = sorted(scoring_batch_ids)
+        has_cand_score_batch = (
+            "candidates" in existing_tables
+            and "score_batch_id" in _cols("candidates")
+        )
+        has_run_batch_links = (
+            "recommendation_run_evidence_scoring_batches" in existing_tables
+        )
         for start in range(0, len(score_batches), 400):
             batch = score_batches[start : start + 400]
             batch_marks = ",".join("?" for _ in batch)
@@ -2740,149 +3610,349 @@ def purge_recommendation_evidence(
                 connection.execute(
                     f"SELECT COUNT(*) count FROM scoring_batches WHERE id IN ({batch_marks})",
                     batch,
-                ).fetchone()["count"]
+                ).fetchone()[0]
             )
-            connection.execute(
-                f"UPDATE candidates SET score_batch_id=NULL WHERE score_batch_id IN ({batch_marks})",
-                batch,
-            )
-            connection.execute(
-                "DELETE FROM recommendation_run_evidence_scoring_batches "
-                f"WHERE score_batch_id IN ({batch_marks})",
-                batch,
-            )
+            if has_cand_score_batch:
+                connection.execute(
+                    f"UPDATE candidates SET score_batch_id=NULL WHERE score_batch_id IN ({batch_marks})",
+                    batch,
+                )
+            if has_run_batch_links:
+                connection.execute(
+                    "DELETE FROM recommendation_run_evidence_scoring_batches "
+                    f"WHERE score_batch_id IN ({batch_marks})",
+                    batch,
+                )
             connection.execute(
                 f"DELETE FROM scoring_batches WHERE id IN ({batch_marks})", batch
             )
 
     run_list = sorted(selected_runs)
     removed_runs = 0
+    purged_preserved_run_ids: set[str] = set()
     if run_list:
-        if preserve_runs:
+        if should_preserve_runs:
+            has_run_evidence = "recommendation_run_evidence" in existing_tables
+            has_run_batch_links = (
+                "recommendation_run_evidence_scoring_batches" in existing_tables
+            )
             for start in range(0, len(run_list), 400):
                 batch = run_list[start : start + 400]
                 run_marks = ",".join("?" for _ in batch)
-                removed_runs += int(
+                if has_run_evidence:
+                    purged_preserved_run_ids.update(
+                        str(row[0])
+                        for row in connection.execute(
+                            f"SELECT run_id FROM recommendation_run_evidence WHERE run_id IN ({run_marks})",
+                            batch,
+                        )
+                        if row[0]
+                    )
+                if has_run_batch_links:
                     connection.execute(
-                        f"SELECT COUNT(*) count FROM recommendation_run_evidence WHERE run_id IN ({run_marks})",
+                        "DELETE FROM recommendation_run_evidence_scoring_batches "
+                        f"WHERE run_id IN ({run_marks})",
                         batch,
-                    ).fetchone()["count"]
-                )
-                connection.execute(
-                    "DELETE FROM recommendation_run_evidence_scoring_batches "
-                    f"WHERE run_id IN ({run_marks})",
-                    batch,
-                )
-                connection.execute(
-                    f"DELETE FROM recommendation_run_evidence WHERE run_id IN ({run_marks})",
-                    batch,
-                )
+                    )
+                if has_run_evidence:
+                    connection.execute(
+                        f"DELETE FROM recommendation_run_evidence WHERE run_id IN ({run_marks})",
+                        batch,
+                    )
         else:
             purged_run_event_key_set: set[str] = set()
+            targeted_undo_key_set: set[str] = set()
+            candidate_scoped_undo_key_set: set[str] = set()
+            archived_run_event_tables = [
+                table
+                for table in (
+                    "recommendation_evidence_events",
+                    "recommendation_evidence_outcomes",
+                )
+                if table in existing_tables
+            ]
+            has_archived_events = "recommendation_evidence_events" in existing_tables
+            has_archived_outcomes = (
+                "recommendation_evidence_outcomes" in existing_tables
+            )
+            has_archived_exposures = (
+                "recommendation_evidence_exposures" in existing_tables
+            )
+            has_run_candidates = (
+                "recommendation_run_evidence_candidates" in existing_tables
+            )
+            has_runs_table = "recommendation_runs" in existing_tables
+            has_live_event_run_id = (
+                "recommendation_events" in existing_tables
+                and "run_id" in _cols("recommendation_events")
+            )
             for start in range(0, len(run_list), 400):
                 batch = run_list[start : start + 400]
                 run_marks = ",".join("?" for _ in batch)
-                purged_run_event_key_set.update(
-                    str(row["event_key"])
-                    for row in connection.execute(
-                        f"SELECT DISTINCT event_key FROM recommendation_evidence_events WHERE run_id IN ({run_marks}) "
-                        f"UNION SELECT DISTINCT event_key FROM recommendation_evidence_outcomes WHERE run_id IN ({run_marks})",
-                        (*batch, *batch),
-                    ).fetchall()
-                    if row["event_key"]
-                )
-                removed_runs += int(
+                if archived_run_event_tables:
+                    union_sql = " UNION ".join(
+                        f"SELECT DISTINCT event_key FROM {table} WHERE run_id IN ({run_marks})"
+                        for table in archived_run_event_tables
+                    )
+                    run_keys = [
+                        str(row[0])
+                        for row in connection.execute(
+                            union_sql, tuple(batch) * len(archived_run_event_tables)
+                        )
+                        if row[0]
+                    ]
+                    purged_run_event_key_set.update(run_keys)
+                    for key in run_keys:
+                        if key.startswith("feedback:"):
+                            targeted_undo_key_set.add(
+                                "undo-feedback:" + key[len("feedback:") :]
+                            )
+                if has_archived_events:
+                    cand_run_clauses: list[str] = []
+                    if has_archived_exposures:
+                        cand_run_clauses.append(
+                            f"EXISTS (SELECT 1 FROM recommendation_evidence_exposures ex WHERE ex.run_id IN ({run_marks}) AND ex.candidate_id=e.candidate_id)"
+                        )
+                    cand_run_clauses.append(
+                        f"EXISTS (SELECT 1 FROM recommendation_evidence_events e2 WHERE e2.run_id IN ({run_marks}) AND e2.candidate_id=e.candidate_id)"
+                    )
+                    if has_archived_outcomes:
+                        cand_run_clauses.append(
+                            f"EXISTS (SELECT 1 FROM recommendation_evidence_outcomes o2 WHERE o2.run_id IN ({run_marks}) AND o2.candidate_id=e.candidate_id)"
+                        )
+                    if has_run_candidates:
+                        cand_run_clauses.append(
+                            f"EXISTS (SELECT 1 FROM recommendation_run_evidence_candidates rc WHERE rc.run_id IN ({run_marks}) AND rc.candidate_id=e.candidate_id)"
+                        )
+                    ofb_any_guard = (
+                        "AND NOT EXISTS ("
+                        "    SELECT 1 FROM recommendation_evidence_outcomes ofb_any "
+                        "    WHERE ofb_any.event_key='feedback:' || substr(e.event_key, 15)"
+                        ") "
+                        if has_archived_outcomes
+                        else ""
+                    )
+                    candidate_scoped_undo_key_set.update(
+                        str(row[0])
+                        for row in connection.execute(
+                            "SELECT DISTINCT e.event_key "
+                            "FROM recommendation_evidence_events e "
+                            "WHERE e.run_id IS NULL AND e.event_key GLOB 'undo-feedback:*' "
+                            "AND NOT EXISTS ("
+                            "    SELECT 1 FROM recommendation_evidence_events ef_any "
+                            "    WHERE ef_any.run_id IS NOT NULL "
+                            "      AND ef_any.event_key='feedback:' || substr(e.event_key, 15)"
+                            ") "
+                            f"{ofb_any_guard}"
+                            f"AND ({' OR '.join(cand_run_clauses)})",
+                            tuple(batch) * len(cand_run_clauses),
+                        )
+                        if row[0]
+                    )
+                if has_runs_table:
+                    removed_runs += int(
+                        connection.execute(
+                            f"SELECT COUNT(*) count FROM recommendation_runs WHERE id IN ({run_marks})",
+                            batch,
+                        ).fetchone()[0]
+                    )
+                # Detach mutable first-party events for unrelated candidates to NULL
+                # before deleting the parent run; target candidate_ids, read_ids, and
+                # clear_all_evidence remove their own recommendation_events below.
+                if has_live_event_run_id:
                     connection.execute(
-                        f"SELECT COUNT(*) count FROM recommendation_runs WHERE id IN ({run_marks})",
+                        f"UPDATE recommendation_events SET run_id=NULL WHERE run_id IN ({run_marks})",
                         batch,
-                    ).fetchone()["count"]
-                )
-                # Existing run_id links use ON DELETE SET NULL, so remove those mutable
-                # event rows explicitly before deleting the parent run.
-                connection.execute(
-                    f"DELETE FROM recommendation_events WHERE run_id IN ({run_marks})",
-                    batch,
-                )
-                connection.execute(
-                    f"DELETE FROM recommendation_runs WHERE id IN ({run_marks})",
-                    batch,
-                )
-            purged_run_event_keys = sorted(purged_run_event_key_set)
-            for start in range(0, len(purged_run_event_keys), 400):
-                key_batch = purged_run_event_keys[start : start + 400]
-                key_marks = ",".join("?" for _ in key_batch)
-                connection.execute(
-                    "DELETE FROM recommendation_evidence_events "
-                    f"WHERE run_id IS NULL AND event_key IN ({key_marks}) "
-                    "AND NOT EXISTS ("
-                    "SELECT 1 FROM recommendation_evidence_events e2 "
-                    "WHERE e2.event_key=recommendation_evidence_events.event_key "
-                    "AND e2.run_id IS NOT NULL) "
-                    "AND NOT EXISTS ("
+                    )
+                if has_runs_table:
+                    connection.execute(
+                        f"DELETE FROM recommendation_runs WHERE id IN ({run_marks})",
+                        batch,
+                    )
+            if has_archived_events:
+                outcome_guard = (
+                    " AND NOT EXISTS ("
                     "SELECT 1 FROM recommendation_evidence_outcomes o2 "
-                    "WHERE o2.event_key=recommendation_evidence_events.event_key)",
-                    key_batch,
+                    "WHERE o2.event_key=recommendation_evidence_events.event_key)"
+                    if has_archived_outcomes
+                    else ""
                 )
-    if candidates:
-        connection.execute(
-            f"DELETE FROM recommendation_events WHERE candidate_id IN ({marks})",
-            candidates,
-        )
-        connection.execute(
-            f"DELETE FROM feedback WHERE candidate_id IN ({marks})", candidates
-        )
-        connection.execute(
-            f"DELETE FROM recommendation_evidence_events WHERE candidate_id IN ({marks})",
-            candidates,
-        )
-        connection.execute(
-            f"DELETE FROM recommendation_evidence_outcomes WHERE candidate_id IN ({marks})",
-            candidates,
-        )
-        connection.execute(
-            f"DELETE FROM recommendation_evidence_exposures WHERE candidate_id IN ({marks})",
-            candidates,
-        )
-    if reads:
-        for start in range(0, len(reads), 400):
-            batch = reads[start : start + 400]
-            read_marks = ",".join("?" for _ in batch)
-            connection.execute(
-                f"DELETE FROM recommendation_outcomes WHERE read_id IN ({read_marks})",
-                batch,
+                non_undo_keys = sorted(
+                    purged_run_event_key_set
+                    - targeted_undo_key_set
+                    - candidate_scoped_undo_key_set
+                )
+                for start in range(0, len(non_undo_keys), 400):
+                    key_batch = non_undo_keys[start : start + 400]
+                    key_marks = ",".join("?" for _ in key_batch)
+                    connection.execute(
+                        "DELETE FROM recommendation_evidence_events "
+                        f"WHERE run_id IS NULL AND event_key IN ({key_marks}) "
+                        "AND NOT EXISTS ("
+                        "SELECT 1 FROM recommendation_evidence_events e2 "
+                        "WHERE e2.event_key=recommendation_evidence_events.event_key "
+                        f"AND e2.run_id IS NOT NULL){outcome_guard}",
+                        key_batch,
+                    )
+                ofb_guard = (
+                    " AND NOT EXISTS ("
+                    "SELECT 1 FROM recommendation_evidence_outcomes ofb "
+                    "WHERE ofb.event_key='feedback:' || substr(recommendation_evidence_events.event_key, 15))"
+                    if has_archived_outcomes
+                    else ""
+                )
+                targeted_undo_keys = sorted(targeted_undo_key_set)
+                for start in range(0, len(targeted_undo_keys), 400):
+                    key_batch = targeted_undo_keys[start : start + 400]
+                    key_marks = ",".join("?" for _ in key_batch)
+                    connection.execute(
+                        "DELETE FROM recommendation_evidence_events "
+                        f"WHERE run_id IS NULL AND event_key IN ({key_marks}) "
+                        "AND NOT EXISTS ("
+                        "SELECT 1 FROM recommendation_evidence_events e2 "
+                        "WHERE e2.event_key=recommendation_evidence_events.event_key "
+                        f"AND e2.run_id IS NOT NULL){outcome_guard} "
+                        "AND NOT EXISTS ("
+                        "SELECT 1 FROM recommendation_evidence_events ef "
+                        "WHERE ef.run_id IS NOT NULL "
+                        f"  AND ef.event_key='feedback:' || substr(recommendation_evidence_events.event_key, 15)){ofb_guard}",
+                        key_batch,
+                    )
+                cand_surviving_guards: list[str] = []
+                if has_archived_exposures:
+                    cand_surviving_guards.append(
+                        "AND NOT EXISTS ("
+                        "SELECT 1 FROM recommendation_evidence_exposures ex "
+                        "WHERE ex.candidate_id=recommendation_evidence_events.candidate_id)"
+                    )
+                cand_surviving_guards.append(
+                    "AND NOT EXISTS ("
+                    "SELECT 1 FROM recommendation_evidence_events ec "
+                    "WHERE ec.run_id IS NOT NULL "
+                    "  AND ec.candidate_id=recommendation_evidence_events.candidate_id)"
+                )
+                if has_archived_outcomes:
+                    cand_surviving_guards.append(
+                        "AND NOT EXISTS ("
+                        "SELECT 1 FROM recommendation_evidence_outcomes oc "
+                        "WHERE oc.candidate_id=recommendation_evidence_events.candidate_id)"
+                    )
+                cand_surviving_sql = " ".join(cand_surviving_guards)
+                candidate_scoped_undo_keys = sorted(
+                    candidate_scoped_undo_key_set - targeted_undo_key_set
+                )
+                for start in range(0, len(candidate_scoped_undo_keys), 400):
+                    key_batch = candidate_scoped_undo_keys[start : start + 400]
+                    key_marks = ",".join("?" for _ in key_batch)
+                    connection.execute(
+                        "DELETE FROM recommendation_evidence_events "
+                        f"WHERE run_id IS NULL AND event_key IN ({key_marks}) "
+                        "AND NOT EXISTS ("
+                        "SELECT 1 FROM recommendation_evidence_events e2 "
+                        "WHERE e2.event_key=recommendation_evidence_events.event_key "
+                        f"AND e2.run_id IS NOT NULL){outcome_guard} "
+                        f"{cand_surviving_sql}",
+                        key_batch,
+                    )
+    if (
+        should_preserve_runs
+        and tainted_shelf_exposures
+        and "recommendation_evidence_exposures" in existing_tables
+    ):
+        for exp_run_id, exp_cid in sorted(tainted_shelf_exposures):
+            cur = connection.execute(
+                "DELETE FROM recommendation_evidence_exposures WHERE run_id=? AND candidate_id=?",
+                (exp_run_id, exp_cid),
             )
+            if cur.rowcount and cur.rowcount > 0:
+                purged_preserved_run_ids.add(exp_run_id)
+    if should_preserve_runs:
+        removed_runs = len(purged_preserved_run_ids)
+    if candidates:
+        for table in (
+            "recommendation_events",
+            "feedback",
+            "recommendation_evidence_events",
+            "recommendation_evidence_outcomes",
+            "recommendation_evidence_exposures",
+        ):
+            if table in existing_tables:
+                connection.execute(
+                    f"DELETE FROM {table} WHERE candidate_id IN ({marks})",
+                    candidates,
+                )
+    if reads:
+        if "recommendation_outcomes" in existing_tables:
+            for start in range(0, len(reads), 400):
+                batch = reads[start : start + 400]
+                read_marks = ",".join("?" for _ in batch)
+                connection.execute(
+                    f"DELETE FROM recommendation_outcomes WHERE read_id IN ({read_marks})",
+                    batch,
+                )
         for start in range(0, len(read_event_keys), 400):
             batch = read_event_keys[start : start + 400]
             event_marks = ",".join("?" for _ in batch)
-            connection.execute(
-                "DELETE FROM recommendation_outcomes WHERE event_id IN ("
-                f"SELECT id FROM recommendation_events WHERE event_key IN ({event_marks}))",
-                batch,
-            )
-            connection.execute(
-                f"DELETE FROM recommendation_evidence_outcomes WHERE event_key IN ({event_marks})",
-                batch,
-            )
-            connection.execute(
-                f"DELETE FROM recommendation_events WHERE event_key IN ({event_marks})",
-                batch,
-            )
-            connection.execute(
-                f"DELETE FROM recommendation_evidence_events WHERE event_key IN ({event_marks})",
-                batch,
-            )
+            if (
+                "recommendation_outcomes" in existing_tables
+                and "recommendation_events" in existing_tables
+                and "event_key" in _cols("recommendation_events")
+            ):
+                connection.execute(
+                    "DELETE FROM recommendation_outcomes WHERE event_id IN ("
+                    f"SELECT id FROM recommendation_events WHERE event_key IN ({event_marks}))",
+                    batch,
+                )
+            if "recommendation_evidence_outcomes" in existing_tables:
+                connection.execute(
+                    f"DELETE FROM recommendation_evidence_outcomes WHERE event_key IN ({event_marks})",
+                    batch,
+                )
+            if (
+                "recommendation_events" in existing_tables
+                and "event_key" in _cols("recommendation_events")
+            ):
+                connection.execute(
+                    f"DELETE FROM recommendation_events WHERE event_key IN ({event_marks})",
+                    batch,
+                )
+            if "recommendation_evidence_events" in existing_tables:
+                connection.execute(
+                    f"DELETE FROM recommendation_evidence_events WHERE event_key IN ({event_marks})",
+                    batch,
+                )
     if clear_all_evidence:
-        connection.execute("DELETE FROM recommendation_events")
-        connection.execute("DELETE FROM recommendation_evidence_events")
-        connection.execute("DELETE FROM recommendation_evidence_outcomes")
-        connection.execute("DELETE FROM recommendation_evidence_exposures")
-    removed_vectors = connection.execute(
-        "DELETE FROM recommendation_evidence_vectors WHERE NOT EXISTS ("
-        "SELECT 1 FROM recommendation_run_evidence_vectors r "
-        "WHERE r.artifact_hash=recommendation_evidence_vectors.artifact_hash) "
-        "AND NOT EXISTS (SELECT 1 FROM scoring_batch_vectors s "
-        "WHERE s.artifact_hash=recommendation_evidence_vectors.artifact_hash)"
-    ).rowcount
+        for table in (
+            "recommendation_events",
+            "recommendation_evidence_events",
+            "recommendation_evidence_outcomes",
+            "recommendation_evidence_exposures",
+        ):
+            if table in existing_tables:
+                connection.execute(f"DELETE FROM {table}")
+    removed_vectors = 0
+    if "recommendation_evidence_vectors" in existing_tables:
+        vector_guards: list[str] = []
+        if "recommendation_run_evidence_vectors" in existing_tables:
+            vector_guards.append(
+                "NOT EXISTS (SELECT 1 FROM recommendation_run_evidence_vectors r "
+                "WHERE r.artifact_hash=recommendation_evidence_vectors.artifact_hash)"
+            )
+        if "scoring_batch_vectors" in existing_tables:
+            vector_guards.append(
+                "NOT EXISTS (SELECT 1 FROM scoring_batch_vectors s "
+                "WHERE s.artifact_hash=recommendation_evidence_vectors.artifact_hash)"
+            )
+        where_clause = f" WHERE {' AND '.join(vector_guards)}" if vector_guards else ""
+        removed_vectors = connection.execute(
+            f"DELETE FROM recommendation_evidence_vectors{where_clause}"
+        ).rowcount
+    if shelf_rows and not clear_all_evidence and (
+        removed_scoring_batches > 0
+        or removed_runs > 0
+        or shelf_explanation_cleared
+    ):
+        _schedule_rescore_if_needed(connection)
     return {
         "runs_removed": removed_runs,
         "scoring_batches_removed": removed_scoring_batches,

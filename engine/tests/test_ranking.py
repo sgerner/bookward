@@ -452,6 +452,92 @@ def test_format_recommendation_item_normalizes_legacy_explanations():
     ]
 
 
+def test_rank_candidates_indexes_additional_authors_and_deduplicates_shared_reads():
+    reads = [
+        {
+            **book(1, "This Is How You Lose the Time War", "Amal El-Mohtar", rating=5),
+            "additional_authors": "Max Gladstone",
+        },
+        book(2, "Baseline Book A", "Neutral Writer A", rating=3),
+        book(3, "Baseline Book B", "Neutral Writer B", rating=3),
+    ]
+    read_vectors = [[1.0, 0.0], [0.0, 1.0], [0.0, 1.0]]
+    candidates = [
+        book(10, "Solo Amal Novel", "Amal El-Mohtar"),
+        book(11, "Solo Max Novel", "Max Gladstone (Goodreads Author)"),
+        book(12, "Second Time Collaboration", "Amal El-Mohtar & Max Gladstone"),
+        book(13, "Unrelated Novel", "Someone Else"),
+    ]
+    candidate_vectors = [[0.6, 0.8]] * len(candidates)
+
+    ranked = {
+        item["id"]: item
+        for item in rank_candidates(reads, read_vectors, candidates, candidate_vectors)
+    }
+
+    assert ranked[10]["score"] > ranked[13]["score"]
+    # Solo primary, role-tagged secondary, and co-authored candidates receive the exact same
+    # single-read author_delta without double counting the shared collaboration.
+    assert ranked[10]["score"] == ranked[11]["score"] == ranked[12]["score"]
+    for cid in (10, 11, 12):
+        assert "You rated a book by this author highly" in ranked[cid]["explanation"]
+
+
+def test_rank_candidates_never_treats_placeholder_or_empty_authors_as_shared_contributor():
+    reads = [
+        book(1, "Anonymous Anthology", "Various", rating=5),
+        book(2, "Orphaned Import", "Unknown author", rating=1),
+        book(3, "Blank Author Read", "", rating=5),
+        book(4, "Anchor Read", "Real Author", rating=3),
+    ]
+    read_vectors = [[0.0, 1.0]] * len(reads)
+    candidates = [
+        book(10, "Candidate Various", "Various"),
+        book(11, "Candidate Unknown", "Unknown author"),
+        book(12, "Candidate Blank", ""),
+        book(13, "Candidate Fresh", "Unseen Writer"),
+    ]
+    candidate_vectors = [[1.0, 0.0]] * len(candidates)
+
+    ranked = {
+        item["id"]: item
+        for item in rank_candidates(reads, read_vectors, candidates, candidate_vectors)
+    }
+
+    assert (
+        ranked[10]["score"]
+        == ranked[11]["score"]
+        == ranked[12]["score"]
+        == ranked[13]["score"]
+    )
+    for cid in (10, 11, 12):
+        joined = " ".join(ranked[cid]["explanation"])
+        assert "by this author" not in joined
+        assert "mixed ratings" not in joined
+
+
+def test_normalize_explanation_items_names_clean_coauthor_and_preserves_section_order():
+    from afterword_engine.ranking import normalize_explanation_items
+
+    normalized = normalize_explanation_items(
+        [
+            "Reduced: catalog details are sparse",
+            "Moved up for variety so one author does not crowd your top picks",
+            "From Locus Magazine",
+            "Raised using books you shortlisted, added to Librarr, or rated highly (author terry pratchett)",
+            "Closest highly rated title: Going Postal",
+        ],
+        author="Neil Gaiman (Goodreads Author) & Terry Pratchett (Goodreads Author)",
+    )
+    assert normalized == [
+        "Raised using books you shortlisted, added to Librarr, or rated highly (author Terry Pratchett)",
+        "Closest highly rated title: Going Postal",
+        "From Locus Magazine",
+        "Moved up for variety so one author does not crowd your top picks",
+        "Reduced: catalog details are sparse",
+    ]
+
+
 def test_rank_candidates_retains_separate_ratings_for_numbered_series_volumes():
     reads = [
         book(1, "Heartstopper (Heartstopper, #1)", "Alice Oseman", 2),

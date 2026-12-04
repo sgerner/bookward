@@ -10,7 +10,8 @@ import time
 import weakref
 from collections.abc import Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from pathlib import Path
 from datetime import UTC, date, datetime, timedelta
 from .config import settings
@@ -35,6 +36,7 @@ from .tenancy import (
     active_restore_epoch_binding,
     bound_restore_epoch,
     current_profile_id,
+    has_database_path_override,
     profile_database_path,
     profile_scope,
     restore_epoch_latch_scope,
@@ -66,6 +68,10 @@ SECRET_SETTING_KEYS: frozenset[str] = frozenset(
 class RestoreEpochError(RuntimeError):
     """Raised when a pre-restore task attempts to write after profile recovery."""
 
+
+class JobClaimError(RuntimeError):
+    """Raised when a worker write stage has been cancelled or lost its job lease."""
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, secret INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS reads (id INTEGER PRIMARY KEY, title TEXT NOT NULL, author TEXT NOT NULL, rating REAL, read_at TEXT, isbn TEXT, source TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(title, author));
@@ -82,6 +88,8 @@ CREATE INDEX IF NOT EXISTS idx_reads_rating ON reads(rating);
 
 
 IMPRESSION_EFFECTIVE_TIME_INDEX_MIGRATION_VERSION = 38
+SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION = 39
+LLM_RERANK_SETTINGS_MIGRATION_VERSION = 40
 
 
 def sql_impression_timestamp_us(column_expr: str) -> str:
@@ -1608,7 +1616,7 @@ MIGRATIONS = [
         CREATE TABLE goodreads_shelf_items_v2 (
             id INTEGER PRIMARY KEY,
             shelf TEXT NOT NULL CHECK(shelf IN ('to-read', 'currently-reading')),
-            source TEXT NOT NULL DEFAULT 'goodreads_csv' CHECK(source IN ('goodreads_csv', 'goodreads_rss', 'legacy')),
+            source TEXT NOT NULL DEFAULT 'goodreads_csv' CHECK(source IN ('goodreads_csv', 'goodreads_rss', 'storygraph_csv', 'legacy')),
             title TEXT NOT NULL,
             author TEXT NOT NULL,
             isbn TEXT,
@@ -2102,6 +2110,82 @@ MIGRATIONS = [
         ANALYZE recommendation_impressions;
         """,
     ),
+    (
+        SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION,
+        """
+        -- DYNAMIC_BACKFILL_SHELF_EVIDENCE_MATCHES
+        ALTER TABLE scoring_batches
+            ADD COLUMN shelf_evidence_indexed INTEGER NOT NULL DEFAULT 0
+                CHECK(shelf_evidence_indexed IN (0, 1));
+        ALTER TABLE recommendation_run_evidence
+            ADD COLUMN shelf_evidence_indexed INTEGER NOT NULL DEFAULT 0
+                CHECK(shelf_evidence_indexed IN (0, 1));
+        ALTER TABLE recommendation_evidence_exposures
+            ADD COLUMN shelf_evidence_indexed INTEGER NOT NULL DEFAULT 0
+                CHECK(shelf_evidence_indexed IN (0, 1));
+
+        CREATE TABLE IF NOT EXISTS scoring_batch_shelf_matches (
+            key_kind TEXT NOT NULL CHECK(key_kind IN ('exact', 'prefix', 'candidate')),
+            match_key TEXT NOT NULL,
+            shelf_provider TEXT NOT NULL DEFAULT 'goodreads' CHECK(length(shelf_provider) > 0),
+            batch_id TEXT NOT NULL REFERENCES scoring_batches(id) ON DELETE CASCADE,
+            candidate_id INTEGER NOT NULL,
+            PRIMARY KEY (key_kind, match_key, shelf_provider, batch_id, candidate_id)
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS idx_scoring_batch_shelf_matches_batch
+            ON scoring_batch_shelf_matches(batch_id);
+        CREATE TRIGGER IF NOT EXISTS scoring_batch_shelf_matches_immutable
+        BEFORE UPDATE ON scoring_batch_shelf_matches
+        BEGIN SELECT RAISE(ABORT,'scoring batch shelf matches are immutable'); END;
+
+        CREATE TABLE IF NOT EXISTS recommendation_run_shelf_matches (
+            key_kind TEXT NOT NULL CHECK(key_kind IN ('exact', 'prefix', 'candidate')),
+            match_key TEXT NOT NULL,
+            shelf_provider TEXT NOT NULL DEFAULT 'goodreads' CHECK(length(shelf_provider) > 0),
+            run_id TEXT NOT NULL REFERENCES recommendation_run_evidence(run_id) ON DELETE CASCADE,
+            PRIMARY KEY (key_kind, match_key, shelf_provider, run_id)
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS idx_recommendation_run_shelf_matches_run
+            ON recommendation_run_shelf_matches(run_id);
+        CREATE TRIGGER IF NOT EXISTS recommendation_run_shelf_matches_immutable
+        BEFORE UPDATE ON recommendation_run_shelf_matches
+        BEGIN SELECT RAISE(ABORT,'recommendation run shelf matches are immutable'); END;
+
+        CREATE TABLE IF NOT EXISTS recommendation_exposure_shelf_matches (
+            key_kind TEXT NOT NULL CHECK(key_kind IN ('exact', 'prefix', 'candidate')),
+            match_key TEXT NOT NULL,
+            shelf_provider TEXT NOT NULL DEFAULT 'goodreads' CHECK(length(shelf_provider) > 0),
+            run_id TEXT NOT NULL,
+            candidate_id INTEGER NOT NULL,
+            PRIMARY KEY (key_kind, match_key, shelf_provider, run_id, candidate_id),
+            FOREIGN KEY (run_id, candidate_id)
+                REFERENCES recommendation_evidence_exposures(run_id, candidate_id)
+                ON DELETE CASCADE
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS idx_recommendation_exposure_shelf_matches_exposure
+            ON recommendation_exposure_shelf_matches(run_id, candidate_id);
+        CREATE TRIGGER IF NOT EXISTS recommendation_exposure_shelf_matches_immutable
+        BEFORE UPDATE ON recommendation_exposure_shelf_matches
+        BEGIN SELECT RAISE(ABORT,'recommendation exposure shelf matches are immutable'); END;
+
+        CREATE INDEX IF NOT EXISTS idx_scoring_batches_shelf_unindexed
+            ON scoring_batches(capture_status, id)
+            WHERE shelf_evidence_indexed = 0;
+        CREATE INDEX IF NOT EXISTS idx_recommendation_run_evidence_shelf_unindexed
+            ON recommendation_run_evidence(capture_status, run_id)
+            WHERE shelf_evidence_indexed = 0;
+        CREATE INDEX IF NOT EXISTS idx_recommendation_evidence_exposures_shelf_unindexed
+            ON recommendation_evidence_exposures(run_id, candidate_id)
+            WHERE shelf_evidence_indexed = 0;
+        """,
+    ),
+    (
+        LLM_RERANK_SETTINGS_MIGRATION_VERSION,
+        """
+        -- DYNAMIC_MIGRATE_LLM_RERANK_SETTINGS
+        SELECT 1;
+        """,
+    ),
 ]
 
 # Digest settings are stored in the same encrypted key/value store as the
@@ -2158,6 +2242,88 @@ class _ActiveWorkerJob:
     cancel: object
     loop_thread_id: int
     done: threading.Event
+
+
+@dataclass(eq=False)
+class _ActiveWriteStage:
+    cancelled: threading.Event
+    done: threading.Event
+    owner_thread_id: int | None = None
+    drain_deadline: float | None = None
+
+    def cancel(self) -> None:
+        self.cancelled.set()
+
+
+@dataclass(eq=False)
+class _ActiveJobClaim:
+    profile_id: str
+    db_path: str
+    job_id: str
+    lease_token: str
+    epoch: int | None = None
+    generation: int | None = None
+    stop_event: object = None
+    cancelled: threading.Event = field(default_factory=threading.Event)
+    lease_lost: threading.Event = field(default_factory=threading.Event)
+    closed: threading.Event = field(default_factory=threading.Event)
+    _guard: threading.Lock = field(default_factory=threading.Lock)
+    _active_write_stages: set[_ActiveWriteStage] = field(default_factory=set)
+
+    def mark_cancelled(
+        self, *, lease_lost: bool = False, lost_lease: bool = False
+    ) -> None:
+        if lease_lost or lost_lease:
+            self.lease_lost.set()
+        self.cancelled.set()
+        with self._guard:
+            stages = list(self._active_write_stages)
+        for stage in stages:
+            stage.cancel()
+
+    def mark_closed(self) -> None:
+        self.closed.set()
+        with self._guard:
+            stages = list(self._active_write_stages)
+        for stage in stages:
+            stage.cancel()
+
+    def register_write_stage(self, stage: _ActiveWriteStage) -> None:
+        with self._guard:
+            if self.cancelled.is_set() or self.closed.is_set():
+                stage.cancel()
+            self._active_write_stages.add(stage)
+
+    def unregister_write_stage(self, stage: _ActiveWriteStage) -> None:
+        with self._guard:
+            self._active_write_stages.discard(stage)
+
+    def active_write_stages(self) -> list[_ActiveWriteStage]:
+        with self._guard:
+            return list(self._active_write_stages)
+
+
+_CURRENT_WRITE_STAGE: ContextVar[_ActiveWriteStage | None] = ContextVar(
+    "afterword_current_write_stage", default=None
+)
+_ACTIVE_JOB_CLAIM: ContextVar[_ActiveJobClaim | None] = ContextVar(
+    "afterword_active_job_claim", default=None
+)
+
+
+def current_write_stage() -> _ActiveWriteStage | None:
+    return _CURRENT_WRITE_STAGE.get()
+
+
+def _is_current_write_stage_cancelled() -> bool:
+    stage = _CURRENT_WRITE_STAGE.get()
+    if stage is not None and stage.cancelled.is_set():
+        return True
+    claim = _ACTIVE_JOB_CLAIM.get()
+    return bool(
+        claim is not None
+        and (claim.cancelled.is_set() or claim.closed.is_set())
+    )
 
 
 TOMBSTONE_SUFFIX = ".bookward-deleted"
@@ -2275,8 +2441,25 @@ class _ProfileDatabaseLock:
         self._deleted = False
         self._restoring_count = 0
         self._quiesce_deadlines: dict[int, list[float]] = {}
+        self._quiesce_cleanup_by_thread: dict[int, int] = {}
         self._active_jobs: set[_ActiveWorkerJob] = set()
+        self._active_write_stages: set[_ActiveWriteStage] = set()
         self._active_schedulers: set[tuple[object, int]] = set()
+
+    def notify_waiters(self) -> None:
+        with self._condition:
+            self._condition.notify_all()
+
+    def register_write_stage(self, stage: _ActiveWriteStage) -> None:
+        with self._condition:
+            if self._deleted or self._closing_for_delete or self._restoring_count > 0:
+                stage.cancel()
+            self._active_write_stages.add(stage)
+
+    def unregister_write_stage(self, stage: _ActiveWriteStage) -> None:
+        with self._condition:
+            self._active_write_stages.discard(stage)
+            self._condition.notify_all()
 
     def _mark_deleted(self) -> None:
         with self._condition:
@@ -2379,14 +2562,38 @@ class _ProfileDatabaseLock:
             self._restoring_count += 1
             self._quiesce_deadlines.setdefault(current_thread, []).append(deadline)
             jobs_to_cancel = list(self._active_jobs)
+            stages_to_cancel = list(self._active_write_stages)
         try:
+            for stage in stages_to_cancel:
+                stage.cancel()
             for job_handle in jobs_to_cancel:
                 job_handle.cancel()
+            if stages_to_cancel or jobs_to_cancel:
+                with self._condition:
+                    self._condition.notify_all()
             for job_handle in jobs_to_cancel:
                 if job_handle.loop_thread_id == current_thread:
                     continue
                 remaining = max(0.0, deadline - time.monotonic())
                 job_handle.done.wait(timeout=remaining)
+            with self._condition:
+                while True:
+                    for stage in self._active_write_stages:
+                        if stage.owner_thread_id != current_thread:
+                            stage.cancel()
+                    connected_stage_active = any(
+                        stage.owner_thread_id is not None
+                        and stage.owner_thread_id != current_thread
+                        and self._connections_by_thread.get(stage.owner_thread_id, 0)
+                        > 0
+                        for stage in self._active_write_stages
+                    )
+                    if not connected_stage_active:
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self._condition.wait(timeout=remaining)
             with self._condition:
                 while any(
                     thread_id != current_thread
@@ -2415,8 +2622,14 @@ class _ProfileDatabaseLock:
             owns_connection = self._connections_by_thread.get(owner, 0) > 0
             if self._closing_for_delete and self._writer != owner and not owns_connection:
                 raise ProfileDeletedError("Profile has been deleted")
+            if not owns_connection and _is_current_write_stage_cancelled():
+                _verify_active_write_context()
+                raise JobClaimError(
+                    "Write stage cancelled before opening database connection"
+                )
             while (
                 not self._deleted
+                and not (not owns_connection and _is_current_write_stage_cancelled())
                 and (
                     self._writer not in (None, owner)
                     or (
@@ -2431,6 +2644,11 @@ class _ProfileDatabaseLock:
                 self._closing_for_delete and self._writer != owner and not owns_connection
             ):
                 raise ProfileDeletedError("Profile has been deleted")
+            if not owns_connection and _is_current_write_stage_cancelled():
+                _verify_active_write_context()
+                raise JobClaimError(
+                    "Write stage cancelled while waiting for profile lock"
+                )
             self._connections += 1
             self._connections_by_thread[owner] = (
                 self._connections_by_thread.get(owner, 0) + 1
@@ -2460,16 +2678,22 @@ class _ProfileDatabaseLock:
     @contextmanager
     def try_shared(self, *, allow_during_quiesce: bool = False):
         owner = threading.get_ident()
+        quiesce_cleanup = False
         with self._condition:
             if self._deleted:
                 raise ProfileDeletedError("Profile has been deleted")
             owns_connection = self._connections_by_thread.get(owner, 0) > 0
             if self._closing_for_delete and self._writer != owner and not owns_connection:
                 raise ProfileDeletedError("Profile has been deleted")
+            quiesce_expired = bool(self._quiesce_deadlines) and not any(
+                stack[-1] > time.monotonic()
+                for stack in self._quiesce_deadlines.values()
+                if stack
+            )
             restoring_blocked = (
                 self._restoring_count > 0
                 and self._writer != owner
-                and not allow_during_quiesce
+                and (not allow_during_quiesce or quiesce_expired)
             )
             if (
                 restoring_blocked
@@ -2487,10 +2711,26 @@ class _ProfileDatabaseLock:
                 self._connections_by_thread[owner] = (
                     self._connections_by_thread.get(owner, 0) + 1
                 )
+                if (
+                    self._restoring_count > 0
+                    and allow_during_quiesce
+                    and self._writer != owner
+                ):
+                    quiesce_cleanup = True
+                    self._quiesce_cleanup_by_thread[owner] = (
+                        self._quiesce_cleanup_by_thread.get(owner, 0) + 1
+                    )
         try:
             yield acquired
         finally:
             if acquired:
+                if quiesce_cleanup:
+                    with self._condition:
+                        cleanup_count = self._quiesce_cleanup_by_thread.get(owner, 0)
+                        if cleanup_count <= 1:
+                            self._quiesce_cleanup_by_thread.pop(owner, None)
+                        else:
+                            self._quiesce_cleanup_by_thread[owner] = cleanup_count - 1
                 self.release_connection(owner)
 
     def acquire(self, deadline: float | None = None) -> None:
@@ -2508,6 +2748,9 @@ class _ProfileDatabaseLock:
                 stack = self._quiesce_deadlines.get(owner)
                 if stack:
                     effective_deadline = stack[-1]
+            cleanup_grace_deadline = (
+                effective_deadline + 1.0 if effective_deadline is not None else None
+            )
             self._waiting_writers += 1
             try:
                 while (
@@ -2516,7 +2759,20 @@ class _ProfileDatabaseLock:
                     and (self._writer is not None or self._connections)
                 ):
                     if effective_deadline is not None:
-                        remaining = effective_deadline - time.monotonic()
+                        only_quiesce_cleanup = (
+                            self._writer is None
+                            and bool(self._connections_by_thread)
+                            and all(
+                                thread_id in self._quiesce_cleanup_by_thread
+                                for thread_id in self._connections_by_thread
+                            )
+                        )
+                        active_deadline = (
+                            cleanup_grace_deadline
+                            if only_quiesce_cleanup and cleanup_grace_deadline is not None
+                            else effective_deadline
+                        )
+                        remaining = active_deadline - time.monotonic()
                         if remaining <= 0:
                             from .backups import BackupError
 
@@ -2558,15 +2814,20 @@ class _ProfileDatabaseLock:
         owner = threading.get_ident()
         with self._condition:
             jobs_to_cancel = list(self._active_jobs)
+            stages_to_cancel = list(self._active_write_stages)
             if self._writer == owner:
                 self._write_depth += 1
                 self._closing_for_delete = True
                 self._deleted = True
+                for stage in stages_to_cancel:
+                    stage.cancel()
                 for job_handle in jobs_to_cancel:
                     job_handle.cancel()
             else:
                 self._closing_for_delete = True
                 self._waiting_writers += 1
+                for stage in stages_to_cancel:
+                    stage.cancel()
                 self._condition.notify_all()
                 try:
                     for job_handle in jobs_to_cancel:
@@ -2690,6 +2951,11 @@ def connect():
     if database_lock(db_path).is_deleted:
         raise ProfileDeletedError("Profile has been deleted")
     if not restore_fence_bypassed():
+        if (
+            _CURRENT_WRITE_STAGE.get() is not None
+            or _ACTIVE_JOB_CLAIM.get() is not None
+        ):
+            _verify_active_write_context(db_path)
         from .backups import has_restore_journal
 
         if has_restore_journal():
@@ -2844,6 +3110,125 @@ def bind_request_restore_epoch(path: str | Path | None = None):
         yield binding
 
 
+def _verify_active_write_context(path: str | Path | None = None) -> None:
+    resolved_path = str(Path(path) if path is not None else profile_database_path())
+    claim = _ACTIVE_JOB_CLAIM.get()
+    if (
+        claim is not None
+        and resolved_path == claim.db_path
+        and not restore_fence_bypassed()
+    ):
+        if (
+            claim.generation is not None
+            and profile_restore_generation(resolved_path) != claim.generation
+        ):
+            actual_epoch = recorded_restore_epoch(resolved_path)
+            raise RestoreEpochError(
+                f"Profile restore generation changed during operation (epoch -> {actual_epoch})"
+            )
+        if claim.epoch is not None:
+            recorded = recorded_restore_epoch(resolved_path)
+            if recorded > claim.epoch:
+                raise RestoreEpochError(
+                    f"Profile restore epoch changed ({claim.epoch} -> {recorded})"
+                )
+    stage = _CURRENT_WRITE_STAGE.get()
+    if stage is not None and stage.cancelled.is_set():
+        raise JobClaimError("Active write stage was cancelled before publication")
+    if claim is None:
+        return
+    if claim.cancelled.is_set():
+        if claim.lease_lost.is_set():
+            raise JobClaimError(
+                f"Job {claim.job_id} lost its lease before publication"
+            )
+        raise JobClaimError(f"Job {claim.job_id} was cancelled before publication")
+    if claim.closed.is_set():
+        raise JobClaimError(
+            f"Job {claim.job_id} is no longer active before publication"
+        )
+
+
+def verify_restore_fence(
+    path: str | Path | None = None, *, for_write: bool = False
+) -> None:
+    resolved_path = Path(path) if path is not None else profile_database_path()
+    if database_lock(resolved_path).is_deleted:
+        raise ProfileDeletedError("Profile has been deleted")
+    if restore_fence_bypassed():
+        return
+    binding = active_restore_epoch_binding(resolved_path)
+    if binding is not None:
+        if (
+            (for_write or binding.epoch is not None)
+            and binding.generation is not None
+            and profile_restore_generation(resolved_path) != binding.generation
+        ):
+            actual_epoch = recorded_restore_epoch(resolved_path)
+            raise RestoreEpochError(
+                f"Profile restore generation changed during operation (epoch -> {actual_epoch})"
+            )
+        if binding.epoch is not None:
+            recorded = recorded_restore_epoch(resolved_path)
+            if recorded > binding.epoch:
+                raise RestoreEpochError(
+                    f"Profile restore epoch changed ({binding.epoch} -> {recorded})"
+                )
+    if for_write:
+        _verify_active_write_context(resolved_path)
+
+
+def verify_connection_restore_fence(
+    con: sqlite3.Connection,
+    path: str | Path | None = None,
+    *,
+    for_write: bool = False,
+) -> None:
+    resolved_path = Path(path) if path is not None else profile_database_path()
+    if database_lock(resolved_path).is_deleted:
+        raise ProfileDeletedError("Profile has been deleted")
+    if restore_fence_bypassed():
+        return
+    binding = active_restore_epoch_binding(resolved_path)
+    actual_epoch: int | None = None
+    if binding is not None:
+        actual_epoch = read_restore_epoch(con)
+        if (
+            (for_write or binding.epoch is not None)
+            and binding.generation is not None
+            and profile_restore_generation(resolved_path) != binding.generation
+        ):
+            raise RestoreEpochError(
+                f"Profile restore generation changed during operation (epoch -> {actual_epoch})"
+            )
+        if binding.epoch is not None and actual_epoch != binding.epoch:
+            raise RestoreEpochError(
+                f"Profile restore epoch changed ({binding.epoch} -> {actual_epoch})"
+            )
+    if for_write:
+        claim = _ACTIVE_JOB_CLAIM.get()
+        if (
+            claim is not None
+            and str(resolved_path) == claim.db_path
+            and claim.epoch is not None
+        ):
+            claim_actual_epoch = (
+                actual_epoch if actual_epoch is not None else read_restore_epoch(con)
+            )
+            if claim_actual_epoch != claim.epoch:
+                raise RestoreEpochError(
+                    f"Profile restore epoch changed ({claim.epoch} -> {claim_actual_epoch})"
+                )
+        _verify_active_write_context(resolved_path)
+    if binding is not None and (
+        for_write
+        or binding.generation is None
+        or profile_restore_generation(resolved_path) == binding.generation
+    ):
+        assert actual_epoch is not None
+        binding.epoch = actual_epoch
+
+
 def fenced_async(fn):
     @functools.wraps(fn)
     async def wrapper(*args, **kwargs):
@@ -2870,15 +3255,30 @@ def scheduler_fenced(*, default=None):
 
 @contextmanager
 def transaction():
+    db_path = profile_database_path()
+    verify_restore_fence(db_path, for_write=True)
     con = connect()
     try:
         con.execute("BEGIN IMMEDIATE")
-        binding = active_restore_epoch_binding()
+        binding = active_restore_epoch_binding(db_path)
+        if not restore_fence_bypassed():
+            _verify_active_write_context(db_path)
+            claim = _ACTIVE_JOB_CLAIM.get()
+            if (
+                claim is not None
+                and str(db_path) == claim.db_path
+                and claim.epoch is not None
+            ):
+                claim_actual_epoch = read_restore_epoch(con)
+                if claim_actual_epoch != claim.epoch:
+                    raise RestoreEpochError(
+                        f"Profile restore epoch changed ({claim.epoch} -> {claim_actual_epoch})"
+                    )
         if binding is not None:
             actual_epoch = read_restore_epoch(con)
             if (
                 binding.generation is not None
-                and profile_restore_generation() != binding.generation
+                and profile_restore_generation(db_path) != binding.generation
             ):
                 raise RestoreEpochError(
                     f"Profile restore generation changed during operation (epoch -> {actual_epoch})"
@@ -2889,6 +3289,32 @@ def transaction():
                 )
             binding.epoch = actual_epoch
         yield con
+        if not restore_fence_bypassed():
+            _verify_active_write_context(db_path)
+            claim = _ACTIVE_JOB_CLAIM.get()
+            if (
+                claim is not None
+                and str(db_path) == claim.db_path
+                and claim.epoch is not None
+            ):
+                claim_actual_epoch = read_restore_epoch(con)
+                if claim_actual_epoch != claim.epoch:
+                    raise RestoreEpochError(
+                        f"Profile restore epoch changed ({claim.epoch} -> {claim_actual_epoch})"
+                    )
+        if binding is not None:
+            actual_epoch = read_restore_epoch(con)
+            if (
+                binding.generation is not None
+                and profile_restore_generation(db_path) != binding.generation
+            ):
+                raise RestoreEpochError(
+                    f"Profile restore generation changed during operation (epoch -> {actual_epoch})"
+                )
+            if binding.epoch is not None and actual_epoch != binding.epoch:
+                raise RestoreEpochError(
+                    f"Profile restore epoch changed ({binding.epoch} -> {actual_epoch})"
+                )
         con.commit()
     except Exception:
         con.rollback()
@@ -3047,13 +3473,32 @@ def _rebuild_goodreads_shelf_items_migration(con: sqlite3.Connection) -> None:
     extra_ddl_clause = (
         ",\n            " + ",\n            ".join(extra_ddls) if extra_ddls else ""
     )
+    existing_table_sql_row = con.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='goodreads_shelf_items'"
+    ).fetchone()
+    existing_table_sql = str(existing_table_sql_row[0] or "") if existing_table_sql_row else ""
+    is_multi_tracker_schema = (
+        "'bookwyrm_csv'" in existing_table_sql or "'did-not-finish'" in existing_table_sql
+    )
+    allowed_shelves = (
+        GOODREADS_SHELF_NAMES
+        if is_multi_tracker_schema
+        else ("to-read", "currently-reading")
+    )
+    allowed_sources = (
+        GOODREADS_SHELF_SOURCES
+        if is_multi_tracker_schema
+        else ("goodreads_csv", "goodreads_rss", "storygraph_csv", "legacy")
+    )
+    allowed_shelves_sql = ", ".join(f"'{name}'" for name in allowed_shelves)
+    allowed_sources_sql = ", ".join(f"'{name}'" for name in allowed_sources)
     con.execute("DROP TABLE IF EXISTS goodreads_shelf_items_v2")
     con.execute(
         f"""
         CREATE TABLE goodreads_shelf_items_v2 (
             id INTEGER PRIMARY KEY,
-            shelf TEXT NOT NULL CHECK(shelf IN ('to-read', 'currently-reading')),
-            source TEXT NOT NULL DEFAULT 'goodreads_csv' CHECK(source IN ('goodreads_csv', 'goodreads_rss', 'legacy')),
+            shelf TEXT NOT NULL CHECK(shelf IN ({allowed_shelves_sql})),
+            source TEXT NOT NULL DEFAULT 'goodreads_csv' CHECK(source IN ({allowed_sources_sql})),
             title TEXT NOT NULL,
             author TEXT NOT NULL,
             isbn TEXT,
@@ -3075,7 +3520,7 @@ def _rebuild_goodreads_shelf_items_migration(con: sqlite3.Connection) -> None:
     outer_select_cols = [
         "shelf",
         (
-            "CASE WHEN source IN ('goodreads_csv', 'goodreads_rss', 'legacy') THEN source ELSE 'legacy' END"
+            f"CASE WHEN source IN ({allowed_sources_sql}) THEN source ELSE 'legacy' END"
             if has_source
             else "'legacy'"
         ),
@@ -3667,6 +4112,36 @@ def purge_demo_reads(con: sqlite3.Connection) -> int:
     return deleted or len(orphan_demo_events)
 
 
+def _backfill_shelf_evidence_matches_migration(con: sqlite3.Connection) -> None:
+    """Create shelf-match index tables and backfill existing archive rows via streaming cursors."""
+
+    from .shelf_evidence_index import backfill_shelf_evidence_matches
+
+    backfill_shelf_evidence_matches(con)
+
+
+def _migrate_llm_rerank_settings_migration(con: sqlite3.Connection) -> None:
+    """Backfill and normalize legacy LLM reranker settings without rebinding secret keys."""
+
+    from .llm_reranker import migrate_llm_rerank_settings_rows
+
+    raw_rows = {
+        str(item[0]): str(item[1] or "")
+        for item in con.execute(
+            "SELECT key, value FROM settings WHERE key LIKE 'llm_rerank_%'"
+        ).fetchall()
+    }
+    updates = migrate_llm_rerank_settings_rows(raw_rows)
+    for key, value in updates.items():
+        con.execute(
+            "INSERT INTO settings(key, value, secret, updated_at) "
+            "VALUES(?, ?, 0, CURRENT_TIMESTAMP) "
+            "ON CONFLICT(key) DO UPDATE SET "
+            "value=excluded.value, secret=0, updated_at=CURRENT_TIMESTAMP",
+            (key, value),
+        )
+
+
 def _execute_migration_script(con: sqlite3.Connection, script: str) -> None:
     """Execute complete SQL statements on the caller's active transaction."""
 
@@ -3678,6 +4153,12 @@ def _execute_migration_script(con: sqlite3.Connection, script: str) -> None:
         return
     if "-- DYNAMIC_REPAIR_ZERO_READ_RATINGS" in script:
         _repair_zero_read_ratings_migration(con)
+        return
+    if "-- DYNAMIC_BACKFILL_SHELF_EVIDENCE_MATCHES" in script:
+        _backfill_shelf_evidence_matches_migration(con)
+        return
+    if "-- DYNAMIC_MIGRATE_LLM_RERANK_SETTINGS" in script:
+        _migrate_llm_rerank_settings_migration(con)
         return
     start = 0
     for index, character in enumerate(script):
@@ -3720,6 +4201,37 @@ def initialize(*, seed_demo: bool = True):
                 if already_applied:
                     con.commit()
                     continue
+                if version == 1 and not has_database_path_override():
+                    existing_tables = {
+                        item[0]
+                        for item in con.execute(
+                            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+                        )
+                    }
+                    has_legacy_rows = any(
+                        table in existing_tables
+                        and con.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() is not None
+                        for table in ("reads", "candidates", "sources")
+                    )
+                    if not has_legacy_rows:
+                        from . import backups
+
+                        if backups.has_profile_backups():
+                            con.execute(
+                                "CREATE TABLE IF NOT EXISTS settings ("
+                                "key TEXT PRIMARY KEY, "
+                                "value TEXT NOT NULL, "
+                                "secret INTEGER NOT NULL DEFAULT 0, "
+                                "updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP"
+                                ")"
+                            )
+                            con.execute(
+                                "INSERT OR IGNORE INTO settings(key,value,secret) VALUES(?,?,0)",
+                                (
+                                    backups.RECOVERY_HOLD_KEY,
+                                    datetime.now(UTC).isoformat(timespec="seconds"),
+                                ),
+                            )
                 _execute_migration_script(con, script)
                 con.execute(
                     "INSERT INTO schema_migrations(version) VALUES(?)", (version,)
@@ -4166,7 +4678,10 @@ _LEGACY_PERSONAL_TABLES = (
     "recommendation_outcomes",
     "recommendation_events",
     "recommendation_impressions",
+    "recommendation_exposure_shelf_matches",
+    "recommendation_run_shelf_matches",
     "recommendation_runs",
+    "scoring_batch_shelf_matches",
     "scoring_batch_reads",
     "scoring_batch_candidates",
     "scoring_batch_vectors",
@@ -4230,6 +4745,7 @@ def erase_profile_database(
         _remove_sidecars,
         _restore_journal_key_path,
         _restore_journal_path,
+        profile_restore_lock_path,
     )
     from .decision_evidence import purge_recommendation_evidence
     from .llm_reranker import clear_llm_rerank_cache
@@ -4256,6 +4772,7 @@ def erase_profile_database(
             journal = _restore_journal_path(db_path)
             journal.unlink(missing_ok=True)
             _restore_journal_key_path(journal).unlink(missing_ok=True)
+            profile_restore_lock_path(db_path).unlink(missing_ok=True)
             _RESTORE_JOURNAL_ERRORS.pop(str(journal), None)
             with profile_scope(profile_id):
                 key_path = installation_key_path()

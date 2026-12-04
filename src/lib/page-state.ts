@@ -328,9 +328,14 @@ export function resolveNeededHydrationTarget(params: {
   decisionFilter: DecisionFilter;
   hydrated: HydratedOverviewSlices;
   restoreFenced?: boolean;
+  digestRequested?: boolean;
 }): HydrationTarget | null {
   if (params.restoreFenced) return null;
-  if (params.activeView === "discover" && !params.hydrated.discover) {
+  if (
+    params.activeView === "discover" &&
+    !params.digestRequested &&
+    !params.hydrated.discover
+  ) {
     return "discover";
   }
   if (params.activeView === "saved" && !params.hydrated.saved) {
@@ -1387,6 +1392,17 @@ export type SourceToggleDelta = {
   purgedDemo?: number;
 };
 
+export type CandidateEligibilityPatch = {
+  id: number;
+  source_id?: number | null;
+  source_name?: string | null;
+  source_enabled?: boolean;
+  source_filter_eligible?: boolean;
+  quality_status?: string | null;
+  explanation?: string[];
+  reason?: string;
+};
+
 export type WorkspaceBookSlices<
   T extends { id: number; status: string; score?: number },
 > = {
@@ -1750,6 +1766,129 @@ export function applySourceEnabledToBookSlices<
   };
 }
 
+export function applyCandidateEligibilityPatchToBook<
+  T extends {
+    id: number;
+    source_id?: number | null;
+    source_name?: string | null;
+    source_enabled?: boolean;
+    source_filter_eligible?: boolean;
+    quality_status?: string | null;
+    explanation?: string[];
+    reason?: string;
+  },
+>(book: T, patch: CandidateEligibilityPatch): T {
+  let changed = false;
+  const next: Record<string, unknown> = {};
+  if (patch.source_id !== undefined && patch.source_id !== book.source_id) {
+    next.source_id = patch.source_id;
+    changed = true;
+  }
+  if (patch.source_name !== undefined && patch.source_name !== book.source_name) {
+    next.source_name = patch.source_name;
+    changed = true;
+  }
+  if (
+    patch.source_enabled !== undefined &&
+    patch.source_enabled !== book.source_enabled
+  ) {
+    next.source_enabled = patch.source_enabled;
+    changed = true;
+  }
+  if (
+    patch.source_filter_eligible !== undefined &&
+    patch.source_filter_eligible !== book.source_filter_eligible
+  ) {
+    next.source_filter_eligible = patch.source_filter_eligible;
+    changed = true;
+  }
+  if (
+    patch.quality_status !== undefined &&
+    patch.quality_status !== book.quality_status
+  ) {
+    next.quality_status = patch.quality_status;
+    changed = true;
+  }
+  if (patch.explanation !== undefined) {
+    const prevExplanation = book.explanation ?? [];
+    const sameExplanation =
+      prevExplanation.length === patch.explanation.length &&
+      prevExplanation.every((entry, idx) => entry === patch.explanation![idx]);
+    if (!sameExplanation) {
+      next.explanation = [...patch.explanation];
+      changed = true;
+    }
+    const nextReason = patch.reason ?? patch.explanation.join(" · ");
+    if (nextReason !== book.reason) {
+      next.reason = nextReason;
+      changed = true;
+    }
+  } else if (patch.reason !== undefined && patch.reason !== book.reason) {
+    next.reason = patch.reason;
+    changed = true;
+  }
+  return changed ? ({ ...book, ...next } as T) : book;
+}
+
+export function applyCandidateEligibilityToBookSlices<
+  T extends {
+    id: number;
+    status: string;
+    score?: number;
+    source_id?: number | null;
+    source_name?: string | null;
+    source_enabled?: boolean;
+    source_filter_eligible?: boolean;
+    quality_status?: string | null;
+    explanation?: string[];
+    reason?: string;
+  },
+>(
+  slices: WorkspaceBookSlices<T>,
+  patches: readonly CandidateEligibilityPatch[],
+): {
+  serverBooks: T[];
+  serverShortlistBooks: T[];
+  serverDecisions: T[];
+  digestReviewBooks: T[];
+  additionalDiscoverBooks: T[];
+  additionalDecisionBooks: T[];
+  filteredDiscoverBooks: T[];
+  queriedDecisionBooks: T[];
+  detachedBooks: Map<number, T>;
+} {
+  const byId = new Map<number, CandidateEligibilityPatch>();
+  for (const patch of patches) {
+    if (Number.isInteger(patch.id) && patch.id > 0) {
+      byId.set(patch.id, patch);
+    }
+  }
+  const patchList = (list: readonly T[]): T[] =>
+    list.map((book) => {
+      const patch = byId.get(book.id);
+      return patch ? applyCandidateEligibilityPatchToBook(book, patch) : book;
+    });
+  const nextDetached = new Map<number, T>();
+  for (const [id, book] of slices.detachedBooks.entries()) {
+    const patch = byId.get(id);
+    nextDetached.set(
+      id,
+      patch ? applyCandidateEligibilityPatchToBook(book, patch) : book,
+    );
+  }
+  return {
+    serverBooks: patchList(slices.serverBooks),
+    serverShortlistBooks: patchList(slices.serverShortlistBooks ?? []),
+    serverDecisions: patchList(slices.serverDecisions),
+    digestReviewBooks: patchList(slices.digestReviewBooks),
+    additionalDiscoverBooks: patchList(slices.additionalDiscoverBooks),
+    additionalDecisionBooks: patchList(slices.additionalDecisionBooks),
+    filteredDiscoverBooks: patchList(slices.filteredDiscoverBooks),
+    queriedDecisionBooks: patchList(slices.queriedDecisionBooks),
+    detachedBooks: nextDetached,
+  };
+}
+
 export function applyReadHistoryDelta<
   THistory extends {
     id: number;
@@ -1788,6 +1927,48 @@ export function applyReadHistoryDelta<
     history: nextHistory,
     readCount: nextReadCount,
   };
+}
+
+export type DrainedSliceRefillInput = {
+  loadedCount: number;
+  visibleCount?: number;
+  hasMore: boolean;
+  loading: boolean;
+  pending?: boolean;
+  loadError?: string | null;
+  hydrated?: boolean;
+  hasUncommittedOverrides?: boolean;
+};
+
+export function shouldRefillDrainedSlice({
+  loadedCount,
+  visibleCount = loadedCount,
+  hasMore,
+  loading,
+  pending = false,
+  loadError = "",
+  hydrated = true,
+  hasUncommittedOverrides = false,
+}: DrainedSliceRefillInput): boolean {
+  if (!hydrated || hasUncommittedOverrides) return false;
+  if (loadedCount > 0 || visibleCount > 0) return false;
+  if (!hasMore) return false;
+  if (loading || pending) return false;
+  if (Boolean(loadError?.trim())) return false;
+  return true;
+}
+
+export function shouldResetReadingHistoryAfterAction(action: string, reloadedWorkspace: boolean) {
+  return (
+    action.startsWith("read-") ||
+    action.startsWith("shortlist-read-") ||
+    (action === "goodreads-rss" && reloadedWorkspace) ||
+    action === "csv-import" ||
+    action === "goodreads-csv" ||
+    action === "restore-backup" ||
+    action === "embeddings" ||
+    action === "rebuild-embeddings"
+  );
 }
 
 export function shouldReloadForSourceToggle<

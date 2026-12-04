@@ -521,8 +521,8 @@ def run_smoke_checks(
                 },
                 headers={"origin": origin},
             )
-            assert pw_updated.status_code == 200
-            assert "Password updated." in pw_updated.text
+            assert pw_updated.status_code == 303
+            assert pw_updated.headers["location"] == "/"
             assert reader_client.get("/").status_code == 200
 
         if services:

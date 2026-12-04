@@ -21,6 +21,7 @@ from .decision_evidence import (
     is_storage_retention_enabled,
 )
 from .embeddings import resolve_embedding_target
+from .read_dates import normalized_date_sql
 
 
 TELEMETRY_RETENTION_DAYS = 90
@@ -430,7 +431,16 @@ def prune_stale_and_dismissed_embeddings(
                   )
                   AND entity_id NOT IN (
                       SELECT candidate_id FROM (
-                          SELECT e.candidate_id, e.occurred_at
+                          SELECT e.candidate_id,
+                                 COALESCE(
+                                     CASE
+                                         WHEN e.event_type = 'read'
+                                          AND e.metadata IS NOT NULL
+                                          AND json_valid(e.metadata)
+                                         THEN datetime(json_extract(e.metadata, '$.rated_at'))
+                                     END,
+                                     e.occurred_at
+                                 ) AS occurred_at
                           FROM recommendation_events e
                           WHERE e.event_type IN ('save', 'reject', 'maybe_later', 'restore', 'read', 'librarr_import')
                             AND {event_active_embedding_signal_sql('e', 'uf', 'en', 'ufn')}
@@ -444,7 +454,7 @@ def prune_stale_and_dismissed_embeddings(
                                 WHERE e.event_key = 'feedback:' || f.id
                             )
                       )
-                      ORDER BY datetime(occurred_at) DESC
+                      ORDER BY datetime({normalized_date_sql("occurred_at")}) DESC
                       LIMIT 5000
                   )
                 LIMIT ?

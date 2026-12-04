@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+	createLibrarrWaitlistSubmit,
 	createMarkReadSubmit,
 	createPendingActionSubmit,
 	createSourceEditSubmit,
@@ -59,6 +60,7 @@ describe('reader-form-actions enhancers and reload policy', () => {
 			'embeddings',
 			'google-books',
 			'llm-rerank',
+			'llm-rerank-test',
 			'create-api-token',
 			'revoke-api-token-4',
 			'digest-settings',
@@ -374,6 +376,61 @@ describe('reader-form-actions enhancers and reload policy', () => {
 			navigate: false,
 			invalidateAll: true
 		});
+
+		// testLlmRerank uses llm-rerank-test pending key, skips startOptimistic, and preserves unsaved password inputs.
+		pendingCalls.length = 0;
+		const llmOptimistic = vi.fn();
+		const llmOnSuccess = vi.fn();
+		const llmPasswordInput = { value: 'sk-unsaved-draft' };
+		const llmClearCheckbox = { checked: true };
+		const llmFormElement = {
+			querySelectorAll: (selector: string) => {
+				if (selector === 'input[type="password"]') return [llmPasswordInput];
+				if (selector.includes('input[type="checkbox"]')) return [llmClearCheckbox];
+				return [];
+			}
+		} as unknown as HTMLFormElement;
+		const llmSubmit = createPendingActionSubmit({
+			key: 'llm-rerank',
+			setPending: (key, val) => pendingCalls.push([key, val]),
+			startOptimistic: llmOptimistic,
+			announceError,
+			onSuccess: llmOnSuccess
+		});
+		const llmTestUpdate = vi.fn().mockResolvedValue(undefined);
+		const llmTestCallback = llmSubmit({
+			action: new URL('http://bookward.test/?/testLlmRerank'),
+			formData: new FormData(),
+			formElement: llmFormElement,
+			submitter: null
+		} as never);
+		expect(pendingCalls).toEqual([['llm-rerank-test', true]]);
+		expect(llmOptimistic).not.toHaveBeenCalled();
+		await (llmTestCallback as (arg: unknown) => Promise<void>)({
+			update: llmTestUpdate,
+			result: {
+				type: 'success',
+				status: 200,
+				data: { message: 'LLM connection verified (gpt-4o-mini).' }
+			}
+		});
+		expect(llmTestUpdate).toHaveBeenCalledWith({
+			reset: false,
+			navigate: false,
+			invalidateAll: false
+		});
+		expect(llmPasswordInput.value).toBe('sk-unsaved-draft');
+		expect(llmClearCheckbox.checked).toBe(true);
+		expect(llmOnSuccess).toHaveBeenCalledWith(
+			expect.objectContaining({
+				key: 'llm-rerank-test',
+				reloadedWorkspace: false
+			})
+		);
+		expect(pendingCalls).toEqual([
+			['llm-rerank-test', true],
+			['llm-rerank-test', false]
+		]);
 	});
 
 	it('preserves draft and open panel on createSourceEditSubmit failure and applies delta without reload on success', async () => {
@@ -743,6 +800,45 @@ describe('reader-form-actions enhancers and reload policy', () => {
 		});
 		expect(pendingKeys.has('sync')).toBe(false);
 		expect(syncSuccess).toHaveBeenCalledTimes(1);
+
+		// 3b. llm-rerank / llm-rerank-test mutually block duplicate submissions while either action is pending
+		const llmSubmit = createPendingActionSubmit({
+			key: 'llm-rerank',
+			isPending,
+			setPending,
+			announceError: () => {}
+		});
+		const inFlightLlmTest = llmSubmit({
+			action: new URL('http://bookward.test/?/testLlmRerank'),
+			formData: new FormData(),
+			submitter: null
+		} as never);
+		expect(pendingKeys.has('llm-rerank-test')).toBe(true);
+		const cancelDupTest = vi.fn();
+		expect(
+			llmSubmit({
+				action: new URL('http://bookward.test/?/testLlmRerank'),
+				formData: new FormData(),
+				submitter: null,
+				cancel: cancelDupTest
+			} as never)
+		).toBeUndefined();
+		expect(cancelDupTest).toHaveBeenCalledTimes(1);
+		const cancelConcurrentSave = vi.fn();
+		expect(
+			llmSubmit({
+				action: new URL('http://bookward.test/?/configureLlmRerank'),
+				formData: new FormData(),
+				submitter: null,
+				cancel: cancelConcurrentSave
+			} as never)
+		).toBeUndefined();
+		expect(cancelConcurrentSave).toHaveBeenCalledTimes(1);
+		await (inFlightLlmTest as (arg: unknown) => Promise<void>)({
+			update: vi.fn().mockResolvedValue(undefined),
+			result: { type: 'success', status: 200, data: { message: 'Verified.' } }
+		});
+		expect(pendingKeys.has('llm-rerank-test')).toBe(false);
 
 		// 4. createSourceEditSubmit: blocks aria-disabled="true" or isPending duplicate submits and recovers after error
 		const ariaDisabledSubmitter = {
@@ -1189,5 +1285,132 @@ describe('Undo decision form enhancement', () => {
 			'pending:false',
 			'onFinally:true:true:handoff-31'
 		]);
+	});
+
+	it('updates client state in memory, forwards fresh and duplicate messages, and rolls back on failure in createLibrarrWaitlistSubmit', async () => {
+		const pendingCalls: Array<[string, boolean]> = [];
+		const errors: string[] = [];
+		const messages: string[] = [];
+		const commit = vi.fn();
+		const rollback = vi.fn();
+		const onSuccess = vi.fn();
+		let currentlyPending = false;
+
+		const submit = createLibrarrWaitlistSubmit({
+			bookId: 42,
+			isPending: (key) => key === 'import-42' && currentlyPending,
+			setError: (msg) => errors.push(msg),
+			setMessage: (msg) => messages.push(msg),
+			setPending: (key, pending) => {
+				currentlyPending = pending;
+				pendingCalls.push([key, pending]);
+			},
+			startOptimistic: () => ({ commit, rollback }),
+			onSuccess
+		});
+
+		const formData = new FormData();
+		formData.set('id', '42');
+		formData.set('media_type', 'ebook');
+
+		const updateSuccess = vi.fn().mockResolvedValue(undefined);
+		const runFirst = submit({
+			action: new URL('http://bookward.test/?/importLibrar'),
+			formData,
+			formElement: {} as HTMLFormElement,
+			submitter: null,
+			cancel: vi.fn(),
+			controller: new AbortController()
+		} as never);
+
+		// Duplicate click while in flight cancels immediately.
+		const cancelDuplicate = vi.fn();
+		const blockedWhilePending = submit({
+			action: new URL('http://bookward.test/?/importLibrar'),
+			formData,
+			formElement: {} as HTMLFormElement,
+			submitter: null,
+			cancel: cancelDuplicate,
+			controller: new AbortController()
+		} as never);
+		expect(blockedWhilePending).toBeUndefined();
+		expect(cancelDuplicate).toHaveBeenCalledTimes(1);
+
+		await (runFirst as (arg: unknown) => Promise<void>)({
+			update: updateSuccess,
+			result: {
+				type: 'success',
+				status: 200,
+				data: {
+					message: 'Book added to the Librarr wishlist.',
+					delta: { books: [{ id: 42, status: 'imported' }] }
+				}
+			}
+		});
+
+		expect(updateSuccess).toHaveBeenCalledWith({
+			reset: false,
+			navigate: false,
+			invalidateAll: false
+		});
+		expect(messages).toEqual(['', 'Book added to the Librarr wishlist.']);
+		expect(onSuccess).toHaveBeenCalledWith(
+			{
+				message: 'Book added to the Librarr wishlist.',
+				delta: { books: [{ id: 42, status: 'imported' }] }
+			},
+			formData
+		);
+		expect(commit).toHaveBeenCalledTimes(1);
+		expect(rollback).not.toHaveBeenCalled();
+
+		// Duplicate server response forwards the non-deceptive duplicate status message.
+		const updateDuplicate = vi.fn().mockResolvedValue(undefined);
+		const runDuplicate = submit({
+			action: new URL('http://bookward.test/?/importLibrar'),
+			formData,
+			formElement: {} as HTMLFormElement,
+			submitter: null,
+			cancel: vi.fn(),
+			controller: new AbortController()
+		} as never);
+		await (runDuplicate as (arg: unknown) => Promise<void>)({
+			update: updateDuplicate,
+			result: {
+				type: 'success',
+				status: 200,
+				data: {
+					message: 'Book is already on the Librarr wishlist for this format.',
+					delta: { books: [{ id: 42, status: 'imported' }] }
+				}
+			}
+		});
+		expect(messages.slice(-2)).toEqual([
+			'',
+			'Book is already on the Librarr wishlist for this format.'
+		]);
+
+		// Failure rolls back optimistic state without calling update() or reloading workspace.
+		const updateFailure = vi.fn();
+		const runFailure = submit({
+			action: new URL('http://bookward.test/?/importLibrar'),
+			formData,
+			formElement: {} as HTMLFormElement,
+			submitter: null,
+			cancel: vi.fn(),
+			controller: new AbortController()
+		} as never);
+		await (runFailure as (arg: unknown) => Promise<void>)({
+			update: updateFailure,
+			result: {
+				type: 'failure',
+				status: 502,
+				data: { message: 'Librarr request failed: upstream unavailable', error: true }
+			}
+		});
+		expect(rollback).toHaveBeenCalledTimes(1);
+		expect(updateFailure).not.toHaveBeenCalled();
+		expect(errors.at(-1)).toBe('Librarr request failed: upstream unavailable');
+		expect(pendingCalls.at(-1)).toEqual(['import-42', false]);
 	});
 });
