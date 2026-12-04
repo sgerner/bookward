@@ -3084,4 +3084,3 @@ def test_lease_loss_during_rebuild_fences_vector_replacement_score_publication_a
         "embedding_model": "qwen3-embedding:0.6b",
         "capture_status": "complete",
     }
-
