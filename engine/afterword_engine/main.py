@@ -3957,20 +3957,16 @@ def _prepare_tracked_recommendations(
                                 "applied": False,
                                 "reason": "skipped_zero_head",
                             }
-                        elif not is_filtered and int(offset) >= top_k:
-                            learning_metadata["llm_rerank"] = {
-                                "applied": False,
-                                "reason": "skipped_offset",
-                            }
                         elif len(recommended_candidates) < 2:
                             learning_metadata["llm_rerank"] = {
                                 "applied": False,
                                 "reason": "insufficient_candidates",
                             }
                         else:
+                            cache_only = is_filtered or int(offset) >= top_k
                             circuit = (
                                 None
-                                if is_filtered or rerank_with_llm_sync is not _default_rerank_with_llm_sync
+                                if cache_only or rerank_with_llm_sync is not _default_rerank_with_llm_sync
                                 else llm_reranker.get_circuit_breaker_state(
                                     profile_key,
                                     api_url=llm_cfg["api_url"],
@@ -4006,9 +4002,13 @@ def _prepare_tracked_recommendations(
                                         max_delta=settings.llm_rerank_max_delta,
                                         mode=llm_cfg.get("mode", ""),
                                     )
-                                # Filtered requests reuse the full-pool cache without initiating HTTP.
-                                llm_needs_network = not is_filtered and cached_llm_result is None
+                                llm_needs_network = not cache_only and cached_llm_result is None
                                 llm_active = llm_needs_network or cached_llm_result is not None
+                                if not llm_active and not is_filtered:
+                                    learning_metadata["llm_rerank"] = {
+                                        "applied": False,
+                                        "reason": "skipped_offset",
+                                    }
                 except Exception as exc:
                     LOGGER.warning(
                         "Failed to load LLM rerank inputs; serving personalized base slate: %s",
