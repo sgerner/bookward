@@ -75,9 +75,29 @@ from .backups import (
     retry_pending_auth_backup_scrubs,
     engine_process_lock,
 )
-from .decision_evidence import EVIDENCE_SCHEMA_VERSION, set_evidence_rotation_enabled
+from .decision_evidence import (
+    EVIDENCE_SCHEMA_VERSION,
+    set_evidence_rotation_enabled,
+)
+from .scoring_batch_lineage import candidates_need_scoring_lineage_refresh
+from .rebuild_scheduling import (
+    enqueue_followup_job,
+    ensure_superseded_job_followup,
+    schedule_eager_rescore_if_needed,
+    schedule_embedding_rebuild_for_target_change,
+    should_schedule_embedding_rebuild,
+)
 from .maintenance import set_storage_retention_enabled
-from .embeddings import embedding_allowed_hosts, get_embedder
+from .embeddings import (
+    EmbeddingTargetFence,
+    EmbeddingTargetSupersededError,
+    embedding_allowed_hosts,
+    embedding_target_fence_from_settings,
+    embedding_target_fence_scope,
+    get_embedder,
+    resolve_embedding_target,
+    verify_embedding_target_fence,
+)
 from .covers import canonical_book_source_url, fallback_cover_url, validate_google_books_api_key
 from . import ingestion
 from .ingestion import (
@@ -754,24 +774,6 @@ def _bump_source_scan_generation(source_id: int) -> None:
     _SOURCE_SCAN_GENERATIONS[key] = _SOURCE_SCAN_GENERATIONS.get(key, 0) + 1
 
 
-def enqueue_followup_job(kind: str):
-    """Keep at most one queued continuation while the current job is running."""
-
-    with transaction() as con:
-        existing = con.execute(
-            "SELECT id FROM jobs WHERE kind=? AND status='queued' LIMIT 1",
-            (kind,),
-        ).fetchone()
-        if existing:
-            return existing["id"]
-        job_id = str(uuid.uuid4())
-        con.execute(
-            "INSERT INTO jobs(id,kind,status) VALUES(?,?,'queued')",
-            (job_id, kind),
-        )
-        return job_id
-
-
 def _get_quality_recovery_setting_float(key: str) -> float | None:
     raw = private_setting(key, "").strip()
     if not raw:
@@ -1149,8 +1151,35 @@ def _enqueue_post_audit_jobs(*, check_followup: bool = True) -> None:
     enqueue_job("read_work_identities", dedupe=True)
 
 
-def _prune_stale_embeddings(backend: str, model: str) -> None:
-    with fenced_write_transaction() as con:
+def _prune_stale_embeddings(
+    backend: str,
+    model: str,
+    *,
+    expected_fence: EmbeddingTargetFence | None = None,
+) -> None:
+    with fenced_write_transaction(
+        expected_fence=expected_fence,
+        check_embedding_target=True,
+    ) as con:
+        current_fence = verify_embedding_target_fence(con, expected_fence)
+        if (current_fence.backend, current_fence.model) != (backend, model):
+            raise EmbeddingTargetSupersededError(
+                "Active embedding target changed before stale vectors were pruned"
+            )
+        has_entities = bool(
+            con.execute(
+                "SELECT EXISTS(SELECT 1 FROM reads) OR EXISTS(SELECT 1 FROM candidates)"
+            ).fetchone()[0]
+        )
+        if has_entities:
+            has_active_vectors = bool(
+                con.execute(
+                    "SELECT EXISTS(SELECT 1 FROM embeddings WHERE backend=? AND model=?)",
+                    (backend, model),
+                ).fetchone()[0]
+            )
+            if not has_active_vectors:
+                return
         con.execute(
             "DELETE FROM embeddings WHERE backend != ? OR model != ?",
             (backend, model),
@@ -1332,9 +1361,26 @@ def _record_source_scan_error(source_id: int, message: str) -> None:
         )
 
 
+async def _score_all_for_current_settings() -> tuple[int, bool]:
+    fresh_config = await asyncio.to_thread(private_settings)
+    fresh_fence = embedding_target_fence_from_settings(fresh_config)
+    try:
+        with embedding_target_fence_scope(fresh_fence):
+            scored = await score_all(
+                fresh_config.get("embedding_backend"),
+                fresh_config.get("embedding_model"),
+                fresh_config.get("embedding_url"),
+                fresh_config.get("embedding_api_key"),
+            )
+    except EmbeddingTargetSupersededError:
+        return 0, True
+    return scored, False
+
+
 @fenced_async
 async def handle_job(kind: str):
     config = await asyncio.to_thread(private_settings)
+    embedding_fence = embedding_target_fence_from_settings(config)
     if kind == "read_work_identities":
         result = await refresh_read_work_identities()
         if result["remaining"] or result["matched"]:
@@ -1422,23 +1468,47 @@ async def handle_job(kind: str):
         # Embedding vectors are model-specific. Rebuild the selected provider's
         # set first, then remove incompatible vectors only after success so an
         # unavailable remote provider cannot erase the previous cache.
-        result = await rebuild_all_embeddings(
-            config.get("embedding_backend"),
-            config.get("embedding_model"),
-            config.get("embedding_url"),
-            config.get("embedding_api_key"),
-        )
-        await run_fenced_write_stage(
-            _prune_stale_embeddings, result["backend"], result["model"]
-        )
+        result = None
+        try:
+            with embedding_target_fence_scope(embedding_fence):
+                result = await rebuild_all_embeddings(
+                    config.get("embedding_backend"),
+                    config.get("embedding_model"),
+                    config.get("embedding_url"),
+                    config.get("embedding_api_key"),
+                )
+                await run_fenced_write_stage(
+                    _prune_stale_embeddings,
+                    result["backend"],
+                    result["model"],
+                )
+        except EmbeddingTargetSupersededError:
+            await run_fenced_write_stage(
+                ensure_superseded_job_followup,
+                "rebuild_embeddings",
+            )
+            return {
+                "embeddings": result["embeddings"] if result else 0,
+                "scored": result["scored"] if result else 0,
+                "skipped": "superseded_embedding_target",
+            }
         return {"embeddings": result["embeddings"], "scored": result["scored"]}
     if kind == "score":
-        scored = await score_all(
-            config.get("embedding_backend"),
-            config.get("embedding_model"),
-            config.get("embedding_url"),
-            config.get("embedding_api_key"),
-        )
+        try:
+            with embedding_target_fence_scope(embedding_fence):
+                scored = await score_all(
+                    config.get("embedding_backend"),
+                    config.get("embedding_model"),
+                    config.get("embedding_url"),
+                    config.get("embedding_api_key"),
+                )
+        except EmbeddingTargetSupersededError:
+            await run_fenced_write_stage(ensure_superseded_job_followup, "score")
+            return {
+                "scored": 0,
+                "digest_job_id": None,
+                "skipped": "superseded_embedding_target",
+            }
         digest_job_id = await run_fenced_write_stage(queue_digest_if_due)
         return {"scored": scored, "digest_job_id": digest_job_id}
     if kind == "metadata":
@@ -1482,12 +1552,7 @@ async def handle_job(kind: str):
             quality,
         )
         if followup_job_id is None and quality.get("audited", 0) > 0:
-            scored = await score_all(
-                config.get("embedding_backend"),
-                config.get("embedding_model"),
-                config.get("embedding_url"),
-                config.get("embedding_api_key"),
-            )
+            scored, _ = await _score_all_for_current_settings()
         else:
             scored = 0
         summary = await asyncio.to_thread(quality_summary)
@@ -1621,8 +1686,12 @@ async def handle_job(kind: str):
         await asyncio.to_thread(_enqueue_metadata_if_remaining)
         quality = await audit_candidates(only_pending=True, limit=QUALITY_AUDIT_BATCH_SIZE)
         await asyncio.to_thread(_enqueue_post_audit_jobs)
-        scored = await score_all(config.get("embedding_backend"),config.get("embedding_model"),config.get("embedding_url"),config.get("embedding_api_key"))
-        digest_job_id = await run_fenced_write_stage(queue_digest_if_due)
+        scored, score_superseded = await _score_all_for_current_settings()
+        digest_job_id = (
+            None
+            if score_superseded
+            else await run_fenced_write_stage(queue_digest_if_due)
+        )
         updated_source = await asyncio.to_thread(row, "SELECT * FROM sources WHERE id=?", (source_id,))
         return {
             "collected": collected,
@@ -1702,8 +1771,12 @@ async def handle_job(kind: str):
         await asyncio.to_thread(_enqueue_metadata_if_remaining)
         quality = await audit_candidates(only_pending=True, limit=QUALITY_AUDIT_BATCH_SIZE)
         await asyncio.to_thread(_enqueue_post_audit_jobs)
-        scored = await score_all(config.get("embedding_backend"),config.get("embedding_model"),config.get("embedding_url"),config.get("embedding_api_key"))
-        digest_job_id = await run_fenced_write_stage(queue_digest_if_due)
+        scored, score_superseded = await _score_all_for_current_settings()
+        digest_job_id = (
+            None
+            if score_superseded
+            else await run_fenced_write_stage(queue_digest_if_due)
+        )
         updated_sources = await asyncio.to_thread(
             rows, "SELECT * FROM sources WHERE is_default=0 ORDER BY id ASC"
         )
@@ -3155,6 +3228,9 @@ class EngineSettings(BaseModel):
     ):
         if validate_embedding:
             if self.embedding_backend not in {"local","fastembed","ollama","openai-compatible"}: raise ValueError("Unsupported embedding backend")
+            _, resolved_model = resolve_embedding_target(self.embedding_backend, self.embedding_model)
+            if self.embedding_backend == "openai-compatible" and not resolved_model:
+                raise ValueError("OpenAI-compatible providers require an explicit model name")
             parsed = urlparse(self.embedding_url) if self.embedding_url else None
             if parsed and parsed.scheme not in {"http","https"}: raise ValueError("embedding URL must use HTTP or HTTPS")
             if parsed and (parsed.username or parsed.password or parsed.query or parsed.fragment): raise ValueError("embedding URL cannot contain credentials, query parameters, or fragments")
@@ -6547,18 +6623,25 @@ async def _cached_rated_read_profile(
                     _RATED_READ_VECTOR_CACHE.move_to_end(refreshed_key)
                     return cached
 
+        expected_fence = embedding_target_fence_from_settings(config)
         extra_kwargs = (
             {"_as_numpy": True}
             if _cached_vectors_accepts_as_numpy(cached_vectors)
             else {}
         )
         try:
-            computed = await cached_vectors(embedder, "read", rated_reads, **extra_kwargs)
-        except JobClaimError:
+            with embedding_target_fence_scope(expected_fence):
+                computed = await cached_vectors(
+                    embedder, "read", rated_reads, **extra_kwargs
+                )
+        except (EmbeddingTargetSupersededError, JobClaimError) as exc:
+            if isinstance(exc, JobClaimError):
+                verify_restore_fence()
             _verify_rated_read_cache_generation(tenant_key)
-            computed = await cached_vectors(
-                embedder, "read", rated_reads, persist=False, **extra_kwargs
-            )
+            with embedding_target_fence_scope(None):
+                computed = await cached_vectors(
+                    embedder, "read", rated_reads, persist=False, **extra_kwargs
+                )
             stored_ephemeral, _ = await asyncio.to_thread(
                 _prepare_and_digest_rated_read_profile,
                 rated_reads,
@@ -7425,7 +7508,10 @@ def _recommendation_rows(
             "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
             "WHERE "
             + " AND ".join(clauses)
-            + " ORDER BY CASE c.status WHEN 'recommended' THEN 0 ELSE 1 END, c.score DESC, c.id DESC"
+            + " ORDER BY CASE c.status WHEN 'recommended' THEN 0 ELSE 1 END, "
+            "c.score DESC, "
+            "COALESCE((SELECT f.id FROM feedback f WHERE f.candidate_id=c.id ORDER BY f.id DESC LIMIT 1), 0) DESC, "
+            "c.id DESC"
         )
     result = (
         [dict(item) for item in connection.execute(query, params).fetchall()]
@@ -8076,6 +8162,10 @@ def _clear_explicit_feedback_outcomes(
     )
 
 
+def _candidates_need_rescore(con, candidate_ids: Sequence[int]) -> bool:
+    return candidates_need_scoring_lineage_refresh(con, candidate_ids)
+
+
 def _apply_feedback(
     candidate_id: int,
     payload: FeedbackIn,
@@ -8088,6 +8178,7 @@ def _apply_feedback(
         "maybe_later": "maybe_later",
         "restore": "recommended",
     }[payload.action]
+    needs_rescore = False
     with transaction() as con:
         candidate = con.execute(
             "SELECT c.id, c.genres, c.source_id, c.status, COALESCE(s.enabled, 0) AS source_enabled, "
@@ -8159,6 +8250,10 @@ def _apply_feedback(
             )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
+        if status == "recommended":
+            needs_rescore = _candidates_need_rescore(con, [candidate_id])
+    if needs_rescore:
+        schedule_eager_rescore_if_needed()
     result = {
         "id": candidate_id,
         "status": status,
@@ -8390,10 +8485,16 @@ def _apply_undo_feedback(
     *,
     source: str = "ui_undo",
 ) -> dict[str, Any]:
+    needs_rescore = False
     with transaction() as con:
-        return _undo_feedback_in_connection(
+        restored = _undo_feedback_in_connection(
             con, candidate_id, payload.decision_id, source=source
         )
+        if restored["status"] in {"recommended", "new", "saved", "imported"}:
+            needs_rescore = _candidates_need_rescore(con, [candidate_id])
+    if needs_rescore:
+        schedule_eager_rescore_if_needed()
+    return restored
 
 
 @app.post("/api/recommendations/{candidate_id}/undo")
@@ -8535,6 +8636,7 @@ def _apply_bulk_feedback(
                 ).fetchall()
             }
         applied_statuses: set[str] = set()
+        restored_recommended_ids: list[int] = []
         for candidate_id in found:
             previous_status = candidate_rows[candidate_id]
             target_status = (
@@ -8543,6 +8645,8 @@ def _apply_bulk_feedback(
                 else status
             )
             applied_statuses.add(target_status)
+            if target_status == "recommended":
+                restored_recommended_ids.append(candidate_id)
             con.execute(
                 "UPDATE candidates SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
                 (target_status, candidate_id),
@@ -8600,6 +8704,11 @@ def _apply_bulk_feedback(
                 and previous_status != "read"
             ):
                 decisions.append({"id": candidate_id, "decision_id": int(feedback_id)})
+        needs_rescore = bool(restored_recommended_ids) and _candidates_need_rescore(
+            con, restored_recommended_ids
+        )
+    if needs_rescore:
+        schedule_eager_rescore_if_needed()
     effective_status = (
         "new"
         if payload.action == "restore" and applied_statuses == {"new"}
@@ -8639,6 +8748,7 @@ def _apply_bulk_undo_feedback(
         for sorted_decision_id in by_candidate[candidate_id]:
             ordered_items.append((candidate_id, sorted_decision_id))
     restored = []
+    needs_rescore = False
     with transaction() as con:
         for candidate_id, decision_id in ordered_items:
             restored.append(
@@ -8646,6 +8756,15 @@ def _apply_bulk_undo_feedback(
                     con, candidate_id, decision_id, source=source
                 )
             )
+        returning_ids = [
+            int(item["id"])
+            for item in restored
+            if item["status"] in {"recommended", "new", "saved", "imported"}
+        ]
+        if returning_ids:
+            needs_rescore = _candidates_need_rescore(con, returning_ids)
+    if needs_rescore:
+        schedule_eager_rescore_if_needed()
     return {"undone": len(restored), "items": restored}
 
 
@@ -11174,9 +11293,13 @@ def safe_settings(*, include_api_tokens: bool = True, connection=None, private=N
     except ValueError:
         media_type = "audiobook"
     digest = safe_digest_settings(private, connection)
+    embedding_backend, embedding_model = resolve_embedding_target(
+        private.get("embedding_backend") or settings.embedding_backend,
+        private.get("embedding_model") or settings.embedding_model,
+    )
     result = {
-        "embedding_backend": private.get("embedding_backend", settings.embedding_backend),
-        "embedding_model": private.get("embedding_model", settings.embedding_model),
+        "embedding_backend": embedding_backend,
+        "embedding_model": embedding_model,
         "embedding_url": private.get("embedding_url", settings.embedding_url),
         "embedding_api_key_set": bool(private.get("embedding_api_key")),
         "librarr_url": private.get("librarr_url", ""),
@@ -11316,9 +11439,16 @@ async def update_settings(payload: EngineSettings, request: Request):
         and not values["librarr_api_key"].strip()
     ):
         raise HTTPException(400, "Enter a Librarr API key for the first connection.")
-    embedding_changed = any(
-        key in effective_fields_set and values[key] != current_values[key]
-        for key in embedding_fields
+    target_changed_initial = (
+        has_embedding_fields
+        and should_schedule_embedding_rebuild(current_values, values)
+    )
+    embedding_changed = has_embedding_fields and (
+        target_changed_initial
+        or any(
+            key in effective_fields_set and values[key] != current_values[key]
+            for key in embedding_fields
+        )
     )
     if embedding_changed:
         async def _verify_embedding_provider():
@@ -11351,10 +11481,17 @@ async def update_settings(payload: EngineSettings, request: Request):
                 400,
                 f"Embedding provider check failed: {safe_error_message(health.get('error','unknown error'))}",
             )
+        resolved_test_backend = getattr(test, "name", values["embedding_backend"])
+        updates["embedding_backend"] = resolved_test_backend
         updates["embedding_model"] = test.model
+        values["embedding_backend"] = resolved_test_backend
         values["embedding_model"] = test.model
     else:
-        health = {"ok": True, "checked": False, "model": values["embedding_model"]}
+        _, resolved_unchanged_model = resolve_embedding_target(
+            values["embedding_backend"],
+            values["embedding_model"],
+        )
+        health = {"ok": True, "checked": False, "model": resolved_unchanged_model}
     is_client_disconnected = getattr(request.state, "is_client_disconnected", None)
     disconnected = (
         await is_client_disconnected()
@@ -11364,32 +11501,58 @@ async def update_settings(payload: EngineSettings, request: Request):
     if disconnected or await request.is_disconnected():
         return JSONResponse({"saved": False}, status_code=499)
 
-    def _commit_settings():
+    def _persist_settings_and_enqueue() -> tuple[str | None, dict[str, object]]:
         with transaction() as con:
-            _, final_values = _merge_settings(private_settings(con))
+            stored_before = private_settings(con)
+            before_values, final_values = _merge_settings(stored_before)
             if (
                 not payload.clear_librarr_api_key
                 and "librarr_url" in effective_fields_set
                 and final_values["librarr_url"].strip()
                 and not final_values["librarr_api_key"].strip()
             ):
-                raise HTTPException(400, "Enter a Librarr API key for the first connection.")
+                raise HTTPException(
+                    400, "Enter a Librarr API key for the first connection."
+                )
+            resolved_backend, resolved_model = resolve_embedding_target(
+                final_values["embedding_backend"],
+                final_values["embedding_model"],
+            )
+            if resolved_backend == "local":
+                resolved_model = "hashing-768"
+            final_values["embedding_backend"] = resolved_backend
+            final_values["embedding_model"] = resolved_model
             upsert_settings(final_values, connection=con)
-            return final_values
+            safe_final_settings: dict[str, object] = {
+                "embedding_backend": final_values["embedding_backend"],
+                "embedding_model": final_values["embedding_model"],
+                "embedding_url": final_values["embedding_url"],
+                "embedding_api_key_set": bool(final_values["embedding_api_key"]),
+                "librarr_url": final_values["librarr_url"],
+                "librarr_api_key_set": bool(final_values["librarr_api_key"]),
+                "librarr_media_type": final_values["librarr_media_type"],
+            }
+            rebuild_job_id = (
+                schedule_embedding_rebuild_for_target_change(
+                    con,
+                    stored_before=stored_before,
+                    previous_settings=before_values,
+                    next_settings=final_values,
+                    enqueue_fn=enqueue_followup_job,
+                )
+                if has_embedding_fields
+                else None
+            )
+            return rebuild_job_id, safe_final_settings
 
-    final_values = await asyncio.to_thread(_commit_settings)
+    rebuild_job_id, saved_settings = await asyncio.to_thread(
+        _persist_settings_and_enqueue
+    )
     return {
         "saved": True,
         "embedding": health,
-        "settings": {
-            "embedding_backend": final_values["embedding_backend"],
-            "embedding_model": final_values["embedding_model"],
-            "embedding_url": final_values["embedding_url"],
-            "embedding_api_key_set": bool(final_values["embedding_api_key"]),
-            "librarr_url": final_values["librarr_url"],
-            "librarr_api_key_set": bool(final_values["librarr_api_key"]),
-            "librarr_media_type": final_values["librarr_media_type"],
-        },
+        "rebuild_job_id": rebuild_job_id,
+        "settings": saved_settings,
     }
 
 

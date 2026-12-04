@@ -425,7 +425,11 @@ def _candidate_rows(config: dict, include_seen: bool = False) -> list[dict]:
     )
     if not include_seen and config["only_new"]:
         query += " AND NOT EXISTS (SELECT 1 FROM digest_items d WHERE d.candidate_id=c.id)"
-    query += " ORDER BY c.score DESC, c.updated_at DESC, c.id DESC"
+    query += (
+        " ORDER BY c.score DESC, "
+        "COALESCE((SELECT f.id FROM feedback f WHERE f.candidate_id=c.id ORDER BY f.id DESC LIMIT 1), 0) DESC, "
+        "c.updated_at DESC, c.id DESC"
+    )
     raw_result = rows(query, params)
     eligible_sources = resolve_eligible_candidate_sources(raw_result)
     result = [

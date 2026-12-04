@@ -27,6 +27,7 @@ from .database import (
     transaction,
     verify_restore_fence,
 )
+from .embeddings import EmbeddingTargetFence, verify_embedding_target_fence
 from .security import safe_error_message
 from .tenancy import ProfileDeletedError, current_profile_id, profile_database_path
 
@@ -108,16 +109,24 @@ def verify_active_job_claim(con=None) -> _ActiveJobClaim | None:
 
 
 @contextmanager
-def fenced_write_transaction():
-    """Open ``BEGIN IMMEDIATE`` fenced against restore epoch and active job lease ownership."""
+def fenced_write_transaction(
+    *,
+    expected_fence: EmbeddingTargetFence | None = None,
+    check_embedding_target: bool = False,
+):
+    """Open ``BEGIN IMMEDIATE`` fenced against restore epoch, active job lease ownership, and optional embedding target."""
 
     verify_restore_fence(for_write=True)
     verify_active_job_claim()
     with transaction() as con:
         verify_active_job_claim(con)
+        if check_embedding_target or expected_fence is not None:
+            verify_embedding_target_fence(con, expected_fence)
         yield con
         verify_restore_fence(for_write=True)
         verify_active_job_claim(con)
+        if check_embedding_target or expected_fence is not None:
+            verify_embedding_target_fence(con, expected_fence)
 
 
 async def run_fenced_write_stage(
@@ -309,6 +318,40 @@ def update_job_progress(
         return _apply(managed)
 
 
+def _coalesced_skip_payload_if_queued(con, *, job_id: str, kind: str) -> str | None:
+    """Return a skip result JSON when an interrupted job is already covered by a queued job."""
+
+    if kind == "rebuild_embeddings":
+        covered = con.execute(
+            "SELECT 1 FROM jobs WHERE kind='rebuild_embeddings' AND status='queued' AND id!=? LIMIT 1",
+            (job_id,),
+        ).fetchone()
+        if covered is not None:
+            return json.dumps(
+                {
+                    "embeddings": 0,
+                    "scored": 0,
+                    "skipped": "superseded_by_queued_job",
+                }
+            )
+    elif kind == "score":
+        covered = con.execute(
+            "SELECT 1 FROM jobs "
+            "WHERE ((kind='score' AND status='queued') OR (kind='rebuild_embeddings' AND status='queued')) "
+            "AND id!=? LIMIT 1",
+            (job_id,),
+        ).fetchone()
+        if covered is not None:
+            return json.dumps(
+                {
+                    "scored": 0,
+                    "digest_job_id": None,
+                    "skipped": "superseded_by_queued_job",
+                }
+            )
+    return None
+
+
 def _reap_abandoned_jobs() -> int:
     """Recover expired leases, failing jobs after bounded attempts."""
 
@@ -316,7 +359,7 @@ def _reap_abandoned_jobs() -> int:
         datetime.now(UTC) - timedelta(seconds=JOB_LEASE_SECONDS)
     ).isoformat()
     running = rows(
-        "SELECT id,lease_token,attempts,"
+        "SELECT id,kind,lease_token,attempts,"
         "CASE WHEN COALESCE(heartbeat_at,started_at) IS NULL "
         "OR julianday(COALESCE(heartbeat_at,started_at)) IS NULL "
         "OR julianday(COALESCE(heartbeat_at,started_at)) < julianday(?) "
@@ -348,15 +391,37 @@ def _reap_abandoned_jobs() -> int:
                     ),
                 ).rowcount
             else:
-                updated = con.execute(
-                    "UPDATE jobs SET status='queued',started_at=NULL,"
-                    "heartbeat_at=NULL,lease_token=NULL "
-                    "WHERE id=? AND status='running' AND lease_token IS ? "
-                    "AND (COALESCE(heartbeat_at,started_at) IS NULL "
-                    "OR julianday(COALESCE(heartbeat_at,started_at)) IS NULL "
-                    "OR julianday(COALESCE(heartbeat_at,started_at)) < julianday(?))",
-                    (item["id"], item["lease_token"], stale_before),
-                ).rowcount
+                skip_payload = _coalesced_skip_payload_if_queued(
+                    con,
+                    job_id=str(item["id"]),
+                    kind=str(item["kind"] or ""),
+                )
+                if skip_payload is not None:
+                    updated = con.execute(
+                        "UPDATE jobs SET status='complete',progress=1,result=?,error=NULL,"
+                        "finished_at=?,heartbeat_at=NULL,lease_token=NULL "
+                        "WHERE id=? AND status='running' AND lease_token IS ? "
+                        "AND (COALESCE(heartbeat_at,started_at) IS NULL "
+                        "OR julianday(COALESCE(heartbeat_at,started_at)) IS NULL "
+                        "OR julianday(COALESCE(heartbeat_at,started_at)) < julianday(?))",
+                        (
+                            skip_payload,
+                            now(),
+                            item["id"],
+                            item["lease_token"],
+                            stale_before,
+                        ),
+                    ).rowcount
+                else:
+                    updated = con.execute(
+                        "UPDATE jobs SET status='queued',started_at=NULL,"
+                        "heartbeat_at=NULL,lease_token=NULL "
+                        "WHERE id=? AND status='running' AND lease_token IS ? "
+                        "AND (COALESCE(heartbeat_at,started_at) IS NULL "
+                        "OR julianday(COALESCE(heartbeat_at,started_at)) IS NULL "
+                        "OR julianday(COALESCE(heartbeat_at,started_at)) < julianday(?))",
+                        (item["id"], item["lease_token"], stale_before),
+                    ).rowcount
             recovered += updated
     return recovered
 
@@ -534,12 +599,31 @@ def _requeue_aborted_job(
         if not acquired:
             return False
         with bind_restore_epoch(epoch), transaction() as con:
-            updated = con.execute(
-                "UPDATE jobs SET status='queued',started_at=NULL,heartbeat_at=NULL,"
-                "lease_token=NULL,attempts=CASE WHEN attempts>0 THEN attempts-1 ELSE 0 END "
-                "WHERE id=? AND status='running' AND lease_token=?",
+            owned = con.execute(
+                "SELECT kind FROM jobs WHERE id=? AND status='running' AND lease_token=?",
                 (job_id, lease_token),
-            ).rowcount
+            ).fetchone()
+            if owned is None:
+                return False
+            skip_payload = _coalesced_skip_payload_if_queued(
+                con,
+                job_id=job_id,
+                kind=str(owned["kind"] or ""),
+            )
+            if skip_payload is not None:
+                updated = con.execute(
+                    "UPDATE jobs SET status='complete',progress=1,result=?,error=NULL,"
+                    "finished_at=?,heartbeat_at=NULL,lease_token=NULL "
+                    "WHERE id=? AND status='running' AND lease_token=?",
+                    (skip_payload, now(), job_id, lease_token),
+                ).rowcount
+            else:
+                updated = con.execute(
+                    "UPDATE jobs SET status='queued',started_at=NULL,heartbeat_at=NULL,"
+                    "lease_token=NULL,attempts=CASE WHEN attempts>0 THEN attempts-1 ELSE 0 END "
+                    "WHERE id=? AND status='running' AND lease_token=?",
+                    (job_id, lease_token),
+                ).rowcount
         return bool(updated)
 
 
@@ -558,7 +642,7 @@ def _expire_aborted_job(
             return False
         with bind_restore_epoch(epoch), transaction() as con:
             current_row = con.execute(
-                "SELECT attempts FROM jobs WHERE id=? AND status='running' AND lease_token=?",
+                "SELECT kind, attempts FROM jobs WHERE id=? AND status='running' AND lease_token=?",
                 (job_id, lease_token),
             ).fetchone()
             if not current_row:
@@ -576,12 +660,25 @@ def _expire_aborted_job(
                     ),
                 ).rowcount
             else:
-                updated = con.execute(
-                    "UPDATE jobs SET status='queued',started_at=NULL,"
-                    "heartbeat_at=NULL,lease_token=NULL "
-                    "WHERE id=? AND status='running' AND lease_token=?",
-                    (job_id, lease_token),
-                ).rowcount
+                skip_payload = _coalesced_skip_payload_if_queued(
+                    con,
+                    job_id=job_id,
+                    kind=str(current_row["kind"] or ""),
+                )
+                if skip_payload is not None:
+                    updated = con.execute(
+                        "UPDATE jobs SET status='complete',progress=1,result=?,error=NULL,"
+                        "finished_at=?,heartbeat_at=NULL,lease_token=NULL "
+                        "WHERE id=? AND status='running' AND lease_token=?",
+                        (skip_payload, now(), job_id, lease_token),
+                    ).rowcount
+                else:
+                    updated = con.execute(
+                        "UPDATE jobs SET status='queued',started_at=NULL,"
+                        "heartbeat_at=NULL,lease_token=NULL "
+                        "WHERE id=? AND status='running' AND lease_token=?",
+                        (job_id, lease_token),
+                    ).rowcount
         return bool(updated)
 
 

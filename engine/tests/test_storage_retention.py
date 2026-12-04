@@ -448,7 +448,7 @@ def test_migration_37_backfills_shelf_evidence_matches_idempotently(tmp_path: Pa
             "VALUES('pre37-incomplete-run', 2, 'incomplete', 'budget', '2026-10-01T00:00:00Z')"
         )
 
-    assert asyncio.run(score_all(embedder=embedder)) == 1
+    assert asyncio.run(score_all(embedder=embedder)) == 2
     with connect() as con:
         _, shelf_run_id = tracked_recommendations(
             status="recommended", limit=10, offset=0, connection=con

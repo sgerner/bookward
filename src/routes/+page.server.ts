@@ -2421,6 +2421,9 @@ export const actions: Actions = {
     const submittedKey = clearApiKey ? "" : String(data.get("apiKey") || "");
     try {
       const saved = await engine<{
+        saved?: boolean;
+        rebuild_job_id?: string | number | null;
+        job_id?: string | number | null;
         embedding?: { model?: string };
         settings?: {
           embedding_backend?: string;
@@ -2455,20 +2458,28 @@ export const actions: Actions = {
             : submittedKey.trim()
               ? true
               : undefined;
-      return {
-        message: "Embedding provider saved and checked.",
-        delta: {
-          profile: {
-            embedding_backend:
-              saved?.settings?.embedding_backend ?? backend.data,
-            embedding_model: resolvedModel,
-            embedding_url: saved?.settings?.embedding_url ?? submittedUrl,
-            ...(apiKeySet !== undefined
-              ? { embedding_api_key_set: apiKeySet }
-              : {}),
+      const rebuildJobId = normalizeQueuedJobId(
+        saved?.rebuild_job_id ?? saved?.job_id,
+      );
+      return withQueuedJobId(
+        {
+          message: rebuildJobId
+            ? "Embedding provider saved and checked. Embedding rebuild queued."
+            : "Embedding provider saved and checked.",
+          delta: {
+            profile: {
+              embedding_backend:
+                saved?.settings?.embedding_backend ?? backend.data,
+              embedding_model: resolvedModel,
+              embedding_url: saved?.settings?.embedding_url ?? submittedUrl,
+              ...(apiKeySet !== undefined
+                ? { embedding_api_key_set: apiKeySet }
+                : {}),
+            },
           },
         },
-      };
+        rebuildJobId,
+      );
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }
