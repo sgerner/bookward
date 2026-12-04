@@ -2210,6 +2210,7 @@ def _build_cache_key(
     eff_mode = effective_llm_rerank_mode(mode)
     material: dict[str, Any] = {
         "profile_scope": profile_scope,
+        "database_path": str(profile_database_path().resolve()),
         "url": canonical_llm_url(url, eff_mode) or _normalize_chat_url(url),
         "model": model,
         "top_k": int(top_k),

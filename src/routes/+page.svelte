@@ -2533,10 +2533,12 @@
     });
   }
 
-  async function runCoordinatedWorkspaceRefresh() {
+  async function runCoordinatedWorkspaceRefresh(
+    options: { preserveReadingHistory?: boolean } = {},
+  ) {
     workspaceRefreshDepth += 1;
     try {
-      await reloadActiveWorkspace();
+      await reloadActiveWorkspace(options);
       await tick();
     } finally {
       workspaceRefreshDepth = Math.max(0, workspaceRefreshDepth - 1);
@@ -2554,6 +2556,7 @@
     getActiveView: () => activeView,
     getTrackerState: () => jobTracker.getState(),
     isServerPreparingDiscover: () => Boolean(workspacePreparation.active),
+    pollActiveJobs: () => jobTracker.pollNow(),
     applyDelta: (delta) => {
       applyActionDelta(delta as unknown as ActionDeltaPayload);
     },
@@ -2571,6 +2574,16 @@
         }
         if (resetPagination) {
           resetClientPagination();
+        }
+        if (
+          activeView === "discover" &&
+          (sliceHydrationAbortController !== null ||
+            sliceHydrationErrors.discover !== "")
+        ) {
+          sliceHydrationGeneration += 1;
+          sliceHydrationAbortController?.abort();
+          sliceHydrationAbortController = null;
+          retrySliceHydration("discover");
         }
         if (hasActiveDiscoverFilter) reloadFilteredDiscover();
         if (refreshDecisions && isQueriedDecisionMode) reloadQueriedDecisions();
@@ -2606,8 +2619,10 @@
     onCompletionNotice: (notice) => {
       announceActionSuccess(notice);
     },
-    onFailureNotice: (notice) => {
-      announceActionError(notice);
+    onFailureNotice: (notice, job) => {
+      if (!actionJobCoordinator.isSupersededScoreFailure(job)) {
+        announceActionError(notice);
+      }
     },
     onPendingCleared: () => {
       notifications.clearPending();
@@ -3655,6 +3670,24 @@
 
   async function loadMoreDiscover(options?: PagedLoadOptions) {
     if (discoverLoading || filteredDiscoverPending || digestRequested) return;
+    if (
+      actionJobCoordinator.hasPendingDiscoverRefresh() ||
+      jobTrackerState.scoringActive
+    ) {
+      const focusContext = capturePostPaginationFocusContext(options);
+      discoverLoading = true;
+      discoverLoadError = "";
+      let flushed = false;
+      try {
+        flushed = await actionJobCoordinator.flushBeforeDiscoverPagination();
+      } finally {
+        discoverLoading = false;
+      }
+      if (flushed) {
+        await reconcilePostPaginationFocus(focusContext);
+        return;
+      }
+    }
     if (discoverVisibleCount < discoverViewBooks.length) {
       recommendationsImmediate = true;
       discoverVisibleCount = Math.min(
@@ -4134,6 +4167,7 @@
     const nextFocusId = removeReadNextFocusId;
     removeReadPending = true;
     removeReadError = "";
+    const mutationFence = beginReaderScoreMutation("history-delete");
     try {
       const response = await fetch(`/api/reading-history/${item.id}`, {
         method: "DELETE",
@@ -4149,6 +4183,7 @@
         updated_candidate_ids?: number[];
         restored_candidates?: RestoredCandidateSummary[];
         still_suppressed_by_other_read?: boolean;
+        job_id?: string | number | null;
         message?: string;
         detail?: string;
       };
@@ -4160,6 +4195,8 @@
           ),
         );
       }
+      handleReaderScoreJobQueued("history-delete", payload, mutationFence.seq);
+      mutationFence.finish();
       const deletedId =
         typeof payload.deleted_id === "number" ? payload.deleted_id : item.id;
       const updatedCandidateIds = new Set(
@@ -4252,7 +4289,7 @@
       );
 
       try {
-        await reloadActiveWorkspace({ preserveReadingHistory: true });
+        await runCoordinatedWorkspaceRefresh({ preserveReadingHistory: true });
         if (activeView === "discover" && hasActiveDiscoverFilter) {
           reloadFilteredDiscover();
         }
@@ -4295,6 +4332,8 @@
           )?.focus({ preventScroll: true });
         }
       }
+    } finally {
+      mutationFence.finish();
     }
   }
 
@@ -4968,6 +5007,13 @@
     };
     window.addEventListener("popstate", onPopState);
     window.addEventListener("keydown", onKeydown);
+    const unsubscribeRatingSource = getSharedRatingSession(
+      sessionKey,
+    ).subscribeItemSource((id, source) => {
+      workspaceHistory = workspaceHistory.map((entry) =>
+        entry.id === id ? { ...entry, source } : entry,
+      );
+    });
     const context = (
       document as Document & {
         modelContext?: {
@@ -5072,6 +5118,7 @@
     }
     return () => {
       lifecycle.abort();
+      unsubscribeRatingSource();
       jobTracker.destroy();
       notifications.destroy();
       if (discoverFilterDebounceTimer) clearTimeout(discoverFilterDebounceTimer);

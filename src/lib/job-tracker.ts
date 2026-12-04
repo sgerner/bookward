@@ -399,6 +399,18 @@ export function formatFailedJobNotice(job: SettledJobRecord): string {
 	return 'A background update could not be completed.';
 }
 
+function isScoreActionKey(actionKey: string): boolean {
+	return (
+		actionKey === 'history-rating' ||
+		actionKey === 'history-date' ||
+		actionKey === 'history-delete' ||
+		actionKey === 'llm-rerank' ||
+		actionKey === 'toggle-default' ||
+		actionKey.startsWith('read-') ||
+		actionKey.startsWith('shortlist-read-')
+	);
+}
+
 function inferKindFromInput(input: Omit<TrackJobInput, 'jobIds'>): string {
 	if (input.kindHint) return input.kindHint;
 	if (input.actionKey === 'sync' || input.actionKey === 'opml-import') return 'sync';
@@ -411,14 +423,7 @@ function inferKindFromInput(input: Omit<TrackJobInput, 'jobIds'>): string {
 		return `digest:test:${input.actionKey.slice('digest-test-'.length)}`;
 	}
 	if (input.actionKey.startsWith('digest-retry')) return 'notification_retry:pending';
-	if (
-		input.actionKey === 'history-rating' ||
-		input.actionKey === 'history-date' ||
-		input.actionKey === 'llm-rerank' ||
-		input.actionKey === 'toggle-default' ||
-		input.actionKey.startsWith('read-') ||
-		input.actionKey.startsWith('shortlist-read-')
-	) {
+	if (isScoreActionKey(input.actionKey)) {
 		return 'score';
 	}
 	if (input.actionKey === 'goodreads-rss') return 'goodreads_rss';
@@ -1038,6 +1043,7 @@ function isPaginationResetAction(actionKey: string, kind: string): boolean {
 		actionKey === 'goodreads-rss' ||
 		actionKey === 'history-rating' ||
 		actionKey === 'history-date' ||
+		actionKey === 'history-delete' ||
 		actionKey.startsWith('read-') ||
 		actionKey.startsWith('shortlist-read-')
 	);
@@ -1100,6 +1106,7 @@ function didCatalogAuditChangeCandidates(result: Record<string, unknown> | null)
 export type ActionJobCoordinatorOptions = {
 	getActiveView: () => ActionJobView;
 	getTrackerState: () => JobTrackerSnapshot;
+	pollActiveJobs?: () => Promise<void>;
 	isServerPreparingDiscover?: () => boolean;
 	applyDelta: (delta: SettledJobDelta) => void;
 	refreshDiscoverWorkspace: (options: {
@@ -1117,12 +1124,16 @@ export function createActionJobCoordinator(options: ActionJobCoordinatorOptions)
 	let allSourcesSeq = 0;
 	let digestSeq = 0;
 	let catalogQualitySeq = 0;
+	let latestScoreMutationSeq = 0;
+	let latestSettledScoreSeq = 0;
+	let latestFlushedScoreSeq = 0;
 	let inFlightScoreMutations = 0;
 
 	let pendingDiscoverRefresh = false;
 	let pendingPaginationReset = false;
 	let pendingDecisionsRefresh = false;
 	let refreshInFlight: Promise<void> | null = null;
+	let flushCount = 0;
 	let resetGeneration = 0;
 
 	function isSourceFresh(sourceId: number, trackedSeq: number): boolean {
@@ -1148,6 +1159,9 @@ export function createActionJobCoordinator(options: ActionJobCoordinatorOptions)
 		if (actionKey.startsWith('catalog-audit-')) {
 			catalogQualitySeq = seq;
 		}
+		if (isScoreActionKey(actionKey)) {
+			latestScoreMutationSeq = Math.max(latestScoreMutationSeq, seq);
+		}
 		return seq;
 	}
 
@@ -1156,6 +1170,7 @@ export function createActionJobCoordinator(options: ActionJobCoordinatorOptions)
 		meta: { sourceId?: number | null } = {}
 	): ScoreMutationFence {
 		const seq = recordAction(actionKey, meta);
+		latestScoreMutationSeq = Math.max(latestScoreMutationSeq, seq);
 		const capturedGeneration = resetGeneration;
 		inFlightScoreMutations += 1;
 		let finished = false;
@@ -1204,6 +1219,7 @@ export function createActionJobCoordinator(options: ActionJobCoordinatorOptions)
 			) {
 				const resetPagination = pendingPaginationReset;
 				const refreshDecisions = pendingDecisionsRefresh;
+				const settledScoreSeqAtStart = latestSettledScoreSeq;
 				pendingDiscoverRefresh = false;
 				pendingPaginationReset = false;
 				pendingDecisionsRefresh = false;
@@ -1211,6 +1227,10 @@ export function createActionJobCoordinator(options: ActionJobCoordinatorOptions)
 					resetPagination,
 					refreshDecisions
 				});
+				if (capturedGeneration === resetGeneration) {
+					flushCount += 1;
+					latestFlushedScoreSeq = Math.max(latestFlushedScoreSeq, settledScoreSeqAtStart);
+				}
 			}
 		};
 		refreshInFlight = runLoop().finally(() => {
@@ -1370,6 +1390,12 @@ export function createActionJobCoordinator(options: ActionJobCoordinatorOptions)
 			}
 
 			if (kind === 'score' || kind === 'rebuild_embeddings') {
+				if (kind === 'score' && seq > 0 && seq < latestFlushedScoreSeq) {
+					continue;
+				}
+				if (kind === 'score' && seq > 0) {
+					latestSettledScoreSeq = Math.max(latestSettledScoreSeq, seq);
+				}
 				needsDiscoverRefresh = true;
 				invalidatesHistoryScores = true;
 				if (isPaginationResetAction(job.actionKey, kind)) {
@@ -1514,20 +1540,45 @@ export function createActionJobCoordinator(options: ActionJobCoordinatorOptions)
 		beginScoreMutation,
 		hasInFlightScoreMutations: () => inFlightScoreMutations > 0,
 		hasPendingDiscoverRefresh: () => pendingDiscoverRefresh,
+		isSupersededScoreFailure(job: SettledJobRecord): boolean {
+			return (
+				job.kind === 'score' &&
+				(job.trackedSeq ?? 0) > 0 &&
+				(job.trackedSeq ?? 0) < latestScoreMutationSeq
+			);
+		},
 		handleSettledBatch,
 		flushDiscoverRefresh: () => maybeFlushDiscoverRefresh(false),
-		flushBeforeDiscoverPagination: () => maybeFlushDiscoverRefresh(true),
+		async flushBeforeDiscoverPagination(): Promise<boolean> {
+			const capturedGeneration = resetGeneration;
+			const flushCountBefore = flushCount;
+			if (
+				inFlightScoreMutations === 0 &&
+				options.getTrackerState().scoringActive &&
+				options.pollActiveJobs
+			) {
+				await options.pollActiveJobs();
+				if (capturedGeneration !== resetGeneration) return false;
+			}
+			const flushedAfterPoll = await maybeFlushDiscoverRefresh(true);
+			if (capturedGeneration !== resetGeneration) return false;
+			return flushedAfterPoll || flushCount !== flushCountBefore;
+		},
 		reset() {
 			resetGeneration += 1;
 			sourceSeqById.clear();
 			allSourcesSeq = 0;
 			digestSeq = 0;
 			catalogQualitySeq = 0;
+			latestScoreMutationSeq = 0;
+			latestSettledScoreSeq = 0;
+			latestFlushedScoreSeq = 0;
 			inFlightScoreMutations = 0;
 			pendingDiscoverRefresh = false;
 			pendingPaginationReset = false;
 			pendingDecisionsRefresh = false;
 			refreshInFlight = null;
+			flushCount = 0;
 		}
 	};
 }

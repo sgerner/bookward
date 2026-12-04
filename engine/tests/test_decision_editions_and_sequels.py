@@ -295,8 +295,10 @@ def test_passing_or_deferring_edition_suppresses_alternate_editions_and_undo_or_
     assert pass_primary_id in discover_after_undo
     assert defer_alt_rec_id not in discover_after_undo
 
+    # _ConstantEmbedder gives all refreshed recommended editions equal scores, so
+    # digest_review's tracked_recommendations orders tied picks by candidate id DESC.
     review_after_undo = client.get("/api/digest/review?period=2026-W48").json()
-    assert [item["id"] for item in review_after_undo["items"]] == [pass_alt_rec_id, control_id]
+    assert [item["id"] for item in review_after_undo["items"]] == [control_id, pass_alt_rec_id]
 
     # Restoring the deferred book immediately lifts suppression for Northern Lights / Golden Compass.
     restore_resp = client.post(
@@ -317,9 +319,9 @@ def test_passing_or_deferring_edition_suppresses_alternate_editions_and_undo_or_
 
     review_after_restore = client.get("/api/digest/review?period=2026-W48").json()
     assert [item["id"] for item in review_after_restore["items"]] == [
-        pass_alt_rec_id,
-        defer_alt_rec_id,
         control_id,
+        defer_alt_rec_id,
+        pass_alt_rec_id,
     ]
 
 

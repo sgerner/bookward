@@ -16,7 +16,11 @@ import numpy as np
 
 from . import decision_evidence as _decision_evidence
 from . import evidence_archive as _evidence_archive
-from .database import JobClaimError, RestoreEpochError
+from .database import (
+    JobClaimError,
+    RestoreEpochError,
+    SupersededEmbeddingTargetError,
+)
 from .embeddings import content_hash
 from .scoring import (
     GOODREADS_TO_READ_EXPLANATION,
@@ -26,6 +30,11 @@ from .scoring import (
     VALID_TO_READ_SHELF_PROVIDERS,
     document,
     format_to_read_shelf_explanation,
+)
+from .scoring_batch_lineage import (
+    batch_embedding_lineage_columns,
+    resolve_stored_batch_embedding_lineage,
+    safe_lineage_identifier,
 )
 from .shelf_evidence_index import (
     batch_payload_shelf_match_rows_with_status,
@@ -164,6 +173,21 @@ def _snapshot(
     )
 
 
+class _IncompleteBatchEvidence(dict[str, Any]):
+    __slots__ = ("_embedding_backend", "_embedding_model")
+
+    def __init__(
+        self,
+        data: Mapping[str, Any],
+        *,
+        embedding_backend: str = "",
+        embedding_model: str = "",
+    ) -> None:
+        super().__init__(data)
+        self._embedding_backend = embedding_backend
+        self._embedding_model = embedding_model
+
+
 def _vector_values(vector: Any) -> tuple[bytes, int]:
     return _evidence_archive.encode_float32_vector(
         vector,
@@ -182,16 +206,30 @@ def _incomplete(
     read_count: int = 0,
     candidate_count: int = 0,
     vector_count: int = 0,
+    embedding_backend: str = "",
+    embedding_model: str = "",
 ) -> dict[str, Any]:
-    return {
-        "schema_version": SCORING_BATCH_SCHEMA_VERSION,
-        "capture_status": "incomplete",
-        "reason": reason,
-        "captured_at": captured_at,
-        "read_count": max(0, int(read_count)),
-        "candidate_count": max(0, int(candidate_count)),
-        "vector_count": max(0, int(vector_count)),
-    }
+    return _IncompleteBatchEvidence(
+        {
+            "schema_version": SCORING_BATCH_SCHEMA_VERSION,
+            "capture_status": "incomplete",
+            "reason": reason,
+            "captured_at": captured_at,
+            "read_count": max(0, int(read_count)),
+            "candidate_count": max(0, int(candidate_count)),
+            "vector_count": max(0, int(vector_count)),
+        },
+        embedding_backend=(
+            safe_lineage_identifier(embedding_backend, fallback="") if embedding_backend else ""
+        ),
+        embedding_model=(
+            safe_lineage_identifier(embedding_model, fallback="") if embedding_model else ""
+        ),
+    )
+
+
+def _batch_embedding_columns(evidence: Mapping[str, Any]) -> tuple[str, str]:
+    return batch_embedding_lineage_columns(evidence)
 
 
 def _infer_to_read_providers_from_explanation(explanation: Any) -> list[str]:
@@ -236,6 +274,9 @@ def build_scoring_batch_evidence(
     read_count = len(read_history) if hasattr(read_history, "__len__") else 0
     candidate_count = len(candidates) if hasattr(candidates, "__len__") else 0
     vector_count = 0
+    configured_backend = _safe_identifier(backend)
+    configured_model = _safe_identifier(model)
+    backend_matches = configured_backend == backend and configured_model == model
     try:
         all_reads = _bounded_list(read_history, MAX_SCORING_READS, "read_limit_exceeded")
         reads = _bounded_list(rated_reads, MAX_SCORING_READS, "read_limit_exceeded")
@@ -436,9 +477,6 @@ def build_scoring_batch_evidence(
             outputs_list.append(_TrackedDict(output_pairs, state=raw_state))
         outputs = _TrackedList(outputs_list, state=raw_state)
 
-        configured_backend = _safe_identifier(backend)
-        configured_model = _safe_identifier(model)
-        backend_matches = configured_backend == backend and configured_model == model
         for read in reads:
             read_id = int(read["id"])
             read_key = ("read", read_id)
@@ -700,6 +738,13 @@ def build_scoring_batch_evidence(
         raw_state.raw_json = raw_json
         raw_state.dirty = False
         return evidence
+    except (
+        RestoreEpochError,
+        ProfileDeletedError,
+        JobClaimError,
+        SupersededEmbeddingTargetError,
+    ):
+        raise
     except _LimitError as exc:
         return _incomplete(
             exc.reason,
@@ -707,13 +752,9 @@ def build_scoring_batch_evidence(
             read_count=read_count,
             candidate_count=candidate_count,
             vector_count=vector_count,
+            embedding_backend=configured_backend,
+            embedding_model=configured_model,
         )
-    except (
-        RestoreEpochError,
-        ProfileDeletedError,
-        JobClaimError,
-    ):
-        raise
     except Exception:
         LOGGER.warning("Scoring batch evidence capture failed")
         return _incomplete(
@@ -722,6 +763,8 @@ def build_scoring_batch_evidence(
             read_count=read_count,
             candidate_count=candidate_count,
             vector_count=vector_count,
+            embedding_backend=configured_backend,
+            embedding_model=configured_model,
         )
 
 
@@ -1016,41 +1059,43 @@ def _insert_incomplete(connection, *, batch_id: str, evidence: Mapping[str, Any]
         and isinstance(evidence.get("vector_count"), int)
         else 0
     )
-    if "shelf_evidence_indexed" in _decision_evidence._sqlite_table_columns(
-        connection, "scoring_batches"
-    ):
-        connection.execute(
-            "INSERT INTO scoring_batches("
-            "id,schema_version,capture_status,reason,captured_at,read_count,"
-            "candidate_count,vector_count,shelf_evidence_indexed) "
-            "VALUES(?,?,?,?,?,?,?,?,1)",
-            (
-                batch_id,
-                SCORING_BATCH_SCHEMA_VERSION,
-                "incomplete",
-                bounded_reason,
-                captured_at,
-                read_count,
-                candidate_count,
-                vector_count,
-            ),
-        )
-    else:
-        connection.execute(
-            "INSERT INTO scoring_batches("
-            "id,schema_version,capture_status,reason,captured_at,read_count,candidate_count,vector_count) "
-            "VALUES(?,?,?,?,?,?,?,?)",
-            (
-                batch_id,
-                SCORING_BATCH_SCHEMA_VERSION,
-                "incomplete",
-                bounded_reason,
-                captured_at,
-                read_count,
-                candidate_count,
-                vector_count,
-            ),
-        )
+    batch_cols = _decision_evidence._sqlite_table_columns(connection, "scoring_batches")
+    has_shelf_index_col = "shelf_evidence_indexed" in batch_cols
+    has_lineage_cols = (
+        "embedding_backend" in batch_cols and "embedding_model" in batch_cols
+    )
+    cols = [
+        "id",
+        "schema_version",
+        "capture_status",
+        "reason",
+        "captured_at",
+        "read_count",
+        "candidate_count",
+        "vector_count",
+    ]
+    vals: list[Any] = [
+        batch_id,
+        SCORING_BATCH_SCHEMA_VERSION,
+        "incomplete",
+        bounded_reason,
+        captured_at,
+        read_count,
+        candidate_count,
+        vector_count,
+    ]
+    if has_shelf_index_col:
+        cols.append("shelf_evidence_indexed")
+        vals.append(1)
+    if has_lineage_cols:
+        embedding_backend, embedding_model = _batch_embedding_columns(evidence)
+        cols.extend(("embedding_backend", "embedding_model"))
+        vals.extend((embedding_backend, embedding_model))
+    marks = ",".join("?" for _ in cols)
+    connection.execute(
+        f"INSERT INTO scoring_batches({','.join(cols)}) VALUES({marks})",
+        tuple(vals),
+    )
     return "incomplete"
 
 
@@ -1277,6 +1322,9 @@ def persist_scoring_batch(
         )
         batch_cols = _decision_evidence._sqlite_table_columns(connection, "scoring_batches")
         has_batch_index_col = "shelf_evidence_indexed" in batch_cols
+        has_lineage_cols = (
+            "embedding_backend" in batch_cols and "embedding_model" in batch_cols
+        )
         has_batch_match_table = (
             has_batch_index_col
             and _decision_evidence._sqlite_table_exists(
@@ -1292,61 +1340,59 @@ def persist_scoring_batch(
             if has_batch_match_table
             else ([], False)
         )
-    except _LimitError as exc:
-        return _insert_incomplete(connection, batch_id=batch_id, evidence=evidence, reason=exc.reason)
     except (
         RestoreEpochError,
         ProfileDeletedError,
         JobClaimError,
+        SupersededEmbeddingTargetError,
     ):
         raise
+    except _LimitError as exc:
+        return _insert_incomplete(connection, batch_id=batch_id, evidence=evidence, reason=exc.reason)
     except Exception:
         LOGGER.warning("Scoring batch evidence validation failed")
         return _insert_incomplete(connection, batch_id=batch_id, evidence=evidence, reason="validation_failed")
 
+    insert_cols = [
+        "id",
+        "schema_version",
+        "capture_status",
+        "reason",
+        "captured_at",
+        "payload_encoding",
+        "payload",
+        "payload_sha256",
+        "payload_bytes",
+        "read_count",
+        "candidate_count",
+        "vector_count",
+    ]
+    insert_vals: list[Any] = [
+        batch_id,
+        schema_version,
+        "complete",
+        "",
+        captured_at,
+        "zlib-json",
+        packed,
+        payload_sha256,
+        len(raw_json),
+        history_count,
+        len(candidate_records),
+        len(vector_records),
+    ]
     if has_batch_index_col:
-        connection.execute(
-            "INSERT INTO scoring_batches("
-            "id,schema_version,capture_status,reason,captured_at,payload_encoding,payload,payload_sha256,"
-            "payload_bytes,read_count,candidate_count,vector_count,shelf_evidence_indexed) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (
-                batch_id,
-                schema_version,
-                "complete",
-                "",
-                captured_at,
-                "zlib-json",
-                packed,
-                payload_sha256,
-                len(raw_json),
-                history_count,
-                len(candidate_records),
-                len(vector_records),
-                1 if (has_batch_match_table and batch_shelf_indexed) else 0,
-            ),
-        )
-    else:
-        connection.execute(
-            "INSERT INTO scoring_batches("
-            "id,schema_version,capture_status,reason,captured_at,payload_encoding,payload,payload_sha256,"
-            "payload_bytes,read_count,candidate_count,vector_count) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-            (
-                batch_id,
-                schema_version,
-                "complete",
-                "",
-                captured_at,
-                "zlib-json",
-                packed,
-                payload_sha256,
-                len(raw_json),
-                history_count,
-                len(candidate_records),
-                len(vector_records),
-            ),
-        )
+        insert_cols.append("shelf_evidence_indexed")
+        insert_vals.append(1 if (has_batch_match_table and batch_shelf_indexed) else 0)
+    if has_lineage_cols:
+        embedding_backend, embedding_model = _batch_embedding_columns(evidence)
+        insert_cols.extend(("embedding_backend", "embedding_model"))
+        insert_vals.extend((embedding_backend, embedding_model))
+    insert_marks = ",".join("?" for _ in insert_cols)
+    connection.execute(
+        f"INSERT INTO scoring_batches({','.join(insert_cols)}) VALUES({insert_marks})",
+        tuple(insert_vals),
+    )
     if batch_match_rows:
         connection.executemany(
             "INSERT OR IGNORE INTO scoring_batch_shelf_matches("
@@ -1392,19 +1438,30 @@ def persist_scoring_batch(
 def load_scoring_batch(connection, batch_id: str) -> dict[str, Any] | None:
     """Load and verify a scoring replay artifact and all referenced vectors."""
 
+    batch_cols = _decision_evidence._sqlite_table_columns(connection, "scoring_batches")
+    lineage_select = (
+        "embedding_backend,embedding_model "
+        if "embedding_backend" in batch_cols and "embedding_model" in batch_cols
+        else "'' AS embedding_backend,'' AS embedding_model "
+    )
     row = connection.execute(
-        "SELECT schema_version,capture_status,reason,captured_at,payload_encoding,payload," 
-        "payload_sha256,payload_bytes,read_count,candidate_count,vector_count "
+        "SELECT schema_version,capture_status,reason,captured_at,payload_encoding,payload,"
+        "payload_sha256,payload_bytes,read_count,candidate_count,vector_count,"
+        f"{lineage_select}"
         "FROM scoring_batches WHERE id=?",
         (batch_id,),
     ).fetchone()
     if row is None:
         return None
+    stored_backend = safe_lineage_identifier(row["embedding_backend"], fallback="") if row["embedding_backend"] else ""
+    stored_model = safe_lineage_identifier(row["embedding_model"], fallback="") if row["embedding_model"] else ""
     result = {
         "schema_version": int(row["schema_version"]),
         "capture_status": str(row["capture_status"]),
         "reason": str(row["reason"] or ""),
         "captured_at": str(row["captured_at"]),
+        "embedding_backend": stored_backend,
+        "embedding_model": stored_model,
     }
     if row["capture_status"] != "complete":
         return result
@@ -1468,6 +1525,10 @@ def load_scoring_batch(connection, batch_id: str) -> dict[str, Any] | None:
                     or not set(opt_ids).issubset(to_read_id_lookup)
                 ):
                     raise ValueError("Scoring batch Goodreads shelf match manifest is invalid")
+    if not result["embedding_backend"] or not result["embedding_model"]:
+        resolved_backend, resolved_model = resolve_stored_batch_embedding_lineage(row)
+        result["embedding_backend"] = result["embedding_backend"] or resolved_backend
+        result["embedding_model"] = result["embedding_model"] or resolved_model
     vectors = _evidence_archive.load_verified_vectors(
         connection,
         owner_id=batch_id,

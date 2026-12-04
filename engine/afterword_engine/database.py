@@ -23,6 +23,10 @@ from .covers import (
 )
 from .identity import ReadIdentityIndex, book_identity, book_identity_matches, normalize_key
 from .isbn import isbn_parts_from_amazon_url
+from .scoring_batch_lineage import (
+    SCORING_BATCH_LINEAGE_MIGRATION_MARKER,
+    SCORING_BATCH_LINEAGE_MIGRATION_VERSION,
+)
 from .secrets import installation_key_path, seal, unseal
 from .tenancy import (
     ProfileDeletedError,
@@ -65,6 +69,11 @@ class RestoreEpochError(RuntimeError):
 
 class JobClaimError(RuntimeError):
     """Raised when a worker write stage has been cancelled or lost its job lease."""
+
+
+class SupersededEmbeddingTargetError(RuntimeError):
+    """Raised when the active embedding target changes before a background write commits."""
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, secret INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
@@ -2180,6 +2189,14 @@ MIGRATIONS = [
         SELECT 1;
         """,
     ),
+    (
+        SCORING_BATCH_LINEAGE_MIGRATION_VERSION,
+        f"""
+        {SCORING_BATCH_LINEAGE_MIGRATION_MARKER}
+        ALTER TABLE scoring_batches ADD COLUMN embedding_backend TEXT NOT NULL DEFAULT '';
+        ALTER TABLE scoring_batches ADD COLUMN embedding_model TEXT NOT NULL DEFAULT '';
+        """,
+    ),
 ]
 
 # Digest settings are stored in the same encrypted key/value store as the
@@ -4136,6 +4153,14 @@ def _migrate_llm_rerank_settings_migration(con: sqlite3.Connection) -> None:
         )
 
 
+def _apply_scoring_batch_lineage_columns_migration(con: sqlite3.Connection) -> None:
+    """Idempotently add scoring-batch embedding lineage columns."""
+
+    from .scoring_batch_lineage import apply_scoring_batch_lineage_columns_migration
+
+    apply_scoring_batch_lineage_columns_migration(con)
+
+
 def _execute_migration_script(con: sqlite3.Connection, script: str) -> None:
     """Execute complete SQL statements on the caller's active transaction."""
 
@@ -4153,6 +4178,9 @@ def _execute_migration_script(con: sqlite3.Connection, script: str) -> None:
         return
     if "-- DYNAMIC_MIGRATE_LLM_RERANK_SETTINGS" in script:
         _migrate_llm_rerank_settings_migration(con)
+        return
+    if SCORING_BATCH_LINEAGE_MIGRATION_MARKER in script:
+        _apply_scoring_batch_lineage_columns_migration(con)
         return
     start = 0
     for index, character in enumerate(script):
@@ -4894,11 +4922,21 @@ def reset_profile_history(
                         """
                         SELECT 1
                         FROM candidates c
-                        JOIN candidate_quality q ON q.candidate_id=c.id
-                        JOIN sources s ON s.id=c.source_id
-                        WHERE c.status='new'
-                          AND q.quality_status='accepted'
-                          AND s.enabled=1
+                        LEFT JOIN candidate_quality q ON q.candidate_id=c.id
+                        LEFT JOIN sources s ON s.id=c.source_id
+                        WHERE c.status IN ('saved','imported')
+                           OR (
+                               c.status='new'
+                               AND q.quality_status='accepted'
+                               AND (
+                                   COALESCE(s.enabled, 0)=1
+                                   OR EXISTS (
+                                       SELECT 1 FROM candidate_sources cs
+                                       JOIN sources s2 ON s2.id=cs.source_id
+                                       WHERE cs.candidate_id=c.id AND s2.enabled=1
+                                   )
+                               )
+                           )
                         LIMIT 1
                         """
                     ).fetchone()

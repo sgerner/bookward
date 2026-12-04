@@ -2214,3 +2214,521 @@ def test_unrated_refreshes_preserve_cleared_ratings_and_completed_unrated_outcom
     history_by_id = {item["id"]: item["rating"] for item in client.get("/api/reading-history").json()}
     for rid in cleared_ids:
         assert history_by_id[rid] is None
+
+
+def test_inline_rating_and_date_edits_match_verified_work_subtitle_coauthor_isbn_with_bounded_impressions(
+    database,
+):
+    import re
+    from afterword_engine.learning import (
+        reconcile_read_outcomes_in_connection,
+        sync_read_rating_in_connection,
+    )
+
+    headers = authenticated_headers()
+    client = TestClient(app, headers=headers)
+
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+        con.execute("DELETE FROM candidates")
+        source_id = con.execute("SELECT id FROM sources WHERE is_default=1 LIMIT 1").fetchone()[0]
+        run_id = "run-inline-parity-01"
+        con.execute(
+            "INSERT INTO recommendation_runs(id,policy,policy_version,candidate_count,created_at) "
+            "VALUES(?,'adaptive','v1',30,'2026-08-01T00:00:00+00:00')",
+            (run_id,),
+        )
+
+        def add_candidate(
+            title: str,
+            author: str,
+            *,
+            score: float = 70.0,
+            status: str = "recommended",
+            isbn13: str = "",
+            quality_isbn13: str | None = None,
+            isbn_verified: int = 0,
+            audit_version: str = "candidate-quality-v5",
+            openlibrary_work_id: str = "",
+            work_id: str = "",
+            provider: str = "",
+            provider_id: str = "",
+            exposed_at: str | None = None,
+            rank: int = 1,
+        ) -> int:
+            cid = int(
+                con.execute(
+                    "INSERT INTO candidates(title,author,genres,description,score,status,source_id,isbn13,normalized_key) "
+                    "VALUES(?,?,'[\"speculative\"]','Synopsis',?,?,?,?,?)",
+                    (
+                        title,
+                        author,
+                        score,
+                        status,
+                        source_id,
+                        isbn13,
+                        f"{title.casefold()}::{author.casefold()}::{score}",
+                    ),
+                ).lastrowid
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.95,"
+                "metadata_confidence=1.0,openlibrary_work_id=?,work_id=?,provider=?,provider_id=?,"
+                "isbn13=?,isbn_verified=?,audit_version=? "
+                "WHERE candidate_id=?",
+                (
+                    openlibrary_work_id,
+                    work_id,
+                    provider,
+                    provider_id,
+                    isbn13 if quality_isbn13 is None else quality_isbn13,
+                    isbn_verified,
+                    audit_version,
+                    cid,
+                ),
+            )
+            if exposed_at is not None:
+                con.execute(
+                    "INSERT INTO recommendation_impressions("
+                    "run_id,candidate_id,rank,score,propensity,presented_at"
+                    ") VALUES(?,?,?,?,0.5,?)",
+                    (run_id, cid, rank, score, exposed_at),
+                )
+            return cid
+
+        # Populate 15 unrelated exposed candidates to verify bounded per-candidate impression queries
+        for idx in range(15):
+            add_candidate(
+                f"Unrelated Catalog Book {idx}",
+                f"Other Author {idx}",
+                exposed_at="2026-08-02T00:00:00+00:00",
+                rank=idx + 10,
+            )
+
+        sub_unexposed_id = add_candidate(
+            "Glass Meridian: A Novel of the Tides",
+            "Mira Solis",
+            score=95.0,
+            exposed_at=None,
+        )
+        sub_exposed_low_id = add_candidate(
+            "Glass Meridian: Collector's Edition",
+            "Mira Solis",
+            score=62.0,
+            exposed_at="2026-08-03T10:00:00+00:00",
+            rank=4,
+        )
+        sub_exposed_best_id = add_candidate(
+            "Glass Meridian: A Novel",
+            "Mira Solis",
+            score=88.0,
+            exposed_at="2026-08-04T10:00:00+00:00",
+            rank=2,
+        )
+        coauthor_cid = add_candidate(
+            "This Is How You Lose the Time War",
+            "Amal El-Mohtar",
+            score=84.0,
+            exposed_at="2026-08-05T12:00:00+00:00",
+            rank=1,
+        )
+        add_candidate(
+            "Unverified Work Bag Decoy",
+            "Unrelated Author",
+            score=99.0,
+            isbn13="",
+            quality_isbn13="9781635421699",
+            isbn_verified=0,
+            audit_version="candidate-quality-v6",
+            exposed_at="2026-08-06T13:00:00+00:00",
+            rank=1,
+        )
+        isbn_cid = add_candidate(
+            "L'Anomalie",
+            "Hervé Le Tellier",
+            score=81.0,
+            isbn13="",
+            quality_isbn13="9781635421699",
+            isbn_verified=1,
+            audit_version="candidate-quality-v6",
+            exposed_at="2026-08-06T12:00:00+00:00",
+            rank=3,
+        )
+        verified_work_cid = add_candidate(
+            "Kalpa Imperial: The Greatest Empire That Never Was",
+            "Angélica Gorodischer",
+            score=90.0,
+            openlibrary_work_id="/works/OL4928172W",
+            work_id="1500999888",
+            provider="apple_books",
+            provider_id="1500999888",
+            exposed_at="2026-08-07T12:00:00+00:00",
+            rank=5,
+        )
+
+        sub_read_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source) "
+                "VALUES('Glass Meridian','Mira Solis',NULL,'2026-08-20','goodreads_csv')"
+            ).lastrowid
+        )
+        coauthor_read_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,additional_authors,rating,read_at,source) "
+                "VALUES('This Is How You Lose the Time War','Max Gladstone','Amal El-Mohtar',NULL,NULL,'goodreads_csv')"
+            ).lastrowid
+        )
+        isbn_read_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,isbn,rating,read_at,source) "
+                "VALUES('The Anomaly','Herve Le Tellier','9781635421699',4,NULL,'goodreads_csv')"
+            ).lastrowid
+        )
+        verified_read_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source) "
+                "VALUES('Kalpa Imperial','Ursula K. Le Guin',NULL,'2026-08-22','storygraph_csv')"
+            ).lastrowid
+        )
+        verified_read_record = dict(
+            con.execute("SELECT * FROM reads WHERE id=?", (verified_read_id,)).fetchone()
+        )
+        con.execute(
+            "INSERT INTO read_metadata("
+            "read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash,metadata_checked_at"
+            ") VALUES(?,?,?,?,?,?)",
+            (
+                verified_read_id,
+                "/works/OL4928172W",
+                "openlibrary",
+                "/works/OL4928172W",
+                read_metadata_identity_hash(verified_read_record),
+                "2026-08-22T00:00:00+00:00",
+            ),
+        )
+        con.execute(
+            "INSERT INTO recommendation_events(event_key,run_id,candidate_id,event_type,value,source,occurred_at,metadata) "
+            "VALUES(?,NULL,?,'read',NULL,'read_import','2026-08-20','{\"read_source\":\"goodreads_csv\"}')",
+            (f"read:{sub_read_id:08d}", sub_unexposed_id),
+        )
+
+    impression_queries: list[str] = []
+    with transaction() as con:
+        con.execute("UPDATE reads SET rating=5 WHERE id=?", (sub_read_id,))
+        sub_updated = dict(con.execute("SELECT * FROM reads WHERE id=?", (sub_read_id,)).fetchone())
+        con.set_trace_callback(
+            lambda sql: impression_queries.append(sql)
+            if "recommendation_impressions" in sql
+            else None
+        )
+        try:
+            reconcile_read_outcomes_in_connection(
+                con,
+                sub_updated,
+                read_at_updated=False,
+                rating_updated=True,
+                rated_at="2026-08-21T09:00:00+00:00",
+            )
+        finally:
+            con.set_trace_callback(None)
+
+    queried_sub_cids = {
+        int(match)
+        for sql in impression_queries
+        if "FROM recommendation_impressions" in sql
+        for match in re.findall(r"candidate_id=(\d+)", sql)
+    }
+    assert queried_sub_cids == {
+        sub_unexposed_id,
+        sub_exposed_low_id,
+        sub_exposed_best_id,
+    }
+    sub_outcome = row("SELECT * FROM recommendation_outcomes WHERE read_id=?", (sub_read_id,))
+    assert sub_outcome is not None
+    sub_event = row("SELECT * FROM recommendation_events WHERE id=?", (sub_outcome["event_id"],))
+    assert int(sub_event["candidate_id"]) == sub_exposed_best_id
+    assert sub_event["event_key"] == f"read:{sub_read_id:08d}:{sub_exposed_best_id}"
+    assert json.loads(sub_event["metadata"])["rated_at"] == "2026-08-21T09:00:00+00:00"
+    assert sub_outcome["label_kind"] == "rating_positive"
+
+    sync_queries: list[str] = []
+    with transaction() as con:
+        con.execute("UPDATE reads SET rating=5 WHERE id=?", (verified_read_id,))
+        verified_updated = dict(
+            con.execute("SELECT * FROM reads WHERE id=?", (verified_read_id,)).fetchone()
+        )
+        con.set_trace_callback(
+            lambda sql: sync_queries.append(sql)
+            if "recommendation_impressions" in sql
+            else None
+        )
+        try:
+            sync_result = sync_read_rating_in_connection(
+                con, verified_updated, rated_at="2026-08-23T12:00:00+00:00"
+            )
+        finally:
+            con.set_trace_callback(None)
+    assert sync_result["outcomes_created"] == 1
+    queried_sync_cids = {
+        int(match)
+        for sql in sync_queries
+        if "FROM recommendation_impressions" in sql
+        for match in re.findall(r"candidate_id=(\d+)", sql)
+    }
+    assert queried_sync_cids == {verified_work_cid}
+    verified_outcome = row("SELECT * FROM recommendation_outcomes WHERE read_id=?", (verified_read_id,))
+    assert verified_outcome is not None
+
+    coauthor_put = client.put(
+        f"/api/reading-history/{coauthor_read_id}",
+        json={"read_at": "2026-08-25", "rating": 5},
+    )
+    assert coauthor_put.status_code == 200
+    coauthor_outcome = row(
+        "SELECT o.*, e.candidate_id FROM recommendation_outcomes o "
+        "JOIN recommendation_events e ON e.id=o.event_id WHERE o.read_id=?",
+        (coauthor_read_id,),
+    )
+    assert coauthor_outcome is not None
+    assert int(coauthor_outcome["candidate_id"]) == coauthor_cid
+
+    isbn_put = client.put(
+        f"/api/reading-history/{isbn_read_id}",
+        json={"read_at": "2026-08-26"},
+    )
+    assert isbn_put.status_code == 200
+    isbn_outcome = row(
+        "SELECT o.*, e.candidate_id FROM recommendation_outcomes o "
+        "JOIN recommendation_events e ON e.id=o.event_id WHERE o.read_id=?",
+        (isbn_read_id,),
+    )
+    assert isbn_outcome is not None
+    assert int(isbn_outcome["candidate_id"]) == isbn_cid
+
+
+def test_edited_starter_demo_reads_promote_to_manual_history_and_survive_all_demo_purges(
+    tmp_path: Path, monkeypatch
+):
+    from afterword_engine.ingestion import import_goodreads_csv, import_goodreads_rss
+
+    db_path = tmp_path / "starter_promotion.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=True)
+
+    starter_reads = rows("SELECT * FROM reads WHERE source='demo' ORDER BY id")
+    assert len(starter_reads) >= 3
+    rated_starter = starter_reads[0]
+    dated_starter = starter_reads[1]
+    untouched_starters = starter_reads[2:]
+
+    with transaction() as con:
+        source_id = con.execute("SELECT id FROM sources WHERE is_default=1 LIMIT 1").fetchone()[0]
+        rated_cid = int(
+            con.execute(
+                "INSERT INTO candidates(title,author,genres,description,score,status,source_id,normalized_key) "
+                "VALUES(?,?,'[\"speculative\"]','Rated starter candidate',89,'read',?,?)",
+                (
+                    rated_starter["title"],
+                    rated_starter["author"],
+                    source_id,
+                    f"{rated_starter['title'].casefold()}::{rated_starter['author'].casefold()}::rated-starter",
+                ),
+            ).lastrowid
+        )
+        dated_cid = int(
+            con.execute(
+                "INSERT INTO candidates(title,author,genres,description,score,status,source_id,normalized_key) "
+                "VALUES(?,?,'[\"speculative\"]','Dated starter candidate',88,'read',?,?)",
+                (
+                    dated_starter["title"],
+                    dated_starter["author"],
+                    source_id,
+                    f"{dated_starter['title'].casefold()}::{dated_starter['author'].casefold()}::dated-starter",
+                ),
+            ).lastrowid
+        )
+        for cid in (rated_cid, dated_cid):
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',metadata_confidence=1.0 WHERE candidate_id=?",
+                (cid,),
+            )
+        run_id = "run-starter-demo-01"
+        con.execute(
+            "INSERT INTO recommendation_runs(id,policy,policy_version,candidate_count,created_at) "
+            "VALUES(?,'adaptive','v1',5,'2026-07-01T00:00:00+00:00')",
+            (run_id,),
+        )
+        rated_imp_id = int(
+            con.execute(
+                "INSERT INTO recommendation_impressions("
+                "run_id,candidate_id,rank,score,propensity,presented_at"
+                ") VALUES(?,?,1,89.0,0.6,'2026-07-01T00:00:00+00:00')",
+                (run_id, rated_cid),
+            ).lastrowid
+        )
+        dated_imp_id = int(
+            con.execute(
+                "INSERT INTO recommendation_impressions("
+                "run_id,candidate_id,rank,score,propensity,presented_at"
+                ") VALUES(?,?,2,88.0,0.6,'2026-07-01T00:00:00+00:00')",
+                (run_id, dated_cid),
+            ).lastrowid
+        )
+        # Seed pre-existing demo events on BOTH rated_starter and dated_starter to verify $.read_source rewrite
+        rated_ev_id = int(
+            con.execute(
+                "INSERT INTO recommendation_events(event_key,run_id,candidate_id,event_type,value,source,occurred_at,metadata) "
+                "VALUES(?,?,?,'read',?,'read_import','2026-07-02T00:00:00+00:00','{\"read_source\":\"demo\",\"time_precision\":\"timestamp\"}')",
+                (
+                    f"read:{int(rated_starter['id']):08d}",
+                    run_id,
+                    rated_cid,
+                    float(rated_starter["rating"]),
+                ),
+            ).lastrowid
+        )
+        con.execute(
+            "INSERT INTO recommendation_outcomes(impression_id,event_id,read_id,label,label_kind,confidence,attributed_at) "
+            "VALUES(?,?,?,1.0,'rating_positive',1.0,'2026-07-02T00:00:00+00:00')",
+            (rated_imp_id, rated_ev_id, int(rated_starter["id"])),
+        )
+        dated_ev_id = int(
+            con.execute(
+                "INSERT INTO recommendation_events(event_key,run_id,candidate_id,event_type,value,source,occurred_at,metadata) "
+                "VALUES(?,?,?,'read',?,'read_import','2026-07-02T00:00:00+00:00','{\"read_source\":\"demo\",\"time_precision\":\"timestamp\"}')",
+                (
+                    f"read:{int(dated_starter['id']):08d}",
+                    run_id,
+                    dated_cid,
+                    float(dated_starter["rating"]),
+                ),
+            ).lastrowid
+        )
+        con.execute(
+            "INSERT INTO recommendation_outcomes(impression_id,event_id,read_id,label,label_kind,confidence,attributed_at) "
+            "VALUES(?,?,?,1.0,'rating_positive',1.0,'2026-07-02T00:00:00+00:00')",
+            (dated_imp_id, dated_ev_id, int(dated_starter["id"])),
+        )
+        mark_read_cid = int(
+            con.execute(
+                "INSERT INTO candidates(title,author,genres,description,score,status,source_id,normalized_key) "
+                "VALUES('Fresh Discovery Book','Elena Rostova','[\"fiction\"]','New pick',82,'recommended',?,'fresh::rostova')",
+                (source_id,),
+            ).lastrowid
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',metadata_confidence=1.0 WHERE candidate_id=?",
+            (mark_read_cid,),
+        )
+
+    client = TestClient(app, headers=authenticated_headers())
+
+    # 1. Customize first starter read via rating-only edit -> rewrites $.read_source and records $.rated_at
+    r_resp = client.put(f"/api/reading-history/{rated_starter['id']}", json={"rating": 4.5})
+    assert r_resp.status_code == 200
+    assert r_resp.json()["id"] == int(rated_starter["id"])
+    assert r_resp.json()["source"] == "manual_history"
+    assert r_resp.json()["rating"] == 4.5
+
+    # 2. Customize second starter read via completion-date edit -> rewrites $.read_source
+    d_resp = client.put(
+        f"/api/reading-history/{dated_starter['id']}",
+        json={"read_at": "2026-07-15"},
+    )
+    assert d_resp.status_code == 200
+    assert d_resp.json()["id"] == int(dated_starter["id"])
+    assert d_resp.json()["source"] == "manual_history"
+    assert d_resp.json()["read_at"] == "2026-07-15"
+
+    rated_ev_meta = json.loads(
+        row("SELECT metadata FROM recommendation_events WHERE id=?", (rated_ev_id,))["metadata"]
+    )
+    assert rated_ev_meta["read_source"] == "manual_history"
+    assert isinstance(rated_ev_meta.get("rated_at"), str) and rated_ev_meta["rated_at"]
+    dated_ev_meta = json.loads(
+        row("SELECT metadata FROM recommendation_events WHERE id=?", (dated_ev_id,))["metadata"]
+    )
+    assert dated_ev_meta["read_source"] == "manual_history"
+
+    # Trigger purge #1: Mark Read on another candidate
+    mark_resp = client.post(f"/api/recommendations/{mark_read_cid}/read", json={"rating": 4})
+    assert mark_resp.status_code == 200
+    assert row("SELECT COUNT(*) count FROM reads WHERE source='demo'")["count"] == 0
+    for untouched in untouched_starters:
+        assert (
+            row(
+                "SELECT id FROM reads WHERE title=? AND author=?",
+                (untouched["title"], untouched["author"]),
+            )
+            is None
+        )
+
+    def assert_promoted_intact():
+        r1 = row("SELECT * FROM reads WHERE id=?", (rated_starter["id"],))
+        r2 = row("SELECT * FROM reads WHERE id=?", (dated_starter["id"],))
+        assert r1 is not None and int(r1["id"]) == int(rated_starter["id"])
+        assert r1["source"] == "manual_history"
+        assert float(r1["rating"]) == 4.5
+        assert r2 is not None and int(r2["id"]) == int(dated_starter["id"])
+        assert r2["source"] == "manual_history"
+        assert r2["read_at"] == "2026-07-15"
+        assert row("SELECT status FROM candidates WHERE id=?", (rated_cid,))["status"] == "read"
+        assert row("SELECT status FROM candidates WHERE id=?", (dated_cid,))["status"] == "read"
+        r1_outcome = row("SELECT * FROM recommendation_outcomes WHERE read_id=?", (rated_starter["id"],))
+        r2_outcome = row("SELECT * FROM recommendation_outcomes WHERE read_id=?", (dated_starter["id"],))
+        assert r1_outcome is not None and r1_outcome["label_kind"] == "rating_positive"
+        assert r2_outcome is not None and r2_outcome["label_kind"] == "rating_positive"
+
+    assert_promoted_intact()
+
+    # Trigger purge #2: Goodreads CSV import
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO reads(title,author,rating,source) VALUES('Transient Demo 1','Demo Author',4,'demo')"
+        )
+    csv_bytes = (
+        b"Title,Author,My Rating,Date Read,Exclusive Shelf\n"
+        b"Imported Shelf Book,Ada Lovelace,5,2026/08/01,read\n"
+    )
+    assert import_goodreads_csv(csv_bytes) == 1
+    assert row("SELECT COUNT(*) count FROM reads WHERE source='demo'")["count"] == 0
+    assert_promoted_intact()
+
+    # Trigger purge #3: Goodreads RSS import
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO reads(title,author,rating,source) VALUES('Transient Demo 2','Demo Author',4,'demo')"
+        )
+    rss_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel><title>Read</title>
+      <item>
+        <title>RSS Imported Book</title>
+        <author_name>Grace Hopper</author_name>
+        <user_rating>4</user_rating>
+        <user_read_at>Wed, 12 Aug 2026 00:00:00 +0000</user_read_at>
+        <user_shelves>read</user_shelves>
+      </item>
+    </channel></rss>"""
+
+    async def fake_fetch_bytes(*_args, **_kwargs):
+        return rss_xml.encode("utf-8"), "application/rss+xml"
+
+    monkeypatch.setattr("afterword_engine.ingestion.fetch_bytes", fake_fetch_bytes)
+    assert (
+        asyncio.run(
+            import_goodreads_rss("https://www.goodreads.com/review/list_rss/12345?shelf=read")
+        )
+        == 1
+    )
+    assert row("SELECT COUNT(*) count FROM reads WHERE source='demo'")["count"] == 0
+    assert_promoted_intact()
+
+    # Trigger purge #4: Disabling built-in default sample source
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO reads(title,author,rating,source) VALUES('Transient Demo 3','Demo Author',4,'demo')"
+        )
+    toggle_resp = client.put("/api/sources/default/toggle")
+    assert toggle_resp.status_code == 200
+    assert row("SELECT COUNT(*) count FROM reads WHERE source='demo'")["count"] == 0
+    assert_promoted_intact()
