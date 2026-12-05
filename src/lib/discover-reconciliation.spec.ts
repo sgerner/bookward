@@ -188,6 +188,8 @@ function createSessionHarness(options: {
     filteredDiscoverHasMore: false,
     filteredDiscoverLoadedKey: "",
     filteredDiscoverPending: false,
+    unfilteredDecisionOffset: 0,
+    queriedDecisionOffset: 0,
     discoverVisibleCount: pageSize,
     activeRunIdOverride: null as string | null,
     discoverSessionInitializedOverride: Boolean(options.ssrRunId),
@@ -287,6 +289,8 @@ function createSessionHarness(options: {
       filteredDiscoverOffset: state.filteredDiscoverOffset,
       filteredDiscoverHasMore: state.filteredDiscoverHasMore,
       filteredDiscoverLoadedKey: state.filteredDiscoverLoadedKey,
+      unfilteredDecisionOffset: state.unfilteredDecisionOffset,
+      queriedDecisionOffset: state.queriedDecisionOffset,
       discoverVisibleCount: state.discoverVisibleCount,
       discoverViewCount: getDiscoverViewBooks().length,
       activeRunIdOverride: state.activeRunIdOverride,
@@ -347,6 +351,12 @@ function createSessionHarness(options: {
       }
       if (patch.filteredDiscoverPending !== undefined) {
         state.filteredDiscoverPending = patch.filteredDiscoverPending;
+      }
+      if (patch.unfilteredDecisionOffset !== undefined) {
+        state.unfilteredDecisionOffset = patch.unfilteredDecisionOffset;
+      }
+      if (patch.queriedDecisionOffset !== undefined) {
+        state.queriedDecisionOffset = patch.queriedDecisionOffset;
       }
       if (patch.discoverVisibleCount !== undefined) {
         state.discoverVisibleCount = patch.discoverVisibleCount;
@@ -2222,5 +2232,162 @@ describe("+page.svelte UI form wiring & multi-click Discover session flow", () =
         .filter((b) => b.status === "recommended")
         .map((b) => b.id),
     ).toContain(36);
+  });
+
+  it("advances unfiltered and filtered cursors across mixed and zero-exposure pages while preserving exact-limit fallback and in-flight triage deltas", async () => {
+    const requestedUrls: string[] = [];
+    const unfilteredMixedDeferred = createDeferred<Response>();
+
+    const fetchFn = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+      const raw = typeof input === "string" ? input : input.toString();
+      requestedUrls.push(raw);
+      const url = new URL(raw, "http://bookward.test");
+      const search = url.searchParams.get("search") ?? "";
+      const offset = Number(url.searchParams.get("offset") ?? "0");
+
+      if (search === "solar") {
+        if (offset === 0) {
+          // Zero-exposure initial filtered page using legacy exact-limit fallback (no has_more field/header)
+          return Promise.resolve(
+            Response.json({
+              items: Array.from({ length: 8 }, (_, idx) =>
+                makeBook(500 + idx, "saved", ""),
+              ),
+            }),
+          );
+        }
+        // Terminal filtered page with explicit header fallback
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              items: [makeBook(520, "recommended", "run-solar-2")],
+            }),
+            {
+              headers: {
+                "Content-Type": "application/json",
+                "X-Bookward-Has-More": "false",
+                "X-Bookward-Recommendation-Run": "run-solar-2",
+              },
+            },
+          ),
+        );
+      }
+
+      if (offset === 8) {
+        return unfilteredMixedDeferred.promise;
+      }
+      if (offset === 9) {
+        // Zero-exposure page whose saved row (99) is already in workspaceShortlistBooks (excludedIds)
+        return Promise.resolve(
+          Response.json({
+            items: [makeBook(99, "saved", "")],
+            has_more: true,
+            recommendation_run_id: "",
+          }),
+        );
+      }
+      return Promise.resolve(
+        Response.json({
+          items: Array.from({ length: 8 }, (_, idx) =>
+            makeBook(300 + idx, "recommended", "run-unfiltered-tail"),
+          ),
+          has_more: false,
+          recommendation_run_id: "run-unfiltered-tail",
+        }),
+      );
+    }) as unknown as typeof fetch;
+
+    const harness = createSessionHarness({
+      activeView: "discover",
+      ssrRunId: "run-ssr-seed-9",
+      workspaceBooks: [
+        ...Array.from({ length: 8 }, (_, idx) =>
+          makeBook(idx + 1, "recommended", "run-ssr-seed-9"),
+        ),
+        makeBook(99, "saved", ""),
+      ],
+      unfilteredDiscoverHasMore: true,
+      fetchFn,
+    });
+
+    // 1. Unfiltered mixed page at offset=8 while book 1 is triaged to rejected in flight
+    const mixedPromise = harness.controller.loadMore();
+    harness.commitDeltas([{ id: 1, status: "rejected" }]);
+    unfilteredMixedDeferred.resolve(
+      Response.json({
+        items: [
+          makeBook(201, "recommended", "run-mixed-1"),
+          makeBook(99, "saved", "run-mixed-1"),
+        ],
+        has_more: true,
+        recommendation_run_id: "run-mixed-1",
+      }),
+    );
+    await mixedPromise;
+    // 8 initial + 2 incoming (201 + 99 excluded non-rec) - 1 triaged in-flight = offset 9
+    expect(harness.state.unfilteredDiscoverOffset).toBe(9);
+    expect(harness.getActiveRunId()).toBe("run-ssr-seed-9");
+
+    // 2. Zero-exposure page at offset=9 with already-known shortlist item 99 advances to offset=10
+    await harness.controller.loadMore();
+    expect(harness.state.unfilteredDiscoverOffset).toBe(10);
+    expect(harness.state.unfilteredDiscoverHasMore).toBe(true);
+
+    // 3. Exact-limit terminal page at offset=10 stops hasMore
+    await harness.controller.loadMore();
+    expect(harness.state.unfilteredDiscoverOffset).toBe(18);
+    expect(harness.state.unfilteredDiscoverHasMore).toBe(false);
+
+    // 4. Filtered zero-exposure initial page (exact-limit fallback -> hasMore=true, offset=8) then terminal page
+    harness.state.search = "solar";
+    await harness.controller.reloadFiltered();
+    expect(harness.state.filteredDiscoverBooks).toEqual([]);
+    expect(harness.state.filteredDiscoverOffset).toBe(8);
+    expect(harness.state.filteredDiscoverHasMore).toBe(true);
+
+    await harness.controller.loadMore();
+    expect(harness.state.filteredDiscoverBooks.map((b) => b.id)).toEqual([520]);
+    expect(harness.state.filteredDiscoverOffset).toBe(9);
+    expect(harness.state.filteredDiscoverHasMore).toBe(false);
+
+    expect(requestedUrls).toEqual([
+      "/api/recommendations?status=recommended&limit=8&offset=8&seed_run_id=run-ssr-seed-9",
+      "/api/recommendations?status=recommended&limit=8&offset=9&seed_run_id=run-ssr-seed-9",
+      "/api/recommendations?status=recommended&limit=8&offset=10&seed_run_id=run-ssr-seed-9",
+      "/api/recommendations?status=recommended&limit=8&offset=0&seed_run_id=run-ssr-seed-9&search=solar",
+      "/api/recommendations?status=recommended&limit=8&offset=8&seed_run_id=run-ssr-seed-9&search=solar",
+    ]);
+
+    // 5. reapplyCommittedDeltasAfter preserves non-recommended Discover cursor and patches stale archive slices + offsets
+    const preReloadWorkspace = [...harness.state.workspaceBooks];
+    const discoverReloadSeq = harness.controller.beginReload();
+    harness.commitDeltas([{ id: 2, status: "rejected" }]);
+    harness.state.workspaceBooks = preReloadWorkspace;
+    harness.state.unfilteredDiscoverOffset = 18;
+    harness.controller.reapplyCommittedDeltasAfter(discoverReloadSeq);
+    expect(harness.state.unfilteredDiscoverOffset).toBe(17);
+
+    harness.state.queriedDecisionBooks = [
+      makeBook(801, "maybe_later", ""),
+      makeBook(802, "maybe_later", ""),
+    ];
+    harness.state.queriedDecisionOffset = 2;
+    harness.state.queriedDecisionApiStatus = "maybe_later";
+    harness.state.hasLoadedQueriedDecisions = true;
+    const archiveSeq = harness.controller.beginReload();
+    harness.commitDeltas([{ id: 801, status: "saved" }]);
+    // Simulate stale archive page arriving with both 801 and 802 before reapplying deltas
+    harness.state.queriedDecisionBooks = [
+      makeBook(801, "maybe_later", ""),
+      makeBook(802, "maybe_later", ""),
+    ];
+    harness.state.queriedDecisionOffset = 2;
+    harness.controller.reapplyCommittedDeltasAfter(archiveSeq);
+    expect(
+      harness.state.queriedDecisionBooks
+        .filter((b) => b.status === "maybe_later")
+        .map((b) => b.id),
+    ).toEqual([802]);
+    expect(harness.state.queriedDecisionOffset).toBe(1);
   });
 });
