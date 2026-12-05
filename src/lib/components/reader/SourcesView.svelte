@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import { enhance, type SubmitFunction } from "$app/forms";
   import { fade, fly, slide } from "svelte/transition";
   import {
@@ -76,8 +77,27 @@
 
   const formState = $derived(formStateProp);
 
-  let activePanel = $state<SourcesPanel>("import");
-  let importMode = $state<ImportMode>("paste");
+  let activePanel = $state<SourcesPanel>(
+    untrack(() =>
+      formStateProp?.opmlImport ||
+      formStateProp?.sourceZeroMatchConfirm ||
+      formStateProp?.bookCheck ||
+      formStateProp?.pastedSourceImport
+        ? "import"
+        : "permanent",
+    ),
+  );
+  let importMode = $state<ImportMode>(
+    untrack(() =>
+      formStateProp?.opmlImport
+        ? "opml"
+        : formStateProp?.sourceZeroMatchConfirm
+          ? "url"
+          : formStateProp?.bookCheck
+            ? "check"
+            : "paste",
+    ),
+  );
   let pasteText = $state("");
   let openSourceEditIds = $state(new Set<number>());
   let sourceEditDrafts = $state<Record<number, { label: string; url: string }>>(
@@ -589,7 +609,7 @@
     data-view-heading
     class="text-reflow text-4xl font-semibold tracking-tight text-surface-950-50 sm:text-5xl"
   >
-    Sources
+    Choose your sources.
   </h1>
   <span class="badge preset-tonal-surface text-xs font-medium">
     {activeSourceCount} active
@@ -952,6 +972,7 @@
                   </form>
                 {:else}
                   <div class="space-y-4">
+                    <h2 class="sr-only">OPML import &amp; export</h2>
                     <form
                       class="space-y-4"
                       method="POST"

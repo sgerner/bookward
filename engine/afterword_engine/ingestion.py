@@ -8786,19 +8786,6 @@ async def scan_source(source):
     return len(items)
 
 
-_PASTED_LINE_PREFIX_RE = re.compile(r"^\s*(?:[-*•·–—]|\d+[.)])\s+")
-_PASTED_BY_ONLY_RE = re.compile(r"^\s*by\s+(.+?)\s*$", re.IGNORECASE)
-_PASTED_TITLE_COMMA_BY_RE = re.compile(
-    r"^(?P<title>.+?),\s+by\s+(?P<author>[^.(\n]+?)(?:\.\s*(?P<rest>.*))?$",
-    re.IGNORECASE,
-)
-_PASTED_TITLE_BY_RE = re.compile(
-    r"^(?P<title>.+?)\s+by\s+(?P<author>[^.(\n]+?)(?:\.\s*(?P<rest>.*))?$",
-    re.IGNORECASE,
-)
-_PASTED_TITLE_SEP_RE = re.compile(
-    r"^(?P<title>.+?)\s+(?:—|–|-|\|)\s+(?P<author>[^(\n]+?)\s*$"
-)
 _PASTED_ISBN_RE = re.compile(r"\b(?:97[89][-\s]?)?\d{1,5}[-\s]?\d{1,7}[-\s]?\d{1,7}[-\s]?[\dXx]\b")
 
 
@@ -8812,8 +8799,61 @@ def _clean_pasted_title(value: str) -> str:
 
 def _clean_pasted_author(value: str) -> str:
     cleaned = _clean_text(value, 300).strip(" .,;:\"'“”‘’")
-    cleaned = re.sub(r"\s*\([^)]*\)\s*$", "", cleaned).strip(" .,;:")
+    paren_idx = cleaned.rfind("(")
+    if paren_idx > 0 and cleaned.endswith(")"):
+        cleaned = cleaned[:paren_idx].strip(" .,;:")
     return cleaned
+
+
+def _strip_pasted_line_prefix(line: str) -> str:
+    s = line.strip()
+    if not s:
+        return ""
+    if s[0] in "-*•·–—":
+        return s[1:].strip()
+    idx = 0
+    while idx < len(s) and s[idx].isdigit():
+        idx += 1
+    if idx > 0 and idx < len(s) and s[idx] in ".)":
+        return s[idx + 1 :].strip()
+    return s
+
+
+def _split_author_and_rest(raw_author_part: str) -> tuple[str, str]:
+    part = raw_author_part.strip()
+    dot_idx = part.find(".")
+    paren_idx = part.find("(")
+    cut_positions = [pos for pos in (dot_idx, paren_idx) if pos > 0]
+    if cut_positions:
+        cut = min(cut_positions)
+        author = part[:cut].strip()
+        rest = part[cut:].lstrip(". ").strip()
+        return author, rest
+    return part, ""
+
+
+def _parse_pasted_line_by(line: str) -> tuple[str, str, str] | None:
+    lower = line.lower()
+    for marker in (", by ", " by "):
+        pos = lower.find(marker)
+        if pos > 0:
+            title = line[:pos].strip()
+            author_part = line[pos + len(marker) :].strip()
+            if title and author_part:
+                author, rest = _split_author_and_rest(author_part)
+                return title, author, rest
+    return None
+
+
+def _parse_pasted_line_sep(line: str) -> tuple[str, str] | None:
+    for sep in (" — ", " – ", " - ", " | "):
+        pos = line.find(sep)
+        if pos > 0:
+            title = line[:pos].strip()
+            author = line[pos + len(sep) :].strip()
+            if title and author:
+                return title, author
+    return None
 
 
 def parse_pasted_book_list(raw_text: str, source_url: str = "") -> list[dict]:
@@ -8822,15 +8862,12 @@ def parse_pasted_book_list(raw_text: str, source_url: str = "") -> list[dict]:
     if not text:
         return []
 
-    if "<" in text and ">" in text and re.search(r"<(?:div|li|p|a|article|section|h[1-6]|tr)\b", text, re.IGNORECASE):
-        html_items = parse_book_items(text.encode("utf-8"), "text/html", source_url or "pasted://html")
-        if html_items:
-            return html_items[: settings.source_max_items]
+    if "<" in text and ">" in text:
         soup = BeautifulSoup(text, "html.parser")
         text = soup.get_text("\n")
 
-    raw_lines = [line.strip() for line in text.splitlines()]
-    lines = [line for line in raw_lines if line]
+    lines = [" ".join(line.split()) for line in text.splitlines()]
+    lines = [line for line in lines if line]
     items: list[dict] = []
     seen_keys: set[str] = set()
     index = 0
@@ -8859,7 +8896,7 @@ def parse_pasted_book_list(raw_text: str, source_url: str = "") -> list[dict]:
         items.append(entry)
 
     while index < len(lines) and len(items) < settings.source_max_items:
-        line = _PASTED_LINE_PREFIX_RE.sub("", lines[index]).strip()
+        line = _strip_pasted_line_prefix(lines[index])
         if not line:
             index += 1
             continue
@@ -8869,29 +8906,29 @@ def parse_pasted_book_list(raw_text: str, source_url: str = "") -> list[dict]:
 
         # Two-line format: "Title" followed by "By Author"
         if index + 1 < len(lines):
-            next_line = _PASTED_LINE_PREFIX_RE.sub("", lines[index + 1]).strip()
-            by_match = _PASTED_BY_ONLY_RE.match(next_line)
-            if by_match and len(line) <= 180 and not _PASTED_TITLE_BY_RE.match(line):
-                add_item(line, by_match.group(1), isbn=isbn_val)
+            next_line = _strip_pasted_line_prefix(lines[index + 1])
+            if (
+                next_line.lower().startswith("by ")
+                and len(line) <= 180
+                and _parse_pasted_line_by(line) is None
+            ):
+                add_item(line, next_line[3:].strip(), isbn=isbn_val)
                 index += 2
                 continue
 
         # "TITLE, by Author. (Publisher, $28.) Blurb..."
-        match = _PASTED_TITLE_COMMA_BY_RE.match(line) or _PASTED_TITLE_BY_RE.match(line)
-        if match:
-            add_item(
-                match.group("title"),
-                match.group("author"),
-                description=match.group("rest") or "",
-                isbn=isbn_val,
-            )
+        by_parsed = _parse_pasted_line_by(line)
+        if by_parsed is not None:
+            title, author, rest = by_parsed
+            add_item(title, author, description=rest, isbn=isbn_val)
             index += 1
             continue
 
         # "Title — Author" / "Title - Author" / "Title | Author"
-        sep_match = _PASTED_TITLE_SEP_RE.match(line)
-        if sep_match:
-            add_item(sep_match.group("title"), sep_match.group("author"), isbn=isbn_val)
+        sep_parsed = _parse_pasted_line_sep(line)
+        if sep_parsed is not None:
+            title, author = sep_parsed
+            add_item(title, author, isbn=isbn_val)
             index += 1
             continue
 
