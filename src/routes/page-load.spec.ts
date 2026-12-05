@@ -179,7 +179,7 @@ describe("universal +page.ts view preloading and SSR form rendering", () => {
     });
     expect(body).toContain("Choose your sources.");
     expect(body).toContain("Speculative Review");
-    expect(body).toContain('action="?/source"');
+    expect(body).toContain("sources-panel-tab-import");
     expect(body).toContain('action="?/configureSourceSchedule"');
     expect(body).toContain('name="__profile_id" value="profile-ssr-42"');
 
@@ -198,6 +198,16 @@ describe("universal +page.ts view preloading and SSR form rendering", () => {
             id: 7,
             rawCount: 6,
           },
+        } as never,
+      },
+    });
+    expect(zeroMatchBody).toContain("Confirm &amp; save");
+    expect(zeroMatchBody).toContain("0 of 6 matched active filters.");
+
+    const { body: addZeroMatchBody } = render(Page, {
+      props: {
+        data: resolved as never,
+        form: {
           sourceZeroMatchConfirm: {
             label: "Cyberpunk Feed",
             url: "https://cyberpunk.example/rss.xml",
@@ -209,13 +219,11 @@ describe("universal +page.ts view preloading and SSR form rendering", () => {
         } as never,
       },
     });
-    expect(zeroMatchBody).toContain("Confirm &amp; save zero-match source");
-    expect(zeroMatchBody).toContain("0 of 6 books in this feed matched the active genre filters.");
-    expect(zeroMatchBody).toContain("Confirm &amp; add zero-match source");
-    expect(zeroMatchBody).toContain('value="Cyberpunk Feed"');
-    expect(zeroMatchBody).toContain('value="https://cyberpunk.example/rss.xml"');
-    expect(zeroMatchBody).toContain('value="cyberpunk"');
-    expect(zeroMatchBody).toContain('value="romance"');
+    expect(addZeroMatchBody).toContain("Confirm &amp; add anyway");
+    expect(addZeroMatchBody).toContain('value="Cyberpunk Feed"');
+    expect(addZeroMatchBody).toContain('value="https://cyberpunk.example/rss.xml"');
+    expect(addZeroMatchBody).toContain('value="cyberpunk"');
+    expect(addZeroMatchBody).toContain('value="romance"');
   });
 
   it("preloads SettingsView on ?view=settings and SSR-renders full Settings cards with __profile_id", async () => {

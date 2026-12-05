@@ -904,6 +904,12 @@ describe("+page.svelte lazy slice hydration, cancellation, badge deltas, and sco
           'form[action*="?/runSync"]',
           'form[action*="?/importOpml"]',
         ]) {
+          if (selector.includes("importOpml")) {
+            document.getElementById("sources-panel-tab-import")?.click();
+            await new Promise((r) => setTimeout(r, 30));
+            document.getElementById("import-mode-tab-opml")?.click();
+            await new Promise((r) => setTimeout(r, 30));
+          }
           const form = document.querySelector(selector);
           form.dispatchEvent(new SubmitEvent("submit", { bubbles: true, cancelable: true }));
           await new Promise((r) => setTimeout(r, 30));
