@@ -3078,3 +3078,270 @@ it("patches candidate eligibility and source attribution across all loaded book 
     reason: "From Zweite Quelle",
   });
 });
+
+describe("per-slice Undo recommendation_run_id restoration and cross-filter isolation", () => {
+  type RunScopedBook = TestBook & {
+    score: number;
+    genres: string[];
+    recommendation_run_id?: string;
+  };
+
+  const scopedBook = (
+    id: number,
+    status: string,
+    score: number,
+    genres: string[],
+    runId = "",
+  ): RunScopedBook => ({
+    id,
+    title: `Book ${id}`,
+    status,
+    score,
+    genres,
+    recommendation_run_id: status === "recommended" ? runId : "",
+  });
+
+  it("restores distinct unfiltered, filtered, and digest run IDs per slice and clears run IDs on non-recommended transitions", () => {
+    const sliceRunIds = new Map([
+      [
+        10,
+        {
+          unfilteredRunId: "run-unfiltered-10",
+          filteredRunId: "run-filtered-scifi",
+          filteredKey: "::science fiction",
+          digestRunId: "run-digest-w49",
+        },
+      ],
+    ]);
+
+    const restored = applyBookStatusDeltas<RunScopedBook>(
+      {
+        serverBooks: [scopedBook(10, "rejected", 94, ["Science Fiction"])],
+        serverShortlistBooks: [],
+        serverDecisions: [scopedBook(10, "rejected", 94, ["Science Fiction"])],
+        digestReviewBooks: [scopedBook(10, "rejected", 94, ["Science Fiction"])],
+        additionalDiscoverBooks: [
+          scopedBook(10, "rejected", 94, ["Science Fiction"]),
+        ],
+        additionalDecisionBooks: [],
+        filteredDiscoverBooks: [
+          scopedBook(10, "rejected", 94, ["Science Fiction"]),
+        ],
+        queriedDecisionBooks: [],
+        detachedBooks: new Map([
+          [10, scopedBook(10, "rejected", 94, ["Science Fiction"])],
+        ]),
+      },
+      [{ id: 10, status: "recommended" }],
+      {
+        sliceRunIds,
+        activeFilteredKey: "::science fiction",
+        hasLoadedActiveFilter: true,
+        activeFilterMatcher: (item) => item.genres.includes("Science Fiction"),
+      },
+    );
+
+    expect(restored.serverBooks[0].recommendation_run_id).toBe(
+      "run-unfiltered-10",
+    );
+    expect(restored.additionalDiscoverBooks[0].recommendation_run_id).toBe(
+      "run-unfiltered-10",
+    );
+    expect(restored.filteredDiscoverBooks[0].recommendation_run_id).toBe(
+      "run-filtered-scifi",
+    );
+    expect(restored.digestReviewBooks[0].recommendation_run_id).toBe(
+      "run-digest-w49",
+    );
+    expect(restored.detachedBooks.get(10)?.recommendation_run_id).toBe("");
+
+    const resaved = applyBookStatusDeltas<RunScopedBook>(
+      restored,
+      [{ id: 10, status: "saved" }],
+      {
+        sliceRunIds,
+        activeFilteredKey: "::science fiction",
+        hasLoadedActiveFilter: true,
+      },
+    );
+    expect(resaved.serverBooks[0].recommendation_run_id).toBe("");
+    expect(resaved.filteredDiscoverBooks[0]).toMatchObject({
+      id: 10,
+      status: "saved",
+      recommendation_run_id: "",
+    });
+    expect(resaved.filteredDiscoverOffset).toBe(0);
+    expect(resaved.digestReviewBooks[0].recommendation_run_id).toBe("");
+    expect(resaved.serverShortlistBooks[0].recommendation_run_id).toBe("");
+  });
+
+  it("isolates run IDs and active-filter membership when Undoing after switching filters", () => {
+    // 1. Triaged in Filter A (Science Fiction) -> switched to Unfiltered Discover -> Undo
+    const filterAToUnfilteredRunIds = new Map([
+      [
+        21,
+        {
+          unfilteredRunId: "run-unfiltered-seed",
+          filteredRunId: "run-filter-scifi",
+          filteredKey: "::science fiction",
+        },
+      ],
+      [
+        22,
+        {
+          // Filtered-only card that had not been exposed in the unfiltered slice
+          filteredRunId: "run-filter-scifi",
+          filteredKey: "::science fiction",
+        },
+      ],
+    ]);
+
+    const undoneInUnfiltered = applyBookStatusDeltas<RunScopedBook>(
+      {
+        serverBooks: [scopedBook(21, "saved", 93, ["Science Fiction", "Fantasy"])],
+        serverShortlistBooks: [
+          scopedBook(21, "saved", 93, ["Science Fiction", "Fantasy"]),
+          scopedBook(22, "saved", 91, ["Science Fiction"]),
+        ],
+        serverDecisions: [],
+        digestReviewBooks: [],
+        additionalDiscoverBooks: [],
+        additionalDecisionBooks: [],
+        filteredDiscoverBooks: [],
+        queriedDecisionBooks: [],
+        detachedBooks: new Map(),
+      },
+      [
+        { id: 21, status: "recommended" },
+        { id: 22, status: "recommended" },
+      ],
+      {
+        sliceRunIds: filterAToUnfilteredRunIds,
+        activeFilteredKey: "::",
+        hasLoadedActiveFilter: false,
+      },
+    );
+
+    expect(
+      undoneInUnfiltered.serverBooks.find((b) => b.id === 21)
+        ?.recommendation_run_id,
+    ).toBe("run-unfiltered-seed");
+    expect(
+      undoneInUnfiltered.serverBooks.find((b) => b.id === 22)
+        ?.recommendation_run_id,
+    ).toBe("");
+    expect(undoneInUnfiltered.filteredDiscoverBooks).toEqual([]);
+
+    // 2. Triaged in Filter A (Science Fiction) -> switched to Filter B (Fantasy) -> Undo
+    const fantasyAnchor = scopedBook(
+      30,
+      "recommended",
+      92,
+      ["Fantasy"],
+      "run-filter-fantasy",
+    );
+    const undoneInFilterB = applyBookStatusDeltas<RunScopedBook>(
+      {
+        serverBooks: [
+          scopedBook(21, "rejected", 95, ["Science Fiction", "Fantasy"]),
+          scopedBook(22, "rejected", 94, ["Science Fiction"]),
+        ],
+        serverShortlistBooks: [],
+        serverDecisions: [
+          scopedBook(21, "rejected", 95, ["Science Fiction", "Fantasy"]),
+          scopedBook(22, "rejected", 94, ["Science Fiction"]),
+        ],
+        digestReviewBooks: [],
+        additionalDiscoverBooks: [],
+        additionalDecisionBooks: [],
+        filteredDiscoverBooks: [fantasyAnchor],
+        queriedDecisionBooks: [],
+        detachedBooks: new Map(),
+      },
+      [
+        { id: 21, status: "recommended" },
+        { id: 22, status: "recommended" },
+      ],
+      {
+        sliceRunIds: filterAToUnfilteredRunIds,
+        activeFilteredKey: "::fantasy",
+        hasLoadedActiveFilter: true,
+        activeFilterMatcher: (item) => item.genres.includes("Fantasy"),
+      },
+    );
+
+    // Book 21 matches Fantasy and inserts in score order above Book 30 without leaking Filter A's run ID;
+    // Book 22 (Science Fiction only) stays out of Filter B.
+    expect(undoneInFilterB.filteredDiscoverBooks.map((b) => b.id)).toEqual([
+      21,
+      30,
+    ]);
+    expect(undoneInFilterB.filteredDiscoverBooks[0].recommendation_run_id).toBe(
+      "",
+    );
+    expect(undoneInFilterB.filteredDiscoverBooks[1].recommendation_run_id).toBe(
+      "run-filter-fantasy",
+    );
+    expect(
+      undoneInFilterB.serverBooks.find((b) => b.id === 21)
+        ?.recommendation_run_id,
+    ).toBe("run-unfiltered-seed");
+    expect(
+      undoneInFilterB.serverBooks.find((b) => b.id === 22)
+        ?.recommendation_run_id,
+    ).toBe("");
+
+    // 3. Triaged in Unfiltered -> switched to Filter A (Science Fiction) -> Undo
+    const unfilteredToFilterARunIds = new Map([
+      [
+        40,
+        {
+          unfilteredRunId: "run-unfiltered-40",
+        },
+      ],
+    ]);
+    const scifiAnchor = scopedBook(
+      41,
+      "recommended",
+      90,
+      ["Science Fiction"],
+      "run-filter-scifi-2",
+    );
+    const undoneInFilterA = applyBookStatusDeltas<RunScopedBook>(
+      {
+        serverBooks: [scopedBook(40, "maybe_later", 96, ["Science Fiction"])],
+        serverShortlistBooks: [],
+        serverDecisions: [
+          scopedBook(40, "maybe_later", 96, ["Science Fiction"]),
+        ],
+        digestReviewBooks: [],
+        additionalDiscoverBooks: [],
+        additionalDecisionBooks: [],
+        filteredDiscoverBooks: [scifiAnchor],
+        queriedDecisionBooks: [],
+        detachedBooks: new Map(),
+      },
+      [{ id: 40, status: "recommended" }],
+      {
+        sliceRunIds: unfilteredToFilterARunIds,
+        activeFilteredKey: "::science fiction",
+        hasLoadedActiveFilter: true,
+        activeFilterMatcher: (item) => item.genres.includes("Science Fiction"),
+      },
+    );
+
+    expect(undoneInFilterA.serverBooks[0].recommendation_run_id).toBe(
+      "run-unfiltered-40",
+    );
+    expect(undoneInFilterA.filteredDiscoverBooks.map((b) => b.id)).toEqual([
+      40,
+      41,
+    ]);
+    expect(undoneInFilterA.filteredDiscoverBooks[0].recommendation_run_id).toBe(
+      "",
+    );
+    expect(undoneInFilterA.filteredDiscoverBooks[1].recommendation_run_id).toBe(
+      "run-filter-scifi-2",
+    );
+  });
+});

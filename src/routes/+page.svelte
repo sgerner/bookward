@@ -146,6 +146,7 @@
     type HydrationTarget,
     type ReadHistoryDelta,
     type RecommendationsStatus,
+    type SliceRecommendationRunIds,
     type View,
   } from "#lib/page-state.js";
   import type { MappedOverviewSlicePayload } from "#lib/server/overview.js";
@@ -575,8 +576,11 @@
   type UndoBookSnapshot = {
     book: PageBook;
     previousStatus: string;
+    sliceRunIds: SliceRecommendationRunIds;
     discoverIndex: number;
     discoverViewIndex: number;
+    filteredDiscoverIndex: number;
+    filteredDiscoverKey: string;
     decisionIndex: number;
     decisionViewIndex: number;
     queriedDecisionIndex: number;
@@ -728,6 +732,40 @@
       status === undefined ? book : { ...book, status },
     );
   }
+  function withSliceStatusOverride(
+    book: PageBook,
+    sliceKind: "unfiltered" | "filtered" | "digest",
+    filterKey = "",
+    fromFallback = false,
+  ): PageBook {
+    const status = bookStatusOverrides[book.id];
+    const nextBook = status === undefined ? book : { ...book, status };
+    if (nextBook.status !== "recommended") {
+      return nextBook.recommendation_run_id
+        ? { ...nextBook, recommendation_run_id: "" }
+        : nextBook;
+    }
+    if (!fromFallback && book.status === "recommended" && book.recommendation_run_id) {
+      return nextBook;
+    }
+    const sliceIds = undoBookSnapshots.get(book.id)?.sliceRunIds;
+    if (!sliceIds) {
+      return fromFallback && nextBook.recommendation_run_id
+        ? { ...nextBook, recommendation_run_id: "" }
+        : nextBook;
+    }
+    const restoredRunId =
+      sliceKind === "unfiltered"
+        ? (sliceIds.unfilteredRunId ?? "")
+        : sliceKind === "filtered"
+          ? sliceIds.filteredKey !== undefined && sliceIds.filteredKey === filterKey
+            ? (sliceIds.filteredRunId ?? "")
+            : ""
+          : (sliceIds.digestRunId ?? "");
+    return nextBook.recommendation_run_id === restoredRunId
+      ? nextBook
+      : { ...nextBook, recommendation_run_id: restoredRunId };
+  }
   function sourceEnabled(source: { id: number; enabled: number }) {
     return sourceEnabledOverrides[source.id] ?? Boolean(source.enabled);
   }
@@ -845,7 +883,7 @@
         ...workspaceDiscoverBooks,
         ...additionalDiscoverBooks,
       ])
-        .map(withStatusOverride)
+        .map((book) => withSliceStatusOverride(book, "digest"))
         .filter((book) => book.status === "recommended");
     }
     return allBooks.filter(
@@ -858,7 +896,7 @@
     for (const raw of [...workspaceDiscoverBooks, ...additionalDiscoverBooks]) {
       if (seen.has(raw.id)) continue;
       seen.add(raw.id);
-      const book = withStatusOverride(raw);
+      const book = withSliceStatusOverride(raw, "unfiltered");
       if (book.status === "recommended") items.push(book);
     }
     const optimisticRestored = allBooks
@@ -873,12 +911,15 @@
           (undoBookSnapshots.get(left.id)?.discoverViewIndex ?? Number.MAX_SAFE_INTEGER) -
           (undoBookSnapshots.get(right.id)?.discoverViewIndex ?? Number.MAX_SAFE_INTEGER),
       );
-    for (const book of optimisticRestored) {
+    for (const rawRestored of optimisticRestored) {
+      const book = withSliceStatusOverride(rawRestored, "unfiltered", "", true);
       const targetIndex = undoBookSnapshots.get(book.id)?.discoverViewIndex;
       if (targetIndex !== undefined && targetIndex >= 0 && targetIndex <= items.length) {
         items.splice(targetIndex, 0, book);
       } else {
-        items.push(book);
+        const scoreIdx = items.findIndex((item) => item.score < book.score);
+        if (scoreIdx >= 0) items.splice(scoreIdx, 0, book);
+        else items.push(book);
       }
     }
     return items;
@@ -898,9 +939,64 @@
   const discoverBooks = $derived.by(() => {
     if (!hasActiveDiscoverFilter) return unfilteredDiscoverBooks;
     if (filteredDiscoverLoadedKey === activeDiscoverFilterKey) {
-      return filteredDiscoverBooks
-        .map(withStatusOverride)
-        .filter((book) => book.status === "recommended");
+      const seen = new Set<number>();
+      const items: PageBook[] = [];
+      for (const raw of filteredDiscoverBooks) {
+        seen.add(raw.id);
+        const book = withSliceStatusOverride(
+          raw,
+          "filtered",
+          activeDiscoverFilterKey,
+        );
+        if (book.status === "recommended") {
+          items.push(book);
+        }
+      }
+      const optimisticFilteredRestored = allBooks
+        .filter(
+          (book) =>
+            !seen.has(book.id) &&
+            bookStatusOverrides[book.id] === "recommended" &&
+            book.status === "recommended" &&
+            matchesBookFilter(book, discoverSearch, discoverGenre),
+        )
+        .sort((left, right) => {
+          const leftSnap = undoBookSnapshots.get(left.id);
+          const rightSnap = undoBookSnapshots.get(right.id);
+          const leftIdx =
+            leftSnap?.filteredDiscoverKey === activeDiscoverFilterKey &&
+            leftSnap.filteredDiscoverIndex >= 0
+              ? leftSnap.filteredDiscoverIndex
+              : Number.MAX_SAFE_INTEGER;
+          const rightIdx =
+            rightSnap?.filteredDiscoverKey === activeDiscoverFilterKey &&
+            rightSnap.filteredDiscoverIndex >= 0
+              ? rightSnap.filteredDiscoverIndex
+              : Number.MAX_SAFE_INTEGER;
+          if (leftIdx !== rightIdx) return leftIdx - rightIdx;
+          return right.score - left.score;
+        });
+      for (const rawRestored of optimisticFilteredRestored) {
+        const book = withSliceStatusOverride(
+          rawRestored,
+          "filtered",
+          activeDiscoverFilterKey,
+          true,
+        );
+        const snap = undoBookSnapshots.get(book.id);
+        const savedIdx =
+          snap?.filteredDiscoverKey === activeDiscoverFilterKey
+            ? snap.filteredDiscoverIndex
+            : -1;
+        if (savedIdx >= 0 && savedIdx <= items.length) {
+          items.splice(savedIdx, 0, book);
+        } else {
+          const scoreIdx = items.findIndex((item) => item.score < book.score);
+          if (scoreIdx >= 0) items.splice(scoreIdx, 0, book);
+          else items.push(book);
+        }
+      }
+      return items;
     }
     if (filteredDiscoverLoadedKey !== "") {
       return filteredDiscoverBooks
@@ -2274,6 +2370,7 @@
     skipRefill?: boolean;
     focusSnapshot?: CardFocusSnapshot | null;
     recordBufferedDelta?: boolean;
+    sliceRunIds?: ReadonlyMap<number, SliceRecommendationRunIds>;
   };
 
   function countCommittedDiscoverSliceBooks(): number {
@@ -2380,6 +2477,7 @@
   ) {
     if (!updates.length) return;
     const snapshots = new Map<number, PageBook>();
+    const sliceRunIds = commitOptions?.sliceRunIds ?? new Map();
     for (const [id, snap] of undoBookSnapshots.entries()) {
       snapshots.set(id, snap.book);
     }
@@ -2404,6 +2502,10 @@
       0,
       filteredDiscoverOffset - beforeFilteredRecommended,
     );
+    const hasLoadedActiveFilter =
+      hasActiveDiscoverFilter &&
+      filteredDiscoverLoadedKey !== "" &&
+      filteredDiscoverLoadedKey === activeDiscoverFilterKey;
     const applied = applyBookStatusDeltas(
       {
         serverBooks: workspaceDiscoverBooks,
@@ -2419,6 +2521,11 @@
       updates,
       {
         fallbackSnapshots: snapshots,
+        ...(sliceRunIds.size > 0 ? { sliceRunIds } : {}),
+        activeFilteredKey: filteredDiscoverLoadedKey,
+        hasLoadedActiveFilter,
+        activeFilterMatcher: (candidate) =>
+          matchesBookFilter(candidate, discoverSearch, discoverGenre),
         queriedDecisionApiStatus: activeDecisionApiStatus,
         hasLoadedQueriedDecisions: queriedDecisionLoadedKey !== "",
       },
@@ -2444,7 +2551,7 @@
     if (queriedDecisionLoadedKey !== "") {
       queriedDecisionOffset = applied.queriedDecisionOffset;
     }
-    discoverSession.recordCommittedDeltas(updates, snapshots);
+    discoverSession.recordCommittedDeltas(updates, snapshots, sliceRunIds);
     const cleanedOverrides = { ...bookStatusOverrides };
     let overridesChanged = false;
     for (const item of updates) {
@@ -2498,7 +2605,10 @@
       }
     }
     if (delta.books?.length) {
-      commitBookStatusDeltas(delta.books, fallbackSnapshots, { skipRefill: true });
+      commitBookStatusDeltas(delta.books, fallbackSnapshots, {
+        ...commitOptions,
+        skipRefill: true,
+      });
     }
     if (delta.sourceUpsert && !delta.sourceUpsert.is_default) {
       const upserted = delta.sourceUpsert;
@@ -2691,9 +2801,16 @@
           }
         });
       },
-      onSuccess: (responseData) => {
+      onSuccess: (responseData, formData) => {
         if (discoverSession.getEpoch() !== capturedEpoch) return;
-        applyActionDelta(responseData?.delta);
+        const sliceRunIds = new Map<number, SliceRecommendationRunIds>();
+        for (const rawId of formData?.getAll("id") ?? []) {
+          const id = Number(rawId);
+          if (!Number.isInteger(id)) continue;
+          const snapshot = undoBookSnapshots.get(id);
+          if (snapshot) sliceRunIds.set(id, snapshot.sliceRunIds);
+        }
+        applyActionDelta(responseData?.delta, undefined, { sliceRunIds });
       },
       onFinally: async ({ failed, submitter, state }) => {
         await tick();
@@ -3123,6 +3240,9 @@
         }
       },
       onBeforeOptimistic: ({ formData, submitter, formElement }) => {
+        if (key === "restore-backup") {
+          discoverSession.resetForProfile();
+        }
         capturedEpoch = discoverSession.getEpoch();
         if (key.startsWith("catalog-audit-")) {
           catalogPollerControls?.abortInFlight();
@@ -3539,6 +3659,50 @@
     void reloadActiveWorkspace();
   }
 
+  function captureSliceRunIds(id: number): SliceRecommendationRunIds {
+    const unfilteredBook =
+      workspaceDiscoverBooks.find((item) => item.id === id) ??
+      additionalDiscoverBooks.find((item) => item.id === id);
+    const filteredBook =
+      filteredDiscoverLoadedKey !== ""
+        ? filteredDiscoverBooks.find((item) => item.id === id)
+        : undefined;
+    const digestBook = Array.isArray(workspaceDigestBooks)
+      ? workspaceDigestBooks.find((item) => item.id === id)
+      : undefined;
+    const previous =
+      bookStatusOverrides[id] === "recommended"
+        ? undoBookSnapshots.get(id)?.sliceRunIds
+        : undefined;
+    return {
+      unfilteredRunId:
+        (unfilteredBook?.status === "recommended"
+          ? unfilteredBook.recommendation_run_id
+          : undefined) ?? previous?.unfilteredRunId,
+      filteredRunId:
+        filteredDiscoverLoadedKey !== ""
+          ? (filteredBook?.status === "recommended"
+              ? filteredBook.recommendation_run_id
+              : undefined) ??
+            (previous?.filteredKey === filteredDiscoverLoadedKey
+              ? previous.filteredRunId
+              : undefined)
+          : previous?.filteredRunId,
+      filteredKey:
+        filteredDiscoverLoadedKey !== ""
+          ? filteredBook
+            ? filteredDiscoverLoadedKey
+            : previous?.filteredKey === filteredDiscoverLoadedKey
+              ? previous.filteredKey
+              : undefined
+          : previous?.filteredKey,
+      digestRunId:
+        (digestBook?.status === "recommended"
+          ? digestBook.recommendation_run_id
+          : undefined) ?? previous?.digestRunId,
+    };
+  }
+
   function optimisticBookStatus(
     id: number,
     status: string,
@@ -3546,6 +3710,13 @@
   ): OptimisticChange | void {
     const discoverIndex = additionalDiscoverBooks.findIndex((item) => item.id === id);
     const discoverViewIndex = unfilteredDiscoverBooks.findIndex((item) => item.id === id);
+    const filteredDiscoverIndex =
+      filteredDiscoverLoadedKey !== "" &&
+      filteredDiscoverLoadedKey === activeDiscoverFilterKey
+        ? discoverBooks.findIndex((item) => item.id === id)
+        : -1;
+    const filteredDiscoverKey =
+      filteredDiscoverIndex >= 0 ? filteredDiscoverLoadedKey : "";
     const decisionIndex = additionalDecisionBooks.findIndex((item) => item.id === id);
     const decisionViewIndex = unfilteredDecisionBooks.findIndex((item) => item.id === id);
     const queriedDecisionIndex = queriedDecisionBooks.findIndex((item) => item.id === id);
@@ -3559,11 +3730,15 @@
       ["saved", "rejected", "maybe_later", "recommended", "new"].includes(status) &&
       book.status !== "read"
     ) {
+      const sliceRunIds = captureSliceRunIds(id);
       undoBookSnapshots.set(id, {
-        book: { ...book },
+        book: { ...book, recommendation_run_id: "" },
         previousStatus: book.status,
+        sliceRunIds,
         discoverIndex,
         discoverViewIndex,
+        filteredDiscoverIndex,
+        filteredDiscoverKey,
         decisionIndex,
         decisionViewIndex,
         queriedDecisionIndex,
@@ -3684,10 +3859,18 @@
           if (bookStatusOverrides[entry.id] === entry.restoredStatus) {
             pendingCommits.push({ id: entry.id, status: entry.restoredStatus });
           }
-          undoBookSnapshots.delete(entry.id);
         }
         if (pendingCommits.length > 0) {
-          commitBookStatusDeltas(pendingCommits, fallbackMap);
+          const sliceRunIds = new Map<number, SliceRecommendationRunIds>();
+          for (const entry of entries) {
+            if (entry.undoSnapshot) {
+              sliceRunIds.set(entry.id, entry.undoSnapshot.sliceRunIds);
+            }
+          }
+          commitBookStatusDeltas(pendingCommits, fallbackMap, { sliceRunIds });
+        }
+        for (const entry of entries) {
+          undoBookSnapshots.delete(entry.id);
         }
       },
       rollback: () => {
@@ -3899,6 +4082,8 @@
       filteredDiscoverPending,
       bookStatusOverrides,
       pendingOverrideIds: getPendingBookOverrideIds(),
+      activeFilterMatcher: (candidate) =>
+        matchesBookFilter(candidate, discoverSearch, discoverGenre),
       queriedDecisionApiStatus: activeDecisionApiStatus,
       hasLoadedQueriedDecisions: queriedDecisionLoadedKey !== "",
     }),

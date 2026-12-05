@@ -5,6 +5,7 @@ import {
   runPagedRecommendationsRequest,
   type BookStatusDelta,
   type PagedRecommendationsOutcome,
+  type SliceRecommendationRunIds,
   type WorkspaceBookSlices,
 } from "./page-state.js";
 
@@ -439,6 +440,7 @@ export type DiscoverSessionSlices<T extends ReconcilableBook> = {
   filteredDiscoverPending: boolean;
   bookStatusOverrides?: Readonly<Record<number, string>>;
   pendingOverrideIds?: ReadonlySet<number>;
+  activeFilterMatcher?: (book: T) => boolean;
   queriedDecisionApiStatus?: "decisions" | "rejected" | "maybe_later";
   hasLoadedQueriedDecisions?: boolean;
 };
@@ -489,6 +491,7 @@ export type DiscoverSessionController<T extends ReconcilableBook> = {
   recordCommittedDeltas: (
     updates: readonly BookStatusDelta[],
     fallbackSnapshots?: ReadonlyMap<number, T>,
+    sliceRunIds?: ReadonlyMap<number, SliceRecommendationRunIds>,
   ) => void;
   beginReload: () => number;
   notifyFreshServerRun: () => void;
@@ -536,7 +539,13 @@ export function createDiscoverSessionController<
 
   const committedDeltas = new Map<
     number,
-    { id: number; status: string; seq: number; snapshot?: T }
+    {
+      id: number;
+      status: string;
+      seq: number;
+      snapshot?: T;
+      sliceRunIds?: SliceRecommendationRunIds;
+    }
   >();
 
   function getActiveRunId(
@@ -592,6 +601,10 @@ export function createDiscoverSessionController<
     requestSeq: number,
     baseSlices: WorkspaceBookSlices<T>,
     sliceOptions: {
+      activeFilteredKey?: string;
+      hasLoadedActiveFilter?: boolean;
+      activeFilterMatcher?: (book: T) => boolean;
+      stripUnfilteredRunIds?: boolean;
       queriedDecisionApiStatus?: "decisions" | "rejected" | "maybe_later";
       hasLoadedQueriedDecisions?: boolean;
     },
@@ -603,15 +616,35 @@ export function createDiscoverSessionController<
       return null;
     }
     const fallbackSnapshots = new Map<number, T>();
+    const sliceRunIds = new Map<number, SliceRecommendationRunIds>();
     const updates: BookStatusDelta[] = [];
     for (const entry of newerEntries) {
       updates.push({ id: entry.id, status: entry.status });
       if (entry.snapshot) {
-        fallbackSnapshots.set(entry.id, entry.snapshot);
+        fallbackSnapshots.set(
+          entry.id,
+          sliceOptions.stripUnfilteredRunIds && entry.snapshot.recommendation_run_id
+            ? { ...entry.snapshot, recommendation_run_id: "" }
+            : entry.snapshot,
+        );
+      }
+      if (entry.sliceRunIds) {
+        sliceRunIds.set(
+          entry.id,
+          sliceOptions.stripUnfilteredRunIds
+            ? { ...entry.sliceRunIds, unfilteredRunId: "" }
+            : entry.sliceRunIds,
+        );
+      } else if (sliceOptions.stripUnfilteredRunIds) {
+        sliceRunIds.set(entry.id, { unfilteredRunId: "" });
       }
     }
     return applyBookStatusDeltas(baseSlices, updates, {
       fallbackSnapshots,
+      ...(sliceRunIds.size > 0 ? { sliceRunIds } : {}),
+      activeFilteredKey: sliceOptions.activeFilteredKey,
+      hasLoadedActiveFilter: sliceOptions.hasLoadedActiveFilter,
+      activeFilterMatcher: sliceOptions.activeFilterMatcher,
       queriedDecisionApiStatus: sliceOptions.queriedDecisionApiStatus,
       hasLoadedQueriedDecisions: sliceOptions.hasLoadedQueriedDecisions,
     });
@@ -620,6 +653,7 @@ export function createDiscoverSessionController<
   function recordCommittedDeltas(
     updates: readonly BookStatusDelta[],
     fallbackSnapshots?: ReadonlyMap<number, T>,
+    sliceRunIds?: ReadonlyMap<number, SliceRecommendationRunIds>,
   ) {
     if (!updates.length) return;
     const seq = ++sessionClock;
@@ -642,14 +676,34 @@ export function createDiscoverSessionController<
     }
     for (const item of updates) {
       if (!Number.isInteger(item.id) || item.id <= 0 || !item.status) continue;
-      const prior = committedDeltas.get(item.id)?.snapshot;
-      const rawSnapshot =
-        fallbackSnapshots?.get(item.id) ?? knownById.get(item.id) ?? prior;
+      const priorEntry = committedDeltas.get(item.id);
+      const prior = priorEntry?.snapshot;
+      const fallbackBook = fallbackSnapshots?.get(item.id);
+      const rawSnapshot = fallbackBook ?? knownById.get(item.id) ?? prior;
+      const explicitSliceIds = sliceRunIds?.get(item.id);
+      let resolvedSliceIds = explicitSliceIds ?? priorEntry?.sliceRunIds;
+      if (!resolvedSliceIds && fallbackBook?.recommendation_run_id) {
+        resolvedSliceIds = {
+          unfilteredRunId: fallbackBook.recommendation_run_id,
+        };
+      }
       committedDeltas.set(item.id, {
         id: item.id,
         status: item.status,
         seq,
-        ...(rawSnapshot ? { snapshot: { ...rawSnapshot, status: item.status } } : {}),
+        ...(rawSnapshot
+          ? {
+              snapshot: {
+                ...rawSnapshot,
+                status: item.status,
+                ...(item.status !== "recommended" &&
+                "recommendation_run_id" in rawSnapshot
+                  ? { recommendation_run_id: "" }
+                  : {}),
+              },
+            }
+          : {}),
+        ...(resolvedSliceIds ? { sliceRunIds: resolvedSliceIds } : {}),
       });
     }
   }
@@ -701,6 +755,9 @@ export function createDiscoverSessionController<
         detachedBooks: slices.detachedBooks,
       },
       {
+        activeFilteredKey: slices.filteredDiscoverLoadedKey,
+        hasLoadedActiveFilter: slices.filteredDiscoverLoadedKey !== "",
+        activeFilterMatcher: slices.activeFilterMatcher,
         queriedDecisionApiStatus: slices.queriedDecisionApiStatus,
         hasLoadedQueriedDecisions: slices.hasLoadedQueriedDecisions,
       },
@@ -916,6 +973,10 @@ export function createDiscoverSessionController<
           detachedBooks: baseDetached,
         },
         {
+          activeFilteredKey: latestSlices.filteredDiscoverLoadedKey,
+          hasLoadedActiveFilter: latestSlices.filteredDiscoverLoadedKey !== "",
+          activeFilterMatcher: latestSlices.activeFilterMatcher,
+          stripUnfilteredRunIds: forceNew,
           queriedDecisionApiStatus: latestSlices.queriedDecisionApiStatus,
           hasLoadedQueriedDecisions: latestSlices.hasLoadedQueriedDecisions,
         },
@@ -1100,6 +1161,9 @@ export function createDiscoverSessionController<
             {
               queriedDecisionApiStatus: latestSlices.queriedDecisionApiStatus,
               hasLoadedQueriedDecisions: latestSlices.hasLoadedQueriedDecisions,
+              activeFilteredKey: key,
+              hasLoadedActiveFilter: true,
+              activeFilterMatcher: latestSlices.activeFilterMatcher,
             },
           );
           filteredContinuationSeed = result.recommendationRunId;
@@ -1332,6 +1396,9 @@ export function createDiscoverSessionController<
             {
               queriedDecisionApiStatus: latestSlices.queriedDecisionApiStatus,
               hasLoadedQueriedDecisions: latestSlices.hasLoadedQueriedDecisions,
+              activeFilteredKey: expectedFilterKey,
+              hasLoadedActiveFilter: true,
+              activeFilterMatcher: latestSlices.activeFilterMatcher,
             },
           );
           filteredContinuationSeed ||= result.recommendationRunId;
@@ -1429,6 +1496,9 @@ export function createDiscoverSessionController<
             detachedBooks: latestSlices.detachedBooks,
           },
           {
+            activeFilteredKey: latestSlices.filteredDiscoverLoadedKey,
+            hasLoadedActiveFilter: latestSlices.filteredDiscoverLoadedKey !== "",
+            activeFilterMatcher: latestSlices.activeFilterMatcher,
             queriedDecisionApiStatus: latestSlices.queriedDecisionApiStatus,
             hasLoadedQueriedDecisions: latestSlices.hasLoadedQueriedDecisions,
           },

@@ -5036,3 +5036,130 @@ def test_validate_snapshot_rejects_post_39_migration_versions(database, tmp_path
 
         with pytest.raises(backups.BackupError, match="newer Bookward version"):
             backups._validate_snapshot(unknown_branch_snap)
+
+
+def test_restore_backup_and_interrupted_recovery_clear_and_fence_llm_rerank_cache(
+    database, monkeypatch
+):
+    from afterword_engine import llm_reranker
+    from afterword_engine.database import recorded_restore_epoch
+    from afterword_engine.tenancy import profile_database_path
+
+    monkeypatch.setattr(settings, "llm_rerank_mode", "")
+    llm_reranker.clear_llm_rerank_state(clear_all=True)
+    try:
+        live_path = profile_database_path()
+        snap = backups.create_backup()
+
+        reads = [{"id": 1, "title": "Seed Read", "author": "Author", "rating": 5.0}]
+        candidates = [
+            {"id": 11, "title": "Alpha", "author": "A", "score": 90.0, "explanation": []},
+            {"id": 12, "title": "Beta", "author": "B", "score": 89.5, "explanation": []},
+        ]
+        messages, _payload, _evidence = llm_reranker._build_rerank_prompt_data(
+            reads,
+            candidates,
+            interaction_events=None,
+            top_k=24,
+            max_delta=1.2,
+        )
+        scope = llm_reranker._profile_cache_scope(database_path=live_path)
+        epoch_0 = recorded_restore_epoch(live_path)
+        key_before = llm_reranker._build_cache_key(
+            profile_scope=scope,
+            url="https://api.openai.com/v1/chat/completions",
+            model="gpt-4o-mini",
+            top_k=24,
+            max_delta=1.2,
+            messages=messages,
+            candidates=candidates,
+            reads=reads,
+            interaction_events=None,
+            database_path=live_path,
+            restore_epoch=epoch_0,
+        )
+        assert llm_reranker._cache_put(
+            scope,
+            key_before,
+            "adjustments",
+            [{"id": 12, "delta": 1.0, "reason": "Cached before restore"}],
+            db_path=live_path,
+            expected_restore_epoch=epoch_0,
+        )
+        cached_before = llm_reranker.try_cached_rerank(
+            reads,
+            candidates,
+            api_url="https://api.openai.com/v1/chat/completions",
+            api_key="sk-test",
+            model="gpt-4o-mini",
+            top_k=24,
+            max_delta=1.2,
+            database_path=live_path,
+        )
+        assert cached_before is not None
+        hit_before, diag_before = cached_before
+        assert diag_before["applied"] is True and diag_before["cached"] is True
+        assert [item["id"] for item in hit_before] == [12, 11]
+
+        # 1. Normal restore_backup clears active cache and advances restore_epoch so key_before cannot replay
+        backups.restore_backup(snap["id"])
+        epoch_1 = recorded_restore_epoch(live_path)
+        assert epoch_1 > epoch_0
+        cached_after = llm_reranker.try_cached_rerank(
+            reads,
+            candidates,
+            api_url="https://api.openai.com/v1/chat/completions",
+            api_key="sk-test",
+            model="gpt-4o-mini",
+            top_k=24,
+            max_delta=1.2,
+            database_path=live_path,
+        )
+        assert cached_after is None
+
+        # Attempting to late-commit a stale E0 response into _cache_put is rejected
+        assert (
+            llm_reranker._cache_put(
+                scope,
+                key_before,
+                "adjustments",
+                [{"id": 12, "delta": 1.0, "reason": "Late stale write"}],
+                db_path=live_path,
+                expected_restore_epoch=epoch_0,
+            )
+            is False
+        )
+        assert scope not in llm_reranker._RERANK_CACHE_BY_PROFILE
+
+        # 2. Interrupted restore recovery also clears and fences warm cache entries at the same path
+        key_epoch_1 = llm_reranker._build_cache_key(
+            profile_scope=scope,
+            url="https://api.openai.com/v1/chat/completions",
+            model="gpt-4o-mini",
+            top_k=24,
+            max_delta=1.2,
+            messages=messages,
+            candidates=candidates,
+            reads=reads,
+            interaction_events=None,
+            database_path=live_path,
+            restore_epoch=epoch_1,
+        )
+        assert llm_reranker._cache_put(
+            scope,
+            key_epoch_1,
+            "adjustments",
+            [{"id": 12, "delta": 1.0, "reason": "Cached at epoch 1"}],
+            db_path=live_path,
+            expected_restore_epoch=epoch_1,
+        )
+        assert scope in llm_reranker._RERANK_CACHE_BY_PROFILE
+
+        bdir = backups.backup_directory()
+        snap_path = bdir / f"{snap['id']}.sqlite3"
+        backups._write_restore_journal(snap_path, snap_path)
+        assert backups.recover_interrupted_restore() is True
+        assert recorded_restore_epoch(live_path) > epoch_1
+        assert scope not in llm_reranker._RERANK_CACHE_BY_PROFILE
+    finally:
+        llm_reranker.clear_llm_rerank_state(clear_all=True)

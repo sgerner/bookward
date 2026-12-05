@@ -3021,6 +3021,12 @@ def _rollback_key_for_snapshot(
     return key_source, (key_source is None or _has_configured_key()) and not had_key_file
 
 
+def _clear_active_llm_rerank_cache() -> None:
+    from .llm_reranker import clear_llm_rerank_cache
+
+    clear_llm_rerank_cache(current_profile_id() or "legacy")
+
+
 def recover_interrupted_restore() -> bool:
     """Roll back a database/key pair if the engine stopped during restore."""
 
@@ -3041,6 +3047,7 @@ def recover_interrupted_restore() -> bool:
                 lock.quiesce() as deadline,
                 lock.exclusive(deadline),
             ):
+                _clear_active_llm_rerank_cache()
                 journal = _restore_journal_path()
                 if not _has_restore_journal(journal):
                     return False
@@ -3095,6 +3102,7 @@ def recover_interrupted_restore() -> bool:
                         staged.unlink(missing_ok=True)
                         _remove_sidecars(staged)
                 record_restore_epoch(next_epoch, live_path)
+                _clear_active_llm_rerank_cache()
                 with allow_restore_database_access():
                     _clear_restore_journal()
                     _set_last_error(
@@ -3435,6 +3443,7 @@ def restore_backup(backup_id: str) -> dict:
                 lock.quiesce() as deadline,
                 lock.exclusive(deadline),
             ):
+                _clear_active_llm_rerank_cache()
                 hold_timestamp: str | None = None
                 try:
                     prior_had_key_file = False
@@ -3579,6 +3588,7 @@ def restore_backup(backup_id: str) -> dict:
                         _replace_live_database(staged, live_selected_key)
                     staged = None
                     record_restore_epoch(next_epoch, live_path)
+                    _clear_active_llm_rerank_cache()
                     with allow_restore_database_access():
                         with transaction() as con:
                             con.execute(
@@ -3637,6 +3647,7 @@ def restore_backup(backup_id: str) -> dict:
                                     )
                                 rollback = None
                                 record_restore_epoch(rollback_epoch, live_path)
+                                _clear_active_llm_rerank_cache()
                                 _clear_restore_journal()
                             except Exception:
                                 rollback_failed = True

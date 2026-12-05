@@ -1648,27 +1648,36 @@ export function countDistinctStatusBooks<
   return count;
 }
 
+export interface SliceRecommendationRunIds {
+  unfilteredRunId?: string;
+  filteredRunId?: string;
+  filteredKey?: string;
+  digestRunId?: string;
+}
+
+export interface ApplyBookStatusDeltasOptions<T> {
+  fallbackSnapshots?: ReadonlyMap<number, T>;
+  sliceRunIds?: ReadonlyMap<number, SliceRecommendationRunIds>;
+  activeFilteredKey?: string;
+  hasLoadedActiveFilter?: boolean;
+  activeFilterMatcher?: (book: T) => boolean;
+  queriedDecisionApiStatus?: "decisions" | "rejected" | "maybe_later";
+  hasLoadedQueriedDecisions?: boolean;
+}
+
 export function applyBookStatusDeltas<
   T extends { id: number; status: string; score?: number },
 >(
   slices: WorkspaceBookSlices<T> & { serverShortlistBooks: readonly T[] },
   updates: readonly BookStatusDelta[],
-  options?: {
-    fallbackSnapshots?: ReadonlyMap<number, T>;
-    queriedDecisionApiStatus?: "decisions" | "rejected" | "maybe_later";
-    hasLoadedQueriedDecisions?: boolean;
-  },
+  options?: ApplyBookStatusDeltasOptions<T>,
 ): AppliedBookStatusDeltas<T>;
 export function applyBookStatusDeltas<
   T extends { id: number; status: string; score?: number },
 >(
   slices: WorkspaceBookSlices<T>,
   updates: readonly BookStatusDelta[],
-  options?: {
-    fallbackSnapshots?: ReadonlyMap<number, T>;
-    queriedDecisionApiStatus?: "decisions" | "rejected" | "maybe_later";
-    hasLoadedQueriedDecisions?: boolean;
-  },
+  options?: ApplyBookStatusDeltasOptions<T>,
 ): Omit<AppliedBookStatusDeltas<T>, "serverShortlistBooks"> & {
   serverShortlistBooks?: T[];
 };
@@ -1677,11 +1686,7 @@ export function applyBookStatusDeltas<
 >(
   slices: WorkspaceBookSlices<T>,
   updates: readonly BookStatusDelta[],
-  options: {
-    fallbackSnapshots?: ReadonlyMap<number, T>;
-    queriedDecisionApiStatus?: "decisions" | "rejected" | "maybe_later";
-    hasLoadedQueriedDecisions?: boolean;
-  } = {},
+  options: ApplyBookStatusDeltasOptions<T> = {},
 ): Omit<AppliedBookStatusDeltas<T>, "serverShortlistBooks"> & {
   serverShortlistBooks?: T[];
 } {
@@ -1714,50 +1719,123 @@ export function applyBookStatusDeltas<
     registerKnown(options.fallbackSnapshots.values());
   }
 
-  const restoredRunIdFor = (id: number, nextStatus: string): string | undefined => {
-    if (nextStatus !== "recommended") return undefined;
-    const snap = options.fallbackSnapshots?.get(id);
-    if (
-      snap &&
-      snap.status === "recommended" &&
-      typeof (snap as { recommendation_run_id?: unknown })
-        .recommendation_run_id === "string"
-    ) {
-      return (
-        (snap as { recommendation_run_id?: string }).recommendation_run_id ?? ""
-      );
-    }
-    return "";
+  type SliceKind = "unfiltered" | "filtered" | "digest" | "other";
+
+  const readBookRunId = (candidate: unknown): string | undefined => {
+    if (!candidate || typeof candidate !== "object") return undefined;
+    const raw = (candidate as { recommendation_run_id?: unknown })
+      .recommendation_run_id;
+    return typeof raw === "string" ? raw : undefined;
   };
 
-  const patchList = (list: readonly T[]): T[] =>
-    list.map((book) => {
-      const nextStatus = statusById.get(book.id);
-      if (nextStatus === undefined) return book;
-      if (
-        nextStatus === book.status &&
-        (nextStatus === "recommended" ||
-          !("recommendation_run_id" in (book as Record<string, unknown>)) ||
-          (book as { recommendation_run_id?: unknown }).recommendation_run_id ===
-            "")
-      ) {
+  const patchBookStatus = (
+    book: T,
+    nextStatus: string,
+    sliceKind: SliceKind = "other",
+    fromFallback = false,
+  ): T => {
+    const hasRunField = "recommendation_run_id" in book;
+    const currentRun = readBookRunId(book);
+    if (nextStatus !== "recommended") {
+      const needsRunClear = hasRunField && Boolean(currentRun);
+      if (nextStatus === book.status && !needsRunClear) {
         return book;
       }
-      return withTransitionedStatus(
-        book,
-        nextStatus,
-        restoredRunIdFor(book.id, nextStatus),
+      return {
+        ...book,
+        status: nextStatus,
+        ...(hasRunField ? { recommendation_run_id: "" } : {}),
+      } as T;
+    }
+
+    if (sliceKind === "other") {
+      const needsRunClear = hasRunField && Boolean(currentRun);
+      if (nextStatus === book.status && !needsRunClear) {
+        return book;
+      }
+      return {
+        ...book,
+        status: nextStatus,
+        ...(hasRunField ? { recommendation_run_id: "" } : {}),
+      } as T;
+    }
+
+    const sliceEntry = options.sliceRunIds?.get(book.id);
+    if (!hasRunField && !sliceEntry) {
+      return nextStatus === book.status ? book : ({ ...book, status: nextStatus } as T);
+    }
+
+    const existingActiveRunId =
+      !fromFallback && book.status === "recommended" && currentRun
+        ? currentRun
+        : "";
+    let restoredSliceRunId = "";
+    if (sliceEntry) {
+      if (sliceKind === "unfiltered") {
+        restoredSliceRunId = sliceEntry.unfilteredRunId ?? "";
+      } else if (sliceKind === "filtered") {
+        restoredSliceRunId =
+          sliceEntry.filteredKey !== undefined &&
+          sliceEntry.filteredKey === (options.activeFilteredKey ?? "")
+            ? (sliceEntry.filteredRunId ?? "")
+            : "";
+      } else {
+        restoredSliceRunId = sliceEntry.digestRunId ?? "";
+      }
+    } else if (sliceKind === "unfiltered") {
+      const fallbackSnapshotRunId = readBookRunId(
+        options.fallbackSnapshots?.get(book.id),
       );
+      restoredSliceRunId =
+        (fromFallback ? currentRun : undefined) || fallbackSnapshotRunId || "";
+    } else if (sliceKind === "digest") {
+      restoredSliceRunId = (fromFallback ? "" : currentRun) || "";
+    }
+
+    const targetRunId = sliceEntry
+      ? restoredSliceRunId
+      : existingActiveRunId || restoredSliceRunId;
+    if (!hasRunField && !targetRunId) {
+      return nextStatus === book.status ? book : ({ ...book, status: nextStatus } as T);
+    }
+    if (nextStatus === book.status && currentRun === targetRunId) {
+      return book;
+    }
+    return {
+      ...book,
+      status: nextStatus,
+      recommendation_run_id: targetRunId,
+    } as T;
+  };
+
+  const patchList = (list: readonly T[], sliceKind: SliceKind): T[] =>
+    list.map((book) => {
+      const nextStatus = statusById.get(book.id);
+      return nextStatus === undefined
+        ? book
+        : patchBookStatus(book, nextStatus, sliceKind);
     });
 
-  const nextServerBooks = patchList(slices.serverBooks);
-  const nextServerShortlistBooks = patchList(slices.serverShortlistBooks ?? []);
-  const nextServerDecisions = patchList(slices.serverDecisions);
-  const nextDigestBooks = patchList(slices.digestReviewBooks);
-  const nextAdditionalDiscover = patchList(slices.additionalDiscoverBooks);
-  const nextAdditionalDecisions = patchList(slices.additionalDecisionBooks);
-  const nextFilteredDiscover = patchList(slices.filteredDiscoverBooks);
-  const nextQueriedDecisions = patchList(slices.queriedDecisionBooks);
+  const nextServerBooks = patchList(slices.serverBooks, "unfiltered");
+  const nextServerShortlistBooks = patchList(
+    slices.serverShortlistBooks ?? [],
+    "other",
+  );
+  const nextServerDecisions = patchList(slices.serverDecisions, "other");
+  const nextDigestBooks = patchList(slices.digestReviewBooks, "digest");
+  const nextAdditionalDiscover = patchList(
+    slices.additionalDiscoverBooks,
+    "unfiltered",
+  );
+  const nextAdditionalDecisions = patchList(
+    slices.additionalDecisionBooks,
+    "other",
+  );
+  const nextFilteredDiscover = patchList(
+    slices.filteredDiscoverBooks,
+    "filtered",
+  );
+  const nextQueriedDecisions = patchList(slices.queriedDecisionBooks, "other");
   const nextDetachedBooks = new Map<number, T>();
   for (const [id, book] of slices.detachedBooks.entries()) {
     const nextStatus = statusById.get(id);
@@ -1765,17 +1843,16 @@ export function applyBookStatusDeltas<
       id,
       nextStatus === undefined
         ? book
-        : withTransitionedStatus(
-            book,
-            nextStatus,
-            restoredRunIdFor(id, nextStatus),
-          ),
+        : patchBookStatus(book, nextStatus, "other"),
     );
   }
 
   const inDiscoverSlices = new Set<number>();
   for (const book of nextServerBooks) inDiscoverSlices.add(book.id);
   for (const book of nextAdditionalDiscover) inDiscoverSlices.add(book.id);
+
+  const inFilteredDiscoverSlice = new Set<number>();
+  for (const book of nextFilteredDiscover) inFilteredDiscoverSlice.add(book.id);
 
   const inShortlistSlice = new Set<number>();
   for (const book of nextServerShortlistBooks) inShortlistSlice.add(book.id);
@@ -1787,21 +1864,32 @@ export function applyBookStatusDeltas<
   const inQueriedDecisionSlice = new Set<number>();
   for (const book of nextQueriedDecisions) inQueriedDecisionSlice.add(book.id);
 
+  const insertRecommendedByScore = (list: T[], candidate: T) => {
+    const targetScore =
+      typeof candidate.score === "number" ? candidate.score : -Infinity;
+    const insertIndex = list.findIndex(
+      (existing) =>
+        existing.status === "recommended" &&
+        typeof existing.score === "number" &&
+        existing.score < targetScore,
+    );
+    if (insertIndex >= 0) {
+      list.splice(insertIndex, 0, candidate);
+    } else {
+      list.push(candidate);
+    }
+  };
+
   for (const [id, nextStatus] of statusById.entries()) {
     const known = knownById.get(id);
     if (!known) continue;
-    const updatedBook: T = withTransitionedStatus(
-      known,
-      nextStatus,
-      restoredRunIdFor(id, nextStatus),
-    );
-
     if (nextStatus === "read" || nextStatus === "new") {
       nextDetachedBooks.delete(id);
       continue;
     }
 
     if (nextStatus === "saved" || nextStatus === "imported") {
+      const updatedBook = patchBookStatus(known, nextStatus, "other", true);
       if (hasShortlistSlice) {
         if (!inShortlistSlice.has(id)) {
           nextServerShortlistBooks.unshift(updatedBook);
@@ -1815,6 +1903,7 @@ export function applyBookStatusDeltas<
     }
 
     if (isDecisionStatus(nextStatus)) {
+      const updatedBook = patchBookStatus(known, nextStatus, "other", true);
       if (!inDecisionSlices.has(id)) {
         nextServerDecisions.unshift(updatedBook);
         inDecisionSlices.add(id);
@@ -1826,21 +1915,32 @@ export function applyBookStatusDeltas<
       continue;
     }
 
-    if (nextStatus === "recommended" && !inDiscoverSlices.has(id)) {
-      const targetScore =
-        typeof updatedBook.score === "number" ? updatedBook.score : -Infinity;
-      const insertIndex = nextServerBooks.findIndex(
-        (candidate) =>
-          candidate.status === "recommended" &&
-          typeof candidate.score === "number" &&
-          candidate.score < targetScore,
-      );
-      if (insertIndex >= 0) {
-        nextServerBooks.splice(insertIndex, 0, updatedBook);
-      } else {
-        nextServerBooks.push(updatedBook);
+    if (nextStatus === "recommended") {
+      if (!inDiscoverSlices.has(id)) {
+        const updatedUnfiltered = patchBookStatus(
+          known,
+          nextStatus,
+          "unfiltered",
+          true,
+        );
+        insertRecommendedByScore(nextServerBooks, updatedUnfiltered);
+        inDiscoverSlices.add(id);
       }
-      inDiscoverSlices.add(id);
+      if (options.hasLoadedActiveFilter && !inFilteredDiscoverSlice.has(id)) {
+        const updatedFiltered = patchBookStatus(
+          known,
+          nextStatus,
+          "filtered",
+          true,
+        );
+        if (
+          !options.activeFilterMatcher ||
+          options.activeFilterMatcher(updatedFiltered)
+        ) {
+          insertRecommendedByScore(nextFilteredDiscover, updatedFiltered);
+          inFilteredDiscoverSlice.add(id);
+        }
+      }
     }
   }
 

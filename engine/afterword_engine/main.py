@@ -3884,6 +3884,29 @@ def _project_stage_pool(items: Iterable[Mapping[str, Any]]) -> list[dict[str, An
     return projected
 
 
+def _connection_database_path(connection) -> Path | None:
+    if connection is None:
+        return None
+    try:
+        rows = connection.execute("PRAGMA database_list").fetchall()
+    except Exception:
+        return None
+    for row in rows:
+        name = (
+            row["name"]
+            if isinstance(row, Mapping) or hasattr(row, "keys")
+            else row[1]
+        )
+        file_path = (
+            row["file"]
+            if isinstance(row, Mapping) or hasattr(row, "keys")
+            else row[2]
+        )
+        if name == "main" and file_path:
+            return Path(str(file_path))
+    return None
+
+
 def _prepare_tracked_recommendations(
     *,
     status: str | None = None,
@@ -3915,6 +3938,23 @@ def _prepare_tracked_recommendations(
         _validate_identifier(effective_session_id, "session identifier")
     authenticated_profile_id = (current_profile_id() or "").strip()
     profile_id = authenticated_profile_id or "legacy"
+    conn_db_path = _connection_database_path(connection)
+    active_db_path = profile_database_path()
+    conn_matches_active = (
+        conn_db_path is None or conn_db_path.resolve() == active_db_path.resolve()
+    )
+    llm_database_path = conn_db_path if conn_db_path is not None else active_db_path
+    llm_profile_id = (
+        profile_id
+        if conn_matches_active
+        else (
+            conn_db_path.stem
+            if conn_db_path is not None
+            and conn_db_path.parent.name == "profiles"
+            and bool(re.fullmatch(r"[0-9a-f]{32}", conn_db_path.stem))
+            else ""
+        )
+    )
     ranking_at = datetime.now(UTC)
     if decision_index is None and status not in {"decisions", "rejected", "maybe_later", "saved", "imported"}:
         decision_index = active_decision_identity_index(connection)
@@ -3949,7 +3989,11 @@ def _prepare_tracked_recommendations(
     llm_active = False
     llm_needs_network = False
     cached_llm_result: tuple[list[dict[str, Any]], dict[str, Any]] | None = None
-    profile_key = llm_reranker.current_llm_profile_key()
+    profile_key = (
+        llm_reranker.current_llm_profile_key()
+        if conn_matches_active
+        else f"{llm_profile_id or 'external'}::{llm_database_path}"
+    )
     top_k = max(0, int(settings.llm_rerank_top_k))
     discovery_metadata = empty_discovery_slate_diagnostics("not_discovery_request")
     learning_metadata: dict[str, Any] = {
@@ -4120,7 +4164,8 @@ def _prepare_tracked_recommendations(
                                         read_rows,
                                         recommended_candidates,
                                         interaction_events=llm_events,
-                                        profile_id=profile_id,
+                                        profile_id=llm_profile_id,
+                                        database_path=llm_database_path,
                                         api_url=llm_cfg["api_url"],
                                         api_key=llm_cfg["api_key"],
                                         model=llm_cfg["model"],
@@ -4247,6 +4292,8 @@ def _prepare_tracked_recommendations(
         "read_rows": read_rows,
         "llm_events": llm_events,
         "profile_id": profile_id,
+        "llm_profile_id": llm_profile_id,
+        "llm_database_path": llm_database_path,
         "authenticated_profile_id": authenticated_profile_id,
         "profile_key": profile_key,
         "top_k": top_k,
@@ -4421,13 +4468,16 @@ def _complete_tracked_recommendations(
                         try:
                             rerank_kwargs: dict[str, Any] = {
                                 "interaction_events": prepared["llm_events"],
-                                "profile_id": prepared["profile_id"],
+                                "profile_id": prepared["llm_profile_id"],
                                 "api_url": llm_cfg["api_url"],
                                 "api_key": llm_cfg["api_key"],
                                 "model": llm_cfg["model"],
                                 "background_on_miss": True,
                             }
                             if rerank_fn is llm_reranker._DEFAULT_RERANK_SYNC_FN:
+                                rerank_kwargs["database_path"] = prepared[
+                                    "llm_database_path"
+                                ]
                                 rerank_kwargs["mode"] = llm_mode
                                 rerank_kwargs["on_background_result"] = (
                                     _on_background_llm_result

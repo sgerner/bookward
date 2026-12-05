@@ -71,8 +71,47 @@ async function buildDiscoverContinuationBundle(): Promise<{ js: string; css: str
       }
       if (id === virtualFormsId) {
         return `
-          export function enhance() {
-            return { destroy() {} };
+          export function enhance(formElement, submitFn) {
+            const onSubmit = async (event) => {
+              if (typeof window.__handleEnhancedSubmit !== 'function') return;
+              event.preventDefault();
+              const submitter = event.submitter || null;
+              const formData = new FormData(formElement);
+              let cancelled = false;
+              const callback = await submitFn({
+                action: new URL(formElement.getAttribute('action') || '', 'http://bookward.test/'),
+                formData,
+                formElement,
+                controller: new AbortController(),
+                submitter,
+                cancel: () => {
+                  cancelled = true;
+                },
+              });
+              if (cancelled || typeof callback !== 'function') return;
+              const result = await window.__handleEnhancedSubmit({
+                action: formElement.getAttribute('action') || '',
+                formData,
+                submitter,
+              });
+              await callback({
+                action: new URL(formElement.getAttribute('action') || '', 'http://bookward.test/'),
+                formData,
+                formElement,
+                result,
+                update: async () => {
+                  if (typeof window.__setMountedForm === 'function') {
+                    window.__setMountedForm(result && 'data' in result ? result.data : null);
+                  }
+                },
+              });
+            };
+            formElement.addEventListener('submit', onSubmit);
+            return {
+              destroy() {
+                formElement.removeEventListener('submit', onSubmit);
+              },
+            };
           }
           export async function applyAction() {}
           export function deserialize(text) {
@@ -100,7 +139,7 @@ async function buildDiscoverContinuationBundle(): Promise<{ js: string; css: str
             published_label: '2026',
             published_kind: 'year',
             genres: ['Science Fiction'],
-            score: 96 - id * 0.1,
+            score: 96 - id * 0.01,
             metadata_confidence: 0.9,
             status,
             source_name: 'Feed',
@@ -110,11 +149,21 @@ async function buildDiscoverContinuationBundle(): Promise<{ js: string; css: str
           const recommendationCalls = [];
           const telemetryCalls = [];
           let callIndex = 0;
+          let customFilteredItems = null;
 
           window.__getCapturedCalls = () => ({
             recommendationCalls: [...recommendationCalls],
             telemetryCalls: [...telemetryCalls],
           });
+
+          window.__setCustomFilteredItems = (items) => {
+            customFilteredItems = items;
+          };
+
+          let customFetchInterceptor = null;
+          window.__setFetchInterceptor = (fn) => {
+            customFetchInterceptor = fn;
+          };
 
           window.fetch = async (input, init) => {
             const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
@@ -128,25 +177,29 @@ async function buildDiscoverContinuationBundle(): Promise<{ js: string; css: str
             }
             if (url.startsWith('/api/recommendations')) {
               recommendationCalls.push(url);
+              if (customFetchInterceptor) {
+                const intercepted = await customFetchInterceptor(url, init);
+                if (intercepted) return intercepted;
+              }
               const parsed = new URL(url, 'http://bookward.test');
               const search = parsed.searchParams.get('search') || '';
               if (search === 'Dune') {
                 const offset = Number(parsed.searchParams.get('offset') || '0');
                 if (offset === 0) {
-                  const items = Array.from({ length: 8 }, (_, idx) =>
+                  const items = customFilteredItems ?? Array.from({ length: 8 }, (_, idx) =>
                     makeBook(400 + idx + 1, 'Dune Match ' + (idx + 1), 'recommended', 'run-filtered-seed-1'),
                   );
                   return new Response(
                     JSON.stringify({
                       items,
-                      has_more: true,
+                      has_more: customFilteredItems === null,
                       recommendation_run_id: 'run-filtered-seed-1',
                     }),
                     {
                       status: 200,
                       headers: {
                         'content-type': 'application/json',
-                        'x-bookward-has-more': 'true',
+                        'x-bookward-has-more': customFilteredItems === null ? 'true' : 'false',
                         'x-bookward-recommendation-run': 'run-filtered-seed-1',
                       },
                     },
@@ -239,50 +292,62 @@ async function buildDiscoverContinuationBundle(): Promise<{ js: string; css: str
             });
           };
 
-          // Initial SSR payload: 8 recommended books + 1 saved book, recommendation_run_id = 'run-ssr-seed-001'
-          const ssrBooks = [
+          const buildDefaultSsrBooks = () => [
             ...Array.from({ length: 8 }, (_, idx) =>
-              makeBook(100 + idx + 1, 'SSR Discover ' + (idx + 1), 'recommended', 'run-ssr-seed-001'),
+              makeBook(
+                100 + idx + 1,
+                idx === 0 ? 'Dune SSR 1' : 'SSR Discover ' + (idx + 1),
+                'recommended',
+                'run-ssr-seed-001',
+              ),
             ),
             makeBook(199, 'SSR Shortlisted', 'saved', ''),
           ];
 
-          const state = $state({
-            data: {
-              user: { id: 1, username: 'reader', role: 'member', profile_id: 'default', must_change_password: false },
-              recommendation_run_id: 'run-ssr-seed-001',
-              books: ssrBooks,
-              recommendations_has_more: true,
-              recommendation_genres: ['Science Fiction'],
-              decisions: [],
-              decisions_has_more: false,
-              decision_genres: [],
-              history: [],
-              readCount: 10,
-              backupStatus: null,
-              digestReview: { requested: false, ids: [], books: [] },
-              sources: [],
-              profile: {
-                goodreads_url: '',
-                default_source_enabled: 1,
-                librar_url: '',
-                librar_connected: 0,
-                librarr_url: '',
-                librarr_api_key_set: false,
-                librarr_media_type: 'audiobook',
-                embedding_backend: 'local',
-                embedding_model: '',
-                embedding_url: '',
-                embedding_api_key_set: false,
-                nyt_api_key_set: false,
-                google_books_api_key_set: false,
-                source_sync_interval_hours: 24,
-              },
-            },
-            form: null,
-          });
+          window.__makeBook = makeBook;
 
           window.__mountContinuationApp = () => {
+            recommendationCalls.length = 0;
+            telemetryCalls.length = 0;
+            callIndex = 0;
+            customFilteredItems = null;
+            const state = $state({
+              data: {
+                user: { id: 1, username: 'reader', role: 'member', profile_id: 'default', must_change_password: false },
+                recommendation_run_id: 'run-ssr-seed-001',
+                books: buildDefaultSsrBooks(),
+                recommendations_has_more: true,
+                recommendation_genres: ['Science Fiction'],
+                decisions: [],
+                decisions_has_more: false,
+                decision_genres: [],
+                history: [],
+                readCount: 10,
+                backupStatus: null,
+                digestReview: { requested: false, ids: [], books: [] },
+                sources: [],
+                profile: {
+                  goodreads_url: '',
+                  default_source_enabled: 1,
+                  librar_url: '',
+                  librar_connected: 0,
+                  librarr_url: '',
+                  librarr_api_key_set: false,
+                  librarr_media_type: 'audiobook',
+                  embedding_backend: 'local',
+                  embedding_model: '',
+                  embedding_url: '',
+                  embedding_api_key_set: false,
+                  nyt_api_key_set: false,
+                  google_books_api_key_set: false,
+                  source_sync_interval_hours: 24,
+                },
+              },
+              form: null,
+            });
+            window.__setMountedForm = (nextForm) => {
+              state.form = nextForm;
+            };
             const target = document.getElementById('app');
             target.innerHTML = '';
             setHarnessUrl('http://bookward.test/');
@@ -473,5 +538,230 @@ describe("+page.svelte Discover seed continuity across SSR, mixed, zero-exposure
       "/api/recommendations?status=recommended&limit=8&offset=0&seed_run_id=run-ssr-seed-001&search=Dune",
       "/api/recommendations?status=recommended&limit=8&offset=8&seed_run_id=run-filtered-seed-1&search=Dune",
     ]);
+  }, 60_000);
+
+  it("restores slice-specific run IDs without cross-filter leakage when Undoing after switching filters", async () => {
+    await browser.loadBundle(bundle);
+
+    const report = await browser.evaluate<{
+      sharedCardUndoneInUnfilteredRunId: string | null;
+      filteredOnlyCardUndoneInUnfilteredRunId: string | null;
+      unfilteredCardUndoneInFilteredRunId: string | null;
+      unfilteredCardBackInUnfilteredRunId: string | null;
+      duringOptimisticUndoRunId: string | null;
+      afterUndoCommitRunId: string | null;
+      submittedSaveRunIds: Array<{ id: number; runId: string | null }>;
+    }>(`(async () => {
+      let nextDecisionId = 500;
+      let holdUndoCommit = null;
+      let pauseNextUndo = false;
+      const submittedSaveRunIds = [];
+      window.__handleEnhancedSubmit = async ({ action, formData }) => {
+        if (action.includes('undoDecision')) {
+          if (pauseNextUndo) {
+            pauseNextUndo = false;
+            await new Promise((resolve) => {
+              holdUndoCommit = resolve;
+            });
+          }
+          const ids = formData.getAll('id').map((raw) => Number(raw));
+          return {
+            type: 'success',
+            status: 200,
+            data: {
+              message: 'Decision undone.',
+              delta: {
+                books: ids.map((id) => ({ id, status: 'recommended' })),
+              },
+            },
+          };
+        }
+        const id = Number(formData.get('id'));
+        const status = String(formData.get('status') || 'saved');
+        const runId = formData.get('run_id');
+        submittedSaveRunIds.push({ id, runId: runId === null ? null : String(runId) });
+        const decisionId = ++nextDecisionId;
+        return {
+          type: 'success',
+          status: 200,
+          data: {
+            message: 'Book added to your shortlist.',
+            undo_id: decisionId,
+            id,
+            undo_label: 'shortlisting this book',
+            delta: {
+              books: [{ id, status }],
+            },
+          },
+        };
+      };
+
+      window.__mountContinuationApp();
+      // Configure Filtered "Dune" slice to contain BOTH shared SSR book 101 ('Dune SSR 1') and filtered-only book 401 ('Dune Match 1')
+      window.__setCustomFilteredItems([
+        window.__makeBook(101, 'Dune SSR 1', 'recommended', 'run-filtered-seed-1'),
+        { ...window.__makeBook(401, 'Dune Match 1', 'recommended', 'run-filtered-seed-1'), score: 95.5 },
+      ]);
+
+      const wait = (ms = 20) => new Promise((r) => setTimeout(r, ms));
+      const waitFor = async (predicate, label = 'condition', timeoutMs = 2500) => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          if (predicate()) return;
+          await wait(15);
+        }
+        throw new Error('Timed out waiting for ' + label);
+      };
+      await wait(30);
+
+      const getCardRunId = (bookId) => {
+        const input = document.querySelector('[data-book-card="' + bookId + '"] input[name="run_id"]');
+        return input ? input.value : null;
+      };
+      const clickSaveOnCard = (bookId) => {
+        const btn = document.querySelector('[data-book-card="' + bookId + '"] [data-card-action="save"]');
+        if (!btn) throw new Error('Missing save button for book ' + bookId);
+        btn.click();
+      };
+      const clickLatestUndo = () => {
+        const undoButtons = Array.from(document.querySelectorAll('[data-undo-button]'));
+        const btn = undoButtons[undoButtons.length - 1];
+        if (!btn) throw new Error('Missing Undo button');
+        btn.click();
+      };
+
+      const searchInput = document.querySelector('input[aria-label="Search recommendations"]');
+
+      // Direction 1: Triage in Filtered ('Dune') -> switch back to Unfiltered -> Undo
+      searchInput.value = 'Dune';
+      searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+      await waitFor(() => Boolean(document.querySelector('[data-book-card="401"]')), 'filtered Dune slice');
+
+      // Save filtered-only card 401 in Filtered view, switch to Unfiltered, and Undo
+      clickSaveOnCard(401);
+      await waitFor(() => !document.querySelector('[data-book-card="401"]'), '401 removed after save');
+      searchInput.value = '';
+      searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+      await waitFor(() => Boolean(document.querySelector('[data-book-card="102"]')), 'unfiltered view after 401 save');
+      clickLatestUndo();
+      await waitFor(() => Boolean(document.querySelector('[data-book-card="401"]')), '401 restored in unfiltered');
+      const filteredOnlyCardUndoneInUnfilteredRunId = getCardRunId(401);
+
+      // Re-enter Filtered ('Dune'), save shared card 101 in Filtered view, switch to Unfiltered, and Undo
+      searchInput.value = 'Dune';
+      searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+      await waitFor(() => getCardRunId(101) === 'run-filtered-seed-1', '101 in filtered Dune slice');
+      clickSaveOnCard(101);
+      await waitFor(() => !document.querySelector('[data-book-card="101"]'), '101 removed after filtered save');
+      searchInput.value = '';
+      searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+      await waitFor(() => Boolean(document.querySelector('[data-book-card="102"]')), 'unfiltered view after 101 save');
+      clickLatestUndo();
+      await waitFor(() => Boolean(document.querySelector('[data-book-card="101"]')), '101 restored in unfiltered');
+      const sharedCardUndoneInUnfilteredRunId = getCardRunId(101);
+
+      // Direction 2: Triage 101 in Unfiltered -> switch to Filtered ('Dune', where 101 was saved so server omits it) -> Undo
+      window.__setCustomFilteredItems([
+        { ...window.__makeBook(401, 'Dune Match 1', 'recommended', 'run-filtered-seed-1'), score: 95.5 },
+      ]);
+      clickSaveOnCard(101);
+      await waitFor(() => !document.querySelector('[data-book-card="101"]'), '101 removed in unfiltered');
+      searchInput.value = 'Dune';
+      searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+      await waitFor(
+        () => getCardRunId(401) === 'run-filtered-seed-1' && !document.querySelector('[data-book-card="102"]'),
+        'filtered Dune loaded without 101',
+      );
+      clickLatestUndo();
+      await waitFor(() => Boolean(document.querySelector('[data-book-card="101"]')), '101 restored into active Dune filter');
+      const unfilteredCardUndoneInFilteredRunId = getCardRunId(101);
+
+      // Clear search back to Unfiltered: 101 still carries its original unfiltered run ID!
+      searchInput.value = '';
+      searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+      await waitFor(() => Boolean(document.querySelector('[data-book-card="102"]')), 'back to unfiltered');
+      const unfilteredCardBackInUnfilteredRunId = getCardRunId(101);
+
+      // Direction 3: Stale cached /api/recommendations response arriving during optimistic Undo restoration
+      clickSaveOnCard(101);
+      await waitFor(() => !document.querySelector('[data-book-card="101"]'), '101 removed before stale-cache Undo');
+
+      let releaseStaleFetch = null;
+      let staleFetchStarted = false;
+      window.__setFetchInterceptor(async (url) => {
+        if (url.includes('search=Dune')) {
+          staleFetchStarted = true;
+          await new Promise((resolve) => {
+            releaseStaleFetch = resolve;
+          });
+          return new Response(
+            JSON.stringify({
+              items: [
+                window.__makeBook(101, 'Dune SSR 1', 'recommended', 'run-stale-cached-999'),
+                { ...window.__makeBook(401, 'Dune Match 1', 'recommended', 'run-filtered-fresh-2'), score: 95.5 },
+              ],
+              has_more: false,
+              recommendation_run_id: 'run-filtered-fresh-2',
+            }),
+            {
+              status: 200,
+              headers: {
+                'content-type': 'application/json',
+                'x-bookward-has-more': 'false',
+                'x-bookward-recommendation-run': 'run-filtered-fresh-2',
+              },
+            },
+          );
+        }
+        return null;
+      });
+
+      // Start filtered fetch while 101 is still 'saved' (so request carries exclude_ids containing 101)
+      searchInput.value = 'Dune';
+      searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+      await waitFor(() => staleFetchStarted, 'stale cached Dune fetch started');
+
+      // Click Undo while undoDecision is held open (optimistic Undo in flight)
+      pauseNextUndo = true;
+      clickLatestUndo();
+      await waitFor(() => holdUndoCommit !== null, 'optimistic Undo in flight');
+
+      // Deliver the stale cached response (containing 101 with run-stale-cached-999) DURING optimistic Undo
+      releaseStaleFetch();
+      await waitFor(() => getCardRunId(401) === 'run-filtered-fresh-2', 'stale cached response processed');
+      const duringOptimisticUndoRunId = getCardRunId(101);
+
+      // Now let Undo commit and switch back to Unfiltered: 101 keeps run-ssr-seed-001, never run-stale-cached-999
+      holdUndoCommit();
+      await wait(30);
+      window.__setFetchInterceptor(null);
+      searchInput.value = '';
+      searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+      await waitFor(() => Boolean(document.querySelector('[data-book-card="102"]')), 'unfiltered after stale-cache Undo');
+      const afterUndoCommitRunId = getCardRunId(101);
+
+      return {
+        sharedCardUndoneInUnfilteredRunId,
+        filteredOnlyCardUndoneInUnfilteredRunId,
+        unfilteredCardUndoneInFilteredRunId,
+        unfilteredCardBackInUnfilteredRunId,
+        duringOptimisticUndoRunId,
+        afterUndoCommitRunId,
+        submittedSaveRunIds,
+      };
+    })()`);
+
+    expect(report.submittedSaveRunIds).toEqual([
+      { id: 401, runId: "run-filtered-seed-1" },
+      { id: 101, runId: "run-filtered-seed-1" },
+      { id: 101, runId: "run-ssr-seed-001" },
+      { id: 101, runId: "run-ssr-seed-001" },
+    ]);
+    expect(report.sharedCardUndoneInUnfilteredRunId).toBe("run-ssr-seed-001");
+    expect(report.filteredOnlyCardUndoneInUnfilteredRunId).toBeNull();
+    expect(report.unfilteredCardUndoneInFilteredRunId).toBeNull();
+    expect(report.unfilteredCardBackInUnfilteredRunId).toBe("run-ssr-seed-001");
+    expect(report.duringOptimisticUndoRunId).toBeNull();
+    expect(report.afterUndoCommitRunId).toBe("run-ssr-seed-001");
   }, 60_000);
 });
