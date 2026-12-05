@@ -7265,3 +7265,496 @@ def test_offline_mode_compatibility_checks_and_airgapped_execution(
                 r for r in overview.json()["recommendations"] if r["id"] in {1, 2}
             ]
             assert [r["id"] for r in recs] == [2, 1]
+
+
+def test_real_full_pool_cache_replay_across_filtered_pages_diversification_and_explicit_db_scope(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import sqlite3
+    import httpx
+    from fastapi.testclient import TestClient
+    from auth_helpers import authenticated_headers
+    import afterword_engine.llm_reranker as reranker_module
+    import afterword_engine.main as main_module
+    from afterword_engine.config import settings
+    from afterword_engine.database import connect, initialize, rows, transaction
+    from afterword_engine.decision_evidence import (
+        load_decision_evidence,
+        verify_decision_evidence_replay,
+    )
+    from afterword_engine.tenancy import database_path_override
+
+    _setup_temp_engine_db(tmp_path, monkeypatch)
+    monkeypatch.setattr(settings, "exploration_enabled", False)
+    _seed_llm_settings()
+
+    source_id = rows("SELECT id FROM sources LIMIT 1")[0]["id"]
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM reads")
+        con.execute(
+            "INSERT INTO reads(title,author,rating,read_at,source) VALUES(?,?,?,?,?)",
+            ("Hyperion", "Dan Simmons", 5.0, "2026-10-01", "manual"),
+        )
+        # Seed candidates where base score puts Quasar Cipher (95.0) ahead of Quasar Beacon (94.3),
+        # plus same-author candidates so post-filter diversify_discovery_slate runs on the cached order.
+        seeded_specs = [
+            ("Nebula Overwatch", "Author Prime", '["Science Fiction"]', 96.0),
+            ("Quasar Cipher", "Shared Author", '["Science Fiction"]', 95.0),
+            ("Quasar Beacon", "Distinct Author", '["Science Fiction", "Mystery"]', 94.3),
+            ("Quasar Echo", "Shared Author", '["Science Fiction"]', 94.1),
+            ("Quasar Drift", "Shared Author", '["Science Fiction"]', 93.9),
+        ]
+        seeded_by_title: dict[str, int] = {}
+        for idx, (title, author, genres, score) in enumerate(seeded_specs):
+            cur = con.execute(
+                "INSERT INTO candidates(source_id,title,author,normalized_key,description,genres,score,status) "
+                "VALUES(?,?,?,?,?,?,?,'recommended')",
+                (
+                    source_id,
+                    title,
+                    author,
+                    f"{title.lower().replace(' ', '-')}::{author.lower().replace(' ', '-')}-{idx}",
+                    "Contemporary speculative mystery.",
+                    genres,
+                    score,
+                ),
+            )
+            cid = int(cur.lastrowid)
+            seeded_by_title[title] = cid
+            con.execute(
+                "INSERT OR REPLACE INTO candidate_quality(candidate_id,quality_status,quality_score,metadata_confidence) "
+                "VALUES(?, 'accepted', 1.0, 0.9)",
+                (cid,),
+            )
+        for extra_idx in range(25):
+            cur = con.execute(
+                "INSERT INTO candidates(source_id,title,author,normalized_key,description,genres,score,status) "
+                "VALUES(?,?,?,?,?,?,?,'recommended')",
+                (
+                    source_id,
+                    f"Deep Pool {extra_idx:02d}",
+                    f"Pool Author {extra_idx:02d}",
+                    f"deep-pool-{extra_idx:02d}::pool-author-{extra_idx:02d}",
+                    "Background speculative title.",
+                    '["Fantasy"]',
+                    round(88.0 - extra_idx * 0.4, 2),
+                ),
+            )
+            con.execute(
+                "INSERT OR REPLACE INTO candidate_quality(candidate_id,quality_status,quality_score,metadata_confidence) "
+                "VALUES(?, 'accepted', 1.0, 0.9)",
+                (int(cur.lastrowid),),
+            )
+
+    cipher_id = seeded_by_title["Quasar Cipher"]
+    beacon_id = seeded_by_title["Quasar Beacon"]
+    echo_id = seeded_by_title["Quasar Echo"]
+    drift_id = seeded_by_title["Quasar Drift"]
+
+    llm_calls = 0
+
+    class LiveCacheClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args) -> None:
+            return None
+
+        def build_request(self, method: str, url: str, **kwargs):
+            return {"method": method, "url": str(url), **kwargs}
+
+        def send(self, request, *, stream: bool = False, **kwargs):
+            nonlocal llm_calls
+            assert stream is True
+            llm_calls += 1
+            body = {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "adjustments": [
+                                        {
+                                            "id": beacon_id,
+                                            "delta": 1.15,
+                                            "reason": "Stronger match to rated Hyperion shelf",
+                                        }
+                                    ]
+                                }
+                            )
+                        }
+                    }
+                ]
+            }
+            return httpx.Response(
+                200, json=body, request=httpx.Request("POST", request["url"])
+            )
+
+    monkeypatch.setattr(reranker_module.httpx, "Client", LiveCacheClient)
+    real_executor = reranker_module._BACKGROUND_RERANK_EXECUTOR
+    futures = []
+
+    class RecordingExecutor:
+        def submit(self, work):
+            future = real_executor.submit(work)
+            futures.append(future)
+            return future
+
+    monkeypatch.setattr(
+        reranker_module, "_BACKGROUND_RERANK_EXECUTOR", RecordingExecutor()
+    )
+
+    with TestClient(main_module.app, headers=authenticated_headers()) as client:
+        # 1. Cold unfiltered overview warms _RERANK_CACHE_BY_PROFILE in background (1 HTTP call total)
+        cold_overview = client.get("/api/overview", params={"recommendation_limit": 8})
+        assert cold_overview.status_code == 200
+        assert len(futures) == 1
+        futures[0].result(timeout=3)
+        assert llm_calls == 1
+
+        # 2. Warm unfiltered overview replays cached order and archives zero-drift replay evidence
+        warm_overview = client.get("/api/overview", params={"recommendation_limit": 8})
+        assert warm_overview.status_code == 200
+        warm_payload = warm_overview.json()
+        warm_ids = [item["id"] for item in warm_payload["recommendations"]]
+        assert warm_ids.index(beacon_id) < warm_ids.index(cipher_id)
+        assert llm_calls == 1
+
+        with connect() as con:
+            evidence = load_decision_evidence(con, warm_payload["recommendation_run_id"])
+            assert evidence is not None
+            replay = verify_decision_evidence_replay(evidence)
+            assert replay["matches_archived"] is True
+
+        # 3. Real _RERANK_CACHE_BY_PROFILE replay across multi-page filtered search + post-filter diversification
+        filtered_page_0 = client.get(
+            "/api/recommendations",
+            params={"status": "recommended", "search": "quasar", "limit": 2, "offset": 0},
+        )
+        assert filtered_page_0.status_code == 200
+        assert [item["id"] for item in filtered_page_0.json()] == [beacon_id, cipher_id]
+        assert filtered_page_0.headers["X-Bookward-Has-More"] == "true"
+        assert "LLM delta (+1.15)" in " ".join(filtered_page_0.json()[0]["explanation"])
+
+        filtered_page_1 = client.get(
+            "/api/recommendations",
+            params={"status": "recommended", "search": "quasar", "limit": 2, "offset": 2},
+        )
+        assert filtered_page_1.status_code == 200
+        assert [item["id"] for item in filtered_page_1.json()] == [echo_id, drift_id]
+        assert filtered_page_1.headers["X-Bookward-Has-More"] == "false"
+
+        # 4. Filtered genre query and deep unfiltered page (offset >= top_k) make zero extra LLM calls
+        genre_res = client.get(
+            "/api/recommendations",
+            params={"status": "recommended", "genre": "Mystery", "limit": 4, "offset": 0},
+        )
+        assert genre_res.status_code == 200
+        assert [item["id"] for item in genre_res.json()] == [beacon_id]
+        assert "LLM delta (+1.15)" in " ".join(genre_res.json()[0]["explanation"])
+
+        deep_unfiltered = client.get(
+            "/api/recommendations",
+            params={"status": "recommended", "limit": 4, "offset": 24},
+        )
+        assert deep_unfiltered.status_code == 200
+        assert len(deep_unfiltered.json()) == 4
+        assert llm_calls == 1
+        assert len(futures) == 1
+
+    # 5. Foreign SQLite connection & explicit profile_id with IDENTICAL reads/candidates/settings never cross-hit cache
+    clone_db = tmp_path / "isolated-clone.db"
+    with connect() as primary_con, sqlite3.connect(clone_db) as backup_dest:
+        primary_con.backup(backup_dest)
+
+    with sqlite3.connect(clone_db) as foreign_con:
+        foreign_con.row_factory = sqlite3.Row
+        foreign_items, _ = main_module.tracked_recommendations(
+            connection=foreign_con,
+            status="recommended",
+            search="quasar",
+            limit=2,
+            offset=0,
+        )
+    # Clone DB has no warm cache entry of its own -> falls back to deterministic base order [cipher_id, beacon_id]!
+    assert [item["id"] for item in foreign_items] == [cipher_id, beacon_id]
+    assert llm_calls == 1
+
+    with database_path_override(clone_db):
+        scoped_items, _ = main_module.tracked_recommendations(
+            status="recommended",
+            search="quasar",
+            limit=2,
+            offset=0,
+        )
+    assert [item["id"] for item in scoped_items] == [cipher_id, beacon_id]
+    reranker_module.clear_llm_rerank_state(clear_all=True)
+
+
+def test_stale_cached_and_inflight_llm_rerank_fenced_across_same_path_backup_restore(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import threading
+    import httpx
+    import afterword_engine.backups as backups_module
+    import afterword_engine.llm_reranker as reranker_module
+    import afterword_engine.main as main_module
+    from afterword_engine.config import settings
+    from afterword_engine.database import (
+        recorded_restore_epoch,
+        rows,
+        transaction,
+    )
+    from afterword_engine.tenancy import profile_database_path
+
+    _setup_temp_engine_db(tmp_path, monkeypatch)
+    monkeypatch.setattr(settings, "exploration_enabled", False)
+    _seed_llm_settings()
+
+    source_id = rows("SELECT id FROM sources LIMIT 1")[0]["id"]
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM reads")
+        con.execute(
+            "INSERT INTO reads(title,author,rating,read_at,source) VALUES(?,?,?,?,?)",
+            ("Dune", "Frank Herbert", 5.0, "2026-10-01", "manual"),
+        )
+        c1 = int(
+            con.execute(
+                "INSERT INTO candidates(source_id,title,author,normalized_key,description,genres,score,status) "
+                "VALUES(?,?,?,?,?,?,?,'recommended')",
+                (
+                    source_id,
+                    "Restore Alpha",
+                    "Author A",
+                    "restore-alpha::author-a",
+                    "Speculative alpha.",
+                    '["Science Fiction"]',
+                    92.0,
+                ),
+            ).lastrowid
+        )
+        c2 = int(
+            con.execute(
+                "INSERT INTO candidates(source_id,title,author,normalized_key,description,genres,score,status) "
+                "VALUES(?,?,?,?,?,?,?,'recommended')",
+                (
+                    source_id,
+                    "Restore Beta",
+                    "Author B",
+                    "restore-beta::author-b",
+                    "Speculative beta.",
+                    '["Science Fiction"]',
+                    91.4,
+                ),
+            ).lastrowid
+        )
+        for cid in (c1, c2):
+            con.execute(
+                "INSERT OR REPLACE INTO candidate_quality(candidate_id,quality_status,quality_score,metadata_confidence) "
+                "VALUES(?, 'accepted', 1.0, 0.9)",
+                (cid,),
+            )
+
+    live_db_path = profile_database_path()
+    # Create a backup snapshot with the EXACT same reads, candidates, scores, and LLM config
+    snapshot = backups_module.create_backup()
+
+    entered_inflight = threading.Event()
+    release_inflight = threading.Event()
+    block_next_http = False
+    http_calls = 0
+
+    class BarrierRerankClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args) -> None:
+            return None
+
+        def build_request(self, method: str, url: str, **kwargs):
+            return {"method": method, "url": str(url), **kwargs}
+
+        def send(self, request, *, stream: bool = False, **kwargs):
+            nonlocal http_calls
+            assert stream is True
+            http_calls += 1
+            if block_next_http:
+                entered_inflight.set()
+                assert release_inflight.wait(timeout=20.0)
+            body = {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "adjustments": [
+                                        {
+                                            "id": c2,
+                                            "delta": 1.1,
+                                            "reason": "Pre-restore LLM boost",
+                                        }
+                                    ]
+                                }
+                            )
+                        }
+                    }
+                ]
+            }
+            return httpx.Response(
+                200, json=body, request=httpx.Request("POST", request["url"])
+            )
+
+    monkeypatch.setattr(reranker_module.httpx, "Client", BarrierRerankClient)
+    real_executor = reranker_module._BACKGROUND_RERANK_EXECUTOR
+    futures = []
+
+    class RecordingExecutor:
+        def submit(self, work):
+            future = real_executor.submit(work)
+            futures.append(future)
+            return future
+
+    monkeypatch.setattr(
+        reranker_module, "_BACKGROUND_RERANK_EXECUTOR", RecordingExecutor()
+    )
+
+    try:
+        # 1. Warm the cache at restore_epoch E0 and confirm cached boosted order [c2, c1]
+        epoch_before = recorded_restore_epoch(live_db_path)
+        cold = main_module.overview_payload(recommendation_limit=8)
+        assert [item["id"] for item in cold["recommendations"]] == [c1, c2]
+        assert len(futures) == 1
+        futures[0].result(timeout=20.0)
+        assert http_calls == 1
+
+        warm_before_restore, _ = main_module.tracked_recommendations(
+            status="recommended",
+            search="restore",
+            limit=4,
+            offset=0,
+        )
+        assert [item["id"] for item in warm_before_restore] == [c2, c1]
+
+        # 2. Start BOTH an in-flight background rerank AND an in-flight sync rerank
+        # BEFORE restore_backup replaces the SQLite file at the exact same resolved database_path.
+        reads_snapshot = rows("SELECT * FROM reads")
+        candidates_snapshot = [dict(item) for item in cold["recommendations"]]
+        entered_bg = threading.Event()
+        entered_sync = threading.Event()
+        call_phase = "bg"
+
+        class DualBarrierClient:
+            def __init__(self, *args, **kwargs) -> None:
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args) -> None:
+                return None
+
+            def build_request(self, method: str, url: str, **kwargs):
+                return {"method": method, "url": str(url), **kwargs}
+
+            def send(self, request, *, stream: bool = False, **kwargs):
+                nonlocal http_calls, call_phase
+                assert stream is True
+                http_calls += 1
+                if call_phase == "bg":
+                    call_phase = "sync"
+                    entered_bg.set()
+                else:
+                    entered_sync.set()
+                assert release_inflight.wait(timeout=20.0)
+                body = {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps(
+                                    {
+                                        "adjustments": [
+                                            {
+                                                "id": c2,
+                                                "delta": 1.1,
+                                                "reason": "Pre-restore LLM boost",
+                                            }
+                                        ]
+                                    }
+                                )
+                            }
+                        }
+                    ]
+                }
+                return httpx.Response(
+                    200, json=body, request=httpx.Request("POST", request["url"])
+                )
+
+        monkeypatch.setattr(reranker_module.httpx, "Client", DualBarrierClient)
+        reranker_module.clear_llm_rerank_cache()
+        futures.clear()
+
+        # Kick off background refresh at E0 (blocks inside DualBarrierClient.send)
+        bg_items, bg_diag = reranker_module.rerank_with_llm_sync(
+            reads_snapshot,
+            candidates_snapshot,
+            api_url="https://api.openai.com/v1/chat/completions",
+            api_key="sk-test-secret",
+            model="gpt-4o-mini",
+            database_path=live_db_path,
+            background_on_miss=True,
+        )
+        assert bg_diag["queued"] is True
+        assert entered_bg.wait(timeout=20.0)
+
+        sync_outcome: dict[str, object] = {}
+
+        def run_inflight_sync_before_restore() -> None:
+            reranked, diag = reranker_module.rerank_with_llm_sync(
+                reads_snapshot,
+                candidates_snapshot,
+                api_url="https://api.openai.com/v1/chat/completions",
+                api_key="sk-test-secret",
+                model="gpt-4o-mini",
+                database_path=live_db_path,
+            )
+            sync_outcome["ids"] = [item["id"] for item in reranked]
+            sync_outcome["diag"] = diag
+
+        worker = threading.Thread(target=run_inflight_sync_before_restore)
+        worker.start()
+        try:
+            assert entered_sync.wait(timeout=20.0)
+
+            # Restore backup at the EXACT SAME live_db_path while both pre-restore LLM responses are in flight
+            restored_info = backups_module.restore_backup(snapshot["id"])
+            assert restored_info["restored_backup"] == snapshot["id"]
+            assert profile_database_path().resolve() == live_db_path.resolve()
+            epoch_after = recorded_restore_epoch(live_db_path)
+            assert epoch_after > epoch_before
+        finally:
+            # Release both stale pre-restore HTTP responses AFTER restore_backup completed
+            release_inflight.set()
+
+        futures[0].result(timeout=20.0)
+        worker.join(timeout=20.0)
+        assert sync_outcome["diag"] == {"applied": False, "reason": "stale_restore_epoch"}
+        assert sync_outcome["ids"] == [c1, c2]
+
+        # Post-restore filtered query sees deterministic base order [c1, c2], NEVER the stale E0 response!
+        after_restore_filtered, _ = main_module.tracked_recommendations(
+            status="recommended",
+            search="restore",
+            limit=4,
+            offset=0,
+        )
+        assert [item["id"] for item in after_restore_filtered] == [c1, c2]
+    finally:
+        reranker_module.clear_llm_rerank_state(clear_all=True)

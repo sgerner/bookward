@@ -14,6 +14,7 @@ import ipaddress
 import json
 import logging
 import math
+from pathlib import Path
 import re
 import secrets
 import threading
@@ -48,7 +49,12 @@ from .security import (
     sanitize_pinned_error_message,
     validate_public_url,
 )
-from .tenancy import current_profile_id, profile_database_path
+from .tenancy import (
+    bound_restore_epoch,
+    current_profile_id,
+    has_database_path_override,
+    profile_database_path,
+)
 
 LOGGER = logging.getLogger(__name__)
 PERFORMANCE_LOGGER = logging.getLogger("uvicorn.error.bookward.performance")
@@ -115,14 +121,61 @@ def current_llm_profile_key() -> str:
     return f"{profile}::{db_path}"
 
 
-def _profile_cache_scope(profile_id: str | None = None) -> str:
+def _profile_cache_scope(
+    profile_id: str | None = None,
+    database_path: str | Path | None = None,
+) -> str:
     explicit = (profile_id or "").strip()
     if explicit:
         return f"profile:{explicit}"
+    active_db = profile_database_path().resolve()
+    if database_path is not None and str(database_path).strip():
+        resolved_db = Path(database_path).resolve()
+        if resolved_db != active_db or has_database_path_override():
+            return f"db:{resolved_db}"
     active = current_profile_id()
-    if active:
+    if active and not has_database_path_override():
         return f"profile:{active}"
-    return f"db:{profile_database_path()}"
+    return f"db:{active_db}"
+
+
+def _resolve_cache_database_path(
+    profile_id: str | None = None,
+    database_path: str | Path | None = None,
+) -> Path:
+    if database_path is not None and str(database_path).strip():
+        return Path(database_path)
+    if has_database_path_override():
+        return profile_database_path()
+    explicit = (profile_id or "").strip()
+    if explicit:
+        try:
+            return profile_database_path(explicit)
+        except Exception:
+            pass
+    return profile_database_path()
+
+
+def _recorded_db_restore_epoch(db_path: Path) -> int:
+    from .database import recorded_restore_epoch
+
+    resolved = db_path.resolve()
+    if resolved == db_path:
+        return recorded_restore_epoch(db_path)
+    return max(recorded_restore_epoch(db_path), recorded_restore_epoch(resolved))
+
+
+def _resolve_cache_restore_epoch(db_path: Path) -> tuple[int, bool]:
+    recorded = _recorded_db_restore_epoch(db_path)
+    bound = bound_restore_epoch(db_path)
+    if bound is None:
+        resolved = db_path.resolve()
+        if resolved != db_path:
+            bound = bound_restore_epoch(resolved)
+    if bound is not None and recorded > bound:
+        return bound, False
+    effective = max(recorded, bound) if bound is not None else recorded
+    return effective, True
 
 
 def normalize_llm_rerank_mode(
@@ -786,9 +839,17 @@ def clear_llm_rerank_cache(profile_id: str | None = None) -> None:
                 cancelled.set()
         else:
             scopes = {_profile_cache_scope(profile_id)}
+            try:
+                resolved_db = _resolve_cache_database_path(profile_id)
+                scopes.add(f"db:{resolved_db}")
+                scopes.add(f"db:{resolved_db.resolve()}")
+            except Exception:
+                pass
             if profile_id.strip() == "legacy":
                 try:
-                    scopes.add(f"db:{profile_database_path('legacy')}")
+                    legacy_db = profile_database_path("legacy")
+                    scopes.add(f"db:{legacy_db}")
+                    scopes.add(f"db:{legacy_db.resolve()}")
                 except Exception:
                     pass
             for scope in scopes:
@@ -2176,6 +2237,8 @@ def _build_cache_key(
     reads: Sequence[Mapping[str, Any]],
     interaction_events: Sequence[Mapping[str, Any]] | None,
     mode: str = "",
+    database_path: str | Path | None = None,
+    restore_epoch: int | None = None,
 ) -> str:
     slate_fp = [
         (
@@ -2208,9 +2271,20 @@ def _build_cache_key(
         for d in _resolve_active_discovery_decisions(interaction_events)
     ]
     eff_mode = effective_llm_rerank_mode(mode)
+    db_path = (
+        Path(database_path)
+        if database_path is not None and str(database_path).strip()
+        else profile_database_path()
+    )
+    resolved_epoch = (
+        int(restore_epoch)
+        if restore_epoch is not None
+        else _resolve_cache_restore_epoch(db_path)[0]
+    )
     material: dict[str, Any] = {
         "profile_scope": profile_scope,
-        "database_path": str(profile_database_path().resolve()),
+        "database_path": str(db_path.resolve()),
+        "restore_epoch": resolved_epoch,
         "url": canonical_llm_url(url, eff_mode) or _normalize_chat_url(url),
         "model": model,
         "top_k": int(top_k),
@@ -2258,14 +2332,28 @@ def _cache_put(
     *,
     ttl_seconds: float = CACHE_TTL_SECONDS,
     cancelled: threading.Event | None = None,
-) -> None:
+    db_path: Path | None = None,
+    expected_restore_epoch: int | None = None,
+) -> bool:
     if ttl_seconds <= 0:
-        return
+        return False
+    if (
+        db_path is not None
+        and expected_restore_epoch is not None
+        and _recorded_db_restore_epoch(db_path) > expected_restore_epoch
+    ):
+        return False
     now = time.monotonic()
     stored_items = [dict(item) for item in items if isinstance(item, Mapping)]
     with _RERANK_CACHE_LOCK:
         if cancelled is not None and cancelled.is_set():
-            return
+            return False
+        if (
+            db_path is not None
+            and expected_restore_epoch is not None
+            and _recorded_db_restore_epoch(db_path) > expected_restore_epoch
+        ):
+            return False
         # Prune empty/expired buckets before enforcing profile cap.
         for scope in list(_RERANK_CACHE_BY_PROFILE.keys()):
             b = _RERANK_CACHE_BY_PROFILE[scope]
@@ -2287,6 +2375,7 @@ def _cache_put(
         bucket.move_to_end(cache_key)
         while len(bucket) > MAX_CACHE_ENTRIES_PER_PROFILE:
             bucket.popitem(last=False)
+    return True
 
 
 def _submit_rerank_refresh(
@@ -2815,6 +2904,7 @@ def try_cached_rerank(
     *,
     interaction_events: Sequence[dict[str, Any]] | None = None,
     profile_id: str | None = None,
+    database_path: str | Path | None = None,
     api_url: str | None = None,
     api_key: str | None = None,
     model: str | None = None,
@@ -2866,7 +2956,12 @@ def try_cached_rerank(
             "reason": "insufficient_evidence",
         }
 
-    scope = _profile_cache_scope(profile_id)
+    db_path = _resolve_cache_database_path(profile_id, database_path)
+    restore_epoch, epoch_current = _resolve_cache_restore_epoch(db_path)
+    if not epoch_current:
+        return None
+
+    scope = _profile_cache_scope(profile_id, db_path)
     cache_key = _build_cache_key(
         profile_scope=scope,
         url=url,
@@ -2878,9 +2973,13 @@ def try_cached_rerank(
         reads=reads,
         interaction_events=interaction_events,
         mode=norm_mode,
+        database_path=db_path,
+        restore_epoch=restore_epoch,
     )
     cached_hit = _cache_get(scope, cache_key)
     if cached_hit is None:
+        return None
+    if _recorded_db_restore_epoch(db_path) > restore_epoch:
         return None
     kind, payload_items = cached_hit
     return _apply_parsed_payload(
@@ -2939,6 +3038,7 @@ def rerank_with_llm_sync(
     *,
     interaction_events: Sequence[dict[str, Any]] | None = None,
     profile_id: str | None = None,
+    database_path: str | Path | None = None,
     api_url: str | None = None,
     api_key: str | None = None,
     model: str | None = None,
@@ -3000,7 +3100,9 @@ def rerank_with_llm_sync(
                 "reason": "insufficient_evidence",
             }
 
-        scope = _profile_cache_scope(profile_id)
+        db_path = _resolve_cache_database_path(profile_id, database_path)
+        expected_restore_epoch, epoch_current = _resolve_cache_restore_epoch(db_path)
+        scope = _profile_cache_scope(profile_id, db_path)
         cache_key = _build_cache_key(
             profile_scope=scope,
             url=url,
@@ -3012,18 +3114,24 @@ def rerank_with_llm_sync(
             reads=reads,
             interaction_events=interaction_events,
             mode=norm_mode,
+            database_path=db_path,
+            restore_epoch=expected_restore_epoch,
         )
-        cached_hit = _cache_get(scope, cache_key)
-        if cached_hit is not None:
-            kind, payload_items = cached_hit
-            return _apply_parsed_payload(
-                safe_candidates,
-                kind,
-                payload_items,
-                top_k=k,
-                max_delta=delta,
-                cached=True,
-            )
+        if epoch_current:
+            cached_hit = _cache_get(scope, cache_key)
+            if (
+                cached_hit is not None
+                and _recorded_db_restore_epoch(db_path) <= expected_restore_epoch
+            ):
+                kind, payload_items = cached_hit
+                return _apply_parsed_payload(
+                    safe_candidates,
+                    kind,
+                    payload_items,
+                    top_k=k,
+                    max_delta=delta,
+                    cached=True,
+                )
 
         def call_provider() -> tuple[str, list[dict[str, Any]]]:
             if norm_mode:
@@ -3050,6 +3158,13 @@ def rerank_with_llm_sync(
             )
 
         if background_on_miss:
+            if not epoch_current:
+                return safe_candidates, {
+                    "applied": False,
+                    "reason": "cache_miss",
+                    "cached": False,
+                    "queued": False,
+                }
             # Keep only the prepared prompt and slate fields needed to validate the result.
             head = [
                 {"id": item.get("id"), "score": item.get("score")}
@@ -3060,7 +3175,10 @@ def rerank_with_llm_sync(
                 _set_last_rerank_error("")
                 try:
                     kind, payload_items = call_provider()
-                    if cancelled.is_set():
+                    if (
+                        cancelled.is_set()
+                        or _recorded_db_restore_epoch(db_path) > expected_restore_epoch
+                    ):
                         return
                     _, diag = _apply_parsed_payload(
                         head,
@@ -3070,22 +3188,37 @@ def rerank_with_llm_sync(
                         max_delta=delta,
                         cached=False,
                     )
-                    if cancelled.is_set():
+                    if (
+                        cancelled.is_set()
+                        or _recorded_db_restore_epoch(db_path) > expected_restore_epoch
+                    ):
                         return
                     if diag.get("applied"):
-                        _cache_put(
+                        stored = _cache_put(
                             scope,
                             cache_key,
                             kind,
                             payload_items,
                             cancelled=cancelled,
+                            db_path=db_path,
+                            expected_restore_epoch=expected_restore_epoch,
                         )
-                    if on_background_result is not None and not cancelled.is_set():
+                        if not stored:
+                            return
+                    if (
+                        on_background_result is not None
+                        and not cancelled.is_set()
+                        and _recorded_db_restore_epoch(db_path) <= expected_restore_epoch
+                    ):
                         on_background_result(diag, "")
                 except Exception as exc:
                     err = sanitize_llm_error(exc, api_key=key)
                     _set_last_rerank_error(err)
-                    if on_background_result is not None and not cancelled.is_set():
+                    if (
+                        on_background_result is not None
+                        and not cancelled.is_set()
+                        and _recorded_db_restore_epoch(db_path) <= expected_restore_epoch
+                    ):
                         try:
                             on_background_result(
                                 {"applied": False, "reason": "fallback"}, err
@@ -3107,7 +3240,17 @@ def rerank_with_llm_sync(
                 "queued": queued,
             }
 
+        if not epoch_current:
+            return [dict(c) for c in safe_candidates], {
+                "applied": False,
+                "reason": "stale_restore_epoch",
+            }
         kind, payload_items = call_provider()
+        if _recorded_db_restore_epoch(db_path) > expected_restore_epoch:
+            return [dict(c) for c in safe_candidates], {
+                "applied": False,
+                "reason": "stale_restore_epoch",
+            }
         reranked, diag = _apply_parsed_payload(
             safe_candidates,
             kind,
@@ -3117,7 +3260,14 @@ def rerank_with_llm_sync(
             cached=False,
         )
         if diag.get("applied"):
-            _cache_put(scope, cache_key, kind, payload_items)
+            _cache_put(
+                scope,
+                cache_key,
+                kind,
+                payload_items,
+                db_path=db_path,
+                expected_restore_epoch=expected_restore_epoch,
+            )
         return reranked, diag
     except Exception as exc:
         err = sanitize_llm_error(exc, api_key=key)

@@ -37,6 +37,7 @@ import { GET as getRecommendationsPage } from "../routes/api/recommendations/+se
 type TestBook = ReconcilableBook & {
   title: string;
   author: string;
+  genres?: string[];
 };
 
 type Deferred<T> = {
@@ -154,6 +155,7 @@ function createSessionHarness(options: {
   unfilteredDiscoverHasMore?: boolean;
   pageSize?: number;
   initialLimit?: number;
+  activeFilterMatcher?: (book: TestBook) => boolean;
   fetchFn: typeof fetch;
 }) {
   const pageSize = options.pageSize ?? 8;
@@ -188,6 +190,8 @@ function createSessionHarness(options: {
     filteredDiscoverHasMore: false,
     filteredDiscoverLoadedKey: "",
     filteredDiscoverPending: false,
+    unfilteredDecisionOffset: 0,
+    queriedDecisionOffset: 0,
     discoverVisibleCount: pageSize,
     activeRunIdOverride: null as string | null,
     discoverSessionInitializedOverride: Boolean(options.ssrRunId),
@@ -287,6 +291,8 @@ function createSessionHarness(options: {
       filteredDiscoverOffset: state.filteredDiscoverOffset,
       filteredDiscoverHasMore: state.filteredDiscoverHasMore,
       filteredDiscoverLoadedKey: state.filteredDiscoverLoadedKey,
+      unfilteredDecisionOffset: state.unfilteredDecisionOffset,
+      queriedDecisionOffset: state.queriedDecisionOffset,
       discoverVisibleCount: state.discoverVisibleCount,
       discoverViewCount: getDiscoverViewBooks().length,
       activeRunIdOverride: state.activeRunIdOverride,
@@ -298,6 +304,9 @@ function createSessionHarness(options: {
       pendingOverrideIds: state.pendingOverrideIds,
       queriedDecisionApiStatus: state.queriedDecisionApiStatus,
       hasLoadedQueriedDecisions: state.hasLoadedQueriedDecisions,
+      ...(options.activeFilterMatcher
+        ? { activeFilterMatcher: options.activeFilterMatcher }
+        : {}),
     }),
     applyState: (patch) => {
       if (patch.workspaceBooks !== undefined) {
@@ -347,6 +356,12 @@ function createSessionHarness(options: {
       }
       if (patch.filteredDiscoverPending !== undefined) {
         state.filteredDiscoverPending = patch.filteredDiscoverPending;
+      }
+      if (patch.unfilteredDecisionOffset !== undefined) {
+        state.unfilteredDecisionOffset = patch.unfilteredDecisionOffset;
+      }
+      if (patch.queriedDecisionOffset !== undefined) {
+        state.queriedDecisionOffset = patch.queriedDecisionOffset;
       }
       if (patch.discoverVisibleCount !== undefined) {
         state.discoverVisibleCount = patch.discoverVisibleCount;
@@ -2222,5 +2237,467 @@ describe("+page.svelte UI form wiring & multi-click Discover session flow", () =
         .filter((b) => b.status === "recommended")
         .map((b) => b.id),
     ).toContain(36);
+  });
+
+  it("advances unfiltered and filtered cursors across mixed and zero-exposure pages while preserving exact-limit fallback and in-flight triage deltas", async () => {
+    const requestedUrls: string[] = [];
+    const unfilteredMixedDeferred = createDeferred<Response>();
+
+    const fetchFn = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+      const raw = typeof input === "string" ? input : input.toString();
+      requestedUrls.push(raw);
+      const url = new URL(raw, "http://bookward.test");
+      const search = url.searchParams.get("search") ?? "";
+      const offset = Number(url.searchParams.get("offset") ?? "0");
+
+      if (search === "solar") {
+        if (offset === 0) {
+          // Zero-exposure initial filtered page using legacy exact-limit fallback (no has_more field/header)
+          return Promise.resolve(
+            Response.json({
+              items: Array.from({ length: 8 }, (_, idx) =>
+                makeBook(500 + idx, "saved", ""),
+              ),
+            }),
+          );
+        }
+        // Terminal filtered page with explicit header fallback
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              items: [makeBook(520, "recommended", "run-solar-2")],
+            }),
+            {
+              headers: {
+                "Content-Type": "application/json",
+                "X-Bookward-Has-More": "false",
+                "X-Bookward-Recommendation-Run": "run-solar-2",
+              },
+            },
+          ),
+        );
+      }
+
+      if (offset === 8) {
+        return unfilteredMixedDeferred.promise;
+      }
+      if (offset === 9) {
+        // Zero-exposure page whose saved row (99) is already in workspaceShortlistBooks (excludedIds)
+        return Promise.resolve(
+          Response.json({
+            items: [makeBook(99, "saved", "")],
+            has_more: true,
+            recommendation_run_id: "",
+          }),
+        );
+      }
+      return Promise.resolve(
+        Response.json({
+          items: Array.from({ length: 8 }, (_, idx) =>
+            makeBook(300 + idx, "recommended", "run-unfiltered-tail"),
+          ),
+          has_more: false,
+          recommendation_run_id: "run-unfiltered-tail",
+        }),
+      );
+    }) as unknown as typeof fetch;
+
+    const harness = createSessionHarness({
+      activeView: "discover",
+      ssrRunId: "run-ssr-seed-9",
+      workspaceBooks: [
+        ...Array.from({ length: 8 }, (_, idx) =>
+          makeBook(idx + 1, "recommended", "run-ssr-seed-9"),
+        ),
+        makeBook(99, "saved", ""),
+      ],
+      unfilteredDiscoverHasMore: true,
+      fetchFn,
+    });
+
+    // 1. Unfiltered mixed page at offset=8 while book 1 is triaged to rejected in flight
+    const mixedPromise = harness.controller.loadMore();
+    harness.commitDeltas([{ id: 1, status: "rejected" }]);
+    unfilteredMixedDeferred.resolve(
+      Response.json({
+        items: [
+          makeBook(201, "recommended", "run-mixed-1"),
+          makeBook(99, "saved", "run-mixed-1"),
+        ],
+        has_more: true,
+        recommendation_run_id: "run-mixed-1",
+      }),
+    );
+    await mixedPromise;
+    // 8 initial + 2 incoming (201 + 99 excluded non-rec) - 1 triaged in-flight = offset 9
+    expect(harness.state.unfilteredDiscoverOffset).toBe(9);
+    expect(harness.getActiveRunId()).toBe("run-ssr-seed-9");
+
+    // 2. Zero-exposure page at offset=9 with already-known shortlist item 99 advances to offset=10
+    await harness.controller.loadMore();
+    expect(harness.state.unfilteredDiscoverOffset).toBe(10);
+    expect(harness.state.unfilteredDiscoverHasMore).toBe(true);
+
+    // 3. Exact-limit terminal page at offset=10 stops hasMore
+    await harness.controller.loadMore();
+    expect(harness.state.unfilteredDiscoverOffset).toBe(18);
+    expect(harness.state.unfilteredDiscoverHasMore).toBe(false);
+
+    // 4. Filtered zero-exposure initial page (exact-limit fallback -> hasMore=true, offset=8) then terminal page
+    harness.state.search = "solar";
+    await harness.controller.reloadFiltered();
+    expect(harness.state.filteredDiscoverBooks).toEqual([]);
+    expect(harness.state.filteredDiscoverOffset).toBe(8);
+    expect(harness.state.filteredDiscoverHasMore).toBe(true);
+
+    await harness.controller.loadMore();
+    expect(harness.state.filteredDiscoverBooks.map((b) => b.id)).toEqual([520]);
+    expect(harness.state.filteredDiscoverOffset).toBe(9);
+    expect(harness.state.filteredDiscoverHasMore).toBe(false);
+
+    expect(requestedUrls).toEqual([
+      "/api/recommendations?status=recommended&limit=8&offset=8&seed_run_id=run-ssr-seed-9",
+      "/api/recommendations?status=recommended&limit=8&offset=9&seed_run_id=run-ssr-seed-9",
+      "/api/recommendations?status=recommended&limit=8&offset=10&seed_run_id=run-ssr-seed-9",
+      "/api/recommendations?status=recommended&limit=8&offset=0&seed_run_id=run-ssr-seed-9&search=solar",
+      "/api/recommendations?status=recommended&limit=8&offset=8&seed_run_id=run-ssr-seed-9&search=solar",
+    ]);
+
+    // 5. reapplyCommittedDeltasAfter preserves non-recommended Discover cursor and patches stale archive slices + offsets
+    const preReloadWorkspace = [...harness.state.workspaceBooks];
+    const discoverReloadSeq = harness.controller.beginReload();
+    harness.commitDeltas([{ id: 2, status: "rejected" }]);
+    harness.state.workspaceBooks = preReloadWorkspace;
+    harness.state.unfilteredDiscoverOffset = 18;
+    harness.controller.reapplyCommittedDeltasAfter(discoverReloadSeq);
+    expect(harness.state.unfilteredDiscoverOffset).toBe(17);
+
+    harness.state.queriedDecisionBooks = [
+      makeBook(801, "maybe_later", ""),
+      makeBook(802, "maybe_later", ""),
+    ];
+    harness.state.queriedDecisionOffset = 2;
+    harness.state.queriedDecisionApiStatus = "maybe_later";
+    harness.state.hasLoadedQueriedDecisions = true;
+    const archiveSeq = harness.controller.beginReload();
+    harness.commitDeltas([{ id: 801, status: "saved" }]);
+    // Simulate stale archive page arriving with both 801 and 802 before reapplying deltas
+    harness.state.queriedDecisionBooks = [
+      makeBook(801, "maybe_later", ""),
+      makeBook(802, "maybe_later", ""),
+    ];
+    harness.state.queriedDecisionOffset = 2;
+    harness.controller.reapplyCommittedDeltasAfter(archiveSeq);
+    expect(
+      harness.state.queriedDecisionBooks
+        .filter((b) => b.status === "maybe_later")
+        .map((b) => b.id),
+    ).toEqual([802]);
+    expect(harness.state.queriedDecisionOffset).toBe(1);
+  });
+
+  it("reconciles Undo after switching filters and drops or merges stale cached responses during Undo and backup restore", async () => {
+    const filterBDeferred = createDeferred<Response>();
+    const staleBeforeBackupRestore = createDeferred<Response>();
+    let mode: "normal" | "backup-restore" = "normal";
+
+    const sharedDualGenre: TestBook = {
+      ...makeBook(2, "recommended", "run-unfiltered-seed", 96),
+      genres: ["Science Fiction", "Fantasy"],
+    };
+    const scifiOnlyFilteredCard: TestBook = {
+      ...makeBook(90, "recommended", "run-filter-scifi", 95),
+      genres: ["Science Fiction"],
+    };
+    const fantasyAnchor: TestBook = {
+      ...makeBook(30, "recommended", "run-filter-fantasy", 91),
+      genres: ["Fantasy"],
+    };
+
+    const harness = createSessionHarness({
+      ssrRunId: "run-unfiltered-seed",
+      workspaceBooks: [
+        sharedDualGenre,
+        {
+          ...makeBook(3, "recommended", "run-unfiltered-seed", 92),
+          genres: ["Science Fiction"],
+        },
+      ],
+      workspaceShortlistBooks: [],
+      unfilteredDiscoverHasMore: true,
+      activeFilterMatcher: (item) => {
+        const activeGenre = harness.state.genre.trim().toLowerCase();
+        if (!activeGenre) return true;
+        return (item.genres ?? []).some(
+          (genre) => genre.toLowerCase() === activeGenre,
+        );
+      },
+      fetchFn: (async (input, init) => {
+        const url = new URL(String(input), "http://afterword.test");
+        const genre = url.searchParams.get("genre") ?? "";
+        if (mode === "backup-restore") {
+          init?.signal?.addEventListener("abort", () => {
+            staleBeforeBackupRestore.reject(
+              new DOMException("Aborted", "AbortError"),
+            );
+          });
+          return staleBeforeBackupRestore.promise;
+        }
+        if (genre === "Science Fiction") {
+          return new Response(
+            JSON.stringify({
+              items: [
+                {
+                  ...sharedDualGenre,
+                  recommendation_run_id: "run-filter-scifi",
+                },
+                scifiOnlyFilteredCard,
+              ],
+              has_more: false,
+              recommendation_run_id: "run-filter-scifi",
+            }),
+            {
+              status: 200,
+              headers: {
+                "content-type": "application/json",
+                "x-bookward-has-more": "false",
+                "x-bookward-recommendation-run": "run-filter-scifi",
+              },
+            },
+          );
+        }
+        if (genre === "Fantasy") {
+          return filterBDeferred.promise;
+        }
+        throw new Error(`Unexpected fetch URL: ${url.toString()}`);
+      }) as typeof fetch,
+    });
+
+    // 1. Load Filter A (Science Fiction)
+    harness.state.genre = "Science Fiction";
+    await harness.controller.reloadFiltered();
+    expect(
+      harness.state.filteredDiscoverBooks.map((b) => [
+        b.id,
+        b.recommendation_run_id,
+      ]),
+    ).toEqual([
+      [2, "run-filter-scifi"],
+      [90, "run-filter-scifi"],
+    ]);
+
+    // Capture per-slice run IDs prior to triaging books 2 and 90 in Filter A
+    const sliceRunIds = new Map([
+      [
+        2,
+        {
+          unfilteredRunId: "run-unfiltered-seed",
+          filteredRunId: "run-filter-scifi",
+          filteredKey: "::science fiction",
+        },
+      ],
+      [
+        90,
+        {
+          filteredRunId: "run-filter-scifi",
+          filteredKey: "::science fiction",
+        },
+      ],
+    ]);
+
+    // Triage books 2 and 90 to "saved" while in Filter A
+    const afterSave = applyBookStatusDeltas(
+      {
+        serverBooks: harness.state.workspaceBooks,
+        serverShortlistBooks: harness.state.workspaceShortlistBooks,
+        serverDecisions: harness.state.workspaceDecisions,
+        digestReviewBooks: [],
+        additionalDiscoverBooks: harness.state.additionalDiscoverBooks,
+        additionalDecisionBooks: harness.state.additionalDecisionBooks,
+        filteredDiscoverBooks: harness.state.filteredDiscoverBooks,
+        queriedDecisionBooks: harness.state.queriedDecisionBooks,
+        detachedBooks: harness.state.detachedBooks,
+      },
+      [
+        { id: 2, status: "saved" },
+        { id: 90, status: "saved" },
+      ],
+      {
+        activeFilteredKey: "::science fiction",
+        hasLoadedActiveFilter: true,
+      },
+    );
+    harness.state.workspaceBooks = afterSave.serverBooks;
+    harness.state.workspaceShortlistBooks = afterSave.serverShortlistBooks;
+    harness.state.filteredDiscoverBooks = afterSave.filteredDiscoverBooks;
+    harness.state.detachedBooks = afterSave.detachedBooks;
+    harness.controller.recordCommittedDeltas([
+      { id: 2, status: "saved" },
+      { id: 90, status: "saved" },
+    ]);
+
+    // 2a. Switch to Filter B (Fantasy) and begin optimistic Undo (bookStatusOverrides[2] = "recommended"):
+    // If a stale pre-triage cached response arrives WHILE Undo is still optimistic (before commit),
+    // carrying book 2 with a stale run ID ("run-stale-pre-triage-fantasy"), it must NOT inject that stale run ID!
+    harness.state.genre = "Fantasy";
+    const filterBOptimisticPromise = harness.controller.reloadFiltered();
+    harness.state.bookStatusOverrides = { 2: "recommended", 90: "recommended" };
+    harness.state.pendingOverrideIds = new Set([2, 90]);
+
+    filterBDeferred.resolve(
+      new Response(
+        JSON.stringify({
+          items: [
+            {
+              ...sharedDualGenre,
+              recommendation_run_id: "run-stale-pre-triage-fantasy",
+            },
+            fantasyAnchor,
+          ],
+          has_more: false,
+          recommendation_run_id: "run-filter-fantasy",
+        }),
+        {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+            "x-bookward-has-more": "false",
+            "x-bookward-recommendation-run": "run-filter-fantasy",
+          },
+        },
+      ),
+    );
+    await filterBOptimisticPromise;
+    // Stale pre-triage book 2 is excluded from filteredDiscoverBooks until Undo actually commits!
+    expect(
+      harness.state.filteredDiscoverBooks.map((b) => [
+        b.id,
+        b.recommendation_run_id,
+      ]),
+    ).toEqual([[30, "run-filter-fantasy"]]);
+
+    // 2b. Also exercise a stale cached response resolving AFTER Undo commits (started before Undo committed)
+    const secondFilterBDeferred = createDeferred<Response>();
+    filterBDeferred.promise = secondFilterBDeferred.promise;
+    const filterBPreCommitPromise = harness.controller.reloadFiltered();
+
+    // Commit Undo of books 2 and 90 while Filter B's stale cached response is in flight
+    delete harness.state.bookStatusOverrides[2];
+    delete harness.state.bookStatusOverrides[90];
+    harness.state.pendingOverrideIds.clear();
+    const afterUndo = applyBookStatusDeltas(
+      {
+        serverBooks: harness.state.workspaceBooks,
+        serverShortlistBooks: harness.state.workspaceShortlistBooks,
+        serverDecisions: harness.state.workspaceDecisions,
+        digestReviewBooks: [],
+        additionalDiscoverBooks: harness.state.additionalDiscoverBooks,
+        additionalDecisionBooks: harness.state.additionalDecisionBooks,
+        filteredDiscoverBooks: harness.state.filteredDiscoverBooks,
+        queriedDecisionBooks: harness.state.queriedDecisionBooks,
+        detachedBooks: harness.state.detachedBooks,
+      },
+      [
+        { id: 2, status: "recommended" },
+        { id: 90, status: "recommended" },
+      ],
+      {
+        sliceRunIds,
+        activeFilteredKey: "::fantasy",
+        hasLoadedActiveFilter: true,
+        activeFilterMatcher: (item) =>
+          (item.genres ?? []).some((g) => g.toLowerCase() === "fantasy"),
+      },
+    );
+    harness.state.workspaceBooks = afterUndo.serverBooks;
+    harness.state.workspaceShortlistBooks = afterUndo.serverShortlistBooks;
+    harness.state.filteredDiscoverBooks = afterUndo.filteredDiscoverBooks;
+    harness.state.detachedBooks = afterUndo.detachedBooks;
+    harness.controller.recordCommittedDeltas(
+      [
+        { id: 2, status: "recommended" },
+        { id: 90, status: "recommended" },
+      ],
+      undefined,
+      sliceRunIds,
+    );
+
+    // Resolve Filter B's stale cached response (only contains book 30 because book 2 was saved when requested)
+    secondFilterBDeferred.resolve(
+      new Response(
+        JSON.stringify({
+          items: [fantasyAnchor],
+          has_more: false,
+          recommendation_run_id: "run-filter-fantasy",
+        }),
+        {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+            "x-bookward-has-more": "false",
+            "x-bookward-recommendation-run": "run-filter-fantasy",
+          },
+        },
+      ),
+    );
+    await filterBPreCommitPromise;
+
+    // Book 2 matches Fantasy and was restored after requestSeq -> merged in score order with "" run ID (no Filter A leak).
+    // Book 90 (Sci-Fi only) stays out of Filter B and gets "" run ID in workspaceBooks.
+    expect(
+      harness.state.filteredDiscoverBooks.map((b) => [
+        b.id,
+        b.recommendation_run_id,
+      ]),
+    ).toEqual([
+      [2, ""],
+      [30, "run-filter-fantasy"],
+    ]);
+    expect(
+      harness.state.workspaceBooks.find((b) => b.id === 2)
+        ?.recommendation_run_id,
+    ).toBe("run-unfiltered-seed");
+    expect(
+      harness.state.workspaceBooks.find((b) => b.id === 90)
+        ?.recommendation_run_id,
+    ).toBe("");
+
+    // 3. Stale cached response arriving during backup restore (`restore-backup` calls resetForProfile before reload)
+    harness.state.genre = "";
+    harness.controller.abortFiltered();
+    mode = "backup-restore";
+    const inFlightBeforeRestore = harness.controller.loadMore();
+
+    // User initiates restore-backup -> +page.svelte calls discoverSession.resetForProfile()
+    harness.controller.resetForProfile();
+
+    // Even if a pre-restore cached response resolves or aborts, it cannot overwrite post-restore state
+    staleBeforeBackupRestore.resolve(
+      new Response(
+        JSON.stringify({
+          items: [
+            makeBook(999, "recommended", "run-stale-cached-pre-restore", 99),
+          ],
+          has_more: true,
+          recommendation_run_id: "run-stale-cached-pre-restore",
+        }),
+        {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+            "x-bookward-has-more": "true",
+            "x-bookward-recommendation-run": "run-stale-cached-pre-restore",
+          },
+        },
+      ),
+    );
+    const staleOutcome = await inFlightBeforeRestore;
+    expect(staleOutcome?.status).not.toBe("ready");
+    expect(
+      harness.state.additionalDiscoverBooks.some((b) => b.id === 999),
+    ).toBe(false);
+    expect(harness.state.activeRunIdOverride).not.toBe(
+      "run-stale-cached-pre-restore",
+    );
   });
 });

@@ -49,6 +49,9 @@ const SVELTEKIT_SHIMS: Record<string, string> = {
 	`,
 	'$app/forms': `
 		export function enhance(formElement, submit) {
+			if (typeof globalThis.__bookwardEnhance === 'function') {
+				return globalThis.__bookwardEnhance(formElement, submit);
+			}
 			if (!formElement || typeof formElement.addEventListener !== 'function') {
 				return { destroy() {} };
 			}

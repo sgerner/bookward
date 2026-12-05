@@ -962,6 +962,59 @@ describe("batched reading-history score buffering and sorting", () => {
       3,
     ]);
   });
+
+  it("clears Discover search and genre filters via onResetDiscoverFilters when goHome is invoked", () => {
+    let state: UrlViewState = {
+      view: "decisions",
+      decisionFilter: "maybe_later",
+      digestMode: false,
+    };
+    let currentUrl = new URL("http://bookward.test/?view=decisions&filter=maybe_later");
+    let discoverSearch = "quasar";
+    let discoverGenre = "Space Opera";
+    let discoverVisibleCount = 16;
+    let resetCalls = 0;
+
+    const controller = createUrlNavigationController({
+      getState: () => state,
+      setState: (patch) => {
+        state = { ...state, ...patch };
+      },
+      getDigestReviewRequested: () => false,
+      getCurrentLocationUrl: () => currentUrl,
+      pushUrl: (nextUrl) => {
+        currentUrl = nextUrl;
+      },
+      onResetDiscoverFilters: () => {
+        resetCalls += 1;
+        discoverSearch = "";
+        discoverGenre = "";
+        discoverVisibleCount = 8;
+      },
+    });
+
+    controller.goHome();
+    expect(state).toEqual({
+      view: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+    });
+    expect(currentUrl.pathname + currentUrl.search).toBe("/");
+    expect(resetCalls).toBe(1);
+    expect(discoverSearch).toBe("");
+    expect(discoverGenre).toBe("");
+    expect(discoverVisibleCount).toBe(8);
+
+    // Invoking goHome while already on "/" also resets active client Discover filters.
+    discoverSearch = "piranesi";
+    discoverGenre = "Fantasy";
+    discoverVisibleCount = 24;
+    controller.goHome();
+    expect(resetCalls).toBe(2);
+    expect(discoverSearch).toBe("");
+    expect(discoverGenre).toBe("");
+    expect(discoverVisibleCount).toBe(8);
+  });
 });
 
 describe("action state deltas across initial, paginated, and filtered slices", () => {
@@ -1442,6 +1495,25 @@ describe("paged recommendation fetch, abort, and deduplication helpers", () => {
       trackedBook(25, "recommended", "run-page-2"),
       trackedBook(26, "recommended", "run-page-3"),
       trackedBook(27, "recommended", "run-page-3"),
+    ]);
+
+    const refilled = appendPagedBooks({
+      current: [
+        trackedBook(25, "rejected", "run-page-1"),
+        trackedBook(26, "recommended", "run-page-1"),
+      ],
+      incoming: [
+        trackedBook(25, "recommended", "run-refill"),
+        trackedBook(26, "recommended", "run-refill"),
+        trackedBook(28, "recommended", "run-refill"),
+      ],
+      offset: 0,
+    });
+    expect(refilled.nextOffset).toBe(3);
+    expect(refilled.items).toEqual([
+      trackedBook(25, "recommended", "run-refill"),
+      trackedBook(26, "recommended", "run-page-1"),
+      trackedBook(28, "recommended", "run-refill"),
     ]);
   });
 
@@ -2253,6 +2325,289 @@ describe("on-demand reading-history score controller and ID batching", () => {
     expect(requestedBatches.map((b) => b.length)).toEqual([200, 200, 200, 50]);
     expect(items.every((item) => item.algorithm_score !== null)).toBe(true);
   });
+
+  it("reuses one continuation contract across exact-full final pages, mixed pages, zero-exposure pages, and status transitions", async () => {
+    // 1. Seed parameter validation
+    expect(
+      buildRecommendationsSearchParams({
+        status: "recommended",
+        limit: 8,
+        offset: 8,
+        seedRunId: " run-ssr-seed-001 ",
+      }).toString(),
+    ).toBe("status=recommended&limit=8&offset=8&seed_run_id=run-ssr-seed-001");
+    expect(
+      buildRecommendationsSearchParams({
+        status: "recommended",
+        limit: 8,
+        offset: 8,
+        seedRunId: "short",
+      }).toString(),
+    ).toBe("status=recommended&limit=8&offset=8");
+    expect(
+      buildRecommendationsSearchParams({
+        status: "maybe_later",
+        limit: 24,
+        offset: 0,
+        seedRunId: "run-ssr-seed-001",
+      }).toString(),
+    ).toBe("status=maybe_later&limit=24&offset=0");
+
+    // 2. Exact-full final page (8 items == limit=8 with has_more: false)
+    const exactFullFinal = await fetchRecommendationsPage<{
+      id: number;
+      status: string;
+      recommendation_run_id: string;
+    }>({
+      query: { status: "recommended", limit: 8, offset: 8, seedRunId: "run-ssr-seed-001" },
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            items: Array.from({ length: 8 }, (_, idx) => ({
+              id: 20 + idx,
+              status: "recommended",
+              recommendation_run_id: "run-final-003",
+            })),
+            has_more: false,
+            recommendation_run_id: "run-final-003",
+          }),
+          {
+            status: 200,
+            headers: {
+              "content-type": "application/json",
+              "x-bookward-has-more": "false",
+              "x-bookward-recommendation-run": "run-final-003",
+            },
+          },
+        ),
+    });
+    expect(exactFullFinal.items).toHaveLength(8);
+    expect(exactFullFinal.hasMore).toBe(false);
+    expect(exactFullFinal.recommendationRunId).toBe("run-final-003");
+
+    // 2b. Header, raw array, and exact-limit fallback when boolean JSON has_more is omitted
+    const headerOnlyFinal = await fetchRecommendationsPage<{
+      id: number;
+      status: string;
+    }>({
+      query: { status: "recommended", limit: 4, offset: 0 },
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            items: Array.from({ length: 4 }, (_, idx) => ({
+              id: 40 + idx,
+              status: "recommended",
+            })),
+          }),
+          {
+            status: 200,
+            headers: {
+              "content-type": "application/json",
+              "x-bookward-has-more": "false",
+            },
+          },
+        ),
+    });
+    expect(headerOnlyFinal.hasMore).toBe(false);
+
+    const rawArrayNoRunArchive = await fetchRecommendationsPage<{
+      id: number;
+      status: string;
+      recommendation_run_id: string;
+    }>({
+      query: {
+        status: "maybe_later",
+        limit: 4,
+        offset: 0,
+        seedRunId: "run-should-not-forward",
+      },
+      fetchFn: async (input) => {
+        expect(String(input)).toBe(
+          "/api/recommendations?status=maybe_later&limit=4&offset=0",
+        );
+        return new Response(
+          JSON.stringify(
+            Array.from({ length: 4 }, (_, idx) => ({
+              id: 45 + idx,
+              status: "maybe_later",
+              recommendation_run_id: "run-stale-archive",
+            })),
+          ),
+          {
+            status: 200,
+            headers: {
+              "content-type": "application/json",
+              "x-bookward-recommendation-run": "run-stale-archive",
+            },
+          },
+        );
+      },
+    });
+    expect(rawArrayNoRunArchive.hasMore).toBe(true);
+    expect(rawArrayNoRunArchive.recommendationRunId).toBe("");
+    expect(
+      rawArrayNoRunArchive.items.every(
+        (item) => item.recommendation_run_id === "",
+      ),
+    ).toBe(true);
+
+    const exactLimitFallbackFull = await fetchRecommendationsPage<{
+      id: number;
+      status: string;
+    }>({
+      query: { status: "decisions", limit: 4, offset: 0 },
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            items: Array.from({ length: 4 }, (_, idx) => ({
+              id: 50 + idx,
+              status: "rejected",
+            })),
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    });
+    expect(exactLimitFallbackFull.hasMore).toBe(true);
+    expect(exactLimitFallbackFull.recommendationRunId).toBe("");
+
+    const exactLimitFallbackShort = await fetchRecommendationsPage<{
+      id: number;
+      status: string;
+    }>({
+      query: { status: "decisions", limit: 4, offset: 4 },
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            items: Array.from({ length: 3 }, (_, idx) => ({
+              id: 60 + idx,
+              status: "rejected",
+            })),
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    });
+    expect(exactLimitFallbackShort.hasMore).toBe(false);
+
+    // 3. Page with no new exposures (saved + imported items with has_more: true)
+    const zeroExposurePage = await fetchRecommendationsPage<{
+      id: number;
+      status: string;
+      recommendation_run_id: string;
+    }>({
+      query: { status: "all", limit: 8, offset: 8, seedRunId: "run-ssr-seed-001" },
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            items: [
+              { id: 31, status: "saved", recommendation_run_id: "" },
+              { id: 32, status: "imported", recommendation_run_id: "" },
+            ],
+            has_more: true,
+            recommendation_run_id: "run-stale-should-drop",
+          }),
+          {
+            status: 200,
+            headers: {
+              "content-type": "application/json",
+              "x-bookward-has-more": "true",
+              "x-bookward-recommendation-run": "run-stale-should-drop",
+            },
+          },
+        ),
+    });
+    expect(zeroExposurePage.hasMore).toBe(true);
+    expect(zeroExposurePage.recommendationRunId).toBe("");
+
+    // 4. appendPagedBooks advances cursor across mixed and zero-exposure pages without overwriting existing card run IDs
+    const afterMixed = appendPagedBooks({
+      current: [{ id: 1, status: "recommended", recommendation_run_id: "run-ssr-001" }],
+      incoming: [
+        { id: 1, status: "recommended", recommendation_run_id: "run-mixed-002" },
+        { id: 2, status: "recommended", recommendation_run_id: "run-mixed-002" },
+        { id: 3, status: "saved", recommendation_run_id: "" },
+      ],
+      offset: 8,
+    });
+    expect(afterMixed.nextOffset).toBe(11);
+    expect(afterMixed.items).toEqual([
+      { id: 1, status: "recommended", recommendation_run_id: "run-ssr-001" },
+      { id: 2, status: "recommended", recommendation_run_id: "run-mixed-002" },
+      { id: 3, status: "saved", recommendation_run_id: "" },
+    ]);
+
+    const afterZeroExposure = appendPagedBooks({
+      current: afterMixed.items,
+      incoming: zeroExposurePage.items,
+      offset: afterMixed.nextOffset,
+    });
+    expect(afterZeroExposure.nextOffset).toBe(13);
+
+    // 5. Status transitions clear recommendation_run_id on non-recommended states and only restore from recommended undo snapshots
+    const optimisticDeferred = mergeLoadedBooks(
+      [{ id: 2, status: "recommended", recommendation_run_id: "run-mixed-002" }],
+      [],
+      [],
+      [],
+      { 2: "maybe_later" },
+    );
+    expect(optimisticDeferred[0]).toEqual({
+      id: 2,
+      status: "maybe_later",
+      recommendation_run_id: "",
+    });
+
+    const deferredSlice = applyBookStatusDeltas(
+      {
+        serverBooks: [{ id: 2, status: "recommended", recommendation_run_id: "run-mixed-002", score: 90 }],
+        serverDecisions: [],
+        digestReviewBooks: [],
+        additionalDiscoverBooks: [],
+        additionalDecisionBooks: [],
+        filteredDiscoverBooks: [],
+        queriedDecisionBooks: [],
+        detachedBooks: new Map(),
+      },
+      [{ id: 2, status: "maybe_later" }],
+    );
+    expect(deferredSlice.serverBooks[0].recommendation_run_id).toBe("");
+
+    // Returning from History without a recommended undo snapshot keeps recommendation_run_id="" so later triage cannot blame an old slate
+    const restoredFromHistory = applyBookStatusDeltas(
+      {
+        serverBooks: deferredSlice.serverBooks,
+        serverDecisions: deferredSlice.serverDecisions,
+        digestReviewBooks: [],
+        additionalDiscoverBooks: [],
+        additionalDecisionBooks: [],
+        filteredDiscoverBooks: [],
+        queriedDecisionBooks: [],
+        detachedBooks: new Map(),
+      },
+      [{ id: 2, status: "recommended" }],
+    );
+    expect(restoredFromHistory.serverBooks[0].recommendation_run_id).toBe("");
+
+    // Undoing a triage action with a recommended snapshot restores its original run_id
+    const undoneToDiscover = applyBookStatusDeltas(
+      {
+        serverBooks: deferredSlice.serverBooks,
+        serverDecisions: deferredSlice.serverDecisions,
+        digestReviewBooks: [],
+        additionalDiscoverBooks: [],
+        additionalDecisionBooks: [],
+        filteredDiscoverBooks: [],
+        queriedDecisionBooks: [],
+        detachedBooks: new Map(),
+      },
+      [{ id: 2, status: "recommended" }],
+      {
+        fallbackSnapshots: new Map([
+          [2, { id: 2, status: "recommended", recommendation_run_id: "run-mixed-002", score: 90 }],
+        ]),
+      },
+    );
+    expect(undoneToDiscover.serverBooks[0].recommendation_run_id).toBe("run-mixed-002");
+  });
 });
 
 describe("scoped overview hydration, shortlist delta counts, and active-view reload URLs", () => {
@@ -2721,5 +3076,272 @@ it("patches candidate eligibility and source attribution across all loaded book 
     source_enabled: true,
     source_filter_eligible: true,
     reason: "From Zweite Quelle",
+  });
+});
+
+describe("per-slice Undo recommendation_run_id restoration and cross-filter isolation", () => {
+  type RunScopedBook = TestBook & {
+    score: number;
+    genres: string[];
+    recommendation_run_id?: string;
+  };
+
+  const scopedBook = (
+    id: number,
+    status: string,
+    score: number,
+    genres: string[],
+    runId = "",
+  ): RunScopedBook => ({
+    id,
+    title: `Book ${id}`,
+    status,
+    score,
+    genres,
+    recommendation_run_id: status === "recommended" ? runId : "",
+  });
+
+  it("restores distinct unfiltered, filtered, and digest run IDs per slice and clears run IDs on non-recommended transitions", () => {
+    const sliceRunIds = new Map([
+      [
+        10,
+        {
+          unfilteredRunId: "run-unfiltered-10",
+          filteredRunId: "run-filtered-scifi",
+          filteredKey: "::science fiction",
+          digestRunId: "run-digest-w49",
+        },
+      ],
+    ]);
+
+    const restored = applyBookStatusDeltas<RunScopedBook>(
+      {
+        serverBooks: [scopedBook(10, "rejected", 94, ["Science Fiction"])],
+        serverShortlistBooks: [],
+        serverDecisions: [scopedBook(10, "rejected", 94, ["Science Fiction"])],
+        digestReviewBooks: [scopedBook(10, "rejected", 94, ["Science Fiction"])],
+        additionalDiscoverBooks: [
+          scopedBook(10, "rejected", 94, ["Science Fiction"]),
+        ],
+        additionalDecisionBooks: [],
+        filteredDiscoverBooks: [
+          scopedBook(10, "rejected", 94, ["Science Fiction"]),
+        ],
+        queriedDecisionBooks: [],
+        detachedBooks: new Map([
+          [10, scopedBook(10, "rejected", 94, ["Science Fiction"])],
+        ]),
+      },
+      [{ id: 10, status: "recommended" }],
+      {
+        sliceRunIds,
+        activeFilteredKey: "::science fiction",
+        hasLoadedActiveFilter: true,
+        activeFilterMatcher: (item) => item.genres.includes("Science Fiction"),
+      },
+    );
+
+    expect(restored.serverBooks[0].recommendation_run_id).toBe(
+      "run-unfiltered-10",
+    );
+    expect(restored.additionalDiscoverBooks[0].recommendation_run_id).toBe(
+      "run-unfiltered-10",
+    );
+    expect(restored.filteredDiscoverBooks[0].recommendation_run_id).toBe(
+      "run-filtered-scifi",
+    );
+    expect(restored.digestReviewBooks[0].recommendation_run_id).toBe(
+      "run-digest-w49",
+    );
+    expect(restored.detachedBooks.get(10)?.recommendation_run_id).toBe("");
+
+    const resaved = applyBookStatusDeltas<RunScopedBook>(
+      restored,
+      [{ id: 10, status: "saved" }],
+      {
+        sliceRunIds,
+        activeFilteredKey: "::science fiction",
+        hasLoadedActiveFilter: true,
+      },
+    );
+    expect(resaved.serverBooks[0].recommendation_run_id).toBe("");
+    expect(resaved.filteredDiscoverBooks[0]).toMatchObject({
+      id: 10,
+      status: "saved",
+      recommendation_run_id: "",
+    });
+    expect(resaved.filteredDiscoverOffset).toBe(0);
+    expect(resaved.digestReviewBooks[0].recommendation_run_id).toBe("");
+    expect(resaved.serverShortlistBooks[0].recommendation_run_id).toBe("");
+  });
+
+  it("isolates run IDs and active-filter membership when Undoing after switching filters", () => {
+    // 1. Triaged in Filter A (Science Fiction) -> switched to Unfiltered Discover -> Undo
+    const filterAToUnfilteredRunIds = new Map([
+      [
+        21,
+        {
+          unfilteredRunId: "run-unfiltered-seed",
+          filteredRunId: "run-filter-scifi",
+          filteredKey: "::science fiction",
+        },
+      ],
+      [
+        22,
+        {
+          // Filtered-only card that had not been exposed in the unfiltered slice
+          filteredRunId: "run-filter-scifi",
+          filteredKey: "::science fiction",
+        },
+      ],
+    ]);
+
+    const undoneInUnfiltered = applyBookStatusDeltas<RunScopedBook>(
+      {
+        serverBooks: [scopedBook(21, "saved", 93, ["Science Fiction", "Fantasy"])],
+        serverShortlistBooks: [
+          scopedBook(21, "saved", 93, ["Science Fiction", "Fantasy"]),
+          scopedBook(22, "saved", 91, ["Science Fiction"]),
+        ],
+        serverDecisions: [],
+        digestReviewBooks: [],
+        additionalDiscoverBooks: [],
+        additionalDecisionBooks: [],
+        filteredDiscoverBooks: [],
+        queriedDecisionBooks: [],
+        detachedBooks: new Map(),
+      },
+      [
+        { id: 21, status: "recommended" },
+        { id: 22, status: "recommended" },
+      ],
+      {
+        sliceRunIds: filterAToUnfilteredRunIds,
+        activeFilteredKey: "::",
+        hasLoadedActiveFilter: false,
+      },
+    );
+
+    expect(
+      undoneInUnfiltered.serverBooks.find((b) => b.id === 21)
+        ?.recommendation_run_id,
+    ).toBe("run-unfiltered-seed");
+    expect(
+      undoneInUnfiltered.serverBooks.find((b) => b.id === 22)
+        ?.recommendation_run_id,
+    ).toBe("");
+    expect(undoneInUnfiltered.filteredDiscoverBooks).toEqual([]);
+
+    // 2. Triaged in Filter A (Science Fiction) -> switched to Filter B (Fantasy) -> Undo
+    const fantasyAnchor = scopedBook(
+      30,
+      "recommended",
+      92,
+      ["Fantasy"],
+      "run-filter-fantasy",
+    );
+    const undoneInFilterB = applyBookStatusDeltas<RunScopedBook>(
+      {
+        serverBooks: [
+          scopedBook(21, "rejected", 95, ["Science Fiction", "Fantasy"]),
+          scopedBook(22, "rejected", 94, ["Science Fiction"]),
+        ],
+        serverShortlistBooks: [],
+        serverDecisions: [
+          scopedBook(21, "rejected", 95, ["Science Fiction", "Fantasy"]),
+          scopedBook(22, "rejected", 94, ["Science Fiction"]),
+        ],
+        digestReviewBooks: [],
+        additionalDiscoverBooks: [],
+        additionalDecisionBooks: [],
+        filteredDiscoverBooks: [fantasyAnchor],
+        queriedDecisionBooks: [],
+        detachedBooks: new Map(),
+      },
+      [
+        { id: 21, status: "recommended" },
+        { id: 22, status: "recommended" },
+      ],
+      {
+        sliceRunIds: filterAToUnfilteredRunIds,
+        activeFilteredKey: "::fantasy",
+        hasLoadedActiveFilter: true,
+        activeFilterMatcher: (item) => item.genres.includes("Fantasy"),
+      },
+    );
+
+    // Book 21 matches Fantasy and inserts in score order above Book 30 without leaking Filter A's run ID;
+    // Book 22 (Science Fiction only) stays out of Filter B.
+    expect(undoneInFilterB.filteredDiscoverBooks.map((b) => b.id)).toEqual([
+      21,
+      30,
+    ]);
+    expect(undoneInFilterB.filteredDiscoverBooks[0].recommendation_run_id).toBe(
+      "",
+    );
+    expect(undoneInFilterB.filteredDiscoverBooks[1].recommendation_run_id).toBe(
+      "run-filter-fantasy",
+    );
+    expect(
+      undoneInFilterB.serverBooks.find((b) => b.id === 21)
+        ?.recommendation_run_id,
+    ).toBe("run-unfiltered-seed");
+    expect(
+      undoneInFilterB.serverBooks.find((b) => b.id === 22)
+        ?.recommendation_run_id,
+    ).toBe("");
+
+    // 3. Triaged in Unfiltered -> switched to Filter A (Science Fiction) -> Undo
+    const unfilteredToFilterARunIds = new Map([
+      [
+        40,
+        {
+          unfilteredRunId: "run-unfiltered-40",
+        },
+      ],
+    ]);
+    const scifiAnchor = scopedBook(
+      41,
+      "recommended",
+      90,
+      ["Science Fiction"],
+      "run-filter-scifi-2",
+    );
+    const undoneInFilterA = applyBookStatusDeltas<RunScopedBook>(
+      {
+        serverBooks: [scopedBook(40, "maybe_later", 96, ["Science Fiction"])],
+        serverShortlistBooks: [],
+        serverDecisions: [
+          scopedBook(40, "maybe_later", 96, ["Science Fiction"]),
+        ],
+        digestReviewBooks: [],
+        additionalDiscoverBooks: [],
+        additionalDecisionBooks: [],
+        filteredDiscoverBooks: [scifiAnchor],
+        queriedDecisionBooks: [],
+        detachedBooks: new Map(),
+      },
+      [{ id: 40, status: "recommended" }],
+      {
+        sliceRunIds: unfilteredToFilterARunIds,
+        activeFilteredKey: "::science fiction",
+        hasLoadedActiveFilter: true,
+        activeFilterMatcher: (item) => item.genres.includes("Science Fiction"),
+      },
+    );
+
+    expect(undoneInFilterA.serverBooks[0].recommendation_run_id).toBe(
+      "run-unfiltered-40",
+    );
+    expect(undoneInFilterA.filteredDiscoverBooks.map((b) => b.id)).toEqual([
+      40,
+      41,
+    ]);
+    expect(undoneInFilterA.filteredDiscoverBooks[0].recommendation_run_id).toBe(
+      "",
+    );
+    expect(undoneInFilterA.filteredDiscoverBooks[1].recommendation_run_id).toBe(
+      "run-filter-scifi-2",
+    );
   });
 });
