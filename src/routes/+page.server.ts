@@ -1605,6 +1605,69 @@ export const actions: Actions = {
   importOpml: async ({ request }) => {
     return handleOpmlImport(request);
   },
+  checkBook: async ({ request }) => {
+    const data = await request.formData();
+    const title = String(data.get("title") ?? "").trim().slice(0, 300);
+    const author = String(data.get("author") ?? "").trim().slice(0, 200);
+    const isbn = String(data.get("isbn") ?? "").trim().slice(0, 32);
+    if (!title && !isbn) {
+      return fail(400, { message: "Enter a book title or ISBN." });
+    }
+    try {
+      const result = await engine<{
+        title: string;
+        author: string;
+        description: string;
+        cover_url: string;
+        genres: string[];
+        score: number;
+        verdict: string;
+        explanation: string[];
+        has_reads: boolean;
+      }>("/api/check-book", {
+        method: "POST",
+        body: JSON.stringify({ title, author, isbn }),
+      });
+      return {
+        message: `${result.title}: ${result.verdict} (${Math.round(result.score)}%).`,
+        bookCheck: result,
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
+  pasteSource: async ({ request }) => {
+    const data = await request.formData();
+    const name = String(data.get("name") ?? "").trim().slice(0, 100);
+    const text = String(data.get("text") ?? "").trim();
+    if (!text) {
+      return fail(400, { message: "Paste at least one book to import." });
+    }
+    try {
+      const result = await engine<{
+        id: number;
+        imported: number;
+        job_id?: number | null;
+        source?: Overview["sources"][number] | null;
+      }>("/api/sources/paste", {
+        method: "POST",
+        body: JSON.stringify({ name, text }),
+      });
+      const label = result.source?.name || name || "Pasted list";
+      return {
+        message: `Imported ${result.imported} book${result.imported === 1 ? "" : "s"} from ${label}.`,
+        ...(result.job_id ? { jobId: result.job_id } : {}),
+        ...(result.source ? { source: toPageSource(result.source) } : {}),
+        pastedSourceImport: {
+          id: result.id,
+          name: label,
+          imported: result.imported,
+        },
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
   editSource: async ({ request }) => {
     const data = await request.formData();
     const id = idSchema.safeParse(data.get("id"));

@@ -112,8 +112,10 @@ from .ingestion import (
     import_goodreads_rss,
     validate_goodreads_rss_url,
     import_goodreads_shelves,
+    ingest_pasted_source,
     load_verified_read_metadata_rows_in_connection,
     normalize_source_filters,
+    parse_pasted_book_list,
     preview_source,
     candidate_metadata_refresh_remaining,
     read_metadata_refresh_remaining,
@@ -150,7 +152,7 @@ from .jobs import (
     verify_active_job_claim,
     worker_loop,
 )
-from .scoring import cached_vectors, rebuild_all_embeddings, score_all
+from .scoring import cached_vectors, rebuild_all_embeddings, score_all, score_single_book
 from .read_profile import ReadProfile, prepare_read_profile
 from .ranking import (
     normalize_explanation_items,
@@ -9713,6 +9715,62 @@ def list_sources():
         _serialize_source(source)
         for source in rows("SELECT * FROM sources ORDER BY is_default DESC,name")
     ]
+
+
+class CheckBookIn(BaseModel):
+    title: str = Field(default="", max_length=300)
+    author: str = Field(default="", max_length=200)
+    isbn: str = Field(default="", max_length=32)
+
+
+@app.post("/api/check-book")
+async def check_book(payload: CheckBookIn):
+    title = " ".join(payload.title.split()).strip()
+    author = " ".join(payload.author.split()).strip()
+    isbn = payload.isbn.strip()
+    if not title and not isbn:
+        raise HTTPException(400, "Enter a book title or ISBN.")
+    return await score_single_book(
+        title=title or isbn,
+        author=author,
+        isbn=isbn,
+    )
+
+
+class PastedSourceIn(BaseModel):
+    name: str = Field(default="", max_length=100)
+    text: str = Field(min_length=1, max_length=500_000)
+
+
+@app.post("/api/sources/paste")
+def add_pasted_source(payload: PastedSourceIn):
+    label = " ".join(payload.name.split()).strip() or "Pasted list"
+    source_url = f"pasted://{uuid.uuid4().hex}"
+    items = parse_pasted_book_list(payload.text, source_url=source_url)
+    if not items:
+        raise HTTPException(
+            400,
+            "No books found in the pasted text. Try one book per line (for example: Title by Author).",
+        )
+    with transaction() as con:
+        cursor = con.execute(
+            "INSERT INTO sources(name,url,kind,enabled,weight,lifecycle,filters) VALUES(?,?,?,?,?,?,?)",
+            (label, source_url, "pasted", 1, 1.0, "one_time", json.dumps(SourceFilters().model_dump())),
+        )
+        source_id = cursor.lastrowid
+        created = con.execute("SELECT * FROM sources WHERE id=?", (source_id,)).fetchone()
+    if created is None:
+        raise HTTPException(500, "Could not create pasted list source.")
+    source_dict = dict(created)
+    imported = ingest_pasted_source(source_dict, items)
+    job_id = enqueue_job("score", dedupe=True)
+    updated = row("SELECT * FROM sources WHERE id=?", (source_id,))
+    return {
+        "id": source_id,
+        "imported": imported,
+        "job_id": job_id,
+        "source": _serialize_source(updated) if updated else _serialize_source(created),
+    }
 
 
 @app.post("/api/sources")

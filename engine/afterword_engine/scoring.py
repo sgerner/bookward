@@ -1475,3 +1475,109 @@ async def rebuild_all_embeddings(
         "backend": embedder.name,
         "model": embedder.model,
     }
+
+
+def _fit_verdict(score: float, has_reads: bool) -> str:
+    if not has_reads:
+        return "Add read books to personalize"
+    if score >= 75.0:
+        return "Strong fit"
+    if score >= 60.0:
+        return "Good fit"
+    if score >= 45.0:
+        return "Mixed fit"
+    return "Weak fit"
+
+
+async def score_single_book(
+    *,
+    title: str,
+    author: str = "",
+    isbn: str = "",
+    description: str = "",
+    genres: list[str] | None = None,
+    enrich: bool = True,
+    embedder=None,
+) -> dict:
+    """Ephemerally enrich, embed, and score a single book against the user's read history."""
+    from .ingestion import enrich_book_metadata
+
+    item: dict = {
+        "id": -1,
+        "title": title.strip(),
+        "author": author.strip() or "Unknown author",
+        "description": description.strip(),
+        "cover_url": "",
+        "genres": list(genres or []),
+        "release_date": None,
+        "date_kind": "unknown",
+        "isbn": isbn.strip(),
+        "source_url": "",
+        "status": "new",
+    }
+
+    if enrich and (not item["description"] or not item["genres"] or item["author"] == "Unknown author" or isbn.strip()):
+        try:
+            enriched_list = await enrich_book_metadata([dict(item)])
+            if enriched_list:
+                enriched = enriched_list[0]
+                for field in ("title", "author", "description", "cover_url", "release_date", "date_kind", "isbn13", "isbn10"):
+                    if enriched.get(field) and (not item.get(field) or (field == "author" and item["author"] == "Unknown author")):
+                        item[field] = enriched[field]
+                if enriched.get("genres"):
+                    item["genres"] = list(enriched["genres"])
+        except Exception:
+            pass
+
+    reads = await asyncio.to_thread(rows, "SELECT * FROM reads")
+    if embedder is None:
+        embedder = await asyncio.to_thread(get_embedder)
+
+    read_vectors = (
+        await cached_vectors(embedder, "read", reads, _as_numpy=True)
+        if reads
+        else []
+    )
+    embed_input = " ".join(
+        part
+        for part in (
+            item["title"],
+            item["author"],
+            " ".join(item.get("genres") or []),
+            item.get("description") or "",
+        )
+        if part
+    ).strip()
+    raw_vec = await embedder.embed([embed_input])
+    candidate_vector = np.asarray(raw_vec[0], dtype=np.float32)
+
+    if reads:
+        read_profile = await asyncio.to_thread(prepare_read_profile, reads, read_vectors)
+        ranked = await asyncio.to_thread(
+            rank_candidates_with_profile,
+            read_profile,
+            [item],
+            [candidate_vector],
+        )
+        scored = ranked[0] if ranked else item
+        score_value = round(float(scored.get("score", 0.0)), 1)
+        explanation = list(scored.get("explanation") or [])
+    else:
+        score_value = 0.0
+        explanation = ["Import or mark a few books as read to personalize match scores."]
+
+    return {
+        "title": item["title"],
+        "author": item["author"],
+        "description": item.get("description", ""),
+        "cover_url": item.get("cover_url", ""),
+        "genres": item.get("genres") if isinstance(item.get("genres"), list) else [],
+        "release_date": item.get("release_date"),
+        "isbn13": item.get("isbn13", ""),
+        "isbn10": item.get("isbn10", ""),
+        "score": score_value,
+        "verdict": _fit_verdict(score_value, bool(reads)),
+        "explanation": explanation,
+        "has_reads": bool(reads),
+    }
+

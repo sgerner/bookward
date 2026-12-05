@@ -8784,3 +8784,125 @@ async def scan_source(source):
             raw_count,
         )
     return len(items)
+
+
+_PASTED_LINE_PREFIX_RE = re.compile(r"^\s*(?:[-*•·–—]|\d+[.)])\s+")
+_PASTED_BY_ONLY_RE = re.compile(r"^\s*by\s+(.+?)\s*$", re.IGNORECASE)
+_PASTED_TITLE_COMMA_BY_RE = re.compile(
+    r"^(?P<title>.+?),\s+by\s+(?P<author>[^.(\n]+?)(?:\.\s*(?P<rest>.*))?$",
+    re.IGNORECASE,
+)
+_PASTED_TITLE_BY_RE = re.compile(
+    r"^(?P<title>.+?)\s+by\s+(?P<author>[^.(\n]+?)(?:\.\s*(?P<rest>.*))?$",
+    re.IGNORECASE,
+)
+_PASTED_TITLE_SEP_RE = re.compile(
+    r"^(?P<title>.+?)\s+(?:—|–|-|\|)\s+(?P<author>[^(\n]+?)\s*$"
+)
+_PASTED_ISBN_RE = re.compile(r"\b(?:97[89][-\s]?)?\d{1,5}[-\s]?\d{1,7}[-\s]?\d{1,7}[-\s]?[\dXx]\b")
+
+
+def _clean_pasted_title(value: str) -> str:
+    cleaned = _clean_text(value, 500).strip(" \"'“”‘’")
+    # Title-case ALL CAPS headlines like NYT Notable Books ("THE MINISTRY OF TIME").
+    if len(cleaned) >= 4 and cleaned.isupper():
+        cleaned = cleaned.title()
+    return cleaned
+
+
+def _clean_pasted_author(value: str) -> str:
+    cleaned = _clean_text(value, 300).strip(" .,;:\"'“”‘’")
+    cleaned = re.sub(r"\s*\([^)]*\)\s*$", "", cleaned).strip(" .,;:")
+    return cleaned
+
+
+def parse_pasted_book_list(raw_text: str, source_url: str = "") -> list[dict]:
+    """Extract book items from pasted plain text, article excerpts, or HTML."""
+    text = str(raw_text or "").strip()
+    if not text:
+        return []
+
+    if "<" in text and ">" in text and re.search(r"<(?:div|li|p|a|article|section|h[1-6]|tr)\b", text, re.IGNORECASE):
+        html_items = parse_book_items(text.encode("utf-8"), "text/html", source_url or "pasted://html")
+        if html_items:
+            return html_items[: settings.source_max_items]
+        soup = BeautifulSoup(text, "html.parser")
+        text = soup.get_text("\n")
+
+    raw_lines = [line.strip() for line in text.splitlines()]
+    lines = [line for line in raw_lines if line]
+    items: list[dict] = []
+    seen_keys: set[str] = set()
+    index = 0
+
+    def add_item(title: str, author: str, description: str = "", isbn: str = "") -> None:
+        cleaned_title = _clean_pasted_title(title)
+        cleaned_author = _clean_pasted_author(author)
+        if len(cleaned_title) < 2:
+            return
+        if len(cleaned_author) < 2 and not isbn:
+            return
+        resolved_author = cleaned_author or "Unknown author"
+        key = normalize_key(cleaned_title, resolved_author)
+        if key in seen_keys:
+            return
+        seen_keys.add(key)
+        entry: dict = {
+            "title": cleaned_title,
+            "author": resolved_author,
+            "description": _clean_text(description, 4000),
+            "source_url": source_url,
+            "genres": [],
+        }
+        if isbn:
+            entry["isbn"] = isbn
+        items.append(entry)
+
+    while index < len(lines) and len(items) < settings.source_max_items:
+        line = _PASTED_LINE_PREFIX_RE.sub("", lines[index]).strip()
+        if not line:
+            index += 1
+            continue
+
+        isbn_match = _PASTED_ISBN_RE.search(line)
+        isbn_val = isbn_match.group(0) if isbn_match else ""
+
+        # Two-line format: "Title" followed by "By Author"
+        if index + 1 < len(lines):
+            next_line = _PASTED_LINE_PREFIX_RE.sub("", lines[index + 1]).strip()
+            by_match = _PASTED_BY_ONLY_RE.match(next_line)
+            if by_match and len(line) <= 180 and not _PASTED_TITLE_BY_RE.match(line):
+                add_item(line, by_match.group(1), isbn=isbn_val)
+                index += 2
+                continue
+
+        # "TITLE, by Author. (Publisher, $28.) Blurb..."
+        match = _PASTED_TITLE_COMMA_BY_RE.match(line) or _PASTED_TITLE_BY_RE.match(line)
+        if match:
+            add_item(
+                match.group("title"),
+                match.group("author"),
+                description=match.group("rest") or "",
+                isbn=isbn_val,
+            )
+            index += 1
+            continue
+
+        # "Title — Author" / "Title - Author" / "Title | Author"
+        sep_match = _PASTED_TITLE_SEP_RE.match(line)
+        if sep_match:
+            add_item(sep_match.group("title"), sep_match.group("author"), isbn=isbn_val)
+            index += 1
+            continue
+
+        index += 1
+
+    return items[: settings.source_max_items]
+
+
+def ingest_pasted_source(source: dict, items: list[dict]) -> int:
+    """Persist parsed pasted-list items into candidates and update source status."""
+    cleaned = _clean_parsed_subjects(items)
+    _finalize_scanned_source_items(source, cleaned, cleaned, len(cleaned))
+    return len(cleaned)
+

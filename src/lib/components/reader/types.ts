@@ -108,6 +108,22 @@ export type FormState =
         skipped: number;
         skipReasons: Array<{ url: string; reason: string }>;
       };
+      pastedSourceImport?: {
+        id: number;
+        name: string;
+        imported: number;
+      };
+      bookCheck?: {
+        title: string;
+        author: string;
+        description: string;
+        cover_url: string;
+        genres: string[];
+        score: number;
+        verdict: string;
+        explanation: string[];
+        has_reads: boolean;
+      };
     }
   | null
   | undefined;
