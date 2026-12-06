@@ -3947,13 +3947,14 @@ def test_reversible_overlap_reconciliation_across_undo_source_toggle_and_serving
         row("SELECT flags_json FROM candidate_quality WHERE candidate_id=?", (w1_b,))["flags_json"]
     ) == []
 
-    # Re-enabling Feed A and calling demote_orphaned_recommended_candidates after disabling Feed B flips back to w1_a.
+    # Re-enabling Feed A and calling demote_orphaned_recommended_candidates after disabling Feed B
+    # un-hides w1_a into 'new' because disabling Feed A cleared w1_a's score to 0.
     toggle_source(src_a)
     with transaction() as con:
         con.execute("UPDATE sources SET enabled=0 WHERE id=?", (src_b,))
         demote_orphaned_recommended_candidates(con, source_id=src_b)
     assert row("SELECT status FROM candidates WHERE id=?", (w1_b,))["status"] == "hidden"
-    assert row("SELECT status FROM candidates WHERE id=?", (w1_a,))["status"] == "recommended"
+    assert row("SELECT status FROM candidates WHERE id=?", (w1_a,))["status"] == "new"
 
     # Marking w1_a as read hides any duplicate edition on enabled sources as read_overlap.
     toggle_source(src_b)
@@ -4020,15 +4021,16 @@ def test_isolated_overlap_migration_recovers_prior_overlap_rejections_without_ex
             status: str = "rejected",
             q_status: str = "rejected",
             q_score: float = 0.88,
+            score: float = 0.0,
             flags: list[str],
             provider: str = "openlibrary",
             work_id: str = "",
             audited_at: str | None = "2026-04-01 00:00:00",
         ) -> int:
             cid = con.execute(
-                "INSERT INTO candidates(title,author,description,source_id,status,normalized_key) "
-                "VALUES(?,?,?,?,?,?) RETURNING id",
-                (title, author, "Legacy synopsis.", src_id, status, f"{title.lower()}|{author.lower()}"),
+                "INSERT INTO candidates(title,author,description,source_id,status,score,normalized_key) "
+                "VALUES(?,?,?,?,?,?,?) RETURNING id",
+                (title, author, "Legacy synopsis.", src_id, status, score, f"{title.lower()}|{author.lower()}"),
             ).fetchone()[0]
             con.execute(
                 "INSERT OR IGNORE INTO candidate_sources(candidate_id,source_id,source_url) VALUES(?,?,?)",
@@ -4046,6 +4048,13 @@ def test_isolated_overlap_migration_recovers_prior_overlap_rejections_without_ex
             "Author One",
             flags=["read_overlap"],
             work_id="/works/OLREC1",
+        )
+        recovered_scored_overlap = _insert_legacy(
+            "Recovered Scored Overlap",
+            "Author One Scored",
+            score=87.5,
+            flags=["read_overlap"],
+            work_id="/works/OLREC1S",
         )
         still_read_overlap = _insert_legacy(
             "Still Read Book",
@@ -4184,10 +4193,15 @@ def test_isolated_overlap_migration_recovers_prior_overlap_rejections_without_ex
     ]
     assert applied_versions == list(range(1, REVERSIBLE_OVERLAP_MIGRATION_VERSION + 1))
 
-    assert row("SELECT status FROM candidates WHERE id=?", (recovered_demo_overlap,))["status"] == "recommended"
+    assert row("SELECT status FROM candidates WHERE id=?", (recovered_demo_overlap,))["status"] == "new"
     assert row(
         "SELECT quality_status, flags_json FROM candidate_quality WHERE candidate_id=?",
         (recovered_demo_overlap,),
+    ) == {"quality_status": "accepted", "flags_json": "[]"}
+    assert row("SELECT status FROM candidates WHERE id=?", (recovered_scored_overlap,))["status"] == "recommended"
+    assert row(
+        "SELECT quality_status, flags_json FROM candidate_quality WHERE candidate_id=?",
+        (recovered_scored_overlap,),
     ) == {"quality_status": "accepted", "flags_json": "[]"}
 
     assert row("SELECT status FROM candidates WHERE id=?", (still_read_overlap,))["status"] == "hidden"
@@ -4196,7 +4210,7 @@ def test_isolated_overlap_migration_recovers_prior_overlap_rejections_without_ex
         (still_read_overlap,),
     ) == {"quality_status": "accepted", "flags_json": '["read_overlap"]'}
 
-    assert row("SELECT status FROM candidates WHERE id=?", (recovered_shortlist_overlap,))["status"] == "recommended"
+    assert row("SELECT status FROM candidates WHERE id=?", (recovered_shortlist_overlap,))["status"] == "new"
     assert row(
         "SELECT quality_status, flags_json FROM candidate_quality WHERE candidate_id=?",
         (recovered_shortlist_overlap,),
@@ -4964,19 +4978,21 @@ def test_restoring_hidden_candidates_leaves_intrinsically_rejected_items_rejecte
             *,
             status: str = "hidden",
             q_status: str = "rejected",
+            score: float = 0.0,
             flags: list[str] | None = None,
             isbn13: str = "",
             work_id: str = "",
         ) -> int:
             cid = con.execute(
-                "INSERT INTO candidates(title,author,description,source_id,status,isbn13,normalized_key) "
-                "VALUES(?,?,?,?,?,?,?) RETURNING id",
+                "INSERT INTO candidates(title,author,description,source_id,status,score,isbn13,normalized_key) "
+                "VALUES(?,?,?,?,?,?,?,?) RETURNING id",
                 (
                     title,
                     author,
                     "Candidate synopsis.",
                     src_id,
                     status,
+                    score,
                     isbn13,
                     f"{title.lower()}|{author.lower()}|{status}",
                 ),
@@ -5056,8 +5072,21 @@ def test_restoring_hidden_candidates_leaves_intrinsically_rejected_items_rejecte
             "N. K. Jemisin",
             status="hidden",
             q_status="accepted",
+            score=0.0,
             flags=["read_overlap"],
             work_id="/works/OL17363125W",
+        )
+        con.execute(
+            "INSERT INTO reads(title,author,rating,source) VALUES('Dune','Frank Herbert',5,'demo')"
+        )
+        demo_scored_overlap = _make_row(
+            "Dune",
+            "Frank Herbert",
+            status="hidden",
+            q_status="accepted",
+            score=89.0,
+            flags=["read_overlap"],
+            work_id="/works/OL893415W",
         )
 
         reconcile_hidden_candidates(con)
@@ -5083,7 +5112,8 @@ def test_restoring_hidden_candidates_leaves_intrinsically_rejected_items_rejecte
         "SELECT quality_status FROM candidate_quality WHERE candidate_id=?",
         (demo_local_study_guide,),
     )["quality_status"] == "rejected"
-    assert row("SELECT status FROM candidates WHERE id=?", (demo_valid_overlap,))["status"] == "recommended"
+    assert row("SELECT status FROM candidates WHERE id=?", (demo_valid_overlap,))["status"] == "new"
+    assert row("SELECT status FROM candidates WHERE id=?", (demo_scored_overlap,))["status"] == "recommended"
 
     # 3. Undo & bulk-undo of feedback whose previous_status was 'hidden' (or 'recommended') on an intrinsically rejected item
     #    must leave status='rejected' and never expose it in Discover.

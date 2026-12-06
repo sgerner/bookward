@@ -3788,3 +3788,522 @@ def test_unicode_casefold_source_filter_eligibility_and_live_source_mutation_pat
         ).status_code
         == 200
     )
+
+
+def test_delete_imported_and_synced_reads_to_shortlist_promotes_hidden_matches_and_keeps_shortlist_after_score_all(
+    database,
+):
+    from afterword_engine.learning import record_event_in_connection
+    from afterword_engine.quality import QUALITY_VERSION, reconcile_hidden_candidates
+
+    client = TestClient(app, headers=authenticated_headers())
+
+    with transaction() as con:
+        src_id = int(
+            con.execute(
+                "INSERT INTO sources(name,url,kind,enabled) VALUES('Catalog Feed','https://example.com/cat','rss',1) RETURNING id"
+            ).fetchone()[0]
+        )
+        # Seed a baseline rated read so score_all produces positive scores.
+        con.execute(
+            "INSERT INTO reads(title,author,rating,read_at,source) "
+            "VALUES('Piranesi','Susanna Clarke',5,'2025-01-10','manual')"
+        )
+
+        # 1) Imported CSV read whose two catalog editions were hidden via read_overlap.
+        csv_read_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,isbn,source) "
+                "VALUES('Station Eleven','Emily St. John Mandel',4,'2025-02-01','9780804172448','goodreads_csv') RETURNING id"
+            ).fetchone()[0]
+        )
+        csv_primary_cid = _insert_accepted_candidate(
+            con,
+            title="Station Eleven",
+            author="Emily St. John Mandel",
+            score=0.0,
+            status="hidden",
+            source_id=src_id,
+            explanation=[],
+        )
+        csv_secondary_cid = _insert_accepted_candidate(
+            con,
+            title="Station Eleven (Deluxe Paperback)",
+            author="Emily St. John Mandel",
+            score=0.0,
+            status="hidden",
+            source_id=src_id,
+            explanation=[],
+        )
+        for cid, qscore in ((csv_primary_cid, 0.94), (csv_secondary_cid, 0.81)):
+            con.execute(
+                "INSERT OR IGNORE INTO candidate_sources(candidate_id,source_id,source_url) VALUES(?,?,?)",
+                (cid, src_id, f"https://example.com/cat/{cid}"),
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',quality_score=?,flags_json='[\"read_overlap\"]',"
+                "provider='openlibrary',work_id='/works/OL17080615W',audit_version=? WHERE candidate_id=?",
+                (qscore, QUALITY_VERSION, cid),
+            )
+
+        # 2) Synced Goodreads RSS read whose catalog match was previously imported from Librarr and hidden via read_overlap.
+        rss_read_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source) "
+                "VALUES('Ancillary Justice','Ann Leckie',5,'2025-02-15','goodreads_rss') RETURNING id"
+            ).fetchone()[0]
+        )
+        rss_imported_cid = _insert_accepted_candidate(
+            con,
+            title="Ancillary Justice",
+            author="Ann Leckie",
+            score=0.0,
+            status="hidden",
+            source_id=src_id,
+            explanation=[],
+        )
+        con.execute(
+            "INSERT OR IGNORE INTO candidate_sources(candidate_id,source_id,source_url) VALUES(?,?,?)",
+            (rss_imported_cid, src_id, f"https://example.com/cat/{rss_imported_cid}"),
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.92,flags_json='[\"read_overlap\"]',"
+            "provider='openlibrary',work_id='/works/OL16804668W',audit_version=? WHERE candidate_id=?",
+            (QUALITY_VERSION, rss_imported_cid),
+        )
+        record_event_in_connection(
+            con,
+            event_key=f"librarr:import:{rss_imported_cid}",
+            candidate_id=rss_imported_cid,
+            event_type="librarr_import",
+            source="librarr",
+            label=1.0,
+            label_kind="librarr_import",
+            confidence=0.7,
+        )
+        reconcile_hidden_candidates(con)
+
+    # Move CSV read to Shortlist -> best hidden edition becomes 'saved', read_overlap stripped, sibling becomes shortlisted_overlap.
+    del_csv = client.delete(
+        f"/api/reading-history/{csv_read_id}?target_status=shortlist"
+    )
+    assert del_csv.status_code == 200
+    csv_payload = del_csv.json()
+    assert csv_payload["target_status"] == "shortlist"
+    assert csv_payload["still_suppressed_by_other_read"] is False
+    assert csv_payload["restored_candidates"] == [
+        {"id": csv_primary_cid, "status": "saved"}
+    ]
+    assert csv_primary_cid in csv_payload["updated_candidate_ids"]
+    assert row("SELECT status FROM candidates WHERE id=?", (csv_primary_cid,))["status"] == "saved"
+    assert (
+        json.loads(
+            row(
+                "SELECT flags_json FROM candidate_quality WHERE candidate_id=?",
+                (csv_primary_cid,),
+            )["flags_json"]
+        )
+        == []
+    )
+    assert row("SELECT status FROM candidates WHERE id=?", (csv_secondary_cid,))["status"] == "hidden"
+    assert json.loads(
+        row(
+            "SELECT flags_json FROM candidate_quality WHERE candidate_id=?",
+            (csv_secondary_cid,),
+        )["flags_json"]
+    ) == ["shortlisted_overlap"]
+    assert (
+        row(
+            "SELECT action, previous_status FROM feedback WHERE candidate_id=? ORDER BY id DESC LIMIT 1",
+            (csv_primary_cid,),
+        )
+        == {"action": "save", "previous_status": "read"}
+    )
+
+    # Move synced RSS read to Shortlist -> Librarr-provenance hidden edition becomes 'imported' with read_overlap stripped.
+    del_rss = client.request(
+        "DELETE",
+        f"/api/reading-history/{rss_read_id}",
+        json={"target_status": "shortlist"},
+    )
+    assert del_rss.status_code == 200
+    rss_payload = del_rss.json()
+    assert rss_payload["restored_candidates"] == [
+        {"id": rss_imported_cid, "status": "imported"}
+    ]
+    assert row("SELECT status FROM candidates WHERE id=?", (rss_imported_cid,))["status"] == "imported"
+    assert (
+        json.loads(
+            row(
+                "SELECT flags_json FROM candidate_quality WHERE candidate_id=?",
+                (rss_imported_cid,),
+            )["flags_json"]
+        )
+        == []
+    )
+
+    # Running score_all keeps both books on Shortlist and populates scores without regressing status.
+    assert asyncio.run(score_all("local", "hashing-768")) >= 2
+    assert row("SELECT status FROM candidates WHERE id=?", (csv_primary_cid,))["status"] == "saved"
+    assert row("SELECT status FROM candidates WHERE id=?", (rss_imported_cid,))["status"] == "imported"
+    assert float(row("SELECT score FROM candidates WHERE id=?", (csv_primary_cid,))["score"]) > 0
+    assert float(row("SELECT score FROM candidates WHERE id=?", (rss_imported_cid,))["score"]) > 0
+    shortlist_ids = {
+        item["id"]
+        for item in client.get("/api/recommendations?status=saved").json()
+    }
+    assert {csv_primary_cid, rss_imported_cid} <= shortlist_ids
+
+
+def test_delete_read_to_discover_after_edition_pass_and_paused_source_restores_once_scored(
+    database,
+):
+    from afterword_engine.quality import QUALITY_VERSION, reconcile_hidden_candidates
+
+    client = TestClient(app, headers=authenticated_headers())
+
+    with transaction() as con:
+        enabled_src = int(
+            con.execute(
+                "INSERT INTO sources(name,url,kind,enabled) VALUES('Enabled Feed','https://example.com/en','rss',1) RETURNING id"
+            ).fetchone()[0]
+        )
+        paused_src = int(
+            con.execute(
+                "INSERT INTO sources(name,url,kind,enabled) VALUES('Paused Feed','https://example.com/paused','rss',0) RETURNING id"
+            ).fetchone()[0]
+        )
+        con.execute(
+            "INSERT INTO reads(title,author,rating,read_at,source) "
+            "VALUES('The Left Hand of Darkness','Ursula K. Le Guin',5,'2025-01-05','manual')"
+        )
+
+        # Work A: earlier edition was passed ('reject'), while catalog edition on enabled_src was hidden by an imported read (unscored).
+        passed_ed_cid = _insert_accepted_candidate(
+            con,
+            title="A Memory Called Empire (ARC)",
+            author="Arkady Martine",
+            score=0.0,
+            status="rejected",
+            source_id=enabled_src,
+            explanation=[],
+        )
+        hidden_ed_cid = _insert_accepted_candidate(
+            con,
+            title="A Memory Called Empire",
+            author="Arkady Martine",
+            score=0.0,
+            status="hidden",
+            source_id=enabled_src,
+            explanation=[],
+        )
+        for cid, qscore in ((passed_ed_cid, 0.80), (hidden_ed_cid, 0.95)):
+            con.execute(
+                "INSERT OR IGNORE INTO candidate_sources(candidate_id,source_id,source_url) VALUES(?,?,?)",
+                (cid, enabled_src, f"https://example.com/en/{cid}"),
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',quality_score=?,provider='openlibrary',"
+                "work_id='/works/OL20091234W',audit_version=? WHERE candidate_id=?",
+                (qscore, QUALITY_VERSION, cid),
+            )
+        con.execute(
+            "INSERT INTO feedback(candidate_id,action,previous_status) VALUES(?,?,?)",
+            (passed_ed_cid, "reject", "recommended"),
+        )
+        read_a_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source) "
+                "VALUES('A Memory Called Empire','Arkady Martine',5,'2025-02-10','goodreads_csv') RETURNING id"
+            ).fetchone()[0]
+        )
+
+        # Work B: primary edition was marked read on paused_src after an earlier maybe_later on another edition,
+        # while a sibling edition on enabled_src was hidden as read_overlap with score=0.
+        deferred_ed_cid = _insert_accepted_candidate(
+            con,
+            title="Children of Time (UK)",
+            author="Adrian Tchaikovsky",
+            score=0.0,
+            status="maybe_later",
+            source_id=enabled_src,
+            explanation=[],
+        )
+        paused_read_cid = _insert_accepted_candidate(
+            con,
+            title="Children of Time",
+            author="Adrian Tchaikovsky",
+            score=82.0,
+            status="read",
+            source_id=paused_src,
+        )
+        enabled_sibling_cid = _insert_accepted_candidate(
+            con,
+            title="Children of Time (Paperback)",
+            author="Adrian Tchaikovsky",
+            score=0.0,
+            status="hidden",
+            source_id=enabled_src,
+            explanation=[],
+        )
+        for cid, sid, qscore in (
+            (deferred_ed_cid, enabled_src, 0.79),
+            (paused_read_cid, paused_src, 0.90),
+            (enabled_sibling_cid, enabled_src, 0.91),
+        ):
+            con.execute(
+                "INSERT OR IGNORE INTO candidate_sources(candidate_id,source_id,source_url) VALUES(?,?,?)",
+                (cid, sid, f"https://example.com/src/{sid}/{cid}"),
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',quality_score=?,provider='openlibrary',"
+                "work_id='/works/OL19741234W',audit_version=? WHERE candidate_id=?",
+                (qscore, QUALITY_VERSION, cid),
+            )
+        con.execute(
+            "INSERT INTO feedback(candidate_id,action,previous_status) VALUES(?,?,?)",
+            (deferred_ed_cid, "maybe_later", "recommended"),
+        )
+        read_b_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source) "
+                "VALUES('Children of Time','Adrian Tchaikovsky',4,'2025-02-12','manual') RETURNING id"
+            ).fetchone()[0]
+        )
+
+        # Work C: scored restorable hidden edition returns immediately to 'recommended'.
+        scored_hidden_cid = _insert_accepted_candidate(
+            con,
+            title="The City & The City",
+            author="China Mieville",
+            score=88.5,
+            status="hidden",
+            source_id=enabled_src,
+            explanation=["Matches speculative mystery reads"],
+        )
+        con.execute(
+            "INSERT OR IGNORE INTO candidate_sources(candidate_id,source_id,source_url) VALUES(?,?,?)",
+            (scored_hidden_cid, enabled_src, f"https://example.com/en/{scored_hidden_cid}"),
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.93,flags_json='[\"read_overlap\"]',"
+            "provider='openlibrary',work_id='/works/OL6045694W',audit_version=? WHERE candidate_id=?",
+            (QUALITY_VERSION, scored_hidden_cid),
+        )
+        read_c_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source) "
+                "VALUES('The City & The City','China Mieville',5,'2025-02-14','goodreads_csv') RETURNING id"
+            ).fetchone()[0]
+        )
+
+        reconcile_hidden_candidates(con)
+
+    # Delete Work A read -> unscored hidden_ed_cid gets 'restore' feedback and waits in status='new' (not Rank 0.0 recommended).
+    res_a = client.delete(f"/api/reading-history/{read_a_id}?target_status=discover")
+    assert res_a.status_code == 200
+    assert res_a.json()["restored_candidates"] == [{"id": hidden_ed_cid, "status": "new"}]
+    assert row("SELECT status FROM candidates WHERE id=?", (hidden_ed_cid,))["status"] == "new"
+    assert (
+        row(
+            "SELECT action, previous_status FROM feedback WHERE candidate_id=? ORDER BY id DESC LIMIT 1",
+            (hidden_ed_cid,),
+        )
+        == {"action": "restore", "previous_status": "read"}
+    )
+
+    # Delete Work B read -> enabled_sibling_cid waits in status='new' while paused_read_cid hides behind it as duplicate_identity.
+    res_b = client.delete(f"/api/reading-history/{read_b_id}?target_status=discover")
+    assert res_b.status_code == 200
+    assert res_b.json()["restored_candidates"] == [
+        {"id": enabled_sibling_cid, "status": "new"}
+    ]
+    assert row("SELECT status FROM candidates WHERE id=?", (enabled_sibling_cid,))["status"] == "new"
+
+    # Delete Work C read -> scored_hidden_cid returns immediately to status='recommended'.
+    res_c = client.delete(f"/api/reading-history/{read_c_id}?target_status=discover")
+    assert res_c.status_code == 200
+    assert res_c.json()["restored_candidates"] == [
+        {"id": scored_hidden_cid, "status": "recommended"}
+    ]
+
+    # Before score_all runs, Discover shows Work C (scored > 0) and omits unscored Works A & B (zero Rank 0.0 cards).
+    pre_score_discover = client.get("/api/recommendations?status=recommended").json()
+    pre_score_ids = {item["id"] for item in pre_score_discover}
+    assert scored_hidden_cid in pre_score_ids
+    assert hidden_ed_cid not in pre_score_ids
+    assert enabled_sibling_cid not in pre_score_ids
+    assert all(float(item["score"]) > 0 for item in pre_score_discover)
+
+    # Once score_all finishes, restore decisions on status='new' override prior edition dismissals and promote both works!
+    assert asyncio.run(score_all("local", "hashing-768")) >= 3
+    post_score_discover = {
+        item["id"]: item
+        for item in client.get("/api/recommendations?status=recommended").json()
+    }
+    assert hidden_ed_cid in post_score_discover
+    assert enabled_sibling_cid in post_score_discover
+    assert float(post_score_discover[hidden_ed_cid]["score"]) > 0
+    assert post_score_discover[hidden_ed_cid]["explanation"]
+    assert float(post_score_discover[enabled_sibling_cid]["score"]) > 0
+    assert post_score_discover[enabled_sibling_cid]["explanation"]
+
+
+def test_delete_read_keeps_remaining_read_and_active_shelf_hidden_and_shortlist_removal_preserves_dismissals(
+    database,
+):
+    from afterword_engine.ingestion import read_metadata_identity_hash
+    from afterword_engine.quality import QUALITY_VERSION, reconcile_hidden_candidates
+
+    client = TestClient(app, headers=authenticated_headers())
+
+    with transaction() as con:
+        src_id = int(
+            con.execute(
+                "INSERT INTO sources(name,url,kind,enabled) VALUES('Guard Feed','https://example.com/guard','rss',1) RETURNING id"
+            ).fetchone()[0]
+        )
+
+        # 1) Remaining read of another edition keeps hidden candidate suppressed.
+        r1 = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,source) VALUES('Hyperion','Dan Simmons',5,'goodreads_csv') RETURNING id"
+            ).fetchone()[0]
+        )
+        r2 = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,source) VALUES('Hyperion (Omnibus)','Dan Simmons',5,'manual') RETURNING id"
+            ).fetchone()[0]
+        )
+        for rid in (r1, r2):
+            rrow = dict(con.execute("SELECT * FROM reads WHERE id=?", (rid,)).fetchone())
+            con.execute(
+                "INSERT INTO read_metadata(read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash) "
+                "VALUES(?,?,?,?,?)",
+                (
+                    rid,
+                    "/works/OL1963268W",
+                    "openlibrary",
+                    "/works/OL1963268W",
+                    read_metadata_identity_hash(rrow),
+                ),
+            )
+        hyperion_cid = _insert_accepted_candidate(
+            con,
+            title="Hyperion",
+            author="Dan Simmons",
+            score=86.0,
+            status="hidden",
+            source_id=src_id,
+        )
+        con.execute(
+            "INSERT OR IGNORE INTO candidate_sources(candidate_id,source_id,source_url) VALUES(?,?,?)",
+            (hyperion_cid, src_id, f"https://example.com/guard/{hyperion_cid}"),
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.92,flags_json='[\"read_overlap\"]',"
+            "provider='openlibrary',work_id='/works/OL1963268W',audit_version=? WHERE candidate_id=?",
+            (QUALITY_VERSION, hyperion_cid),
+        )
+
+        # 2) Active currently-reading / did-not-finish shelf item keeps candidate hidden when read is deleted.
+        shelf_read_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,source) VALUES(' Solaris ','Stanislaw Lem',4,'goodreads_csv') RETURNING id"
+            ).fetchone()[0]
+        )
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf,title,author,openlibrary_work_id) "
+            "VALUES('currently-reading','Solaris','Stanislaw Lem','/works/OL118987W')"
+        )
+        solaris_cid = _insert_accepted_candidate(
+            con,
+            title="Solaris",
+            author="Stanislaw Lem",
+            score=91.0,
+            status="hidden",
+            source_id=src_id,
+        )
+        con.execute(
+            "INSERT OR IGNORE INTO candidate_sources(candidate_id,source_id,source_url) VALUES(?,?,?)",
+            (solaris_cid, src_id, f"https://example.com/guard/{solaris_cid}"),
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.93,flags_json='[\"read_overlap\"]',"
+            "provider='openlibrary',work_id='/works/OL118987W',audit_version=? WHERE candidate_id=?",
+            (QUALITY_VERSION, solaris_cid),
+        )
+
+        # 3) Explicit reject / maybe_later decision stays active when removing a Shortlist item without deleting a read.
+        dismissed_ed_cid = _insert_accepted_candidate(
+            con,
+            title="Blindsight (Hardcover)",
+            author="Peter Watts",
+            score=84.0,
+            status="rejected",
+            source_id=src_id,
+        )
+        shortlisted_ed_cid = _insert_accepted_candidate(
+            con,
+            title="Blindsight",
+            author="Peter Watts",
+            score=87.0,
+            status="saved",
+            source_id=src_id,
+        )
+        hidden_sib_cid = _insert_accepted_candidate(
+            con,
+            title="Blindsight (Paperback)",
+            author="Peter Watts",
+            score=85.0,
+            status="hidden",
+            source_id=src_id,
+        )
+        for cid in (dismissed_ed_cid, shortlisted_ed_cid, hidden_sib_cid):
+            con.execute(
+                "INSERT OR IGNORE INTO candidate_sources(candidate_id,source_id,source_url) VALUES(?,?,?)",
+                (cid, src_id, f"https://example.com/guard/{cid}"),
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.90,"
+                "provider='openlibrary',work_id='/works/OL5734912W',audit_version=? WHERE candidate_id=?",
+                (QUALITY_VERSION, cid),
+            )
+        con.execute(
+            "INSERT INTO feedback(candidate_id,action,previous_status) VALUES(?,?,?)",
+            (dismissed_ed_cid, "reject", "recommended"),
+        )
+        reconcile_hidden_candidates(con)
+
+    del_r1 = client.delete(f"/api/reading-history/{r1}?target_status=discover")
+    assert del_r1.status_code == 200
+    assert del_r1.json()["still_suppressed_by_other_read"] is True
+    assert del_r1.json()["restored_candidates"] == []
+    assert row("SELECT status FROM candidates WHERE id=?", (hyperion_cid,))["status"] == "hidden"
+
+    del_shelf = client.delete(f"/api/reading-history/{shelf_read_id}?target_status=discover")
+    assert del_shelf.status_code == 200
+    assert del_shelf.json()["restored_candidates"] == []
+    assert row("SELECT status FROM candidates WHERE id=?", (solaris_cid,))["status"] == "hidden"
+    assert (
+        json.loads(
+            row(
+                "SELECT flags_json FROM candidate_quality WHERE candidate_id=?",
+                (solaris_cid,),
+            )["flags_json"]
+        )
+        == []
+    )
+
+    pass_shortlist = client.post(
+        f"/api/recommendations/{shortlisted_ed_cid}/feedback",
+        json={"action": "maybe_later"},
+    )
+    assert pass_shortlist.status_code == 200
+    assert row("SELECT status FROM candidates WHERE id=?", (shortlisted_ed_cid,))["status"] == "maybe_later"
+    assert row("SELECT status FROM candidates WHERE id=?", (hidden_sib_cid,))["status"] == "hidden"
+    discover_ids = {
+        item["id"] for item in client.get("/api/recommendations?status=recommended").json()
+    }
+    assert hidden_sib_cid not in discover_ids
+
