@@ -5729,22 +5729,37 @@ def test_upsert_imported_reads_preserves_first_seen_shelf_delete_order_and_promo
     assert cand_status == "read"
 
 
-def test_multi_thousand_row_import_scales_linearly_without_reindexing_metadata(
+def test_batch_import_indexes_metadata_once_without_quadratic_row_copies(
     tmp_path: Path, monkeypatch
 ) -> None:
-    import time
+    from collections.abc import Mapping
     from afterword_engine.database import connect, transaction
     from afterword_engine.identity import read_metadata_identity_hash
     from afterword_engine.ingestion import import_csv
+
+    class _CountingMetadataRow(Mapping):
+        def __init__(self, payload: dict) -> None:
+            self._payload = payload
+            self.copy_iter_calls = 0
+
+        def __getitem__(self, key):
+            return self._payload[key]
+
+        def __iter__(self):
+            self.copy_iter_calls += 1
+            return iter(self._payload)
+
+        def __len__(self) -> int:
+            return len(self._payload)
 
     db_path = tmp_path / "large_import_scaling.db"
     monkeypatch.setattr(settings, "db", str(db_path))
     initialize(seed_demo=False)
 
-    existing_count = 2_000
-    update_count = 1_500
-    new_read_count = 1_500
-    kept_shelf_count = 500
+    existing_count = 120
+    update_count = 90
+    new_read_count = 90
+    kept_shelf_count = 40
 
     with transaction() as con:
         for idx in range(existing_count):
@@ -5797,6 +5812,14 @@ def test_multi_thousand_row_import_scales_linearly_without_reindexing_metadata(
             ],
         )
 
+    loaded_batches: list[list[_CountingMetadataRow]] = []
+    real_load = ingestion.load_verified_read_metadata_rows_in_connection
+
+    def _wrapping_load(con):
+        wrapped = [_CountingMetadataRow(row) for row in real_load(con)]
+        loaded_batches.append(wrapped)
+        return wrapped
+
     index_calls = 0
     real_index = ingestion._index_verified_read_metadata_rows
 
@@ -5805,7 +5828,19 @@ def test_multi_thousand_row_import_scales_linearly_without_reindexing_metadata(
         index_calls += 1
         return real_index(metadata_rows)
 
+    project_calls = 0
+    real_project = ingestion._project_read_identity_row
+
+    def _counting_project(read, metadata_by_read_id):
+        nonlocal project_calls
+        project_calls += 1
+        return real_project(read, metadata_by_read_id)
+
+    monkeypatch.setattr(
+        ingestion, "load_verified_read_metadata_rows_in_connection", _wrapping_load
+    )
     monkeypatch.setattr(ingestion, "_index_verified_read_metadata_rows", _counting_index)
+    monkeypatch.setattr(ingestion, "_project_read_identity_row", _counting_project)
 
     csv_lines = [
         "Title,Author,Additional Authors,My Rating,Date Read,Exclusive Shelf"
@@ -5826,18 +5861,20 @@ def test_multi_thousand_row_import_scales_linearly_without_reindexing_metadata(
         )
     payload = ("\n".join(csv_lines) + "\n").encode("utf-8")
 
-    started = time.perf_counter()
     result = import_csv(payload, include_shelves=True)
-    elapsed = time.perf_counter() - started
 
     assert result == {
         "imported": update_count + new_read_count,
         "source": "goodreads_csv",
         "shelves": {"to-read": kept_shelf_count, "currently-reading": 0},
     }
-    # Metadata rows are indexed once for ExistingReadReconciler (never per imported row).
-    assert 1 <= index_calls <= 3
-    assert elapsed < 15.0
+    # ExistingReadReconciler loads and copies each read_metadata row once (1x vs 1 + 180x before),
+    # and total metadata index builds across import_csv(..., include_shelves=True) stay O(1).
+    assert len(loaded_batches) == 1
+    assert len(loaded_batches[0]) == existing_count
+    assert [row.copy_iter_calls for row in loaded_batches[0]] == [1] * existing_count
+    assert index_calls == 3
+    assert project_calls == existing_count + update_count + new_read_count
 
     with connect() as con:
         total_reads = con.execute("SELECT COUNT(*) FROM reads").fetchone()[0]
@@ -5873,4 +5910,3 @@ def test_multi_thousand_row_import_scales_linearly_without_reindexing_metadata(
     ) == ("Updated Coauthor 00003", 5.0, "/works/OL500003W")
     assert rss_shelves_left == kept_shelf_count
     assert csv_shelves_left == kept_shelf_count
-
