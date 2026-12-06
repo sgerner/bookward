@@ -227,6 +227,7 @@ export type SettledJobRecord = {
 	sourceId: number | null;
 	announceCompletion: boolean;
 	trackedSeq?: number;
+	chainedFollowup?: boolean;
 	result: Record<string, unknown> | null;
 	error: string | null;
 };
@@ -326,8 +327,12 @@ export function formatCompletedJobNotice(job: SettledJobRecord): string | null {
 	if (!job.announceCompletion) return null;
 	const kind = job.kind;
 	const result = job.result;
+	const hasChainedFollowup =
+		job.chainedFollowup ??
+		(isUuidJobId(result?.followup_job_id) && result.followup_job_id.trim() !== job.id);
 
 	if (kind === 'sync' || job.actionKey === 'sync') {
+		if (hasChainedFollowup) return null;
 		const errors = Array.isArray(result?.errors) ? result.errors : [];
 		if (errors.length > 0) {
 			return `Sources refreshed with ${errors.length} source${errors.length === 1 ? '' : 's'} needing attention.`;
@@ -335,7 +340,11 @@ export function formatCompletedJobNotice(job: SettledJobRecord): string | null {
 		return 'Sources scanned and recommendations refreshed.';
 	}
 	if (kind === 'rebuild_embeddings' || job.actionKey === 'rebuild-embeddings') {
+		if (result?.skipped || hasChainedFollowup) return null;
 		return 'Embeddings rebuilt and recommendations refreshed.';
+	}
+	if (job.actionKey === 'csv-import' || job.actionKey === 'goodreads-csv') {
+		return 'Recommendations refreshed.';
 	}
 	if (kind.startsWith('digest:test:') || job.actionKey.startsWith('digest-test-')) {
 		const channel = kind.startsWith('digest:test:')
@@ -367,9 +376,16 @@ export function formatCompletedJobNotice(job: SettledJobRecord): string | null {
 		if (result?.duplicate) return 'Digest delivery was already sent.';
 		return 'Digest delivery sent.';
 	}
-	if (kind === 'candidate_quality' || job.actionKey.startsWith('catalog-audit-')) {
+	if (
+		kind === 'candidate_quality' ||
+		kind === 'candidate_quality_recovery' ||
+		job.actionKey.startsWith('catalog-audit-')
+	) {
+		if (result?.skipped || Boolean(result?.followup_deferred)) {
+			return null;
+		}
 		const remaining = typeof result?.remaining === 'number' ? result.remaining : null;
-		if (remaining !== null && remaining > 0) return null;
+		if ((remaining !== null && remaining > 0) || hasChainedFollowup) return null;
 		return 'Catalog audit complete and recommendations queued for refresh.';
 	}
 	return null;
@@ -378,7 +394,12 @@ export function formatCompletedJobNotice(job: SettledJobRecord): string | null {
 export function formatFailedJobNotice(job: SettledJobRecord): string {
 	const cleaned = job.error?.trim();
 	if (cleaned) return cleaned;
-	if (job.kind === 'sync' || job.actionKey === 'sync') {
+	if (
+		job.kind === 'sync' ||
+		job.actionKey === 'sync' ||
+		job.actionKey === 'csv-import' ||
+		job.actionKey === 'goodreads-csv'
+	) {
 		return 'Recommendation refresh failed.';
 	}
 	if (job.kind === 'rebuild_embeddings' || job.actionKey === 'rebuild-embeddings') {
@@ -387,7 +408,11 @@ export function formatFailedJobNotice(job: SettledJobRecord): string {
 	if (job.kind.startsWith('source:') || job.sourceId !== null) {
 		return 'Source scan failed.';
 	}
-	if (job.kind === 'candidate_quality' || job.actionKey.startsWith('catalog-audit-')) {
+	if (
+		job.kind === 'candidate_quality' ||
+		job.kind === 'candidate_quality_recovery' ||
+		job.actionKey.startsWith('catalog-audit-')
+	) {
 		return 'Catalog audit failed.';
 	}
 	if (
@@ -402,6 +427,8 @@ export function formatFailedJobNotice(job: SettledJobRecord): string {
 
 function isScoreActionKey(actionKey: string): boolean {
 	return (
+		actionKey === 'csv-import' ||
+		actionKey === 'goodreads-csv' ||
 		actionKey === 'history-rating' ||
 		actionKey === 'history-date' ||
 		actionKey === 'history-delete' ||
@@ -541,7 +568,8 @@ export function createJobTracker(options: CreateJobTrackerOptions = {}) {
 				entry.kind === 'score' ||
 				entry.kind === 'metadata' ||
 				entry.kind === 'goodreads_rss' ||
-				entry.kind.startsWith('association:')
+				entry.kind.startsWith('association:') ||
+				(!entry.kind && isScoreActionKey(entry.actionKey))
 			) {
 				scoringActive = true;
 			}
@@ -619,13 +647,16 @@ export function createJobTracker(options: CreateJobTrackerOptions = {}) {
 				existing.actionKey === 'form';
 			if (input.announceCompletion) existing.announceCompletion = true;
 			if (incomingSeq > existing.trackedSeq) existing.trackedSeq = incomingSeq;
+			if (followupDepth > existing.followupDepth) existing.followupDepth = followupDepth;
 			if (
 				input.actionKey &&
 				input.actionKey !== 'passive' &&
 				input.actionKey !== 'form' &&
 				(hadGenericActionKey ||
 					input.actionKey === 'sync' ||
-					input.actionKey === 'rebuild-embeddings')
+					input.actionKey === 'rebuild-embeddings' ||
+					input.actionKey === 'csv-import' ||
+					input.actionKey === 'goodreads-csv')
 			) {
 				existing.actionKey = input.actionKey;
 			}
@@ -804,6 +835,7 @@ export function createJobTracker(options: CreateJobTrackerOptions = {}) {
 
 					completed.push(settled);
 
+					let chainedFollowup = false;
 					if (result) {
 						const rawBatchFollowup = result.followup_job_id;
 						if (
@@ -811,8 +843,9 @@ export function createJobTracker(options: CreateJobTrackerOptions = {}) {
 							rawBatchFollowup.trim() !== entry.id &&
 							entry.batchDepth < MAX_BATCH_FOLLOWUP_DEPTH
 						) {
-							registerSingleJob(
-								rawBatchFollowup,
+							const followupId = rawBatchFollowup.trim();
+							const wasAdded = registerSingleJob(
+								followupId,
 								{
 									actionKey: entry.actionKey,
 									kindHint: entry.kind || undefined,
@@ -823,6 +856,7 @@ export function createJobTracker(options: CreateJobTrackerOptions = {}) {
 								entry.followupDepth,
 								entry.batchDepth + 1
 							);
+							chainedFollowup = wasAdded || jobs.has(followupId);
 						}
 
 						if (entry.followupDepth < MAX_FOLLOWUP_DEPTH) {
@@ -858,6 +892,7 @@ export function createJobTracker(options: CreateJobTrackerOptions = {}) {
 							}
 						}
 					}
+					settled.chainedFollowup = chainedFollowup;
 				} catch {
 					if (
 						destroyed ||
@@ -1423,6 +1458,9 @@ export function createActionJobCoordinator(options: ActionJobCoordinatorOptions)
 			}
 
 			if (kind === 'score' || kind === 'rebuild_embeddings') {
+				if (result?.skipped) {
+					continue;
+				}
 				if (kind === 'score' && seq > 0 && seq < latestFlushedScoreSeq) {
 					continue;
 				}

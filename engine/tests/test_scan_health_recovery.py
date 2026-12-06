@@ -1183,6 +1183,702 @@ def test_post_audit_marks_all_unverified_sources_and_prevents_one_time_rescan_lo
 
 
 @respx.mock
+def test_outage_scan_records_deferred_status_and_source_refresh_resets_only_outage_quarantines(
+    database, monkeypatch
+):
+    from afterword_engine.quality import (
+        APPLE_BOOKS_SEARCH,
+        QUALITY_VERSION,
+    )
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ],
+    )
+
+    with transaction() as con:
+        con.execute("UPDATE sources SET enabled=0")
+        con.execute("DELETE FROM candidates")
+        perm_id = con.execute(
+            "INSERT INTO sources(name,url,enabled,kind,lifecycle) VALUES(?,?,1,'web','permanent')",
+            ("Outage Feed", "https://feed.example.test/outage.xml"),
+        ).lastrowid
+        one_time_id = con.execute(
+            "INSERT INTO sources(name,url,enabled,kind,lifecycle) VALUES(?,?,1,'web','one_time')",
+            ("One-Time Outage", "https://feed.example.test/one-time-outage.xml"),
+        ).lastrowid
+
+    outage_rss = """<?xml version="1.0"?>
+    <rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/">
+      <channel><title>Outage Books</title>
+        <item>
+          <title>Children of Time</title>
+          <dc:creator>Adrian Tchaikovsky</dc:creator>
+          <link>https://feed.example.test/books/children-of-time</link>
+        </item>
+        <item>
+          <title>Project Hail Mary</title>
+          <dc:creator>Andy Weir</dc:creator>
+          <link>https://feed.example.test/books/project-hail-mary</link>
+        </item>
+      </channel>
+    </rss>"""
+
+    respx.get(url__regex=r"^https://93\.184\.216\.34/.*").mock(
+        return_value=httpx.Response(
+            200, headers={"content-type": "application/rss+xml"}, text=outage_rss
+        )
+    )
+    ol_route = respx.get(OPEN_LIBRARY_SEARCH).mock(
+        return_value=httpx.Response(503, json={"error": "Service Unavailable"})
+    )
+    gb_route = respx.get(GOOGLE_BOOKS_SEARCH).mock(
+        return_value=httpx.Response(503, json={"error": {"code": 503, "message": "Unavailable"}})
+    )
+    ab_route = respx.get(APPLE_BOOKS_SEARCH).mock(
+        return_value=httpx.Response(503, json={"error": "Unavailable"})
+    )
+
+    perm_result = asyncio.run(handle_job(f"source:{perm_id}"))
+    assert perm_result["collected"] == 2
+    assert row("SELECT last_status FROM sources WHERE id=?", (perm_id,))["last_status"] == "deferred:2"
+
+    one_time_result = asyncio.run(handle_job(f"source:{one_time_id}"))
+    assert one_time_result["collected"] == 2
+    assert (
+        row("SELECT last_status FROM sources WHERE id=?", (one_time_id,))["last_status"]
+        == "deferred:2"
+    )
+    assert asyncio.run(handle_job(f"source:{one_time_id}")) == {
+        "source_id": one_time_id,
+        "skipped": "already_scanned",
+    }
+
+    # Add non-outage quarantined books on perm_id to verify refresh keeps them on 14-day schedule.
+    with transaction() as con:
+        # Mark non-outage quarantined books as shortlisted/saved so RSS pruning keeps them,
+        # verifying source refresh leaves non-outage quarantines on the 14-day schedule.
+        unmatched_id = con.execute(
+            "INSERT INTO candidates(title,author,source_id,status,normalized_key) VALUES(?,?,?,?,?)",
+            ("Unmatched Post", "Columnist A", perm_id, "saved", "unmatched post columnist a"),
+        ).lastrowid
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='quarantine',audit_version=?,audited_at=CURRENT_TIMESTAMP,"
+            "flags_json='[\"catalog_unmatched\"]' WHERE candidate_id=?",
+            (QUALITY_VERSION, unmatched_id),
+        )
+        ambiguous_id = con.execute(
+            "INSERT INTO candidates(title,author,source_id,status,normalized_key) VALUES(?,?,?,?,?)",
+            ("Ambiguous Post", "Columnist B", perm_id, "saved", "ambiguous post columnist b"),
+        ).lastrowid
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='quarantine',audit_version=?,audited_at=CURRENT_TIMESTAMP,"
+            "flags_json='[\"catalog_match_ambiguous\"]' WHERE candidate_id=?",
+            (QUALITY_VERSION, ambiguous_id),
+        )
+
+    with TestClient(app, headers=_auth_headers()) as client:
+        refreshed = client.post(f"/api/sources/{perm_id}/refresh")
+        assert refreshed.status_code == 200
+
+    # Outage rows reset to pending; unmatched and ambiguous stay in quarantine.
+    statuses_after_refresh_request = {
+        item["title"]: item["quality_status"]
+        for item in rows(
+            """SELECT c.title, q.quality_status
+            FROM candidates c
+            JOIN candidate_quality q ON q.candidate_id = c.id
+            WHERE c.source_id = ?""",
+            (perm_id,),
+        )
+    }
+    assert statuses_after_refresh_request == {
+        "Children of Time": "pending",
+        "Project Hail Mary": "pending",
+        "Unmatched Post": "quarantine",
+        "Ambiguous Post": "quarantine",
+    }
+
+    # Also verify handle_job("source:...") resets any remaining outage row directly and restores ok:N.
+    with transaction() as con:
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='quarantine',audited_at=CURRENT_TIMESTAMP,"
+            "flags_json='[\"catalog_provider_unavailable\"]' "
+            "WHERE candidate_id IN (SELECT id FROM candidates WHERE source_id=? AND title='Children of Time')",
+            (perm_id,),
+        )
+
+    healthy_rss = """<?xml version="1.0"?>
+    <rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/">
+      <channel><title>Outage Books</title>
+        <item>
+          <title>Children of Time</title>
+          <dc:creator>Adrian Tchaikovsky</dc:creator>
+          <link>https://feed.example.test/books/children-of-time</link>
+        </item>
+        <item>
+          <title>Project Hail Mary</title>
+          <dc:creator>Andy Weir</dc:creator>
+          <link>https://feed.example.test/books/project-hail-mary</link>
+        </item>
+        <item>
+          <title>Unmatched Post</title>
+          <dc:creator>Columnist A</dc:creator>
+          <link>https://feed.example.test/posts/unmatched-post</link>
+        </item>
+        <item>
+          <title>Ambiguous Post</title>
+          <dc:creator>Columnist B</dc:creator>
+          <link>https://feed.example.test/posts/ambiguous-post</link>
+        </item>
+      </channel>
+    </rss>"""
+    respx.get(url__regex=r"^https://93\.184\.216\.34/.*").mock(
+        return_value=httpx.Response(
+            200, headers={"content-type": "application/rss+xml"}, text=healthy_rss
+        )
+    )
+
+    def healthy_ol(request: httpx.Request) -> httpx.Response:
+        q = str(request.url)
+        if "Children" in q:
+            return httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "/works/OL17352669W",
+                            "title": "Children of Time",
+                            "author_name": ["Adrian Tchaikovsky"],
+                            "isbn": ["9780316452502"],
+                        }
+                    ]
+                },
+            )
+        if "Hail+Mary" in q or "Hail%20Mary" in q:
+            return httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "/works/OL20877610W",
+                            "title": "Project Hail Mary",
+                            "author_name": ["Andy Weir"],
+                            "isbn": ["9780593135204"],
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"docs": []})
+
+    ol_route.mock(side_effect=healthy_ol)
+    gb_route.mock(return_value=httpx.Response(200, json={"items": []}))
+    ab_route.mock(return_value=httpx.Response(200, json={"results": []}))
+
+    asyncio.run(handle_job(f"source:{perm_id}"))
+    assert row("SELECT last_status FROM sources WHERE id=?", (perm_id,))["last_status"] == "ok:4"
+    final_statuses = {
+        item["title"]: item["quality_status"]
+        for item in rows(
+            """SELECT c.title, q.quality_status
+            FROM candidates c
+            JOIN candidate_quality q ON q.candidate_id = c.id
+            WHERE c.source_id = ?""",
+            (perm_id,),
+        )
+    }
+    assert final_statuses == {
+        "Children of Time": "accepted",
+        "Project Hail Mary": "accepted",
+        "Unmatched Post": "quarantine",
+        "Ambiguous Post": "quarantine",
+    }
+
+
+@respx.mock
+def test_retry_quarantined_endpoint_queues_recovery_and_preserves_paused_manual_sweep(database):
+    from afterword_engine.quality import (
+        APPLE_BOOKS_SEARCH,
+        QUALITY_SWEEP_ACTIVE_KEY,
+        QUALITY_SWEEP_COMPLETED_AT_KEY,
+        QUALITY_SWEEP_MODE_KEY,
+        QUALITY_SWEEP_STARTED_AT_KEY,
+        QUALITY_VERSION,
+    )
+
+    earlier_iso = (datetime.now(UTC) - timedelta(hours=1)).isoformat(timespec="microseconds")
+    now_iso = datetime.now(UTC).isoformat(timespec="microseconds")
+
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        source_id = con.execute(
+            "INSERT INTO sources(name,url,enabled,kind,lifecycle,last_status,last_scanned_at) "
+            "VALUES('Quarantined Feed','https://example.com/quarantined',1,'web','permanent','deferred:1',?)",
+            (now_iso,),
+        ).lastrowid
+        accepted_id = con.execute(
+            "INSERT INTO candidates(title,author,source_id,status,normalized_key) VALUES(?,?,?,?,?)",
+            ("Station Eleven", "Emily St. John Mandel", source_id, "recommended", "station eleven emily st john mandel"),
+        ).lastrowid
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',audit_version=?,audited_at=?,"
+            "provider='openlibrary',work_id='/works/OL1W',openlibrary_work_id='/works/OL1W' "
+            "WHERE candidate_id=?",
+            (QUALITY_VERSION, earlier_iso, accepted_id),
+        )
+        outage_id = con.execute(
+            "INSERT INTO candidates(title,author,source_id,status,normalized_key) VALUES(?,?,?,?,?)",
+            ("Piranesi", "Susanna Clarke", source_id, "new", "piranesi susanna clarke"),
+        ).lastrowid
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='quarantine',audit_version=?,audited_at=?,"
+            "flags_json='[\"catalog_provider_unavailable\"]' WHERE candidate_id=?",
+            (QUALITY_VERSION, now_iso, outage_id),
+        )
+        unmatched_id = con.execute(
+            "INSERT INTO candidates(title,author,source_id,status,normalized_key) VALUES(?,?,?,?,?)",
+            ("A Memory Called Empire", "Arkady Martine", source_id, "new", "a memory called empire arkady martine"),
+        ).lastrowid
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='quarantine',audit_version=?,audited_at=?,"
+            "flags_json='[\"catalog_unmatched\"]' WHERE candidate_id=?",
+            (QUALITY_VERSION, now_iso, unmatched_id),
+        )
+        con.execute(
+            "INSERT INTO jobs(id,kind,status,error,created_at,started_at,finished_at,attempts) "
+            "VALUES('failed-manual-sweep-1','candidate_quality','failed','Sweep paused earlier',?,?,?,1)",
+            (now_iso, now_iso, now_iso),
+        )
+        for key, val in (
+            (QUALITY_SWEEP_MODE_KEY, "full"),
+            (QUALITY_SWEEP_STARTED_AT_KEY, now_iso),
+            (QUALITY_SWEEP_ACTIVE_KEY, "1"),
+            (QUALITY_SWEEP_COMPLETED_AT_KEY, ""),
+        ):
+            con.execute(
+                "INSERT INTO settings(key,value,secret) VALUES(?,?,1) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=1",
+                (key, val),
+            )
+
+    with TestClient(app, headers=_auth_headers()) as client:
+        before_quality = client.get("/api/candidates/quality").json()
+        assert before_quality["quarantine_outage_count"] == 1
+        assert before_quality["audit"]["status"] == "failed"
+        assert before_quality["audit"]["mode"] == "full"
+        assert before_quality["audit"]["can_retry"] is True
+
+        queued = client.post(
+            "/api/candidates/audit",
+            json={"retry_quarantined": True},
+        )
+        assert queued.status_code == 200
+        queued_body = queued.json()
+        assert queued_body["mode"] == "incremental"
+        assert queued_body["retry_quarantined"] is True
+        assert queued_body["remaining"] == 2
+        assert queued_body["job_id"]
+
+        # Resumable manual sweep state remains intact and separate from quarantine recovery:
+        assert row(
+            "SELECT value FROM settings WHERE key=?", (QUALITY_SWEEP_MODE_KEY,)
+        )["value"] == "full"
+        assert row(
+            "SELECT value FROM settings WHERE key=?", (QUALITY_SWEEP_ACTIVE_KEY,)
+        )["value"] == "1"
+
+    job_row = row("SELECT kind, status FROM jobs WHERE id=?", (queued_body["job_id"],))
+    assert job_row["kind"] == "candidate_quality_recovery"
+
+    respx.get(OPEN_LIBRARY_SEARCH).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "docs": [
+                    {
+                        "key": "/works/OL20776471W",
+                        "title": "Piranesi",
+                        "author_name": ["Susanna Clarke"],
+                        "isbn": ["9781635575637"],
+                    },
+                    {
+                        "key": "/works/OL20092652W",
+                        "title": "A Memory Called Empire",
+                        "author_name": ["Arkady Martine"],
+                        "isbn": ["9781250186430"],
+                    },
+                ]
+            },
+        )
+    )
+    respx.get(GOOGLE_BOOKS_SEARCH).mock(return_value=httpx.Response(200, json={"items": []}))
+    respx.get(APPLE_BOOKS_SEARCH).mock(return_value=httpx.Response(200, json={"results": []}))
+
+    recovery_result = asyncio.run(handle_job("candidate_quality_recovery"))
+    assert recovery_result["accepted"] == 2
+    assert row("SELECT last_status FROM sources WHERE id=?", (source_id,))["last_status"] == "ok:3"
+    # Manual full sweep remains resumable after quarantine recovery finishes:
+    with TestClient(app, headers=_auth_headers()) as client:
+        after_recovery_quality = client.get("/api/candidates/quality").json()
+        assert after_recovery_quality["audit"]["status"] == "failed"
+        assert after_recovery_quality["audit"]["mode"] == "full"
+        assert after_recovery_quality["audit"]["can_retry"] is True
+
+
+@respx.mock
+def test_ten_book_batch_rate_limit_circuit_breaker_sends_single_probe_per_provider(
+    database, monkeypatch
+):
+    from afterword_engine import quality as quality_module
+    from afterword_engine.quality import (
+        APPLE_BOOKS_SEARCH,
+        audit_candidates,
+    )
+
+    secret_key = "gb-super-secret-quota-key-999"
+    captured_traces: list[list[dict[str, object]]] = []
+    orig_audit_one = quality_module._audit_one
+
+    async def spy_audit_one(*args, **kwargs):
+        res = await orig_audit_one(*args, **kwargs)
+        prov = res.get("metadata_provenance") if isinstance(res, dict) else None
+        if isinstance(prov, dict) and isinstance(prov.get("fetch_trace"), list):
+            captured_traces.append(prov["fetch_trace"])
+        return res
+
+    monkeypatch.setattr(quality_module, "_audit_one", spy_audit_one)
+
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        con.execute(
+            "INSERT INTO settings(key,value,secret) VALUES('association_google_books_api_key',?,1) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=1",
+            (seal(secret_key),),
+        )
+        source_id = con.execute(
+            "INSERT INTO sources(name,url,enabled) VALUES('Batch Source','https://example.com/batch',1)"
+        ).lastrowid
+        candidate_ids = [
+            con.execute(
+                "INSERT INTO candidates(title,author,source_id,status,normalized_key) VALUES(?,?,?,?,?)",
+                (
+                    f"Quota Batch Book {idx}",
+                    f"Batch Author {idx}",
+                    source_id,
+                    "new",
+                    f"quota batch book {idx} batch author {idx}",
+                ),
+            ).lastrowid
+            for idx in range(10)
+        ]
+
+    ol_route = respx.get(OPEN_LIBRARY_SEARCH).mock(
+        return_value=httpx.Response(429, json={"error": "Too Many Requests"})
+    )
+    gb_route = respx.get(GOOGLE_BOOKS_SEARCH).mock(
+        return_value=httpx.Response(
+            403,
+            json={
+                "error": {
+                    "code": 403,
+                    "message": f"Quota exceeded for key {secret_key}",
+                    "errors": [{"reason": "rateLimitExceeded"}],
+                }
+            },
+        )
+    )
+    respx.get(APPLE_BOOKS_SEARCH).mock(
+        return_value=httpx.Response(200, json={"results": []})
+    )
+
+    result = asyncio.run(audit_candidates(only_pending=True, limit=10))
+    assert result["audited"] == 10
+    assert result["quarantine"] == 10
+
+    # Circuit breaker sends exactly 1 probe to Open Library and 1 probe to Google Books across 10 books.
+    assert len(ol_route.calls) == 1
+    assert len(gb_route.calls) == 1
+
+    stored_rows = rows(
+        "SELECT candidate_id, quality_status, flags_json, metadata_retry_status "
+        "FROM candidate_quality "
+        "WHERE candidate_id IN ({}) ORDER BY candidate_id".format(
+            ",".join("?" for _ in candidate_ids)
+        ),
+        tuple(candidate_ids),
+    )
+    provenance_rows = rows("SELECT * FROM metadata_field_provenance")
+    assert len(stored_rows) == 10
+    assert len(captured_traces) == 10
+    for item in stored_rows:
+        assert item["quality_status"] == "quarantine"
+        assert item["metadata_retry_status"] == "google_books_transient"
+        flags = set(json.loads(item["flags_json"]))
+        assert {"catalog_provider_unavailable", "catalog_provider_rate_limited"} <= flags
+        assert secret_key not in item["flags_json"]
+    for prov in provenance_rows:
+        assert secret_key not in json.dumps(prov)
+    saw_initial_ol_probe = False
+    saw_initial_gb_probe = False
+    for trace in captured_traces:
+        assert secret_key not in json.dumps(trace)
+        statuses = {entry["provider"]: entry["status"] for entry in trace}
+        assert statuses["openlibrary"] in {"rate_limited", "rate_limited_cached"}
+        assert statuses["google_books"] in {"rate_limited", "rate_limited_cached"}
+        if statuses["openlibrary"] == "rate_limited":
+            saw_initial_ol_probe = True
+        if statuses["google_books"] == "rate_limited":
+            saw_initial_gb_probe = True
+    assert saw_initial_ol_probe is True
+    assert saw_initial_gb_probe is True
+
+
+@respx.mock
+def test_apple_books_outage_fallback_preserves_retry_status_and_upgrades_on_google_key_save(
+    database,
+):
+    from afterword_engine.quality import (
+        APPLE_BOOKS_SEARCH,
+        audit_candidates,
+        candidate_quality_audit_remaining,
+    )
+
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        source_id = con.execute(
+            "INSERT INTO sources(name,url,enabled) VALUES('Fallback Source','https://example.com/fallback',1)"
+        ).lastrowid
+        candidate_id = con.execute(
+            "INSERT INTO candidates(title,author,source_id,status,normalized_key) VALUES(?,?,?,?,?)",
+            ("Dune", "Frank Herbert", source_id, "new", "dune frank herbert"),
+        ).lastrowid
+
+    ol_route = respx.get(OPEN_LIBRARY_SEARCH).mock(
+        return_value=httpx.Response(503, json={"error": "Service Unavailable"})
+    )
+    gb_route = respx.get(GOOGLE_BOOKS_SEARCH).mock(
+        return_value=httpx.Response(
+            403,
+            json={
+                "error": {
+                    "code": 403,
+                    "message": "Quota exceeded",
+                    "errors": [{"reason": "rateLimitExceeded"}],
+                }
+            },
+        )
+    )
+    respx.get(APPLE_BOOKS_SEARCH).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "resultCount": 1,
+                "results": [
+                    {
+                        "trackId": 597978487,
+                        "trackName": "Dune",
+                        "artistName": "Frank Herbert",
+                        "kind": "ebook",
+                    }
+                ],
+            },
+        )
+    )
+
+    first_audit = asyncio.run(audit_candidates(only_pending=True))
+    assert first_audit["accepted"] == 1
+
+    fallback_quality = row(
+        "SELECT quality_status, provider, flags_json, metadata_retry_status, audited_at "
+        "FROM candidate_quality WHERE candidate_id=?",
+        (candidate_id,),
+    )
+    assert fallback_quality["quality_status"] == "accepted"
+    assert fallback_quality["provider"] == "apple_books"
+    assert "catalog_primary_unavailable" in json.loads(fallback_quality["flags_json"])
+    assert fallback_quality["metadata_retry_status"] == "google_books_transient"
+    assert fallback_quality["audited_at"] is not None
+    assert candidate_quality_audit_remaining() == 0
+
+    ol_route.mock(return_value=httpx.Response(200, json={"docs": []}))
+    gb_route.mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "kind": "books#volumes",
+                "totalItems": 1,
+                "items": [
+                    {
+                        "id": "gb-dune-verified",
+                        "volumeInfo": {
+                            "title": "Dune",
+                            "authors": ["Frank Herbert"],
+                            "industryIdentifiers": [
+                                {"type": "ISBN_13", "identifier": "9780441172719"}
+                            ],
+                        },
+                    }
+                ],
+            },
+        )
+    )
+
+    with TestClient(app, headers=_auth_headers()) as client:
+        saved = client.put(
+            "/api/settings/google-books",
+            json={"api_key": "fresh-verified-google-key", "clear": False},
+        )
+        assert saved.status_code == 200
+        saved_body = saved.json()
+        assert saved_body["job_ids"]["candidate_quality_recovery"] is not None
+
+    assert candidate_quality_audit_remaining() == 1
+
+    upgrade_result = asyncio.run(handle_job("candidate_quality_recovery"))
+    assert upgrade_result["accepted"] == 1
+    upgraded_quality = row(
+        "SELECT quality_status, provider, flags_json, metadata_retry_status, isbn13 "
+        "FROM candidate_quality WHERE candidate_id=?",
+        (candidate_id,),
+    )
+    assert upgraded_quality["quality_status"] == "accepted"
+    assert upgraded_quality["provider"] == "google_books"
+    assert "catalog_primary_unavailable" not in json.loads(upgraded_quality["flags_json"])
+    assert upgraded_quality["metadata_retry_status"] == ""
+    assert upgraded_quality["isbn13"] == "9780441172719"
+
+
+def test_quality_recovery_cooldown_is_isolated_per_profile_and_cleans_up_deleted_profiles(
+    tmp_path, monkeypatch
+):
+    import threading
+    import time
+    from afterword_engine import jobs as jobs_module
+    from afterword_engine.tenancy import ProfileDeletedError, current_profile_id
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "per-profile-cooldown.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+    monkeypatch.setattr(jobs_module, "QUALITY_RECOVERY_COOLDOWN_SECONDS", 60)
+    monkeypatch.delenv("AFTERWORD_SECRET_KEY", raising=False)
+
+    profiles.initialize_auth()
+    profiles.create_first_admin("owner", "owner-password-with-enough-length")
+    alice = profiles.create_account("alice", "alice-password-with-enough-length")
+    bob = profiles.create_account("bob", "bob-password-with-enough-length")
+
+    for pid in ("legacy", alice["profile_id"], bob["profile_id"]):
+        with profile_scope(pid):
+            initialize(seed_demo=False)
+            jobs_module.enqueue_job("candidate_quality_recovery")
+
+    # Direct _claim_profile_job check: legacy cooldown does not block alice.
+    now_mono = time.monotonic()
+    cooldown_map: dict[str, float] = {"legacy": now_mono}
+    ready_profiles: set[str] = set()
+    ready_epochs: dict[str, int] = {}
+    seen_gens: dict[str, int] = {}
+    last_reaped: dict[str, float] = {}
+    retry_after: dict[str, float] = {}
+    fenced: set[str] = set()
+
+    legacy_status, legacy_job, _, _ = jobs_module._claim_profile_job(
+        "legacy",
+        now_mono,
+        ready_profiles,
+        ready_epochs,
+        seen_gens,
+        last_reaped,
+        retry_after,
+        fenced,
+        last_quality_recovery_at=cooldown_map,
+    )
+    assert legacy_status == "idle"
+    assert legacy_job is None
+
+    alice_status, alice_claimed, _, _ = jobs_module._claim_profile_job(
+        alice["profile_id"],
+        now_mono,
+        ready_profiles,
+        ready_epochs,
+        seen_gens,
+        last_reaped,
+        retry_after,
+        fenced,
+        last_quality_recovery_at=cooldown_map,
+    )
+    assert alice_status == "claimed"
+    assert alice_claimed is not None
+    assert alice_claimed["kind"] == "candidate_quality_recovery"
+
+    # Full worker_loop check: legacy completes recovery, bob runs recovery immediately without waiting 60s
+    # (failing so no status='complete' row exists in DB, leaving only in-memory last_quality_recovery_at[bob]),
+    # then a ProfileDeletedError evicts bob's in-memory cooldown entry so re-queued recovery runs immediately.
+    with profile_scope(alice["profile_id"]):
+        with transaction() as con:
+            con.execute("DELETE FROM jobs")
+
+    executed: list[tuple[str, str]] = []
+    stage = "initial_recovery"
+
+    async def run_worker() -> None:
+        nonlocal stage
+        stop = asyncio.Event()
+
+        async def fake_handler(kind: str):
+            nonlocal stage
+            pid = current_profile_id()
+            executed.append((pid, kind))
+            if (
+                pid == bob["profile_id"]
+                and kind == "candidate_quality_recovery"
+                and stage == "initial_recovery"
+            ):
+                raise RuntimeError("Transient recovery failure sets in-memory cooldown")
+            if pid == bob["profile_id"] and kind == "sync":
+                raise ProfileDeletedError(f"Profile {pid} deleted")
+            if (
+                pid == bob["profile_id"]
+                and kind == "candidate_quality_recovery"
+                and stage == "requeued_after_delete"
+            ):
+                stop.set()
+            return {"ok": True}
+
+        orig_profile_ids = profiles.profile_ids
+
+        def patched_profile_ids(*, active_only: bool = True):
+            nonlocal stage
+            pids = orig_profile_ids(active_only=active_only)
+            if (
+                stage == "initial_recovery"
+                and ("legacy", "candidate_quality_recovery") in executed
+                and (bob["profile_id"], "candidate_quality_recovery") in executed
+            ):
+                stage = "trigger_delete"
+                with profile_scope(bob["profile_id"]):
+                    jobs_module.enqueue_job("sync")
+            elif stage == "trigger_delete" and (bob["profile_id"], "sync") in executed:
+                stage = "requeued_after_delete"
+                with profile_scope(bob["profile_id"]):
+                    jobs_module.enqueue_job("candidate_quality_recovery")
+            return pids
+
+        monkeypatch.setattr(profiles, "profile_ids", patched_profile_ids)
+        await asyncio.wait_for(jobs_module.worker_loop(fake_handler, stop), timeout=5.0)
+
+    t_start = time.monotonic()
+    asyncio.run(run_worker())
+
+    assert time.monotonic() - t_start < 5.0
+    assert ("legacy", "candidate_quality_recovery") in executed
+    assert executed.count((bob["profile_id"], "candidate_quality_recovery")) == 2
+    assert (bob["profile_id"], "sync") in executed
+
+
+@respx.mock
 def test_post_audit_source_health_reconciles_deferred_genre_filters_and_job_deltas(
     database, monkeypatch
 ):
