@@ -1,6 +1,7 @@
 import json
 import uuid
 import asyncio
+from collections.abc import Mapping
 import contextvars
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -453,7 +454,7 @@ def _claim_profile_job(
     last_reaped_at: dict[str, float],
     profile_retry_after: dict[str, float],
     fenced_profiles: set[str],
-    last_quality_recovery_at: float | None = None,
+    last_quality_recovery_at: Mapping[str, float] | float | None = None,
 ):
     from .backups import has_restore_journal, recover_interrupted_restore
     from .database import initialize, row
@@ -522,10 +523,15 @@ def _claim_profile_job(
                     return ("idle", None, None, None)
                 if job["kind"] == "candidate_quality_recovery":
                     cooldown = max(0.0, float(QUALITY_RECOVERY_COOLDOWN_SECONDS))
+                    profile_last_recovery_at = (
+                        last_quality_recovery_at.get(profile_id)
+                        if isinstance(last_quality_recovery_at, Mapping)
+                        else last_quality_recovery_at
+                    )
                     recovery_throttled = bool(
                         cooldown > 0
-                        and last_quality_recovery_at is not None
-                        and current - last_quality_recovery_at < cooldown
+                        and profile_last_recovery_at is not None
+                        and current - profile_last_recovery_at < cooldown
                     )
                     if not recovery_throttled and cooldown > 0:
                         cutoff = (
@@ -724,7 +730,7 @@ async def worker_loop(handler, stop):
     seen_restore_generations: dict[str, int] = {}
     profile_retry_after: dict[str, float] = {}
     fenced_profiles: set[str] = set()
-    last_quality_recovery_at: float | None = None
+    last_quality_recovery_at: dict[str, float] = {}
 
     def reset_profile_ready(profile_id: str) -> None:
         ready_profiles.discard(profile_id)
@@ -1064,7 +1070,7 @@ async def worker_loop(handler, stop):
                                     should_record_recovery_cooldown
                                     and job["kind"] == "candidate_quality_recovery"
                                 ):
-                                    last_quality_recovery_at = time.monotonic()
+                                    last_quality_recovery_at[profile_id] = time.monotonic()
                                 stop_watcher.cancel()
                                 heartbeat_stop.set()
                                 outer = asyncio.current_task()
@@ -1080,6 +1086,7 @@ async def worker_loop(handler, stop):
                 seen_restore_generations.pop(profile_id, None)
                 fenced_profiles.discard(profile_id)
                 profile_retry_after.pop(profile_id, None)
+                last_quality_recovery_at.pop(profile_id, None)
             except RestoreEpochError:
                 reset_profile_ready(profile_id)
             except Exception:

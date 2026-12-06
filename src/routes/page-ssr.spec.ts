@@ -1784,4 +1784,98 @@ describe("+page.svelte URL state & Read history initial render", () => {
     expect(body).toContain('name="clearDiscord"');
     expect(body).toContain('name="clearSmtpCredentials"');
   });
+
+  it("renders deferred provider-outage badge, outage count, and Retry quarantined books callout in Settings alongside paused sweeps", async () => {
+    mockPage.url = new URL("http://bookward.test/?view=settings");
+    mockPage.shallow = null;
+
+    const baseRaw = createPageData();
+    const catalogQuality = {
+      statuses: [
+        { quality_status: "accepted", count: 4 },
+        { quality_status: "quarantine", count: 3 },
+      ],
+      quarantine_outage_count: 3,
+      identifiers: { total: 7, with_isbn13: 4, with_catalog_match: 4 },
+      flags: { catalog_provider_unavailable: 3 },
+      version: "candidate-quality-v4",
+      audit: {
+        status: "idle",
+        active: false,
+        mode: "incremental",
+        last_mode: "incremental",
+        batch_size: 50,
+        subbatch_size: 10,
+        remaining: 0,
+        progress: 1,
+        started_at: null as string | null,
+        completed_at: "2026-12-05T10:00:00Z" as string | null,
+        job_id: null as string | null,
+        last_error: null as string | null,
+        can_retry: false,
+      },
+    };
+    const idleRaw = {
+      ...baseRaw,
+      profile: {
+        ...baseRaw.profile,
+        google_books_api_key_set: false,
+      },
+      catalogQuality,
+    };
+    const idleData = await load({
+      url: mockPage.url,
+      data: idleRaw as never,
+    } as never);
+    const { body: idleBody } = render(Page, {
+      props: {
+        data: idleData as never,
+        form: null,
+      },
+    });
+
+    expect(idleBody).toContain("3 deferred");
+    expect(idleBody).toMatch(
+      /4 accepted · 3 quarantined(?:<!--\[0?-->)? \(3 provider outage\)/,
+    );
+    expect(idleBody).toContain(
+      "Catalog provider outage deferred 3 books. Retry now or add a Google Books key.",
+    );
+    expect(idleBody).toContain("Retry quarantined books");
+    expect(idleBody).toContain('name="retryQuarantined" value="true"');
+
+    const pausedRaw = {
+      ...idleRaw,
+      catalogQuality: {
+        ...catalogQuality,
+        audit: {
+          ...catalogQuality.audit,
+          status: "paused",
+          mode: "full",
+          last_mode: "full",
+          remaining: 15,
+          progress: 0.7,
+          last_error: "Catalog sweep paused.",
+          can_retry: true,
+        },
+      },
+    };
+    const pausedData = await load({
+      url: mockPage.url,
+      data: pausedRaw as never,
+    } as never);
+    const { body: pausedBody } = render(Page, {
+      props: {
+        data: pausedData as never,
+        form: null,
+      },
+    });
+
+    expect(pausedBody).toContain("Paused · 15 left");
+    expect(pausedBody).toContain("Full audit paused");
+    expect(pausedBody).toMatch(
+      /4 accepted · 3 quarantined(?:<!--\[0?-->)? \(3 provider outage\)/,
+    );
+    expect(pausedBody).toContain("Retry quarantined books");
+  });
 });

@@ -2649,6 +2649,7 @@ export const actions: Actions = {
       const queuedIds = collectQueuedJobIds(
         result.job_ids?.metadata,
         result.job_ids?.read_metadata,
+        result.job_ids?.candidate_quality_recovery,
       );
       if (result.validation_status === "deferred") {
         return {
@@ -2857,6 +2858,67 @@ export const actions: Actions = {
   },
   auditCatalog: async ({ request }) => {
     const data = await request.formData();
+    const retryQuarantined = ["true", "1", "on"].includes(
+      formText(data, "retryQuarantined").toLowerCase(),
+    );
+    if (retryQuarantined) {
+      try {
+        const queued = await engine<{
+          job_id: string;
+          mode?: string;
+          remaining?: number;
+          quality_summary?: unknown;
+        }>("/api/candidates/audit", {
+          method: "POST",
+          body: JSON.stringify({ retry_quarantined: true }),
+        });
+        const job = await waitForJob(queued.job_id, 2, 250);
+        if (job.status === "failed")
+          return fail(502, {
+            message:
+              sanitizeJobError(job.error) || "Quarantined book retry failed.",
+          });
+        const qualityDelta = extractAuditQualityDelta(
+          job.result,
+          queued.quality_summary,
+        );
+        if (job.status === "complete") {
+          const remaining = parseAuditRemaining(job.result);
+          const followupJobIds = parseAuditFollowupJobIds(job.result);
+          if (remaining !== null && remaining > 0)
+            return withQueuedJobIds(
+              {
+                message: `Quarantined book retry batch finished; ${remaining} book${remaining === 1 ? "" : "s"} remaining in the background.`,
+                reloadWorkspace: false,
+                ...(qualityDelta ? { delta: { catalogQuality: qualityDelta } } : {}),
+              },
+              followupJobIds,
+            );
+          return withQueuedJobIds(
+            {
+              message:
+                "Quarantined book retry complete and recommendations queued for refresh.",
+              reloadWorkspace: true,
+              ...(qualityDelta ? { delta: { catalogQuality: qualityDelta } } : {}),
+            },
+            followupJobIds,
+          );
+        }
+        const remainingSuffix =
+          typeof queued.remaining === "number" && queued.remaining > 0
+            ? ` (${queued.remaining} book${queued.remaining === 1 ? "" : "s"} remaining)`
+            : "";
+        return {
+          message: `Quarantined book retry queued in bounded 50-book batches${remainingSuffix}.`,
+          job_id: queued.job_id,
+          pending: true,
+          reloadWorkspace: false,
+          ...(qualityDelta ? { delta: { catalogQuality: qualityDelta } } : {}),
+        };
+      } catch (error) {
+        return fail(engineStatus(error), { message: message(error) });
+      }
+    }
     const rawMode = formText(data, "mode") || "incremental";
     const parsedMode = z.enum(["incremental", "full"]).safeParse(rawMode);
     if (!parsedMode.success)
@@ -2948,7 +3010,13 @@ export const actions: Actions = {
       return fail(engineStatus(error), { message: message(error) });
     }
   },
-  retryCatalogAudit: async () => {
+  retryCatalogAudit: async (event) => {
+    const data = event?.request ? await event.request.formData() : null;
+    const retryQuarantined =
+      data !== null &&
+      ["true", "1", "on"].includes(
+        formText(data, "retryQuarantined").toLowerCase(),
+      );
     try {
       const queued = await engine<{
         job_id: string;
@@ -2957,14 +3025,20 @@ export const actions: Actions = {
         quality_summary?: unknown;
       }>("/api/candidates/audit", {
         method: "POST",
-        body: JSON.stringify({ retry: true }),
+        body: JSON.stringify(
+          retryQuarantined ? { retry_quarantined: true } : { retry: true },
+        ),
       });
       const job = await waitForJob(queued.job_id, 2, 250, {
         followContinuation: false,
       });
       if (job.status === "failed")
         return fail(502, {
-          message: sanitizeJobError(job.error) || "Catalog audit retry failed.",
+          message:
+            sanitizeJobError(job.error) ||
+            (retryQuarantined
+              ? "Quarantined book retry failed."
+              : "Catalog audit retry failed."),
         });
       const qualityDelta = extractAuditQualityDelta(
         job.result,
@@ -2977,7 +3051,9 @@ export const actions: Actions = {
         if (remaining !== null && remaining > 0)
           return withQueuedJobIds(
             {
-              message: `Catalog audit retry batch finished; ${remaining} book${remaining === 1 ? "" : "s"} remaining in the background.`,
+              message: retryQuarantined
+                ? `Quarantined book retry batch finished; ${remaining} book${remaining === 1 ? "" : "s"} remaining in the background.`
+                : `Catalog audit retry batch finished; ${remaining} book${remaining === 1 ? "" : "s"} remaining in the background.`,
               reloadWorkspace: false,
               delta: qualityDelta
                 ? { catalogQuality: qualityDelta }
@@ -2989,7 +3065,7 @@ export const actions: Actions = {
                       remaining,
                       job_id: queued.job_id,
                       last_error: null,
-                      can_retry: false,
+                      ...(retryQuarantined ? {} : { can_retry: false }),
                     },
                   },
             },
@@ -2997,12 +3073,43 @@ export const actions: Actions = {
           );
         return withQueuedJobIds(
           {
-            message: "Catalog audit complete and recommendations queued for refresh.",
+            message: retryQuarantined
+              ? "Quarantined book retry complete and recommendations queued for refresh."
+              : "Catalog audit complete and recommendations queued for refresh.",
             reloadWorkspace: true,
             ...(qualityDelta ? { delta: { catalogQuality: qualityDelta } } : {}),
           },
           followupJobIds,
         );
+      }
+      if (retryQuarantined) {
+        const remainingSuffix =
+          typeof queued.remaining === "number" && queued.remaining > 0
+            ? ` (${queued.remaining} book${queued.remaining === 1 ? "" : "s"} remaining)`
+            : "";
+        return {
+          message: `Quarantined book retry queued in bounded 50-book batches${remainingSuffix}.`,
+          job_id: queued.job_id,
+          pending: true,
+          reloadWorkspace: false,
+          delta: qualityDelta
+            ? { catalogQuality: qualityDelta }
+            : {
+                catalogAuditPatch: {
+                  status:
+                    job.status === "running"
+                      ? ("running" as const)
+                      : ("queued" as const),
+                  active: true,
+                  mode: retryMode,
+                  ...(typeof queued.remaining === "number"
+                    ? { remaining: queued.remaining }
+                    : {}),
+                  job_id: queued.job_id,
+                  last_error: null,
+                },
+              },
+        };
       }
       return {
         message: `Catalog audit retry queued (${queued.job_id.slice(0, 8)}).`,

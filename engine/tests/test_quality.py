@@ -1172,22 +1172,46 @@ def test_fetch_catalog_json_registers_trace_before_await_and_handles_json_edges(
 
 
 @pytest.mark.parametrize(
-    ("provider_fn", "status_code", "expected_status"),
+    ("provider_fn", "status_code", "payload", "expected_status"),
     [
-        (_open_library_match, 429, "http_error"),
-        (_open_library_match, 403, "http_error"),
-        (_open_library_match, 503, "http_error"),
-        (_google_books_match, 429, "rate_limited"),
-        (_google_books_match, 403, "http_error"),
-        (_google_books_match, 503, "http_error"),
-        (_apple_books_match, 403, "rate_limited"),
-        (_apple_books_match, 429, "rate_limited"),
-        (_apple_books_match, 503, "http_error"),
+        (_open_library_match, 429, {"error": "throttled"}, "rate_limited"),
+        (_open_library_match, 403, {"error": "throttled"}, "credential_error"),
+        (_open_library_match, 503, {"error": "throttled"}, "server_error"),
+        (_google_books_match, 429, {"error": "throttled"}, "rate_limited"),
+        (
+            _google_books_match,
+            403,
+            {
+                "error": {
+                    "code": 403,
+                    "message": "Quota exceeded for quota metric",
+                    "errors": [{"reason": "rateLimitExceeded"}],
+                }
+            },
+            "rate_limited",
+        ),
+        (
+            _google_books_match,
+            403,
+            {
+                "error": {
+                    "code": 403,
+                    "message": "Daily Limit Exceeded",
+                    "errors": [{"reason": "quotaExceeded"}],
+                }
+            },
+            "rate_limited",
+        ),
+        (_google_books_match, 403, {"error": "throttled"}, "credential_error"),
+        (_google_books_match, 503, {"error": "throttled"}, "server_error"),
+        (_apple_books_match, 403, {"error": "throttled"}, "rate_limited"),
+        (_apple_books_match, 429, {"error": "throttled"}, "rate_limited"),
+        (_apple_books_match, 503, {"error": "throttled"}, "server_error"),
     ],
 )
-def test_provider_match_rate_limit_status_sets(provider_fn, status_code, expected_status):
+def test_provider_match_rate_limit_status_sets(provider_fn, status_code, payload, expected_status):
     def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(status_code, json={"error": "throttled"})
+        return httpx.Response(status_code, json=payload)
 
     async def run():
         trace: list[dict[str, object]] = []

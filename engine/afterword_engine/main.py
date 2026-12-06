@@ -1134,6 +1134,8 @@ def sync_post_audit_source_health() -> int:
                 s.last_status AS last_status,
                 COALESCE(SUM(CASE WHEN COALESCE(q.quality_status, 'pending') = 'accepted' THEN 1 ELSE 0 END), 0) AS accepted_count,
                 COALESCE(SUM(CASE WHEN COALESCE(q.quality_status, 'pending') = 'pending' THEN 1 ELSE 0 END), 0) AS pending_count,
+                COALESCE(SUM(CASE WHEN COALESCE(q.quality_status, 'pending') = 'quarantine' THEN 1 ELSE 0 END), 0) AS quarantine_count,
+                COALESCE(SUM(CASE WHEN COALESCE(q.quality_status, 'pending') = 'quarantine' AND COALESCE(q.flags_json, '') LIKE '%catalog_provider_unavailable%' THEN 1 ELSE 0 END), 0) AS outage_quarantine_count,
                 COUNT(c.id) AS total_count
             FROM sources s
             LEFT JOIN candidates c ON (
@@ -1145,20 +1147,29 @@ def sync_post_audit_source_health() -> int:
             )
             LEFT JOIN candidate_quality q ON q.candidate_id = c.id
             WHERE s.kind = 'web'
-              AND (s.last_status LIKE 'ok:%' OR s.last_status = 'unverified:0')
+              AND (
+                s.last_status LIKE 'ok:%'
+                OR s.last_status = 'unverified:0'
+                OR s.last_status LIKE 'deferred:%'
+              )
             GROUP BY s.id, s.last_status"""
         ).fetchall()
         for entry in candidates_by_source:
             current_status = str(entry["last_status"] or "")
             accepted_count = int(entry["accepted_count"] or 0)
             pending_count = int(entry["pending_count"] or 0)
+            quarantine_count = int(entry["quarantine_count"] or 0)
+            outage_quarantine_count = int(entry["outage_quarantine_count"] or 0)
             total_count = int(entry["total_count"] or 0)
             next_status = current_status
-            if current_status.startswith("ok:"):
-                if total_count > 0 and accepted_count == 0 and pending_count == 0:
+            if accepted_count > 0:
+                if current_status == "unverified:0" or current_status.startswith("deferred:"):
+                    next_status = f"ok:{accepted_count}"
+            elif total_count > 0 and pending_count == 0:
+                if quarantine_count > 0 and outage_quarantine_count == quarantine_count:
+                    next_status = f"deferred:{outage_quarantine_count}"
+                else:
                     next_status = "unverified:0"
-            elif current_status == "unverified:0" and accepted_count > 0:
-                next_status = f"ok:{accepted_count}"
             if next_status != current_status:
                 con.execute(
                     "UPDATE sources SET last_status=? WHERE id=?",
@@ -1166,6 +1177,38 @@ def sync_post_audit_source_health() -> int:
                 )
                 updated += 1
     return updated
+
+
+def _reset_source_outage_quarantines(source_id: int, *, connection=None) -> int:
+    """Reset outage-quarantined candidates attributed to a refreshed source back to pending."""
+
+    def _apply(con) -> int:
+        return con.execute(
+            """UPDATE candidate_quality
+            SET quality_status='pending',
+                metadata_retry_status='',
+                updated_at=CURRENT_TIMESTAMP
+            WHERE quality_status='quarantine'
+              AND flags_json LIKE '%catalog_provider_unavailable%'
+              AND candidate_id IN (
+                SELECT c.id
+                FROM candidates c
+                WHERE c.status != 'rejected'
+                  AND (
+                    c.source_id = ?
+                    OR EXISTS (
+                      SELECT 1 FROM candidate_sources cs
+                      WHERE cs.candidate_id = c.id AND cs.source_id = ?
+                    )
+                  )
+              )""",
+            (source_id, source_id),
+        ).rowcount
+
+    if connection is not None:
+        return _apply(connection)
+    with transaction() as con:
+        return _apply(con)
 
 
 def _enqueue_post_audit_jobs(*, check_followup: bool = True) -> None:
@@ -1585,6 +1628,7 @@ async def handle_job(kind: str):
             **quality,
             "scored": scored,
             "followup_deferred": followup_deferred,
+            **({"followup_job_id": followup_job_id} if followup_job_id else {}),
             "quality_summary": summary,
         }
     if kind.startswith("source:"):
@@ -1709,6 +1753,7 @@ async def handle_job(kind: str):
         followup_job_id = await asyncio.to_thread(_reconcile_completed_source_scan)
         metadata = await refresh_missing_candidate_metadata()
         await asyncio.to_thread(_enqueue_metadata_if_remaining)
+        await asyncio.to_thread(_reset_source_outage_quarantines, source_id)
         quality = await audit_candidates(only_pending=True, limit=QUALITY_AUDIT_BATCH_SIZE)
         await asyncio.to_thread(_enqueue_post_audit_jobs)
         scored, score_superseded = await _score_all_for_current_settings()
@@ -1742,7 +1787,7 @@ async def handle_job(kind: str):
                 "AND kind NOT IN ('builtin','association') "
                 "AND (lifecycle='permanent' OR ("
                 "lifecycle='one_time' AND last_scanned_at IS NULL "
-                "AND NOT (last_attempted_at IS NOT NULL AND COALESCE(last_status,'') IN ('empty:0','filtered:0','unverified:0'))"
+                "AND NOT (last_attempted_at IS NOT NULL AND (COALESCE(last_status,'') IN ('empty:0','filtered:0','unverified:0') OR COALESCE(last_status,'') LIKE 'deferred:%'))"
                 ")) "
                 "ORDER BY id ASC",
             )
@@ -10475,17 +10520,36 @@ def update_nyt_settings(payload: NYTApiKeyIn):
 
 
 def _one_time_source_completed(source) -> bool:
+    last_status = str(source["last_status"] or "")
     return bool(
         source["last_scanned_at"]
         or (
             source["last_attempted_at"]
-            and str(source["last_status"] or "")
-            in {"empty:0", "filtered:0", "unverified:0"}
+            and (
+                last_status in {"empty:0", "filtered:0", "unverified:0"}
+                or last_status.startswith("deferred:")
+            )
         )
     )
 
 
 def _clear_google_books_metadata_lockouts(con) -> bool:
+    requeued_fallbacks = con.execute(
+        """UPDATE candidate_quality
+        SET audited_at=NULL,
+            metadata_checked_at=NULL,
+            metadata_retry_status='',
+            updated_at=CURRENT_TIMESTAMP
+        WHERE quality_status='accepted'
+          AND flags_json LIKE '%catalog_primary_unavailable%'
+          AND (
+            metadata_retry_status IN ('google_books_transient', 'google_books_error')
+            OR provider='apple_books'
+          )
+          AND candidate_id IN (
+            SELECT id FROM candidates WHERE status!='rejected'
+          )"""
+    ).rowcount
     con.execute(
         """UPDATE candidate_quality
         SET metadata_checked_at=NULL,
@@ -10497,7 +10561,7 @@ def _clear_google_books_metadata_lockouts(con) -> bool:
             SELECT id FROM candidates WHERE status!='rejected'
           )"""
     )
-    requeued = con.execute(
+    requeued_quarantines = con.execute(
         """UPDATE candidate_quality
         SET quality_status='pending',
             metadata_retry_status='',
@@ -10554,16 +10618,20 @@ def _clear_google_books_metadata_lockouts(con) -> bool:
               )
           )"""
     )
-    return bool(requeued)
+    return bool(requeued_fallbacks or requeued_quarantines)
 
 
-def _queue_google_books_metadata_recovery(*, requeued_quality: bool) -> dict[str, int | None]:
-    job_ids = {
+def _queue_google_books_metadata_recovery(*, requeued_quality: bool) -> dict[str, str | int | None]:
+    job_ids: dict[str, str | int | None] = {
         "metadata": enqueue_job("metadata", dedupe=True),
         "read_metadata": enqueue_job("read_metadata", dedupe=True),
     }
     if requeued_quality:
-        _enqueue_candidate_quality_followup()
+        _set_quality_recovery_settings(**{QUALITY_RECOVERY_CHAIN_DEFERRED_UNTIL_KEY: ""})
+        recovery_job_id = _enqueue_candidate_quality_followup() or enqueue_job(
+            "candidate_quality_recovery", dedupe=True
+        )
+        job_ids["candidate_quality_recovery"] = recovery_job_id
     return job_ids
 
 
@@ -11580,6 +11648,7 @@ def refresh_source(source_id: int):
                 "UPDATE sources SET last_scanned_at=NULL, last_attempted_at=NULL WHERE id=?",
                 (source_id,),
             )
+        _reset_source_outage_quarantines(source_id, connection=con)
     _bump_source_scan_generation(source_id)
     job_id = enqueue_followup_job(f"source:{source_id}")
     updated_source = row("SELECT * FROM sources WHERE id=?", (source_id,))
@@ -11813,11 +11882,16 @@ def _queue_candidate_audit(
         if not active_job("candidate_quality_recovery"):
             settings_updates[QUALITY_RECOVERY_CHAIN_STARTED_AT_KEY] = ""
         _set_quality_recovery_settings(**settings_updates)
+        retry_remaining = candidate_quality_audit_remaining(
+            include_quarantined=True,
+            quarantine_before=cutoff,
+        )
         queued: dict[str, Any] = {
             "job_id": enqueue_job("candidate_quality_recovery", dedupe=True),
             "mode": "incremental",
             "retry_quarantined": True,
             "quarantine_retry_days": CATALOG_QUARANTINE_RETRY_DAYS,
+            "remaining": retry_remaining,
         }
         summary = quality_summary()
     else:

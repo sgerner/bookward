@@ -8172,4 +8172,103 @@ describe("page actions", () => {
     expect(fenced.restoreFenced).toBe(true);
     expect(fenced.profile.unreadable_secrets).toEqual([]);
   });
+
+  it("posts retry_quarantined without clearing paused manual sweep state and forwards candidate_quality_recovery on Google Books key save", async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            job_id: "job-quarantine-retry-1",
+            mode: "quarantine_retry",
+            remaining: 3,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ status: "running", error: null, result: null }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ status: "running", error: null, result: null }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            saved: true,
+            google_books_api_key_set: true,
+            validation_status: "verified",
+            validation_warning: "",
+            job_ids: {
+              metadata: "job-meta-21",
+              read_metadata: "job-read-meta-22",
+              candidate_quality_recovery: "job-quality-rec-23",
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const quarantineForm = new FormData();
+    quarantineForm.set("retryQuarantined", "true");
+    const quarantinePending = actions.retryCatalogAudit!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: quarantineForm,
+      }),
+    } as never);
+    await vi.advanceTimersByTimeAsync(2 * 250);
+    const quarantineResult = (await quarantinePending) as {
+      message: string;
+      job_id: string;
+      pending: boolean;
+      reloadWorkspace: boolean;
+      delta: { catalogAuditPatch: Record<string, unknown> };
+    };
+
+    expect(quarantineResult).toEqual({
+      message: "Quarantined book retry queued in bounded 50-book batches (3 books remaining).",
+      job_id: "job-quarantine-retry-1",
+      pending: true,
+      reloadWorkspace: false,
+      delta: {
+        catalogAuditPatch: {
+          status: "queued",
+          active: true,
+          mode: "incremental",
+          remaining: 3,
+          job_id: "job-quarantine-retry-1",
+          last_error: null,
+        },
+      },
+    });
+    expect("can_retry" in quarantineResult.delta.catalogAuditPatch).toBe(false);
+    expect(JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body))).toEqual({
+      retry_quarantined: true,
+    });
+
+    const keyForm = new FormData();
+    keyForm.set("apiKey", acceptedFixtureApiKey);
+    const keyResult = await actions.configureGoogleBooks!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: keyForm,
+      }),
+    } as never);
+    expect(keyResult).toEqual({
+      message: "Google Books API key verified and saved; metadata refresh queued.",
+      delta: {
+        profile: { google_books_api_key_set: true },
+      },
+      job_ids: ["job-meta-21", "job-read-meta-22", "job-quality-rec-23"],
+    });
+  });
 });
