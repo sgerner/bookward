@@ -65,6 +65,7 @@ from .secret_migration import (
 from .secrets import (
     clear_auth_registry_key_cache,
     configured_secret_key,
+    fallback_profile_keys,
     installation_key,
     installation_key_path,
 )
@@ -75,6 +76,8 @@ from .snapshot_manifests import (
     MANIFEST_TEMP_PREFIX,
     SAFETY_BACKUP_RETENTION_COUNT,
     collect_snapshot_counts as _collect_snapshot_counts,
+    collect_snapshot_unreadable_secrets as _collect_snapshot_unreadable_secrets,
+    create_snapshot_key_check as _create_snapshot_key_check,
     manifest_sidecar_path as _manifest_sidecar,
     non_safety_backups,
     partition_backups_for_retention,
@@ -827,16 +830,23 @@ def _has_configured_key() -> bool:
     return configured_secret_key() is not None
 
 
-def _write_generated_key_sidecar(backup_path: Path) -> None:
+def _write_generated_key_sidecar(
+    backup_path: Path, *, key_bytes: bytes | None = None
+) -> None:
     """Keep the generated Fernet key beside its snapshot, mode 0600."""
 
     if _has_configured_key():
         return
-    key_path = installation_key_path()
-    with _key_file_lock(key_path):
-        key = installation_key()
-    Fernet(key)
     sidecar = _key_sidecar(backup_path)
+    if sidecar.is_symlink():
+        raise BackupError("This backup's generated encryption key is invalid.")
+    if key_bytes is not None:
+        key = key_bytes
+    else:
+        key_path = installation_key_path()
+        with _key_file_lock(key_path):
+            key = installation_key()
+    Fernet(key)
     descriptor, name = tempfile.mkstemp(
         prefix=".bookward-key-", suffix=".tmp", dir=sidecar.parent
     )
@@ -849,6 +859,8 @@ def _write_generated_key_sidecar(backup_path: Path) -> None:
             handle.write(key)
             handle.flush()
             os.fsync(handle.fileno())
+        if sidecar.is_symlink():
+            raise BackupError("This backup's generated encryption key is invalid.")
         os.replace(temporary, sidecar)
         _chmod_private_file(sidecar)
     except Exception:
@@ -2637,6 +2649,19 @@ def _create_snapshot_unlocked(*, trigger: str | None = None) -> Path:
         if target.execute("PRAGMA foreign_key_check").fetchone():
             raise BackupError("The database has unresolved references; backup stopped.")
         counts = _collect_snapshot_counts(target)
+        if _has_configured_key():
+            active_key = installation_key()
+            snapshot_ciphers = [
+                Fernet(active_key),
+                *(Fernet(candidate) for candidate in fallback_profile_keys()),
+            ]
+            unreadable_secrets = _collect_snapshot_unreadable_secrets(
+                target, snapshot_ciphers
+            )
+            key_check = _create_snapshot_key_check(active_key)
+        else:
+            unreadable_secrets = None
+            key_check = None
         target.commit()
         target.close()
         target = None
@@ -2646,11 +2671,32 @@ def _create_snapshot_unlocked(*, trigger: str | None = None) -> Path:
         with temporary.open("rb") as handle:
             os.fsync(handle.fileno())
         _write_generated_key_sidecar(destination)
+        if not _has_configured_key():
+            sidecar_path = _key_sidecar(destination)
+            if sidecar_path.is_file() and not sidecar_path.is_symlink():
+                active_key = sidecar_path.read_bytes().strip()
+            else:
+                key_path = installation_key_path()
+                with _key_file_lock(key_path):
+                    active_key = installation_key()
+            snapshot_ciphers = [Fernet(active_key)]
+            ro_target = sqlite3.connect(
+                temporary.resolve().as_uri() + "?mode=ro", uri=True, timeout=30
+            )
+            try:
+                unreadable_secrets = _collect_snapshot_unreadable_secrets(
+                    ro_target, snapshot_ciphers
+                )
+            finally:
+                ro_target.close()
+            key_check = _create_snapshot_key_check(active_key)
         _write_snapshot_manifest(
             destination,
             trigger=resolved_trigger,
             created_at=created_dt.isoformat(),
             counts=counts,
+            unreadable_secrets=unreadable_secrets,
+            key_check=key_check,
         )
         os.replace(temporary, destination)
         _chmod_private_file(destination)
@@ -3246,6 +3292,55 @@ def _clear_restore_journal() -> None:
             os.close(directory_fd)
 
 
+def _count_decryptable_connection_secrets(
+    con: sqlite3.Connection, tables: set[str], cipher: Fernet
+) -> int:
+    decrypted = 0
+    if "settings" in tables:
+        for (raw_value,) in con.execute(
+            "SELECT value FROM settings "
+            "WHERE value LIKE 'fernet:%' AND (secret=1 OR key='goodreads_rss_url')"
+        ):
+            try:
+                cipher.decrypt(str(raw_value).removeprefix("fernet:").encode("utf-8"))
+                decrypted += 1
+            except InvalidToken:
+                continue
+    if "llm_connections" in tables:
+        for (raw_secret,) in con.execute(
+            "SELECT secret FROM llm_connections WHERE secret LIKE 'fernet:%'"
+        ):
+            try:
+                cipher.decrypt(str(raw_secret).removeprefix("fernet:").encode("utf-8"))
+                decrypted += 1
+            except InvalidToken:
+                continue
+    return decrypted
+
+
+def _write_atomic_profile_key_file(key_path: Path, key_bytes: bytes) -> None:
+    if key_path.is_symlink():
+        raise OSError("Secret key file cannot be a symlink")
+    key_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    descriptor, tmp_name = tempfile.mkstemp(
+        prefix=".bookward-key-journal-restore-", suffix=".tmp", dir=key_path.parent
+    )
+    os.fchmod(descriptor, 0o600)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(key_bytes)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if key_path.is_symlink():
+            raise OSError("Secret key file cannot be a symlink")
+        os.replace(tmp_path, key_path)
+        os.chmod(key_path, 0o600)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def clear_interrupted_restore_journal() -> bool:
     with guard_against_offline_auth_restore():
         live_path = profile_database_path()
@@ -3263,17 +3358,24 @@ def clear_interrupted_restore_journal() -> bool:
             ):
                 existed = _has_restore_journal()
                 has_backups = has_profile_backups() if existed else False
+                journal_key = _restore_journal_key_path()
+                journal_key_bytes = (
+                    _read_valid_key_bytes_if_present(journal_key)
+                    if existed
+                    else None
+                )
+                valid_journal_key = (
+                    journal_key if journal_key_bytes is not None else None
+                )
                 if (
                     existed
                     and _file_size(live_path) > 0
-                    and (has_backups or _has_configured_key())
-                ):
-                    journal_key = _restore_journal_key_path()
-                    valid_journal_key = (
-                        journal_key
-                        if _read_valid_key_bytes_if_present(journal_key) is not None
-                        else None
+                    and (
+                        has_backups
+                        or _has_configured_key()
+                        or journal_key_bytes is not None
                     )
+                ):
                     try:
                         with allow_restore_database_access(), transaction() as con:
                             tables = {
@@ -3297,6 +3399,43 @@ def clear_interrupted_restore_journal() -> bool:
                                     valid_journal_key,
                                     allow_unreadable=True,
                                 )
+                            elif journal_key_bytes is not None:
+                                key_path = installation_key_path()
+                                with _key_file_lock(key_path):
+                                    if key_path.is_symlink():
+                                        raise OSError(
+                                            "Secret key file cannot be a symlink"
+                                        )
+                                    live_key_bytes = _read_valid_key_bytes_if_present(
+                                        key_path
+                                    )
+                                    should_restore_key = live_key_bytes is None
+                                    if (
+                                        live_key_bytes is not None
+                                        and journal_key_bytes.strip()
+                                        != live_key_bytes.strip()
+                                    ):
+                                        journal_decrypted = (
+                                            _count_decryptable_connection_secrets(
+                                                con,
+                                                tables,
+                                                Fernet(journal_key_bytes.strip()),
+                                            )
+                                        )
+                                        live_decrypted = (
+                                            _count_decryptable_connection_secrets(
+                                                con,
+                                                tables,
+                                                Fernet(live_key_bytes.strip()),
+                                            )
+                                        )
+                                        should_restore_key = (
+                                            journal_decrypted > live_decrypted
+                                        )
+                                    if should_restore_key:
+                                        _write_atomic_profile_key_file(
+                                            key_path, journal_key_bytes
+                                        )
                     except (sqlite3.Error, OSError) as exc:
                         raise BackupError(
                             "Could not safely update profile recovery state. The restore journal was retained."
@@ -3341,24 +3480,24 @@ def _rollback_key_for_snapshot(
     sidecar = _key_sidecar(safety_path)
     if not sidecar.is_symlink() and sidecar.is_file():
         _validate_key_file(sidecar)
-        _validate_snapshot_key(safety_path, sidecar)
+        _validate_snapshot_key(safety_path, sidecar, allow_unreadable=True)
         return sidecar, _has_configured_key() and not had_key_file
     journal_key = _restore_journal_key_path(journal)
     if not journal_key.is_symlink() and journal_key.is_file():
         _validate_key_file(journal_key)
         if _has_configured_key():
             try:
-                _validate_snapshot_key(safety_path, journal_key)
+                _validate_snapshot_key(safety_path, journal_key, allow_unreadable=True)
             except BackupError:
                 _validate_snapshot_key(safety_path, None, allow_unreadable=True)
             return journal_key, not had_key_file
-        _validate_snapshot_key(safety_path, journal_key)
+        _validate_snapshot_key(safety_path, journal_key, allow_unreadable=True)
         return journal_key, False
     key_source = _restore_key_sidecar(safety_path)
     _validate_snapshot_key(
         safety_path,
         key_source,
-        allow_unreadable=_has_configured_key() and key_source is None,
+        allow_unreadable=True,
     )
     return key_source, (key_source is None or _has_configured_key()) and not had_key_file
 
@@ -3419,8 +3558,7 @@ def recover_interrupted_restore() -> bool:
                     minimum_epoch=_read_file_restore_epoch(live_path),
                     migrate=True,
                     source_key_sidecar=safety_key,
-                    allow_unreadable_secrets=_has_configured_key()
-                    and not _key_sidecar(safety_path).is_file(),
+                    allow_unreadable_secrets=True,
                     recovery_hold_at=rollback_hold_at,
                 )
                 live_safety_key = (
@@ -3788,7 +3926,7 @@ def restore_backup(backup_id: str) -> dict:
         try:
             _validate_snapshot(source)
             selected_key = _restore_key_sidecar(source)
-            _validate_snapshot_key(source, selected_key)
+            _validate_snapshot_key(source, selected_key, allow_unreadable=True)
             with (
                 profile_restore_lock(live_path, purpose="restore"),
                 unbind_restore_epoch(),
@@ -3860,7 +3998,7 @@ def restore_backup(backup_id: str) -> dict:
                     source = _backup_path(backup_id)
                     _validate_snapshot(source)
                     selected_key = _restore_key_sidecar(source)
-                    _validate_snapshot_key(source, selected_key)
+                    _validate_snapshot_key(source, selected_key, allow_unreadable=True)
                     live_hold = (
                         None
                         if had_unrecoverable_journal
@@ -3896,6 +4034,7 @@ def restore_backup(backup_id: str) -> dict:
                         minimum_epoch=_read_file_restore_epoch(live_path),
                         migrate=True,
                         source_key_sidecar=selected_key,
+                        allow_unreadable_secrets=True,
                         recovery_hold_at=hold_timestamp,
                         preserve_recovery_hold=False,
                     )
@@ -3972,8 +4111,7 @@ def restore_backup(backup_id: str) -> dict:
                                     minimum_epoch=_read_file_restore_epoch(live_path),
                                     migrate=True,
                                     source_key_sidecar=safety_key,
-                                    allow_unreadable_secrets=_has_configured_key()
-                                    and not _key_sidecar(safety_backup).is_file(),
+                                    allow_unreadable_secrets=True,
                                     recovery_hold_at=hold_timestamp,
                                 )
                                 live_safety_key = (

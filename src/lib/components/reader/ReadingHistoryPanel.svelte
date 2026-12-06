@@ -924,7 +924,6 @@
                         placeholder="YYYY, YYYY-MM, or YYYY-MM-DD"
                         value={readDateDrafts[item.id] ?? toReadAtInputValue(item.read_at)}
                         readonly={pendingReadDateIds.has(item.id)}
-                        aria-disabled={pendingReadDateIds.has(item.id)}
                         aria-busy={pendingReadDateIds.has(item.id)}
                         onfocus={() => onRefreshToday?.()}
                         oninput={(event) => {

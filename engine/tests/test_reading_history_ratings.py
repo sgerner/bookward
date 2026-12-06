@@ -3473,7 +3473,10 @@ def test_reading_history_and_mark_read_expose_contributors_and_isbn(
     initialize(seed_demo=False)
     headers = authenticated_headers()
     client = TestClient(app, headers=headers)
-    token_resp = client.post("/api/settings/api-tokens", json={"name": "metadata-cli"})
+    token_resp = client.post(
+        "/api/settings/api-tokens",
+        json={"name": "metadata-cli", "scope": "read_write"},
+    )
     assert token_resp.status_code == 200
     v1_client = TestClient(
         app,

@@ -2918,4 +2918,234 @@ describe("+page.svelte URL state & Read history initial render", () => {
     },
     30_000,
   )
+
+  it("renders Backup & recovery warning, clear forms, and tolerated unreadable snapshot counts for nyt_api_key and association_librarything_api_key", async () => {
+    mockPage.url = new URL("http://bookward.test/?view=settings");
+    mockPage.shallow = null;
+
+    const raw = createPageData();
+    raw.profile.unreadable_secrets = [
+      "nyt_api_key",
+      "association_librarything_api_key",
+    ];
+    Object.assign(raw.backupStatus, {
+      enabled: true,
+      retention_count: 7,
+      backups: [
+        {
+          id: "bookward-20261204T143000Z-aaaa1111",
+          created_at: "2026-12-04T14:30:00+00:00",
+          size_bytes: 628 * 1024,
+          trigger: "scheduled",
+          reads_count: 42,
+          shortlist_count: 6,
+          sources_count: 11,
+          unreadable_secrets_count: 2,
+        },
+      ],
+    });
+
+    const data = await load({
+      url: mockPage.url,
+      data: raw as never,
+    } as never);
+    const { body } = render(Page, {
+      props: {
+        data: data as never,
+        form: null,
+      },
+    });
+
+    expect(body).toContain(
+      "2 saved credentials cannot be decrypted with the current key",
+    );
+    expect(body).toContain(
+      "Snapshots stay restorable by skipping known unreadable keys. Clear stale legacy credentials below to silence this warning.",
+    );
+    expect(body).toContain("New York Times Books API");
+    expect(body).toContain("LibraryThing recommendations");
+    expect(body).toContain('action="?/clearNytKey"');
+    expect(body).toContain('action="?/clearLibraryThingKey"');
+    expect(body).toContain(
+      'aria-label="Clear saved key for New York Times Books API"',
+    );
+    expect(body).toContain(
+      'aria-label="Clear saved key for LibraryThing recommendations"',
+    );
+    expect(body).toContain(
+      "42 reads · 6 shortlisted · 11 sources · 2 unreadable keys tolerated",
+    );
+  });
+
+  it(
+    "clears unreadable NYT and LibraryThing keys in Settings via use:enhance with invalidateAll:false and preserves focus",
+    async () => {
+      mockPage.url = new URL("http://bookward.test/?view=settings");
+      mockPage.shallow = null;
+      const rawData = createPageData();
+      rawData.profile.unreadable_secrets = [
+        "nyt_api_key",
+        "association_librarything_api_key",
+      ];
+      Object.assign(rawData.backupStatus, {
+        enabled: true,
+        retention_count: 7,
+        backups: [],
+      });
+      const domData = await load({
+        url: mockPage.url,
+        data: rawData as never,
+      } as never);
+
+      const bundle = await compileSvelteClientBundle({
+        entryFile: "src/routes/__clear_unreadable_keys_entry.ts",
+        includeTailwindAndLayoutCss: false,
+        files: {
+          "src/routes/__clear_unreadable_keys_entry.ts": `
+            import { mount } from 'svelte';
+            import Page from './+page.svelte';
+            import { page } from '$app/state';
+
+            window.__recordedActions = [];
+            window.__mockFormAction = async ({ action, formData }) => {
+              const actionName = action.search;
+              let recordedUpdateOpts = null;
+              const isNyt = actionName === '?/clearNytKey';
+              return {
+                result: {
+                  type: 'success',
+                  status: 200,
+                  data: isNyt
+                    ? {
+                        message: 'New York Times Books API key cleared.',
+                        reloadWorkspace: false,
+                        delta: { profile: { nyt_api_key_set: false } },
+                      }
+                    : {
+                        message: 'LibraryThing API key cleared and recommendations provider disabled.',
+                        reloadWorkspace: false,
+                        delta: {
+                          profile: {
+                            associations: {
+                              openlibrary_enabled: false,
+                              openlibrary_contact: '',
+                              librarything_enabled: false,
+                              librarything_api_key_set: false,
+                              google_books_api_key_set: false,
+                            },
+                          },
+                        },
+                      },
+                },
+                apply: async (opts) => {
+                  recordedUpdateOpts = opts;
+                  window.__recordedActions.push({
+                    action: actionName,
+                    profileId: formData.get('__profile_id'),
+                    view: formData.get('view'),
+                    invalidateAll: opts?.invalidateAll,
+                  });
+                },
+              };
+            };
+
+            window.fetch = async () =>
+              new Response('{}', {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              });
+            navigator.sendBeacon = () => true;
+
+            const initialUrl = new URL('http://bookward.test/?view=settings');
+            window.history.replaceState({}, '', initialUrl.toString());
+            page.url = initialUrl;
+            page.data = ${JSON.stringify(domData)};
+            mount(Page, {
+              target: document.getElementById('app'),
+              props: { data: page.data, form: null },
+            });
+          `,
+        },
+      });
+
+      const session = await CdpBrowserSession.launch({ width: 1280, height: 900 });
+      try {
+        await session.loadBundle(bundle);
+        const result = await session.evaluate<{
+          initialHeading: string;
+          afterNytHeading: string;
+          activeAfterNytLabel: string;
+          warningPresentAfterBoth: boolean;
+          activeInsideBackupRecoveryAfterBoth: boolean;
+          recordedActions: Array<{
+            action: string;
+            profileId: string | null;
+            view: string | null;
+            invalidateAll: boolean | undefined;
+          }>;
+        }>(`
+          (async () => {
+            await new Promise((r) => setTimeout(r, 30));
+            const warning = () => document.querySelector('[data-unreadable-credentials-warning]');
+            const initialHeading = (warning()?.querySelector('h3')?.textContent ?? '').trim();
+
+            const nytBtn = document.querySelector('button[aria-label="Clear saved key for New York Times Books API"]');
+            nytBtn?.focus();
+            nytBtn?.click();
+            await new Promise((r) => setTimeout(r, 40));
+
+            const afterNytHeading = (warning()?.querySelector('h3')?.textContent ?? '').trim();
+            const activeAfterNytLabel = document.activeElement?.getAttribute('aria-label') ?? '';
+
+            const ltBtn = document.querySelector('button[aria-label="Clear saved key for LibraryThing recommendations"]');
+            ltBtn?.click();
+            await new Promise((r) => setTimeout(r, 40));
+
+            const warningPresentAfterBoth = Boolean(warning());
+            const activeInsideBackupRecoveryAfterBoth = Boolean(
+              document.activeElement?.closest('#backup-recovery'),
+            );
+
+            return {
+              initialHeading,
+              afterNytHeading,
+              activeAfterNytLabel,
+              warningPresentAfterBoth,
+              activeInsideBackupRecoveryAfterBoth,
+              recordedActions: window.__recordedActions,
+            };
+          })()
+        `);
+
+        expect(result.initialHeading).toBe(
+          "2 saved credentials cannot be decrypted with the current key",
+        );
+        expect(result.afterNytHeading).toBe(
+          "1 saved credential cannot be decrypted with the current key",
+        );
+        expect(result.activeAfterNytLabel).toBe(
+          "Clear saved key for LibraryThing recommendations",
+        );
+        expect(result.warningPresentAfterBoth).toBe(false);
+        expect(result.activeInsideBackupRecoveryAfterBoth).toBe(true);
+        expect(result.recordedActions).toEqual([
+          {
+            action: "?/clearNytKey",
+            profileId: "profile-1",
+            view: "settings",
+            invalidateAll: false,
+          },
+          {
+            action: "?/clearLibraryThingKey",
+            profileId: "profile-1",
+            view: "settings",
+            invalidateAll: false,
+          },
+        ]);
+      } finally {
+        await session.close();
+      }
+    },
+    30_000,
+  );
 });

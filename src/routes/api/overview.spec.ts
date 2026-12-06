@@ -364,28 +364,6 @@ describe("/api/overview endpoint", () => {
     ];
 
     for (const testCase of cases) {
-      const fullPayload = {
-        ...testCase.slicePayload,
-        counts: {
-          ...(testCase.slicePayload.counts as Record<string, number>),
-          sources: 42,
-          recommended_candidates: 17,
-        },
-        sources: [
-          {
-            id: 1,
-            name: "Built-in Feed",
-            url: "https://feeds.example/rss",
-            enabled: 1,
-            is_default: 1,
-          },
-        ],
-        settings: {
-          embedding_backend: "local",
-          api_tokens: [{ id: 1, name: "cli" }],
-        },
-      };
-
       engineMock.mockResolvedValueOnce(testCase.slicePayload);
       const response = await GET({
         url: new URL(`http://bookward.test/api/overview?${testCase.query}`),
@@ -394,7 +372,7 @@ describe("/api/overview endpoint", () => {
 
       expect(response.status).toBe(200);
       expect(engineMock).toHaveBeenLastCalledWith(testCase.expectedPath);
-      expect(body).toEqual(mapOverviewSlicePayload(fullPayload as never));
+		expect(body).toEqual(mapOverviewSlicePayload(testCase.slicePayload as never));
       expect(body).not.toHaveProperty("sources");
       expect(body).not.toHaveProperty("settings");
     }

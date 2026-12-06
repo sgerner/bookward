@@ -2674,9 +2674,10 @@ describe("triage focus handoff and Undo StatusRegion in headless Chromium", () =
         () => waitlistBtn.getAttribute('aria-busy') === 'true',
         'waitlist in-flight pending state',
       );
-      const bulkBtn = Array.from(dialog.querySelectorAll('button')).find((b) =>
+      const getBulkButton = () => Array.from(dialog.querySelectorAll('button')).find((b) =>
         (b.textContent || '').includes('Add high-confidence matches'),
       );
+      let bulkBtn = getBulkButton();
       const firstAddBtn = dialog.querySelector('article button');
       const bulkDisabledWhileWaitlistPending = bulkBtn?.getAttribute('aria-disabled') === 'true';
       const addDisabledWhileWaitlistPending = firstAddBtn?.getAttribute('aria-disabled') === 'true';
@@ -2692,9 +2693,10 @@ describe("triage focus handoff and Undo StatusRegion in headless Chromium", () =
       await waitFor(
         () =>
           Boolean(dialog.querySelector('#librarr-search-error')) &&
-          bulkBtn.getAttribute('aria-busy') === 'false',
+          getBulkButton()?.getAttribute('aria-busy') === 'false',
         'bulk partial failure alert',
       );
+      bulkBtn = getBulkButton();
       const bulkFirstAttemptError = (dialog.querySelector('#librarr-search-error')?.textContent || '').trim();
 
       // Bulk retry attempt 2: alpha-1 returns 'already_added' (no duplicate POST), alpha-2 succeeds -> closes modal without error!

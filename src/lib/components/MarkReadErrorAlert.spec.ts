@@ -91,10 +91,10 @@ describe('MarkReadErrorAlert and createMarkReadSubmit', () => {
 		);
 		expect(whilePending).not.toMatch(/id="mark-read-date"[^>]*\sdisabled(?:=""|(?=[\s>]))/);
 		expect(whilePending).toMatch(
-			/aria-label="Close Mark Read dialog"[^>]*\sdisabled(?:=""|(?=[\s>]))/
+			/aria-label="Close Mark Read dialog"[^>]*aria-disabled="true"/
 		);
 		expect(whilePending).toMatch(
-			/<button[^>]*\sdisabled(?:=""|(?=[\s>]))[^>]*>Not yet<\/button>/
+			/<button[^>]*aria-disabled="true"[^>]*>Not yet<\/button>/
 		);
 		expect(whilePending).toMatch(
 			/type="submit"[^>]*aria-disabled="true"[^>]*aria-busy="true"/

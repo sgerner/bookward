@@ -2968,19 +2968,25 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
             const pendingActiveElementId = document.activeElement ? document.activeElement.id : null;
             const pendingDateReadOnly = dateInput.readOnly;
             const pendingSubmitAriaDisabled = submitBtn.getAttribute('aria-disabled');
-            const pendingCloseDisabled = closeBtn.disabled;
-            const pendingCancelDisabled = cancelBtn.disabled;
+            const pendingCloseDisabled = closeBtn.getAttribute('aria-disabled') === 'true';
+            const pendingCancelDisabled = cancelBtn.getAttribute('aria-disabled') === 'true';
             const toggleBtns = Array.from(
               dialog.querySelectorAll('[role="group"][aria-label="When did you read this book?"] button'),
             );
-            const pendingToggleDisabled = toggleBtns.every((b) => b.disabled);
+            const pendingToggleDisabled = toggleBtns.every(
+              (b) => b.getAttribute('aria-disabled') === 'true' || b.disabled,
+            );
             const clearBtn = Array.from(dialog.querySelectorAll('button[type="button"]')).find(
               (b) => (b.textContent || '').trim() === 'Clear date',
             );
-            const pendingClearDisabled = Boolean(clearBtn && clearBtn.disabled);
+            const pendingClearDisabled = Boolean(
+              clearBtn && (clearBtn.getAttribute('aria-disabled') === 'true' || clearBtn.disabled),
+            );
             const pendingStarDisabled = Array.from(
               dialog.querySelectorAll('.star-rating-btn, .star-rating-select'),
-            ).every((el) => el.disabled);
+            ).every(
+              (el) => el.getAttribute('aria-disabled') === 'true' || el.disabled,
+            );
 
             // Attempt Escape, backdrop click, Close click, and Cancel click while pending
             dialog.dispatchEvent(new Event('cancel', { cancelable: true }));

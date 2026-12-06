@@ -519,7 +519,9 @@ describe("shared reading-history sessions", () => {
     expect(ratingErrors).toEqual([
       "Rating could not be saved. Your change was reverted.",
     ]);
-    expect(dateErrors).toEqual(["Completion date could not be saved."]);
+		expect(dateErrors).toEqual([
+			'Completion date for "Jonathan Strange & Mr Norrell" could not be saved. Your change was reverted.'
+		]);
     expect(ratingScoreRefreshes).toBe(0);
     expect(dateScoreRefreshes).toBe(0);
     expect(cacheEntry.needsScoreRefresh).toBe(false);
@@ -619,8 +621,8 @@ describe("shared reading-history sessions", () => {
     expect(cacheEntry.items[0]?.read_at).toBe("2026-05-05");
     expect(cacheEntry.needsScoreRefresh).toBe(true);
     expect(dateErrors).toEqual([
-      "Completion date could not be saved.",
-      "Date cannot be in the future.",
+			'Completion date for "Jonathan Strange & Mr Norrell" could not be saved. Your change was reverted.',
+			'Completion date for "Jonathan Strange & Mr Norrell" could not be saved: Date cannot be in the future.',
     ]);
     expect(finishedFences).toBe(6);
   });

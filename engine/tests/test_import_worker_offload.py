@@ -624,7 +624,7 @@ def test_warm_20k_csv_reimport_completes_without_rebuilding_metadata_by_read_id_
     assert cold == {
         "imported": 16_000,
         "source": "goodreads_csv",
-        "shelves": {"to-read": 3_500, "currently-reading": 500},
+        "shelves": {"to-read": 3_500, "currently-reading": 500, "did-not-finish": 0},
     }
 
     with transaction() as con:
@@ -661,7 +661,7 @@ def test_warm_20k_csv_reimport_completes_without_rebuilding_metadata_by_read_id_
     assert warm == {
         "imported": 16_000,
         "source": "goodreads_csv",
-        "shelves": {"to-read": 3_500, "currently-reading": 500},
+        "shelves": {"to-read": 3_500, "currently-reading": 500, "did-not-finish": 0},
     }
     # 1 in ExistingReadReconciler.__init__ + 1 in purge_deleted_shelf_evidence (not 16,000+ per row).
     assert index_rebuilds <= 2

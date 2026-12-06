@@ -192,7 +192,7 @@
             labelledBy="mark-read-timing-heading"
             columns={2}
             class="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2"
-            disabled={pending}
+            ariaDisabled={pending}
             options={[
               { value: false, label: "Finished recently" },
               { value: true, label: "Read in the past" },

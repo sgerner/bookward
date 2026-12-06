@@ -3281,7 +3281,7 @@ describe("page actions", () => {
       locals: { user: null },
     } as never);
     expect(overviewUrlPath()).toBe(
-      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources",
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources&track_impressions=false",
     );
     expect(postResult).toMatchObject({
       hydrated: { discover: true, saved: false, decisions: false, history: false },
@@ -3299,7 +3299,7 @@ describe("page actions", () => {
       locals: { user: null },
     } as never);
     expect(overviewUrlPath()).toBe(
-      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources",
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources&track_impressions=false",
     );
 
     // 3. POST with an unrecognized `view` value fails closed on mutation re-renders.
@@ -3315,7 +3315,7 @@ describe("page actions", () => {
       locals: { user: null },
     } as never);
     expect(overviewUrlPath()).toBe(
-      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources",
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources&track_impressions=false",
     );
 
     // 4. x-sveltekit-invalidated on request.url (__data.json) without explicit ?view= fails closed.
@@ -3329,7 +3329,7 @@ describe("page actions", () => {
       locals: { user: null },
     } as never);
     expect(overviewUrlPath()).toBe(
-      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources",
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources&track_impressions=false",
     );
 
     // 5. x-sveltekit-invalidated directly on load `url` without explicit ?view= fails closed.
@@ -3340,7 +3340,7 @@ describe("page actions", () => {
       locals: { user: null },
     } as never);
     expect(overviewUrlPath()).toBe(
-      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources",
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources&track_impressions=false",
     );
 
     // 6. x-sveltekit-invalidated header without explicit ?view= fails closed.
@@ -3353,7 +3353,7 @@ describe("page actions", () => {
       locals: { user: null },
     } as never);
     expect(overviewUrlPath()).toBe(
-      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources",
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources&track_impressions=false",
     );
 
     // 7. Client data reload (`isDataRequest: true`) on Discover requests metadata-only `view=sources`
@@ -3365,7 +3365,7 @@ describe("page actions", () => {
       locals: { user: null },
     } as never);
     expect(overviewUrlPath()).toBe(
-      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources",
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources&track_impressions=false",
     );
     expect(dataReloadResult).toMatchObject({
       recommendation_run_id: "",
@@ -4610,7 +4610,7 @@ describe("page actions", () => {
       reloadWorkspace: false,
       delta: {
         catalogAuditPatch: {
-          status: "queued",
+          status: "running",
           active: true,
           mode: "full",
           remaining: 120,
@@ -8682,7 +8682,7 @@ describe("page actions", () => {
       reloadWorkspace: false,
       delta: {
         catalogAuditPatch: {
-          status: "queued",
+          status: "running",
           active: true,
           mode: "incremental",
           remaining: 3,
@@ -9431,4 +9431,123 @@ describe("page actions", () => {
       },
     });
   })
+
+  it("clears unreadable NYT and LibraryThing API keys while disabling LibraryThing when enabled", async () => {
+    const requests: Array<{ url: string; method: string; body: unknown }> = [];
+    const fetchMock = vi.fn().mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      const body = typeof init?.body === "string" ? JSON.parse(init.body) : null;
+      requests.push({ url, method, body });
+
+      if (url.endsWith("/api/settings/nyt") && method === "PUT") {
+        return new Response(
+          JSON.stringify({ saved: true, api_key_set: false }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/api/associations/settings") && method === "GET") {
+        return new Response(
+          JSON.stringify({
+            openlibrary_enabled: true,
+            openlibrary_contact: "reader@example.com",
+            librarything_enabled: true,
+            librarything_api_key_set: false,
+            google_books_api_key_set: true,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/api/associations/settings") && method === "PUT") {
+        if (body?.librarything_enabled && !body?.librarything_api_key) {
+          return new Response(
+            JSON.stringify({
+              detail: "LibraryThing API key is required when the provider is enabled",
+            }),
+            { status: 400, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            saved: true,
+            associations: {
+              openlibrary_enabled: Boolean(body?.openlibrary_enabled),
+              openlibrary_contact: String(body?.openlibrary_contact ?? ""),
+              librarything_enabled: false,
+              librarything_api_key_set: false,
+              google_books_api_key_set: true,
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ detail: "Unexpected route" }), {
+        status: 404,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const nytCleared = (await actions.clearNytKey!({} as never)) as {
+      message: string;
+      reloadWorkspace: boolean;
+      delta: { profile: { nyt_api_key_set: boolean } };
+    };
+    expect(nytCleared).toEqual({
+      message: "New York Times Books API key cleared.",
+      reloadWorkspace: false,
+      delta: {
+        profile: {
+          nyt_api_key_set: false,
+        },
+      },
+    });
+    expect(requests[0]).toEqual({
+      url: expect.stringMatching(/\/api\/settings\/nyt$/),
+      method: "PUT",
+      body: { api_key: "" },
+    });
+
+    const ltCleared = (await actions.clearLibraryThingKey!({} as never)) as {
+      message: string;
+      reloadWorkspace: boolean;
+      delta: {
+        profile: {
+          associations: {
+            openlibrary_enabled: boolean;
+            openlibrary_contact: string;
+            librarything_enabled: boolean;
+            librarything_api_key_set: boolean;
+            google_books_api_key_set: boolean;
+          };
+        };
+      };
+    };
+    expect(ltCleared).toEqual({
+      message: "LibraryThing API key cleared and recommendations provider disabled.",
+      reloadWorkspace: false,
+      delta: {
+        profile: {
+          associations: {
+            openlibrary_enabled: true,
+            openlibrary_contact: "reader@example.com",
+            librarything_enabled: false,
+            librarything_api_key_set: false,
+            google_books_api_key_set: true,
+          },
+        },
+      },
+    });
+    expect(requests[2]).toEqual({
+      url: expect.stringMatching(/\/api\/associations\/settings$/),
+      method: "PUT",
+      body: {
+        openlibrary_enabled: true,
+        openlibrary_contact: "reader@example.com",
+        librarything_enabled: false,
+        librarything_api_key: "",
+        google_books_api_key: null,
+      },
+    });
+  });
 });

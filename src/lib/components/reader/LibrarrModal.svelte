@@ -345,15 +345,18 @@
     return `${resultIdentity(result)}-${index}`;
   }
 
-  function moveFocusBeforeSearchErrorUnmount() {
+  function moveFocusBeforeSearchErrorUnmount(): HTMLElement | null {
     if (
       typeof document !== "undefined" &&
       searchErrorContainerEl &&
       document.activeElement instanceof Node &&
       searchErrorContainerEl.contains(document.activeElement)
     ) {
-      (searchSubmitButtonEl ?? searchInputEl)?.focus();
+      const target = searchSubmitButtonEl ?? searchInputEl;
+      target?.focus();
+      return target;
     }
+    return null;
   }
 
   function handleLibrarrMediaTypeChange(event: Event) {
@@ -408,7 +411,10 @@
       focusFirstInvalidControl(librarrSearchFormEl);
       return;
     }
-    moveFocusBeforeSearchErrorUnmount();
+    const parkedRetryTarget = moveFocusBeforeSearchErrorUnmount();
+    if (focusContext && parkedRetryTarget) {
+      focusContext.parkedTarget = parkedRetryTarget;
+    }
     const searchedMediaType = librarrMediaType;
     librarrSearchedMediaType = searchedMediaType;
     librarrSearchedQuery = query;
@@ -901,7 +907,7 @@
         </div>
       {/if}
       {#if librarrResults.length}
-        {#if allHighConfidenceLibrarrResults.length > 1 && highConfidenceLibrarrResults.length > 0}<div class="mt-5 flex flex-wrap items-center justify-between gap-3 border border-primary-500/30 preset-tonal-primary p-3 text-sm"><span><strong>{highConfidenceLibrarrResults.length} high-confidence {highConfidenceLibrarrResults.length === 1 ? "match" : "matches"}</strong><span class="ml-1 text-surface-700-300">(Librarr score ≥ 90)</span></span><button type="button" class="btn btn-sm btn-reflow min-h-11 preset-filled-primary-500" onclick={() => void addHighConfidenceLibrarrResults()} aria-disabled={waitlistDisabled || librarrAddingKey !== null || librarrBulkAdding} aria-busy={librarrBulkAdding}>{#if librarrBulkAdding}<RefreshCw size={14} class="animate-spin" /> Adding…{:else}<Library size={14} /> Add high-confidence matches{/if}</button></div>{/if}
+        {#if allHighConfidenceLibrarrResults.length > 1 && highConfidenceLibrarrResults.length > 0}<div class="mt-5 flex flex-wrap items-center justify-between gap-3 border border-primary-500/30 preset-tonal-primary p-3 text-sm"><span><strong>{highConfidenceLibrarrResults.length} high-confidence {highConfidenceLibrarrResults.length === 1 ? "match" : "matches"}</strong><span class="ml-1 text-surface-700-300">(Librarr score ≥ 90)</span></span><button type="button" class="btn btn-sm btn-reflow min-h-11 preset-filled-primary-500" aria-label="Add high-confidence matches to Librarr" onclick={() => void addHighConfidenceLibrarrResults()} aria-disabled={waitlistDisabled || librarrAddingKey !== null || librarrBulkAdding} aria-busy={librarrBulkAdding}>{#if librarrBulkAdding}<RefreshCw size={14} class="animate-spin" /> Adding…{:else}<Library size={14} /> Add high-confidence matches{/if}</button></div>{/if}
         {#if librarrWaitlistAllowed && book}<div
             class="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-surface-200-800/80 preset-tonal-surface p-3 text-sm"
           >

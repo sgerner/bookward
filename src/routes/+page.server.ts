@@ -54,6 +54,12 @@ import {
 } from "#lib/server/recommendations.js";
 import { hasCachedFormData, requestFormData } from "#lib/server/request-context.js";
 import { z } from "zod";
+import {
+  DEFAULT_API_TOKEN_EXPIRATION,
+  DEFAULT_API_TOKEN_SCOPE,
+  validateCustomApiTokenDate,
+  type ApiTokenScope,
+} from "#lib/api-tokens.js";
 import { fallbackBackupStatus, type BackupStatus } from "#lib/backup-status.js";
 import {
   INVALID_LLM_RERANK_MODE_MESSAGE,
@@ -147,6 +153,13 @@ type Overview = {
     goodreads_rss_last_error?: string;
     librarr_media_type: "ebook" | "audiobook";
     google_books_api_key_set?: boolean;
+    associations?: {
+      openlibrary_enabled: boolean;
+      openlibrary_contact: string;
+      librarything_enabled: boolean;
+      librarything_api_key_set: boolean;
+      google_books_api_key_set: boolean;
+    };
     source_sync_interval_hours: number;
     digest: DigestSettings;
     llm_rerank?: {
@@ -932,7 +945,8 @@ async function handleCsvImport(request: Request) {
       job_id?: string | number | null;
     }>(
       "/api/import/csv",
-      { method: "POST", body },
+      { method: "POST", body, signal: request.signal },
+      120_000,
     );
     const provider = formatReadingSourceProvider(result.source);
     const noun = result.imported === 1 ? "book" : "books";
@@ -1263,22 +1277,43 @@ export const actions: Actions = {
     }
   },
   createApiToken: async ({ request }) => {
-    const name = z.string().trim().min(1).max(100).safeParse(
-      (await request.formData()).get("name"),
-    );
+    const data = await request.formData();
+    const name = z.string().trim().min(1).max(100).safeParse(data.get("name"));
     if (!name.success) return fail(400, { message: "Give the API token a name." });
+    const scope = z.enum(["read", "read_write"]).safeParse(
+      data.get("scope") ?? DEFAULT_API_TOKEN_SCOPE,
+    );
+    if (!scope.success) return fail(400, { message: "Choose a valid API token scope." });
+    const expiration = z
+      .enum(["7d", "30d", "90d", "1y", "custom", "never"])
+      .safeParse(data.get("expiration") ?? DEFAULT_API_TOKEN_EXPIRATION);
+    if (!expiration.success)
+      return fail(400, { message: "Choose a valid API token expiration." });
+    const customExpiration =
+      expiration.data === "custom"
+        ? validateCustomApiTokenDate(formText(data, "expires_at"))
+        : null;
+    if (customExpiration && !customExpiration.ok)
+      return fail(400, { message: customExpiration.message });
     try {
       const result = await engine<{
         id?: number;
         name?: string;
         token_prefix?: string;
+        scope?: ApiTokenScope;
+        expires_at?: string | null;
         created_at?: string;
         last_used_at?: string | null;
         revoked_at?: string | null;
         token: string;
       }>("/api/settings/api-tokens", {
         method: "POST",
-        body: JSON.stringify({ name: name.data }),
+        body: JSON.stringify({
+          name: name.data,
+          scope: scope.data,
+          expiration: expiration.data,
+          ...(customExpiration?.ok ? { expires_at: customExpiration.value } : {}),
+        }),
       });
       const tokenMetadata =
         typeof result.id === "number"
@@ -1289,6 +1324,8 @@ export const actions: Actions = {
                 typeof result.token_prefix === "string"
                   ? result.token_prefix
                   : result.token.slice(0, 12),
+              scope: result.scope ?? scope.data,
+              expires_at: result.expires_at ?? null,
               created_at:
                 typeof result.created_at === "string"
                   ? result.created_at
@@ -1323,7 +1360,17 @@ export const actions: Actions = {
         delta: {
           apiTokenRevokedId: id.data,
           ...(Array.isArray(result?.tokens)
-            ? { profile: { api_tokens: result.tokens } }
+            ? {
+                profile: {
+                  api_tokens: result.tokens
+                    .filter((token) => !token.revoked_at)
+                    .map((token) => ({
+                      ...token,
+                      scope: token.scope ?? "read_write",
+                      expires_at: token.expires_at ?? null,
+                    })),
+                },
+              }
             : {}),
         },
       };
@@ -1510,7 +1557,10 @@ export const actions: Actions = {
       });
     }
     if (!parsedReadAt.ok) {
-      return fail(400, { message: parsedReadAt.message });
+      return fail(400, {
+        message: parsedReadAt.message,
+        fieldErrors: { read_at: parsedReadAt.message },
+      });
     }
     try {
       const result = await engine<{
@@ -1518,6 +1568,8 @@ export const actions: Actions = {
         read_id?: number;
         title?: string;
         author?: string;
+        additional_authors?: string;
+        isbn?: string;
         rating?: number | null;
         read_at?: string | null;
         source?: string;
@@ -1567,6 +1619,10 @@ export const actions: Actions = {
                 candidate_id: id.data,
                 title: typeof result.title === "string" ? result.title : "",
                 author: typeof result.author === "string" ? result.author : "",
+                ...(typeof result.additional_authors === "string"
+                  ? { additional_authors: result.additional_authors }
+                  : {}),
+                ...(typeof result.isbn === "string" ? { isbn: result.isbn } : {}),
                 rating: result.rating ?? rating ?? null,
                 read_at:
                   result.read_at !== undefined
@@ -1619,16 +1675,20 @@ export const actions: Actions = {
     const confirmZeroMatch = ["1", "true"].includes(formText(data, "confirmZeroMatch").toLowerCase());
     if (!url.success || !label.success)
       return fail(400, { message: "Add a valid name and public URL." });
-    const name = label.data ?? new URL(url.data).hostname.replace(/^www\./i, "");
     try {
       const preview = await engine<{
         count: number;
         raw_count?: number;
         untagged_count?: number;
         url?: string;
+        title?: string;
       }>("/api/sources/preview", {
         method: "POST",
-        body: JSON.stringify({ url: url.data, filters }),
+        body: JSON.stringify({
+          url: url.data,
+          filters,
+          ...(lifecycle === "one_time" ? { lifecycle } : {}),
+        }),
       });
       const untaggedCount =
         typeof preview.untagged_count === "number" ? preview.untagged_count : 0;
@@ -1636,6 +1696,19 @@ export const actions: Actions = {
         typeof preview.raw_count === "number"
           ? preview.raw_count
           : preview.count + untaggedCount;
+      const previewTitle =
+        typeof preview.title === "string"
+          ? preview.title
+              .replace(/[\u0000-\u001f\u007f-\u009f]/g, " ")
+              .replace(/\s+/g, " ")
+              .trim()
+              .slice(0, 100)
+          : "";
+      const name =
+        label.data ??
+        (previewTitle.length >= 2
+          ? previewTitle
+          : new URL(url.data).hostname.replace(/^www\./i, "").replace(/\.$/, ""));
       const hasDeferredUntagged =
         filters.include_genres.length > 0 && untaggedCount > 0 && rawCount > 0;
       const hasFilters = Boolean(filters.include_genres.length || filters.exclude_genres.length);
@@ -2015,6 +2088,10 @@ export const actions: Actions = {
     const submittedUrlRaw = formText(data, "url");
     const currentUrlRaw = formText(data, "currentUrl");
     const intent = formText(data, "intent") || "save";
+    const sourceLifecycle = z
+      .enum(["permanent", "one_time"])
+      .catch("permanent")
+      .parse(data.get("lifecycle"));
     const confirmZeroMatch = ["1", "true"].includes(
       formText(data, "confirmZeroMatch").toLowerCase(),
     );
@@ -2052,6 +2129,7 @@ export const actions: Actions = {
           raw_count?: number;
           untagged_count?: number;
           url?: string;
+          sample?: Array<{ title?: unknown; author?: unknown }>;
         }>(
           "/api/sources/preview",
           {
@@ -2059,6 +2137,9 @@ export const actions: Actions = {
             body: JSON.stringify({
               url: targetUrl,
               filters,
+              ...(sourceLifecycle === "one_time"
+                ? { lifecycle: sourceLifecycle }
+                : {}),
             }),
           },
         );
@@ -2076,6 +2157,27 @@ export const actions: Actions = {
             : preview.count + previewUntaggedCount;
 
         if (intent === "preview") {
+          const sample = Array.isArray(preview.sample)
+            ? preview.sample
+                .slice(0, 5)
+                .flatMap((item) => {
+                  const title =
+                    typeof item?.title === "string"
+                      ? item.title.replace(/\s+/g, " ").trim().slice(0, 300)
+                      : "";
+                  if (!title) return [];
+                  const rawAuthor =
+                    typeof item?.author === "string"
+                      ? item.author.replace(/\s+/g, " ").trim().slice(0, 200)
+                      : "";
+                  const author = ["unknown", "unknown author"].includes(
+                    rawAuthor.toLowerCase(),
+                  )
+                    ? ""
+                    : rawAuthor;
+                  return [{ title, author }];
+                })
+            : [];
           const messageText =
             hasIncludeGenres && previewUntaggedCount > 0 && previewRawCount > 0
               ? previewCount === 0
@@ -2096,6 +2198,7 @@ export const actions: Actions = {
               untaggedCount: previewUntaggedCount,
               includeGenres: includeGenresRaw,
               excludeGenres: excludeGenresRaw,
+              ...(sample.length ? { sample } : {}),
             },
           };
         }
@@ -2884,6 +2987,63 @@ export const actions: Actions = {
       return fail(engineStatus(error), { message: message(error) });
     }
   },
+  clearNytKey: async () => {
+    try {
+      const result = await engine<{
+        saved: boolean;
+        api_key_set: boolean;
+      }>("/api/settings/nyt", {
+        method: "PUT",
+        body: JSON.stringify({ api_key: "" }),
+      });
+      return {
+        message: "New York Times Books API key cleared.",
+        reloadWorkspace: false,
+        delta: {
+          profile: {
+            nyt_api_key_set: Boolean(result.api_key_set),
+          },
+        },
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
+  clearLibraryThingKey: async () => {
+    try {
+      const current = await engine<{
+        openlibrary_enabled?: boolean;
+        openlibrary_contact?: string;
+        librarything_enabled?: boolean;
+      }>("/api/associations/settings");
+      const saved = await engine<{
+        saved: boolean;
+        associations?: Overview["settings"]["associations"];
+      }>("/api/associations/settings", {
+        method: "PUT",
+        body: JSON.stringify({
+          openlibrary_enabled: Boolean(current?.openlibrary_enabled),
+          openlibrary_contact: String(current?.openlibrary_contact ?? ""),
+          librarything_enabled: false,
+          librarything_api_key: "",
+          google_books_api_key: null,
+        }),
+      });
+      return {
+        message: current?.librarything_enabled
+          ? "LibraryThing API key cleared and recommendations provider disabled."
+          : "LibraryThing API key cleared.",
+        reloadWorkspace: false,
+        delta: {
+          profile: {
+            ...(saved?.associations ? { associations: saved.associations } : {}),
+          },
+        },
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
   configureLlmRerank: async ({ request }) => {
     const data = await request.formData();
     const enabled = data.get("enabled") === "on";
@@ -3011,7 +3171,7 @@ export const actions: Actions = {
         "/api/embeddings/rebuild",
         { method: "POST", body: "{}" },
       );
-      const job = await waitForJob(result.job_id, 20);
+      const job = await waitForJob(result.job_id, 20, 500, true);
       if (job.status === "complete") {
         let skipped = false;
         let followupJobId: string | null = null;
@@ -3050,8 +3210,8 @@ export const actions: Actions = {
           message: sanitizeJobError(job.error) || "Embedding rebuild failed.",
         });
       return {
-        message: `Embedding rebuild is still running (${result.job_id.slice(0, 8)}).`,
-        job_id: result.job_id,
+        message: `Embedding rebuild is still running (${(job.job_id ?? result.job_id).slice(0, 8)}).`,
+        job_id: job.job_id ?? result.job_id,
         pending: true,
         reloadWorkspace: false,
       };
@@ -3065,7 +3225,7 @@ export const actions: Actions = {
         method: "POST",
         body: "{}",
       });
-      const job = await waitForJob(result.job_id, 20);
+      const job = await waitForJob(result.job_id, 20, 500, true);
       if (job.status === "complete") {
         try {
           const parsed = job.result ? JSON.parse(job.result) as { errors?: unknown[] } : {};
@@ -3088,8 +3248,8 @@ export const actions: Actions = {
           message: sanitizeJobError(job.error) || "Recommendation refresh failed.",
         });
       return {
-        message: `Refresh is still running (${result.job_id.slice(0, 8)}).`,
-        job_id: result.job_id,
+        message: `Refresh is still running (${(job.job_id ?? result.job_id).slice(0, 8)}).`,
+        job_id: job.job_id ?? result.job_id,
         pending: true,
         reloadWorkspace: false,
       };
@@ -3567,17 +3727,49 @@ export const actions: Actions = {
   },
 };
 
-async function waitForJob(jobId: string, maxAttempts = 30, delayMs = 500) {
+async function waitForJob(
+  jobId: string,
+  maxAttempts = 30,
+  delayMs = 500,
+  followContinuations = false,
+) {
+  let currentJobId = jobId;
+  let latestJob = {
+    status: "queued",
+    error: null as string | null,
+    result: null as string | null,
+    job_id: currentJobId,
+  };
+  const seenJobIds = new Set([jobId]);
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     await new Promise((resolve) => setTimeout(resolve, delayMs));
     const job = await engine<{
       status: string;
       error: string | null;
       result: string | null;
-    }>(`/api/jobs/${jobId}`);
-    if (job.status === "complete" || job.status === "failed") return job;
+    }>(`/api/jobs/${currentJobId}`);
+    latestJob = { ...job, job_id: currentJobId };
+    if (job.status === "complete" || job.status === "failed") {
+      if (followContinuations && job.status === "complete" && job.result) {
+        try {
+          const result = JSON.parse(job.result) as {
+            followup_job_id?: unknown;
+            skipped?: unknown;
+          };
+          const nextJobId = normalizeQueuedJobId(result?.followup_job_id);
+          if (!result?.skipped && nextJobId && !seenJobIds.has(nextJobId)) {
+            seenJobIds.add(nextJobId);
+            currentJobId = nextJobId;
+            continue;
+          }
+        } catch {
+          // Ignore malformed optional continuation metadata.
+        }
+      }
+      return latestJob;
+    }
   }
-  return { status: "queued", error: null, result: null };
+  return latestJob;
 }
 
 type DigestJobResult = {
