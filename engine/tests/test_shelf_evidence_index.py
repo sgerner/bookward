@@ -1424,3 +1424,870 @@ def test_provider_scoped_purge_across_migrated_and_legacy_rows_through_rotation_
         assert verify_scoring_batch_replay(surviving_trigger_batch)["matches_archived"] is True
         assert verify_decision_evidence_replay(surviving_trigger_run)["matches_archived"] is True
         assert evidence_archive.archive_used_bytes(con) == _expected_evidence_budget_bytes(con)
+
+
+def test_identity_cache_single_parse_across_tables_stage_deltas_and_all_fields(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from afterword_engine import identity as identity_module
+    from afterword_engine.shelf_evidence_index import (
+        ShelfIdentityKeyCache,
+        shelf_evidence_match_entries,
+        snapshot_identity_cache_key,
+    )
+
+    real_parse_fn = identity_module.book_row_exact_and_prefix_match_keys
+    parse_calls: list[dict] = []
+
+    def _counting_parse(item):
+        parse_calls.append(dict(item))
+        return real_parse_fn(item)
+
+    monkeypatch.setattr(
+        identity_module, "book_row_exact_and_prefix_match_keys", _counting_parse
+    )
+
+    # 1) Verify every title, author, ISBN, audit-version, and work-ID field read by
+    #    archive_snapshot_identity_row and _parse_row_identity participates in
+    #    snapshot_identity_cache_key and matches uncached shelf_evidence_match_entries.
+    base_snap = {
+        "id": 900,
+        "title": "The Spear Cuts Through Water: A Novel",
+        "author": "Simon Jimenez",
+        "additional_authors": "",
+        "isbn": "",
+        "isbn10": "",
+        "isbn13": "",
+        "quality_isbn10": "0593156781",
+        "quality_isbn13": "9780593156780",
+        "quality_isbn_verified": 0,
+        "isbn_verified": None,
+        "quality_status": "accepted",
+        "quality_audit_version": "candidate-quality-v5",
+        "audit_version": "",
+        "openlibrary_work_id": "",
+        "quality_openlibrary_work_id": "",
+        "publication_work_id": "",
+        "quality_provider": "google_books",
+        "work_id_provider": "",
+        "provider": "",
+        "quality_work_id": "",
+        "work_id": "",
+        "quality_provider_id": "",
+        "source_url": "https://example.com/books/spear",
+    }
+    field_mutations = [
+        ("title", {"title": "The Vanished Birds: The Lost Captain"}),
+        ("author", {"author": "R.F. Kuang"}),
+        ("additional_authors", {"additional_authors": "Ursula K. Le Guin"}),
+        ("isbn", {"isbn": "9780143127741"}),
+        ("isbn10", {"isbn10": "0143127748"}),
+        ("isbn13", {"isbn13": "9780143127741"}),
+        ("quality_isbn10", {"quality_isbn_verified": 1, "quality_isbn10": "0316769487"}),
+        ("quality_isbn13", {"quality_isbn_verified": 1, "quality_isbn13": "9780316769488"}),
+        (
+            "quality_isbn_verified",
+            {
+                "quality_audit_version": "candidate-quality-v6",
+                "quality_isbn_verified": 1,
+            },
+        ),
+        (
+            "isbn_verified",
+            {
+                "quality_isbn_verified": None,
+                "isbn_verified": 1,
+                "quality_audit_version": "candidate-quality-v6",
+            },
+        ),
+        ("quality_status", {"quality_status": "pending"}),
+        ("quality_audit_version", {"quality_audit_version": "candidate-quality-v6"}),
+        (
+            "audit_version",
+            {"quality_audit_version": "", "audit_version": "candidate-quality-v6"},
+        ),
+        ("openlibrary_work_id", {"openlibrary_work_id": "OL11111W"}),
+        ("quality_openlibrary_work_id", {"quality_openlibrary_work_id": "OL22222W"}),
+        ("publication_work_id", {"publication_work_id": "OL33333W"}),
+        (
+            "quality_provider",
+            {"quality_provider": "apple_books", "quality_provider_id": "id-apple-1"},
+        ),
+        (
+            "work_id_provider",
+            {"quality_provider": "", "work_id_provider": "librarything", "work_id": "lt-7"},
+        ),
+        (
+            "provider",
+            {"quality_provider": "", "provider": "bookwyrm", "work_id": "bw-9"},
+        ),
+        ("quality_work_id", {"quality_work_id": "gb-vol-CaseSensitiveAbC"}),
+        ("work_id", {"work_id": "gb-work-XyZ"}),
+        (
+            "quality_provider_id",
+            {"quality_provider": "apple_books", "quality_provider_id": "apple-777"},
+        ),
+        ("source_url", {"source_url": "https://openlibrary.org/works/OL44444W/Spear"}),
+    ]
+    base_key = snapshot_identity_cache_key(base_snap)
+    shared_cache = ShelfIdentityKeyCache(maxsize=128)
+    assert shelf_evidence_match_entries(
+        base_snap, identity_cache=shared_cache
+    ) == shelf_evidence_match_entries(base_snap)
+    for field_name, patch in field_mutations:
+        mutated = {**base_snap, **patch}
+        mutated_key = snapshot_identity_cache_key(mutated)
+        if patch == {"quality_audit_version": "candidate-quality-v6"}:
+            assert mutated_key != base_key, field_name
+        else:
+            compare_against = (
+                snapshot_identity_cache_key(
+                    {
+                        **base_snap,
+                        "quality_audit_version": "candidate-quality-v6",
+                        "quality_isbn_verified": 0,
+                    }
+                )
+                if field_name in {"quality_isbn_verified", "isbn_verified"}
+                else snapshot_identity_cache_key(
+                    {**base_snap, "quality_audit_version": "", "audit_version": "candidate-quality-v5"}
+                )
+                if field_name == "audit_version"
+                else snapshot_identity_cache_key(
+                    {**base_snap, "quality_provider": "apple_books", "quality_provider_id": "other"}
+                )
+                if field_name == "quality_provider_id"
+                else base_key
+            )
+            assert mutated_key != compare_against, f"Expected cache key change for {field_name}"
+        cached_entries = shelf_evidence_match_entries(mutated, identity_cache=shared_cache)
+        uncached_entries = shelf_evidence_match_entries(mutated)
+        assert cached_entries == uncached_entries, f"Mismatch for {field_name}"
+
+    # Non-OpenLibrary feed URL in CANDIDATE_FIELDS vs omitted source_url in POOL_FIELDS
+    # must produce the exact same identity signature.
+    pool_equivalent = {k: v for k, v in base_snap.items() if k != "source_url"}
+    pool_equivalent["isbn13"] = "978-0-593-13520-4"
+    batch_equivalent = {**base_snap, "isbn13": "9780593135204"}
+    assert snapshot_identity_cache_key(pool_equivalent) == snapshot_identity_cache_key(
+        batch_equivalent
+    )
+
+    # 2) Verify bounded LRU eviction and MRU promotion on ShelfIdentityKeyCache.
+    parse_calls.clear()
+    tiny_cache = ShelfIdentityKeyCache(maxsize=2)
+    b1 = {"id": 1, "title": "First Distinct Title", "author": "Author One"}
+    b2 = {"id": 2, "title": "Second Distinct Title", "author": "Author Two"}
+    b3 = {"id": 3, "title": "Third Distinct Title", "author": "Author Three"}
+    shelf_evidence_match_entries(b1, identity_cache=tiny_cache)
+    shelf_evidence_match_entries(b2, identity_cache=tiny_cache)
+    assert len(parse_calls) == 2
+    assert len(tiny_cache) == 2
+    # Touch b1 so b2 becomes LRU, then insert b3 to evict b2.
+    shelf_evidence_match_entries(b1, identity_cache=tiny_cache)
+    assert len(parse_calls) == 2
+    shelf_evidence_match_entries(b3, identity_cache=tiny_cache)
+    assert len(parse_calls) == 3
+    assert len(tiny_cache) == 2
+    # b1 is still cached (no reparse), whereas b2 was evicted (reparsed once).
+    shelf_evidence_match_entries(b1, identity_cache=tiny_cache)
+    assert len(parse_calls) == 3
+    shelf_evidence_match_entries(b2, identity_cache=tiny_cache)
+    assert len(parse_calls) == 4
+
+    # 3) Verify hydrated compact stage deltas in run_pools_shelf_match_rows_with_status
+    #    reuse cached base-pool keys without reparsing unchanged metadata.
+    parse_calls.clear()
+    stage_delta_pools = {
+        "base": [
+            {
+                "id": 501,
+                "title": "Base Delta Reuse: The First Notebook",
+                "author": "Clare North",
+                "explanation": [GOODREADS_TO_READ_SHELF_EXPLANATION],
+            },
+            {
+                "id": 502,
+                "title": "Late Shelf Delta: The Hidden City",
+                "author": "N. K. Jemisin",
+            },
+        ],
+        "personalized": [
+            {
+                "id": 501,
+                "score": 91.0,
+                "explanation": [COMBINED_TO_READ_SHELF_EXPLANATION],
+            },
+            {
+                "id": 502,
+                "score": 89.0,
+                "explanation": [GOODREADS_TO_READ_SHELF_EXPLANATION],
+            },
+        ],
+        "final": [
+            {
+                "id": 501,
+                "score": 92.0,
+                "explanation": ["On your BookWyrm to-read shelf"],
+            },
+            {
+                "id": 502,
+                "score": 90.0,
+                "explanation": [COMBINED_TO_READ_SHELF_EXPLANATION],
+            },
+        ],
+    }
+    delta_rows, delta_indexed = run_pools_shelf_match_rows_with_status(
+        "run-stage-deltas", stage_delta_pools
+    )
+    assert delta_indexed is True
+    assert len(parse_calls) == 2
+    assert {r[2] for r in delta_rows} == {"goodreads", "storygraph", "bookwyrm"}
+
+    # 4) Seed a pre-v39 database with 6 distinct books repeated across 5 batches,
+    #    5 runs (with compact stage deltas), and 20 exposures, then upgrade via
+    #    backfill_shelf_evidence_matches and verify parse count == 6!
+    base_migrations = [
+        item for item in MIGRATIONS if item[0] < SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION
+    ]
+    db_path = tmp_path / "single_parse_backfill.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    monkeypatch.setattr(settings, "backup_dir", "")
+    monkeypatch.setattr(db_module, "MIGRATIONS", base_migrations)
+    initialize(seed_demo=False)
+
+    distinct_books = [
+        {
+            "id": 100 + idx,
+            "title": f"Repeated Archive Book {idx}: The Long Subtitle",
+            "author": f"Archive Writer {idx}",
+            "isbn13": "9780593135204" if idx == 0 else "",
+            "quality_status": "accepted",
+            "quality_isbn_verified": 0,
+            "quality_audit_version": "candidate-quality-v6",
+            "source_url": f"https://feeds.example.org/item/{idx}",
+        }
+        for idx in range(6)
+    ]
+    with transaction() as con:
+        for b_idx in range(5):
+            bid = f"rep-batch-{b_idx:02d}"
+            b_blob, b_sha, b_len = _compress_payload(
+                {
+                    "schema_version": 2,
+                    "input_selection": {
+                        "to_read_candidate_ids": [b["id"] for b in distinct_books],
+                        "to_read_candidate_sources": {
+                            str(b["id"]): ["goodreads_csv", "storygraph_csv"]
+                            for b in distinct_books
+                        },
+                    },
+                    "candidate_inputs": distinct_books,
+                    "candidate_outputs": [
+                        {
+                            "candidate_id": b["id"],
+                            "on_goodreads_to_read": True,
+                            "explanation": [COMBINED_TO_READ_SHELF_EXPLANATION],
+                        }
+                        for b in distinct_books
+                    ],
+                }
+            )
+            con.execute(
+                "INSERT INTO scoring_batches(id, schema_version, capture_status, captured_at, "
+                "payload_encoding, payload, payload_sha256, payload_bytes) "
+                "VALUES(?, 2, 'complete', '2026-11-01T00:00:00Z', 'zlib-json', ?, ?, ?)",
+                (bid, b_blob, b_sha, b_len),
+            )
+
+        for r_idx in range(5):
+            rid = f"rep-run-{r_idx:02d}"
+            con.execute(
+                "INSERT INTO recommendation_runs(id, policy, policy_version, candidate_count) "
+                "VALUES(?, 'p', 'v1', ?)",
+                (rid, len(distinct_books)),
+            )
+            pool_base = [
+                {
+                    k: v
+                    for k, v in b.items()
+                    if k != "source_url"
+                }
+                | {"explanation": [GOODREADS_TO_READ_SHELF_EXPLANATION]}
+                for b in distinct_books
+            ]
+            r_blob, r_sha, r_len = _compress_payload(
+                {
+                    "schema_version": 2,
+                    "pools": {
+                        "base": pool_base,
+                        "personalized": [
+                            {"id": b["id"], "score": 88.0 + r_idx}
+                            for b in distinct_books
+                        ],
+                        "final": [
+                            {
+                                "id": b["id"],
+                                "score": 90.0 + r_idx,
+                                "explanation": [COMBINED_TO_READ_SHELF_EXPLANATION],
+                            }
+                            for b in distinct_books
+                        ],
+                    },
+                }
+            )
+            con.execute(
+                "INSERT INTO recommendation_run_evidence(run_id, schema_version, capture_status, "
+                "captured_at, payload_encoding, payload, payload_sha256, payload_bytes) "
+                "VALUES(?, 2, 'complete', '2026-11-01T00:00:00Z', 'zlib-json', ?, ?, ?)",
+                (rid, r_blob, r_sha, r_len),
+            )
+            for b in distinct_books[:4]:
+                exp_snap = {
+                    k: v for k, v in b.items() if k != "source_url"
+                } | {
+                    "score": 90.0,
+                    "explanation": [STORYGRAPH_TO_READ_SHELF_EXPLANATION],
+                }
+                con.execute(
+                    "INSERT INTO recommendation_evidence_exposures("
+                    "run_id, candidate_id, identity_hash, rank, score, propensity, "
+                    "presented_at, candidate_snapshot_json, snapshot_status"
+                    ") VALUES(?, ?, ?, 1, 90.0, 1.0, '2026-11-01T00:00:00Z', ?, 'complete')",
+                    (rid, b["id"], f"h-{b['id']}", json.dumps(exp_snap)),
+                )
+
+    parse_calls.clear()
+    with transaction() as con:
+        backfill_shelf_evidence_matches(
+            con,
+            archive_page_size=2,
+            exposure_page_size=3,
+            flush_match_rows=10,
+            flush_parent_rows=2,
+        )
+    assert len(parse_calls) == len(distinct_books)
+
+
+def test_seeded_v38_upgrade_and_staged_restore_match_uncached_backfill(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import shutil
+    from afterword_engine import backups
+
+    base_migrations = [
+        item for item in MIGRATIONS if item[0] < SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION
+    ]
+    full_migrations = list(MIGRATIONS)
+
+    seed_db = tmp_path / "seed_v38.db"
+    monkeypatch.setattr(settings, "db", str(seed_db))
+    monkeypatch.setattr(settings, "backup_dir", "")
+    monkeypatch.setattr(db_module, "MIGRATIONS", base_migrations)
+    initialize(seed_demo=False)
+
+    books = [
+        {
+            "id": 700 + i,
+            "title": f"Seeded Novel {i}: An Autumn Chronicle",
+            "author": f"Writer {i % 3}",
+            "isbn13": "9780593135204" if i == 0 else "",
+            "quality_openlibrary_work_id": f"OL900{i}W" if i % 2 == 0 else "",
+            "quality_status": "accepted",
+            "quality_isbn_verified": 1 if i == 0 else 0,
+            "quality_audit_version": "candidate-quality-v6",
+            "source_url": f"https://catalog.example/items/{i}",
+        }
+        for i in range(8)
+    ]
+
+    with transaction() as con:
+        # Interleave corrupt, incomplete, unkeyed, and valid batches across keyset order.
+        con.execute(
+            "INSERT INTO scoring_batches(id, schema_version, capture_status, captured_at, "
+            "payload_encoding, payload, payload_sha256, payload_bytes) "
+            "VALUES('batch-00-corrupt', 2, 'complete', '2026-11-01T00:00:00Z', 'zlib-json', ?, 'bad', 5)",
+            (b"bad!!",),
+        )
+        con.execute(
+            "INSERT INTO scoring_batches(id, schema_version, capture_status, reason, captured_at) "
+            "VALUES('batch-01-incomplete', 2, 'incomplete', 'quota', '2026-11-01T00:00:00Z')"
+        )
+        unkeyed_blob, unkeyed_sha, unkeyed_len = _compress_payload(
+            {"candidate_outputs": [{"shelf_boost": 6.0}]}
+        )
+        con.execute(
+            "INSERT INTO scoring_batches(id, schema_version, capture_status, captured_at, "
+            "payload_encoding, payload, payload_sha256, payload_bytes) "
+            "VALUES('batch-02-unkeyed', 1, 'complete', '2026-11-01T00:00:00Z', 'zlib-json', ?, ?, ?)",
+            (unkeyed_blob, unkeyed_sha, unkeyed_len),
+        )
+        for idx in range(6):
+            subset = books[idx % 4 : (idx % 4) + 4]
+            blob, sha, raw_len = _compress_payload(
+                {
+                    "schema_version": 2,
+                    "input_selection": {
+                        "to_read_candidate_ids": [b["id"] for b in subset],
+                        "to_read_candidate_sources": {
+                            str(b["id"]): (
+                                ["goodreads_csv"]
+                                if b["id"] % 2 == 0
+                                else ["storygraph_csv", "bookwyrm_csv"]
+                            )
+                            for b in subset
+                        },
+                    },
+                    "candidate_inputs": subset,
+                    "candidate_outputs": [
+                        {
+                            "candidate_id": b["id"],
+                            "on_goodreads_to_read": True,
+                            "explanation": [
+                                GOODREADS_TO_READ_SHELF_EXPLANATION
+                                if b["id"] % 2 == 0
+                                else STORYGRAPH_TO_READ_SHELF_EXPLANATION
+                            ],
+                        }
+                        for b in subset
+                    ],
+                }
+            )
+            con.execute(
+                "INSERT INTO scoring_batches(id, schema_version, capture_status, captured_at, "
+                "payload_encoding, payload, payload_sha256, payload_bytes) "
+                "VALUES(?, 2, 'complete', '2026-11-01T00:00:00Z', 'zlib-json', ?, ?, ?)",
+                (f"batch-1{idx}-valid", blob, sha, raw_len),
+            )
+
+        for idx in range(7):
+            rid = f"run-{idx:02d}"
+            con.execute(
+                "INSERT INTO recommendation_runs(id, policy, policy_version, candidate_count) "
+                "VALUES(?, 'p', 'v1', 4)",
+                (rid,),
+            )
+            if idx == 0:
+                con.execute(
+                    "INSERT INTO recommendation_run_evidence(run_id, schema_version, capture_status, "
+                    "captured_at, payload_encoding, payload, payload_sha256, payload_bytes) "
+                    "VALUES(?, 2, 'complete', '2026-11-01T00:00:00Z', 'zlib-json', ?, 'bad', 6)",
+                    (rid, b"corrupt"),
+                )
+                con.execute(
+                    "INSERT INTO recommendation_evidence_exposures("
+                    "run_id, candidate_id, identity_hash, rank, score, propensity, "
+                    "presented_at, candidate_snapshot_json, snapshot_status"
+                    ") VALUES(?, 999, 'bad', 1, 80.0, 1.0, '2026-11-01T00:00:00Z', '{bad', 'complete')",
+                    (rid,),
+                )
+                continue
+            if idx == 1:
+                con.execute(
+                    "INSERT INTO recommendation_run_evidence(run_id, schema_version, capture_status, "
+                    "reason, captured_at) VALUES(?, 2, 'incomplete', 'limit', '2026-11-01T00:00:00Z')",
+                    (rid,),
+                )
+                continue
+            subset = books[(idx % 3) : (idx % 3) + 4]
+            rblob, rsha, rlen = _compress_payload(
+                {
+                    "schema_version": 2,
+                    "pools": {
+                        "base": [
+                            {k: v for k, v in b.items() if k != "source_url"}
+                            | {"explanation": [GOODREADS_TO_READ_SHELF_EXPLANATION]}
+                            for b in subset
+                        ],
+                        "personalized": [
+                            {"id": b["id"], "score": 87.5} for b in subset
+                        ],
+                        "final": [
+                            {
+                                "id": b["id"],
+                                "score": 91.0,
+                                "explanation": [COMBINED_TO_READ_SHELF_EXPLANATION],
+                            }
+                            for b in subset
+                        ],
+                    },
+                }
+            )
+            con.execute(
+                "INSERT INTO recommendation_run_evidence(run_id, schema_version, capture_status, "
+                "captured_at, payload_encoding, payload, payload_sha256, payload_bytes) "
+                "VALUES(?, 2, 'complete', '2026-11-01T00:00:00Z', 'zlib-json', ?, ?, ?)",
+                (rid, rblob, rsha, rlen),
+            )
+            for rank_idx, b in enumerate(subset, 1):
+                esnap = {k: v for k, v in b.items() if k != "source_url"} | {
+                    "score": 91.0,
+                    "explanation": [COMBINED_TO_READ_SHELF_EXPLANATION],
+                }
+                con.execute(
+                    "INSERT INTO recommendation_evidence_exposures("
+                    "run_id, candidate_id, identity_hash, rank, score, propensity, "
+                    "presented_at, candidate_snapshot_json, snapshot_status"
+                    ") VALUES(?, ?, ?, ?, 91.0, 1.0, '2026-11-01T00:00:00Z', ?, 'complete')",
+                    (rid, b["id"], f"h-{b['id']}", rank_idx, json.dumps(esnap)),
+                )
+
+    with connect() as con:
+        con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    init_db = tmp_path / "upgraded_init.db"
+    uncached_db = tmp_path / "upgraded_uncached.db"
+    backup_src = tmp_path / "backup_v38_source.db"
+    stage_dir = tmp_path / "stage_dir"
+    stage_dir.mkdir()
+    shutil.copy2(seed_db, init_db)
+    shutil.copy2(seed_db, uncached_db)
+    shutil.copy2(seed_db, backup_src)
+
+    # Path A: Upgrade via initialize() with full MIGRATIONS (Migration 39).
+    monkeypatch.setattr(db_module, "MIGRATIONS", full_migrations)
+    monkeypatch.setattr(backups, "MIGRATIONS", full_migrations)
+    monkeypatch.setattr(settings, "db", str(init_db))
+    initialize(seed_demo=False)
+
+    # Path B: Upgrade via uncached backfill + tight byte/row/page limits for cross-check.
+    monkeypatch.setattr(settings, "db", str(uncached_db))
+    with transaction() as con:
+        backfill_shelf_evidence_matches(
+            con,
+            identity_cache_size=0,
+            archive_page_size=1000,
+            exposure_page_size=1000,
+            flush_match_rows=100_000,
+            flush_parent_rows=100_000,
+            flush_match_bytes=50_000_000,
+        )
+
+    # Path C: Upgrade via backups._stage_restored_database synchronous restore path.
+    staged_db, _ = backups._stage_restored_database(
+        backup_src, stage_dir, minimum_epoch=0, migrate=True
+    )
+
+    def _snapshot_index_state(path: Path) -> dict:
+        with sqlite3.connect(path) as c:
+            return {
+                "batch_matches": c.execute(
+                    "SELECT key_kind, match_key, shelf_provider, batch_id, candidate_id "
+                    "FROM scoring_batch_shelf_matches "
+                    "ORDER BY key_kind, match_key, shelf_provider, batch_id, candidate_id"
+                ).fetchall(),
+                "run_matches": c.execute(
+                    "SELECT key_kind, match_key, shelf_provider, run_id "
+                    "FROM recommendation_run_shelf_matches "
+                    "ORDER BY key_kind, match_key, shelf_provider, run_id"
+                ).fetchall(),
+                "exp_matches": c.execute(
+                    "SELECT key_kind, match_key, shelf_provider, run_id, candidate_id "
+                    "FROM recommendation_exposure_shelf_matches "
+                    "ORDER BY key_kind, match_key, shelf_provider, run_id, candidate_id"
+                ).fetchall(),
+                "batch_flags": c.execute(
+                    "SELECT id, shelf_evidence_indexed FROM scoring_batches ORDER BY id"
+                ).fetchall(),
+                "run_flags": c.execute(
+                    "SELECT run_id, shelf_evidence_indexed FROM recommendation_run_evidence ORDER BY run_id"
+                ).fetchall(),
+                "exp_flags": c.execute(
+                    "SELECT run_id, candidate_id, shelf_evidence_indexed "
+                    "FROM recommendation_evidence_exposures ORDER BY run_id, candidate_id"
+                ).fetchall(),
+            }
+
+    state_init = _snapshot_index_state(init_db)
+    state_uncached = _snapshot_index_state(uncached_db)
+    state_staged = _snapshot_index_state(staged_db)
+    assert state_init == state_uncached
+    assert state_staged == state_uncached
+    assert dict(state_init["batch_flags"])["batch-00-corrupt"] == 0
+    assert dict(state_init["batch_flags"])["batch-02-unkeyed"] == 0
+    assert dict(state_init["batch_flags"])["batch-01-incomplete"] == 1
+    assert dict(state_init["batch_flags"])["batch-10-valid"] == 1
+    assert dict(state_init["run_flags"])["run-00"] == 0
+    assert dict(state_init["run_flags"])["run-01"] == 1
+    assert dict(state_init["run_flags"])["run-02"] == 1
+
+
+def test_streaming_backfill_peak_tracemalloc_stays_bounded_across_archive_scale(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import gc
+    import tracemalloc
+
+    base_migrations = [
+        item for item in MIGRATIONS if item[0] < SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION
+    ]
+    monkeypatch.setattr(settings, "backup_dir", "")
+    monkeypatch.setattr(db_module, "MIGRATIONS", base_migrations)
+
+    def _seed_and_measure_peak_bytes(label: str, scale: int) -> int:
+        db_path = tmp_path / f"{label}.db"
+        monkeypatch.setattr(settings, "db", str(db_path))
+        initialize(seed_demo=False)
+
+        catalog = [
+            {
+                "id": 1000 + i,
+                "title": f"Memory Bounded Catalog Title {i}: A Collected Chronicle",
+                "author": f"Author {i % 25}",
+                "isbn13": "9780593135204" if i % 10 == 0 else "",
+                "quality_openlibrary_work_id": f"OL77{i:04d}W",
+                "quality_status": "accepted",
+                "quality_isbn_verified": 1 if i % 10 == 0 else 0,
+                "quality_audit_version": "candidate-quality-v6",
+                "description": f"Detailed synopsis block {i} " + ("word " * 40),
+            }
+            for i in range(60)
+        ]
+
+        with transaction() as con:
+            for idx in range(scale):
+                bid = f"scale-batch-{idx:04d}"
+                b_blob, b_sha, b_len = _compress_payload(
+                    {
+                        "schema_version": 2,
+                        "input_selection": {
+                            "to_read_candidate_ids": [b["id"] for b in catalog],
+                            "to_read_candidate_sources": {
+                                str(b["id"]): ["goodreads_csv", "storygraph_csv"]
+                                for b in catalog
+                            },
+                        },
+                        "candidate_inputs": catalog,
+                        "candidate_outputs": [
+                            {
+                                "candidate_id": b["id"],
+                                "on_goodreads_to_read": True,
+                                "explanation": [COMBINED_TO_READ_SHELF_EXPLANATION],
+                            }
+                            for b in catalog
+                        ],
+                    }
+                )
+                con.execute(
+                    "INSERT INTO scoring_batches(id, schema_version, capture_status, captured_at, "
+                    "payload_encoding, payload, payload_sha256, payload_bytes) "
+                    "VALUES(?, 2, 'complete', '2026-11-01T00:00:00Z', 'zlib-json', ?, ?, ?)",
+                    (bid, b_blob, b_sha, b_len),
+                )
+                rid = f"scale-run-{idx:04d}"
+                con.execute(
+                    "INSERT INTO recommendation_runs(id, policy, policy_version, candidate_count) "
+                    "VALUES(?, 'p', 'v1', ?)",
+                    (rid, len(catalog)),
+                )
+                r_blob, r_sha, r_len = _compress_payload(
+                    {
+                        "schema_version": 2,
+                        "pools": {
+                            "base": [
+                                {
+                                    **b,
+                                    "explanation": [GOODREADS_TO_READ_SHELF_EXPLANATION],
+                                }
+                                for b in catalog
+                            ],
+                            "personalized": [
+                                {"id": b["id"], "score": 85.0} for b in catalog
+                            ],
+                            "final": [
+                                {
+                                    "id": b["id"],
+                                    "score": 90.0,
+                                    "explanation": [COMBINED_TO_READ_SHELF_EXPLANATION],
+                                }
+                                for b in catalog
+                            ],
+                        },
+                    }
+                )
+                con.execute(
+                    "INSERT INTO recommendation_run_evidence(run_id, schema_version, capture_status, "
+                    "captured_at, payload_encoding, payload, payload_sha256, payload_bytes) "
+                    "VALUES(?, 2, 'complete', '2026-11-01T00:00:00Z', 'zlib-json', ?, ?, ?)",
+                    (rid, r_blob, r_sha, r_len),
+                )
+                for b in catalog[:12]:
+                    con.execute(
+                        "INSERT INTO recommendation_evidence_exposures("
+                        "run_id, candidate_id, identity_hash, rank, score, propensity, "
+                        "presented_at, candidate_snapshot_json, snapshot_status"
+                        ") VALUES(?, ?, ?, 1, 90.0, 1.0, '2026-11-01T00:00:00Z', ?, 'complete')",
+                        (
+                            rid,
+                            b["id"],
+                            f"h-{b['id']}",
+                            json.dumps(
+                                {
+                                    "id": b["id"],
+                                    "title": b["title"],
+                                    "author": b["author"],
+                                    "explanation": [STORYGRAPH_TO_READ_SHELF_EXPLANATION],
+                                }
+                            ),
+                        ),
+                    )
+
+        with connect() as con:
+            gc.collect()
+            tracemalloc.start()
+            try:
+                con.execute("BEGIN IMMEDIATE")
+                backfill_shelf_evidence_matches(
+                    con,
+                    archive_page_size=4,
+                    exposure_page_size=32,
+                    flush_match_rows=512,
+                    flush_parent_rows=16,
+                    flush_match_bytes=128 * 1024,
+                    identity_cache_size=64,
+                )
+                con.commit()
+                _current, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            unindexed_batches = int(
+                con.execute(
+                    "SELECT COUNT(*) FROM scoring_batches WHERE shelf_evidence_indexed = 0"
+                ).fetchone()[0]
+            )
+            unindexed_runs = int(
+                con.execute(
+                    "SELECT COUNT(*) FROM recommendation_run_evidence WHERE shelf_evidence_indexed = 0"
+                ).fetchone()[0]
+            )
+            unindexed_exps = int(
+                con.execute(
+                    "SELECT COUNT(*) FROM recommendation_evidence_exposures WHERE shelf_evidence_indexed = 0"
+                ).fetchone()[0]
+            )
+            assert (unindexed_batches, unindexed_runs, unindexed_exps) == (0, 0, 0)
+        return peak
+
+    small_peak = _seed_and_measure_peak_bytes("small_scale", scale=8)
+    large_peak = _seed_and_measure_peak_bytes("large_scale", scale=64)
+    # 8x archive volume (thousands more parent rows and hundreds of thousands of match rows)
+    # must stay within a flat bounded ceiling instead of scaling 8x with total archive size.
+    assert large_peak < 8 * 1024 * 1024
+    assert large_peak < max(small_peak * 2.0, small_peak + 1_500_000)
+
+
+def test_backfill_finally_preserves_primary_operational_error_on_page_exhaustion(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import pytest
+
+    base_migrations = [
+        item for item in MIGRATIONS if item[0] < SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION
+    ]
+    db_path = tmp_path / "max_page_exhaustion.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    monkeypatch.setattr(settings, "backup_dir", "")
+    monkeypatch.setattr(db_module, "MIGRATIONS", base_migrations)
+    initialize(seed_demo=False)
+
+    books = [
+        {
+            "id": 2000 + idx,
+            "title": f"Disk Full Candidate {idx}: A Long Subtitle Edition",
+            "author": f"Disk Full Author {idx}",
+            "isbn13": "9780593135204" if idx == 0 else "",
+            "quality_openlibrary_work_id": f"OL88{idx:04d}W",
+        }
+        for idx in range(80)
+    ]
+    with transaction() as con:
+        for b_idx in range(6):
+            blob, sha, raw_len = _compress_payload(
+                {
+                    "schema_version": 2,
+                    "input_selection": {
+                        "to_read_candidate_ids": [b["id"] for b in books],
+                        "to_read_candidate_sources": {
+                            str(b["id"]): ["goodreads_csv", "storygraph_csv"]
+                            for b in books
+                        },
+                    },
+                    "candidate_inputs": books,
+                }
+            )
+            con.execute(
+                "INSERT INTO scoring_batches(id, schema_version, capture_status, captured_at, "
+                "payload_encoding, payload, payload_sha256, payload_bytes) "
+                "VALUES(?, 2, 'complete', '2026-11-01T00:00:00Z', 'zlib-json', ?, ?, ?)",
+                (f"full-batch-{b_idx}", blob, sha, raw_len),
+            )
+
+    with connect() as con:
+        con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    # 1) Real SQLite PRAGMA max_page_count exhaustion during backfill writes:
+    #    allow enough pages for table DDL, then exhaust pages while inserting match rows
+    #    so CREATE TRIGGER in `finally` also hits disk-full OperationalError.
+    with connect() as con:
+        current_pages = int(con.execute("PRAGMA page_count").fetchone()[0])
+        con.execute(f"PRAGMA max_page_count = {current_pages + 12}")
+        con.execute("BEGIN IMMEDIATE")
+        with pytest.raises(sqlite3.OperationalError) as exc_info:
+            backfill_shelf_evidence_matches(con, flush_match_rows=64)
+        con.rollback()
+        con.execute("PRAGMA max_page_count = 1073741823")
+
+    assert "full" in str(exc_info.value).lower()
+    # Primary write error must surface directly without an unhandled secondary
+    # exception from `finally` trigger DDL replacing it.
+    assert exc_info.value.__context__ is None
+
+    # Original parent immutability trigger remains active after rollback.
+    with connect() as con:
+        with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+            con.execute("UPDATE scoring_batches SET reason='mutated' WHERE id='full-batch-0'")
+
+    # 2) Also verify proxy connection where BOTH data write AND finally CREATE TRIGGER
+    #    raise distinct sqlite3.OperationalError messages: primary write error wins,
+    #    whereas when no primary error occurs, trigger DDL errors still propagate.
+    class _TriggerFailingConnectionProxy:
+        def __init__(self, inner: sqlite3.Connection, *, fail_write: bool) -> None:
+            self._inner = inner
+            self._fail_write = fail_write
+
+        @property
+        def row_factory(self):
+            return self._inner.row_factory
+
+        @row_factory.setter
+        def row_factory(self, value) -> None:
+            self._inner.row_factory = value
+
+        def execute(self, sql: str, *args):
+            if "CREATE TRIGGER IF NOT EXISTS scoring_batches_immutable" in sql:
+                raise sqlite3.OperationalError("secondary trigger DDL failure")
+            return self._inner.execute(sql, *args)
+
+        def executemany(self, sql: str, *args):
+            if self._fail_write and "INSERT OR IGNORE INTO scoring_batch_shelf_matches" in sql:
+                raise sqlite3.OperationalError("primary batch match write failure")
+            return self._inner.executemany(sql, *args)
+
+    with connect() as con:
+        con.execute("BEGIN IMMEDIATE")
+        proxy_both_fail = _TriggerFailingConnectionProxy(con, fail_write=True)
+        with pytest.raises(
+            sqlite3.OperationalError, match="primary batch match write failure"
+        ) as proxy_exc:
+            backfill_shelf_evidence_matches(proxy_both_fail, flush_match_rows=16)
+        assert proxy_exc.value.__context__ is None
+        con.rollback()
+
+        # When backfill succeeds without a primary error, trigger restoration errors are NOT swallowed.
+        con.execute("BEGIN IMMEDIATE")
+        proxy_trigger_only = _TriggerFailingConnectionProxy(con, fail_write=False)
+        with pytest.raises(
+            sqlite3.OperationalError, match="secondary trigger DDL failure"
+        ):
+            backfill_shelf_evidence_matches(proxy_trigger_only, flush_match_rows=16)
+        con.rollback()
