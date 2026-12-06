@@ -49,7 +49,7 @@ def normalized_vector_matrix(
                 in_worker = threading.current_thread() is not threading.main_thread()
                 for start in range(0, len(vectors), 128):
                     if in_worker and start:
-                        time.sleep(0)
+                        time.sleep(0.0002)
                     chunk = np.asarray(vectors[start : start + 128], dtype=np.float64)
                     if chunk.ndim != 2 or not chunk.shape[1]:
                         chunks = []
@@ -501,8 +501,8 @@ def prepare_read_profile(
             ],
         ] = {}
         for row_index, read in enumerate(resolved_reads):
-            if in_worker and row_index and row_index % 128 == 0:
-                time.sleep(0)
+            if in_worker and row_index and row_index % 64 == 0:
+                time.sleep(0.0002)
             rating = _valid_read_rating(read)
             if rating is None:
                 continue
@@ -553,8 +553,8 @@ def prepare_read_profile(
             ]
         ] = []
         for row_index, read in enumerate(resolved_reads):
-            if in_worker and row_index and row_index % 128 == 0:
-                time.sleep(0)
+            if in_worker and row_index and row_index % 64 == 0:
+                time.sleep(0.0002)
             rating = _valid_read_rating(read)
             if rating is None:
                 continue
@@ -608,7 +608,9 @@ def prepare_read_profile(
                 tuple[set[tuple[str, ...]], set[tuple[str, ...]]],
             ]
         ] = []
-        for dedup_key, id_key, rating, ordinal_float, read, row_index, rk in rated_entries:
+        for entry_idx, (dedup_key, id_key, rating, ordinal_float, read, row_index, rk) in enumerate(rated_entries):
+            if in_worker and entry_idx and entry_idx % 64 == 0:
+                time.sleep(0.0002)
             title = read.get("title", "")
             author = read.get("author", "")
             identity, author_key = book_identity_and_author_key(title, author)
@@ -691,6 +693,8 @@ def prepare_read_profile(
     else:
         contributor_keys_list: list[frozenset[str]] = []
         for index, entry in enumerate(history):
+            if in_worker and index and index % 128 == 0:
+                time.sleep(0.0002)
             raw_ckeys = book_row_author_identity_keys_readonly(entry[6])
             ckeys = (
                 raw_ckeys
@@ -721,6 +725,8 @@ def prepare_read_profile(
         history_row_keys = tuple(entry[8] for entry in history if entry[8] is not None)
         history_matcher = BookRowIdentityMatcher()
         for pos, entry in enumerate(history):
+            if in_worker and pos and pos % 128 == 0:
+                time.sleep(0.0002)
             assert entry[8] is not None
             history_matcher.add(
                 history_rows[pos] if history_rows is not None else None,

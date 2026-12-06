@@ -69,6 +69,7 @@ from .identity import (
     _AUTHOR_SUFFIXES,
     _OPEN_LIBRARY_EDITION,
     _SERIES_NUMBER,
+    _raw_isbn_disqualified,
     _title_for_catalog_query,
     _title_without_format_suffix,
     book_author_identity_key,
@@ -90,7 +91,7 @@ from .tenancy import profile_database_path
 
 
 LOGGER = logging.getLogger(__name__)
-QUALITY_VERSION = "candidate-quality-v6"
+QUALITY_VERSION = "candidate-quality-v7"
 _NON_CATALOG_PROVIDERS = frozenset({"source", "penguinrandomhouse"})
 _POLLUTION_FLAGS = frozenset(
     {
@@ -104,23 +105,6 @@ DYNAMIC_OVERLAP_FLAGS = frozenset(
         "read_overlap",
         "shortlisted_overlap",
         "duplicate_identity",
-    }
-)
-_DISQUALIFYING_DECISION_FLAGS = frozenset(
-    {
-        "missing_title",
-        "noise_title",
-        "missing_author",
-        "unknown_author",
-        "title_equals_author",
-        "title_contains_url",
-        "empty_title_tokens",
-        "invalid_source_url",
-        "corrupt_isbn",
-        "identifier_mismatch",
-        "catalog_unmatched",
-        "catalog_match_ambiguous",
-        *_POLLUTION_FLAGS,
     }
 )
 
@@ -807,6 +791,16 @@ def local_flags(candidate: dict[str, Any]) -> list[str]:
     source_url = str(candidate.get("source_url") or "").strip()
     if source_url and not source_url.startswith(("https://", "http://", "association://")):
         flags.append("invalid_source_url")
+    for field in ("isbn13", "isbn10", "isbn"):
+        raw_value = candidate.get(field)
+        if isinstance(raw_value, (list, tuple, set)):
+            non_empty_values = [item for item in raw_value if str(item or "").strip()]
+            if non_empty_values and not any(isbn_parts(non_empty_values)):
+                flags.append("corrupt_isbn")
+                break
+        elif str(raw_value or "").strip() and not any(isbn_parts(raw_value)):
+            flags.append("corrupt_isbn")
+            break
     return sorted(set(flags))
 
 
@@ -1103,6 +1097,8 @@ async def _open_library_match(
         catalog_author = ", ".join(str(value) for value in authors if value)
         catalog_title = str(doc.get("title") or "")
         if not catalog_language_allowed(title, doc.get("language")):
+            if isbn:
+                mismatched_identifiers += 1
             if pollution_flags is not None and _catalog_item_targets_work(
                 title, author, catalog_title, catalog_author, isbn_matched=bool(isbn)
             ):
@@ -1110,6 +1106,8 @@ async def _open_library_match(
             continue
         doc_evidence, doc_verified = _isbn_identifier_evidence(target_isbn, raw_identifiers)
         if not doc_verified and catalog_derivative_subjects_conflict(title, doc.get("subject")):
+            if isbn:
+                mismatched_identifiers += 1
             if pollution_flags is not None and _catalog_item_targets_work(
                 title, author, catalog_title, catalog_author, isbn_matched=bool(isbn)
             ):
@@ -1246,6 +1244,8 @@ async def _google_books_match(
             mismatched_identifiers += 1
             continue
         if not catalog_language_allowed(title, info.get("language")):
+            if isbn:
+                mismatched_identifiers += 1
             if pollution_flags is not None and _catalog_item_targets_work(
                 title, author, catalog_title, catalog_author, isbn_matched=bool(isbn)
             ):
@@ -1253,6 +1253,8 @@ async def _google_books_match(
             continue
         doc_evidence, doc_verified = _isbn_identifier_evidence(target_isbn, identifiers)
         if not doc_verified and catalog_derivative_subjects_conflict(title, info.get("categories")):
+            if isbn:
+                mismatched_identifiers += 1
             if pollution_flags is not None and _catalog_item_targets_work(
                 title, author, catalog_title, catalog_author, isbn_matched=bool(isbn)
             ):
@@ -1807,7 +1809,12 @@ async def resolve_catalog_match(
             else ""
         )
         verified_isbn_record = max(
-            (record for record in verified_records if record.get("isbn_verified")),
+            (
+                record
+                for record in verified_records
+                if query_isbn
+                and (record.get("isbn_verified") or record.get("identifier_verified"))
+            ),
             key=lambda record: record.get("quality_score", 0),
             default=None,
         )
@@ -1819,14 +1826,42 @@ async def resolve_catalog_match(
                 verified_isbn_record.get("isbn10", ""),
             )
             isbn_verified = True
+            identifier_mismatch = False
         else:
             resolved_isbn13, resolved_isbn10 = isbn_parts(
-                source_isbn13,
-                source_isbn10,
                 identity_record.get("isbn13", ""),
                 identity_record.get("isbn10", ""),
             )
-            isbn_verified = bool(source_isbn13 or source_isbn10)
+            isbn_verified = False
+            stage1_contradicted = any(
+                not accepted(record)
+                and (record.get("isbn_verified") or record.get("identifier_verified"))
+                for record in records
+            ) or any(
+                trace.get("query_kind") == "isbn"
+                and (
+                    trace.get("status") == "matched"
+                    or trace.get("identifier_evidence") == "mismatch"
+                    or int(trace.get("mismatched_identifier_count") or 0) > 0
+                )
+                for trace in fetch_trace
+            )
+            stage2_contradicted = any(
+                record.get("identifier_evidence") == "mismatch"
+                for record in verified_records
+            )
+            healthy_stage1_unmatched = not primary_unavailable and any(
+                trace.get("query_kind") == "isbn" and trace.get("status") == "no_match"
+                for trace in fetch_trace
+            )
+            identifier_mismatch = bool(
+                query_isbn
+                and (
+                    stage1_contradicted
+                    or stage2_contradicted
+                    or healthy_stage1_unmatched
+                )
+            )
         description_records = [record for record in metadata_records if record.get("description")]
         description_record = max(
             description_records,
@@ -1919,6 +1954,7 @@ async def resolve_catalog_match(
             "isbn13": resolved_isbn13,
             "isbn10": resolved_isbn10,
             "isbn_verified": isbn_verified,
+            "identifier_mismatch": identifier_mismatch,
             "description": description,
             "description_kind": description_record.get("description_kind", "") if description_record else "",
             "description_source_field": description_record.get("description_source_field", "") if description_record else "",
@@ -2046,7 +2082,7 @@ async def _audit_one(
     source_identifiers = {
         "isbn13": source_isbn13,
         "isbn10": source_isbn10,
-        "isbn_verified": int(bool(source_isbn13 or source_isbn10)),
+        "isbn_verified": 0,
         "openlibrary_work_id": source_work_id,
     }
     author_defect = "missing_author" in flags or "unknown_author" in flags
@@ -2137,16 +2173,41 @@ async def _audit_one(
             accepted_flags.append("catalog_provider_unavailable")
             if provider_rate_limited:
                 accepted_flags.append("catalog_provider_rate_limited")
+        is_mismatch = bool(match.get("identifier_mismatch"))
+        if is_mismatch:
+            accepted_flags.append("identifier_mismatch")
+        match_isbn13 = str(match.get("isbn13") or "")
         match_isbn10 = str(match.get("isbn10") or "")
-        final_isbn13 = source_isbn13 or str(match.get("isbn13") or "")
-        final_isbn10 = source_isbn10 or (
-            match_isbn10
-            if match_isbn10 and (not final_isbn13 or canonical_isbn(match_isbn10) == final_isbn13)
-            else ""
-        )
-        isbn_verified = int(
-            bool(source_isbn13 or source_isbn10 or match.get("isbn_verified"))
-        )
+        if match.get("isbn_verified"):
+            final_isbn13 = source_isbn13 or match_isbn13
+            final_isbn10 = source_isbn10 or (
+                match_isbn10
+                if match_isbn10 and (not final_isbn13 or canonical_isbn(match_isbn10) == final_isbn13)
+                else ""
+            )
+            isbn_verified = 1
+        elif is_mismatch:
+            final_isbn13 = match_isbn13
+            final_isbn10 = (
+                match_isbn10
+                if match_isbn10 and (not final_isbn13 or canonical_isbn(match_isbn10) == final_isbn13)
+                else ""
+            )
+            isbn_verified = 0
+        else:
+            final_isbn13 = match_isbn13 or source_isbn13
+            valid_match_isbn10 = (
+                match_isbn10
+                if match_isbn10 and (not final_isbn13 or canonical_isbn(match_isbn10) == final_isbn13)
+                else ""
+            )
+            valid_source_isbn10 = (
+                source_isbn10
+                if source_isbn10 and (not final_isbn13 or canonical_isbn(source_isbn10) == final_isbn13)
+                else ""
+            )
+            final_isbn10 = valid_match_isbn10 or valid_source_isbn10
+            isbn_verified = 0
         openlibrary_work_id = str(match.get("openlibrary_work_id") or "") or source_work_id
         return {
             "candidate_id": int(candidate["id"]),
@@ -2282,15 +2343,13 @@ async def _audit_one(
                         "source_url": candidate.get("source_url", ""),
                     }
                 ),
-                "isbn13": source_isbn13
-                or str(candidate.get("_existing_quality_isbn13") or "").strip(),
-                "isbn10": source_isbn10
-                or str(candidate.get("_existing_quality_isbn10") or "").strip(),
+                "isbn13": str(candidate.get("_existing_quality_isbn13") or "").strip()
+                or ("" if "identifier_mismatch" in preserved_flags else source_isbn13),
+                "isbn10": str(candidate.get("_existing_quality_isbn10") or "").strip()
+                or ("" if "identifier_mismatch" in preserved_flags else source_isbn10),
                 "isbn_verified": int(
                     bool(
-                        source_isbn13
-                        or source_isbn10
-                        or candidate.get("_existing_isbn_verified")
+                        candidate.get("_existing_isbn_verified")
                         or candidate.get("isbn_verified")
                     )
                 ),
@@ -2441,7 +2500,7 @@ def candidate_quality_audit_eligibility(
         "OR (q.quality_status IN ('accepted','quarantine') "
         "AND COALESCE(q.audit_version,'')!=? "
         "AND ("
-        "(COALESCE(q.audit_version,'')!='candidate-quality-v5' "
+        "(COALESCE(q.audit_version,'') NOT IN ('candidate-quality-v5','candidate-quality-v6') "
         "AND (COALESCE(c.isbn13,'')!='' OR COALESCE(c.isbn10,'')!='' "
         "OR COALESCE(q.isbn13,'')!='' OR COALESCE(q.isbn10,'')!='' "
         "OR LOWER(COALESCE(c.source_url,'')) LIKE '%amazon.%' "
@@ -2459,7 +2518,9 @@ def candidate_quality_audit_eligibility(
         "COALESCE(q.provider,'')!='' OR COALESCE(q.metadata_provider,'')!='' "
         "OR EXISTS(SELECT 1 FROM metadata_field_provenance mfp "
         "WHERE mfp.entity_type='candidate' AND mfp.entity_id=c.id "
-        "AND mfp.provider NOT IN ('source','penguinrandomhouse')))))))) "
+        "AND mfp.provider NOT IN ('source','penguinrandomhouse')))))) "
+        "OR (COALESCE(q.audit_version,'')='candidate-quality-v6' "
+        "AND COALESCE(q.isbn_verified,0)=1))) "
         "OR (q.quality_status IN ('accepted','quarantine') "
         "AND (q.flags_json LIKE '%catalog_provider_unavailable%' "
         "OR (q.quality_status='accepted' AND q.flags_json LIKE '%catalog_primary_unavailable%')) "
@@ -2540,10 +2601,20 @@ def _due_audit_reason(
             or str(candidate.get("q_metadata_provider") or "").strip()
             or candidate.get("has_catalog_provenance")
         )
+        if audit_version == "candidate-quality-v6":
+            if bool(candidate.get("q_isbn_verified")):
+                return "prior_version_isbn"
+            if has_outage_flag and (
+                outage_due or (status == "quarantine" and include_quarantined and quarantine_due)
+            ):
+                return "outage_retry"
+            if status == "quarantine" and quarantine_due:
+                return "quarantine_retry"
+            return None
         if audit_version == "candidate-quality-v5":
             if valid_isbn and not bool(candidate.get("q_isbn_verified")):
                 return "prior_version_isbn"
-            if corrupt_isbn_only:
+            if status == "accepted" and corrupt_isbn_only:
                 return None
             if (
                 status == "accepted"
@@ -2560,18 +2631,18 @@ def _due_audit_reason(
             return None
         if valid_isbn:
             return "prior_version_isbn"
-        if corrupt_isbn_only:
+        if status == "accepted" and corrupt_isbn_only:
             return None
         if status == "accepted" and has_catalog_attribution:
             return "prior_version_catalog"
-        if status == "quarantine" and has_outage_flag and outage_due:
+        if has_outage_flag and (
+            outage_due or (status == "quarantine" and include_quarantined and quarantine_due)
+        ):
             return "outage_retry"
         if status == "quarantine" and quarantine_due:
             return "quarantine_retry"
         return None
     if status == "quarantine" and audit_version == QUALITY_VERSION:
-        if corrupt_isbn_only:
-            return None
         if quarantine_due:
             return "quarantine_retry"
     return None
@@ -3594,10 +3665,19 @@ def _store_result(
                 WHEN ?=1 OR excluded.flags_json LIKE '%catalog_provider_unavailable%' THEN candidate_quality.openlibrary_work_id
                 ELSE ''
             END,
-            isbn13=CASE WHEN excluded.isbn13!='' OR ?=0 THEN excluded.isbn13 ELSE candidate_quality.isbn13 END,
-            isbn10=CASE WHEN excluded.isbn10!='' OR ?=0 THEN excluded.isbn10 ELSE candidate_quality.isbn10 END,
+            isbn13=CASE
+                WHEN excluded.flags_json LIKE '%"identifier_mismatch"%' THEN excluded.isbn13
+                WHEN excluded.isbn13!='' OR ?=0 THEN excluded.isbn13
+                ELSE candidate_quality.isbn13
+            END,
+            isbn10=CASE
+                WHEN excluded.flags_json LIKE '%"identifier_mismatch"%' THEN excluded.isbn10
+                WHEN excluded.isbn10!='' OR ?=0 THEN excluded.isbn10
+                ELSE candidate_quality.isbn10
+            END,
             isbn_verified=CASE
                 WHEN excluded.isbn_verified=1 THEN 1
+                WHEN excluded.flags_json LIKE '%"identifier_mismatch"%' THEN excluded.isbn_verified
                 WHEN ?=1 AND (
                     (excluded.isbn13='' AND candidate_quality.isbn13!='')
                     OR (excluded.isbn10='' AND candidate_quality.isbn10!='')
@@ -3793,9 +3873,15 @@ def is_intrinsically_rejected_candidate(
 
 
 def _projected_verified_identity_row(item: Mapping[str, Any]) -> dict[str, Any]:
-    """Project row identity fields while stripping unaccepted catalog enrichment identifiers."""
+    """Project row identity fields while stripping unaccepted or contradicted identifiers."""
 
     projected = dict(item)
+    if (
+        ("isbn" in projected or "isbn10" in projected or "isbn13" in projected)
+        and _raw_isbn_disqualified(projected)
+    ):
+        for key in ("isbn", "isbn10", "isbn13"):
+            projected.pop(key, None)
     quality_status = str(projected.get("quality_status") or "").strip().casefold()
     if quality_status and quality_status != "accepted":
         for key in (
@@ -3897,7 +3983,7 @@ def active_decision_identity_index(
         else rows
     )
     decision_projection = _quality_identity_projection(connection, include_flags=True)
-    restore_projection = _quality_identity_projection(connection, include_flags=False)
+    restore_projection = _quality_identity_projection(connection, include_flags=True)
     latest_feedback_expr = (
         "COALESCE((SELECT f.id FROM feedback f "
         f"WHERE f.candidate_id=c.id AND {feedback_active_sql('f')} "
@@ -4059,7 +4145,7 @@ def recover_stale_hidden_candidates(
         )
     )
 
-    shortlist_projection = _quality_identity_projection(con, include_flags=False)
+    shortlist_projection = _quality_identity_projection(con, include_flags=True)
     shortlisted_index = WorkIdentityIndex()
     for srow in con.execute(
         f"""SELECT c.title,c.author,c.isbn13,c.isbn10,c.source_url,
@@ -4406,7 +4492,7 @@ def _dedupe_and_hide(
             if next_flags != str(item["flags_json"] or "[]"):
                 quality_flag_updates.append((next_flags, cid))
 
-    shortlist_projection = _quality_identity_projection(con, include_flags=False)
+    shortlist_projection = _quality_identity_projection(con, include_flags=True)
     shortlisted_index = WorkIdentityIndex()
     for srow in con.execute(
         f"""SELECT c.title,c.author,c.isbn13,c.isbn10,c.source_url,
