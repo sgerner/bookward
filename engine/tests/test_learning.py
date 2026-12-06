@@ -50,7 +50,7 @@ def test_recommendation_responses_create_ranked_run_and_impressions(database):
         (run_id,),
     )
     assert run["policy"] == "rating-neighborhood"
-    assert run["policy_version"] == "rating-kernel-recency-era-confidence-interaction-installation-slate-v3"
+    assert run["policy_version"] == "rating-kernel-recency-era-confidence-interaction-installation-slate-v4"
     assert run["candidate_count"] == len(recommendations)
     assert impressions["count"] == len(recommendations)
     assert row(
@@ -149,7 +149,7 @@ def test_confident_existing_actions_reorder_live_results_before_page_limit(datab
     assert recommendations[0]["score"] > recommendations[1]["score"]
     run = row("SELECT policy_version,metadata FROM recommendation_runs WHERE id=?", (run_id,))
     metadata = json.loads(run["metadata"])["interaction_learning"]
-    assert run["policy_version"] == "rating-kernel-recency-era-confidence-interaction-installation-slate-v3"
+    assert run["policy_version"] == "rating-kernel-recency-era-confidence-interaction-installation-slate-v4"
     assert metadata["mode"] == "confidence_gated_live"
     assert metadata["applied"] is True
     assert metadata["observed_books"] == 12
@@ -7111,3 +7111,96 @@ def test_learning_digest_and_evaluation_share_identical_reversal_semantics(datab
         assert eval_5[cand_a_id]["label"] == pytest.approx(0.0)
         assert eval_5[cand_b_id]["label"] is None
         assert save_a > 0
+
+
+def test_decision_v4_and_v3_archive_replay_and_scoring_v4_invariance(database):
+    from afterword_engine.decision_evidence import (
+        POLICY_VERSION as DECISION_POLICY_VERSION,
+        verify_decision_evidence_replay,
+    )
+    from afterword_engine.discovery_slate import (
+        POLICY_VERSION as SLATE_POLICY_VERSION,
+        diversify_discovery_slate,
+    )
+    from afterword_engine.scoring_evidence import (
+        SCORING_POLICY_VERSION,
+        load_scoring_batch,
+        replay_scoring_batch,
+    )
+
+    assert (
+        DECISION_POLICY_VERSION
+        == "rating-kernel-recency-era-confidence-interaction-installation-slate-v4"
+    )
+    assert SLATE_POLICY_VERSION == "discovery-slate-v3"
+    assert SCORING_POLICY_VERSION == "rank-candidates-source-confidence-era-gated-v4"
+
+    class FakeEmbedder:
+        name, model = "test", "lineage-v4-check"
+
+        async def embed(self, texts):
+            return [[1.0, float(idx + 1)] for idx, _ in enumerate(texts)]
+
+    with transaction() as con:
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE is_default=1 LIMIT 1"
+        ).fetchone()[0]
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM reads")
+        con.execute(
+            "INSERT INTO reads(title, author, rating, source) VALUES('Solaris', 'Stanisław Lem', 5, 'goodreads_csv')"
+        )
+        for idx, (title, author, genre) in enumerate(
+            [
+                ("The Invincible", "Stanislaw Lem", "Bande dessinée"),
+                ("Fiasco", "Stanisław Lem", "Bande dessinée"),
+                ("His Master's Voice", "Stanislaw Lem, Michael Kandel (Translator)", "Bande dessinée"),
+                ("Roadside Picnic", "Arkady Strugatsky & Boris Strugatsky", "First contact"),
+            ],
+            start=1,
+        ):
+            cid = con.execute(
+                "INSERT INTO candidates(title,author,genres,score,status,source_id,normalized_key) "
+                "VALUES(?,?,?,0,'new',?,?)",
+                (title, author, json.dumps([genre]), source_id, f"v4-check-{idx}"),
+            ).lastrowid
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.92,metadata_confidence=1.0 "
+                "WHERE candidate_id=?",
+                (cid,),
+            )
+
+    scored = asyncio.run(score_all(embedder=FakeEmbedder()))
+    assert scored == 4
+
+    batch_row = row("SELECT id FROM scoring_batches ORDER BY captured_at DESC LIMIT 1")
+    with connect() as con:
+        loaded_batch = load_scoring_batch(con, batch_row["id"])
+    batch_replay = replay_scoring_batch(loaded_batch)
+    assert batch_replay["verification"]["matches_archived"] is True
+
+    _recs, run_id = tracked_recommendations(status="recommended", limit=10)
+    with connect() as con:
+        v4_evidence = load_decision_evidence(con, run_id)
+    assert verify_decision_evidence_replay(v4_evidence)["matches_archived"] is True
+
+    # Simulate an archived v3 decision + discovery-slate-v2 snapshot where mixed accents
+    # ("Stanislaw Lem" vs "Stanisław Lem") were NOT folded together.
+    v3_decision = json.loads(json.dumps(v4_evidence["decision"]))
+    v3_decision["policy"]["version"] = (
+        "rating-kernel-recency-era-confidence-interaction-installation-slate-v3"
+    )
+    v3_decision["policy"]["discovery_slate"]["policy_version"] = "discovery-slate-v2"
+    v3_personalized, _ = personalize_recommendations(
+        v3_decision["pools"]["base"],
+        v3_decision["interaction_profile"],
+        legacy_v3_policy=True,
+    )
+    v3_rec = [item for item in v3_personalized if item.get("status") == "recommended"]
+    v3_final, _ = diversify_discovery_slate(v3_rec, v2_author_keys=True)
+    v3_decision["pools"]["personalized"] = v3_personalized
+    v3_decision["pools"]["final"] = v3_final + [
+        item for item in v3_personalized if item.get("status") != "recommended"
+    ]
+    v3_record = {**v4_evidence, "decision": v3_decision}
+    assert verify_decision_evidence_replay(v3_record)["matches_archived"] is True

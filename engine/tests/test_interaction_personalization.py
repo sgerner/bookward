@@ -2035,3 +2035,189 @@ def test_placeholder_authors_never_qualify_as_shared_live_author_feature():
     ranked, diagnostics = personalize_recommendations(candidates, events, now=NOW)
     assert diagnostics["applied"] is False
     assert [item["score"] for item in ranked] == [55.0, 55.0]
+
+
+def test_feature_key_deletes_mn_combining_marks_without_splitting_tokens():
+    import unicodedata
+
+    for form in ("NFC", "NFD"):
+        assert ip._feature_key(unicodedata.normalize(form, "Littérature")) == "litterature"
+        assert ip._feature_key(unicodedata.normalize(form, "Bande dessinée")) == "bande dessinee"
+        assert ip._feature_key(unicodedata.normalize(form, "Épopée nordique")) == "epopee nordique"
+        assert ip._feature_key(unicodedata.normalize(form, "Łódź noir")) == "lodz noir"
+
+    events = [
+        {
+            "id": idx,
+            "candidate_id": idx,
+            "event_type": "save",
+            "value": None,
+            "occurred_at": NOW.isoformat(),
+            "title": f"Saved BD {idx}",
+            "author": f"Artist {idx}",
+            "genres": ["Bande dessinée" if idx % 2 else "Bande dessinee"],
+        }
+        for idx in range(1, 7)
+    ] + [
+        {
+            "id": 20 + idx,
+            "candidate_id": 20 + idx,
+            "event_type": "reject",
+            "value": None,
+            "occurred_at": NOW.isoformat(),
+            "title": f"Rejected Other {idx}",
+            "author": f"Writer {idx}",
+            "genres": ["Corporate thriller"],
+        }
+        for idx in range(1, 7)
+    ]
+    candidates = [
+        {
+            "id": 701,
+            "title": "New Accented Graphic Novel",
+            "author": "Fresh Creator",
+            "genres": ["Bande dessinée"],
+            "score": 50.0,
+            "status": "recommended",
+            "metadata_confidence": 1.0,
+            "explanation": [],
+        }
+    ]
+
+    ranked, diag = personalize_recommendations(candidates, events, now=NOW)
+    assert diag["applied"] is True
+    assert ranked[0]["score"] > 50.0
+    assert any("subject Bande dessinée" in line for line in ranked[0]["explanation"])
+
+
+def test_latest_observations_clears_piranesi_subtitle_rejection_and_collapses_variants(
+    tmp_path, monkeypatch
+):
+    from afterword_engine.config import settings
+    from afterword_engine.database import connect, initialize, transaction
+    from afterword_engine.learning import record_event_in_connection
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "obs-variants.db"))
+    initialize()
+
+    executed_queries: list[str] = []
+    with transaction() as con:
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE is_default=1 LIMIT 1"
+        ).fetchone()[0]
+        con.execute("DELETE FROM candidates")
+
+        def insert_cand(title: str, author: str, genres: list[str], status: str) -> int:
+            cid = con.execute(
+                "INSERT INTO candidates(title,author,genres,score,status,source_id,normalized_key) "
+                "VALUES(?,?,?,75.0,?,?,?)",
+                (
+                    title,
+                    author,
+                    json.dumps(genres),
+                    status,
+                    source_id,
+                    f"obs-{title.casefold()}-{author.casefold()}",
+                ),
+            ).lastrowid
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',metadata_confidence=1.0 "
+                "WHERE candidate_id=?",
+                (cid,),
+            )
+            return int(cid)
+
+        # 1) Rejecting "Piranesi: A Novel" and later restoring bare "Piranesi" clears the rejection.
+        piranesi_sub = insert_cand(
+            "Piranesi: A Novel", "Susanna Clarke", ["Labyrinth fantasy"], "rejected"
+        )
+        piranesi_bare = insert_cand(
+            "Piranesi",
+            "Susanna Clarke, Chiwetel Ejiofor (Narrator)",
+            ["Labyrinth fantasy"],
+            "recommended",
+        )
+        record_event_in_connection(
+            con,
+            event_key="ev-piranesi-reject",
+            candidate_id=piranesi_sub,
+            event_type="reject",
+            source="ui",
+            occurred_at=(NOW - timedelta(days=5)).isoformat(),
+        )
+        record_event_in_connection(
+            con,
+            event_key="ev-piranesi-restore",
+            candidate_id=piranesi_bare,
+            event_type="restore",
+            source="ui",
+            occurred_at=(NOW - timedelta(days=1)).isoformat(),
+        )
+
+        # 2) Accented + translator variant collapses with ASCII edition into 1 observation.
+        solaris_pl = insert_cand(
+            "Solaris", "Stanisław Lem, Bill Johnston (Translator)", ["First contact"], "rejected"
+        )
+        solaris_en = insert_cand(
+            "Solaris: A Novel", "Stanislaw Lem", ["First contact"], "saved"
+        )
+        record_event_in_connection(
+            con,
+            event_key="ev-solaris-reject",
+            candidate_id=solaris_pl,
+            event_type="reject",
+            source="ui",
+            occurred_at=(NOW - timedelta(days=4)).isoformat(),
+        )
+        record_event_in_connection(
+            con,
+            event_key="ev-solaris-save",
+            candidate_id=solaris_en,
+            event_type="save",
+            source="ui",
+            occurred_at=(NOW - timedelta(days=2)).isoformat(),
+        )
+
+        # 3) Distinct subtitled sequels remain separate observations!
+        dt_one = insert_cand(
+            "The Dark Tower: The Gunslinger", "Stephen King", ["Weird western"], "saved"
+        )
+        dt_two = insert_cand(
+            "The Dark Tower: The Drawing of the Three",
+            "Stephen King",
+            ["Weird western"],
+            "rejected",
+        )
+        record_event_in_connection(
+            con,
+            event_key="ev-dark-tower-01",
+            candidate_id=dt_one,
+            event_type="save",
+            source="ui",
+            occurred_at=(NOW - timedelta(days=3)).isoformat(),
+        )
+        record_event_in_connection(
+            con,
+            event_key="ev-dark-tower-02",
+            candidate_id=dt_two,
+            event_type="reject",
+            source="ui",
+            occurred_at=(NOW - timedelta(days=2)).isoformat(),
+        )
+
+    with connect() as con:
+        con.set_trace_callback(executed_queries.append)
+        loaded_events = ip.load_interaction_events(con)
+        con.set_trace_callback(None)
+
+    assert all("candidate_quality" not in sql.casefold() for sql in executed_queries)
+
+    observations = _latest_observations(loaded_events, now=NOW)
+    obs_by_cid = {obs["candidate_id"]: obs for obs in observations}
+
+    assert piranesi_sub not in obs_by_cid
+    assert piranesi_bare not in obs_by_cid
+    assert solaris_pl not in obs_by_cid
+    assert obs_by_cid[solaris_en]["label"] == 1.0
+    assert obs_by_cid[dt_one]["label"] == 1.0
+    assert obs_by_cid[dt_two]["label"] == 0.0

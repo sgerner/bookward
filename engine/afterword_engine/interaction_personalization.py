@@ -51,9 +51,14 @@ from .event_reversals import (
 )
 from .identity import (
     _clean_author_display,
+    _LATIN_FOLD_DICT,
+    _PRE_NFKC_LATIN_MAP,
+    _folded_author_match_key,
+    book_event_work_match_keys_readonly,
     book_identity,
     book_row_author_display_map,
     book_row_author_identity_keys_readonly,
+    book_row_slate_author_keys_readonly,
 )
 from .ranking import is_caveat_explanation
 from .scoring import document
@@ -561,9 +566,24 @@ def _author_key(value: object) -> str:
     return identity.split("\x1f", 1)[-1].strip()
 
 
-def _feature_key(value: object) -> str:
-    normalized = unicodedata.normalize("NFKD", str(value or "")).casefold()
-    chars = [char if char.isalnum() else " " for char in normalized]
+def _feature_key(value: object, *, legacy_marks: bool = False) -> str:
+    text = str(value or "")
+    if legacy_marks:
+        normalized = unicodedata.normalize("NFKD", text).casefold()
+        chars = [char if char.isalnum() else " " for char in normalized]
+        return " ".join("".join(chars).split())
+    if text.isascii():
+        chars = [char if char.isalnum() else " " for char in text.lower()]
+        return " ".join("".join(chars).split())
+    normalized = unicodedata.normalize(
+        "NFKD", text.translate(_PRE_NFKC_LATIN_MAP)
+    ).casefold()
+    without_marks = "".join(
+        _LATIN_FOLD_DICT.get(ord(char), char)
+        for char in normalized
+        if unicodedata.category(char) != "Mn"
+    )
+    chars = [char if char.isalnum() else " " for char in without_marks]
     return " ".join("".join(chars).split())
 
 
@@ -571,6 +591,7 @@ def _book_features(
     item: dict[str, Any],
     *,
     legacy_author_keys: bool = False,
+    legacy_v3_features: bool = False,
 ) -> set[str]:
     keys: set[str] = set()
     if legacy_author_keys:
@@ -578,12 +599,20 @@ def _book_features(
         normalized_author = _author_key(author)
         if normalized_author:
             keys.add(f"author:{normalized_author}")
-    else:
+    elif legacy_v3_features:
         for normalized_author in book_row_author_identity_keys_readonly(item):
             keys.add(f"author:{normalized_author}")
+    else:
+        for normalized_author in book_row_slate_author_keys_readonly(item):
+            keys.add(f"author:{normalized_author}")
 
+    use_legacy_marks = legacy_author_keys or legacy_v3_features
     for subject in normalize_subjects(item.get("genres"), limit=12):
-        normalized_subject = _feature_key(subject)
+        normalized_subject = (
+            _feature_key(subject, legacy_marks=True)
+            if use_legacy_marks
+            else _feature_key(subject)
+        )
         if (
             not normalized_subject
             or normalized_subject in _NONINFORMATIVE_SUBJECTS
@@ -614,44 +643,187 @@ def _book_features(
     return keys
 
 
+def _merge_observation_groups(target: list[Any], source: list[Any]) -> None:
+    target_fallback = bool(target[4])
+    source_fallback = bool(source[4])
+    if target_fallback and not source_fallback:
+        target[:] = source
+        return
+    if not target_fallback and source_fallback:
+        return
+    if source[0] < target[0]:
+        target[0] = source[0]
+    if source[1] > target[1]:
+        target[1] = source[1]
+        target[2] = source[2]
+        target[3] = source[3]
+
+
 def _latest_observations(
     events: Iterable[dict[str, Any]],
     *,
     now: datetime,
     interaction_vectors: dict[int, np.ndarray] | None = None,
     legacy_author_keys: bool = False,
+    legacy_v3_policy: bool = False,
 ) -> list[dict[str, Any]]:
-    deduped: dict[str, list[Any]] = {}
-    for input_index, event in enumerate(filter_active_interaction_events(events)):
-        event_type = str(event.get("event_type") or "").casefold()
-        if event_type not in _ELIGIBLE_EVENT_TYPES:
-            continue
-        identity = book_identity(event.get("title", ""), event.get("author", ""))
-        if identity == "\x1f":
-            continue
-        is_fallback = _is_undo_compensation(event)
-        existing = deduped.get(identity)
-        if existing is not None and not existing[5] and is_fallback:
-            continue
-        occurred = _effective_event_datetime(event, event_type=event_type)
-        order_key = _event_order(event, input_index, occurred=occurred)
-        if existing is None:
-            deduped[identity] = [order_key, order_key, identity, event, occurred, is_fallback]
-        elif existing[5] and not is_fallback:
-            existing[:] = [order_key, order_key, identity, event, occurred, False]
-        else:
-            if order_key < existing[0]:
-                existing[0] = order_key
-            if order_key > existing[1]:
-                existing[1] = order_key
-                existing[3] = event
-                existing[4] = occurred
+    if legacy_author_keys or legacy_v3_policy:
+        deduped: dict[str, list[Any]] = {}
+        for input_index, event in enumerate(filter_active_interaction_events(events)):
+            event_type = str(event.get("event_type") or "").casefold()
+            if event_type not in _ELIGIBLE_EVENT_TYPES:
+                continue
+            identity = book_identity(event.get("title", ""), event.get("author", ""))
+            if identity == "\x1f":
+                continue
+            is_fallback = _is_undo_compensation(event)
+            existing = deduped.get(identity)
+            if existing is not None and not existing[5] and is_fallback:
+                continue
+            occurred = _effective_event_datetime(event, event_type=event_type)
+            order_key = _event_order(event, input_index, occurred=occurred)
+            if existing is None:
+                deduped[identity] = [order_key, order_key, identity, event, occurred, is_fallback]
+            elif existing[5] and not is_fallback:
+                existing[:] = [order_key, order_key, identity, event, occurred, False]
+            else:
+                if order_key < existing[0]:
+                    existing[0] = order_key
+                if order_key > existing[1]:
+                    existing[1] = order_key
+                    existing[3] = event
+                    existing[4] = occurred
+        ordered_entries = [
+            (entry[2], entry[3], entry[4])
+            for entry in sorted(deduped.values(), key=lambda entry: entry[0])
+        ]
+    else:
+        groups: list[list[Any] | None] = []
+        by_exact: dict[tuple[str, ...], int] = {}
+        by_any: dict[tuple[str, ...], int] = {}
+        gid_by_exact_raw: dict[tuple[str, str, str], int] = {}
+        for input_index, event in enumerate(filter_active_interaction_events(events)):
+            event_type = str(event.get("event_type") or "").casefold()
+            if event_type not in _ELIGIBLE_EVENT_TYPES:
+                continue
+            raw_title = event.get("title", "")
+            raw_author = event.get("author", "")
+            raw_additional = event.get("additional_authors", "")
+            raw_triple = (
+                raw_title if type(raw_title) is str else str(raw_title or ""),
+                raw_author if type(raw_author) is str else str(raw_author or ""),
+                raw_additional
+                if type(raw_additional) is str
+                else str(raw_additional or ""),
+            )
+            cached_gid = gid_by_exact_raw.get(raw_triple)
+            if cached_gid is not None:
+                primary_group = groups[cached_gid]
+                assert primary_group is not None
+                is_fallback = _is_undo_compensation(event)
+                if not primary_group[4] and is_fallback:
+                    continue
+                occurred = _effective_event_datetime(event, event_type=event_type)
+                order_key = _event_order(event, input_index, occurred=occurred)
+                if primary_group[4] and not is_fallback:
+                    primary_group[:] = [order_key, order_key, event, occurred, False]
+                else:
+                    if order_key < primary_group[0]:
+                        primary_group[0] = order_key
+                    if order_key > primary_group[1]:
+                        primary_group[1] = order_key
+                        primary_group[2] = event
+                        primary_group[3] = occurred
+                continue
+
+            exact_keys, prefix_keys = book_event_work_match_keys_readonly(
+                raw_triple[0], raw_triple[1], raw_triple[2]
+            )
+            if not exact_keys and not prefix_keys:
+                raw_identity = book_identity(raw_triple[0], raw_triple[1])
+                if raw_identity == "\x1f":
+                    continue
+                exact_keys = (("raw", raw_identity),)
+
+            matched_gids: list[int] = []
+            for key in exact_keys:
+                gid = by_any.get(key)
+                if gid is not None and gid not in matched_gids:
+                    matched_gids.append(gid)
+            for key in prefix_keys:
+                gid = by_exact.get(key)
+                if gid is not None and gid not in matched_gids:
+                    matched_gids.append(gid)
+
+            is_fallback = _is_undo_compensation(event)
+            if not matched_gids:
+                occurred = _effective_event_datetime(event, event_type=event_type)
+                order_key = _event_order(event, input_index, occurred=occurred)
+                gid = len(groups)
+                groups.append([order_key, order_key, event, occurred, is_fallback])
+                for key in exact_keys:
+                    by_exact[key] = gid
+                    by_any[key] = gid
+                for key in prefix_keys:
+                    by_any.setdefault(key, gid)
+                if not prefix_keys:
+                    gid_by_exact_raw[raw_triple] = gid
+                continue
+
+            primary_gid = matched_gids[0]
+            primary_group = groups[primary_gid]
+            assert primary_group is not None
+            if len(matched_gids) > 1:
+                for secondary_gid in matched_gids[1:]:
+                    secondary_group = groups[secondary_gid]
+                    if secondary_group is None:
+                        continue
+                    _merge_observation_groups(primary_group, secondary_group)
+                    groups[secondary_gid] = None
+                merged_set = set(matched_gids[1:])
+                for key, mapped_gid in list(by_exact.items()):
+                    if mapped_gid in merged_set:
+                        by_exact[key] = primary_gid
+                for key, mapped_gid in list(by_any.items()):
+                    if mapped_gid in merged_set:
+                        by_any[key] = primary_gid
+                for raw_key, mapped_gid in list(gid_by_exact_raw.items()):
+                    if mapped_gid in merged_set:
+                        gid_by_exact_raw[raw_key] = primary_gid
+
+            for key in exact_keys:
+                by_exact[key] = primary_gid
+                by_any[key] = primary_gid
+            for key in prefix_keys:
+                by_any.setdefault(key, primary_gid)
+            if not prefix_keys:
+                gid_by_exact_raw[raw_triple] = primary_gid
+
+            if not primary_group[4] and is_fallback:
+                continue
+            occurred = _effective_event_datetime(event, event_type=event_type)
+            order_key = _event_order(event, input_index, occurred=occurred)
+            if primary_group[4] and not is_fallback:
+                primary_group[:] = [order_key, order_key, event, occurred, False]
+            else:
+                if order_key < primary_group[0]:
+                    primary_group[0] = order_key
+                if order_key > primary_group[1]:
+                    primary_group[1] = order_key
+                    primary_group[2] = event
+                    primary_group[3] = occurred
+
+        ordered_entries = [
+            (None, group[2], group[3])
+            for group in sorted(
+                (entry for entry in groups if entry is not None),
+                key=lambda entry: entry[0],
+            )
+        ]
 
     vectors = interaction_vectors or {}
     observations: list[dict[str, Any]] = []
-    for _first_key, _winner_key, identity, event, occurred, _is_fallback in sorted(
-        deduped.values(), key=lambda entry: entry[0]
-    ):
+    for precomputed_identity, event, occurred in ordered_entries:
         label, reliability = _event_label(event)
         if label is None:
             continue
@@ -659,17 +831,23 @@ def _latest_observations(
         weight = reliability * (0.5 ** (age_days / DECAY_HALF_LIFE_DAYS))
         if weight < 0.05:
             continue
-        features = (
-            _book_features(event, legacy_author_keys=True)
-            if legacy_author_keys
-            else _book_features(event)
-        )
+        if legacy_author_keys:
+            features = _book_features(event, legacy_author_keys=True)
+        elif legacy_v3_policy:
+            features = _book_features(event, legacy_v3_features=True)
+        else:
+            features = _book_features(event)
         if not features:
             continue
         try:
             candidate_id = int(event.get("candidate_id"))
         except (TypeError, ValueError):
             candidate_id = 0
+        identity = (
+            precomputed_identity
+            if precomputed_identity is not None
+            else book_identity(event.get("title", ""), event.get("author", ""))
+        )
         observations.append(
             {
                 "identity": identity,
@@ -1009,6 +1187,7 @@ def personalize_recommendations(
     interaction_vectors: dict[int, np.ndarray] | None = None,
     candidate_vectors: dict[int, np.ndarray] | None = None,
     legacy_author_keys: bool = False,
+    legacy_v3_policy: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Apply bounded live score adjustments and return aggregate diagnostics.
 
@@ -1018,20 +1197,26 @@ def personalize_recommendations(
 
     current_time = now or datetime.now(UTC)
     current_time = current_time.replace(tzinfo=current_time.tzinfo or UTC).astimezone(UTC)
-    observations = (
-        _latest_observations(
+    if legacy_author_keys:
+        observations = _latest_observations(
             events,
             now=current_time,
             interaction_vectors=interaction_vectors,
             legacy_author_keys=True,
         )
-        if legacy_author_keys
-        else _latest_observations(
+    elif legacy_v3_policy:
+        observations = _latest_observations(
+            events,
+            now=current_time,
+            interaction_vectors=interaction_vectors,
+            legacy_v3_policy=True,
+        )
+    else:
+        observations = _latest_observations(
             events,
             now=current_time,
             interaction_vectors=interaction_vectors,
         )
-    )
     effects = _learn_feature_effects(observations)
     semantic_adjustments, semantic_evidence_books = _learn_semantic_adjustments(
         observations, recommendations, candidate_vectors
@@ -1045,11 +1230,12 @@ def personalize_recommendations(
         if item.get("status") != "recommended":
             adjusted.append(item)
             continue
-        feature_keys = (
-            _book_features(item, legacy_author_keys=True)
-            if legacy_author_keys
-            else _book_features(item)
-        )
+        if legacy_author_keys:
+            feature_keys = _book_features(item, legacy_author_keys=True)
+        elif legacy_v3_policy:
+            feature_keys = _book_features(item, legacy_v3_features=True)
+        else:
+            feature_keys = _book_features(item)
         delta = _aggregate_feature_delta(
             feature_keys, effects, legacy_author_keys=legacy_author_keys
         )
@@ -1099,6 +1285,10 @@ def personalize_recommendations(
                     else:
                         author_key = feature.removeprefix("author:")
                         author_labels = book_row_author_display_map(item)
+                        for raw_k, label in list(author_labels.items()):
+                            folded_k = _folded_author_match_key(raw_k)
+                            if folded_k:
+                                author_labels.setdefault(folded_k, label)
                         raw_label = author_labels.get(author_key) or author_key
                         author_label = _clean_author_display(raw_label) or author_key
                         detail = f"author {author_label}"
@@ -1107,6 +1297,13 @@ def personalize_recommendations(
                 else:
                     subject_key = feature.removeprefix("subject:")
                     subject_labels = subject_display_map(item.get("genres"), limit=12)
+                    if subject_key not in subject_labels and not (
+                        legacy_author_keys or legacy_v3_policy
+                    ):
+                        for _raw_k, label in list(subject_labels.items()):
+                            folded_k = _feature_key(label)
+                            if folded_k:
+                                subject_labels.setdefault(folded_k, label)
                     subject_label = resolve_subject_label(subject_key, subject_labels)
                     detail = f"subject {subject_label}"
                 message += f" ({detail})"

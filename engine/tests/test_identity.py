@@ -3062,3 +3062,153 @@ def test_read_identity_index_suppresses_six_mononym_classics_and_falls_back_to_s
         }
     ) == ("Homer", "Emily Wilson (Translator), Ian McKellen (Narrator)")
 
+def test_fold_latin_part_uax15_cache_and_invariant_contracts():
+    import unicodedata
+    from afterword_engine import identity as identity_mod
+    from afterword_engine.identity import book_identity, fold_latin_part, normalize_key
+
+    identity_mod._cached_fold_latin_part.cache_clear()
+
+    nfc_title = unicodedata.normalize("NFC", "Les Misérables — Édition intégrale")
+    nfd_title = unicodedata.normalize("NFD", "Les Misérables — Édition intégrale")
+    assert fold_latin_part(nfc_title) == "les miserables edition integrale"
+    assert fold_latin_part(nfd_title) == "les miserables edition integrale"
+
+    expected_pairs = [
+        ("Stanisław Lem", "stanislaw lem"),
+        ("Karel Čapek", "karel capek"),
+        ("José Saramago", "jose saramago"),
+        ("Karl Ove Knausgård", "karl ove knausgard"),
+        ("Jo Nesbø", "jo nesbo"),
+        ("Sjón", "sjon"),
+        ("Þórbergur Þórðarson", "thorbergur thordarson"),
+        ("Đorđe Balašević", "dorde balasevic"),
+        ("Nguyễn Phan Quế Mai", "nguyen phan que mai"),
+        ("Æon & Œuvre", "aeon oeuvre"),
+        ("Paral·lel / ŀ / Ŀ", "paral lel l l"),
+        ("Große Straße", "grosse strasse"),
+        ("İhsan Oktay Anar & Yaşar Kemal & Nazım Hikmet", "ihsan oktay anar yasar kemal nazim hikmet"),
+    ]
+    for raw, expected in expected_pairs:
+        assert fold_latin_part(raw) == expected
+
+    # Cached helper reuses prior entries on repeated lookups.
+    _ = fold_latin_part("Stanisław Lem")
+    assert identity_mod._cached_fold_latin_part.cache_info().hits >= 1
+
+    # Non-Latin scripts keep their own characters intact without corrupting combining marks.
+    assert fold_latin_part("Война и мир") == "война и мир"
+    assert fold_latin_part("バトル・ロワイアル") == "バトル ロワイアル"
+
+    # Guardrails: book_identity and normalize_key remain untouched.
+    assert book_identity("Les Misérables", "Stanisław Lem") == "les misérables\x1fstanisław lem"
+    assert normalize_key("Les Misérables", "Stanisław Lem") == "les mis rables stanis aw lem"
+
+
+def test_read_identity_index_suppresses_accented_mononym_and_role_tagged_reads_in_discover_and_digest(
+    database,
+):
+    from afterword_engine import main as main_mod
+    from afterword_engine.digest import _candidate_rows
+
+    role_tags = (
+        "Translator",
+        "Narrator",
+        "Editor",
+        "Illustrator",
+        "Introduction",
+        "Foreword",
+        "Afterword",
+    )
+    for role in role_tags:
+        idx = ReadIdentityIndex.from_reads(
+            [
+                {
+                    "title": f"Classic Work {role}",
+                    "author": "Primary Creator",
+                    "additional_authors": f"Shared Contributor ({role})",
+                }
+            ]
+        )
+        assert idx.matches(
+            {
+                "title": f"Classic Work {role}",
+                "author": f"Primary Creator, Another Person ({role})",
+            }
+        )
+        # Excluded role contributors must never match unrelated works as primary authors.
+        assert not idx.matches(
+            {
+                "title": f"Classic Work {role}",
+                "author": "Shared Contributor",
+            }
+        )
+
+    # Inverted single-author names still do not collide on given name.
+    inverted = ReadIdentityIndex.from_reads(
+        [{"title": "Shared Title", "author": "Atkinson, Kate"}]
+    )
+    assert not inverted.matches({"title": "Shared Title", "author": "Morton, Kate"})
+
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM reads")
+        con.executemany(
+            "INSERT INTO reads(title, author, additional_authors, rating, source) "
+            "VALUES(?, ?, ?, 5, 'goodreads_csv')",
+            [
+                ("Les Misérables", "Victor Hugo", ""),
+                ("Solaris", "Stanisław Lem", "Bill Johnston (Translator)"),
+                ("Blindness", "Jose Saramago", ""),
+                ("The Odyssey", "Homer", "Emily Wilson"),
+                ("The Blue Fox", "Sjón", "Victoria Cribb (Translator)"),
+            ],
+        )
+
+    suppressed_specs = [
+        ("Les Miserables", "Victor Hugo"),
+        ("Solaris: A Novel", "Stanislaw Lem"),
+        ("Blindness", "José Saramago, Giovanni Pontiero (Translator)"),
+        ("The Odyssey", "Homer, Robert Fagles (Translator), Ian McKellen [Narrator]"),
+        ("The Blue Fox", "Sjon"),
+    ]
+    kept_specs = [
+        # Same translator as Solaris/Odyssey on unread works must remain visible!
+        ("The Iliad", "Homer, Emily Wilson (Translator)"),
+        ("Fiasco", "Stanislaw Lem"),
+        ("The Gospel According to Jesus Christ", "José Saramago"),
+    ]
+
+    suppressed_ids = []
+    for title, author in suppressed_specs:
+        cid = add_candidate(title, author, status="recommended", score=92.0)
+        suppressed_ids.append(cid)
+
+    kept_ids = []
+    for title, author in kept_specs:
+        cid = add_candidate(title, author, status="recommended", score=90.0)
+        kept_ids.append(cid)
+
+    with transaction() as con:
+        for cid in (*suppressed_ids, *kept_ids):
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted', quality_score=0.92 "
+                "WHERE candidate_id=?",
+                (cid,),
+            )
+
+    main_mod._READ_IDENTITY_CACHE.clear()
+    discover_ids = {item["id"] for item in recommendation_list(status="recommended", limit=50)}
+    digest_ids = {
+        item["id"]
+        for item in _candidate_rows(
+            {"minimum_score": 80.0, "only_new": False, "maximum_books": 20},
+            include_seen=True,
+        )
+    }
+
+    assert discover_ids.isdisjoint(suppressed_ids)
+    assert set(kept_ids).issubset(discover_ids)
+    assert digest_ids.isdisjoint(suppressed_ids)
+    assert set(kept_ids).issubset(digest_ids)
+

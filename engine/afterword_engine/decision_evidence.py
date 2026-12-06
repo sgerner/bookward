@@ -91,14 +91,20 @@ from .shelf_evidence_index import (
 LOGGER = logging.getLogger(__name__)
 
 POLICY = "rating-neighborhood"
-POLICY_VERSION = "rating-kernel-recency-era-confidence-interaction-installation-slate-v3"
-_LEGACY_DECISION_POLICY_VERSIONS = frozenset(
+POLICY_VERSION = "rating-kernel-recency-era-confidence-interaction-installation-slate-v4"
+_LEGACY_V1_V2_DECISION_POLICY_VERSIONS = frozenset(
     {
         "",
         "v1",
         "v2",
         "rating-kernel-recency-interaction-installation-slate-v1",
         "rating-kernel-recency-era-confidence-interaction-installation-slate-v2",
+    }
+)
+_LEGACY_DECISION_POLICY_VERSIONS = frozenset(
+    {
+        *_LEGACY_V1_V2_DECISION_POLICY_VERSIONS,
+        "rating-kernel-recency-era-confidence-interaction-installation-slate-v3",
     }
 )
 EVIDENCE_SCHEMA_VERSION = 2
@@ -2168,6 +2174,7 @@ def replay_decision_evidence(record_or_decision: Mapping[str, Any]) -> dict[str,
         DEFAULT_SLATE_SIZE,
         MAX_DISPLACEMENT,
         MAX_SCORE_SACRIFICE,
+        POLICY_VERSION as SLATE_POLICY_VERSION,
         diversify_discovery_slate,
         empty_diagnostics as empty_slate_diagnostics,
     )
@@ -2208,8 +2215,16 @@ def replay_decision_evidence(record_or_decision: Mapping[str, Any]) -> dict[str,
     use_legacy_policy = (
         policy_version != POLICY_VERSION
         and (
-            policy_version in _LEGACY_DECISION_POLICY_VERSIONS
+            policy_version in _LEGACY_V1_V2_DECISION_POLICY_VERSIONS
             or policy_version.endswith(("-v1", "-v2"))
+        )
+    )
+    use_v3_policy = (
+        policy_version != POLICY_VERSION
+        and not use_legacy_policy
+        and (
+            policy_version in _LEGACY_DECISION_POLICY_VERSIONS
+            or policy_version.endswith("-v3")
         )
     )
     slate_policy = policy.get("discovery_slate") if isinstance(policy, Mapping) else {}
@@ -2218,6 +2233,13 @@ def replay_decision_evidence(record_or_decision: Mapping[str, Any]) -> dict[str,
     use_legacy_slate = (
         slate_policy_version == "discovery-slate-v1"
         or (not slate_policy_version and use_legacy_policy)
+    )
+    use_v2_slate = (
+        not use_legacy_slate
+        and (
+            slate_policy_version == "discovery-slate-v2"
+            or (not slate_policy_version and use_v3_policy)
+        )
     )
 
     pools = decision.get("pools") or {}
@@ -2229,6 +2251,7 @@ def replay_decision_evidence(record_or_decision: Mapping[str, Any]) -> dict[str,
         interaction_vectors=interaction_vectors,
         candidate_vectors=vector_map,
         legacy_author_keys=use_legacy_policy,
+        legacy_v3_policy=use_v3_policy,
     )
 
     stage_inputs = decision.get("stage_inputs") if schema_version >= 2 else {}
@@ -2312,6 +2335,7 @@ def replay_decision_evidence(record_or_decision: Mapping[str, Any]) -> dict[str,
                     slate_policy.get("max_score_sacrifice", MAX_SCORE_SACRIFICE)
                 ),
                 legacy_author_keys=use_legacy_slate,
+                v2_author_keys=use_v2_slate,
             )
             replayed_final = diversified + [
                 item for item in replayed_personalized if item.get("status") != "recommended"
@@ -2319,7 +2343,13 @@ def replay_decision_evidence(record_or_decision: Mapping[str, Any]) -> dict[str,
     else:
         slate_diag = empty_slate_diagnostics(
             "no_recommended_candidates",
-            policy_version="discovery-slate-v1" if use_legacy_slate else "discovery-slate-v2",
+            policy_version=(
+                "discovery-slate-v1"
+                if use_legacy_slate
+                else "discovery-slate-v2"
+                if use_v2_slate
+                else SLATE_POLICY_VERSION
+            ),
         )
         replayed_final = list(replayed_personalized)
 

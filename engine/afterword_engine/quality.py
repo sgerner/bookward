@@ -74,12 +74,14 @@ from .identity import (
     _AUTHOR_SUFFIXES,
     _OPEN_LIBRARY_EDITION,
     _SERIES_NUMBER,
+    _folded_author_match_key,
     _title_for_catalog_query,
     _title_without_format_suffix,
     book_author_identity_key,
     book_openlibrary_work_id,
     book_row_exact_and_prefix_match_keys,
     canonical_part,
+    fold_latin_part,
     normalize_key,
     extract_series_info,
 )
@@ -391,7 +393,7 @@ def _tokens(value: object) -> set[str]:
 
 
 def _author_tokens(value: object) -> list[str]:
-    tokens = canonical_part(value).split()
+    tokens = fold_latin_part(value).split()
     while len(tokens) > 1 and tokens[-1] in _AUTHOR_SUFFIXES:
         tokens.pop()
     return tokens
@@ -412,12 +414,12 @@ def _split_author_values(value: object) -> list[str]:
 
 
 def _single_author_matches(left: object, right: object) -> bool:
-    key_a = book_author_identity_key(left)
-    key_b = book_author_identity_key(right)
+    key_a = _folded_author_match_key(left)
+    key_b = _folded_author_match_key(right)
     if not key_a or not key_b:
         return False
-    norm_a = canonical_part(left)
-    norm_b = canonical_part(right)
+    norm_a = fold_latin_part(left)
+    norm_b = fold_latin_part(right)
     if key_a == key_b or (norm_a and norm_a == norm_b):
         return True
     parts_a = _author_tokens(left)
@@ -436,12 +438,12 @@ def _single_author_matches(left: object, right: object) -> bool:
 
 
 def _single_author_similarity(left: object, right: object) -> float:
-    key_a = book_author_identity_key(left)
-    key_b = book_author_identity_key(right)
+    key_a = _folded_author_match_key(left)
+    key_b = _folded_author_match_key(right)
     if not key_a or not key_b:
         return 0.0
-    norm_a = canonical_part(left)
-    norm_b = canonical_part(right)
+    norm_a = fold_latin_part(left)
+    norm_b = fold_latin_part(right)
     if key_a == key_b or (norm_a and norm_a == norm_b):
         return 1.0
     parts_a = _author_tokens(left)
@@ -676,32 +678,32 @@ def _title_similarity(left: object, right: object) -> float:
     ):
         return 0.0
 
-    a = canonical_part(left)
-    b = canonical_part(right)
+    a = fold_latin_part(left)
+    b = fold_latin_part(right)
     score = _string_title_similarity(a, b)
     if score == 1.0:
         return 1.0
-    stripped_a = canonical_part(_title_without_format_suffix(left))
-    stripped_b = canonical_part(_title_without_format_suffix(right))
+    stripped_a = fold_latin_part(_title_without_format_suffix(left))
+    stripped_b = fold_latin_part(_title_without_format_suffix(right))
     if stripped_a != a or stripped_b != b:
         score = max(score, _string_title_similarity(stripped_a, stripped_b))
     if info_left.volume and info_left.volume == info_right.volume:
-        base_left = canonical_part(_title_without_format_suffix(info_left.base_title))
-        base_right = canonical_part(_title_without_format_suffix(info_right.base_title))
+        base_left = fold_latin_part(_title_without_format_suffix(info_left.base_title))
+        base_right = fold_latin_part(_title_without_format_suffix(info_right.base_title))
         if base_left and base_right:
             score = max(score, _string_title_similarity(base_left, base_right))
     _, req_langs = catalog_edition_markers(left)
     _, cat_langs = catalog_edition_markers(right)
     if req_langs or cat_langs:
-        lang_stripped_a = canonical_part(_strip_foreign_edition_suffix(left))
-        lang_stripped_b = canonical_part(_strip_foreign_edition_suffix(right))
+        lang_stripped_a = fold_latin_part(_strip_foreign_edition_suffix(left))
+        lang_stripped_b = fold_latin_part(_strip_foreign_edition_suffix(right))
         if lang_stripped_a and lang_stripped_b:
             score = max(score, _string_title_similarity(lang_stripped_a, lang_stripped_b))
     raw_left = str(left or "").strip()
     raw_right = str(right or "").strip()
     if bool(_TRAILING_PAREN.search(raw_left)) != bool(_TRAILING_PAREN.search(raw_right)):
-        base_a = canonical_part(_TRAILING_PAREN.sub("", raw_left))
-        base_b = canonical_part(_TRAILING_PAREN.sub("", raw_right))
+        base_a = fold_latin_part(_TRAILING_PAREN.sub("", raw_left))
+        base_b = fold_latin_part(_TRAILING_PAREN.sub("", raw_right))
         if len(base_a.split()) >= 2 and len(base_b.split()) >= 2:
             score = max(score, _string_title_similarity(base_a, base_b))
     return score
@@ -719,12 +721,12 @@ def _catalog_item_targets_work(
         return True
     if _author_similarity(requested_author, catalog_author) < 0.65:
         return False
-    req_key = canonical_part(_title_without_format_suffix(requested_title))
+    req_key = fold_latin_part(_title_without_format_suffix(requested_title))
     if not req_key:
         return False
-    cat_full = canonical_part(catalog_title)
-    cat_stripped = canonical_part(_strip_foreign_edition_suffix(catalog_title))
-    cat_base = canonical_part(_TRAILING_PAREN.sub("", str(catalog_title or "").strip()))
+    cat_full = fold_latin_part(catalog_title)
+    cat_stripped = fold_latin_part(_strip_foreign_edition_suffix(catalog_title))
+    cat_base = fold_latin_part(_TRAILING_PAREN.sub("", str(catalog_title or "").strip()))
     return bool(
         _string_title_similarity(req_key, cat_stripped) >= 0.82
         or _string_title_similarity(req_key, cat_base) >= 0.82
@@ -763,8 +765,8 @@ def _record_item_pollution_flags(
             pollution_flags.add("catalog_derivative_edition")
         if (cat_langs - req_langs) or (_non_latin_scripts(catalog_title) - _non_latin_scripts(requested_title)):
             pollution_flags.add("catalog_foreign_language")
-    req_key = canonical_part(_title_without_format_suffix(requested_title))
-    cat_key = canonical_part(_title_without_format_suffix(catalog_title))
+    req_key = fold_latin_part(_title_without_format_suffix(requested_title))
+    cat_key = fold_latin_part(_title_without_format_suffix(catalog_title))
     if _string_title_similarity(req_key, cat_key) >= 0.82 and _author_has_homonym_conflict(
         requested_author, catalog_author
     ):
