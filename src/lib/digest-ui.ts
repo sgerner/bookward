@@ -1,12 +1,22 @@
 export type DigestDeliverySummary = {
   id: string | number;
-  period_key?: string;
+  period_key?: string | null;
   channel: "discord" | "email";
-  status: "pending" | "sent" | "failed";
+  status: "pending" | "sent" | "failed" | string;
+  recipient?: string | null;
+  candidate_ids?: string | number[] | null;
+  attempts?: number | null;
   error: string | null;
-  created_at?: string;
+  created_at?: string | null;
   updated_at?: string | null;
   sent_at?: string | null;
+};
+
+export type SentDigestEdition = {
+  period_key: string;
+  href: string;
+  channels: Array<"discord" | "email">;
+  sent_at: string | null;
 };
 
 export type SavedDigestSettings = {
@@ -200,4 +210,51 @@ export function visibleDigestDeliveries(
     return [saved.last_delivery];
   }
   return [];
+}
+
+export function buildDigestPeriodHref(periodKey: string): string {
+  const trimmed = String(periodKey ?? "").trim();
+  return `/?view=discover&digest=1&digest_period=${encodeURIComponent(trimmed)}`;
+}
+
+export function sentDigestEditions(
+  deliveries?: readonly DigestDeliverySummary[] | null,
+  fallbackSettings?: Pick<
+    SavedDigestSettings,
+    "last_delivery" | "channel_deliveries"
+  > | null,
+): SentDigestEdition[] {
+  const byPeriod = new Map<string, SentDigestEdition>();
+  const candidates: DigestDeliverySummary[] = [
+    ...(Array.isArray(deliveries) ? deliveries : []),
+    ...(fallbackSettings ? visibleDigestDeliveries(fallbackSettings) : []),
+  ];
+  for (const entry of candidates) {
+    if (!entry || entry.status !== "sent") continue;
+    const periodKey = String(entry.period_key ?? "").trim();
+    if (!periodKey || periodKey.startsWith("test-")) continue;
+    const channel =
+      entry.channel === "discord" || entry.channel === "email"
+        ? entry.channel
+        : null;
+    const timestamp =
+      entry.sent_at ?? entry.updated_at ?? entry.created_at ?? null;
+    const existing = byPeriod.get(periodKey);
+    if (!existing) {
+      byPeriod.set(periodKey, {
+        period_key: periodKey,
+        href: buildDigestPeriodHref(periodKey),
+        channels: channel ? [channel] : [],
+        sent_at: timestamp,
+      });
+    } else {
+      if (channel && !existing.channels.includes(channel)) {
+        existing.channels.push(channel);
+      }
+      if (!existing.sent_at && timestamp) {
+        existing.sent_at = timestamp;
+      }
+    }
+  }
+  return [...byPeriod.values()];
 }

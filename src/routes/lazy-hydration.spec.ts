@@ -292,11 +292,12 @@ describe("+page.svelte lazy slice hydration, cancellation, badge deltas, and sco
                 );
               };
               if (holdOverviewViews.has(view)) {
+                const preCapturedResponse = makeResponse();
                 return new Promise<Response>((resolve, reject) => {
                   init?.signal?.addEventListener("abort", () => {
                     reject(new DOMException("Aborted", "AbortError"));
                   });
-                  deferredHydrations.set(view, () => resolve(makeResponse()));
+                  deferredHydrations.set(view, () => resolve(preCapturedResponse));
                 });
               }
               return Promise.resolve(makeResponse());
@@ -390,6 +391,8 @@ describe("+page.svelte lazy slice hydration, cancellation, badge deltas, and sco
           };
 
           const previousStatuses = new Map<number, string>();
+          let holdNextUndoFlag = false;
+          let releaseHeldUndo: (() => void) | null = null;
 
           window.__mockFormAction = async ({ action, formData }: { action: URL; formData: FormData }) => {
             const actionName = action.search.replace(/^\\?\\//, "");
@@ -438,6 +441,12 @@ describe("+page.svelte lazy slice hydration, cancellation, badge deltas, and sco
               };
             }
             if (actionName === "undoDecision") {
+              if (holdNextUndoFlag) {
+                holdNextUndoFlag = false;
+                await new Promise<void>((resolve) => {
+                  releaseHeldUndo = resolve;
+                });
+              }
               const id = Number(formData.get("id"));
               const priorStatus = previousStatuses.get(id) ?? "rejected";
               const target = [
@@ -471,7 +480,11 @@ describe("+page.svelte lazy slice hydration, cancellation, badge deltas, and sco
             }
             if (actionName === "markRead") {
               const id = Number(formData.get("id"));
-              serverState.shortlistBooks = serverState.shortlistBooks.filter((b) => b.id !== id);
+              const siblingIds = (window as unknown as { __markReadSiblings?: Record<number, number[]> }).__markReadSiblings?.[id] ?? [];
+              const completedSet = new Set([id, ...siblingIds]);
+              serverState.shortlistBooks = serverState.shortlistBooks.filter((b) => !completedSet.has(b.id));
+              serverState.discoverBooks = serverState.discoverBooks.filter((b) => !completedSet.has(b.id));
+              serverState.decisionBooks = serverState.decisionBooks.filter((b) => !completedSet.has(b.id));
               return {
                 result: {
                   type: "success",
@@ -479,7 +492,10 @@ describe("+page.svelte lazy slice hydration, cancellation, badge deltas, and sco
                   data: {
                     message: "Marked as read.",
                     delta: {
-                      books: [{ id, status: "read" }],
+                      books: [
+                        { id, status: "read" },
+                        ...siblingIds.map((sid) => ({ id: sid, status: "read" })),
+                      ],
                       read: { id: 999, candidate_id: id, title: "Saved Starlight", author: "Author 201", rating: 5, read_at: "2026-11-02" },
                     },
                   },
@@ -532,6 +548,14 @@ describe("+page.svelte lazy slice hydration, cancellation, badge deltas, and sco
             holdOverview: (views: string[]) => {
               holdOverviewViews = new Set(views);
             },
+            holdNextUndo: () => {
+              holdNextUndoFlag = true;
+            },
+            releaseUndo: () => {
+              const fn = releaseHeldUndo;
+              releaseHeldUndo = null;
+              fn?.();
+            },
             releaseOverview: (view: string) => {
               const fn = deferredHydrations.get(view);
               deferredHydrations.delete(view);
@@ -558,6 +582,42 @@ describe("+page.svelte lazy slice hydration, cancellation, badge deltas, and sco
               page.url = new URL("http://bookward.test/?view=saved");
               page.shallow = null;
               props.data = buildScopedData("saved", "profile-remove-lazy");
+              flushSync();
+            },
+            prepareCrossTabShortlistAndSiblingUndoScenario: () => {
+              serverState.profileId = "profile-shortlist-fence-and-sibling";
+              // Discover SSR starts with 101, 102, 103, 104 as 'recommended'
+              serverState.discoverBooks = [
+                makeBook(101, "Edition One (Hardcover)", "recommended", 96),
+                makeBook(102, "Edition One (Audiobook)", "recommended", 95),
+                makeBook(103, "Cross-Tab Saved Book", "recommended", 92),
+                makeBook(104, "Cross-Tab Imported Book", "recommended", 90),
+              ];
+              // Simulate another tab having saved 103 and imported 104 before Shortlist hydrates!
+              serverState.shortlistBooks = [
+                makeBook(103, "Cross-Tab Saved Book", "saved", 92),
+                makeBook(104, "Cross-Tab Imported Book", "imported", 90),
+                makeBook(201, "Existing Shortlist Book", "saved", 88),
+              ];
+              serverState.decisionBooks = [];
+              (window as unknown as { __markReadSiblings?: Record<number, number[]> }).__markReadSiblings = {
+                101: [102],
+              };
+              window.history.replaceState({}, "", "http://bookward.test/");
+              page.url = new URL("http://bookward.test/");
+              page.shallow = null;
+              props.data = buildScopedData("discover", "profile-shortlist-fence-and-sibling");
+              // Seed workspaceDiscoverBooks with stale 'recommended' copies of 103 & 104 while serverShortlistBooks has them saved/imported
+              props.data = {
+                ...props.data,
+                books: [
+                  makeBook(101, "Edition One (Hardcover)", "recommended", 96),
+                  makeBook(102, "Edition One (Audiobook)", "recommended", 95),
+                  makeBook(103, "Cross-Tab Saved Book", "recommended", 92),
+                  makeBook(104, "Cross-Tab Imported Book", "recommended", 90),
+                ],
+                shortlistCount: 3,
+              };
               flushSync();
             },
           };
@@ -1095,6 +1155,142 @@ describe("+page.svelte lazy slice hydration, cancellation, badge deltas, and sco
     expect(outcome.shortlistBadgeAfterDelete).toBe("3");
     expect(outcome.shortlistRehydratedFetches).toBe(1);
     expect(outcome.shortlistTitlesAfterNav).toContain("Read Dune");
+  });
+
+  it("surfaces cross-tab saved/imported Shortlist cards over stale Discover copies, fences in-flight saved hydration against concurrent Undo reversals, and clears sibling Undo banners on Mark Read", async () => {
+    const report = await session.evaluate<{
+      undoBannerVisibleBeforeMarkRead: boolean;
+      undoBannerClearedForSiblingAfterMarkRead: boolean;
+      discoverCardsAfterSiblingMarkRead: number[];
+      shortlistIdsAfterFencedHydration: number[];
+      shortlistBadgeAfterFencedHydration: string;
+      discoverHasReverted103: boolean;
+    }>(`
+      (async () => {
+        const h = window.__harness;
+        const wait = (ms = 20) => new Promise((r) => setTimeout(r, ms));
+        const waitFor = async (pred, label = "condition", timeout = 2500) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (pred()) return;
+            await wait(15);
+          }
+          throw new Error("Timeout waiting for: " + label);
+        };
+
+        h.prepareCrossTabShortlistAndSiblingUndoScenario();
+        await wait(25);
+
+        // 1. Sibling Mark Read Undo cleanup:
+        // Pass sibling edition 102 -> creates active Undo banner for book 102.
+        const pass102 = document.querySelector('[data-book-card="102"] [data-card-action="pass"]');
+        pass102.focus();
+        pass102.click();
+        await waitFor(
+          () => Boolean(document.querySelector('[data-sticky-toast-stack] form[action*="?/undoDecision"]')),
+          "Undo banner for sibling 102",
+        );
+        const undoBannerVisibleBeforeMarkRead = Boolean(
+          document.querySelector('[data-sticky-toast-stack] form[action*="?/undoDecision"]'),
+        );
+
+        // Mark primary edition 101 as read -> server returns delta.books for BOTH 101 and sibling 102!
+        const menuTrigger101 = document.querySelector('button[aria-controls="read-menu-panel-101"]');
+        menuTrigger101.focus();
+        menuTrigger101.click();
+        await waitFor(
+          () => Boolean(document.querySelector('#read-menu-panel-101:not([hidden]) button')),
+          "More options popover for 101",
+        );
+        const popoverMarkRead101 = document.querySelector('#read-menu-panel-101:not([hidden]) button');
+        popoverMarkRead101.focus();
+        popoverMarkRead101.click();
+        await waitFor(
+          () => Boolean(document.querySelector('dialog form button[type="submit"]')),
+          "Mark Read modal for 101",
+        );
+        document.querySelector('dialog form button[type="submit"]').click();
+        await waitFor(
+          () => !document.querySelector('dialog[open]') && !document.querySelector('[data-book-card="101"]'),
+          "Mark Read modal closed and 101 removed",
+        );
+        await wait(25);
+        const undoBannerClearedForSiblingAfterMarkRead = !document.querySelector(
+          '[data-sticky-toast-stack] form[action*="?/undoDecision"]',
+        );
+        const discoverCardsAfterSiblingMarkRead = Array.from(
+          document.querySelectorAll('[data-book-card]'),
+        ).map((el) => Number(el.getAttribute('data-book-card')));
+
+        // 2. Save book 103 in-tab (creates Undo banner for 103), start Undo on Discover while holding its server response,
+        // navigate to Shortlist so /api/overview?view=saved starts with a pre-captured stale snapshot, then commit Undo while saved hydration is in flight!
+        const save103 = document.querySelector('[data-book-card="103"] [data-card-action="save"]');
+        save103.click();
+        await waitFor(
+          () => Boolean(document.querySelector('[data-sticky-toast-stack] form[action*="?/undoDecision"]')),
+          "Undo banner for saved 103",
+        );
+
+        h.holdNextUndo();
+        const undoBtn = document.querySelector(
+          '[data-sticky-toast-stack] form[action*="?/undoDecision"] button[type="submit"]',
+        );
+        undoBtn.click();
+
+        h.fetchLog.length = 0;
+        h.holdOverview(["saved"]);
+        const shortlistNav = Array.from(document.querySelectorAll('header nav button')).find((b) =>
+          (b.textContent ?? '').includes('Shortlist'),
+        );
+        shortlistNav.click();
+        await waitFor(
+          () => h.fetchLog.some((entry) => String(entry?.url ?? entry).includes('/api/overview?view=saved')),
+          "in-flight saved slice hydration fetch",
+        );
+
+        // Now Undo commits on the server and client AFTER saved hydration started, while saved hydration is still in flight!
+        h.releaseUndo();
+        await wait(30);
+
+        // Now stale /api/overview?view=saved resolves; reapplyCommittedDeltasAfter keeps 103 reverted off Shortlist!
+        h.releaseOverview("saved");
+        await waitFor(
+          () => Boolean(document.querySelector('[data-book-card="104"]')),
+          "Shortlist hydrated with cross-tab imported card 104",
+        );
+        await wait(25);
+        const shortlistIdsAfterFencedHydration = Array.from(
+          document.querySelectorAll('[data-book-card]'),
+        ).map((el) => Number(el.getAttribute('data-book-card')));
+        const shortlistBadgeAfterFencedHydration = (
+          shortlistNav?.querySelector('span:last-child')?.textContent ?? ''
+        ).trim();
+
+        const discoverNav = Array.from(document.querySelectorAll('header nav button')).find((b) =>
+          (b.textContent ?? '').includes('Discover'),
+        );
+        discoverNav.click();
+        await wait(25);
+        h.flush();
+        const discoverHasReverted103 = Boolean(document.querySelector('[data-book-card="103"]'));
+
+        return {
+          undoBannerVisibleBeforeMarkRead,
+          undoBannerClearedForSiblingAfterMarkRead,
+          discoverCardsAfterSiblingMarkRead,
+          shortlistIdsAfterFencedHydration,
+          shortlistBadgeAfterFencedHydration,
+          discoverHasReverted103,
+        };
+      })()
+    `);
+
+    expect(report.undoBannerVisibleBeforeMarkRead).toBe(true);
+    expect(report.undoBannerClearedForSiblingAfterMarkRead).toBe(true);
+    expect(report.discoverCardsAfterSiblingMarkRead).toEqual([103, 104]);
+    expect(report.shortlistIdsAfterFencedHydration).toEqual([104, 201]);
+    expect(report.shortlistBadgeAfterFencedHydration).toBe("2");
+    expect(report.discoverHasReverted103).toBe(true);
   });
 });
 

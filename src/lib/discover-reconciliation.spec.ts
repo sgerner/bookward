@@ -642,7 +642,76 @@ describe("discover reconciliation helpers", () => {
       unfilteredDiscoverHasMore: true,
     });
 
-    // When previousBooksSnapshot had recommended books that the user triaged to empty, keep the active session.
+    // Metadata-only `view=sources` reloads return `nextBooks: []` with `nextRecommendedCandidates > 0`.
+    const fromEmptyMetadataReload = reconcileDiscoverWorkspaceReload({
+      previousBooksSnapshot: [],
+      priorRunId: "run-empty",
+      activeRunIdOverride: null,
+      discoverSessionInitializedOverride: true,
+      workspaceBooks: [],
+      additionalDiscoverBooks: [],
+      bookStatusOverrides: {},
+      unfilteredDiscoverOffset: 0,
+      unfilteredDiscoverHasMore: false,
+      nextBooks: [],
+      nextDecisions: [],
+      nextRunId: "",
+      nextRecommendationsHasMore: false,
+      nextRecommendedCandidates: 2,
+    });
+    expect(fromEmptyMetadataReload).toEqual({
+      activeRunIdOverride: null,
+      discoverSessionInitializedOverride: false,
+      workspaceBooks: [],
+      additionalDiscoverBooks: [],
+      bookStatusOverrides: {},
+      unfilteredDiscoverOffset: 0,
+      unfilteredDiscoverHasMore: false,
+    });
+
+    const fromEmptyUninitializedMetadataReload =
+      reconcileDiscoverWorkspaceReload({
+        previousBooksSnapshot: [],
+        priorRunId: "",
+        activeRunIdOverride: null,
+        discoverSessionInitializedOverride: true,
+        workspaceBooks: [],
+        additionalDiscoverBooks: [],
+        bookStatusOverrides: {},
+        unfilteredDiscoverOffset: 0,
+        unfilteredDiscoverHasMore: false,
+        nextBooks: [],
+        nextDecisions: [],
+        nextRunId: "",
+        nextRecommendationsHasMore: false,
+        nextRecommendedCandidates: 3,
+      });
+    expect(
+      fromEmptyUninitializedMetadataReload!.discoverSessionInitializedOverride,
+    ).toBe(false);
+
+    const stillEmptyMetadataReload = reconcileDiscoverWorkspaceReload({
+      previousBooksSnapshot: [],
+      priorRunId: "",
+      activeRunIdOverride: null,
+      discoverSessionInitializedOverride: true,
+      workspaceBooks: [],
+      additionalDiscoverBooks: [],
+      bookStatusOverrides: {},
+      unfilteredDiscoverOffset: 0,
+      unfilteredDiscoverHasMore: false,
+      nextBooks: [],
+      nextDecisions: [],
+      nextRunId: "",
+      nextRecommendationsHasMore: false,
+      nextRecommendedCandidates: 0,
+    });
+    expect(stillEmptyMetadataReload!.discoverSessionInitializedOverride).toBe(
+      true,
+    );
+
+    // When previousBooksSnapshot had recommended books that the user triaged to empty, keep the active session
+    // even when metadata-only reloads report `nextRecommendedCandidates > 0` and `unfilteredDiscoverHasMore === false`.
     const afterFullTriage = reconcileDiscoverWorkspaceReload({
       previousBooksSnapshot: scannedBooks,
       priorRunId: "run-active",
@@ -652,11 +721,12 @@ describe("discover reconciliation helpers", () => {
       additionalDiscoverBooks: [],
       bookStatusOverrides: {},
       unfilteredDiscoverOffset: 0,
-      unfilteredDiscoverHasMore: true,
-      nextBooks: scannedBooks,
+      unfilteredDiscoverHasMore: false,
+      nextBooks: [],
       nextDecisions: [],
       nextRunId: "",
-      nextRecommendationsHasMore: true,
+      nextRecommendationsHasMore: false,
+      nextRecommendedCandidates: 2,
     });
     expect(afterFullTriage!.activeRunIdOverride).toBe("run-active");
     expect(afterFullTriage!.discoverSessionInitializedOverride).toBe(true);
@@ -1716,8 +1786,11 @@ describe("+page.svelte UI form wiring & multi-click Discover session flow", () =
         );
 
         if (url.pathname === "/api/overview") {
+          const view = url.searchParams.get("view");
           const trackImpressions =
-            url.searchParams.get("track_impressions") !== "false";
+            (view === null || view === "discover") &&
+            url.searchParams.get("track_impressions") !== "false" &&
+            url.searchParams.get("track_recommendations") !== "false";
           const runId = trackImpressions
             ? `run-session-${++overviewRunCreations}`
             : undefined;
@@ -2223,9 +2296,16 @@ describe("+page.svelte UI form wiring & multi-click Discover session flow", () =
     });
     expect(getAllBooks().find((b) => b.id === 25)?.status).toBe("read");
 
-    // Simulate shallow-routed client invalidation (`isDataRequest: true`) -> uses track_impressions=false
+    // Simulate shallow-routed client invalidation (`isDataRequest: true`) -> requests metadata-only `view=sources`
     await runReload(new URL("http://afterword.test/"), true);
 
+    const lastOverviewCall = [...fetchMock.mock.calls]
+      .map(([arg]) => String(arg))
+      .filter((u) => u.includes("/api/overview"))
+      .pop();
+    expect(lastOverviewCall).toContain(
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources",
+    );
     expect(overviewRunCreations).toBe(1);
     expect(loadCalls).toBe(2);
     expect(bookStatusOverrides).toEqual({});
@@ -2699,5 +2779,223 @@ describe("+page.svelte UI form wiring & multi-click Discover session flow", () =
     expect(harness.state.activeRunIdOverride).not.toBe(
       "run-stale-cached-pre-restore",
     );
+  });
+
+  it("leaves candidate attribution and workspace invalidation untouched for detached Librarr downloads", () => {
+    expect(
+      resolveLibrarrDownloadReconciliation(
+        { candidate: { id: 101, status: "imported" } },
+        { detached: true },
+      ),
+    ).toEqual({
+      candidateId: undefined,
+      candidateStatus: undefined,
+      shouldInvalidate: false,
+    });
+
+    expect(resolveLibrarrDownloadReconciliation({}, { detached: true })).toEqual({
+      candidateId: undefined,
+      candidateStatus: undefined,
+      shouldInvalidate: false,
+    });
+
+    expect(
+      resolveLibrarrDownloadReconciliation({
+        candidate: { id: 101, status: "imported" },
+      }),
+    ).toEqual({
+      candidateId: 101,
+      candidateStatus: "imported",
+      shouldInvalidate: false,
+    });
+
+    expect(resolveLibrarrDownloadReconciliation({})).toEqual({
+      candidateId: undefined,
+      candidateStatus: undefined,
+      shouldInvalidate: true,
+    });
+  });
+
+  it("gates loadMore during digestVisible previews and preserves filtered pending/error state across Discover refreshes", async () => {
+    const refreshFailDeferred = createDeferred<Response>();
+    const refreshOkDeferred = createDeferred<Response>();
+    const filteredReloadDeferred = createDeferred<Response>();
+    let callNum = 0;
+
+    const fetchFn = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+      const url = new URL(
+        typeof input === "string" ? input : input.toString(),
+        "http://bookward.test",
+      );
+      if (url.searchParams.get("genre") === "Science Fiction") {
+        return filteredReloadDeferred.promise;
+      }
+      callNum += 1;
+      return callNum === 1
+        ? refreshFailDeferred.promise
+        : refreshOkDeferred.promise;
+    }) as unknown as typeof fetch;
+
+    let digestVisible = true;
+    const scifiCard: TestBook = {
+      ...makeBook(501, "recommended", "run-scifi-1", 94),
+      genres: ["Science Fiction"],
+    };
+    const romanceCard: TestBook = {
+      ...makeBook(502, "recommended", "run-unfiltered-1", 97),
+      genres: ["Romance"],
+    };
+
+    let controller!: ReturnType<typeof createDiscoverSessionController<TestBook>>;
+    const state = {
+      workspaceBooks: [romanceCard],
+      workspaceDecisions: [] as TestBook[],
+      additionalDiscoverBooks: [] as TestBook[],
+      additionalDecisionBooks: [] as TestBook[],
+      filteredDiscoverBooks: [scifiCard],
+      queriedDecisionBooks: [
+        { ...makeBook(601, "rejected", "", 85), genres: ["Science Fiction"] },
+      ] as TestBook[],
+      detachedBooks: new Map<number, TestBook>(),
+      unfilteredDiscoverOffset: 1,
+      unfilteredDiscoverHasMore: true,
+      filteredDiscoverOffset: 1,
+      filteredDiscoverHasMore: true,
+      filteredDiscoverLoadedKey: "\u0000science fiction",
+      filteredDiscoverPending: false,
+      unfilteredDecisionOffset: 0,
+      queriedDecisionOffset: 1,
+      discoverVisibleCount: 8,
+      activeRunIdOverride: "run-ssr-1" as string | null,
+      discoverSessionInitializedOverride: true,
+      discoverSessionStarting: false,
+      discoverLoading: false,
+      discoverLoadError: "",
+      discoverRunRetryMode: "none",
+      genre: "",
+    };
+
+    controller = createDiscoverSessionController<TestBook>({
+      pageSize: 8,
+      initialLimit: 24,
+      fallbackError: "Recommendations could not be loaded.",
+      fetchFn,
+      onRefreshReady: () => {
+        if (!digestVisible && Boolean(state.genre.trim())) {
+          void controller.reloadFiltered();
+        }
+      },
+      getContext: () => ({
+        profileId: "default",
+        activeView: "discover",
+        hasActiveFilter: !digestVisible && Boolean(state.genre.trim()),
+        activeFilterKey: `\u0000${state.genre.trim().toLowerCase()}`,
+        search: "",
+        genre: state.genre,
+        digestRequested: false,
+        digestVisible,
+        ssrRunId: "run-ssr-1",
+      }),
+      getSlices: () => ({
+        workspaceBooks: state.workspaceBooks,
+        workspaceDecisions: state.workspaceDecisions,
+        workspaceDigestBooks: undefined,
+        additionalDiscoverBooks: state.additionalDiscoverBooks,
+        additionalDecisionBooks: state.additionalDecisionBooks,
+        filteredDiscoverBooks: state.filteredDiscoverBooks,
+        queriedDecisionBooks: state.queriedDecisionBooks,
+        detachedBooks: state.detachedBooks,
+        unfilteredDiscoverOffset: state.unfilteredDiscoverOffset,
+        unfilteredDiscoverHasMore: state.unfilteredDiscoverHasMore,
+        filteredDiscoverOffset: state.filteredDiscoverOffset,
+        filteredDiscoverHasMore: state.filteredDiscoverHasMore,
+        filteredDiscoverLoadedKey: state.filteredDiscoverLoadedKey,
+        unfilteredDecisionOffset: state.unfilteredDecisionOffset,
+        queriedDecisionOffset: state.queriedDecisionOffset,
+        discoverVisibleCount: state.discoverVisibleCount,
+        discoverViewCount: 16,
+        activeRunIdOverride: state.activeRunIdOverride,
+        discoverSessionInitializedOverride:
+          state.discoverSessionInitializedOverride,
+        discoverLoading: state.discoverLoading,
+        filteredDiscoverPending: state.filteredDiscoverPending,
+        activeFilterMatcher: (book) => (book.genres ?? []).includes(state.genre),
+        queriedDecisionApiStatus: "decisions",
+        hasLoadedQueriedDecisions: true,
+        queriedDecisionMatcher: (book) =>
+          (book.genres ?? []).includes("Science Fiction"),
+      }),
+      applyState: (patch) => {
+        Object.assign(state, patch);
+      },
+    });
+
+    // 1. digestVisible=true blocks loadMore even when discoverVisibleCount < discoverViewCount and unfilteredDiscoverHasMore=true
+    const blockedDigestLoad = await controller.loadMore();
+    expect(blockedDigestLoad).toBeUndefined();
+    expect(fetchFn).not.toHaveBeenCalled();
+
+    // 2. Exit digest mode, activate Science Fiction filter, and run refresh that fails upstream
+    digestVisible = false;
+    state.genre = "Science Fiction";
+    state.filteredDiscoverLoadedKey = "";
+    const failRefreshPromise = controller.startOrRefreshRun(true);
+    expect(state.discoverSessionStarting).toBe(true);
+    expect(state.filteredDiscoverPending).toBe(true);
+
+    // Commit a non-matching Romance decision delta while refresh is in flight
+    controller.recordCommittedDeltas(
+      [{ id: 502, status: "rejected" }],
+      new Map([[502, romanceCard]]),
+    );
+
+    refreshFailDeferred.resolve(
+      Response.json({ detail: "Refresh failed upstream" }, { status: 503 }),
+    );
+    const failOutcome = await failRefreshPromise;
+    expect(failOutcome).toEqual({
+      status: "error",
+      message: "Refresh failed upstream",
+    });
+    expect(state.discoverSessionStarting).toBe(false);
+    expect(state.filteredDiscoverPending).toBe(false);
+    expect(state.discoverLoadError).toBe("Refresh failed upstream");
+    expect(state.discoverRunRetryMode).toBe("refresh");
+    expect(state.filteredDiscoverBooks.map((b) => b.id)).toEqual([501]);
+
+    // 3. Retry refresh -> succeeds, triggers reloadFiltered, and keeps non-matching Romance delta out of queriedDecisionBooks
+    const retryPromise = controller.retry();
+    expect(state.discoverSessionStarting).toBe(true);
+    expect(state.filteredDiscoverPending).toBe(true);
+    refreshOkDeferred.resolve(
+      Response.json({
+        items: [
+          makeBook(503, "recommended", "run-refresh-ok", 98),
+        ],
+        has_more: false,
+        recommendation_run_id: "run-refresh-ok",
+      }),
+    );
+    await retryPromise;
+    expect(state.queriedDecisionBooks.map((b) => b.id)).toEqual([601]);
+    expect(state.queriedDecisionOffset).toBe(1);
+
+    filteredReloadDeferred.resolve(
+      Response.json({
+        items: [
+          {
+            ...makeBook(504, "recommended", "run-scifi-2", 95),
+            genres: ["Science Fiction"],
+          },
+        ],
+        has_more: false,
+        recommendation_run_id: "run-scifi-2",
+      }),
+    );
+    await vi.waitFor(() => {
+      expect(state.filteredDiscoverLoadedKey).toBe("\u0000science fiction");
+    });
+    expect(state.filteredDiscoverPending).toBe(false);
+    expect(state.filteredDiscoverBooks.map((b) => b.id)).toEqual([504]);
   });
 });

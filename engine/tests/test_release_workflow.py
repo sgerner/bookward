@@ -1,4 +1,5 @@
 from collections.abc import Iterable
+import copy
 import importlib.metadata
 from itertools import permutations
 import os
@@ -26,6 +27,16 @@ ENGINE_DOCKERFILE_PATH = REPO_ROOT / "engine" / "Dockerfile"
 DEPENDABOT_CONFIG_PATH = REPO_ROOT / ".github" / "dependabot.yml"
 ENGINE_PYPROJECT_PATH = REPO_ROOT / "engine" / "pyproject.toml"
 ENGINE_UV_LOCK_PATH = REPO_ROOT / "engine" / "uv.lock"
+
+PINNED_EXTERNAL_ACTION_RE = re.compile(
+    r"^[a-z0-9-]+/[a-z0-9._-]+(?:/[a-z0-9._-]+)*@[0-9a-f]{40}$"
+)
+GHA_EXPRESSION_RE = re.compile(r"\$\{\{[\s\S]*?\}\}")
+MAX_JOB_TIMEOUT_MINUTES = 60
+CI_EXPECTED_PERMISSIONS = {"contents": "read"}
+CI_REQUIRED_JOBS = ("web", "engine", "smoke", "containers")
+CODEQL_EXPECTED_PERMISSIONS = {"contents": "read", "security-events": "write"}
+CODEQL_REQUIRED_JOBS = ("analyze",)
 
 
 def _load_workflow(path: Path) -> dict:
@@ -583,6 +594,154 @@ def _add_git_tag(repo_dir: Path, tag: str) -> None:
     )
 
 
+def _trigger_defines_pull_request_target(triggers: object) -> bool:
+    if isinstance(triggers, str):
+        return triggers == "pull_request_target"
+    if isinstance(triggers, list):
+        return "pull_request_target" in triggers
+    if isinstance(triggers, dict):
+        return "pull_request_target" in triggers
+    return False
+
+
+def _validate_workflow_security_policy(
+    workflow: dict,
+    *,
+    workflow_name: str,
+    expected_permissions: dict[str, str],
+    required_jobs: tuple[str, ...],
+) -> list[str]:
+    errors: list[str] = []
+    if not isinstance(workflow, dict):
+        return [f"{workflow_name} workflow must parse to a mapping"]
+
+    trigger_configs = [
+        value for key, value in workflow.items() if key == "on" or key is True
+    ]
+    if not trigger_configs:
+        errors.append(f"{workflow_name} must define workflow triggers")
+    else:
+        for triggers in trigger_configs:
+            if not isinstance(triggers, (str, list, dict)):
+                errors.append(
+                    f"{workflow_name} triggers must be a string, list, or mapping"
+                )
+                continue
+            if _trigger_defines_pull_request_target(triggers):
+                errors.append(
+                    f"{workflow_name} must not use pull_request_target trigger"
+                )
+
+    root_permissions = workflow.get("permissions")
+    if (
+        not isinstance(root_permissions, dict)
+        or root_permissions != expected_permissions
+    ):
+        errors.append(
+            f"{workflow_name} root permissions must be {expected_permissions!r}, "
+            f"got {root_permissions!r}"
+        )
+
+    jobs = workflow.get("jobs")
+    if not isinstance(jobs, dict) or not jobs:
+        errors.append(f"{workflow_name} must define a non-empty jobs mapping")
+        return errors
+
+    for required_job in required_jobs:
+        if required_job not in jobs:
+            errors.append(f"{workflow_name} must define job {required_job!r}")
+
+    for job_id, job in jobs.items():
+        if not isinstance(job, dict):
+            errors.append(f"{workflow_name} jobs.{job_id} must be a mapping")
+            continue
+
+        effective_permissions = job.get("permissions", root_permissions)
+        if (
+            not isinstance(effective_permissions, dict)
+            or effective_permissions != expected_permissions
+        ):
+            errors.append(
+                f"{workflow_name} jobs.{job_id} effective permissions must be "
+                f"{expected_permissions!r}, got {effective_permissions!r}"
+            )
+
+        timeout_minutes = job.get("timeout-minutes")
+        if (
+            isinstance(timeout_minutes, bool)
+            or not isinstance(timeout_minutes, int)
+            or not (1 <= timeout_minutes <= MAX_JOB_TIMEOUT_MINUTES)
+        ):
+            errors.append(
+                f"{workflow_name} jobs.{job_id} timeout-minutes must be an integer "
+                f"from 1 to {MAX_JOB_TIMEOUT_MINUTES}, got {timeout_minutes!r}"
+            )
+
+        if "uses" in job:
+            errors.append(
+                f"{workflow_name} jobs.{job_id} must run steps directly rather than calling a reusable workflow"
+            )
+
+        steps = job.get("steps")
+        if not isinstance(steps, list) or not steps:
+            errors.append(f"{workflow_name} jobs.{job_id} must define a non-empty steps list")
+            continue
+
+        for idx, step in enumerate(steps):
+            if not isinstance(step, dict):
+                errors.append(
+                    f"{workflow_name} jobs.{job_id} step #{idx + 1} must be a mapping"
+                )
+                continue
+
+            step_label = str(step.get("id") or step.get("name") or f"#{idx + 1}")
+            if "uses" in step:
+                uses = step.get("uses")
+                if not isinstance(uses, str) or not uses.strip():
+                    errors.append(
+                        f"{workflow_name} jobs.{job_id} step {step_label!r} uses must be a non-empty string"
+                    )
+                elif not uses.startswith("./") and (
+                    PINNED_EXTERNAL_ACTION_RE.fullmatch(uses) is None
+                ):
+                    errors.append(
+                        f"{workflow_name} jobs.{job_id} step {step_label!r} external action "
+                        f"{uses!r} must be pinned to a 40-char commit SHA"
+                    )
+
+            if "run" in step:
+                run_script = step.get("run")
+                if not isinstance(run_script, str) or not run_script.strip():
+                    errors.append(
+                        f"{workflow_name} jobs.{job_id} step {step_label!r} run must be a non-empty string"
+                    )
+                elif GHA_EXPRESSION_RE.search(run_script) is not None:
+                    errors.append(
+                        f"{workflow_name} jobs.{job_id} step {step_label!r} run script "
+                        "must not interpolate ${{ ... }} expressions"
+                    )
+
+    return errors
+
+
+def _validate_ci_workflow_policy(ci: dict) -> list[str]:
+    return _validate_workflow_security_policy(
+        ci,
+        workflow_name="ci.yml",
+        expected_permissions=CI_EXPECTED_PERMISSIONS,
+        required_jobs=CI_REQUIRED_JOBS,
+    )
+
+
+def _validate_codeql_workflow_policy(codeql: dict) -> list[str]:
+    return _validate_workflow_security_policy(
+        codeql,
+        workflow_name="codeql.yml",
+        expected_permissions=CODEQL_EXPECTED_PERMISSIONS,
+        required_jobs=CODEQL_REQUIRED_JOBS,
+    )
+
+
 def test_ci_workflow_runs_engine_pytest_and_protects_main_and_tag_refs():
     ci = _load_workflow(CI_WORKFLOW_PATH)
 
@@ -628,10 +787,19 @@ def test_codeql_workflow_analyzes_actions_js_ts_and_python_with_isolated_categor
     ]
 
     steps = analyze_job["steps"]
+    checkout_steps = [
+        step
+        for step in steps
+        if isinstance(step.get("uses"), str)
+        and re.fullmatch(r"actions/checkout@[0-9a-f]{40}", step["uses"])
+    ]
+    assert len(checkout_steps) == 1
+
     init_steps = [
         step
         for step in steps
-        if str(step.get("uses", "")).startswith("github/codeql-action/init@")
+        if isinstance(step.get("uses"), str)
+        and re.fullmatch(r"github/codeql-action/init@[0-9a-f]{40}", step["uses"])
     ]
     assert len(init_steps) == 1
     assert init_steps[0].get("with") == {
@@ -642,12 +810,259 @@ def test_codeql_workflow_analyzes_actions_js_ts_and_python_with_isolated_categor
     analyze_steps = [
         step
         for step in steps
-        if str(step.get("uses", "")).startswith("github/codeql-action/analyze@")
+        if isinstance(step.get("uses"), str)
+        and re.fullmatch(r"github/codeql-action/analyze@[0-9a-f]{40}", step["uses"])
     ]
     assert len(analyze_steps) == 1
     assert analyze_steps[0].get("with") == {
         "category": "/language:${{ matrix.language }}",
     }
+    assert steps == [checkout_steps[0], init_steps[0], analyze_steps[0]]
+
+
+def _rotate_action_shas(workflow_text: str) -> str:
+    return re.sub(
+        r"@([0-9a-f]{40})",
+        lambda match: "@" + "".join("b" if ch == "a" else "a" for ch in match.group(1)),
+        workflow_text,
+    )
+
+
+def test_ci_and_codeql_workflows_enforce_security_policy_and_allow_dependabot_sha_rotations():
+    ci_raw = CI_WORKFLOW_PATH.read_text(encoding="utf-8")
+    codeql_raw = CODEQL_WORKFLOW_PATH.read_text(encoding="utf-8")
+    ci = _load_workflow(CI_WORKFLOW_PATH)
+    codeql = _load_workflow(CODEQL_WORKFLOW_PATH)
+
+    assert _validate_ci_workflow_policy(ci) == []
+    assert _validate_codeql_workflow_policy(codeql) == []
+
+    # Verify Docker Go templates in ci.yml containers job remain intact and allowed.
+    containers_runs = "\n".join(
+        step.get("run", "") for step in ci["jobs"]["containers"]["steps"]
+    )
+    assert "{{if .State.Health}}" in containers_runs
+    assert "{{.State.Running}}" in containers_runs
+
+    # Weekly Dependabot github-actions updates rotate 40-char lowercase hex SHAs.
+    rotated_ci_raw = _rotate_action_shas(ci_raw)
+    rotated_codeql_raw = _rotate_action_shas(codeql_raw)
+    assert rotated_ci_raw != ci_raw
+    assert rotated_codeql_raw != codeql_raw
+    assert _validate_ci_workflow_policy(yaml.safe_load(rotated_ci_raw)) == []
+    assert _validate_codeql_workflow_policy(yaml.safe_load(rotated_codeql_raw)) == []
+
+    # Local ./ actions and boundary timeout-minutes (1 and 60) with matching explicit
+    # job-level permissions are accepted.
+    local_action_ci = copy.deepcopy(ci)
+    local_action_ci["jobs"]["web"]["timeout-minutes"] = 1
+    local_action_ci["jobs"]["containers"]["timeout-minutes"] = 60
+    local_action_ci["jobs"]["web"]["permissions"] = {"contents": "read"}
+    local_action_ci["jobs"]["web"]["steps"].append(
+        {"name": "Local helper", "uses": "./.github/actions/local-helper"}
+    )
+    assert _validate_ci_workflow_policy(local_action_ci) == []
+
+    explicit_perm_codeql = copy.deepcopy(codeql)
+    explicit_perm_codeql["jobs"]["analyze"]["permissions"] = {
+        "contents": "read",
+        "security-events": "write",
+    }
+    assert _validate_codeql_workflow_policy(explicit_perm_codeql) == []
+
+
+@pytest.mark.parametrize(
+    "bad_uses",
+    [
+        "actions/checkout@v7",
+        "actions/upload-artifact@v7.0.2",
+        "github/codeql-action/init@v4.39.5",
+        "github/codeql-action/analyze@main",
+        f"actions/checkout@{'a' * 39}",
+        f"actions/checkout@{'a' * 41}",
+        f"actions/checkout@{'A' * 40}",
+        f"github/codeql-action/init@{'g' * 40}",
+        "docker://alpine:3.20",
+    ],
+)
+def test_ci_and_codeql_policy_rejects_mutable_tags_and_invalid_action_shas(
+    bad_uses: str,
+):
+    ci = _load_workflow(CI_WORKFLOW_PATH)
+    ci["jobs"]["web"]["steps"][0]["uses"] = bad_uses
+    ci_errors = _validate_ci_workflow_policy(ci)
+    assert any("must be pinned to a 40-char commit SHA" in err for err in ci_errors)
+
+    codeql = _load_workflow(CODEQL_WORKFLOW_PATH)
+    codeql["jobs"]["analyze"]["steps"][1]["uses"] = bad_uses
+    codeql_errors = _validate_codeql_workflow_policy(codeql)
+    assert any("must be pinned to a 40-char commit SHA" in err for err in codeql_errors)
+
+
+def test_ci_and_codeql_policy_rejects_altered_permissions_and_privileged_triggers():
+    base_ci = _load_workflow(CI_WORKFLOW_PATH)
+    base_codeql = _load_workflow(CODEQL_WORKFLOW_PATH)
+
+    # CI root and job permissions mutations.
+    for bad_ci_perms in (
+        None,
+        "write-all",
+        "read-all",
+        {},
+        {"contents": "write"},
+        {"contents": "read", "packages": "write"},
+    ):
+        mutated_root = copy.deepcopy(base_ci)
+        if bad_ci_perms is None:
+            mutated_root.pop("permissions", None)
+        else:
+            mutated_root["permissions"] = copy.deepcopy(bad_ci_perms)
+        root_errors = _validate_ci_workflow_policy(mutated_root)
+        assert any("ci.yml root permissions" in err for err in root_errors)
+        assert any("effective permissions" in err for err in root_errors)
+
+        for job_id in CI_REQUIRED_JOBS:
+            mutated_job = copy.deepcopy(base_ci)
+            mutated_job["jobs"][job_id]["permissions"] = copy.deepcopy(bad_ci_perms)
+            job_errors = _validate_ci_workflow_policy(mutated_job)
+            assert any(
+                f"ci.yml jobs.{job_id} effective permissions" in err
+                for err in job_errors
+            )
+
+    missing_ci_job = copy.deepcopy(base_ci)
+    missing_ci_job["jobs"].pop("smoke", None)
+    assert "ci.yml must define job 'smoke'" in _validate_ci_workflow_policy(
+        missing_ci_job
+    )
+
+    missing_codeql_job = copy.deepcopy(base_codeql)
+    missing_codeql_job["jobs"].pop("analyze", None)
+    assert [
+        "codeql.yml must define a non-empty jobs mapping"
+    ] == _validate_codeql_workflow_policy(missing_codeql_job)
+
+    # CodeQL root and analyze job permissions mutations.
+    for bad_codeql_perms in (
+        None,
+        "write-all",
+        {"contents": "read"},
+        {"contents": "write", "security-events": "write"},
+        {"contents": "read", "security-events": "read"},
+        {"contents": "read", "security-events": "write", "packages": "write"},
+    ):
+        mutated_root = copy.deepcopy(base_codeql)
+        if bad_codeql_perms is None:
+            mutated_root.pop("permissions", None)
+        else:
+            mutated_root["permissions"] = copy.deepcopy(bad_codeql_perms)
+        root_errors = _validate_codeql_workflow_policy(mutated_root)
+        assert any("codeql.yml root permissions" in err for err in root_errors)
+        assert any(
+            "codeql.yml jobs.analyze effective permissions" in err
+            for err in root_errors
+        )
+
+        mutated_job = copy.deepcopy(base_codeql)
+        mutated_job["jobs"]["analyze"]["permissions"] = copy.deepcopy(bad_codeql_perms)
+        job_errors = _validate_codeql_workflow_policy(mutated_job)
+        assert any(
+            "codeql.yml jobs.analyze effective permissions" in err
+            for err in job_errors
+        )
+
+    # Reject pull_request_target under both yaml.safe_load True key and quoted "on" key.
+    prt_true_ci = copy.deepcopy(base_ci)
+    prt_true_ci[True]["pull_request_target"] = None
+    assert (
+        "ci.yml must not use pull_request_target trigger"
+        in _validate_ci_workflow_policy(prt_true_ci)
+    )
+
+    prt_str_ci = copy.deepcopy(base_ci)
+    prt_str_ci.pop(True, None)
+    prt_str_ci["on"] = ["push", "pull_request_target"]
+    assert (
+        "ci.yml must not use pull_request_target trigger"
+        in _validate_ci_workflow_policy(prt_str_ci)
+    )
+
+    prt_scalar_codeql = copy.deepcopy(base_codeql)
+    prt_scalar_codeql.pop(True, None)
+    prt_scalar_codeql["on"] = "pull_request_target"
+    assert (
+        "codeql.yml must not use pull_request_target trigger"
+        in _validate_codeql_workflow_policy(prt_scalar_codeql)
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_timeout",
+    [
+        None,
+        True,
+        False,
+        0,
+        -5,
+        61,
+        360,
+        "15",
+        15.5,
+    ],
+)
+def test_ci_and_codeql_policy_rejects_missing_boolean_and_unbounded_timeouts(
+    bad_timeout: object,
+):
+    ci = _load_workflow(CI_WORKFLOW_PATH)
+    if bad_timeout is None:
+        ci["jobs"]["smoke"].pop("timeout-minutes", None)
+    else:
+        ci["jobs"]["smoke"]["timeout-minutes"] = bad_timeout
+    ci_errors = _validate_ci_workflow_policy(ci)
+    assert any(
+        "ci.yml jobs.smoke timeout-minutes must be an integer from 1 to 60" in err
+        for err in ci_errors
+    )
+
+    codeql = _load_workflow(CODEQL_WORKFLOW_PATH)
+    if bad_timeout is None:
+        codeql["jobs"]["analyze"].pop("timeout-minutes", None)
+    else:
+        codeql["jobs"]["analyze"]["timeout-minutes"] = bad_timeout
+    codeql_errors = _validate_codeql_workflow_policy(codeql)
+    assert any(
+        "codeql.yml jobs.analyze timeout-minutes must be an integer from 1 to 60" in err
+        for err in codeql_errors
+    )
+
+
+@pytest.mark.parametrize(
+    "injected_script",
+    [
+        'echo "${{ github.event.pull_request.title }}"',
+        "printf '%s\\n' '${{\n  github.head_ref\n}}'",
+    ],
+)
+def test_ci_and_codeql_policy_rejects_gha_expressions_in_run_scripts(
+    injected_script: str,
+):
+    ci = _load_workflow(CI_WORKFLOW_PATH)
+    ci["jobs"]["engine"]["steps"].append(
+        {"name": "Unsafe script", "run": injected_script}
+    )
+    ci_errors = _validate_ci_workflow_policy(ci)
+    assert any(
+        "must not interpolate ${{ ... }} expressions" in err for err in ci_errors
+    )
+
+    codeql = _load_workflow(CODEQL_WORKFLOW_PATH)
+    codeql["jobs"]["analyze"]["steps"].append(
+        {"name": "Unsafe script", "run": injected_script}
+    )
+    codeql_errors = _validate_codeql_workflow_policy(codeql)
+    assert any(
+        "must not interpolate ${{ ... }} expressions" in err for err in codeql_errors
+    )
 
 
 def _validate_uv_pin_parity(
@@ -1204,8 +1619,86 @@ def test_publish_workflow_serializes_duplicate_tag_runs_and_ghcr_pushes():
     }
 
 
+def _validate_publish_oci_annotations(publish: dict) -> list[str]:
+    errors: list[str] = []
+    steps = publish.get("jobs", {}).get("publish", {}).get("steps", [])
+    steps_by_id = {
+        step["id"]: step
+        for step in steps
+        if isinstance(step, dict) and isinstance(step.get("id"), str)
+    }
+
+    expected_pairs = (
+        ("web-metadata", "web-build", "bookward"),
+        ("engine-metadata", "engine-build", "bookward-engine"),
+    )
+    for meta_id, build_id, image_title in expected_pairs:
+        meta_step = steps_by_id.get(meta_id)
+        if not isinstance(meta_step, dict):
+            errors.append(f"Missing metadata step {meta_id!r}")
+            continue
+
+        meta_env = meta_step.get("env")
+        levels_raw = (
+            meta_env.get("DOCKER_METADATA_ANNOTATIONS_LEVELS", "")
+            if isinstance(meta_env, dict)
+            else ""
+        )
+        levels = [part.strip() for part in str(levels_raw).split(",") if part.strip()]
+        if len(levels) != 2 or set(levels) != {"manifest", "index"}:
+            errors.append(
+                f"{meta_id} must set env.DOCKER_METADATA_ANNOTATIONS_LEVELS to manifest,index"
+            )
+
+        meta_with = meta_step.get("with")
+        if not isinstance(meta_with, dict):
+            errors.append(f"{meta_id} missing with inputs")
+            continue
+
+        expected_title = f"org.opencontainers.image.title={image_title}"
+        label_lines = [
+            line.strip()
+            for line in str(meta_with.get("labels", "")).splitlines()
+            if line.strip()
+        ]
+        if expected_title not in label_lines:
+            errors.append(f"{meta_id} with.labels must include {expected_title}")
+
+        annotation_lines = [
+            line.strip()
+            for line in str(meta_with.get("annotations", "")).splitlines()
+            if line.strip()
+        ]
+        if expected_title not in annotation_lines:
+            errors.append(f"{meta_id} with.annotations must include {expected_title}")
+
+        build_step = steps_by_id.get(build_id)
+        if not isinstance(build_step, dict):
+            errors.append(f"Missing build step {build_id!r}")
+            continue
+
+        build_with = build_step.get("with")
+        if not isinstance(build_with, dict):
+            errors.append(f"{build_id} missing with inputs")
+            continue
+
+        expected_labels = f"${{{{ steps.{meta_id}.outputs.labels }}}}"
+        if build_with.get("labels") != expected_labels:
+            errors.append(f"{build_id} must set labels to {expected_labels}")
+
+        expected_annotations = f"${{{{ steps.{meta_id}.outputs.annotations }}}}"
+        if build_with.get("annotations") != expected_annotations:
+            errors.append(f"{build_id} must set annotations to {expected_annotations}")
+
+        if "provenance" in build_with:
+            errors.append(f"{build_id} must leave provenance unset for default public attestations")
+
+    return errors
+
+
 def test_publish_job_determines_latest_release_after_lock_with_full_tag_history():
     publish = _load_workflow(PUBLISH_WORKFLOW_PATH)
+    assert _validate_publish_oci_annotations(publish) == []
     steps = publish["jobs"]["publish"]["steps"]
 
     step_indices = {
@@ -1233,20 +1726,62 @@ def test_publish_job_determines_latest_release_after_lock_with_full_tag_history(
     )
     assert release_idx < engine_meta_idx < push_engine_idx < promote_idx
 
-    for build_idx in (push_web_idx, push_engine_idx):
+    for build_idx, meta_id in (
+        (push_web_idx, "web-metadata"),
+        (push_engine_idx, "engine-metadata"),
+    ):
         build_with = steps[build_idx]["with"]
         assert "tags" not in build_with
         assert "push" not in build_with
+        assert "provenance" not in build_with
         assert build_with["sbom"] is True
+        assert build_with["labels"] == f"${{{{ steps.{meta_id}.outputs.labels }}}}"
+        assert build_with["annotations"] == f"${{{{ steps.{meta_id}.outputs.annotations }}}}"
         assert "push-by-digest=true" in build_with["outputs"]
         assert "name-canonical=true" in build_with["outputs"]
 
     checkout_step = steps[checkout_idx]
     assert checkout_step.get("with", {}).get("fetch-depth") == 0
 
-    for meta_idx in (web_meta_idx, engine_meta_idx):
-        tags_cfg = steps[meta_idx]["with"]["tags"]
+    for meta_idx, expected_title in (
+        (web_meta_idx, "bookward"),
+        (engine_meta_idx, "bookward-engine"),
+    ):
+        meta_step = steps[meta_idx]
+        assert meta_step["env"]["DOCKER_METADATA_ANNOTATIONS_LEVELS"] == "manifest,index"
+        tags_cfg = meta_step["with"]["tags"]
         assert "steps.release.outputs.latest == 'true'" in tags_cfg
+        assert meta_step["with"]["labels"].strip() == f"org.opencontainers.image.title={expected_title}"
+        assert meta_step["with"]["annotations"].strip() == (
+            f"org.opencontainers.image.title={expected_title}"
+        )
+
+    manifest_only = _load_workflow(PUBLISH_WORKFLOW_PATH)
+    manifest_only["jobs"]["publish"]["steps"][web_meta_idx]["env"][
+        "DOCKER_METADATA_ANNOTATIONS_LEVELS"
+    ] = "manifest"
+    assert (
+        "web-metadata must set env.DOCKER_METADATA_ANNOTATIONS_LEVELS to manifest,index"
+        in _validate_publish_oci_annotations(manifest_only)
+    )
+
+    missing_engine_title = _load_workflow(PUBLISH_WORKFLOW_PATH)
+    missing_engine_title["jobs"]["publish"]["steps"][engine_meta_idx]["with"][
+        "annotations"
+    ] = "org.opencontainers.image.title=bookward\n"
+    assert (
+        "engine-metadata with.annotations must include org.opencontainers.image.title=bookward-engine"
+        in _validate_publish_oci_annotations(missing_engine_title)
+    )
+
+    missing_build_annotations = _load_workflow(PUBLISH_WORKFLOW_PATH)
+    missing_build_annotations["jobs"]["publish"]["steps"][push_web_idx]["with"].pop(
+        "annotations", None
+    )
+    assert (
+        "web-build must set annotations to ${{ steps.web-metadata.outputs.annotations }}"
+        in _validate_publish_oci_annotations(missing_build_annotations)
+    )
 
 
 @pytest.mark.parametrize(
