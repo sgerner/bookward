@@ -604,7 +604,7 @@
         >
           <div class="flex min-w-0 flex-1 items-start gap-2">
             <CircleQuestionMark size={16} class="mt-0.5 shrink-0" />
-            <span>{librarrSearchError}</span>
+            <span class="text-reflow">{librarrSearchError}</span>
           </div>
           {#if canRetryLibrarrSearch(librarrSearchState, librarrQuery)}
             <button
