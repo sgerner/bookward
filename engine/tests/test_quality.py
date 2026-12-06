@@ -705,6 +705,251 @@ def test_google_books_override_preserves_openlibrary_work_id_for_read_overlap_de
 
 
 @respx.mock
+def test_google_only_reissue_isbn_recovers_openlibrary_work_id_and_work_date_for_read_dedupe(database):
+    from afterword_engine.database import persist_metadata_field_provenance
+    from afterword_engine.quality import _dedupe_and_hide
+
+    reissue_isbn = "9780063999992"
+    source_dated_isbn = "9780441007318"
+    ol_verified_isbn = "9781416556961"
+
+    reissue_id = add_candidate("The Dispossessed", "Ursula K. Le Guin", isbn13=reissue_isbn)
+    source_dated_id = add_candidate(
+        "The Left Hand of Darkness",
+        "Ursula K. Le Guin",
+        isbn13=source_dated_isbn,
+    )
+    ol_verified_id = add_candidate(
+        "The Lathe of Heaven",
+        "Ursula K. Le Guin",
+        isbn13=ol_verified_isbn,
+    )
+    with transaction() as con:
+        source_id = con.execute("SELECT id FROM sources WHERE url='builtin://upcoming'").fetchone()[0]
+        con.execute("UPDATE sources SET enabled=1 WHERE id=?", (source_id,))
+        con.execute(
+            "UPDATE candidates SET release_date='2026-10-14',date_kind='day' WHERE id=?",
+            (reissue_id,),
+        )
+        persist_metadata_field_provenance(
+            con,
+            "candidate",
+            reissue_id,
+            "release_date",
+            {
+                "metadata_provenance": {
+                    "fields": {
+                        "release_date": {
+                            "provider": "google_books",
+                            "provider_id": "gb-reissue-dispossessed",
+                            "kind": "day",
+                        }
+                    },
+                    "fetch_trace": [],
+                    "source_payloads": [],
+                }
+            },
+            default_provider="google_books",
+            default_provider_id="gb-reissue-dispossessed",
+        )
+        con.execute(
+            "UPDATE candidates SET release_date='2026-11-01',date_kind='source' WHERE id=?",
+            (source_dated_id,),
+        )
+        persist_metadata_field_provenance(
+            con,
+            "candidate",
+            source_dated_id,
+            "release_date",
+            {
+                "metadata_provenance": {
+                    "fields": {
+                        "release_date": {
+                            "provider": "source",
+                            "provider_id": str(source_id),
+                            "kind": "source_item",
+                        }
+                    },
+                    "fetch_trace": [],
+                    "source_payloads": [],
+                }
+            },
+            default_provider="source",
+            default_provider_id=str(source_id),
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='pending',audit_version=? "
+            "WHERE candidate_id IN (?,?,?)",
+            (QUALITY_VERSION, reissue_id, source_dated_id, ol_verified_id),
+        )
+
+    def ol_handler(request):
+        isbn = request.url.params.get("isbn", "")
+        title = request.url.params.get("title", "")
+        if isbn == ol_verified_isbn:
+            return httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "/works/OL59852W",
+                            "title": "The Lathe of Heaven",
+                            "author_name": ["Ursula K. Le Guin"],
+                            "isbn": [ol_verified_isbn],
+                            "first_publish_year": 1971,
+                        }
+                    ]
+                },
+            )
+        if isbn:
+            return httpx.Response(200, json={"docs": []})
+        if "Dispossessed" in title:
+            return httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "/works/OL59863W",
+                            "title": "The Dispossessed",
+                            "author_name": ["Ursula K. Le Guin"],
+                            "first_publish_year": 1974,
+                            "isbn": ["9780060512750"],
+                            "subject": ["Juvenile Fiction"],
+                            "cover_i": 99999,
+                        }
+                    ]
+                },
+            )
+        if "Left Hand" in title:
+            return httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "/works/OL59864W",
+                            "title": "The Left Hand of Darkness",
+                            "author_name": ["Ursula K. Le Guin"],
+                            "first_publish_date": "1969-03-01",
+                            "isbn": ["9780441478125"],
+                        }
+                    ]
+                },
+            )
+        if "Lathe" in title:
+            return httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "/works/OL999999W",
+                            "title": "The Lathe of Heaven",
+                            "author_name": ["Ursula K. Le Guin"],
+                            "first_publish_year": 2025,
+                            "isbn": ["9780061120084"],
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"docs": []})
+
+    def gb_handler(request):
+        q = request.url.params.get("q", "")
+        if f"isbn:{reissue_isbn}" in q:
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": "gb-reissue-dispossessed",
+                            "volumeInfo": {
+                                "title": "The Dispossessed",
+                                "authors": ["Ursula K. Le Guin"],
+                                "description": "A physicist travels between twin worlds in search of a unified theory of time.",
+                                "publishedDate": "2026-10-14",
+                                "categories": ["Science Fiction"],
+                                "industryIdentifiers": [
+                                    {"type": "ISBN_13", "identifier": reissue_isbn},
+                                ],
+                                "imageLinks": {
+                                    "thumbnail": "https://books.google.com/books/content?id=gb-reissue-dispossessed"
+                                },
+                            },
+                        }
+                    ]
+                },
+            )
+        if f"isbn:{source_dated_isbn}" in q:
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": "gb-reissue-lefthand",
+                            "volumeInfo": {
+                                "title": "The Left Hand of Darkness",
+                                "authors": ["Ursula K. Le Guin"],
+                                "description": "An envoy visits the winter planet Gethen to invite its nations into an interstellar league.",
+                                "publishedDate": "2026-11-01",
+                                "categories": ["Science Fiction"],
+                                "industryIdentifiers": [
+                                    {"type": "ISBN_13", "identifier": source_dated_isbn},
+                                ],
+                                "imageLinks": {
+                                    "thumbnail": "https://books.google.com/books/content?id=gb-reissue-lefthand"
+                                },
+                            },
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"items": []})
+
+    respx.get(OPEN_LIBRARY_SEARCH).mock(side_effect=ol_handler)
+    respx.get(GOOGLE_BOOKS_SEARCH).mock(side_effect=gb_handler)
+
+    result = asyncio.run(audit_candidates(only_pending=True))
+    assert result["accepted"] == 3
+
+    reissue_q = row("SELECT * FROM candidate_quality WHERE candidate_id=?", (reissue_id,))
+    assert reissue_q["provider"] == "google_books"
+    assert reissue_q["provider_id"] == "gb-reissue-dispossessed"
+    assert reissue_q["openlibrary_work_id"] == "/works/OL59863W"
+    assert reissue_q["isbn13"] == reissue_isbn
+    assert reissue_q["isbn_verified"] == 1
+
+    reissue_cand = row("SELECT * FROM candidates WHERE id=?", (reissue_id,))
+    assert reissue_cand["release_date"] == "1974-01-01"
+    assert reissue_cand["date_kind"] == "year"
+    assert reissue_cand["cover_url"] == "https://books.google.com/books/content?id=gb-reissue-dispossessed"
+    reissue_genres = {item.casefold() for item in json.loads(reissue_cand["genres"])}
+    assert "science fiction" in reissue_genres
+    assert "juvenile fiction" not in reissue_genres
+
+    source_dated_q = row("SELECT * FROM candidate_quality WHERE candidate_id=?", (source_dated_id,))
+    source_dated_cand = row("SELECT * FROM candidates WHERE id=?", (source_dated_id,))
+    assert source_dated_q["openlibrary_work_id"] == "/works/OL59864W"
+    assert source_dated_cand["release_date"] == "2026-11-01"
+    assert source_dated_cand["date_kind"] == "source"
+
+    ol_verified_q = row("SELECT * FROM candidate_quality WHERE candidate_id=?", (ol_verified_id,))
+    ol_verified_cand = row("SELECT * FROM candidates WHERE id=?", (ol_verified_id,))
+    assert ol_verified_q["openlibrary_work_id"] == "/works/OL59852W"
+    assert ol_verified_cand["release_date"] == "1971-01-01"
+
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO reads(title,author,rating,source,openlibrary_work_id) "
+            "VALUES('Les Dépossédés','U. Le Guin',5,'goodreads_csv','/works/OL59863W')"
+        )
+        deduped = _dedupe_and_hide(con)
+    assert deduped == 1
+    assert row("SELECT status FROM candidates WHERE id=?", (reissue_id,))["status"] == "hidden"
+    assert "read_overlap" in json.loads(
+        row("SELECT flags_json FROM candidate_quality WHERE candidate_id=?", (reissue_id,))["flags_json"]
+    )
+
+
+@respx.mock
 def test_unverified_title_search_box_set_isbn_keeps_unread_sequels_eligible(database):
     box_set_isbn = "9780345538376"
     with transaction() as con:
@@ -2821,28 +3066,53 @@ def test_audit_skips_apple_books_for_isbn_when_primaries_healthy_but_falls_back_
 
     ol_route = respx.get(OPEN_LIBRARY_SEARCH).mock(return_value=httpx.Response(200, json={"docs": []}))
     gb_route = respx.get(GOOGLE_BOOKS_SEARCH).mock(return_value=httpx.Response(200, json={"items": []}))
-    apple_route = respx.get(APPLE_BOOKS_SEARCH).mock(
-        return_value=httpx.Response(
-            200,
-            json={
-                "results": [
-                    {
-                        "trackId": 6758952748,
-                        "trackName": "Outage ISBN Candidate",
-                        "artistName": "Cassandra Khaw",
-                        "description": "Matched via Apple fallback during Google Books 429.",
-                    }
-                ]
-            },
-        )
-    )
+
+    def apple_handler(request):
+        term = request.url.params.get("term", "")
+        if "Healthy Primary Unmatched ISBN" in term:
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "trackId": 6758952747,
+                            "trackName": "Healthy Primary Unmatched ISBN",
+                            "artistName": "Cassandra Khaw",
+                            "description": "Matched via Apple Books fallback when primary ISBN and title queries miss.",
+                        }
+                    ]
+                },
+            )
+        if "Outage ISBN Candidate" in term:
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "trackId": 6758952748,
+                            "trackName": "Outage ISBN Candidate",
+                            "artistName": "Cassandra Khaw",
+                            "description": "Matched via Apple fallback during Google Books 429.",
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"results": []})
+
+    apple_route = respx.get(APPLE_BOOKS_SEARCH).mock(side_effect=apple_handler)
 
     healthy_result = asyncio.run(audit_candidates(only_pending=True))
     healthy_quality = row("SELECT * FROM candidate_quality WHERE candidate_id=?", (healthy_isbn_id,))
-    assert healthy_result["quarantine"] == 1
-    assert len(apple_route.calls) == 0
-    assert healthy_quality["quality_status"] == "quarantine"
-    assert json.loads(healthy_quality["flags_json"]) == ["catalog_unmatched"]
+    assert healthy_result["accepted"] == 1
+    assert len(apple_route.calls) == 1
+    assert healthy_quality["quality_status"] == "accepted"
+    assert healthy_quality["provider"] == "apple_books"
+    assert healthy_quality["provider_id"] == "6758952747"
+    assert healthy_quality["work_id"] == "6758952747"
+    assert healthy_quality["isbn13"] == "9780307474278"
+    assert healthy_quality["isbn10"] == "0307474275"
+    assert healthy_quality["isbn_verified"] == 0
+    assert json.loads(healthy_quality["flags_json"]) == []
 
     outage_isbn_id = add_candidate(
         "Outage ISBN Candidate",
@@ -2861,14 +3131,174 @@ def test_audit_skips_apple_books_for_isbn_when_primaries_healthy_but_falls_back_
     outage_result = asyncio.run(audit_candidates(only_pending=True))
     outage_quality = row("SELECT * FROM candidate_quality WHERE candidate_id=?", (outage_isbn_id,))
     assert outage_result["accepted"] == 1
-    assert len(apple_route.calls) == 1
+    assert len(apple_route.calls) == 2
     assert outage_quality["quality_status"] == "accepted"
     assert outage_quality["provider"] == "apple_books"
     assert outage_quality["provider_id"] == "6758952748"
     assert outage_quality["work_id"] == "6758952748"
     assert outage_quality["isbn13"] == "9780061120084"
     assert outage_quality["isbn10"] == "0061120081"
+    assert outage_quality["isbn_verified"] == 0
     assert "catalog_primary_unavailable" in json.loads(outage_quality["flags_json"])
+
+
+@respx.mock
+def test_complete_frontlist_isbn_runs_title_and_apple_fallbacks_and_preserves_source_health(database):
+    from afterword_engine.main import sync_post_audit_source_health
+    from afterword_engine.quality import _candidate_fields_complete
+
+    with transaction() as con:
+        web_source_id = con.execute(
+            "INSERT INTO sources(name,url,kind,enabled,last_status) "
+            "VALUES('Publisher Frontlist','https://www.penguinrandomhouse.com/frontlist','web',1,'ok:3')"
+        ).lastrowid
+
+    def insert_complete_frontlist_candidate(title: str, author: str, *, isbn13: str, isbn10: str = "") -> int:
+        with transaction() as con:
+            cid = con.execute(
+                """INSERT INTO candidates(
+                    title,author,description,cover_url,release_date,date_kind,genres,
+                    isbn13,isbn10,source_url,source_id,status,normalized_key
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,'new',?)""",
+                (
+                    title,
+                    author,
+                    "A complete publisher-supplied frontlist synopsis for an upcoming hardcover novel.",
+                    "https://images.penguinrandomhouse.com/cover/frontlist.jpg",
+                    "2027-04-06",
+                    "source",
+                    '["Literary fiction"]',
+                    isbn13,
+                    isbn10,
+                    "https://www.penguinrandomhouse.com/books/999/frontlist/",
+                    web_source_id,
+                    f"{title.lower().replace(' ', '-')}-{author.lower().replace(' ', '-')}",
+                ),
+            ).lastrowid
+            con.execute(
+                "INSERT OR IGNORE INTO candidate_sources(candidate_id,source_id) VALUES(?,?)",
+                (cid, web_source_id),
+            )
+            con.execute(
+                "INSERT OR REPLACE INTO candidate_quality(candidate_id,quality_status,audit_version) "
+                "VALUES(?,'pending',?)",
+                (cid, QUALITY_VERSION),
+            )
+        stored = row("SELECT * FROM candidates WHERE id=?", (cid,))
+        assert _candidate_fields_complete(stored) is True
+        return int(cid)
+
+    stage2_unverified_id = insert_complete_frontlist_candidate(
+        "Upcoming Stage Two Work",
+        "N. K. Jemisin",
+        isbn13="9780316509886",
+        isbn10="0316509884",
+    )
+    stage2_verified_id = insert_complete_frontlist_candidate(
+        "Upcoming Stage Two Verified ISBN",
+        "Emily St. John Mandel",
+        isbn13="9780593321447",
+        isbn10="0593321448",
+    )
+    stage3_apple_id = insert_complete_frontlist_candidate(
+        "Upcoming Apple Frontlist",
+        "Rebecca Roanhorse",
+        isbn13="9781982195991",
+    )
+
+    def ol_handler(request):
+        if request.url.params.get("isbn"):
+            return httpx.Response(200, json={"docs": []})
+        title = request.url.params.get("title", "")
+        if "Upcoming Stage Two Work" in title:
+            return httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "/works/OL888001W",
+                            "title": "Upcoming Stage Two Work",
+                            "author_name": ["N. K. Jemisin"],
+                            "first_publish_year": 2027,
+                            "isbn": ["9780316509879"],
+                        }
+                    ]
+                },
+            )
+        if "Upcoming Stage Two Verified ISBN" in title:
+            return httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "/works/OL888002W",
+                            "title": "Upcoming Stage Two Verified ISBN",
+                            "author_name": ["Emily St. John Mandel"],
+                            "first_publish_year": 2027,
+                            "isbn": ["9780593321447"],
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"docs": []})
+
+    def apple_handler(request):
+        term = request.url.params.get("term", "")
+        if "Upcoming Apple Frontlist" in term and request.url.params.get("media") == "ebook":
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "trackId": 1999888777,
+                            "trackName": "Upcoming Apple Frontlist",
+                            "artistName": "Rebecca Roanhorse",
+                            "description": "Apple Books pre-order listing.",
+                            "genres": ["Sci-Fi & Fantasy", "Books"],
+                            "releaseDate": "2027-04-06T07:00:00Z",
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"results": []})
+
+    respx.get(OPEN_LIBRARY_SEARCH).mock(side_effect=ol_handler)
+    respx.get(GOOGLE_BOOKS_SEARCH).mock(return_value=httpx.Response(200, json={"items": []}))
+    respx.get(APPLE_BOOKS_SEARCH).mock(side_effect=apple_handler)
+
+    audit_result = asyncio.run(audit_candidates(only_pending=True))
+    assert audit_result["accepted"] == 3
+    assert audit_result["quarantine"] == 0
+
+    assert sync_post_audit_source_health() == 0
+    assert row("SELECT last_status FROM sources WHERE id=?", (web_source_id,))["last_status"] == "ok:3"
+
+    q_stage2_unverified = row("SELECT * FROM candidate_quality WHERE candidate_id=?", (stage2_unverified_id,))
+    assert q_stage2_unverified["quality_status"] == "accepted"
+    assert q_stage2_unverified["provider"] == "openlibrary"
+    assert q_stage2_unverified["openlibrary_work_id"] == "/works/OL888001W"
+    assert q_stage2_unverified["isbn13"] == "9780316509886"
+    assert q_stage2_unverified["isbn10"] == "0316509884"
+    assert q_stage2_unverified["isbn_verified"] == 0
+    assert row("SELECT release_date,date_kind FROM candidates WHERE id=?", (stage2_unverified_id,)) == {
+        "release_date": "2027-04-06",
+        "date_kind": "source",
+    }
+
+    q_stage2_verified = row("SELECT * FROM candidate_quality WHERE candidate_id=?", (stage2_verified_id,))
+    assert q_stage2_verified["quality_status"] == "accepted"
+    assert q_stage2_verified["openlibrary_work_id"] == "/works/OL888002W"
+    assert q_stage2_verified["isbn13"] == "9780593321447"
+    assert q_stage2_verified["isbn10"] == "0593321448"
+    assert q_stage2_verified["isbn_verified"] == 1
+
+    q_stage3_apple = row("SELECT * FROM candidate_quality WHERE candidate_id=?", (stage3_apple_id,))
+    assert q_stage3_apple["quality_status"] == "accepted"
+    assert q_stage3_apple["provider"] == "apple_books"
+    assert q_stage3_apple["work_id"] == "1999888777"
+    assert q_stage3_apple["isbn13"] == "9781982195991"
+    assert q_stage3_apple["isbn_verified"] == 0
+    assert json.loads(q_stage3_apple["flags_json"]) == []
 
 
 @respx.mock

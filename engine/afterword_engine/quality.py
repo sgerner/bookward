@@ -1646,12 +1646,22 @@ async def resolve_catalog_match(
                 and any(value.get("release_date") for value in values)
             )
 
-        if not _is_unknown_or_missing_author(effective_author) and (
+        accepted_stage1 = [value for value in matches if accepted(value)]
+        run_full_stage2 = (
             not query_isbn
+            or not accepted_stage1
             or (
-                not has_full_field_coverage([value for value in matches if accepted(value)])
+                not has_full_field_coverage(accepted_stage1)
                 and not existing_fields_complete
             )
+        )
+        google_only_stage1 = bool(
+            query_isbn
+            and accepted_stage1
+            and all(value.get("provider") == "google_books" for value in accepted_stage1)
+        )
+        if not _is_unknown_or_missing_author(effective_author) and (
+            run_full_stage2 or google_only_stage1
         ):
             unavailable_providers = {
                 str(trace.get("provider") or "")
@@ -1659,9 +1669,14 @@ async def resolve_catalog_match(
                 if trace.get("query_kind") == "isbn"
                 and trace.get("status") in _CATALOG_PROVIDER_FAILURE_STATUSES
             }
+            candidate_stage2_providers = (
+                (_open_library_match, _google_books_match)
+                if run_full_stage2
+                else (_open_library_match,)
+            )
             stage2_providers = [
                 lookup_provider
-                for lookup_provider in (_open_library_match, _google_books_match)
+                for lookup_provider in candidate_stage2_providers
                 if not (
                     query_isbn
                     and ("openlibrary" if lookup_provider is _open_library_match else "google_books")
@@ -1688,7 +1703,6 @@ async def resolve_catalog_match(
         if (
             not _is_unknown_or_missing_author(effective_author)
             and not any(accepted(value) for value in matches)
-            and (not query_isbn or primary_unavailable)
         ):
             async def _run_apple_fallback() -> None:
                 apple_match = await _apple_books_match(
@@ -1861,13 +1875,25 @@ async def resolve_catalog_match(
             ),
         )
         has_isbn_verified = bool(
-            query_isbn and any(record.get("identifier_verified") for record in metadata_records)
+            query_isbn
+            and any(
+                record.get("identifier_verified") or record.get("isbn_verified")
+                for record in metadata_records
+            )
+        )
+        has_openlibrary_isbn_verified = bool(
+            query_isbn
+            and any(
+                record.get("provider") == "openlibrary"
+                and (record.get("identifier_verified") or record.get("isbn_verified"))
+                for record in metadata_records
+            )
         )
         openlibrary_records = [
             record
             for record in verified_records
             if record.get("provider") == "openlibrary"
-            and not (has_isbn_verified and record.get("identifier_evidence") == "mismatch")
+            and not (has_openlibrary_isbn_verified and record.get("identifier_evidence") == "mismatch")
             and book_openlibrary_work_id(
                 {
                     "openlibrary_work_id": record.get("openlibrary_work_id")
@@ -1879,7 +1905,8 @@ async def resolve_catalog_match(
         best_openlibrary_record = max(
             openlibrary_records,
             key=lambda record: (
-                bool(record.get("isbn_verified")),
+                bool(record.get("isbn_verified") or record.get("identifier_verified")),
+                record.get("identifier_evidence") != "mismatch",
                 record.get("quality_score", 0),
                 record.get("release_date_source_field") in {"first_publish_year", "first_publish_date"},
             ),
@@ -1900,10 +1927,12 @@ async def resolve_catalog_match(
             (
                 record
                 for record in verified_records
-                if query_isbn
-                and (record.get("isbn_verified") or record.get("identifier_verified"))
+                if record.get("isbn_verified") or record.get("identifier_verified")
             ),
-            key=lambda record: record.get("quality_score", 0),
+            key=lambda record: (
+                bool(record.get("isbn_verified")),
+                record.get("quality_score", 0),
+            ),
             default=None,
         )
         if verified_isbn_record is not None:
@@ -1934,21 +1963,9 @@ async def resolve_catalog_match(
                 )
                 for trace in fetch_trace
             )
-            stage2_contradicted = any(
-                record.get("identifier_evidence") == "mismatch"
-                for record in verified_records
-            )
-            healthy_stage1_unmatched = not primary_unavailable and any(
-                trace.get("query_kind") == "isbn" and trace.get("status") == "no_match"
-                for trace in fetch_trace
-            )
             identifier_mismatch = bool(
                 query_isbn
-                and (
-                    stage1_contradicted
-                    or stage2_contradicted
-                    or healthy_stage1_unmatched
-                )
+                and stage1_contradicted
             )
         description_records = [record for record in metadata_records if record.get("description")]
         description_record = max(
@@ -2017,7 +2034,14 @@ async def resolve_catalog_match(
             record
             for record in metadata_records
             if record.get("release_date")
-            and not (has_isbn_verified and record.get("identifier_evidence") == "mismatch")
+            and (
+                not (has_isbn_verified and record.get("identifier_evidence") == "mismatch")
+                or (
+                    record is best_openlibrary_record
+                    and record.get("release_date_source_field")
+                    in {"first_publish_date", "first_publish_year"}
+                )
+            )
         )
         date_record = max(
             eligible_date_records,
@@ -2326,7 +2350,7 @@ async def _audit_one(
             )
             isbn_verified = 0
         else:
-            final_isbn13 = match_isbn13 or source_isbn13
+            final_isbn13 = source_isbn13 or match_isbn13
             valid_match_isbn10 = (
                 match_isbn10
                 if match_isbn10 and (not final_isbn13 or canonical_isbn(match_isbn10) == final_isbn13)
