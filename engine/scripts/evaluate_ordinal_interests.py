@@ -25,7 +25,10 @@ ENGINE = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS_DIR))
 sys.path.insert(0, str(ENGINE))
-from afterword_engine.identity import book_author_identity_key, book_identity
+from afterword_engine.identity import (
+    book_author_identity_key,
+    book_row_author_identity_keys_readonly,
+)
 from afterword_engine.ranking import (
     _KERNEL_ESS_PRIOR,
     _KERNEL_FULL_HISTORY,
@@ -75,12 +78,13 @@ def history_components(history, history_vectors, query, query_vectors):
     ratings = np.asarray([float(item.get('rating') or 0) for item in history], dtype=np.float64)
     days = np.asarray([_read_day(item.get('read_at')).toordinal() if _read_day(item.get('read_at')) else np.nan
                        for item in history], dtype=np.float64)
-    positive = ratings >= 4
-    negative = (ratings > 0) & (ratings <= 2)
+    positive = ratings >= 3.5
+    negative = (ratings > 0) & (ratings <= 2.5)
     global_mean = float(ratings.mean()) if len(ratings) else 3.0
-    author_ratings = defaultdict(list)
-    for item, rating in zip(history, ratings):
-        author_ratings[book_identity('', item.get('author', ''))].append(float(rating))
+    author_history_indices = defaultdict(list)
+    for index, item in enumerate(history):
+        for author_key in book_row_author_identity_keys_readonly(item):
+            author_history_indices[author_key].append(index)
     X = np.zeros((len(query), len(BASE_NAMES)), dtype=np.float64)
     baseline_scores = np.zeros(len(query), dtype=np.float64)
     for row, candidate in enumerate(query):
@@ -100,7 +104,7 @@ def history_components(history, history_vectors, query, query_vectors):
             if known.any():
                 ages = np.maximum(0.0, (neighbor_days[known].max() - neighbor_days) / 365.25)
                 ages[~known] = np.median(ages[known])
-                recent_weights = weights * np.exp(-ages / 8.0)
+                recent_weights = weights * np.exp(-ages / _RECENCY_TIMESCALE_YEARS)
                 recent = float(np.dot(recent_weights, ratings[neighbors]) / recent_weights.sum())
             else:
                 recent = kernel
@@ -111,9 +115,22 @@ def history_components(history, history_vectors, query, query_vectors):
             kernel = recent = global_mean
             local_rating = 3.0
             effective_sample_size = 0.0
-        author = book_identity('', candidate.get('author', ''))
-        values = author_ratings.get(author, [])
-        author_mean = float(np.mean(values)) if values else global_mean
+        candidate_authors = book_row_author_identity_keys_readonly(candidate)
+        if not candidate_authors:
+            values = []
+        elif len(candidate_authors) == 1:
+            only_author = next(iter(candidate_authors))
+            values = [float(ratings[index]) for index in author_history_indices.get(only_author, ())]
+        else:
+            matched_indices = sorted(
+                {
+                    index
+                    for author_key in candidate_authors
+                    for index in author_history_indices.get(author_key, ())
+                }
+            )
+            values = [float(ratings[index]) for index in matched_indices]
+        author_mean = sum(values) / len(values) if values else global_mean
         author_delta = ((len(values) * author_mean + 5 * global_mean) / (len(values) + 5) - global_mean) if values else 0.0
         count = len(history)
         kernel_strength = _KERNEL_SCORE_PER_STAR * min(1.0, count / _KERNEL_FULL_HISTORY)
@@ -134,8 +151,9 @@ def history_components(history, history_vectors, query, query_vectors):
 
 class PrefixInterests:
     """K-means neighborhoods fit on the first eligible prefix, then causally extended."""
-    def __init__(self, k):
+    def __init__(self, k, min_history=MIN_HISTORY):
         self.k = int(k)
+        self.min_history = int(min_history)
         self.model = None
         self.centers = None
         self.labels_by_index = None
@@ -156,7 +174,7 @@ class PrefixInterests:
     def ensure_started(self, history_indexes, vectors):
         if self.model is not None:
             return
-        if len(history_indexes) < max(MIN_HISTORY, self.k):
+        if len(history_indexes) < max(self.min_history, self.k):
             return
         start = time.perf_counter()
         seed = np.asarray(vectors[history_indexes], dtype=np.float32)
@@ -224,7 +242,7 @@ class PrefixInterests:
         self.assign_seconds += time.perf_counter() - start
 
 
-def extract_features(records, with_interests=(3, 5)):
+def extract_features(records, with_interests=(3, 5), min_history=MIN_HISTORY):
     dates = [row[0].date() for row in records]
     items = [row[1] for row in records]
     raw_vectors = np.stack([row[2] for row in records]).astype(np.float32)
@@ -235,7 +253,7 @@ def extract_features(records, with_interests=(3, 5)):
     interest = {k: np.full((len(items), 2), np.nan, dtype=np.float64) for k in with_interests}
     parity_count = parity_mismatches = 0
     parity_max = 0.0
-    clusterers = {k: PrefixInterests(k) for k in with_interests}
+    clusterers = {k: PrefixInterests(k, min_history=min_history) for k in with_interests}
     start = 0
     replay_start = time.perf_counter()
     while start < len(records):
@@ -243,7 +261,7 @@ def extract_features(records, with_interests=(3, 5)):
         stop = start + 1
         while stop < len(records) and dates[stop] == dates[start]:
             stop += 1
-        if history_end >= MIN_HISTORY:
+        if history_end >= min_history:
             history_indexes = np.asarray(sorted(range(history_end), key=lambda i: items[i].get('id', 0)), dtype=np.int64)
             query_indexes = np.arange(start, stop, dtype=np.int64)
             history = [items[i] for i in history_indexes]
@@ -288,21 +306,40 @@ def extract_features(records, with_interests=(3, 5)):
 def fit_ordinal(X, y, ridge=0.1):
     """Cumulative-logit proportional-odds model with shared ordered cutpoints."""
     X = np.asarray(X, dtype=np.float64)
+    raw_y = np.asarray(y)
+    if raw_y.dtype == np.bool_:
+        raise ValueError('ratings must be finite quarter-star steps from 0.25 through 5')
     y_values = np.asarray(y, dtype=np.float64)
     if X.ndim != 2 or y_values.ndim != 1 or len(X) != len(y_values) or len(y_values) == 0:
         raise ValueError('ordinal model needs a non-empty feature matrix')
-    if (not np.isfinite(y_values).all() or np.any(y_values < 1) or np.any(y_values > 5)
-            or np.any(y_values != np.floor(y_values))):
-        raise ValueError('ratings must be finite integer stars from 1 through 5')
-    y = y_values.astype(np.int64)
+    if not np.isfinite(y_values).all():
+        raise ValueError('ratings must be finite quarter-star steps from 0.25 through 5')
+    scaled_steps = y_values * 4.0
+    rounded_steps = np.rint(scaled_steps)
+    if (np.any(y_values <= 0) or np.any(y_values > 5)
+            or np.any(np.abs(scaled_steps - rounded_steps) > 1e-9)):
+        raise ValueError('ratings must be finite quarter-star steps from 0.25 through 5')
+    canonical_y = rounded_steps.astype(np.int64) / 4.0
+    levels, target = np.unique(canonical_y, return_inverse=True)
     mean = X.mean(axis=0)
     scale = X.std(axis=0)
     scale[scale < 1e-8] = 1.0
     Z = (X - mean) / scale
-    counts = np.bincount(y, minlength=6)[1:6].astype(np.float64)
-    if np.any(counts == 0):
-        raise ValueError('training prefix must contain all five rating levels')
-    cumulative = np.cumsum(counts)[:-1] / len(y)
+    if len(levels) == 1:
+        return {
+            'mean': mean,
+            'scale': scale,
+            'beta': np.zeros(X.shape[1], dtype=np.float64),
+            'thresholds': np.empty(0, dtype=np.float64),
+            'levels': levels,
+            'optimizer_success': True,
+            'optimizer_iterations': 0,
+            'objective': 0.0,
+            'train_rows': int(len(target)),
+            'ridge': float(ridge),
+        }
+    counts = np.bincount(target, minlength=len(levels)).astype(np.float64)
+    cumulative = np.cumsum(counts)[:-1] / len(target)
     cuts = logit(np.clip(cumulative, 1e-4, 1 - 1e-4))
     diffs = np.maximum(np.diff(cuts) - 1e-3, 1e-3)
     gaps = np.where(diffs > 30, diffs, np.log(np.expm1(diffs)))
@@ -315,13 +352,12 @@ def fit_ordinal(X, y, ridge=0.1):
         thresholds = np.concatenate([[first], first + np.cumsum(increments)])
         return beta, thresholds
 
-    target = y - 1
     def objective(params):
         beta, thresholds = unpack(params)
         eta = Z @ beta
         cdf = expit(thresholds[None, :] - eta[:, None])
         probs = np.column_stack((cdf[:, :1], np.diff(cdf, axis=1), 1.0 - cdf[:, -1:]))
-        chosen = np.clip(probs[np.arange(len(y)), target], 1e-12, 1.0)
+        chosen = np.clip(probs[np.arange(len(target)), target], 1e-12, 1.0)
         return float(-np.log(chosen).sum() + 0.5 * ridge * np.dot(beta, beta))
 
     result = minimize(objective, initial, method='L-BFGS-B', options={'maxiter': 1200, 'ftol': 1e-10, 'gtol': 1e-6})
@@ -331,8 +367,9 @@ def fit_ordinal(X, y, ridge=0.1):
         raise RuntimeError(f'ordinal fit did not converge: {result.message}')
     beta, thresholds = unpack(result.x)
     return {'mean': mean, 'scale': scale, 'beta': beta, 'thresholds': thresholds,
+            'levels': levels,
             'optimizer_success': bool(result.success), 'optimizer_iterations': int(result.nit),
-            'objective': float(result.fun), 'train_rows': int(len(y)), 'ridge': float(ridge)}
+            'objective': float(result.fun), 'train_rows': int(len(target)), 'ridge': float(ridge)}
 
 
 def ordinal_scores(model, X):
@@ -343,13 +380,21 @@ def ordinal_scores(model, X):
 def ordinal_expected_ratings(model, X):
     latent = ordinal_scores(model, X)
     probs = ordinal_probabilities(model, latent)
-    return probs @ np.arange(1, 6, dtype=np.float64)
+    levels = model.get('levels')
+    if levels is None:
+        levels = np.arange(1, probs.shape[1] + 1, dtype=np.float64)
+    else:
+        levels = np.asarray(levels, dtype=np.float64)
+    return probs @ levels
 
 
 def ordinal_probabilities(model, latent):
-    """Five ordered-logit probabilities for the supplied latent scores."""
+    """Ordered-logit probabilities for the supplied latent scores."""
     latent = np.asarray(latent, dtype=np.float64).reshape(-1)
-    cdf = expit(model['thresholds'][None, :] - latent[:, None])
+    thresholds = np.asarray(model['thresholds'], dtype=np.float64)
+    if thresholds.size == 0:
+        return np.ones((len(latent), 1), dtype=np.float64)
+    cdf = expit(thresholds[None, :] - latent[:, None])
     probs = np.column_stack((cdf[:, :1], np.diff(cdf, axis=1), 1.0 - cdf[:, -1:]))
     probs = np.maximum(probs, 0.0)
     probs /= probs.sum(axis=1, keepdims=True)
@@ -557,17 +602,24 @@ def main():
     parser.add_argument('--backend', default='ollama')
     parser.add_argument('--model', default='qwen3-embedding:4b')
     parser.add_argument('--bootstrap-iterations', type=int, default=2000)
+    parser.add_argument('--min-history', type=int, default=MIN_HISTORY)
     args = parser.parse_args()
     if args.bootstrap_iterations < 1:
         parser.error('--bootstrap-iterations must be positive')
+    if args.min_history < 1:
+        parser.error('--min-history must be at least 1')
     if args.output is not None and args.output.resolve() == args.corpus.resolve():
         parser.error('--output must not overwrite --corpus')
     with threadpool_limits(limits=1):
-        records, selected, excluded = prepare(load_corpus(args.corpus), args.backend, args.model)
-        items, vectors, ratings, dates, base_X, current, interest_X, runtime = extract_features(records)
+        records, selected, excluded = prepare(
+            load_corpus(args.corpus), args.backend, args.model, min_history=args.min_history
+        )
+        items, vectors, ratings, dates, base_X, current, interest_X, runtime = extract_features(
+            records, min_history=args.min_history
+        )
         if runtime['exact_ranker_parity']['mismatches_at_served_precision']:
             raise RuntimeError('current score parity failed; refusing candidate evaluation')
-        _, (train_stop, val_stop) = whole_day_cuts(records)
+        _, (train_stop, val_stop) = whole_day_cuts(records, min_history=args.min_history)
         all_idx = np.arange(len(records))
         train = np.flatnonzero(np.isfinite(current) & (all_idx < train_stop))
         validation = np.arange(train_stop, val_stop)

@@ -30,18 +30,23 @@ function createFakeRadio(checked = false): FakeRadio {
 
 function createFakeContainer(radios: FakeRadio[]) {
 	const listeners = new Map<string, Set<(event: unknown) => void>>();
+	const rawNode = {
+		isConnected: true,
+		querySelectorAll: () => radios,
+		contains: (target: unknown) => radios.some((radio) => radio === target),
+		addEventListener: (type: string, handler: (event: unknown) => void) => {
+			if (!listeners.has(type)) listeners.set(type, new Set());
+			listeners.get(type)!.add(handler);
+		},
+		removeEventListener: (type: string, handler: (event: unknown) => void) => {
+			listeners.get(type)?.delete(handler);
+		},
+	};
 	return {
-		node: {
-			querySelectorAll: () => radios,
-			contains: (target: unknown) => radios.some((radio) => radio === target),
-			addEventListener: (type: string, handler: (event: unknown) => void) => {
-				if (!listeners.has(type)) listeners.set(type, new Set());
-				listeners.get(type)!.add(handler);
-			},
-			removeEventListener: (type: string, handler: (event: unknown) => void) => {
-				listeners.get(type)?.delete(handler);
-			},
-		} as unknown as HTMLElement,
+		node: rawNode as unknown as HTMLElement,
+		setConnected(next: boolean) {
+			rawNode.isConnected = next;
+		},
 		dispatch(type: string, event: Record<string, unknown>) {
 			for (const handler of listeners.get(type) ?? []) {
 				handler(event);
@@ -318,5 +323,57 @@ describe('rovingFocus action', () => {
 		// Focus leaving group restores tabindex="0" to the aria-pressed="true" toggle
 		toggleGroup.dispatch('focusout', { target: toggles[0], relatedTarget: null });
 		expect(toggles.map((t) => t.getAttribute('tabindex'))).toEqual(['-1', '-1', '0']);
+	});
+
+	it('skips onActiveIndexChange and tab-stop mutations during detached focus events and after destroy()', () => {
+		const radios = Array.from({ length: 4 }, (_, idx) => createFakeRadio(idx === 2));
+		const container = createFakeContainer(radios);
+		let capturedFocusIn: ((event: unknown) => void) | undefined;
+		let capturedFocusOut: ((event: unknown) => void) | undefined;
+		const origAdd = container.node.addEventListener.bind(container.node);
+		container.node.addEventListener = ((type: string, handler: (event: unknown) => void) => {
+			if (type === 'focusin') capturedFocusIn = handler;
+			if (type === 'focusout') capturedFocusOut = handler;
+			origAdd(type, handler as EventListener);
+		}) as typeof container.node.addEventListener;
+
+		const onActiveIndexChange = vi.fn();
+		const handle = rovingFocus(container.node, {
+			columns: 1,
+			selectedIndex: 2,
+			onActiveIndexChange,
+		});
+
+		// Move roving stop to index 0 before detachment
+		container.dispatch('keydown', {
+			key: 'Home',
+			target: radios[2],
+			preventDefault: vi.fn(),
+		});
+		expect(radios.map((r) => r.getAttribute('tabindex'))).toEqual(['0', '-1', '-1', '-1']);
+		onActiveIndexChange.mockClear();
+
+		// 1. Detached target (individual item unmounted while group stays connected)
+		const detachedRadio = Object.assign(createFakeRadio(false), { isConnected: false });
+		container.dispatch('focusin', { target: detachedRadio });
+		container.dispatch('focusout', { target: detachedRadio, relatedTarget: null });
+		container.dispatch('focusout', { target: null, relatedTarget: null });
+		expect(onActiveIndexChange).not.toHaveBeenCalled();
+		expect(radios.map((r) => r.getAttribute('tabindex'))).toEqual(['0', '-1', '-1', '-1']);
+
+		// 2. Detached container (Svelte 5 block teardown removes group node before destroy())
+		container.setConnected(false);
+		container.dispatch('focusin', { target: radios[1] });
+		container.dispatch('focusout', { target: radios[0], relatedTarget: null });
+		expect(onActiveIndexChange).not.toHaveBeenCalled();
+		expect(radios.map((r) => r.getAttribute('tabindex'))).toEqual(['0', '-1', '-1', '-1']);
+
+		// 3. Reconnect, then destroy() — stale references to focusin/focusout must no-op
+		container.setConnected(true);
+		handle.destroy();
+		capturedFocusIn?.({ target: radios[1] });
+		capturedFocusOut?.({ target: radios[0], relatedTarget: null });
+		expect(onActiveIndexChange).not.toHaveBeenCalled();
+		expect(radios.map((r) => r.getAttribute('tabindex'))).toEqual(['0', '-1', '-1', '-1']);
 	});
 });

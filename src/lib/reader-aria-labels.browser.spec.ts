@@ -139,7 +139,7 @@ describe('SettingsView and SourcesView ARIA landmarks, groups, articles, and uni
 					const origFetch = window.fetch.bind(window);
 					window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
 						const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-						if (url.includes('/api/llm/models')) {
+						if (url.includes('/api/llm/models') || url.includes('/api/embeddings/models')) {
 							return new Response(
 								JSON.stringify((window as unknown as Record<string, unknown>).__mockLlmModelsPayload),
 								{ status: 200, headers: { 'content-type': 'application/json' } },
@@ -244,7 +244,7 @@ describe('SettingsView and SourcesView ARIA landmarks, groups, articles, and uni
 					revoked_at: null
 				}
 			],
-			unreadable_secrets: []
+			unreadable_secrets: ['nyt_api_key', 'association_librarything_api_key']
 		};
 	}
 
@@ -562,7 +562,22 @@ describe('SettingsView and SourcesView ARIA landmarks, groups, articles, and uni
 			.filter((l) => l.role === 'region')
 			.map((l) => l.name);
 
-		expect(cloudGroupNames).toEqual(['models.dev selector', 'Discord', 'Email']);
+		const cloudFormNames = cloudAudit.landmarkSummaries
+			.filter((l) => l.role === 'form')
+			.map((l) => l.name);
+
+		expect(cloudGroupNames).toEqual([
+			'Endpoint model discovery for embeddings',
+			'models.dev selector',
+			'Discord',
+			'Email'
+		]);
+		expect(cloudFormNames).toEqual(
+			expect.arrayContaining([
+				'Clear saved key for New York Times Books API',
+				'Clear saved key for LibraryThing recommendations'
+			])
+		);
 		expect(cloudRegionNames).toEqual(
 			expect.arrayContaining([
 				'Backup & recovery',
@@ -598,19 +613,25 @@ describe('SettingsView and SourcesView ARIA landmarks, groups, articles, and uni
 		);
 		expect(hasRecentReadsAriaLabel).toBe(true);
 
-		// Switch LLM reranker to Ollama mode and load >5 installed models to test local discovery group
+		// Switch both Embedding provider and LLM reranker to Ollama mode and load >5 installed models to test simultaneous local discovery groups
 		await session.evaluate(`
 			(() => {
+				const backendSelect = document.querySelector('#app select[name="backend"]');
+				if (backendSelect) {
+					backendSelect.value = 'ollama';
+					backendSelect.dispatchEvent(new Event('change', { bubbles: true }));
+				}
 				const modeSelect = document.querySelector('#app select[name="mode"]');
 				if (modeSelect) {
 					modeSelect.value = 'ollama';
 					modeSelect.dispatchEvent(new Event('change', { bubbles: true }));
 				}
 				window.__flush();
-				const discoverBtn = Array.from(document.querySelectorAll('#app button')).find((b) =>
-					(b.textContent ?? '').includes('Load installed models'),
-				);
-				discoverBtn?.click();
+				for (const btn of Array.from(document.querySelectorAll('#app button'))) {
+					if ((btn.textContent ?? '').includes('Load installed models')) {
+						btn.click();
+					}
+				}
 			})()
 		`);
 		await session.evaluate(`new Promise((r) => setTimeout(r, 30))`);
@@ -622,11 +643,18 @@ describe('SettingsView and SourcesView ARIA landmarks, groups, articles, and uni
 			.map((l) => l.name);
 		const ollamaControlNames = ollamaAudit.controlSummaries.map((c) => c.name);
 
-		expect(ollamaGroupNames).toEqual(['Installed Ollama models', 'Discord', 'Email']);
+		expect(ollamaGroupNames).toEqual([
+			'Installed Ollama models for embeddings',
+			'Installed Ollama models for LLM reranker',
+			'Discord',
+			'Email'
+		]);
 		expect(ollamaControlNames).toEqual(
 			expect.arrayContaining([
-				'Filter discovered models',
-				'Available models',
+				'Filter discovered models for embeddings',
+				'Available models for embeddings',
+				'Filter discovered models for LLM reranker',
+				'Available models for LLM reranker',
 				'Model ID',
 				'API key (optional) for LLM reranker'
 			])
@@ -741,7 +769,7 @@ describe('SettingsView and SourcesView ARIA landmarks, groups, articles, and uni
 		).toContain('Available sources');
 		expect(
 			permanentAudit.landmarkSummaries.filter((l) => l.role === 'article').map((l) => l.name)
-		).toEqual(['Bookward demo books', 'Tor.com', 'NPR Books']);
+		).toEqual(['Bookward demo books', 'NPR Books', 'Tor.com']);
 		expect(permanentAudit.controlSummaries.map((c) => c.name)).toEqual(
 			expect.arrayContaining([
 				'Name for Tor.com',
@@ -841,7 +869,7 @@ describe('SettingsView and SourcesView ARIA landmarks, groups, articles, and uni
 			...(importControlsByMode.get('check') ?? []),
 			...(importControlsByMode.get('url') ?? []),
 			...(importControlsByMode.get('opml') ?? [])
-		].filter((name) => name !== 'Refresh cadence'); // Refresh cadence is the shared footer form rendered in both Permanent and Import
+		].filter((name) => name !== 'Refresh cadence' && name !== 'Search sources'); // These shared controls recur in snapshots across panels.
 		expect(new Set(allSourcesControlNames).size).toBe(allSourcesControlNames.length);
 	});
 });
