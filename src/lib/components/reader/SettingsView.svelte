@@ -75,6 +75,7 @@
     deriveRecentReads,
     type DateOverridePatch,
   } from "#lib/reading-history-dates.js";
+  import { formatReadContributors } from "#lib/reading-history-metadata.js";
   import {
     getOrCreateReadingHistoryCacheEntry,
     getSharedDateSession,
@@ -2860,7 +2861,7 @@
     {:else if recentReads.length}<div
         class="grid min-w-0 gap-2 sm:grid-cols-2 lg:grid-cols-3"
       >
-        {#each recentReads as item (item.id)}<div
+        {#each recentReads as item (item.id)}{@const contributors = formatReadContributors(item.author, item.additional_authors)}<div
             in:fly={{
               y: 8,
               duration: motionDuration(220),
@@ -2876,7 +2877,7 @@
                 >{item.title}</span
               ><small
                 class="text-reflow mt-0.5 block text-xs text-surface-700-300"
-                >{item.author}</small
+                >{contributors}</small
               >
             </div>
             {#if item.rating !== null && item.rating > 0}<StarRatingBadge
@@ -2897,13 +2898,13 @@
                   type="button"
                   data-remove-read-trigger={`recent-${item.id}`}
                   class="btn btn-xs btn-reflow min-h-9 preset-tonal-error"
-                  aria-label={`Remove from read: ${item.title} by ${item.author}`}
+                  aria-label={`Remove from read: ${item.title} by ${contributors}`}
                   onclick={(event) =>
                     onRequestRemoveRead({
                       item: {
                         id: item.id,
                         title: item.title,
-                        author: item.author,
+                        author: contributors,
                         source: "source" in item && typeof item.source === "string" ? item.source : undefined,
                       },
                       surface: "recent",

@@ -17,6 +17,7 @@ import {
   createUrlNavigationController,
   fetchRecommendationsPage,
   isSameNavigationUrl,
+  isScoreReadingHistorySort,
   mergeLoadedBooks,
   normalizeHydratedSlices,
   parseReadingHistoryScoreIds,
@@ -884,6 +885,128 @@ describe("batched reading-history score buffering and sorting", () => {
     ).toEqual([1, 3, 2]);
   });
 
+  it("sorts Lowest rating ascending with unrated books last and sorts Author A–Z with title tie-breaks without triggering score-sort mode", async () => {
+    expect(isScoreReadingHistorySort("rating_low")).toBe(false);
+    expect(isScoreReadingHistorySort("author")).toBe(false);
+
+    const items = [
+      {
+        id: 1,
+        title: "Unrated Zebra",
+        author: "Octavia E. Butler",
+        rating: null as number | null,
+        read_at: "2026-04-01",
+        created_at: "2026-04-01T00:00:00Z",
+        algorithm_score: 70,
+        algorithm_explanation: [] as string[],
+        metadata_confidence: 1,
+      },
+      {
+        id: 2,
+        title: "Quarter Star",
+        author: "Becky Chambers",
+        rating: 0.25,
+        read_at: "2026-03-01",
+        created_at: "2026-03-01T00:00:00Z",
+        algorithm_score: 65,
+        algorithm_explanation: [] as string[],
+        metadata_confidence: 1,
+      },
+      {
+        id: 3,
+        title: "Unrated Alpha",
+        author: "Ann Leckie",
+        rating: 0,
+        read_at: "2026-02-01",
+        created_at: "2026-02-01T00:00:00Z",
+        algorithm_score: 60,
+        algorithm_explanation: [] as string[],
+        metadata_confidence: 1,
+      },
+      {
+        id: 4,
+        title: "Five Star",
+        author: "Becky Chambers",
+        rating: 5,
+        read_at: "2026-01-15",
+        created_at: "2026-01-15T00:00:00Z",
+        algorithm_score: 92,
+        algorithm_explanation: [] as string[],
+        metadata_confidence: 1,
+      },
+      {
+        id: 5,
+        title: "Low Tie B",
+        author: "Ursula K. Le Guin",
+        rating: 1.5,
+        read_at: "2026-01-10",
+        created_at: "2026-01-10T00:00:00Z",
+        algorithm_score: 75,
+        algorithm_explanation: [] as string[],
+        metadata_confidence: 1,
+      },
+      {
+        id: 6,
+        title: "Low Tie A",
+        author: "Amal El-Mohtar",
+        rating: 1.5,
+        read_at: "2026-01-05",
+        created_at: "2026-01-05T00:00:00Z",
+        algorithm_score: 74,
+        algorithm_explanation: [] as string[],
+        metadata_confidence: 1,
+      },
+    ];
+
+    expect(
+      sortReadingHistory(items, "rating_low").map((item) => item.id),
+    ).toEqual([2, 6, 5, 4, 3, 1]);
+
+    expect(
+      sortReadingHistory(items, "author").map((item) => item.id),
+    ).toEqual([6, 3, 4, 2, 1, 5]);
+
+    // Switching between non-score sorts (recent -> rating_low -> author) on already-scored visible items
+    // issues zero network requests even if off-screen items remain unscored.
+    let currentItems = [
+      ...items,
+      {
+        id: 99,
+        title: "Offscreen Unscored",
+        author: "Zadie Smith",
+        rating: 4,
+        read_at: "2025-01-01",
+        created_at: "2025-01-01T00:00:00Z",
+        algorithm_score: null as number | null,
+        algorithm_explanation: [] as string[],
+        metadata_confidence: null as number | null,
+      },
+    ];
+    let currentSort: "recent" | "rating_low" | "author" = "recent";
+    const fetchBatch = vi.fn(async () => ({ ok: true, status: 200, scores: [] }));
+    const controller = createReadingHistoryScoreController({
+      getItems: () => currentItems,
+      setItems: (next) => {
+        currentItems = next;
+      },
+      getContext: () => ({
+        isOpen: true,
+        ready: true,
+        sort: currentSort,
+        visibleItems: items,
+        matchingItems: currentItems,
+      }),
+      fetchBatch,
+    });
+
+    await controller.sync();
+    currentSort = "rating_low";
+    await controller.sync();
+    currentSort = "author";
+    await controller.sync();
+    expect(fetchBatch).not.toHaveBeenCalled();
+  });
+
   it("keeps dated reads ahead of undated past reads under recent, oldest, and pending score sorts", () => {
     const items = [
       {
@@ -1226,6 +1349,42 @@ describe("action state deltas across initial, paginated, and filtered slices", (
     });
     expect(updatedExisting.readCount).toBe(11);
     expect(updatedExisting.history[0].rating).toBe(4);
+
+    const withMetadata = applyReadHistoryDelta({
+      history: [
+        {
+          id: 1,
+          title: "Dune",
+          author: "Frank Herbert",
+          additional_authors: "",
+          isbn: null as string | null,
+          rating: 5 as number | null,
+          read_at: "2026-01-01" as string | null,
+        },
+      ],
+      readCount: 1,
+      delta: {
+        id: 3,
+        candidate_id: 77,
+        title: "Good Omens",
+        author: "Terry Pratchett",
+        additional_authors: "Neil Gaiman",
+        isbn: "9780060853983",
+        rating: 4.5,
+        read_at: "2026-11-29",
+        source: "manual",
+        created_at: "2026-11-29T10:00:00Z",
+      },
+    });
+    expect(withMetadata.history[0]).toMatchObject({
+      id: 3,
+      title: "Good Omens",
+      author: "Terry Pratchett",
+      additional_authors: "Neil Gaiman",
+      isbn: "9780060853983",
+      rating: 4.5,
+      read_at: "2026-11-29",
+    });
   });
 
   it("polls catalog quality only on settings while audit is active and reloads once on completion", () => {
