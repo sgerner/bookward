@@ -7,6 +7,11 @@
   import MarkReadErrorAlert from "#lib/components/MarkReadErrorAlert.svelte";
   import ProfileField from "#lib/components/ProfileField.svelte";
   import StarRating from "#lib/components/StarRating.svelte";
+  import {
+    FUTURE_READ_DATE_MESSAGE,
+    READ_DATE_INPUT_VALIDATION_MESSAGE,
+    READ_DATE_UPDATE_VALIDATION_MESSAGE,
+  } from "#lib/reading-history-dates.js";
   import type { PageBook } from "./types.js";
 
   let {
@@ -40,7 +45,22 @@
   let markReadRating = $state<number | null>(0);
   let markReadHistorical = $state(untrack(() => Boolean(initialHistorical)));
   let markReadDate = $state("");
+  let markReadDateInput = $state<HTMLInputElement | null>(null);
   let previousBookId: number | null = untrack(() => book?.id ?? null);
+
+  const hasDateError = $derived(
+    error === READ_DATE_INPUT_VALIDATION_MESSAGE ||
+      error === FUTURE_READ_DATE_MESSAGE ||
+      error === READ_DATE_UPDATE_VALIDATION_MESSAGE,
+  );
+
+  function clearMarkReadDate() {
+    markReadDate = "";
+    if (hasDateError) {
+      error = "";
+    }
+    markReadDateInput?.focus();
+  }
 
   $effect(() => {
     const nextId = book?.id ?? null;
@@ -146,14 +166,22 @@
           </div>
           <div class="mt-2 flex flex-wrap items-center gap-2">
             <input
+              bind:this={markReadDateInput}
               id="mark-read-date"
               type="text"
               name="read_at"
-              inputmode="numeric"
               autocomplete="off"
               placeholder="YYYY, YYYY-MM, or YYYY-MM-DD"
-              aria-describedby="mark-read-date-hint"
+              aria-invalid={hasDateError ? "true" : undefined}
+              aria-describedby={hasDateError
+                ? "mark-read-error mark-read-date-hint"
+                : "mark-read-date-hint"}
               onfocus={() => onRefreshToday?.()}
+              oninput={() => {
+                if (hasDateError) {
+                  error = "";
+                }
+              }}
               bind:value={markReadDate}
               class="input min-h-10 w-auto min-w-[11rem] preset-tonal-surface"
             />
@@ -161,7 +189,7 @@
               <button
                 type="button"
                 class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
-                onclick={() => (markReadDate = "")}
+                onclick={clearMarkReadDate}
               >Clear date</button>
             {/if}
           </div>
@@ -171,6 +199,7 @@
         </div>
 
         <MarkReadErrorAlert
+          id="mark-read-error"
           message={error}
           transitionDuration={motionDuration(180)}
         />
@@ -198,3 +227,10 @@
     </form>
   </ModalDialog>
 {/if}
+
+<style>
+  #mark-read-date[aria-invalid="true"] {
+    --tw-ring-color: var(--color-error-500);
+    border-color: var(--color-error-500);
+  }
+</style>
