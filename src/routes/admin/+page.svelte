@@ -93,6 +93,30 @@
 					message:
 						'Too many single sign-on attempts are in progress. Wait a moment before confirming again.'
 				};
+			case 'callback_https':
+				return {
+					tone: 'error',
+					message:
+						'The SSO callback URL must use HTTPS. Update AFTERWORD_PUBLIC_URL or set OIDC_REDIRECT_URI to an https:// URL before confirming with SSO.'
+				};
+			case 'issuer_https':
+				return {
+					tone: 'error',
+					message:
+						'The configured SSO issuer must use HTTPS. Update OIDC_ISSUER to an https:// URL before confirming with SSO.'
+				};
+			case 'misconfigured':
+				return {
+					tone: 'error',
+					message:
+						'Single sign-on is misconfigured on this server. Check your OIDC_* settings before confirming with SSO.'
+				};
+			case 'provider_error':
+				return {
+					tone: 'error',
+					message:
+						'The SSO provider returned an invalid discovery, token, or key response. Verify your OIDC_ISSUER and client credentials before confirming again.'
+				};
 			case 'unavailable':
 				return {
 					tone: 'error',
@@ -129,6 +153,7 @@
 			(account) =>
 				form.formId === `setStatus-${account.id}` ||
 				form.formId === `unlock-${account.id}` ||
+				form.formId === `setRole-${account.id}` ||
 				(account.id !== data.current_user_id &&
 					(form.formId === `resetPassword-${account.id}` ||
 						form.formId === `deleteAccount-${account.id}`))
@@ -182,25 +207,28 @@
 	{#if logoutError}
 		<InlineAlert tone="error" class="mt-4" message={logoutError} />
 	{/if}
-	<h1 class="mt-6 text-3xl font-semibold">Manage accounts</h1>
-	<p class="mt-2 text-surface-700-300">Each account opens one private profile. Existing data stays with the original administrator profile.</p>
+	<h1 class="text-reflow mt-6 text-3xl font-semibold">Manage accounts</h1>
+	<p class="text-reflow mt-2 text-surface-700-300">Each account opens one private profile. Existing data stays with the original administrator profile.</p>
 	{#if enrollAlert}
 		<InlineAlert tone={enrollAlert.tone} class="mt-5" message={enrollAlert.message} />
 	{:else if data.enrollConfirmed}
-		<p class="mt-5 rounded-xl p-4 text-sm preset-tonal-success" role="status">Single sign-on confirmed for the next 10 minutes.</p>
+		<p class="text-reflow mt-5 rounded-xl p-4 text-sm preset-tonal-success" role="status">Single sign-on confirmed for the next 10 minutes.</p>
 	{/if}
-	<section class="mt-8 rounded-2xl border border-surface-300-700 p-6" aria-labelledby="admin-create-account-heading">
-		<h2 id="admin-create-account-heading" class="text-xl font-semibold">Create an account</h2>
-		<p class="mt-1 text-sm text-surface-700-300">Share the temporary password privately. The new reader must set a personal password on first sign-in.</p>
+	<section class="mt-8 min-w-0 rounded-2xl border border-surface-300-700 p-6" aria-labelledby="admin-create-account-heading">
+		<h2 id="admin-create-account-heading" class="text-reflow text-xl font-semibold">Create an account</h2>
+		<p class="text-reflow mt-1 text-sm text-surface-700-300">Share the temporary password privately. The new reader must set a personal password on first sign-in.</p>
 		{#if formSuccessBanner(form, 'create')}
-			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, 'create')}</p>
+			<p class="text-reflow mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, 'create')}</p>
 		{/if}
-		<form method="POST" action="?/create" use:enhanceValidatedForm={adminEnhanceOptions} class="mt-5 grid items-start gap-4 sm:grid-cols-2">
+		<form method="POST" action="?/create" use:enhanceValidatedForm={adminEnhanceOptions} class="mt-5 grid min-w-0 items-start gap-4 sm:grid-cols-2">
 			<ProfileField profileId={data.user?.profile_id} />
 			<FormField
 				id="create-username"
 				label="Username"
 				error={fieldError(form, 'create', 'username')}
+				class="grid min-w-0 gap-2"
+				labelClass="text-reflow block text-sm font-medium text-surface-800-200"
+				errorClass="text-reflow text-xs font-medium leading-5 text-error-600-400"
 			>
 				{#snippet children(field)}
 					<input
@@ -218,6 +246,9 @@
 				id="create-display-name"
 				label="Display name"
 				error={fieldError(form, 'create', 'display_name')}
+				class="grid min-w-0 gap-2"
+				labelClass="text-reflow block text-sm font-medium text-surface-800-200"
+				errorClass="text-reflow text-xs font-medium leading-5 text-error-600-400"
 			>
 				{#snippet children(field)}
 					<input
@@ -234,6 +265,10 @@
 				label="Temporary password"
 				hint="Use at least 12 characters."
 				error={fieldError(form, 'create', 'password')}
+				class="grid min-w-0 gap-2"
+				labelClass="text-reflow block text-sm font-medium text-surface-800-200"
+				hintClass="text-reflow text-xs leading-5 text-surface-700-300"
+				errorClass="text-reflow text-xs font-medium leading-5 text-error-600-400"
 			>
 				{#snippet children(field)}
 					<input
@@ -251,6 +286,9 @@
 				id="create-role"
 				label="Role"
 				error={fieldError(form, 'create', 'role')}
+				class="grid min-w-0 gap-2"
+				labelClass="text-reflow block text-sm font-medium text-surface-800-200"
+				errorClass="text-reflow text-xs font-medium leading-5 text-error-600-400"
 			>
 				{#snippet children(field)}
 					<select {...field} class="select" name="role">
@@ -260,18 +298,18 @@
 				{/snippet}
 			</FormField>
 			{#if formErrorBanner(form, 'create')}
-				<p class="rounded-xl p-3 text-sm preset-tonal-error sm:col-span-2" role="alert">{formErrorBanner(form, 'create')}</p>
+				<p class="text-reflow rounded-xl p-3 text-sm preset-tonal-error sm:col-span-2" role="alert">{formErrorBanner(form, 'create')}</p>
 			{/if}
 			<button class="btn btn-reflow preset-filled-primary-500 justify-self-start sm:col-span-2" type="submit">Create profile</button>
 		</form>
 	</section>
-	<section class="mt-8 grid gap-4" aria-labelledby="admin-accounts-heading">
-		<h2 id="admin-accounts-heading" class="text-xl font-semibold">Accounts</h2>
+	<section class="mt-8 grid min-w-0 gap-4" aria-labelledby="admin-accounts-heading">
+		<h2 id="admin-accounts-heading" class="text-reflow text-xl font-semibold">Accounts</h2>
 		{#if formSuccessBanner(form, 'deleteAccount')}
-			<p class="rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, 'deleteAccount')}</p>
+			<p class="text-reflow rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, 'deleteAccount')}</p>
 		{/if}
 		{#if accountsSectionError}
-			<p class="rounded-xl p-3 text-sm preset-tonal-error" role="alert">{accountsSectionError}</p>
+			<p class="text-reflow rounded-xl p-3 text-sm preset-tonal-error" role="alert">{accountsSectionError}</p>
 		{/if}
 		{#each data.accounts as account}
 			{@const hasLocalUsername = account.has_local_username ?? !account.username.trim().toLowerCase().startsWith('oidc:')}
@@ -282,6 +320,17 @@
 			{@const failedCount = account.recent_failed_attempts ?? 0}
 			{@const statusFormId = `setStatus-${account.id}`}
 			{@const unlockFormId = `unlock-${account.id}`}
+			{@const roleFormId = `setRole-${account.id}`}
+			{@const nextRole = account.role === 'admin' ? 'user' : 'admin'}
+			{@const demoteConfirmTarget = hasLocalUsername ? account.username : account.display_name.trim() || 'DEMOTE'}
+			{@const roleHasError = Boolean(
+				fieldError(form, roleFormId, 'current_password') ||
+					fieldError(form, roleFormId, 'confirm_username') ||
+					formErrorBanner(form, roleFormId)
+			)}
+			{@const roleRateLimited = Boolean(
+				form && form.formId === roleFormId && 'rateLimited' in form && form.rateLimited
+			)}
 			{@const resetFormId = `resetPassword-${account.id}`}
 			{@const deleteFormId = `deleteAccount-${account.id}`}
 			{@const deleteHasError = Boolean(
@@ -293,19 +342,19 @@
 				form && form.formId === deleteFormId && 'rateLimited' in form && form.rateLimited
 			)}
 			<article class="min-w-0 rounded-2xl border border-surface-300-700 p-5" aria-labelledby={accountHeadingId}>
-				<div class="flex flex-wrap items-start justify-between gap-4">
+				<div class="flex min-w-0 flex-wrap items-start justify-between gap-4">
 					<div class="min-w-0">
-						<div class="flex flex-wrap items-center gap-2">
-							<h3 id={accountHeadingId} class="font-semibold">{headingLabel}</h3>
+						<div class="flex min-w-0 flex-wrap items-center gap-2">
+							<h3 id={accountHeadingId} class="text-reflow font-semibold">{headingLabel}</h3>
 							{#if account.has_restore_journal}
-								<span class="badge preset-tonal-warning">Restore fenced</span>
+								<span class="badge text-reflow max-w-full whitespace-normal leading-tight preset-tonal-warning">Restore fenced</span>
 							{/if}
 							{#if account.has_recovery_hold}
 								<span class="badge preset-tonal-warning">Recovery hold</span>
 							{/if}
 							{#if lockedCount > 0}
-								<span class="badge preset-tonal-warning">
-									Rate-limited ({lockedCount} {lockedCount === 1 ? 'source' : 'sources'} <span aria-hidden="true">·</span> {formatWaitDuration(account.lockout_retry_after_seconds)} left)
+								<span class="badge max-w-full whitespace-normal text-left leading-tight preset-tonal-warning">
+									<span class="text-reflow">Rate-limited ({lockedCount} {lockedCount === 1 ? 'source' : 'sources'} <span aria-hidden="true">·</span> {formatWaitDuration(account.lockout_retry_after_seconds)} left)</span>
 								</span>
 							{/if}
 						</div>
@@ -318,8 +367,8 @@
 							</p>
 						{/if}
 					</div>
-					<div class="flex flex-wrap items-start gap-2">
-						<form method="POST" action="?/unlock" use:enhanceValidatedForm={adminEnhanceOptions}>
+					<div class="flex min-w-0 max-w-full flex-wrap items-start gap-2">
+						<form method="POST" action="?/unlock" use:enhanceValidatedForm={adminEnhanceOptions} class="min-w-0 max-w-full">
 							<ProfileField profileId={data.user?.profile_id} />
 							<input type="hidden" name="account_id" value={account.id} />
 							<button
@@ -331,17 +380,92 @@
 							</button>
 						</form>
 
+						<details open={roleHasError} class="max-w-full">
+							<summary
+								class="btn btn-sm btn-reflow cursor-pointer {nextRole === 'admin' ? 'preset-tonal-primary' : 'preset-tonal-warning'}"
+								aria-label={nextRole === 'admin' ? `Promote ${headingLabel} to administrator` : `Demote ${headingLabel} to reader`}
+							>
+								{nextRole === 'admin' ? 'Make admin' : 'Make reader'}
+							</summary>
+							<form
+								method="POST"
+								action="?/setRole"
+								use:enhanceValidatedForm={adminEnhanceOptions}
+								class="mt-3 grid max-w-xs min-w-0 gap-3 rounded-xl border border-surface-300-700 bg-surface-50-900 p-3"
+							>
+								<ProfileField profileId={data.user?.profile_id} />
+								<input type="hidden" name="account_id" value={account.id} />
+								<input type="hidden" name="role" value={nextRole} />
+								<p class="text-xs text-surface-700-300">
+									{#if nextRole === 'admin'}
+										Grants account management access while keeping reading history and API tokens intact.
+									{:else}
+										Removes administrator access and signs out active sessions while keeping reading history and API tokens intact.
+									{/if}
+								</p>
+								{#if data.password_enabled !== false}
+									<FormField
+										id={`role-password-${account.id}`}
+										label="Your password"
+										srLabel={`to change role for ${headingLabel}`}
+										error={fieldError(form, roleFormId, 'current_password')}
+										class="grid min-w-0 gap-1"
+										labelClass="block text-xs font-medium text-surface-800-200"
+									>
+										{#snippet children(field)}
+											<input {...field} class="input min-w-0 text-sm" type="password" name="current_password" autocomplete="current-password" required />
+										{/snippet}
+									</FormField>
+								{:else if recentAuthVerified}
+									<p class="text-xs text-surface-700-300">Single sign-on confirmed for the next 10 minutes.</p>
+								{:else}
+									<div class="grid justify-items-start gap-2">
+										<p class="text-xs text-surface-700-300">Confirm with single sign-on within 10 minutes before changing account roles.</p>
+										<a
+											class="btn btn-sm btn-reflow preset-tonal-primary"
+											href="/auth/oidc/start?intent=enroll&amp;profile_id={encodeURIComponent(data.user?.profile_id ?? '')}&amp;next=%2Fadmin"
+										>Confirm with SSO</a>
+									</div>
+								{/if}
+								{#if nextRole === 'user'}
+									<FormField
+										id={`role-confirm-${account.id}`}
+										label={hasLocalUsername ? 'Confirm username' : 'Confirm account'}
+										srLabel={`to demote ${headingLabel}`}
+										hint={`Type ${demoteConfirmTarget} to confirm.`}
+										error={fieldError(form, roleFormId, 'confirm_username')}
+										class="grid min-w-0 gap-1"
+										labelClass="block text-xs font-medium text-surface-800-200"
+									>
+										{#snippet children(field)}
+											<input {...field} class="input min-w-0 text-sm" name="confirm_username" autocomplete="off" required />
+										{/snippet}
+									</FormField>
+								{/if}
+								{#if formErrorBanner(form, roleFormId)}
+									<p class="rounded-xl p-2 text-xs {roleRateLimited ? 'preset-tonal-warning' : 'preset-tonal-error'}" role="alert">{formErrorBanner(form, roleFormId)}</p>
+								{/if}
+								<button
+									class="btn btn-sm btn-reflow {nextRole === 'admin' ? 'preset-filled-primary-500' : 'preset-filled-warning-500'} justify-self-start"
+									type="submit"
+									aria-label={nextRole === 'admin' ? `Confirm promoting ${headingLabel} to administrator` : `Confirm demoting ${headingLabel} to reader`}
+								>
+									{nextRole === 'admin' ? 'Promote to admin' : 'Demote to reader'}
+								</button>
+							</form>
+						</details>
+
 						{#if account.id !== data.current_user_id}
 							{@const confirmTarget = hasLocalUsername ? account.username : account.display_name.trim() || 'DELETE'}
-							<form method="POST" action="?/setStatus" use:enhanceValidatedForm={adminEnhanceOptions}>
+							<form method="POST" action="?/setStatus" use:enhanceValidatedForm={adminEnhanceOptions} class="min-w-0 max-w-full">
 								<ProfileField profileId={data.user?.profile_id} /><input type="hidden" name="account_id" value={account.id} /><input type="hidden" name="status" value={account.status === 'active' ? 'disabled' : 'active'} /><button class="btn btn-sm btn-reflow {account.status === 'active' ? 'preset-tonal-error' : 'preset-tonal-success'}" type="submit" aria-label={`${account.status === 'active' ? 'Disable' : 'Enable'} account ${headingLabel}`}>{account.status === 'active' ? 'Disable' : 'Enable'}</button>
 							</form>
-							<details open={deleteHasError} class="max-w-full">
+							<details open={deleteHasError} class="min-w-0 max-w-full">
 								<summary class="btn btn-sm btn-reflow cursor-pointer preset-tonal-error" aria-label={`Delete account ${headingLabel}`}>Delete</summary>
 								<form method="POST" action="?/deleteAccount" use:enhanceValidatedForm={adminEnhanceOptions} class="mt-3 grid max-w-xs min-w-0 gap-3 rounded-xl border border-surface-300-700 bg-surface-50-900 p-3">
 									<ProfileField profileId={data.user?.profile_id} />
 									<input type="hidden" name="account_id" value={account.id} />
-									<p class="text-xs text-surface-700-300">Permanently removes this login, profile database, encryption key, and snapshots.</p>
+									<p class="text-reflow text-xs text-surface-700-300">Permanently removes this login, profile database, encryption key, and snapshots.</p>
 									{#if data.password_enabled !== false}
 										<FormField
 											id={`delete-password-${account.id}`}
@@ -349,17 +473,18 @@
 											srLabel={`to delete ${headingLabel}`}
 											error={fieldError(form, deleteFormId, 'current_password')}
 											class="grid min-w-0 gap-1"
-											labelClass="block text-xs font-medium text-surface-800-200"
+											labelClass="text-reflow block text-xs font-medium text-surface-800-200"
+											errorClass="text-reflow text-xs font-medium leading-5 text-error-600-400"
 										>
 											{#snippet children(field)}
 												<input {...field} class="input min-w-0 text-sm" type="password" name="current_password" autocomplete="current-password" required />
 											{/snippet}
 										</FormField>
 									{:else if recentAuthVerified}
-										<p class="text-xs text-surface-700-300">Single sign-on confirmed for the next 10 minutes.</p>
+										<p class="text-reflow text-xs text-surface-700-300">Single sign-on confirmed for the next 10 minutes.</p>
 									{:else}
-										<div class="grid justify-items-start gap-2">
-											<p class="text-xs text-surface-700-300">Confirm with single sign-on within 10 minutes before deleting an account.</p>
+										<div class="grid min-w-0 justify-items-start gap-2">
+											<p class="text-reflow text-xs text-surface-700-300">Confirm with single sign-on within 10 minutes before deleting an account.</p>
 											<a
 												class="btn btn-sm btn-reflow preset-tonal-primary"
 												href="/auth/oidc/start?intent=enroll&amp;profile_id={encodeURIComponent(data.user?.profile_id ?? '')}&amp;next=%2Fadmin"
@@ -373,14 +498,16 @@
 										hint={`Type ${confirmTarget} to confirm.`}
 										error={fieldError(form, deleteFormId, 'confirm_username')}
 										class="grid min-w-0 gap-1"
-										labelClass="block text-xs font-medium text-surface-800-200"
+										labelClass="text-reflow block text-xs font-medium text-surface-800-200"
+										hintClass="text-reflow text-xs leading-5 text-surface-700-300"
+										errorClass="text-reflow text-xs font-medium leading-5 text-error-600-400"
 									>
 										{#snippet children(field)}
 											<input {...field} class="input min-w-0 text-sm" name="confirm_username" autocomplete="off" required />
 										{/snippet}
 									</FormField>
 									{#if formErrorBanner(form, deleteFormId)}
-										<p class="rounded-xl p-2 text-xs {deleteRateLimited ? 'preset-tonal-warning' : 'preset-tonal-error'}" role="alert">{formErrorBanner(form, deleteFormId)}</p>
+										<p class="text-reflow rounded-xl p-2 text-xs {deleteRateLimited ? 'preset-tonal-warning' : 'preset-tonal-error'}" role="alert">{formErrorBanner(form, deleteFormId)}</p>
 									{/if}
 									<button class="btn btn-sm btn-reflow preset-filled-error-500 justify-self-start" type="submit" aria-label={`Confirm deleting account ${headingLabel}`}>Delete permanently</button>
 								</form>
@@ -391,23 +518,26 @@
 					</div>
 				</div>
 				{#if formSuccessBanner(form, unlockFormId)}
-					<p class="mt-3 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, unlockFormId)}</p>
+					<p class="text-reflow mt-3 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, unlockFormId)}</p>
 				{/if}
 				{#if formErrorBanner(form, unlockFormId)}
-					<p class="mt-3 rounded-xl p-3 text-sm preset-tonal-error" role="alert">{formErrorBanner(form, unlockFormId)}</p>
+					<p class="text-reflow mt-3 rounded-xl p-3 text-sm preset-tonal-error" role="alert">{formErrorBanner(form, unlockFormId)}</p>
 				{/if}
 				{#if formSuccessBanner(form, statusFormId)}
-					<p class="mt-3 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, statusFormId)}</p>
+					<p class="text-reflow mt-3 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, statusFormId)}</p>
 				{/if}
 				{#if formErrorBanner(form, statusFormId)}
-					<p class="mt-3 rounded-xl p-3 text-sm preset-tonal-error" role="alert">{formErrorBanner(form, statusFormId)}</p>
+					<p class="text-reflow mt-3 rounded-xl p-3 text-sm preset-tonal-error" role="alert">{formErrorBanner(form, statusFormId)}</p>
+				{/if}
+				{#if formSuccessBanner(form, roleFormId)}
+					<p class="mt-3 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, roleFormId)}</p>
 				{/if}
 				{#if account.id !== data.current_user_id}
 					{#if formSuccessBanner(form, resetFormId)}
-						<p class="mt-3 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, resetFormId)}</p>
+						<p class="text-reflow mt-3 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, resetFormId)}</p>
 					{/if}
 					{#if hasLocalUsername}
-						<form method="POST" action="?/resetPassword" use:enhanceValidatedForm={adminEnhanceOptions} class="mt-4 flex flex-wrap items-start gap-3">
+						<form method="POST" action="?/resetPassword" use:enhanceValidatedForm={adminEnhanceOptions} class="mt-4 flex min-w-0 flex-wrap items-start gap-3">
 							<ProfileField profileId={data.user?.profile_id} />
 							<input type="hidden" name="account_id" value={account.id} />
 							<FormField
@@ -416,7 +546,10 @@
 								srLabel={`for ${headingLabel}`}
 								hint="Use at least 12 characters."
 								error={fieldError(form, resetFormId, 'password')}
-								class="grid min-w-0 basis-64 flex-1 gap-2"
+								class="grid min-w-[min(16rem,100%)] flex-1 gap-2"
+								labelClass="text-reflow block text-sm font-medium text-surface-800-200"
+								hintClass="text-reflow text-xs leading-5 text-surface-700-300"
+								errorClass="text-reflow text-xs font-medium leading-5 text-error-600-400"
 							>
 								{#snippet children(field)}
 									<input
@@ -432,18 +565,19 @@
 							</FormField>
 							<button class="btn btn-sm btn-reflow preset-tonal-surface sm:mt-7" type="submit" aria-label={`Reset password for ${headingLabel}`}>Reset password</button>
 							{#if formErrorBanner(form, resetFormId)}
-								<p class="w-full rounded-xl p-3 text-sm preset-tonal-error" role="alert">{formErrorBanner(form, resetFormId)}</p>
+								<p class="text-reflow w-full rounded-xl p-3 text-sm preset-tonal-error" role="alert">{formErrorBanner(form, resetFormId)}</p>
 							{/if}
 						</form>
 					{:else}
-						<div class="mt-4 flex flex-wrap items-start gap-3">
+						<div class="mt-4 flex min-w-0 flex-wrap items-start gap-3">
 							<FormField
 								id={`reset-password-${account.id}`}
 								label="Set password"
 								srLabel={`unavailable for SSO-only account ${headingLabel}`}
 								hint="SSO-only — local password reset is unavailable until this reader sets a username in Account settings."
-								class="grid min-w-0 basis-64 flex-1 gap-2"
-								labelClass="block text-sm font-medium text-surface-700-300"
+								class="grid min-w-[min(16rem,100%)] flex-1 gap-2"
+								labelClass="text-reflow block text-sm font-medium text-surface-700-300"
+								hintClass="text-reflow text-xs leading-5 text-surface-700-300"
 							>
 								{#snippet children(field)}
 									<input {...field} class="input" type="password" disabled />
@@ -451,7 +585,7 @@
 							</FormField>
 							<button class="btn btn-sm btn-reflow preset-tonal-surface sm:mt-7" type="button" disabled aria-label={`Reset password unavailable for ${headingLabel}`}>Reset password</button>
 							{#if formErrorBanner(form, resetFormId)}
-								<p class="w-full rounded-xl p-3 text-sm preset-tonal-error" role="alert">{formErrorBanner(form, resetFormId)}</p>
+								<p class="text-reflow w-full rounded-xl p-3 text-sm preset-tonal-error" role="alert">{formErrorBanner(form, resetFormId)}</p>
 							{/if}
 						</div>
 					{/if}
@@ -461,7 +595,7 @@
 		{#each unattachedProfiles as profile (profile.profile_id)}
 			<article class="min-w-0 rounded-2xl border border-warning-500/40 p-5">
 				<div class="min-w-0">
-					<div class="flex flex-wrap items-center gap-2">
+					<div class="flex min-w-0 flex-wrap items-center gap-2">
 						<h3 class="url-reflow font-mono font-semibold">Profile {profile.profile_id}</h3>
 						{#if profile.has_restore_journal}
 							<span class="badge preset-tonal-warning">Restore fenced</span>
@@ -470,7 +604,7 @@
 							<span class="badge preset-tonal-warning">Recovery hold</span>
 						{/if}
 					</div>
-					<p class="text-sm text-surface-700-300">
+					<p class="text-reflow text-sm text-surface-700-300">
 						Unattached profile <span aria-hidden="true">·</span> {profile.profile_status || (profile.has_recovery_hold && !profile.has_restore_journal ? 'unattached' : 'disabled')}
 					</p>
 					{#if profile.has_recovery_hold}
@@ -483,14 +617,14 @@
 		{/each}
 	</section>
 	<section class="mt-8 card preset-tonal-surface p-6" aria-labelledby="admin-backups-heading">
-		<div class="flex flex-wrap items-start justify-between gap-4">
-			<div class="min-w-0 basis-80 flex-1">
-				<h2 id="admin-backups-heading" class="text-xl font-semibold">Account registry backups</h2>
-				<p class="mt-1 text-sm text-surface-700-300">
+		<div class="flex min-w-0 flex-wrap items-start justify-between gap-4">
+			<div class="min-w-0">
+				<h2 id="admin-backups-heading" class="text-reflow text-xl font-semibold">Account registry backups</h2>
+				<p class="text-reflow mt-1 text-sm text-surface-700-300">
 					Protects user logins, role assignments, and profile mappings separately from individual reading databases.
 				</p>
 			</div>
-			<form method="POST" action="?/createAuthBackup" use:enhanceValidatedForm={adminEnhanceOptions}>
+			<form method="POST" action="?/createAuthBackup" use:enhanceValidatedForm={adminEnhanceOptions} class="min-w-0 max-w-full">
 				<ProfileField profileId={data.user?.profile_id} />
 				<button class="btn btn-reflow min-h-11 preset-filled-secondary-500" type="submit">
 					Create registry backup now
@@ -505,7 +639,7 @@
 		{/if}
 		{#if data.identityBackup}
 			{@const backup = data.identityBackup}
-			<p class="mt-3 text-sm text-surface-700-300">
+			<p class="text-reflow mt-3 text-sm text-surface-700-300">
 				{#if backup.recovery_hold}
 					Scheduled identity-registry snapshots and retention pruning are paused to protect existing snapshots.
 				{:else if backup.retention_paused}
@@ -516,15 +650,15 @@
 				{backup.backups.length} snapshot{backup.backups.length === 1 ? '' : 's'} available.
 			</p>
 			{#if backup.recovery_hold}
-				<div class="mt-4 border-l-2 border-warning-500 preset-tonal-warning p-4 text-sm leading-6" role="alert">
+				<div class="mt-4 min-w-0 border-l-2 border-warning-500 preset-tonal-warning p-4 text-sm leading-6" role="alert">
 					{#if backup.recovery_hold_at}
-						<p class="font-semibold">Recovery hold active — scheduled identity backups are paused</p>
-						<p class="mt-1">
-							Automatic snapshots and retention pruning remain paused—even after an offline restore—so {backup.backups.length === 1 ? 'the surviving snapshot in' : `all ${backup.backups.length} surviving snapshots in`} <code class="url-reflow">auth-registry</code> stay retained until a host operator releases the hold with <code class="url-reflow">afterword_engine.auth_admin release-hold auth --confirm</code>.
+						<p class="text-reflow font-semibold">Recovery hold active — scheduled identity backups are paused</p>
+						<p class="text-reflow mt-1">
+							Automatic snapshots and retention pruning remain paused—even after an offline restore—so {backup.backups.length === 1 ? 'the surviving snapshot in' : `all ${backup.backups.length} surviving snapshots in`} <code class="code-reflow">auth-registry</code> stay retained until a host operator releases the hold with <code class="code-reflow">afterword_engine.auth_admin release-hold auth --confirm</code>.
 						</p>
 					{:else}
-						<p class="font-semibold">Scheduled identity backups paused — recovery hold status could not be read</p>
-						<p class="mt-1">
+						<p class="text-reflow font-semibold">Scheduled identity backups paused — recovery hold status could not be read</p>
+						<p class="text-reflow mt-1">
 							Bookward could not read recovery-hold status from the account registry, so scheduled identity snapshots and retention pruning are paused to protect existing snapshots until registry access recovers.
 						</p>
 					{/if}
@@ -538,10 +672,10 @@
 				</div>
 			{/if}
 			{#if backup.last_success_at}
-				<p class="mt-2 text-sm">Last successful backup <time datetime={backup.last_success_at}>{backupTime.format(new Date(backup.last_success_at))} UTC</time></p>
+				<p class="text-reflow mt-2 text-sm">Last successful backup <time datetime={backup.last_success_at}>{backupTime.format(new Date(backup.last_success_at))} UTC</time></p>
 			{/if}
 			{#if backup.last_restore_at}
-				<p class="mt-2 text-sm">Last restore <time datetime={backup.last_restore_at}>{backupTime.format(new Date(backup.last_restore_at))} UTC</time></p>
+				<p class="text-reflow mt-2 text-sm">Last restore <time datetime={backup.last_restore_at}>{backupTime.format(new Date(backup.last_restore_at))} UTC</time></p>
 			{/if}
 			{#if backup.last_error}
 				<p class="text-reflow mt-3 p-3 preset-tonal-error" role="alert">
@@ -563,13 +697,13 @@
 					{/each}
 				</div>
 			{:else}
-				<p class="mt-4 text-sm text-surface-600-400">No registry snapshots have been created yet.</p>
+			<p class="text-reflow mt-4 text-sm text-surface-600-400">No registry snapshots have been created yet.</p>
 			{/if}
 		{:else}
-			<p class="mt-3 text-sm text-surface-700-300">Backup status is unavailable.</p>
+			<p class="text-reflow mt-3 text-sm text-surface-700-300">Backup status is unavailable.</p>
 		{/if}
 		<div class="mt-5 min-w-0 rounded-xl border border-surface-300-700/60 p-4 text-sm">
-			<h3 class="font-semibold">Offline CLI restore</h3>
+			<h3 class="text-reflow font-semibold">Offline CLI restore</h3>
 			<p class="text-reflow mt-1 text-surface-700-300">
 				Account-registry recovery runs offline while the engine is stopped. Restoring a registry snapshot revokes all active browser sessions and <code class="url-reflow">bkw_</code> API tokens.
 			</p>

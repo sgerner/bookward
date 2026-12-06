@@ -5029,13 +5029,14 @@ def test_validate_snapshot_rejects_post_39_migration_versions(database, tmp_path
     import shutil
     import sqlite3
 
-    from afterword_engine.overlap_migration import REVERSIBLE_OVERLAP_MIGRATION_VERSION
+    from afterword_engine.database import MIGRATIONS
 
+    latest_version = MIGRATIONS[-1][0]
     snap = backups.create_backup()
     source_snap = backups.backup_directory() / f"{snap['id']}.sqlite3"
-    assert backups._validate_snapshot(source_snap) == REVERSIBLE_OVERLAP_MIGRATION_VERSION
+    assert backups._validate_snapshot(source_snap) == latest_version
 
-    for unmerged_version in (REVERSIBLE_OVERLAP_MIGRATION_VERSION + 1, 387):
+    for unmerged_version in (latest_version + 1, 387):
         unknown_branch_snap = tmp_path / f"future-migration-{unmerged_version}.sqlite3"
         shutil.copy2(source_snap, unknown_branch_snap)
         with sqlite3.connect(unknown_branch_snap) as con:
@@ -5557,3 +5558,378 @@ def test_identity_backup_status_tie_breaks_identical_second_and_mtime_ns(
         id_a,
     ]
 
+@pytest.mark.parametrize(
+    "chmod_errno",
+    [1, 13, 95, 30],  # EPERM, EACCES, ENOTSUP/EOPNOTSUPP, EROFS
+)
+def test_host_owned_backup_mount_tolerates_chmod_errors_across_endpoints(
+    database, monkeypatch, caplog, chmod_errno
+):
+    import os
+    from afterword_engine import secret_migration, snapshot_manifests
+
+    mount_dir = database / f"host-backups-{chmod_errno}"
+    mount_dir.mkdir(mode=0o775)
+    monkeypatch.setattr(settings, "backup_dir", str(mount_dir))
+
+    headers = authenticated_headers()
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO reads(title,author,source) VALUES(?,?,?)",
+            ("Mounted snapshot book", "Author", "test"),
+        )
+        con.execute(
+            "INSERT INTO settings(key,value,secret) VALUES(?,?,1)",
+            ("mounted_integration_token", seal("tok")),
+        )
+
+    backups._CHMOD_WARNED_INODES.clear()
+    secret_migration._CHMOD_WARNED_INODES.clear()
+    snapshot_manifests._CHMOD_WARNED_INODES.clear()
+
+    real_os_chmod = os.chmod
+    real_path_chmod = Path.chmod
+    real_fchmod = getattr(os, "fchmod", None)
+    mount_resolved = mount_dir.resolve(strict=False)
+    dir_chmod_attempts = 0
+
+    def _is_under_mount(target: Path) -> bool:
+        resolved = target.resolve(strict=False)
+        return resolved == mount_resolved or mount_resolved in resolved.parents
+
+    def fake_os_chmod(path, mode, *args, **kwargs):
+        nonlocal dir_chmod_attempts
+        if isinstance(path, int):
+            raise PermissionError(chmod_errno, "chmod rejected on mounted fd")
+        candidate = Path(os.fsdecode(path))
+        if _is_under_mount(candidate):
+            if candidate.resolve(strict=False) == mount_resolved:
+                dir_chmod_attempts += 1
+            raise PermissionError(chmod_errno, "chmod rejected on host-owned mount")
+        return real_os_chmod(path, mode, *args, **kwargs)
+
+    def fake_path_chmod(self: Path, mode: int, *, follow_symlinks: bool = True):
+        nonlocal dir_chmod_attempts
+        if _is_under_mount(self):
+            if self.resolve(strict=False) == mount_resolved:
+                dir_chmod_attempts += 1
+            raise PermissionError(chmod_errno, "chmod rejected on host-owned mount")
+        return real_path_chmod(self, mode, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(os, "chmod", fake_os_chmod)
+    monkeypatch.setattr(Path, "chmod", fake_path_chmod)
+    if real_fchmod is not None:
+
+        def fake_fchmod(fd: int, mode: int):
+            fd_target = Path(f"/proc/self/fd/{fd}")
+            if fd_target.exists() and _is_under_mount(fd_target):
+                raise PermissionError(chmod_errno, "fchmod rejected on host-owned mount")
+            return real_fchmod(fd, mode)
+
+        monkeypatch.setattr(os, "fchmod", fake_fchmod)
+
+    caplog.set_level(logging.WARNING)
+    client = TestClient(app, headers=headers)
+
+    created_resp = client.post("/api/backups/create")
+    assert created_resp.status_code == 200, created_resp.text
+    created_payload = created_resp.json()
+    backup_id = created_payload["backup"]["id"]
+    assert created_payload["status"]["last_error"] is None
+
+    list_resp_1 = client.get("/api/backups")
+    list_resp_2 = client.get("/api/backups")
+    assert list_resp_1.status_code == 200
+    assert list_resp_2.status_code == 200
+    assert list_resp_1.json()["last_error"] is None
+    assert [b["id"] for b in list_resp_1.json()["backups"]] == [backup_id]
+    assert dir_chmod_attempts >= 3
+
+    mount_inode = os.lstat(mount_dir)
+    dir_warnings = [
+        rec
+        for rec in caplog.records
+        if "Could not restrict permissions on backup directory" in rec.getMessage()
+    ]
+    assert len(dir_warnings) == 1
+    assert mount_inode.st_ino > 0
+
+    with transaction() as con:
+        con.execute("DELETE FROM reads WHERE title='Mounted snapshot book'")
+
+    restore_resp = client.post(f"/api/backups/{backup_id}/restore")
+    assert restore_resp.status_code == 200, restore_resp.text
+    assert restore_resp.json()["status"]["last_error"] is None
+    assert (
+        row("SELECT title FROM reads WHERE title='Mounted snapshot book'")["title"]
+        == "Mounted snapshot book"
+    )
+    assert private_setting("mounted_integration_token") == "tok"
+
+    auth_resp = client.post("/admin/auth-backups/create")
+    assert auth_resp.status_code == 200, auth_resp.text
+    assert auth_resp.json()["status"]["last_error"] is None
+    assert len(auth_resp.json()["status"]["backups"]) == 1
+
+
+def test_backup_directory_rejects_symlinks_and_inaccessible_paths_without_path_leaks(
+    database, monkeypatch
+):
+    import errno
+    import os
+
+    real_target = database / "real-target"
+    real_target.mkdir(mode=0o700)
+    symlink_dir = database / "symlink-backups"
+    symlink_dir.symlink_to(real_target)
+    monkeypatch.setattr(settings, "backup_dir", str(symlink_dir))
+
+    with pytest.raises(backups.BackupError) as sym_exc:
+        backups._ensure_private_directory(symlink_dir)
+    assert str(symlink_dir) not in str(sym_exc.value)
+    assert str(real_target) not in str(sym_exc.value)
+
+    if os.geteuid() != 0:
+        readonly_dir = database / "readonly-backups"
+        readonly_dir.mkdir(mode=0o500)
+        readonly_resolved = readonly_dir.resolve(strict=False)
+        monkeypatch.setattr(settings, "backup_dir", str(readonly_dir))
+        headers = authenticated_headers()
+        real_os_chmod = os.chmod
+        real_path_chmod = Path.chmod
+
+        def deny_readonly_chmod(path, mode, *args, **kwargs):
+            if not isinstance(path, int) and Path(os.fsdecode(path)).resolve(strict=False) == readonly_resolved:
+                raise PermissionError(errno.EPERM, "Operation not permitted")
+            return real_os_chmod(path, mode, *args, **kwargs)
+
+        def deny_readonly_path_chmod(self: Path, mode: int, *, follow_symlinks: bool = True):
+            if self.resolve(strict=False) == readonly_resolved:
+                raise PermissionError(errno.EPERM, "Operation not permitted")
+            return real_path_chmod(self, mode, follow_symlinks=follow_symlinks)
+
+        monkeypatch.setattr(os, "chmod", deny_readonly_chmod)
+        monkeypatch.setattr(Path, "chmod", deny_readonly_path_chmod)
+        client = TestClient(app, headers=headers)
+        try:
+            resp = client.post("/api/backups/create")
+            assert resp.status_code == 500
+            detail = resp.json()["detail"]
+            assert str(readonly_dir) not in detail
+            assert "Errno" not in detail
+        finally:
+            real_os_chmod(readonly_dir, 0o700)
+
+
+def test_database_and_wal_chmod_eperm_succeeds_and_deduplicates_per_inode(
+    database, monkeypatch, caplog
+):
+    import errno
+    import os
+
+    headers = authenticated_headers()
+    wal_conn = sqlite3.connect(settings.db)
+    wal_conn.execute("PRAGMA journal_mode=WAL")
+    wal_conn.execute(
+        "INSERT INTO reads(title,author,source) VALUES(?,?,?)",
+        ("WAL active row", "Author", "test"),
+    )
+    wal_conn.commit()
+    db_file = Path(settings.db).resolve()
+    wal_file = Path(f"{settings.db}-wal").resolve()
+    assert wal_file.exists()
+
+    db_module._CHMOD_WARNED_INODES.clear()
+    real_path_chmod = Path.chmod
+    chmod_calls = {db_file: 0, wal_file: 0}
+
+    def fake_path_chmod(self: Path, mode: int, *, follow_symlinks: bool = True):
+        resolved = self.resolve(strict=False)
+        if resolved in chmod_calls:
+            chmod_calls[resolved] += 1
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+        return real_path_chmod(self, mode, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "chmod", fake_path_chmod)
+    caplog.set_level(logging.WARNING)
+    try:
+        con = connect()
+        con.close()
+
+        client = TestClient(app, headers=headers)
+        overview_resp = client.get("/api/overview")
+        assert overview_resp.status_code == 200, overview_resp.text
+
+        retention_off = client.post("/api/backups/retention", json={"enabled": False})
+        assert retention_off.status_code == 200, retention_off.text
+        assert retention_off.json()["retention_enabled"] is False
+
+        retention_on = client.post("/api/backups/retention", json={"enabled": True})
+        assert retention_on.status_code == 200, retention_on.text
+        assert retention_on.json()["retention_enabled"] is True
+
+        # Every connection and transaction must still attempt chmod(0o600) without caching.
+        assert chmod_calls[db_file] >= 4
+        assert chmod_calls[wal_file] >= 4
+
+        db_warnings = [
+            rec
+            for rec in caplog.records
+            if f"Could not restrict permissions on existing database file {db_file}:"
+            in rec.getMessage()
+        ]
+        wal_warnings = [
+            rec
+            for rec in caplog.records
+            if f"Could not restrict permissions on existing database file {wal_file}:"
+            in rec.getMessage()
+        ]
+        assert len(db_warnings) == 1
+        assert len(wal_warnings) == 1
+    finally:
+        wal_conn.close()
+
+    # Symlinked sidecars must still raise PermissionError rather than being tolerated.
+    shm_target = database / "outside-shm"
+    shm_target.write_bytes(b"x")
+    shm_link = Path(f"{settings.db}-shm")
+    shm_link.unlink(missing_ok=True)
+    shm_link.symlink_to(shm_target)
+    try:
+        with pytest.raises(PermissionError):
+            db_module._restrict_database_files()
+    finally:
+        shm_link.unlink(missing_ok=True)
+        if os.geteuid() != 0:
+            unreadable = database / "unreadable.db"
+            unreadable.write_bytes(b"sqlite")
+            chmod_calls[unreadable.resolve()] = 0
+            os.chmod(unreadable, 0o000)
+            monkeypatch.setattr(settings, "db", str(unreadable))
+            try:
+                with pytest.raises(PermissionError):
+                    db_module._restrict_database_files()
+            finally:
+                os.chmod(unreadable, 0o600)
+
+
+def test_finally_teardown_isolates_restrict_database_files_errors(
+    database, monkeypatch, caplog
+):
+    import errno
+
+    headers = authenticated_headers()
+    real_restrict = db_module._restrict_database_files
+    fail_next_teardown = False
+
+    def flaky_restrict() -> None:
+        nonlocal fail_next_teardown
+        if fail_next_teardown:
+            fail_next_teardown = False
+            raise OSError(errno.EIO, "unexpected teardown io error")
+        real_restrict()
+
+    monkeypatch.setattr(db_module, "_restrict_database_files", flaky_restrict)
+    monkeypatch.setattr(backups, "_restrict_database_files", flaky_restrict)
+    caplog.set_level(logging.WARNING)
+
+    orig_connect = db_module.connect
+
+    def connect_then_arm_teardown_failure(*args, **kwargs):
+        nonlocal fail_next_teardown
+        con = orig_connect(*args, **kwargs)
+        fail_next_teardown = True
+        return con
+
+    monkeypatch.setattr(db_module, "connect", connect_then_arm_teardown_failure)
+
+    client = TestClient(app, headers=headers)
+    resp = client.post("/api/backups/retention", json={"enabled": False})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["retention_enabled"] is False
+
+    monkeypatch.setattr(db_module, "connect", orig_connect)
+    monkeypatch.setattr(db_module, "_restrict_database_files", real_restrict)
+    fail_next_teardown = True
+    backups._checkpoint_wal_unlocked(Path(settings.db))
+
+    fail_next_teardown = True
+    compacted = backups.compact_database()
+    assert compacted["auto_vacuum_mode"] == "incremental"
+    assert any(
+        "Could not restrict database file permissions after" in rec.getMessage()
+        for rec in caplog.records
+    )
+
+
+def test_unreadable_backup_directory_under_recovery_hold_sets_sanitized_last_error(
+    database, monkeypatch
+):
+    import errno
+    import os
+
+    if os.geteuid() == 0:
+        pytest.skip("chmod 0000 read denial requires non-root UID")
+
+    mount_dir = database / "private-mounted-backups"
+    mount_dir.mkdir(mode=0o700)
+    mount_resolved = mount_dir.resolve(strict=False)
+    monkeypatch.setattr(settings, "backup_dir", str(mount_dir))
+
+    headers = authenticated_headers()
+    reader = profiles.create_account("hold-reader", f"cred-{uuid.uuid4().hex}")
+    profiles.update_password(reader["id"], f"cred-{uuid.uuid4().hex}")
+    reader_session, _ = profiles.create_session(reader["id"])
+    reader_headers = {"x-bookward-session": reader_session}
+
+    snap = backups.create_backup()
+    with transaction() as con:
+        con.execute(
+            "INSERT OR REPLACE INTO settings(key,value,secret) VALUES(?,?,0)",
+            (backups.RECOVERY_HOLD_KEY, "2026-11-21T20:00:00+00:00"),
+        )
+
+    real_os_chmod = os.chmod
+    real_path_chmod = Path.chmod
+
+    def deny_mount_chmod(path, mode, *args, **kwargs):
+        if not isinstance(path, int) and Path(os.fsdecode(path)).resolve(strict=False) == mount_resolved:
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+        return real_os_chmod(path, mode, *args, **kwargs)
+
+    def deny_mount_path_chmod(self: Path, mode: int, *, follow_symlinks: bool = True):
+        if self.resolve(strict=False) == mount_resolved:
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+        return real_path_chmod(self, mode, follow_symlinks=follow_symlinks)
+
+    real_os_chmod(mount_dir, 0o000)
+    monkeypatch.setattr(os, "chmod", deny_mount_chmod)
+    monkeypatch.setattr(Path, "chmod", deny_mount_path_chmod)
+    try:
+        client = TestClient(app)
+        legacy_resp = client.get("/api/backups", headers=headers)
+        assert legacy_resp.status_code == 200, legacy_resp.text
+        legacy_body = legacy_resp.json()
+        assert legacy_body["recovery_hold"] is True
+        assert legacy_body["recovery_hold_at"] == "2026-11-21T20:00:00+00:00"
+        assert legacy_body["backups"] == []
+        assert legacy_body["last_error"] == backups.BACKUP_DIRECTORY_READ_ERROR
+        assert str(mount_dir) not in legacy_resp.text
+        assert "Permission denied" not in legacy_resp.text
+
+        secondary_resp = client.get("/api/backups", headers=reader_headers)
+        assert secondary_resp.status_code == 200, secondary_resp.text
+        secondary_body = secondary_resp.json()
+        assert secondary_body["backups"] == []
+        assert secondary_body["last_error"] == backups.BACKUP_DIRECTORY_READ_ERROR
+        assert str(mount_dir) not in secondary_resp.text
+    finally:
+        monkeypatch.setattr(os, "chmod", real_os_chmod)
+        monkeypatch.setattr(Path, "chmod", real_path_chmod)
+        real_os_chmod(mount_dir, 0o700)
+
+    recovered_resp = TestClient(app, headers=headers).get("/api/backups")
+    assert recovered_resp.status_code == 200
+    recovered_body = recovered_resp.json()
+    assert recovered_body["last_error"] is None
+    assert [item["id"] for item in recovered_body["backups"]] == [snap["id"]]

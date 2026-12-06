@@ -24,3 +24,9 @@ scripts
 compose*.yaml
 Dockerfile*
 .dockerignore
+**/*.spec.ts
+**/*.test.ts
+**/*.spec.js
+**/*.test.js
+src/lib/test-chrome.ts
+src/lib/components/svelte-dom-test-harness.ts

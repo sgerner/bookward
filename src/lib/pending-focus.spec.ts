@@ -2,10 +2,14 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+	buildReadHistoryDateFocusFallbacks,
 	captureReadHistoryDateFocus,
+	captureRetryFocusContext,
 	isDocumentFocusLost,
+	parkRetryFocusTarget,
 	reconcilePendingFocusAfterUpdate,
 	reconcileReadHistoryDateFocus,
+	reconcileRetryFocusAfterUpdate,
 	resolvePendingActionFallback,
 	type PendingFocusDocumentLike
 } from './pending-focus';
@@ -201,6 +205,36 @@ describe('pending-focus unit utilities (reusing modal-focus primitives)', () => 
 		});
 		expect(activeTab.focus).toHaveBeenCalledWith({ preventScroll: true });
 		expect(doc.activeElement).toBe(activeTab);
+
+		// Clearing unreadable NYT / LibraryThing keys moves focus to remaining warning button or #backup-recovery button
+		const disconnectedClearBtn = new MockHTMLElement({ isConnected: false });
+		const remainingClearBtn = new MockHTMLElement();
+		const backupPrimaryBtn = new MockHTMLElement();
+		doc.elements.set(
+			'[data-unreadable-credentials-warning] button[type="submit"]:not(:disabled)',
+			remainingClearBtn
+		);
+		doc.elements.set('#backup-recovery button[type="submit"]:not(:disabled)', backupPrimaryBtn);
+		doc.activeElement = doc.body;
+		reconcilePendingFocusAfterUpdate({
+			doc,
+			submitter: disconnectedClearBtn as unknown as Element,
+			hadFocus: true,
+			fallback: resolvePendingActionFallback('clear-nyt-key')
+		});
+		expect(remainingClearBtn.focus).toHaveBeenCalledWith({ preventScroll: true });
+		expect(doc.activeElement).toBe(remainingClearBtn);
+
+		doc.elements.delete('[data-unreadable-credentials-warning] button[type="submit"]:not(:disabled)');
+		doc.activeElement = doc.body;
+		reconcilePendingFocusAfterUpdate({
+			doc,
+			submitter: disconnectedClearBtn as unknown as Element,
+			hadFocus: true,
+			fallback: resolvePendingActionFallback('clear-librarything-key')
+		});
+		expect(backupPrimaryBtn.focus).toHaveBeenCalledWith({ preventScroll: true });
+		expect(doc.activeElement).toBe(backupPrimaryBtn);
 	});
 
 	it('focuses an enabled sibling audit button during incremental audit and falls back to #catalog-audit-settings on full audit lock', () => {
@@ -272,6 +306,164 @@ describe('pending-focus unit utilities (reusing modal-focus primitives)', () => 
 		});
 		expect(clearBtn.focus).toHaveBeenCalledWith({ preventScroll: true });
 		expect(doc.activeElement).toBe(clearBtn);
+
+		// When active filters unmount the edited card completely, falls back to adjacent #read-date, filters, then heading
+		doc.elements.delete('[data-clear-read-date="42"]');
+		doc.elements.delete('[data-save-read-date="42"]');
+		doc.elements.delete('#read-date-42');
+		const fallbacks = buildReadHistoryDateFocusFallbacks({ itemId: 42, nextFocusId: 77 });
+		expect(fallbacks).toContain('#read-date-77');
+		expect(fallbacks).toContain('#reading-history-source-filter');
+		expect(fallbacks).toContain('#reading-history-rating-filter');
+		expect(fallbacks.at(-1)).toBe('[data-view-heading]');
+
+		const adjacentInput = new MockHTMLElement({ tagName: 'INPUT' });
+		doc.elements.set('#read-date-77', adjacentInput);
+		doc.activeElement = doc.body;
+		reconcileReadHistoryDateFocus({
+			doc,
+			itemId: 42,
+			targetKind: 'clear',
+			fallback: fallbacks
+		});
+		expect(adjacentInput.focus).toHaveBeenCalledWith({ preventScroll: true });
+		expect(doc.activeElement).toBe(adjacentInput);
+
+		// When no cards remain visible under the filter, focuses #reading-history-source-filter
+		doc.elements.delete('#read-date-77');
+		const sourceFilterSelect = new MockHTMLElement({ tagName: 'SELECT' });
+		doc.elements.set('#reading-history-source-filter', sourceFilterSelect);
+		doc.activeElement = doc.body;
+		reconcileReadHistoryDateFocus({
+			doc,
+			itemId: 42,
+			targetKind: 'input',
+			fallback: buildReadHistoryDateFocusFallbacks({ itemId: 42, nextFocusId: null })
+		});
+		expect(sourceFilterSelect.focus).toHaveBeenCalledWith({ preventScroll: true });
+		expect(doc.activeElement).toBe(sourceFilterSelect);
+	});
+
+	it('restores retry focus to remounted retry button on failure, moves to loaded content on recovery, respects manual Tab, and contains modal scope', () => {
+		const doc = setupMockDoc();
+		const retryBtn1 = new MockHTMLElement();
+		doc.elements.set('[data-slice-retry="saved"]', retryBtn1);
+		doc.activeElement = retryBtn1;
+
+		const ctxFail = captureRetryFocusContext({ doc });
+		expect(ctxFail.hadFocusBeforeRetry).toBe(true);
+
+		// Retry starts -> old retry button unmounts and focus drops to body
+		retryBtn1.isConnected = false;
+		doc.elements.delete('[data-slice-retry="saved"]');
+		doc.activeElement = doc.body;
+
+		// Failure remounts a fresh retry button -> focus returns to new retry button
+		const retryBtn2 = new MockHTMLElement();
+		doc.elements.set('[data-slice-retry="saved"]', retryBtn2);
+		reconcileRetryFocusAfterUpdate({
+			context: ctxFail,
+			outcome: 'error',
+			retryTargets: '[data-slice-retry="saved"]',
+			recoveryTargets: '[data-card-action="mark-read"]'
+		});
+		expect(retryBtn2.focus).toHaveBeenCalledWith({ preventScroll: true });
+		expect(doc.activeElement).toBe(retryBtn2);
+
+		// Second retry succeeds -> focus moves to loaded card control
+		const ctxSuccess = captureRetryFocusContext({ doc });
+		retryBtn2.isConnected = false;
+		doc.elements.delete('[data-slice-retry="saved"]');
+		doc.activeElement = doc.body;
+
+		const loadedCardBtn = new MockHTMLElement();
+		doc.elements.set('[data-card-action="mark-read"]', loadedCardBtn);
+		reconcileRetryFocusAfterUpdate({
+			context: ctxSuccess,
+			outcome: 'ready',
+			retryTargets: '[data-slice-retry="saved"]',
+			recoveryTargets: '[data-card-action="mark-read"]'
+		});
+		expect(loadedCardBtn.focus).toHaveBeenCalledWith({ preventScroll: true });
+		expect(doc.activeElement).toBe(loadedCardBtn);
+
+		// Manual Tab during in-flight retry is preserved
+		const retryBtn3 = new MockHTMLElement();
+		const navBtn = new MockHTMLElement();
+		doc.activeElement = retryBtn3;
+		const ctxManualTab = captureRetryFocusContext({ doc });
+		retryBtn3.isConnected = false;
+		doc.activeElement = navBtn;
+		reconcileRetryFocusAfterUpdate({
+			context: ctxManualTab,
+			outcome: 'ready',
+			retryTargets: '[data-slice-retry="saved"]',
+			recoveryTargets: '[data-card-action="mark-read"]'
+		});
+		expect(doc.activeElement).toBe(navBtn);
+
+		// Modal dialog scope: parks focus mid-flight and restores inside dialog on failure and recovery
+		const modalSearchSubmit = new MockHTMLElement();
+		const modalRetry1 = new MockHTMLElement();
+		const modalRetry2 = new MockHTMLElement();
+		const modalResultAdd = new MockHTMLElement();
+		const modalElements = new Map<string, MockHTMLElement>([
+			['[data-librarr-search-submit]', modalSearchSubmit],
+			['[data-librarr-retry]', modalRetry1]
+		]);
+		const modalDialog = new MockHTMLElement({ tagName: 'DIALOG', open: true });
+		modalDialog.querySelector = (selector: string) => modalElements.get(selector) ?? null;
+		const modalScope = Object.assign(modalDialog, {
+			contains: (node: Node | null) =>
+				node === (modalSearchSubmit as unknown as Node) ||
+				node === (modalRetry1 as unknown as Node) ||
+				node === (modalRetry2 as unknown as Node) ||
+				node === (modalResultAdd as unknown as Node)
+		});
+
+		doc.activeElement = modalRetry1;
+		const ctxModal = captureRetryFocusContext({ doc, scope: modalScope });
+		modalRetry1.isConnected = false;
+		modalElements.delete('[data-librarr-retry]');
+		doc.activeElement = doc.body;
+
+		parkRetryFocusTarget(
+			ctxModal,
+			['[data-librarr-search-submit]'],
+			modalScope as unknown as ParentNode
+		);
+		expect(doc.activeElement).toBe(modalSearchSubmit);
+
+		// Modal retry fails -> moves from parked submit button back to remounted Retry button
+		modalElements.set('[data-librarr-retry]', modalRetry2);
+		reconcileRetryFocusAfterUpdate({
+			context: ctxModal,
+			outcome: 'error',
+			retryTargets: ['[data-librarr-retry]'],
+			recoveryTargets: ['[data-librarr-result-action]'],
+			scope: modalScope as unknown as ParentNode
+		});
+		expect(doc.activeElement).toBe(modalRetry2);
+
+		// Modal retry recovers -> moves inside dialog to loaded result action
+		const ctxModalRecover = captureRetryFocusContext({ doc, scope: modalScope });
+		modalRetry2.isConnected = false;
+		modalElements.delete('[data-librarr-retry]');
+		doc.activeElement = doc.body;
+		parkRetryFocusTarget(
+			ctxModalRecover,
+			['[data-librarr-search-submit]'],
+			modalScope as unknown as ParentNode
+		);
+		modalElements.set('[data-librarr-result-action]', modalResultAdd);
+		reconcileRetryFocusAfterUpdate({
+			context: ctxModalRecover,
+			outcome: 'ready',
+			retryTargets: ['[data-librarr-retry]'],
+			recoveryTargets: ['[data-librarr-result-action]'],
+			scope: modalScope as unknown as ParentNode
+		});
+		expect(doc.activeElement).toBe(modalResultAdd);
 	});
 });
 
@@ -289,8 +481,11 @@ describe('Pending focus, repeated keyboard activation, and failure recovery acro
 						import LogoutMenuForm from '#lib/components/LogoutMenuForm.svelte';
 						import ModalDialog from '#lib/components/ModalDialog.svelte';
 						import PopoverDialog from '#lib/components/PopoverDialog.svelte';
+						import MarkReadModal from '#lib/components/reader/MarkReadModal.svelte';
+						import RemoveReadModal from '#lib/components/reader/RemoveReadModal.svelte';
 						import { sortReadingHistory, type ReadingHistoryItem } from '#lib/page-state.js';
 						import {
+							buildReadHistoryDateFocusFallbacks,
 							captureReadHistoryDateFocus,
 							reconcileReadHistoryDateFocus
 						} from '#lib/pending-focus.js';
@@ -342,7 +537,17 @@ describe('Pending focus, repeated keyboard activation, and failure recovery acro
 						let pendingReadDateIds = $state(new Set<number>());
 						let saveCallCount = $state(0);
 						let blurToBodyCount = $state(0);
-						const sortedItems = $derived(sortReadingHistory(readingHistory, 'recent', false));
+						let datedOnlyFilter = $state(false);
+						const sortedItems = $derived(
+							sortReadingHistory(
+								datedOnlyFilter ? readingHistory.filter((entry) => Boolean(entry.read_at)) : readingHistory,
+								'recent',
+								false
+							)
+						);
+						(window as unknown as { __setDatedOnlyFilter: (v: boolean) => void }).__setDatedOnlyFilter = (v) => {
+							datedOnlyFilter = v;
+						};
 
 						let historyResolver: ((status: number) => void) | null = null;
 						(window as unknown as {
@@ -360,6 +565,16 @@ describe('Pending focus, repeated keyboard activation, and failure recovery acro
 									: (readDateDrafts[item.id] ?? item.read_at ?? '').trim();
 							const nextReadAt = rawDraft === null || rawDraft === '' ? null : rawDraft;
 							const focusTargetKind = captureReadHistoryDateFocus(document, item.id);
+							const currentIds = sortedItems.map((entry) => entry.id);
+							const currentIdx = currentIds.indexOf(item.id);
+							const nextFocusId =
+								currentIdx >= 0
+									? (currentIds[currentIdx + 1] ?? currentIds[currentIdx - 1] ?? null)
+									: null;
+							const focusFallbacks = buildReadHistoryDateFocusFallbacks({
+								itemId: item.id,
+								nextFocusId
+							});
 							const snapshot = { ...item };
 							const nextPending = new Set(pendingReadDateIds);
 							nextPending.add(item.id);
@@ -372,7 +587,8 @@ describe('Pending focus, repeated keyboard activation, and failure recovery acro
 									reconcileReadHistoryDateFocus({
 										doc: document,
 										itemId: item.id,
-										targetKind: focusTargetKind
+										targetKind: focusTargetKind,
+										fallback: focusFallbacks
 									});
 								});
 							}
@@ -399,7 +615,8 @@ describe('Pending focus, repeated keyboard activation, and failure recovery acro
 									reconcileReadHistoryDateFocus({
 										doc: document,
 										itemId: item.id,
-										targetKind: focusTargetKind
+										targetKind: focusTargetKind,
+										fallback: focusFallbacks
 									});
 								}
 							}
@@ -567,6 +784,54 @@ describe('Pending focus, repeated keyboard activation, and failure recovery acro
 						}).__resolveFormAction = (result) => {
 							actionResolver?.({ result });
 						};
+						let realMarkReadBook = $state<{ id: number; title: string; author: string; status: string } | null>(null);
+						let realMarkReadError = $state('');
+						let removeReadItem = $state<{ id: number; title: string; author: string; source: string } | null>(null);
+						let removeReadPending = $state(false);
+						let removeReadTarget = $state<'discover' | 'shortlist'>('discover');
+						let removeReadConfirmCalls = $state(0);
+						let removeReadCloseCalls = $state(0);
+
+						const submitRealMarkRead = (bookId: number) =>
+							createMarkReadSubmit({
+								bookId,
+								isPending,
+								setError: (msg) => {
+									realMarkReadError = msg;
+								},
+								setPending: withPending,
+								startOptimistic: () => ({}),
+								onSuccess: () => {
+									realMarkReadBook = null;
+									realMarkReadError = '';
+								}
+							});
+
+						(window as unknown as Record<string, unknown>).__openRealMarkRead = () => {
+							realMarkReadError = '';
+							realMarkReadBook = { id: 201, title: 'Piranesi', author: 'Susanna Clarke', status: 'shortlist' };
+						};
+						(window as unknown as Record<string, unknown>).__closeRealMarkRead = () => {
+							realMarkReadBook = null;
+							realMarkReadError = '';
+						};
+						(window as unknown as Record<string, unknown>).__openRemoveRead = (pending = false) => {
+							removeReadTarget = 'discover';
+							removeReadPending = pending;
+							removeReadItem = { id: 501, title: 'Dune', author: 'Frank Herbert', source: 'manual' };
+						};
+						(window as unknown as Record<string, unknown>).__setRemoveReadPending = (pending: boolean) => {
+							removeReadPending = pending;
+						};
+						(window as unknown as Record<string, unknown>).__closeRemoveRead = () => {
+							removeReadItem = null;
+							removeReadPending = false;
+						};
+						(window as unknown as Record<string, unknown>).__getRemoveReadState = () => ({
+							targetStatus: removeReadTarget,
+							confirmCalls: removeReadConfirmCalls,
+							closeCalls: removeReadCloseCalls
+						});
 					</script>
 
 					<header>
@@ -632,6 +897,33 @@ describe('Pending focus, repeated keyboard activation, and failure recovery acro
 						</ModalDialog>
 					{/if}
 
+					{#if realMarkReadBook}
+						<MarkReadModal
+							book={realMarkReadBook as never}
+							bind:error={realMarkReadError}
+							{isPending}
+							submitMarkRead={submitRealMarkRead}
+							motionDuration={() => 0}
+							onClose={() => {
+								realMarkReadBook = null;
+								realMarkReadError = '';
+							}}
+						/>
+					{/if}
+
+					<RemoveReadModal
+						item={removeReadItem}
+						bind:targetStatus={removeReadTarget}
+						pending={removeReadPending}
+						onClose={() => {
+							removeReadCloseCalls += 1;
+							removeReadItem = null;
+						}}
+						onConfirm={() => {
+							removeReadConfirmCalls += 1;
+						}}
+					/>
+
 					{#if librarrOpen}
 						<ModalDialog
 							open={librarrOpen}
@@ -658,6 +950,7 @@ describe('Pending focus, repeated keyboard activation, and failure recovery acro
 						</ModalDialog>
 					{/if}
 
+					<select id="reading-history-source-filter"><option value="all">All sources</option></select>
 					<div
 						id="history-list"
 						onfocusout={() => {
@@ -1098,6 +1391,194 @@ describe('Pending focus, repeated keyboard activation, and failure recovery acro
 
 		expect(afterLogoutRetry.endsWith('|2:false:Session service unavailable.')).toBe(true);
 	});
+
+	it('keeps focus inside MarkReadModal on Clear date, keeps RemoveReadModal controls focusable via aria-disabled while pending, and falls back when date clear unmounts a filtered card', async () => {
+		// 1. MarkReadModal Clear date focuses #mark-read-date and clears date validation errors instead of dropping to BODY
+		await session.evaluate(`
+			(() => {
+				window.__openRealMarkRead();
+				window.__flush();
+				const input = document.getElementById('mark-read-date');
+				input.value = '202605';
+				input.dispatchEvent(new Event('input', { bubbles: true }));
+				window.__flush();
+				document.querySelector('dialog[aria-labelledby="mark-read-title"] button[type="submit"]').click();
+				window.__flush();
+			})()
+		`);
+
+		const beforeClearMarkRead = await session.evaluate<{
+			ariaInvalid: string | null;
+			errorText: string;
+			activeId: string;
+		}>(`
+			(() => {
+				const input = document.getElementById('mark-read-date');
+				return {
+					ariaInvalid: input?.getAttribute('aria-invalid') ?? null,
+					errorText: document.getElementById('mark-read-date-error')?.textContent?.trim() ?? '',
+					activeId: document.activeElement?.id ?? ''
+				};
+			})()
+		`);
+		expect(beforeClearMarkRead.ariaInvalid).toBe('true');
+		expect(beforeClearMarkRead.errorText).toContain('YYYY-MM-DD');
+		expect(beforeClearMarkRead.activeId).toBe('mark-read-date');
+
+		await session.evaluate(`
+			(() => {
+				const clearBtn = Array.from(
+					document.querySelectorAll('dialog[aria-labelledby="mark-read-title"] button')
+				).find((b) => b.textContent?.trim() === 'Clear date');
+				clearBtn.focus();
+			})()
+		`);
+		await session.pressKey('Enter');
+
+		const afterClearMarkRead = await session.evaluate<{
+			activeId: string;
+			value: string;
+			ariaInvalid: string | null;
+			hasErrorAlert: boolean;
+		}>(`
+			(() => {
+				window.__flush();
+				const input = document.getElementById('mark-read-date');
+				return {
+					activeId: document.activeElement?.id ?? '',
+					value: input?.value ?? '',
+					ariaInvalid: input?.getAttribute('aria-invalid') ?? null,
+					hasErrorAlert: Boolean(document.getElementById('mark-read-error'))
+				};
+			})()
+		`);
+		expect(afterClearMarkRead).toEqual({
+			activeId: 'mark-read-date',
+			value: '',
+			ariaInvalid: null,
+			hasErrorAlert: false
+		});
+
+		await session.evaluate(`
+			(() => {
+				window.__closeRealMarkRead();
+				window.__flush();
+			})()
+		`);
+
+		// 2. RemoveReadModal keeps focus and Tab cycle while pending=true without native disabled, blocking clicks and RadioGroup selection changes
+		await session.evaluate(`
+			(() => {
+				window.__openRemoveRead(false);
+				window.__flush();
+				document.querySelector('#remove-read-dialog [data-remove-read-submit]').focus();
+				window.__setRemoveReadPending(true);
+				window.__flush();
+			})()
+		`);
+
+		await session.pressKey('Enter');
+		const confirmWhilePending = await session.evaluate<{
+			confirmFocused: boolean;
+			anyNativeDisabled: boolean;
+			confirmAriaDisabled: string | null;
+			closeAriaDisabled: string | null;
+			radioAriaDisabled: (string | null)[];
+			state: { targetStatus: string; confirmCalls: number; closeCalls: number };
+		}>(`
+			(() => {
+				const dialog = document.getElementById('remove-read-dialog');
+				const confirmBtn = dialog.querySelector('[data-remove-read-submit]');
+				const radios = Array.from(dialog.querySelectorAll('[role="radio"]'));
+				return {
+					confirmFocused: document.activeElement === confirmBtn,
+					anyNativeDisabled: dialog.querySelectorAll(':disabled').length > 0,
+					confirmAriaDisabled: confirmBtn?.getAttribute('aria-disabled') ?? null,
+					closeAriaDisabled: dialog.querySelector('[aria-label="Close Remove from read dialog"]')?.getAttribute('aria-disabled') ?? null,
+					radioAriaDisabled: radios.map((r) => r.getAttribute('aria-disabled')),
+					state: window.__getRemoveReadState()
+				};
+			})()
+		`);
+		expect(confirmWhilePending).toEqual({
+			confirmFocused: true,
+			anyNativeDisabled: false,
+			confirmAriaDisabled: 'true',
+			closeAriaDisabled: 'true',
+			radioAriaDisabled: ['true', 'true'],
+			state: { targetStatus: 'discover', confirmCalls: 0, closeCalls: 0 }
+		});
+
+		// ArrowRight on RadioGroup while pending moves roving focus without changing targetStatus (selectOnMove={!pending})
+		await session.evaluate(`
+			(() => {
+				const activeRadio = document.querySelector('#remove-read-dialog [role="radio"][aria-checked="true"]');
+				activeRadio.focus();
+				activeRadio.dispatchEvent(
+					new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true })
+				);
+				window.__flush();
+			})()
+		`);
+		await session.pressKey(' ');
+		const radioAfterPendingKeys = await session.evaluate<{
+			focusedInsideDialog: boolean;
+			state: { targetStatus: string; confirmCalls: number; closeCalls: number };
+		}>(`
+			(() => {
+				const dialog = document.getElementById('remove-read-dialog');
+				return {
+					focusedInsideDialog: dialog.contains(document.activeElement),
+					state: window.__getRemoveReadState()
+				};
+			})()
+		`);
+		expect(radioAfterPendingKeys.focusedInsideDialog).toBe(true);
+		expect(radioAfterPendingKeys.state.targetStatus).toBe('discover');
+
+		// Tab from confirm wraps cleanly inside #remove-read-dialog while pending
+		await session.evaluate(
+			`document.querySelector('#remove-read-dialog [data-remove-read-submit]').focus()`
+		);
+		await session.pressKey('Tab');
+		const tabWrappedInsideRemoveModal = await session.evaluate<boolean>(`
+			document.getElementById('remove-read-dialog').contains(document.activeElement)
+		`);
+		expect(tabWrappedInsideRemoveModal).toBe(true);
+
+		await session.evaluate(`
+			(() => {
+				window.__closeRemoveRead();
+				window.__flush();
+			})()
+		`);
+
+		// 3. Clearing a date when filtered so the edited card unmounts moves focus to adjacent #read-date-${nextId} instead of BODY
+		await session.evaluate(`
+			(() => {
+				window.__setDatedOnlyFilter(true);
+				window.__flush();
+				document.getElementById('clear-date-1').focus();
+			})()
+		`);
+		await session.pressKey('Enter');
+		const filteredUnmountFocus = await session.evaluate<
+			Promise<{ inFlightActiveId: string; settledActiveId: string }>
+		>(`(async () => {
+			await new Promise((r) => setTimeout(r, 20));
+			const inFlightActiveId = document.activeElement?.id ?? '';
+			window.__resolveSave(200);
+			await new Promise((r) => setTimeout(r, 20));
+			const settledActiveId = document.activeElement?.id ?? '';
+			window.__setDatedOnlyFilter(false);
+			window.__flush();
+			return { inFlightActiveId, settledActiveId };
+		})()`);
+		expect(filteredUnmountFocus).toEqual({
+			inFlightActiveId: 'read-date-2',
+			settledActiveId: 'read-date-2'
+		});
+	});
 });
 
 describe('+page.svelte and layout.css narrowed pending-focus guardrails', () => {
@@ -1111,6 +1592,7 @@ describe('+page.svelte and layout.css narrowed pending-focus guardrails', () => 
 			'./components/reader/SettingsView.svelte',
 			'./components/reader/SourcesView.svelte',
 			'./components/reader/MarkReadModal.svelte',
+			'./components/reader/RemoveReadModal.svelte',
 			'./components/reader/LibrarrModal.svelte'
 		].map((path) =>
 			readFileSync(fileURLToPath(new URL(path, import.meta.url)), 'utf8')
@@ -1147,6 +1629,8 @@ describe('+page.svelte and layout.css narrowed pending-focus guardrails', () => 
 			'isPending("compact-storage")',
 			'isPending("toggle-retention")',
 			'isPending("create-backup")',
+			'isPending("clear-nyt-key")',
+			'isPending("clear-librarything-key")',
 			'isPending("librarr")',
 			'isPending("embeddings")',
 			'isPending("rebuild-embeddings")',
@@ -1157,7 +1641,8 @@ describe('+page.svelte and layout.css narrowed pending-focus guardrails', () => 
 			'isPending(`digest-test-${channel}`)',
 			'isPending("digest-run")',
 			'isPending(`digest-retry-${delivery.channel}`)',
-			'librarrAddingKey !== null || librarrBulkAdding'
+			'librarrAddingKey !== null || librarrBulkAdding',
+			'pending'
 		]) {
 			expect(hasNativeDisabledExpr(transientExpr), `${transientExpr} must use aria-disabled`).toBe(
 				false

@@ -47,7 +47,6 @@ from afterword_engine.identity import (  # noqa: E402
     book_author_identity_key,
     book_identity,
     book_identity_matches,
-    book_openlibrary_work_id,
     book_row_identity_match_keys,
     canonical_part,
 )
@@ -90,7 +89,7 @@ def _utc_day(value: object) -> date | None:
         return value
     elif isinstance(value, str):
         try:
-            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            parsed = datetime.fromisoformat(value)
         except ValueError:
             try:
                 parsed = datetime.strptime(value, "%Y/%m/%d")
