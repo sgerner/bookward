@@ -158,7 +158,7 @@ def _check_import_worker_abort() -> None:
 def _import_worker_batch_yield() -> None:
     if getattr(_IMPORT_THREAD_STATE, "active", False):
         _check_import_worker_abort()
-        time.sleep(0)
+        time.sleep(0.0002)
 
 
 def _sqlite_import_progress_yield() -> int:

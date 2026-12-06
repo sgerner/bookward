@@ -6580,8 +6580,11 @@ async def _rated_read_vector_inflight_guard(key: tuple[object, ...]):
 
 
 def _rated_read_state_digest(rated_reads: Sequence[dict[str, Any]]) -> str:
+    in_worker = threading.current_thread() is not threading.main_thread()
     digest = hashlib.sha256()
-    for item in rated_reads:
+    for idx, item in enumerate(rated_reads):
+        if in_worker and idx and idx % 128 == 0:
+            time.sleep(0.0002)
         digest.update(
             json.dumps(
                 (
@@ -6690,7 +6693,7 @@ def _prepare_and_digest_rated_read_profile(
         while computed:
             del computed[-128:]
             if computed:
-                time.sleep(0)
+                time.sleep(0.0002)
     _verify_rated_read_cache_generation(tenant_key)
     post_digest = _read_embedding_cache_digest(None, backend, model)
     _verify_rated_read_cache_generation(tenant_key)
@@ -7085,8 +7088,8 @@ def _prepare_reading_history_scoring_context(
     )
     verified_candidates: list[dict[str, Any]] = []
     for idx, candidate in enumerate(existing_candidates):
-        if in_worker and idx and idx % 128 == 0:
-            time.sleep(0)
+        if in_worker and idx and idx % 64 == 0:
+            time.sleep(0.0002)
         confidence = _verified_candidate_confidence(candidate)
         if confidence is None:
             continue
@@ -7099,8 +7102,8 @@ def _prepare_reading_history_scoring_context(
     )
     virtual_candidates = []
     for idx, item in enumerate(items):
-        if in_worker and idx and idx % 128 == 0:
-            time.sleep(0)
+        if in_worker and idx and idx % 64 == 0:
+            time.sleep(0.0002)
         matched_list = matches_by_read_id.get(int(item["id"]), ())
         matched = matched_list[0] if matched_list else None
         verified_meta = _verified_read_metadata_for_scoring(item)

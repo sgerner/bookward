@@ -576,6 +576,8 @@ def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = 
     read_identity_history = read_identity_rows_with_current_verified_work_ids(
         read_history, read_metadata_rows
     )
+    read_history = None
+    read_metadata_rows = None
     read_history_keys: list[tuple[set[tuple[str, ...]], set[tuple[str, ...]]]] = []
     read_identity_index = ReadIdentityIndex.from_reads(
         read_identity_history, row_keys_out=read_history_keys
@@ -708,6 +710,12 @@ def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = 
         ).casefold():
             batch_index_keys_by_id[cid] = candidate_keys
         eligible_candidates.append(attributed_item)
+    unread_candidates = None
+    precomputed_candidate_keys = None
+    decision_index = None
+    read_identity_index = None
+    eligible_sources = None
+    source_gated_candidates = None
     candidates = eligible_candidates
     if not candidates:
         return None
@@ -790,6 +798,8 @@ def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = 
                 row_keys[1],
             )
         read_item["_precomputed_identity_keys"] = row_keys
+    projected_by_id = None
+    read_history_keys = None
 
     return (
         fence,
@@ -1161,6 +1171,21 @@ def _persist_scores_stage(
                 LOGGER.warning("Could not persist base-score evidence; scores were still written")
 
 
+def _release_precompressed_evidence(evidence_box: list[object]) -> None:
+    if not evidence_box:
+        return
+    evidence = evidence_box.pop()
+    if isinstance(evidence, dict):
+        values = list(evidence.values())
+        dict.clear(evidence)
+        for value in values:
+            if isinstance(value, list) and len(value) > 128:
+                while value:
+                    del value[-128:]
+                    if value:
+                        time.sleep(0.0002)
+
+
 @fenced_async
 async def score_all(
     backend=None,
@@ -1188,6 +1213,8 @@ async def score_all(
         to_read_lookup,
         currently_reading_lookup,
     ) = loaded
+    loaded = None
+    scored_count = len(candidates)
     await _checkpoint_stage()
 
     if embedder is None:
@@ -1244,6 +1271,12 @@ async def score_all(
         currently_reading_lookup,
         candidate_keys_by_id,
     )
+    candidates = None
+    candidate_items = None
+    candidate_keys_by_id = None
+    era_fit = None
+    to_read_lookup = None
+    currently_reading_lookup = None
     await _checkpoint_stage()
 
     batch_id = uuid.uuid4().hex
@@ -1264,29 +1297,38 @@ async def score_all(
             model_name=embedder.model,
         )
     )
-    await _checkpoint_stage()
+    planned_written = None
+    planned_to_read_ids = None
+    planned_to_read_sources = None
+    evidence_box = [precompressed_evidence]
+    precompressed_evidence = None
+    try:
+        await _checkpoint_stage()
 
-    await run_fenced_write_stage(
-        _persist_scores_stage,
-        batch_id=batch_id,
-        captured_at=captured_at,
-        hidden_ids=hidden_ids,
-        scored_updates=scored_updates,
-        precompressed_evidence=precompressed_evidence,
-        planned_written_ids=planned_written_ids,
-        evidence_failed=evidence_failed,
-        read_identity_history=read_identity_history,
-        reads=reads,
-        candidate_inputs_by_id=candidate_inputs_by_id,
-        vectors_by_id=vectors_by_id,
-        read_vectors=read_vectors,
-        all_candidate_vectors=all_candidate_vectors,
-        backend_name=embedder.name,
-        model_name=embedder.model,
-        batch_index_keys_by_id=batch_index_keys_by_id,
-        expected_fence=fence,
-    )
-    return len(candidates)
+        await run_fenced_write_stage(
+            _persist_scores_stage,
+            batch_id=batch_id,
+            captured_at=captured_at,
+            hidden_ids=hidden_ids,
+            scored_updates=scored_updates,
+            precompressed_evidence=evidence_box[0],
+            planned_written_ids=planned_written_ids,
+            evidence_failed=evidence_failed,
+            read_identity_history=read_identity_history,
+            reads=reads,
+            candidate_inputs_by_id=candidate_inputs_by_id,
+            vectors_by_id=vectors_by_id,
+            read_vectors=read_vectors,
+            all_candidate_vectors=all_candidate_vectors,
+            backend_name=embedder.name,
+            model_name=embedder.model,
+            batch_index_keys_by_id=batch_index_keys_by_id,
+            expected_fence=fence,
+        )
+    finally:
+        if evidence_box and evidence_box[0] is not None:
+            await asyncio.to_thread(_release_precompressed_evidence, evidence_box)
+    return scored_count
 
 
 def _load_rebuild_inputs_stage(
@@ -1428,6 +1470,7 @@ async def rebuild_all_embeddings(
         api_key,
         expected_fence=expected_fence,
     )
+    embeddings_count = len(reads) + len(candidates)
     await _checkpoint_stage()
     # Generate off to the side first. A provider failure must leave both the
     # current provider cache and caches for other providers untouched.
@@ -1455,6 +1498,10 @@ async def rebuild_all_embeddings(
         candidates,
         candidate_vectors,
     )
+    reads = None
+    candidates = None
+    read_vectors = None
+    candidate_vectors = None
     await _checkpoint_stage()
     await run_fenced_write_stage(
         _persist_rebuilt_embeddings_stage,
@@ -1464,6 +1511,8 @@ async def rebuild_all_embeddings(
         keep_keys,
         expected_fence=fence,
     )
+    replacement_rows = None
+    keep_keys = None
     await _checkpoint_stage()
     with embedding_target_fence_scope(fence):
         scored = await score_all(
@@ -1475,7 +1524,7 @@ async def rebuild_all_embeddings(
             expected_fence=fence,
         )
     return {
-        "embeddings": len(reads) + len(candidates),
+        "embeddings": embeddings_count,
         "scored": scored,
         "backend": embedder.name,
         "model": embedder.model,

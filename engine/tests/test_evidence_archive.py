@@ -1321,3 +1321,83 @@ def test_vector_checksums_and_exact_quota_accounting_after_watermark_rotation(
             load_scoring_batch(raw_con, "active-linked-batch")
     finally:
         raw_con.close()
+
+
+def test_raw_json_state_avoids_reference_cycles_and_preserves_root_identity(database):
+    import gc
+    import weakref
+
+    vec_read = np.asarray([1.0, 0.0, 0.0], dtype=np.float32)
+    vec_cand = np.asarray([0.8, 0.6, 0.0], dtype=np.float32)
+    read_row = {
+        "id": 1,
+        "title": "Cycle Check Read",
+        "author": "R. Author",
+        "rating": 5.0,
+        "read_at": "2026-01-01",
+        "genres": '["Fiction"]',
+        "description": "Read description.",
+    }
+    cand_row = {
+        "id": 2,
+        "title": "Cycle Check Candidate",
+        "author": "C. Author",
+        "description": "Candidate description.",
+        "genres": '["Fiction"]',
+        "status": "recommended",
+        "score": 82.0,
+        "source_weight": 1.0,
+        "catalog_confidence": 0.85,
+    }
+    ranked = rank_candidates([read_row], [vec_read], [cand_row], [vec_cand])
+
+    with connect() as con:
+        gc.collect()
+        was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            scoring_ev = build_scoring_batch_evidence(
+                con,
+                captured_at="2026-11-28T00:00:00+00:00",
+                read_history=[read_row],
+                rated_reads=[read_row],
+                candidates=[cand_row],
+                ranked=ranked,
+                read_vectors=[vec_read],
+                candidate_vectors={2: vec_cand},
+                backend="local",
+                model="hashing-768",
+                scoring_batch_size=SCORING_BATCH_SIZE,
+            )
+            scoring_state = scoring_ev["_raw_json_state"]
+            assert scoring_ev is scoring_state.root
+            assert dict(scoring_ev) is not scoring_state.root
+            scoring_ref = weakref.ref(scoring_ev)
+            cand_list_ref = weakref.ref(scoring_ev["candidate_inputs"])
+            del scoring_ev
+            assert scoring_ref() is None
+            assert cand_list_ref() is None
+            assert scoring_state.root is None
+
+            decision_ev = build_decision_evidence(
+                con,
+                base_pool=[cand_row],
+                personalized_pool=[cand_row],
+                final_pool=[cand_row],
+                interaction_events=[],
+                cached_vectors={2: vec_cand},
+                ranking_metadata={},
+                discovery_slate_metadata={},
+                request_context={"ranking_at": "2026-11-28T00:00:00+00:00"},
+            )
+            decision_state = decision_ev["_raw_json_state"]
+            assert decision_ev is decision_state.root
+            assert dict(decision_ev) is not decision_state.root
+            decision_ref = weakref.ref(decision_ev)
+            del decision_ev
+            assert decision_ref() is None
+            assert decision_state.root is None
+        finally:
+            if was_enabled:
+                gc.enable()
+

@@ -357,7 +357,7 @@ def _fit_publication_era_for_profile(
         nonlocal fold_counter
         fold_counter += 1
         if in_worker and fold_counter % 8 == 0:
-            time.sleep(0)
+            time.sleep(0.0002)
         subset_indices: list[int] | None = None
         if len(history_rows) == len(history_vectors):
             if len(history_rows) == 0:
@@ -525,7 +525,7 @@ def rank_candidates_with_profile(
     results: list[dict[str, Any]] = []
     for start in range(0, len(resolved_candidates), _BATCH_SIZE):
         if in_worker and start:
-            time.sleep(0)
+            time.sleep(0.0002)
         batch = resolved_candidates[start : start + _BATCH_SIZE]
         batch_len = len(batch)
         vectors = candidate_matrix[start : start + batch_len]
