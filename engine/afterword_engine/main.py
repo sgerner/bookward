@@ -1436,7 +1436,7 @@ async def handle_job(kind: str):
             return {"skipped": "not_configured"}
         result = await _sync_goodreads_rss(url)
         result["job_id"] = await asyncio.to_thread(
-            lambda: enqueue_job("score", dedupe=True)
+            enqueue_followup_job, "score"
         )
         return result
     if kind in {"digest:manual", "digest:force"}:
@@ -8863,12 +8863,12 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
         reconcile_hidden_candidates(con, candidate_ids=[candidate_id, *transitioned_shortlist_ids])
 
     read_work_identities_job_id = (
-        enqueue_job("read_work_identities", dedupe=True) if read["isbn"] else None
+        enqueue_followup_job("read_work_identities") if read["isbn"] else None
     )
     read_metadata_job_id = (
-        enqueue_job("read_metadata", dedupe=True) if read["isbn"] else None
+        enqueue_followup_job("read_metadata") if read["isbn"] else None
     )
-    job_id = enqueue_job("score", dedupe=True)
+    job_id = enqueue_followup_job("score")
     raw_rating = read["rating"]
     normalized_rating = (
         int(raw_rating)
@@ -9543,14 +9543,14 @@ async def _import_csv_upload(file: UploadFile):
 
 def _import_csv_and_enqueue_jobs(content: bytes) -> dict[str, Any]:
     result = import_csv(content, include_shelves=True)
-    enqueue_job("read_work_identities", dedupe=True)
+    enqueue_followup_job("read_work_identities")
     shelves = result["shelves"]
     return {
         "imported": result["imported"],
         "source": result["source"],
         "shelves": shelves,
         "shelf_items": sum(int(v) for v in shelves.values()) if isinstance(shelves, dict) else 0,
-        "job_id": enqueue_job("score", dedupe=True),
+        "job_id": enqueue_followup_job("score"),
     }
 
 
@@ -9689,7 +9689,7 @@ async def goodreads_rss(payload: UrlIn):
     try: result = await _sync_goodreads_rss(str(payload.url))
     except (ValueError,httpx.HTTPError) as exc: raise HTTPException(400,safe_error_message(exc))
     job_id = await ingestion.run_in_import_worker(
-        enqueue_job, "score", dedupe=True
+        enqueue_followup_job, "score"
     )
     return {**result, "job_id": job_id}
 
@@ -9763,7 +9763,7 @@ def add_pasted_source(payload: PastedSourceIn):
         raise HTTPException(500, "Could not create pasted list source.")
     source_dict = dict(created)
     imported = ingest_pasted_source(source_dict, items)
-    job_id = enqueue_job("score", dedupe=True)
+    job_id = enqueue_followup_job("score")
     updated = row("SELECT * FROM sources WHERE id=?", (source_id,))
     return {
         "id": source_id,
@@ -9782,7 +9782,7 @@ def add_source(payload: SourceIn):
         try: cursor=con.execute("INSERT INTO sources(name,url,enabled,weight,lifecycle,filters) VALUES(?,?,?,?,?,?)",(payload.name,str(payload.url),payload.enabled,payload.weight,payload.lifecycle,json.dumps(payload.filters.model_dump())))
         except Exception as exc: raise HTTPException(409,"Source already exists") from exc
         created = con.execute("SELECT * FROM sources WHERE id=?", (cursor.lastrowid,)).fetchone()
-    job_id = enqueue_job(f"source:{cursor.lastrowid}", dedupe=True) if payload.enabled else None
+    job_id = enqueue_followup_job(f"source:{cursor.lastrowid}") if payload.enabled else None
     return {
         "id": cursor.lastrowid,
         "filters": payload.filters.model_dump(),
@@ -10044,13 +10044,13 @@ def _toggle_source_row(con, source_id: int, source) -> tuple[bool, int, int, int
 
 def _source_toggle_job_id(
     source_id: int, source, became_enabled: bool, purged_demo: int
-) -> int | None:
+) -> str | None:
     if became_enabled and source["kind"] not in {"builtin", "association"}:
         if _completed_one_time_snapshot(source):
-            return enqueue_job("score", dedupe=True)
-        return enqueue_job(f"source:{source_id}", dedupe=True)
+            return enqueue_followup_job("score")
+        return enqueue_followup_job(f"source:{source_id}")
     if _is_builtin_demo_source(source) and (purged_demo > 0 or became_enabled):
-        return enqueue_job("score", dedupe=True)
+        return enqueue_followup_job("score")
     return None
 
 
@@ -10101,12 +10101,12 @@ def toggle_source(source_id:int):
         ).fetchone()
     if became_enabled and source["kind"] not in {"builtin", "association"}:
         if _completed_one_time_snapshot(source):
-            job_id = enqueue_job("score", dedupe=True)
+            job_id = enqueue_followup_job("score")
         else:
             _bump_source_scan_generation(source_id)
             job_id = enqueue_followup_job(f"source:{source_id}")
     elif _is_builtin_demo_source(source) and (purged_demo > 0 or became_enabled):
-        job_id = enqueue_job("score", dedupe=True)
+        job_id = enqueue_followup_job("score")
     else:
         job_id = None
     return {
@@ -11217,9 +11217,9 @@ def update_source(source_id: int, payload: SourceUpdateIn):
         _bump_source_scan_generation(source_id)
         job_id = enqueue_followup_job(f"source:{source_id}")
         if payload.filters is not None:
-            enqueue_job("score", dedupe=True)
+            enqueue_followup_job("score")
     elif payload.filters is not None:
-        job_id = enqueue_job("score", dedupe=True)
+        job_id = enqueue_followup_job("score")
     updated_source = row("SELECT * FROM sources WHERE id=?", (source_id,))
     return {
         "id": source_id,
@@ -11453,11 +11453,11 @@ def retry_digest_delivery(delivery_id: str):
 
 @app.post("/api/sync")
 def sync():
-    return {"job_id": enqueue_job("sync", dedupe=True)}
+    return {"job_id": enqueue_followup_job("sync")}
 
 @app.post("/api/score")
 def score():
-    return {"job_id": enqueue_job("score", dedupe=True)}
+    return {"job_id": enqueue_followup_job("score")}
 
 def _has_resumable_manual_sweep() -> bool:
     if private_setting(QUALITY_SWEEP_ACTIVE_KEY, "") == "1":
@@ -11559,7 +11559,7 @@ def candidate_quality():
 
 @app.post("/api/embeddings/rebuild")
 def rebuild_embeddings():
-    return {"job_id": enqueue_job("rebuild_embeddings", dedupe=True)}
+    return {"job_id": enqueue_followup_job("rebuild_embeddings")}
 
 @app.get("/api/jobs/{job_id}")
 def job(job_id:str):

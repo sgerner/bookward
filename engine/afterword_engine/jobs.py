@@ -561,6 +561,35 @@ def _complete_claimed_job(
     from .tenancy import profile_scope
 
     with profile_scope(profile_id), bind_restore_epoch(epoch), transaction() as con:
+        claimed = con.execute(
+            "SELECT kind FROM jobs WHERE id=? AND status='running' AND lease_token=?",
+            (job_id, lease_token),
+        ).fetchone()
+        if claimed is None:
+            return False
+        kind = str(claimed["kind"] or "")
+        followup = None
+        if kind in {"sync", "rebuild_embeddings"}:
+            followup = con.execute(
+                "SELECT id FROM jobs WHERE kind=? AND status='queued' AND id!=? "
+                "ORDER BY created_at ASC, rowid ASC LIMIT 1",
+                (kind, job_id),
+            ).fetchone()
+        elif kind == "score":
+            followup = con.execute(
+                "SELECT id FROM jobs WHERE kind IN ('rebuild_embeddings','score') "
+                "AND status='queued' AND id!=? "
+                "ORDER BY CASE WHEN kind='rebuild_embeddings' THEN 0 ELSE 1 END, "
+                "created_at ASC, rowid ASC LIMIT 1",
+                (job_id,),
+            ).fetchone()
+        if followup is not None:
+            followup_id = str(followup["id"])
+            if isinstance(result, dict):
+                if not result.get("followup_job_id"):
+                    result = {**result, "followup_job_id": followup_id}
+            elif result is None:
+                result = {"followup_job_id": followup_id}
         updated = con.execute(
             "UPDATE jobs SET status='complete',progress=1,result=?,error=NULL,"
             "finished_at=?,heartbeat_at=NULL,lease_token=NULL "

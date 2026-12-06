@@ -2834,9 +2834,9 @@ def _schedule_rescore_if_needed(connection) -> None:
     )
     if not has_candidates:
         return
-    from .jobs import enqueue_job
+    from .rebuild_scheduling import schedule_eager_rescore_if_needed
 
-    enqueue_job("score", dedupe=True, connection=connection)
+    schedule_eager_rescore_if_needed(connection=connection)
 
 
 def purge_recommendation_evidence(
