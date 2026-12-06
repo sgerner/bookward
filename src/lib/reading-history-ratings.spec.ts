@@ -712,4 +712,279 @@ describe("reading history rating focus handling", () => {
     });
     expect(emptyRecentHarness.recentHistoryBtn.focus).toHaveBeenCalledTimes(1);
   });
+
+  it("recovers focus on virtual-cursor clicks when [data-rating-group] contains activeElement without hijacking outside pointer clicks", async () => {
+    const body = {};
+    const externalInput = createFocusTarget(true);
+    const card10Star1 = createFocusTarget(true);
+    const card10Star4 = createFocusTarget(true);
+    const card20ActiveRadio = createFocusTarget(true);
+    const filterSelect = createFocusTarget(true);
+    let mountedIds = [10, 20];
+
+    const group10 = {
+      getAttribute: (name: string) => (name === "data-rating-group" ? "history-10" : null),
+      contains: (node: unknown) => node === card10Star1 || node === card10Star4,
+      querySelector: (selector: string) =>
+        selector === '[data-rating-star$="-1"]' ? card10Star1 : null,
+    };
+    const group20 = {
+      getAttribute: (name: string) => (name === "data-rating-group" ? "history-20" : null),
+      contains: (node: unknown) => node === card20ActiveRadio,
+      querySelector: (selector: string) =>
+        selector === '[role="radio"][tabindex="0"]' ? card20ActiveRadio : null,
+    };
+
+    const doc: FocusDocumentLike = {
+      activeElement: card10Star1,
+      body,
+      querySelectorAll: (selector) => {
+        if (selector !== '[data-rating-group^="history-"]') return [];
+        return mountedIds.map((id) => (id === 10 ? group10 : group20));
+      },
+      querySelector: (selector) =>
+        selector === "#reading-history-rating-filter" ? filterSelect : null,
+    };
+
+    // 1. Virtual-cursor click: star 1 has focus inside history-10 while star 4 is clicked, unmounting card 10
+    const virtualClickController = createReadingHistoryRatingController({
+      saveRating: vi.fn().mockResolvedValue(4),
+      afterDomUpdate: async () => {
+        card10Star1.isConnected = false;
+        card10Star4.isConnected = false;
+        mountedIds = [20];
+        doc.activeElement = body;
+      },
+      doc,
+    });
+
+    await virtualClickController.update(
+      { id: 10, title: "Unrated Book", rating: null },
+      4,
+      "history",
+      card10Star4,
+      false,
+    );
+    expect(card20ActiveRadio.focus).toHaveBeenCalledTimes(1);
+    expect(filterSelect.focus).not.toHaveBeenCalled();
+
+    // 2. Pointer click while focus is outside [data-rating-group] (external control or body) never moves focus
+    card20ActiveRadio.focus.mockClear();
+    const card20Star5 = createFocusTarget(true);
+    doc.activeElement = externalInput;
+    const pointerController = createReadingHistoryRatingController({
+      saveRating: vi.fn().mockResolvedValue(5),
+      afterDomUpdate: async () => {
+        mountedIds = [];
+      },
+      doc,
+    });
+
+    await pointerController.update(
+      { id: 20, title: "Second Book", rating: null },
+      5,
+      "history",
+      card20Star5,
+      false,
+    );
+    expect(filterSelect.focus).not.toHaveBeenCalled();
+
+    doc.activeElement = body;
+    mountedIds = [20];
+    await pointerController.update(
+      { id: 20, title: "Second Book", rating: 5 },
+      3,
+      "history",
+      card20Star5,
+      false,
+    );
+    expect(filterSelect.focus).not.toHaveBeenCalled();
+  });
+
+  it("recovers focus when async save commits or rollbacks unmount the focused rating card or Clear button", async () => {
+    function buildAsyncSurfaceHarness(surface: "history" | "recent", initialIds: number[]) {
+      const body = {};
+      const filterSelect = createFocusTarget(true);
+      const recentHistoryBtn = createFocusTarget(true);
+      let mountedIds = [...initialIds];
+
+      const groups = new Map(
+        initialIds.map((id) => {
+          const activeRadio = createFocusTarget(true);
+          const firstStar = createFocusTarget(true);
+          const clearBtn = createFocusTarget(true);
+          return [
+            id,
+            {
+              activeRadio,
+              firstStar,
+              clearBtn,
+              groupNode: {
+                getAttribute: (name: string) =>
+                  name === "data-rating-group" ? `${surface}-${id}` : null,
+                contains: (node: unknown) =>
+                  node === activeRadio || node === firstStar || node === clearBtn,
+                querySelector: (selector: string) => {
+                  if (selector === '[role="radio"][tabindex="0"]') return activeRadio;
+                  if (selector === '[data-rating-star$="-1"]') return firstStar;
+                  return null;
+                },
+              },
+            },
+          ];
+        }),
+      );
+
+      const doc: FocusDocumentLike = {
+        activeElement: body,
+        body,
+        querySelectorAll: (selector) =>
+          selector === `[data-rating-group^="${surface}-"]`
+            ? mountedIds.map((id) => groups.get(id)!.groupNode)
+            : [],
+        querySelector: (selector) => {
+          if (selector === "#reading-history-rating-filter") return filterSelect;
+          if (selector === "#recent-reads-view-history") return recentHistoryBtn;
+          for (const id of mountedIds) {
+            if (selector === `[data-rating-star="${surface}-${id}-1"]`) {
+              return groups.get(id)!.firstStar;
+            }
+          }
+          return null;
+        },
+      };
+
+      return {
+        doc,
+        groups,
+        filterSelect,
+        recentHistoryBtn,
+        setMountedIds(ids: number[]) {
+          mountedIds = [...ids];
+        },
+      };
+    }
+
+    // 1. Failed save rollback unmounts the only visible "Rated" card -> focuses #reading-history-rating-filter
+    const saveGate = deferred<number | null>();
+    const rollbackEmptyHarness = buildAsyncSurfaceHarness("history", [10]);
+    const star4 = rollbackEmptyHarness.groups.get(10)!.activeRadio;
+    rollbackEmptyHarness.doc.activeElement = star4;
+    let rolledBack = false;
+
+    const rollbackEmptyController = createReadingHistoryRatingController({
+      saveRating: () => saveGate.promise,
+      onRollbackError: () => {
+        rolledBack = true;
+      },
+      afterDomUpdate: async () => {
+        if (rolledBack) {
+          star4.isConnected = false;
+          rollbackEmptyHarness.setMountedIds([]);
+          rollbackEmptyHarness.doc.activeElement = rollbackEmptyHarness.doc.body;
+        }
+      },
+      doc: rollbackEmptyHarness.doc,
+    });
+
+    const pendingSave = rollbackEmptyController.update(
+      { id: 10, title: "Piranesi", rating: null },
+      4,
+      "history",
+      star4,
+      false,
+    );
+    saveGate.reject(new Error("Save failed"));
+    await pendingSave;
+    expect(rollbackEmptyHarness.filterSelect.focus).toHaveBeenCalledTimes(1);
+
+    // 2. Failed save rollback unmounts middle card -> focuses remaining card at same slot (and recent surface focuses #recent-reads-view-history when empty)
+    const middleRollbackHarness = buildAsyncSurfaceHarness("history", [10, 20, 30]);
+    const card20Radio = middleRollbackHarness.groups.get(20)!.activeRadio;
+    middleRollbackHarness.doc.activeElement = card20Radio;
+    let middleRolledBack = false;
+
+    const middleRollbackController = createReadingHistoryRatingController({
+      saveRating: vi.fn().mockRejectedValue(new Error("Timeout")),
+      onRollbackError: () => {
+        middleRolledBack = true;
+      },
+      afterDomUpdate: async () => {
+        if (middleRolledBack) {
+          card20Radio.isConnected = false;
+          middleRollbackHarness.setMountedIds([10, 30]);
+          middleRollbackHarness.doc.activeElement = middleRollbackHarness.doc.body;
+        }
+      },
+      doc: middleRollbackHarness.doc,
+    });
+
+    await middleRollbackController.update(
+      { id: 20, title: "Middle", rating: null },
+      5,
+      "history",
+      card20Radio,
+      false,
+    );
+    expect(middleRollbackHarness.groups.get(30)!.activeRadio.focus).toHaveBeenCalledTimes(1);
+
+    const recentRollbackHarness = buildAsyncSurfaceHarness("recent", [10]);
+    const recentRadio = recentRollbackHarness.groups.get(10)!.activeRadio;
+    recentRollbackHarness.doc.activeElement = recentRadio;
+    let recentRolledBack = false;
+
+    const recentRollbackController = createReadingHistoryRatingController({
+      saveRating: vi.fn().mockRejectedValue(new Error("Timeout")),
+      onRollbackError: () => {
+        recentRolledBack = true;
+      },
+      afterDomUpdate: async () => {
+        if (recentRolledBack) {
+          recentRadio.isConnected = false;
+          recentRollbackHarness.setMountedIds([]);
+          recentRollbackHarness.doc.activeElement = recentRollbackHarness.doc.body;
+        }
+      },
+      doc: recentRollbackHarness.doc,
+    });
+
+    await recentRollbackController.update(
+      { id: 10, title: "Recent Read", rating: null },
+      5,
+      "recent",
+      recentRadio,
+      false,
+    );
+    expect(recentRollbackHarness.recentHistoryBtn.focus).toHaveBeenCalledTimes(1);
+
+    // 3. Async commit source promotion unmounts card from source-filtered slice -> focuses #reading-history-rating-filter
+    const commitHarness = buildAsyncSurfaceHarness("history", [10]);
+    const commitRadio = commitHarness.groups.get(10)!.activeRadio;
+    commitHarness.doc.activeElement = commitRadio;
+    let committedSource = "";
+
+    const commitController = createReadingHistoryRatingController({
+      saveRating: vi.fn().mockResolvedValue({ rating: 5, source: "manual" }),
+      onCommittedSuccess: ({ source }) => {
+        committedSource = source ?? "";
+      },
+      afterDomUpdate: async () => {
+        if (committedSource === "manual") {
+          commitRadio.isConnected = false;
+          commitHarness.setMountedIds([]);
+          commitHarness.doc.activeElement = commitHarness.doc.body;
+        }
+      },
+      doc: commitHarness.doc,
+    });
+
+    await commitController.update(
+      { id: 10, title: "Imported Read", rating: 4 },
+      5,
+      "history",
+      commitRadio,
+      false,
+    );
+    expect(commitHarness.filterSelect.focus).toHaveBeenCalledTimes(1);
+  });
 });

@@ -16,8 +16,6 @@ sys.path.insert(0,str(Path(__file__).resolve().parent))
 import evaluate_typed_retrieval as typed
 import evaluate_ranking as historical
 from afterword_engine.identity import (
-    book_identity,
-    book_identity_matches,
     read_metadata_identity_hash,
 )
 

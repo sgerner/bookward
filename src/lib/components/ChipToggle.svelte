@@ -22,6 +22,7 @@
 		focusClass = 'focus-ring',
 		class: className = 'badge badge-sm min-h-8 min-w-8 px-2.5',
 		disabled = false,
+		ariaDisabled = false,
 		onToggle,
 		children,
 	}: {
@@ -36,12 +37,13 @@
 		focusClass?: string;
 		class?: string;
 		disabled?: boolean;
+		ariaDisabled?: boolean;
 		onToggle?: (nextPressed: boolean) => void;
 		children?: Snippet;
 	} = $props();
 
 	function handleClick() {
-		if (disabled) return;
+		if (disabled || ariaDisabled) return;
 		const next = nextChipPressed(pressed);
 		pressed = next;
 		onToggle?.(next);
@@ -51,6 +53,7 @@
 <button
 	type="button"
 	{disabled}
+	aria-disabled={ariaDisabled || undefined}
 	tabindex={tabIndex}
 	aria-label={ariaLabel}
 	aria-labelledby={ariaLabelledBy}

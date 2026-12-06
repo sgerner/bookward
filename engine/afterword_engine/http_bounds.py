@@ -449,63 +449,6 @@ async def stream_bytes_async(
         await response.aclose()
 
 
-def stream_bytes_sync(
-    client: httpx.Client,
-    method: str,
-    url: httpx.URL | str,
-    *,
-    max_bytes: int,
-    allowed_content_types: Sequence[str] | None = None,
-    allow_missing_content_type: bool = False,
-    content_type_error: str = "Response returned an unsupported content type",
-    size_error: str = "Response is too large",
-    raise_for_status: bool = True,
-    public_request: httpx.Request | None = None,
-    auth: Any = _OMIT,
-    follow_redirects: Any = _OMIT,
-    **request_kwargs: Any,
-) -> tuple[Any, bytes]:
-    """Build and send a sync streaming request, always closing in finally."""
-
-    request = client.build_request(method, url, **request_kwargs)
-    send_kwargs: dict[str, Any] = {"stream": True}
-    if auth is not _OMIT:
-        send_kwargs["auth"] = auth
-    if follow_redirects is not _OMIT:
-        send_kwargs["follow_redirects"] = follow_redirects
-    response = client.send(request, **send_kwargs)
-    try:
-        if public_request is not None:
-            response.request = public_request
-        if raise_for_status:
-            response.raise_for_status()
-        elif getattr(response, "is_error", False):
-            error_cap = min(max_bytes, ERROR_BODY_MAX_BYTES)
-            if error_cap <= 0:
-                return response, b""
-            try:
-                error_body = read_bounded_bytes_sync(
-                    response,
-                    max_bytes=error_cap,
-                    allowed_content_types=allowed_content_types,
-                    allow_missing_content_type=allow_missing_content_type,
-                )
-            except ResponseBoundsError:
-                return response, b""
-            return response, error_body
-        body = read_bounded_bytes_sync(
-            response,
-            max_bytes=max_bytes,
-            allowed_content_types=allowed_content_types,
-            allow_missing_content_type=allow_missing_content_type,
-            content_type_error=content_type_error,
-            size_error=size_error,
-        )
-        return response, body
-    finally:
-        response.close()
-
-
 async def stream_json_async(
     client: httpx.AsyncClient,
     method: str,
@@ -534,39 +477,6 @@ async def stream_json_async(
         size_error=size_error,
         raise_for_status=True,
         public_request=public_request,
-        auth=auth,
-        follow_redirects=follow_redirects,
-        **request_kwargs,
-    )
-    return response, json.loads(body)
-
-
-def stream_json_sync(
-    client: httpx.Client,
-    method: str,
-    url: httpx.URL | str,
-    *,
-    max_bytes: int,
-    allowed_content_types: Sequence[str] | None = JSON_CONTENT_TYPES,
-    allow_missing_content_type: bool = True,
-    content_type_error: str = "Response returned an unsupported content type",
-    size_error: str = "Response is too large",
-    auth: Any = _OMIT,
-    follow_redirects: Any = _OMIT,
-    **request_kwargs: Any,
-) -> tuple[Any, Any]:
-    """Stream a sync response with byte bounds and decode JSON."""
-
-    response, body = stream_bytes_sync(
-        client,
-        method,
-        url,
-        max_bytes=max_bytes,
-        allowed_content_types=allowed_content_types,
-        allow_missing_content_type=allow_missing_content_type,
-        content_type_error=content_type_error,
-        size_error=size_error,
-        raise_for_status=True,
         auth=auth,
         follow_redirects=follow_redirects,
         **request_kwargs,

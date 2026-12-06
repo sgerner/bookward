@@ -1,5 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { formatSourceScanStatus, sourceScanTone } from "./source-health.js";
+import {
+  formatSourceFilterStatus,
+  formatSourceScanStatus,
+  matchesSourceSearch,
+  matchesSourceStatusFilter,
+  normalizeSourceSearchQuery,
+  sortSourcesForTriage,
+  sourceNeedsAttention,
+  sourceScanTone,
+} from "./source-health.js";
 
 describe("source scan health formatting", () => {
   it("formats healthy scans and un-scanned sources", () => {
@@ -96,5 +105,151 @@ describe("source scan health formatting", () => {
       "warning",
     );
     expect(sourceScanTone(null, "unverified:0")).toBe("warning");
+  });
+
+  it("formats deferred:N outage scans with contextual retry copy instead of unverified warnings", () => {
+    expect(formatSourceScanStatus("2026-04-12T10:30:00Z", "deferred:3")).toBe(
+      "Scanned Apr 12 · Catalog verification deferred (3 books queued for retry)",
+    );
+    expect(formatSourceScanStatus("2026-04-12T10:30:00Z", "deferred:1")).toBe(
+      "Scanned Apr 12 · Catalog verification deferred (1 book queued for retry)",
+    );
+    expect(formatSourceScanStatus(null, "deferred:0")).toBe(
+      "Catalog verification deferred",
+    );
+    expect(formatSourceScanStatus("2026-04-12T10:30:00Z", "deferred:3")).not.toContain(
+      "0 books passed catalog verification",
+    );
+    expect(sourceScanTone("2026-04-12T10:30:00Z", "deferred:3")).toBe("warning");
+    expect(sourceScanTone(null, "deferred:1")).toBe("warning");
+    expect(
+      formatSourceScanStatus("2026-04-12T10:30:00Z", "deferred:3", {
+        scanning: true,
+      }),
+    ).toBe("Scanning…");
+  });
+});
+
+describe("source triage search, status filters, sorting, and live status", () => {
+  it("normalizes search queries and matches source labels and non-pasted URLs", () => {
+    expect(normalizeSourceSearchQuery("  Ｓｃｉ-Ｆｉ   RSS  ")).toBe("sci-fi rss");
+
+    const webSource = {
+      label: "Reactor Magazine",
+      url: "https://reactor.example/books/feed.xml",
+      kind: "web",
+    };
+    const pastedSource = {
+      label: "NYT Notable Books 2026",
+      url: "pasted://42",
+      kind: "pasted",
+    };
+
+    expect(matchesSourceSearch(webSource, "")).toBe(true);
+    expect(matchesSourceSearch(webSource, "REACTOR")).toBe(true);
+    expect(matchesSourceSearch(webSource, "books/feed.xml")).toBe(true);
+    expect(matchesSourceSearch(webSource, "locus")).toBe(false);
+    expect(matchesSourceSearch(pastedSource, "notable")).toBe(true);
+    expect(matchesSourceSearch(pastedSource, "pasted://")).toBe(false);
+  });
+
+  it("classifies active error and warning sources under Needs attention while keeping paused feeds distinct", () => {
+    expect(sourceNeedsAttention("2026-10-12T10:00:00Z", "error:Timeout")).toBe(true);
+    expect(sourceNeedsAttention("2026-10-12T10:00:00Z", "empty:0")).toBe(true);
+    expect(sourceNeedsAttention("2026-10-12T10:00:00Z", "filtered:0")).toBe(true);
+    expect(sourceNeedsAttention("2026-10-12T10:00:00Z", "unverified:0")).toBe(true);
+    expect(sourceNeedsAttention("2026-10-12T10:00:00Z", "ok:12")).toBe(false);
+    expect(sourceNeedsAttention(null, null)).toBe(false);
+
+    expect(
+      matchesSourceStatusFilter(
+        { enabled: true, lastScannedAt: null, lastStatus: "error:404" },
+        "needs_attention",
+      ),
+    ).toBe(true);
+    expect(
+      matchesSourceStatusFilter(
+        { enabled: false, lastScannedAt: null, lastStatus: "error:404" },
+        "needs_attention",
+      ),
+    ).toBe(false);
+    expect(
+      matchesSourceStatusFilter(
+        { enabled: false, lastScannedAt: null, lastStatus: "error:404" },
+        "paused",
+      ),
+    ).toBe(true);
+    expect(
+      matchesSourceStatusFilter(
+        { enabled: true, lastScannedAt: null, lastStatus: null },
+        "active",
+      ),
+    ).toBe(true);
+  });
+
+  it("sorts failing and warning active sources above healthy/idle feeds and places paused feeds last", () => {
+    const items = [
+      { id: 1, label: "Paused Beta", enabled: 0, last_scanned_at: null, last_status: "error:Timeout" },
+      { id: 2, label: "Healthy Zebra", enabled: 1, last_scanned_at: "2026-10-12T10:00:00Z", last_status: "ok:5" },
+      { id: 3, label: "Warning Empty", enabled: 1, last_scanned_at: "2026-10-12T10:00:00Z", last_status: "empty:0" },
+      { id: 4, label: "Idle Alpha", enabled: 1, last_scanned_at: null, last_status: null },
+      { id: 5, label: "Error Gamma", enabled: 1, last_scanned_at: null, last_status: "error:500" },
+      { id: 6, label: "Error Alpha", enabled: 1, last_scanned_at: null, last_status: "error:404" },
+      { id: 7, label: "Paused Alpha", enabled: 0, last_scanned_at: "2026-10-01T10:00:00Z", last_status: "ok:3" },
+    ];
+
+    const sorted = sortSourcesForTriage(items, (item) => item.enabled === 1);
+    expect(sorted.map((item) => item.label)).toEqual([
+      "Error Alpha",
+      "Error Gamma",
+      "Warning Empty",
+      "Healthy Zebra",
+      "Idle Alpha",
+      "Paused Alpha",
+      "Paused Beta",
+    ]);
+  });
+
+  it("formats live filter announcements accurately across unfiltered and filtered states", () => {
+    expect(
+      formatSourceFilterStatus({
+        matchedCount: 0,
+        totalCount: 0,
+        panelNoun: "one-time import",
+        hasActiveFilter: false,
+      }),
+    ).toBe("No one-time imports yet.");
+    expect(
+      formatSourceFilterStatus({
+        matchedCount: 3,
+        totalCount: 3,
+        panelNoun: "permanent source",
+        hasActiveFilter: false,
+      }),
+    ).toBe("Showing all 3 permanent sources.");
+    expect(
+      formatSourceFilterStatus({
+        matchedCount: 0,
+        totalCount: 4,
+        panelNoun: "permanent source",
+        hasActiveFilter: true,
+      }),
+    ).toBe("No permanent sources match these filters.");
+    expect(
+      formatSourceFilterStatus({
+        matchedCount: 1,
+        totalCount: 4,
+        panelNoun: "permanent source",
+        hasActiveFilter: true,
+      }),
+    ).toBe("1 of 4 permanent sources matches these filters.");
+    expect(
+      formatSourceFilterStatus({
+        matchedCount: 2,
+        totalCount: 4,
+        panelNoun: "permanent source",
+        hasActiveFilter: true,
+      }),
+    ).toBe("2 of 4 permanent sources match these filters.");
   });
 });

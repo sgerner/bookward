@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { svelte } from "@sveltejs/vite-plugin-svelte";
-import { build, type Plugin, type Rollup } from "vite";
+import { build, type Plugin, type Rolldown } from "vite";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
 import {
@@ -318,7 +318,7 @@ describe("universal +page.ts view preloading and SSR form rendering", () => {
         write: false,
         minify: false,
         target: "esnext",
-        rollupOptions: {
+        rolldownOptions: {
           preserveEntrySignatures: "strict",
           input: {
             layout: join(rootDir, "src/routes/+layout.svelte"),
@@ -333,10 +333,10 @@ describe("universal +page.ts view preloading and SSR form rendering", () => {
     });
 
     const outputs = Array.isArray(buildResult) ? buildResult : [buildResult];
-    const chunksByFile = new Map<string, Rollup.OutputChunk>();
+    const chunksByFile = new Map<string, Rolldown.OutputChunk>();
     for (const out of outputs) {
       if (!("output" in out)) continue;
-      for (const item of (out as Rollup.RollupOutput).output) {
+      for (const item of out.output) {
         if (item.type === "chunk") {
           chunksByFile.set(item.fileName, item);
         }
@@ -1712,6 +1712,11 @@ describe("rejected lazy chunk imports across Reading History, Librarr, and view 
           const chunkAttempts: Record<string, number> = {};
           const unhandledRejections: string[] = [];
 
+          window.addEventListener('error', (event) => {
+            unhandledRejections.push(
+              String(event.error?.message ?? event.message ?? event.error),
+            );
+          });
           window.addEventListener('unhandledrejection', (event) => {
             unhandledRejections.push(
               event.reason instanceof Error
@@ -2080,6 +2085,72 @@ describe("rejected lazy chunk imports across Reading History, Librarr, and view 
       alertText: "Reading history could not be loaded.",
       recoveredCount: 1,
     });
+
+    // Entry point 5: Popstate teardown from focused ReadingHistoryPanel restores connected focus without state_unsafe_mutation or body focus theft on initial hydration
+    const popstateFocusOutcome = await session.evaluate<{
+      unhandled: string[];
+      initialHydrationTag: string | null;
+      focusedAfterHistoryPopstate: string | null;
+      focusedHistoryFilterPressed: string | null;
+      focusedAfterDiscoverPopstate: string | null;
+    }>(`(async () => {
+      window.__resetTelemetry();
+      window.__remount('http://bookward.test/?view=decisions');
+      await new Promise((r) => setTimeout(r, 20));
+      const initialHydrationTag = document.activeElement?.tagName ?? null;
+
+      window.__remount('http://bookward.test/?view=decisions&filter=read');
+      for (let i = 0; i < 30 && !document.querySelector('[data-rating-star="history-11-5"]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+
+      // Focus StarRating radio inside ReadingHistoryPanel, then popstate to ?view=decisions (All filter)
+      const duneFiveStar = document.querySelector('[data-rating-star="history-11-5"]');
+      duneFiveStar.focus();
+      window.history.pushState({}, '', new URL('http://bookward.test/?view=decisions'));
+      window.dispatchEvent(new PopStateEvent('popstate'));
+      window.__flush();
+      await new Promise((r) => setTimeout(r, 25));
+
+      const focusedAfterHistoryPopstate = document.activeElement?.textContent?.trim() ?? null;
+      const focusedHistoryFilterPressed =
+        document.activeElement?.closest('[aria-label="Filter history"]')
+          ? document.activeElement.getAttribute('aria-pressed')
+          : null;
+
+      // Return to ReadingHistoryPanel, focus #reading-history-rating-filter, then popstate back to Discover (/)
+      window.history.pushState({}, '', new URL('http://bookward.test/?view=decisions&filter=read'));
+      window.dispatchEvent(new PopStateEvent('popstate'));
+      window.__flush();
+      for (let i = 0; i < 30 && !document.getElementById('reading-history-rating-filter'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+
+      document.getElementById('reading-history-rating-filter').focus();
+      window.history.pushState({}, '', new URL('http://bookward.test/'));
+      window.dispatchEvent(new PopStateEvent('popstate'));
+      window.__flush();
+      await new Promise((r) => setTimeout(r, 25));
+
+      const focusedAfterDiscoverPopstate =
+        document.activeElement?.getAttribute('data-card-action') ?? null;
+
+      return {
+        unhandled: [...window.__unhandledRejections],
+        initialHydrationTag,
+        focusedAfterHistoryPopstate,
+        focusedHistoryFilterPressed,
+        focusedAfterDiscoverPopstate,
+      };
+    })()`);
+
+    expect(popstateFocusOutcome).toEqual({
+      unhandled: [],
+      initialHydrationTag: "BODY",
+      focusedAfterHistoryPopstate: "All",
+      focusedHistoryFilterPressed: "true",
+      focusedAfterDiscoverPopstate: "save",
+    });
   });
 
   it("handles rejected Librarr imports across Discover, Shortlist, and Set up Librarr entry points with trigger focus restoration and accessible retry", async () => {
@@ -2271,13 +2342,15 @@ describe("rejected lazy chunk imports across Reading History, Librarr, and view 
       hasSettingsViewWrapper: boolean;
       headingText: string | null;
       alertText: string | null;
+      attemptsAfterFailure: number;
+      attemptsAfterRetry: number;
       focusedIdAfterRetry: string | null;
     }>(`(async () => {
       window.__resetTelemetry();
       window.__remount('http://bookward.test/?view=saved', {
         initialLibrarrConnected: 0,
       });
-      window.__armChunkFailure('SettingsView', { count: 1, delayMs: 15 });
+      window.__armChunkFailure('SettingsView', { count: 5, delayMs: 15 });
 
       const setupBtn = document.querySelector('button[data-card-action="librarr-setup"]');
       setupBtn.focus();
@@ -2287,7 +2360,8 @@ describe("rejected lazy chunk imports across Reading History, Librarr, and view 
       for (let i = 0; i < 30 && !document.querySelector('[data-view="settings"] [role="alert"]'); i++) {
         await new Promise((r) => setTimeout(r, 15));
       }
-      await new Promise((r) => setTimeout(r, 25));
+      await new Promise((r) => setTimeout(r, 40));
+      const attemptsAfterFailure = window.__chunkAttempts.SettingsView ?? 0;
 
       const settingsWrapper = document.querySelector('[data-view="settings"]');
       const headingText = settingsWrapper?.querySelector('h1[data-view-heading]')?.textContent?.trim() ?? null;
@@ -2296,6 +2370,7 @@ describe("rejected lazy chunk imports across Reading History, Librarr, and view 
         b.textContent?.includes('Try again'),
       );
 
+      window.__clearChunkFailures();
       retryBtn?.click();
       for (let i = 0; i < 30 && !document.getElementById('librarr-settings'); i++) {
         await new Promise((r) => setTimeout(r, 15));
@@ -2307,6 +2382,8 @@ describe("rejected lazy chunk imports across Reading History, Librarr, and view 
         hasSettingsViewWrapper: Boolean(settingsWrapper),
         headingText,
         alertText,
+        attemptsAfterFailure,
+        attemptsAfterRetry: window.__chunkAttempts.SettingsView ?? 0,
         focusedIdAfterRetry: document.activeElement?.id ?? null,
       };
     })()`);
@@ -2316,6 +2393,8 @@ describe("rejected lazy chunk imports across Reading History, Librarr, and view 
       hasSettingsViewWrapper: true,
       headingText: "Settings.",
       alertText: "Settings could not be loaded.",
+      attemptsAfterFailure: 1,
+      attemptsAfterRetry: 2,
       focusedIdAfterRetry: "librarr-settings",
     });
   });
@@ -2323,6 +2402,8 @@ describe("rejected lazy chunk imports across Reading History, Librarr, and view 
   it("handles rejected SourcesView and MarkReadModal chunk imports with coordinated view/card retry and focus restoration", async () => {
     const sourcesAndMarkReadOutcome = await session.evaluate<{
       unhandled: string[];
+      sourcesAttemptsAfterFailure: number;
+      sourcesAttemptsAfterRetry: number;
       sourcesAlertText: string | null;
       sourcesRecoveredHeading: string | null;
       markReadRestoredMenuTrigger: boolean;
@@ -2331,7 +2412,7 @@ describe("rejected lazy chunk imports across Reading History, Librarr, and view 
     }>(`(async () => {
       window.__resetTelemetry();
       window.__remount('http://bookward.test/');
-      window.__armChunkFailure('SourcesView', { count: 1, delayMs: 10 });
+      window.__armChunkFailure('SourcesView', { count: 5, delayMs: 10 });
 
       const sourcesNavBtn = Array.from(document.querySelectorAll('header nav button')).find(
         (b) => b.textContent?.includes('Sources'),
@@ -2342,18 +2423,21 @@ describe("rejected lazy chunk imports across Reading History, Librarr, and view 
       for (let i = 0; i < 30 && !document.querySelector('[data-view="sources"] [role="alert"]'); i++) {
         await new Promise((r) => setTimeout(r, 15));
       }
-      await new Promise((r) => setTimeout(r, 20));
+      await new Promise((r) => setTimeout(r, 40));
+      const sourcesAttemptsAfterFailure = window.__chunkAttempts.SourcesView ?? 0;
 
       const sourcesWrapper = document.querySelector('[data-view="sources"]');
       const sourcesAlertText = sourcesWrapper?.querySelector('[role="alert"]')?.textContent?.trim() ?? null;
       const sourcesRetryBtn = Array.from(sourcesWrapper?.querySelectorAll('button') ?? []).find(
         (b) => b.textContent?.includes('Try again'),
       );
+      window.__clearChunkFailures();
       sourcesRetryBtn?.click();
 
       for (let i = 0; i < 30 && !document.body.textContent?.includes('Speculative Review'); i++) {
         await new Promise((r) => setTimeout(r, 15));
       }
+      const sourcesAttemptsAfterRetry = window.__chunkAttempts.SourcesView ?? 0;
       const sourcesRecoveredHeading =
         document.querySelector('[data-view="sources"] h1[data-view-heading]')?.textContent?.trim() ?? null;
 
@@ -2401,6 +2485,8 @@ describe("rejected lazy chunk imports across Reading History, Librarr, and view 
 
       return {
         unhandled: [...window.__unhandledRejections],
+        sourcesAttemptsAfterFailure,
+        sourcesAttemptsAfterRetry,
         sourcesAlertText,
         sourcesRecoveredHeading,
         markReadRestoredMenuTrigger,
@@ -2409,8 +2495,10 @@ describe("rejected lazy chunk imports across Reading History, Librarr, and view 
       };
     })()`);
 
-      expect(sourcesAndMarkReadOutcome).toEqual({
+    expect(sourcesAndMarkReadOutcome).toEqual({
       unhandled: [],
+      sourcesAttemptsAfterFailure: 1,
+      sourcesAttemptsAfterRetry: 2,
       sourcesAlertText: "Sources could not be loaded.",
       sourcesRecoveredHeading: "Choose your sources.",
       markReadRestoredMenuTrigger: true,
@@ -2421,12 +2509,14 @@ describe("rejected lazy chunk imports across Reading History, Librarr, and view 
     // Cold-start Discover -> "Import reading history" (goToCsvImportSettings when SettingsView chunk rejects)
     const csvImportHandoffOutcome = await session.evaluate<{
       unhandled: string[];
+      attemptsAfterFailure: number;
+      attemptsAfterRetry: number;
       alertText: string | null;
       focusedIdAfterRetry: string | null;
     }>(`(async () => {
       window.__resetTelemetry();
       window.__remount('http://bookward.test/', { coldStart: true });
-      window.__armChunkFailure('SettingsView', { count: 1, delayMs: 15 });
+      window.__armChunkFailure('SettingsView', { count: 5, delayMs: 15 });
 
       const importBtn = Array.from(document.querySelectorAll('button')).find((b) =>
         b.textContent?.includes('Import reading history'),
@@ -2438,13 +2528,15 @@ describe("rejected lazy chunk imports across Reading History, Librarr, and view 
       for (let i = 0; i < 30 && !document.querySelector('[data-view="settings"] [role="alert"]'); i++) {
         await new Promise((r) => setTimeout(r, 15));
       }
-      await new Promise((r) => setTimeout(r, 20));
+      await new Promise((r) => setTimeout(r, 40));
+      const attemptsAfterFailure = window.__chunkAttempts.SettingsView ?? 0;
 
       const settingsWrapper = document.querySelector('[data-view="settings"]');
       const alertText = settingsWrapper?.querySelector('[role="alert"]')?.textContent?.trim() ?? null;
       const retryBtn = Array.from(settingsWrapper?.querySelectorAll('button') ?? []).find((b) =>
         b.textContent?.includes('Try again'),
       );
+      window.__clearChunkFailures();
       retryBtn?.click();
 
       for (let i = 0; i < 30 && !document.getElementById('csv-import-settings'); i++) {
@@ -2454,6 +2546,8 @@ describe("rejected lazy chunk imports across Reading History, Librarr, and view 
 
       return {
         unhandled: [...window.__unhandledRejections],
+        attemptsAfterFailure,
+        attemptsAfterRetry: window.__chunkAttempts.SettingsView ?? 0,
         alertText,
         focusedIdAfterRetry: document.activeElement?.id ?? null,
       };
@@ -2461,6 +2555,8 @@ describe("rejected lazy chunk imports across Reading History, Librarr, and view 
 
     expect(csvImportHandoffOutcome).toEqual({
       unhandled: [],
+      attemptsAfterFailure: 1,
+      attemptsAfterRetry: 2,
       alertText: "Settings could not be loaded.",
       focusedIdAfterRetry: "csv-import-settings",
     });

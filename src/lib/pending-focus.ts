@@ -47,6 +47,13 @@ export function resolvePendingActionFallback(
 			() => formElement?.closest?.('details')?.querySelector<HTMLElement>('summary') ?? null
 		];
 	}
+	if (key === 'clear-nyt-key' || key === 'clear-librarything-key') {
+		return [
+			'[data-unreadable-credentials-warning] button[type="submit"]:not(:disabled)',
+			'#backup-recovery button[type="submit"]:not(:disabled)',
+			'#backup-recovery'
+		];
+	}
 	if (key === 'goodreads-rss' || key === 'librarr' || key === 'source') {
 		return () =>
 			formElement?.querySelector<HTMLElement>('button[type="submit"]:not(:disabled)') ?? null;
@@ -226,12 +233,34 @@ export function captureReadHistoryDateFocus(
 	return null;
 }
 
+export function buildReadHistoryDateFocusFallbacks(params: {
+	itemId: number;
+	nextFocusId?: number | null;
+}): string[] {
+	const { itemId, nextFocusId = null } = params;
+	const targets: string[] = [];
+	if (nextFocusId !== null && nextFocusId !== itemId) {
+		targets.push(`#read-date-${nextFocusId}`);
+	}
+	targets.push(
+		`input[id^="read-date-"]:not(#read-date-${itemId})`,
+		'#reading-history-source-filter',
+		'#reading-history-rating-filter',
+		'[aria-label="Filter and sort read books"] select',
+		'[aria-label="History filters"] button[aria-pressed="true"]',
+		'[aria-label="Filter history"] button[aria-pressed="true"]',
+		'[data-view-heading]'
+	);
+	return targets;
+}
+
 export function reconcileReadHistoryDateFocus(params: {
 	doc: PendingFocusDocumentLike | null | undefined;
 	itemId: number;
 	targetKind: ReadHistoryDateFocusKind | null;
+	fallback?: FocusTarget | readonly FocusTarget[];
 }): void {
-	const { doc, itemId, targetKind } = params;
+	const { doc, itemId, targetKind, fallback } = params;
 	if (!doc || !targetKind) return;
 
 	const inputSelector = `#read-date-${itemId}`;
@@ -267,7 +296,14 @@ export function reconcileReadHistoryDateFocus(params: {
 		return;
 	}
 
-	resolveFocusTarget([primary, ...fallbackSelectors], doc as unknown as ParentNode)?.focus({
+	const candidates: FocusTarget[] = [primary, ...fallbackSelectors];
+	if (Array.isArray(fallback)) {
+		candidates.push(...fallback);
+	} else if (fallback !== undefined) {
+		candidates.push(fallback as FocusTarget);
+	}
+
+	resolveFocusTarget(candidates, doc as unknown as ParentNode)?.focus({
 		preventScroll: true
 	});
 }

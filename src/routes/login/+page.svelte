@@ -14,7 +14,11 @@
 	} from '#lib/form-errors.js';
 	import bookwardMark from '#lib/assets/bookward-mark.svg';
 
-	let { data, form: serverForm }: { data: PageData; form: ActionData } = $props();
+	type LoginPageData = Omit<PageData, 'error_tone'> & {
+		error_tone?: PageData['error_tone'];
+	};
+
+	let { data, form: serverForm }: { data: LoginPageData; form: ActionData } = $props();
 	let hookForm = $state<{ base: ActionData; state: NonNullable<StructuredFormState> } | null>(null);
 	const form = $derived(hookForm && hookForm.base === serverForm ? hookForm.state : serverForm);
 	const setHookFormError = (next: NonNullable<StructuredFormState> | null) => {
@@ -25,6 +29,12 @@
 	const loginCredentialError = $derived(Boolean(isCredentialError(form, 'login') && loginBanner));
 	const loginRateLimited = $derived(
 		Boolean(form && form.formId === 'login' && 'rateLimited' in form && form.rateLimited)
+	);
+	const loginAction = $derived(
+		data.manual_login || data.error || data.notice ? '?/login&manual=1' : '?/login'
+	);
+	const oidcStartHref = $derived(
+		`/auth/oidc/start?intent=login&next=${encodeURIComponent(data.next)}${data.manual_login ? '&prompt=select_account' : ''}`
 	);
 	const loginEnhanceOptions: EnhanceValidatedFormOptions = {
 		setFormError: setHookFormError,
@@ -132,6 +142,25 @@
 							{/snippet}
 						</FormField>
 						<FormField
+							id="setup-display-name"
+							label="Display name"
+							labelClass="block text-sm font-semibold text-surface-800-200"
+							hintClass="text-sm font-normal leading-6 text-surface-700-300"
+							hint="Optional — defaults to your username."
+							error={fieldError(form, 'setup', 'display_name')}
+						>
+							{#snippet children(field)}
+								<input
+									{...field}
+									class="input min-h-12 w-full"
+									name="display_name"
+									value={formValue(form, 'setup', 'display_name')}
+									autocomplete="name"
+									maxlength="160"
+								/>
+							{/snippet}
+						</FormField>
+						<FormField
 							id="setup-password"
 							label="Password"
 							labelClass="block text-sm font-semibold text-surface-800-200"
@@ -163,8 +192,14 @@
 					<h1 id="login-title" class="text-3xl font-semibold tracking-tight text-surface-950-50 sm:text-4xl">Sign in</h1>
 					<p class="mt-3 text-base leading-7 text-surface-700-300">Your Bookward profile opens automatically after you sign in.</p>
 					{#if data.notice}<p class="mt-5 rounded-xl border border-surface-300-700/60 p-3 text-sm leading-6 preset-tonal-surface" role="status">{data.notice}</p>{/if}
-					{#if data.error}<InlineAlert message={data.error} class="mt-5 border border-error-500/30 leading-6" />{/if}
-					<form class="mt-8 grid gap-5" method="POST" action="?/login" use:enhanceValidatedForm={loginEnhanceOptions}>
+					{#if data.error}
+						<InlineAlert
+							tone={data.error_tone ?? 'error'}
+							message={data.error}
+							class={`mt-5 border ${data.error_tone === 'warning' ? 'border-warning-500/30' : 'border-error-500/30'} leading-6`}
+						/>
+					{/if}
+					<form class="mt-8 grid gap-5" method="POST" action={loginAction} use:enhanceValidatedForm={loginEnhanceOptions}>
 						<input type="hidden" name="next" value={data.next} />
 						{#if loginBanner}
 							{#if loginRateLimited}
@@ -237,7 +272,7 @@
 						<div class="my-6 flex items-center gap-3 text-xs font-semibold uppercase tracking-[0.16em] text-surface-600-400">
 							<span class="h-px flex-1 bg-surface-300-700/50"></span><span>or</span><span class="h-px flex-1 bg-surface-300-700/50"></span>
 						</div>
-						<a class="btn btn-reflow min-h-12 w-full justify-between preset-tonal-surface text-left" href={`/auth/oidc/start?intent=login&next=${encodeURIComponent(data.next)}`}>
+						<a class="btn btn-reflow min-h-12 w-full justify-between preset-tonal-surface text-left" href={oidcStartHref}>
 							<span class="inline-flex min-w-0 items-center gap-2"><KeyRound size={16} class="shrink-0" /> <span>Continue with single sign-on</span></span><ArrowRight size={16} class="shrink-0" />
 						</a>
 					{/if}
