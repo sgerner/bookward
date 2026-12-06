@@ -156,9 +156,8 @@ def no_real_rate_limit_wait(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(covers, "_openlibrary_rate_sleep", advance_without_wait)
 
 
-@pytest.fixture(autouse=True)
-def block_non_loopback_sockets(monkeypatch: pytest.MonkeyPatch):
-    """Fail immediately on unmocked non-loopback TCP/UDP socket traffic."""
+def install_non_loopback_socket_guard(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Patch socket/asyncio/anyio/httpcore connect entrypoints to reject non-loopback hosts."""
     main_thread = threading.current_thread()
     background_failures: list[str] = []
 
@@ -260,6 +259,14 @@ def block_non_loopback_sockets(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(
         httpcore_anyio.AnyIOBackend, "connect_tcp", guarded_httpcore_anyio_connect
     )
+
+    return background_failures
+
+
+@pytest.fixture(autouse=True)
+def block_non_loopback_sockets(monkeypatch: pytest.MonkeyPatch):
+    """Fail immediately on unmocked non-loopback TCP/UDP socket traffic."""
+    background_failures = install_non_loopback_socket_guard(monkeypatch)
 
     yield
 

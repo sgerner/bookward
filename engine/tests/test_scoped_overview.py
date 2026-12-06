@@ -6,12 +6,13 @@ import json
 from pathlib import Path
 from typing import Any
 
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 import pytest
 
 from auth_helpers import authenticated_headers
 import afterword_engine.database as engine_database
-from afterword_engine import llm_reranker, main as main_module, profiles
+from afterword_engine import llm_reranker, main as main_module, profiles, secrets
 from afterword_engine.config import settings
 from afterword_engine.database import (
     connect,
@@ -393,3 +394,296 @@ def test_discover_view_and_parameterless_overview_preserve_contracts(
             seeded["saved_id"],
             seeded["imported_id"],
         }
+
+
+def _seed_non_llm_secrets_and_tokens() -> None:
+    with transaction() as con:
+        upsert_settings(
+            {
+                "nyt_api_key": "nyt-secret-key",
+                "librarr_api_key": "librarr-secret-key",
+                "embedding_api_key": "embedding-secret-key",
+                "association_google_books_api_key": "google-books-secret-key",
+                "association_librarything_api_key": "librarything-secret-key",
+                "digest_discord_webhook_url": "https://discord.example/webhook/secret",
+                "digest_smtp_username": "smtp-secret-user",
+                "digest_smtp_password": "smtp-secret-password",
+            },
+            connection=con,
+        )
+        con.execute(
+            "INSERT INTO settings(key,value,secret) VALUES('goodreads_rss_url',?,0) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=0",
+            (secrets.seal("https://www.goodreads.com/review/list_rss/123?key=rss-secret"),),
+        )
+        con.execute(
+            "INSERT INTO sources(name,url,kind,enabled,is_default) VALUES(?,?,?,?,0)",
+            ("Custom Sci-Fi Feed", "https://feeds.example/scifi.xml", "web", 1),
+        )
+    profiles.create_profile_api_token("legacy", "slice-token")
+
+
+def test_slice_only_requires_valid_view_parameter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_workspace(tmp_path, monkeypatch)
+    headers = authenticated_headers()
+
+    with pytest.raises(HTTPException) as missing_view_exc:
+        main_module.overview_payload(slice_only=True)
+    assert missing_view_exc.value.status_code == 400
+
+    with pytest.raises(HTTPException) as invalid_view_exc:
+        main_module.overview_payload(view="unknown", slice_only=True)  # type: ignore[arg-type]
+    assert invalid_view_exc.value.status_code == 400
+
+    with TestClient(app, headers=headers) as client:
+        res = client.get("/api/overview", params={"slice_only": "true"})
+        assert res.status_code == 400
+
+
+@pytest.mark.parametrize(
+    ("params", "expected_hydrated"),
+    [
+        (
+            {"view": "sources"},
+            {"discover": False, "saved": False, "decisions": False, "history": False},
+        ),
+        (
+            {"view": "settings"},
+            {"discover": False, "saved": False, "decisions": False, "history": True},
+        ),
+        (
+            {"view": "saved"},
+            {"discover": False, "saved": True, "decisions": False, "history": False},
+        ),
+        (
+            {"view": "decisions", "decision_limit": 2},
+            {"discover": False, "saved": False, "decisions": True, "history": False},
+        ),
+        (
+            {"view": "decisions", "filter": "read"},
+            {"discover": False, "saved": False, "decisions": False, "history": False},
+        ),
+    ],
+)
+def test_non_discover_slice_only_omits_sources_settings_and_skips_auth_connect_and_unseal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    params: dict[str, Any],
+    expected_hydrated: dict[str, bool],
+) -> None:
+    _seed_workspace(tmp_path, monkeypatch)
+    _seed_non_llm_secrets_and_tokens()
+    headers = authenticated_headers()
+
+    with TestClient(app, headers=headers) as client:
+        full_response = client.get("/api/overview", params=params)
+    assert full_response.status_code == 200
+    full_payload = full_response.json()
+    assert "sources" in full_payload
+    assert "settings" in full_payload
+    assert "sources" in full_payload["counts"]
+    assert "recommended_candidates" in full_payload["counts"]
+
+    unseal_calls: list[str] = []
+    original_unseal = secrets.unseal
+
+    def fail_unseal(value: str) -> str:
+        unseal_calls.append(value)
+        raise AssertionError("Non-Discover slice_only overview must never call unseal")
+
+    def fail_safe_settings(*args, **kwargs):
+        raise AssertionError("slice_only overview must never call safe_settings")
+
+    def fail_list_tokens(*args, **kwargs):
+        raise AssertionError("slice_only overview must never list API tokens")
+
+    monkeypatch.setattr(secrets, "unseal", fail_unseal)
+    monkeypatch.setattr(main_module, "safe_settings", fail_safe_settings)
+    monkeypatch.setattr(profiles, "list_profile_api_tokens", fail_list_tokens)
+
+    # Direct overview_payload(slice_only=True) must never open auth.sqlite3 via auth_connect.
+    original_auth_connect = profiles.auth_connect
+    auth_connect_calls = 0
+
+    def fail_auth_connect(*args, **kwargs):
+        nonlocal auth_connect_calls
+        auth_connect_calls += 1
+        raise AssertionError("overview_payload(slice_only=True) must never call auth_connect")
+
+    monkeypatch.setattr(profiles, "auth_connect", fail_auth_connect)
+    direct_payload = main_module.overview_payload(
+        view=params["view"],
+        filter=params.get("filter"),
+        decision_limit=params.get("decision_limit", 24),
+        slice_only=True,
+    )
+    assert auth_connect_calls == 0
+    assert unseal_calls == []
+    assert "sources" not in direct_payload
+    assert "settings" not in direct_payload
+
+    # Route-level GET /api/overview?...&slice_only=true: track SQL statements and auth_connect.
+    def counting_auth_connect(*args, **kwargs):
+        nonlocal auth_connect_calls
+        auth_connect_calls += 1
+        return original_auth_connect(*args, **kwargs)
+
+    monkeypatch.setattr(profiles, "auth_connect", counting_auth_connect)
+    connections = []
+    statements: list[str] = []
+    original_connect = main_module.connect
+
+    def tracking_connect():
+        con = original_connect()
+        con.set_trace_callback(statements.append)
+        connections.append(con)
+        return con
+
+    monkeypatch.setattr(main_module, "connect", tracking_connect)
+
+    with TestClient(app, headers=headers) as client:
+        auth_connect_calls = 0
+        connections.clear()
+        statements.clear()
+        slice_response = client.get(
+            "/api/overview",
+            params={**params, "slice_only": "true"},
+        )
+
+    assert slice_response.status_code == 200
+    payload = slice_response.json()
+    assert unseal_calls == []
+    assert len(connections) == 1
+    # Middleware resolves the session once; overview_payload itself opens zero auth connections.
+    assert auth_connect_calls == 1
+    assert not any("FROM settings" in stmt for stmt in statements)
+    assert not any("SELECT * FROM sources" in stmt for stmt in statements)
+    assert not any("SELECT COUNT(*) count FROM sources" in stmt for stmt in statements)
+    assert not any("notification_deliveries" in stmt for stmt in statements)
+
+    assert "sources" not in payload
+    assert "settings" not in payload
+    assert "sources" not in payload["counts"]
+    assert "recommended_candidates" not in payload["counts"]
+    assert payload["hydrated"] == expected_hydrated
+    for preserved_key in (
+        "preparation",
+        "jobs",
+        "recommendations",
+        "recommendations_has_more",
+        "recommendation_genres",
+        "decisions",
+        "decisions_has_more",
+        "decision_genres",
+        "recommendation_run_id",
+        "history",
+        "hydrated",
+    ):
+        assert payload[preserved_key] == full_payload[preserved_key]
+    for count_key in (
+        "reads",
+        "candidates",
+        "accepted_candidates",
+        "decision_candidates",
+        "shortlist_candidates",
+    ):
+        assert payload["counts"][count_key] == full_payload["counts"][count_key]
+    assert original_unseal is not None
+
+
+def test_discover_slice_only_decodes_only_llm_rerank_secret_and_skips_auth_connect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_workspace(tmp_path, monkeypatch)
+    _seed_non_llm_secrets_and_tokens()
+    headers = authenticated_headers()
+
+    llm_calls: list[dict[str, Any]] = []
+
+    def fake_rerank(read_rows, recommended, **kwargs):
+        llm_calls.append(kwargs)
+        return list(reversed(recommended)), {"applied": True, "reason": "ok"}
+
+    monkeypatch.setattr(main_module, "rerank_with_llm_sync", fake_rerank)
+
+    decrypted_plaintexts: list[str] = []
+    original_unseal = secrets.unseal
+
+    def tracking_unseal(value: str) -> str:
+        plaintext = original_unseal(value)
+        decrypted_plaintexts.append(plaintext)
+        return plaintext
+
+    def fail_list_tokens(*args, **kwargs):
+        raise AssertionError("discover slice_only overview must never list API tokens")
+
+    monkeypatch.setattr(secrets, "unseal", tracking_unseal)
+    monkeypatch.setattr(profiles, "list_profile_api_tokens", fail_list_tokens)
+
+    # Direct overview_payload(view='discover', slice_only=True) must never call auth_connect.
+    original_auth_connect = profiles.auth_connect
+    auth_connect_calls = 0
+
+    def fail_auth_connect(*args, **kwargs):
+        nonlocal auth_connect_calls
+        auth_connect_calls += 1
+        raise AssertionError("overview_payload(view='discover', slice_only=True) must never call auth_connect")
+
+    monkeypatch.setattr(profiles, "auth_connect", fail_auth_connect)
+    direct_discover = main_module.overview_payload(
+        view="discover",
+        recommendation_limit=1,
+        slice_only=True,
+    )
+    assert auth_connect_calls == 0
+    assert "sources" not in direct_discover
+    assert "settings" not in direct_discover
+    assert "sources" not in direct_discover["counts"]
+    assert "recommended_candidates" not in direct_discover["counts"]
+    assert len(llm_calls) == 1
+    assert llm_calls[0]["api_key"] == "sk-test-rerank-key"
+    assert decrypted_plaintexts == ["sk-test-rerank-key"]
+
+    # Route-level GET /api/overview?view=discover&slice_only=true
+    def counting_auth_connect(*args, **kwargs):
+        nonlocal auth_connect_calls
+        auth_connect_calls += 1
+        return original_auth_connect(*args, **kwargs)
+
+    monkeypatch.setattr(profiles, "auth_connect", counting_auth_connect)
+    decrypted_plaintexts.clear()
+    llm_calls.clear()
+
+    with TestClient(app, headers=headers) as client:
+        auth_connect_calls = 0
+        res = client.get(
+            "/api/overview",
+            params={
+                "view": "discover",
+                "recommendation_limit": 1,
+                "slice_only": "true",
+            },
+        )
+
+    assert res.status_code == 200
+    discover = res.json()
+    assert auth_connect_calls == 1
+    assert len(llm_calls) == 1
+    assert llm_calls[0]["api_key"] == "sk-test-rerank-key"
+    assert decrypted_plaintexts == ["sk-test-rerank-key"]
+    assert "sources" not in discover
+    assert "settings" not in discover
+    assert "sources" not in discover["counts"]
+    assert "recommended_candidates" not in discover["counts"]
+    assert discover["hydrated"] == {
+        "discover": True,
+        "saved": False,
+        "decisions": False,
+        "history": False,
+    }
+    assert len(discover["recommendation_run_id"]) >= 8
+    assert len(discover["recommendations"]) == 1
+    assert discover["recommendations"][0]["status"] == "recommended"
+    assert discover["recommendations_has_more"] is True

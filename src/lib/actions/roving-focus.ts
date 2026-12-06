@@ -53,6 +53,37 @@ export function nextRovingIndex(
 export function rovingFocus(node: HTMLElement, initialOptions: RovingFocusOptions = {}) {
 	let options = initialOptions;
 	let lastSelectedIndex = options.selectedIndex;
+	let destroyed = false;
+
+	const isNodeInert = (): boolean => {
+		if (typeof node.closest === 'function' && node.closest('[inert]')) {
+			return true;
+		}
+		let current: HTMLElement | null | undefined = node;
+		while (current) {
+			if ((current as HTMLElement & { inert?: boolean }).inert) return true;
+			current = current.parentElement;
+		}
+		return false;
+	};
+
+	const hasConnectedTarget = (target: EventTarget | null): boolean => {
+		if (!target || typeof target !== 'object') return false;
+		if (typeof Node !== 'undefined' && node instanceof Node) {
+			return (
+				target instanceof Node &&
+				target.isConnected &&
+				(target === node || node.contains(target))
+			);
+		}
+		if ('isConnected' in target && !(target as { isConnected?: boolean }).isConnected) {
+			return false;
+		}
+		if (target !== node && typeof node.contains === 'function' && !node.contains(target as Node)) {
+			return false;
+		}
+		return true;
+	};
 
 	const getItems = (): HTMLElement[] =>
 		Array.from(node.querySelectorAll<HTMLElement>(options.itemSelector ?? DEFAULT_ITEM_SELECTOR));
@@ -106,6 +137,7 @@ export function rovingFocus(node: HTMLElement, initialOptions: RovingFocusOption
 	};
 
 	const onKeydown = (event: KeyboardEvent) => {
+		if (destroyed) return;
 		const items = getItems();
 		if (items.length === 0) return;
 
@@ -133,6 +165,9 @@ export function rovingFocus(node: HTMLElement, initialOptions: RovingFocusOption
 	};
 
 	const onFocusIn = (event: FocusEvent) => {
+		if (destroyed || !node.isConnected || !hasConnectedTarget(event.target) || isNodeInert()) {
+			return;
+		}
 		const items = getItems();
 		const targetIndex = findTargetIndex(items, event.target);
 		if (targetIndex >= 0 && targetIndex !== activeIndex) {
@@ -141,6 +176,10 @@ export function rovingFocus(node: HTMLElement, initialOptions: RovingFocusOption
 	};
 
 	const onFocusOut = (event: FocusEvent) => {
+		const target = event.target;
+		if (destroyed || !node.isConnected || !hasConnectedTarget(target) || isNodeInert()) {
+			return;
+		}
 		const items = getItems();
 		if (items.length === 0) return;
 
@@ -161,9 +200,37 @@ export function rovingFocus(node: HTMLElement, initialOptions: RovingFocusOption
 		}
 
 		const resetIndex = resolveInitialIndex(items);
-		if (resetIndex >= 0) {
-			setActiveIndex(resetIndex, items);
+		if (resetIndex < 0) return;
+
+		// In Chromium (Blink), ContainerNode::RemoveChild dispatches focusout (relatedTarget === null)
+		// inside WillRemoveChild BEFORE unlinking the node or running action.destroy(), while Svelte 5's
+		// BLOCK_EFFECT is still active. Update DOM tabindex stops immediately, and defer reactive
+		// onActiveIndexChange to a microtask so detached/destroyed/inert teardowns are skipped cleanly.
+		if (!related && typeof Node !== 'undefined' && node instanceof Node) {
+			activeIndex = Math.max(0, Math.min(items.length - 1, resetIndex));
+			syncTabStops(items);
+			queueMicrotask(() => {
+				if (destroyed || !node.isConnected || !hasConnectedTarget(target) || isNodeInert()) {
+					return;
+				}
+				if (ownerDoc && typeof ownerDoc.hasFocus === 'function' && !ownerDoc.hasFocus()) {
+					return;
+				}
+				const activeEl = ownerDoc?.activeElement ?? null;
+				if (activeEl && (activeEl === node || node.contains(activeEl))) {
+					return;
+				}
+				const liveItems = getItems();
+				if (liveItems.length === 0) return;
+				const liveReset = resolveInitialIndex(liveItems);
+				if (liveReset >= 0) {
+					setActiveIndex(liveReset, liveItems);
+				}
+			});
+			return;
 		}
+
+		setActiveIndex(resetIndex, items);
 	};
 
 	syncTabStops();
@@ -173,6 +240,7 @@ export function rovingFocus(node: HTMLElement, initialOptions: RovingFocusOption
 
 	return {
 		update(nextOptions: RovingFocusOptions = {}) {
+			if (destroyed) return;
 			const selectionChanged = nextOptions.selectedIndex !== lastSelectedIndex;
 			options = nextOptions;
 			lastSelectedIndex = nextOptions.selectedIndex;
@@ -198,6 +266,7 @@ export function rovingFocus(node: HTMLElement, initialOptions: RovingFocusOption
 			syncTabStops(items);
 		},
 		destroy() {
+			destroyed = true;
 			node.removeEventListener('keydown', onKeydown);
 			node.removeEventListener('focusin', onFocusIn);
 			node.removeEventListener('focusout', onFocusOut);

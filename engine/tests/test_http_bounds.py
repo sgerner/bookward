@@ -27,8 +27,8 @@ from afterword_engine.http_bounds import (
     JSON_CONTENT_TYPES,
     ResponseTooLargeError,
     UnsupportedContentTypeError,
+    read_bounded_json_sync,
     stream_json_async,
-    stream_json_sync,
     stream_response_async,
 )
 from afterword_engine.secrets import seal
@@ -498,7 +498,8 @@ def test_gzip_compressed_bomb_counts_decompressed_bytes_async_and_sync() -> None
         tracemalloc.reset_peak()
         with httpx.Client(transport=httpx.MockTransport(sync_handler)) as sync_client:
             with pytest.raises(ResponseTooLargeError):
-                stream_json_sync(sync_client, "GET", "https://example.test/bomb", max_bytes=100_000)
+                with sync_client.stream("GET", "https://example.test/bomb") as sync_resp:
+                    read_bounded_json_sync(sync_resp, max_bytes=100_000)
         _cur_sync, peak_sync = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
@@ -518,7 +519,9 @@ def test_public_response_materialization_and_json_content_type_guards(monkeypatc
     )
     not_found_stream = CountingAsyncStream(b"ignored-404-body", 3)
     html_async_stream = CountingAsyncStream(b"<html>not json</html>", 5)
+    malformed_async_stream = CountingAsyncStream(b"{not-valid-json", 1)
     html_sync_stream = CountingSyncStream(b"<html>not json</html>", 5)
+    malformed_sync_stream = CountingSyncStream(b"{not-valid-json", 1)
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/isbn/9780593418574.json":
@@ -553,6 +556,13 @@ def test_public_response_materialization_and_json_content_type_guards(monkeypatc
                 stream=html_async_stream,
                 request=request,
             )
+        if request.url.path == "/malformed-json":
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/json"},
+                stream=malformed_async_stream,
+                request=request,
+            )
         raise AssertionError(f"Unexpected path: {request.url.path}")
 
     async def run():
@@ -574,6 +584,10 @@ def test_public_response_materialization_and_json_content_type_guards(monkeypatc
                 await stream_json_async(client, "GET", "https://example.test/html", max_bytes=100_000)
             with pytest.raises(InvalidContentLengthError):
                 await stream_json_async(client, "GET", "https://example.test/bad-length", max_bytes=100_000)
+            with pytest.raises(json.JSONDecodeError):
+                await stream_json_async(
+                    client, "GET", "https://example.test/malformed-json", max_bytes=100_000
+                )
             return ok_resp, missing_resp, streamed_resp
 
     ok_resp, missing_resp, streamed_resp = asyncio.run(run())
@@ -587,21 +601,35 @@ def test_public_response_materialization_and_json_content_type_guards(monkeypatc
     assert streamed_resp.json()["isbn_13"] == ["9780593418574"]
     assert html_async_stream.chunks_yielded == 0
     assert html_async_stream.closed is True
+    assert malformed_async_stream.chunks_yielded == 1
+    assert malformed_async_stream.closed is True
 
-    with httpx.Client(
-        transport=httpx.MockTransport(
-            lambda req: httpx.Response(
+    def sync_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/malformed-json":
+            return httpx.Response(
                 200,
-                headers={"content-type": "text/html"},
-                stream=html_sync_stream,
+                headers={"content-type": "application/json"},
+                stream=malformed_sync_stream,
                 request=req,
             )
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/html"},
+            stream=html_sync_stream,
+            request=req,
         )
-    ) as sync_client:
+
+    with httpx.Client(transport=httpx.MockTransport(sync_handler)) as sync_client:
         with pytest.raises(UnsupportedContentTypeError):
-            stream_json_sync(sync_client, "GET", "https://example.test/html", max_bytes=100_000)
+            with sync_client.stream("GET", "https://example.test/html") as sync_resp:
+                read_bounded_json_sync(sync_resp, max_bytes=100_000)
+        with pytest.raises(json.JSONDecodeError):
+            with sync_client.stream("GET", "https://example.test/malformed-json") as sync_resp:
+                read_bounded_json_sync(sync_resp, max_bytes=100_000)
     assert html_sync_stream.chunks_yielded == 0
     assert html_sync_stream.closed is True
+    assert malformed_sync_stream.chunks_yielded == 1
+    assert malformed_sync_stream.closed is True
 
 
 def test_catalog_and_quality_clients_reject_oversized_streams_and_fallback(monkeypatch) -> None:
@@ -809,12 +837,17 @@ def test_embeddings_rerankers_and_discord_enforce_byte_caps(database, monkeypatc
     monkeypatch.setattr(settings, "discord_max_bytes", 100_000)
     discord_stream = CountingAsyncStream(b"d" * 40_000, 10)
     secret_webhook = "https://discord.com/api/webhooks/999/super-secret-webhook-token"
-    respx.post(secret_webhook).mock(
+    discord_route = respx.post(
+        f"https://{PINNED_IP}/api/webhooks/999/super-secret-webhook-token"
+    ).mock(
         return_value=httpx.Response(200, headers={"content-type": "text/plain"}, stream=discord_stream)
     )
     with pytest.raises(RuntimeError, match="Discord webhook request failed") as discord_exc:
         asyncio.run(digest._send_discord({"discord_webhook_url": secret_webhook}, {"content": "hi"}))
     assert "super-secret-webhook-token" not in str(discord_exc.value)
+    assert discord_route.call_count == 1
+    assert discord_route.calls[0].request.headers["host"] == "discord.com"
+    assert discord_route.calls[0].request.extensions["sni_hostname"] == "discord.com"
     assert discord_stream.chunks_yielded == 3
     assert discord_stream.closed is True
 

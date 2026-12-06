@@ -35,6 +35,7 @@ export const GET: RequestHandler = async ({ url }) => {
         filter: view === "decisions" ? filter : undefined,
         recommendationLimit: 24,
         decisionLimit: 24,
+        sliceOnly: true,
       }),
     );
     return Response.json(mapOverviewSlicePayload(overview), {

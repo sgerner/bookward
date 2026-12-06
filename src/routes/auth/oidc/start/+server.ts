@@ -6,6 +6,7 @@ import {
 	accountLocationWithContext,
 	accountOidcStartErrorLocation,
 	loginOidcErrorLocation,
+	loginOidcStartErrorLocation,
 	persistOidcStartCookies
 } from '#lib/server/oidc-recovery.js';
 import { safeNext } from '#lib/server/safe-next.js';
@@ -13,15 +14,21 @@ import { safeNext } from '#lib/server/safe-next.js';
 export const GET: RequestHandler = async ({ url, cookies, locals }) => {
 	const rawIntent = url.searchParams.get('intent');
 	const intent = rawIntent === 'link' || rawIntent === 'enroll' ? rawIntent : 'login';
+	const prompt =
+		intent === 'login' && url.searchParams.get('prompt') === 'select_account'
+			? 'select_account'
+			: null;
 	const next = intent === 'login' ? safeNext(url.searchParams.get('next')) : '/';
 	const accountContext = accountContextFromStartUrl(url, locals?.user?.must_change_password);
+	const startQuery = new URLSearchParams({ intent });
+	if (prompt) startQuery.set('prompt', prompt);
 	let result: { authorization_url: string; csrf: string };
 	try {
 		result = await engine<{ authorization_url: string; csrf: string }>(
-			`/auth/oidc/start?intent=${intent}`
+			`/auth/oidc/start?${startQuery}`
 		);
 	} catch (error) {
-		if (intent === 'login') throw redirect(303, loginOidcErrorLocation('sso', next));
+		if (intent === 'login') throw redirect(303, loginOidcStartErrorLocation(error, next));
 		throw redirect(303, accountOidcStartErrorLocation(intent, error, accountContext));
 	}
 	let destination: URL;

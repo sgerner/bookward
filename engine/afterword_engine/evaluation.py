@@ -107,7 +107,7 @@ def _time(value: Any) -> datetime | None:
         if not raw:
             return None
         try:
-            result = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            result = datetime.fromisoformat(raw)
         except (TypeError, ValueError):
             try:
                 result = parsedate_to_datetime(raw)

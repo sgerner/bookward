@@ -215,6 +215,7 @@ def test_unread_calibre_librarything_and_bookwyrm_rows_insert_zero_reads_and_pre
     assert calibre_shelves == {
         ("Queued Space Opera", "to-read"),
         ("In Progress Thriller", "currently-reading"),
+        ("Abandoned Metadata Book", "did-not-finish"),
     }
 
     asyncio.run(score_all())
@@ -276,15 +277,20 @@ def test_unread_calibre_librarything_and_bookwyrm_rows_insert_zero_reads_and_pre
     ).encode("utf-8")
     assert import_csv(completed_librarything_tsv) == {"imported": 4, "source": "librarything_tsv"}
 
-    # 4. BookWyrm CSV: blank shelf_raw rows require read_at without stopped_dates; other blank rows skip.
+    # 4. BookWyrm CSV: a positive rating or finish date imports a completed read; stopped-only rows do not.
     unread_bookwyrm_csv = (
         "remote_id,title,author_text,shelf_name,rating,finish_dates,stopped_dates\n"
         "https://bw.example/1,Unshelved Undated BW,Author BW1,,4,  ,\n"
         "https://bw.example/2,Stopped With Finish BW,Author BW2,,3,2025-02-14,2025-02-10\n"
         "https://bw.example/3,Stopped Only BW,Author BW3,,,,2025-02-10\n"
     ).encode("utf-8")
-    assert import_csv(unread_bookwyrm_csv) == {"imported": 0, "source": "bookwyrm_csv"}
-    assert row("SELECT COUNT(*) count FROM reads WHERE source='bookwyrm_csv'")["count"] == 0
+    assert import_csv(unread_bookwyrm_csv) == {"imported": 2, "source": "bookwyrm_csv"}
+    assert row("SELECT COUNT(*) count FROM reads WHERE source='bookwyrm_csv'")["count"] == 2
+    assert row("SELECT rating, read_at FROM reads WHERE title='Unshelved Undated BW'") == {
+        "rating": 4.0,
+        "read_at": None,
+    }
+    assert row("SELECT read_at FROM reads WHERE title='Stopped With Finish BW'")["read_at"] == "2025-02-14"
 
     completed_bookwyrm_csv = (
         "remote_id,title,author_text,shelf_name,rating,finish_dates,stopped_dates\n"
@@ -441,7 +447,7 @@ def test_goodreads_rss_rfc2822_normalization_sorting_and_historical_attribution(
     assert python_sorted == titles_in_order
 
 
-def test_migration_43_repairs_rfc2822_read_dates_clears_fabricated_rss_outcomes_preserves_evidence_and_is_idempotent(
+def test_migration_44_repairs_rfc2822_read_dates_clears_fabricated_rss_outcomes_preserves_evidence_and_is_idempotent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     db_path = tmp_path / "v42-upgrade.db"
@@ -449,7 +455,7 @@ def test_migration_43_repairs_rfc2822_read_dates_clears_fabricated_rss_outcomes_
     monkeypatch.setattr(settings, "backup_dir", str(tmp_path / "v42-backups"))
 
     full_migrations = list(MIGRATIONS)
-    assert full_migrations[-1][0] == GOODREADS_RSS_STATE_REPAIR_MIGRATION_VERSION == 43
+    assert full_migrations[-1][0] == GOODREADS_RSS_STATE_REPAIR_MIGRATION_VERSION == 44
     monkeypatch.setattr(
         db_module,
         "MIGRATIONS",
@@ -464,7 +470,7 @@ def test_migration_43_repairs_rfc2822_read_dates_clears_fabricated_rss_outcomes_
         src_id = int(
             con.execute(
                 "INSERT INTO sources(name, url, kind, enabled) "
-                "VALUES('Mig43 Feed', 'https://example.com/mig43.xml', 'rss', 1) RETURNING id"
+                "VALUES('Mig44 Feed', 'https://example.com/mig44.xml', 'rss', 1) RETURNING id"
             ).fetchone()["id"]
         )
         cand_pre_midnight = _seed_discover_candidate(
@@ -570,7 +576,7 @@ def test_migration_43_repairs_rfc2822_read_dates_clears_fabricated_rss_outcomes_
     assert pre_evidence_outcomes_count == 4
     assert row("SELECT COUNT(*) count FROM jobs WHERE kind='score'")["count"] == 0
 
-    # Upgrade v42 -> v43
+    # Upgrade v42 -> v44 (the outcome evidence index is migration 43).
     monkeypatch.setattr(db_module, "MIGRATIONS", full_migrations)
     initialize(seed_demo=False)
 
@@ -628,7 +634,7 @@ def test_migration_43_repairs_rfc2822_read_dates_clears_fabricated_rss_outcomes_
     assert len(score_jobs) == 1
     assert score_jobs[0]["status"] == "queued"
 
-    # Idempotency: mark the queued job done and re-run initialize + migration 43 helper directly
+    # Idempotency: mark the queued job done and re-run initialize + migration 44 helper directly
     with transaction() as con:
         con.execute("UPDATE jobs SET status='done' WHERE kind='score'")
     initialize(seed_demo=False)

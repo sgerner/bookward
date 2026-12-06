@@ -41,6 +41,7 @@ from afterword_engine.ingestion import (
     normalize_source_filters,
     normalize_stored_candidate_subjects,
     parse_book_items,
+    parse_source_title,
     preview_source,
     refresh_missing_candidate_metadata,
     scan_source,
@@ -900,6 +901,7 @@ def test_preview_source_autodiscovers_atom_after_redirect_and_prioritizes_popula
 
     preview = asyncio.run(preview_source("https://newsletter.example.test/"))
     assert preview["url"] == "https://www.newsletter.example.test/atom.xml"
+    assert preview["title"] == "Book Dispatches"
     assert preview["content_type"] == "application/atom"
     assert preview["count"] == 1
     assert preview["sample"][0]["title"] == "The Left Hand of Darkness"
@@ -908,8 +910,7 @@ def test_preview_source_autodiscovers_atom_after_redirect_and_prioritizes_popula
         preview["sample"][0]["source_url"]
         == "https://www.newsletter.example.test/posts/left-hand"
     )
-    assert empty_rss.called and atom_feed.called
-    assert not backup_rss.called
+    assert empty_rss.called and atom_feed.called and backup_rss.called
     assert not comments_rss.called
 
 
@@ -999,10 +1000,19 @@ def test_autodiscovery_enforces_ssrf_caps_fetches_and_keeps_direct_html_single_f
     unused_feed = respx.get("https://93.184.216.34/unused-feed.xml").mock(
         return_value=httpx.Response(200, text="<rss/>", headers={"content-type": "application/rss+xml"})
     )
-    direct_preview = asyncio.run(preview_source("https://books.example.test/direct-books"))
+    direct_preview = asyncio.run(
+        preview_source("https://books.example.test/direct-books", lifecycle="one_time")
+    )
     assert direct_preview["count"] == 1
     assert direct_preview["url"] == "https://books.example.test/direct-books"
     assert not unused_feed.called
+
+    permanent_fallback = asyncio.run(
+        preview_source("https://books.example.test/direct-books", lifecycle="permanent")
+    )
+    assert permanent_fallback["count"] == 1
+    assert permanent_fallback["url"] == "https://books.example.test/direct-books"
+    assert unused_feed.called
 
 
 def test_discover_feed_urls_supports_json_feed_and_skips_generic_rest_links():
@@ -1520,6 +1530,449 @@ def test_parse_book_items_extracts_rss_and_atom_categories_and_strips_noise():
     ]
 
 
+def test_parse_book_items_extracts_entry_html_books_across_rss_atom_and_json_feeds_without_byline_pollution(
+    monkeypatch,
+):
+    rss = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"
+         xmlns:dc="http://purl.org/dc/elements/1.1/"
+         xmlns:content="http://purl.org/rss/1.0/modules/content/">
+      <channel>
+        <title>Speculative Dispatches</title>
+        <item>
+          <title>State of Speculative Publishing This Spring</title>
+          <dc:creator>Alex Journalist</dc:creator>
+          <description>&lt;p&gt;Industry notes and convention updates without book listings.&lt;/p&gt;</description>
+          <link>https://newsletter.example.test/posts/publishing-notes</link>
+        </item>
+        <item>
+          <title>10 Sci-Fi Books Arriving in February 2026</title>
+          <dc:creator>Alex Journalist</dc:creator>
+          <enclosure url="https://newsletter.example.test/images/roundup-banner.jpg" type="image/jpeg" length="12000" />
+          <description>Here are the biggest releases arriving this month.</description>
+          <category>Science Fiction</category>
+          <category>Books</category>
+          <content:encoded><![CDATA[
+            <h3><a href="https://bookshop.org/p/books/loss-protocol">Loss Protocol</a> by Paul McAuley (February 12th)</h3>
+            <p>Deep-space salvage goes wrong.</p>
+            <article class="book-card">
+              <h3 class="book-title"><a href="/books/guardian">A Guardian and a Thief</a></h3>
+              <span class="author-name">by Megha Majumdar</span>
+              <span class="genre-tag">Literary Fiction</span>
+              <div class="description"><p>Loyalty and survival in a flooded city.</p></div>
+              <img data-lazy-src="/covers/guardian.jpg" src="data:image/svg+xml;base64,placeholder" />
+            </article>
+          ]]></content:encoded>
+          <link>https://newsletter.example.test/2026/02/february-books</link>
+        </item>
+        <item>
+          <title>Midweek Classic Spotlight</title>
+          <dc:creator>Alex Journalist</dc:creator>
+          <enclosure url="https://newsletter.example.test/covers/dune.jpg" type="image/jpeg" length="14000" />
+          <category>Classic Science Fiction</category>
+          <description>&amp;lt;script type=&amp;quot;application/ld+json&amp;quot;&amp;gt;{&amp;quot;@context&amp;quot;:&amp;quot;https://schema.org&amp;quot;,&amp;quot;@type&amp;quot;:&amp;quot;Book&amp;quot;,&amp;quot;name&amp;quot;:&amp;quot;Dune&amp;quot;,&amp;quot;isbn&amp;quot;:&amp;quot;9780441172719&amp;quot;}&amp;lt;/script&amp;gt;&amp;lt;p&amp;gt;Paul Atreides arrives on Arrakis.&amp;lt;/p&amp;gt;</description>
+          <link>https://newsletter.example.test/posts/dune-spotlight</link>
+        </item>
+        <item>
+          <title>Book Review: Piranesi by Susanna Clarke</title>
+          <dc:creator>Alex Journalist</dc:creator>
+          <description>A boundless House of statues and tides.</description>
+          <category>Fantasy</category>
+          <link>https://newsletter.example.test/reviews/piranesi</link>
+        </item>
+        <item>
+          <title>The Left Hand of Darkness</title>
+          <author_name>Ursula K. Le Guin</author_name>
+          <book_description>An envoy visits the winter planet Gethen.</book_description>
+          <content:encoded><![CDATA[<h3>Compared with Ancillary Justice by Ann Leckie</h3><p>Comparative review note.</p>]]></content:encoded>
+          <link>https://newsletter.example.test/books/gethen</link>
+        </item>
+      </channel>
+    </rss>"""
+
+    monkeypatch.setattr(settings, "source_max_items", 2)
+    capped_rss = parse_book_items(
+        rss, "application/rss+xml", "https://newsletter.example.test/rss.xml"
+    )
+    assert [(item["title"], item["author"]) for item in capped_rss] == [
+        ("A Guardian and a Thief", "Megha Majumdar"),
+        ("Loss Protocol", "Paul McAuley"),
+    ]
+
+    monkeypatch.setattr(settings, "source_max_items", 250)
+    rss_items = parse_book_items(
+        rss, "application/rss+xml", "https://newsletter.example.test/rss.xml"
+    )
+    assert [(item["title"], item["author"]) for item in rss_items] == [
+        ("A Guardian and a Thief", "Megha Majumdar"),
+        ("Loss Protocol", "Paul McAuley"),
+        ("Dune", "Unknown author"),
+        ("Piranesi", "Susanna Clarke"),
+        ("The Left Hand of Darkness", "Ursula K. Le Guin"),
+    ]
+    by_title = {item["title"]: item for item in rss_items}
+    assert by_title["Loss Protocol"]["release_date"] == "2026-02-12"
+    assert by_title["Loss Protocol"]["cover_url"] == ""
+    assert by_title["Loss Protocol"]["description"] == "Deep-space salvage goes wrong."
+    assert by_title["Loss Protocol"]["genres"] == ["Science Fiction"]
+    assert by_title["A Guardian and a Thief"]["cover_url"] == "https://newsletter.example.test/covers/guardian.jpg"
+    assert by_title["A Guardian and a Thief"]["source_url"] == "https://newsletter.example.test/books/guardian"
+    assert by_title["A Guardian and a Thief"]["genres"] == ["Literary Fiction"]
+    assert by_title["Dune"]["isbn13"] == "9780441172719"
+    assert by_title["Dune"]["cover_url"] == "https://newsletter.example.test/covers/dune.jpg"
+    assert by_title["Dune"]["description"] == "Paul Atreides arrives on Arrakis."
+    assert by_title["Dune"]["genres"] == ["Classic Science Fiction"]
+
+    atom = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <feed xmlns="http://www.w3.org/2005/Atom">
+      <title>Transfer Orbit</title>
+      <entry>
+        <title>Weekly Streaming Adaptation Notes</title>
+        <author><name>Andrew Liptak</name></author>
+        <link href="https://www.andrewliptak.com/streaming-notes/" />
+        <summary>Adaptation news without book picks.</summary>
+      </entry>
+      <entry>
+        <title>New Science Fiction Books Out This Week</title>
+        <author><name>Andrew Liptak</name></author>
+        <link href="https://www.andrewliptak.com/new-scifi-books-2026/" />
+        <category term="Science Fiction" />
+        <content type="xhtml">
+          <div xmlns="http://www.w3.org/1999/xhtml">
+            <h3><a href="https://bookshop.org/p/books/orbital">Orbital</a> by Samantha Harvey</h3>
+            <p>Six astronauts orbit Earth over twenty-four hours.</p>
+            <h3><a href="https://bookshop.org/p/books/translation-state">Translation State</a> by Ann Leckie</h3>
+            <p>An interstellar mystery of identity and diplomacy.</p>
+          </div>
+        </content>
+      </entry>
+    </feed>"""
+    atom_roundup = parse_book_items(
+        atom, "application/atom+xml", "https://www.andrewliptak.com/atom.xml"
+    )
+    assert [(item["title"], item["author"], item["genres"]) for item in atom_roundup] == [
+        ("Orbital", "Samantha Harvey", ["Science Fiction"]),
+        ("Translation State", "Ann Leckie", ["Science Fiction"]),
+    ]
+
+    json_feed = {
+        "version": "https://jsonfeed.org/version/1.1",
+        "title": "Book Newsletter",
+        "authors": [{"name": "Desk Editor"}],
+        "home_page_url": "https://newsletter.example.test/",
+        "feed_url": "https://newsletter.example.test/feed.json",
+        "items": [
+            {
+                "id": "thread-1",
+                "title": "Open Subscriber Discussion Thread",
+                "content_html": "<p>Tell us what you are reading this weekend.</p>",
+                "url": "/posts/open-thread",
+            },
+            {
+                "id": "roundup-1",
+                "title": "Spring Fantasy & Speculative Preview",
+                "image": "/banners/spring-roundup.jpg",
+                "summary": "Two standout speculative releases to preorder.",
+                "tags": ["Fantasy", "Book Reviews"],
+                "url": "/posts/spring-preview",
+                "content_html": (
+                    "<section>"
+                    "<h3><a href='/books/call-and-response'>Call and Response</a></h3>"
+                    "<h4>Christopher Caldwell. Neon Hemlock, $28 (188p) ISBN 978-1-966503-14-9</h4>"
+                    "<p>Stories of the fantastic.</p>"
+                    "<h3><a href='https://bookshop.org/p/books/spear'>The Spear Cuts Through Water</a> by Simon Jimenez</h3>"
+                    "<p>A mythic journey across a fallen empire.</p>"
+                    "</section>"
+                ),
+            },
+            {
+                "id": "review-1",
+                "title": "Review of Martyr! by Kaveh Akbar",
+                "authors": [{"name": "Desk Editor"}],
+                "summary": "A poet searches for meaning across art and grief.",
+                "url": "/reviews/martyr",
+                "tags": ["Literary Fiction"],
+            },
+        ],
+    }
+    json_items = parse_book_items(
+        json.dumps(json_feed).encode("utf-8"),
+        "application/feed+json",
+        "https://newsletter.example.test/feed.json",
+    )
+    assert [(item["title"], item["author"]) for item in json_items] == [
+        ("Call and Response", "Christopher Caldwell"),
+        ("The Spear Cuts Through Water", "Simon Jimenez"),
+        ("Martyr!", "Kaveh Akbar"),
+    ]
+    assert json_items[0]["isbn13"] == "9781966503149"
+    assert json_items[0]["cover_url"] == ""
+    assert json_items[0]["description"] == "Stories of the fantastic."
+    assert json_items[0]["genres"] == ["Fantasy"]
+    assert json_items[1]["cover_url"] == ""
+    assert json_items[1]["genres"] == ["Fantasy"]
+    assert json_items[2]["author"] == "Kaveh Akbar"
+
+
+@respx.mock
+def test_roundup_feeds_autodiscover_and_pass_opml_sync_verification(database, monkeypatch):
+    from afterword_engine.quality import APPLE_BOOKS_SEARCH, audit_candidates
+
+    dns_map = {
+        "www.andrewliptak.com": "93.184.216.34",
+        "andrewliptak.com": "93.184.216.34",
+        "dispatches.example.test": "93.184.216.35",
+        "shelf.example.test": "93.184.216.36",
+    }
+
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        ip = dns_map.get(str(host).lower().rstrip("."), "93.184.216.34")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+
+    with transaction() as con:
+        con.execute("UPDATE sources SET enabled=0 WHERE kind='web'")
+        con.execute("DELETE FROM candidates")
+
+    editorial_rss = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"
+         xmlns:dc="http://purl.org/dc/elements/1.1/"
+         xmlns:content="http://purl.org/rss/1.0/modules/content/">
+      <channel>
+        <title>Transfer Orbit</title>
+        <link>https://www.andrewliptak.com/</link>
+        <item>
+          <title>Convention Schedule and Travel Notes</title>
+          <dc:creator>Andrew Liptak</dc:creator>
+          <description>&lt;p&gt;Panels and travel plans for the month.&lt;/p&gt;</description>
+          <link>https://www.andrewliptak.com/convention-schedule/</link>
+        </item>
+        <item>
+          <title>New Sci-Fi and Fantasy Books in February 2026</title>
+          <dc:creator>Andrew Liptak</dc:creator>
+          <link>https://www.andrewliptak.com/sci-fi-books-february-2026/</link>
+          <category>Science Fiction</category>
+          <content:encoded><![CDATA[
+            <h3><a href="https://bookshop.org/p/books/loss-protocol">Loss Protocol</a> by Paul McAuley (February 12th)</h3>
+            <p>Deep-space mystery aboard an abandoned station.</p>
+            <script type="application/ld+json">
+              {"@context": "https://schema.org", "@type": "Book", "name": "Dune", "isbn": "9780441172719"}
+            </script>
+          ]]></content:encoded>
+        </item>
+      </channel>
+    </rss>"""
+
+    essays_only_rss = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/">
+      <channel>
+        <title>Editorial Essays</title>
+        <item>
+          <title>Why Science Fiction Television Budgets Changed</title>
+          <dc:creator>Andrew Liptak</dc:creator>
+          <description>Commentary without books.</description>
+          <link>https://www.andrewliptak.com/tv-budgets/</link>
+        </item>
+      </channel>
+    </rss>"""
+
+    respx.get("https://93.184.216.34/").mock(
+        return_value=httpx.Response(
+            200,
+            headers={"content-type": "text/html; charset=utf-8"},
+            text=(
+                "<html><head>"
+                "<link rel='alternate' type='application/rss+xml' href='/essays.xml' />"
+                "<link rel='alternate' type='application/rss+xml' href='/rss.xml' />"
+                "</head><body><h1>Transfer Orbit</h1><p>Speculative fiction newsletter.</p></body></html>"
+            ),
+        )
+    )
+    respx.get("https://93.184.216.34/essays.xml").mock(
+        return_value=httpx.Response(
+            200, headers={"content-type": "application/rss+xml"}, content=essays_only_rss
+        )
+    )
+    respx.get("https://93.184.216.34/rss.xml").mock(
+        return_value=httpx.Response(
+            200, headers={"content-type": "application/rss+xml"}, content=editorial_rss
+        )
+    )
+    respx.get("https://93.184.216.35/feed.json").mock(
+        return_value=httpx.Response(
+            200,
+            headers={"content-type": "application/feed+json"},
+            text=json.dumps(
+                {
+                    "version": "https://jsonfeed.org/version/1.1",
+                    "title": "Weekend Book Roundup",
+                    "authors": [{"name": "Newsletter Critic"}],
+                    "items": [
+                        {
+                            "id": "housekeeping",
+                            "title": "Holiday Mailbag",
+                            "content_html": "<p>Reader questions and schedule updates.</p>",
+                            "url": "https://dispatches.example.test/posts/mailbag",
+                        },
+                        {
+                            "id": "roundup",
+                            "title": "Two Must-Read Fantasy Novels",
+                            "url": "https://dispatches.example.test/posts/two-novels",
+                            "content_html": (
+                                "<h3><a href='https://bookshop.org/p/books/piranesi'>Piranesi</a> by Susanna Clarke</h3>"
+                                "<p>A house of infinite halls and statues.</p>"
+                                "<h3><a href='https://bookshop.org/p/books/loss-protocol'>Loss Protocol</a> by Paul McAuley</h3>"
+                                "<p>Deep-space mystery.</p>"
+                            ),
+                        },
+                    ],
+                }
+            ),
+        )
+    )
+    respx.get("https://93.184.216.36/atom.xml").mock(
+        return_value=httpx.Response(
+            200,
+            headers={"content-type": "application/atom+xml"},
+            content=b"""<?xml version="1.0" encoding="UTF-8"?>
+            <feed xmlns="http://www.w3.org/2005/Atom">
+              <title>Reader Shelf</title>
+              <entry>
+                <title>Orbital</title>
+                <author><name>Samantha Harvey</name></author>
+                <link href="https://shelf.example.test/books/orbital" />
+                <summary>Six astronauts circle Earth.</summary>
+              </entry>
+            </feed>""",
+        )
+    )
+
+    def ol_handler(request: httpx.Request) -> httpx.Response:
+        params = dict(request.url.params)
+        query_blob = " ".join(str(v) for v in params.values())
+        if params.get("isbn") == "9780441172719" or "Dune" in query_blob:
+            return httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "/works/OL893415W",
+                            "title": "Dune",
+                            "author_name": ["Frank Herbert"],
+                            "isbn": ["9780441172719"],
+                        }
+                    ]
+                },
+            )
+        if "Loss Protocol" in query_blob:
+            return httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "/works/OL900001W",
+                            "title": "Loss Protocol",
+                            "author_name": ["Paul McAuley"],
+                            "isbn": ["9781399610001"],
+                        }
+                    ]
+                },
+            )
+        if "Piranesi" in query_blob:
+            return httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "/works/OL20856847W",
+                            "title": "Piranesi",
+                            "author_name": ["Susanna Clarke"],
+                            "isbn": ["9781635575637"],
+                        }
+                    ]
+                },
+            )
+        if "Orbital" in query_blob:
+            return httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "/works/OL900002W",
+                            "title": "Orbital",
+                            "author_name": ["Samantha Harvey"],
+                            "isbn": ["9780802161543"],
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"docs": []})
+
+    respx.get(OPEN_LIBRARY_SEARCH).mock(side_effect=ol_handler)
+    respx.get(url__regex=r"^https://openlibrary\.org/works/OL\d+W\.json$").mock(
+        return_value=httpx.Response(200, json={"description": "Catalog work description."})
+    )
+    respx.get(GOOGLE_BOOKS_SEARCH).mock(return_value=httpx.Response(200, json={"items": []}))
+    respx.get(APPLE_BOOKS_SEARCH).mock(return_value=httpx.Response(200, json={"results": []}))
+
+    preview = asyncio.run(preview_source("https://www.andrewliptak.com/"))
+    assert preview["url"] == "https://www.andrewliptak.com/rss.xml"
+    assert preview["count"] == 2
+    assert [(item["title"], item["author"]) for item in preview["sample"]] == [
+        ("Dune", "Unknown author"),
+        ("Loss Protocol", "Paul McAuley"),
+    ]
+
+    opml_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <opml version="2.0">
+      <body>
+        <outline type="rss" text="Transfer Orbit" xmlUrl="https://www.andrewliptak.com/rss.xml" />
+        <outline type="rss" text="Weekend Roundup" xmlUrl="https://dispatches.example.test/feed.json" />
+        <outline type="rss" text="Reader Shelf" xmlUrl="https://shelf.example.test/atom.xml" />
+      </body>
+    </opml>"""
+
+    headers = authenticated_headers()
+    with TestClient(app) as client:
+        imported = client.post(
+            "/api/sources/opml",
+            headers=headers,
+            files={"file": ("roundups.opml", opml_xml, "text/x-opml")},
+        )
+        assert imported.status_code == 200, imported.text
+        source_ids = tuple(imported.json()["source_ids"])
+        assert len(source_ids) == 3
+
+    sync_result = asyncio.run(handle_job("sync"))
+    assert not sync_result["errors"]
+    asyncio.run(audit_candidates(only_pending=False))
+    main.sync_post_audit_source_health()
+
+    source_statuses = {
+        item["name"]: item["last_status"]
+        for item in rows("SELECT name, last_status FROM sources WHERE id IN (?,?,?)", source_ids)
+    }
+    assert source_statuses == {
+        "Transfer Orbit": "ok:2",
+        "Weekend Roundup": "ok:2",
+        "Reader Shelf": "ok:1",
+    }
+    stored = {
+        (item["title"], item["author"]): item["quality_status"]
+        for item in rows(
+            "SELECT c.title, c.author, q.quality_status "
+            "FROM candidates c JOIN candidate_quality q ON q.candidate_id = c.id"
+        )
+    }
+    assert stored == {
+        ("Loss Protocol", "Paul McAuley"): "accepted",
+        ("Dune", "Frank Herbert"): "accepted",
+        ("Piranesi", "Susanna Clarke"): "accepted",
+        ("Orbital", "Samantha Harvey"): "accepted",
+    }
+
+
 def test_scan_source_applies_filters_and_removes_stale_unmatched_candidates(database, monkeypatch):
     async def fake_fetch(_url):
         return "application/json", [
@@ -1681,7 +2134,9 @@ def test_failed_discord_delivery_does_not_persist_webhook_secret(database, monke
         lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("162.159.135.42", 443))],
     )
     secret_url = "https://discord.com/api/webhooks/123/webhook-secret"
-    route = respx.post(secret_url).mock(return_value=httpx.Response(500))
+    route = respx.post("https://162.159.135.42/api/webhooks/123/webhook-secret").mock(
+        return_value=httpx.Response(500)
+    )
     config = {
         "digest_enabled": "1",
         "digest_channels": "discord",
@@ -3716,6 +4171,570 @@ def test_tracked_recommendations_defers_url_formatting_until_after_pagination(da
     assert fallback_served[0]["source_url"] == "https://openlibrary.org/works/OL501W"
     assert fallback_served[2]["cover_url"] == "https://books.example./covers/three.jpg"
 
+
+def test_tracked_recommendations_defers_provenance_hydration_until_after_pagination(
+    database, monkeypatch
+):
+    import afterword_engine.main as main_module
+    from afterword_engine.decision_evidence import load_decision_evidence
+
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM candidate_quality")
+        con.execute("DELETE FROM metadata_field_provenance")
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE enabled=1 LIMIT 1"
+        ).fetchone()["id"]
+        next_work_seq = 5000
+
+        def insert_candidate(
+            title: str,
+            author: str,
+            *,
+            genres: list[str],
+            status: str,
+            score_val: float,
+            series_tags: list[str] | None = None,
+        ) -> int:
+            nonlocal next_work_seq
+            next_work_seq += 1
+            work_id = f"/works/OL{next_work_seq}W"
+            cur = con.execute(
+                """INSERT INTO candidates(
+                    title,author,description,cover_url,source_url,source_id,
+                    release_date,date_kind,genres,score,explanation,status,normalized_key
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    title,
+                    author,
+                    f"Summary for {title}",
+                    f"https://covers.openlibrary.org/b/id/{next_work_seq}-L.jpg",
+                    f"https://openlibrary.org{work_id}",
+                    source_id,
+                    "2026-02-01",
+                    "day",
+                    json.dumps(genres),
+                    score_val,
+                    json.dumps(["Matched"]),
+                    status,
+                    normalize_key(title, author),
+                ),
+            )
+            cid = int(cur.lastrowid)
+            con.execute(
+                """INSERT OR REPLACE INTO candidate_quality(
+                    candidate_id,quality_status,quality_score,audit_version,metadata_version,work_id,provider
+                ) VALUES(?,?,?,?,?,?,?)""",
+                (
+                    cid,
+                    "accepted",
+                    1.0,
+                    "builtin-curated-v1",
+                    "catalog-metadata-v1",
+                    work_id,
+                    "openlibrary",
+                ),
+            )
+            if status == "rejected":
+                con.execute(
+                    "INSERT INTO feedback(candidate_id,action) VALUES(?,?)",
+                    (cid, "reject"),
+                )
+            if series_tags:
+                con.execute(
+                    """INSERT INTO metadata_field_provenance(
+                        entity_type,entity_id,field,provider,source_payload
+                    ) VALUES('candidate',?,'genres','openlibrary',?)""",
+                    (cid, json.dumps({"payload": {"series_tags": series_tags}})),
+                )
+            return cid
+
+        obelisk_id = insert_candidate(
+            "The Obelisk Gate",
+            "N. K. Jemisin",
+            genres=["Science Fiction", "Fantasy"],
+            status="recommended",
+            score_val=99.0,
+            series_tags=["series:The Broken Earth"],
+        )
+        hell_bent_id = insert_candidate(
+            "Hell Bent",
+            "Leigh Bardugo",
+            genres=["Fantasy", "series:alex_stern", "Dark Academia"],
+            status="recommended",
+            score_val=98.0,
+        )
+        expanse_id = insert_candidate(
+            "Caliban's War (The Expanse, #2)",
+            "James S. A. Corey",
+            genres=["Science Fiction"],
+            status="recommended",
+            score_val=97.0,
+        )
+        piranesi_id = insert_candidate(
+            "Piranesi",
+            "Susanna Clarke",
+            genres=["Fantasy"],
+            status="recommended",
+            score_val=96.0,
+        )
+        tail_ids = [
+            insert_candidate(
+                f"Pool Tail Book {idx}",
+                f"Tail Author {idx}",
+                genres=["Literary Fiction"] if idx >= 4 else ["Fantasy"],
+                status="recommended",
+                score_val=round(90.0 - idx * 0.1, 3),
+                series_tags=["series:Tail Saga"] if idx % 10 == 0 else None,
+            )
+            for idx in range(196)
+        ]
+        saved_first_id = insert_candidate(
+            "Shadow and Bone",
+            "Leigh Bardugo",
+            genres=["Fantasy", "series:the_grishaverse"],
+            status="saved",
+            score_val=85.0,
+        )
+        saved_second_id = insert_candidate(
+            "Saved Second Book",
+            "Saved Writer Two",
+            genres=["Literary Fiction"],
+            status="saved",
+            score_val=84.0,
+            series_tags=["series:Unused Lookahead"],
+        )
+        rejected_first_id = insert_candidate(
+            "First Rejected Book",
+            "Rejected Writer One",
+            genres=["Literary Fiction"],
+            status="rejected",
+            score_val=40.0,
+            series_tags=["series:Rejected Trilogy"],
+        )
+        rejected_second_id = insert_candidate(
+            "Second Rejected Book",
+            "Rejected Writer Two",
+            genres=["Literary Fiction"],
+            status="rejected",
+            score_val=12.0,
+            series_tags=["series:Second Rejected Trilogy"],
+        )
+
+    # Direct recommendation_list callers keep hydrate_series=True by default
+    direct_hydrated = recommendation_list(status="recommended", limit=4, format_urls=False)
+    assert [item["series_label"] for item in direct_hydrated] == [
+        "The Broken Earth",
+        "Alex Stern",
+        "The Expanse #2",
+        None,
+    ]
+    assert direct_hydrated[1]["genres"] == ["Fantasy", "Dark Academia"]
+    assert all("_raw_genres" not in item for item in direct_hydrated)
+
+    provenance_batches: list[list[int]] = []
+    provenance_connections: list[object] = []
+    derive_calls: list[str] = []
+    real_load_prov = main_module._load_candidate_provenance_series_tags
+    real_derive_series = main_module.derive_series_label
+
+    def counting_load_prov(candidate_ids, connection=None):
+        provenance_batches.append(sorted(int(cid) for cid in candidate_ids if cid is not None))
+        provenance_connections.append(connection)
+        return real_load_prov(candidate_ids, connection)
+
+    def counting_derive_series(title, raw_subjects=None):
+        derive_calls.append(str(title or ""))
+        return real_derive_series(title, raw_subjects)
+
+    monkeypatch.setattr(
+        main_module, "_load_candidate_provenance_series_tags", counting_load_prov
+    )
+    monkeypatch.setattr(main_module, "derive_series_label", counting_derive_series)
+
+    unhydrated = recommendation_list(
+        status="recommended", limit=4, format_urls=False, hydrate_series=False
+    )
+    assert provenance_batches == []
+    assert derive_calls == []
+    assert all("series_label" not in item for item in unhydrated)
+    assert unhydrated[1]["genres"] == ["Fantasy", "Dark Academia"]
+    assert unhydrated[1]["_raw_genres"] == ["Fantasy", "series:alex_stern", "Dark Academia"]
+
+    # First Discover page hydrates only the 8 sliced IDs out of 200 recommended candidates
+    served, run_id = main_module.tracked_recommendations(
+        status="recommended", limit=8, offset=0
+    )
+    assert len(served) == 8
+    expected_first_page_ids = sorted(
+        [obelisk_id, hell_bent_id, expanse_id, piranesi_id, *tail_ids[:4]]
+    )
+    assert provenance_batches == [expected_first_page_ids]
+    assert len(derive_calls) == 8
+    assert served[0]["series_label"] == "The Broken Earth"
+    assert served[1]["series_label"] == "Alex Stern"
+    assert served[1]["genres"] == ["Fantasy", "Dark Academia"]
+    assert served[2]["series_label"] == "The Expanse #2"
+    assert served[3]["series_label"] is None
+    assert served[4]["series_label"] == "Tail Saga #0"
+    assert all("_raw_genres" not in item for item in served)
+
+    with main_module.connect() as con:
+        evidence = load_decision_evidence(con, run_id)
+    assert evidence is not None and evidence["capture_status"] == "complete"
+    assert len(evidence["decision"]["pools"]["base"]) == 200
+    assert all("_raw_genres" not in item for item in evidence["decision"]["pools"]["base"])
+    assert all("series_label" not in item for item in evidence["decision"]["pools"]["base"])
+    assert all("_raw_genres" not in item for item in evidence["decision"]["pools"]["final"])
+    for exposure in evidence["served_exposures"]:
+        snap = json.loads(exposure["candidate_snapshot_json"])
+        assert "_raw_genres" not in snap
+        assert "series_label" not in snap
+
+    # Discover scroll page (offset=24, limit=8) hydrates only the 8 scrolled IDs
+    provenance_batches.clear()
+    derive_calls.clear()
+    paged_slice, paged_run_id, paged_has_more = main_module.tracked_recommendations_page(
+        status="recommended", limit=8, offset=24
+    )
+    assert len(paged_slice) == 8
+    assert paged_run_id
+    assert paged_has_more is True
+    assert provenance_batches == [sorted(int(item["id"]) for item in paged_slice)]
+    assert len(derive_calls) == 8
+    assert all("_raw_genres" not in item for item in paged_slice)
+
+    # Overview payload (view=None and view="discover") hydrates only sliced cards
+    provenance_batches.clear()
+    provenance_connections.clear()
+    derive_calls.clear()
+    overview = main_module.overview_payload(recommendation_limit=4, decision_limit=1)
+    assert len(overview["recommendations"]) == 6  # 4 recommended + 2 saved
+    assert len(overview["decisions"]) == 1
+    assert provenance_batches == [
+        sorted([obelisk_id, hell_bent_id, expanse_id, piranesi_id, saved_first_id, saved_second_id])
+    ]
+    assert provenance_connections[0] is not None
+    assert len(derive_calls) == 7  # 6 recommendations + 1 decision card
+    assert all("_raw_genres" not in item for item in overview["recommendations"])
+    assert all("_raw_genres" not in item for item in overview["decisions"])
+
+    provenance_batches.clear()
+    derive_calls.clear()
+    discover_overview = main_module.overview_payload(
+        view="discover", recommendation_limit=4
+    )
+    assert len(discover_overview["recommendations"]) == 4
+    assert provenance_batches == [
+        sorted([obelisk_id, hell_bent_id, expanse_id, piranesi_id])
+    ]
+    assert len(derive_calls) == 4
+    assert all("_raw_genres" not in item for item in discover_overview["recommendations"])
+
+    # Genre filter with empty search defers hydration until after pagination
+    provenance_batches.clear()
+    derive_calls.clear()
+    fantasy_page, _ = main_module.tracked_recommendations(
+        status="recommended", genre="Fantasy", limit=2, offset=0
+    )
+    assert [item["id"] for item in fantasy_page] == [obelisk_id, hell_bent_id]
+    assert provenance_batches == [sorted([obelisk_id, hell_bent_id])]
+    assert len(derive_calls) == 2
+    assert [item["series_label"] for item in fantasy_page] == [
+        "The Broken Earth",
+        "Alex Stern",
+    ]
+    assert all("_raw_genres" not in item for item in fantasy_page)
+
+    # Genre + non-empty search matches genre first, hydrates only Fantasy items,
+    # matches provenance series_tags, and never re-queries post-slice (including standalone None)
+    provenance_batches.clear()
+    derive_calls.clear()
+    searched_series, _ = main_module.tracked_recommendations(
+        status="recommended", genre="Fantasy", search="Broken Earth", limit=8, offset=0
+    )
+    assert [item["id"] for item in searched_series] == [obelisk_id]
+    assert searched_series[0]["series_label"] == "The Broken Earth"
+    expected_fantasy_ids = sorted([obelisk_id, hell_bent_id, piranesi_id, *tail_ids[:4]])
+    assert provenance_batches == [expected_fantasy_ids]
+    assert len(derive_calls) == len(expected_fantasy_ids)
+    assert all("_raw_genres" not in item for item in searched_series)
+
+    provenance_batches.clear()
+    derive_calls.clear()
+    searched_standalone, _ = main_module.tracked_recommendations(
+        status="recommended", genre="Fantasy", search="Piranesi", limit=8, offset=0
+    )
+    assert [item["id"] for item in searched_standalone] == [piranesi_id]
+    assert searched_standalone[0]["series_label"] is None
+    # Standalone None is recorded in item["series_label"] so post-slice hydration does not re-query
+    assert provenance_batches == [expected_fantasy_ids]
+    assert len(derive_calls) == len(expected_fantasy_ids)
+    assert all("_raw_genres" not in item for item in searched_standalone)
+
+    # Non-personalized +1 lookahead hydrates only the returned cap, never the lookahead row
+    provenance_batches.clear()
+    derive_calls.clear()
+    saved_page, saved_run_id, saved_has_more = main_module.tracked_recommendations_page(
+        status="saved", limit=1, offset=0
+    )
+    assert len(saved_page) == 1
+    assert saved_run_id == ""
+    assert saved_has_more is True
+    assert saved_page[0]["id"] == saved_first_id
+    assert saved_page[0]["series_label"] == "The Grishaverse"
+    assert saved_page[0]["genres"] == ["Fantasy"]
+    assert provenance_batches == [[saved_first_id]]
+    assert len(derive_calls) == 1
+    assert "_raw_genres" not in saved_page[0]
+
+    provenance_batches.clear()
+    derive_calls.clear()
+    decisions_page, decisions_run_id, decisions_has_more = (
+        main_module.tracked_recommendations_page(status="decisions", limit=1, offset=0)
+    )
+    assert len(decisions_page) == 1
+    assert decisions_run_id == ""
+    assert decisions_has_more is True
+    assert decisions_page[0]["id"] == rejected_second_id
+    assert rejected_first_id != rejected_second_id
+    assert decisions_page[0]["series_label"] == "Second Rejected Trilogy"
+    assert provenance_batches == [[rejected_second_id]]
+    assert len(derive_calls) == 1
+    assert "_raw_genres" not in decisions_page[0]
+
+
+def test_tracked_recommendations_provenance_hydration_reuses_connection_forwards_kwargs_and_handles_fallbacks(
+    database, monkeypatch
+):
+    import afterword_engine.main as main_module
+
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM candidate_quality")
+        con.execute("DELETE FROM metadata_field_provenance")
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE enabled=1 LIMIT 1"
+        ).fetchone()["id"]
+        inserted_ids: list[int] = []
+        for idx, (title, author, genres, series_tags) in enumerate(
+            [
+                (
+                    "The Fifth Season",
+                    "N. K. Jemisin",
+                    ["Fantasy", "Science Fiction"],
+                    ["series:The Broken Earth"],
+                ),
+                (
+                    "Ninth House",
+                    "Leigh Bardugo",
+                    ["Fantasy", "series:alex_stern"],
+                    None,
+                ),
+                ("Standalone One", "Writer Three", ["Literary Fiction"], None),
+                ("Standalone Two", "Writer Four", ["Fantasy"], None),
+                ("Tail Extra One", "Writer Five", ["Literary Fiction"], ["series:Tail One"]),
+                ("Tail Extra Two", "Writer Six", ["Literary Fiction"], ["series:Tail Two"]),
+            ]
+        ):
+            cur = con.execute(
+                """INSERT INTO candidates(
+                    title,author,description,cover_url,source_url,source_id,
+                    genres,score,explanation,status,normalized_key
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    title,
+                    author,
+                    f"Summary {idx}",
+                    f"https://covers.openlibrary.org/b/id/{7000 + idx}-L.jpg",
+                    f"https://openlibrary.org/works/OL{7000 + idx}W",
+                    source_id,
+                    json.dumps(genres),
+                    95.0 - idx,
+                    json.dumps(["Matched"]),
+                    "recommended",
+                    normalize_key(title, author),
+                ),
+            )
+            cid = int(cur.lastrowid)
+            inserted_ids.append(cid)
+            con.execute(
+                "INSERT OR REPLACE INTO candidate_quality(candidate_id,quality_status,quality_score) "
+                "VALUES(?, 'accepted', 1.0)",
+                (cid,),
+            )
+            if series_tags:
+                con.execute(
+                    """INSERT INTO metadata_field_provenance(
+                        entity_type,entity_id,field,provider,source_payload
+                    ) VALUES('candidate',?,'genres','openlibrary',?)""",
+                    (cid, json.dumps({"payload": {"series_tags": series_tags}})),
+                )
+
+    opened_connections = []
+    original_main_connect = main_module.connect
+    original_db_connect = engine_database.connect
+    seen_prov_calls: list[tuple[list[int], object]] = []
+    real_load_prov = main_module._load_candidate_provenance_series_tags
+
+    def tracking_main_connect():
+        con = original_main_connect()
+        opened_connections.append(con)
+        return con
+
+    def tracking_db_connect():
+        con = original_db_connect()
+        opened_connections.append(con)
+        return con
+
+    def tracking_load_prov(candidate_ids, connection=None):
+        seen_prov_calls.append(
+            (sorted(int(cid) for cid in candidate_ids if cid is not None), connection)
+        )
+        return real_load_prov(candidate_ids, connection)
+
+    orig_rec_list = main_module.recommendation_list
+    seen_hydrate_flags: list[object] = []
+
+    def tracking_recommendation_list(connection=None, **kwargs):
+        seen_hydrate_flags.append(kwargs.get("hydrate_series"))
+        return orig_rec_list(connection, **kwargs)
+
+    monkeypatch.setattr(main_module, "connect", tracking_main_connect)
+    monkeypatch.setattr(engine_database, "connect", tracking_db_connect)
+    monkeypatch.setattr(
+        main_module, "_load_candidate_provenance_series_tags", tracking_load_prov
+    )
+    monkeypatch.setattr(
+        main_module, "recommendation_list", tracking_recommendation_list
+    )
+
+    # 1. Supplied connection is reused for post-pagination provenance hydration (no extra connect() calls)
+    with main_module.connect() as supplied_con:
+        opened_connections.clear()
+        seen_prov_calls.clear()
+        seen_hydrate_flags.clear()
+        recs, run_id = main_module.tracked_recommendations(
+            connection=supplied_con,
+            status="recommended",
+            limit=2,
+            track_impressions=False,
+        )
+    assert run_id == ""
+    assert len(opened_connections) == 0
+    assert seen_hydrate_flags == [False]
+    assert seen_prov_calls == [(sorted(inserted_ids[:2]), supplied_con)]
+    assert [item["series_label"] for item in recs] == [
+        "The Broken Earth",
+        "Alex Stern",
+    ]
+    assert all("_raw_genres" not in item for item in recs)
+
+    # 2. Post-LLM connection=None path hydrates sliced items via rows() without holding read_con
+    with original_main_connect() as prep_con:
+        prepared = main_module._prepare_tracked_recommendations(
+            connection=prep_con,
+            status="recommended",
+            limit=2,
+            track=False,
+            track_impressions=False,
+        )
+    seen_prov_calls.clear()
+    llm_released_recs, _ = main_module._complete_tracked_recommendations(
+        prepared,
+        connection=None,
+        track=False,
+        track_impressions=False,
+    )
+    assert seen_prov_calls == [(sorted(inserted_ids[:2]), None)]
+    assert [item["series_label"] for item in llm_released_recs] == [
+        "The Broken Earth",
+        "Alex Stern",
+    ]
+    assert all("_raw_genres" not in item for item in llm_released_recs)
+
+    # 3. Post-personalization fallback (both connection=supplied_con and connection=None) + search parity
+    def broken_diversify(*_args, **_kwargs):
+        raise RuntimeError("simulated post-personalization failure")
+
+    monkeypatch.setattr(main_module, "diversify_discovery_slate", broken_diversify)
+    with original_main_connect() as supplied_con:
+        seen_prov_calls.clear()
+        seen_hydrate_flags.clear()
+        fb_recs, _ = main_module.tracked_recommendations(
+            connection=supplied_con,
+            status="recommended",
+            limit=2,
+            track_impressions=False,
+        )
+    assert seen_hydrate_flags == [False, False]
+    assert seen_prov_calls == [(sorted(inserted_ids[:2]), supplied_con)]
+    assert [item["series_label"] for item in fb_recs] == [
+        "The Broken Earth",
+        "Alex Stern",
+    ]
+    assert all("_raw_genres" not in item for item in fb_recs)
+
+    with original_main_connect() as prep_con:
+        prepared_fb_none = main_module._prepare_tracked_recommendations(
+            connection=prep_con,
+            status="recommended",
+            limit=2,
+            track=False,
+            track_impressions=False,
+        )
+    seen_prov_calls.clear()
+    fb_none_recs, _ = main_module._complete_tracked_recommendations(
+        prepared_fb_none,
+        connection=None,
+        track=False,
+        track_impressions=False,
+    )
+    assert len(seen_prov_calls) == 1
+    assert seen_prov_calls[0][0] == sorted(inserted_ids[:2])
+    assert seen_prov_calls[0][1] is not None
+    assert [item["series_label"] for item in fb_none_recs] == [
+        "The Broken Earth",
+        "Alex Stern",
+    ]
+    assert all("_raw_genres" not in item for item in fb_none_recs)
+
+    # 4. Pre-personalization fallback (personalize_recommendations raises) preserves slice deferral & search parity
+    def broken_personalize(*_args, **_kwargs):
+        raise RuntimeError("simulated personalization failure")
+
+    monkeypatch.setattr(main_module, "personalize_recommendations", broken_personalize)
+    seen_prov_calls.clear()
+    seen_hydrate_flags.clear()
+    pre_fb_slice, _ = main_module.tracked_recommendations(
+        status="recommended", limit=2, track_impressions=False
+    )
+    assert seen_hydrate_flags == [False, False]
+    assert len(seen_prov_calls) == 1
+    assert seen_prov_calls[0][0] == sorted(inserted_ids[:2])
+    assert [item["series_label"] for item in pre_fb_slice] == [
+        "The Broken Earth",
+        "Alex Stern",
+    ]
+    assert all("_raw_genres" not in item for item in pre_fb_slice)
+
+    seen_prov_calls.clear()
+    pre_fb_search, _ = main_module.tracked_recommendations(
+        status="recommended",
+        genre="Fantasy",
+        search="Broken Earth",
+        limit=4,
+        track_impressions=False,
+    )
+    assert [item["id"] for item in pre_fb_search] == [inserted_ids[0]]
+    assert pre_fb_search[0]["series_label"] == "The Broken Earth"
+    # Only Fantasy items (indices 0, 1, 3) were hydrated before search
+    assert len(seen_prov_calls) == 1
+    assert seen_prov_calls[0][0] == sorted([inserted_ids[0], inserted_ids[1], inserted_ids[3]])
+    assert all("_raw_genres" not in item for item in pre_fb_search)
+
 @respx.mock
 def test_book_metadata_lookup_supplies_summary_and_year():
     route = respx.get(OPEN_LIBRARY_SEARCH).mock(
@@ -4892,7 +5911,7 @@ def test_digest_scheduler_window_and_preview(database):
 @respx.mock
 def test_discord_digest_is_idempotent_and_records_delivery(database, monkeypatch):
     monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("162.159.135.42", 443))])
-    route = respx.post("https://discord.com/api/webhooks/123/token").mock(return_value=httpx.Response(204))
+    route = respx.post("https://162.159.135.42/api/webhooks/123/token").mock(return_value=httpx.Response(204))
     with transaction() as con:
         con.execute("UPDATE candidates SET status='recommended',score=99")
         con.execute("UPDATE settings SET value='1' WHERE key='digest_enabled'")
@@ -5085,6 +6104,11 @@ def test_smtp_digest_uses_starttls_and_never_exposes_credentials(database, monke
         def send_message(self, message):
             self.message = message
 
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *_a, **_kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 587))],
+    )
     monkeypatch.setattr(digest_module.smtplib, "SMTP", FakeSMTP)
     config = {
         "smtp_host": "smtp.example.com",
@@ -5096,6 +6120,8 @@ def test_smtp_digest_uses_starttls_and_never_exposes_credentials(database, monke
         "email_to": "reader@example.com",
     }
     assert asyncio.run(digest_module._send_email(config, "Subject", "Body")) == "reader@example.com"
+    assert FakeSMTP.instance.host == "93.184.216.34"
+    assert FakeSMTP.instance._host == "smtp.example.com"
     assert FakeSMTP.instance.started_tls is True
     assert FakeSMTP.instance.logged_in == ("smtp-user", "secret-password")
     assert FakeSMTP.instance.message["To"] == "reader@example.com"
@@ -6086,7 +7112,8 @@ def test_update_custom_source_persists_name_and_url_and_returns_409_on_duplicate
             con.execute("DROP INDEX idx_test_unique_source_name")
 
     token = client.post(
-        "/api/settings/api-tokens", json={"name": "Source update v1"}
+        "/api/settings/api-tokens",
+        json={"name": "Source update v1", "scope": "read_write"},
     ).json()["token"]
     v1_headers = {"Authorization": f"Bearer {token}"}
     v1_ok = client.put(
@@ -6636,9 +7663,14 @@ def test_update_source_guardrails_protect_builtin_association_and_seeded_default
         )
         assert to_one_time.status_code == 200
         assert to_one_time.json()["lifecycle"] == "one_time"
+        assert to_one_time.json()["job_id"] is None
         assert row(
-            "SELECT last_scanned_at FROM sources WHERE id=?", (seeded["id"],)
-        )["last_scanned_at"] is None
+            "SELECT last_scanned_at, last_status FROM sources WHERE id=?",
+            (seeded["id"],),
+        ) == {
+            "last_scanned_at": "2026-01-01T00:00:00+00:00",
+            "last_status": "ok:3",
+        }
 
         to_permanent = client.put(
             f"/api/sources/{seeded['id']}", json={"lifecycle": "permanent"}
@@ -6694,7 +7726,8 @@ def test_refresh_single_source_scans_one_time_and_preserves_recommended_scores(
     ) == {"status": "recommended", "score": 92.4}
 
     token = client.post(
-        "/api/settings/api-tokens", json={"name": "Source refresh v1"}
+        "/api/settings/api-tokens",
+        json={"name": "Source refresh v1", "scope": "read_write"},
     ).json()["token"]
     v1_refreshed = client.post(
         f"/api/v1/sources/{source_id}/refresh",
@@ -6892,6 +7925,23 @@ def test_open_tracker_csv_and_tsv_formats_normalize_fields_and_scale_calibre_rat
         "isbn": "9780061054884",
         "source": "bookwyrm_csv",
     }
+    assert rows(
+        "SELECT shelf, title, author, source FROM goodreads_shelf_items "
+        "WHERE source='bookwyrm_csv' ORDER BY shelf"
+    ) == [
+        {
+            "shelf": "did-not-finish",
+            "title": "Dropped Novel",
+            "author": "Some Writer",
+            "source": "bookwyrm_csv",
+        },
+        {
+            "shelf": "to-read",
+            "title": "Good Omens",
+            "author": "Neil Gaiman",
+            "source": "bookwyrm_csv",
+        },
+    ]
 
     calibre_cli_csv = (
         "id,title,authors,author_sort,isbn,identifiers,rating,tags,timestamp,#date_read,uuid\n"
@@ -6923,6 +7973,23 @@ def test_open_tracker_csv_and_tsv_formats_normalize_fields_and_scale_calibre_rat
         "isbn": "9781534431003",
         "source": "calibre_csv",
     }
+    assert rows(
+        "SELECT shelf, title, author, source FROM goodreads_shelf_items "
+        "WHERE source='calibre_csv' ORDER BY shelf"
+    ) == [
+        {
+            "shelf": "did-not-finish",
+            "title": "Abandoned Ebook",
+            "author": "Skip Writer",
+            "source": "calibre_csv",
+        },
+        {
+            "shelf": "to-read",
+            "title": "Unread Queue",
+            "author": "Queued Writer",
+            "source": "calibre_csv",
+        },
+    ]
 
     calibre_gui_csv = (
         "Title,Authors,Author Sort,ISBN,Rating,Tags,Timestamp,UUID\n"
@@ -6978,6 +8045,17 @@ def test_open_tracker_csv_and_tsv_formats_normalize_fields_and_scale_calibre_rat
         "isbn": "9780385353304",
         "source": "openreads_csv",
     }
+    assert rows(
+        "SELECT shelf, title, author, source FROM goodreads_shelf_items "
+        "WHERE source='openreads_csv' ORDER BY shelf"
+    ) == [
+        {
+            "shelf": "did-not-finish",
+            "title": "Unfinished OpenReads",
+            "author": "Some Author",
+            "source": "openreads_csv",
+        },
+    ]
 
     librarything_tsv = (
         "Book ID\tTitle\tAuthor (First, Last)\tAuthor (Last, First)\tOther Authors\tISBNs\tStars\tCollections\tDate Read\n"
@@ -6995,6 +8073,21 @@ def test_open_tracker_csv_and_tsv_formats_normalize_fields_and_scale_calibre_rat
         "source": "librarything_tsv",
     }
     assert row("SELECT COUNT(*) count FROM reads WHERE title='Custom Shelf Only'")["count"] == 0
+
+    librarything_role_tsv = (
+        "Book ID\tTitle\tAuthor (First, Last)\tAuthor (Last, First)\tOther Authors\tISBNs\tStars\tCollections\tDate Read\n"
+        "103\tThe Odyssey\t\tHomer\tWilson, Emily (Translator); Knox, Bernard (Introduction)\t[0393356256]\t5\tYour library\tJune 1, 2024\n"
+    ).encode("utf-8")
+    assert import_csv(librarything_role_tsv) == {"imported": 1, "source": "librarything_tsv"}
+    assert row(
+        "SELECT author, additional_authors, rating, read_at, source FROM reads WHERE title='The Odyssey'"
+    ) == {
+        "author": "Homer",
+        "additional_authors": "Emily Wilson (Translator), Bernard Knox (Introduction)",
+        "rating": 5.0,
+        "read_at": "2024-06-01",
+        "source": "librarything_tsv",
+    }
 
 
 def test_csv_upload_routes_handle_all_seven_trackers_and_clear_demo_reads(database):
@@ -7228,7 +8321,7 @@ def test_single_heading_html_parses_across_arbitrary_hosts_without_feed_hijack(
 
     respx.get(url__regex=r"^https://93\.184\.216\.34/.*").mock(side_effect=pinned_router)
 
-    preview_listicle = asyncio.run(preview_source(unallowlisted_url))
+    preview_listicle = asyncio.run(preview_source(unallowlisted_url, lifecycle="one_time"))
     assert preview_listicle["url"] == unallowlisted_url
     assert preview_listicle["count"] == 3
 
@@ -8611,3 +9704,586 @@ def test_scan_source_url_promotion_enforces_security_uniqueness_rewrite_and_conc
         )["count"]
         == 1
     )
+
+
+def test_calibre_and_librarything_coauthors_flip_names_preserve_suffixes_and_rank_secondary_authors(
+    database,
+):
+    from afterword_engine.identity import book_row_author_identity_keys
+    from afterword_engine.ingestion import _calibre_authors, _librarything_authors, import_csv
+    from afterword_engine.read_profile import prepare_read_profile
+
+    assert _calibre_authors(
+        "El-Mohtar, Amal & Gladstone, Max",
+        "El-Mohtar, Amal & Gladstone, Max",
+    ) == ("Amal El-Mohtar", "Max Gladstone")
+    assert _calibre_authors(
+        "Strugatsky, Arkady; Strugatsky, Boris",
+        "",
+    ) == ("Arkady Strugatsky", "Boris Strugatsky")
+    assert _calibre_authors(
+        "Walter M. Miller, Jr.",
+        "Miller, Walter M., Jr.",
+    ) == ("Walter M. Miller, Jr.", "")
+    assert _calibre_authors(
+        "Miller, Walter M., Jr.",
+        "Miller, Walter M., Jr.",
+    ) == ("Walter M. Miller, Jr.", "")
+    assert _calibre_authors(
+        "Miller, Walter M., Jr. & Le Guin, Ursula K.",
+        "",
+    ) == ("Walter M. Miller, Jr.", "Ursula K. Le Guin")
+
+    assert _librarything_authors(
+        {
+            "author (last, first)": "Gaiman, Neil",
+            "other authors": "Pratchett, Terry",
+        }
+    ) == ("Neil Gaiman", "Terry Pratchett")
+    assert _librarything_authors(
+        {
+            "primary author": "Corey, James S. A.",
+            "other authors": "Abraham, Daniel (Author); Franck, Ty | Miller, Walter M., Jr.",
+        }
+    ) == ("James S. A. Corey", "Daniel Abraham, Ty Franck, Walter M. Miller, Jr.")
+
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+        con.execute("UPDATE candidates SET status='rejected'")
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE url='builtin://upcoming'"
+        ).fetchone()[0]
+        for cid, title, author in (
+            (951, "Three Parts Dead", "Max Gladstone"),
+            (952, "Small Gods", "Terry Pratchett"),
+            (953, "Unrelated Baseline Novel", "Completely Unknown Writer"),
+        ):
+            con.execute(
+                "INSERT INTO candidates(id, source_id, title, author, description, genres, status, score, normalized_key) "
+                "VALUES(?, ?, ?, ?, 'Speculative fantasy novel', '[\"fantasy\"]', 'new', 0.0, ?)",
+                (cid, source_id, title, author, f"coauthor-test-{cid}"),
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted', quality_score=0.95, "
+                "metadata_confidence=1.0 WHERE candidate_id=?",
+                (cid,),
+            )
+
+    calibre_coauthor_csv = (
+        "Title,Authors,Author Sort,ISBN,Rating,Tags,UUID\n"
+        '"This Is How You Lose the Time War","El-Mohtar, Amal & Gladstone, Max","El-Mohtar, Amal & Gladstone, Max",9781534431003,10,"read",u-timewar\n'
+        '"A Canticle for Leibowitz","Walter M. Miller, Jr.","Miller, Walter M., Jr.",9780060892999,10,"read",u-leibowitz\n'
+    ).encode("utf-8")
+    assert import_csv(calibre_coauthor_csv) == {"imported": 2, "source": "calibre_csv"}
+
+    librarything_coauthor_tsv = (
+        "Book ID\tTitle\tAuthor (First, Last)\tAuthor (Last, First)\tOther Authors\tISBNs\tStars\tCollections\tDate Read\n"
+        "1\tGood Omens\t\tGaiman, Neil\tPratchett, Terry\t[9780060853983]\t5\tYour library\t2025-04-01\n"
+        "2\tLow Baseline Book\t\tWriter, Harsh\t\t\t1\tYour library\t2025-04-02\n"
+    ).encode("utf-8")
+    assert import_csv(librarything_coauthor_tsv) == {
+        "imported": 2,
+        "source": "librarything_tsv",
+    }
+
+    time_war_row = row(
+        "SELECT title, author, additional_authors, rating FROM reads "
+        "WHERE title='This Is How You Lose the Time War'"
+    )
+    assert time_war_row == {
+        "title": "This Is How You Lose the Time War",
+        "author": "Amal El-Mohtar",
+        "additional_authors": "Max Gladstone",
+        "rating": 5.0,
+    }
+    assert book_row_author_identity_keys(time_war_row) == {
+        "amal el mohtar",
+        "max gladstone",
+    }
+
+    leibowitz_row = row(
+        "SELECT title, author, additional_authors FROM reads "
+        "WHERE title='A Canticle for Leibowitz'"
+    )
+    assert leibowitz_row == {
+        "title": "A Canticle for Leibowitz",
+        "author": "Walter M. Miller, Jr.",
+        "additional_authors": "",
+    }
+    assert book_row_author_identity_keys(leibowitz_row) == {"walter m miller"}
+
+    good_omens_row = row(
+        "SELECT title, author, additional_authors, rating FROM reads WHERE title='Good Omens'"
+    )
+    assert good_omens_row == {
+        "title": "Good Omens",
+        "author": "Neil Gaiman",
+        "additional_authors": "Terry Pratchett",
+        "rating": 5.0,
+    }
+    assert book_row_author_identity_keys(good_omens_row) == {
+        "neil gaiman",
+        "terry pratchett",
+    }
+
+    all_reads = rows("SELECT * FROM reads ORDER BY id")
+    profile = prepare_read_profile(all_reads, [[1.0, 0.0] for _ in all_reads])
+    assert "max gladstone" in profile.author_history_indices
+    assert "terry pratchett" in profile.author_history_indices
+    assert "walter m miller" in profile.author_history_indices
+
+    asyncio.run(score_all("local", "hashing-768"))
+    gladstone_score = row("SELECT score FROM candidates WHERE id=951")["score"]
+    pratchett_score = row("SELECT score FROM candidates WHERE id=952")["score"]
+    baseline_score = row("SELECT score FROM candidates WHERE id=953")["score"]
+    assert gladstone_score > baseline_score
+    assert pratchett_score > baseline_score
+
+@respx.mock
+def test_permanent_source_promotes_rss_feed_over_html_book_cards_while_one_time_keeps_html(
+    database, monkeypatch
+):
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port or 443))]
+
+    async def fake_enrich(items, **kwargs):
+        return items
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setattr(ingestion, "enrich_book_metadata", fake_enrich)
+
+    html_page = respx.get("https://93.184.216.34/").mock(
+        return_value=httpx.Response(
+            200,
+            text="""
+            <html>
+              <head>
+                <title>Critic&#39;s Website</title>
+                <link rel="alternate" type="application/rss+xml" href="/feed.xml" />
+              </head>
+              <body>
+                <article>
+                  <h3>The Tombs of Atuan by Ursula K. Le Guin</h3>
+                  <p>Featured essay on Earthsea.</p>
+                </article>
+              </body>
+            </html>
+            """,
+            headers={"content-type": "text/html; charset=utf-8"},
+        )
+    )
+    rss_feed = respx.get("https://93.184.216.34/feed.xml").mock(
+        return_value=httpx.Response(
+            200,
+            text="""<?xml version="1.0" encoding="utf-8"?>
+            <rss version="2.0">
+              <channel>
+                <title>Critic&#39;s Book Dispatch</title>
+                <item>
+                  <title>The Dispossessed by Ursula K. Le Guin</title>
+                  <link>https://critic.example.test/posts/dispossessed</link>
+                </item>
+                <item>
+                  <title>Always Coming Home by Ursula K. Le Guin</title>
+                  <link>https://critic.example.test/posts/always-coming-home</link>
+                </item>
+              </channel>
+            </rss>
+            """,
+            headers={"content-type": "application/rss+xml"},
+        )
+    )
+
+    one_time_preview = asyncio.run(
+        preview_source("https://critic.example.test/", lifecycle="one_time")
+    )
+    assert one_time_preview["url"] == "https://critic.example.test/"
+    assert one_time_preview["title"] == "Critic's Website"
+    assert one_time_preview["count"] == 1
+    assert one_time_preview["sample"][0]["title"] == "The Tombs of Atuan"
+    assert html_page.called and not rss_feed.called
+
+    permanent_preview = asyncio.run(
+        preview_source("https://critic.example.test/", lifecycle="permanent")
+    )
+    assert permanent_preview["url"] == "https://critic.example.test/feed.xml"
+    assert permanent_preview["title"] == "Critic's Book Dispatch"
+    assert permanent_preview["count"] == 2
+    assert rss_feed.called
+
+    with transaction() as con:
+        source_id = con.execute(
+            "INSERT INTO sources(name, url, kind, enabled, is_default, lifecycle) "
+            "VALUES(?, ?, 'web', 1, 0, 'permanent')",
+            ("Critic's Book Dispatch", "https://critic.example.test/"),
+        ).lastrowid
+
+    ingested = asyncio.run(scan_source(dict(row("SELECT * FROM sources WHERE id=?", (source_id,)))))
+    assert ingested == 2
+    promoted = row("SELECT * FROM sources WHERE id=?", (source_id,))
+    assert promoted["url"] == "https://critic.example.test/feed.xml"
+    assert row("SELECT id FROM candidates WHERE title='The Dispossessed'") is not None
+
+
+@respx.mock
+def test_unresolvable_html_book_stubs_fall_back_to_alternate_feed_across_lifecycles(
+    database, monkeypatch
+):
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port or 443))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+
+    stub_html = """
+    <html>
+      <head>
+        <title>Stubby Reading Page</title>
+        <link rel="alternate" type="application/atom+xml" href="/books.atom" />
+        <script type="application/ld+json">
+          {"@type": "Book", "name": "12345", "author": "Unknown author"}
+        </script>
+      </head>
+      <body>
+        <h2>12345</h2>
+      </body>
+    </html>
+    """
+    raw_stubs = parse_book_items(stub_html.encode("utf-8"), "text/html", "https://stubs.example.test/")
+    assert len(raw_stubs) >= 1
+    assert ingestion._filter_resolvable_preview_items(raw_stubs) == []
+
+    respx.get("https://93.184.216.34/").mock(
+        return_value=httpx.Response(
+            200, text=stub_html, headers={"content-type": "text/html; charset=utf-8"}
+        )
+    )
+    respx.get("https://93.184.216.34/books.atom").mock(
+        return_value=httpx.Response(
+            200,
+            text="""<?xml version="1.0" encoding="utf-8"?>
+            <feed xmlns="http://www.w3.org/2005/Atom">
+              <title>Recovered Atom Shelf</title>
+              <entry>
+                <title>Jonathan Strange &amp; Mr Norrell</title>
+                <author><name>Susanna Clarke</name></author>
+                <link href="https://stubs.example.test/books/strange-norrell" />
+              </entry>
+            </feed>
+            """,
+            headers={"content-type": "application/atom+xml"},
+        )
+    )
+
+    headers = authenticated_headers()
+    with TestClient(app) as client:
+        for mode in ("permanent", "one_time"):
+            resp = client.post(
+                "/api/sources/preview",
+                headers=headers,
+                json={"url": "https://stubs.example.test/", "lifecycle": mode},
+            )
+            assert resp.status_code == 200, resp.text
+            payload = resp.json()
+            assert payload["url"] == "https://stubs.example.test/books.atom"
+            assert payload["title"] == "Recovered Atom Shelf"
+            assert payload["count"] == 1
+            assert payload["sample"][0]["title"] == "Jonathan Strange & Mr Norrell"
+            assert payload["sample"][0]["author"] == "Susanna Clarke"
+
+
+@respx.mock
+def test_multifeed_discovery_prefers_book_hints_and_highest_yield_with_security_guards(
+    monkeypatch,
+):
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        if host in {"127.0.0.1", "localhost", "internal.local"}:
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port or 80))]
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port or 443))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+
+    respx.get("https://93.184.216.34/hub").mock(
+        return_value=httpx.Response(
+            200,
+            text="""
+            <html>
+              <head>
+                <title>Multi-Feed Magazine</title>
+                <link rel="alternate" type="application/json" href="https://api.nytimes.com/svc/books/v3/lists/current/hardcover-fiction.json?api-key=inline123" />
+                <link rel="alternate" type="application/rss+xml" href="http://127.0.0.1/private.xml" />
+                <link rel="alternate" type="application/rss+xml" title="Comments" href="/comments/feed.xml" />
+                <link rel="alternate" type="application/rss+xml" title="Main Site Dispatch" href="/general.xml" />
+                <link rel="alternate" type="application/rss+xml" title="Book Reviews" href="/reviews-rss.xml" />
+                <link rel="alternate" type="application/feed+json" title="Reading Notes" href="/reading-feed.json" />
+                <link rel="alternate" type="application/rss+xml" title="Extra Feed" href="/fourth.xml" />
+              </head>
+              <body><h1>Magazine Home</h1></body>
+            </html>
+            """,
+            headers={"content-type": "text/html; charset=utf-8"},
+        )
+    )
+    nyt_route = respx.get(url__regex=r".*nytimes\.com.*").mock(
+        return_value=httpx.Response(200, json={"results": {}})
+    )
+    private_route = respx.get("http://127.0.0.1/private.xml").mock(
+        return_value=httpx.Response(200, text="<rss/>")
+    )
+    general_feed = respx.get("https://93.184.216.34/general.xml").mock(
+        return_value=httpx.Response(
+            200,
+            text="""<?xml version="1.0"?><rss version="2.0"><channel><title>Main Site Dispatch</title>
+              <item><title>Dune by Frank Herbert</title><link>https://mag.example.test/dune</link></item>
+            </channel></rss>""",
+            headers={"content-type": "application/rss+xml"},
+        )
+    )
+    reviews_feed = respx.get("https://93.184.216.34/reviews-rss.xml").mock(
+        return_value=httpx.Response(
+            200,
+            text="""<?xml version="1.0"?><rss version="2.0"><channel><title>Magazine Book Reviews</title>
+              <item><title>Kindred by Octavia E. Butler</title><link>https://mag.example.test/kindred</link></item>
+              <item><title>Parable of the Sower by Octavia E. Butler</title><link>https://mag.example.test/sower</link></item>
+            </channel></rss>""",
+            headers={"content-type": "application/rss+xml"},
+        )
+    )
+    reading_json = respx.get("https://93.184.216.34/reading-feed.json").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "version": "https://jsonfeed.org/version/1.1",
+                "title": "Seasonal Reading Notes",
+                "items": [
+                    {"id": "1", "title": "Ancillary Justice by Ann Leckie", "url": "https://mag.example.test/1"},
+                    {"id": "2", "title": "Ancillary Sword by Ann Leckie", "url": "https://mag.example.test/2"},
+                    {"id": "3", "title": "Ancillary Mercy by Ann Leckie", "url": "https://mag.example.test/3"},
+                ],
+            },
+            headers={"content-type": "application/feed+json"},
+        )
+    )
+    fourth_feed = respx.get("https://93.184.216.34/fourth.xml").mock(
+        return_value=httpx.Response(200, text="<rss/>", headers={"content-type": "application/rss+xml"})
+    )
+    comments_feed = respx.get("https://93.184.216.34/comments/feed.xml").mock(
+        return_value=httpx.Response(200, text="<rss/>", headers={"content-type": "application/rss+xml"})
+    )
+
+    preview = asyncio.run(preview_source("https://mag.example.test/hub"))
+    assert preview["url"] == "https://mag.example.test/reading-feed.json"
+    assert preview["title"] == "Seasonal Reading Notes"
+    assert preview["count"] == 3
+    assert reviews_feed.called and reading_json.called and general_feed.called
+    assert not fourth_feed.called
+    assert not comments_feed.called
+    assert not nyt_route.called
+    assert not private_route.called
+
+
+def test_parse_source_title_formats_bounds_and_surfaces_in_recommendation_explanations(database):
+    rss_title = parse_source_title(
+        b"""<?xml version="1.0"?><rss version="2.0"><channel>
+        <title>  Speculative &amp; Weird\x07   Weekly  </title>
+        </channel></rss>""",
+        "application/rss+xml",
+        "https://feeds.example.test/rss",
+    )
+    assert rss_title == "Speculative & Weird Weekly"
+
+    atom_title = parse_source_title(
+        b"""<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Translated Fiction Dispatch</title></feed>""",
+        "application/atom+xml",
+        "https://feeds.example.test/atom",
+    )
+    assert atom_title == "Translated Fiction Dispatch"
+
+    json_feed_title = parse_source_title(
+        json.dumps(
+            {
+                "version": "https://jsonfeed.org/version/1.1",
+                "title": "Small Press Radar",
+                "items": [],
+            }
+        ).encode("utf-8"),
+        "application/feed+json",
+        "https://feeds.example.test/feed.json",
+    )
+    assert json_feed_title == "Small Press Radar"
+
+    html_og_title = parse_source_title(
+        b"""<html><head><meta property="og:title" content="Notable Translated Books" /></head>
+        <body><h1>Fallback Heading</h1></body></html>""",
+        "text/html",
+        "https://books.example.test/list",
+    )
+    assert html_og_title == "Notable Translated Books"
+
+    short_title = parse_source_title(
+        b"""<?xml version="1.0"?><rss version="2.0"><channel><title>X</title></channel></rss>""",
+        "application/rss+xml",
+        "https://feeds.example.test/short",
+    )
+    assert short_title == ""
+
+    long_raw = "A" * 140
+    capped_title = parse_source_title(
+        f"""<?xml version="1.0"?><rss version="2.0"><channel><title>{long_raw}</title></channel></rss>""".encode(
+            "utf-8"
+        ),
+        "application/rss+xml",
+        "https://feeds.example.test/long",
+    )
+    assert len(capped_title) == 100
+
+    with transaction() as con:
+        src_id = con.execute(
+            "INSERT INTO sources(name, url, kind, enabled, is_default, lifecycle) "
+            "VALUES(?, ?, 'web', 1, 0, 'permanent')",
+            (atom_title, "https://feeds.example.test/atom"),
+        ).lastrowid
+        cand_id = con.execute(
+            "INSERT INTO candidates("
+            "title, author, description, cover_url, source_url, source_id, genres, normalized_key"
+            ") VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "Invisible Cities",
+                "Italo Calvino",
+                "Imagined conversations between Marco Polo and Kublai Khan.",
+                "https://covers.openlibrary.org/b/id/12345-L.jpg",
+                "https://feeds.example.test/posts/invisible-cities",
+                src_id,
+                json.dumps(["Literary Fiction", "Translated Fiction"]),
+                normalize_key("Invisible Cities", "Italo Calvino"),
+            ),
+        ).lastrowid
+        con.execute(
+            """INSERT OR REPLACE INTO candidate_quality(
+                candidate_id, quality_status, quality_score, audit_version, metadata_version, work_id, provider
+            ) VALUES(?, 'accepted', 1.0, 'builtin-curated-v1', 'catalog-metadata-v1', '/works/OL1W', 'openlibrary')""",
+            (cand_id,),
+        )
+
+    asyncio.run(score_all())
+    rec = next(item for item in recommendation_list() if item["id"] == cand_id)
+    assert rec["source_name"] == "Translated Fiction Dispatch"
+    assert any("From Translated Fiction Dispatch" in line for line in rec["explanation"])
+
+def test_api_v1_read_only_and_read_write_scopes_enforce_least_privilege_across_all_37_endpoints(
+    database,
+):
+    from fastapi.routing import APIRoute
+    from afterword_engine.main import api_v1
+
+    get_routes: list[tuple[str, str]] = []
+    mutating_routes: list[tuple[str, str]] = []
+    for route in api_v1.routes:
+        if not isinstance(route, APIRoute):
+            continue
+        for method in sorted(route.methods):
+            if method in {"HEAD", "OPTIONS"}:
+                continue
+            if method == "GET":
+                get_routes.append((method, route.path))
+            else:
+                mutating_routes.append((method, route.path))
+
+    assert len(get_routes) == 15
+    assert len(mutating_routes) == 22
+
+    # Seed a candidate, a reading-history entry, a custom source, and a completed job so real IDs exist.
+    with transaction() as con:
+        source_id = con.execute(
+            "INSERT INTO sources(name, url, kind, enabled, is_default) VALUES(?, ?, 'web', 1, 0)",
+            ("Scope Test Feed", "https://scope.example.test/feed.xml"),
+        ).lastrowid
+        candidate_id = con.execute(
+            "INSERT INTO candidates(title, author, source_url, source_id, normalized_key, status) "
+            "VALUES(?, ?, ?, ?, ?, 'recommended')",
+            (
+                "Scope Candidate",
+                "Test Author",
+                "https://scope.example.test/book",
+                source_id,
+                "scope candidate::test author",
+            ),
+        ).lastrowid
+        read_id = con.execute(
+            "INSERT INTO reads(title, author, rating, source) VALUES(?, ?, 4.0, 'manual')",
+            ("Scope Read Entry", "Test Author"),
+        ).lastrowid
+        con.execute(
+            "INSERT INTO jobs(id, kind, status, created_at) VALUES('scope-job-1', 'score', 'complete', CURRENT_TIMESTAMP)"
+        )
+
+    session_headers = authenticated_headers()
+    with TestClient(app) as client:
+        read_created = client.post(
+            "/api/settings/api-tokens",
+            json={"name": "Read automation"},
+            headers=session_headers,
+        )
+        assert read_created.status_code == 200
+        assert read_created.json()["scope"] == "read"
+        assert read_created.json()["expires_at"] is not None
+        read_headers = {"Authorization": f"Bearer {read_created.json()['token']}"}
+
+        write_created = client.post(
+            "/api/settings/api-tokens",
+            json={"name": "Write automation", "scope": "read_write", "expiration": "never"},
+            headers=session_headers,
+        )
+        assert write_created.status_code == 200
+        assert write_created.json()["scope"] == "read_write"
+        assert write_created.json()["expires_at"] is None
+        write_headers = {"Authorization": f"Bearer {write_created.json()['token']}"}
+
+        def materialize_path(template: str) -> str:
+            resolved = (
+                template.replace("{candidate_id}", str(candidate_id))
+                .replace("{read_id}", str(read_id))
+                .replace("{source_id}", str(source_id))
+                .replace("{job_id}", "scope-job-1")
+                .replace("{provider}", "nytimes")
+            )
+            if resolved in {"/api/v1/librarr/search", "/api/v1/librarr/search/stream"}:
+                return f"{resolved}?q=Scope"
+            return resolved
+
+        # 1) All 15 GET /api/v1 endpoints pass read-scope authorization (and core read endpoints return 200).
+        for _method, route_path in get_routes:
+            url = materialize_path(route_path)
+            res = client.get(url, headers=read_headers)
+            assert res.status_code not in {401, 403}, f"GET {url} unexpectedly returned {res.status_code}"
+            if not route_path.startswith("/api/v1/librarr/"):
+                assert res.status_code == 200, f"GET {url} expected 200, got {res.status_code}"
+
+        # 2) All 22 mutating (POST, PUT, DELETE) /api/v1 endpoints return 403 Forbidden for a read token.
+        for method, route_path in mutating_routes:
+            url = materialize_path(route_path)
+            res = client.request(method, url, json={}, headers=read_headers)
+            assert res.status_code == 403, f"{method} {url} expected 403, got {res.status_code}"
+            assert res.json()["detail"] == "This API token has read-only access"
+
+        # Reading history entry is still untouched after blocked DELETE/PUT.
+        assert row("SELECT rating FROM reads WHERE id=?", (read_id,))["rating"] == 4.0
+
+        # 3) Read-write token succeeds on mutating /api/v1 endpoints (sync, rating update, delete).
+        assert client.post("/api/v1/sync", headers=write_headers).status_code == 200
+        assert (
+            client.put(
+                f"/api/v1/reading-history/{read_id}",
+                json={"rating": 4.5},
+                headers=write_headers,
+            ).status_code
+            == 200
+        )
+        assert (
+            client.delete(
+                f"/api/v1/reading-history/{read_id}",
+                headers=write_headers,
+            ).status_code
+            == 200
+        )
+        assert row("SELECT id FROM reads WHERE id=?", (read_id,)) is None

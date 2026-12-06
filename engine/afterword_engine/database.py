@@ -1,13 +1,16 @@
+import errno
 import functools
 import json
 import logging
 import os
 import re
 import sqlite3
+import stat
 import tempfile
 import threading
 import time
 import weakref
+from collections import OrderedDict
 from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -33,6 +36,7 @@ from .scoring_batch_lineage import (
     SCORING_BATCH_LINEAGE_MIGRATION_MARKER,
     SCORING_BATCH_LINEAGE_MIGRATION_VERSION,
 )
+from . import secrets as _secrets_module
 from .secrets import (
     auth_registry_key_path,
     installation_key_path,
@@ -40,6 +44,8 @@ from .secrets import (
     seal,
     unseal,
 )
+
+_DEFAULT_UNSEAL = unseal
 from .tenancy import (
     ProfileDeletedError,
     active_restore_epoch_binding,
@@ -54,15 +60,49 @@ from .tenancy import (
     unbind_restore_epoch,
 )
 
-GOODREADS_RSS_STATE_REPAIR_MIGRATION_VERSION = 43
+GOODREADS_RSS_STATE_REPAIR_MIGRATION_VERSION = 44
 GOODREADS_RSS_STATE_REPAIR_MIGRATION_MARKER = (
-    "-- DYNAMIC_REPAIR_GOODREADS_RSS_STATE_V43"
+    "-- DYNAMIC_REPAIR_GOODREADS_RSS_STATE_V44"
 )
 LOGGER = logging.getLogger(__name__)
 METADATA_PROVENANCE_MAX_BYTES = 8192
 SEEDED_DEFAULT_SOURCES_KEY = "seeded_default_source_urls"
 RESTORE_EPOCH_KEY = "restore_epoch"
 RESTORE_QUIESCENCE_TIMEOUT_SECONDS = 5.0
+_MAX_CHMOD_WARNED_INODES = 4096
+_CHMOD_WARN_LOCK = threading.Lock()
+_CHMOD_WARNED_INODES: OrderedDict[tuple[int, int], None] = OrderedDict()
+_TOLERATED_CHMOD_ERRNOS: frozenset[int] = frozenset(
+    {
+        errno.EPERM,
+        errno.EACCES,
+        errno.ENOTSUP,
+        getattr(errno, "EOPNOTSUPP", errno.ENOTSUP),
+        errno.EROFS,
+    }
+)
+
+
+def _is_tolerated_chmod_error(exc: OSError) -> bool:
+    return isinstance(exc, PermissionError) or exc.errno in _TOLERATED_CHMOD_ERRNOS
+
+
+def _clear_chmod_warning_inode(identity: tuple[int, int]) -> None:
+    if not _CHMOD_WARNED_INODES:
+        return
+    with _CHMOD_WARN_LOCK:
+        _CHMOD_WARNED_INODES.pop(identity, None)
+
+
+def _record_chmod_warning_inode(identity: tuple[int, int]) -> bool:
+    with _CHMOD_WARN_LOCK:
+        if identity in _CHMOD_WARNED_INODES:
+            _CHMOD_WARNED_INODES.move_to_end(identity)
+            return False
+        if len(_CHMOD_WARNED_INODES) >= _MAX_CHMOD_WARNED_INODES:
+            _CHMOD_WARNED_INODES.popitem(last=False)
+        _CHMOD_WARNED_INODES[identity] = None
+        return True
 SECRET_SETTING_KEYS: frozenset[str] = frozenset(
     {
         "association_google_books_api_key",
@@ -106,6 +146,7 @@ CREATE INDEX IF NOT EXISTS idx_reads_rating ON reads(rating);
 IMPRESSION_EFFECTIVE_TIME_INDEX_MIGRATION_VERSION = 38
 SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION = 39
 LLM_RERANK_SETTINGS_MIGRATION_VERSION = 40
+OUTCOME_EVIDENCE_INDEX_MIGRATION_VERSION = 43
 
 
 def sql_impression_timestamp_us(column_expr: str) -> str:
@@ -2217,6 +2258,19 @@ MIGRATIONS = [
         """,
     ),
     (
+        OUTCOME_EVIDENCE_INDEX_MIGRATION_VERSION,
+        """
+        CREATE INDEX IF NOT EXISTS idx_recommendation_outcomes_event
+            ON recommendation_outcomes(event_id);
+        CREATE INDEX IF NOT EXISTS idx_recommendation_evidence_outcomes_event_key
+            ON recommendation_evidence_outcomes(event_key, event_revision DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_recommendation_evidence_outcomes_candidate
+            ON recommendation_evidence_outcomes(candidate_id);
+        CREATE INDEX IF NOT EXISTS idx_recommendation_evidence_exposures_candidate
+            ON recommendation_evidence_exposures(candidate_id);
+        """,
+    ),
+    (
         GOODREADS_RSS_STATE_REPAIR_MIGRATION_VERSION,
         f"""
         {GOODREADS_RSS_STATE_REPAIR_MIGRATION_MARKER}
@@ -2407,7 +2461,13 @@ def _write_tombstone_marker(db_path: Path, **fields) -> None:
     descriptor, temp_name = tempfile.mkstemp(
         prefix=".bookward-tombstone-", suffix=".tmp", dir=marker.parent
     )
-    os.fchmod(descriptor, 0o600)
+    try:
+        os.fchmod(descriptor, 0o600)
+    except OSError as exc:
+        if not _is_tolerated_chmod_error(exc):
+            os.close(descriptor)
+            Path(temp_name).unlink(missing_ok=True)
+            raise
     temporary = Path(temp_name)
     try:
         with os.fdopen(descriptor, "wb") as handle:
@@ -2415,7 +2475,21 @@ def _write_tombstone_marker(db_path: Path, **fields) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, marker)
-        os.chmod(marker, 0o600)
+        try:
+            marker.chmod(0o600)
+        except OSError as exc:
+            if not _is_tolerated_chmod_error(exc) or marker.is_symlink() or not os.access(marker, os.R_OK):
+                raise
+            try:
+                marker_stat = os.lstat(marker)
+            except OSError:
+                marker_stat = None
+            if marker_stat is None or _record_chmod_warning_inode((marker_stat.st_dev, marker_stat.st_ino)):
+                LOGGER.warning(
+                    "Could not restrict permissions on tombstone marker %s: %s",
+                    marker.name,
+                    exc,
+                )
         _fsync_directory_if_present(marker.parent)
     except Exception:
         temporary.unlink(missing_ok=True)
@@ -3043,9 +3117,48 @@ def _restrict_database_files():
     db_path = profile_database_path()
     for path in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
         try:
-            path.chmod(0o600)
+            file_stat = os.lstat(path)
         except FileNotFoundError:
             continue
+        if stat.S_ISLNK(file_stat.st_mode):
+            raise PermissionError("Database file cannot be a symlink")
+        if not stat.S_ISREG(file_stat.st_mode):
+            raise PermissionError("Database path must be a regular file")
+        identity = (file_stat.st_dev, file_stat.st_ino)
+        try:
+            path.chmod(0o600)
+            _clear_chmod_warning_inode(identity)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            if not _is_tolerated_chmod_error(exc):
+                raise
+            try:
+                post_stat = os.lstat(path)
+            except FileNotFoundError:
+                if path != db_path:
+                    continue
+                raise
+            if stat.S_ISLNK(post_stat.st_mode) or not stat.S_ISREG(post_stat.st_mode):
+                raise PermissionError("Database file cannot be a symlink") from exc
+            if not os.access(path, os.R_OK):
+                raise PermissionError("Database file is not readable") from exc
+            try:
+                with path.open("rb"):
+                    pass
+            except FileNotFoundError:
+                if path != db_path:
+                    continue
+                raise
+            except OSError as read_exc:
+                raise PermissionError("Database file is not readable") from read_exc
+            warn_identity = (post_stat.st_dev, post_stat.st_ino)
+            if _record_chmod_warning_inode(warn_identity):
+                LOGGER.warning(
+                    "Could not restrict permissions on existing database file %s: %s",
+                    path,
+                    exc,
+                )
 
 
 def _backfill_source_isbns(con):
@@ -3357,7 +3470,13 @@ def transaction():
         raise
     finally:
         con.close()
-        _restrict_database_files()
+        try:
+            _restrict_database_files()
+        except OSError:
+            LOGGER.warning(
+                "Could not restrict database file permissions after transaction",
+                exc_info=True,
+            )
 
 
 def persist_metadata_field_provenance(
@@ -4313,7 +4432,11 @@ def purge_demo_reads(con: sqlite3.Connection) -> int:
         return 0
 
     from .decision_evidence import purge_recommendation_evidence
-    from .ingestion import read_identity_rows_with_current_verified_work_ids
+    from .identity import WorkIdentityIndex
+    from .ingestion import (
+        read_identity_rows_with_current_verified_work_ids,
+        resolve_eligible_candidate_sources,
+    )
     from .quality import (
         DYNAMIC_OVERLAP_FLAGS,
         _HIDDEN_USER_DISMISSAL_GUARD_SQL,
@@ -4425,6 +4548,21 @@ def purge_demo_reads(con: sqlite3.Connection) -> int:
             f"WHERE c.status='read' OR (c.status='hidden' AND {_HIDDEN_USER_DISMISSAL_GUARD_SQL})"
         ).fetchall()
     ]
+    eligible_source_ids = set(
+        resolve_eligible_candidate_sources(read_candidates, con=con)
+    )
+    currently_reading_rows: list[dict[str, object]] = []
+    try:
+        for shelf_row in con.execute(
+            "SELECT title, author, additional_authors, isbn, openlibrary_work_id "
+            "FROM goodreads_shelf_items WHERE shelf IN ('currently-reading', 'did-not-finish')"
+        ).fetchall():
+            currently_reading_rows.append(dict(shelf_row))
+    except sqlite3.OperationalError as exc:
+        if "no such table: goodreads_shelf_items" not in str(exc).casefold():
+            raise
+    currently_reading_index = WorkIdentityIndex.from_items(currently_reading_rows)
+
     for cand in read_candidates:
         cid = int(cand["id"])
         projected_cand = _projected_verified_identity_row(cand)
@@ -4457,7 +4595,17 @@ def purge_demo_reads(con: sqlite3.Connection) -> int:
                     (cid, encoded_reject),
                 )
                 continue
-            if int(cand["source_enabled"]) and str(cand["quality_status"]) == "accepted":
+            if currently_reading_index.matches(projected_cand):
+                con.execute(
+                    "UPDATE candidates SET status='hidden', score_batch_id=NULL, "
+                    "updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    (cid,),
+                )
+            elif (
+                cid in eligible_source_ids
+                and str(cand["quality_status"]) == "accepted"
+                and float(cand.get("score") or 0) > 0
+            ):
                 con.execute(
                     "UPDATE candidates SET status='recommended', score_batch_id=NULL, "
                     "updated_at=CURRENT_TIMESTAMP WHERE id=?",
@@ -4852,29 +5000,59 @@ def recompute_candidate_sources(
     *,
     source_id: int | None = None,
 ) -> int:
-    """Materialize primary candidates.source_id strictly from candidate_sources."""
+    """Materialize primary candidates.source_id and source_url from candidate_sources."""
 
     if candidate_ids is not None:
         ids = sorted({int(cid) for cid in candidate_ids})
         if not ids:
             return 0
         updated = 0
-        for start in range(0, len(ids), 500):
-            batch = ids[start : start + 500]
+        for start in range(0, len(ids), 400):
+            batch = ids[start : start + 400]
             marks = ",".join("?" for _ in batch)
             updated += con.execute(
                 f"""UPDATE candidates
                 SET source_id = resolved.next_source_id,
+                    source_url = resolved.next_source_url,
                     updated_at = CURRENT_TIMESTAMP
                 FROM (
-                    SELECT c.id AS candidate_id, best.source_id AS next_source_id
+                    SELECT
+                        c.id AS candidate_id,
+                        best.source_id AS next_source_id,
+                        CASE
+                            WHEN best.source_id IS NULL THEN c.source_url
+                            WHEN length(best.cs_source_url) > 0 THEN best.cs_source_url
+                            WHEN c.source_id IS NOT best.source_id
+                              OR (
+                                  length(c.source_url) > 0
+                                  AND EXISTS (
+                                      SELECT 1 FROM candidate_sources cs_other
+                                      JOIN sources s_other ON s_other.id = cs_other.source_id
+                                      WHERE cs_other.candidate_id = c.id
+                                        AND cs_other.source_id != best.source_id
+                                        AND (
+                                            cs_other.source_url = c.source_url
+                                            OR s_other.url = c.source_url
+                                        )
+                                  )
+                              )
+                            THEN best.fallback_url
+                            ELSE c.source_url
+                        END AS next_source_url
                     FROM candidates c
                     LEFT JOIN (
-                        SELECT candidate_id, source_id
+                        SELECT candidate_id, source_id, cs_source_url, fallback_url
                         FROM (
                             SELECT
                                 cs.candidate_id,
                                 cs.source_id,
+                                cs.source_url AS cs_source_url,
+                                CASE
+                                    WHEN s.kind != 'association'
+                                     AND (s.url LIKE 'https://%' OR s.url LIKE 'http://%')
+                                    THEN s.url
+                                    ELSE ''
+                                END AS fallback_url,
                                 ROW_NUMBER() OVER (
                                     PARTITION BY cs.candidate_id
                                     ORDER BY {_CANDIDATE_SOURCE_PRIORITY_ORDER}
@@ -4886,9 +5064,12 @@ def recompute_candidate_sources(
                         WHERE rn = 1
                     ) AS best ON best.candidate_id = c.id
                     WHERE c.id IN ({marks})
-                      AND c.source_id IS NOT best.source_id
                 ) AS resolved
-                WHERE candidates.id = resolved.candidate_id""",
+                WHERE candidates.id = resolved.candidate_id
+                  AND (
+                      candidates.source_id IS NOT resolved.next_source_id
+                      OR candidates.source_url IS NOT resolved.next_source_url
+                  )""",
                 (*batch, *batch),
             ).rowcount
         return max(0, updated)
@@ -4903,11 +5084,18 @@ def recompute_candidate_sources(
                     SELECT id FROM candidates WHERE source_id = ?
                 ),
                 best AS (
-                    SELECT candidate_id, source_id
+                    SELECT candidate_id, source_id, cs_source_url, fallback_url
                     FROM (
                         SELECT
                             cs.candidate_id,
                             cs.source_id,
+                            cs.source_url AS cs_source_url,
+                            CASE
+                                WHEN s.kind != 'association'
+                                 AND (s.url LIKE 'https://%' OR s.url LIKE 'http://%')
+                                THEN s.url
+                                ELSE ''
+                            END AS fallback_url,
                             ROW_NUMBER() OVER (
                                 PARTITION BY cs.candidate_id
                                 ORDER BY {_CANDIDATE_SOURCE_PRIORITY_ORDER}
@@ -4919,17 +5107,43 @@ def recompute_candidate_sources(
                     WHERE rn = 1
                 ),
                 resolved AS (
-                    SELECT c.id AS candidate_id, best.source_id AS next_source_id
+                    SELECT
+                        c.id AS candidate_id,
+                        best.source_id AS next_source_id,
+                        CASE
+                            WHEN best.source_id IS NULL THEN c.source_url
+                            WHEN length(best.cs_source_url) > 0 THEN best.cs_source_url
+                            WHEN c.source_id IS NOT best.source_id
+                              OR (
+                                  length(c.source_url) > 0
+                                  AND EXISTS (
+                                      SELECT 1 FROM candidate_sources cs_other
+                                      JOIN sources s_other ON s_other.id = cs_other.source_id
+                                      WHERE cs_other.candidate_id = c.id
+                                        AND cs_other.source_id != best.source_id
+                                        AND (
+                                            cs_other.source_url = c.source_url
+                                            OR s_other.url = c.source_url
+                                        )
+                                  )
+                              )
+                            THEN best.fallback_url
+                            ELSE c.source_url
+                        END AS next_source_url
                     FROM candidates c
                     JOIN affected a ON a.candidate_id = c.id
                     LEFT JOIN best ON best.candidate_id = c.id
-                    WHERE c.source_id IS NOT best.source_id
                 )
                 UPDATE candidates
                 SET source_id = resolved.next_source_id,
+                    source_url = resolved.next_source_url,
                     updated_at = CURRENT_TIMESTAMP
                 FROM resolved
-                WHERE candidates.id = resolved.candidate_id""",
+                WHERE candidates.id = resolved.candidate_id
+                  AND (
+                      candidates.source_id IS NOT resolved.next_source_id
+                      OR candidates.source_url IS NOT resolved.next_source_url
+                  )""",
                 (sid, sid),
             ).rowcount,
         )
@@ -5022,6 +5236,10 @@ def rows(query: str, params=()):
         return [dict(row) for row in con.execute(query, params).fetchall()]
 
 
+def _active_unseal():
+    return unseal if unseal is not _DEFAULT_UNSEAL else _secrets_module.unseal
+
+
 def private_setting(key: str, default: str = "", connection=None) -> str:
     """Read one setting, decrypting it when the database marks it secret."""
 
@@ -5041,7 +5259,7 @@ def private_setting(key: str, default: str = "", connection=None) -> str:
             return default
         raw_value, secret = found["value"], found["secret"]
     decoded, _ = decode_setting_value(
-        key, raw_value, secret, default=default, unseal_fn=unseal
+        key, raw_value, secret, default=default, unseal_fn=_active_unseal()
     )
     return decoded
 
@@ -5054,13 +5272,32 @@ def load_private_settings(connection=None) -> tuple[dict[str, str], list[str]]:
         if connection is not None
         else rows("SELECT key,value,secret FROM settings")
     )
-    return diagnose_private_settings(items, unseal_fn=unseal)
+    return diagnose_private_settings(items, unseal_fn=_active_unseal())
 
 
 def private_settings(connection=None) -> dict[str, str]:
     """Read all settings, decrypting rows that the database marks secret."""
 
     decoded, _ = load_private_settings(connection)
+    return decoded
+
+
+def load_llm_rerank_settings(connection=None) -> tuple[dict[str, str], list[str]]:
+    """Read only llm_rerank_* settings rows, returning decoded values and unreadable keys."""
+
+    query = "SELECT key,value,secret FROM settings WHERE key GLOB 'llm_rerank_*'"
+    items = (
+        connection.execute(query).fetchall()
+        if connection is not None
+        else rows(query)
+    )
+    return diagnose_private_settings(items, unseal_fn=_active_unseal())
+
+
+def llm_rerank_settings(connection=None) -> dict[str, str]:
+    """Read only llm_rerank_* settings rows, decrypting rows marked secret."""
+
+    decoded, _ = load_llm_rerank_settings(connection)
     return decoded
 
 

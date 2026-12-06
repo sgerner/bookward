@@ -15,6 +15,7 @@ import tempfile
 import threading
 import uuid
 import weakref
+from collections import OrderedDict
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
@@ -64,6 +65,7 @@ from .secret_migration import (
 from .secrets import (
     clear_auth_registry_key_cache,
     configured_secret_key,
+    fallback_profile_keys,
     installation_key,
     installation_key_path,
 )
@@ -74,6 +76,8 @@ from .snapshot_manifests import (
     MANIFEST_TEMP_PREFIX,
     SAFETY_BACKUP_RETENTION_COUNT,
     collect_snapshot_counts as _collect_snapshot_counts,
+    collect_snapshot_unreadable_secrets as _collect_snapshot_unreadable_secrets,
+    create_snapshot_key_check as _create_snapshot_key_check,
     manifest_sidecar_path as _manifest_sidecar,
     non_safety_backups,
     partition_backups_for_retention,
@@ -119,6 +123,118 @@ _RESTORE_JOURNAL_ERRORS: dict[str, str] = {}
 _ACTIVE_BACKUP_STOP: ContextVar[Any] = ContextVar(
     "afterword_backup_stop", default=None
 )
+_LAST_LIST_BACKUPS_ERROR: ContextVar[str | None] = ContextVar(
+    "bookward_list_backups_error", default=None
+)
+BACKUP_DIRECTORY_READ_ERROR = (
+    "Could not read the private Bookward backup directory. "
+    "Check container read and execute permissions on the mounted backup path."
+)
+BACKUP_DIRECTORY_WRITE_ERROR = (
+    "Could not write to the private Bookward backup directory. "
+    "Check container write permissions on the mounted backup path."
+)
+BACKUP_DIRECTORY_SYMLINK_ERROR = "The backup directory path cannot be a symlink."
+_SAFE_DIRECTORY_LIST_ERRORS: frozenset[str] = frozenset(
+    {
+        BACKUP_DIRECTORY_READ_ERROR,
+        BACKUP_DIRECTORY_WRITE_ERROR,
+        BACKUP_DIRECTORY_SYMLINK_ERROR,
+        "The backup directory permissions could not be secured.",
+    }
+)
+_MAX_CHMOD_WARNED_INODES = 4096
+_CHMOD_WARN_LOCK = threading.Lock()
+_CHMOD_WARNED_INODES: OrderedDict[tuple[int, int], None] = OrderedDict()
+_TOLERATED_CHMOD_ERRNOS: frozenset[int] = frozenset(
+    {
+        errno.EPERM,
+        errno.EACCES,
+        errno.ENOTSUP,
+        getattr(errno, "EOPNOTSUPP", errno.ENOTSUP),
+        errno.EROFS,
+    }
+)
+
+
+def _is_tolerated_chmod_error(exc: OSError) -> bool:
+    return isinstance(exc, PermissionError) or exc.errno in _TOLERATED_CHMOD_ERRNOS
+
+
+def _clear_chmod_warning_inode(identity: tuple[int, int]) -> None:
+    if not _CHMOD_WARNED_INODES:
+        return
+    with _CHMOD_WARN_LOCK:
+        _CHMOD_WARNED_INODES.pop(identity, None)
+
+
+def _record_chmod_warning_inode(identity: tuple[int, int]) -> bool:
+    with _CHMOD_WARN_LOCK:
+        if identity in _CHMOD_WARNED_INODES:
+            _CHMOD_WARNED_INODES.move_to_end(identity)
+            return False
+        if len(_CHMOD_WARNED_INODES) >= _MAX_CHMOD_WARNED_INODES:
+            _CHMOD_WARNED_INODES.popitem(last=False)
+        _CHMOD_WARNED_INODES[identity] = None
+        return True
+
+
+def _fchmod_private_fd(descriptor: int, *, label: str = "backup temporary file") -> None:
+    try:
+        os.fchmod(descriptor, 0o600)
+        if _CHMOD_WARNED_INODES:
+            fd_stat = os.fstat(descriptor)
+            _clear_chmod_warning_inode((fd_stat.st_dev, fd_stat.st_ino))
+    except OSError as exc:
+        if not _is_tolerated_chmod_error(exc):
+            raise
+        fd_stat = os.fstat(descriptor)
+        if not stat.S_ISREG(fd_stat.st_mode):
+            raise BackupError("The backup file path is invalid.") from exc
+        if _record_chmod_warning_inode((fd_stat.st_dev, fd_stat.st_ino)):
+            LOGGER.warning(
+                "Could not restrict permissions on %s: %s",
+                label,
+                exc,
+            )
+
+
+def _chmod_private_file(target: Path, *, require_write: bool = False) -> None:
+    try:
+        file_stat = os.lstat(target)
+    except OSError as exc:
+        raise BackupError("The backup file could not be verified.") from exc
+    if stat.S_ISLNK(file_stat.st_mode) or not stat.S_ISREG(file_stat.st_mode):
+        raise BackupError("The backup file path cannot be a symlink.")
+    identity = (file_stat.st_dev, file_stat.st_ino)
+    try:
+        target.chmod(0o600)
+        _clear_chmod_warning_inode(identity)
+    except OSError as exc:
+        if not _is_tolerated_chmod_error(exc):
+            raise
+        post_stat = os.lstat(target)
+        if stat.S_ISLNK(post_stat.st_mode) or not stat.S_ISREG(post_stat.st_mode):
+            raise BackupError("The backup file path cannot be a symlink.") from exc
+        required_mode = os.R_OK | (os.W_OK if require_write else 0)
+        if not os.access(target, required_mode):
+            raise BackupError(
+                "The backup file permissions do not allow required access."
+            ) from exc
+        try:
+            with target.open("r+b" if require_write else "rb"):
+                pass
+        except OSError as access_exc:
+            raise BackupError(
+                "The backup file permissions do not allow required access."
+            ) from access_exc
+        warn_identity = (post_stat.st_dev, post_stat.st_ino)
+        if _record_chmod_warning_inode(warn_identity):
+            LOGGER.warning(
+                "Could not restrict permissions on backup file %s: %s",
+                target.name,
+                exc,
+            )
 
 
 def _backup_stop_requested(stop: Any = None) -> bool:
@@ -325,7 +441,7 @@ def _acquire_advisory_lock_file(
                 fcntl.flock(candidate_fd, fcntl.LOCK_UN)
                 os.close(candidate_fd)
                 continue
-            os.fchmod(candidate_fd, 0o600)
+            _fchmod_private_fd(candidate_fd, label="Bookward lockfile")
             return candidate_fd
         except Exception:
             os.close(candidate_fd)
@@ -463,7 +579,7 @@ def ensure_no_offline_auth_restore() -> None:
 def profile_restore_lock(
     live_path: str | Path | None = None,
     *,
-    purpose: Literal["restore", "recover", "clear-journal"] = "restore",
+    purpose: Literal["restore", "recover", "clear-journal", "release-hold"] = "restore",
 ):
     """Serialize profile restore and CLI journal recovery across processes."""
 
@@ -544,12 +660,70 @@ def backup_retention_count() -> int:
     return max(1, min(BACKUP_RETENTION_MAX, value))
 
 
-def _ensure_private_directory(directory: Path) -> None:
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+def _ensure_private_directory(
+    directory: Path, *, require_write: bool = True
+) -> None:
+    try:
+        dir_stat = os.lstat(directory)
+    except FileNotFoundError as exc:
+        if not require_write:
+            raise BackupError(BACKUP_DIRECTORY_READ_ERROR) from exc
+        try:
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            dir_stat = os.lstat(directory)
+        except OSError as mkdir_exc:
+            raise BackupError(BACKUP_DIRECTORY_WRITE_ERROR) from mkdir_exc
+    except OSError as exc:
+        raise BackupError(
+            BACKUP_DIRECTORY_READ_ERROR
+            if not os.access(directory, os.R_OK | os.X_OK)
+            else BACKUP_DIRECTORY_WRITE_ERROR
+        ) from exc
+
+    if stat.S_ISLNK(dir_stat.st_mode):
+        raise BackupError(BACKUP_DIRECTORY_SYMLINK_ERROR)
+    if not stat.S_ISDIR(dir_stat.st_mode):
+        raise BackupError("The backup directory permissions could not be secured.")
+
+    identity = (dir_stat.st_dev, dir_stat.st_ino)
+    chmod_error: OSError | None = None
     try:
         directory.chmod(0o700)
+        _clear_chmod_warning_inode(identity)
     except OSError as exc:
-        raise BackupError("The backup directory permissions could not be secured.") from exc
+        if not _is_tolerated_chmod_error(exc):
+            raise BackupError(
+                "The backup directory permissions could not be secured."
+            ) from exc
+        chmod_error = exc
+
+    try:
+        post_stat = os.lstat(directory)
+    except OSError as exc:
+        raise BackupError(BACKUP_DIRECTORY_READ_ERROR) from exc
+    if stat.S_ISLNK(post_stat.st_mode):
+        raise BackupError(BACKUP_DIRECTORY_SYMLINK_ERROR)
+    if not stat.S_ISDIR(post_stat.st_mode):
+        raise BackupError("The backup directory permissions could not be secured.")
+
+    if not os.access(directory, os.R_OK | os.X_OK):
+        raise BackupError(BACKUP_DIRECTORY_READ_ERROR)
+    try:
+        with os.scandir(directory):
+            pass
+    except OSError as exc:
+        raise BackupError(BACKUP_DIRECTORY_READ_ERROR) from exc
+    if require_write and not os.access(directory, os.W_OK | os.X_OK):
+        raise BackupError(BACKUP_DIRECTORY_WRITE_ERROR)
+
+    if chmod_error is not None:
+        warn_identity = (post_stat.st_dev, post_stat.st_ino)
+        if _record_chmod_warning_inode(warn_identity):
+            LOGGER.warning(
+                "Could not restrict permissions on backup directory %s: %s",
+                directory,
+                chmod_error,
+            )
 
 
 def _id_time(backup_id: str) -> datetime | None:
@@ -578,11 +752,13 @@ def _auth_id_time(backup_id: str) -> datetime | None:
 
 def has_auth_backups() -> bool:
     directory = auth_backup_directory()
-    if not directory.exists():
-        return False
-    if directory.is_symlink() or not directory.is_dir():
-        return True
     try:
+        if directory.is_symlink():
+            return True
+        if not directory.exists():
+            return False
+        if not directory.is_dir():
+            return True
         for path in directory.iterdir():
             if path.is_symlink() or path.suffix != ".sqlite3":
                 continue
@@ -596,11 +772,13 @@ def has_auth_backups() -> bool:
 
 def has_profile_backups() -> bool:
     directory = backup_directory()
-    if not directory.exists():
-        return False
-    if directory.is_symlink() or not directory.is_dir():
-        return True
     try:
+        if directory.is_symlink():
+            return True
+        if not directory.exists():
+            return False
+        if not directory.is_dir():
+            return True
         for path in directory.iterdir():
             if path.is_symlink() or path.suffix != ".sqlite3":
                 continue
@@ -616,7 +794,14 @@ def _backup_path(backup_id: str) -> Path:
     if not _id_time(backup_id):
         raise BackupError("Choose a valid Bookward backup.")
     directory = backup_directory()
-    _ensure_private_directory(directory)
+    try:
+        if not directory.is_symlink() and not directory.exists():
+            raise BackupError("That backup is no longer available.")
+    except BackupError:
+        raise
+    except OSError as exc:
+        raise BackupError(BACKUP_DIRECTORY_READ_ERROR) from exc
+    _ensure_private_directory(directory, require_write=False)
     try:
         resolved_directory = directory.resolve(strict=True)
         # Resolve requests against directory entries instead of turning the
@@ -645,48 +830,74 @@ def _has_configured_key() -> bool:
     return configured_secret_key() is not None
 
 
-def _write_generated_key_sidecar(backup_path: Path) -> None:
+def _write_generated_key_sidecar(
+    backup_path: Path, *, key_bytes: bytes | None = None
+) -> None:
     """Keep the generated Fernet key beside its snapshot, mode 0600."""
 
     if _has_configured_key():
         return
-    key_path = installation_key_path()
-    with _key_file_lock(key_path):
-        key = installation_key()
-    Fernet(key)
     sidecar = _key_sidecar(backup_path)
+    if sidecar.is_symlink():
+        raise BackupError("This backup's generated encryption key is invalid.")
+    if key_bytes is not None:
+        key = key_bytes
+    else:
+        key_path = installation_key_path()
+        with _key_file_lock(key_path):
+            key = installation_key()
+    Fernet(key)
     descriptor, name = tempfile.mkstemp(
         prefix=".bookward-key-", suffix=".tmp", dir=sidecar.parent
     )
-    os.fchmod(descriptor, 0o600)
     temporary = Path(name)
+    descriptor_open = True
     try:
+        _fchmod_private_fd(descriptor, label="snapshot key recovery file")
+        descriptor_open = False
         with os.fdopen(descriptor, "wb") as handle:
             handle.write(key)
             handle.flush()
             os.fsync(handle.fileno())
+        if sidecar.is_symlink():
+            raise BackupError("This backup's generated encryption key is invalid.")
         os.replace(temporary, sidecar)
-        os.chmod(sidecar, 0o600)
+        _chmod_private_file(sidecar)
     except Exception:
+        if descriptor_open:
+            os.close(descriptor)
         temporary.unlink(missing_ok=True)
         raise
 
 
 def list_backups() -> list[dict]:
+    _LAST_LIST_BACKUPS_ERROR.set(None)
     directory = backup_directory()
-    if not directory.is_dir():
-        return []
     try:
-        _ensure_private_directory(directory)
-    except (OSError, BackupError):
+        if directory.is_symlink():
+            _LAST_LIST_BACKUPS_ERROR.set(BACKUP_DIRECTORY_SYMLINK_ERROR)
+            LOGGER.warning("Backup directory path is a symlink: %s", directory)
+            return []
+        if not directory.exists():
+            return []
+        if not directory.is_dir():
+            _LAST_LIST_BACKUPS_ERROR.set(BACKUP_DIRECTORY_READ_ERROR)
+            LOGGER.warning("Backup directory path is not a directory: %s", directory)
+            return []
+        _ensure_private_directory(directory, require_write=False)
+        paths = list(directory.iterdir())
+    except BackupError as exc:
+        message = str(exc)
+        _LAST_LIST_BACKUPS_ERROR.set(
+            message if message in _SAFE_DIRECTORY_LIST_ERRORS else BACKUP_DIRECTORY_READ_ERROR
+        )
+        LOGGER.exception("Could not inspect the private Bookward backup directory")
+        return []
+    except OSError:
+        _LAST_LIST_BACKUPS_ERROR.set(BACKUP_DIRECTORY_READ_ERROR)
         LOGGER.exception("Could not inspect the private Bookward backup directory")
         return []
     found = []
-    try:
-        paths = list(directory.iterdir())
-    except OSError:
-        LOGGER.exception("Could not inspect the private Bookward backup directory")
-        return []
     for path in paths:
         if path.is_symlink() or path.suffix != ".sqlite3":
             continue
@@ -748,6 +959,8 @@ def _read_profile_restore_hold(
 ) -> str | bool | None:
     con = None
     try:
+        if path.is_symlink():
+            return True
         if not path.is_file() or path.stat().st_size == 0:
             return (
                 _utc_now().isoformat(timespec="seconds")
@@ -871,37 +1084,45 @@ def dismiss_recovery_hold(*, confirm: bool = False) -> dict:
         raise RecoveryHoldError(
             "Confirm keeping the current database before resuming scheduled backups."
         )
-    live_path = profile_database_path()
-    released = False
-    with _profile_backup_lock(live_path), database_lock(live_path):
-        if _has_restore_journal():
-            raise BackupError(RESTORE_FENCE_DETAIL)
-        if not live_path.is_file() or _file_size(live_path) == 0:
-            raise BackupError(
-                "The profile database is not initialized; restore a snapshot or start Bookward before releasing the recovery hold."
-            )
-        try:
-            with unbind_restore_epoch(), transaction() as con:
-                has_settings = (
-                    con.execute(
-                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'"
-                    ).fetchone()
-                    is not None
+    with guard_against_offline_auth_restore():
+        live_path = profile_database_path()
+        lock = database_lock(live_path)
+        if lock.is_deleted:
+            raise ProfileDeletedError("Profile has been deleted")
+        released = False
+        with (
+            _profile_backup_lock(live_path),
+            profile_restore_lock(live_path, purpose="release-hold"),
+            lock,
+        ):
+            if _has_restore_journal():
+                raise BackupError(RESTORE_FENCE_DETAIL)
+            if not live_path.is_file() or _file_size(live_path) == 0:
+                raise BackupError(
+                    "The profile database is not initialized; restore a snapshot or start Bookward before releasing the recovery hold."
                 )
-                if not has_settings:
-                    raise BackupError(
-                        "The profile database is not initialized; restore a snapshot or start Bookward before releasing the recovery hold."
+            try:
+                with unbind_restore_epoch(), transaction() as con:
+                    has_settings = (
+                        con.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'"
+                        ).fetchone()
+                        is not None
                     )
-                cursor = con.execute(
-                    "DELETE FROM settings WHERE key=?", (RECOVERY_HOLD_KEY,)
-                )
-                released = cursor.rowcount > 0
-        except BackupError:
-            raise
-        except (sqlite3.Error, OSError) as exc:
-            raise BackupError(
-                "The profile database is unavailable; restore a snapshot before releasing the recovery hold."
-            ) from exc
+                    if not has_settings:
+                        raise BackupError(
+                            "The profile database is not initialized; restore a snapshot or start Bookward before releasing the recovery hold."
+                        )
+                    cursor = con.execute(
+                        "DELETE FROM settings WHERE key=?", (RECOVERY_HOLD_KEY,)
+                    )
+                    released = cursor.rowcount > 0
+            except BackupError:
+                raise
+            except (sqlite3.Error, OSError) as exc:
+                raise BackupError(
+                    "The profile database is unavailable; restore a snapshot before releasing the recovery hold."
+                ) from exc
     return {**backup_status(), "released": released}
 
 
@@ -936,6 +1157,56 @@ def auth_recovery_hold_active() -> bool:
     return bool(_auth_recovery_hold_value())
 
 
+def _profile_holds_pause_auth_retention() -> bool:
+    from .profiles import profiles_journal_summary
+
+    profiles_dir = Path(settings.db).parent / "profiles"
+    try:
+        if profiles_dir.exists():
+            if profiles_dir.is_symlink() or not profiles_dir.is_dir():
+                return True
+            next(profiles_dir.iterdir(), None)
+    except OSError:
+        LOGGER.warning(
+            "Could not inspect profile directory for recovery holds; failing closed",
+            exc_info=True,
+        )
+        return True
+    configured_backup = str(settings.backup_dir or "").strip()
+    backup_base = (
+        Path(configured_backup)
+        if configured_backup
+        else Path(settings.db).parent / "backups"
+    )
+    try:
+        if backup_base.exists():
+            if backup_base.is_symlink() or not backup_base.is_dir():
+                return True
+            next(backup_base.iterdir(), None)
+    except OSError:
+        LOGGER.warning(
+            "Could not inspect backup directory for profile recovery holds; failing closed",
+            exc_info=True,
+        )
+        return True
+    try:
+        summary = profiles_journal_summary(include_recovery_hold=True)
+    except (sqlite3.Error, OSError, BackupError):
+        LOGGER.warning(
+            "Could not inspect profile recovery holds; failing closed",
+            exc_info=True,
+        )
+        return True
+    return any(
+        bool(item.get("has_recovery_hold") or item.get("has_restore_journal"))
+        for item in summary
+    )
+
+
+def auth_backup_retention_paused() -> bool:
+    return auth_recovery_hold_active() or _profile_holds_pause_auth_retention()
+
+
 def dismiss_auth_recovery_hold(*, confirm: bool = False) -> dict:
     if not confirm:
         raise RecoveryHoldError(
@@ -943,44 +1214,50 @@ def dismiss_auth_recovery_hold(*, confirm: bool = False) -> dict:
         )
     from .profiles import auth_path
 
-    path = auth_path()
-    released = False
-    with _AUTH_BACKUP_LOCK, _profile_backup_lock(path), database_lock(path):
-        if not path.is_file() or _file_size(path) == 0:
-            raise BackupError("The Bookward identity registry is not available.")
-        try:
-            con = sqlite3.connect(path, timeout=30)
-        except sqlite3.Error as exc:
-            raise BackupError("The Bookward identity registry is not available.") from exc
-        try:
-            con.execute("BEGIN IMMEDIATE")
-            has_meta = (
-                con.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='auth_meta'"
-                ).fetchone()
-                is not None
-            )
-            if not has_meta:
+    with guard_against_offline_auth_restore():
+        path = auth_path()
+        released = False
+        with (
+            _AUTH_BACKUP_LOCK,
+            _profile_backup_lock(path),
+            profile_restore_lock(path, purpose="release-hold"),
+            database_lock(path),
+        ):
+            if not path.is_file() or _file_size(path) == 0:
                 raise BackupError("The Bookward identity registry is not available.")
-            cursor = con.execute(
-                "DELETE FROM auth_meta WHERE key=?", (AUTH_BACKUP_HOLD_KEY,)
-            )
-            released = cursor.rowcount > 0
-            con.commit()
-        except BackupError:
-            if con.in_transaction:
-                con.rollback()
-            raise
-        except (sqlite3.Error, OSError) as exc:
-            if con.in_transaction:
-                con.rollback()
-            raise BackupError("The Bookward identity registry is not available.") from exc
-        except Exception:
-            if con.in_transaction:
-                con.rollback()
-            raise
-        finally:
-            con.close()
+            try:
+                con = sqlite3.connect(path, timeout=30)
+            except sqlite3.Error as exc:
+                raise BackupError("The Bookward identity registry is not available.") from exc
+            try:
+                con.execute("BEGIN IMMEDIATE")
+                has_meta = (
+                    con.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='auth_meta'"
+                    ).fetchone()
+                    is not None
+                )
+                if not has_meta:
+                    raise BackupError("The Bookward identity registry is not available.")
+                cursor = con.execute(
+                    "DELETE FROM auth_meta WHERE key=?", (AUTH_BACKUP_HOLD_KEY,)
+                )
+                released = cursor.rowcount > 0
+                con.commit()
+            except BackupError:
+                if con.in_transaction:
+                    con.rollback()
+                raise
+            except (sqlite3.Error, OSError) as exc:
+                if con.in_transaction:
+                    con.rollback()
+                raise BackupError("The Bookward identity registry is not available.") from exc
+            except Exception:
+                if con.in_transaction:
+                    con.rollback()
+                raise
+            finally:
+                con.close()
     return {**identity_backup_status(), "released": released}
 
 
@@ -1060,17 +1337,19 @@ def database_storage_metrics(
 
 
 def backup_status() -> dict:
+    _LAST_LIST_BACKUPS_ERROR.set(None)
     backups = list_backups()
+    directory_error = _LAST_LIST_BACKUPS_ERROR.get()
     last_error = None
     hold_value = None
     hold_active = False
     status_read_failed = False
+    path = profile_database_path()
     journal = _restore_journal_path()
     fenced = _has_restore_journal(journal)
     if fenced:
         last_error = _RESTORE_JOURNAL_ERRORS.get(str(journal)) or RESTORE_FENCE_DETAIL
     else:
-        path = profile_database_path()
         try:
             if path.is_file():
                 with connect() as con:
@@ -1087,6 +1366,14 @@ def backup_status() -> dict:
             last_error = "Backup status is temporarily unavailable."
             hold_active = True
             status_read_failed = True
+        if not last_error and directory_error:
+            last_error = directory_error
+    retention_paused = bool(
+        hold_active
+        or fenced
+        or (not path.is_file() and has_profile_backups())
+        or auth_recovery_hold_active()
+    )
     storage = database_storage_metrics(
         backups, skip_database=fenced or status_read_failed
     )
@@ -1107,6 +1394,7 @@ def backup_status() -> dict:
         "retention_count": backup_retention_count(),
         "recovery_hold": hold_active,
         "recovery_hold_at": hold_value,
+        "retention_paused": retention_paused,
         "last_success_at": last_success,
         "last_error": last_error,
         "next_backup_at": next_backup,
@@ -1140,7 +1428,7 @@ def maintenance_is_due(now: datetime | None = None) -> bool:
             ).fetchone()
             if not row or not row["value"]:
                 return True
-            last_run = datetime.fromisoformat(str(row["value"]).replace("Z", "+00:00"))
+            last_run = datetime.fromisoformat(str(row["value"]))
             if last_run.tzinfo is None:
                 last_run = last_run.replace(tzinfo=UTC)
     except (sqlite3.Error, OSError, ValueError):
@@ -1284,7 +1572,7 @@ def identity_backup_status() -> dict:
         hold_read_failed = True
 
     directory = auth_backup_directory()
-    backups = []
+    found_backups = []
     try:
         if directory.is_dir():
             for path in directory.iterdir():
@@ -1292,29 +1580,45 @@ def identity_backup_status() -> dict:
                     continue
                 match = AUTH_BACKUP_ID.fullmatch(path.stem)
                 try:
+                    stat_result = path.stat()
                     created = datetime.strptime(
                         match.group(1), "%Y%m%dT%H%M%SZ"
                     ).replace(tzinfo=UTC)
-                    backups.append(
-                        {
-                            "id": path.stem,
-                            "created_at": created.isoformat(),
-                            "size_bytes": path.stat().st_size,
-                        }
+                    created_iso = created.isoformat()
+                    details = {
+                        "id": path.stem,
+                        "created_at": created_iso,
+                        "size_bytes": stat_result.st_size,
+                    }
+                    found_backups.append(
+                        (
+                            created_iso,
+                            stat_result.st_mtime_ns,
+                            path.stem,
+                            details,
+                        )
                     )
                 except (OSError, ValueError):
                     continue
     except OSError:
         if not state.get(AUTH_BACKUP_ERROR_KEY):
             state[AUTH_BACKUP_ERROR_KEY] = "Identity backup files are temporarily unavailable."
-    backups.sort(key=lambda item: item["created_at"], reverse=True)
+    found_backups.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    backups = [item[3] for item in found_backups]
     hold_value = (state.get(AUTH_BACKUP_HOLD_KEY) or "").strip() or None
+    auth_hold_active = bool(
+        hold_read_failed or bool(hold_value) or auth_recovery_hold_active()
+    )
+    retention_paused = bool(
+        auth_hold_active or _profile_holds_pause_auth_retention()
+    )
     return {
         "enabled": backup_interval_hours() > 0,
         "interval_hours": backup_interval_hours(),
         "retention_count": backup_retention_count(),
-        "recovery_hold": hold_read_failed or bool(hold_value),
+        "recovery_hold": auth_hold_active,
         "recovery_hold_at": hold_value,
+        "retention_paused": retention_paused,
         "last_success_at": state.get(AUTH_BACKUP_SUCCESS_KEY)
         or (backups[0]["created_at"] if backups else None),
         "last_attempt_at": state.get(AUTH_BACKUP_ATTEMPT_KEY),
@@ -1392,16 +1696,20 @@ def _save_pending_auth_backup_scrubs_unlocked(entries: list[dict[str, str]]) -> 
     descriptor, temp_name = tempfile.mkstemp(
         prefix=".bookward-auth-scrub-pending-", suffix=".tmp", dir=journal.parent
     )
-    os.fchmod(descriptor, 0o600)
     temporary = Path(temp_name)
+    descriptor_open = True
     try:
+        _fchmod_private_fd(descriptor, label="pending auth scrub journal")
+        descriptor_open = False
         with os.fdopen(descriptor, "wb") as handle:
             handle.write(json.dumps(entries, sort_keys=True).encode("utf-8"))
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, journal)
-        os.chmod(journal, 0o600)
+        _chmod_private_file(journal)
     except Exception:
+        if descriptor_open:
+            os.close(descriptor)
         temporary.unlink(missing_ok=True)
         raise
 
@@ -1564,7 +1872,7 @@ def _create_auth_backup_unlocked(*, prune: bool = True) -> dict:
         descriptor, name = tempfile.mkstemp(prefix=".bookward-auth-", suffix=".tmp", dir=directory)
         temporary = Path(name)
         try:
-            os.fchmod(descriptor, 0o600)
+            _fchmod_private_fd(descriptor, label="identity-registry backup")
         finally:
             os.close(descriptor)
         source = sqlite3.connect(source_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=30)
@@ -1579,13 +1887,13 @@ def _create_auth_backup_unlocked(*, prune: bool = True) -> dict:
         with temporary.open("rb") as handle:
             os.fsync(handle.fileno())
         os.replace(temporary, destination)
-        os.chmod(destination, 0o600)
+        _chmod_private_file(destination)
         directory_fd = os.open(directory, os.O_RDONLY)
         try:
             os.fsync(directory_fd)
         finally:
             os.close(directory_fd)
-        if prune and not auth_recovery_hold_active():
+        if prune and not auth_backup_retention_paused():
             retention = backup_retention_count()
             snapshots = sorted(
                 (path for path in directory.iterdir() if path.is_file() and not path.is_symlink() and AUTH_BACKUP_ID.fullmatch(path.stem)),
@@ -1819,11 +2127,13 @@ def scrub_account_from_auth_backups(
                 descriptor, temp_name = tempfile.mkstemp(
                     prefix=".bookward-auth-scrub-", suffix=".tmp", dir=directory
                 )
-                os.fchmod(descriptor, 0o600)
-                os.close(descriptor)
+                try:
+                    _fchmod_private_fd(descriptor, label="identity-registry scrub copy")
+                finally:
+                    os.close(descriptor)
                 staged = Path(temp_name)
                 shutil.copyfile(snapshot_path, staged)
-                os.chmod(staged, 0o600)
+                _chmod_private_file(staged, require_write=True)
 
                 con = sqlite3.connect(staged, timeout=30)
                 _register_auth_scrub_functions(con)
@@ -1865,7 +2175,7 @@ def scrub_account_from_auth_backups(
                     vacuum_con = None
                     with staged.open("rb") as handle:
                         os.fsync(handle.fileno())
-                    os.chmod(staged, 0o600)
+                    _chmod_private_file(staged)
                     os.utime(staged, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
                     os.replace(staged, snapshot_path)
                     staged = None
@@ -1953,7 +2263,7 @@ def _replace_auth_registry(staged: Path, live: Path, on_replace=None) -> None:
     clear_auth_registry_key_cache()
     if on_replace is not None:
         on_replace()
-    os.chmod(live, 0o600)
+    _chmod_private_file(live, require_write=True)
     directory_fd = os.open(live.parent, os.O_RDONLY)
     try:
         os.fsync(directory_fd)
@@ -2111,7 +2421,7 @@ def _collect_tombstoned_profile_ids() -> list[str]:
         return []
     if profiles_dir.is_symlink() or not profiles_dir.is_dir():
         raise BackupError("The profile database directory is invalid.")
-    _ensure_private_directory(profiles_dir)
+    _ensure_private_directory(profiles_dir, require_write=False)
     tombstoned: set[str] = set()
     for entry in profiles_dir.iterdir():
         pid = _profile_id_from_profiles_entry(entry.name)
@@ -2153,8 +2463,10 @@ def _restore_auth_backup_unlocked(backup_id: str) -> dict:
     descriptor, name = tempfile.mkstemp(
         prefix=".bookward-auth-restore-", suffix=".sqlite3", dir=live.parent
     )
-    os.fchmod(descriptor, 0o600)
-    os.close(descriptor)
+    try:
+        _fchmod_private_fd(descriptor, label="staged identity registry")
+    finally:
+        os.close(descriptor)
     staged = Path(name)
     replaced = False
     safety_backup = None
@@ -2165,7 +2477,7 @@ def _restore_auth_backup_unlocked(backup_id: str) -> dict:
 
     try:
         shutil.copyfile(path, staged)
-        os.chmod(staged, 0o600)
+        _chmod_private_file(staged, require_write=True)
         now_dt = utc_now()
         now_iso = iso(now_dt)
         con = sqlite3.connect(staged, timeout=30)
@@ -2317,9 +2629,14 @@ def _create_snapshot_unlocked(*, trigger: str | None = None) -> Path:
     descriptor, temporary_name = tempfile.mkstemp(
         prefix=".bookward-backup-", suffix=".tmp", dir=directory
     )
-    os.fchmod(descriptor, 0o600)
-    os.close(descriptor)
     temporary = Path(temporary_name)
+    try:
+        _fchmod_private_fd(descriptor, label="profile snapshot")
+    except Exception:
+        os.close(descriptor)
+        temporary.unlink(missing_ok=True)
+        raise
+    os.close(descriptor)
     source = target = None
     try:
         source_uri = source_path.resolve().as_uri() + "?mode=ro"
@@ -2332,23 +2649,57 @@ def _create_snapshot_unlocked(*, trigger: str | None = None) -> Path:
         if target.execute("PRAGMA foreign_key_check").fetchone():
             raise BackupError("The database has unresolved references; backup stopped.")
         counts = _collect_snapshot_counts(target)
+        if _has_configured_key():
+            active_key = installation_key()
+            snapshot_ciphers = [
+                Fernet(active_key),
+                *(Fernet(candidate) for candidate in fallback_profile_keys()),
+            ]
+            unreadable_secrets = _collect_snapshot_unreadable_secrets(
+                target, snapshot_ciphers
+            )
+            key_check = _create_snapshot_key_check(active_key)
+        else:
+            unreadable_secrets = None
+            key_check = None
         target.commit()
         target.close()
         target = None
         source.close()
         source = None
-        os.chmod(temporary, 0o600)
+        _chmod_private_file(temporary)
         with temporary.open("rb") as handle:
             os.fsync(handle.fileno())
         _write_generated_key_sidecar(destination)
+        if not _has_configured_key():
+            sidecar_path = _key_sidecar(destination)
+            if sidecar_path.is_file() and not sidecar_path.is_symlink():
+                active_key = sidecar_path.read_bytes().strip()
+            else:
+                key_path = installation_key_path()
+                with _key_file_lock(key_path):
+                    active_key = installation_key()
+            snapshot_ciphers = [Fernet(active_key)]
+            ro_target = sqlite3.connect(
+                temporary.resolve().as_uri() + "?mode=ro", uri=True, timeout=30
+            )
+            try:
+                unreadable_secrets = _collect_snapshot_unreadable_secrets(
+                    ro_target, snapshot_ciphers
+                )
+            finally:
+                ro_target.close()
+            key_check = _create_snapshot_key_check(active_key)
         _write_snapshot_manifest(
             destination,
             trigger=resolved_trigger,
             created_at=created_dt.isoformat(),
             counts=counts,
+            unreadable_secrets=unreadable_secrets,
+            key_check=key_check,
         )
         os.replace(temporary, destination)
-        os.chmod(destination, 0o600)
+        _chmod_private_file(destination)
         directory_fd = os.open(directory, os.O_RDONLY)
         try:
             os.fsync(directory_fd)
@@ -2403,7 +2754,10 @@ def _prune_backups(
         return
     if preserve_ids:
         protected_ids.update(preserve_ids)
+    _LAST_LIST_BACKUPS_ERROR.set(None)
     retained = list_backups()
+    if _LAST_LIST_BACKUPS_ERROR.get() is not None:
+        return
     keep, expired = partition_backups_for_retention(
         retained,
         regular_limit=backup_retention_count(),
@@ -2555,7 +2909,13 @@ def _reclaim_incremental_pages_step(
         if con is not None:
             con.close()
         if not is_database_deleted(live_path):
-            _restrict_database_files()
+            try:
+                _restrict_database_files()
+            except OSError:
+                LOGGER.warning(
+                    "Could not restrict database file permissions after page reclamation",
+                    exc_info=True,
+                )
 
 
 def _checkpoint_wal_unlocked(live_path: Path, *, mode: str = "PASSIVE") -> None:
@@ -2577,7 +2937,13 @@ def _checkpoint_wal_unlocked(live_path: Path, *, mode: str = "PASSIVE") -> None:
         if raw is not None:
             raw.close()
         if not is_database_deleted(live_path):
-            _restrict_database_files()
+            try:
+                _restrict_database_files()
+            except OSError:
+                LOGGER.warning(
+                    "Could not restrict database file permissions after WAL checkpoint",
+                    exc_info=True,
+                )
 
 
 def _run_maintenance_if_initialized(*, now: datetime | None = None) -> dict | None:
@@ -2656,7 +3022,13 @@ def compact_database() -> dict:
                 finally:
                     if raw is not None:
                         raw.close()
-                    _restrict_database_files()
+                    try:
+                        _restrict_database_files()
+                    except OSError:
+                        LOGGER.warning(
+                            "Could not restrict database file permissions after compaction",
+                            exc_info=True,
+                        )
         else:
             with database_lock(live_path):
                 if _has_restore_journal():
@@ -2696,7 +3068,13 @@ def compact_database() -> dict:
                 finally:
                     if raw is not None:
                         raw.close()
-                    _restrict_database_files()
+                    try:
+                        _restrict_database_files()
+                    except OSError:
+                        LOGGER.warning(
+                            "Could not restrict database file permissions after compaction",
+                            exc_info=True,
+                        )
         status = backup_status()
         after_bytes = int(status.get("live_size_bytes", 0))
         return {
@@ -2850,15 +3228,20 @@ def _write_restore_journal(
         key_fd, key_tmp_name = tempfile.mkstemp(
             prefix=".bookward-restore-key-", suffix=".tmp", dir=journal.parent
         )
-        os.fchmod(key_fd, 0o600)
         key_tmp = Path(key_tmp_name)
+        key_fd_open = True
         try:
+            _fchmod_private_fd(key_fd, label="restore journal key")
+            key_fd_open = False
             with os.fdopen(key_fd, "wb") as handle:
                 handle.write(live_key_bytes)
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(key_tmp, journal_key)
+            _chmod_private_file(journal_key)
         except Exception:
+            if key_fd_open:
+                os.close(key_fd)
             key_tmp.unlink(missing_ok=True)
             raise
     else:
@@ -2871,14 +3254,17 @@ def _write_restore_journal(
         }
     ).encode()
     descriptor, name = tempfile.mkstemp(prefix=".bookward-restore-", suffix=".tmp", dir=journal.parent)
-    os.fchmod(descriptor, 0o600)
     temporary = Path(name)
+    descriptor_open = True
     try:
+        _fchmod_private_fd(descriptor, label="restore journal")
+        descriptor_open = False
         with os.fdopen(descriptor, "wb") as handle:
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, journal)
+        _chmod_private_file(journal)
         _RESTORE_JOURNAL_ERRORS.pop(str(journal), None)
         directory_fd = os.open(journal.parent, os.O_RDONLY)
         try:
@@ -2886,6 +3272,8 @@ def _write_restore_journal(
         finally:
             os.close(directory_fd)
     except Exception:
+        if descriptor_open:
+            os.close(descriptor)
         temporary.unlink(missing_ok=True)
         journal_key.unlink(missing_ok=True)
         raise
@@ -2902,6 +3290,55 @@ def _clear_restore_journal() -> None:
             os.fsync(directory_fd)
         finally:
             os.close(directory_fd)
+
+
+def _count_decryptable_connection_secrets(
+    con: sqlite3.Connection, tables: set[str], cipher: Fernet
+) -> int:
+    decrypted = 0
+    if "settings" in tables:
+        for (raw_value,) in con.execute(
+            "SELECT value FROM settings "
+            "WHERE value LIKE 'fernet:%' AND (secret=1 OR key='goodreads_rss_url')"
+        ):
+            try:
+                cipher.decrypt(str(raw_value).removeprefix("fernet:").encode("utf-8"))
+                decrypted += 1
+            except InvalidToken:
+                continue
+    if "llm_connections" in tables:
+        for (raw_secret,) in con.execute(
+            "SELECT secret FROM llm_connections WHERE secret LIKE 'fernet:%'"
+        ):
+            try:
+                cipher.decrypt(str(raw_secret).removeprefix("fernet:").encode("utf-8"))
+                decrypted += 1
+            except InvalidToken:
+                continue
+    return decrypted
+
+
+def _write_atomic_profile_key_file(key_path: Path, key_bytes: bytes) -> None:
+    if key_path.is_symlink():
+        raise OSError("Secret key file cannot be a symlink")
+    key_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    descriptor, tmp_name = tempfile.mkstemp(
+        prefix=".bookward-key-journal-restore-", suffix=".tmp", dir=key_path.parent
+    )
+    os.fchmod(descriptor, 0o600)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(key_bytes)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if key_path.is_symlink():
+            raise OSError("Secret key file cannot be a symlink")
+        os.replace(tmp_path, key_path)
+        os.chmod(key_path, 0o600)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def clear_interrupted_restore_journal() -> bool:
@@ -2921,17 +3358,24 @@ def clear_interrupted_restore_journal() -> bool:
             ):
                 existed = _has_restore_journal()
                 has_backups = has_profile_backups() if existed else False
+                journal_key = _restore_journal_key_path()
+                journal_key_bytes = (
+                    _read_valid_key_bytes_if_present(journal_key)
+                    if existed
+                    else None
+                )
+                valid_journal_key = (
+                    journal_key if journal_key_bytes is not None else None
+                )
                 if (
                     existed
                     and _file_size(live_path) > 0
-                    and (has_backups or _has_configured_key())
-                ):
-                    journal_key = _restore_journal_key_path()
-                    valid_journal_key = (
-                        journal_key
-                        if _read_valid_key_bytes_if_present(journal_key) is not None
-                        else None
+                    and (
+                        has_backups
+                        or _has_configured_key()
+                        or journal_key_bytes is not None
                     )
+                ):
                     try:
                         with allow_restore_database_access(), transaction() as con:
                             tables = {
@@ -2955,6 +3399,43 @@ def clear_interrupted_restore_journal() -> bool:
                                     valid_journal_key,
                                     allow_unreadable=True,
                                 )
+                            elif journal_key_bytes is not None:
+                                key_path = installation_key_path()
+                                with _key_file_lock(key_path):
+                                    if key_path.is_symlink():
+                                        raise OSError(
+                                            "Secret key file cannot be a symlink"
+                                        )
+                                    live_key_bytes = _read_valid_key_bytes_if_present(
+                                        key_path
+                                    )
+                                    should_restore_key = live_key_bytes is None
+                                    if (
+                                        live_key_bytes is not None
+                                        and journal_key_bytes.strip()
+                                        != live_key_bytes.strip()
+                                    ):
+                                        journal_decrypted = (
+                                            _count_decryptable_connection_secrets(
+                                                con,
+                                                tables,
+                                                Fernet(journal_key_bytes.strip()),
+                                            )
+                                        )
+                                        live_decrypted = (
+                                            _count_decryptable_connection_secrets(
+                                                con,
+                                                tables,
+                                                Fernet(live_key_bytes.strip()),
+                                            )
+                                        )
+                                        should_restore_key = (
+                                            journal_decrypted > live_decrypted
+                                        )
+                                    if should_restore_key:
+                                        _write_atomic_profile_key_file(
+                                            key_path, journal_key_bytes
+                                        )
                     except (sqlite3.Error, OSError) as exc:
                         raise BackupError(
                             "Could not safely update profile recovery state. The restore journal was retained."
@@ -2999,24 +3480,24 @@ def _rollback_key_for_snapshot(
     sidecar = _key_sidecar(safety_path)
     if not sidecar.is_symlink() and sidecar.is_file():
         _validate_key_file(sidecar)
-        _validate_snapshot_key(safety_path, sidecar)
+        _validate_snapshot_key(safety_path, sidecar, allow_unreadable=True)
         return sidecar, _has_configured_key() and not had_key_file
     journal_key = _restore_journal_key_path(journal)
     if not journal_key.is_symlink() and journal_key.is_file():
         _validate_key_file(journal_key)
         if _has_configured_key():
             try:
-                _validate_snapshot_key(safety_path, journal_key)
+                _validate_snapshot_key(safety_path, journal_key, allow_unreadable=True)
             except BackupError:
                 _validate_snapshot_key(safety_path, None, allow_unreadable=True)
             return journal_key, not had_key_file
-        _validate_snapshot_key(safety_path, journal_key)
+        _validate_snapshot_key(safety_path, journal_key, allow_unreadable=True)
         return journal_key, False
     key_source = _restore_key_sidecar(safety_path)
     _validate_snapshot_key(
         safety_path,
         key_source,
-        allow_unreadable=_has_configured_key() and key_source is None,
+        allow_unreadable=True,
     )
     return key_source, (key_source is None or _has_configured_key()) and not had_key_file
 
@@ -3077,8 +3558,7 @@ def recover_interrupted_restore() -> bool:
                     minimum_epoch=_read_file_restore_epoch(live_path),
                     migrate=True,
                     source_key_sidecar=safety_key,
-                    allow_unreadable_secrets=_has_configured_key()
-                    and not _key_sidecar(safety_path).is_file(),
+                    allow_unreadable_secrets=True,
                     recovery_hold_at=rollback_hold_at,
                 )
                 live_safety_key = (
@@ -3176,14 +3656,18 @@ def _replace_live_database(
         descriptor, name = tempfile.mkstemp(
             prefix=".bookward-key-restore-", suffix=".tmp", dir=live.parent
         )
-        os.fchmod(descriptor, 0o600)
         staged_key = Path(name)
+        descriptor_open = True
         try:
+            _fchmod_private_fd(descriptor, label="staged installation key")
+            descriptor_open = False
             with os.fdopen(descriptor, "wb") as handle:
                 handle.write(key_source.read_bytes())
                 handle.flush()
                 os.fsync(handle.fileno())
         except Exception:
+            if descriptor_open:
+                os.close(descriptor)
             staged_key.unlink(missing_ok=True)
             raise
     key_path = installation_key_path()
@@ -3230,13 +3714,13 @@ def _replace_live_database(
                     os.replace(staged_key, key_path)
                     staged_key = None
                     key_mutated = True
-                    os.chmod(key_path, 0o600)
+                    _chmod_private_file(key_path)
                 elif rollback and clear_generated_key:
                     key_path.unlink(missing_ok=True)
                     key_mutated = True
         os.replace(staged, live)
         db_replaced = True
-        os.chmod(live, 0o600)
+        _chmod_private_file(live, require_write=True)
         directory_fd = os.open(live.parent, os.O_RDONLY)
         try:
             os.fsync(directory_fd)
@@ -3252,16 +3736,20 @@ def _replace_live_database(
                             suffix=".tmp",
                             dir=live.parent,
                         )
-                        os.fchmod(restore_fd, 0o600)
                         restore_tmp = Path(restore_name)
+                        restore_fd_open = True
                         try:
+                            _fchmod_private_fd(restore_fd, label="rollback installation key")
+                            restore_fd_open = False
                             with os.fdopen(restore_fd, "wb") as handle:
                                 handle.write(previous_key)
                                 handle.flush()
                                 os.fsync(handle.fileno())
                             os.replace(restore_tmp, key_path)
-                            os.chmod(key_path, 0o600)
+                            _chmod_private_file(key_path)
                         except Exception:
+                            if restore_fd_open:
+                                os.close(restore_fd)
                             restore_tmp.unlink(missing_ok=True)
                     else:
                         key_path.unlink(missing_ok=True)
@@ -3275,12 +3763,14 @@ def _replace_live_database(
 
 def _copy_to_stage(source: Path, directory: Path) -> Path:
     descriptor, name = tempfile.mkstemp(prefix=".bookward-restore-", suffix=".sqlite3", dir=directory)
-    os.fchmod(descriptor, 0o600)
-    os.close(descriptor)
+    try:
+        _fchmod_private_fd(descriptor, label="staged restore database")
+    finally:
+        os.close(descriptor)
     staged = Path(name)
     try:
         shutil.copyfile(source, staged)
-        os.chmod(staged, 0o600)
+        _chmod_private_file(staged, require_write=True)
         with staged.open("rb") as handle:
             os.fsync(handle.fileno())
         return staged
@@ -3399,7 +3889,7 @@ def _stage_restored_database(
         finally:
             con.close()
         _remove_sidecars(staged)
-        os.chmod(staged, 0o600)
+        _chmod_private_file(staged, require_write=True)
         with staged.open("rb") as handle:
             os.fsync(handle.fileno())
         _validate_snapshot(staged)
@@ -3436,7 +3926,7 @@ def restore_backup(backup_id: str) -> dict:
         try:
             _validate_snapshot(source)
             selected_key = _restore_key_sidecar(source)
-            _validate_snapshot_key(source, selected_key)
+            _validate_snapshot_key(source, selected_key, allow_unreadable=True)
             with (
                 profile_restore_lock(live_path, purpose="restore"),
                 unbind_restore_epoch(),
@@ -3508,7 +3998,7 @@ def restore_backup(backup_id: str) -> dict:
                     source = _backup_path(backup_id)
                     _validate_snapshot(source)
                     selected_key = _restore_key_sidecar(source)
-                    _validate_snapshot_key(source, selected_key)
+                    _validate_snapshot_key(source, selected_key, allow_unreadable=True)
                     live_hold = (
                         None
                         if had_unrecoverable_journal
@@ -3544,6 +4034,7 @@ def restore_backup(backup_id: str) -> dict:
                         minimum_epoch=_read_file_restore_epoch(live_path),
                         migrate=True,
                         source_key_sidecar=selected_key,
+                        allow_unreadable_secrets=True,
                         recovery_hold_at=hold_timestamp,
                         preserve_recovery_hold=False,
                     )
@@ -3620,8 +4111,7 @@ def restore_backup(backup_id: str) -> dict:
                                     minimum_epoch=_read_file_restore_epoch(live_path),
                                     migrate=True,
                                     source_key_sidecar=safety_key,
-                                    allow_unreadable_secrets=_has_configured_key()
-                                    and not _key_sidecar(safety_backup).is_file(),
+                                    allow_unreadable_secrets=True,
                                     recovery_hold_at=hold_timestamp,
                                 )
                                 live_safety_key = (
@@ -3699,14 +4189,14 @@ def restore_backup(backup_id: str) -> dict:
 
 def _run_scheduled_auth_backup(stop: Any = None) -> dict | None:
     from .auth_retention import prune_auth_registry
-    from .profiles import auth_path, profiles_journal_summary
+    from .profiles import auth_path
 
     if _backup_stop_requested(stop):
         return None
     auth_hold: str | bool | None = False
     if auth_path().is_file():
         auth_hold = _auth_recovery_hold_value()
-        if not auth_hold:
+        if not auth_hold and not auth_recovery_hold_active():
             try:
                 prune_auth_registry()
             except Exception:
@@ -3727,7 +4217,7 @@ def _run_scheduled_auth_backup(stop: Any = None) -> dict | None:
             "new account-registry changes are not backed up until the recovery hold is released"
         )
         return None
-    if auth_hold is True:
+    if auth_hold is True or auth_recovery_hold_active():
         LOGGER.warning(
             "Scheduled identity-registry backup skipped because recovery hold status could not be read"
         )
@@ -3737,14 +4227,6 @@ def _run_scheduled_auth_backup(stop: Any = None) -> dict | None:
     if _backup_stop_requested(stop):
         return None
     if not auth_backup_is_due():
-        return None
-    if any(
-        profile["has_recovery_hold"] or profile["has_restore_journal"]
-        for profile in profiles_journal_summary(include_recovery_hold=True)
-    ):
-        LOGGER.warning(
-            "Scheduled identity-registry backup skipped while a profile recovery hold is active"
-        )
         return None
     return create_auth_backup()
 
