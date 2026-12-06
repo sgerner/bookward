@@ -385,11 +385,13 @@ describe("Digest preview/filtering without auto-paging and Sources 503/413 recov
       const previewBtn = Array.from(document.querySelectorAll("button")).find((b) =>
         b.textContent?.includes("Preview matching books"),
       );
+      if (!previewBtn) throw new Error("Digest preview button missing; page text: " + document.body.innerText);
       previewBtn.click();
-      for (let i = 0; i < 40 && !document.querySelector('a[href="?view=discover&digest=1"]'); i++) {
+      for (let i = 0; i < 40 && !document.querySelector('a[href="/?view=discover&digest=1"]'); i++) {
         await new Promise((r) => setTimeout(r, 15));
       }
-      const openLink = document.querySelector('a[href="?view=discover&digest=1"]');
+      const openLink = document.querySelector('a[href="/?view=discover&digest=1"]');
+      if (!openLink) throw new Error("Digest preview did not render; page text: " + document.body.innerText);
       openLink.click();
       window.__flush();
     })()`);
@@ -480,7 +482,7 @@ describe("Digest preview/filtering without auto-paging and Sources 503/413 recov
 
     expect(afterViewAllFocus).toEqual({
       digestBannerPresent: false,
-      locationSearch: "?view=discover",
+      locationSearch: "",
       focusInsideMain: true,
       isBody: false,
       visibleCardCount: 3,

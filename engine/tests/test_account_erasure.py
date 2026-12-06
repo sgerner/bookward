@@ -1823,6 +1823,13 @@ def test_offline_auth_restore_preserves_live_profiles_and_interrupted_restore_jo
     capsys.readouterr()
     auth_admin.main(["restore", snap["id"], "--confirm"])
     assert "Identity registry restored." in capsys.readouterr().out
+    pre_restore_safety_ids = [
+        item["id"]
+        for item in backups.identity_backup_status()["backups"]
+        if item["id"] != snap["id"]
+    ]
+    assert len(pre_restore_safety_ids) == 2
+    pre_restore_safety_id = pre_restore_safety_ids[0]
 
     assert profiles.resolve_session(kept_session) is None
     assert profiles.resolve_session(newer_live_session) is None
@@ -1843,7 +1850,9 @@ def test_offline_auth_restore_preserves_live_profiles_and_interrupted_restore_jo
     assert journal.read_text(encoding="utf-8") == journal_payload
     assert journal_key.read_bytes() == saved_journal_key
 
-    # Scheduled backup ticks must not prune or delete preserved unattached profile backups.
+    # Scheduled backup ticks must not prune or delete preserved unattached profile backups,
+    # and while fenced_pid has an active restore journal, scheduled auth-registry backups
+    # continue while retention=1 pruning stays paused so pre_restore_safety_id survives.
     monkeypatch.setattr(settings, "backup_retention_count", 1)
     monkeypatch.setattr(settings, "backup_interval_hours", 1)
     monkeypatch.setattr(backups, "BACKUP_INITIAL_DELAY_SECONDS", 0)
@@ -1875,6 +1884,11 @@ def test_offline_auth_restore_preserves_live_profiles_and_interrupted_restore_jo
     )
     assert (newer_live_backup_dir / f"{newer_live_snap['id']}.sqlite3").is_file()
     assert any(fenced_backup_dir.glob("bookward-*.sqlite3"))
+    post_tick_auth_status = backups.identity_backup_status()
+    assert post_tick_auth_status["retention_paused"] is True
+    post_tick_auth_ids = {item["id"] for item in post_tick_auth_status["backups"]}
+    assert {snap["id"], *pre_restore_safety_ids} < post_tick_auth_ids
+    assert len(post_tick_auth_ids) == 4
 
     # #437 CLI 'fenced' and /admin/accounts surface the preserved unattached fenced profile,
     # and 'clear-journal --confirm' can clear it while protecting existing snapshots.
@@ -1907,13 +1921,10 @@ def test_offline_auth_restore_preserves_live_profiles_and_interrupted_restore_jo
             assert con.execute("SELECT * FROM reads ORDER BY id").fetchall() == reads_before_clear
 
     # Restoring the pre-restore safety auth-registry snapshot reconnects newer_live to its intact live DB & secret key.
-    safety_snapshots = [
-        item["id"]
-        for item in backups.identity_backup_status()["backups"]
-        if item["id"] != snap["id"]
-    ]
-    assert safety_snapshots
-    auth_admin.main(["restore", safety_snapshots[0], "--confirm"])
+    assert pre_restore_safety_id in {
+        item["id"] for item in backups.identity_backup_status()["backups"]
+    }
+    auth_admin.main(["restore", pre_restore_safety_id, "--confirm"])
     capsys.readouterr()
 
     assert profiles.account_by_id(newer_live["id"]) is not None

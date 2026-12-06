@@ -1,5 +1,9 @@
 <script module lang="ts">
-  import { payloadErrorMessage } from "#lib/client-errors.js";
+  import {
+    clientFetchErrorMessage,
+    ensureTerminalPunctuation,
+    payloadErrorMessage,
+  } from "#lib/client-errors.js";
   import {
     createReadingHistoryScoreController,
     READING_HISTORY_SCORE_BATCH_SIZE,
@@ -115,6 +119,8 @@
 <script lang="ts">
   import { onDestroy, tick, untrack } from "svelte";
   import { ArrowRight, BookOpen, ChevronDown, RefreshCw, Trash } from "@lucide/svelte";
+  import FormField from "#lib/components/FormField.svelte";
+  import { focusFirstInvalidControl } from "#lib/form-errors.js";
   import InlineAlert from "#lib/components/InlineAlert.svelte";
   import LabeledSelect from "#lib/components/LabeledSelect.svelte";
   import StarRating from "#lib/components/StarRating.svelte";
@@ -125,8 +131,11 @@
     sortReadingHistory,
   } from "#lib/page-state.js";
   import {
+    buildReadHistoryDateFocusFallbacks,
     captureReadHistoryDateFocus,
+    captureRetryFocusContext,
     reconcileReadHistoryDateFocus,
+    reconcileRetryFocusAfterUpdate,
   } from "#lib/pending-focus.js";
   import {
     applyDateOverrides,
@@ -134,12 +143,16 @@
     formatHistoryDate,
     formatLocalIsoDate,
     isReadDateSaveDisabled,
-    parseReadAtUpdatePayload,
+    parseOptionalReadAtInput,
     resolveBrowserTimeZone,
     toReadAtInputValue,
     type DateOverridePatch,
   } from "#lib/reading-history-dates.js";
   import { applyRatingOverrides } from "#lib/reading-history-ratings.js";
+  import {
+    formatReadContributors,
+    matchesReadingHistorySearch,
+  } from "#lib/reading-history-metadata.js";
   import { formatReadingSourceLabel } from "#lib/reading-sources.js";
   import RemoveReadModal from "./RemoveReadModal.svelte";
   import {
@@ -234,6 +247,14 @@
   let readingHistorySort = $state<ReadingHistorySort>("recent");
   let expandedReadingDetails = $state<number[]>([]);
   let readDateDrafts = $state<Record<number, string>>({});
+  let readDateErrors = $state<Record<number, string>>({});
+
+  function clearReadDateError(id: number) {
+    if (!(id in readDateErrors)) return;
+    const nextErrors = { ...readDateErrors };
+    delete nextErrors[id];
+    readDateErrors = nextErrors;
+  }
 
   const ratingSession = untrack(() => getSharedRatingSession(sessionKey));
   let historyRatingOverrides = $state<Record<number, number | null>>(
@@ -315,6 +336,7 @@
       delete nextDrafts[deletedId];
       readDateDrafts = nextDrafts;
     }
+    clearReadDateError(deletedId);
     if (readingHistory.length !== beforeLen) {
       immediate = true;
       syncCacheSnapshot();
@@ -333,12 +355,14 @@
   );
   const unsubscribeDateItem = dateSession.subscribeItemDate((id, patch) => {
     readingHistory = applyReadingHistoryDatePatch(readingHistory, id, patch);
+    clearReadDateError(id);
   });
   const unsubscribeDateCommitted = dateSession.subscribeCommitted(
     ({ id, read_at: committedReadAt }) => {
       const nextDrafts = { ...readDateDrafts };
       delete nextDrafts[id];
       readDateDrafts = nextDrafts;
+      clearReadDateError(id);
       if (committedReadAt === null && typeof document !== "undefined") {
         const inputEl = document.getElementById(
           `read-date-${id}`,
@@ -369,8 +393,25 @@
     ),
   );
 
+  const readingHistorySources = $derived(
+    [
+      ...new Set(
+        synchronizedReadingHistory.map((item) => item.source).filter(Boolean),
+      ),
+    ].sort((left, right) =>
+      readingSourceLabel(left).localeCompare(readingSourceLabel(right)),
+    ),
+  );
+
+  const activeReadingHistorySourceFilter = $derived(
+    readingHistoryState !== "ready" ||
+      readingHistorySourceFilter === "all" ||
+      readingHistorySources.includes(readingHistorySourceFilter)
+      ? readingHistorySourceFilter
+      : "all",
+  );
+
   const matchingReadingHistory = $derived.by(() => {
-    const query = decisionsSearch.trim().toLowerCase();
     const matchesRating = (item: ReadingHistoryItem) => {
       if (readingHistoryRatingFilter === "rated")
         return item.rating !== null && item.rating > 0;
@@ -378,15 +419,12 @@
         return item.rating === null || item.rating <= 0;
       return true;
     };
-    const matchesSearch = (item: ReadingHistoryItem) =>
-      !query ||
-      `${item.title} ${item.author} ${item.source}`.toLowerCase().includes(query);
     return synchronizedReadingHistory.filter(
       (item) =>
-        matchesSearch(item) &&
+        matchesReadingHistorySearch(item, decisionsSearch) &&
         matchesRating(item) &&
-        (readingHistorySourceFilter === "all" ||
-          item.source === readingHistorySourceFilter),
+        (activeReadingHistorySourceFilter === "all" ||
+          item.source === activeReadingHistorySourceFilter),
     );
   });
 
@@ -413,15 +451,15 @@
     ),
   );
 
-  const readingHistorySources = $derived(
-    [
-      ...new Set(
-        synchronizedReadingHistory.map((item) => item.source).filter(Boolean),
-      ),
-    ].sort((left, right) =>
-      readingSourceLabel(left).localeCompare(readingSourceLabel(right)),
-    ),
-  );
+  $effect(() => {
+    if (readingHistoryState !== "ready") return;
+    if (
+      readingHistorySourceFilter !== "all" &&
+      !readingHistorySources.includes(readingHistorySourceFilter)
+    ) {
+      readingHistorySourceFilter = "all";
+    }
+  });
 
   const visibleReadingHistory = $derived(
     filteredReadingHistory.slice(0, visibleCount),
@@ -483,7 +521,7 @@
       hasActiveFilter: Boolean(
         decisionsSearch.trim() ||
           readingHistoryRatingFilter !== "all" ||
-          readingHistorySourceFilter !== "all",
+          activeReadingHistorySourceFilter !== "all",
       ),
     }),
   );
@@ -492,9 +530,16 @@
     statusMessage = computedStatusMessage;
   });
 
-  async function loadReadingHistory() {
+  const READING_HISTORY_RECOVERY_TARGETS = [
+    'section[aria-label="Read books"] article [role="radio"][tabindex="0"]',
+    'section[aria-label="Read books"] article button:not(:disabled)',
+    "#reading-history-rating-filter",
+  ] as const;
+
+  async function loadReadingHistory(options: { fromRetry?: boolean } = {}) {
     if (readingHistoryState === "loading" || readingHistoryState === "ready")
       return;
+    const focusContext = options.fromRetry ? captureRetryFocusContext() : null;
     const generation = ++readingHistoryGeneration;
     const controller = activeScoreBundle.controller;
     const scoreGeneration = controller.nextGeneration();
@@ -538,15 +583,45 @@
           controller.getGeneration(),
         );
       }
+      if (focusContext) {
+        await tick();
+        reconcileRetryFocusAfterUpdate({
+          context: focusContext,
+          outcome: "ready",
+          retryTargets: "[data-reading-history-retry]",
+          recoveryTargets: READING_HISTORY_RECOVERY_TARGETS,
+        });
+      }
     } catch (error) {
       if (generation !== readingHistoryGeneration) return;
-      readingHistoryError =
-        error instanceof Error
-          ? error.message
-          : "Reading history could not be loaded.";
+      readingHistoryError = clientFetchErrorMessage(
+        error,
+        "Reading history could not be loaded.",
+      );
       readingHistoryState = "error";
       syncCacheSnapshot();
+      if (focusContext) {
+        await tick();
+        reconcileRetryFocusAfterUpdate({
+          context: focusContext,
+          outcome: "error",
+          retryTargets: "[data-reading-history-retry]",
+          recoveryTargets: READING_HISTORY_RECOVERY_TARGETS,
+        });
+      }
     }
+  }
+
+  async function retryReadingHistoryScoring() {
+    const focusContext = captureRetryFocusContext();
+    await activeScoreBundle.controller.retry();
+    await tick();
+    reconcileRetryFocusAfterUpdate({
+      context: focusContext,
+      outcome: readingHistoryScoreState === "error" ? "error" : "ready",
+      retryTargets: "[data-reading-history-score-retry]",
+      recoveryTargets: READING_HISTORY_RECOVERY_TARGETS,
+    });
   }
 
   function invalidateReadingHistoryScores() {
@@ -576,22 +651,54 @@
       explicitReadAt !== undefined
         ? explicitReadAt
         : (hasDraft ? readDateDrafts[item.id] : savedInput).trim();
-    if (explicitReadAt === undefined && rawDraft === savedInput) {
+    if (
+      explicitReadAt === undefined &&
+      rawDraft === savedInput &&
+      !readDateErrors[item.id]
+    ) {
+      clearReadDateError(item.id);
       return;
     }
     onRefreshToday?.();
     const timeZone = resolveBrowserTimeZone() || browserTimeZone;
     const parsedReadAt =
       rawDraft === null || rawDraft === ""
-        ? ({ ok: true, value: null } as const)
-        : parseReadAtUpdatePayload(rawDraft, timeZone);
+        ? ({ ok: true, value: undefined } as const)
+        : parseOptionalReadAtInput(rawDraft, timeZone);
+    const doc = typeof document !== "undefined" ? document : null;
     if (!parsedReadAt.ok) {
-      announceActionError(parsedReadAt.message);
+      readDateErrors = {
+        ...readDateErrors,
+        [item.id]: parsedReadAt.message,
+      };
+      ensureReadHistoryItemVisible(item.id);
+      await tick();
+      const fieldContainer = doc?.querySelector(
+        `[data-read-date-field="${item.id}"]`,
+      ) as HTMLFormElement | null;
+      if (!focusFirstInvalidControl(fieldContainer)) {
+        doc?.getElementById(`read-date-${item.id}`)?.focus({ preventScroll: true });
+      }
       return;
     }
-    const nextReadAt = parsedReadAt.value;
-    const doc = typeof document !== "undefined" ? document : null;
+    clearReadDateError(item.id);
+    if (explicitReadAt !== undefined && item.id in readDateDrafts) {
+      const nextDrafts = { ...readDateDrafts };
+      delete nextDrafts[item.id];
+      readDateDrafts = nextDrafts;
+    }
+    const nextReadAt = parsedReadAt.value ?? null;
     const focusTargetKind = captureReadHistoryDateFocus(doc, item.id);
+    const listIds = visibleReadingHistory.map((entry) => entry.id);
+    const idx = listIds.indexOf(item.id);
+    const nextFocusId =
+      idx >= 0
+        ? (listIds[idx + 1] ?? listIds[idx - 1] ?? null)
+        : (listIds.find((id) => id !== item.id) ?? null);
+    const focusFallbacks = buildReadHistoryDateFocusFallbacks({
+      itemId: item.id,
+      nextFocusId,
+    });
     const updatePromise = dateSession.controller.update(
       item,
       nextReadAt,
@@ -605,6 +712,7 @@
           doc,
           itemId: item.id,
           targetKind: focusTargetKind,
+          fallback: focusFallbacks,
         });
       });
     }
@@ -618,6 +726,7 @@
           doc,
           itemId: item.id,
           targetKind: focusTargetKind,
+          fallback: focusFallbacks,
         });
       }
     }
@@ -635,10 +744,10 @@
       activeScoreBundle = getOrCreateScoreBundle(entry);
       readingHistory = entry.items;
       readDateDrafts = {};
+      readDateErrors = {};
       readingHistoryState = entry.state === "loading" ? "idle" : entry.state;
       readingHistoryError = entry.error;
       expandedReadingDetails = [];
-      readDateDrafts = {};
       detachScoreHost = activeScoreBundle.attach(mountedScoreHost);
     }
 
@@ -699,6 +808,7 @@
         <option value="unrated">Unrated</option>
       </LabeledSelect>
       <LabeledSelect
+        id="reading-history-source-filter"
         class="block text-sm font-medium text-surface-800-200"
         selectClass="select mt-2 min-h-10 w-full preset-tonal-surface"
         label="Source"
@@ -723,7 +833,9 @@
         <option value="score_high">Highest Bookward score</option>
         <option value="score_low">Lowest Bookward score</option>
         <option value="rating_high">Highest rating</option>
+        <option value="rating_low">Lowest rating</option>
         <option value="title">Title A–Z</option>
+        <option value="author">Author A–Z</option>
       </LabeledSelect>
     </div>
   {/if}
@@ -736,9 +848,9 @@
       <InlineAlert
         tone="warning"
         size="sm"
-        message={`${readingHistoryScoreError} Scores loaded for ${scoredReadingHistoryCount} of ${readingHistory.length} books.`}
+        message={`${ensureTerminalPunctuation(readingHistoryScoreError)} Scores loaded for ${scoredReadingHistoryCount} of ${readingHistory.length} books.`}
       />
-      <button type="button" class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" onclick={() => void activeScoreBundle.controller.retry()}>Retry scoring</button>
+      <button type="button" data-reading-history-score-retry class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" onclick={() => void retryReadingHistoryScoring()}>Retry scoring</button>
     </div>
   {/if}
   {#if readingHistoryState === "idle" || readingHistoryState === "loading"}
@@ -746,18 +858,19 @@
   {:else if readingHistoryState === "error"}
     <div class="card flex min-h-48 flex-col items-center justify-center gap-3 preset-tonal-surface p-8 text-center">
       <InlineAlert message={readingHistoryError} />
-      <button type="button" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" onclick={() => void loadReadingHistory()}><RefreshCw size={14} /> Try again</button>
+      <button type="button" data-reading-history-retry class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" onclick={() => void loadReadingHistory({ fromRetry: true })}><RefreshCw size={14} /> Try again</button>
     </div>
   {:else if readingHistoryState === "ready" && filteredReadingHistory.length > 0}
     <p class="mb-3 text-xs text-surface-700-300">Showing {visibleReadingHistory.length} of {filteredReadingHistory.length} books</p>
     <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
       {#each visibleReadingHistory as item (item.id)}
+        {@const contributors = formatReadContributors(item.author, item.additional_authors)}
         <article class="card min-w-0 preset-tonal-success p-4">
           <div class="flex flex-wrap items-start gap-3">
             <span class="grid size-9 shrink-0 place-items-center preset-tonal-primary"><BookOpen size={16} /></span>
             <div class="min-w-0 flex-1 basis-[8rem]">
               <h2 class="text-reflow font-semibold leading-5 text-surface-950-50">{item.title}</h2>
-              <p class="text-reflow mt-1 text-sm text-surface-700-300">{item.author}</p>
+              <p class="text-reflow mt-1 text-sm text-surface-700-300">{contributors}</p>
               <p class="mt-2 text-xs text-surface-700-300">Bookward score <span class="font-semibold text-surface-950-50">{item.algorithm_score === null ? isReadingHistoryItemScorePending(item) ? "Calculating…" : "Unavailable" : `${item.algorithm_score.toFixed(1)} / 100`}</span></p>
             </div>
             <div class="ml-auto flex shrink-0 flex-col items-end gap-2">
@@ -778,60 +891,99 @@
               onchange={(nextRating, trigger, clearedViaButton) =>
                 void ratingSession.controller.update(item, nextRating, "history", trigger, clearedViaButton)}
             />
-            <div class="flex flex-wrap items-center gap-1.5">
-              <label class="sr-only" for={`read-date-${item.id}`}>Completion date for {item.title}</label>
-              <input
-                id={`read-date-${item.id}`}
-                class="input min-h-9 w-auto min-w-[9.5rem] flex-1 px-2.5 py-1 text-xs preset-tonal-surface"
-                type="text"
-                inputmode="numeric"
-                autocomplete="off"
-                placeholder="YYYY, YYYY-MM, or YYYY-MM-DD"
-                aria-describedby={`read-date-hint-${item.id}`}
-                value={readDateDrafts[item.id] ?? toReadAtInputValue(item.read_at)}
-                readonly={pendingReadDateIds.has(item.id)}
-                aria-disabled={pendingReadDateIds.has(item.id)}
-                aria-busy={pendingReadDateIds.has(item.id)}
-                onfocus={() => onRefreshToday?.()}
-                oninput={(event) =>
-                  !pendingReadDateIds.has(item.id) &&
-                  (readDateDrafts = {
-                    ...readDateDrafts,
-                    [item.id]: (event.currentTarget as HTMLInputElement).value,
-                  })}
-              />
-              <button
-                type="button"
-                class="btn btn-xs btn-reflow min-h-9 preset-tonal-secondary"
-                aria-label={`Save completion date for ${item.title}`}
-                data-save-read-date={item.id}
-                disabled={isReadDateSaveDisabled({
-                  savedReadAt: item.read_at,
-                  draftValue: readDateDrafts[item.id],
-                  pending: false,
-                }) && !pendingReadDateIds.has(item.id)}
-                aria-disabled={pendingReadDateIds.has(item.id)}
-                aria-busy={pendingReadDateIds.has(item.id)}
-                onclick={() => void saveReadHistoryDate(item)}
-              >Save date</button>
-              {#if item.read_at}
-                <button
-                  type="button"
-                  class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
-                  aria-label={`Clear completion date for ${item.title}`}
-                  data-clear-read-date={item.id}
-                  aria-disabled={pendingReadDateIds.has(item.id)}
-                  aria-busy={pendingReadDateIds.has(item.id)}
-                  onclick={(event) =>
-                    void saveReadHistoryDate(item, null, event.currentTarget)}
-                >Clear date</button>
-              {/if}
-            </div>
-            <p id={`read-date-hint-${item.id}`} class="mt-1 text-[11px] leading-4 text-surface-600-400">
-              Enter a year, month, or exact day.
-            </p>
+            <form
+              novalidate
+              class="flex flex-wrap items-center gap-1.5"
+              onsubmit={(event) => {
+                event.preventDefault();
+                void saveReadHistoryDate(item, undefined, event.submitter);
+              }}
+            >
+              <div data-read-date-field={item.id}>
+                <FormField
+                  id={`read-date-${item.id}`}
+                  label={`Completion date for ${item.title}`}
+                  labelClass="sr-only"
+                  class="grid gap-1"
+                  hint="Enter YYYY, YYYY-MM, or YYYY-MM-DD. Future dates are not allowed."
+                  hintClass="text-[11px] leading-4 text-surface-600-400"
+                  error={readDateErrors[item.id]}
+                  errorRole="alert"
+                  errorClass="text-[11px] font-medium leading-4 text-error-600-400"
+                  describedBy={item.source === "goodreads_rss"
+                    ? `read-date-rss-warning-${item.id}`
+                    : undefined}
+                >
+                  {#snippet children(field)}
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <input
+                        {...field}
+                        class="input min-h-9 w-auto min-w-[9.5rem] flex-1 px-2.5 py-1 text-xs preset-tonal-surface"
+                        type="text"
+                        autocomplete="off"
+                        placeholder="YYYY, YYYY-MM, or YYYY-MM-DD"
+                        value={readDateDrafts[item.id] ?? toReadAtInputValue(item.read_at)}
+                        readonly={pendingReadDateIds.has(item.id)}
+                        aria-busy={pendingReadDateIds.has(item.id)}
+                        onfocus={() => onRefreshToday?.()}
+                        oninput={(event) => {
+                          if (pendingReadDateIds.has(item.id)) return;
+                          readDateDrafts = {
+                            ...readDateDrafts,
+                            [item.id]: (event.currentTarget as HTMLInputElement).value,
+                          };
+                          clearReadDateError(item.id);
+                        }}
+                        onkeydown={(event) => {
+                          if (
+                            event.key !== "Enter" ||
+                            event.isComposing ||
+                            event.keyCode === 229
+                          ) {
+                            return;
+                          }
+                          event.preventDefault();
+                          if (pendingReadDateIds.has(item.id)) return;
+                          void saveReadHistoryDate(item, undefined, event.currentTarget);
+                        }}
+                      />
+                      <button
+                        type="submit"
+                        class="btn btn-xs btn-reflow min-h-9 preset-tonal-secondary"
+                        aria-label={`Save completion date for ${item.title}`}
+                        data-save-read-date={item.id}
+                        disabled={isReadDateSaveDisabled({
+                          savedReadAt: item.read_at,
+                          draftValue: readDateDrafts[item.id],
+                          pending: false,
+                        }) && !pendingReadDateIds.has(item.id)}
+                        aria-disabled={pendingReadDateIds.has(item.id)}
+                        aria-busy={pendingReadDateIds.has(item.id)}
+                      >Save date</button>
+                      {#if item.read_at}
+                        <button
+                          type="button"
+                          class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
+                          aria-label={`Clear completion date for ${item.title}`}
+                          data-clear-read-date={item.id}
+                          aria-disabled={pendingReadDateIds.has(item.id)}
+                          aria-busy={pendingReadDateIds.has(item.id)}
+                          onclick={(event) => {
+                            if (pendingReadDateIds.has(item.id)) {
+                              event.preventDefault();
+                              return;
+                            }
+                            void saveReadHistoryDate(item, null, event.currentTarget);
+                          }}
+                        >Clear date</button>
+                      {/if}
+                    </div>
+                  {/snippet}
+                </FormField>
+              </div>
+            </form>
             {#if item.source === "goodreads_rss"}
-              <p class="text-[11px] leading-4 text-surface-600-400">
+              <p id={`read-date-rss-warning-${item.id}`} class="text-[11px] leading-4 text-surface-600-400">
                 Synced from Goodreads RSS — future feed syncs may overwrite changes if Goodreads differs.
               </p>
             {/if}
@@ -841,13 +993,13 @@
                   type="button"
                   data-remove-read-trigger={`history-${item.id}`}
                   class="btn btn-xs btn-reflow min-h-9 preset-tonal-error"
-                  aria-label={`Remove from read: ${item.title} by ${item.author}`}
+                  aria-label={`Remove from read: ${item.title} by ${contributors}`}
                   onclick={(event) =>
                     onRequestRemoveRead({
                       item: {
                         id: item.id,
                         title: item.title,
-                        author: item.author,
+                        author: contributors,
                         source: item.source,
                       },
                       surface: "history",
@@ -872,7 +1024,7 @@
           >
             <summary
               class="flex min-h-9 cursor-pointer list-none items-center gap-2 text-left text-sm font-medium text-primary-600-400 [&::-webkit-details-marker]:hidden"
-              aria-label={`Reading details for ${item.title} by ${item.author}`}
+              aria-label={`Reading details for ${item.title} by ${contributors}`}
             >
               <span>Reading details</span>
               <ChevronDown size={15} aria-hidden="true" class="ml-auto transition group-open/details:rotate-180" />
@@ -880,6 +1032,9 @@
             <div class="pt-2">
               <dl class="grid gap-2 text-xs">
                 <div class="flex justify-between gap-3"><dt class="text-surface-600-400">Imported from</dt><dd class="text-right text-surface-800-200">{readingSourceLabel(item.source)}</dd></div>
+                {#if item.isbn && item.isbn.trim()}
+                  <div class="flex justify-between gap-3"><dt class="text-surface-600-400">ISBN</dt><dd class="min-w-0 text-reflow text-right font-mono text-surface-800-200">{item.isbn.trim()}</dd></div>
+                {/if}
                 <div class="flex justify-between gap-3"><dt class="text-surface-600-400">Read date</dt><dd class="text-right text-surface-800-200">{formatHistoryDate(item.read_at)}</dd></div>
                 <div class="flex justify-between gap-3"><dt class="text-surface-600-400">Added to Bookward</dt><dd class="text-right text-surface-800-200">{formatHistoryDate(item.created_at)}</dd></div>
               </dl>
@@ -915,9 +1070,16 @@
     <div class="card flex min-h-64 flex-col items-center justify-center gap-3 border-dashed preset-tonal-surface p-8 text-center">
       <span class="grid size-12 place-items-center rounded-full preset-tonal-primary"><BookOpen size={22} /></span>
       <div>
-        <h2 class="font-semibold text-surface-950-50">{decisionsSearch || readingHistoryRatingFilter !== "all" || readingHistorySourceFilter !== "all" ? "No read books match these filters" : "No read books yet"}</h2>
-        <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{decisionsSearch || readingHistoryRatingFilter !== "all" || readingHistorySourceFilter !== "all" ? "Change the search, rating, or source filter to see more books." : "Import a Goodreads, StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing export in Settings, or add a Goodreads read-shelf feed, to see your reading history here."}</p>
+        <h2 class="font-semibold text-surface-950-50">{decisionsSearch || readingHistoryRatingFilter !== "all" || activeReadingHistorySourceFilter !== "all" ? "No read books match these filters" : "No read books yet"}</h2>
+        <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{decisionsSearch || readingHistoryRatingFilter !== "all" || activeReadingHistorySourceFilter !== "all" ? "Change the search, rating, or source filter to see more books." : "Import a Goodreads, StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing export in Settings, or add a Goodreads read-shelf feed, to see your reading history here."}</p>
       </div>
     </div>
   {/if}
 </section>
+
+<style>
+  section :global(input[id^="read-date-"][aria-invalid="true"]) {
+    --tw-ring-color: var(--color-error-500);
+    border-color: var(--color-error-500);
+  }
+</style>

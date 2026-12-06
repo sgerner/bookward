@@ -1062,6 +1062,37 @@ def test_purge_read_ids_matches_all_four_key_patterns_batching_and_preserve_runs
                 )
 
 
+def _seed_verified_openlibrary_year(con, candidate_id: int, work_id: str, year: int) -> None:
+    con.execute(
+        "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.85,"
+        "metadata_confidence=0.8,provider='openlibrary',work_id=? WHERE candidate_id=?",
+        (work_id, candidate_id),
+    )
+    con.execute(
+        "INSERT OR REPLACE INTO metadata_field_provenance("
+        "entity_type,entity_id,field,provider,provider_id,confidence,source_payload"
+        ") VALUES('candidate',?,'release_date','openlibrary',?,0.95,?)",
+        (
+            candidate_id,
+            work_id,
+            json.dumps(
+                {
+                    "field": "release_date",
+                    "field_provenance": {
+                        "provider": "openlibrary",
+                        "provider_id": work_id,
+                    },
+                    "payload": {
+                        "key": work_id,
+                        "publication_date": str(year),
+                        "publication_date_source_field": "first_publish_year",
+                    },
+                }
+            ),
+        ),
+    )
+
+
 def test_era_profile_fields_replay_reproduces_observed_books_and_era_adjustments(database):
     previous_exploration = settings.exploration_enabled
     settings.exploration_enabled = False
@@ -1071,6 +1102,7 @@ def test_era_profile_fields_replay_reproduces_observed_books_and_era_adjustments
             source_id = con.execute("SELECT id FROM sources WHERE is_default=1 LIMIT 1").fetchone()[0]
             # Seed 22 historical acted candidates: 11 classic 1960s-1970s saves, 11 2020s rejects.
             for idx in range(11):
+                classic_year = 1965 if idx == 0 else 1970 + (idx % 9)
                 classic_id = con.execute(
                     "INSERT INTO candidates(title,author,description,genres,score,status,source_id,normalized_key,release_date) "
                     "VALUES(?,?,?,?,75.0,'saved',?,?,?)",
@@ -1081,12 +1113,11 @@ def test_era_profile_fields_replay_reproduces_observed_books_and_era_adjustments
                         json.dumps(["Space opera"]),
                         source_id,
                         f"classic-era-save-{idx}",
-                        f"197{idx % 9}-06-15",
+                        "2024-11-15",
                     ),
                 ).lastrowid
-                con.execute(
-                    "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.85,metadata_confidence=0.8 WHERE candidate_id=?",
-                    (classic_id,),
+                _seed_verified_openlibrary_year(
+                    con, classic_id, f"/works/OL700{idx:02d}W", classic_year
                 )
                 con.execute(
                     "INSERT INTO recommendation_events(event_key,candidate_id,event_type,source,occurred_at) "
@@ -1094,6 +1125,7 @@ def test_era_profile_fields_replay_reproduces_observed_books_and_era_adjustments
                     (f"era-save-{idx}", classic_id, f"2026-10-{10 + (idx % 10):02d}T12:00:00+00:00"),
                 )
 
+                modern_year = 2020 + (idx % 5)
                 modern_id = con.execute(
                     "INSERT INTO candidates(title,author,description,genres,score,status,source_id,normalized_key,release_date) "
                     "VALUES(?,?,?,?,75.0,'excluded',?,?,?)",
@@ -1104,12 +1136,11 @@ def test_era_profile_fields_replay_reproduces_observed_books_and_era_adjustments
                         json.dumps(["Cyberpunk"]),
                         source_id,
                         f"modern-era-reject-{idx}",
-                        f"202{idx % 5}-04-10",
+                        f"{modern_year}-04-10",
                     ),
                 ).lastrowid
-                con.execute(
-                    "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.85,metadata_confidence=0.8 WHERE candidate_id=?",
-                    (modern_id,),
+                _seed_verified_openlibrary_year(
+                    con, modern_id, f"/works/OL800{idx:02d}W", modern_year
                 )
                 con.execute(
                     "INSERT INTO recommendation_events(event_key,candidate_id,event_type,source,occurred_at) "
@@ -1118,17 +1149,33 @@ def test_era_profile_fields_replay_reproduces_observed_books_and_era_adjustments
                 )
 
             cand_modern = _candidate(con, "Live Modern Candidate", "Z. New", score=78.0)
-            cand_classic = _candidate(con, "Live Classic Candidate", "Y. Vintage", score=77.6)
+            # 1965 Open Library classic (Stoner) with a 2025 paperback reprint release_date
+            # and a stored 1960s batch boost explanation.
+            cand_classic = _candidate(con, "Stoner", "John Williams", score=77.6)
             con.execute(
                 "UPDATE candidates SET release_date='2024-09-01' WHERE id=?",
                 (cand_modern["id"],),
             )
+            _seed_verified_openlibrary_year(
+                con, cand_modern["id"], "/works/OL90001W", 2024
+            )
             con.execute(
-                "UPDATE candidates SET release_date='1974-03-01' WHERE id=?",
-                (cand_classic["id"],),
+                "UPDATE candidates SET release_date='2025-02-04',explanation=? WHERE id=?",
+                (
+                    json.dumps(
+                        [
+                            "Matches your high ratings for books from the 1960s",
+                            "From Default feed",
+                        ]
+                    ),
+                    cand_classic["id"],
+                ),
+            )
+            _seed_verified_openlibrary_year(
+                con, cand_classic["id"], "/works/OL1922526W", 1965
             )
             cand_modern["release_date"] = "2024-09-01"
-            cand_classic["release_date"] = "1974-03-01"
+            cand_classic["release_date"] = "2025-02-04"
             vectors = {
                 int(cand_modern["id"]): np.asarray([1.0, 0.2, 0.1], dtype=np.float32),
                 int(cand_classic["id"]): np.asarray([0.2, 1.0, 0.1], dtype=np.float32),
@@ -1142,12 +1189,28 @@ def test_era_profile_fields_replay_reproduces_observed_books_and_era_adjustments
         with connect() as con:
             record = load_decision_evidence(con, run_id)
 
+        served_by_id = {item["id"]: item for item in served}
+        stoner_served = served_by_id[cand_classic["id"]]
+        assert stoner_served["score"] > 77.6
+        assert (
+            "Matches your high ratings for books from the 1960s"
+            in stoner_served["explanation"]
+        )
+        assert not any(
+            "Lowered" in line and "publication era" in line
+            for line in stoner_served["explanation"]
+        )
+
         assert record["capture_status"] == "complete"
         decision = record["decision"]
         assert decision["schema_version"] == EVIDENCE_SCHEMA_VERSION == 2
         assert decision["policy"]["ranking"]["applied"] is True
         assert decision["policy"]["ranking"]["observed_books"] == 22
         assert any(item.get("release_date") for item in decision["interaction_profile"])
+        assert any(
+            item.get("first_publication_year") == 1965
+            for item in decision["interaction_profile"]
+        )
 
         replayed = replay_decision_evidence(record)
         assert replayed["verification"]["matches_archived"] is True
@@ -3400,4 +3463,540 @@ def test_one_star_shortlisted_read_keeps_negative_personalization_label_across_s
         }
         assert observations_after_read_delete[int(cand_disliked["id"])] == (0.0, 1.0)
         assert observations_after_read_delete[int(cand_librarr["id"])] == (1.0, 0.7)
+
+
+def test_delete_reading_history_scopes_preserved_runs_and_retains_untainted_batch_links(
+    database,
+):
+    import asyncio
+    from fastapi.testclient import TestClient
+    from auth_helpers import authenticated_headers
+    from afterword_engine import profiles
+    from afterword_engine.main import app
+    from afterword_engine.scoring import score_all
+
+    profiles.initialize_auth()
+    client = TestClient(app, headers=authenticated_headers())
+
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+        con.execute("DELETE FROM candidates")
+        anchor_read_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source) "
+                "VALUES('Foundation','Isaac Asimov',5,'2025-01-10','goodreads_csv')"
+            ).lastrowid
+        )
+        unrelated_read_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source) "
+                "VALUES('Unrated Accidental Entry','Someone Else',NULL,'2025-01-11','goodreads_csv')"
+            ).lastrowid
+        )
+        pos_title_read_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source) "
+                "VALUES('Solaris','Stanislaw Lem',5,'2025-01-12','goodreads_csv')"
+            ).lastrowid
+        )
+        neg_dup_read_1 = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source) "
+                "VALUES('Bitter Orbit','Author One',1,'2025-01-13','goodreads_csv')"
+            ).lastrowid
+        )
+        neg_dup_read_2 = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source) "
+                "VALUES('Bitter Orbit','Author Two',2,'2025-01-14','goodreads_csv')"
+            ).lastrowid
+        )
+        promoted_shelf_read_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source) "
+                "VALUES('Shelf Promoted Novel','Shelf Author',4,'2025-01-15','goodreads_csv')"
+            ).lastrowid
+        )
+        untainted_cand = _candidate(con, "Rendezvous with Rama", "Arthur C. Clarke", score=0.0)
+        pos_cand = _candidate(con, "Eden", "Stanislaw Lem", score=0.0)
+        neg_cand = _candidate(con, "Cold Drift", "Author Three", score=0.0)
+        shelf_cand = _candidate(con, "Shelf Promoted Novel", "Shelf Author", score=0.0)
+        for cid in (
+            untainted_cand["id"],
+            pos_cand["id"],
+            neg_cand["id"],
+            shelf_cand["id"],
+        ):
+            con.execute("UPDATE candidates SET status='new', score=0 WHERE id=?", (cid,))
+
+    assert asyncio.run(score_all(backend="local", model="hashing-768")) >= 3
+
+    with transaction() as con:
+        batch_id = str(
+            con.execute(
+                "SELECT score_batch_id FROM candidates WHERE id=?",
+                (untainted_cand["id"],),
+            ).fetchone()[0]
+        )
+        assert batch_id
+        batch_read_ids = {
+            int(r[0])
+            for r in con.execute(
+                "SELECT read_id FROM scoring_batch_reads WHERE batch_id=?",
+                (batch_id,),
+            ).fetchall()
+        }
+        assert {
+            anchor_read_id,
+            unrelated_read_id,
+            pos_title_read_id,
+            neg_dup_read_1,
+            neg_dup_read_2,
+        }.issubset(batch_read_ids)
+
+        # Serve an untainted Discover run via tracked_recommendations linked to batch_id.
+        con.execute(
+            "UPDATE candidates SET status='recommended', explanation=? WHERE id=?",
+            (json.dumps(["Closest highly rated title: Foundation"]), untainted_cand["id"]),
+        )
+        con.execute(
+            "UPDATE candidates SET status='saved' WHERE id IN (?,?)",
+            (pos_cand["id"], neg_cand["id"]),
+        )
+
+    _, untainted_run_id = tracked_recommendations(
+        status="recommended", limit=10, offset=0
+    )
+    assert untainted_run_id is not None
+
+    # Serve a run whose pool explanation carries the deleted positive read's exact title.
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='saved' WHERE id=?", (untainted_cand["id"],))
+        con.execute(
+            "UPDATE candidates SET status='recommended', score=84.0, score_batch_id=?, explanation=? WHERE id=?",
+            (
+                batch_id,
+                json.dumps(["Closest highly rated title: Solaris"]),
+                pos_cand["id"],
+            ),
+        )
+    _, pos_tainted_run_id = tracked_recommendations(
+        status="recommended", limit=10, offset=0
+    )
+    assert pos_tainted_run_id is not None
+
+    # Serve a run whose pool explanation carries a negative 1-2 star title shared by two reads.
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='saved' WHERE id=?", (pos_cand["id"],))
+        con.execute(
+            "UPDATE candidates SET status='recommended', score=61.0, score_batch_id=?, explanation=? WHERE id=?",
+            (
+                batch_id,
+                json.dumps(["Reduced: similar to a 1–2★ book — Bitter Orbit"]),
+                neg_cand["id"],
+            ),
+        )
+    _, neg_tainted_run_id = tracked_recommendations(
+        status="recommended", limit=10, offset=0
+    )
+    assert neg_tainted_run_id is not None
+
+    # Create a run carrying pre-promotion shelf boost evidence for Shelf Promoted Novel.
+    shelf_item_snapshot = {
+        **shelf_cand,
+        "score": 88.0,
+        "score_batch_id": batch_id,
+        "shelf_boost": 6.0,
+        "on_goodreads_to_read": True,
+        "explanation": ["Boosted: matches your Goodreads to-read shelf"],
+    }
+    with connect() as con:
+        ev_shelf = _build(con, [shelf_item_snapshot], [], {})
+    shelf_tainted_run_id = create_recommendation_run(
+        [shelf_item_snapshot], decision_evidence=ev_shelf
+    )
+    with transaction() as con:
+        con.execute(
+            "UPDATE candidates SET status='read', score_batch_id=NULL WHERE id=?",
+            (shelf_cand["id"],),
+        )
+
+    # 1. Deleting an unrated/unrelated read deletes the linked scoring_batches row while
+    #    retaining recommendation_run_evidence_scoring_batches and complete replay on untainted runs.
+    del_unrelated = client.delete(f"/api/reading-history/{unrelated_read_id}")
+    assert del_unrelated.status_code == 200
+    with connect() as con:
+        assert (
+            con.execute("SELECT 1 FROM scoring_batches WHERE id=?", (batch_id,)).fetchone()
+            is None
+        )
+        assert (
+            con.execute(
+                "SELECT 1 FROM scoring_batch_reads WHERE batch_id=?", (batch_id,)
+            ).fetchone()
+            is None
+        )
+        assert (
+            con.execute(
+                "SELECT score_batch_id FROM recommendation_run_evidence_scoring_batches WHERE run_id=?",
+                (untainted_run_id,),
+            ).fetchone()[0]
+            == batch_id
+        )
+        loaded_untainted = load_decision_evidence(con, untainted_run_id)
+        assert loaded_untainted is not None
+        assert loaded_untainted["capture_status"] == "complete"
+        assert verify_decision_evidence_replay(loaded_untainted)["matches_archived"] is True
+        assert load_decision_evidence(con, pos_tainted_run_id) is not None
+        assert load_decision_evidence(con, neg_tainted_run_id) is not None
+        assert load_decision_evidence(con, shelf_tainted_run_id) is not None
+
+    # 2. Deleting a read whose exact title appears in "Closest highly rated title: Solaris"
+    #    purges that tainted recommendation_run_evidence row while preserving recommendation_runs
+    #    and keeping untainted_run_id's snapshot complete.
+    del_pos = client.delete(f"/api/reading-history/{pos_title_read_id}")
+    assert del_pos.status_code == 200
+    with connect() as con:
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_runs WHERE id=?", (pos_tainted_run_id,)
+            ).fetchone()
+            is not None
+        )
+        assert load_decision_evidence(con, pos_tainted_run_id) is None
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_run_evidence_scoring_batches WHERE run_id=?",
+                (pos_tainted_run_id,),
+            ).fetchone()
+            is None
+        )
+        assert load_decision_evidence(con, untainted_run_id) is not None
+
+    # 3. Deleting one negative read when another remaining <=2 star read shares the same title
+    #    keeps neg_tainted_run_id intact; deleting the last negative read with that title purges it.
+    assert client.delete(f"/api/reading-history/{neg_dup_read_1}").status_code == 200
+    with connect() as con:
+        assert load_decision_evidence(con, neg_tainted_run_id) is not None
+
+    assert client.delete(f"/api/reading-history/{neg_dup_read_2}").status_code == 200
+    with connect() as con:
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_runs WHERE id=?", (neg_tainted_run_id,)
+            ).fetchone()
+            is not None
+        )
+        assert load_decision_evidence(con, neg_tainted_run_id) is None
+        assert load_decision_evidence(con, untainted_run_id) is not None
+
+    # 4. Deleting a read with pre-promotion shelf matches purges shelf_tainted_run_id's
+    #    recommendation_run_evidence and tainted shelf exposure while preserving untainted_run_id.
+    assert client.delete(f"/api/reading-history/{promoted_shelf_read_id}").status_code == 200
+    with connect() as con:
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_runs WHERE id=?", (shelf_tainted_run_id,)
+            ).fetchone()
+            is not None
+        )
+        assert load_decision_evidence(con, shelf_tainted_run_id) is None
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_evidence_exposures WHERE run_id=? AND candidate_id=?",
+                (shelf_tainted_run_id, shelf_cand["id"]),
+            ).fetchone()
+            is None
+        )
+        loaded_final = load_decision_evidence(con, untainted_run_id)
+        assert loaded_final is not None
+        assert loaded_final["capture_status"] == "complete"
+        assert verify_decision_evidence_replay(loaded_final)["matches_archived"] is True
+
+
+def test_replay_decision_evidence_legacy_v3_and_v4_explanation_and_post_clamp_parity(
+    database, monkeypatch
+) -> None:
+    from afterword_engine.llm_reranker import (
+        apply_llm_rerank_adjustments,
+        apply_llm_rerank_order,
+    )
+
+    legacy_v3 = "rating-kernel-recency-era-confidence-interaction-installation-slate-v3"
+    assert (
+        decision_evidence_module.POLICY_VERSION
+        == "rating-kernel-recency-era-confidence-interaction-installation-slate-v4"
+    )
+
+    with transaction() as con:
+        ceiling_cand = _candidate(con, "Ceiling Star", "Ada Prime", score=100.0)
+        rising_cand = _candidate(con, "Rising Orbit", "Beck Nova", score=82.0)
+        falling_cand = _candidate(con, "Fading Echo", "Cora Vale", score=83.0)
+        liked_anchor = _candidate(con, "Anchor Star", "Ada Prime", score=88.0)
+        disliked_anchor = _candidate(con, "Anchor Drift", "Dax Thorn", score=65.0)
+        pool = [ceiling_cand, falling_cand, rising_cand]
+        all_items = [*pool, liked_anchor, disliked_anchor]
+
+        vectors = {
+            int(ceiling_cand["id"]): [1.0, 0.0, 0.0, 0.0],
+            int(liked_anchor["id"]): [0.99, 0.05, 0.0, 0.0],
+            int(rising_cand["id"]): [0.96, 0.1, 0.0, 0.0],
+            int(falling_cand["id"]): [0.0, 1.0, 0.0, 0.0],
+            int(disliked_anchor["id"]): [0.0, 1.0, 0.0, 0.0],
+        }
+        _set_embeddings(con, all_items, vectors)
+
+    events = []
+    for idx in range(12):
+        ts = f"2026-09-{10 + idx:02d}T12:00:00+00:00"
+        events.append(
+            {
+                "id": idx + 1,
+                "candidate_id": int(liked_anchor["id"])
+                if idx < 6
+                else int(disliked_anchor["id"]),
+                "event_type": "save" if idx < 6 else "reject",
+                "value": 1.0,
+                "occurred_at": ts,
+                "created_at": ts,
+                "title": f"Observed {idx + 1}",
+                "author": "Ada Prime" if idx < 6 else "Dax Thorn",
+                "genres": ["Science fiction"],
+                "source_id": ceiling_cand["source_id"],
+                "release_date": "2026-11-01",
+                "first_publication_year": 2026,
+            }
+        )
+
+    ranking_now = datetime.fromisoformat("2026-10-02T19:37:00-07:00")
+    vec_arrays = {
+        cid: np.asarray(vec, dtype=np.float32) for cid, vec in vectors.items()
+    }
+    llm_adjustments = [
+        {
+            "id": int(rising_cand["id"]),
+            "delta": 0.9,
+            "reason": "Strong contemporary thematic match",
+        },
+        {
+            "id": int(falling_cand["id"]),
+            "delta": -1.1,
+            "reason": "Slower pacing than recent favorites",
+        },
+    ]
+
+    # 1. Legacy v3 run: ceiling 100.0 candidate gets pre-clamp boost reason & negative LLM delta has no caveat prefix
+    v3_personalized, v3_rank_meta = personalize_recommendations(
+        [dict(item, explanation=list(item["explanation"])) for item in pool],
+        events,
+        now=ranking_now,
+        interaction_vectors=vec_arrays,
+        candidate_vectors=vec_arrays,
+        legacy_pre_clamp_delta=True,
+    )
+    v3_ceiling = next(
+        item for item in v3_personalized if int(item["id"]) == int(ceiling_cand["id"])
+    )
+    assert v3_ceiling["score"] == 100.0
+    assert any(
+        line.startswith("Raised using") for line in v3_ceiling["explanation"]
+    )
+
+    v3_reranked, v3_llm_meta = apply_llm_rerank_adjustments(
+        v3_personalized,
+        llm_adjustments,
+        max_delta=1.2,
+        legacy_explanations=True,
+    )
+    v3_falling = next(
+        item for item in v3_reranked if int(item["id"]) == int(falling_cand["id"])
+    )
+    assert "LLM delta (-1.10): Slower pacing than recent favorites" in v3_falling["explanation"]
+
+    v3_final, v3_slate_meta = diversify_discovery_slate(v3_reranked)
+    with monkeypatch.context() as mp:
+        mp.setattr(decision_evidence_module, "POLICY_VERSION", legacy_v3)
+        with connect() as con:
+            v3_evidence = build_decision_evidence(
+                con,
+                base_pool=pool,
+                personalized_pool=v3_personalized,
+                final_pool=v3_final,
+                interaction_events=events,
+                cached_vectors=vec_arrays,
+                ranking_metadata=v3_rank_meta,
+                discovery_slate_metadata=v3_slate_meta,
+                llm_rerank_settings={
+                    "enabled": True,
+                    "configured": True,
+                    "model": "gpt-4o-mini",
+                    "top_k": 24,
+                    "max_delta": 1.2,
+                },
+                llm_rerank_output=v3_llm_meta,
+                llm_rerank_adjustments=llm_adjustments,
+                request_context={
+                    "status": "recommended",
+                    "limit": 8,
+                    "offset": 0,
+                    "ranking_at": ranking_now.isoformat(),
+                    "exploration_enabled": False,
+                    "exploration_epsilon": 0.0,
+                    "exploration_stable_top_k": 8,
+                },
+            )
+    v3_run_id = create_recommendation_run(
+        v3_final,
+        status="recommended",
+        limit=8,
+        offset=0,
+        decision_evidence=v3_evidence,
+    )
+    with connect() as con:
+        loaded_v3 = load_decision_evidence(con, v3_run_id)
+    assert loaded_v3 is not None
+    assert loaded_v3["decision"]["policy"]["version"] == legacy_v3
+    v3_replay = verify_decision_evidence_replay(loaded_v3)
+    assert v3_replay["matches_archived"] is True
+    assert v3_replay["max_score_drift"] == 0.0
+
+    # 2. Current v4 run: ceiling 100.0 omits zero-movement personalization reason; negative LLM delta & nudge use Reduced: caveat
+    v4_personalized, v4_rank_meta = personalize_recommendations(
+        [dict(item, explanation=list(item["explanation"])) for item in pool],
+        events,
+        now=ranking_now,
+        interaction_vectors=vec_arrays,
+        candidate_vectors=vec_arrays,
+    )
+    v4_ceiling = next(
+        item for item in v4_personalized if int(item["id"]) == int(ceiling_cand["id"])
+    )
+    assert v4_ceiling["score"] == 100.0
+    assert not any(
+        line.startswith(("Raised using", "Lowered using"))
+        for line in v4_ceiling["explanation"]
+    )
+    assert v4_rank_meta["adjusted_candidates"] == v3_rank_meta["adjusted_candidates"] - 1
+
+    v4_reranked, v4_llm_meta = apply_llm_rerank_adjustments(
+        v4_personalized,
+        llm_adjustments,
+        max_delta=1.2,
+    )
+    v4_rising = next(
+        item for item in v4_reranked if int(item["id"]) == int(rising_cand["id"])
+    )
+    v4_falling = next(
+        item for item in v4_reranked if int(item["id"]) == int(falling_cand["id"])
+    )
+    assert v4_rising["explanation"].index(
+        "LLM delta (+0.90): Strong contemporary thematic match"
+    ) < v4_rising["explanation"].index("From the default source")
+    assert (
+        v4_falling["explanation"][-1]
+        == "Reduced: LLM delta (-1.10): Slower pacing than recent favorites"
+    )
+
+    v4_final, v4_slate_meta = diversify_discovery_slate(v4_reranked)
+    with connect() as con:
+        v4_evidence = build_decision_evidence(
+            con,
+            base_pool=pool,
+            personalized_pool=v4_personalized,
+            final_pool=v4_final,
+            interaction_events=events,
+            cached_vectors=vec_arrays,
+            ranking_metadata=v4_rank_meta,
+            discovery_slate_metadata=v4_slate_meta,
+            llm_rerank_settings={
+                "enabled": True,
+                "configured": True,
+                "model": "gpt-4o-mini",
+                "top_k": 24,
+                "max_delta": 1.2,
+            },
+            llm_rerank_output=v4_llm_meta,
+            llm_rerank_adjustments=llm_adjustments,
+            request_context={
+                "status": "recommended",
+                "limit": 8,
+                "offset": 0,
+                "ranking_at": ranking_now.isoformat(),
+                "exploration_enabled": False,
+                "exploration_epsilon": 0.0,
+                "exploration_stable_top_k": 8,
+            },
+        )
+    v4_run_id = create_recommendation_run(
+        v4_final,
+        status="recommended",
+        limit=8,
+        offset=0,
+        decision_evidence=v4_evidence,
+    )
+    with connect() as con:
+        loaded_v4 = load_decision_evidence(con, v4_run_id)
+    assert loaded_v4 is not None
+    assert (
+        loaded_v4["decision"]["policy"]["version"]
+        == decision_evidence_module.POLICY_VERSION
+    )
+    v4_replay = verify_decision_evidence_replay(loaded_v4)
+    assert v4_replay["matches_archived"] is True
+    assert v4_replay["max_score_drift"] == 0.0
+
+    # 3. Listwise rankings replay parity under v4 with negative rank-nudge caveat
+    v4_rankings = [
+        {"id": int(rising_cand["id"]), "reason": "Top momentum fit"},
+        {"id": int(ceiling_cand["id"]), "reason": "High ceiling anchor"},
+        {"id": int(falling_cand["id"]), "reason": "Lower priority tone"},
+    ]
+    v4_order_reranked, v4_order_meta = apply_llm_rerank_order(
+        v4_personalized,
+        v4_rankings,
+        top_k=24,
+        max_nudge=4.0,
+    )
+    v4_order_final, v4_order_slate_meta = diversify_discovery_slate(v4_order_reranked)
+    with connect() as con:
+        v4_order_evidence = build_decision_evidence(
+            con,
+            base_pool=pool,
+            personalized_pool=v4_personalized,
+            final_pool=v4_order_final,
+            interaction_events=events,
+            cached_vectors=vec_arrays,
+            ranking_metadata=v4_rank_meta,
+            discovery_slate_metadata=v4_order_slate_meta,
+            llm_rerank_settings={
+                "enabled": True,
+                "configured": True,
+                "model": "gpt-4o-mini",
+                "top_k": 24,
+                "max_delta": 4.0,
+            },
+            llm_rerank_output=v4_order_meta,
+            llm_rerank_rankings=v4_rankings,
+            request_context={
+                "status": "recommended",
+                "limit": 8,
+                "offset": 0,
+                "ranking_at": ranking_now.isoformat(),
+                "exploration_enabled": False,
+                "exploration_epsilon": 0.0,
+                "exploration_stable_top_k": 8,
+            },
+        )
+    v4_order_run_id = create_recommendation_run(
+        v4_order_final,
+        status="recommended",
+        limit=8,
+        offset=0,
+        decision_evidence=v4_order_evidence,
+    )
+    with connect() as con:
+        loaded_v4_order = load_decision_evidence(con, v4_order_run_id)
+    assert loaded_v4_order is not None
+    assert verify_decision_evidence_replay(loaded_v4_order)["matches_archived"] is True
+
 

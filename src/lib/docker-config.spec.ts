@@ -191,6 +191,12 @@ const REQUIRED_DOCKERIGNORE_RULES = [
 	'compose*.yaml',
 	'Dockerfile*',
 	'.dockerignore',
+	'**/*.spec.ts',
+	'**/*.test.ts',
+	'**/*.spec.js',
+	'**/*.test.js',
+	'src/lib/test-chrome.ts',
+	'src/lib/components/svelte-dom-test-harness.ts',
 ];
 
 const EXCLUDED_DOCKER_CONTEXT_PATHS = [
@@ -217,6 +223,21 @@ const EXCLUDED_DOCKER_CONTEXT_PATHS = [
 	'.env',
 	'.env.example',
 	'.git',
+	'src/hooks.server.spec.ts',
+	'src/lib/docker-config.spec.ts',
+	'src/lib/unit.test.ts',
+	'src/lib/unit.spec.js',
+	'src/lib/unit.test.js',
+	'src/lib/counter.svelte.spec.ts',
+	'src/lib/counter.svelte.test.js',
+	'src/lib/dialog.browser.spec.ts',
+	'src/lib/dialog.browser.test.js',
+	'src/lib/reactive.browser.svelte.spec.ts',
+	'src/lib/reactive.svelte.browser.spec.ts',
+	'src/lib/motion.spec.ts',
+	'src/routes/api/librarr/search/stream.spec.ts',
+	'src/lib/test-chrome.ts',
+	'src/lib/components/svelte-dom-test-harness.ts',
 ];
 
 const KEPT_WEB_INPUTS = [
@@ -230,6 +251,9 @@ const KEPT_WEB_INPUTS = [
 	'static/robots.txt',
 	'src',
 	'src/app.html',
+	'src/hooks.server.ts',
+	'src/lib/server/theme-contrast.ts',
+	'src/routes/+page.svelte',
 ];
 
 const REQUIRED_BUILD_INPUTS = ['tsconfig.json', 'vite.config.ts', 'server.js', 'static', 'src'];
@@ -520,6 +544,67 @@ describe.skipIf(!hasDockerConfig)('root Docker web build configuration', () => {
 		})();
 		expect(validateWebDockerConfig(dockerignoreRules, cmdNotFinalInstruction)).toContain(
 			`runtime stage must end with ${RUNTIME_CMD} after USER node`,
+		);
+
+		const requiredTestExclusions: ReadonlyArray<[string, string]> = [
+			['**/*.spec.ts', 'src/hooks.server.spec.ts'],
+			['**/*.test.ts', 'src/lib/unit.test.ts'],
+			['**/*.spec.js', 'src/lib/unit.spec.js'],
+			['**/*.test.js', 'src/lib/unit.test.js'],
+			['src/lib/test-chrome.ts', 'src/lib/test-chrome.ts'],
+			[
+				'src/lib/components/svelte-dom-test-harness.ts',
+				'src/lib/components/svelte-dom-test-harness.ts',
+			],
+		];
+		for (const [missingRule, leakedPath] of requiredTestExclusions) {
+			const withoutTestRule = dockerignoreRules.filter((rule) => rule !== missingRule);
+			const missingRuleErrors = validateWebDockerConfig(withoutTestRule, dockerfileLines);
+			expect(missingRuleErrors).toContain(`.dockerignore missing required rule: ${missingRule}`);
+			expect(missingRuleErrors).toContain(
+				`${leakedPath} should be excluded from the root Docker context`,
+			);
+		}
+
+		const shallowSrcSpecGlob = dockerignoreRules.map((rule) =>
+			rule === '**/*.spec.ts' ? 'src/**/*.spec.ts' : rule,
+		);
+		const shallowSpecErrors = validateWebDockerConfig(shallowSrcSpecGlob, dockerfileLines);
+		expect(shallowSpecErrors).toContain('.dockerignore missing required rule: **/*.spec.ts');
+		expect(shallowSpecErrors).toContain(
+			'src/hooks.server.spec.ts should be excluded from the root Docker context',
+		);
+		expect(shallowSpecErrors).toContain(
+			'src/routes/api/librarr/search/stream.spec.ts should be excluded from the root Docker context',
+		);
+
+		expect(
+			validateWebDockerConfig([...dockerignoreRules, '*.ts'], dockerfileLines),
+		).toContain('vite.config.ts should remain in the root Docker context');
+
+		const broadRecursiveTsErrors = validateWebDockerConfig(
+			[...dockerignoreRules, '**/*.ts'],
+			dockerfileLines,
+		);
+		expect(broadRecursiveTsErrors).toContain(
+			'vite.config.ts should remain in the root Docker context',
+		);
+		expect(broadRecursiveTsErrors).toContain(
+			'src/hooks.server.ts should remain in the root Docker context',
+		);
+		expect(broadRecursiveTsErrors).toContain(
+			'src/lib/server/theme-contrast.ts should remain in the root Docker context',
+		);
+
+		const broadSrcTsErrors = validateWebDockerConfig(
+			[...dockerignoreRules, '**/*.ts', '!vite.config.ts'],
+			dockerfileLines,
+		);
+		expect(broadSrcTsErrors).toContain(
+			'src/hooks.server.ts should remain in the root Docker context',
+		);
+		expect(broadSrcTsErrors).toContain(
+			'src/lib/server/theme-contrast.ts should remain in the root Docker context',
 		);
 	});
 	it('keeps blank ADDRESS_HEADER default and probes /login?manual=1 in runtime HEALTHCHECK', () => {

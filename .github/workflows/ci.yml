@@ -307,6 +307,7 @@ jobs:
             -e AFTERWORD_PUBLIC_URL=http://127.0.0.1:3000 \
             -e AFTERWORD_BACKUP_INTERVAL_HOURS=0 \
             -e AFTERWORD_SOURCE_SYNC_INTERVAL_HOURS=0 \
+            -e AFTERWORD_ENABLE_BACKGROUND_LOOPS=false \
             -e AFTERWORD_EMBEDDING_BACKEND=local \
             -e AFTERWORD_EMBEDDING_MODEL=hashing-768 \
             bookward-engine:ci

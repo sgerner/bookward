@@ -498,7 +498,7 @@ export async function compileSvelteClientBundle(options: {
 			write: false,
 			minify: false,
 			target: 'esnext',
-			rollupOptions: {
+			rolldownOptions: {
 				input: entryAbsPath,
 				output: {
 					format: 'iife',
@@ -513,7 +513,7 @@ export async function compileSvelteClientBundle(options: {
 	let css = '';
 	for (const output of outputs) {
 		if (!('output' in output)) continue;
-		for (const chunk of (output as Rollup.RollupOutput).output) {
+		for (const chunk of output.output) {
 			if (chunk.type === 'chunk') {
 				js += `${chunk.code}\n`;
 			} else if (typeof chunk.fileName === 'string' && chunk.fileName.endsWith('.css')) {

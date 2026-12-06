@@ -1,6 +1,7 @@
 import json
 import uuid
 import asyncio
+from collections.abc import Mapping
 import contextvars
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -25,6 +26,7 @@ from .database import (
     profile_restore_generation,
     rows,
     transaction,
+    upsert_settings,
     verify_restore_fence,
 )
 from .embeddings import EmbeddingTargetFence, verify_embedding_target_fence
@@ -40,6 +42,8 @@ JOB_MAX_ATTEMPTS = 3
 JOB_STOP_GRACE_SECONDS = 5.0
 PROFILE_RETRY_SECONDS = 60
 QUALITY_RECOVERY_COOLDOWN_SECONDS = 60
+QUALITY_RETRY_QUARANTINED_BEFORE_KEY = "candidate_quality_retry_quarantined_before"
+QUALITY_RECOVERY_MANUAL_KEY = "candidate_quality_recovery_manual"
 _ACTIVE_JOB_CONTEXT: ContextVar[tuple[str, str, Any] | None] = ContextVar(
     "afterword_active_job", default=None
 )
@@ -323,7 +327,8 @@ def _coalesced_skip_payload_if_queued(con, *, job_id: str, kind: str) -> str | N
 
     if kind == "rebuild_embeddings":
         covered = con.execute(
-            "SELECT 1 FROM jobs WHERE kind='rebuild_embeddings' AND status='queued' AND id!=? LIMIT 1",
+            "SELECT id FROM jobs WHERE kind='rebuild_embeddings' AND status='queued' AND id!=? "
+            "ORDER BY created_at ASC, rowid ASC LIMIT 1",
             (job_id,),
         ).fetchone()
         if covered is not None:
@@ -332,13 +337,15 @@ def _coalesced_skip_payload_if_queued(con, *, job_id: str, kind: str) -> str | N
                     "embeddings": 0,
                     "scored": 0,
                     "skipped": "superseded_by_queued_job",
+                    "followup_job_id": str(covered["id"]),
                 }
             )
     elif kind == "score":
         covered = con.execute(
-            "SELECT 1 FROM jobs "
+            "SELECT id FROM jobs "
             "WHERE ((kind='score' AND status='queued') OR (kind='rebuild_embeddings' AND status='queued')) "
-            "AND id!=? LIMIT 1",
+            "AND id!=? "
+            "ORDER BY CASE WHEN kind='rebuild_embeddings' THEN 0 ELSE 1 END, created_at ASC, rowid ASC LIMIT 1",
             (job_id,),
         ).fetchone()
         if covered is not None:
@@ -347,6 +354,7 @@ def _coalesced_skip_payload_if_queued(con, *, job_id: str, kind: str) -> str | N
                     "scored": 0,
                     "digest_job_id": None,
                     "skipped": "superseded_by_queued_job",
+                    "followup_job_id": str(covered["id"]),
                 }
             )
     return None
@@ -390,6 +398,8 @@ def _reap_abandoned_jobs() -> int:
                         stale_before,
                     ),
                 ).rowcount
+                if updated and str(item["kind"] or "") == "candidate_quality_recovery":
+                    upsert_settings({QUALITY_RECOVERY_MANUAL_KEY: ""}, connection=con)
             else:
                 skip_payload = _coalesced_skip_payload_if_queued(
                     con,
@@ -444,6 +454,18 @@ def enqueue_job(kind: str, dedupe: bool = False, *, connection=None):
         return _apply(con)
 
 
+_JOB_CLAIM_PRIORITY_SQL = (
+    "CASE "
+    "WHEN kind IN ('score','rebuild_embeddings','digest:manual','digest:force','sync','candidate_quality') "
+    "OR kind GLOB 'digest:test:*' "
+    "OR kind GLOB 'notification_retry:*' "
+    "OR kind GLOB 'source:*' "
+    "OR kind GLOB 'association:*' THEN 0 "
+    "WHEN kind='candidate_quality_recovery' THEN 2 "
+    "ELSE 1 END"
+)
+
+
 def _claim_profile_job(
     profile_id: str,
     current: float,
@@ -453,7 +475,7 @@ def _claim_profile_job(
     last_reaped_at: dict[str, float],
     profile_retry_after: dict[str, float],
     fenced_profiles: set[str],
-    last_quality_recovery_at: float | None = None,
+    last_quality_recovery_at: Mapping[str, float] | float | None = None,
 ):
     from .backups import has_restore_journal, recover_interrupted_restore
     from .database import initialize, row
@@ -514,36 +536,57 @@ def _claim_profile_job(
                     _reap_abandoned_jobs()
                     last_reaped_at[profile_id] = current
                 job = row(
-                    "SELECT * FROM jobs WHERE status='queued' "
-                    "ORDER BY CASE WHEN kind='candidate_quality_recovery' THEN 1 ELSE 0 END, "
-                    "created_at LIMIT 1"
+                    f"SELECT * FROM jobs WHERE status='queued' "
+                    f"ORDER BY {_JOB_CLAIM_PRIORITY_SQL}, created_at, rowid LIMIT 1"
                 )
                 if not job:
                     return ("idle", None, None, None)
+                is_manual_recovery = False
                 if job["kind"] == "candidate_quality_recovery":
-                    cooldown = max(0.0, float(QUALITY_RECOVERY_COOLDOWN_SECONDS))
-                    recovery_throttled = bool(
-                        cooldown > 0
-                        and last_quality_recovery_at is not None
-                        and current - last_quality_recovery_at < cooldown
+                    manual_setting = row(
+                        "SELECT value FROM settings WHERE key=?",
+                        (QUALITY_RECOVERY_MANUAL_KEY,),
                     )
-                    if not recovery_throttled and cooldown > 0:
-                        cutoff = (
-                            datetime.now(UTC) - timedelta(seconds=cooldown)
-                        ).isoformat()
-                        recovery_throttled = bool(
-                            row(
-                                "SELECT 1 FROM jobs WHERE kind='candidate_quality_recovery' "
-                                "AND status='complete' AND finished_at IS NOT NULL "
-                                "AND julianday(finished_at) > julianday(?) LIMIT 1",
-                                (cutoff,),
-                            )
+                    is_manual_recovery = (
+                        str((manual_setting or {}).get("value") or "").strip() == "1"
+                    )
+                    if not is_manual_recovery:
+                        cooldown = max(0.0, float(QUALITY_RECOVERY_COOLDOWN_SECONDS))
+                        profile_last_recovery_at = (
+                            last_quality_recovery_at.get(profile_id)
+                            if isinstance(last_quality_recovery_at, Mapping)
+                            else last_quality_recovery_at
                         )
-                    if recovery_throttled:
-                        return ("idle", None, None, None)
+                        recovery_throttled = bool(
+                            cooldown > 0
+                            and profile_last_recovery_at is not None
+                            and current - profile_last_recovery_at < cooldown
+                        )
+                        if not recovery_throttled and cooldown > 0:
+                            cutoff = (
+                                datetime.now(UTC) - timedelta(seconds=cooldown)
+                            ).isoformat()
+                            recovery_throttled = bool(
+                                row(
+                                    "SELECT 1 FROM jobs WHERE kind='candidate_quality_recovery' "
+                                    "AND status='complete' AND finished_at IS NOT NULL "
+                                    "AND julianday(finished_at) > julianday(?) LIMIT 1",
+                                    (cutoff,),
+                                )
+                            )
+                        if recovery_throttled:
+                            return ("idle", None, None, None)
                 lease_token = uuid.uuid4().hex
                 claimed_at = now()
                 with transaction() as con:
+                    if job["kind"] == "candidate_quality_recovery":
+                        manual_row = con.execute(
+                            "SELECT value FROM settings WHERE key=?",
+                            (QUALITY_RECOVERY_MANUAL_KEY,),
+                        ).fetchone()
+                        is_manual_recovery = bool(
+                            manual_row and str(manual_row["value"] or "").strip() == "1"
+                        )
                     claimed = con.execute(
                         "UPDATE jobs SET status='running',started_at=?,heartbeat_at=?,"
                         "lease_token=?,attempts=attempts+1 "
@@ -552,6 +595,8 @@ def _claim_profile_job(
                     ).rowcount
                 if not claimed:
                     return ("idle", None, None, None)
+                if job["kind"] == "candidate_quality_recovery":
+                    job = {**job, "_manual_recovery": is_manual_recovery}
                 return ("claimed", job, lease_token, epoch)
 
 
@@ -561,6 +606,35 @@ def _complete_claimed_job(
     from .tenancy import profile_scope
 
     with profile_scope(profile_id), bind_restore_epoch(epoch), transaction() as con:
+        claimed = con.execute(
+            "SELECT kind FROM jobs WHERE id=? AND status='running' AND lease_token=?",
+            (job_id, lease_token),
+        ).fetchone()
+        if claimed is None:
+            return False
+        kind = str(claimed["kind"] or "")
+        followup = None
+        if kind in {"sync", "rebuild_embeddings"}:
+            followup = con.execute(
+                "SELECT id FROM jobs WHERE kind=? AND status='queued' AND id!=? "
+                "ORDER BY created_at ASC, rowid ASC LIMIT 1",
+                (kind, job_id),
+            ).fetchone()
+        elif kind == "score":
+            followup = con.execute(
+                "SELECT id FROM jobs WHERE kind IN ('rebuild_embeddings','score') "
+                "AND status='queued' AND id!=? "
+                "ORDER BY CASE WHEN kind='rebuild_embeddings' THEN 0 ELSE 1 END, "
+                "created_at ASC, rowid ASC LIMIT 1",
+                (job_id,),
+            ).fetchone()
+        if followup is not None:
+            followup_id = str(followup["id"])
+            if isinstance(result, dict):
+                if not result.get("followup_job_id"):
+                    result = {**result, "followup_job_id": followup_id}
+            elif result is None:
+                result = {"followup_job_id": followup_id}
         updated = con.execute(
             "UPDATE jobs SET status='complete',progress=1,result=?,error=NULL,"
             "finished_at=?,heartbeat_at=NULL,lease_token=NULL "
@@ -576,12 +650,20 @@ def _fail_claimed_job(
     from .tenancy import profile_scope
 
     with profile_scope(profile_id), bind_restore_epoch(epoch), transaction() as con:
+        owned = con.execute(
+            "SELECT kind FROM jobs WHERE id=? AND status='running' AND lease_token=?",
+            (job_id, lease_token),
+        ).fetchone()
+        if owned is None:
+            return False
         updated = con.execute(
             "UPDATE jobs SET status='failed',error=?,finished_at=?,"
             "heartbeat_at=NULL,lease_token=NULL "
             "WHERE id=? AND status='running' AND lease_token=?",
             (error_message, now(), job_id, lease_token),
         ).rowcount
+        if updated and str(owned["kind"] or "") == "candidate_quality_recovery":
+            upsert_settings({QUALITY_RECOVERY_MANUAL_KEY: ""}, connection=con)
     return bool(updated)
 
 
@@ -659,6 +741,8 @@ def _expire_aborted_job(
                         lease_token,
                     ),
                 ).rowcount
+                if updated and str(current_row["kind"] or "") == "candidate_quality_recovery":
+                    upsert_settings({QUALITY_RECOVERY_MANUAL_KEY: ""}, connection=con)
             else:
                 skip_payload = _coalesced_skip_payload_if_queued(
                     con,
@@ -695,7 +779,7 @@ async def worker_loop(handler, stop):
     seen_restore_generations: dict[str, int] = {}
     profile_retry_after: dict[str, float] = {}
     fenced_profiles: set[str] = set()
-    last_quality_recovery_at: float | None = None
+    last_quality_recovery_at: dict[str, float] = {}
 
     def reset_profile_ready(profile_id: str) -> None:
         ready_profiles.discard(profile_id)
@@ -933,7 +1017,9 @@ async def worker_loop(handler, stop):
                                     )
                                     if job_aborted.is_set():
                                         reset_profile_ready(profile_id)
-                                    elif completed:
+                                    elif completed and not bool(
+                                        job.get("_manual_recovery")
+                                    ):
                                         should_record_recovery_cooldown = True
                             except asyncio.CancelledError:
                                 outer = asyncio.current_task()
@@ -1010,7 +1096,7 @@ async def worker_loop(handler, stop):
                                     if job_aborted.is_set():
                                         reset_profile_ready(profile_id)
                                     try:
-                                        failed = await asyncio.to_thread(
+                                        await asyncio.to_thread(
                                             _fail_claimed_job,
                                             profile_id,
                                             job["id"],
@@ -1018,8 +1104,6 @@ async def worker_loop(handler, stop):
                                             epoch,
                                             safe_error_message(exc, limit=2000),
                                         )
-                                        if failed and not job_aborted.is_set():
-                                            should_record_recovery_cooldown = True
                                     except ProfileDeletedError:
                                         raise
                                     except RestoreEpochError:
@@ -1035,7 +1119,7 @@ async def worker_loop(handler, stop):
                                     should_record_recovery_cooldown
                                     and job["kind"] == "candidate_quality_recovery"
                                 ):
-                                    last_quality_recovery_at = time.monotonic()
+                                    last_quality_recovery_at[profile_id] = time.monotonic()
                                 stop_watcher.cancel()
                                 heartbeat_stop.set()
                                 outer = asyncio.current_task()
@@ -1051,6 +1135,7 @@ async def worker_loop(handler, stop):
                 seen_restore_generations.pop(profile_id, None)
                 fenced_profiles.discard(profile_id)
                 profile_retry_after.pop(profile_id, None)
+                last_quality_recovery_at.pop(profile_id, None)
             except RestoreEpochError:
                 reset_profile_ready(profile_id)
             except Exception:
