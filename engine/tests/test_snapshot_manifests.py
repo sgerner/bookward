@@ -383,3 +383,95 @@ def test_retention_pruning_across_mixed_manifest_and_manifestless_backups_and_sa
     backups._prune_backups(expire_before=future_cutoff)
     assert backups.list_backups() == []
     assert list(backup_dir.glob("bookward-*")) == []
+
+
+def test_snapshot_manifest_records_sorted_unreadable_secrets_and_key_check_without_leaking_keys(
+    database: Path,
+):
+    from cryptography.fernet import Fernet
+
+    stale_cipher = Fernet(Fernet.generate_key())
+    readable_val = "live-readable-token-val"
+    stale_nyt_val = "legacy-nyt-token-val"
+    stale_lt_val = "legacy-lt-token-val"
+
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO settings(key,value,secret) VALUES(?,?,1),(?,?,1),(?,?,1) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=excluded.secret",
+            (
+                "librarr_api_key",
+                seal(readable_val),
+                "nyt_api_key",
+                "fernet:" + stale_cipher.encrypt(stale_nyt_val.encode("utf-8")).decode("utf-8"),
+                "association_librarything_api_key",
+                "fernet:" + stale_cipher.encrypt(stale_lt_val.encode("utf-8")).decode("utf-8"),
+            ),
+        )
+        con.execute(
+            "CREATE TABLE IF NOT EXISTS llm_connections(id INTEGER PRIMARY KEY, secret TEXT)"
+        )
+        con.execute(
+            "INSERT INTO llm_connections(id,secret) VALUES(1,?)",
+            ("fernet:" + stale_cipher.encrypt(b"stale-llm-val").decode("utf-8"),),
+        )
+
+    created = backups.create_backup()
+    assert created["unreadable_secrets_count"] == 3
+    assert "key_check" not in created
+    assert "unreadable_secrets" not in created
+
+    backup_dir = database / "backups"
+    manifest_path = backup_dir / f"{created['id']}.manifest.json"
+    sidecar_path = backup_dir / f"{created['id']}.secret.key"
+    assert stat.S_IMODE(manifest_path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(sidecar_path.stat().st_mode) == 0o600
+
+    raw_manifest_text = manifest_path.read_text(encoding="utf-8")
+    raw_sidecar_key = sidecar_path.read_bytes().strip()
+    assert raw_sidecar_key.decode("ascii") not in raw_manifest_text
+    assert readable_val not in raw_manifest_text
+    assert stale_nyt_val not in raw_manifest_text
+    assert stale_lt_val not in raw_manifest_text
+
+    parsed = json.loads(raw_manifest_text)
+    assert parsed["unreadable_secrets"] == [
+        "association_librarything_api_key",
+        "llm_connections:1",
+        "nyt_api_key",
+    ]
+    assert parsed["key_check"].startswith("fernet:")
+    assert (
+        Fernet(raw_sidecar_key).decrypt(
+            parsed["key_check"].removeprefix("fernet:").encode("utf-8")
+        )
+        == snapshot_manifests.SNAPSHOT_KEY_CHECK_PLAINTEXT
+    )
+
+    listed = {item["id"]: item for item in backups.list_backups()}
+    assert listed[created["id"]]["unreadable_secrets_count"] == 3
+    assert "key_check" not in listed[created["id"]]
+    assert "unreadable_secrets" not in listed[created["id"]]
+
+    # Symlink rejection for both manifest writer and generated-key sidecar writer.
+    dummy_backup = backup_dir / "bookward-20261201T000000Z-abcd1234.sqlite3"
+    outside_file = database / "outside-target.txt"
+    outside_file.write_text("keep-safe", encoding="utf-8")
+    symlink_manifest = backup_dir / "bookward-20261201T000000Z-abcd1234.manifest.json"
+    symlink_manifest.symlink_to(outside_file)
+    with pytest.raises(ValueError, match="symlink"):
+        snapshot_manifests.write_snapshot_manifest(
+            dummy_backup,
+            trigger="manual",
+            created_at="2026-12-01T00:00:00+00:00",
+            counts={"reads_count": 0, "shortlist_count": 0, "sources_count": 0},
+            unreadable_secrets=[],
+            key_check=parsed["key_check"],
+        )
+    assert outside_file.read_text(encoding="utf-8") == "keep-safe"
+
+    symlink_key = backup_dir / "bookward-20261201T000000Z-abcd1234.secret.key"
+    symlink_key.symlink_to(outside_file)
+    with pytest.raises(backups.BackupError, match="invalid"):
+        backups._write_generated_key_sidecar(dummy_backup)
+    assert outside_file.read_text(encoding="utf-8") == "keep-safe"

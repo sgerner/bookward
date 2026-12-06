@@ -118,13 +118,13 @@ def prune_auth_registry(
     db_path: Path | None = None,
     purge_all_sessions: bool = False,
 ) -> dict:
-    """Prune aged login attempts, expired auth state, aged sessions, and >30d revoked API tokens.
+    """Prune aged login attempts, expired auth state, aged sessions, and >30d expired/revoked API tokens.
 
     Preserves all active sessions (unless ``purge_all_sessions=True`` for disaster
     recovery), recently revoked/expired sessions within 7 days, unexpired OIDC
     transactions, unexpired lockout notices, operational ``auth_meta`` entries,
-    active API tokens (and their in-memory digest cache), and recently revoked
-    API tokens within 30 days.
+    active API tokens (and their in-memory digest cache), and recently expired or
+    revoked API tokens within 30 days.
     """
     from . import profiles
     from .backups import _AUTH_BACKUP_LOCK
@@ -134,6 +134,7 @@ def prune_auth_registry(
     session_cutoff = _iso_utc(now_dt - profiles.AUTH_SESSION_RETENTION)
     token_cutoff = _iso_utc(now_dt - profiles.REVOKED_API_TOKEN_RETENTION)
     target = db_path if db_path is not None else profiles.auth_path()
+    pruned_token_ids: list[int] = []
 
     with _AUTH_BACKUP_LOCK:
         if not target.is_file():
@@ -177,14 +178,45 @@ def prune_auth_registry(
                             (session_cutoff, session_cutoff, session_cutoff),
                         ).rowcount
                     )
-                pruned_tokens = int(
-                    con.execute(
-                        "DELETE FROM api_tokens "
-                        "WHERE revoked_at IS NOT NULL "
-                        "AND COALESCE(julianday(revoked_at) < julianday(?), 0)",
-                        (token_cutoff,),
-                    ).rowcount
-                )
+                token_columns = {
+                    row[1] for row in con.execute("PRAGMA table_info(api_tokens)")
+                }
+                if "expires_at" in token_columns:
+                    pruned_token_ids = [
+                        int(row[0])
+                        for row in con.execute(
+                            "SELECT id FROM api_tokens "
+                            "WHERE (revoked_at IS NOT NULL AND COALESCE(julianday(revoked_at) < julianday(?), 0)) "
+                            "OR (expires_at IS NOT NULL AND COALESCE(julianday(expires_at) < julianday(?), 0))",
+                            (token_cutoff, token_cutoff),
+                        ).fetchall()
+                    ]
+                    pruned_tokens = int(
+                        con.execute(
+                            "DELETE FROM api_tokens "
+                            "WHERE (revoked_at IS NOT NULL AND COALESCE(julianday(revoked_at) < julianday(?), 0)) "
+                            "OR (expires_at IS NOT NULL AND COALESCE(julianday(expires_at) < julianday(?), 0))",
+                            (token_cutoff, token_cutoff),
+                        ).rowcount
+                    )
+                else:
+                    pruned_token_ids = [
+                        int(row[0])
+                        for row in con.execute(
+                            "SELECT id FROM api_tokens "
+                            "WHERE revoked_at IS NOT NULL "
+                            "AND COALESCE(julianday(revoked_at) < julianday(?), 0)",
+                            (token_cutoff,),
+                        ).fetchall()
+                    ]
+                    pruned_tokens = int(
+                        con.execute(
+                            "DELETE FROM api_tokens "
+                            "WHERE revoked_at IS NOT NULL "
+                            "AND COALESCE(julianday(revoked_at) < julianday(?), 0)",
+                            (token_cutoff,),
+                        ).rowcount
+                    )
                 con.commit()
             except Exception:
                 if con.in_transaction:
@@ -193,8 +225,12 @@ def prune_auth_registry(
         finally:
             con.close()
         profiles._restrict_auth_files(target)
-        if db_path is None and purge_all_sessions:
-            profiles.invalidate_auth_caches(clear_all=True)
+        if db_path is None:
+            if purge_all_sessions:
+                profiles.invalidate_auth_caches(clear_all=True)
+            else:
+                for pruned_id in pruned_token_ids:
+                    profiles.invalidate_auth_caches(token_id=pruned_id)
         return {
             "pruned_login_attempts": pruned_attempts,
             "pruned_sessions": pruned_sessions,

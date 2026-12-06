@@ -16,13 +16,13 @@ import time
 import uuid
 import weakref
 from collections import OrderedDict, defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 import httpx
 import numpy as np
 from fastapi import APIRouter, Body, Depends, FastAPI, File, Header, HTTPException, Query, Request, Response, UploadFile
@@ -44,6 +44,7 @@ from .database import (
     fenced_async,
     initialize,
     is_profile_tombstoned,
+    llm_rerank_settings,
     load_private_settings as _load_private_settings,
     normalize_key,
     private_setting,
@@ -93,18 +94,28 @@ from .maintenance import set_storage_retention_enabled
 from .embeddings import (
     EmbeddingTargetFence,
     EmbeddingTargetSupersededError,
+    FASTEMBED_MODEL_PRESETS,
+    IN_PROCESS_EMBEDDING_BACKENDS,
+    canonical_embedding_endpoint_key,
+    discover_embedding_models,
     embedding_allowed_hosts,
     embedding_target_fence_from_settings,
     embedding_target_fence_scope,
     get_embedder,
+    looks_like_local_embedding_host,
+    normalize_embedding_url,
     resolve_embedding_target,
+    sanitize_embedding_error,
     verify_embedding_target_fence,
 )
 from .covers import canonical_book_source_url, fallback_cover_url, validate_google_books_api_key
 from . import ingestion
 from .ingestion import (
     ExistingReadReconciler,
+    _parse_utc_timestamp,
     apply_eligible_source_attribution,
+    candidate_metadata_refresh_remaining,
+    candidate_untagged_and_awaiting_metadata_refresh,
     genres_match_source_filters,
     has_candidate_sources_table,
     import_csv,
@@ -117,8 +128,8 @@ from .ingestion import (
     normalize_source_filters,
     parse_pasted_book_list,
     preview_source,
-    candidate_metadata_refresh_remaining,
     read_metadata_refresh_remaining,
+    read_work_identities_refresh_remaining,
     read_identity_rows_with_current_verified_work_ids,
     refresh_read_metadata,
     refresh_read_work_identities,
@@ -136,22 +147,33 @@ from .http_bounds import (
     stream_bytes_async,
     stream_json_async,
 )
-from .security import safe_error_message, validate_public_url, validate_service_url
+from .security import (
+    parse_allowed_hosts,
+    resolve_service_target_async,
+    safe_error_message,
+    send_pinned_bytes_async,
+    validate_public_url,
+    validate_service_url,
+)
 from .opml import (
     OPML_FILENAME,
     OPML_MAX_BYTES,
     OPMLTooLargeError,
+    _canonical_url_key,
     export_sources_opml,
     import_opml_sources,
     shutdown_opml_resolver,
 )
 from .jobs import (
+    QUALITY_RECOVERY_MANUAL_KEY,
+    QUALITY_RETRY_QUARANTINED_BEFORE_KEY,
     enqueue_job,
     fenced_write_transaction,
     run_fenced_write_stage,
     verify_active_job_claim,
     worker_loop,
 )
+from .password_hasher import is_disconnect_signaled
 from .scoring import cached_vectors, rebuild_all_embeddings, score_all, score_single_book
 from .read_profile import ReadProfile, prepare_read_profile
 from .ranking import (
@@ -199,7 +221,9 @@ from .digest import (
     validate_digest_config,
 )
 from .decision_evidence import (
+    POLICY_VERSION as DECISION_POLICY_VERSION,
     archive_recommendation_event,
+    load_decision_evidence,
     purge_recommendation_evidence,
     retract_recommendation_outcome_evidence,
 )
@@ -218,6 +242,7 @@ from .learning import (
     create_recommendation_run,
     build_decision_evidence,
     is_discovery_run_metadata,
+    load_read_events_for_read_in_connection,
     reconcile_read_outcomes_in_connection,
     record_event_in_connection,
     record_events,
@@ -238,6 +263,7 @@ from .learning import (
     _validate_identifier,
 )
 from .read_dates import normalized_date_sql, read_day
+from .publication_year_metadata import attach_publication_years
 from .interaction_personalization import (
     load_interaction_events,
     load_cached_candidate_vectors,
@@ -253,11 +279,15 @@ from .association_sources.librarything import LibraryThingProvider
 from .association_sources.google_books import GoogleBooksAssociatedProvider
 from .quality import (
     CATALOG_QUARANTINE_RETRY_DAYS,
+    DYNAMIC_OVERLAP_FLAGS,
     QUALITY_AUDIT_BATCH_SIZE,
     QUALITY_SWEEP_ACTIVE_KEY,
     _HIDDEN_USER_DISMISSAL_GUARD_SQL,
     _due_candidate_quality_breakdown,
+    _parse_flags_list,
+    _parse_quality_flags,
     _scan_due_candidate_quality,
+    _strip_dynamic_flags,
     _utc_audit_timestamp,
     audit_candidates,
     candidate_quality_audit_remaining,
@@ -271,11 +301,15 @@ from .quality import (
     prepare_candidate_quality_batch,
     quality_summary,
     reconcile_hidden_candidates,
+    reconcile_reenabled_sources,
     _projected_verified_identity_row,
+    _strip_dynamic_flags,
     active_decision_identity_index,
 )
 from . import llm_reranker
 from .llm_reranker import (
+    apply_llm_rerank_adjustments,
+    apply_llm_rerank_order,
     clear_llm_rerank_cache,
     is_custom_llm_endpoint,
     rerank_with_llm_sync as _default_rerank_with_llm_sync,
@@ -292,7 +326,6 @@ from .identity import (
     _split_title_match_keys,
     book_author_identity_key,
     book_identity,
-    book_identity_match_index,
     book_openlibrary_work_id,
     book_row_author_identity_keys,
     book_row_exact_and_prefix_match_keys,
@@ -332,7 +365,6 @@ ENRICHMENT_RETRY_POLL_SECONDS = 300
 QUALITY_RECOVERY_CHAIN_BUDGET_SECONDS = 120.0
 QUALITY_RECOVERY_CHAIN_STARTED_AT_KEY = "candidate_quality_recovery_chain_started_at"
 QUALITY_RECOVERY_CHAIN_DEFERRED_UNTIL_KEY = "candidate_quality_recovery_deferred_until"
-QUALITY_RETRY_QUARANTINED_BEFORE_KEY = "candidate_quality_retry_quarantined_before"
 from .read_dates import GOODREADS_RSS_SYNC_HOUR_UTC
 LOGGER = logging.getLogger(__name__)
 _recovery_clock = time.time
@@ -344,7 +376,16 @@ class LocalLoginIn(BaseModel):
 
 
 class InitialAdminIn(LocalLoginIn):
-    pass
+    display_name: str = Field(default="", max_length=160)
+
+
+class AccountProfileIn(BaseModel):
+    display_name: str = Field(default="", max_length=160)
+
+
+class UsernameChangeIn(BaseModel):
+    username: str = Field(min_length=1, max_length=160)
+    current_password: str = Field(default="", max_length=1024)
 
 
 class PasswordChangeIn(BaseModel):
@@ -375,6 +416,12 @@ class HistoryResetIn(BaseModel):
 
 
 class AdminAccountDeleteIn(BaseModel):
+    current_password: str = Field(default="", max_length=1024)
+    confirm_username: str | None = Field(default=None, max_length=160)
+
+
+class AdminAccountRoleIn(BaseModel):
+    role: Literal["user", "admin"]
     current_password: str = Field(default="", max_length=1024)
     confirm_username: str | None = Field(default=None, max_length=160)
 
@@ -484,6 +531,67 @@ def _reset_service_auth_warning_state() -> None:
     with _service_auth_warn_lock:
         _service_auth_last_warn_monotonic = None
         _service_auth_suppressed_count = 0
+
+
+OIDC_WARNING_CODES: frozenset[str] = frozenset(
+    {
+        "oidc_misconfigured",
+        "oidc_provider_error",
+        "oidc_provider_unavailable",
+    }
+)
+OIDC_WARN_COOLDOWN_SECONDS = 60.0
+_oidc_warn_clock = time.monotonic
+_oidc_warn_lock = threading.Lock()
+_oidc_last_warn_monotonic: dict[str, float] = {}
+_oidc_suppressed_counts: dict[str, int] = {}
+
+
+def _reset_oidc_warning_state() -> None:
+    with _oidc_warn_lock:
+        _oidc_last_warn_monotonic.clear()
+        _oidc_suppressed_counts.clear()
+
+
+def _record_oidc_coded_warning(code: str, status_code: int, detail: str, path: str) -> None:
+    if code not in OIDC_WARNING_CODES:
+        return
+    now = _oidc_warn_clock()
+    with _oidc_warn_lock:
+        last_warn = _oidc_last_warn_monotonic.get(code)
+        if last_warn is not None and (now - last_warn) < OIDC_WARN_COOLDOWN_SECONDS:
+            _oidc_suppressed_counts[code] = _oidc_suppressed_counts.get(code, 0) + 1
+            return
+        suppressed = _oidc_suppressed_counts.pop(code, 0)
+        _oidc_last_warn_monotonic[code] = now
+    safe_path = _sanitize_log_path((path or "").split("?", 1)[0].split("#", 1)[0])
+    safe_detail = re.sub(r"[\x00-\x1f\x7f]", "", detail or "")[:160]
+    for raw_secret in (
+        settings.oidc_client_secret,
+        settings.service_secret,
+        settings.secret_key,
+    ):
+        secret = (raw_secret or "").strip()
+        if secret:
+            safe_detail = safe_detail.replace(secret, "[redacted]")
+    if suppressed > 0:
+        LOGGER.warning(
+            "OIDC request failed (status=%d, code=%s) on %s: %s "
+            "(%d similar OIDC failures suppressed).",
+            status_code,
+            code,
+            safe_path,
+            safe_detail,
+            suppressed,
+        )
+    else:
+        LOGGER.warning(
+            "OIDC request failed (status=%d, code=%s) on %s: %s",
+            status_code,
+            code,
+            safe_path,
+            safe_detail,
+        )
 
 
 def _configured_service_secret() -> str:
@@ -655,6 +763,18 @@ def _request_disconnect_checker(request: Request):
     return getattr(request.state, "is_client_disconnected", request.is_disconnected)
 
 
+async def _is_request_disconnected(request: Request | None) -> bool:
+    if request is None:
+        return False
+    checker = _request_disconnect_checker(request)
+    if await is_disconnect_signaled(checker):
+        return True
+    is_disconnected = getattr(request, "is_disconnected", None)
+    if is_disconnected is not None and checker is not is_disconnected:
+        return await is_disconnect_signaled(is_disconnected)
+    return False
+
+
 async def _verify_account_confirmation(
     account: dict,
     current_password: str,
@@ -740,8 +860,19 @@ def source_sync_interval_hours(private=None):
     return max(SOURCE_SYNC_MIN_HOURS, min(SOURCE_SYNC_MAX_HOURS, value))
 
 
+def _one_time_source_completed(source) -> bool:
+    return bool(
+        source["last_scanned_at"]
+        or (
+            source["last_attempted_at"]
+            and str(source["last_status"] or "")
+            in {"empty:0", "filtered:0", "unverified:0"}
+        )
+    )
+
+
 def source_sync_due_sources(now=None):
-    """Return only enabled permanent sources due for a scheduled scan."""
+    """Return enabled permanent sources and retryable failed one_time web sources due for a scheduled scan."""
 
     interval = source_sync_interval_hours()
     if interval <= 0:
@@ -750,20 +881,25 @@ def source_sync_due_sources(now=None):
     if now.tzinfo is None:
         now = now.replace(tzinfo=UTC)
     sources = rows(
-        "SELECT * FROM sources WHERE enabled=1 "
-        "AND kind NOT IN ('builtin','association') AND lifecycle='permanent' "
+        "SELECT * FROM sources WHERE enabled=1 AND ("
+        "(kind NOT IN ('builtin','association','pasted') AND lifecycle='permanent') "
+        "OR ("
+        "kind='web' AND lifecycle='one_time' "
+        "AND last_scanned_at IS NULL "
+        "AND COALESCE(last_status,'') LIKE 'error:%'"
+        ")) "
         "ORDER BY id ASC"
     )
     due = []
     for source in sources:
+        if source["lifecycle"] == "one_time" and _one_time_source_completed(source):
+            continue
         attempt_at = source["last_attempted_at"] or source["last_scanned_at"]
         if not attempt_at:
             due.append(source)
             continue
         try:
-            last = datetime.fromisoformat(
-                str(attempt_at).replace(" ", "T").replace("Z", "+00:00")
-            )
+            last = datetime.fromisoformat(str(attempt_at))
         except ValueError:
             due.append(source)
             continue
@@ -773,7 +909,7 @@ def source_sync_due_sources(now=None):
             if now - last >= timedelta(seconds=SOURCE_SYNC_ERROR_RETRY_SECONDS):
                 due.append(source)
             continue
-        if now - last >= timedelta(hours=interval):
+        if source["lifecycle"] == "permanent" and now - last >= timedelta(hours=interval):
             due.append(source)
     return due
 
@@ -839,9 +975,12 @@ def _has_due_quality_recovery() -> bool:
     return has_candidate_quality_audit_candidates()
 
 
-def _enqueue_candidate_quality_followup():
+_DEFAULT_HAS_DUE_QUALITY_RECOVERY = _has_due_quality_recovery
+
+
+def _enqueue_candidate_quality_followup(*, connection=None):
     if not _is_quality_recovery_deferred() and _has_due_quality_recovery():
-        return enqueue_followup_job("candidate_quality_recovery")
+        return enqueue_followup_job("candidate_quality_recovery", connection=connection)
     return None
 
 
@@ -858,13 +997,19 @@ def _queue_due_enrichment_retries():
         and _has_due_quality_recovery()
     ):
         started = _get_quality_recovery_setting_float(QUALITY_RECOVERY_CHAIN_STARTED_AT_KEY)
-        updates: dict[str, str] = {QUALITY_RECOVERY_CHAIN_DEFERRED_UNTIL_KEY: ""}
+        updates: dict[str, str] = {
+            QUALITY_RECOVERY_CHAIN_DEFERRED_UNTIL_KEY: "",
+            QUALITY_RECOVERY_MANUAL_KEY: "",
+        }
         if started is not None and (
             started > now_ts or (now_ts - started) >= QUALITY_RECOVERY_CHAIN_BUDGET_SECONDS
         ):
             updates[QUALITY_RECOVERY_CHAIN_STARTED_AT_KEY] = ""
-        _set_quality_recovery_settings(**updates)
-        queued["candidate_quality_recovery"] = enqueue_job("candidate_quality_recovery", dedupe=True)
+        with transaction() as con:
+            upsert_settings(updates, connection=con)
+            queued["candidate_quality_recovery"] = enqueue_job(
+                "candidate_quality_recovery", dedupe=True, connection=con
+            )
     if not active_job("metadata") and candidate_metadata_refresh_remaining():
         queued["metadata"] = enqueue_job("metadata", dedupe=True)
     if not active_job("read_metadata") and read_metadata_refresh_remaining():
@@ -899,8 +1044,8 @@ def queue_digest_if_due():
     return None
 
 
-def _poll_source_schedule_for_profile(
-    profile_id: str, check_enrichment_retries: bool
+def _run_with_profile_scheduler_fence(
+    profile_id: str, action: Callable[[], object]
 ) -> None:
     with profile_scope(profile_id):
         lock = database_lock()
@@ -910,14 +1055,62 @@ def _poll_source_schedule_for_profile(
             with lock.try_shared() as acquired:
                 if not acquired:
                     return
-                if (
-                    source_sync_is_due()
-                    and not active_job("sync")
-                    and not active_job("sync_due")
-                ):
-                    enqueue_job("sync_due", dedupe=True)
-                if check_enrichment_retries:
-                    _queue_due_enrichment_retries()
+                action()
+
+
+async def _run_profile_scheduler_loop(
+    stop: asyncio.Event,
+    *,
+    scheduler_label: str,
+    poll_profile: Callable[..., object],
+    initial_delay_offset_seconds: int | float = 0,
+    before_tick: Callable[[], tuple[Any, ...]] | None = None,
+) -> None:
+    try:
+        await asyncio.wait_for(
+            stop.wait(),
+            timeout=SCHEDULER_INITIAL_DELAY_SECONDS + initial_delay_offset_seconds,
+        )
+    except TimeoutError:
+        pass
+    while not stop.is_set():
+        tick_args = before_tick() if before_tick is not None else ()
+        try:
+            active_profiles = await asyncio.to_thread(identity_store.profile_ids)
+        except Exception:
+            LOGGER.exception("%s could not enumerate profiles", scheduler_label)
+            active_profiles = []
+        for profile_id in active_profiles:
+            if stop.is_set():
+                break
+            try:
+                await asyncio.to_thread(poll_profile, profile_id, *tick_args)
+            except (ProfileDeletedError, RestoreEpochError):
+                continue
+            except Exception:
+                # A transient profile database error must not stop schedules
+                # for other profiles or terminate the scheduler.
+                LOGGER.exception("%s failed for profile %s", scheduler_label, profile_id)
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=SCHEDULER_POLL_SECONDS)
+        except TimeoutError:
+            pass
+
+
+def _poll_source_schedule_for_profile(
+    profile_id: str, check_enrichment_retries: bool
+) -> None:
+    def _poll() -> None:
+        if (
+            source_sync_is_due()
+            and not active_job("sync")
+            and not active_job("sync_due")
+        ):
+            enqueue_job("sync_due", dedupe=True)
+        if check_enrichment_retries:
+            _queue_due_enrichment_retries()
+
+    _run_with_profile_scheduler_fence(profile_id, _poll)
 
 
 async def source_scheduler_loop(stop):
@@ -929,80 +1122,42 @@ async def source_scheduler_loop(stop):
     """
 
     next_enrichment_retry_check = 0.0
-    try:
-        await asyncio.wait_for(stop.wait(), timeout=SCHEDULER_INITIAL_DELAY_SECONDS)
-    except TimeoutError:
-        pass
-    while not stop.is_set():
+
+    def _before_source_tick() -> tuple[bool]:
+        nonlocal next_enrichment_retry_check
         current_monotonic = asyncio.get_running_loop().time()
         check_enrichment_retries = current_monotonic >= next_enrichment_retry_check
         if check_enrichment_retries:
-            next_enrichment_retry_check = current_monotonic + ENRICHMENT_RETRY_POLL_SECONDS
-        try:
-            active_profiles = await asyncio.to_thread(identity_store.profile_ids)
-        except Exception:
-            LOGGER.exception("Source scheduler could not enumerate profiles")
-            active_profiles = []
-        for profile_id in active_profiles:
-            if stop.is_set():
-                break
-            try:
-                await asyncio.to_thread(
-                    _poll_source_schedule_for_profile,
-                    profile_id,
-                    check_enrichment_retries,
-                )
-            except (ProfileDeletedError, RestoreEpochError):
-                continue
-            except Exception:
-                # A transient profile database error must not stop schedules
-                # for other profiles or terminate the scheduler.
-                LOGGER.exception("Source scheduler failed for profile %s", profile_id)
-        try:
-            await asyncio.wait_for(stop.wait(), timeout=SCHEDULER_POLL_SECONDS)
-        except TimeoutError:
-            pass
+            next_enrichment_retry_check = (
+                current_monotonic + ENRICHMENT_RETRY_POLL_SECONDS
+            )
+        return (check_enrichment_retries,)
+
+    await _run_profile_scheduler_loop(
+        stop,
+        scheduler_label="Source scheduler",
+        poll_profile=_poll_source_schedule_for_profile,
+        before_tick=_before_source_tick,
+    )
 
 
 def _poll_digest_schedule_for_profile(profile_id: str) -> None:
-    with profile_scope(profile_id):
-        lock = database_lock()
-        with lock.scheduler_guard() as can_schedule, bind_request_restore_epoch():
-            if not can_schedule or has_restore_journal():
-                return
-            with lock.try_shared() as acquired:
-                if not acquired:
-                    return
-                if digest_is_due(private_settings()) and not active_job("digest"):
-                    enqueue_job("digest", dedupe=True)
+    def _poll() -> None:
+        if digest_is_due(private_settings()) and not active_job("digest"):
+            enqueue_job("digest", dedupe=True)
+
+    _run_with_profile_scheduler_fence(profile_id, _poll)
 
 
 async def digest_scheduler_loop(stop):
     """Queue the configured weekly digest without relying on host cron."""
 
-    try:
-        await asyncio.wait_for(stop.wait(), timeout=SCHEDULER_INITIAL_DELAY_SECONDS + 2)
-    except TimeoutError:
-        pass
-    while not stop.is_set():
-        try:
-            active_profiles = await asyncio.to_thread(identity_store.profile_ids)
-        except Exception:
-            LOGGER.exception("Digest scheduler could not enumerate profiles")
-            active_profiles = []
-        for profile_id in active_profiles:
-            if stop.is_set():
-                break
-            try:
-                await asyncio.to_thread(_poll_digest_schedule_for_profile, profile_id)
-            except (ProfileDeletedError, RestoreEpochError):
-                continue
-            except Exception:
-                LOGGER.exception("Digest scheduler failed for profile %s", profile_id)
-        try:
-            await asyncio.wait_for(stop.wait(), timeout=SCHEDULER_POLL_SECONDS)
-        except TimeoutError:
-            pass
+    await _run_profile_scheduler_loop(
+        stop,
+        scheduler_label="Digest scheduler",
+        poll_profile=_poll_digest_schedule_for_profile,
+        initial_delay_offset_seconds=2,
+    )
 
 
 @scheduler_fenced()
@@ -1053,45 +1208,18 @@ def queue_goodreads_rss_if_due(current_time=None):
 
 
 def _poll_goodreads_rss_schedule_for_profile(profile_id: str) -> None:
-    with profile_scope(profile_id):
-        lock = database_lock()
-        with lock.scheduler_guard() as can_schedule, bind_request_restore_epoch():
-            if not can_schedule or has_restore_journal():
-                return
-            with lock.try_shared() as acquired:
-                if not acquired:
-                    return
-                queue_goodreads_rss_if_due()
+    _run_with_profile_scheduler_fence(profile_id, lambda: queue_goodreads_rss_if_due())
 
 
 async def goodreads_rss_scheduler_loop(stop):
     """Queue the configured Goodreads feed each night without host cron."""
 
-    try:
-        await asyncio.wait_for(stop.wait(), timeout=SCHEDULER_INITIAL_DELAY_SECONDS + 3)
-    except TimeoutError:
-        pass
-    while not stop.is_set():
-        try:
-            active_profiles = await asyncio.to_thread(identity_store.profile_ids)
-        except Exception:
-            LOGGER.exception("Goodreads RSS scheduler could not enumerate profiles")
-            active_profiles = []
-        for profile_id in active_profiles:
-            if stop.is_set():
-                break
-            try:
-                await asyncio.to_thread(
-                    _poll_goodreads_rss_schedule_for_profile, profile_id
-                )
-            except (ProfileDeletedError, RestoreEpochError):
-                continue
-            except Exception:
-                LOGGER.exception("Goodreads RSS scheduler failed for profile %s", profile_id)
-        try:
-            await asyncio.wait_for(stop.wait(), timeout=SCHEDULER_POLL_SECONDS)
-        except TimeoutError:
-            pass
+    await _run_profile_scheduler_loop(
+        stop,
+        scheduler_label="Goodreads RSS scheduler",
+        poll_profile=_poll_goodreads_rss_schedule_for_profile,
+        initial_delay_offset_seconds=3,
+    )
 
 
 def _finish_read_work_identities_job(result: dict[str, Any]) -> None:
@@ -1131,58 +1259,138 @@ def _load_association_job_inputs() -> tuple[dict[str, Any], list[dict[str, Any]]
     return safe_association_settings(), rows("SELECT * FROM reads ORDER BY id")
 
 
+def _reconcile_post_audit_sources() -> list[dict[str, Any]]:
+    """Reconcile web source health after candidate quality audits or metadata refreshes."""
+
+    reference_time = datetime.now(UTC)
+    changed_sources: list[dict[str, Any]] = []
+    with transaction() as con:
+        target_sources = con.execute(
+            "SELECT * FROM sources WHERE kind='web' "
+            "AND (last_status LIKE 'ok:%' OR last_status IN ('unverified:0','filtered:0') "
+            "OR last_status LIKE 'deferred:%') ORDER BY id ASC"
+        ).fetchall()
+        if not target_sources:
+            return []
+        source_ids = [int(item["id"]) for item in target_sources]
+        placeholders = ",".join("?" for _ in source_ids)
+        linked_rows = con.execute(
+            f"""SELECT s.id AS linked_source_id,c.id,c.status,c.genres,c.cover_url,
+            COALESCE(q.quality_status,'pending') AS quality_status,
+            COALESCE(q.flags_json,'[]') AS flags_json,
+            q.metadata_version,q.metadata_checked_at,q.metadata_retry_status
+            FROM sources s JOIN candidates c ON (
+                EXISTS (SELECT 1 FROM candidate_sources cs WHERE cs.candidate_id=c.id AND cs.source_id=s.id)
+                OR (c.source_id=s.id AND NOT EXISTS (
+                    SELECT 1 FROM candidate_sources cs2 WHERE cs2.candidate_id=c.id
+                ))
+            ) LEFT JOIN candidate_quality q ON q.candidate_id=c.id
+            WHERE s.id IN ({placeholders})""",
+            source_ids,
+        ).fetchall()
+        candidates_by_source: dict[int, list[dict[str, Any]]] = {}
+        for item in linked_rows:
+            candidates_by_source.setdefault(int(item["linked_source_id"]), []).append(dict(item))
+
+        for entry in target_sources:
+            source_id = int(entry["id"])
+            current_status = str(entry["last_status"] or "")
+            source_candidates = candidates_by_source.get(source_id, [])
+            accepted_rows = [r for r in source_candidates if r["quality_status"] == "accepted"]
+            pending_count = sum(1 for r in source_candidates if r["quality_status"] == "pending")
+            quarantine_rows = [r for r in source_candidates if r["quality_status"] == "quarantine"]
+            outage_quarantine_count = sum(
+                1 for r in quarantine_rows if "catalog_provider_unavailable" in _parse_flags_list(r["flags_json"])
+            )
+            accepted_count = len(accepted_rows)
+            eligible_count = sum(
+                1 for item in accepted_rows
+                if genres_match_source_filters(item["genres"], entry["filters"], allow_untagged=False)
+            )
+            untagged_awaiting_metadata = sum(
+                1 for item in accepted_rows
+                if candidate_untagged_and_awaiting_metadata_refresh(item, now=reference_time)
+            )
+            scanned_dt = _parse_utc_timestamp(entry["last_scanned_at"])
+            attempted_dt = _parse_utc_timestamp(entry["last_attempted_at"])
+            zero_match_attempt_after_scan = bool(
+                scanned_dt is not None and attempted_dt is not None and attempted_dt > scanned_dt
+            )
+            total_count = len(source_candidates)
+            next_status = current_status
+
+            if accepted_count > 0:
+                if (
+                    pending_count == 0
+                    and untagged_awaiting_metadata == 0
+                    and eligible_count == 0
+                ):
+                    next_status = "filtered:0"
+                elif current_status == "filtered:0":
+                    if eligible_count > 0 and not zero_match_attempt_after_scan:
+                        next_status = f"ok:{eligible_count}"
+                elif current_status == "unverified:0" or current_status.startswith("deferred:"):
+                    if eligible_count > 0:
+                        next_status = f"ok:{eligible_count}"
+            elif total_count > 0 and pending_count == 0:
+                if quarantine_rows and outage_quarantine_count == len(quarantine_rows):
+                    next_status = f"deferred:{outage_quarantine_count}"
+                else:
+                    next_status = "unverified:0"
+
+            if next_status != current_status:
+                con.execute("UPDATE sources SET last_status=? WHERE id=?", (next_status, source_id))
+                updated_row = con.execute("SELECT * FROM sources WHERE id=?", (source_id,)).fetchone()
+                if updated_row is not None:
+                    changed_sources.append(_serialize_source(updated_row))
+    return changed_sources
+
+def _reset_source_outage_quarantines(source_id: int, *, connection=None) -> int:
+    """Reset outage-quarantined candidates attributed to a refreshed source back to pending."""
+
+    def _apply(con) -> int:
+        return con.execute(
+            """UPDATE candidate_quality
+            SET quality_status='pending', metadata_retry_status='', updated_at=CURRENT_TIMESTAMP
+            WHERE quality_status='quarantine'
+              AND flags_json LIKE '%catalog_provider_unavailable%'
+              AND candidate_id IN (
+                SELECT c.id FROM candidates c
+                WHERE c.status != 'rejected' AND (
+                    c.source_id = ? OR EXISTS (
+                        SELECT 1 FROM candidate_sources cs
+                        WHERE cs.candidate_id = c.id AND cs.source_id = ?
+                    )
+                )
+              )""",
+            (source_id, source_id),
+        ).rowcount
+
+    if connection is not None:
+        return _apply(connection)
+    with transaction() as con:
+        return _apply(con)
+
+
 def sync_post_audit_source_health() -> int:
     """Reconcile web source health after candidate quality audits complete."""
 
-    updated = 0
-    with transaction() as con:
-        candidates_by_source = con.execute(
-            """SELECT
-                s.id AS source_id,
-                s.last_status AS last_status,
-                COALESCE(SUM(CASE WHEN COALESCE(q.quality_status, 'pending') = 'accepted' THEN 1 ELSE 0 END), 0) AS accepted_count,
-                COALESCE(SUM(CASE WHEN COALESCE(q.quality_status, 'pending') = 'pending' THEN 1 ELSE 0 END), 0) AS pending_count,
-                COUNT(c.id) AS total_count
-            FROM sources s
-            LEFT JOIN candidates c ON (
-                EXISTS (
-                    SELECT 1 FROM candidate_sources cs
-                    WHERE cs.candidate_id = c.id AND cs.source_id = s.id
-                )
-                OR c.source_id = s.id
-            )
-            LEFT JOIN candidate_quality q ON q.candidate_id = c.id
-            WHERE s.kind = 'web'
-              AND (s.last_status LIKE 'ok:%' OR s.last_status = 'unverified:0')
-            GROUP BY s.id, s.last_status"""
-        ).fetchall()
-        for entry in candidates_by_source:
-            current_status = str(entry["last_status"] or "")
-            accepted_count = int(entry["accepted_count"] or 0)
-            pending_count = int(entry["pending_count"] or 0)
-            total_count = int(entry["total_count"] or 0)
-            next_status = current_status
-            if current_status.startswith("ok:"):
-                if total_count > 0 and accepted_count == 0 and pending_count == 0:
-                    next_status = "unverified:0"
-            elif current_status == "unverified:0" and accepted_count > 0:
-                next_status = f"ok:{accepted_count}"
-            if next_status != current_status:
-                con.execute(
-                    "UPDATE sources SET last_status=? WHERE id=?",
-                    (next_status, entry["source_id"]),
-                )
-                updated += 1
-    return updated
+    return len(_reconcile_post_audit_sources())
 
 
-def _enqueue_post_audit_jobs(*, check_followup: bool = True) -> None:
-    sync_post_audit_source_health()
-    if check_followup:
-        _enqueue_candidate_quality_followup()
-    _enqueue_metadata_if_remaining()
+def _enqueue_post_audit_jobs(*, check_followup: bool = True) -> dict[str, Any]:
+    changed_sources = _reconcile_post_audit_sources()
+    raw_quality_followup = (
+        _enqueue_candidate_quality_followup() if check_followup else None
+    )
+    quality_job_id = raw_quality_followup if isinstance(raw_quality_followup, str) else None
+    metadata_job_id = _enqueue_metadata_if_remaining()
     enqueue_job("read_work_identities", dedupe=True)
-
+    return {
+        "sources": changed_sources,
+        "quality_job_id": quality_job_id,
+        "metadata_job_id": metadata_job_id,
+    }
 
 def _prune_stale_embeddings(
     backend: str,
@@ -1219,17 +1427,23 @@ def _prune_stale_embeddings(
         )
 
 
-def _finish_candidate_metadata_job(has_metadata: bool) -> tuple[int, str | None]:
+def _finish_candidate_metadata_job(has_metadata: bool) -> dict[str, Any]:
+    changed_sources = _reconcile_post_audit_sources()
     remaining = candidate_metadata_refresh_remaining()
     score_job_id = enqueue_job("score", dedupe=True) if has_metadata else None
-    if remaining:
-        enqueue_followup_job("metadata")
-    return remaining, score_job_id
+    followup_job_id = enqueue_followup_job("metadata") if remaining else None
+    return {
+        "remaining": remaining,
+        "score_job_id": score_job_id,
+        "followup_job_id": followup_job_id,
+        "sources": changed_sources,
+    }
 
 
-def _enqueue_metadata_if_remaining() -> None:
+def _enqueue_metadata_if_remaining() -> str | None:
     if candidate_metadata_refresh_remaining():
-        enqueue_job("metadata", dedupe=True)
+        return enqueue_job("metadata", dedupe=True)
+    return None
 
 
 def _finish_candidate_quality_batch_job(
@@ -1239,7 +1453,7 @@ def _finish_candidate_quality_batch_job(
     started_at: str,
 ) -> dict[str, Any]:
     stopped = bool(quality.get("stopped"))
-    sync_post_audit_source_health()
+    changed_sources = _reconcile_post_audit_sources()
     normalized_started_at = started_at.strip() or None
     with connect() as read_con:
         if mode == "full":
@@ -1284,8 +1498,9 @@ def _finish_candidate_quality_batch_job(
         if remaining > 0
         else None
     )
+    metadata_job_id = None
     if quality.get("audited") or is_final_batch:
-        _enqueue_metadata_if_remaining()
+        metadata_job_id = _enqueue_metadata_if_remaining()
         enqueue_job("read_work_identities", dedupe=True)
     return {
         **quality,
@@ -1293,6 +1508,8 @@ def _finish_candidate_quality_batch_job(
         "remaining": remaining,
         "followup_job_id": followup_job_id,
         "score_job_id": score_job_id,
+        "metadata_job_id": metadata_job_id,
+        "sources": changed_sources,
         "quality_summary": quality_summary(
             due=(due_total, due_breakdown),
             remaining_counts=remaining_counts,
@@ -1303,21 +1520,37 @@ def _finish_candidate_quality_batch_job(
 def _prepare_candidate_quality_recovery_job() -> tuple[str, float, str]:
     profile_key = current_profile_id()
     now_ts = _recovery_clock()
-    started = _get_quality_recovery_setting_float(
-        QUALITY_RECOVERY_CHAIN_STARTED_AT_KEY
-    )
     max_chain_age = (
         QUALITY_RECOVERY_CHAIN_BUDGET_SECONDS + ENRICHMENT_RETRY_POLL_SECONDS
     )
-    if started is None or started > now_ts or (now_ts - started) > max_chain_age:
-        started = now_ts
-        _set_quality_recovery_settings(
-            **{
-                QUALITY_RECOVERY_CHAIN_STARTED_AT_KEY: f"{started:.6f}",
-                QUALITY_RECOVERY_CHAIN_DEFERRED_UNTIL_KEY: "",
-            }
-        )
-    retry_cutoff = private_setting(QUALITY_RETRY_QUARANTINED_BEFORE_KEY, "").strip()
+    keys = (
+        QUALITY_RECOVERY_CHAIN_STARTED_AT_KEY,
+        QUALITY_RETRY_QUARANTINED_BEFORE_KEY,
+    )
+    placeholders = ",".join("?" for _ in keys)
+    with transaction() as con:
+        stored = {
+            item["key"]: str(item["value"] or "")
+            for item in con.execute(
+                f"SELECT key,value FROM settings WHERE key IN ({placeholders})",
+                keys,
+            ).fetchall()
+        }
+        raw_started = stored.get(QUALITY_RECOVERY_CHAIN_STARTED_AT_KEY, "").strip()
+        try:
+            started: float | None = float(raw_started) if raw_started else None
+        except ValueError:
+            started = None
+        if started is None or started > now_ts or (now_ts - started) > max_chain_age:
+            started = now_ts
+            upsert_settings(
+                {
+                    QUALITY_RECOVERY_CHAIN_STARTED_AT_KEY: f"{started:.6f}",
+                    QUALITY_RECOVERY_CHAIN_DEFERRED_UNTIL_KEY: "",
+                },
+                connection=con,
+            )
+        retry_cutoff = stored.get(QUALITY_RETRY_QUARANTINED_BEFORE_KEY, "").strip()
     return profile_key, started, retry_cutoff
 
 
@@ -1325,48 +1558,114 @@ def _finish_candidate_quality_recovery_job(
     profile_key: str,
     started: float,
     quality: dict[str, Any],
-) -> tuple[bool, str | None]:
-    sync_post_audit_source_health()
+) -> tuple[int, bool, str | None, str | None, str | None, list[dict[str, Any]]]:
+    changed_sources = _reconcile_post_audit_sources()
     after_ts = _recovery_clock()
     followup_deferred = False
-    followup_job_id = None
-    if _has_due_quality_recovery():
-        if (after_ts - started) < QUALITY_RECOVERY_CHAIN_BUDGET_SECONDS:
-            followup_job_id = _enqueue_candidate_quality_followup()
-        else:
-            _set_quality_recovery_settings(
-                **{
-                    QUALITY_RECOVERY_CHAIN_STARTED_AT_KEY: "",
-                    QUALITY_RECOVERY_CHAIN_DEFERRED_UNTIL_KEY: f"{after_ts + ENRICHMENT_RETRY_POLL_SECONDS:.6f}",
-                }
-            )
-            followup_deferred = True
-            LOGGER.info(
-                "Deferring remaining candidate quality recovery for profile %s after %.1fs continuous window",
-                profile_key,
-                QUALITY_RECOVERY_CHAIN_BUDGET_SECONDS,
-            )
-    else:
-        _set_quality_recovery_settings(
-            **{
-                QUALITY_RECOVERY_CHAIN_STARTED_AT_KEY: "",
-                QUALITY_RECOVERY_CHAIN_DEFERRED_UNTIL_KEY: "",
-                QUALITY_RETRY_QUARANTINED_BEFORE_KEY: "",
-            }
-        )
-    if quality.get("audited", 0) > 0:
-        _enqueue_metadata_if_remaining()
-        enqueue_job("read_work_identities", dedupe=True)
-    pool_changed = bool(
-        quality.get("status_changed", 0) > 0
-        or quality.get("rejected", 0) > 0
-        or quality.get("deduped", 0) > 0
-        or quality.get("enriched", 0) > 0
+    followup_job_id: str | None = None
+    score_job_id: str | None = None
+    custom_has_due = _has_due_quality_recovery is not _DEFAULT_HAS_DUE_QUALITY_RECOVERY
+    keys = (
+        QUALITY_RETRY_QUARANTINED_BEFORE_KEY,
+        QUALITY_RECOVERY_MANUAL_KEY,
+        QUALITY_RECOVERY_CHAIN_DEFERRED_UNTIL_KEY,
     )
-    should_score_inline = followup_job_id is None and quality.get("audited", 0) > 0
-    if not should_score_inline and pool_changed:
-        enqueue_job("score", dedupe=True)
-    return followup_deferred, followup_job_id
+    placeholders = ",".join("?" for _ in keys)
+    with transaction() as con:
+        stored = {
+            item["key"]: str(item["value"] or "")
+            for item in con.execute(
+                f"SELECT key,value FROM settings WHERE key IN ({placeholders})",
+                keys,
+            ).fetchall()
+        }
+        effective_cutoff = stored.get(QUALITY_RETRY_QUARANTINED_BEFORE_KEY, "").strip()
+        effective_manual = stored.get(QUALITY_RECOVERY_MANUAL_KEY, "").strip() == "1"
+        raw_deferred = stored.get(QUALITY_RECOVERY_CHAIN_DEFERRED_UNTIL_KEY, "").strip()
+        try:
+            deferred_until = float(raw_deferred) if raw_deferred else None
+        except ValueError:
+            deferred_until = None
+        is_deferred = bool(
+            not effective_manual
+            and deferred_until is not None
+            and after_ts < deferred_until
+            and (deferred_until - after_ts) <= (ENRICHMENT_RETRY_POLL_SECONDS * 2)
+        )
+        remaining = candidate_quality_audit_remaining(
+            mode="incremental",
+            include_quarantined=bool(effective_cutoff),
+            quarantine_before=effective_cutoff or None,
+            con=con,
+        )
+        has_due = _has_due_quality_recovery() if custom_has_due else (remaining > 0)
+        if has_due:
+            if effective_manual or (
+                (after_ts - started) < QUALITY_RECOVERY_CHAIN_BUDGET_SECONDS
+                and not is_deferred
+            ):
+                if effective_manual:
+                    upsert_settings(
+                        {
+                            QUALITY_RECOVERY_CHAIN_DEFERRED_UNTIL_KEY: "",
+                            QUALITY_RECOVERY_MANUAL_KEY: "1",
+                        },
+                        connection=con,
+                    )
+                if custom_has_due:
+                    followup_job_id = _enqueue_candidate_quality_followup(
+                        connection=con
+                    )
+                else:
+                    followup_job_id = enqueue_followup_job(
+                        "candidate_quality_recovery", connection=con
+                    )
+            elif not is_deferred:
+                upsert_settings(
+                    {
+                        QUALITY_RECOVERY_CHAIN_STARTED_AT_KEY: "",
+                        QUALITY_RECOVERY_CHAIN_DEFERRED_UNTIL_KEY: f"{after_ts + ENRICHMENT_RETRY_POLL_SECONDS:.6f}",
+                        QUALITY_RECOVERY_MANUAL_KEY: "",
+                    },
+                    connection=con,
+                )
+                followup_deferred = True
+                LOGGER.info(
+                    "Deferring remaining candidate quality recovery for profile %s after %.1fs continuous window",
+                    profile_key,
+                    QUALITY_RECOVERY_CHAIN_BUDGET_SECONDS,
+                )
+        else:
+            upsert_settings(
+                {
+                    QUALITY_RECOVERY_CHAIN_STARTED_AT_KEY: "",
+                    QUALITY_RECOVERY_CHAIN_DEFERRED_UNTIL_KEY: "",
+                    QUALITY_RETRY_QUARANTINED_BEFORE_KEY: "",
+                    QUALITY_RECOVERY_MANUAL_KEY: "",
+                },
+                connection=con,
+            )
+        pool_changed = bool(
+            quality.get("status_changed", 0) > 0
+            or quality.get("rejected", 0) > 0
+            or quality.get("deduped", 0) > 0
+            or quality.get("enriched", 0) > 0
+        )
+        should_score_inline = followup_job_id is None and quality.get("audited", 0) > 0
+        if not should_score_inline and pool_changed:
+            score_job_id = enqueue_job("score", dedupe=True, connection=con)
+    metadata_job_id = None
+    if quality.get("audited", 0) > 0:
+        metadata_job_id = _enqueue_metadata_if_remaining()
+        enqueue_job("read_work_identities", dedupe=True)
+    return (
+        remaining,
+        followup_deferred,
+        followup_job_id,
+        score_job_id,
+        metadata_job_id,
+        changed_sources,
+    )
 
 
 def _load_source_job_context(
@@ -1436,7 +1735,7 @@ async def handle_job(kind: str):
             return {"skipped": "not_configured"}
         result = await _sync_goodreads_rss(url)
         result["job_id"] = await asyncio.to_thread(
-            lambda: enqueue_job("score", dedupe=True)
+            enqueue_followup_job, "score"
         )
         return result
     if kind in {"digest:manual", "digest:force"}:
@@ -1516,7 +1815,7 @@ async def handle_job(kind: str):
                     result["model"],
                 )
         except EmbeddingTargetSupersededError:
-            await run_fenced_write_stage(
+            followup_job_id = await run_fenced_write_stage(
                 ensure_superseded_job_followup,
                 "rebuild_embeddings",
             )
@@ -1524,6 +1823,7 @@ async def handle_job(kind: str):
                 "embeddings": result["embeddings"] if result else 0,
                 "scored": result["scored"] if result else 0,
                 "skipped": "superseded_embedding_target",
+                "followup_job_id": followup_job_id,
             }
         return {"embeddings": result["embeddings"], "scored": result["scored"]}
     if kind == "score":
@@ -1536,20 +1836,26 @@ async def handle_job(kind: str):
                     config.get("embedding_api_key"),
                 )
         except EmbeddingTargetSupersededError:
-            await run_fenced_write_stage(ensure_superseded_job_followup, "score")
+            followup_job_id = await run_fenced_write_stage(
+                ensure_superseded_job_followup, "score"
+            )
             return {
                 "scored": 0,
                 "digest_job_id": None,
                 "skipped": "superseded_embedding_target",
+                "followup_job_id": followup_job_id,
             }
         digest_job_id = await run_fenced_write_stage(queue_digest_if_due)
         return {"scored": scored, "digest_job_id": digest_job_id}
     if kind == "metadata":
         metadata = await refresh_missing_candidate_metadata()
-        remaining, score_job_id = await asyncio.to_thread(
+        finished = await asyncio.to_thread(
             _finish_candidate_metadata_job, bool(metadata)
         )
-        return {"metadata": metadata, "remaining": remaining, "score_job_id": score_job_id}
+        return {
+            "metadata": metadata,
+            **finished,
+        }
     if kind == "candidate_quality":
         mode, started_at = await asyncio.to_thread(prepare_candidate_quality_batch)
         quality = await audit_candidates(
@@ -1566,7 +1872,7 @@ async def handle_job(kind: str):
             )
         )
     if kind == "candidate_quality_recovery":
-        profile_key, started, retry_cutoff = await asyncio.to_thread(
+        profile_key, started, retry_cutoff = await run_fenced_write_stage(
             _prepare_candidate_quality_recovery_job
         )
         if retry_cutoff:
@@ -1578,21 +1884,37 @@ async def handle_job(kind: str):
             )
         else:
             quality = await audit_candidates(only_pending=True, limit=QUALITY_AUDIT_BATCH_SIZE)
-        followup_deferred, followup_job_id = await asyncio.to_thread(
+        (
+            remaining,
+            followup_deferred,
+            followup_job_id,
+            score_job_id,
+            metadata_job_id,
+            changed_sources,
+        ) = await run_fenced_write_stage(
             _finish_candidate_quality_recovery_job,
             profile_key,
             started,
             quality,
         )
         if followup_job_id is None and quality.get("audited", 0) > 0:
-            scored, _ = await _score_all_for_current_settings()
+            scored, superseded = await _score_all_for_current_settings()
+            if superseded and score_job_id is None:
+                score_job_id = await run_fenced_write_stage(
+                    ensure_superseded_job_followup, "score"
+                )
         else:
             scored = 0
         summary = await asyncio.to_thread(quality_summary)
         return {
             **quality,
+            "remaining": remaining,
             "scored": scored,
             "followup_deferred": followup_deferred,
+            "followup_job_id": followup_job_id,
+            "score_job_id": score_job_id,
+            "metadata_job_id": metadata_job_id,
+            "sources": changed_sources,
             "quality_summary": summary,
         }
     if kind.startswith("source:"):
@@ -1637,7 +1959,10 @@ async def handle_job(kind: str):
                 {started_url, promoted_url} if promoted_url else {started_url}
             )
             url_changed = current["url"] not in allowed_urls
-            lifecycle_changed = current["lifecycle"] != started_lifecycle
+            lifecycle_changed = (
+                current["lifecycle"] != started_lifecycle
+                and current["lifecycle"] != "one_time"
+            )
             filters_changed = (
                 normalize_source_filters(current.get("filters")) != started_filters
             )
@@ -1716,9 +2041,10 @@ async def handle_job(kind: str):
             raise
         followup_job_id = await asyncio.to_thread(_reconcile_completed_source_scan)
         metadata = await refresh_missing_candidate_metadata()
-        await asyncio.to_thread(_enqueue_metadata_if_remaining)
+        metadata_job_id_before = await asyncio.to_thread(_enqueue_metadata_if_remaining)
+        await asyncio.to_thread(_reset_source_outage_quarantines, source_id)
         quality = await audit_candidates(only_pending=True, limit=QUALITY_AUDIT_BATCH_SIZE)
-        await asyncio.to_thread(_enqueue_post_audit_jobs)
+        post_audit = await asyncio.to_thread(_enqueue_post_audit_jobs)
         scored, score_superseded = await _score_all_for_current_settings()
         digest_job_id = (
             None
@@ -1726,6 +2052,8 @@ async def handle_job(kind: str):
             else await run_fenced_write_stage(queue_digest_if_due)
         )
         updated_source = await asyncio.to_thread(row, "SELECT * FROM sources WHERE id=?", (source_id,))
+        metadata_job_id = post_audit["metadata_job_id"] or metadata_job_id_before
+        quality_job_id = post_audit["quality_job_id"]
         return {
             "collected": collected,
             "metadata": metadata,
@@ -1734,7 +2062,10 @@ async def handle_job(kind: str):
             "source_id": source_id,
             "digest_job_id": digest_job_id,
             "source": _serialize_source(updated_source) if updated_source else None,
+            "sources": post_audit["sources"],
             **({"followup_job_id": followup_job_id} if followup_job_id else {}),
+            **({"quality_job_id": quality_job_id} if quality_job_id else {}),
+            **({"metadata_job_id": metadata_job_id} if metadata_job_id else {}),
         }
     if kind in {"sync", "sync_due"}:
         total = 0
@@ -1744,16 +2075,21 @@ async def handle_job(kind: str):
             if not sources:
                 return {"skipped": "not_due", "collected": 0, "errors": []}
         else:
-            sources = await asyncio.to_thread(
+            enabled_sources = await asyncio.to_thread(
                 rows,
                 "SELECT * FROM sources WHERE enabled=1 "
-                "AND kind NOT IN ('builtin','association') "
+                "AND kind NOT IN ('builtin','association','pasted') "
                 "AND (lifecycle='permanent' OR ("
                 "lifecycle='one_time' AND last_scanned_at IS NULL "
-                "AND NOT (last_attempted_at IS NOT NULL AND COALESCE(last_status,'') IN ('empty:0','filtered:0','unverified:0'))"
+                "AND NOT (last_attempted_at IS NOT NULL AND (COALESCE(last_status,'') IN ('empty:0','filtered:0','unverified:0') OR COALESCE(last_status,'') LIKE 'deferred:%'))"
                 ")) "
                 "ORDER BY id ASC",
             )
+            sources = [
+                item
+                for item in enabled_sources
+                if item["lifecycle"] == "permanent" or not _one_time_source_completed(item)
+            ]
         if sources:
             async with source_sync_context(len(sources)) as sync_batch:
                 async def _scan_synced_source(index: int, source: dict[str, Any]):
@@ -1801,9 +2137,9 @@ async def handle_job(kind: str):
                 "sources": [_serialize_source(item) for item in updated_sources],
             }
         metadata = await refresh_missing_candidate_metadata()
-        await asyncio.to_thread(_enqueue_metadata_if_remaining)
+        metadata_job_id_before = await asyncio.to_thread(_enqueue_metadata_if_remaining)
         quality = await audit_candidates(only_pending=True, limit=QUALITY_AUDIT_BATCH_SIZE)
-        await asyncio.to_thread(_enqueue_post_audit_jobs)
+        post_audit = await asyncio.to_thread(_enqueue_post_audit_jobs)
         scored, score_superseded = await _score_all_for_current_settings()
         digest_job_id = (
             None
@@ -1813,6 +2149,8 @@ async def handle_job(kind: str):
         updated_sources = await asyncio.to_thread(
             rows, "SELECT * FROM sources WHERE is_default=0 ORDER BY id ASC"
         )
+        metadata_job_id = post_audit["metadata_job_id"] or metadata_job_id_before
+        quality_job_id = post_audit["quality_job_id"]
         return {
             "collected": total,
             "metadata": metadata,
@@ -1821,6 +2159,8 @@ async def handle_job(kind: str):
             "errors": errors,
             "digest_job_id": digest_job_id,
             "sources": [_serialize_source(item) for item in updated_sources],
+            **({"quality_job_id": quality_job_id} if quality_job_id else {}),
+            **({"metadata_job_id": metadata_job_id} if metadata_job_id else {}),
         }
     raise ValueError(f"Unsupported job kind: {kind}")
 
@@ -1834,6 +2174,7 @@ async def lifespan(app):
 @asynccontextmanager
 async def _engine_lifespan(app):
     _reset_service_auth_warning_state()
+    _reset_oidc_warning_state()
     validate_startup_secret_key()
     _warn_if_shared_rate_limit_bucket()
     identity_store.initialize_auth()
@@ -1904,15 +2245,28 @@ async def _engine_lifespan(app):
             continue
         try:
             with profile_scope(profile_id):
-                enqueue_job("metadata", dedupe=True)
+                if (
+                    not active_job("metadata")
+                    and candidate_metadata_refresh_remaining()
+                ):
+                    enqueue_job("metadata", dedupe=True)
                 if (
                     not active_job("candidate_quality")
+                    and not active_job("candidate_quality_recovery")
                     and not _is_quality_recovery_deferred()
                     and _has_due_quality_recovery()
                 ):
                     enqueue_job("candidate_quality_recovery", dedupe=True)
-                enqueue_job("read_work_identities", dedupe=True)
-                enqueue_job("read_metadata", dedupe=True)
+                if (
+                    not active_job("read_work_identities")
+                    and read_work_identities_refresh_remaining()
+                ):
+                    enqueue_job("read_work_identities", dedupe=True)
+                if (
+                    not active_job("read_metadata")
+                    and read_metadata_refresh_remaining()
+                ):
+                    enqueue_job("read_metadata", dedupe=True)
         except Exception:
             LOGGER.exception("Could not queue startup work for profile %s", profile_id)
     try:
@@ -2003,7 +2357,8 @@ async def handle_password_request_aborted_error(
 
 
 @app.exception_handler(CodedHTTPException)
-async def handle_coded_http_exception(_request: Request, exc: CodedHTTPException):
+async def handle_coded_http_exception(request: Request, exc: CodedHTTPException):
+    _record_oidc_coded_warning(exc.code, exc.status_code, str(exc.detail), request.url.path)
     return JSONResponse(
         {"detail": exc.detail, "code": exc.code},
         status_code=exc.status_code,
@@ -2018,7 +2373,7 @@ app.add_middleware(
     # the engine port does not turn every legacy endpoint into a wildcard CORS
     # API.
     allow_origins=[settings.cors_origin],
-    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["accept", "content-type", "authorization", "x-api-key", "idempotency-key", "x-bookward-service", "x-bookward-session", "x-bookward-profile", "x-oidc-state"],
     allow_credentials=False,
 )
@@ -2280,7 +2635,11 @@ def auth_config():
     return {
         "setup_required": setup_pending,
         "local_login_enabled": not setup_pending,
-        "oidc_enabled": bool(settings.oidc_issuer and settings.oidc_client_id and settings.oidc_client_secret),
+        "oidc_enabled": bool(
+            (settings.oidc_issuer or "").strip()
+            and (settings.oidc_client_id or "").strip()
+            and (settings.oidc_client_secret or "").strip()
+        ),
     }
 
 
@@ -2316,6 +2675,7 @@ async def initial_admin_setup(payload: InitialAdminIn, request: Request):
         account = await identity_store.create_first_admin_async(
             payload.username,
             payload.password,
+            payload.display_name,
             is_disconnected=_request_disconnect_checker(request),
         )
         await asyncio.to_thread(_ensure_profile_database, "legacy")
@@ -2431,6 +2791,87 @@ async def change_password(payload: PasswordChangeIn, request: Request):
         "max_age": identity_store.SESSION_IDLE_HOURS * 3600,
         "username": updated["username"],
         "has_local_username": updated["has_local_username"],
+        "display_name": updated["display_name"],
+    }
+
+
+@app.patch("/auth/account/profile")
+async def update_own_profile(payload: AccountProfileIn, request: Request):
+    account = _principal(request)
+    if account.get("must_change_password"):
+        return JSONResponse(
+            {"detail": FORCED_CREDENTIAL_CHANGE_DETAIL, "code": "must_change_password"},
+            status_code=403,
+            headers={"cache-control": "private, no-store"},
+        )
+    try:
+        updated = await asyncio.to_thread(
+            identity_store.update_account_display_name,
+            account["id"],
+            payload.display_name,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return {
+        "updated": True,
+        "display_name": updated["display_name"],
+        "profile_display_name": updated["profile_display_name"],
+    }
+
+
+@app.post("/auth/account/username")
+async def change_own_username(payload: UsernameChangeIn, request: Request):
+    account = _principal(request)
+    if account.get("must_change_password"):
+        return JSONResponse(
+            {"detail": FORCED_CREDENTIAL_CHANGE_DETAIL, "code": "must_change_password"},
+            status_code=403,
+            headers={"cache-control": "private, no-store"},
+        )
+    local_username = bool(
+        account.get(
+            "has_local_username",
+            identity_store.has_local_username(account.get("username")),
+        )
+    )
+    if not local_username:
+        raise HTTPException(
+            400, "Set a local username and password before renaming your username."
+        )
+    try:
+        clean_username = identity_store.validate_username(payload.username)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if clean_username == account["username"]:
+        raise HTTPException(400, "Enter a different username.")
+    methods = await _verify_account_confirmation(account, payload.current_password, request)
+    try:
+        updated = await asyncio.to_thread(
+            identity_store.update_account_username,
+            account["id"],
+            clean_username,
+        )
+    except sqlite3.IntegrityError as exc:
+        raise HTTPException(409, "That username is already in use") from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    auth_method: Literal["password", "oidc"] = (
+        "password" if methods.get("password_enabled") else "oidc"
+    )
+    raw, session_account = await asyncio.to_thread(
+        _issue_session, account["id"], request, auth_method=auth_method
+    )
+    return {
+        "changed": True,
+        "session_token": raw,
+        "max_age": identity_store.SESSION_IDLE_HOURS * 3600,
+        "username": session_account["username"],
+        "has_local_username": session_account["has_local_username"],
+        "display_name": session_account["display_name"],
     }
 
 
@@ -2538,17 +2979,27 @@ async def auth_delete_account(
 def admin_accounts(request: Request):
     _require_admin(request)
     accounts = identity_store.accounts_list()
-    profiles_summary = identity_store.profiles_journal_summary()
+    profiles_summary = identity_store.profiles_journal_summary(
+        include_recovery_hold=True
+    )
     fenced_profiles = [
         item for item in profiles_summary if item["has_restore_journal"]
     ]
     unattached_fenced_profiles = [
         item for item in fenced_profiles if not item["account_id"]
     ]
+    held_profiles = [
+        item for item in profiles_summary if item.get("has_recovery_hold")
+    ]
+    unattached_held_profiles = [
+        item for item in held_profiles if not item["account_id"]
+    ]
     return {
         "accounts": accounts,
         "fenced_profiles": fenced_profiles,
         "unattached_fenced_profiles": unattached_fenced_profiles,
+        "held_profiles": held_profiles,
+        "unattached_held_profiles": unattached_held_profiles,
     }
 
 
@@ -2635,6 +3086,96 @@ def admin_set_account_status(account_id: str, payload: dict, request: Request):
     return {"updated": True, "account_id": account_id, "status": status}
 
 
+@app.put("/admin/accounts/{account_id}/role")
+async def admin_set_account_role(
+    account_id: str,
+    payload: AdminAccountRoleIn,
+    request: Request,
+):
+    admin = _require_admin(request)
+    target = await asyncio.to_thread(identity_store.account_by_id, account_id)
+    if not target:
+        raise HTTPException(404, "Account not found")
+    demoting_admin = target["role"] == "admin" and payload.role == "user"
+    if demoting_admin and target["status"] == "active":
+        all_accounts = await asyncio.to_thread(identity_store.accounts_list)
+        remaining_active_admins = [
+            item
+            for item in all_accounts
+            if item["role"] == "admin"
+            and item["status"] == "active"
+            and item["id"] != account_id
+        ]
+        if not remaining_active_admins:
+            raise HTTPException(
+                400, "The installation must retain an active administrator"
+            )
+    if demoting_admin:
+        target_has_local = (
+            bool(target["has_local_username"])
+            if "has_local_username" in target
+            else identity_store.has_local_username(target.get("username"))
+        )
+        expected_confirm = (
+            target["username"]
+            if target_has_local
+            else (str(target.get("display_name") or "").strip() or "DEMOTE")
+        )
+        submitted_confirm = (
+            payload.confirm_username.strip()
+            if payload.confirm_username is not None
+            else ""
+        )
+        accepted_confirms = {expected_confirm}
+        if not target_has_local:
+            accepted_confirms.add(target["username"])
+        if not submitted_confirm or submitted_confirm not in accepted_confirms:
+            raise HTTPException(
+                400, f"Type {expected_confirm} to confirm demoting this administrator"
+            )
+    methods = await _verify_account_confirmation(
+        admin, payload.current_password, request
+    )
+    try:
+        updated = await asyncio.to_thread(
+            identity_store.set_account_role,
+            account_id,
+            payload.role,
+            actor_account_id=admin["id"],
+            actor_label=admin["username"],
+        )
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    response: dict[str, Any] = {
+        "updated": True,
+        "account_id": updated["id"],
+        "username": updated["username"],
+        "has_local_username": updated["has_local_username"],
+        "display_name": updated["display_name"],
+        "role": updated["role"],
+        "previous_role": updated["previous_role"],
+        "revoked_sessions": updated["revoked_sessions"],
+    }
+    if (
+        admin["id"] == account_id
+        and updated["previous_role"] == "admin"
+        and updated["role"] == "user"
+    ):
+        auth_method: Literal["password", "oidc"] = (
+            "password" if methods.get("password_enabled") else "oidc"
+        )
+        raw, _ = await asyncio.to_thread(
+            _issue_session, admin["id"], request, auth_method=auth_method
+        )
+        response["session_token"] = raw
+        response["max_age"] = identity_store.SESSION_IDLE_HOURS * 3600
+    return response
+
+
 @app.delete("/admin/accounts/{account_id}")
 async def admin_delete_account(
     account_id: str,
@@ -2714,7 +3255,11 @@ async def _oidc_metadata():
 
 
 @app.get("/auth/oidc/start")
-async def oidc_start(request: Request, intent: Literal["login", "link", "enroll"] = "login"):
+async def oidc_start(
+    request: Request,
+    intent: Literal["login", "link", "enroll"] = "login",
+    prompt: str | None = Query(default=None, max_length=64),
+):
     account = getattr(request.state, "account", None)
     if intent == "link" and not account:
         raise CodedHTTPException(
@@ -2771,6 +3316,7 @@ async def oidc_start(request: Request, intent: Literal["login", "link", "enroll"
         nonce=nonce,
         code_challenge=challenge,
         intent=intent,
+        prompt="select_account" if prompt == "select_account" else None,
     )
     return {"authorization_url": authorization_url, "csrf": csrf}
 
@@ -2796,9 +3342,15 @@ async def oidc_callback(request: Request, code: str = Query(min_length=1, max_le
     )
     subject = claims["sub"]
     email_claim = claims.get("email")
-    email = email_claim[:320] if isinstance(email_claim, str) else ""
-    name_claim = claims.get("name") or claims.get("preferred_username")
-    name = (name_claim if isinstance(name_claim, str) else email or "SSO user")[:160]
+    email = email_claim.strip()[:320] if isinstance(email_claim, str) else ""
+    raw_name = claims.get("name")
+    claim_display_name = raw_name.strip()[:160] if isinstance(raw_name, str) else ""
+    if not claim_display_name:
+        raw_preferred = claims.get("preferred_username")
+        claim_display_name = (
+            raw_preferred.strip()[:160] if isinstance(raw_preferred, str) else ""
+        )
+    name = (claim_display_name or email or "SSO user")[:160]
     if transaction_record["purpose"] == "link":
         current = getattr(request.state, "account", None)
         if not current or current["id"] != transaction_record["account_id"]:
@@ -2839,7 +3391,9 @@ async def oidc_callback(request: Request, code: str = Query(min_length=1, max_le
             )
         return {"enroll_verified": True, "account": current}
 
-    resolution = identity_store.resolve_oidc_identity(issuer, subject)
+    resolution = identity_store.refresh_oidc_identity(
+        issuer, subject, email, claim_display_name
+    )
     if resolution.status == "disabled":
         raise CodedHTTPException(
             403,
@@ -3060,6 +3614,7 @@ class GoodreadsRSSSettingsIn(BaseModel):
 
 class SourcePreviewIn(UrlIn):
     filters: SourceFilters = Field(default_factory=SourceFilters)
+    lifecycle: Literal["permanent", "one_time"] = "permanent"
 
 
 def _normalize_optional_run_id(value: Any) -> Any:
@@ -3254,8 +3809,132 @@ class BulkUndoFeedbackIn(BaseModel):
     decisions: list[BulkUndoItemIn] = Field(min_length=1, max_length=100)
 
 
+ApiTokenScope = Literal["read", "read_write"]
+ApiTokenExpirationPreset = Literal["7d", "30d", "90d", "1y", "custom", "never"]
+
+
 class ApiTokenCreateIn(BaseModel):
     name: str = Field(min_length=1, max_length=100)
+    scope: ApiTokenScope = "read"
+    expiration: ApiTokenExpirationPreset | None = None
+    expires_at: str | None = Field(default=None, max_length=64)
+
+
+SUPPORTED_EMBEDDING_BACKENDS = frozenset(
+    {"local", "fastembed", "ollama", "openai-compatible"}
+)
+
+
+def _validate_embedding_service_url(url: str) -> str:
+    allowed = embedding_allowed_hosts()
+    try:
+        return validate_service_url(url, allowed)
+    except ValueError as exc:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").strip().lower().strip("[]").rstrip(".")
+        msg = str(exc)
+        if (
+            host
+            and host != "metadata.google.internal"
+            and host not in allowed
+            and looks_like_local_embedding_host(host)
+            and "AFTERWORD_EMBEDDING_ALLOWED_HOSTS" not in msg
+        ):
+            raise ValueError(
+                f"{msg}; add trusted local runtime hosts to AFTERWORD_EMBEDDING_ALLOWED_HOSTS"
+            ) from exc
+        raise
+
+
+def _embedding_targets_match(
+    *,
+    source_backend: str,
+    source_url: str,
+    target_backend: str,
+    target_url: str,
+) -> bool:
+    norm_source_backend = str(source_backend or "").strip().lower()
+    norm_target_backend = str(target_backend or "").strip().lower()
+    if not norm_source_backend or norm_source_backend != norm_target_backend:
+        return False
+    if norm_target_backend in IN_PROCESS_EMBEDDING_BACKENDS:
+        return normalize_embedding_url(source_url) == normalize_embedding_url(
+            target_url
+        )
+    source_key = canonical_embedding_endpoint_key(
+        source_url, norm_source_backend
+    )
+    target_key = canonical_embedding_endpoint_key(
+        target_url, norm_target_backend
+    )
+    return source_key is not None and source_key == target_key
+
+
+def _default_embedding_target_matches(
+    *,
+    target_backend: str,
+    target_url: str,
+) -> bool:
+    default_backend = (
+        str(settings.embedding_backend or "local").strip().lower() or "local"
+    )
+    default_url = str(settings.embedding_url or "").strip()
+    return _embedding_targets_match(
+        source_backend=default_backend,
+        source_url=default_url,
+        target_backend=target_backend,
+        target_url=target_url,
+    )
+
+
+def _saved_embedding_target_matches(
+    stored: Mapping[str, Any],
+    *,
+    target_backend: str,
+    target_url: str,
+) -> bool:
+    saved_backend = str(
+        stored.get("embedding_backend", settings.embedding_backend) or ""
+    ).strip()
+    saved_url = str(
+        stored.get("embedding_url", settings.embedding_url) or ""
+    ).strip()
+    if not saved_url and saved_backend.lower() == "ollama":
+        saved_url = str(settings.embedding_url or "").strip()
+    effective_target_url = str(target_url or "").strip()
+    if (
+        not effective_target_url
+        and str(target_backend or "").strip().lower() == "ollama"
+    ):
+        effective_target_url = str(settings.embedding_url or "").strip()
+    return _embedding_targets_match(
+        source_backend=saved_backend,
+        source_url=saved_url,
+        target_backend=target_backend,
+        target_url=effective_target_url,
+    )
+
+
+def _resolve_saved_embedding_api_key(
+    stored: Mapping[str, Any],
+    *,
+    target_backend: str,
+    target_url: str,
+) -> str:
+    if not _saved_embedding_target_matches(
+        stored,
+        target_backend=target_backend,
+        target_url=target_url,
+    ):
+        return ""
+    if "embedding_api_key" in stored:
+        return str(stored.get("embedding_api_key") or "").strip()
+    if _default_embedding_target_matches(
+        target_backend=target_backend,
+        target_url=target_url,
+    ):
+        return str(settings.embedding_api_key or "").strip()
+    return ""
 
 
 class EngineSettings(BaseModel):
@@ -3278,7 +3957,7 @@ class EngineSettings(BaseModel):
         check_librarr_host: bool = True,
     ):
         if validate_embedding:
-            if self.embedding_backend not in {"local","fastembed","ollama","openai-compatible"}: raise ValueError("Unsupported embedding backend")
+            if self.embedding_backend not in SUPPORTED_EMBEDDING_BACKENDS: raise ValueError("Unsupported embedding backend")
             _, resolved_model = resolve_embedding_target(self.embedding_backend, self.embedding_model)
             if self.embedding_backend == "openai-compatible" and not resolved_model:
                 raise ValueError("OpenAI-compatible providers require an explicit model name")
@@ -3287,14 +3966,14 @@ class EngineSettings(BaseModel):
             if parsed and (parsed.username or parsed.password or parsed.query or parsed.fragment): raise ValueError("embedding URL cannot contain credentials, query parameters, or fragments")
             if self.embedding_backend in {"ollama","openai-compatible"} and not self.embedding_url: raise ValueError("Remote embedding providers require an endpoint URL")
             if check_embedding_host and self.embedding_url:
-                validate_service_url(self.embedding_url, embedding_allowed_hosts())
+                _validate_embedding_service_url(self.embedding_url)
         if validate_librarr:
             parsed = urlparse(self.librarr_url) if self.librarr_url else None
             if parsed and parsed.scheme not in {"http","https"}: raise ValueError("Librarr URL must use HTTP or HTTPS")
             if parsed and (parsed.username or parsed.password or parsed.query or parsed.fragment): raise ValueError("Librarr URL cannot contain credentials, query parameters, or fragments")
             normalize_media_type(self.librarr_media_type)
             if check_librarr_host and self.librarr_url:
-                allowed = {host.strip().lower() for host in settings.librarr_allowed_hosts.split(",") if host.strip()}
+                allowed = parse_allowed_hosts(settings.librarr_allowed_hosts)
                 validate_service_url(self.librarr_url, allowed)
 
 
@@ -3405,6 +4084,22 @@ class LLMModelsDiscoverIn(BaseModel):
 
     def validate_values(self) -> None:
         llm_reranker.normalize_llm_rerank_mode(self.mode or "ollama")
+
+
+class EmbeddingModelsDiscoverIn(BaseModel):
+    backend: str | None = Field(default=None, max_length=40)
+    url: str = Field(default="", max_length=500)
+    api_key: str | None = Field(default=None, max_length=500)
+    use_saved_key: bool = False
+
+
+class EmbeddingTestIn(BaseModel):
+    backend: str | None = Field(default=None, max_length=40)
+    model: str = Field(default="", max_length=200)
+    url: str = Field(default="", max_length=500)
+    api_key: str | None = Field(default=None, max_length=500)
+    clear_api_key: bool = False
+    use_saved_key: bool | None = None
 
 
 def _persist_llm_rerank_status(
@@ -3693,6 +4388,8 @@ def _extract_owned_discovery_seed(
         return None
     if not isinstance(parsed, dict):
         return None
+    if str(parsed.get("surface") or "").strip() == "digest_review":
+        return None
     if "profile_id" in parsed:
         stored_profile = parsed.get("profile_id")
         if (
@@ -3715,6 +4412,329 @@ def _extract_owned_discovery_seed(
             return _validate_identifier(raw_id.strip(), "recommendation run")
         except ValueError:
             return None
+    return None
+
+
+def _extract_owned_seed_rerank_state(
+    run_row: Any,
+    *,
+    caller_profile_id: str,
+    caller_session_id: str,
+    expected_database_path: Path,
+    expected_restore_epoch: int,
+    epoch_current: bool,
+) -> dict[str, Any] | None:
+    if (
+        not epoch_current
+        or run_row is None
+        or not caller_profile_id
+        or not caller_session_id
+    ):
+        return None
+    if not _EXPLORATION_PROFILE_ID_RE.fullmatch(caller_profile_id):
+        return None
+    raw_session = run_row["session_id"]
+    if not isinstance(raw_session, str) or raw_session.strip() != caller_session_id:
+        return None
+    raw_metadata = run_row["metadata"]
+    if (
+        not raw_metadata
+        or not isinstance(raw_metadata, str)
+        or not is_discovery_run_metadata(raw_metadata)
+    ):
+        return None
+    try:
+        parsed = json.loads(raw_metadata)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    stored_profile = parsed.get("profile_id")
+    if (
+        not isinstance(stored_profile, str)
+        or not stored_profile.strip()
+        or stored_profile.strip() != caller_profile_id
+    ):
+        return None
+    raw_rerank = parsed.get("llm_rerank")
+    if not isinstance(raw_rerank, Mapping):
+        return None
+    applied = raw_rerank.get("applied")
+    if not isinstance(applied, bool):
+        return None
+    stored_db = raw_rerank.get("database_path")
+    if not isinstance(stored_db, str) or not stored_db.strip():
+        return None
+    try:
+        if Path(stored_db).resolve() != expected_database_path.resolve():
+            return None
+    except (OSError, ValueError):
+        return None
+    stored_epoch = raw_rerank.get("restore_epoch")
+    if (
+        isinstance(stored_epoch, bool)
+        or not isinstance(stored_epoch, int)
+        or int(stored_epoch) != int(expected_restore_epoch)
+    ):
+        return None
+    raw_source = raw_rerank.get("source_run_id") or run_row["id"]
+    if not isinstance(raw_source, str) or not raw_source.strip():
+        return None
+    try:
+        source_run_id = _validate_identifier(raw_source.strip(), "recommendation run")
+    except ValueError:
+        return None
+    raw_cache_key = str(raw_rerank.get("cache_key") or "").strip()
+    cache_key = (
+        raw_cache_key if re.fullmatch(r"[0-9a-f]{64}", raw_cache_key) else ""
+    )
+    raw_mode = str(raw_rerank.get("mode") or "").strip()
+    mode = raw_mode if raw_mode in {"adjustments", "listwise"} else ""
+    raw_top_k = raw_rerank.get("top_k")
+    top_k = (
+        int(raw_top_k)
+        if isinstance(raw_top_k, int) and not isinstance(raw_top_k, bool) and raw_top_k >= 0
+        else None
+    )
+    raw_max_delta = raw_rerank.get("max_delta")
+    max_delta = (
+        float(raw_max_delta)
+        if isinstance(raw_max_delta, (int, float))
+        and not isinstance(raw_max_delta, bool)
+        and math.isfinite(float(raw_max_delta))
+        and float(raw_max_delta) >= 0.0
+        else None
+    )
+    state: dict[str, Any] = {
+        "applied": applied,
+        "reason": str(raw_rerank.get("reason") or "")[:64],
+        "cache_key": cache_key,
+        "database_path": str(expected_database_path.resolve()),
+        "restore_epoch": int(expected_restore_epoch),
+        "source_run_id": source_run_id,
+    }
+    if mode:
+        state["mode"] = mode
+    if top_k is not None:
+        state["top_k"] = top_k
+    if max_delta is not None:
+        state["max_delta"] = max_delta
+    raw_payload = raw_rerank.get("payload")
+    if isinstance(raw_payload, Mapping):
+        state["payload"] = dict(raw_payload)
+    return state
+
+
+def _resolve_seed_rerank_state(
+    connection,
+    *,
+    offset: int,
+    profile_id: str = "",
+    session_id: str = "",
+    seed_run_id: str | None = None,
+    llm_profile_id: str = "",
+    llm_database_path: Path,
+) -> dict[str, Any] | None:
+    if not seed_run_id or int(offset) <= 0:
+        return None
+    caller_profile_id = (profile_id or "").strip()
+    caller_session_id = (session_id or "").strip()
+    if caller_session_id:
+        _validate_identifier(caller_session_id, "session identifier")
+    validated_seed = _validate_identifier(seed_run_id, "seed recommendation run")
+    if (
+        not caller_profile_id
+        or not caller_session_id
+        or not _connection_matches_profile(connection, caller_profile_id)
+    ):
+        return None
+    resolved_db_path, current_epoch, epoch_current = (
+        llm_reranker.resolve_rerank_restore_epoch(
+            llm_profile_id or caller_profile_id, llm_database_path
+        )
+    )
+    if not epoch_current:
+        return None
+    if connection is not None:
+        run_row = connection.execute(
+            "SELECT id, session_id, metadata FROM recommendation_runs "
+            "WHERE id=? AND session_id=?",
+            (validated_seed, caller_session_id),
+        ).fetchone()
+    else:
+        with profile_scope(caller_profile_id):
+            run_row = row(
+                "SELECT id, session_id, metadata FROM recommendation_runs "
+                "WHERE id=? AND session_id=?",
+                (validated_seed, caller_session_id),
+            )
+    return _extract_owned_seed_rerank_state(
+        run_row,
+        caller_profile_id=caller_profile_id,
+        caller_session_id=caller_session_id,
+        expected_database_path=resolved_db_path,
+        expected_restore_epoch=current_epoch,
+        epoch_current=epoch_current,
+    )
+
+
+def _replay_owned_seed_rerank(
+    connection,
+    candidates: Sequence[dict[str, Any]],
+    seed_state: Mapping[str, Any],
+    *,
+    caller_profile_id: str,
+    caller_session_id: str,
+    llm_profile_id: str,
+    llm_database_path: Path,
+) -> tuple[list[dict[str, Any]], dict[str, Any]] | None:
+    if not seed_state.get("applied"):
+        return None
+    seed_top_k = (
+        int(seed_state["top_k"])
+        if seed_state.get("top_k") is not None
+        else int(settings.llm_rerank_top_k)
+    )
+    seed_max_delta = (
+        float(seed_state["max_delta"])
+        if seed_state.get("max_delta") is not None
+        else float(settings.llm_rerank_max_delta)
+    )
+    cache_key = str(seed_state.get("cache_key") or "").strip()
+    expected_epoch = int(seed_state["restore_epoch"])
+    if cache_key:
+        cached_replay = llm_reranker.replay_cached_rerank_by_key(
+            candidates,
+            cache_key=cache_key,
+            profile_id=llm_profile_id or caller_profile_id,
+            database_path=llm_database_path,
+            expected_restore_epoch=expected_epoch,
+            top_k=seed_top_k,
+            max_delta=seed_max_delta,
+        )
+        if cached_replay is not None:
+            return cached_replay
+
+    resolved_db_path, current_epoch, epoch_current = (
+        llm_reranker.resolve_rerank_restore_epoch(
+            llm_profile_id or caller_profile_id, llm_database_path
+        )
+    )
+    if not epoch_current or current_epoch != expected_epoch:
+        return None
+
+    def _apply_stage_payload(
+        kind: str,
+        items: Sequence[dict[str, Any]],
+        *,
+        top_k_val: int,
+        max_delta_val: float,
+        legacy_explanations: bool = False,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        if kind == "adjustments":
+            reranked, diag = apply_llm_rerank_adjustments(
+                candidates,
+                items,
+                top_k=top_k_val,
+                max_delta=max_delta_val,
+                **({"legacy_explanations": True} if legacy_explanations else {}),
+            )
+        else:
+            reranked, diag = apply_llm_rerank_order(
+                candidates,
+                items,
+                top_k=top_k_val,
+                max_nudge=max_delta_val,
+                **({"legacy_explanations": True} if legacy_explanations else {}),
+            )
+        return reranked, {
+            **diag,
+            "cached": True,
+            **({"cache_key": cache_key} if cache_key else {}),
+            "restore_epoch": current_epoch,
+        }
+
+    source_run_id = str(seed_state.get("source_run_id") or "").strip()
+    source_state: dict[str, Any] | None = None
+    if source_run_id:
+        def _load_from_con(con):
+            src_row = con.execute(
+                "SELECT id, session_id, metadata FROM recommendation_runs "
+                "WHERE id=? AND session_id=?",
+                (source_run_id, caller_session_id),
+            ).fetchone()
+            verified_src = _extract_owned_seed_rerank_state(
+                src_row,
+                caller_profile_id=caller_profile_id,
+                caller_session_id=caller_session_id,
+                expected_database_path=resolved_db_path,
+                expected_restore_epoch=current_epoch,
+                epoch_current=epoch_current,
+            )
+            if verified_src is None:
+                return None, None
+            return verified_src, load_decision_evidence(con, source_run_id)
+
+        if connection is not None:
+            source_state, evidence = _load_from_con(connection)
+        else:
+            with profile_scope(caller_profile_id), connect() as scoped_con:
+                source_state, evidence = _load_from_con(scoped_con)
+
+        if isinstance(evidence, Mapping) and evidence.get("capture_status") == "complete":
+            decision_doc = evidence.get("decision")
+            if not isinstance(decision_doc, Mapping):
+                decision_doc = evidence
+            policy = decision_doc.get("policy") or {}
+            policy_ver = (
+                str(policy.get("version") or "").strip()
+                if isinstance(policy, Mapping)
+                else ""
+            )
+            use_legacy_exp = policy_ver != DECISION_POLICY_VERSION and policy_ver.endswith(
+                ("-v1", "-v2", "-v3")
+            )
+            stage_inputs = decision_doc.get("stage_inputs") or {}
+            llm_stage = (
+                stage_inputs.get("llm_rerank")
+                if isinstance(stage_inputs, Mapping)
+                else None
+            )
+            if isinstance(llm_stage, Mapping) and llm_stage.get("mode") in {
+                "adjustments",
+                "listwise",
+            }:
+                stage_cfg = llm_stage.get("settings") or {}
+                stage_top_k = int(stage_cfg.get("top_k", seed_top_k))
+                stage_max_delta = float(stage_cfg.get("max_delta", seed_max_delta))
+                stage_mode = str(llm_stage["mode"])
+                stage_items = list(
+                    llm_stage.get(
+                        "adjustments" if stage_mode == "adjustments" else "rankings"
+                    )
+                    or []
+                )
+                return _apply_stage_payload(
+                    stage_mode,
+                    stage_items,
+                    top_k_val=stage_top_k,
+                    max_delta_val=stage_max_delta,
+                    legacy_explanations=use_legacy_exp,
+                )
+
+    inline_payload = seed_state.get("payload")
+    if not isinstance(inline_payload, Mapping) and isinstance(source_state, Mapping):
+        inline_payload = source_state.get("payload")
+    if isinstance(inline_payload, Mapping):
+        kind = str(inline_payload.get("kind") or "")
+        items = inline_payload.get("items")
+        if kind in {"adjustments", "listwise"} and isinstance(items, list):
+            return _apply_stage_payload(
+                kind,
+                [dict(entry) for entry in items if isinstance(entry, Mapping)],
+                top_k_val=seed_top_k,
+                max_delta_val=seed_max_delta,
+            )
     return None
 
 
@@ -3999,6 +5019,7 @@ def _prepare_tracked_recommendations(
     llm_active = False
     llm_needs_network = False
     cached_llm_result: tuple[list[dict[str, Any]], dict[str, Any]] | None = None
+    seed_rerank_state: dict[str, Any] | None = None
     profile_key = (
         llm_reranker.current_llm_profile_key()
         if conn_matches_active
@@ -4026,16 +5047,30 @@ def _prepare_tracked_recommendations(
         planned_run_id = str(uuid.uuid4())
         run_session_id = effective_session_id
         exploration_scope = f"{profile_id}:{effective_session_id}"
-        exploration_seed = _resolve_exploration_seed(
-            connection,
-            planned_run_id=planned_run_id,
-            offset=offset,
-            ranking_at=ranking_at,
-            profile_id=authenticated_profile_id,
-            session_id=effective_session_id,
-            seed_run_id=seed_run_id,
-            track_impressions=effective_track,
+        exploration_seed = (
+            ""
+            if surface == "digest_review"
+            else _resolve_exploration_seed(
+                connection,
+                planned_run_id=planned_run_id,
+                offset=offset,
+                ranking_at=ranking_at,
+                profile_id=authenticated_profile_id,
+                session_id=effective_session_id,
+                seed_run_id=seed_run_id,
+                track_impressions=effective_track,
+            )
         )
+        if effective_track and seed_run_id and int(offset) > 0:
+            seed_rerank_state = _resolve_seed_rerank_state(
+                connection,
+                offset=offset,
+                profile_id=authenticated_profile_id,
+                session_id=effective_session_id,
+                seed_run_id=seed_run_id,
+                llm_profile_id=llm_profile_id,
+                llm_database_path=llm_database_path,
+            )
         try:
             # Score the full eligible recommendation pool before pagination so
             # a learned preference can promote a strong match from below the
@@ -4054,8 +5089,6 @@ def _prepare_tracked_recommendations(
                 hydrate_series=False,
                 candidate_match_keys=candidate_match_keys,
             )
-            if not is_filtered:
-                base_pool = [dict(item) for item in ranked]
             interaction_events = load_interaction_events(connection)
             # The event primary key orders actions; cached vectors are keyed by
             # candidate id. Normalize only the cache inputs so learner event
@@ -4064,6 +5097,23 @@ def _prepare_tracked_recommendations(
                 {**event, "id": event["candidate_id"]}
                 for event in interaction_events
             ]
+            if ranked or cache_events:
+                if connection is not None:
+                    attach_publication_years(connection, [], [*ranked, *cache_events])
+                else:
+                    with connect() as pub_con:
+                        attach_publication_years(
+                            pub_con, [], [*ranked, *cache_events]
+                        )
+                for event, cache_event in zip(interaction_events, cache_events):
+                    event["first_publication_year"] = cache_event.get(
+                        "first_publication_year"
+                    )
+                    event["publication_work_id"] = cache_event.get(
+                        "publication_work_id"
+                    )
+            if not is_filtered:
+                base_pool = [dict(item) for item in ranked]
             cached_vectors = load_cached_candidate_vectors(
                 [*ranked, *cache_events], connection
             )
@@ -4124,7 +5174,66 @@ def _prepare_tracked_recommendations(
                             or not llm_adapter.requires_api_key
                         )
                     )
-                    if llm_ready:
+                    if seed_rerank_state is not None:
+                        if not seed_rerank_state["applied"]:
+                            if llm_ready or seed_rerank_state.get("reason") not in {
+                                "",
+                                "disabled",
+                            }:
+                                learning_metadata["llm_rerank"] = {
+                                    "applied": False,
+                                    "reason": "pinned_seed_unreranked",
+                                }
+                        elif len(recommended_candidates) < 2:
+                            learning_metadata["llm_rerank"] = {
+                                "applied": False,
+                                "reason": "insufficient_candidates",
+                            }
+                        else:
+                            cached_llm_result = _replay_owned_seed_rerank(
+                                connection,
+                                recommended_candidates,
+                                seed_rerank_state,
+                                caller_profile_id=authenticated_profile_id,
+                                caller_session_id=effective_session_id,
+                                llm_profile_id=llm_profile_id,
+                                llm_database_path=llm_database_path,
+                            )
+                            if (
+                                cached_llm_result is None
+                                and llm_ready
+                                and rerank_with_llm_sync is _default_rerank_with_llm_sync
+                            ):
+                                read_rows, llm_events = _load_llm_rerank_inputs(
+                                    connection,
+                                    interaction_events,
+                                    projected_reads=projected_reads,
+                                )
+                                cached_llm_result = llm_reranker.try_cached_rerank(
+                                    read_rows,
+                                    recommended_candidates,
+                                    interaction_events=llm_events,
+                                    profile_id=llm_profile_id,
+                                    database_path=llm_database_path,
+                                    api_url=llm_cfg["api_url"],
+                                    api_key=llm_cfg["api_key"],
+                                    model=llm_cfg["model"],
+                                    top_k=seed_rerank_state.get("top_k") or top_k,
+                                    max_delta=(
+                                        seed_rerank_state["max_delta"]
+                                        if seed_rerank_state.get("max_delta") is not None
+                                        else settings.llm_rerank_max_delta
+                                    ),
+                                    mode=llm_cfg.get("mode", ""),
+                                )
+                            llm_needs_network = False
+                            llm_active = cached_llm_result is not None
+                            if not llm_active:
+                                learning_metadata["llm_rerank"] = {
+                                    "applied": False,
+                                    "reason": "seed_rerank_unavailable",
+                                }
+                    elif llm_ready:
                         skip_zero_head = (
                             top_k <= 0
                             or (
@@ -4144,7 +5253,7 @@ def _prepare_tracked_recommendations(
                                 "reason": "insufficient_candidates",
                             }
                         else:
-                            cache_only = is_filtered or int(offset) >= top_k
+                            cache_only = int(offset) >= top_k
                             circuit = (
                                 None
                                 if cache_only or rerank_with_llm_sync is not _default_rerank_with_llm_sync
@@ -4186,7 +5295,7 @@ def _prepare_tracked_recommendations(
                                     )
                                 llm_needs_network = not cache_only and cached_llm_result is None
                                 llm_active = llm_needs_network or cached_llm_result is not None
-                                if not llm_active and not is_filtered:
+                                if not llm_active:
                                     learning_metadata["llm_rerank"] = {
                                         "applied": False,
                                         "reason": "skipped_offset",
@@ -4304,6 +5413,7 @@ def _prepare_tracked_recommendations(
         "llm_active": llm_active,
         "llm_needs_network": llm_needs_network,
         "cached_llm_result": cached_llm_result,
+        "seed_rerank_state": seed_rerank_state,
         "llm_cfg": llm_cfg,
         "read_rows": read_rows,
         "llm_events": llm_events,
@@ -4373,6 +5483,12 @@ def _complete_tracked_recommendations(
         # recommendation run or explore the tail.
         return _result(recommendations, "", prepared["has_more"])
 
+    delivery_order = (
+        {int(cid): idx for idx, cid in enumerate(candidate_ids)}
+        if surface == "digest_review" and candidate_ids
+        else None
+    )
+
     def _assemble_fallback_slate(
         raw_pool: list[dict[str, Any]], *, fb_connection=connection
     ):
@@ -4412,7 +5528,11 @@ def _complete_tracked_recommendations(
                     for item in fallback_other
                     if _matches_recommendation_filter(item, search=search)
                 ]
-        if settings.exploration_enabled and fallback_recommended:
+        if (
+            settings.exploration_enabled
+            and fallback_recommended
+            and surface != "digest_review"
+        ):
             fallback_recommended = epsilon_tail_explore(
                 fallback_recommended,
                 epsilon=settings.exploration_epsilon,
@@ -4436,6 +5556,17 @@ def _complete_tracked_recommendations(
         _hydrate_recommendation_series_labels(
             fb_recommendations, connection=fb_connection
         )
+        if delivery_order is not None:
+            fb_recommendations.sort(
+                key=lambda item: delivery_order.get(
+                    int(item["id"]), len(delivery_order)
+                )
+            )
+            fb_discovery_slice.sort(
+                key=lambda item: delivery_order.get(
+                    int(item["id"]), len(delivery_order)
+                )
+            )
         _format_recommendation_urls(fb_recommendations)
         fb_learning_metadata = {
             "mode": "base_ranker_fallback",
@@ -4554,7 +5685,13 @@ def _complete_tracked_recommendations(
                     learning_metadata["llm_rerank"] = {
                         key: value
                         for key, value in llm_diag.items()
-                        if key not in {"adjustments", "rankings"}
+                        if key
+                        not in {
+                            "adjustments",
+                            "rankings",
+                            "cache_key",
+                            "restore_epoch",
+                        }
                     }
             if pool_summary is not None:
                 pool_summary["recommended_total"] = len(recommended)
@@ -4589,9 +5726,13 @@ def _complete_tracked_recommendations(
                         for item in non_recommended
                         if _matches_recommendation_filter(item, search=search)
                     ]
-            if recommended:
+            if surface == "digest_review":
+                discovery_metadata = empty_discovery_slate_diagnostics(
+                    "digest_review" if recommended else "no_recommended_candidates"
+                )
+            elif recommended:
                 diversified, discovery_metadata = diversify_discovery_slate(
-                    recommended, cached_vectors
+                    recommended, cached_vectors, search=search
                 )
                 # Sample the discovery pool before pagination so shortlist/imported
                 # candidates never inflate tail_size and paginated discovery slices
@@ -4632,6 +5773,17 @@ def _complete_tracked_recommendations(
             _hydrate_recommendation_series_labels(
                 recommendations, connection=connection
             )
+            if delivery_order is not None:
+                recommendations.sort(
+                    key=lambda item: delivery_order.get(
+                        int(item["id"]), len(delivery_order)
+                    )
+                )
+                discovery_slice.sort(
+                    key=lambda item: delivery_order.get(
+                        int(item["id"]), len(delivery_order)
+                    )
+                )
             _format_recommendation_urls(recommendations)
         except Exception:
             LOGGER.exception(
@@ -4750,6 +5902,82 @@ def _complete_tracked_recommendations(
             "reason": "base_ranker_fallback" if can_personalize else "non_ranking_request",
             "captured_at": ranking_at.isoformat(),
         }
+    llm_rerank_state: dict[str, Any] | None = None
+    try:
+        resolved_db_path, current_epoch, _epoch_ok = (
+            llm_reranker.resolve_rerank_restore_epoch(
+                prepared.get("llm_profile_id"), prepared.get("llm_database_path")
+            )
+        )
+        prior_seed_state = prepared.get("seed_rerank_state")
+        if int(offset) > 0 and isinstance(prior_seed_state, Mapping):
+            llm_rerank_state = {
+                k: v for k, v in prior_seed_state.items() if k != "payload"
+            }
+        elif int(offset) == 0 and planned_run_id:
+            diag_source: Mapping[str, Any] = (
+                llm_rerank_output
+                if isinstance(llm_rerank_output, Mapping)
+                else (
+                    learning_metadata.get("llm_rerank")
+                    if isinstance(learning_metadata.get("llm_rerank"), Mapping)
+                    else {}
+                )
+            )
+            applied_rerank = bool(diag_source.get("applied"))
+            reason_val = str(
+                diag_source.get("reason")
+                or (
+                    "cached"
+                    if applied_rerank and diag_source.get("cached")
+                    else "applied"
+                    if applied_rerank
+                    else "disabled"
+                )
+            )[:64]
+            raw_ck = str(diag_source.get("cache_key") or "").strip()
+            recorded_epoch = (
+                int(diag_source["restore_epoch"])
+                if isinstance(diag_source.get("restore_epoch"), int)
+                and not isinstance(diag_source.get("restore_epoch"), bool)
+                else int(current_epoch)
+            )
+            llm_rerank_state = {
+                "applied": applied_rerank,
+                "reason": reason_val,
+                "cache_key": raw_ck if re.fullmatch(r"[0-9a-f]{64}", raw_ck) else "",
+                "database_path": str(resolved_db_path),
+                "restore_epoch": recorded_epoch,
+                "source_run_id": planned_run_id,
+            }
+            if applied_rerank:
+                mode_val = str(diag_source.get("mode") or "")
+                if mode_val in {"adjustments", "listwise"}:
+                    llm_rerank_state["mode"] = mode_val
+                llm_rerank_state["top_k"] = int(
+                    diag_source.get("top_k", prepared.get("top_k", settings.llm_rerank_top_k))
+                )
+                llm_rerank_state["max_delta"] = float(
+                    diag_source.get("max_delta", settings.llm_rerank_max_delta)
+                )
+                if decision_evidence.get("capture_status") != "complete":
+                    if mode_val == "adjustments" and isinstance(
+                        diag_source.get("adjustments"), list
+                    ):
+                        llm_rerank_state["payload"] = {
+                            "kind": "adjustments",
+                            "items": list(diag_source["adjustments"]),
+                        }
+                    elif mode_val == "listwise" and isinstance(
+                        diag_source.get("rankings"), list
+                    ):
+                        llm_rerank_state["payload"] = {
+                            "kind": "listwise",
+                            "items": list(diag_source["rankings"]),
+                        }
+    except Exception:
+        llm_rerank_state = None
+
     persist_started = time.perf_counter()
     run_id = create_recommendation_run(
         discovery_slice,
@@ -4764,6 +5992,7 @@ def _complete_tracked_recommendations(
         surface=surface,
         ranking_metadata=learning_metadata,
         discovery_slate_metadata=discovery_metadata,
+        llm_rerank_state=llm_rerank_state,
         candidate_match_keys=prepared.get("candidate_match_keys"),
     )
     performance_logger.info(
@@ -4986,6 +6215,9 @@ def tracked_recommendations(
 
 
 OverviewView = Literal["discover", "saved", "decisions", "sources", "settings"]
+_OVERVIEW_VIEWS: frozenset[str] = frozenset(
+    {"discover", "saved", "decisions", "sources", "settings"}
+)
 
 
 def _shortlist_candidate_count(connection) -> int:
@@ -5209,7 +6441,10 @@ def overview_payload(
     filter: str | None = None,
     track_recommendations: bool = True,
     track_impressions: bool = True,
+    slice_only: bool = False,
 ):
+    if slice_only and view not in _OVERVIEW_VIEWS:
+        raise HTTPException(400, "slice_only requires a valid view parameter")
     effective_track = bool(track_recommendations and track_impressions)
     deferred_prepared = None
     recommendations: list[dict[str, Any]] = []
@@ -5231,10 +6466,17 @@ def overview_payload(
         else None
     )
     normalized_filter = (filter or "all").strip().casefold()
+    sources_list: list[dict[str, Any]] | None = None
+    settings_payload: dict[str, Any] | None = None
     with connect() as connection:
+        count_tables = (
+            ("reads", "candidates")
+            if slice_only
+            else ("reads", "candidates", "sources")
+        )
         counts = {
             name: connection.execute(f"SELECT COUNT(*) count FROM {name}").fetchone()["count"]
-            for name in ("reads", "candidates", "sources")
+            for name in count_tables
         }
         counts["accepted_candidates"] = connection.execute(
             """
@@ -5244,17 +6486,18 @@ def overview_payload(
             WHERE q.quality_status = 'accepted'
             """
         ).fetchone()["count"]
-        counts["recommended_candidates"] = connection.execute(
-            """
-            SELECT COUNT(*) count
-            FROM candidates c
-            JOIN candidate_quality q ON q.candidate_id = c.id
-            JOIN sources s ON s.id = c.source_id
-            WHERE c.status = 'recommended'
-              AND q.quality_status = 'accepted'
-              AND s.enabled = 1
-            """
-        ).fetchone()["count"]
+        if not slice_only:
+            counts["recommended_candidates"] = connection.execute(
+                """
+                SELECT COUNT(*) count
+                FROM candidates c
+                JOIN candidate_quality q ON q.candidate_id = c.id
+                JOIN sources s ON s.id = c.source_id
+                WHERE c.status = 'recommended'
+                  AND q.quality_status = 'accepted'
+                  AND s.enabled = 1
+                """
+            ).fetchone()["count"]
         counts["decision_candidates"] = connection.execute(
             f"""
             SELECT COUNT(*) count
@@ -5264,7 +6507,10 @@ def overview_payload(
             """
         ).fetchone()["count"]
         preparation, jobs_payload = _overview_job_state(connection)
-        private, unreadable_secrets = _load_private_settings(connection)
+        private: dict[str, str] | None = None
+        unreadable_secrets: list[str] = []
+        if not slice_only:
+            private, unreadable_secrets = _load_private_settings(connection)
         if view is None:
             read_index, projected_reads = _load_recommendation_read_context(connection)
             identity_context = _recommendation_identity_context(
@@ -5394,18 +6640,19 @@ def overview_payload(
             hydrated["history"] = True
         else:
             counts["shortlist_candidates"] = _shortlist_candidate_count(connection)
-        sources_list = [
-            _serialize_source(item)
-            for item in connection.execute(
-                "SELECT * FROM sources ORDER BY is_default DESC,name"
-            ).fetchall()
-        ]
-        settings_payload = safe_settings(
-            include_api_tokens=include_api_tokens,
-            connection=connection,
-            private=private,
-            unreadable_secrets=unreadable_secrets,
-        )
+        if not slice_only:
+            sources_list = [
+                _serialize_source(item)
+                for item in connection.execute(
+                    "SELECT * FROM sources ORDER BY is_default DESC,name"
+                ).fetchall()
+            ]
+            settings_payload = safe_settings(
+                include_api_tokens=include_api_tokens,
+                connection=connection,
+                private=private,
+                unreadable_secrets=unreadable_secrets,
+            )
 
     if deferred_prepared is not None:
         recommendations, run_id, recommendations_has_more = _complete_tracked_recommendations(
@@ -5415,7 +6662,8 @@ def overview_payload(
             track_impressions=effective_track,
             _return_has_more=True,
         )
-        settings_payload["llm_rerank"] = safe_llm_rerank_settings(connection=None)
+        if settings_payload is not None:
+            settings_payload["llm_rerank"] = safe_llm_rerank_settings(connection=None)
     effective_run_id = str(run_id or "")
     recommendations = [
         {
@@ -5451,10 +6699,11 @@ def overview_payload(
         "decisions_has_more": decisions_has_more,
         "decision_genres": decision_genres,
         "recommendation_run_id": effective_run_id,
-        "sources": sources_list,
         "history": history_list,
-        "settings": settings_payload,
     }
+    if not slice_only:
+        payload["sources"] = sources_list
+        payload["settings"] = settings_payload
     if hydrated is not None:
         payload["hydrated"] = hydrated
     return payload
@@ -5477,6 +6726,7 @@ def overview(
     filter: Annotated[str | None, Query(max_length=32)] = None,
     track_recommendations: bool = Query(default=True),
     track_impressions: bool = Query(default=True),
+    slice_only: bool = Query(default=False),
 ):
     return overview_payload(
         recommendation_limit=recommendation_limit,
@@ -5485,6 +6735,7 @@ def overview(
         filter=filter,
         track_recommendations=track_recommendations,
         track_impressions=track_impressions,
+        slice_only=slice_only,
     )
 
 
@@ -5761,6 +7012,8 @@ def reading_history():
                     "id": raw["id"],
                     "title": raw["title"],
                     "author": raw["author"],
+                    "additional_authors": str(raw.get("additional_authors") or ""),
+                    "isbn": str(raw.get("isbn") or "").strip() or None,
                     "rating": raw["rating"],
                     "read_at": raw["read_at"],
                     "source": raw["source"],
@@ -5819,6 +7072,7 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
             )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
+    clear_llm_rerank_cache(current_profile_id() or "legacy")
     job_id = enqueue_followup_job("score")
     raw_rating = updated.get("rating")
     normalized_rating = (
@@ -5830,6 +7084,8 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
         "id": int(updated["id"]),
         "title": updated["title"],
         "author": updated["author"],
+        "additional_authors": str(updated.get("additional_authors") or ""),
+        "isbn": str(updated.get("isbn") or "").strip() or None,
         "rating": normalized_rating,
         "read_at": updated.get("read_at"),
         "source": updated.get("source") or "",
@@ -6047,6 +7303,8 @@ def _candidate_was_actively_imported(
 def _resolve_shortlist_save_provenance(
     con,
     candidate_id: int,
+    *,
+    unattributed_historical_read: bool = False,
 ) -> tuple[bool, str | None, float | None, str | None, float | None, int | None]:
     """Resolve prior saved run_id and explicit_feedback outcome provenance after read purge."""
     cid = int(candidate_id)
@@ -6095,6 +7353,8 @@ def _resolve_shortlist_save_provenance(
         )
     )
     if not prior_was_saved:
+        if unattributed_historical_read:
+            return False, None, None, None, None, None
         return False, None, 1.0, "explicit_feedback", 0.5, None
 
     source_event = prior_event if prior_event is not None else latest_undo_comp
@@ -6215,12 +7475,11 @@ def delete_reading_history_entry(
                 (read_id,),
             ).fetchall()
         ]
-        deleted_index = ReadIdentityIndex.from_reads(
-            read_identity_rows_with_current_verified_work_ids(
-                [deleted_read],
-                target_meta_rows,
-            )
+        deleted_enriched_reads = read_identity_rows_with_current_verified_work_ids(
+            [deleted_read],
+            target_meta_rows,
         )
+        deleted_index = ReadIdentityIndex.from_reads(deleted_enriched_reads)
 
         remaining_reads = [
             dict(item)
@@ -6237,12 +7496,16 @@ def delete_reading_history_entry(
                 (read_id,),
             ).fetchall()
         ]
-        remaining_index = ReadIdentityIndex.from_reads(
-            read_identity_rows_with_current_verified_work_ids(
-                remaining_reads,
-                remaining_meta_rows,
-            )
+        remaining_enriched_reads = read_identity_rows_with_current_verified_work_ids(
+            remaining_reads,
+            remaining_meta_rows,
         )
+        remaining_index = ReadIdentityIndex.from_reads(remaining_enriched_reads)
+        deleted_read_still_suppressed = any(
+            remaining_index.matches(rem) for rem in deleted_enriched_reads
+        ) or any(deleted_index.matches(rem) for rem in remaining_enriched_reads)
+        if deleted_read_still_suppressed:
+            still_suppressed_by_other_read = True
 
         exact_key = f"read:{read_id:08d}"
         prefix_glob = f"read:{read_id:08d}:*"
@@ -6252,9 +7515,10 @@ def delete_reading_history_entry(
         deleted_event_ids: set[int] = set()
         deleted_event_keys: set[str] = set()
         deleted_linked_candidate_ids: set[int] = set()
+        had_historical_read_event = False
 
         for erow in con.execute(
-            "SELECT id, event_key, candidate_id FROM recommendation_events "
+            "SELECT id, event_key, candidate_id, metadata FROM recommendation_events "
             "WHERE event_key=? OR event_key GLOB ? "
             "OR event_key GLOB ? "
             "OR event_key GLOB ? "
@@ -6266,6 +7530,28 @@ def delete_reading_history_entry(
                 deleted_event_keys.add(str(erow["event_key"]))
             if erow["candidate_id"] is not None:
                 deleted_linked_candidate_ids.add(int(erow["candidate_id"]))
+            if _event_marked_historical(erow["metadata"]):
+                had_historical_read_event = True
+
+        had_attributed_read_outcome = (
+            con.execute(
+                "SELECT 1 FROM recommendation_outcomes WHERE read_id=? LIMIT 1",
+                (read_id,),
+            ).fetchone()
+            is not None
+        )
+        if not had_attributed_read_outcome and deleted_event_ids:
+            check_eids = sorted(deleted_event_ids)
+            check_marks = ",".join("?" for _ in check_eids)
+            had_attributed_read_outcome = con.execute(
+                f"SELECT 1 FROM recommendation_outcomes WHERE event_id IN ({check_marks}) LIMIT 1",
+                check_eids,
+            ).fetchone() is not None
+        deleted_source_lower = str(deleted_read.get("source") or "").strip().casefold()
+        is_unattributed_historical_read = had_historical_read_event or (
+            deleted_source_lower in HISTORICAL_READ_SOURCES
+            and not had_attributed_read_outcome
+        )
 
         for arow in con.execute(
             "SELECT DISTINCT event_key FROM recommendation_evidence_events "
@@ -6301,11 +7587,23 @@ def delete_reading_history_entry(
         }
 
         projection = _candidate_quality_identity_projection(con)
+        has_cs = has_candidate_sources_table(con)
+        source_enabled_expr = (
+            "CASE WHEN s.enabled=1 OR EXISTS ("
+            "SELECT 1 FROM candidate_sources cs JOIN sources s2 ON s2.id=cs.source_id "
+            "WHERE cs.candidate_id=c.id AND s2.enabled=1"
+            ") THEN 1 ELSE 0 END"
+            if has_cs
+            else "CASE WHEN s.enabled=1 THEN 1 ELSE 0 END"
+        )
         read_candidates = [
             dict(item)
             for item in con.execute(
                 f"SELECT c.*, {projection}, "
-                "COALESCE(s.enabled, 0) AS source_enabled "
+                "COALESCE(q.quality_score, 0) AS quality_score, "
+                "COALESCE(q.flags_json, '[]') AS flags_json, "
+                "CASE WHEN q.candidate_id IS NOT NULL THEN 1 ELSE 0 END AS has_quality_row, "
+                f"{source_enabled_expr} AS source_enabled "
                 "FROM candidates c "
                 "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
                 "LEFT JOIN sources s ON s.id=c.source_id "
@@ -6313,15 +7611,28 @@ def delete_reading_history_entry(
                 "ORDER BY c.id"
             ).fetchall()
         ]
+        initial_statuses: dict[int, str] = {}
+        intrinsically_rejected_overlaps: list[dict[str, Any]] = []
+        suppressed_read_ids: list[int] = []
+        discover_reconcile_ids: list[int] = []
         unmatched_candidates: list[dict[str, Any]] = []
         for cand in read_candidates:
             cid = int(cand["id"])
-            matched_deleted = cid in deleted_linked_candidate_ids or deleted_index.matches(cand)
+            projected_cand = _projected_verified_identity_row(cand)
+            matched_deleted = cid in deleted_linked_candidate_ids or deleted_index.matches(projected_cand)
             if not matched_deleted:
                 continue
-            matched_remaining = cid in remaining_linked_candidate_ids or remaining_index.matches(cand)
+            matched_remaining = (
+                deleted_read_still_suppressed
+                or cid in remaining_linked_candidate_ids
+                or remaining_index.matches(projected_cand)
+            )
             if matched_remaining:
                 still_suppressed_by_other_read = True
+                continue
+            initial_statuses[cid] = "read"
+            if is_intrinsically_rejected_candidate(cand, check_local_defects=True):
+                intrinsically_rejected_overlaps.append(cand)
             else:
                 unmatched_candidates.append(cand)
 
@@ -6331,15 +7642,25 @@ def delete_reading_history_entry(
                 dict(item)
                 for item in con.execute(
                     f"SELECT c.*, {projection}, "
-                    "COALESCE(s.enabled, 0) AS source_enabled "
+                    "COALESCE(q.quality_score, 0) AS quality_score, "
+                    "COALESCE(q.flags_json, '[]') AS flags_json, "
+                    "CASE WHEN q.candidate_id IS NOT NULL THEN 1 ELSE 0 END AS has_quality_row, "
+                    f"{source_enabled_expr} AS source_enabled "
                     "FROM candidates c "
                     "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
                     "LEFT JOIN sources s ON s.id=c.source_id "
                     "WHERE c.status IN ('saved', 'imported', 'recommended', 'maybe_later', 'new', 'rejected') "
+                    f"OR (c.status='hidden' AND ({_HIDDEN_USER_DISMISSAL_GUARD_SQL})) "
                     "ORDER BY CASE c.status "
                     "WHEN 'saved' THEN 0 WHEN 'imported' THEN 0 "
-                    "WHEN 'recommended' THEN 1 WHEN 'maybe_later' THEN 2 "
-                    "WHEN 'new' THEN 3 ELSE 4 END, c.score DESC, c.id DESC"
+                    "WHEN 'recommended' THEN 1 WHEN 'hidden' THEN 1 "
+                    "WHEN 'maybe_later' THEN 2 "
+                    "WHEN 'new' THEN 3 ELSE 4 END, "
+                    "CASE WHEN COALESCE(q.quality_status, '')='accepted' THEN 1 ELSE 0 END DESC, "
+                    "COALESCE(q.quality_score, 0) DESC, "
+                    "CASE WHEN COALESCE(c.description, '')!='' THEN 1 ELSE 0 END DESC, "
+                    "CASE WHEN COALESCE(c.cover_url, '')!='' THEN 1 ELSE 0 END DESC, "
+                    "c.score DESC, c.id DESC"
                 ).fetchall()
             ]
             eligible_catalog_sources = resolve_eligible_candidate_sources(
@@ -6354,15 +7675,24 @@ def delete_reading_history_entry(
             fallback_promotable: dict[str, Any] | None = None
             for cand in catalog_candidates:
                 cid = int(cand["id"])
-                if not (cid in deleted_linked_candidate_ids or deleted_index.matches(cand)):
+                projected_cand = _projected_verified_identity_row(cand)
+                if not (cid in deleted_linked_candidate_ids or deleted_index.matches(projected_cand)):
                     continue
-                if cid in remaining_linked_candidate_ids or remaining_index.matches(cand):
+                if (
+                    deleted_read_still_suppressed
+                    or cid in remaining_linked_candidate_ids
+                    or remaining_index.matches(projected_cand)
+                ):
                     still_suppressed_by_other_read = True
                     continue
                 if cand["status"] in {"saved", "imported"}:
                     already_shortlisted_candidates.append(
                         {"id": cid, "status": str(cand["status"])}
                     )
+                    continue
+                if is_intrinsically_rejected_candidate(cand, check_local_defects=True):
+                    if str(cand["status"]) == "hidden":
+                        intrinsically_rejected_overlaps.append(cand)
                     continue
                 if (
                     best_promotable is None
@@ -6375,7 +7705,113 @@ def delete_reading_history_entry(
             if not already_shortlisted_candidates:
                 chosen = best_promotable if best_promotable is not None else fallback_promotable
                 if chosen is not None:
+                    initial_statuses[int(chosen["id"])] = str(chosen["status"])
                     unmatched_candidates.append(chosen)
+        elif effective_target == "discover":
+            currently_reading_rows: list[dict[str, Any]] = []
+            try:
+                currently_reading_rows = [
+                    dict(srow)
+                    for srow in con.execute(
+                        "SELECT title, author, additional_authors, isbn, openlibrary_work_id "
+                        "FROM goodreads_shelf_items WHERE shelf IN ('currently-reading', 'did-not-finish')"
+                    ).fetchall()
+                ]
+            except sqlite3.OperationalError as exc:
+                if "no such table: goodreads_shelf_items" not in str(exc).casefold():
+                    raise
+            currently_reading_index = WorkIdentityIndex.from_items(currently_reading_rows)
+
+            shortlisted_index = WorkIdentityIndex()
+            for srow in con.execute(
+                f"SELECT c.title, c.author, c.isbn13, c.isbn10, c.source_url, {projection} "
+                "FROM candidates c "
+                "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+                "WHERE c.status IN ('saved', 'imported')"
+            ).fetchall():
+                projected_srow = _projected_verified_identity_row(dict(srow))
+                if not remaining_index.matches(projected_srow):
+                    shortlisted_index.add(projected_srow)
+
+            eligible_read_unmatched: list[dict[str, Any]] = []
+            for rcand in unmatched_candidates:
+                rcid = int(rcand["id"])
+                discover_reconcile_ids.append(rcid)
+                projected_rcand = _projected_verified_identity_row(rcand)
+                if currently_reading_index.matches(projected_rcand) or shortlisted_index.matches(
+                    projected_rcand
+                ):
+                    suppressed_read_ids.append(rcid)
+                else:
+                    eligible_read_unmatched.append(rcand)
+            unmatched_candidates = eligible_read_unmatched
+
+            hidden_candidates = [
+                dict(item)
+                for item in con.execute(
+                    f"SELECT c.*, {projection}, "
+                    "COALESCE(q.quality_score, 0) AS quality_score, "
+                    "COALESCE(q.flags_json, '[]') AS flags_json, "
+                    "CASE WHEN q.candidate_id IS NOT NULL THEN 1 ELSE 0 END AS has_quality_row, "
+                    f"{source_enabled_expr} AS source_enabled "
+                    "FROM candidates c "
+                    "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+                    "LEFT JOIN sources s ON s.id=c.source_id "
+                    f"WHERE c.status='hidden' AND ({_HIDDEN_USER_DISMISSAL_GUARD_SQL}) "
+                    "ORDER BY c.id"
+                ).fetchall()
+            ]
+            matched_hidden_candidates: list[dict[str, Any]] = []
+            for hcand in hidden_candidates:
+                hcid = int(hcand["id"])
+                projected_hcand = _projected_verified_identity_row(hcand)
+                if not (
+                    hcid in deleted_linked_candidate_ids
+                    or deleted_index.matches(projected_hcand)
+                ):
+                    continue
+                if (
+                    deleted_read_still_suppressed
+                    or hcid in remaining_linked_candidate_ids
+                    or remaining_index.matches(projected_hcand)
+                ):
+                    still_suppressed_by_other_read = True
+                    continue
+                initial_statuses[hcid] = "hidden"
+                if is_intrinsically_rejected_candidate(hcand, check_local_defects=True):
+                    intrinsically_rejected_overlaps.append(hcand)
+                    continue
+                discover_reconcile_ids.append(hcid)
+                if currently_reading_index.matches(projected_hcand) or shortlisted_index.matches(
+                    projected_hcand
+                ):
+                    continue
+                matched_hidden_candidates.append(hcand)
+
+            if matched_hidden_candidates:
+                eligible_hidden_sources = set(
+                    resolve_eligible_candidate_sources(matched_hidden_candidates, con=con)
+                )
+                matched_hidden_candidates.sort(
+                    key=lambda item: (
+                        -int(int(item["id"]) in eligible_hidden_sources),
+                        -int(item["source_enabled"] or 0),
+                        -int(str(item.get("quality_status") or "") == "accepted"),
+                        -float(item.get("quality_score") or 0),
+                        -int(bool(item.get("description"))),
+                        -int(bool(item.get("cover_url"))),
+                        -float(item.get("score") or 0),
+                        int(item["id"]),
+                    )
+                )
+                covered_work_index = WorkIdentityIndex()
+                for rcand in unmatched_candidates:
+                    covered_work_index.add(_projected_verified_identity_row(rcand))
+                for hcand in matched_hidden_candidates:
+                    projected_hcand = _projected_verified_identity_row(hcand)
+                    if not covered_work_index.matches(projected_hcand):
+                        covered_work_index.add(projected_hcand)
+                        unmatched_candidates.append(hcand)
 
         if not still_suppressed_by_other_read and any(
             remaining_index.matches(rem) for rem in [deleted_read]
@@ -6430,9 +7866,64 @@ def delete_reading_history_entry(
         # read_metadata, metadata_field_provenance, and read embeddings.
         con.execute("DELETE FROM reads WHERE id=?", (read_id,))
 
+        seen_rejected_ids: set[int] = set()
+        for bad_cand in intrinsically_rejected_overlaps:
+            bad_cid = int(bad_cand["id"])
+            if bad_cid in seen_rejected_ids:
+                continue
+            seen_rejected_ids.add(bad_cid)
+            con.execute(
+                "UPDATE candidates SET status='rejected', score=0, explanation='[]', "
+                "score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                (bad_cid,),
+            )
+            local_reject = intrinsic_local_rejection_flags(bad_cand)
+            merged_reject = [
+                flag
+                for flag in _parse_flags_list(bad_cand.get("flags_json"))
+                if flag not in DYNAMIC_OVERLAP_FLAGS
+            ]
+            for flag in local_reject:
+                if flag not in merged_reject:
+                    merged_reject.append(flag)
+            encoded_reject = json.dumps(merged_reject, separators=(",", ":"))
+            if str(bad_cand.get("quality_status") or "").strip().casefold() != "rejected":
+                con.execute(
+                    "INSERT INTO candidate_quality("
+                    "candidate_id, quality_status, quality_score, flags_json, updated_at"
+                    ") VALUES(?, 'rejected', 0, ?, CURRENT_TIMESTAMP) "
+                    "ON CONFLICT(candidate_id) DO UPDATE SET "
+                    "quality_status='rejected', quality_score=0, "
+                    "flags_json=excluded.flags_json, updated_at=CURRENT_TIMESTAMP",
+                    (bad_cid, encoded_reject),
+                )
+            elif int(bad_cand.get("has_quality_row") or 0) == 1 and encoded_reject != str(
+                bad_cand.get("flags_json") or "[]"
+            ):
+                con.execute(
+                    "UPDATE candidate_quality SET flags_json=?, updated_at=CURRENT_TIMESTAMP "
+                    "WHERE candidate_id=?",
+                    (encoded_reject, bad_cid),
+                )
+
+        if suppressed_read_ids:
+            con.executemany(
+                "UPDATE candidates SET status='hidden', score_batch_id=NULL, "
+                "updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                [(rcid,) for rcid in suppressed_read_ids],
+            )
+
         restored_candidates.extend(already_shortlisted_candidates)
         for cand in unmatched_candidates:
             cid = int(cand["id"])
+            if int(cand.get("has_quality_row") or 0) == 1:
+                stripped_flags = _strip_dynamic_flags(cand.get("flags_json"))
+                if stripped_flags != str(cand.get("flags_json") or "[]"):
+                    con.execute(
+                        "UPDATE candidate_quality SET flags_json=?, updated_at=CURRENT_TIMESTAMP "
+                        "WHERE candidate_id=?",
+                        (stripped_flags, cid),
+                    )
             if effective_target == "shortlist":
                 if cid in imported_candidate_ids:
                     next_status = "imported"
@@ -6510,7 +8001,9 @@ def delete_reading_history_entry(
                         save_label_kind,
                         save_confidence,
                         rebind_outcome_id,
-                    ) = _resolve_shortlist_save_provenance(con, cid)
+                    ) = _resolve_shortlist_save_provenance(
+                        con, cid, unattributed_historical_read=is_unattributed_historical_read
+                    )
                     if not prior_was_saved:
                         _clear_explicit_feedback_outcomes(
                             con,
@@ -6540,8 +8033,10 @@ def delete_reading_history_entry(
                             "UPDATE recommendation_outcomes SET event_id=? WHERE id=?",
                             (int(saved_event["id"]), rebind_outcome_id),
                         )
+                updated_candidate_ids.append(cid)
+                restored_candidates.append({"id": cid, "status": next_status})
             else:
-                if _is_candidate_restorable(cand, con=con):
+                if _is_candidate_restorable(cand, con=con) and float(cand.get("score") or 0) > 0:
                     next_status = "recommended"
                     con.execute(
                         "UPDATE candidates SET status='recommended', score_batch_id=NULL, "
@@ -6574,8 +8069,58 @@ def delete_reading_history_entry(
                     event_type="restore",
                     source="ui",
                 )
-            updated_candidate_ids.append(cid)
-            restored_candidates.append({"id": cid, "status": next_status})
+
+        if effective_target == "shortlist":
+            shortlist_reconcile_ids = list(
+                dict.fromkeys(
+                    [
+                        *(int(item["id"]) for item in unmatched_candidates),
+                        *(int(item["id"]) for item in already_shortlisted_candidates),
+                    ]
+                )
+            )
+            if shortlist_reconcile_ids:
+                reconcile_hidden_candidates(con, candidate_ids=shortlist_reconcile_ids)
+        else:
+            reconciled_unhidden_ids: set[int] = set()
+            reconciled_promoted_ids: list[int] = []
+            scoped_discover_ids = list(dict.fromkeys(discover_reconcile_ids))
+            if scoped_discover_ids:
+                reconcile_hidden_candidates(
+                    con,
+                    candidate_ids=scoped_discover_ids,
+                    extra_work_rows=deleted_enriched_reads,
+                    read_identities=deleted_enriched_reads,
+                    unhidden_ids_out=reconciled_unhidden_ids,
+                    promoted_ids_out=reconciled_promoted_ids,
+                )
+            inspect_ids = list(
+                dict.fromkeys(
+                    [
+                        *scoped_discover_ids,
+                        *sorted(reconciled_unhidden_ids),
+                        *reconciled_promoted_ids,
+                    ]
+                )
+            )
+            if inspect_ids:
+                id_marks = ",".join("?" for _ in inspect_ids)
+                post_statuses = {
+                    int(item["id"]): str(item["status"])
+                    for item in con.execute(
+                        f"SELECT id, status FROM candidates WHERE id IN ({id_marks})",
+                        inspect_ids,
+                    ).fetchall()
+                }
+                for cid in inspect_ids:
+                    final_status = post_statuses.get(cid)
+                    if final_status is None:
+                        continue
+                    prior_status = initial_statuses.get(cid, "hidden")
+                    if final_status != prior_status:
+                        updated_candidate_ids.append(cid)
+                    if final_status in {"recommended", "new", "saved", "imported"}:
+                        restored_candidates.append({"id": cid, "status": final_status})
 
     _evict_profile_rated_read_vector_cache()
     clear_llm_rerank_cache(current_profile_id() or "legacy")
@@ -6651,8 +8196,11 @@ async def _rated_read_vector_inflight_guard(key: tuple[object, ...]):
 
 
 def _rated_read_state_digest(rated_reads: Sequence[dict[str, Any]]) -> str:
+    in_worker = threading.current_thread() is not threading.main_thread()
     digest = hashlib.sha256()
-    for item in rated_reads:
+    for idx, item in enumerate(rated_reads):
+        if in_worker and idx and idx % 128 == 0:
+            time.sleep(0.0002)
         digest.update(
             json.dumps(
                 (
@@ -6761,7 +8309,7 @@ def _prepare_and_digest_rated_read_profile(
         while computed:
             del computed[-128:]
             if computed:
-                time.sleep(0)
+                time.sleep(0.0002)
     _verify_rated_read_cache_generation(tenant_key)
     post_digest = _read_embedding_cache_digest(None, backend, model)
     _verify_rated_read_cache_generation(tenant_key)
@@ -7156,8 +8704,8 @@ def _prepare_reading_history_scoring_context(
     )
     verified_candidates: list[dict[str, Any]] = []
     for idx, candidate in enumerate(existing_candidates):
-        if in_worker and idx and idx % 128 == 0:
-            time.sleep(0)
+        if in_worker and idx and idx % 64 == 0:
+            time.sleep(0.0002)
         confidence = _verified_candidate_confidence(candidate)
         if confidence is None:
             continue
@@ -7170,8 +8718,8 @@ def _prepare_reading_history_scoring_context(
     )
     virtual_candidates = []
     for idx, item in enumerate(items):
-        if in_worker and idx and idx % 128 == 0:
-            time.sleep(0)
+        if in_worker and idx and idx % 64 == 0:
+            time.sleep(0.0002)
         matched_list = matches_by_read_id.get(int(item["id"]), ())
         matched = matched_list[0] if matched_list else None
         verified_meta = _verified_read_metadata_for_scoring(item)
@@ -7461,12 +9009,14 @@ def _enabled_candidate_sources_by_id(
     weight_expr = "s.weight" if "weight" in source_cols else "1.0"
     kind_expr = "s.kind" if "kind" in source_cols else "'web'"
     enabled_expr = "s.enabled" if "enabled" in source_cols else "1"
+    url_expr = "s.url" if "url" in source_cols else "''"
     enabled_by_candidate: dict[int, dict[str, Any]] = {}
     for start in range(0, len(unique_ids), 400):
         batch = unique_ids[start : start + 400]
         placeholders = ",".join("?" for _ in batch)
         sql = (
-            f"SELECT cs.candidate_id AS candidate_id, s.id, s.name, {weight_expr} AS weight "
+            f"SELECT cs.candidate_id AS candidate_id, s.id, s.name, {url_expr} AS url, "
+            f"cs.source_url AS candidate_source_url, {weight_expr} AS weight "
             "FROM candidate_sources cs "
             "JOIN sources s ON s.id = cs.source_id "
             f"WHERE cs.candidate_id IN ({placeholders}) AND {enabled_expr} = 1 "
@@ -7483,6 +9033,71 @@ def _enabled_candidate_sources_by_id(
             cid = int(source_row["candidate_id"])
             enabled_by_candidate.setdefault(cid, source_row)
     return enabled_by_candidate
+
+
+def _enabled_candidate_cover_urls_by_id(
+    candidate_ids: Sequence[int],
+    *,
+    connection=None,
+) -> dict[int, tuple[str, ...]]:
+    unique_ids = list(dict.fromkeys(int(cid) for cid in candidate_ids))
+    if not unique_ids or not has_candidate_sources_table(connection):
+        return {}
+    source_cols = ingestion._sources_table_columns(connection)
+    weight_expr = "s.weight" if "weight" in source_cols else "1.0"
+    kind_expr = "s.kind" if "kind" in source_cols else "'web'"
+    enabled_expr = "s.enabled" if "enabled" in source_cols else "1"
+    url_expr = "s.url" if "url" in source_cols else "''"
+    urls_by_candidate: dict[int, list[str]] = {}
+    for start in range(0, len(unique_ids), 400):
+        batch = unique_ids[start : start + 400]
+        placeholders = ",".join("?" for _ in batch)
+        sql = (
+            f"SELECT cs.candidate_id AS candidate_id, cs.source_url AS candidate_source_url, {url_expr} AS url "
+            "FROM candidate_sources cs "
+            "JOIN sources s ON s.id = cs.source_id "
+            f"WHERE cs.candidate_id IN ({placeholders}) AND {enabled_expr} = 1 "
+            "ORDER BY cs.candidate_id ASC, "
+            f"CASE WHEN {kind_expr} != 'association' THEN 1 ELSE 0 END DESC, "
+            f"{weight_expr} DESC, s.id ASC"
+        )
+        fetched = (
+            [dict(row_item) for row_item in connection.execute(sql, batch).fetchall()]
+            if connection is not None
+            else rows(sql, batch)
+        )
+        for source_row in fetched:
+            cid = int(source_row["candidate_id"])
+            bucket = urls_by_candidate.setdefault(cid, [])
+            for raw_url in (source_row.get("candidate_source_url"), source_row.get("url")):
+                cleaned = str(raw_url or "").strip()
+                if cleaned and cleaned not in bucket:
+                    bucket.append(cleaned)
+    return {cid: tuple(urls) for cid, urls in urls_by_candidate.items() if urls}
+
+
+def _attach_enabled_candidate_cover_urls(
+    items: list[dict[str, Any]],
+    *,
+    connection=None,
+) -> list[dict[str, Any]]:
+    if not items:
+        return items
+    candidate_ids = [
+        int(item["id"])
+        for item in items
+        if item.get("id") is not None
+    ]
+    if not candidate_ids:
+        return items
+    cover_urls_by_id = _enabled_candidate_cover_urls_by_id(
+        candidate_ids, connection=connection
+    )
+    for item in items:
+        raw_id = item.get("id")
+        if raw_id is not None:
+            item["_enabled_cover_urls"] = cover_urls_by_id.get(int(raw_id), ())
+    return items
 
 
 def _primary_source_filters_by_id(
@@ -7848,7 +9463,10 @@ def _recommendation_rows(
         page_summary["has_more"] = bool(end is not None and len(visible) > end)
     sliced = visible[offset:end]
     if is_decision_archive:
-        return _enrich_decision_archive_rows(sliced, connection=connection)
+        return _attach_enabled_candidate_cover_urls(
+            _enrich_decision_archive_rows(sliced, connection=connection),
+            connection=connection,
+        )
     shortlist_indices = [
         idx
         for idx, item in enumerate(sliced)
@@ -7867,39 +9485,60 @@ def _recommendation_rows(
     for item in sliced:
         if item.get("status") == "recommended" and "source_filter_eligible" not in item:
             item["source_filter_eligible"] = True
-    return sliced
+    return _attach_enabled_candidate_cover_urls(sliced, connection=connection)
 
 
 def _format_recommendation_urls(items):
-    missing_source_ids = {
+    unhydrated_candidate_ids = [
+        int(item["id"])
+        for item in items
+        if item.get("id") is not None and "_enabled_cover_urls" not in item
+    ]
+    fallback_cover_urls_by_id: dict[int, tuple[str, ...]] = {}
+    if unhydrated_candidate_ids:
+        try:
+            fallback_cover_urls_by_id = _enabled_candidate_cover_urls_by_id(
+                unhydrated_candidate_ids
+            )
+        except sqlite3.OperationalError:
+            fallback_cover_urls_by_id = {}
+    missing_source_ids = [
         int(item["source_id"])
         for item in items
         if item.get("source_id") is not None
+        and bool(item.get("source_enabled", 1))
         and "_source_feed_url" not in item
         and "_eligible_source_feed_url" not in item
         and "source_feed_url" not in item
-    }
+    ]
     source_urls_by_id: dict[int, str] = {}
     if missing_source_ids:
-        placeholders = ",".join("?" for _ in missing_source_ids)
+        unique_missing_ids = list(dict.fromkeys(missing_source_ids))
         try:
-            source_urls_by_id = {
-                int(src["id"]): str(src["url"] or "")
+            source_cols = ingestion._sources_table_columns()
+            enabled_clause = " AND enabled = 1" if "enabled" in source_cols else ""
+            for start in range(0, len(unique_missing_ids), 400):
+                batch = unique_missing_ids[start : start + 400]
+                placeholders = ",".join("?" for _ in batch)
                 for src in rows(
-                    f"SELECT id, url FROM sources WHERE id IN ({placeholders})",
-                    tuple(missing_source_ids),
-                )
-            }
+                    f"SELECT id, url FROM sources WHERE id IN ({placeholders}){enabled_clause}",
+                    tuple(batch),
+                ):
+                    source_urls_by_id[int(src["id"])] = str(src["url"] or "")
         except sqlite3.OperationalError:
             source_urls_by_id = {}
     for item in items:
         source_url = item.get("source_url", "")
+        source_is_enabled = bool(item.get("source_enabled", 1))
         primary_feed_url = item.pop("_source_feed_url", None)
         eligible_feed_url = item.pop("_eligible_source_feed_url", None)
-        explicit_feed_url = item.get("source_feed_url", "")
+        enabled_cover_urls = item.pop("_enabled_cover_urls", None)
+        if enabled_cover_urls is None and item.get("id") is not None:
+            enabled_cover_urls = fallback_cover_urls_by_id.get(int(item["id"]), ())
+        explicit_feed_url = item.get("source_feed_url", "") if source_is_enabled else ""
         fallback_id_url = (
             source_urls_by_id.get(int(item["source_id"]), "")
-            if item.get("source_id") is not None
+            if source_is_enabled and item.get("source_id") is not None
             else ""
         )
         feed_urls = tuple(
@@ -7907,7 +9546,8 @@ def _format_recommendation_urls(items):
                 str(candidate_url)
                 for candidate_url in (
                     eligible_feed_url,
-                    primary_feed_url,
+                    primary_feed_url if source_is_enabled else None,
+                    *(enabled_cover_urls or ()),
                     explicit_feed_url,
                     fallback_id_url,
                 )
@@ -7918,7 +9558,7 @@ def _format_recommendation_urls(items):
             item["title"],
             item["author"],
             item.get("cover_url", ""),
-            source_url,
+            source_url if source_is_enabled else "",
             feed_urls[0] if len(feed_urls) == 1 else feed_urls,
         )
         item["source_url"] = canonical_book_source_url(
@@ -8127,23 +9767,11 @@ def _mark_candidate_read_in_connection(
     if existing_is_real:
         assert existing is not None
         existing_id_int = int(existing["id"])
-        existing_read_events = [
-            dict(item)
-            for item in con.execute(
-                "SELECT id,event_key,candidate_id,run_id,metadata "
-                "FROM recommendation_events "
-                "WHERE event_type='read' AND ("
-                "event_key=? OR event_key GLOB ? OR event_key GLOB ? OR "
-                "id IN (SELECT event_id FROM recommendation_outcomes WHERE read_id=?)"
-                ") ORDER BY id ASC",
-                (
-                    f"read:{existing_id_int:08d}",
-                    f"read:{existing_id_int:08d}:*",
-                    f"manual-read:[0-9]*:{existing_id_int:08d}",
-                    existing_id_int,
-                ),
-            ).fetchall()
-        ]
+        existing_read_events = load_read_events_for_read_in_connection(
+            con,
+            existing_id_int,
+            manual_read_glob=f"manual-read:[0-9]*:{existing_id_int:08d}",
+        )
         was_historical_triage = any(
             str(ev["event_key"]).startswith("manual-read:")
             and _event_marked_historical(ev.get("metadata"))
@@ -8408,10 +10036,15 @@ def _resolve_restore_target_status(
     previous_status: str,
     con=None,
 ) -> str:
+    has_positive_score = float(dict(candidate).get("score") or 0) > 0
     if previous_status in {"saved", "imported"}:
-        return "recommended" if _is_candidate_restorable(candidate, con=con) else "new"
+        return (
+            "recommended"
+            if _is_candidate_restorable(candidate, con=con) and has_positive_score
+            else "new"
+        )
     _ensure_candidate_restorable(candidate, con=con)
-    return "recommended"
+    return "recommended" if has_positive_score else "new"
 
 
 def _ensure_candidate_restorable(candidate, *, con=None) -> None:
@@ -8509,6 +10142,24 @@ def _candidates_need_rescore(con, candidate_ids: Sequence[int]) -> bool:
     return candidates_need_scoring_lineage_refresh(con, candidate_ids)
 
 
+_RESCORE_CHECK_STATUSES = ("recommended", "new", "saved", "imported")
+
+
+def _collect_rescore_check_ids(con, candidate_ids: Iterable[int]) -> list[int]:
+    unique_ids = list(dict.fromkeys(int(cid) for cid in candidate_ids))
+    if not unique_ids:
+        return []
+    marks = ",".join("?" for _ in unique_ids)
+    status_marks = ",".join("?" for _ in _RESCORE_CHECK_STATUSES)
+    return [
+        int(item["id"])
+        for item in con.execute(
+            f"SELECT id FROM candidates WHERE id IN ({marks}) AND status IN ({status_marks})",
+            (*unique_ids, *_RESCORE_CHECK_STATUSES),
+        ).fetchall()
+    ]
+
+
 def _apply_feedback(
     candidate_id: int,
     payload: FeedbackIn,
@@ -8524,7 +10175,7 @@ def _apply_feedback(
     needs_rescore = False
     with transaction() as con:
         candidate = con.execute(
-            "SELECT c.id, c.title, c.author, c.source_url, c.genres, c.source_id, c.status, "
+            "SELECT c.id, c.title, c.author, c.source_url, c.genres, c.source_id, c.status, c.score, "
             "COALESCE(s.enabled, 0) AS source_enabled, s.name AS source_name, "
             "COALESCE(q.quality_status, 'pending') AS quality_status, "
             "COALESCE(q.flags_json, '[]') AS flags_json "
@@ -8595,14 +10246,21 @@ def _apply_feedback(
             )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
+        unhidden_ids: set[int] = set()
         if (
             payload.action in {"save", "restore"}
             or previous_status in {"saved", "imported"}
             or not is_eligible_decision_row(candidate)
         ):
-            reconcile_hidden_candidates(con, candidate_ids=[candidate_id])
-        if status == "recommended":
-            needs_rescore = _candidates_need_rescore(con, [candidate_id])
+            reconcile_hidden_candidates(
+                con,
+                candidate_ids=[candidate_id],
+                unhidden_ids_out=unhidden_ids,
+            )
+        check_ids = _collect_rescore_check_ids(con, [candidate_id, *sorted(unhidden_ids)])
+        if check_ids:
+            needs_rescore = _candidates_need_rescore(con, check_ids)
+    clear_llm_rerank_cache(current_profile_id() or "legacy")
     if needs_rescore:
         schedule_eager_rescore_if_needed()
     result = {
@@ -8630,6 +10288,7 @@ def _undo_feedback_in_connection(
     *,
     source: str = "ui_undo",
     _reconcile: bool = True,
+    _unhidden_ids_out: set[int] | None = None,
 ):
     decision = con.execute(
         "SELECT id,action,previous_status,undone_at FROM feedback "
@@ -8674,10 +10333,15 @@ def _undo_feedback_in_connection(
     }[decision["action"]]
     expected_statuses = (
         {"recommended", "new"}
-        if decision["action"] == "restore" and raw_previous_status in {"saved", "imported"}
+        if decision["action"] == "restore"
         else {expected_status}
     )
-    if str(current["status"]) not in expected_statuses:
+    is_hidden_duplicate_after_restore = (
+        decision["action"] == "restore"
+        and str(current["status"]) == "hidden"
+        and "duplicate_identity" in _parse_quality_flags(current["flags_json"])
+    )
+    if str(current["status"]) not in expected_statuses and not is_hidden_duplicate_after_restore:
         raise HTTPException(409, "The recommendation changed after this decision")
     if raw_previous_status in {"new", "recommended", "hidden"} and is_intrinsically_rejected_candidate(
         current, check_local_defects=True
@@ -8696,6 +10360,14 @@ def _undo_feedback_in_connection(
             )
     else:
         previous_status = "new" if raw_previous_status == "hidden" else raw_previous_status
+    if is_hidden_duplicate_after_restore and str(current["quality_status"]).strip().casefold() != "rejected":
+        stripped_undo_flags = _strip_dynamic_flags(current["flags_json"])
+        if stripped_undo_flags != str(current["flags_json"] or "[]"):
+            con.execute(
+                "UPDATE candidate_quality SET flags_json=?, updated_at=CURRENT_TIMESTAMP "
+                "WHERE candidate_id=?",
+                (stripped_undo_flags, candidate_id),
+            )
     con.execute(
         "UPDATE candidates SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
         (previous_status, candidate_id),
@@ -8852,7 +10524,11 @@ def _undo_feedback_in_connection(
         raise HTTPException(400, str(exc)) from exc
     final_status = previous_status
     if _reconcile:
-        reconcile_hidden_candidates(con, candidate_ids=[candidate_id])
+        reconcile_hidden_candidates(
+            con,
+            candidate_ids=[candidate_id],
+            unhidden_ids_out=_unhidden_ids_out,
+        )
         refreshed = con.execute(
             "SELECT status FROM candidates WHERE id=?", (candidate_id,)
         ).fetchone()
@@ -8869,11 +10545,18 @@ def _apply_undo_feedback(
 ) -> dict[str, Any]:
     needs_rescore = False
     with transaction() as con:
+        unhidden_ids: set[int] = set()
         restored = _undo_feedback_in_connection(
-            con, candidate_id, payload.decision_id, source=source
+            con,
+            candidate_id,
+            payload.decision_id,
+            source=source,
+            _unhidden_ids_out=unhidden_ids,
         )
-        if restored["status"] in {"recommended", "new", "saved", "imported"}:
-            needs_rescore = _candidates_need_rescore(con, [candidate_id])
+        check_ids = _collect_rescore_check_ids(con, [candidate_id, *sorted(unhidden_ids)])
+        if check_ids:
+            needs_rescore = _candidates_need_rescore(con, check_ids)
+    clear_llm_rerank_cache(current_profile_id() or "legacy")
     if needs_rescore:
         schedule_eager_rescore_if_needed()
     return restored
@@ -8958,15 +10641,20 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
             )
             if cid != candidate_id
         ]
-        reconcile_hidden_candidates(con, candidate_ids=[candidate_id, *transitioned_shortlist_ids])
+        reconcile_hidden_candidates(
+            con,
+            candidate_ids=[candidate_id, *transitioned_shortlist_ids],
+            read_identities=[shortlist_read],
+        )
 
+    job_id = enqueue_followup_job("score")
+    clear_llm_rerank_cache(current_profile_id() or "legacy")
     read_work_identities_job_id = (
-        enqueue_job("read_work_identities", dedupe=True) if read["isbn"] else None
+        enqueue_followup_job("read_work_identities") if read["isbn"] else None
     )
     read_metadata_job_id = (
-        enqueue_job("read_metadata", dedupe=True) if read["isbn"] else None
+        enqueue_followup_job("read_metadata") if read["isbn"] else None
     )
-    job_id = enqueue_job("score", dedupe=True)
     raw_rating = read["rating"]
     normalized_rating = (
         int(raw_rating)
@@ -8978,6 +10666,8 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
         "read_id": int(read["id"]),
         "title": read["title"],
         "author": read["author"],
+        "additional_authors": str(read["additional_authors"] or ""),
+        "isbn": str(read["isbn"] or "").strip() or None,
         "status": "read",
         "rating": normalized_rating,
         "read_at": read["read_at"],
@@ -9013,7 +10703,7 @@ def _apply_bulk_feedback(
                 raise HTTPException(400, str(exc)) from exc
         placeholders = ",".join("?" for _ in ids)
         rows_found = con.execute(
-            "SELECT c.id, c.title, c.author, c.source_url, c.genres, c.source_id, c.status, "
+            "SELECT c.id, c.title, c.author, c.source_url, c.genres, c.source_id, c.status, c.score, "
             "COALESCE(s.enabled, 0) AS source_enabled, s.name AS source_name, "
             "COALESCE(q.quality_status, 'pending') AS quality_status, "
             "COALESCE(q.flags_json, '[]') AS flags_json "
@@ -9134,11 +10824,16 @@ def _apply_bulk_feedback(
             or candidate_rows[candidate_id] in {"saved", "imported"}
             or not is_eligible_decision_row(rows_found_by_id[candidate_id])
         ]
+        unhidden_ids: set[int] = set()
         if reconcile_ids:
-            reconcile_hidden_candidates(con, candidate_ids=reconcile_ids)
-        needs_rescore = bool(restored_recommended_ids) and _candidates_need_rescore(
-            con, restored_recommended_ids
-        )
+            reconcile_hidden_candidates(
+                con,
+                candidate_ids=reconcile_ids,
+                unhidden_ids_out=unhidden_ids,
+            )
+        check_ids = _collect_rescore_check_ids(con, [*found, *sorted(unhidden_ids)])
+        needs_rescore = bool(check_ids) and _candidates_need_rescore(con, check_ids)
+    clear_llm_rerank_cache(current_profile_id() or "legacy")
     if needs_rescore:
         schedule_eager_rescore_if_needed()
     effective_status = (
@@ -9188,9 +10883,14 @@ def _apply_bulk_undo_feedback(
                     con, candidate_id, decision_id, source=source, _reconcile=False
                 )
             )
+        unhidden_ids: set[int] = set()
         if restored:
             restored_ids = [int(item["id"]) for item in restored]
-            reconcile_hidden_candidates(con, candidate_ids=restored_ids)
+            reconcile_hidden_candidates(
+                con,
+                candidate_ids=restored_ids,
+                unhidden_ids_out=unhidden_ids,
+            )
             placeholders = ",".join("?" for _ in restored)
             current_statuses = {
                 int(item["id"]): str(item["status"])
@@ -9201,13 +10901,13 @@ def _apply_bulk_undo_feedback(
             }
             for item in restored:
                 item["status"] = current_statuses.get(int(item["id"]), item["status"])
-        returning_ids = [
-            int(item["id"])
-            for item in restored
-            if item["status"] in {"recommended", "new", "saved", "imported"}
-        ]
-        if returning_ids:
-            needs_rescore = _candidates_need_rescore(con, returning_ids)
+        check_ids = _collect_rescore_check_ids(
+            con,
+            [*(int(item["id"]) for item in restored), *sorted(unhidden_ids)],
+        )
+        if check_ids:
+            needs_rescore = _candidates_need_rescore(con, check_ids)
+    clear_llm_rerank_cache(current_profile_id() or "legacy")
     if needs_rescore:
         schedule_eager_rescore_if_needed()
     return {"undone": len(restored), "items": restored}
@@ -9387,7 +11087,28 @@ async def import_librarr(candidate_id: int, payload: LibrarrImportIn | None = Bo
         )
     except ValueError as exc:
         raise HTTPException(400, safe_error_message(exc)) from exc
-    allowed = {host.strip().lower() for host in settings.librarr_allowed_hosts.split(",") if host.strip()}
+    allowed = parse_allowed_hosts(settings.librarr_allowed_hosts)
+    with connect() as con:
+        existing_attempt = con.execute(
+            "SELECT status FROM librarr_imports WHERE idempotency_key=?",
+            (key,),
+        ).fetchone()
+    already_complete = bool(existing_attempt and existing_attempt["status"] == "complete")
+    wishlist_target = None
+    if not already_complete:
+        if candidate["status"] not in {"recommended", "saved", "imported"}:
+            raise HTTPException(409, "Shortlist this book before importing it")
+        try:
+            wishlist_target = await resolve_service_target_async(
+                raw_librarr_url,
+                "/api/wishlist",
+                allowed_hosts=allowed,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                502,
+                f"Librarr request failed: {safe_error_message(exc, limit=1000)}",
+            ) from exc
     with transaction() as con:
         current_before = con.execute(
             "SELECT status FROM candidates WHERE id=?",
@@ -9427,29 +11148,56 @@ async def import_librarr(candidate_id: int, payload: LibrarrImportIn | None = Bo
             }
         if claimed_status not in {"recommended", "saved", "imported"}:
             raise HTTPException(409, "Shortlist this book before importing it")
-        try:
-            validate_service_url(raw_librarr_url, allowed)
-        except ValueError as exc:
-            raise HTTPException(502, f"Librarr request failed: {safe_error_message(exc, limit=1000)}") from exc
         if attempt and attempt["status"] == "pending":
             raise HTTPException(409, "This book is already being imported")
-        if attempt:
-            con.execute(
-                "UPDATE librarr_imports SET candidate_id=?,status='pending',error=NULL,updated_at=CURRENT_TIMESTAMP "
-                "WHERE idempotency_key=?",
-                (candidate_id, key),
+        if wishlist_target is not None:
+            if attempt:
+                con.execute(
+                    "UPDATE librarr_imports SET candidate_id=?,status='pending',error=NULL,updated_at=CURRENT_TIMESTAMP "
+                    "WHERE idempotency_key=?",
+                    (candidate_id, key),
+                )
+            else:
+                con.execute(
+                    "INSERT INTO librarr_imports(candidate_id,idempotency_key,status) VALUES(?,?,'pending')",
+                    (candidate_id, key),
+                )
+    if wishlist_target is None:
+        try:
+            wishlist_target = await resolve_service_target_async(
+                raw_librarr_url,
+                "/api/wishlist",
+                allowed_hosts=allowed,
             )
-        else:
-            con.execute(
-                "INSERT INTO librarr_imports(candidate_id,idempotency_key,status) VALUES(?,?,'pending')",
-                (candidate_id, key),
-            )
+        except ValueError as exc:
+            raise HTTPException(
+                502,
+                f"Librarr request failed: {safe_error_message(exc, limit=1000)}",
+            ) from exc
+        with transaction() as con:
+            attempt = con.execute(
+                "SELECT status FROM librarr_imports WHERE idempotency_key=?",
+                (key,),
+            ).fetchone()
+            if attempt and attempt["status"] == "pending":
+                raise HTTPException(409, "This book is already being imported")
+            if attempt:
+                con.execute(
+                    "UPDATE librarr_imports SET candidate_id=?,status='pending',error=NULL,updated_at=CURRENT_TIMESTAMP "
+                    "WHERE idempotency_key=?",
+                    (candidate_id, key),
+                )
+            else:
+                con.execute(
+                    "INSERT INTO librarr_imports(candidate_id,idempotency_key,status) VALUES(?,?,'pending')",
+                    (candidate_id, key),
+                )
     try:
         async with httpx.AsyncClient(timeout=15, follow_redirects=False, trust_env=False) as client:
-            _response, body = await stream_bytes_async(
-                client,
+            _response, body = await send_pinned_bytes_async(
                 "POST",
-                f"{raw_librarr_url.rstrip('/')}/api/wishlist",
+                wishlist_target,
+                client=client,
                 headers={"X-Api-Key": librarr_api_key, "Idempotency-Key": key},
                 json={"title": candidate["title"], "author": candidate["author"], "media_type": media_type},
                 max_bytes=settings.librarr_max_bytes,
@@ -9624,42 +11372,120 @@ async def download_librarr(payload: LibrarrDownloadIn):
     except ValueError as exc:
         raise HTTPException(400, safe_error_message(exc)) from exc
 
+_DISCONNECTED_IMPORT_HEADERS = {"Cache-Control": "no-store"}
+
+
 @fenced_async
-async def _import_csv_upload(file: UploadFile):
+async def _import_csv_upload(file: UploadFile, request: Request | None = None):
     content = bytearray()
     while chunk := await file.read(1024 * 1024):
         content.extend(chunk)
-        if len(content) > 10_000_000: raise HTTPException(413, "CSV is larger than 10 MB")
-    try:
+        if len(content) > 10_000_000:
+            raise HTTPException(413, "CSV is larger than 10 MB")
+        if await _is_request_disconnected(request):
+            return JSONResponse(
+                {"detail": "Client disconnected"},
+                status_code=499,
+                headers=_DISCONNECTED_IMPORT_HEADERS,
+            )
+    if await _is_request_disconnected(request):
+        return JSONResponse(
+            {"detail": "Client disconnected"},
+            status_code=499,
+            headers=_DISCONNECTED_IMPORT_HEADERS,
+        )
+
+    async def _run_serialized_import() -> dict[str, Any]:
         async with ingestion.serialize_profile_import():
             return await ingestion.run_in_import_worker(
                 _import_csv_and_enqueue_jobs, bytes(content)
             )
+
+    try:
+        if request is None:
+            return await _run_serialized_import()
+
+        disconnected = False
+
+        async def _watch_disconnect(target: asyncio.Task[dict[str, Any]]) -> None:
+            nonlocal disconnected
+            while not target.done():
+                if await _is_request_disconnected(request):
+                    disconnected = True
+                    target.cancel()
+                    return
+                await asyncio.sleep(0.02)
+
+        import_task = asyncio.create_task(_run_serialized_import())
+        watcher_task = asyncio.create_task(_watch_disconnect(import_task))
+        try:
+            return await import_task
+        except asyncio.CancelledError:
+            if not import_task.done():
+                import_task.cancel()
+                while not import_task.done():
+                    try:
+                        await asyncio.shield(import_task)
+                    except asyncio.CancelledError:
+                        continue
+                    except Exception:
+                        break
+                if import_task.done() and not import_task.cancelled():
+                    import_task.exception()
+            if disconnected or await _is_request_disconnected(request):
+                return JSONResponse(
+                    {"detail": "Client disconnected"},
+                    status_code=499,
+                    headers=_DISCONNECTED_IMPORT_HEADERS,
+                )
+            raise
+        finally:
+            if not watcher_task.done():
+                watcher_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await watcher_task
     except ValueError as exc:
         raise HTTPException(400, safe_error_message(exc)) from exc
 
 
 def _import_csv_and_enqueue_jobs(content: bytes) -> dict[str, Any]:
-    result = import_csv(content, include_shelves=True)
-    enqueue_job("read_work_identities", dedupe=True)
+    ingestion._check_import_worker_abort()
+    queued_job_id: str | None = None
+    if import_csv is ingestion.import_csv:
+        def _enqueue_in_import_transaction(con) -> None:
+            nonlocal queued_job_id
+            ingestion._check_import_worker_abort()
+            queued_job_id = enqueue_followup_job("score", connection=con)
+            enqueue_followup_job("read_work_identities", connection=con)
+
+        result = import_csv(
+            content,
+            include_shelves=True,
+            before_commit=_enqueue_in_import_transaction,
+        )
+    else:
+        result = import_csv(content, include_shelves=True)
+        ingestion._check_import_worker_abort()
+        queued_job_id = enqueue_followup_job("score")
+        enqueue_followup_job("read_work_identities")
     shelves = result["shelves"]
     return {
         "imported": result["imported"],
         "source": result["source"],
         "shelves": shelves,
         "shelf_items": sum(int(v) for v in shelves.values()) if isinstance(shelves, dict) else 0,
-        "job_id": enqueue_job("score", dedupe=True),
+        "job_id": queued_job_id,
     }
 
 
 @app.post("/api/import/csv")
-async def reading_csv(file: UploadFile = File(...)):
-    return await _import_csv_upload(file)
+async def reading_csv(request: Request, file: UploadFile = File(...)):
+    return await _import_csv_upload(file, request)
 
 
 @app.post("/api/import/goodreads/csv")
-async def goodreads_csv(file: UploadFile = File(...)):
-    return await _import_csv_upload(file)
+async def goodreads_csv(request: Request, file: UploadFile = File(...)):
+    return await _import_csv_upload(file, request)
 
 
 @fenced_async
@@ -9787,15 +11613,28 @@ async def goodreads_rss(payload: UrlIn):
     try: result = await _sync_goodreads_rss(str(payload.url))
     except (ValueError,httpx.HTTPError) as exc: raise HTTPException(400,safe_error_message(exc))
     job_id = await ingestion.run_in_import_worker(
-        enqueue_job, "score", dedupe=True
+        enqueue_followup_job, "score"
     )
     return {**result, "job_id": job_id}
 
 @app.post("/api/sources/preview")
 async def source_preview(payload: SourcePreviewIn):
     _reject_inline_nyt_key(str(payload.url))
-    try: return await preview_source(str(payload.url), payload.filters.model_dump())
-    except (ValueError,httpx.HTTPError) as exc: raise HTTPException(400,safe_error_message(exc))
+    preview_params = inspect.signature(preview_source).parameters
+    preview_kwargs: dict[str, Any] = {}
+    if "lifecycle" in preview_params or any(
+        param.kind == inspect.Parameter.VAR_KEYWORD
+        for param in preview_params.values()
+    ):
+        preview_kwargs["lifecycle"] = payload.lifecycle
+    try:
+        return await preview_source(
+            str(payload.url),
+            payload.filters.model_dump(),
+            **preview_kwargs,
+        )
+    except (ValueError, httpx.HTTPError) as exc:
+        raise HTTPException(400, safe_error_message(exc))
 
 def _reject_inline_nyt_key(url: str):
     parsed = urlparse(url)
@@ -9861,7 +11700,7 @@ def add_pasted_source(payload: PastedSourceIn):
         raise HTTPException(500, "Could not create pasted list source.")
     source_dict = dict(created)
     imported = ingest_pasted_source(source_dict, items)
-    job_id = enqueue_job("score", dedupe=True)
+    job_id = enqueue_followup_job("score")
     updated = row("SELECT * FROM sources WHERE id=?", (source_id,))
     return {
         "id": source_id,
@@ -9873,17 +11712,110 @@ def add_pasted_source(payload: PastedSourceIn):
 
 @app.post("/api/sources")
 def add_source(payload: SourceIn):
-    _reject_inline_nyt_key(str(payload.url))
-    try: validate_public_url(str(payload.url))
-    except ValueError as exc: raise HTTPException(400,safe_error_message(exc))
+    normalized_url = str(payload.url)
+    _reject_inline_nyt_key(normalized_url)
+    try:
+        validate_public_url(normalized_url)
+    except ValueError as exc:
+        raise HTTPException(400, safe_error_message(exc)) from exc
+    cleaned_name = payload.name.strip()
+    if len(cleaned_name) < 2 or len(cleaned_name) > 100:
+        raise HTTPException(400, "Source name must be between 2 and 100 characters")
+    canonical_target = _canonical_url_key(normalized_url)
+    filters_dict = payload.filters.model_dump()
+    filters_json = json.dumps(filters_dict)
+    reactivated = False
+    source_id: int | None = None
     with transaction() as con:
-        try: cursor=con.execute("INSERT INTO sources(name,url,enabled,weight,lifecycle,filters) VALUES(?,?,?,?,?,?)",(payload.name,str(payload.url),payload.enabled,payload.weight,payload.lifecycle,json.dumps(payload.filters.model_dump())))
-        except Exception as exc: raise HTTPException(409,"Source already exists") from exc
-        created = con.execute("SELECT * FROM sources WHERE id=?", (cursor.lastrowid,)).fetchone()
-    job_id = enqueue_job(f"source:{cursor.lastrowid}", dedupe=True) if payload.enabled else None
+        existing = con.execute(
+            "SELECT * FROM sources WHERE url=?",
+            (normalized_url,),
+        ).fetchone()
+        if existing is None:
+            for candidate_source in con.execute("SELECT * FROM sources").fetchall():
+                stored_url = str(candidate_source["url"] or "").strip()
+                if stored_url and _canonical_url_key(stored_url) == canonical_target:
+                    existing = candidate_source
+                    break
+        if existing is not None:
+            if (
+                existing["enabled"]
+                or not _is_custom_source(existing)
+                or not payload.enabled
+            ):
+                raise HTTPException(409, "Source already exists")
+            source_id = int(existing["id"])
+            reactivated = True
+            try:
+                if payload.lifecycle == "one_time":
+                    con.execute(
+                        "UPDATE sources SET name=?,url=?,enabled=1,weight=?,lifecycle=?,filters=?,"
+                        "last_scanned_at=NULL,last_attempted_at=NULL WHERE id=?",
+                        (
+                            cleaned_name,
+                            normalized_url,
+                            payload.weight,
+                            payload.lifecycle,
+                            filters_json,
+                            source_id,
+                        ),
+                    )
+                else:
+                    con.execute(
+                        "UPDATE sources SET name=?,url=?,enabled=1,weight=?,lifecycle=?,filters=? WHERE id=?",
+                        (
+                            cleaned_name,
+                            normalized_url,
+                            payload.weight,
+                            payload.lifecycle,
+                            filters_json,
+                            source_id,
+                        ),
+                    )
+            except sqlite3.IntegrityError as exc:
+                raise HTTPException(409, "Source already exists") from exc
+            reconcile_reenabled_sources(con, (source_id,))
+            created = con.execute(
+                "SELECT * FROM sources WHERE id=?", (source_id,)
+            ).fetchone()
+        else:
+            try:
+                cursor = con.execute(
+                    "INSERT INTO sources(name,url,enabled,weight,lifecycle,filters) VALUES(?,?,?,?,?,?)",
+                    (
+                        cleaned_name,
+                        normalized_url,
+                        payload.enabled,
+                        payload.weight,
+                        payload.lifecycle,
+                        filters_json,
+                    ),
+                )
+            except Exception as exc:
+                raise HTTPException(409, "Source already exists") from exc
+            source_id = int(cursor.lastrowid) if cursor.lastrowid is not None else None
+            created = con.execute(
+                "SELECT * FROM sources WHERE id=?", (source_id,)
+            ).fetchone()
+    if reactivated and source_id is not None:
+        _bump_source_scan_generation(source_id)
+        job_id = enqueue_followup_job(f"source:{source_id}")
+        return {
+            "id": source_id,
+            "reactivated": True,
+            "filters": filters_dict,
+            "job_id": job_id,
+            "source": _serialize_source(created) if created else None,
+            "candidate_eligibility": _candidate_eligibility_patches(),
+        }
+    job_id = (
+        enqueue_followup_job(f"source:{source_id}")
+        if payload.enabled and source_id is not None
+        else None
+    )
     return {
-        "id": cursor.lastrowid,
-        "filters": payload.filters.model_dump(),
+        "id": source_id,
+        "filters": filters_dict,
         "job_id": job_id,
         "source": _serialize_source(created) if created else None,
     }
@@ -10064,7 +11996,7 @@ async def _import_opml_request(
     )
 
     try:
-        return await asyncio.to_thread(
+        result = await asyncio.to_thread(
             import_opml_sources,
             content,
             lifecycle=lifecycle_literal,
@@ -10076,6 +12008,17 @@ async def _import_opml_request(
         raise HTTPException(413, safe_error_message(exc)) from exc
     except ValueError as exc:
         raise HTTPException(400, safe_error_message(exc)) from exc
+    reactivated_ids = result.get("reactivated_source_ids") or []
+    if reactivated_ids:
+        for reactivated_id in reactivated_ids:
+            _bump_source_scan_generation(int(reactivated_id))
+        result = {
+            **result,
+            "candidate_eligibility": await asyncio.to_thread(
+                _candidate_eligibility_patches
+            ),
+        }
+    return result
 
 
 @app.get("/api/sources/opml")
@@ -10103,7 +12046,7 @@ def _is_builtin_demo_source(source) -> bool:
 
 
 def _completed_one_time_snapshot(source) -> bool:
-    return source["lifecycle"] == "one_time" and bool(source["last_scanned_at"])
+    return source["lifecycle"] == "one_time" and _one_time_source_completed(source)
 
 
 def _toggle_source_row(con, source_id: int, source) -> tuple[bool, int, int, int]:
@@ -10118,20 +12061,24 @@ def _toggle_source_row(con, source_id: int, source) -> tuple[bool, int, int, int
                 (source_id,),
             ).fetchone()["count"]
         )
+    reset_attempt = int(
+        became_enabled
+        and source["lifecycle"] == "one_time"
+        and not _one_time_source_completed(source)
+    )
     con.execute(
         "UPDATE sources SET enabled=1-enabled, "
-        "last_attempted_at=CASE WHEN enabled=0 AND lifecycle='one_time' "
-        "AND last_scanned_at IS NULL THEN NULL ELSE last_attempted_at END "
+        "last_attempted_at=CASE WHEN ?=1 THEN NULL ELSE last_attempted_at END "
         "WHERE id=?",
-        (source_id,),
+        (reset_attempt, source_id),
     )
-    recompute_candidate_sources(con, source_id=source_id)
     if not became_enabled:
+        recompute_candidate_sources(con, source_id=source_id)
         demoted_candidates = demote_orphaned_recommended_candidates(con, source_id=source_id)
         if _is_builtin_demo_source(source):
             purged_demo = purge_demo_reads(con)
     else:
-        reconcile_hidden_candidates(con)
+        reconcile_reenabled_sources(con, (source_id,))
     return (
         became_enabled,
         purged_demo,
@@ -10142,13 +12089,13 @@ def _toggle_source_row(con, source_id: int, source) -> tuple[bool, int, int, int
 
 def _source_toggle_job_id(
     source_id: int, source, became_enabled: bool, purged_demo: int
-) -> int | None:
+) -> str | None:
     if became_enabled and source["kind"] not in {"builtin", "association"}:
         if _completed_one_time_snapshot(source):
-            return enqueue_job("score", dedupe=True)
-        return enqueue_job(f"source:{source_id}", dedupe=True)
+            return enqueue_followup_job("score")
+        return enqueue_followup_job(f"source:{source_id}")
     if _is_builtin_demo_source(source) and (purged_demo > 0 or became_enabled):
-        return enqueue_job("score", dedupe=True)
+        return enqueue_followup_job("score")
     return None
 
 
@@ -10156,7 +12103,8 @@ def _source_toggle_job_id(
 def toggle_default_source():
     with transaction() as con:
         source = con.execute(
-            "SELECT id,url,enabled,kind,lifecycle,last_scanned_at FROM sources WHERE is_default=1 ORDER BY name,id LIMIT 1"
+            "SELECT id,url,enabled,kind,lifecycle,last_scanned_at,last_attempted_at,last_status "
+            "FROM sources WHERE is_default=1 ORDER BY name,id LIMIT 1"
         ).fetchone()
         if not source:
             raise HTTPException(404, "Default source not found.")
@@ -10186,7 +12134,11 @@ def toggle_default_source():
 @app.put("/api/sources/{source_id}/toggle")
 def toggle_source(source_id:int):
     with transaction() as con:
-        source = con.execute("SELECT url,enabled,kind,lifecycle,last_scanned_at FROM sources WHERE id=?", (source_id,)).fetchone()
+        source = con.execute(
+            "SELECT id,url,enabled,kind,lifecycle,last_scanned_at,last_attempted_at,last_status "
+            "FROM sources WHERE id=?",
+            (source_id,),
+        ).fetchone()
         if not source: raise HTTPException(404,"Source not found")
         (
             became_enabled,
@@ -10199,12 +12151,12 @@ def toggle_source(source_id:int):
         ).fetchone()
     if became_enabled and source["kind"] not in {"builtin", "association"}:
         if _completed_one_time_snapshot(source):
-            job_id = enqueue_job("score", dedupe=True)
+            job_id = enqueue_followup_job("score")
         else:
             _bump_source_scan_generation(source_id)
             job_id = enqueue_followup_job(f"source:{source_id}")
     elif _is_builtin_demo_source(source) and (purged_demo > 0 or became_enabled):
-        job_id = enqueue_job("score", dedupe=True)
+        job_id = enqueue_followup_job("score")
     else:
         job_id = None
     return {
@@ -10244,17 +12196,36 @@ def update_nyt_settings(payload: NYTApiKeyIn):
 
 
 def _one_time_source_completed(source) -> bool:
+    last_status = str(source["last_status"] or "")
     return bool(
         source["last_scanned_at"]
         or (
             source["last_attempted_at"]
-            and str(source["last_status"] or "")
-            in {"empty:0", "filtered:0", "unverified:0"}
+            and (
+                last_status in {"empty:0", "filtered:0", "unverified:0"}
+                or last_status.startswith("deferred:")
+            )
         )
     )
 
 
 def _clear_google_books_metadata_lockouts(con) -> bool:
+    requeued_fallbacks = con.execute(
+        """UPDATE candidate_quality
+        SET audited_at=NULL,
+            metadata_checked_at=NULL,
+            metadata_retry_status='',
+            updated_at=CURRENT_TIMESTAMP
+        WHERE quality_status='accepted'
+          AND flags_json LIKE '%catalog_primary_unavailable%'
+          AND (
+            metadata_retry_status IN ('google_books_transient', 'google_books_error')
+            OR provider='apple_books'
+          )
+          AND candidate_id IN (
+            SELECT id FROM candidates WHERE status!='rejected'
+          )"""
+    ).rowcount
     con.execute(
         """UPDATE candidate_quality
         SET metadata_checked_at=NULL,
@@ -10266,7 +12237,7 @@ def _clear_google_books_metadata_lockouts(con) -> bool:
             SELECT id FROM candidates WHERE status!='rejected'
           )"""
     )
-    requeued = con.execute(
+    requeued_quarantines = con.execute(
         """UPDATE candidate_quality
         SET quality_status='pending',
             metadata_retry_status='',
@@ -10323,16 +12294,20 @@ def _clear_google_books_metadata_lockouts(con) -> bool:
               )
           )"""
     )
-    return bool(requeued)
+    return bool(requeued_fallbacks or requeued_quarantines)
 
 
-def _queue_google_books_metadata_recovery(*, requeued_quality: bool) -> dict[str, int | None]:
-    job_ids = {
+def _queue_google_books_metadata_recovery(*, requeued_quality: bool) -> dict[str, str | int | None]:
+    job_ids: dict[str, str | int | None] = {
         "metadata": enqueue_job("metadata", dedupe=True),
         "read_metadata": enqueue_job("read_metadata", dedupe=True),
     }
     if requeued_quality:
-        _enqueue_candidate_quality_followup()
+        _set_quality_recovery_settings(**{QUALITY_RECOVERY_CHAIN_DEFERRED_UNTIL_KEY: ""})
+        recovery_job_id = _enqueue_candidate_quality_followup() or enqueue_job(
+            "candidate_quality_recovery", dedupe=True
+        )
+        job_ids["candidate_quality_recovery"] = recovery_job_id
     return job_ids
 
 
@@ -11179,6 +13154,328 @@ async def discover_llm_models(payload: LLMModelsDiscoverIn):
     )
 
 
+async def _resolve_embedding_models_response(
+    *,
+    backend: str,
+    url: str = "",
+    api_key: str = "",
+    use_saved_key: bool = False,
+) -> dict[str, Any]:
+    resolved_backend = str(backend or "").strip().lower()
+    if resolved_backend not in SUPPORTED_EMBEDDING_BACKENDS:
+        raise HTTPException(
+            400,
+            "Unsupported embedding backend; expected local, fastembed, ollama, or openai-compatible",
+        )
+    if resolved_backend == "local":
+        return {
+            "backend": "local",
+            "url": "",
+            "models": [{"id": "hashing-768", "name": "hashing-768"}],
+        }
+    if resolved_backend == "fastembed":
+        return {
+            "backend": "fastembed",
+            "url": "",
+            "models": [dict(entry) for entry in FASTEMBED_MODEL_PRESETS],
+        }
+
+    current = await asyncio.to_thread(private_settings)
+    stored_backend = str(
+        current.get("embedding_backend") or settings.embedding_backend
+    ).strip().lower()
+    stored_url = str(current.get("embedding_url") or "").strip()
+    target_url = str(url or "").strip()
+    if not target_url:
+        if stored_backend == resolved_backend and stored_url:
+            target_url = stored_url
+        elif resolved_backend == "ollama":
+            target_url = (
+                str(settings.embedding_url or "http://ollama:11434").strip()
+                or "http://ollama:11434"
+            )
+    if not target_url:
+        raise HTTPException(
+            400, "Remote embedding providers require an endpoint URL"
+        )
+
+    supplied_key = str(api_key or "").strip()
+    if supplied_key:
+        resolved_key = supplied_key
+    elif use_saved_key:
+        if not _saved_embedding_target_matches(
+            current,
+            target_backend=resolved_backend,
+            target_url=target_url,
+        ):
+            raise HTTPException(
+                400,
+                "Saved embedding API key can only be reused when the backend and endpoint origin match the saved settings",
+            )
+        resolved_key = _resolve_saved_embedding_api_key(
+            current,
+            target_backend=resolved_backend,
+            target_url=target_url,
+        )
+        if not resolved_key:
+            raise HTTPException(
+                400, "No saved API key is available for this embedding endpoint"
+            )
+    else:
+        resolved_key = ""
+
+    try:
+        parsed = urlparse(target_url)
+        if parsed.scheme not in {"http", "https"}:
+            raise ValueError("embedding URL must use HTTP or HTTPS")
+        if (
+            not parsed.hostname
+            or parsed.username
+            or parsed.password
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError(
+                "embedding URL cannot contain credentials, query parameters, or fragments"
+            )
+        await asyncio.to_thread(_validate_embedding_service_url, target_url)
+    except ValueError as exc:
+        raise HTTPException(
+            400,
+            sanitize_embedding_error(exc, api_key=resolved_key or supplied_key),
+        ) from exc
+
+    try:
+        models = await discover_embedding_models(
+            backend=resolved_backend,
+            url=target_url,
+            api_key=resolved_key,
+        )
+    except ResponseBoundsError as exc:
+        raise HTTPException(
+            502,
+            f"Unable to fetch models from {resolved_backend} endpoint: {sanitize_embedding_error(exc, api_key=resolved_key)}",
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            400, sanitize_embedding_error(exc, api_key=resolved_key)
+        ) from exc
+    except Exception as exc:
+        raise HTTPException(
+            502,
+            f"Unable to fetch models from {resolved_backend} endpoint: {sanitize_embedding_error(exc, api_key=resolved_key)}",
+        ) from exc
+
+    return {
+        "backend": resolved_backend,
+        "url": target_url,
+        "models": models,
+    }
+
+
+@app.get("/api/embeddings/models")
+async def embedding_models_catalog(
+    backend: str = "ollama",
+    url: str = "",
+):
+    """Return presets for in-process embedding backends or discover remote models without saved credentials."""
+    return await _resolve_embedding_models_response(
+        backend=backend,
+        url=url,
+        use_saved_key=False,
+    )
+
+
+@app.post("/api/embeddings/models")
+async def discover_embedding_models_route(payload: EmbeddingModelsDiscoverIn):
+    raw_backend = (
+        "ollama"
+        if payload.backend is None
+        else (payload.backend.strip() or "ollama")
+    )
+    return await _resolve_embedding_models_response(
+        backend=raw_backend,
+        url=payload.url,
+        api_key=(payload.api_key or "").strip(),
+        use_saved_key=payload.use_saved_key,
+    )
+
+
+async def _run_test_embedding_settings(
+    payload: EmbeddingTestIn,
+    *,
+    default_use_saved_key: bool | None,
+) -> dict[str, Any]:
+    current = await asyncio.to_thread(private_settings)
+    stored_backend = (
+        str(current.get("embedding_backend") or settings.embedding_backend)
+        .strip()
+        .lower()
+        or "local"
+    )
+    raw_backend = (
+        stored_backend
+        if payload.backend is None or not payload.backend.strip()
+        else payload.backend.strip().lower()
+    )
+    if raw_backend not in SUPPORTED_EMBEDDING_BACKENDS:
+        raise HTTPException(400, "Unsupported embedding backend")
+
+    raw_url = str(payload.url or "").strip()
+    if raw_backend in IN_PROCESS_EMBEDDING_BACKENDS:
+        effective_url = ""
+    elif raw_url:
+        effective_url = raw_url
+    else:
+        stored_url = str(current.get("embedding_url") or "").strip()
+        if stored_backend == raw_backend and stored_url:
+            effective_url = stored_url
+        elif raw_backend == "ollama":
+            effective_url = (
+                str(settings.embedding_url or "http://ollama:11434").strip()
+                or "http://ollama:11434"
+            )
+        else:
+            effective_url = ""
+
+    raw_model = str(payload.model or "").strip()
+    if raw_backend == "local":
+        resolved_model = "hashing-768"
+    elif raw_model:
+        _, resolved_model = resolve_embedding_target(raw_backend, raw_model)
+    elif stored_backend == raw_backend and current.get("embedding_model"):
+        _, resolved_model = resolve_embedding_target(
+            raw_backend, current.get("embedding_model")
+        )
+    else:
+        _, resolved_model = resolve_embedding_target(raw_backend, "")
+
+    provided_key = (
+        "" if payload.clear_api_key else str(payload.api_key or "").strip()
+    )
+    effective_use_saved_key = (
+        default_use_saved_key
+        if payload.use_saved_key is None
+        else payload.use_saved_key
+    )
+    same_saved_target = _saved_embedding_target_matches(
+        current,
+        target_backend=raw_backend,
+        target_url=effective_url,
+    )
+    if payload.clear_api_key:
+        resolved_key = ""
+    elif provided_key:
+        resolved_key = provided_key
+    elif effective_use_saved_key is True:
+        if not same_saved_target:
+            raise HTTPException(
+                400,
+                "Saved embedding API key can only be reused when the backend and endpoint origin match the saved settings",
+            )
+        resolved_key = _resolve_saved_embedding_api_key(
+            current,
+            target_backend=raw_backend,
+            target_url=effective_url,
+        )
+        if not resolved_key:
+            raise HTTPException(
+                400, "No saved API key is available for this embedding endpoint"
+            )
+    elif effective_use_saved_key is None and same_saved_target:
+        resolved_key = _resolve_saved_embedding_api_key(
+            current,
+            target_backend=raw_backend,
+            target_url=effective_url,
+        )
+    else:
+        resolved_key = ""
+
+    try:
+        await asyncio.to_thread(
+            lambda: EngineSettings(
+                embedding_backend=raw_backend,
+                embedding_model=resolved_model,
+                embedding_url=effective_url,
+                embedding_api_key=resolved_key,
+            ).validate_values(
+                validate_embedding=True,
+                validate_librarr=False,
+                check_embedding_host=raw_backend in {"ollama", "openai-compatible"},
+                check_librarr_host=False,
+            )
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            400,
+            sanitize_embedding_error(exc, api_key=resolved_key or provided_key),
+        ) from exc
+
+    async def _probe_provider():
+        embedder = await asyncio.to_thread(
+            get_embedder,
+            raw_backend,
+            resolved_model,
+            effective_url,
+            resolved_key,
+        )
+        return embedder, await embedder.health()
+
+    try:
+        embedder, health = await asyncio.wait_for(
+            _probe_provider(),
+            timeout=EMBEDDING_VERIFICATION_TIMEOUT_SECONDS,
+        )
+    except TimeoutError as exc:
+        raise HTTPException(
+            502,
+            "Embedding connection test failed: verification timed out after 90 seconds",
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            400,
+            sanitize_embedding_error(exc, api_key=resolved_key),
+        ) from exc
+    except Exception as exc:
+        raise HTTPException(
+            502,
+            f"Embedding connection test failed: {sanitize_embedding_error(exc, api_key=resolved_key)}",
+        ) from exc
+
+    if not health.get("ok"):
+        raise HTTPException(
+            502,
+            f"Embedding connection test failed: {sanitize_embedding_error(health.get('error', 'unknown error'), api_key=resolved_key)}",
+        )
+
+    return {
+        "ok": True,
+        "checked": True,
+        "backend": getattr(embedder, "name", raw_backend),
+        "model": getattr(embedder, "model", resolved_model),
+        "dimensions": int(health.get("dimensions") or 0),
+        "latency_ms": int(health.get("latency_ms") or 0),
+    }
+
+
+@app.post("/api/settings/embeddings/test")
+async def test_embedding_settings(payload: EmbeddingTestIn = EmbeddingTestIn()):
+    return await _run_test_embedding_settings(
+        payload,
+        default_use_saved_key=None,
+    )
+
+
+@app.post("/api/embeddings/test")
+async def test_embedding_endpoint_alias(
+    payload: EmbeddingTestIn = EmbeddingTestIn(),
+):
+    return await _run_test_embedding_settings(
+        payload,
+        default_use_saved_key=False,
+    )
+
+
 def _validate_source_update_guardrails(source: dict[str, Any] | sqlite3.Row, payload: SourceUpdateIn):
     if source["kind"] in {"builtin", "association"} or source["is_default"]:
         if payload.name is not None:
@@ -11269,6 +13566,13 @@ def update_source(source_id: int, payload: SourceUpdateIn):
             payload.lifecycle is not None
             and payload.lifecycle != source["lifecycle"]
         )
+        switched_to_completed_one_time = bool(
+            lifecycle_changed
+            and payload.lifecycle == "one_time"
+            and not url_changed
+            and payload.filters is None
+            and _one_time_source_completed(source)
+        )
         if lifecycle_changed:
             updates.append("lifecycle=?")
             values.append(payload.lifecycle)
@@ -11278,7 +13582,11 @@ def update_source(source_id: int, payload: SourceUpdateIn):
             updates.append("last_status=NULL")
         elif effective_lifecycle == "one_time" and (
             payload.filters is not None
-            or (lifecycle_changed and payload.lifecycle == "one_time")
+            or (
+                lifecycle_changed
+                and payload.lifecycle == "one_time"
+                and not switched_to_completed_one_time
+            )
         ):
             updates.append("last_scanned_at=NULL")
             updates.append("last_attempted_at=NULL")
@@ -11304,7 +13612,7 @@ def update_source(source_id: int, payload: SourceUpdateIn):
     needs_source_scan = (
         url_changed
         or payload.filters is not None
-        or lifecycle_changed
+        or (lifecycle_changed and not switched_to_completed_one_time)
     )
     job_id = None
     if (
@@ -11315,9 +13623,9 @@ def update_source(source_id: int, payload: SourceUpdateIn):
         _bump_source_scan_generation(source_id)
         job_id = enqueue_followup_job(f"source:{source_id}")
         if payload.filters is not None:
-            enqueue_job("score", dedupe=True)
+            enqueue_followup_job("score")
     elif payload.filters is not None:
-        job_id = enqueue_job("score", dedupe=True)
+        job_id = enqueue_followup_job("score")
     updated_source = row("SELECT * FROM sources WHERE id=?", (source_id,))
     return {
         "id": source_id,
@@ -11349,6 +13657,7 @@ def refresh_source(source_id: int):
                 "UPDATE sources SET last_scanned_at=NULL, last_attempted_at=NULL WHERE id=?",
                 (source_id,),
             )
+        _reset_source_outage_quarantines(source_id, connection=con)
     _bump_source_scan_generation(source_id)
     job_id = enqueue_followup_job(f"source:{source_id}")
     updated_source = row("SELECT * FROM sources WHERE id=?", (source_id,))
@@ -11551,18 +13860,26 @@ def retry_digest_delivery(delivery_id: str):
 
 @app.post("/api/sync")
 def sync():
-    return {"job_id": enqueue_job("sync", dedupe=True)}
+    return {"job_id": enqueue_followup_job("sync")}
 
 @app.post("/api/score")
 def score():
-    return {"job_id": enqueue_job("score", dedupe=True)}
+    return {"job_id": enqueue_followup_job("score")}
 
 def _has_resumable_manual_sweep() -> bool:
     if private_setting(QUALITY_SWEEP_ACTIVE_KEY, "") == "1":
         return True
     if active_job("candidate_quality"):
         return True
-    return bool(get_candidate_quality_sweep_status().get("can_retry"))
+    sweep = get_candidate_quality_sweep_status()
+    if not sweep.get("can_retry"):
+        return False
+    job_id = str(sweep.get("job_id") or "").strip()
+    if not job_id:
+        return True
+    return bool(
+        row("SELECT 1 FROM jobs WHERE id=? AND kind='candidate_quality'", (job_id,))
+    )
 
 
 def _queue_candidate_audit(
@@ -11575,20 +13892,32 @@ def _queue_candidate_audit(
         effective_retry and effective_mode is None and not _has_resumable_manual_sweep()
     ):
         cutoff = _utc_audit_timestamp()
-        settings_updates = {
-            QUALITY_RETRY_QUARANTINED_BEFORE_KEY: cutoff,
-            QUALITY_RECOVERY_CHAIN_DEFERRED_UNTIL_KEY: "",
-        }
-        if not active_job("candidate_quality_recovery"):
-            settings_updates[QUALITY_RECOVERY_CHAIN_STARTED_AT_KEY] = ""
-        _set_quality_recovery_settings(**settings_updates)
+        with transaction() as con:
+            has_active_recovery = bool(
+                con.execute(
+                    "SELECT 1 FROM jobs WHERE kind='candidate_quality_recovery' "
+                    "AND status IN ('queued','running') LIMIT 1"
+                ).fetchone()
+            )
+            settings_updates = {
+                QUALITY_RETRY_QUARANTINED_BEFORE_KEY: cutoff,
+                QUALITY_RECOVERY_MANUAL_KEY: "1",
+                QUALITY_RECOVERY_CHAIN_DEFERRED_UNTIL_KEY: "",
+            }
+            if not has_active_recovery:
+                settings_updates[QUALITY_RECOVERY_CHAIN_STARTED_AT_KEY] = ""
+            upsert_settings(settings_updates, connection=con)
+            job_id = enqueue_job(
+                "candidate_quality_recovery", dedupe=True, connection=con
+            )
+        summary = quality_summary()
         queued: dict[str, Any] = {
-            "job_id": enqueue_job("candidate_quality_recovery", dedupe=True),
+            "job_id": job_id,
             "mode": "incremental",
             "retry_quarantined": True,
             "quarantine_retry_days": CATALOG_QUARANTINE_RETRY_DAYS,
+            "remaining": int(summary["audit"]["remaining"]),
         }
-        summary = quality_summary()
     else:
         queued = configure_candidate_quality_sweep(
             mode=effective_mode,
@@ -11657,7 +13986,7 @@ def candidate_quality():
 
 @app.post("/api/embeddings/rebuild")
 def rebuild_embeddings():
-    return {"job_id": enqueue_job("rebuild_embeddings", dedupe=True)}
+    return {"job_id": enqueue_followup_job("rebuild_embeddings")}
 
 @app.get("/api/jobs/{job_id}")
 def job(job_id:str):
@@ -11841,7 +14170,7 @@ def safe_association_settings(connection=None, private=None):
 
 def effective_llm_rerank_settings(connection=None, private=None) -> dict:
     if private is None:
-        private = private_settings(connection)
+        private = llm_rerank_settings(connection)
     enabled = (
         private["llm_rerank_enabled"] == "1"
         if "llm_rerank_enabled" in private
@@ -11948,9 +14277,20 @@ def safe_settings(
     return result
 
 
-def _create_api_token(name: str):
+def _create_api_token(payload: ApiTokenCreateIn):
+    expires_arg = (
+        payload.expires_at
+        if "expires_at" in payload.model_fields_set
+        else identity_store._UNSET
+    )
     try:
-        return identity_store.create_profile_api_token(current_profile_id() or "legacy", name)
+        return identity_store.create_profile_api_token(
+            current_profile_id() or "legacy",
+            payload.name,
+            scope=payload.scope,
+            expiration=payload.expiration,
+            expires_at=expires_arg,
+        )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 
@@ -11972,7 +14312,7 @@ def list_api_tokens():
 @app.post("/api/settings/api-tokens")
 @app.post("/api/tokens")
 def create_api_token(payload: ApiTokenCreateIn):
-    return _create_api_token(payload.name)
+    return _create_api_token(payload)
 
 
 @app.delete("/api/settings/api-tokens/{token_id}")
@@ -12019,24 +14359,6 @@ async def update_settings(payload: EngineSettings, request: Request):
         "librarr_api_key": payload.clear_librarr_api_key,
     }
 
-    def _merge_settings(stored: dict) -> tuple[dict, dict]:
-        base = {
-            "embedding_backend": stored.get("embedding_backend", settings.embedding_backend),
-            "embedding_model": stored.get("embedding_model", settings.embedding_model),
-            "embedding_url": stored.get("embedding_url", settings.embedding_url),
-            "embedding_api_key": stored.get("embedding_api_key", settings.embedding_api_key),
-            "librarr_url": stored.get("librarr_url", ""),
-            "librarr_api_key": stored.get("librarr_api_key", ""),
-            "librarr_media_type": stored.get("librarr_media_type", "audiobook"),
-        }
-        merged = {**base, **updates}
-        for key in ("embedding_api_key", "librarr_api_key"):
-            if not merged[key] and not clear_flags[key]:
-                merged[key] = stored.get(key, "")
-        return base, merged
-
-    current, _ = await asyncio.to_thread(_load_private_settings)
-    current_values, values = _merge_settings(current)
     effective_fields_set = set(payload.model_fields_set)
     if payload.clear_embedding_api_key:
         effective_fields_set.add("embedding_api_key")
@@ -12044,6 +14366,57 @@ async def update_settings(payload: EngineSettings, request: Request):
         effective_fields_set.add("librarr_api_key")
     has_embedding_fields = any(key in effective_fields_set for key in embedding_fields)
     has_librarr_fields = any(key in effective_fields_set for key in librarr_fields)
+
+    def _merge_settings(stored: dict) -> tuple[dict, dict, bool]:
+        stored_backend = stored.get("embedding_backend", settings.embedding_backend)
+        stored_url = stored.get("embedding_url", settings.embedding_url)
+        if "embedding_api_key" in stored:
+            base_embedding_key = stored.get("embedding_api_key", "")
+        elif _default_embedding_target_matches(
+            target_backend=stored_backend,
+            target_url=stored_url,
+        ):
+            base_embedding_key = settings.embedding_api_key
+        else:
+            base_embedding_key = ""
+        base = {
+            "embedding_backend": stored_backend,
+            "embedding_model": stored.get("embedding_model", settings.embedding_model),
+            "embedding_url": stored_url,
+            "embedding_api_key": base_embedding_key,
+            "librarr_url": stored.get("librarr_url", ""),
+            "librarr_api_key": stored.get("librarr_api_key", ""),
+            "librarr_media_type": stored.get("librarr_media_type", "audiobook"),
+        }
+        merged = {**base, **updates}
+        if not merged["librarr_api_key"] and not clear_flags["librarr_api_key"]:
+            merged["librarr_api_key"] = stored.get("librarr_api_key", "")
+
+        if not has_embedding_fields:
+            merged["embedding_api_key"] = base_embedding_key
+            return base, merged, True
+
+        same_embedding_target = _saved_embedding_target_matches(
+            stored,
+            target_backend=merged["embedding_backend"],
+            target_url=merged["embedding_url"],
+        )
+        if clear_flags["embedding_api_key"]:
+            merged["embedding_api_key"] = ""
+        elif updates.get("embedding_api_key"):
+            merged["embedding_api_key"] = updates["embedding_api_key"]
+        elif same_embedding_target:
+            merged["embedding_api_key"] = _resolve_saved_embedding_api_key(
+                stored,
+                target_backend=merged["embedding_backend"],
+                target_url=merged["embedding_url"],
+            )
+        else:
+            merged["embedding_api_key"] = ""
+        return base, merged, same_embedding_target
+
+    current, _ = await asyncio.to_thread(_load_private_settings)
+    current_values, values, _same_initial_target = _merge_settings(current)
     try:
         await asyncio.to_thread(
             lambda: EngineSettings(**values).validate_values(
@@ -12100,14 +14473,15 @@ async def update_settings(payload: EngineSettings, request: Request):
         except ValueError as exc:
             raise HTTPException(
                 400,
-                f"Embedding provider check failed: {safe_error_message(exc)}",
+                f"Embedding provider check failed: {sanitize_embedding_error(exc, api_key=values['embedding_api_key'])}",
             ) from exc
         if not health.get("ok"):
             raise HTTPException(
                 400,
-                f"Embedding provider check failed: {safe_error_message(health.get('error','unknown error'))}",
+                f"Embedding provider check failed: {sanitize_embedding_error(health.get('error', 'unknown error'), api_key=values['embedding_api_key'])}",
             )
         resolved_test_backend = getattr(test, "name", values["embedding_backend"])
+        health = {**health, "checked": True}
         updates["embedding_backend"] = resolved_test_backend
         updates["embedding_model"] = test.model
         values["embedding_backend"] = resolved_test_backend
@@ -12131,7 +14505,7 @@ async def update_settings(payload: EngineSettings, request: Request):
         with transaction() as con:
             stored_tx, unreadable_tx = _load_private_settings(con)
             stored_before = stored_tx
-            before_values, final_values = _merge_settings(stored_before)
+            before_values, final_values, same_tx_target = _merge_settings(stored_before)
             if (
                 not payload.clear_librarr_api_key
                 and "librarr_url" in effective_fields_set
@@ -12152,7 +14526,9 @@ async def update_settings(payload: EngineSettings, request: Request):
             untouched_engine_secrets = [
                 key
                 for key in ("embedding_api_key", "librarr_api_key")
-                if not clear_flags[key] and not updates.get(key)
+                if not clear_flags[key]
+                and not updates.get(key)
+                and (key != "embedding_api_key" or same_tx_target)
             ]
             to_write = filter_untouched_unreadable_writes(
                 final_values, unreadable_tx, untouched_engine_secrets
@@ -12192,6 +14568,7 @@ async def update_settings(payload: EngineSettings, request: Request):
 
 
 bearer_scheme = HTTPBearer(auto_error=False)
+READ_ONLY_HTTP_METHODS: frozenset[str] = frozenset({"GET", "HEAD", "OPTIONS"})
 
 
 def require_api_token(
@@ -12208,22 +14585,30 @@ def require_api_token(
 
     cached = getattr(request.state, "api_token", None)
     if cached:
-        return cached
-    candidate = credentials.credentials.strip() if credentials else ""
-    api_key = x_api_key.strip() if x_api_key else ""
-    if candidate and api_key and not hmac.compare_digest(candidate.encode(), api_key.encode()):
+        found = cached
+    else:
+        candidate = credentials.credentials.strip() if credentials else ""
+        api_key = x_api_key.strip() if x_api_key else ""
+        if candidate and api_key and not hmac.compare_digest(candidate.encode(), api_key.encode()):
+            raise HTTPException(
+                status_code=401,
+                detail="A valid API token is required",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        candidate = candidate or api_key
+        found = identity_store.authenticate_api_token(candidate)
+        if not found:
+            raise HTTPException(
+                status_code=401,
+                detail="A valid API token is required",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+    token_scope = found.get("scope") or "read_write"
+    if request.method.upper() not in READ_ONLY_HTTP_METHODS and token_scope != "read_write":
         raise HTTPException(
-            status_code=401,
-            detail="A valid API token is required",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-    candidate = candidate or api_key
-    found = identity_store.authenticate_api_token(candidate)
-    if not found:
-        raise HTTPException(
-            status_code=401,
-            detail="A valid API token is required",
-            headers={"WWW-Authenticate": "Bearer"},
+            status_code=403,
+            detail="This API token has read-only access",
+            headers={"Cache-Control": "no-store"},
         )
     return found
 
