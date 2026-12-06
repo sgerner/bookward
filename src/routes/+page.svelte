@@ -4059,6 +4059,7 @@
       beforeUpdate: () => closeMarkRead(),
       commit: (result?: ActionResultLike) => {
         change?.commit?.(result);
+        closeMarkRead({ force: true });
       },
       rollback: () => change?.rollback?.(),
     };
@@ -4793,7 +4794,14 @@
       preserveOpener: true,
     });
   }
-  function closeMarkRead() {
+  function closeMarkRead(options?: { force?: boolean }) {
+    if (
+      options?.force !== true &&
+      markReadBook &&
+      isPending(`shortlist-read-${markReadBook.id}`)
+    ) {
+      return;
+    }
     markReadOpenRequestId += 1;
     markReadChunkLoadingBookId = null;
     markReadBook = null;

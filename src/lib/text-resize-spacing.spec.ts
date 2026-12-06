@@ -227,14 +227,20 @@ async function buildRealComponentHarnessUncached(): Promise<HarnessAssets> {
             const onSubmit = (event) => {
               event.preventDefault();
               if (typeof submit === 'function') {
-                submit({
+                let cancelled = false;
+                const handleResult = submit({
                   action: new URL(formElement.action || window.location.href),
                   formData: new FormData(formElement),
                   formElement,
                   controller: new AbortController(),
                   submitter: event.submitter ?? null,
-                  cancel: () => {},
+                  cancel: () => {
+                    cancelled = true;
+                  },
                 });
+                if (!cancelled && typeof handleResult === 'function') {
+                  window.__lastEnhanceResultHandler = handleResult;
+                }
               }
             };
             formElement.addEventListener('submit', onSubmit);
@@ -2719,6 +2725,370 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
           },
           { disableSmoothScrolling: false },
         );
+      });
+    },
+    90_000,
+  );
+
+  it(
+    "pins MarkReadModal footer with wide completion date at 1280x800, preserves single-scroll reflow at 320x256, rejects invalid dates pre-optimistically with aria-invalid, and blocks dismissal while saving",
+    async () => {
+      const chromeBinary = resolveChromeBinary();
+      const assets = await buildRealComponentHarness();
+      const homeData = {
+        ...createHomeFixtureData(),
+        digestReview: { requested: false, ids: [], books: [] },
+      };
+
+      await withHarnessServer(assets, async (baseUrl) => {
+        await withHeadlessChrome(chromeBinary, async (cdp) => {
+          await cdp.send("Emulation.setDeviceMetricsOverride", {
+            width: 1280,
+            height: 800,
+            deviceScaleFactor: 2,
+            mobile: false,
+          });
+          await cdp.send("Page.navigate", { url: `${baseUrl}/?view=saved` });
+          for (let attempt = 0; attempt < 60; attempt++) {
+            const ready = await cdp.eval<boolean>(
+              "Boolean(window.__harness && typeof window.__harness.mountRoute === 'function')",
+            );
+            if (ready) break;
+            await new Promise((r) => setTimeout(r, 50));
+          }
+
+          await cdp.eval(
+            `window.__harness.mountRoute('home', { data: ${JSON.stringify(homeData)}, form: null }, { href: '${baseUrl}/?view=saved' })`,
+          );
+
+          await cdp.eval(`(() => {
+            const markBtn = document.querySelector('button[aria-label^="Mark Read:"]');
+            markBtn.focus();
+            markBtn.click();
+          })()`);
+
+          const desktopMetrics = await cdp.eval<{
+            dialogDisplay: string;
+            dialogFlexDirection: string;
+            dialogOverflowY: string;
+            headerShrink: string;
+            footerShrink: string;
+            bodyOverflowY: string;
+            footerVisibleWithoutOuterScroll: boolean;
+            buttonsUnclipped: boolean;
+            dateInputWidth: number;
+            placeholderFitsWithoutClipping: boolean;
+          }>(`(async () => {
+            for (let i = 0; i < 40 && !document.querySelector('dialog[open][aria-labelledby="mark-read-title"]'); i++) {
+              await new Promise((r) => setTimeout(r, 20));
+            }
+            const dialog = document.querySelector('dialog[open][aria-labelledby="mark-read-title"]');
+            const [, header, form] = Array.from(dialog.children);
+            const [body, footer] = Array.from(form.children);
+            const dateInput = dialog.querySelector('#mark-read-date');
+            const dialogCs = getComputedStyle(dialog);
+            const headerCs = getComputedStyle(header);
+            const footerCs = getComputedStyle(footer);
+            const bodyCs = getComputedStyle(body);
+            const inputCs = getComputedStyle(dateInput);
+
+            const dr = dialog.getBoundingClientRect();
+            const fr = footer.getBoundingClientRect();
+            const footerBtns = Array.from(footer.querySelectorAll('button'));
+            const buttonsUnclipped = footerBtns.every(
+              (btn) =>
+                btn.scrollWidth <= btn.clientWidth + 2 &&
+                btn.getBoundingClientRect().bottom <= dr.bottom + 1.5 &&
+                btn.getBoundingClientRect().top >= dr.top - 1.5,
+            );
+
+            const canvas = document.createElement('canvas');
+            const ctx = canvas.getContext('2d');
+            ctx.font = \`\${inputCs.fontStyle} \${inputCs.fontWeight} \${inputCs.fontSize} \${inputCs.fontFamily}\`;
+            const placeholderWidth = ctx.measureText(dateInput.placeholder).width;
+            const innerWidth =
+              dateInput.clientWidth -
+              parseFloat(inputCs.paddingLeft) -
+              parseFloat(inputCs.paddingRight);
+
+            return {
+              dialogDisplay: dialogCs.display,
+              dialogFlexDirection: dialogCs.flexDirection,
+              dialogOverflowY: dialogCs.overflowY,
+              headerShrink: headerCs.flexShrink,
+              footerShrink: footerCs.flexShrink,
+              bodyOverflowY: bodyCs.overflowY,
+              footerVisibleWithoutOuterScroll:
+                dialog.scrollTop === 0 && fr.bottom <= dr.bottom + 1.5 && fr.top >= dr.top,
+              buttonsUnclipped,
+              dateInputWidth: Math.round(dateInput.getBoundingClientRect().width),
+              placeholderFitsWithoutClipping: placeholderWidth <= innerWidth,
+            };
+          })()`);
+
+          expect(desktopMetrics).toEqual({
+            dialogDisplay: "flex",
+            dialogFlexDirection: "column",
+            dialogOverflowY: "hidden",
+            headerShrink: "0",
+            footerShrink: "0",
+            bodyOverflowY: "auto",
+            footerVisibleWithoutOuterScroll: true,
+            buttonsUnclipped: true,
+            dateInputWidth: 288,
+            placeholderFitsWithoutClipping: true,
+          });
+
+          // Switch to 320x256 (< 28rem height) and verify single-scroll reflow on <dialog>
+          await cdp.send("Emulation.setDeviceMetricsOverride", {
+            width: 320,
+            height: 256,
+            deviceScaleFactor: 2,
+            mobile: true,
+          });
+          await new Promise((r) => setTimeout(r, 30));
+
+          const reflow320x256 = await cdp.eval<{
+            dialogOverflowY: string;
+            bodyOverflowY: string;
+            nestedScrollCount: number;
+            horizontallyClippedControls: number;
+            submitReachableOnScroll: boolean;
+          }>(`(() => {
+            const dialog = document.querySelector('dialog[open][aria-labelledby="mark-read-title"]');
+            const [, , form] = Array.from(dialog.children);
+            const [body] = Array.from(form.children);
+            const nestedScrollCount = Array.from(dialog.querySelectorAll('*')).filter((el) => {
+              const oy = getComputedStyle(el).overflowY;
+              return oy === 'auto' || oy === 'scroll';
+            }).length;
+            const controls = Array.from(
+              dialog.querySelectorAll('button, input:not([type="hidden"]), select'),
+            );
+            const horizontallyClippedControls = controls.filter((el) => {
+              const r = el.getBoundingClientRect();
+              return r.width > 0 && (r.left < -0.5 || r.right > 320.5);
+            }).length;
+            dialog.scrollTop = dialog.scrollHeight;
+            const submitRect = dialog.querySelector('button[type="submit"]').getBoundingClientRect();
+            const submitReachableOnScroll =
+              submitRect.top >= 0 && submitRect.bottom <= window.innerHeight + 1;
+            dialog.scrollTop = 0;
+            return {
+              dialogOverflowY: getComputedStyle(dialog).overflowY,
+              bodyOverflowY: getComputedStyle(body).overflowY,
+              nestedScrollCount,
+              horizontallyClippedControls,
+              submitReachableOnScroll,
+            };
+          })()`);
+
+          expect(reflow320x256).toEqual({
+            dialogOverflowY: "auto",
+            bodyOverflowY: "visible",
+            nestedScrollCount: 0,
+            horizontallyClippedControls: 0,
+            submitReachableOnScroll: true,
+          });
+
+          // Return to 1280x800 and verify pre-optimistic date rejection, aria-invalid reset on input, and pending close guards
+          await cdp.send("Emulation.setDeviceMetricsOverride", {
+            width: 1280,
+            height: 800,
+            deviceScaleFactor: 2,
+            mobile: false,
+          });
+
+          const interactionAudit = await cdp.eval<{
+            cardCountBefore: number;
+            cardCountAfterInvalidDate: number;
+            pendingTriggeredOnInvalid: boolean;
+            invalidAriaInvalid: string | null;
+            invalidAriaDescribedby: string | null;
+            invalidAlertId: string | null;
+            invalidAlertText: string;
+            afterEditAriaInvalid: string | null;
+            afterEditAriaDescribedby: string | null;
+            afterEditAlertPresent: boolean;
+            pendingActiveElementId: string | null;
+            pendingDateReadOnly: boolean;
+            pendingSubmitAriaDisabled: string | null;
+            pendingCloseDisabled: boolean;
+            pendingCancelDisabled: boolean;
+            pendingToggleDisabled: boolean;
+            pendingClearDisabled: boolean;
+            pendingStarDisabled: boolean;
+            stillOpenAfterEscapeAndBackdropAndButtons: boolean;
+            after503AriaInvalid: string | null;
+            after503AlertText: string;
+            closedAfterSuccess: boolean;
+          }>(`(async () => {
+            window.__lastEnhanceResultHandler = null;
+            const dialog = document.querySelector('dialog[open][aria-labelledby="mark-read-title"]');
+            const form = dialog.querySelector('form');
+            const dateInput = dialog.querySelector('#mark-read-date');
+            const submitBtn = dialog.querySelector('button[type="submit"]');
+            const closeBtn = dialog.querySelector('button[aria-label="Close Mark Read dialog"]');
+            const cancelBtn = Array.from(dialog.querySelectorAll('button[type="button"]')).find(
+              (b) => (b.textContent || '').trim() === 'Not yet',
+            );
+
+            const cardCountBefore = document.querySelectorAll('[data-book-card]').length;
+
+            // 1. Submit invalid future date -> cancels before setPending or startOptimistic
+            dateInput.focus();
+            dateInput.value = '2999-01-01';
+            dateInput.dispatchEvent(new Event('input', { bubbles: true }));
+            await new Promise((r) => setTimeout(r, 15));
+            form.requestSubmit(submitBtn);
+            await new Promise((r) => setTimeout(r, 20));
+
+            const cardCountAfterInvalidDate = document.querySelectorAll('[data-book-card]').length;
+            const pendingTriggeredOnInvalid = window.__lastEnhanceResultHandler !== null;
+            const invalidAlert = dialog.querySelector('#mark-read-date-error[role="alert"]');
+            const invalidAriaInvalid = dateInput.getAttribute('aria-invalid');
+            const invalidAriaDescribedby = dateInput.getAttribute('aria-describedby');
+            const invalidAlertId = invalidAlert ? invalidAlert.id : null;
+            const invalidAlertText = invalidAlert ? (invalidAlert.textContent || '').trim() : '';
+
+            // 2. Edit input -> clears stale date error and resets aria-invalid immediately
+            dateInput.value = '2024-05';
+            dateInput.dispatchEvent(new Event('input', { bubbles: true }));
+            await new Promise((r) => setTimeout(r, 20));
+
+            const afterEditAriaInvalid = dateInput.getAttribute('aria-invalid');
+            const afterEditAriaDescribedby = dateInput.getAttribute('aria-describedby');
+            const afterEditAlertPresent = Boolean(dialog.querySelector('#mark-read-error'));
+
+            // 3. Submit valid date from focused #mark-read-date -> enters pending state and blocks dismissal
+            dateInput.focus();
+            form.requestSubmit(submitBtn);
+            await new Promise((r) => setTimeout(r, 20));
+
+            const pendingActiveElementId = document.activeElement ? document.activeElement.id : null;
+            const pendingDateReadOnly = dateInput.readOnly;
+            const pendingSubmitAriaDisabled = submitBtn.getAttribute('aria-disabled');
+            const pendingCloseDisabled = closeBtn.disabled;
+            const pendingCancelDisabled = cancelBtn.disabled;
+            const toggleBtns = Array.from(
+              dialog.querySelectorAll('[role="group"][aria-label="When did you read this book?"] button'),
+            );
+            const pendingToggleDisabled = toggleBtns.every((b) => b.disabled);
+            const clearBtn = Array.from(dialog.querySelectorAll('button[type="button"]')).find(
+              (b) => (b.textContent || '').trim() === 'Clear date',
+            );
+            const pendingClearDisabled = Boolean(clearBtn && clearBtn.disabled);
+            const pendingStarDisabled = Array.from(
+              dialog.querySelectorAll('.star-rating-btn, .star-rating-select'),
+            ).every((el) => el.disabled);
+
+            // Attempt Escape, backdrop click, Close click, and Cancel click while pending
+            dialog.dispatchEvent(new Event('cancel', { cancelable: true }));
+            dialog.dispatchEvent(
+              new MouseEvent('click', {
+                bubbles: true,
+                cancelable: true,
+                detail: 1,
+                clientX: 2,
+                clientY: 2,
+              }),
+            );
+            closeBtn.click();
+            cancelBtn.click();
+            await new Promise((r) => setTimeout(r, 20));
+            const stillOpenAfterEscapeAndBackdropAndButtons = Boolean(
+              document.querySelector('dialog[open][aria-labelledby="mark-read-title"]'),
+            );
+
+            // 4. Resolve with non-date 503 failure -> keeps modal open, omits aria-invalid on #mark-read-date
+            await window.__lastEnhanceResultHandler({
+              update: async () => {},
+              result: {
+                type: 'failure',
+                status: 503,
+                data: {
+                  message: "Bookward's recommendation engine is unavailable.",
+                  error: true,
+                },
+              },
+            });
+            await new Promise((r) => setTimeout(r, 25));
+            const after503AriaInvalid = dateInput.getAttribute('aria-invalid');
+            const after503AlertText = (
+              dialog.querySelector('#mark-read-error')?.textContent || ''
+            ).trim();
+
+            // 5. Retry and resolve with 200 success -> force-closes modal cleanly
+            window.__lastEnhanceResultHandler = null;
+            form.requestSubmit(submitBtn);
+            await new Promise((r) => setTimeout(r, 20));
+            await window.__lastEnhanceResultHandler({
+              update: async () => {},
+              result: {
+                type: 'success',
+                status: 200,
+                data: { message: 'Marked Read.' },
+              },
+            });
+            for (let i = 0; i < 20 && document.querySelector('dialog[open][aria-labelledby="mark-read-title"]'); i++) {
+              await new Promise((r) => setTimeout(r, 20));
+            }
+            const closedAfterSuccess = !document.querySelector(
+              'dialog[open][aria-labelledby="mark-read-title"]',
+            );
+
+            return {
+              cardCountBefore,
+              cardCountAfterInvalidDate,
+              pendingTriggeredOnInvalid,
+              invalidAriaInvalid,
+              invalidAriaDescribedby,
+              invalidAlertId,
+              invalidAlertText,
+              afterEditAriaInvalid,
+              afterEditAriaDescribedby,
+              afterEditAlertPresent,
+              pendingActiveElementId,
+              pendingDateReadOnly,
+              pendingSubmitAriaDisabled,
+              pendingCloseDisabled,
+              pendingCancelDisabled,
+              pendingToggleDisabled,
+              pendingClearDisabled,
+              pendingStarDisabled,
+              stillOpenAfterEscapeAndBackdropAndButtons,
+              after503AriaInvalid,
+              after503AlertText,
+              closedAfterSuccess,
+            };
+          })()`);
+
+          expect(interactionAudit.cardCountBefore).toBeGreaterThan(0);
+          expect(interactionAudit).toEqual({
+            cardCountBefore: interactionAudit.cardCountBefore,
+            cardCountAfterInvalidDate: interactionAudit.cardCountBefore,
+            pendingTriggeredOnInvalid: false,
+            invalidAriaInvalid: "true",
+            invalidAriaDescribedby: "mark-read-date-error mark-read-date-hint",
+            invalidAlertId: "mark-read-date-error",
+            invalidAlertText: "Completion date cannot be in the future.",
+            afterEditAriaInvalid: null,
+            afterEditAriaDescribedby: "mark-read-date-hint",
+            afterEditAlertPresent: false,
+            pendingActiveElementId: "mark-read-date",
+            pendingDateReadOnly: true,
+            pendingSubmitAriaDisabled: "true",
+            pendingCloseDisabled: true,
+            pendingCancelDisabled: true,
+            pendingToggleDisabled: true,
+            pendingClearDisabled: true,
+            pendingStarDisabled: true,
+            stillOpenAfterEscapeAndBackdropAndButtons: true,
+            after503AriaInvalid: null,
+            after503AlertText: "Bookward's recommendation engine is unavailable.",
+            closedAfterSuccess: true,
+          });
+        });
       });
     },
     90_000,
