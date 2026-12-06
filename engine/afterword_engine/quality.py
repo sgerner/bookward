@@ -3933,7 +3933,8 @@ def active_decision_identity_index(
         f"{restore_projection},{latest_feedback_expr} "
         "FROM candidates c "
         "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
-        "WHERE c.status='recommended' AND ("
+        "WHERE (c.status IN ('recommended', 'new') "
+        f"OR (c.status='hidden' AND {_HIDDEN_USER_DISMISSAL_GUARD_SQL})) AND ("
         "SELECT f.action FROM feedback f "
         f"WHERE f.candidate_id=c.id AND {feedback_active_sql('f')} "
         "ORDER BY f.id DESC LIMIT 1"
@@ -4198,8 +4199,19 @@ def _dedupe_and_hide(
     *,
     scoped_ids: set[int] | None = None,
     target_work_index: WorkIdentityIndex | None = None,
+    target_read_index: ReadIdentityIndex | None = None,
+    promoted_ids_out: list[int] | None = None,
 ) -> int:
     """Suppress read/shortlist overlaps and duplicate editions in status='hidden' and restore newly eligible rows."""
+
+    has_target_scope = target_work_index is not None or target_read_index is not None
+
+    def matches_target_scope(projected_row: Mapping[str, Any]) -> bool:
+        if target_work_index is not None and target_work_index.matches(projected_row):
+            return True
+        if target_read_index is not None and target_read_index.matches(projected_row):
+            return True
+        return False
 
     changed = 0
     candidate_status_updates: list[tuple[int]] = []
@@ -4324,9 +4336,9 @@ def _dedupe_and_hide(
         flag_updates: list[tuple[str, int]] = []
         for item in rejected_without_read_overlap:
             projected_rej = _projected_verified_identity_row(item)
-            if target_work_index is not None and (
+            if has_target_scope and (
                 int(item["id"]) not in (scoped_ids or set())
-                and not target_work_index.matches(projected_rej)
+                and not matches_target_scope(projected_rej)
             ):
                 continue
             if not read_index.matches(projected_rej):
@@ -4344,19 +4356,19 @@ def _dedupe_and_hide(
                 flag_updates,
             )
 
-    if target_work_index is not None:
+    if has_target_scope:
         effective_scoped = scoped_ids or set()
         pool = [
             item
             for item in pool
             if int(item["id"]) in effective_scoped
-            or target_work_index.matches(_projected_verified_identity_row(item))
+            or matches_target_scope(_projected_verified_identity_row(item))
         ]
         legacy_recoverable_rejected = [
             raw_item
             for raw_item in legacy_recoverable_rejected
             if int(raw_item["id"]) in effective_scoped
-            or target_work_index.matches({**dict(raw_item), "quality_status": "accepted"})
+            or matches_target_scope({**dict(raw_item), "quality_status": "accepted"})
         ]
 
     if not pool and not legacy_recoverable_rejected:
@@ -4603,6 +4615,19 @@ def _dedupe_and_hide(
             "updated_at=CURRENT_TIMESTAMP WHERE candidate_id=?",
             ((cid,) for _status, cid in legacy_recovered_rows),
         )
+    if promoted_ids_out is not None:
+        seen_promoted = set(promoted_ids_out)
+        for cid in (
+            *promoted_ids,
+            *(
+                rec_cid
+                for rec_status, rec_cid in legacy_recovered_rows
+                if rec_status == "recommended" or rec_cid in eligible_source_ids
+            ),
+        ):
+            if cid not in seen_promoted:
+                seen_promoted.add(cid)
+                promoted_ids_out.append(cid)
     return changed
 
 
@@ -4610,73 +4635,96 @@ def reconcile_hidden_candidates(
     con,
     *,
     candidate_ids: Iterable[int] | None = None,
+    read_identities: Iterable[Mapping[str, Any]] | None = None,
+    promoted_ids_out: list[int] | None = None,
 ) -> int:
     """Reconcile reversible overlap/duplicate suppression against current reader and source state."""
 
-    if candidate_ids is None:
-        return _dedupe_and_hide(con)
+    if candidate_ids is None and read_identities is None:
+        return _dedupe_and_hide(con, promoted_ids_out=promoted_ids_out)
 
-    scoped_ids = {int(cid) for cid in candidate_ids}
-    if not scoped_ids:
+    scoped_ids = {int(cid) for cid in (candidate_ids or ())}
+    supplied_reads = [dict(rrow) for rrow in (read_identities or ()) if rrow]
+    if not scoped_ids and not supplied_reads:
         return 0
 
-    placeholders = ",".join("?" for _ in scoped_ids)
-    projection = _quality_identity_projection(con, include_flags=True)
-    target_rows = con.execute(
-        f"""SELECT c.id,c.title,c.author,c.status,c.isbn13,c.isbn10,c.source_url,
-        {projection}
-        FROM candidates c
-        LEFT JOIN candidate_quality q ON q.candidate_id=c.id
-        WHERE c.id IN ({placeholders})""",
-        tuple(scoped_ids),
-    ).fetchall()
-    if not target_rows:
+    target_rows = []
+    if scoped_ids:
+        placeholders = ",".join("?" for _ in scoped_ids)
+        projection = _quality_identity_projection(con, include_flags=True)
+        target_rows = con.execute(
+            f"""SELECT c.id,c.title,c.author,c.status,c.isbn13,c.isbn10,c.source_url,
+            {projection}
+            FROM candidates c
+            LEFT JOIN candidate_quality q ON q.candidate_id=c.id
+            WHERE c.id IN ({placeholders})""",
+            tuple(scoped_ids),
+        ).fetchall()
+    if not target_rows and not supplied_reads:
         return 0
 
     target_work_index = WorkIdentityIndex()
+    scoped_read_rows: list[dict[str, Any]] = []
+    for rrow in supplied_reads:
+        target_work_index.add(rrow)
+        scoped_read_rows.append(rrow)
+
+    read_target_candidates: list[dict[str, Any]] = []
     for trow in target_rows:
         trow_dict = dict(trow)
-        target_work_index.add(_projected_verified_identity_row(trow_dict))
+        projected_trow = _projected_verified_identity_row(trow_dict)
+        target_work_index.add(projected_trow)
         if str(trow_dict.get("quality_status") or "").strip().casefold() == "rejected" and str(
             trow_dict.get("flags_json") or ""
         ) in ('["duplicate_identity"]', '["shortlisted_overlap"]'):
             target_work_index.add({**trow_dict, "quality_status": "accepted"})
         if str(trow_dict.get("status") or "") == "read":
-            from .ingestion import read_identity_rows_with_current_verified_work_ids
+            read_target_candidates.append(projected_trow)
 
-            matched_reads = [
-                dict(rrow)
-                for rrow in con.execute(
-                    "SELECT * FROM reads WHERE title=? AND author=?",
-                    (trow_dict.get("title") or "", trow_dict.get("author") or ""),
-                ).fetchall()
+    if read_target_candidates:
+        from .ingestion import read_identity_rows_with_current_verified_work_ids
+
+        all_reads = [
+            dict(rrow) for rrow in con.execute("SELECT * FROM reads").fetchall()
+        ]
+        if all_reads:
+            try:
+                rm_rows = [
+                    dict(mrow)
+                    for mrow in con.execute(
+                        "SELECT read_id,verified_work_id,identity_provider,"
+                        "identity_provider_id,identity_hash "
+                        "FROM read_metadata WHERE verified_work_id!=''"
+                    ).fetchall()
+                ]
+            except sqlite3.OperationalError as exc:
+                if "no such table: read_metadata" not in str(exc).casefold():
+                    raise
+                rm_rows = []
+            cand_keys_list = [
+                (cand, book_row_exact_and_prefix_match_keys(cand))
+                for cand in read_target_candidates
             ]
-            if matched_reads:
-                read_ids = [int(rrow["id"]) for rrow in matched_reads]
-                r_marks = ",".join("?" for _ in read_ids)
-                try:
-                    rm_rows = [
-                        dict(mrow)
-                        for mrow in con.execute(
-                            f"SELECT read_id,verified_work_id,identity_provider,"
-                            f"identity_provider_id,identity_hash "
-                            f"FROM read_metadata WHERE read_id IN ({r_marks}) AND verified_work_id!=''",
-                            read_ids,
-                        ).fetchall()
-                    ]
-                except sqlite3.OperationalError as exc:
-                    if "no such table: read_metadata" not in str(exc).casefold():
-                        raise
-                    rm_rows = []
-                for enriched_read in read_identity_rows_with_current_verified_work_ids(
-                    matched_reads, rm_rows
+            for enriched_read in read_identity_rows_with_current_verified_work_ids(
+                all_reads, rm_rows
+            ):
+                single_read_index = ReadIdentityIndex.from_reads([enriched_read])
+                if any(
+                    single_read_index.matches(cand, candidate_keys=ckeys)
+                    for cand, ckeys in cand_keys_list
                 ):
                     target_work_index.add(enriched_read)
+                    scoped_read_rows.append(enriched_read)
 
+    target_read_index = (
+        ReadIdentityIndex.from_reads(scoped_read_rows) if scoped_read_rows else None
+    )
     return _dedupe_and_hide(
         con,
         scoped_ids=scoped_ids,
         target_work_index=target_work_index,
+        target_read_index=target_read_index,
+        promoted_ids_out=promoted_ids_out,
     )
 
 
