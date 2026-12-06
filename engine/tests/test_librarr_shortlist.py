@@ -1311,3 +1311,250 @@ def test_two_runs_same_book_repeated_librarr_handoff_undo_and_archive_purge(data
         assert (
             row("SELECT COUNT(*) count FROM recommendation_outcomes")["count"] == 0
         )
+
+
+@respx.mock
+def test_librarr_search_stream_and_download_offload_dns_pin_public_ip_and_preserve_allowlist(
+    database, monkeypatch
+):
+    import asyncio
+    import socket
+    import threading
+    from afterword_engine import librarr as librarr_module
+
+    public_ip = "93.184.216.34"
+    dns_threads: list[int] = []
+
+    def offloop_getaddrinfo(host, port, *_args, **_kwargs):
+        dns_threads.append(threading.get_ident())
+        normalized = str(host).lower().rstrip(".")
+        if normalized == "librarr.example":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (public_ip, port))]
+        if normalized == "127.0.0.1.nip.io":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+        raise socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+
+    monkeypatch.setattr(socket, "getaddrinfo", offloop_getaddrinfo)
+    observed_client_kwargs: list[dict] = []
+    real_async_client = httpx.AsyncClient
+
+    def spy_client(*args, **kwargs):
+        observed_client_kwargs.append(dict(kwargs))
+        return real_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", spy_client)
+
+    search_route = respx.get(f"https://{public_ip}:8443/api/search/audiobooks").mock(
+        return_value=httpx.Response(
+            200,
+            headers={"content-type": "application/json"},
+            json={"results": [{"id": "r1", "title": "Pinned Book"}]},
+        )
+    )
+    stream_route = respx.get(f"https://{public_ip}:8443/api/search/audiobooks/stream").mock(
+        return_value=httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=b"data: {\"results\": []}\n\n",
+        )
+    )
+    download_route = respx.post(f"https://{public_ip}:8443/api/download/audiobook").mock(
+        return_value=httpx.Response(
+            200,
+            headers={"content-type": "application/json"},
+            json={"queued": True},
+        )
+    )
+
+    cfg = {
+        "librarr_url": "https://librarr.example:8443",
+        "librarr_api_key": "k",
+        "librarr_allowed_hosts": "",
+    }
+
+    async def exercise_public():
+        loop_tid = threading.get_ident()
+        found = await librarr_module.search(cfg, "Ursula Le Guin", "audiobook")
+        stream_client, stream_resp = await librarr_module.open_search_stream(
+            cfg, "Ursula Le Guin", "audiobook"
+        )
+        try:
+            stream_body = await stream_resp.aread()
+            stream_req_url = str(stream_resp.request.url)
+        finally:
+            await stream_resp.aclose()
+            await stream_client.aclose()
+        dl = await librarr_module.download(
+            cfg, {"id": "r1", "title": "Pinned Book"}, "audiobook", "idem-1"
+        )
+        return loop_tid, found, stream_body, stream_req_url, dl
+
+    loop_tid, found, stream_body, stream_req_url, dl = asyncio.run(exercise_public())
+    assert found["results"] == [{"id": "r1", "title": "Pinned Book"}]
+    assert b"results" in stream_body
+    assert stream_req_url == "https://librarr.example:8443/api/search/audiobooks/stream?[redacted]"
+    assert dl == {"queued": True}
+    assert len(dns_threads) == 3
+    assert all(tid != loop_tid for tid in dns_threads)
+
+    for route in (search_route, stream_route, download_route):
+        assert route.call_count == 1
+        sent = route.calls[0].request
+        assert sent.url.host == public_ip
+        assert sent.url.port == 8443
+        assert sent.headers["host"] == "librarr.example:8443"
+        assert sent.extensions["sni_hostname"] == "librarr.example"
+
+    assert len(observed_client_kwargs) == 3
+    for kwargs in observed_client_kwargs:
+        assert kwargs.get("follow_redirects") is False
+        assert kwargs.get("trust_env") is False
+
+    # Connection errors sanitize the pinned IP literal and query parameters.
+    respx.routes.clear()
+    respx.get(f"https://{public_ip}:8443/api/search/audiobooks").mock(
+        side_effect=httpx.ConnectTimeout(
+            f"Timed out connecting to {public_ip}:8443 for https://{public_ip}:8443/api/search/audiobooks?q=secret-query"
+        )
+    )
+    with pytest.raises(httpx.ConnectTimeout) as timeout_exc:
+        asyncio.run(librarr_module.search(cfg, "secret-query", "audiobook"))
+    assert public_ip not in str(timeout_exc.value)
+    assert "secret-query" not in str(timeout_exc.value)
+    assert "librarr.example" in str(timeout_exc.value)
+
+    # Unallowlisted DNS rebinding to loopback fails closed before sending HTTP.
+    with pytest.raises(ValueError, match="Private, loopback, and link-local"):
+        asyncio.run(
+            librarr_module.search(
+                {
+                    "librarr_url": "https://127.0.0.1.nip.io",
+                    "librarr_api_key": "k",
+                    "librarr_allowed_hosts": "",
+                },
+                "Dune",
+                "ebook",
+            )
+        )
+
+    # Allowlisted host connects directly to hostname without calling socket.getaddrinfo.
+    respx.routes.clear()
+    dns_threads.clear()
+    allow_route = respx.get("http://librarr:5050/api/search").mock(
+        return_value=httpx.Response(200, json={"results": []})
+    )
+    allow_res = asyncio.run(
+        librarr_module.search(
+            {
+                "librarr_url": "http://librarr:5050",
+                "librarr_api_key": "k",
+                "librarr_allowed_hosts": "librarr",
+            },
+            "Dune",
+            "ebook",
+        )
+    )
+    assert allow_res == {"results": [], "media_type": "ebook"}
+    assert dns_threads == []
+    assert allow_route.call_count == 1
+    assert allow_route.calls[0].request.url.host == "librarr"
+
+
+@respx.mock
+def test_import_librarr_resolves_target_off_loop_before_transaction_and_pins_wishlist(
+    database, monkeypatch
+):
+    import socket
+    import sqlite3
+    import threading
+    from contextlib import contextmanager
+    import afterword_engine.main as main_module
+    from afterword_engine.database import seal
+
+    public_ip = "93.184.216.34"
+    events: list[str] = []
+    dns_threads: list[int] = []
+
+    def assert_sqlite_unlocked():
+        probe = sqlite3.connect(settings.db, timeout=0.05, isolation_level=None)
+        try:
+            probe.execute("BEGIN IMMEDIATE")
+            probe.execute("ROLLBACK")
+        finally:
+            probe.close()
+
+    real_transaction = main_module.transaction
+
+    @contextmanager
+    def tracked_transaction():
+        events.append("transaction_enter")
+        with real_transaction() as con:
+            yield con
+        events.append("transaction_exit")
+
+    def tracked_getaddrinfo(host, port, *_args, **_kwargs):
+        events.append("dns_resolve")
+        dns_threads.append(threading.get_ident())
+        assert_sqlite_unlocked()
+        if str(host).lower().rstrip(".") == "librarr.example":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (public_ip, port))]
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+
+    monkeypatch.setattr(main_module, "transaction", tracked_transaction)
+    monkeypatch.setattr(socket, "getaddrinfo", tracked_getaddrinfo)
+    monkeypatch.setattr(settings, "librarr_allowed_hosts", "")
+
+    with real_transaction() as con:
+        con.execute(
+            "INSERT OR REPLACE INTO settings(key,value,secret) VALUES('librarr_url','https://librarr.example:8443',0)"
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO settings(key,value,secret) VALUES('librarr_api_key',?,1)",
+            (seal("k"),),
+        )
+        con.execute("UPDATE candidates SET status='saved' WHERE id=1")
+
+    def handle_wishlist(request: httpx.Request) -> httpx.Response:
+        events.append("http_wishlist")
+        assert_sqlite_unlocked()
+        assert request.url.host == public_ip
+        assert request.url.port == 8443
+        assert request.headers["host"] == "librarr.example:8443"
+        assert request.extensions["sni_hostname"] == "librarr.example"
+        return httpx.Response(201, json={"id": "pinned-wish-1"})
+
+    wishlist_route = respx.post(f"https://{public_ip}:8443/api/wishlist").mock(
+        side_effect=handle_wishlist
+    )
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        imported = client.post("/api/recommendations/1/import", json={"media_type": "ebook"})
+        assert imported.status_code == 200
+        assert imported.json() == {
+            "id": 1,
+            "status": "imported",
+            "remote_id": "pinned-wish-1",
+        }
+        assert wishlist_route.call_count == 1
+        assert len(dns_threads) == 1
+        assert events.index("dns_resolve") < events.index("transaction_enter")
+        assert events == [
+            "dns_resolve",
+            "transaction_enter",
+            "transaction_exit",
+            "http_wishlist",
+            "transaction_enter",
+            "transaction_exit",
+        ]
+
+        # Unallowlisted loopback/private target fails with 502 before entering transaction().
+        events.clear()
+        with real_transaction() as con:
+            con.execute(
+                "INSERT OR REPLACE INTO settings(key,value,secret) VALUES('librarr_url','https://127.0.0.1.nip.io',0)"
+            )
+            con.execute("UPDATE candidates SET status='saved' WHERE id=2")
+        blocked = client.post("/api/recommendations/2/import", json={"media_type": "ebook"})
+        assert blocked.status_code == 502
+        assert events == ["dns_resolve"]
+        assert row("SELECT COUNT(*) count FROM librarr_imports WHERE candidate_id=2")["count"] == 0

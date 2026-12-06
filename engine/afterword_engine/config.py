@@ -94,6 +94,7 @@ class Settings(BaseSettings):
     oidc_client_secret: str = ""
     oidc_redirect_uri: str = ""
     oidc_auto_provision: bool = False
+    oidc_allowed_hosts: str = ""
 
     @field_validator("secret_key", mode="before")
     @classmethod
