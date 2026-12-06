@@ -677,6 +677,7 @@ def _latest_observations(
         groups: list[list[Any] | None] = []
         by_exact: dict[tuple[str, ...], int] = {}
         by_any: dict[tuple[str, ...], int] = {}
+        gid_by_exact_raw: dict[tuple[str, str, str], int] = {}
         for input_index, event in enumerate(filter_active_interaction_events(events)):
             event_type = str(event.get("event_type") or "").casefold()
             if event_type not in _ELIGIBLE_EVENT_TYPES:
@@ -684,11 +685,38 @@ def _latest_observations(
             raw_title = event.get("title", "")
             raw_author = event.get("author", "")
             raw_additional = event.get("additional_authors", "")
+            raw_triple = (
+                raw_title if type(raw_title) is str else str(raw_title or ""),
+                raw_author if type(raw_author) is str else str(raw_author or ""),
+                raw_additional
+                if type(raw_additional) is str
+                else str(raw_additional or ""),
+            )
+            cached_gid = gid_by_exact_raw.get(raw_triple)
+            if cached_gid is not None:
+                primary_group = groups[cached_gid]
+                assert primary_group is not None
+                is_fallback = _is_undo_compensation(event)
+                if not primary_group[4] and is_fallback:
+                    continue
+                occurred = _effective_event_datetime(event, event_type=event_type)
+                order_key = _event_order(event, input_index, occurred=occurred)
+                if primary_group[4] and not is_fallback:
+                    primary_group[:] = [order_key, order_key, event, occurred, False]
+                else:
+                    if order_key < primary_group[0]:
+                        primary_group[0] = order_key
+                    if order_key > primary_group[1]:
+                        primary_group[1] = order_key
+                        primary_group[2] = event
+                        primary_group[3] = occurred
+                continue
+
             exact_keys, prefix_keys = book_event_work_match_keys_readonly(
-                raw_title, raw_author, raw_additional
+                raw_triple[0], raw_triple[1], raw_triple[2]
             )
             if not exact_keys and not prefix_keys:
-                raw_identity = book_identity(raw_title, raw_author)
+                raw_identity = book_identity(raw_triple[0], raw_triple[1])
                 if raw_identity == "\x1f":
                     continue
                 exact_keys = (("raw", raw_identity),)
@@ -714,6 +742,8 @@ def _latest_observations(
                     by_any[key] = gid
                 for key in prefix_keys:
                     by_any.setdefault(key, gid)
+                if not prefix_keys:
+                    gid_by_exact_raw[raw_triple] = gid
                 continue
 
             primary_gid = matched_gids[0]
@@ -733,12 +763,17 @@ def _latest_observations(
                 for key, mapped_gid in list(by_any.items()):
                     if mapped_gid in merged_set:
                         by_any[key] = primary_gid
+                for raw_key, mapped_gid in list(gid_by_exact_raw.items()):
+                    if mapped_gid in merged_set:
+                        gid_by_exact_raw[raw_key] = primary_gid
 
             for key in exact_keys:
                 by_exact[key] = primary_gid
                 by_any[key] = primary_gid
             for key in prefix_keys:
                 by_any.setdefault(key, primary_gid)
+            if not prefix_keys:
+                gid_by_exact_raw[raw_triple] = primary_gid
 
             if not primary_group[4] and is_fallback:
                 continue

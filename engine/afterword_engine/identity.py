@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+import time
 import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -325,6 +326,8 @@ _TITLE_ALIASES: dict[str, tuple[str, ...]] = {
 def _row_value(item, key: str, default=""):
     """Read a field from either a dictionary or sqlite3.Row."""
 
+    if type(item) is dict:
+        return item.get(key, default)
     try:
         return item[key]
     except (IndexError, KeyError, TypeError):
@@ -1182,6 +1185,10 @@ def book_row_slate_author_keys_readonly(item) -> frozenset[str] | set[str]:
         and b_str.isascii()
         and not _ascii_contributor_needs_mononym_or_role_override(a_str, b_str)
     ):
+        if (author is None or type(author) is str) and (
+            additional_authors is None or type(additional_authors) is str
+        ):
+            return _cached_book_author_identity_keys((a_str, b_str))
         return book_row_author_identity_keys_readonly(item)
     return _folded_author_identity_keys_readonly(author, additional_authors)
 
@@ -2111,6 +2118,29 @@ def book_identity_match_index(items) -> WorkIdentityIndex:
     return WorkIdentityIndex.from_items(items)
 
 
+@lru_cache(maxsize=4096)
+def _cached_contributor_read_flags(
+    author: str, additional_authors: str
+) -> tuple[bool, bool]:
+    has_role_override = bool(
+        (author and ("[" in author or _EXCLUDED_ROLE_HINT.search(author)))
+        or (
+            additional_authors
+            and (
+                "[" in additional_authors
+                or _EXCLUDED_ROLE_HINT.search(additional_authors)
+            )
+        )
+    )
+    if has_role_override:
+        return True, True
+    if not (author.isascii() and additional_authors.isascii()):
+        return True, False
+    if _ascii_contributor_needs_mononym_or_role_override(author, additional_authors):
+        return True, False
+    return False, False
+
+
 def _row_needs_folded_read_identity(
     title: object,
     author: object,
@@ -2125,6 +2155,15 @@ def _row_needs_folded_read_identity(
         if type(additional_authors) is str
         else str(additional_authors)
     )
+    if len(a_str) <= 512 and len(b_str) <= 512:
+        needs_author_fold, has_role_override = _cached_contributor_read_flags(
+            a_str, b_str
+        )
+        if has_role_override:
+            return True, True
+        if needs_author_fold or not t_str.isascii():
+            return True, False
+        return False, False
     has_role_override = bool(
         (a_str and (_EXCLUDED_ROLE_HINT.search(a_str) or "[" in a_str))
         or (b_str and (_EXCLUDED_ROLE_HINT.search(b_str) or "[" in b_str))
@@ -2133,15 +2172,7 @@ def _row_needs_folded_read_identity(
         return True, True
     if not (t_str.isascii() and a_str.isascii() and b_str.isascii()):
         return True, False
-    if (
-        len(a_str) <= 512
-        and len(b_str) <= 512
-        and _ascii_contributor_needs_mononym_or_role_override(a_str, b_str)
-    ):
-        return True, False
-    if (len(a_str) > 512 or len(b_str) > 512) and (
-        _AUTHOR_SEPARATOR.search(a_str) or _AUTHOR_SEPARATOR.search(b_str)
-    ):
+    if _AUTHOR_SEPARATOR.search(a_str) or _AUTHOR_SEPARATOR.search(b_str):
         return True, False
     return False, False
 
@@ -2181,7 +2212,9 @@ class ReadIdentityIndex:
         exact_title_keys: set[str] = set()
         unknown_all_titles: set[str] = set()
         unknown_exact_titles: set[str] = set()
-        for read in reads:
+        for idx, read in enumerate(reads):
+            if idx and idx % 128 == 0:
+                time.sleep(0)
             (
                 read_exact,
                 read_prefix,
