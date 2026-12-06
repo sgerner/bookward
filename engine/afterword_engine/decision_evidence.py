@@ -3440,12 +3440,14 @@ def purge_recommendation_evidence(
                 m_prov_id_expr = "''"
                 meta_join = ""
 
+            rating_expr = "r.rating" if "rating" in read_cols else "NULL"
             purged_read_rows: list[dict[str, Any]] = []
             for start in range(0, len(reads), 400):
                 batch = reads[start : start + 400]
                 read_marks = ",".join("?" for _ in batch)
                 rcursor = connection.execute(
-                    f"SELECT r.title, r.author, {add_authors_expr} AS additional_authors, "
+                    f"SELECT r.id, r.title, r.author, {rating_expr} AS rating, "
+                    f"{add_authors_expr} AS additional_authors, "
                     f"{isbn_expr} AS isbn, {ol_expr} AS openlibrary_work_id, "
                     f"{m_work_expr} AS quality_work_id, "
                     f"{m_prov_expr} AS quality_provider, "
@@ -3463,6 +3465,14 @@ def purge_recommendation_evidence(
                     )
             purged_read_lookup = AsymmetricIdentityLookup.from_rows(purged_read_rows)
             if purged_read_lookup:
+                read_any_encoded = sorted(
+                    encode_shelf_match_key(key)
+                    for key in purged_read_lookup.any_match_keys
+                )
+                read_exact_encoded = sorted(
+                    encode_shelf_match_key(key)
+                    for key in purged_read_lookup.exact_match_keys
+                )
                 live_matched_read_cids: set[int] = set()
                 for cdict in _iter_live_candidate_identities(
                     connection, existing_tables, _cols
@@ -3478,14 +3488,6 @@ def purge_recommendation_evidence(
                     and "shelf_provider" in _cols("scoring_batch_shelf_matches")
                 )
                 if has_batch_match_table:
-                    read_any_encoded = sorted(
-                        encode_shelf_match_key(key)
-                        for key in purged_read_lookup.any_match_keys
-                    )
-                    read_exact_encoded = sorted(
-                        encode_shelf_match_key(key)
-                        for key in purged_read_lookup.exact_match_keys
-                    )
                     read_cand_encoded = sorted(
                         encode_shelf_candidate_key(cid)
                         for cid in live_matched_read_cids
@@ -3580,6 +3582,276 @@ def purge_recommendation_evidence(
                         encoded_keys=followup_read_cand_encoded,
                     )
                     scoring_batch_ids.update(followup_batches)
+
+                if should_preserve_runs:
+                    known_read_cids = set(live_matched_read_cids) | set(
+                        newly_matched_read_cids
+                    )
+                    has_exposure_match_table = (
+                        "recommendation_exposure_shelf_matches" in existing_tables
+                        and "shelf_provider"
+                        in _cols("recommendation_exposure_shelf_matches")
+                    )
+                    if has_exposure_match_table:
+                        read_cand_encoded = sorted(
+                            encode_shelf_candidate_key(cid)
+                            for cid in known_read_cids
+                        )
+                        for kind, keys in (
+                            ("exact", read_any_encoded),
+                            ("prefix", read_exact_encoded),
+                            ("candidate", read_cand_encoded),
+                        ):
+                            if not keys:
+                                continue
+                            exp_runs, exp_pairs, exp_cids = (
+                                query_exposure_shelf_matches(
+                                    connection,
+                                    key_kind=kind,
+                                    encoded_keys=keys,
+                                )
+                            )
+                            selected_runs.update(exp_runs)
+                            tainted_shelf_exposures.update(exp_pairs)
+                            known_read_cids.update(exp_cids)
+
+                    if "recommendation_evidence_exposures" in existing_tables:
+                        exposure_cols = _cols("recommendation_evidence_exposures")
+                        if (
+                            not has_exposure_match_table
+                            or "shelf_evidence_indexed" not in exposure_cols
+                        ):
+                            read_exposure_fallback_sql = (
+                                "SELECT run_id, candidate_id, candidate_snapshot_json "
+                                "FROM recommendation_evidence_exposures "
+                                "WHERE candidate_snapshot_json LIKE '%to-read shelf%' "
+                                "OR candidate_snapshot_json LIKE '%to-read shelves%' "
+                                "OR candidate_snapshot_json LIKE '%shelf_boost%' "
+                                "OR candidate_snapshot_json LIKE '%on_goodreads_to_read%' "
+                                "OR candidate_snapshot_json LIKE '%on_storygraph_to_read%'"
+                            )
+                        else:
+                            read_exposure_fallback_sql = (
+                                "SELECT run_id, candidate_id, candidate_snapshot_json "
+                                "FROM recommendation_evidence_exposures "
+                                "WHERE shelf_evidence_indexed=0"
+                            )
+                        newly_exp_read_cids: set[int] = set()
+                        for erow in connection.execute(read_exposure_fallback_sql):
+                            rid = str(erow[0] or "")
+                            if not rid:
+                                continue
+                            try:
+                                esnap = json.loads(erow[2] or "{}")
+                            except Exception:
+                                continue
+                            if not isinstance(esnap, Mapping):
+                                continue
+                            if not snapshot_shelf_providers(esnap):
+                                continue
+                            raw_cid = erow[1]
+                            cid = (
+                                int(raw_cid)
+                                if raw_cid is not None
+                                and not isinstance(raw_cid, bool)
+                                and int(raw_cid) > 0
+                                else None
+                            )
+                            esnap_identity = _archive_snapshot_identity_row(esnap)
+                            if (
+                                cid is not None and cid in known_read_cids
+                            ) or purged_read_lookup.matches(esnap_identity):
+                                selected_runs.add(rid)
+                                if cid is not None:
+                                    tainted_shelf_exposures.add((rid, cid))
+                                    if cid not in known_read_cids:
+                                        known_read_cids.add(cid)
+                                        newly_exp_read_cids.add(cid)
+                        if newly_exp_read_cids and has_exposure_match_table:
+                            exp_runs, exp_pairs, _ = query_exposure_shelf_matches(
+                                connection,
+                                key_kind="candidate",
+                                encoded_keys=sorted(
+                                    encode_shelf_candidate_key(cid)
+                                    for cid in newly_exp_read_cids
+                                ),
+                            )
+                            selected_runs.update(exp_runs)
+                            tainted_shelf_exposures.update(exp_pairs)
+
+                    has_run_match_table = (
+                        "recommendation_run_shelf_matches" in existing_tables
+                        and "shelf_provider"
+                        in _cols("recommendation_run_shelf_matches")
+                    )
+                    if has_run_match_table:
+                        read_cand_encoded = sorted(
+                            encode_shelf_candidate_key(cid)
+                            for cid in known_read_cids
+                        )
+                        for kind, keys in (
+                            ("exact", read_any_encoded),
+                            ("prefix", read_exact_encoded),
+                            ("candidate", read_cand_encoded),
+                        ):
+                            if not keys:
+                                continue
+                            selected_runs.update(
+                                query_run_shelf_matches_table(
+                                    connection,
+                                    "recommendation_run_shelf_matches",
+                                    key_kind=kind,
+                                    encoded_keys=keys,
+                                )
+                            )
+
+                    if "recommendation_run_evidence" in existing_tables:
+                        run_cols = _cols("recommendation_run_evidence")
+                        if (
+                            not has_run_match_table
+                            or "shelf_evidence_indexed" not in run_cols
+                        ):
+                            read_run_fallback_sql = (
+                                "SELECT run_id, payload_encoding, payload "
+                                "FROM recommendation_run_evidence "
+                                "WHERE capture_status='complete'"
+                            )
+                        else:
+                            read_run_fallback_sql = (
+                                "SELECT run_id, payload_encoding, payload "
+                                "FROM recommendation_run_evidence "
+                                "WHERE shelf_evidence_indexed=0 AND capture_status='complete'"
+                            )
+                        for rrow in connection.execute(read_run_fallback_sql):
+                            rid = str(rrow[0] or "")
+                            if not rid or rid in selected_runs:
+                                continue
+                            rpayload = read_zlib_json_mapping(rrow[1], rrow[2])
+                            if rpayload is None:
+                                continue
+                            pools = rpayload.get("pools")
+                            if not isinstance(pools, Mapping):
+                                continue
+                            for cid, pitem, _pprovs in iter_run_shelf_evidenced_snapshots(
+                                pools, stage_delta_keys=_STAGE_DELTA_KEY_SET
+                            ):
+                                if (
+                                    cid is not None and cid in known_read_cids
+                                ) or purged_read_lookup.matches(
+                                    _archive_snapshot_identity_row(pitem)
+                                ):
+                                    selected_runs.add(rid)
+                                    break
+
+            if should_preserve_runs:
+                purged_titles = sorted(
+                    {
+                        str(rrow.get("title") or "").strip()
+                        for rrow in purged_read_rows
+                        if str(rrow.get("title") or "").strip()
+                    }
+                )
+                if purged_titles:
+                    positive_remaining_titles: set[str] = set()
+                    negative_remaining_titles: set[str] = set()
+                    if "rating" in read_cols:
+                        purged_id_set = set(reads)
+                        for rem_row in connection.execute(
+                            "SELECT id, title, rating FROM reads WHERE rating IS NOT NULL"
+                        ):
+                            if int(rem_row[0]) in purged_id_set:
+                                continue
+                            rem_title = str(rem_row[1] or "").strip()
+                            if not rem_title:
+                                continue
+                            try:
+                                rem_rating = float(rem_row[2])
+                            except (TypeError, ValueError):
+                                continue
+                            if not (1.0 <= rem_rating <= 5.0):
+                                continue
+                            if rem_rating >= 4.0:
+                                positive_remaining_titles.add(rem_title)
+                            if rem_rating <= 2.0:
+                                negative_remaining_titles.add(rem_title)
+                    stale_exact_reasons: set[str] = set()
+                    for deleted_title in purged_titles:
+                        if deleted_title not in positive_remaining_titles:
+                            stale_exact_reasons.add(
+                                f"Closest highly rated title: {deleted_title}"
+                            )
+                        if deleted_title not in negative_remaining_titles:
+                            stale_exact_reasons.add(
+                                f"Reduced: similar to a 1–2★ book — {deleted_title}"
+                            )
+                    if stale_exact_reasons:
+                        if "recommendation_evidence_exposures" in existing_tables:
+                            for deleted_title in purged_titles:
+                                for erow in connection.execute(
+                                    "SELECT run_id, candidate_snapshot_json "
+                                    "FROM recommendation_evidence_exposures "
+                                    "WHERE candidate_snapshot_json LIKE ?",
+                                    (f"%{deleted_title}%",),
+                                ):
+                                    rid = str(erow[0] or "")
+                                    if not rid or rid in selected_runs:
+                                        continue
+                                    try:
+                                        esnap = json.loads(erow[1] or "{}")
+                                    except Exception:
+                                        continue
+                                    if not isinstance(esnap, Mapping):
+                                        continue
+                                    exp_list = esnap.get("explanation")
+                                    if (
+                                        isinstance(exp_list, Sequence)
+                                        and not isinstance(exp_list, (str, bytes))
+                                        and any(
+                                            isinstance(reason, str)
+                                            and reason in stale_exact_reasons
+                                            for reason in exp_list
+                                        )
+                                    ):
+                                        selected_runs.add(rid)
+                        if "recommendation_run_evidence" in existing_tables:
+                            for rrow in connection.execute(
+                                "SELECT run_id, payload_encoding, payload "
+                                "FROM recommendation_run_evidence "
+                                "WHERE capture_status='complete'"
+                            ):
+                                rid = str(rrow[0] or "")
+                                if not rid or rid in selected_runs:
+                                    continue
+                                rpayload = read_zlib_json_mapping(rrow[1], rrow[2])
+                                if rpayload is None:
+                                    continue
+                                pools = rpayload.get("pools")
+                                if not isinstance(pools, Mapping):
+                                    continue
+                                matched_stale_reason = False
+                                for pool_items in pools.values():
+                                    if not isinstance(pool_items, Sequence) or isinstance(
+                                        pool_items, (str, bytes)
+                                    ):
+                                        continue
+                                    for pitem in pool_items:
+                                        if not isinstance(pitem, Mapping):
+                                            continue
+                                        exp_list = pitem.get("explanation")
+                                        if (
+                                            isinstance(exp_list, Sequence)
+                                            and not isinstance(exp_list, (str, bytes))
+                                            and any(
+                                                isinstance(reason, str)
+                                                and reason in stale_exact_reasons
+                                                for reason in exp_list
+                                            )
+                                        ):
+                                            selected_runs.add(rid)
+                                            matched_stale_reason = True
+                                            break
+                                    if matched_stale_reason:
+                                        break
     if clear_scoring_batches and "scoring_batches" in existing_tables:
         scoring_batch_ids.update(
             str(row[0])
@@ -3588,6 +3860,7 @@ def purge_recommendation_evidence(
         )
     if (
         scoring_batch_ids
+        and not should_preserve_runs
         and "recommendation_run_evidence_scoring_batches" in existing_tables
     ):
         ordered_batches = sorted(scoring_batch_ids)
@@ -3627,7 +3900,7 @@ def purge_recommendation_evidence(
                     f"UPDATE candidates SET score_batch_id=NULL WHERE score_batch_id IN ({batch_marks})",
                     batch,
                 )
-            if has_run_batch_links:
+            if has_run_batch_links and not should_preserve_runs:
                 connection.execute(
                     "DELETE FROM recommendation_run_evidence_scoring_batches "
                     f"WHERE score_batch_id IN ({batch_marks})",
