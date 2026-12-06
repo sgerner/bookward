@@ -146,6 +146,8 @@ from .opml import (
     shutdown_opml_resolver,
 )
 from .jobs import (
+    QUALITY_RECOVERY_MANUAL_KEY,
+    QUALITY_RETRY_QUARANTINED_BEFORE_KEY,
     enqueue_job,
     fenced_write_transaction,
     run_fenced_write_stage,
@@ -332,7 +334,6 @@ ENRICHMENT_RETRY_POLL_SECONDS = 300
 QUALITY_RECOVERY_CHAIN_BUDGET_SECONDS = 120.0
 QUALITY_RECOVERY_CHAIN_STARTED_AT_KEY = "candidate_quality_recovery_chain_started_at"
 QUALITY_RECOVERY_CHAIN_DEFERRED_UNTIL_KEY = "candidate_quality_recovery_deferred_until"
-QUALITY_RETRY_QUARANTINED_BEFORE_KEY = "candidate_quality_retry_quarantined_before"
 from .read_dates import GOODREADS_RSS_SYNC_HOUR_UTC
 LOGGER = logging.getLogger(__name__)
 _recovery_clock = time.time
@@ -839,9 +840,12 @@ def _has_due_quality_recovery() -> bool:
     return has_candidate_quality_audit_candidates()
 
 
-def _enqueue_candidate_quality_followup():
+_DEFAULT_HAS_DUE_QUALITY_RECOVERY = _has_due_quality_recovery
+
+
+def _enqueue_candidate_quality_followup(*, connection=None):
     if not _is_quality_recovery_deferred() and _has_due_quality_recovery():
-        return enqueue_followup_job("candidate_quality_recovery")
+        return enqueue_followup_job("candidate_quality_recovery", connection=connection)
     return None
 
 
@@ -858,13 +862,19 @@ def _queue_due_enrichment_retries():
         and _has_due_quality_recovery()
     ):
         started = _get_quality_recovery_setting_float(QUALITY_RECOVERY_CHAIN_STARTED_AT_KEY)
-        updates: dict[str, str] = {QUALITY_RECOVERY_CHAIN_DEFERRED_UNTIL_KEY: ""}
+        updates: dict[str, str] = {
+            QUALITY_RECOVERY_CHAIN_DEFERRED_UNTIL_KEY: "",
+            QUALITY_RECOVERY_MANUAL_KEY: "",
+        }
         if started is not None and (
             started > now_ts or (now_ts - started) >= QUALITY_RECOVERY_CHAIN_BUDGET_SECONDS
         ):
             updates[QUALITY_RECOVERY_CHAIN_STARTED_AT_KEY] = ""
-        _set_quality_recovery_settings(**updates)
-        queued["candidate_quality_recovery"] = enqueue_job("candidate_quality_recovery", dedupe=True)
+        with transaction() as con:
+            upsert_settings(updates, connection=con)
+            queued["candidate_quality_recovery"] = enqueue_job(
+                "candidate_quality_recovery", dedupe=True, connection=con
+            )
     if not active_job("metadata") and candidate_metadata_refresh_remaining():
         queued["metadata"] = enqueue_job("metadata", dedupe=True)
     if not active_job("read_metadata") and read_metadata_refresh_remaining():
@@ -1303,21 +1313,37 @@ def _finish_candidate_quality_batch_job(
 def _prepare_candidate_quality_recovery_job() -> tuple[str, float, str]:
     profile_key = current_profile_id()
     now_ts = _recovery_clock()
-    started = _get_quality_recovery_setting_float(
-        QUALITY_RECOVERY_CHAIN_STARTED_AT_KEY
-    )
     max_chain_age = (
         QUALITY_RECOVERY_CHAIN_BUDGET_SECONDS + ENRICHMENT_RETRY_POLL_SECONDS
     )
-    if started is None or started > now_ts or (now_ts - started) > max_chain_age:
-        started = now_ts
-        _set_quality_recovery_settings(
-            **{
-                QUALITY_RECOVERY_CHAIN_STARTED_AT_KEY: f"{started:.6f}",
-                QUALITY_RECOVERY_CHAIN_DEFERRED_UNTIL_KEY: "",
-            }
-        )
-    retry_cutoff = private_setting(QUALITY_RETRY_QUARANTINED_BEFORE_KEY, "").strip()
+    keys = (
+        QUALITY_RECOVERY_CHAIN_STARTED_AT_KEY,
+        QUALITY_RETRY_QUARANTINED_BEFORE_KEY,
+    )
+    placeholders = ",".join("?" for _ in keys)
+    with transaction() as con:
+        stored = {
+            item["key"]: str(item["value"] or "")
+            for item in con.execute(
+                f"SELECT key,value FROM settings WHERE key IN ({placeholders})",
+                keys,
+            ).fetchall()
+        }
+        raw_started = stored.get(QUALITY_RECOVERY_CHAIN_STARTED_AT_KEY, "").strip()
+        try:
+            started: float | None = float(raw_started) if raw_started else None
+        except ValueError:
+            started = None
+        if started is None or started > now_ts or (now_ts - started) > max_chain_age:
+            started = now_ts
+            upsert_settings(
+                {
+                    QUALITY_RECOVERY_CHAIN_STARTED_AT_KEY: f"{started:.6f}",
+                    QUALITY_RECOVERY_CHAIN_DEFERRED_UNTIL_KEY: "",
+                },
+                connection=con,
+            )
+        retry_cutoff = stored.get(QUALITY_RETRY_QUARANTINED_BEFORE_KEY, "").strip()
     return profile_key, started, retry_cutoff
 
 
@@ -1325,48 +1351,106 @@ def _finish_candidate_quality_recovery_job(
     profile_key: str,
     started: float,
     quality: dict[str, Any],
-) -> tuple[bool, str | None]:
+) -> tuple[int, bool, str | None, str | None]:
     sync_post_audit_source_health()
     after_ts = _recovery_clock()
     followup_deferred = False
-    followup_job_id = None
-    if _has_due_quality_recovery():
-        if (after_ts - started) < QUALITY_RECOVERY_CHAIN_BUDGET_SECONDS:
-            followup_job_id = _enqueue_candidate_quality_followup()
-        else:
-            _set_quality_recovery_settings(
-                **{
-                    QUALITY_RECOVERY_CHAIN_STARTED_AT_KEY: "",
-                    QUALITY_RECOVERY_CHAIN_DEFERRED_UNTIL_KEY: f"{after_ts + ENRICHMENT_RETRY_POLL_SECONDS:.6f}",
-                }
-            )
-            followup_deferred = True
-            LOGGER.info(
-                "Deferring remaining candidate quality recovery for profile %s after %.1fs continuous window",
-                profile_key,
-                QUALITY_RECOVERY_CHAIN_BUDGET_SECONDS,
-            )
-    else:
-        _set_quality_recovery_settings(
-            **{
-                QUALITY_RECOVERY_CHAIN_STARTED_AT_KEY: "",
-                QUALITY_RECOVERY_CHAIN_DEFERRED_UNTIL_KEY: "",
-                QUALITY_RETRY_QUARANTINED_BEFORE_KEY: "",
-            }
+    followup_job_id: str | None = None
+    score_job_id: str | None = None
+    custom_has_due = _has_due_quality_recovery is not _DEFAULT_HAS_DUE_QUALITY_RECOVERY
+    keys = (
+        QUALITY_RETRY_QUARANTINED_BEFORE_KEY,
+        QUALITY_RECOVERY_MANUAL_KEY,
+        QUALITY_RECOVERY_CHAIN_DEFERRED_UNTIL_KEY,
+    )
+    placeholders = ",".join("?" for _ in keys)
+    with transaction() as con:
+        stored = {
+            item["key"]: str(item["value"] or "")
+            for item in con.execute(
+                f"SELECT key,value FROM settings WHERE key IN ({placeholders})",
+                keys,
+            ).fetchall()
+        }
+        effective_cutoff = stored.get(QUALITY_RETRY_QUARANTINED_BEFORE_KEY, "").strip()
+        effective_manual = stored.get(QUALITY_RECOVERY_MANUAL_KEY, "").strip() == "1"
+        raw_deferred = stored.get(QUALITY_RECOVERY_CHAIN_DEFERRED_UNTIL_KEY, "").strip()
+        try:
+            deferred_until = float(raw_deferred) if raw_deferred else None
+        except ValueError:
+            deferred_until = None
+        is_deferred = bool(
+            not effective_manual
+            and deferred_until is not None
+            and after_ts < deferred_until
+            and (deferred_until - after_ts) <= (ENRICHMENT_RETRY_POLL_SECONDS * 2)
         )
+        remaining = candidate_quality_audit_remaining(
+            mode="incremental",
+            include_quarantined=bool(effective_cutoff),
+            quarantine_before=effective_cutoff or None,
+            con=con,
+        )
+        has_due = _has_due_quality_recovery() if custom_has_due else (remaining > 0)
+        if has_due:
+            if effective_manual or (
+                (after_ts - started) < QUALITY_RECOVERY_CHAIN_BUDGET_SECONDS
+                and not is_deferred
+            ):
+                if effective_manual:
+                    upsert_settings(
+                        {
+                            QUALITY_RECOVERY_CHAIN_DEFERRED_UNTIL_KEY: "",
+                            QUALITY_RECOVERY_MANUAL_KEY: "1",
+                        },
+                        connection=con,
+                    )
+                if custom_has_due:
+                    followup_job_id = _enqueue_candidate_quality_followup(
+                        connection=con
+                    )
+                else:
+                    followup_job_id = enqueue_followup_job(
+                        "candidate_quality_recovery", connection=con
+                    )
+            elif not is_deferred:
+                upsert_settings(
+                    {
+                        QUALITY_RECOVERY_CHAIN_STARTED_AT_KEY: "",
+                        QUALITY_RECOVERY_CHAIN_DEFERRED_UNTIL_KEY: f"{after_ts + ENRICHMENT_RETRY_POLL_SECONDS:.6f}",
+                        QUALITY_RECOVERY_MANUAL_KEY: "",
+                    },
+                    connection=con,
+                )
+                followup_deferred = True
+                LOGGER.info(
+                    "Deferring remaining candidate quality recovery for profile %s after %.1fs continuous window",
+                    profile_key,
+                    QUALITY_RECOVERY_CHAIN_BUDGET_SECONDS,
+                )
+        else:
+            upsert_settings(
+                {
+                    QUALITY_RECOVERY_CHAIN_STARTED_AT_KEY: "",
+                    QUALITY_RECOVERY_CHAIN_DEFERRED_UNTIL_KEY: "",
+                    QUALITY_RETRY_QUARANTINED_BEFORE_KEY: "",
+                    QUALITY_RECOVERY_MANUAL_KEY: "",
+                },
+                connection=con,
+            )
+        pool_changed = bool(
+            quality.get("status_changed", 0) > 0
+            or quality.get("rejected", 0) > 0
+            or quality.get("deduped", 0) > 0
+            or quality.get("enriched", 0) > 0
+        )
+        should_score_inline = followup_job_id is None and quality.get("audited", 0) > 0
+        if not should_score_inline and pool_changed:
+            score_job_id = enqueue_job("score", dedupe=True, connection=con)
     if quality.get("audited", 0) > 0:
         _enqueue_metadata_if_remaining()
         enqueue_job("read_work_identities", dedupe=True)
-    pool_changed = bool(
-        quality.get("status_changed", 0) > 0
-        or quality.get("rejected", 0) > 0
-        or quality.get("deduped", 0) > 0
-        or quality.get("enriched", 0) > 0
-    )
-    should_score_inline = followup_job_id is None and quality.get("audited", 0) > 0
-    if not should_score_inline and pool_changed:
-        enqueue_job("score", dedupe=True)
-    return followup_deferred, followup_job_id
+    return remaining, followup_deferred, followup_job_id, score_job_id
 
 
 def _load_source_job_context(
@@ -1516,7 +1600,7 @@ async def handle_job(kind: str):
                     result["model"],
                 )
         except EmbeddingTargetSupersededError:
-            await run_fenced_write_stage(
+            followup_job_id = await run_fenced_write_stage(
                 ensure_superseded_job_followup,
                 "rebuild_embeddings",
             )
@@ -1524,6 +1608,7 @@ async def handle_job(kind: str):
                 "embeddings": result["embeddings"] if result else 0,
                 "scored": result["scored"] if result else 0,
                 "skipped": "superseded_embedding_target",
+                "followup_job_id": followup_job_id,
             }
         return {"embeddings": result["embeddings"], "scored": result["scored"]}
     if kind == "score":
@@ -1536,11 +1621,14 @@ async def handle_job(kind: str):
                     config.get("embedding_api_key"),
                 )
         except EmbeddingTargetSupersededError:
-            await run_fenced_write_stage(ensure_superseded_job_followup, "score")
+            followup_job_id = await run_fenced_write_stage(
+                ensure_superseded_job_followup, "score"
+            )
             return {
                 "scored": 0,
                 "digest_job_id": None,
                 "skipped": "superseded_embedding_target",
+                "followup_job_id": followup_job_id,
             }
         digest_job_id = await run_fenced_write_stage(queue_digest_if_due)
         return {"scored": scored, "digest_job_id": digest_job_id}
@@ -1566,7 +1654,7 @@ async def handle_job(kind: str):
             )
         )
     if kind == "candidate_quality_recovery":
-        profile_key, started, retry_cutoff = await asyncio.to_thread(
+        profile_key, started, retry_cutoff = await run_fenced_write_stage(
             _prepare_candidate_quality_recovery_job
         )
         if retry_cutoff:
@@ -1578,21 +1666,33 @@ async def handle_job(kind: str):
             )
         else:
             quality = await audit_candidates(only_pending=True, limit=QUALITY_AUDIT_BATCH_SIZE)
-        followup_deferred, followup_job_id = await asyncio.to_thread(
+        (
+            remaining,
+            followup_deferred,
+            followup_job_id,
+            score_job_id,
+        ) = await run_fenced_write_stage(
             _finish_candidate_quality_recovery_job,
             profile_key,
             started,
             quality,
         )
         if followup_job_id is None and quality.get("audited", 0) > 0:
-            scored, _ = await _score_all_for_current_settings()
+            scored, superseded = await _score_all_for_current_settings()
+            if superseded and score_job_id is None:
+                score_job_id = await run_fenced_write_stage(
+                    ensure_superseded_job_followup, "score"
+                )
         else:
             scored = 0
         summary = await asyncio.to_thread(quality_summary)
         return {
             **quality,
+            "remaining": remaining,
             "scored": scored,
             "followup_deferred": followup_deferred,
+            "followup_job_id": followup_job_id,
+            "score_job_id": score_job_id,
             "quality_summary": summary,
         }
     if kind.startswith("source:"):
@@ -11464,7 +11564,15 @@ def _has_resumable_manual_sweep() -> bool:
         return True
     if active_job("candidate_quality"):
         return True
-    return bool(get_candidate_quality_sweep_status().get("can_retry"))
+    sweep = get_candidate_quality_sweep_status()
+    if not sweep.get("can_retry"):
+        return False
+    job_id = str(sweep.get("job_id") or "").strip()
+    if not job_id:
+        return True
+    return bool(
+        row("SELECT 1 FROM jobs WHERE id=? AND kind='candidate_quality'", (job_id,))
+    )
 
 
 def _queue_candidate_audit(
@@ -11477,20 +11585,32 @@ def _queue_candidate_audit(
         effective_retry and effective_mode is None and not _has_resumable_manual_sweep()
     ):
         cutoff = _utc_audit_timestamp()
-        settings_updates = {
-            QUALITY_RETRY_QUARANTINED_BEFORE_KEY: cutoff,
-            QUALITY_RECOVERY_CHAIN_DEFERRED_UNTIL_KEY: "",
-        }
-        if not active_job("candidate_quality_recovery"):
-            settings_updates[QUALITY_RECOVERY_CHAIN_STARTED_AT_KEY] = ""
-        _set_quality_recovery_settings(**settings_updates)
+        with transaction() as con:
+            has_active_recovery = bool(
+                con.execute(
+                    "SELECT 1 FROM jobs WHERE kind='candidate_quality_recovery' "
+                    "AND status IN ('queued','running') LIMIT 1"
+                ).fetchone()
+            )
+            settings_updates = {
+                QUALITY_RETRY_QUARANTINED_BEFORE_KEY: cutoff,
+                QUALITY_RECOVERY_MANUAL_KEY: "1",
+                QUALITY_RECOVERY_CHAIN_DEFERRED_UNTIL_KEY: "",
+            }
+            if not has_active_recovery:
+                settings_updates[QUALITY_RECOVERY_CHAIN_STARTED_AT_KEY] = ""
+            upsert_settings(settings_updates, connection=con)
+            job_id = enqueue_job(
+                "candidate_quality_recovery", dedupe=True, connection=con
+            )
+        summary = quality_summary()
         queued: dict[str, Any] = {
-            "job_id": enqueue_job("candidate_quality_recovery", dedupe=True),
+            "job_id": job_id,
             "mode": "incremental",
             "retry_quarantined": True,
             "quarantine_retry_days": CATALOG_QUARANTINE_RETRY_DAYS,
+            "remaining": int(summary["audit"]["remaining"]),
         }
-        summary = quality_summary()
     else:
         queued = configure_candidate_quality_sweep(
             mode=effective_mode,

@@ -334,6 +334,7 @@ export function formatCompletedJobNotice(job: SettledJobRecord): string | null {
 		return 'Sources scanned and recommendations refreshed.';
 	}
 	if (kind === 'rebuild_embeddings' || job.actionKey === 'rebuild-embeddings') {
+		if (result?.skipped) return null;
 		return 'Embeddings rebuilt and recommendations refreshed.';
 	}
 	if (kind.startsWith('digest:test:') || job.actionKey.startsWith('digest-test-')) {
@@ -366,9 +367,23 @@ export function formatCompletedJobNotice(job: SettledJobRecord): string | null {
 		if (result?.duplicate) return 'Digest delivery was already sent.';
 		return 'Digest delivery sent.';
 	}
-	if (kind === 'candidate_quality' || job.actionKey.startsWith('catalog-audit-')) {
+	if (
+		kind === 'candidate_quality' ||
+		kind === 'candidate_quality_recovery' ||
+		job.actionKey.startsWith('catalog-audit-')
+	) {
+		if (result?.skipped || Boolean(result?.followup_deferred)) {
+			return null;
+		}
 		const remaining = typeof result?.remaining === 'number' ? result.remaining : null;
 		if (remaining !== null && remaining > 0) return null;
+		if (
+			remaining === null &&
+			isUuidJobId(result?.followup_job_id) &&
+			result.followup_job_id.trim() !== job.id
+		) {
+			return null;
+		}
 		return 'Catalog audit complete and recommendations queued for refresh.';
 	}
 	return null;
@@ -386,7 +401,11 @@ export function formatFailedJobNotice(job: SettledJobRecord): string {
 	if (job.kind.startsWith('source:') || job.sourceId !== null) {
 		return 'Source scan failed.';
 	}
-	if (job.kind === 'candidate_quality' || job.actionKey.startsWith('catalog-audit-')) {
+	if (
+		job.kind === 'candidate_quality' ||
+		job.kind === 'candidate_quality_recovery' ||
+		job.actionKey.startsWith('catalog-audit-')
+	) {
 		return 'Catalog audit failed.';
 	}
 	if (
@@ -1390,6 +1409,9 @@ export function createActionJobCoordinator(options: ActionJobCoordinatorOptions)
 			}
 
 			if (kind === 'score' || kind === 'rebuild_embeddings') {
+				if (result?.skipped) {
+					continue;
+				}
 				if (kind === 'score' && seq > 0 && seq < latestFlushedScoreSeq) {
 					continue;
 				}

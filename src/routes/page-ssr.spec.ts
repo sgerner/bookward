@@ -1778,4 +1778,146 @@ describe("+page.svelte URL state & Read history initial render", () => {
     expect(body).toContain('name="clearDiscord"');
     expect(body).toContain('name="clearSmtpCredentials"');
   });
+
+  it("renders the tonal-error recovery alert and keeps Retry failed checks enabled only when eligible quarantined books remain and no audit runs", async () => {
+    mockPage.url = new URL("http://bookward.test/?view=settings");
+    mockPage.shallow = null;
+
+    // 1) Failed recovery run: Needs retry badge, tonal-error alert with sanitized error, and enabled Retry failed checks
+    const failedCatalogQuality = {
+      statuses: [
+        { quality_status: "accepted", count: 4 },
+        { quality_status: "quarantine", count: 25 },
+      ],
+      identifiers: { total: 29, with_isbn13: 4, with_catalog_match: 4 },
+      flags: {},
+      version: "candidate-quality-v6",
+      audit: {
+        status: "failed" as const,
+        active: false,
+        mode: "incremental" as const,
+        last_mode: null,
+        batch_size: 50,
+        subbatch_size: 10,
+        remaining: 25,
+        quarantined_remaining: 25,
+        progress: 0.4,
+        started_at: null,
+        completed_at: null,
+        job_id: "failed-recovery-job",
+        last_error: "Job lease expired after maximum attempts",
+        can_retry: true,
+      },
+    };
+    const failedData = await load({
+      url: mockPage.url,
+      data: {
+        ...createPageData(),
+        catalogQuality: failedCatalogQuality,
+      } as never,
+    } as never);
+    const failedRender = render(Page, {
+      props: { data: failedData as never, form: null },
+    });
+    expect(failedRender.body).toContain("Needs retry");
+    expect(failedRender.body).toContain("Incremental audit failed");
+    expect(failedRender.body).toContain("25 books remaining");
+    expect(failedRender.body).toContain(
+      "Job lease expired after maximum attempts",
+    );
+    expect(failedRender.body).toContain("Retry failed checks");
+    expect(failedRender.body).toMatch(
+      /<button[^>]*aria-disabled="false"[^>]*>[^<]*(?:<[^>]+>[^<]*)*Retry failed checks\s*<\/button>/,
+    );
+    expect(failedRender.body).not.toMatch(
+      /<button[^>]*\sdisabled(?:=|[\s>])[^>]*>[^<]*(?:<[^>]+>[^<]*)*Retry failed checks\s*<\/button>/,
+    );
+
+    // 2) Eligible quarantined books remain with no active/failed audit: Retry failed checks stays enabled without error alert
+    const eligibleCatalogQuality = {
+      statuses: [
+        { quality_status: "accepted", count: 10 },
+        { quality_status: "quarantine", count: 8 },
+      ],
+      identifiers: { total: 18, with_isbn13: 10, with_catalog_match: 10 },
+      flags: {},
+      version: "candidate-quality-v6",
+      audit: {
+        status: "complete" as const,
+        active: false,
+        mode: "incremental" as const,
+        last_mode: "incremental" as const,
+        batch_size: 50,
+        subbatch_size: 10,
+        remaining: 0,
+        quarantined_remaining: 8,
+        progress: 1,
+        started_at: null,
+        completed_at: "2026-12-01T00:00:00Z",
+        job_id: "done-job",
+        last_error: null,
+        can_retry: false,
+      },
+    };
+    const eligibleData = await load({
+      url: mockPage.url,
+      data: {
+        ...createPageData(),
+        catalogQuality: eligibleCatalogQuality,
+      } as never,
+    } as never);
+    const eligibleRender = render(Page, {
+      props: { data: eligibleData as never, form: null },
+    });
+    expect(eligibleRender.body).not.toContain("Incremental audit failed");
+    expect(eligibleRender.body).toMatch(
+      /<button[^>]*aria-disabled="false"[^>]*>[^<]*(?:<[^>]+>[^<]*)*Retry failed checks\s*<\/button>/,
+    );
+    expect(eligibleRender.body).not.toMatch(
+      /<button[^>]*\sdisabled(?:=|[\s>])[^>]*>[^<]*(?:<[^>]+>[^<]*)*Retry failed checks\s*<\/button>/,
+    );
+
+    // 3) Quarantined rows exist only on ineligible/disabled sources (quarantined_remaining === 0) or an audit is running: disabled
+    const ineligibleData = await load({
+      url: mockPage.url,
+      data: {
+        ...createPageData(),
+        catalogQuality: {
+          ...eligibleCatalogQuality,
+          audit: {
+            ...eligibleCatalogQuality.audit,
+            quarantined_remaining: 0,
+          },
+        },
+      } as never,
+    } as never);
+    const ineligibleRender = render(Page, {
+      props: { data: ineligibleData as never, form: null },
+    });
+    expect(ineligibleRender.body).toMatch(
+      /<button[^>]*\sdisabled(?:=|[\s>])[^>]*>[^<]*(?:<[^>]+>[^<]*)*Retry failed checks\s*<\/button>/,
+    );
+
+    const runningData = await load({
+      url: mockPage.url,
+      data: {
+        ...createPageData(),
+        catalogQuality: {
+          ...eligibleCatalogQuality,
+          audit: {
+            ...eligibleCatalogQuality.audit,
+            status: "running" as const,
+            active: true,
+            quarantined_remaining: 8,
+          },
+        },
+      } as never,
+    } as never);
+    const runningRender = render(Page, {
+      props: { data: runningData as never, form: null },
+    });
+    expect(runningRender.body).toMatch(
+      /<button[^>]*\sdisabled(?:=|[\s>])[^>]*>[^<]*(?:<[^>]+>[^<]*)*Retry failed checks\s*<\/button>/,
+    );
+  });
 });

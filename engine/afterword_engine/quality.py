@@ -84,7 +84,13 @@ from .identity import (
 )
 import sqlite3
 from .isbn import canonical_isbn, isbn_parts, isbn_parts_from_source
-from .jobs import current_job_stop_requested, update_job_progress
+from .jobs import (
+    QUALITY_RECOVERY_MANUAL_KEY,
+    QUALITY_RETRY_QUARANTINED_BEFORE_KEY,
+    current_job_stop_requested,
+    update_job_progress,
+)
+from .security import safe_error_message
 from .subjects import extract_series_subjects
 from .tenancy import profile_database_path
 
@@ -4960,6 +4966,8 @@ def _load_sweep_settings(con=None) -> dict[str, str]:
         QUALITY_SWEEP_STARTED_AT_KEY,
         QUALITY_SWEEP_ACTIVE_KEY,
         QUALITY_SWEEP_COMPLETED_AT_KEY,
+        QUALITY_RETRY_QUARANTINED_BEFORE_KEY,
+        QUALITY_RECOVERY_MANUAL_KEY,
     )
     placeholders = ",".join("?" for _ in keys)
     return {
@@ -5138,19 +5146,23 @@ def _load_sweep_state_and_jobs(
     stored = _load_sweep_settings(con)
     job_rows = _query_rows(
         con,
-        "SELECT 'active_manual' AS slot,id,kind,status,progress,error,created_at,started_at,finished_at,attempts "
-        "FROM (SELECT id,kind,status,progress,error,created_at,started_at,finished_at,attempts "
+        "SELECT 'active_manual' AS slot,rowid,id,kind,status,progress,error,created_at,started_at,finished_at,attempts "
+        "FROM (SELECT rowid,id,kind,status,progress,error,created_at,started_at,finished_at,attempts "
         "FROM jobs WHERE kind='candidate_quality' AND status IN ('running','queued') "
         "ORDER BY CASE WHEN status='running' THEN 0 ELSE 1 END, rowid ASC LIMIT 1) "
         "UNION ALL "
-        "SELECT 'latest_manual' AS slot,id,kind,status,progress,error,created_at,started_at,finished_at,attempts "
-        "FROM (SELECT id,kind,status,progress,error,created_at,started_at,finished_at,attempts "
+        "SELECT 'latest_manual' AS slot,rowid,id,kind,status,progress,error,created_at,started_at,finished_at,attempts "
+        "FROM (SELECT rowid,id,kind,status,progress,error,created_at,started_at,finished_at,attempts "
         "FROM jobs WHERE kind='candidate_quality' ORDER BY rowid DESC LIMIT 1) "
         "UNION ALL "
-        "SELECT 'active_recovery' AS slot,id,kind,status,progress,error,created_at,started_at,finished_at,attempts "
-        "FROM (SELECT id,kind,status,progress,error,created_at,started_at,finished_at,attempts "
+        "SELECT 'active_recovery' AS slot,rowid,id,kind,status,progress,error,created_at,started_at,finished_at,attempts "
+        "FROM (SELECT rowid,id,kind,status,progress,error,created_at,started_at,finished_at,attempts "
         "FROM jobs WHERE kind='candidate_quality_recovery' AND status IN ('running','queued') "
-        "ORDER BY CASE WHEN status='running' THEN 0 ELSE 1 END, rowid ASC LIMIT 1)",
+        "ORDER BY CASE WHEN status='running' THEN 0 ELSE 1 END, rowid ASC LIMIT 1) "
+        "UNION ALL "
+        "SELECT 'latest_recovery' AS slot,rowid,id,kind,status,progress,error,created_at,started_at,finished_at,attempts "
+        "FROM (SELECT rowid,id,kind,status,progress,error,created_at,started_at,finished_at,attempts "
+        "FROM jobs WHERE kind='candidate_quality_recovery' ORDER BY rowid DESC LIMIT 1)",
     )
     jobs_by_slot: dict[str, dict[str, Any]] = {}
     for item in job_rows:
@@ -5158,6 +5170,48 @@ def _load_sweep_state_and_jobs(
         if slot:
             jobs_by_slot[slot] = item
     return stored, jobs_by_slot
+
+
+def _is_recovery_failure_active(
+    jobs_by_slot: Mapping[str, dict[str, Any]],
+) -> bool:
+    latest_recovery = jobs_by_slot.get("latest_recovery")
+    if not latest_recovery or latest_recovery.get("status") != "failed":
+        return False
+    latest_manual = jobs_by_slot.get("latest_manual")
+    if (
+        latest_manual
+        and latest_manual.get("status") == "complete"
+        and int(latest_manual.get("rowid") or 0) > int(latest_recovery.get("rowid") or 0)
+    ):
+        return False
+    return True
+
+
+def _sanitize_audit_error(raw_error: object) -> str:
+    text = str(raw_error or "").strip()
+    if not text:
+        return "Catalog audit failed."
+    sanitized = safe_error_message(text, limit=2000).strip()
+    return sanitized or "Catalog audit failed."
+
+
+def _count_eligible_quarantined(con) -> int:
+    quarantine_row = (
+        _query_row(
+            con,
+            "SELECT COUNT(*) AS count "
+            "FROM candidate_quality q "
+            "JOIN candidates c ON c.id=q.candidate_id "
+            "LEFT JOIN sources s ON s.id=c.source_id "
+            "WHERE q.quality_status='quarantine' "
+            "AND c.status!='rejected' "
+            "AND (s.enabled=1 OR c.status IN ('saved','imported')) "
+            "AND COALESCE(q.audit_version,'')!='builtin-curated-v1'",
+        )
+        or {}
+    )
+    return max(0, int(quarantine_row.get("count") or 0))
 
 
 def _resolve_sweep_remaining_scope(
@@ -5213,18 +5267,40 @@ def get_candidate_quality_sweep_status(
     stored_started_at = stored.get(QUALITY_SWEEP_STARTED_AT_KEY, "").strip()
     stored_active = stored.get(QUALITY_SWEEP_ACTIVE_KEY) == "1"
     stored_completed_at = stored.get(QUALITY_SWEEP_COMPLETED_AT_KEY, "").strip()
+    retry_cutoff = stored.get(QUALITY_RETRY_QUARANTINED_BEFORE_KEY, "").strip()
+    is_manual_recovery = stored.get(QUALITY_RECOVERY_MANUAL_KEY, "").strip() == "1"
 
     active_manual = jobs_by_slot.get("active_manual")
     latest_manual = jobs_by_slot.get("latest_manual")
     active_recovery = jobs_by_slot.get("active_recovery")
+    latest_recovery = jobs_by_slot.get("latest_recovery")
+    manual_failed = bool(
+        latest_manual
+        and latest_manual["status"] == "failed"
+        and (stored_active or not stored_completed_at)
+    )
+    recovery_failed = _is_recovery_failure_active(jobs_by_slot)
+    quarantined_remaining = _count_eligible_quarantined(con)
 
-    def _remaining_for(mode_name: str, cutoff: str | None = None) -> int:
+    def _remaining_for(
+        mode_name: str,
+        cutoff: str | None = None,
+        *,
+        include_quarantined: bool = False,
+        quarantine_before: str | None = None,
+    ) -> int:
         normalized_cutoff = cutoff or None
-        if remaining_counts is not None and (mode_name, normalized_cutoff) in remaining_counts:
+        if (
+            not include_quarantined
+            and remaining_counts is not None
+            and (mode_name, normalized_cutoff) in remaining_counts
+        ):
             return max(0, int(remaining_counts[(mode_name, normalized_cutoff)]))
         return candidate_quality_audit_remaining(
             mode=mode_name,
             audited_before=normalized_cutoff,
+            include_quarantined=include_quarantined,
+            quarantine_before=quarantine_before,
             con=con,
         )
 
@@ -5237,11 +5313,26 @@ def get_candidate_quality_sweep_status(
         job_id = str(active_manual["id"])
         last_error = None
         can_retry = False
-    elif (
-        latest_manual
-        and latest_manual["status"] == "failed"
-        and (stored_active or not stored_completed_at)
+    elif active_recovery and (is_manual_recovery or bool(retry_cutoff)):
+        mode = "incremental"
+        remaining = _remaining_for(
+            "incremental",
+            None,
+            include_quarantined=bool(retry_cutoff) or is_manual_recovery,
+            quarantine_before=retry_cutoff or None,
+        )
+        status = str(active_recovery["status"])
+        active = True
+        progress = float(active_recovery["progress"] or 0.0)
+        job_id = str(active_recovery["id"])
+        last_error = None
+        can_retry = False
+    elif manual_failed and (
+        not recovery_failed
+        or int((latest_manual or {}).get("rowid") or 0)
+        >= int((latest_recovery or {}).get("rowid") or 0)
     ):
+        assert latest_manual is not None
         mode = stored_mode
         remaining = _remaining_for(
             mode,
@@ -5251,7 +5342,22 @@ def get_candidate_quality_sweep_status(
         active = False
         progress = float(latest_manual["progress"] or 0.0)
         job_id = str(latest_manual["id"])
-        last_error = str(latest_manual["error"] or "Catalog audit failed.")
+        last_error = _sanitize_audit_error(latest_manual.get("error"))
+        can_retry = True
+    elif recovery_failed and not stored_active:
+        assert latest_recovery is not None
+        mode = "incremental"
+        remaining = _remaining_for(
+            "incremental",
+            None,
+            include_quarantined=True,
+            quarantine_before=retry_cutoff or None,
+        )
+        status = "failed"
+        active = False
+        progress = float(latest_recovery["progress"] or 0.0)
+        job_id = str(latest_recovery["id"])
+        last_error = _sanitize_audit_error(latest_recovery.get("error"))
         can_retry = True
     elif stored_active:
         mode = stored_mode
@@ -5264,7 +5370,12 @@ def get_candidate_quality_sweep_status(
         can_retry = remaining > 0
     elif active_recovery:
         mode = "incremental"
-        remaining = _remaining_for("incremental", None)
+        remaining = _remaining_for(
+            "incremental",
+            None,
+            include_quarantined=bool(retry_cutoff),
+            quarantine_before=retry_cutoff or None,
+        )
         status = str(active_recovery["status"])
         active = True
         progress = float(active_recovery["progress"] or 0.0)
@@ -5273,15 +5384,29 @@ def get_candidate_quality_sweep_status(
         can_retry = False
     else:
         mode = "incremental"
-        remaining = _remaining_for("incremental", None)
+        remaining = _remaining_for(
+            "incremental",
+            None,
+            include_quarantined=bool(retry_cutoff),
+            quarantine_before=retry_cutoff or None,
+        )
         has_completed = bool(
             stored_completed_at
             or (latest_manual and latest_manual["status"] == "complete")
+            or (latest_recovery and latest_recovery["status"] == "complete")
         )
         status = "complete" if has_completed else "idle"
         active = False
         progress = 1.0 if has_completed else 0.0
-        job_id = str(latest_manual["id"]) if latest_manual else None
+        if latest_manual and (
+            not latest_recovery
+            or int(latest_manual.get("rowid") or 0) >= int(latest_recovery.get("rowid") or 0)
+        ):
+            job_id = str(latest_manual["id"])
+        elif latest_recovery:
+            job_id = str(latest_recovery["id"])
+        else:
+            job_id = None
         last_error = None
         can_retry = False
 
@@ -5297,6 +5422,7 @@ def get_candidate_quality_sweep_status(
         "batch_size": QUALITY_AUDIT_BATCH_SIZE,
         "subbatch_size": QUALITY_AUDIT_SUBBATCH_SIZE,
         "remaining": remaining,
+        "quarantined_remaining": quarantined_remaining,
         "progress": round(progress, 4),
         "started_at": stored_started_at or None,
         "completed_at": stored_completed_at or None,

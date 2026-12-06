@@ -2793,11 +2793,39 @@ export const actions: Actions = {
         { method: "POST", body: "{}" },
       );
       const job = await waitForJob(result.job_id, 20);
-      if (job.status === "complete")
+      if (job.status === "complete") {
+        let skipped = false;
+        let followupJobId: string | null = null;
+        if (job.result) {
+          try {
+            const parsed = JSON.parse(job.result) as {
+              skipped?: unknown;
+              followup_job_id?: unknown;
+            };
+            skipped = Boolean(parsed?.skipped);
+            followupJobId = normalizeQueuedJobId(parsed?.followup_job_id);
+          } catch {
+            // A malformed optional result should not fail a completed rebuild.
+          }
+        }
+        if (skipped) {
+          if (followupJobId)
+            return {
+              message: `Embedding rebuild is still running (${followupJobId.slice(0, 8)}).`,
+              job_id: followupJobId,
+              pending: true,
+              reloadWorkspace: false,
+            };
+          return {
+            message: "Embedding rebuild was superseded by a newer update.",
+            reloadWorkspace: false,
+          };
+        }
         return {
           message: "Embeddings rebuilt and recommendations refreshed.",
           reloadWorkspace: true,
         };
+      }
       if (job.status === "failed")
         return fail(502, {
           message: sanitizeJobError(job.error) || "Embedding rebuild failed.",
