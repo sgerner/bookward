@@ -101,6 +101,7 @@ CREATE INDEX IF NOT EXISTS idx_reads_rating ON reads(rating);
 IMPRESSION_EFFECTIVE_TIME_INDEX_MIGRATION_VERSION = 38
 SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION = 39
 LLM_RERANK_SETTINGS_MIGRATION_VERSION = 40
+OUTCOME_EVIDENCE_INDEX_MIGRATION_VERSION = 43
 
 
 def sql_impression_timestamp_us(column_expr: str) -> str:
@@ -2209,6 +2210,19 @@ MIGRATIONS = [
         REVERSIBLE_OVERLAP_MIGRATION_VERSION,
         f"""
         {REVERSIBLE_OVERLAP_MIGRATION_MARKER}
+        """,
+    ),
+    (
+        OUTCOME_EVIDENCE_INDEX_MIGRATION_VERSION,
+        """
+        CREATE INDEX IF NOT EXISTS idx_recommendation_outcomes_event
+            ON recommendation_outcomes(event_id);
+        CREATE INDEX IF NOT EXISTS idx_recommendation_evidence_outcomes_event_key
+            ON recommendation_evidence_outcomes(event_key, event_revision DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_recommendation_evidence_outcomes_candidate
+            ON recommendation_evidence_outcomes(candidate_id);
+        CREATE INDEX IF NOT EXISTS idx_recommendation_evidence_exposures_candidate
+            ON recommendation_evidence_exposures(candidate_id);
         """,
     ),
 ]

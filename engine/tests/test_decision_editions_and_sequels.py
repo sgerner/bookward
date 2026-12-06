@@ -1204,7 +1204,8 @@ def test_upgrade_from_real_version_38_schema_preserves_375_edition_suppression_a
     from afterword_engine.database import MIGRATIONS, rows
     from afterword_engine.overlap_migration import REVERSIBLE_OVERLAP_MIGRATION_VERSION
 
-    assert REVERSIBLE_OVERLAP_MIGRATION_VERSION == MIGRATIONS[-1][0]
+    assert REVERSIBLE_OVERLAP_MIGRATION_VERSION <= len(MIGRATIONS)
+    assert MIGRATIONS[-1][0] == len(MIGRATIONS)
 
     monkeypatch.setattr(settings, "db", str(tmp_path / "upgrade-from-v38.db"))
     monkeypatch.setattr(settings, "backup_dir", "")
@@ -1508,7 +1509,7 @@ def test_upgrade_from_real_version_38_schema_preserves_375_edition_suppression_a
 
     assert [
         item["version"] for item in rows("SELECT version FROM schema_migrations ORDER BY version")
-    ] == list(range(1, REVERSIBLE_OVERLAP_MIGRATION_VERSION + 1))
+    ] == list(range(1, len(MIGRATIONS) + 1))
 
     # Passed/deferred alternate editions stay suppressed in 'hidden' (with accepted catalog quality),
     # while distinct sequels, unverified-v6-ISBN non-matches, newer-restore winners, and valid English
