@@ -3984,16 +3984,19 @@ def test_isolated_overlap_migration_recovers_prior_overlap_rejections_without_ex
         load_decision_evidence,
         verify_decision_evidence_replay,
     )
+    from afterword_engine.database import GOODREADS_RSS_STATE_REPAIR_MIGRATION_VERSION
     from afterword_engine.learning import create_recommendation_run
     from afterword_engine.overlap_migration import REVERSIBLE_OVERLAP_MIGRATION_VERSION
 
-    assert REVERSIBLE_OVERLAP_MIGRATION_VERSION == MIGRATIONS[-1][0]
-    assert [version for version, _ in MIGRATIONS] == list(range(1, REVERSIBLE_OVERLAP_MIGRATION_VERSION + 1))
+    assert GOODREADS_RSS_STATE_REPAIR_MIGRATION_VERSION == MIGRATIONS[-1][0]
+    assert [version for version, _ in MIGRATIONS] == list(
+        range(1, GOODREADS_RSS_STATE_REPAIR_MIGRATION_VERSION + 1)
+    )
     db_module._validate_migrations()
 
     for invalid_migrations in (
         [*MIGRATIONS[:-1], (408, "-- gap")],
-        [*MIGRATIONS, (REVERSIBLE_OVERLAP_MIGRATION_VERSION, "-- duplicate")],
+        [*MIGRATIONS, (GOODREADS_RSS_STATE_REPAIR_MIGRATION_VERSION, "-- duplicate")],
         [MIGRATIONS[1], MIGRATIONS[0], *MIGRATIONS[2:]],
     ):
         monkeypatch.setattr(db_module, "MIGRATIONS", invalid_migrations)
@@ -4002,7 +4005,11 @@ def test_isolated_overlap_migration_recovers_prior_overlap_rejections_without_ex
     monkeypatch.setattr(db_module, "MIGRATIONS", MIGRATIONS)
 
     monkeypatch.setattr(settings, "db", str(tmp_path / "overlap_migration.db"))
-    monkeypatch.setattr(db_module, "MIGRATIONS", MIGRATIONS[:-1])
+    monkeypatch.setattr(
+        db_module,
+        "MIGRATIONS",
+        [entry for entry in MIGRATIONS if entry[0] < REVERSIBLE_OVERLAP_MIGRATION_VERSION],
+    )
     initialize(seed_demo=False)
 
     with transaction() as con:
@@ -4182,7 +4189,9 @@ def test_isolated_overlap_migration_recovers_prior_overlap_rejections_without_ex
     applied_versions = [
         item["version"] for item in rows("SELECT version FROM schema_migrations ORDER BY version")
     ]
-    assert applied_versions == list(range(1, REVERSIBLE_OVERLAP_MIGRATION_VERSION + 1))
+    assert applied_versions == list(
+        range(1, GOODREADS_RSS_STATE_REPAIR_MIGRATION_VERSION + 1)
+    )
 
     assert row("SELECT status FROM candidates WHERE id=?", (recovered_demo_overlap,))["status"] == "recommended"
     assert row(

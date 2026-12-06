@@ -14,6 +14,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from datetime import UTC, date, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from .config import settings
 from .covers import (
     METADATA_NORMALIZATION_VERSION,
@@ -53,6 +54,10 @@ from .tenancy import (
     unbind_restore_epoch,
 )
 
+GOODREADS_RSS_STATE_REPAIR_MIGRATION_VERSION = 43
+GOODREADS_RSS_STATE_REPAIR_MIGRATION_MARKER = (
+    "-- DYNAMIC_REPAIR_GOODREADS_RSS_STATE_V43"
+)
 LOGGER = logging.getLogger(__name__)
 METADATA_PROVENANCE_MAX_BYTES = 8192
 SEEDED_DEFAULT_SOURCES_KEY = "seeded_default_source_urls"
@@ -2211,6 +2216,12 @@ MIGRATIONS = [
         {REVERSIBLE_OVERLAP_MIGRATION_MARKER}
         """,
     ),
+    (
+        GOODREADS_RSS_STATE_REPAIR_MIGRATION_VERSION,
+        f"""
+        {GOODREADS_RSS_STATE_REPAIR_MIGRATION_MARKER}
+        """,
+    ),
 ]
 
 # Digest settings are stored in the same encrypted key/value store as the
@@ -3918,6 +3929,281 @@ def _widen_goodreads_shelf_items_multi_tracker_migration(con: sqlite3.Connection
         con.execute(index_sql)
 
 
+def _normalize_stored_rfc2822_date(value: object) -> str | None:
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    if re.fullmatch(r"\d{4}", raw) or re.fullmatch(
+        r"(\d{4})[-/](0[1-9]|1[0-2])", raw
+    ):
+        return None
+    try:
+        datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        return None
+    except ValueError:
+        pass
+    try:
+        datetime.strptime(raw, "%Y/%m/%d")
+        return None
+    except ValueError:
+        pass
+    try:
+        parsed = parsedate_to_datetime(raw)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if parsed is None:
+        return None
+    try:
+        utc_dt = (
+            parsed.replace(tzinfo=UTC)
+            if parsed.tzinfo is None
+            else parsed.astimezone(UTC)
+        )
+    except OverflowError:
+        return None
+    if not (1000 <= utc_dt.year <= 9999):
+        return None
+    normalized = (
+        utc_dt.date().isoformat()
+        if (
+            parsed.hour == 0
+            and parsed.minute == 0
+            and parsed.second == 0
+            and parsed.microsecond == 0
+        )
+        else utc_dt.isoformat()
+    )
+    return normalized if normalized != value else None
+
+
+def _repair_goodreads_rss_state_migration(con: sqlite3.Connection) -> None:
+    """Normalize stored RFC 2822 dates, clear fabricated RSS outcomes, and queue rescoring."""
+
+    from .learning import (
+        READ_OUTCOME_LABEL_KINDS,
+        _event_rated_at,
+        _normalized_read_rating,
+        _read_time,
+        attribute_read_outcomes,
+        record_event_in_connection,
+        utc_now,
+    )
+
+    def _outcome_snapshot() -> list[tuple]:
+        return [
+            (
+                int(item["id"]),
+                item["impression_id"],
+                int(item["event_id"]),
+                item["read_id"],
+                float(item["label"]),
+                str(item["label_kind"]),
+                float(item["confidence"]),
+            )
+            for item in con.execute(
+                "SELECT id, impression_id, event_id, read_id, label, label_kind, confidence "
+                "FROM recommendation_outcomes ORDER BY id"
+            ).fetchall()
+        ]
+
+    previous_row_factory = con.row_factory
+    con.row_factory = sqlite3.Row
+    try:
+        outcomes_before = _outcome_snapshot()
+
+        read_updates: list[tuple[str, int]] = []
+        for item in con.execute(
+            "SELECT id, read_at FROM reads "
+            "WHERE read_at IS NOT NULL AND TRIM(read_at) != '' "
+            "ORDER BY id"
+        ).fetchall():
+            normalized = _normalize_stored_rfc2822_date(item["read_at"])
+            if normalized is not None:
+                read_updates.append((normalized, int(item["id"])))
+        if read_updates:
+            con.executemany(
+                "UPDATE reads SET read_at = ? WHERE id = ?",
+                read_updates,
+            )
+
+        has_shelf_table = (
+            con.execute(
+                "SELECT 1 FROM sqlite_master "
+                "WHERE type = 'table' AND name = 'goodreads_shelf_items'"
+            ).fetchone()
+            is not None
+        )
+        if has_shelf_table:
+            shelf_updates: list[tuple[str, int]] = []
+            for item in con.execute(
+                "SELECT id, added_at FROM goodreads_shelf_items "
+                "WHERE added_at IS NOT NULL AND TRIM(added_at) != '' "
+                "ORDER BY id"
+            ).fetchall():
+                normalized = _normalize_stored_rfc2822_date(item["added_at"])
+                if normalized is not None:
+                    shelf_updates.append((normalized, int(item["id"])))
+            if shelf_updates:
+                con.executemany(
+                    "UPDATE goodreads_shelf_items SET added_at = ? WHERE id = ?",
+                    shelf_updates,
+                )
+
+        label_placeholders = ",".join("?" for _ in READ_OUTCOME_LABEL_KINDS)
+        outcome_event_ids = {
+            int(item["event_id"])
+            for item in con.execute(
+                f"SELECT DISTINCT event_id FROM recommendation_outcomes "
+                f"WHERE label_kind IN ({label_placeholders})",
+                READ_OUTCOME_LABEL_KINDS,
+            ).fetchall()
+            if item["event_id"] is not None
+        }
+
+        reads_by_id = {
+            int(item["id"]): dict(item)
+            for item in con.execute("SELECT * FROM reads ORDER BY id").fetchall()
+        }
+        undated_rss_read_ids: list[int] = []
+        for read_id, read_row in reads_by_id.items():
+            read_source = str(read_row.get("source") or "").strip().casefold()
+            read_time, _ = _read_time(read_row.get("read_at"))
+            if read_source == "goodreads_rss" and read_time is None:
+                undated_rss_read_ids.append(read_id)
+
+        retracted_event_ids: set[int] = set()
+        for read_id in undated_rss_read_ids:
+            read_row = reads_by_id[read_id]
+            linked_events = [
+                dict(item)
+                for item in con.execute(
+                    """
+                    SELECT id, event_key, run_id, candidate_id, value, source, occurred_at, metadata
+                    FROM recommendation_events
+                    WHERE event_type = 'read'
+                      AND event_key NOT GLOB 'manual-read:*'
+                      AND (
+                          event_key = printf('read:%08d', ?)
+                          OR event_key GLOB printf('read:%08d:*', ?)
+                          OR id IN (
+                              SELECT o.event_id FROM recommendation_outcomes o
+                              WHERE o.read_id = ?
+                          )
+                      )
+                    ORDER BY id
+                    """,
+                    (read_id, read_id, read_id),
+                ).fetchall()
+            ]
+            read_value = _normalized_read_rating(read_row.get("rating"))
+            occurred_at = (
+                read_row.get("read_at") or read_row.get("created_at") or utc_now()
+            )
+            for ev in linked_events:
+                ev_id = int(ev["id"])
+                if ev["run_id"] is None and ev_id not in outcome_event_ids:
+                    continue
+                metadata: dict[str, object] = {
+                    "read_source": str(read_row.get("source") or "goodreads_rss")[:32],
+                    "time_precision": "timestamp",
+                }
+                rated_at = _event_rated_at(ev.get("metadata"))
+                if rated_at and read_value is not None:
+                    metadata["rated_at"] = rated_at
+                record_event_in_connection(
+                    con,
+                    event_key=str(ev["event_key"]),
+                    candidate_id=int(ev["candidate_id"]),
+                    event_type="read",
+                    run_id=None,
+                    value=read_value,
+                    source=str(ev.get("source") or "read_import"),
+                    metadata=metadata,
+                    occurred_at=str(occurred_at),
+                    clear_read_outcome=True,
+                )
+                retracted_event_ids.add(ev_id)
+            con.execute(
+                f"DELETE FROM recommendation_outcomes "
+                f"WHERE read_id = ? AND label_kind IN ({label_placeholders})",
+                (read_id, *READ_OUTCOME_LABEL_KINDS),
+            )
+
+        has_rss_reads = any(
+            str(read_row.get("source") or "").strip().casefold() == "goodreads_rss"
+            for read_row in reads_by_id.values()
+        )
+        orphan_retracted = False
+        orphan_rss_events = [
+            dict(item)
+            for item in con.execute(
+                "SELECT id, event_key, run_id, candidate_id, value, source, occurred_at, metadata "
+                "FROM recommendation_events "
+                "WHERE event_type = 'read' AND event_key NOT GLOB 'manual-read:*' "
+                "ORDER BY id"
+            ).fetchall()
+        ]
+        for ev in orphan_rss_events:
+            ev_id = int(ev["id"])
+            if ev_id in retracted_event_ids:
+                continue
+            if ev["run_id"] is None and ev_id not in outcome_event_ids:
+                continue
+            try:
+                parsed_meta = json.loads(ev.get("metadata") or "{}")
+            except (TypeError, ValueError):
+                parsed_meta = {}
+            if not isinstance(parsed_meta, dict):
+                continue
+            if str(parsed_meta.get("read_source") or "").strip().casefold() != "goodreads_rss":
+                continue
+            parts = str(ev["event_key"]).split(":")
+            linked_read = (
+                reads_by_id.get(int(parts[1]))
+                if len(parts) >= 2 and parts[0] == "read" and parts[1].isdigit()
+                else None
+            )
+            if linked_read is not None and _read_time(linked_read.get("read_at"))[0] is not None:
+                continue
+            normalized_occ = _normalize_stored_rfc2822_date(ev.get("occurred_at"))
+            occ_value = normalized_occ or str(ev.get("occurred_at") or utc_now())
+            if linked_read is None and _read_time(occ_value)[0] is not None:
+                continue
+            retracted_meta = dict(parsed_meta)
+            retracted_meta["read_source"] = "goodreads_rss"
+            record_event_in_connection(
+                con,
+                event_key=str(ev["event_key"]),
+                candidate_id=int(ev["candidate_id"]),
+                event_type="read",
+                run_id=None,
+                value=ev["value"],
+                source=str(ev.get("source") or "read_import"),
+                metadata=retracted_meta,
+                occurred_at=occ_value,
+                clear_read_outcome=True,
+            )
+            orphan_retracted = True
+
+        if read_updates or has_rss_reads or retracted_event_ids or orphan_retracted:
+            attribute_read_outcomes(con)
+        outcomes_after = _outcome_snapshot()
+
+        if outcomes_before != outcomes_after:
+            con.execute(
+                """
+                INSERT INTO jobs(id, kind, status)
+                SELECT 'migration-43-score-' || lower(hex(randomblob(8))), 'score', 'queued'
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM jobs
+                    WHERE kind = 'score' AND status IN ('queued', 'running')
+                )
+                """
+            )
+    finally:
+        con.row_factory = previous_row_factory
+
+
 def _repair_zero_read_ratings_migration(con: sqlite3.Connection) -> None:
     """Clear stored non-positive read ratings, resync read outcomes, and queue rescoring."""
 
@@ -4315,6 +4601,9 @@ def _execute_migration_script(con: sqlite3.Connection, script: str) -> None:
         from .overlap_migration import migrate_reversible_overlap_rejections
 
         migrate_reversible_overlap_rejections(con)
+        return
+    if GOODREADS_RSS_STATE_REPAIR_MIGRATION_MARKER in script:
+        _repair_goodreads_rss_state_migration(con)
         return
     start = 0
     for index, character in enumerate(script):
