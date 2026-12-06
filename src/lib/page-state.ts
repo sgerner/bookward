@@ -1,4 +1,7 @@
-import { payloadErrorMessage } from "./client-errors.js";
+import {
+  clientFetchErrorMessage,
+  payloadErrorMessage,
+} from "./client-errors.js";
 import {
   parseCalendarDateParts,
   parsePartialCalendarDate,
@@ -19,7 +22,9 @@ export type ReadingHistorySort =
   | "score_high"
   | "score_low"
   | "rating_high"
-  | "title";
+  | "rating_low"
+  | "title"
+  | "author";
 
 export type UrlViewState = {
   view: View;
@@ -163,10 +168,10 @@ export async function runReadingHistoryScoreIdBatches(params: {
       }
       return {
         status: "error",
-        message:
-          error instanceof Error
-            ? error.message
-            : "Reading history scores could not be loaded.",
+        message: clientFetchErrorMessage(
+          error,
+          "Reading history scores could not be loaded.",
+        ),
         remainingIds: targetIds.slice(cursor),
         buffered,
       };
@@ -252,10 +257,11 @@ export function readUrlViewState(
     view === "decisions"
       ? readDecisionFilter(url.searchParams.get("filter"))
       : "all";
-  const digestRequested =
-    view === "discover" && url.searchParams.get("digest") === "1";
+  const digestRequested = url.searchParams.get("digest") === "1";
+  const hasDigestPeriod = url.searchParams.has("digest_period");
+  const rawDigestPeriod = url.searchParams.get("digest_period")?.trim() ?? "";
   const staleDigestPeriod =
-    url.searchParams.has("digest_period") && !digestReviewRequested;
+    hasDigestPeriod && (!rawDigestPeriod || !digestReviewRequested);
   return {
     view,
     decisionFilter,
@@ -273,16 +279,24 @@ export function buildViewUrl(
   },
 ): URL {
   const url = new URL(currentUrl.href);
-  const digestMode = next.view === "discover" && Boolean(next.digestMode);
+  const digestMode = Boolean(next.digestMode);
   if (next.view === "discover" && !digestMode) {
     url.searchParams.delete("view");
   } else {
     url.searchParams.set("view", next.view);
   }
 
-  if (next.view !== "discover" || !digestMode) {
+  if (digestMode) {
+    url.searchParams.set("digest", "1");
+    const rawPeriod = url.searchParams.get("digest_period")?.trim() ?? "";
+    if (next.clearDigestPeriod === true || !rawPeriod) {
+      url.searchParams.delete("digest_period");
+    } else if (url.searchParams.get("digest_period") !== rawPeriod) {
+      url.searchParams.set("digest_period", rawPeriod);
+    }
+  } else {
     url.searchParams.delete("digest");
-    if (next.view !== "discover" || next.clearDigestPeriod !== false) {
+    if (next.clearDigestPeriod !== false) {
       url.searchParams.delete("digest_period");
     }
   }
@@ -378,6 +392,11 @@ export function shouldNavigateForWorkspaceReload(params: {
   return !isSameNavigationUrl(params.routedUrl, params.targetUrl);
 }
 
+export type UrlViewEvaluationMeta = {
+  viewChanged: boolean;
+  source: "sync" | "navigate";
+};
+
 export type UrlNavigationControllerOptions = {
   getState: () => UrlViewState;
   setState: (patch: Partial<UrlViewState>) => void;
@@ -385,13 +404,13 @@ export type UrlNavigationControllerOptions = {
   getCurrentLocationUrl: () => URL | null;
   pushUrl: (url: URL) => void;
   scrollToTop?: () => void;
-  onViewEvaluated?: (view: View) => void;
+  onViewEvaluated?: (view: View, meta?: UrlViewEvaluationMeta) => void;
   onResetDiscoverFilters?: () => void;
   onViewChange?: (nextView: View, previousView: View) => void;
   onResetDecisionPagination?: () => void;
   onClearDecisionsError?: () => void;
   onExitDigestMode?: () => void;
-  onRequestReadingHistoryLoad?: () => void;
+  onRequestReadingHistoryLoad?: (meta?: { clearError?: boolean }) => void;
 };
 
 export function createUrlNavigationController(
@@ -404,9 +423,13 @@ export function createUrlNavigationController(
         options.getDigestReviewRequested(),
       );
       const previous = options.getState();
+      const viewChanged = previous.view !== nextUrlState.view;
 
-      options.onViewEvaluated?.(nextUrlState.view);
-      if (previous.view !== nextUrlState.view) {
+      options.onViewEvaluated?.(nextUrlState.view, {
+        viewChanged,
+        source: "sync",
+      });
+      if (viewChanged) {
         options.setState({ view: nextUrlState.view });
         options.onViewChange?.(nextUrlState.view, previous.view);
         options.scrollToTop?.();
@@ -433,13 +456,15 @@ export function createUrlNavigationController(
       }
       options.onClearDecisionsError?.();
       if (nextFilter === "read") {
-        options.onRequestReadingHistoryLoad?.();
+        options.onRequestReadingHistoryLoad?.({ clearError: filterChanged });
       }
       const currentUrl = options.getCurrentLocationUrl();
       if (currentUrl && current.view === "decisions") {
         const nextUrl = buildViewUrl(currentUrl, {
           view: "decisions",
           decisionFilter: nextFilter,
+          digestMode: current.digestMode,
+          clearDigestPeriod: !current.digestMode,
         });
         if (!isSameNavigationUrl(currentUrl, nextUrl)) {
           options.pushUrl(nextUrl);
@@ -462,10 +487,12 @@ export function createUrlNavigationController(
         return;
       }
       const viewChanged = view !== current.view;
-      const keepDigestMode = view === "discover" && current.digestMode;
-      const exitedDigestMode = view !== "discover" && current.digestMode;
+      const keepDigestMode = current.digestMode;
 
-      options.onViewEvaluated?.(view);
+      options.onViewEvaluated?.(view, {
+        viewChanged,
+        source: "navigate",
+      });
       options.setState({
         view,
         decisionFilter: targetFilter,
@@ -474,13 +501,10 @@ export function createUrlNavigationController(
       if (viewChanged) {
         options.onViewChange?.(view, current.view);
       }
-      if (exitedDigestMode) {
-        options.onExitDigestMode?.();
-      }
       if (view === "decisions") {
         options.onResetDecisionPagination?.();
         if (targetFilter === "read") {
-          options.onRequestReadingHistoryLoad?.();
+          options.onRequestReadingHistoryLoad?.({ clearError: true });
         }
       }
       const currentUrl = options.getCurrentLocationUrl();
@@ -503,7 +527,10 @@ export function createUrlNavigationController(
     goHome() {
       const current = options.getState();
       const viewChanged = current.view !== "discover";
-      options.onViewEvaluated?.("discover");
+      options.onViewEvaluated?.("discover", {
+        viewChanged,
+        source: "navigate",
+      });
       options.setState({
         view: "discover",
         decisionFilter: "all",
@@ -526,50 +553,6 @@ export function createUrlNavigationController(
       }
     },
   };
-}
-
-function withTransitionedStatus<T extends { status: string }>(
-  book: T,
-  nextStatus: string,
-  restoredRunId?: string,
-): T {
-  const updated: T =
-    book.status === nextStatus ? { ...book } : { ...book, status: nextStatus };
-  if ("recommendation_run_id" in (updated as Record<string, unknown>)) {
-    if (nextStatus !== "recommended") {
-      (updated as Record<string, unknown>).recommendation_run_id = "";
-    } else if (restoredRunId !== undefined) {
-      (updated as Record<string, unknown>).recommendation_run_id = restoredRunId;
-    }
-  }
-  return updated;
-}
-
-export function mergeLoadedBooks<T extends { id: number; status: string }>(
-  serverBooks: readonly T[],
-  serverDecisions: readonly T[],
-  additionalDiscoverBooks: readonly T[],
-  additionalDecisionBooks: readonly T[],
-  statusOverrides: Readonly<Record<number, string>> = {},
-): T[] {
-  const seen = new Set<number>();
-  const merged: T[] = [];
-  for (const source of [
-    serverBooks,
-    serverDecisions,
-    additionalDiscoverBooks,
-    additionalDecisionBooks,
-  ]) {
-    for (const book of source) {
-      if (seen.has(book.id)) continue;
-      seen.add(book.id);
-      const override = statusOverrides[book.id];
-      merged.push(
-        override === undefined ? book : withTransitionedStatus(book, override),
-      );
-    }
-  }
-  return merged;
 }
 
 export function appendPagedBooks<T extends { id: number }>(params: {
@@ -658,101 +641,6 @@ export function reconcilePagedBooks<T extends { id: number; status: string }>(
     additionalDiscoverBooks: nextDiscover,
     additionalDecisionBooks: nextDecisions,
   };
-}
-
-export function reconcileBookMutation<T extends { id: number; status: string }>(params: {
-  serverBooks: readonly T[];
-  serverDecisions: readonly T[];
-  additionalDiscoverBooks: readonly T[];
-  additionalDecisionBooks: readonly T[];
-  id: number;
-  nextStatus: string;
-  snapshot?: T;
-  restoreDiscoverIndex?: number;
-  restoreDecisionIndex?: number;
-}): { additionalDiscoverBooks: T[]; additionalDecisionBooks: T[] } {
-  const {
-    serverBooks,
-    serverDecisions,
-    id,
-    nextStatus,
-    snapshot,
-    restoreDiscoverIndex,
-    restoreDecisionIndex,
-  } = params;
-  const reconciled = reconcilePagedBooks(
-    serverBooks,
-    serverDecisions,
-    params.additionalDiscoverBooks.filter((book) => book.id !== id),
-    params.additionalDecisionBooks.filter((book) => book.id !== id),
-  );
-
-  const inServerSlice =
-    nextStatus === "recommended"
-      ? serverBooks.some(
-          (book) => book.id === id && book.status === "recommended",
-        )
-      : nextStatus === "rejected" || nextStatus === "maybe_later"
-        ? serverDecisions.some(
-            (book) => book.id === id && book.status === nextStatus,
-          )
-        : nextStatus === "saved" || nextStatus === "imported"
-          ? serverBooks.some(
-              (book) =>
-                book.id === id &&
-                (book.status === "saved" || book.status === "imported"),
-            )
-          : serverBooks.some((book) => book.id === id) ||
-            serverDecisions.some((book) => book.id === id);
-  if (inServerSlice || !snapshot) {
-    return reconciled;
-  }
-
-  const restoredRunId =
-    nextStatus === "recommended"
-      ? snapshot.status === "recommended" &&
-        typeof (snapshot as { recommendation_run_id?: unknown })
-          .recommendation_run_id === "string"
-        ? ((snapshot as { recommendation_run_id?: string })
-            .recommendation_run_id ?? "")
-        : ""
-      : undefined;
-  const updated = withTransitionedStatus(snapshot, nextStatus, restoredRunId);
-  if (nextStatus === "recommended") {
-    const nextDiscover = [...reconciled.additionalDiscoverBooks];
-    if (
-      restoreDiscoverIndex !== undefined &&
-      restoreDiscoverIndex >= 0 &&
-      restoreDiscoverIndex <= nextDiscover.length
-    ) {
-      nextDiscover.splice(restoreDiscoverIndex, 0, updated);
-    } else {
-      nextDiscover.push(updated);
-    }
-    return {
-      additionalDiscoverBooks: nextDiscover,
-      additionalDecisionBooks: reconciled.additionalDecisionBooks,
-    };
-  }
-
-  if (nextStatus === "rejected" || nextStatus === "maybe_later") {
-    const nextDecisions = [...reconciled.additionalDecisionBooks];
-    if (
-      restoreDecisionIndex !== undefined &&
-      restoreDecisionIndex >= 0 &&
-      restoreDecisionIndex <= nextDecisions.length
-    ) {
-      nextDecisions.splice(restoreDecisionIndex, 0, updated);
-    } else {
-      nextDecisions.push(updated);
-    }
-    return {
-      additionalDiscoverBooks: reconciled.additionalDiscoverBooks,
-      additionalDecisionBooks: nextDecisions,
-    };
-  }
-
-  return reconciled;
 }
 
 export type RecommendationsStatus =
@@ -981,8 +869,7 @@ export async function runPagedRecommendationsRequest<T>(params: {
     if (params.isCurrent && !params.isCurrent()) {
       return { status: "stale" };
     }
-    const message =
-      error instanceof Error && error.message ? error.message : fallbackError;
+    const message = clientFetchErrorMessage(error, fallbackError);
     params.setError?.(message);
     params.onError?.(message);
     return { status: "error", message };
@@ -1362,10 +1249,10 @@ export function createReadingHistoryScoreController<
         }
       } catch (caught) {
         if (runGeneration !== generation) return;
-        error =
-          caught instanceof Error
-            ? caught.message
-            : "Reading history scores could not be loaded.";
+        error = clientFetchErrorMessage(
+          caught,
+          "Reading history scores could not be loaded.",
+        );
         state = "error";
         emit();
       } finally {
@@ -1429,6 +1316,7 @@ export function sortReadingHistory<
   T extends {
     id: number;
     title: string;
+    author?: string;
     rating: number | null;
     read_at: string | null;
     created_at: string;
@@ -1494,8 +1382,21 @@ export function sortReadingHistory<
     if (sort === "rating_high") {
       return (right.rating ?? 0) - (left.rating ?? 0) || left.title.localeCompare(right.title);
     }
+    if (sort === "rating_low") {
+      const leftRated = left.rating !== null && left.rating > 0;
+      const rightRated = right.rating !== null && right.rating > 0;
+      if (leftRated !== rightRated) return leftRated ? -1 : 1;
+      if (!leftRated) return left.title.localeCompare(right.title);
+      return left.rating! - right.rating! || left.title.localeCompare(right.title);
+    }
     if (sort === "title") {
       return left.title.localeCompare(right.title);
+    }
+    if (sort === "author") {
+      return (
+        (left.author ?? "").localeCompare(right.author ?? "") ||
+        left.title.localeCompare(right.title)
+      );
     }
     return compareDatedChronology(left, right, false);
   });
@@ -1511,6 +1412,8 @@ export type ReadHistoryDelta = {
   candidate_id?: number;
   title: string;
   author: string;
+  additional_authors?: string;
+  isbn?: string | null;
   rating: number | null;
   read_at: string | null;
   source?: string;
@@ -2191,13 +2094,39 @@ export function applyReadHistoryDelta<
   const existingIndex = params.history.findIndex(
     (item) => item.id === params.delta.id,
   );
+  const existingRecord =
+    existingIndex >= 0
+      ? (params.history[existingIndex] as THistory & {
+          additional_authors?: string;
+          isbn?: string | null;
+          source?: string;
+          created_at?: string;
+        })
+      : undefined;
   const entry = {
-    ...(existingIndex >= 0 ? params.history[existingIndex] : {}),
+    ...(existingRecord ?? {}),
     id: params.delta.id,
     title: params.delta.title,
     author: params.delta.author,
     rating: params.delta.rating,
     read_at: params.delta.read_at,
+    ...(params.delta.additional_authors !== undefined
+      ? {
+          additional_authors:
+            params.delta.additional_authors ||
+            existingRecord?.additional_authors ||
+            "",
+        }
+      : {}),
+    ...(params.delta.isbn !== undefined
+      ? { isbn: params.delta.isbn ?? existingRecord?.isbn ?? null }
+      : {}),
+    ...(params.delta.source !== undefined
+      ? { source: params.delta.source }
+      : {}),
+    ...(params.delta.created_at !== undefined
+      ? { created_at: params.delta.created_at }
+      : {}),
   } as THistory;
 
   const remaining = params.history.filter((item) => item.id !== params.delta.id);

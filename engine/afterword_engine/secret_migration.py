@@ -1,13 +1,40 @@
 """Transactional profile-key migration and staged snapshot secret re-sealing."""
 
+import errno
+import json
 import logging
+import os
 import sqlite3
+import stat
+import threading
+from collections import OrderedDict
 from pathlib import Path
 from cryptography.fernet import Fernet, InvalidToken
-from .secrets import configured_secret_key, fallback_profile_keys, installation_key
+from .registry_keys import read_valid_fernet_key
+from .secrets import (
+    configured_secret_key,
+    fallback_profile_keys,
+    installation_key,
+    installation_key_path,
+)
+from .snapshot_manifests import (
+    SNAPSHOT_KEY_CHECK_PLAINTEXT,
+    read_snapshot_manifest_verification,
+)
 from .tenancy import profile_database_path
 
 LOGGER = logging.getLogger(__name__)
+_CHMOD_WARN_LOCK = threading.Lock()
+_CHMOD_WARNED_INODES: OrderedDict[tuple[int, int], None] = OrderedDict()
+_TOLERATED_CHMOD_ERRNOS: frozenset[int] = frozenset(
+    {
+        errno.EPERM,
+        errno.EACCES,
+        errno.ENOTSUP,
+        getattr(errno, "EOPNOTSUPP", errno.ENOTSUP),
+        errno.EROFS,
+    }
+)
 
 
 class SnapshotSecretError(RuntimeError):
@@ -43,11 +70,38 @@ def resolve_snapshot_key_sidecar(
         )
     if sidecar.is_file():
         try:
-            key = sidecar.read_bytes().strip()
-            Fernet(key)
-            sidecar.chmod(0o600)
+            target_stat = os.lstat(sidecar)
+            if stat.S_ISLNK(target_stat.st_mode) or not stat.S_ISREG(target_stat.st_mode):
+                raise error_cls(
+                    "This backup has no generated encryption key. Restore it with the original data volume or configured key."
+                )
+            raw_bytes = sidecar.read_bytes().strip()
+            Fernet(raw_bytes)
+        except error_cls:
+            raise
         except (OSError, ValueError) as exc:
             raise error_cls("This backup's generated encryption key is invalid.") from exc
+        identity = (target_stat.st_dev, target_stat.st_ino)
+        try:
+            sidecar.chmod(0o600)
+            if _CHMOD_WARNED_INODES:
+                with _CHMOD_WARN_LOCK:
+                    _CHMOD_WARNED_INODES.pop(identity, None)
+        except OSError as exc:
+            if not (isinstance(exc, PermissionError) or exc.errno in _TOLERATED_CHMOD_ERRNOS):
+                raise error_cls("This backup's generated encryption key is invalid.") from exc
+            should_warn = False
+            with _CHMOD_WARN_LOCK:
+                if identity not in _CHMOD_WARNED_INODES:
+                    if len(_CHMOD_WARNED_INODES) >= 4096:
+                        _CHMOD_WARNED_INODES.popitem(last=False)
+                    _CHMOD_WARNED_INODES[identity] = None
+                    should_warn = True
+            if should_warn:
+                LOGGER.warning(
+                    "Could not restrict permissions on snapshot key file %s",
+                    sidecar.name,
+                )
         return sidecar
     if configured_secret_key() is not None:
         return None
@@ -66,13 +120,24 @@ def validate_snapshot_secrets(
     """Verify stored snapshot secrets match the selected sidecar or active/fallback profile keys."""
     con = None
     try:
+        sidecar_key_bytes: bytes | None = None
         if key_sidecar is not None:
-            ciphers = [Fernet(key_sidecar.read_bytes().strip())]
+            if key_sidecar.is_symlink():
+                raise ValueError("Snapshot key sidecar cannot be a symlink")
+            sidecar_key_bytes = key_sidecar.read_bytes().strip()
+            ciphers = [Fernet(sidecar_key_bytes)]
         else:
             ciphers = [
                 Fernet(installation_key()),
                 *(Fernet(candidate) for candidate in fallback_profile_keys()),
             ]
+        key_check, known_unreadable = read_snapshot_manifest_verification(backup_path)
+        if key_check is not None:
+            verified_payload = _decrypt_with_ciphers(
+                key_check.removeprefix("fernet:").encode("utf-8"), ciphers
+            )
+            if verified_payload != SNAPSHOT_KEY_CHECK_PLAINTEXT:
+                raise InvalidToken()
         uri = backup_path.resolve().as_uri() + "?mode=ro"
         con = sqlite3.connect(uri, uri=True, timeout=30)
         tables = {
@@ -81,26 +146,59 @@ def validate_snapshot_secrets(
                 "SELECT name FROM sqlite_master WHERE type='table'"
             )
         }
-        queries: list[str] = []
+        encrypted_rows: list[tuple[str, bytes]] = []
         if "settings" in tables:
-            queries.append(
-                "SELECT value FROM settings WHERE value LIKE 'fernet:%' AND (secret=1 OR key='goodreads_rss_url')"
-            )
-        if "llm_connections" in tables:
-            queries.append(
-                "SELECT secret FROM llm_connections WHERE secret LIKE 'fernet:%'"
-            )
-        for query in queries:
-            for (value,) in con.execute(query):
-                try:
-                    _decrypt_with_ciphers(
-                        str(value).removeprefix("fernet:").encode(), ciphers
+            for raw_key, raw_value in con.execute(
+                "SELECT key, value FROM settings "
+                "WHERE value LIKE 'fernet:%' AND (secret=1 OR key='goodreads_rss_url')"
+            ):
+                encrypted_rows.append(
+                    (
+                        str(raw_key),
+                        str(raw_value).removeprefix("fernet:").encode("utf-8"),
                     )
-                except InvalidToken:
-                    if allow_unreadable:
-                        continue
+                )
+        if "llm_connections" in tables:
+            for row_id, raw_secret in con.execute(
+                "SELECT rowid, secret FROM llm_connections WHERE secret LIKE 'fernet:%'"
+            ):
+                encrypted_rows.append(
+                    (
+                        f"llm_connections:{int(row_id)}",
+                        str(raw_secret).removeprefix("fernet:").encode("utf-8"),
+                    )
+                )
+        readable_count = 0
+        for identifier, ciphertext in encrypted_rows:
+            try:
+                _decrypt_with_ciphers(ciphertext, ciphers)
+                readable_count += 1
+            except InvalidToken:
+                if not allow_unreadable:
                     raise
-    except (InvalidToken, ValueError, OSError, sqlite3.Error) as exc:
+                if known_unreadable is not None and identifier not in known_unreadable:
+                    raise
+        if (
+            allow_unreadable
+            and key_check is None
+            and len(encrypted_rows) > 0
+            and readable_count == 0
+        ):
+            live_key_bytes = read_valid_fernet_key(installation_key_path())
+            if (
+                sidecar_key_bytes is None
+                or live_key_bytes is None
+                or sidecar_key_bytes != live_key_bytes
+            ):
+                raise InvalidToken()
+    except (
+        InvalidToken,
+        ValueError,
+        OSError,
+        sqlite3.Error,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+    ) as exc:
         raise error_cls(
             "The encryption key for this backup is missing or does not match its stored secrets."
         ) from exc
@@ -208,7 +306,7 @@ def reseal_staged_database(
     tables: set[str],
     source_key_sidecar: Path | None,
     *,
-    allow_unreadable: bool = False,
+    allow_unreadable: bool = True,
 ) -> dict[str, int]:
     """Re-seal staged restore secrets under the active profile key without touching live key files."""
     if configured_secret_key() is None:

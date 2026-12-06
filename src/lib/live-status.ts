@@ -422,13 +422,18 @@ export type LibrarrSearchStatusInput = {
   state: "idle" | "searching" | "ready" | "error";
   resultCount: number;
   mediaType: "ebook" | "audiobook";
+  errorMessage?: string;
 };
 
 export function formatLibrarrSearchStatus({
   state,
   resultCount,
   mediaType,
+  errorMessage,
 }: LibrarrSearchStatusInput): string {
+  if (state === "error") {
+    return errorMessage?.trim() ?? "";
+  }
   if (state === "searching") {
     if (resultCount > 0) {
       return `Searching Librarr… ${resultCount} ${resultCount === 1 ? "match" : "matches"} so far.`;

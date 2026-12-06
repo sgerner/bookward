@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { svelte } from "@sveltejs/vite-plugin-svelte";
 import tailwindcss from "@tailwindcss/vite";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { build, type Plugin, type Rollup } from "vite";
+import { build, type Plugin } from "vite";
 import { CdpBrowserSession } from "../lib/components/svelte-dom-test-harness";
 
 const PROJECT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -402,7 +402,7 @@ async function buildDiscoverContinuationBundle(): Promise<{ js: string; css: str
       target: "esnext",
       minify: false,
       cssCodeSplit: false,
-      rollupOptions: {
+      rolldownOptions: {
         input: "virtual:discover-continuation-entry.svelte.ts",
         output: {
           format: "iife",
@@ -417,7 +417,7 @@ async function buildDiscoverContinuationBundle(): Promise<{ js: string; css: str
   let css = "";
   for (const output of outputs) {
     if (!("output" in output)) continue;
-    for (const chunk of (output as Rollup.RollupOutput).output) {
+    for (const chunk of output.output) {
       if (chunk.type === "chunk") {
         js += `${chunk.code}\n`;
       } else if (typeof chunk.fileName === "string" && chunk.fileName.endsWith(".css")) {

@@ -642,7 +642,76 @@ describe("discover reconciliation helpers", () => {
       unfilteredDiscoverHasMore: true,
     });
 
-    // When previousBooksSnapshot had recommended books that the user triaged to empty, keep the active session.
+    // Metadata-only `view=sources` reloads return `nextBooks: []` with `nextRecommendedCandidates > 0`.
+    const fromEmptyMetadataReload = reconcileDiscoverWorkspaceReload({
+      previousBooksSnapshot: [],
+      priorRunId: "run-empty",
+      activeRunIdOverride: null,
+      discoverSessionInitializedOverride: true,
+      workspaceBooks: [],
+      additionalDiscoverBooks: [],
+      bookStatusOverrides: {},
+      unfilteredDiscoverOffset: 0,
+      unfilteredDiscoverHasMore: false,
+      nextBooks: [],
+      nextDecisions: [],
+      nextRunId: "",
+      nextRecommendationsHasMore: false,
+      nextRecommendedCandidates: 2,
+    });
+    expect(fromEmptyMetadataReload).toEqual({
+      activeRunIdOverride: null,
+      discoverSessionInitializedOverride: false,
+      workspaceBooks: [],
+      additionalDiscoverBooks: [],
+      bookStatusOverrides: {},
+      unfilteredDiscoverOffset: 0,
+      unfilteredDiscoverHasMore: false,
+    });
+
+    const fromEmptyUninitializedMetadataReload =
+      reconcileDiscoverWorkspaceReload({
+        previousBooksSnapshot: [],
+        priorRunId: "",
+        activeRunIdOverride: null,
+        discoverSessionInitializedOverride: true,
+        workspaceBooks: [],
+        additionalDiscoverBooks: [],
+        bookStatusOverrides: {},
+        unfilteredDiscoverOffset: 0,
+        unfilteredDiscoverHasMore: false,
+        nextBooks: [],
+        nextDecisions: [],
+        nextRunId: "",
+        nextRecommendationsHasMore: false,
+        nextRecommendedCandidates: 3,
+      });
+    expect(
+      fromEmptyUninitializedMetadataReload!.discoverSessionInitializedOverride,
+    ).toBe(false);
+
+    const stillEmptyMetadataReload = reconcileDiscoverWorkspaceReload({
+      previousBooksSnapshot: [],
+      priorRunId: "",
+      activeRunIdOverride: null,
+      discoverSessionInitializedOverride: true,
+      workspaceBooks: [],
+      additionalDiscoverBooks: [],
+      bookStatusOverrides: {},
+      unfilteredDiscoverOffset: 0,
+      unfilteredDiscoverHasMore: false,
+      nextBooks: [],
+      nextDecisions: [],
+      nextRunId: "",
+      nextRecommendationsHasMore: false,
+      nextRecommendedCandidates: 0,
+    });
+    expect(stillEmptyMetadataReload!.discoverSessionInitializedOverride).toBe(
+      true,
+    );
+
+    // When previousBooksSnapshot had recommended books that the user triaged to empty, keep the active session
+    // even when metadata-only reloads report `nextRecommendedCandidates > 0` and `unfilteredDiscoverHasMore === false`.
     const afterFullTriage = reconcileDiscoverWorkspaceReload({
       previousBooksSnapshot: scannedBooks,
       priorRunId: "run-active",
@@ -652,11 +721,12 @@ describe("discover reconciliation helpers", () => {
       additionalDiscoverBooks: [],
       bookStatusOverrides: {},
       unfilteredDiscoverOffset: 0,
-      unfilteredDiscoverHasMore: true,
-      nextBooks: scannedBooks,
+      unfilteredDiscoverHasMore: false,
+      nextBooks: [],
       nextDecisions: [],
       nextRunId: "",
-      nextRecommendationsHasMore: true,
+      nextRecommendationsHasMore: false,
+      nextRecommendedCandidates: 2,
     });
     expect(afterFullTriage!.activeRunIdOverride).toBe("run-active");
     expect(afterFullTriage!.discoverSessionInitializedOverride).toBe(true);
@@ -1716,8 +1786,11 @@ describe("+page.svelte UI form wiring & multi-click Discover session flow", () =
         );
 
         if (url.pathname === "/api/overview") {
+          const view = url.searchParams.get("view");
           const trackImpressions =
-            url.searchParams.get("track_impressions") !== "false";
+            (view === null || view === "discover") &&
+            url.searchParams.get("track_impressions") !== "false" &&
+            url.searchParams.get("track_recommendations") !== "false";
           const runId = trackImpressions
             ? `run-session-${++overviewRunCreations}`
             : undefined;
@@ -2223,9 +2296,16 @@ describe("+page.svelte UI form wiring & multi-click Discover session flow", () =
     });
     expect(getAllBooks().find((b) => b.id === 25)?.status).toBe("read");
 
-    // Simulate shallow-routed client invalidation (`isDataRequest: true`) -> uses track_impressions=false
+    // Simulate shallow-routed client invalidation (`isDataRequest: true`) -> requests metadata-only `view=sources`
     await runReload(new URL("http://afterword.test/"), true);
 
+    const lastOverviewCall = [...fetchMock.mock.calls]
+      .map(([arg]) => String(arg))
+      .filter((u) => u.includes("/api/overview"))
+      .pop();
+    expect(lastOverviewCall).toContain(
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources",
+    );
     expect(overviewRunCreations).toBe(1);
     expect(loadCalls).toBe(2);
     expect(bookStatusOverrides).toEqual({});
@@ -2699,6 +2779,41 @@ describe("+page.svelte UI form wiring & multi-click Discover session flow", () =
     expect(harness.state.activeRunIdOverride).not.toBe(
       "run-stale-cached-pre-restore",
     );
+  });
+
+  it("leaves candidate attribution and workspace invalidation untouched for detached Librarr downloads", () => {
+    expect(
+      resolveLibrarrDownloadReconciliation(
+        { candidate: { id: 101, status: "imported" } },
+        { detached: true },
+      ),
+    ).toEqual({
+      candidateId: undefined,
+      candidateStatus: undefined,
+      shouldInvalidate: false,
+    });
+
+    expect(resolveLibrarrDownloadReconciliation({}, { detached: true })).toEqual({
+      candidateId: undefined,
+      candidateStatus: undefined,
+      shouldInvalidate: false,
+    });
+
+    expect(
+      resolveLibrarrDownloadReconciliation({
+        candidate: { id: 101, status: "imported" },
+      }),
+    ).toEqual({
+      candidateId: 101,
+      candidateStatus: "imported",
+      shouldInvalidate: false,
+    });
+
+    expect(resolveLibrarrDownloadReconciliation({})).toEqual({
+      candidateId: undefined,
+      candidateStatus: undefined,
+      shouldInvalidate: true,
+    });
   });
 
   it("gates loadMore during digestVisible previews and preserves filtered pending/error state across Discover refreshes", async () => {
