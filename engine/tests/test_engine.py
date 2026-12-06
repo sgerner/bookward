@@ -3716,6 +3716,570 @@ def test_tracked_recommendations_defers_url_formatting_until_after_pagination(da
     assert fallback_served[0]["source_url"] == "https://openlibrary.org/works/OL501W"
     assert fallback_served[2]["cover_url"] == "https://books.example./covers/three.jpg"
 
+
+def test_tracked_recommendations_defers_provenance_hydration_until_after_pagination(
+    database, monkeypatch
+):
+    import afterword_engine.main as main_module
+    from afterword_engine.decision_evidence import load_decision_evidence
+
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM candidate_quality")
+        con.execute("DELETE FROM metadata_field_provenance")
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE enabled=1 LIMIT 1"
+        ).fetchone()["id"]
+        next_work_seq = 5000
+
+        def insert_candidate(
+            title: str,
+            author: str,
+            *,
+            genres: list[str],
+            status: str,
+            score_val: float,
+            series_tags: list[str] | None = None,
+        ) -> int:
+            nonlocal next_work_seq
+            next_work_seq += 1
+            work_id = f"/works/OL{next_work_seq}W"
+            cur = con.execute(
+                """INSERT INTO candidates(
+                    title,author,description,cover_url,source_url,source_id,
+                    release_date,date_kind,genres,score,explanation,status,normalized_key
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    title,
+                    author,
+                    f"Summary for {title}",
+                    f"https://covers.openlibrary.org/b/id/{next_work_seq}-L.jpg",
+                    f"https://openlibrary.org{work_id}",
+                    source_id,
+                    "2026-02-01",
+                    "day",
+                    json.dumps(genres),
+                    score_val,
+                    json.dumps(["Matched"]),
+                    status,
+                    normalize_key(title, author),
+                ),
+            )
+            cid = int(cur.lastrowid)
+            con.execute(
+                """INSERT OR REPLACE INTO candidate_quality(
+                    candidate_id,quality_status,quality_score,audit_version,metadata_version,work_id,provider
+                ) VALUES(?,?,?,?,?,?,?)""",
+                (
+                    cid,
+                    "accepted",
+                    1.0,
+                    "builtin-curated-v1",
+                    "catalog-metadata-v1",
+                    work_id,
+                    "openlibrary",
+                ),
+            )
+            if status == "rejected":
+                con.execute(
+                    "INSERT INTO feedback(candidate_id,action) VALUES(?,?)",
+                    (cid, "reject"),
+                )
+            if series_tags:
+                con.execute(
+                    """INSERT INTO metadata_field_provenance(
+                        entity_type,entity_id,field,provider,source_payload
+                    ) VALUES('candidate',?,'genres','openlibrary',?)""",
+                    (cid, json.dumps({"payload": {"series_tags": series_tags}})),
+                )
+            return cid
+
+        obelisk_id = insert_candidate(
+            "The Obelisk Gate",
+            "N. K. Jemisin",
+            genres=["Science Fiction", "Fantasy"],
+            status="recommended",
+            score_val=99.0,
+            series_tags=["series:The Broken Earth"],
+        )
+        hell_bent_id = insert_candidate(
+            "Hell Bent",
+            "Leigh Bardugo",
+            genres=["Fantasy", "series:alex_stern", "Dark Academia"],
+            status="recommended",
+            score_val=98.0,
+        )
+        expanse_id = insert_candidate(
+            "Caliban's War (The Expanse, #2)",
+            "James S. A. Corey",
+            genres=["Science Fiction"],
+            status="recommended",
+            score_val=97.0,
+        )
+        piranesi_id = insert_candidate(
+            "Piranesi",
+            "Susanna Clarke",
+            genres=["Fantasy"],
+            status="recommended",
+            score_val=96.0,
+        )
+        tail_ids = [
+            insert_candidate(
+                f"Pool Tail Book {idx}",
+                f"Tail Author {idx}",
+                genres=["Literary Fiction"] if idx >= 4 else ["Fantasy"],
+                status="recommended",
+                score_val=round(90.0 - idx * 0.1, 3),
+                series_tags=["series:Tail Saga"] if idx % 10 == 0 else None,
+            )
+            for idx in range(196)
+        ]
+        saved_first_id = insert_candidate(
+            "Shadow and Bone",
+            "Leigh Bardugo",
+            genres=["Fantasy", "series:the_grishaverse"],
+            status="saved",
+            score_val=85.0,
+        )
+        saved_second_id = insert_candidate(
+            "Saved Second Book",
+            "Saved Writer Two",
+            genres=["Literary Fiction"],
+            status="saved",
+            score_val=84.0,
+            series_tags=["series:Unused Lookahead"],
+        )
+        rejected_first_id = insert_candidate(
+            "First Rejected Book",
+            "Rejected Writer One",
+            genres=["Literary Fiction"],
+            status="rejected",
+            score_val=40.0,
+            series_tags=["series:Rejected Trilogy"],
+        )
+        rejected_second_id = insert_candidate(
+            "Second Rejected Book",
+            "Rejected Writer Two",
+            genres=["Literary Fiction"],
+            status="rejected",
+            score_val=12.0,
+            series_tags=["series:Second Rejected Trilogy"],
+        )
+
+    # Direct recommendation_list callers keep hydrate_series=True by default
+    direct_hydrated = recommendation_list(status="recommended", limit=4, format_urls=False)
+    assert [item["series_label"] for item in direct_hydrated] == [
+        "The Broken Earth",
+        "Alex Stern",
+        "The Expanse #2",
+        None,
+    ]
+    assert direct_hydrated[1]["genres"] == ["Fantasy", "Dark Academia"]
+    assert all("_raw_genres" not in item for item in direct_hydrated)
+
+    provenance_batches: list[list[int]] = []
+    provenance_connections: list[object] = []
+    derive_calls: list[str] = []
+    real_load_prov = main_module._load_candidate_provenance_series_tags
+    real_derive_series = main_module.derive_series_label
+
+    def counting_load_prov(candidate_ids, connection=None):
+        provenance_batches.append(sorted(int(cid) for cid in candidate_ids if cid is not None))
+        provenance_connections.append(connection)
+        return real_load_prov(candidate_ids, connection)
+
+    def counting_derive_series(title, raw_subjects=None):
+        derive_calls.append(str(title or ""))
+        return real_derive_series(title, raw_subjects)
+
+    monkeypatch.setattr(
+        main_module, "_load_candidate_provenance_series_tags", counting_load_prov
+    )
+    monkeypatch.setattr(main_module, "derive_series_label", counting_derive_series)
+
+    unhydrated = recommendation_list(
+        status="recommended", limit=4, format_urls=False, hydrate_series=False
+    )
+    assert provenance_batches == []
+    assert derive_calls == []
+    assert all("series_label" not in item for item in unhydrated)
+    assert unhydrated[1]["genres"] == ["Fantasy", "Dark Academia"]
+    assert unhydrated[1]["_raw_genres"] == ["Fantasy", "series:alex_stern", "Dark Academia"]
+
+    # First Discover page hydrates only the 8 sliced IDs out of 200 recommended candidates
+    served, run_id = main_module.tracked_recommendations(
+        status="recommended", limit=8, offset=0
+    )
+    assert len(served) == 8
+    expected_first_page_ids = sorted(
+        [obelisk_id, hell_bent_id, expanse_id, piranesi_id, *tail_ids[:4]]
+    )
+    assert provenance_batches == [expected_first_page_ids]
+    assert len(derive_calls) == 8
+    assert served[0]["series_label"] == "The Broken Earth"
+    assert served[1]["series_label"] == "Alex Stern"
+    assert served[1]["genres"] == ["Fantasy", "Dark Academia"]
+    assert served[2]["series_label"] == "The Expanse #2"
+    assert served[3]["series_label"] is None
+    assert served[4]["series_label"] == "Tail Saga #0"
+    assert all("_raw_genres" not in item for item in served)
+
+    with main_module.connect() as con:
+        evidence = load_decision_evidence(con, run_id)
+    assert evidence is not None and evidence["capture_status"] == "complete"
+    assert len(evidence["decision"]["pools"]["base"]) == 200
+    assert all("_raw_genres" not in item for item in evidence["decision"]["pools"]["base"])
+    assert all("series_label" not in item for item in evidence["decision"]["pools"]["base"])
+    assert all("_raw_genres" not in item for item in evidence["decision"]["pools"]["final"])
+    for exposure in evidence["served_exposures"]:
+        snap = json.loads(exposure["candidate_snapshot_json"])
+        assert "_raw_genres" not in snap
+        assert "series_label" not in snap
+
+    # Discover scroll page (offset=24, limit=8) hydrates only the 8 scrolled IDs
+    provenance_batches.clear()
+    derive_calls.clear()
+    paged_slice, paged_run_id, paged_has_more = main_module.tracked_recommendations_page(
+        status="recommended", limit=8, offset=24
+    )
+    assert len(paged_slice) == 8
+    assert paged_run_id
+    assert paged_has_more is True
+    assert provenance_batches == [sorted(int(item["id"]) for item in paged_slice)]
+    assert len(derive_calls) == 8
+    assert all("_raw_genres" not in item for item in paged_slice)
+
+    # Overview payload (view=None and view="discover") hydrates only sliced cards
+    provenance_batches.clear()
+    provenance_connections.clear()
+    derive_calls.clear()
+    overview = main_module.overview_payload(recommendation_limit=4, decision_limit=1)
+    assert len(overview["recommendations"]) == 6  # 4 recommended + 2 saved
+    assert len(overview["decisions"]) == 1
+    assert provenance_batches == [
+        sorted([obelisk_id, hell_bent_id, expanse_id, piranesi_id, saved_first_id, saved_second_id])
+    ]
+    assert provenance_connections[0] is not None
+    assert len(derive_calls) == 7  # 6 recommendations + 1 decision card
+    assert all("_raw_genres" not in item for item in overview["recommendations"])
+    assert all("_raw_genres" not in item for item in overview["decisions"])
+
+    provenance_batches.clear()
+    derive_calls.clear()
+    discover_overview = main_module.overview_payload(
+        view="discover", recommendation_limit=4
+    )
+    assert len(discover_overview["recommendations"]) == 4
+    assert provenance_batches == [
+        sorted([obelisk_id, hell_bent_id, expanse_id, piranesi_id])
+    ]
+    assert len(derive_calls) == 4
+    assert all("_raw_genres" not in item for item in discover_overview["recommendations"])
+
+    # Genre filter with empty search defers hydration until after pagination
+    provenance_batches.clear()
+    derive_calls.clear()
+    fantasy_page, _ = main_module.tracked_recommendations(
+        status="recommended", genre="Fantasy", limit=2, offset=0
+    )
+    assert [item["id"] for item in fantasy_page] == [obelisk_id, hell_bent_id]
+    assert provenance_batches == [sorted([obelisk_id, hell_bent_id])]
+    assert len(derive_calls) == 2
+    assert [item["series_label"] for item in fantasy_page] == [
+        "The Broken Earth",
+        "Alex Stern",
+    ]
+    assert all("_raw_genres" not in item for item in fantasy_page)
+
+    # Genre + non-empty search matches genre first, hydrates only Fantasy items,
+    # matches provenance series_tags, and never re-queries post-slice (including standalone None)
+    provenance_batches.clear()
+    derive_calls.clear()
+    searched_series, _ = main_module.tracked_recommendations(
+        status="recommended", genre="Fantasy", search="Broken Earth", limit=8, offset=0
+    )
+    assert [item["id"] for item in searched_series] == [obelisk_id]
+    assert searched_series[0]["series_label"] == "The Broken Earth"
+    expected_fantasy_ids = sorted([obelisk_id, hell_bent_id, piranesi_id, *tail_ids[:4]])
+    assert provenance_batches == [expected_fantasy_ids]
+    assert len(derive_calls) == len(expected_fantasy_ids)
+    assert all("_raw_genres" not in item for item in searched_series)
+
+    provenance_batches.clear()
+    derive_calls.clear()
+    searched_standalone, _ = main_module.tracked_recommendations(
+        status="recommended", genre="Fantasy", search="Piranesi", limit=8, offset=0
+    )
+    assert [item["id"] for item in searched_standalone] == [piranesi_id]
+    assert searched_standalone[0]["series_label"] is None
+    # Standalone None is recorded in item["series_label"] so post-slice hydration does not re-query
+    assert provenance_batches == [expected_fantasy_ids]
+    assert len(derive_calls) == len(expected_fantasy_ids)
+    assert all("_raw_genres" not in item for item in searched_standalone)
+
+    # Non-personalized +1 lookahead hydrates only the returned cap, never the lookahead row
+    provenance_batches.clear()
+    derive_calls.clear()
+    saved_page, saved_run_id, saved_has_more = main_module.tracked_recommendations_page(
+        status="saved", limit=1, offset=0
+    )
+    assert len(saved_page) == 1
+    assert saved_run_id == ""
+    assert saved_has_more is True
+    assert saved_page[0]["id"] == saved_first_id
+    assert saved_page[0]["series_label"] == "The Grishaverse"
+    assert saved_page[0]["genres"] == ["Fantasy"]
+    assert provenance_batches == [[saved_first_id]]
+    assert len(derive_calls) == 1
+    assert "_raw_genres" not in saved_page[0]
+
+    provenance_batches.clear()
+    derive_calls.clear()
+    decisions_page, decisions_run_id, decisions_has_more = (
+        main_module.tracked_recommendations_page(status="decisions", limit=1, offset=0)
+    )
+    assert len(decisions_page) == 1
+    assert decisions_run_id == ""
+    assert decisions_has_more is True
+    assert decisions_page[0]["id"] == rejected_second_id
+    assert rejected_first_id != rejected_second_id
+    assert decisions_page[0]["series_label"] == "Second Rejected Trilogy"
+    assert provenance_batches == [[rejected_second_id]]
+    assert len(derive_calls) == 1
+    assert "_raw_genres" not in decisions_page[0]
+
+
+def test_tracked_recommendations_provenance_hydration_reuses_connection_forwards_kwargs_and_handles_fallbacks(
+    database, monkeypatch
+):
+    import afterword_engine.main as main_module
+
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM candidate_quality")
+        con.execute("DELETE FROM metadata_field_provenance")
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE enabled=1 LIMIT 1"
+        ).fetchone()["id"]
+        inserted_ids: list[int] = []
+        for idx, (title, author, genres, series_tags) in enumerate(
+            [
+                (
+                    "The Fifth Season",
+                    "N. K. Jemisin",
+                    ["Fantasy", "Science Fiction"],
+                    ["series:The Broken Earth"],
+                ),
+                (
+                    "Ninth House",
+                    "Leigh Bardugo",
+                    ["Fantasy", "series:alex_stern"],
+                    None,
+                ),
+                ("Standalone One", "Writer Three", ["Literary Fiction"], None),
+                ("Standalone Two", "Writer Four", ["Fantasy"], None),
+                ("Tail Extra One", "Writer Five", ["Literary Fiction"], ["series:Tail One"]),
+                ("Tail Extra Two", "Writer Six", ["Literary Fiction"], ["series:Tail Two"]),
+            ]
+        ):
+            cur = con.execute(
+                """INSERT INTO candidates(
+                    title,author,description,cover_url,source_url,source_id,
+                    genres,score,explanation,status,normalized_key
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    title,
+                    author,
+                    f"Summary {idx}",
+                    f"https://covers.openlibrary.org/b/id/{7000 + idx}-L.jpg",
+                    f"https://openlibrary.org/works/OL{7000 + idx}W",
+                    source_id,
+                    json.dumps(genres),
+                    95.0 - idx,
+                    json.dumps(["Matched"]),
+                    "recommended",
+                    normalize_key(title, author),
+                ),
+            )
+            cid = int(cur.lastrowid)
+            inserted_ids.append(cid)
+            con.execute(
+                "INSERT OR REPLACE INTO candidate_quality(candidate_id,quality_status,quality_score) "
+                "VALUES(?, 'accepted', 1.0)",
+                (cid,),
+            )
+            if series_tags:
+                con.execute(
+                    """INSERT INTO metadata_field_provenance(
+                        entity_type,entity_id,field,provider,source_payload
+                    ) VALUES('candidate',?,'genres','openlibrary',?)""",
+                    (cid, json.dumps({"payload": {"series_tags": series_tags}})),
+                )
+
+    opened_connections = []
+    original_main_connect = main_module.connect
+    original_db_connect = engine_database.connect
+    seen_prov_calls: list[tuple[list[int], object]] = []
+    real_load_prov = main_module._load_candidate_provenance_series_tags
+
+    def tracking_main_connect():
+        con = original_main_connect()
+        opened_connections.append(con)
+        return con
+
+    def tracking_db_connect():
+        con = original_db_connect()
+        opened_connections.append(con)
+        return con
+
+    def tracking_load_prov(candidate_ids, connection=None):
+        seen_prov_calls.append(
+            (sorted(int(cid) for cid in candidate_ids if cid is not None), connection)
+        )
+        return real_load_prov(candidate_ids, connection)
+
+    orig_rec_list = main_module.recommendation_list
+    seen_hydrate_flags: list[object] = []
+
+    def tracking_recommendation_list(connection=None, **kwargs):
+        seen_hydrate_flags.append(kwargs.get("hydrate_series"))
+        return orig_rec_list(connection, **kwargs)
+
+    monkeypatch.setattr(main_module, "connect", tracking_main_connect)
+    monkeypatch.setattr(engine_database, "connect", tracking_db_connect)
+    monkeypatch.setattr(
+        main_module, "_load_candidate_provenance_series_tags", tracking_load_prov
+    )
+    monkeypatch.setattr(
+        main_module, "recommendation_list", tracking_recommendation_list
+    )
+
+    # 1. Supplied connection is reused for post-pagination provenance hydration (no extra connect() calls)
+    with main_module.connect() as supplied_con:
+        opened_connections.clear()
+        seen_prov_calls.clear()
+        seen_hydrate_flags.clear()
+        recs, run_id = main_module.tracked_recommendations(
+            connection=supplied_con,
+            status="recommended",
+            limit=2,
+            track_impressions=False,
+        )
+    assert run_id == ""
+    assert len(opened_connections) == 0
+    assert seen_hydrate_flags == [False]
+    assert seen_prov_calls == [(sorted(inserted_ids[:2]), supplied_con)]
+    assert [item["series_label"] for item in recs] == [
+        "The Broken Earth",
+        "Alex Stern",
+    ]
+    assert all("_raw_genres" not in item for item in recs)
+
+    # 2. Post-LLM connection=None path hydrates sliced items via rows() without holding read_con
+    with original_main_connect() as prep_con:
+        prepared = main_module._prepare_tracked_recommendations(
+            connection=prep_con,
+            status="recommended",
+            limit=2,
+            track=False,
+            track_impressions=False,
+        )
+    seen_prov_calls.clear()
+    llm_released_recs, _ = main_module._complete_tracked_recommendations(
+        prepared,
+        connection=None,
+        track=False,
+        track_impressions=False,
+    )
+    assert seen_prov_calls == [(sorted(inserted_ids[:2]), None)]
+    assert [item["series_label"] for item in llm_released_recs] == [
+        "The Broken Earth",
+        "Alex Stern",
+    ]
+    assert all("_raw_genres" not in item for item in llm_released_recs)
+
+    # 3. Post-personalization fallback (both connection=supplied_con and connection=None) + search parity
+    def broken_diversify(*_args, **_kwargs):
+        raise RuntimeError("simulated post-personalization failure")
+
+    monkeypatch.setattr(main_module, "diversify_discovery_slate", broken_diversify)
+    with original_main_connect() as supplied_con:
+        seen_prov_calls.clear()
+        seen_hydrate_flags.clear()
+        fb_recs, _ = main_module.tracked_recommendations(
+            connection=supplied_con,
+            status="recommended",
+            limit=2,
+            track_impressions=False,
+        )
+    assert seen_hydrate_flags == [False, False]
+    assert seen_prov_calls == [(sorted(inserted_ids[:2]), supplied_con)]
+    assert [item["series_label"] for item in fb_recs] == [
+        "The Broken Earth",
+        "Alex Stern",
+    ]
+    assert all("_raw_genres" not in item for item in fb_recs)
+
+    with original_main_connect() as prep_con:
+        prepared_fb_none = main_module._prepare_tracked_recommendations(
+            connection=prep_con,
+            status="recommended",
+            limit=2,
+            track=False,
+            track_impressions=False,
+        )
+    seen_prov_calls.clear()
+    fb_none_recs, _ = main_module._complete_tracked_recommendations(
+        prepared_fb_none,
+        connection=None,
+        track=False,
+        track_impressions=False,
+    )
+    assert len(seen_prov_calls) == 1
+    assert seen_prov_calls[0][0] == sorted(inserted_ids[:2])
+    assert seen_prov_calls[0][1] is not None
+    assert [item["series_label"] for item in fb_none_recs] == [
+        "The Broken Earth",
+        "Alex Stern",
+    ]
+    assert all("_raw_genres" not in item for item in fb_none_recs)
+
+    # 4. Pre-personalization fallback (personalize_recommendations raises) preserves slice deferral & search parity
+    def broken_personalize(*_args, **_kwargs):
+        raise RuntimeError("simulated personalization failure")
+
+    monkeypatch.setattr(main_module, "personalize_recommendations", broken_personalize)
+    seen_prov_calls.clear()
+    seen_hydrate_flags.clear()
+    pre_fb_slice, _ = main_module.tracked_recommendations(
+        status="recommended", limit=2, track_impressions=False
+    )
+    assert seen_hydrate_flags == [False, False]
+    assert len(seen_prov_calls) == 1
+    assert seen_prov_calls[0][0] == sorted(inserted_ids[:2])
+    assert [item["series_label"] for item in pre_fb_slice] == [
+        "The Broken Earth",
+        "Alex Stern",
+    ]
+    assert all("_raw_genres" not in item for item in pre_fb_slice)
+
+    seen_prov_calls.clear()
+    pre_fb_search, _ = main_module.tracked_recommendations(
+        status="recommended",
+        genre="Fantasy",
+        search="Broken Earth",
+        limit=4,
+        track_impressions=False,
+    )
+    assert [item["id"] for item in pre_fb_search] == [inserted_ids[0]]
+    assert pre_fb_search[0]["series_label"] == "The Broken Earth"
+    # Only Fantasy items (indices 0, 1, 3) were hydrated before search
+    assert len(seen_prov_calls) == 1
+    assert seen_prov_calls[0][0] == sorted([inserted_ids[0], inserted_ids[1], inserted_ids[3]])
+    assert all("_raw_genres" not in item for item in pre_fb_search)
+
 @respx.mock
 def test_book_metadata_lookup_supplies_summary_and_year():
     route = respx.get(OPEN_LIBRARY_SEARCH).mock(
