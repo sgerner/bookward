@@ -351,8 +351,16 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     }
   }
   const hasDigestReview = Boolean(digestPeriod && review);
+  const isDigestThresholdPreview =
+    activeView === "discover" &&
+    url.searchParams.get("digest") === "1" &&
+    !url.searchParams.has("digest_period");
   const shouldTrackDiscoverRun =
-    activeView === "discover" && !hasDigestReview && !isDataRequest && trackImpressions;
+    activeView === "discover" &&
+    !hasDigestReview &&
+    !isDigestThresholdPreview &&
+    !isDataRequest &&
+    trackImpressions;
   const overviewPath = buildEngineOverviewPath({
     view: activeView,
     filter: decisionFilter,
