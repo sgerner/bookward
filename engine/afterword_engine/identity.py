@@ -1,6 +1,7 @@
 """Conservative identities used to keep read books out of recommendations."""
 
 import hashlib
+import itertools
 import json
 import re
 import threading
@@ -1582,6 +1583,28 @@ def _quality_isbn_usable(item) -> bool:
     return True
 
 
+def _raw_isbn_disqualified(item) -> bool:
+    raw_flags = _row_value(item, "flags_json", None)
+    if raw_flags is None:
+        raw_flags = _row_value(item, "quality_flags_json", None)
+    if not raw_flags or raw_flags == "[]":
+        return False
+    if isinstance(raw_flags, str):
+        if "identifier_mismatch" not in raw_flags and "corrupt_isbn" not in raw_flags:
+            return False
+        try:
+            parsed = json.loads(raw_flags)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return False
+        raw_flags = parsed
+    if isinstance(raw_flags, (list, tuple, set, frozenset)):
+        return any(
+            str(flag or "").strip() in {"identifier_mismatch", "corrupt_isbn"}
+            for flag in raw_flags
+        )
+    return False
+
+
 def _isbn_match_keys(item) -> set[tuple[str, str]]:
     """Return validated, edition-level identifiers for a catalog row."""
 
@@ -1603,9 +1626,13 @@ def _isbn_match_keys(item) -> set[tuple[str, str]]:
             # equivalent, so both representations share one key.
             keys.add(("isbn", isbn13))
 
-    for field in ("isbn", "isbn10", "isbn13"):
-        value = _row_value(item, field)
-        if value:
+    raw_isbn_values = [
+        value
+        for field in ("isbn", "isbn10", "isbn13")
+        if (value := _row_value(item, field))
+    ]
+    if raw_isbn_values and not _raw_isbn_disqualified(item):
+        for value in raw_isbn_values:
             _add_value(value)
     quality_values = (
         _row_value(item, "quality_isbn10"),
@@ -1843,6 +1870,38 @@ def _author_title_keys_from_state(
     return set()
 
 
+def _author_title_keys_for_row(
+    title_keys: set[str],
+    author: object,
+    additional_authors: object = "",
+    *,
+    include_individual_contributors: bool = True,
+) -> set[tuple[str, str]]:
+    if not title_keys:
+        return set()
+    author_keys, unknown_author_key = _author_identity_state(
+        author, additional_authors
+    )
+    return _author_title_keys_from_state(
+        title_keys,
+        author_keys,
+        unknown_author_key,
+        include_individual_contributors=include_individual_contributors,
+    )
+
+
+_WORKER_IDENTITY_COUNTER = itertools.count(1)
+_MAIN_THREAD_ID = threading.main_thread().ident
+
+
+def _maybe_yield_worker_thread() -> None:
+    if (
+        (next(_WORKER_IDENTITY_COUNTER) & 63) == 0
+        and threading.get_ident() != _MAIN_THREAD_ID
+    ):
+        time.sleep(0.0002)
+
+
 def _parse_row_identity(
     item,
 ) -> tuple[
@@ -1853,6 +1912,7 @@ def _parse_row_identity(
     frozenset[str] | set[str],
     str | None,
 ]:
+    _maybe_yield_worker_thread()
     title = _row_value(item, "title")
     author = _row_value(item, "author")
     additional_authors = _row_value(item, "additional_authors")
@@ -2724,6 +2784,8 @@ class BookRowIdentityMatcher:
 
     def add(self, item, *, candidate_keys=None) -> int:
         index = len(self._items)
+        if index and (index & 127) == 0 and threading.get_ident() != _MAIN_THREAD_ID:
+            time.sleep(0.0002)
         self._items.append(item)
         exact_keys, prefix_keys = _book_row_matcher_keys(item, candidate_keys)
         for key in exact_keys:
@@ -2786,6 +2848,7 @@ def candidate_quality_identity_projection(
         provider_id_expr = "q.provider_id"
         verified_expr = "COALESCE(q.isbn_verified,0)"
         version_expr = "q.audit_version"
+        flags_expr = "COALESCE(q.flags_json,'[]')"
     else:
         available = {
             str(col[1])
@@ -2795,6 +2858,7 @@ def candidate_quality_identity_projection(
         provider_id_expr = "q.provider_id" if "provider_id" in available else "''"
         verified_expr = "COALESCE(q.isbn_verified,0)" if "isbn_verified" in available else "0"
         version_expr = "q.audit_version" if "audit_version" in available else "''"
+        flags_expr = "COALESCE(q.flags_json,'[]')" if "flags_json" in available else "'[]'"
 
     if exclude_quarantined:
         return (
@@ -2805,7 +2869,8 @@ def candidate_quality_identity_projection(
             "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.isbn13 ELSE '' END AS quality_isbn13,"
             "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.isbn10 ELSE '' END AS quality_isbn10,"
             f"CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN {verified_expr} ELSE 0 END AS quality_isbn_verified,"
-            f"q.quality_status quality_status,{version_expr} quality_audit_version"
+            f"q.quality_status quality_status,{version_expr} quality_audit_version,"
+            f"{flags_expr} AS flags_json"
         )
 
     return (
@@ -2814,5 +2879,6 @@ def candidate_quality_identity_projection(
         f"{provider_id_expr} AS quality_provider_id,"
         "q.isbn13 quality_isbn13,q.isbn10 quality_isbn10,"
         f"{verified_expr} quality_isbn_verified,"
-        f"q.quality_status quality_status,{version_expr} quality_audit_version"
+        f"q.quality_status quality_status,{version_expr} quality_audit_version,"
+        f"{flags_expr} AS flags_json"
     )

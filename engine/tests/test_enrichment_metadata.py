@@ -2359,3 +2359,42 @@ def test_metadata_lookup_strips_format_and_series_suffixes_while_preserving_veri
 
     assert mismatch["description"] == ""
     assert mismatch["genres"] == []
+
+
+def test_resolve_openlibrary_work_metadata_fetches_real_work_authors_without_echoing_caller():
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.path)
+        if request.url.path == "/works/OL707W.json":
+            return httpx.Response(
+                200,
+                json={
+                    "key": "/works/OL707W",
+                    "title": "Homonym Title",
+                    "description": "Synopsis from a different author's work.",
+                    "authors": [{"author": {"key": "/authors/OL77A"}}],
+                    "subjects": ["Drama"],
+                },
+            )
+        if request.url.path == "/authors/OL77A.json":
+            return httpx.Response(200, json={"name": "Different Author"})
+        return httpx.Response(404)
+
+    async def run():
+        async with _provider_client(handler) as client:
+            return await resolve_openlibrary_work_metadata(
+                "/works/OL707W",
+                "Homonym Title",
+                "Expected Reader Author",
+                client=client,
+            )
+
+    metadata = asyncio.run(run())
+    assert calls == ["/works/OL707W.json", "/authors/OL77A.json"]
+    assert metadata["catalog_title"] == "Homonym Title"
+    assert metadata["catalog_author"] == "Different Author"
+    assert metadata["author_match"] == 0.0
+    assert metadata["metadata_provenance"]["source_payloads"][0]["payload"]["authors"] == [
+        "Different Author"
+    ]
