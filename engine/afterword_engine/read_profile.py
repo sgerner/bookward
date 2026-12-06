@@ -729,6 +729,8 @@ def prepare_read_profile(
         history_row_keys = tuple(entry[8] for entry in history if entry[8] is not None)
         history_matcher = BookRowIdentityMatcher()
         for pos, entry in enumerate(history):
+            if in_worker and pos and pos % 128 == 0:
+                time.sleep(0.0002)
             assert entry[8] is not None
             history_matcher.add(
                 history_rows[pos] if history_rows is not None else None,

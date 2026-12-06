@@ -1,6 +1,5 @@
 """Pure, bounded vectorized recommendation ranking over precomputed read profiles."""
 
-import math
 import re
 import threading
 import time
@@ -34,7 +33,6 @@ from .subjects import normalize_subjects, resolve_subject_label, subject_display
 
 __all__ = [
     "ReadProfile",
-    "calibrate_publication_era",
     "calibrate_publication_era_with_profile",
     "empty_read_profile",
     "format_era_explanation",
@@ -65,7 +63,10 @@ _LEGACY_PERSONALIZATION_PREFIXES = (
 _PERSONALIZATION_POSITIVE_PREFIX = "Raised using books you shortlisted, added to Librarr, or rated highly"
 _LEGACY_FATIGUE_REASON = "Lowered slightly after appearing on several recent days without a decision"
 _FATIGUE_REASON = "Lowered after appearing on several recent days without a decision"
-_PAREN_DETAILS_RE = re.compile(r"^((?:Raised|Lowered) using [^(]+\()([^()]+)(\))$")
+_PAREN_DETAILS_RE = re.compile(r"^((?:Raised|Lowered) using [^(]+\()(.+)(\))$")
+_DETAIL_FEATURE_SPLIT_RE = re.compile(
+    r",\s*(?=(?:author|subject|era)\s+|publication\s+era\b)"
+)
 
 
 def _normalize_feature_token(
@@ -86,6 +87,11 @@ def _normalize_feature_token(
             raw_key = next(iter(raw_keys))
             if raw_key in author_labels:
                 return f"author {author_labels[raw_key]}"
+        single_map = book_author_display_map(raw_author, include_secondary=True)
+        if len(single_map) == 1:
+            only_label = next(iter(single_map.values()))
+            if only_label and only_label != raw_author:
+                return f"author {only_label}"
         cleaned_raw = _clean_author_display(raw_author)
         if cleaned_raw and cleaned_raw != raw_author:
             return f"author {cleaned_raw}"
@@ -127,6 +133,8 @@ def is_caveat_explanation(text: str) -> bool:
         lowered.startswith("reduced:")
         or lowered.startswith("lowered ")
         or lowered.startswith("ranking confidence reduced")
+        or lowered.startswith("llm delta (-")
+        or lowered.startswith("llm rerank (-")
         or "mixed ratings in your reading history" in lowered
     )
 
@@ -178,7 +186,9 @@ def normalize_explanation_items(
                     subject_display_map(genres, limit=8) if genres is not None else {}
                 )
             if author_labels is None:
-                author_labels = book_author_display_map(author, additional_authors)
+                author_labels = book_author_display_map(
+                    author, additional_authors, include_secondary=True
+                )
             prefix, raw_details, suffix = paren_match.groups()
             normalized_tokens = [
                 _normalize_feature_token(
@@ -186,7 +196,7 @@ def normalize_explanation_items(
                     subject_labels=subject_labels,
                     author_labels=author_labels,
                 )
-                for part in raw_details.split(",")
+                for part in _DETAIL_FEATURE_SPLIT_RE.split(raw_details)
             ]
             item = f"{prefix}{', '.join(normalized_tokens)}{suffix}"
 
@@ -447,39 +457,6 @@ def calibrate_publication_era_with_profile(
         raise TypeError("read_profile must be a ReadProfile instance")
     return _fit_publication_era_for_profile(
         read_profile,
-        candidates,
-        exclude_candidate_identity=exclude_candidate_identity,
-        publication_era=publication_era,
-    )
-
-
-def calibrate_publication_era(
-    reads: Sequence[dict[str, Any]],
-    read_vectors: Sequence[Sequence[float] | None] | Mapping[int, Sequence[float] | None],
-    candidates: Sequence[dict[str, Any]],
-    *,
-    exclude_candidate_identity: bool = False,
-    publication_era: bool = True,
-    skip_missing_vectors: bool = False,
-):
-    """Fit the optional publication-era signal for a candidate ranking pass."""
-    if not isinstance(read_vectors, Mapping) and len(reads) != len(read_vectors):
-        raise ValueError("items and embedding vectors must have equal lengths")
-    if (
-        not candidates
-        or not publication_era
-        or exclude_candidate_identity
-        or not any(item.get("first_publication_year") is not None for item in candidates)
-    ):
-        return None
-    profile = prepare_read_profile(
-        reads,
-        read_vectors,
-        retain_full_rows=True,
-        skip_missing_vectors=skip_missing_vectors,
-    )
-    return _fit_publication_era_for_profile(
-        profile,
         candidates,
         exclude_candidate_identity=exclude_candidate_identity,
         publication_era=publication_era,

@@ -233,6 +233,7 @@ def test_mature_history_learns_empirical_bayes_era_and_diminishing_subjects():
             {
                 **interaction(index + 1, "save", f"Unique save {index}"),
                 "release_date": "2025-05-01",
+                "first_publication_year": 2025,
                 "genres": ["Time travel", "Speculative", "Audiobooks", "Fiction literature"],
             }
         )
@@ -241,6 +242,7 @@ def test_mature_history_learns_empirical_bayes_era_and_diminishing_subjects():
             {
                 **interaction(index + 11, "reject", f"Unique reject {index}"),
                 "release_date": "1932-01-01",
+                "first_publication_year": 1932,
                 "genres": [f"Unique reject {index}", "Audiobooks"],
             }
         )
@@ -249,11 +251,13 @@ def test_mature_history_learns_empirical_bayes_era_and_diminishing_subjects():
         {
             **candidate(201, "Unseen genre", 50),
             "release_date": "1925-01-01",
+            "first_publication_year": 1925,
             "genres": ["Audiobooks", "Fiction literature"],
         },
         {
             **candidate(202, "Time travel", 50),
             "release_date": "2026-01-01",
+            "first_publication_year": 2026,
             "genres": ["Time travel", "Speculative", "Audiobooks"],
         },
     ]
@@ -747,70 +751,77 @@ def test_recommendation_list_normalizes_legacy_stored_explanations(tmp_path, mon
 
 
 def test_catalog_work_date_precedence_drives_intended_era_personalization_via_release_date():
-    """Catalog resolution storing OL work dates (YYYY-01-01) feeds era keys via release_date."""
+    """Live era features consume only verified first_publication_year while legacy_author_keys preserves archived replay."""
     from afterword_engine.interaction_personalization import _book_features
 
-    # Undated classic reissue after catalog resolution selects Open Library's
-    # 1934 work date ("1934-01-01", date_kind="year") over a 2023 edition date,
-    # with no serving-time first_publication_year attachment needed.
-    catalog_work_dated_reissue = {
+    verified_classic_reprint = {
         **candidate(401, "Mystery", 50),
-        "release_date": "1934-01-01",
-        "date_kind": "year",
-        "genres": [],
-    }
-    # Had the 2023 storefront edition date won, the same book would have been
-    # misclassified as era:2020_plus and received a positive boost instead.
-    edition_dated_counterfactual = {
-        **candidate(401, "Mystery", 50),
-        "release_date": "2023-12-25",
+        "release_date": "2025-02-04",
+        "first_publication_year": 1934,
         "date_kind": "day",
         "genres": [],
     }
-    contemporary_no_ol = {
+    unverified_reprint_only = {
+        **candidate(401, "Mystery", 50),
+        "release_date": "2025-02-04",
+        "date_kind": "day",
+        "genres": [],
+    }
+    verified_contemporary = {
         **candidate(402, "Mystery", 50),
         "release_date": "2025-05-01",
+        "first_publication_year": 2025,
         "date_kind": "day",
         "genres": [],
     }
 
-    assert "era:pre_1950" in _book_features(catalog_work_dated_reissue)
-    assert "era:2020_plus" not in _book_features(catalog_work_dated_reissue)
-    assert "era:2020_plus" in _book_features(edition_dated_counterfactual)
-    assert "era:2020_plus" in _book_features(contemporary_no_ol)
+    assert "era:pre_1950" in _book_features(verified_classic_reprint)
+    assert "era:2020_plus" not in _book_features(verified_classic_reprint)
+    assert not any(
+        key.startswith("era:") for key in _book_features(unverified_reprint_only)
+    )
+    assert "era:2020_plus" in _book_features(
+        unverified_reprint_only, legacy_author_keys=True
+    )
+    assert "era:2020_plus" in _book_features(verified_contemporary)
 
     events = []
     for index in range(10):
         events.append({
             **interaction(index + 1, "save", f"Unique contemporary {index}"),
             "release_date": "2025-05-01",
+            "first_publication_year": 2025,
         })
     for index in range(10):
         events.append({
             **interaction(index + 11, "reject", f"Unique classic {index}"),
             "release_date": "1934-01-01",
+            "first_publication_year": 1934,
         })
 
     ranked, diagnostics = personalize_recommendations(
-        [catalog_work_dated_reissue, contemporary_no_ol],
+        [verified_classic_reprint, verified_contemporary],
         events,
         now=NOW,
     )
-    counterfactual_ranked, _ = personalize_recommendations(
-        [edition_dated_counterfactual, contemporary_no_ol],
+    unverified_ranked, _ = personalize_recommendations(
+        [unverified_reprint_only, verified_contemporary],
         events,
         now=NOW,
     )
 
     assert diagnostics["applied"] is True
     by_id = {item["id"]: item for item in ranked}
-    counterfactual_by_id = {item["id"]: item for item in counterfactual_ranked}
+    unverified_by_id = {item["id"]: item for item in unverified_ranked}
     assert [item["id"] for item in ranked] == [402, 401]
     assert by_id[402]["score"] > 50
     assert by_id[401]["score"] < 50
-    assert counterfactual_by_id[401]["score"] > 50
+    assert unverified_by_id[401]["score"] == 50
     assert any("publication era" in text for text in by_id[401]["explanation"])
     assert any("publication era" in text for text in by_id[402]["explanation"])
+    assert not any(
+        "publication era" in text for text in unverified_by_id[401]["explanation"]
+    )
 
 
 def _eager_reference_observations(events, *, now, interaction_vectors=None):
@@ -2024,3 +2035,260 @@ def test_placeholder_authors_never_qualify_as_shared_live_author_feature():
     ranked, diagnostics = personalize_recommendations(candidates, events, now=NOW)
     assert diagnostics["applied"] is False
     assert [item["score"] for item in ranked] == [55.0, 55.0]
+
+
+def test_feature_key_deletes_mn_combining_marks_without_splitting_tokens():
+    import unicodedata
+
+    for form in ("NFC", "NFD"):
+        assert ip._feature_key(unicodedata.normalize(form, "Littérature")) == "litterature"
+        assert ip._feature_key(unicodedata.normalize(form, "Bande dessinée")) == "bande dessinee"
+        assert ip._feature_key(unicodedata.normalize(form, "Épopée nordique")) == "epopee nordique"
+        assert ip._feature_key(unicodedata.normalize(form, "Łódź noir")) == "lodz noir"
+
+    events = [
+        {
+            "id": idx,
+            "candidate_id": idx,
+            "event_type": "save",
+            "value": None,
+            "occurred_at": NOW.isoformat(),
+            "title": f"Saved BD {idx}",
+            "author": f"Artist {idx}",
+            "genres": ["Bande dessinée" if idx % 2 else "Bande dessinee"],
+        }
+        for idx in range(1, 7)
+    ] + [
+        {
+            "id": 20 + idx,
+            "candidate_id": 20 + idx,
+            "event_type": "reject",
+            "value": None,
+            "occurred_at": NOW.isoformat(),
+            "title": f"Rejected Other {idx}",
+            "author": f"Writer {idx}",
+            "genres": ["Corporate thriller"],
+        }
+        for idx in range(1, 7)
+    ]
+    candidates = [
+        {
+            "id": 701,
+            "title": "New Accented Graphic Novel",
+            "author": "Fresh Creator",
+            "genres": ["Bande dessinée"],
+            "score": 50.0,
+            "status": "recommended",
+            "metadata_confidence": 1.0,
+            "explanation": [],
+        }
+    ]
+
+    ranked, diag = personalize_recommendations(candidates, events, now=NOW)
+    assert diag["applied"] is True
+    assert ranked[0]["score"] > 50.0
+    assert any("subject Bande dessinée" in line for line in ranked[0]["explanation"])
+
+
+def test_latest_observations_clears_piranesi_subtitle_rejection_and_collapses_variants(
+    tmp_path, monkeypatch
+):
+    from afterword_engine.config import settings
+    from afterword_engine.database import connect, initialize, transaction
+    from afterword_engine.learning import record_event_in_connection
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "obs-variants.db"))
+    initialize()
+
+    executed_queries: list[str] = []
+    with transaction() as con:
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE is_default=1 LIMIT 1"
+        ).fetchone()[0]
+        con.execute("DELETE FROM candidates")
+
+        def insert_cand(title: str, author: str, genres: list[str], status: str) -> int:
+            cid = con.execute(
+                "INSERT INTO candidates(title,author,genres,score,status,source_id,normalized_key) "
+                "VALUES(?,?,?,75.0,?,?,?)",
+                (
+                    title,
+                    author,
+                    json.dumps(genres),
+                    status,
+                    source_id,
+                    f"obs-{title.casefold()}-{author.casefold()}",
+                ),
+            ).lastrowid
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',metadata_confidence=1.0 "
+                "WHERE candidate_id=?",
+                (cid,),
+            )
+            return int(cid)
+
+        # 1) Rejecting "Piranesi: A Novel" and later restoring bare "Piranesi" clears the rejection.
+        piranesi_sub = insert_cand(
+            "Piranesi: A Novel", "Susanna Clarke", ["Labyrinth fantasy"], "rejected"
+        )
+        piranesi_bare = insert_cand(
+            "Piranesi",
+            "Susanna Clarke, Chiwetel Ejiofor (Narrator)",
+            ["Labyrinth fantasy"],
+            "recommended",
+        )
+        record_event_in_connection(
+            con,
+            event_key="ev-piranesi-reject",
+            candidate_id=piranesi_sub,
+            event_type="reject",
+            source="ui",
+            occurred_at=(NOW - timedelta(days=5)).isoformat(),
+        )
+        record_event_in_connection(
+            con,
+            event_key="ev-piranesi-restore",
+            candidate_id=piranesi_bare,
+            event_type="restore",
+            source="ui",
+            occurred_at=(NOW - timedelta(days=1)).isoformat(),
+        )
+
+        # 2) Accented + translator variant collapses with ASCII edition into 1 observation.
+        solaris_pl = insert_cand(
+            "Solaris", "Stanisław Lem, Bill Johnston (Translator)", ["First contact"], "rejected"
+        )
+        solaris_en = insert_cand(
+            "Solaris: A Novel", "Stanislaw Lem", ["First contact"], "saved"
+        )
+        record_event_in_connection(
+            con,
+            event_key="ev-solaris-reject",
+            candidate_id=solaris_pl,
+            event_type="reject",
+            source="ui",
+            occurred_at=(NOW - timedelta(days=4)).isoformat(),
+        )
+        record_event_in_connection(
+            con,
+            event_key="ev-solaris-save",
+            candidate_id=solaris_en,
+            event_type="save",
+            source="ui",
+            occurred_at=(NOW - timedelta(days=2)).isoformat(),
+        )
+
+        # 3) Distinct subtitled sequels remain separate observations!
+        dt_one = insert_cand(
+            "The Dark Tower: The Gunslinger", "Stephen King", ["Weird western"], "saved"
+        )
+        dt_two = insert_cand(
+            "The Dark Tower: The Drawing of the Three",
+            "Stephen King",
+            ["Weird western"],
+            "rejected",
+        )
+        record_event_in_connection(
+            con,
+            event_key="ev-dark-tower-01",
+            candidate_id=dt_one,
+            event_type="save",
+            source="ui",
+            occurred_at=(NOW - timedelta(days=3)).isoformat(),
+        )
+        record_event_in_connection(
+            con,
+            event_key="ev-dark-tower-02",
+            candidate_id=dt_two,
+            event_type="reject",
+            source="ui",
+            occurred_at=(NOW - timedelta(days=2)).isoformat(),
+        )
+
+    with connect() as con:
+        con.set_trace_callback(executed_queries.append)
+        loaded_events = ip.load_interaction_events(con)
+        con.set_trace_callback(None)
+
+    assert all("candidate_quality" not in sql.casefold() for sql in executed_queries)
+
+    observations = _latest_observations(loaded_events, now=NOW)
+    obs_by_cid = {obs["candidate_id"]: obs for obs in observations}
+
+    assert piranesi_sub not in obs_by_cid
+    assert piranesi_bare not in obs_by_cid
+    assert solaris_pl not in obs_by_cid
+    assert obs_by_cid[solaris_en]["label"] == 1.0
+    assert obs_by_cid[dt_one]["label"] == 1.0
+    assert obs_by_cid[dt_two]["label"] == 0.0
+
+
+def test_ceiling_and_floor_cards_with_zero_post_clamp_delta_omit_reasons_and_counts():
+    events = [
+        {**interaction(idx, "save", "Solar myth"), "author": "Solar Master"}
+        for idx in range(1, 9)
+    ] + [
+        {**interaction(10 + idx, "reject", "Grimdark"), "author": "Grim Writer"}
+        for idx in range(1, 9)
+    ]
+
+    vec_pos = np.array([1.0, 0.0], dtype=np.float32)
+    vec_neg = np.array([0.0, 1.0], dtype=np.float32)
+    interaction_vectors = {
+        **{idx: vec_pos for idx in range(1, 9)},
+        **{10 + idx: vec_neg for idx in range(1, 9)},
+    }
+
+    ceiling_and_floor = [
+        {
+            **candidate(901, "Solar myth", 100.0),
+            "author": "Solar Master",
+            "explanation": ["Closest highly rated title: Dune", "From Feed"],
+        },
+        {
+            **candidate(902, "Solar myth", 99.98),
+            "author": "Solar Master",
+            "explanation": ["From Feed"],
+        },
+        {
+            **candidate(903, "Grimdark", 0.0),
+            "author": "Grim Writer",
+            "explanation": ["From Feed"],
+        },
+    ]
+    candidate_vectors = {901: vec_pos, 902: vec_pos, 903: vec_neg}
+
+    ranked, diag = personalize_recommendations(
+        ceiling_and_floor,
+        events,
+        now=NOW,
+        interaction_vectors=interaction_vectors,
+        candidate_vectors=candidate_vectors,
+    )
+    assert diag["applied"] is False
+    assert diag["adjusted_candidates"] == 0
+    assert diag["semantic_adjusted_candidates"] == 0
+    assert diag["max_score_adjustment"] == 0.0
+    by_id = {item["id"]: item for item in ranked}
+    assert by_id[901]["score"] == 100.0
+    assert by_id[901]["explanation"] == ["Closest highly rated title: Dune", "From Feed"]
+    assert by_id[902]["score"] == 99.98
+    assert by_id[902]["explanation"] == ["From Feed"]
+    assert by_id[903]["score"] == 0.0
+    assert by_id[903]["explanation"] == ["From Feed"]
+
+    # Legacy pre-v4 replay flag preserves historical pre-clamp reason & count behavior.
+    legacy_ranked, legacy_diag = personalize_recommendations(
+        ceiling_and_floor,
+        events,
+        now=NOW,
+        interaction_vectors=interaction_vectors,
+        candidate_vectors=candidate_vectors,
+        legacy_pre_clamp_delta=True,
+    )
+    assert legacy_diag["applied"] is True
+    assert legacy_diag["adjusted_candidates"] == 3
+    assert legacy_diag["semantic_adjusted_candidates"] == 3
+    legacy_by_id = {item["id"]: item for item in legacy_ranked}
+    assert any("Raised using" in line for line in legacy_by_id[901]["explanation"])
+    assert any("Lowered using" in line for line in legacy_by_id[903]["explanation"])

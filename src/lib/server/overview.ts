@@ -18,6 +18,8 @@ export type OverviewHistoryItem = {
   id: number;
   title: string;
   author: string;
+  additional_authors?: string;
+  isbn?: string | null;
   rating: number | null;
   read_at: string | null;
   source?: string;
@@ -68,6 +70,7 @@ export type MappedOverviewSlicePayload = {
   shortlistCount: number;
   candidateCount: number;
   acceptedCandidateCount: number;
+  recommendedCandidateCount: number;
   priorDecisionCount: number;
   preparation: {
     active: boolean;
@@ -184,6 +187,10 @@ export function mapOverviewSlicePayload(
     typeof overview.counts?.accepted_candidates === "number"
       ? overview.counts.accepted_candidates
       : books.length + decisions.length;
+  const recommendedCandidateCount =
+    typeof overview.counts?.recommended_candidates === "number"
+      ? overview.counts.recommended_candidates
+      : books.filter((book) => book.status === "recommended").length;
   const priorDecisionCount =
     typeof overview.counts?.decision_candidates === "number"
       ? overview.counts.decision_candidates
@@ -214,6 +221,7 @@ export function mapOverviewSlicePayload(
     shortlistCount,
     candidateCount,
     acceptedCandidateCount,
+    recommendedCandidateCount,
     priorDecisionCount,
     preparation,
     overviewJobs: normalizeOverviewJobs(overview.jobs),
