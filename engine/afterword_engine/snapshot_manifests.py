@@ -9,17 +9,43 @@ with `None` counts.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence, Set as AbstractSet
 from datetime import datetime
+import errno
 import json
 import logging
 import os
 from pathlib import Path
 import sqlite3
+import stat
 import tempfile
+import threading
 from typing import Any
 
 LOGGER = logging.getLogger(__name__)
+_CHMOD_WARN_LOCK = threading.Lock()
+_CHMOD_WARNED_INODES: OrderedDict[tuple[int, int], None] = OrderedDict()
+_TOLERATED_CHMOD_ERRNOS: frozenset[int] = frozenset(
+    {
+        errno.EPERM,
+        errno.EACCES,
+        errno.ENOTSUP,
+        getattr(errno, "EOPNOTSUPP", errno.ENOTSUP),
+        errno.EROFS,
+    }
+)
+
+
+def _record_manifest_chmod_warning(identity: tuple[int, int]) -> bool:
+    with _CHMOD_WARN_LOCK:
+        if identity in _CHMOD_WARNED_INODES:
+            _CHMOD_WARNED_INODES.move_to_end(identity)
+            return False
+        if len(_CHMOD_WARNED_INODES) >= 4096:
+            _CHMOD_WARNED_INODES.popitem(last=False)
+        _CHMOD_WARNED_INODES[identity] = None
+        return True
 BACKUP_TRIGGERS: tuple[str, ...] = ("scheduled", "manual", "safety")
 SAFETY_BACKUP_RETENTION_COUNT = 3
 MANIFEST_MAX_BYTES = 64 * 1024
@@ -95,16 +121,50 @@ def write_snapshot_manifest(
     descriptor, name = tempfile.mkstemp(
         prefix=MANIFEST_TEMP_PREFIX, suffix=".tmp", dir=sidecar.parent
     )
-    os.fchmod(descriptor, 0o600)
     temporary = Path(name)
+    descriptor_open = True
     try:
+        try:
+            os.fchmod(descriptor, 0o600)
+        except OSError as exc:
+            if not (isinstance(exc, PermissionError) or exc.errno in _TOLERATED_CHMOD_ERRNOS):
+                raise
+            fd_stat = os.fstat(descriptor)
+            if _record_manifest_chmod_warning((fd_stat.st_dev, fd_stat.st_ino)):
+                LOGGER.warning(
+                    "Could not restrict permissions on snapshot manifest %s: %s",
+                    sidecar.name,
+                    exc,
+                )
+        descriptor_open = False
         with os.fdopen(descriptor, "wb") as handle:
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, sidecar)
-        os.chmod(sidecar, 0o600)
+        sidecar_stat = os.lstat(sidecar)
+        if stat.S_ISLNK(sidecar_stat.st_mode) or not stat.S_ISREG(sidecar_stat.st_mode):
+            raise PermissionError("Snapshot manifest cannot be a symlink")
+        identity = (sidecar_stat.st_dev, sidecar_stat.st_ino)
+        try:
+            sidecar.chmod(0o600)
+            if _CHMOD_WARNED_INODES:
+                with _CHMOD_WARN_LOCK:
+                    _CHMOD_WARNED_INODES.pop(identity, None)
+        except OSError as exc:
+            if not (isinstance(exc, PermissionError) or exc.errno in _TOLERATED_CHMOD_ERRNOS):
+                raise
+            if sidecar.is_symlink() or not os.access(sidecar, os.R_OK):
+                raise
+            if _record_manifest_chmod_warning(identity):
+                LOGGER.warning(
+                    "Could not restrict permissions on snapshot manifest %s: %s",
+                    sidecar.name,
+                    exc,
+                )
     except Exception:
+        if descriptor_open:
+            os.close(descriptor)
         temporary.unlink(missing_ok=True)
         raise
 

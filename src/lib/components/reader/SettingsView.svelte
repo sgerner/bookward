@@ -1116,6 +1116,18 @@
       : `${backupDisplayTime.format(date)} UTC`;
   }
 
+  const backupDirectoryUnreadable = $derived(
+    Boolean(
+      backupStatus &&
+        backupStatus.backups.length === 0 &&
+        !restoreFenced &&
+        backupStatus.last_error &&
+        (backupStatus.recovery_hold ||
+          backupStatus.last_error.includes("backup directory") ||
+          backupStatus.last_error === "Backup status is temporarily unavailable."),
+    ),
+  );
+
   function backupOriginLabel(trigger: string | null | undefined) {
     if (trigger === "scheduled") return "Scheduled";
     if (trigger === "manual") return "Manual";
@@ -1225,7 +1237,9 @@
           {/if}
         </div>
         <p class="mt-1 text-sm leading-6 text-surface-700-300">
-          Last successful backup: <strong class="font-medium text-surface-950-50">{formatBackupTime(backupStatus.last_success_at)}</strong>.
+          {#if !backupDirectoryUnreadable || backupStatus.last_success_at}
+            Last successful backup: <strong class="font-medium text-surface-950-50">{formatBackupTime(backupStatus.last_success_at)}</strong>.
+          {/if}
           {#if backupStatus.recovery_hold}
             {#if backupStatus.recovery_hold_at}
               Scheduled snapshots and retention pruning are paused until an operator releases the recovery hold via the recovery CLI.
@@ -1256,9 +1270,19 @@
           <div class="min-w-0 flex-1">
             {#if backupStatus.recovery_hold_at}
               <p class="font-semibold text-surface-950-50">Recovery hold active — scheduled backups are paused</p>
-              <p class="mt-1 text-surface-800-200">
-                Automatic snapshots and retention pruning remain paused—even after restoring a backup or creating a manual snapshot—so {backupStatus.backups.length === 1 ? "the surviving recovery snapshot stays" : `all ${backupStatus.backups.length} recovery snapshots stay`} intact until a host operator releases the hold with <code class="break-words wrap-anywhere">afterword_engine.auth_admin release-hold</code>.
-              </p>
+              {#if backupStatus.backups.length === 0 && backupStatus.last_error}
+                <p class="mt-1 text-surface-800-200">
+                  Automatic snapshots and retention pruning remain paused while recovery snapshots on disk cannot be listed. Release the hold via <code class="url-reflow">afterword_engine.auth_admin release-hold</code> after restoring directory access.
+                </p>
+              {:else if backupStatus.backups.length === 0}
+                <p class="mt-1 text-surface-800-200">
+                  Automatic snapshots and retention pruning remain paused—even after restoring a backup or creating a manual snapshot—so existing recovery snapshots on disk stay intact until a host operator releases the hold with <code class="url-reflow">afterword_engine.auth_admin release-hold</code>.
+                </p>
+              {:else}
+                <p class="mt-1 text-surface-800-200">
+                  Automatic snapshots and retention pruning remain paused—even after restoring a backup or creating a manual snapshot—so {backupStatus.backups.length === 1 ? "the surviving recovery snapshot stays" : `all ${backupStatus.backups.length} recovery snapshots stay`} intact until a host operator releases the hold with <code class="url-reflow">afterword_engine.auth_admin release-hold</code>.
+                </p>
+              {/if}
             {:else}
               <p class="font-semibold text-surface-950-50">Scheduled backups paused — recovery hold status could not be read</p>
               <p class="mt-1 text-surface-800-200">
@@ -1276,7 +1300,7 @@
       paused={activeView !== "settings"}
     />
     {#if backupStatus.last_error && (!restoreFenced || backupStatus.last_error !== restoreFenceDetail)}
-      <p class="mb-4 border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm">{backupStatus.last_error}</p>
+      <p class="mb-4 border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm leading-6" role="alert">{backupStatus.last_error}</p>
     {/if}
 
     <p class="mb-4 border-l-2 border-warning-500/50 preset-tonal-warning p-3 text-sm leading-6 text-surface-800-200">
@@ -1419,6 +1443,10 @@
                 {/if}
               </div>
             {/each}
+          {:else if backupDirectoryUnreadable}
+            <p class="py-2 text-sm text-surface-600-400">Snapshots cannot be listed until backup directory access recovers.</p>
+          {:else if backupStatus.recovery_hold}
+            <p class="py-2 text-sm text-surface-600-400">No readable recovery snapshots were found in the backup directory.</p>
           {:else}
             <p class="py-2 text-sm text-surface-600-400">No backup files are available yet.</p>
           {/if}
@@ -1447,6 +1475,10 @@
           </form>
         {:else if restoreFenced}
           <p class="mt-4 border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm leading-6" role="alert">No valid backup snapshots are available after the interrupted restore. Ask the host operator to clear the restore journal using the recovery CLI.</p>
+        {:else if backupDirectoryUnreadable}
+          <p class="mt-4 border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm leading-6" role="alert">Recovery snapshots are unavailable because the backup directory could not be read.</p>
+        {:else if backupStatus.recovery_hold}
+          <p class="mt-4 border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm leading-6" role="alert">No readable recovery snapshots were found in the backup directory.</p>
         {:else}
           <p class="mt-4 text-sm text-surface-600-400">Create a backup before using restore.</p>
         {/if}
