@@ -1,8 +1,11 @@
 """Conservative identities used to keep read books out of recommendations."""
 
 import hashlib
+import itertools
 import json
 import re
+import threading
+import time
 import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -1029,11 +1032,14 @@ def _isbn_match_keys(item) -> set[tuple[str, str]]:
             # equivalent, so both representations share one key.
             keys.add(("isbn", isbn13))
 
-    if not _raw_isbn_disqualified(item):
-        for field in ("isbn", "isbn10", "isbn13"):
-            value = _row_value(item, field)
-            if value:
-                _add_value(value)
+    raw_isbn_values = [
+        value
+        for field in ("isbn", "isbn10", "isbn13")
+        if (value := _row_value(item, field))
+    ]
+    if raw_isbn_values and not _raw_isbn_disqualified(item):
+        for value in raw_isbn_values:
+            _add_value(value)
     quality_values = (
         _row_value(item, "quality_isbn10"),
         _row_value(item, "quality_isbn13"),
@@ -1199,6 +1205,18 @@ def _author_title_keys_for_row(
     )
 
 
+_WORKER_IDENTITY_COUNTER = itertools.count(1)
+_MAIN_THREAD_ID = threading.main_thread().ident
+
+
+def _maybe_yield_worker_thread() -> None:
+    if (
+        (next(_WORKER_IDENTITY_COUNTER) & 63) == 0
+        and threading.get_ident() != _MAIN_THREAD_ID
+    ):
+        time.sleep(0.0002)
+
+
 def _parse_row_identity(
     item,
 ) -> tuple[
@@ -1209,6 +1227,7 @@ def _parse_row_identity(
     frozenset[str] | set[str],
     str | None,
 ]:
+    _maybe_yield_worker_thread()
     title = _row_value(item, "title")
     author = _row_value(item, "author")
     additional_authors = _row_value(item, "additional_authors")
@@ -1858,6 +1877,8 @@ class BookRowIdentityMatcher:
 
     def add(self, item, *, candidate_keys=None) -> int:
         index = len(self._items)
+        if index and (index & 127) == 0 and threading.get_ident() != _MAIN_THREAD_ID:
+            time.sleep(0.0002)
         self._items.append(item)
         exact_keys, prefix_keys = _book_row_matcher_keys(item, candidate_keys)
         for key in exact_keys:

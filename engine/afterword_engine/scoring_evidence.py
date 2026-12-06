@@ -110,14 +110,15 @@ def _canonical_evidence_json(evidence: Mapping[str, Any]) -> bytes:
     """Encode large evidence dicts in worker-thread slices with exact canonical_json byte parity."""
     dump = _evidence_archive.canonical_json
     encoded_pairs: list[bytes] = []
+    in_worker = threading.current_thread() is not threading.main_thread()
     for key in sorted(evidence):
         encoded_key = dump(key)
         value = evidence[key]
         if isinstance(value, list) and len(value) > 64:
             chunks: list[bytes] = []
             for start in range(0, len(value), 64):
-                if start:
-                    time.sleep(0)
+                if start and in_worker:
+                    time.sleep(0.0002)
                 chunks.append(dump(value[start : start + 64])[1:-1])
             encoded_val = b"[" + b",".join(chunks) + b"]"
         else:
@@ -312,8 +313,8 @@ def build_scoring_batch_evidence(
         read_snapshots_list: list[dict[str, Any]] = []
         read_identity_list: list[dict[str, Any]] = []
         for idx, item in enumerate(all_reads):
-            if in_worker and idx and idx % 128 == 0:
-                time.sleep(0)
+            if in_worker and idx and idx % 64 == 0:
+                time.sleep(0.0002)
             snap = _snapshot(item, READ_FIELDS, state=raw_state)
             read_snapshots_list.append(snap)
             id_pairs: list[tuple[str, Any]] = []
@@ -332,16 +333,16 @@ def build_scoring_batch_evidence(
         rated_read_ids = [int(item["id"]) for item in reads]
         rated_read_snapshots_list: list[dict[str, Any]] = []
         for idx, item in enumerate(reads):
-            if in_worker and idx and idx % 128 == 0:
-                time.sleep(0)
+            if in_worker and idx and idx % 64 == 0:
+                time.sleep(0.0002)
             rated_read_snapshots_list.append(
                 _snapshot(item, READ_FIELDS, state=raw_state)
             )
         rated_read_snapshots = _TrackedList(rated_read_snapshots_list, state=raw_state)
         candidate_snapshots_list: list[dict[str, Any]] = []
         for idx, item in enumerate(candidate_items):
-            if in_worker and idx and idx % 128 == 0:
-                time.sleep(0)
+            if in_worker and idx and idx % 64 == 0:
+                time.sleep(0.0002)
             candidate_snapshots_list.append(
                 _snapshot(item, CANDIDATE_FIELDS, state=raw_state)
             )
@@ -433,8 +434,8 @@ def build_scoring_batch_evidence(
         candidate_descriptors = {}
         source_hashes: dict[tuple[str, int], str] = {}
         for out_idx, candidate_id in enumerate(candidate_ids):
-            if in_worker and out_idx and out_idx % 128 == 0:
-                time.sleep(0)
+            if in_worker and out_idx and out_idx % 64 == 0:
+                time.sleep(0.0002)
             output = output_by_id[candidate_id]
             try:
                 score = float(output["score"])
@@ -599,7 +600,7 @@ def build_scoring_batch_evidence(
         seen_vector_keys: set[tuple[str, int]] = set()
         for spec_idx, (entity_type, entity_id, vector) in enumerate(vector_specs):
             if in_worker and spec_idx and spec_idx % 64 == 0:
-                time.sleep(0)
+                time.sleep(0.0002)
             key = (entity_type, int(entity_id))
             if key in seen_vector_keys:
                 raise _LimitError("duplicate_vector_identity")
@@ -1161,8 +1162,8 @@ def persist_scoring_batch(
         vector_bytes_total = 0
         seen_vector_keys: set[tuple[str, int]] = set()
         for desc_idx, descriptor in enumerate(artifacts):
-            if in_worker and desc_idx and desc_idx % 256 == 0:
-                time.sleep(0)
+            if in_worker and desc_idx and desc_idx % 128 == 0:
+                time.sleep(0.0002)
             if not isinstance(descriptor, Mapping):
                 raise TypeError("Vector artifact must be a mapping")
             raw = descriptor.get("vector_bytes")

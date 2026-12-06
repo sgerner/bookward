@@ -248,7 +248,7 @@ def _lookup_cached_vectors_stage(
     cached_dimensions = set()
     for index, item in enumerate(items):
         if index and index % 64 == 0:
-            time.sleep(0)
+            time.sleep(0.0002)
         entity_id = int(item["id"])
         text = document(item)
         digest = content_hash(text)
@@ -312,7 +312,7 @@ def _finalize_cached_vectors_stage(
         while raw_generated:
             del raw_generated[-128:]
             if raw_generated:
-                time.sleep(0)
+                time.sleep(0.0002)
     if not dimensions:
         raise ValueError("Embedding provider returned invalid or inconsistent vectors")
     if expected_dimensions is not None and dimensions != expected_dimensions:
@@ -348,15 +348,16 @@ def _finalize_cached_vectors_stage(
             expected_fence=expected_fence,
             check_embedding_target=True,
         ) as con:
-            for start in range(0, len(cache_rows), 128):
+            for start in range(0, len(cache_rows), 64):
                 if start:
                     verify_active_job_claim(con)
+                    time.sleep(0.0002)
                 con.executemany(
                     "INSERT INTO embeddings(entity_type,entity_id,backend,model,vector,dimensions,content_hash) "
                     "VALUES(?,?,?,?,?,?,?) ON CONFLICT(entity_type,entity_id,backend,model) "
                     "DO UPDATE SET vector=excluded.vector,dimensions=excluded.dimensions,"
                     "content_hash=excluded.content_hash,updated_at=CURRENT_TIMESTAMP",
-                    cache_rows[start : start + 128],
+                    cache_rows[start : start + 64],
                 )
         if isinstance(embedding_rows, dict):
             embedding_rows.update(persisted_rows)
@@ -512,7 +513,7 @@ def _provider_vector_values(
     dimensions = None
     for idx, vector in enumerate(vectors):
         if idx and idx % 64 == 0:
-            time.sleep(0)
+            time.sleep(0.0002)
         try:
             with np.errstate(over="ignore", invalid="ignore"):
                 array = np.asarray(vector, dtype=np.float32)
@@ -584,6 +585,7 @@ def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = 
         check_embedding_target=True,
     ) as con:
         recover_stale_hidden_candidates(con)
+    time.sleep(0.0002)
     cs_enabled_clause = (
         "    OR EXISTS ("
         "        SELECT 1 FROM candidate_sources cs "
@@ -658,8 +660,8 @@ def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = 
     ] = {}
     unread_candidates = []
     for idx, item in enumerate(candidates):
-        if idx and idx % 128 == 0:
-            time.sleep(0)
+        if idx and idx % 64 == 0:
+            time.sleep(0.0002)
         is_saved_or_imported = item["status"] in {"saved", "imported"}
         eligible_source = (
             None
@@ -673,9 +675,11 @@ def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = 
             continue
         precomputed_candidate_keys[int(item["id"])] = candidate_keys
         unread_candidates.append((item, is_saved_or_imported, eligible_source, candidate_keys))
+    time.sleep(0.0002)
     decision_index = active_decision_identity_index(
         precomputed_keys=precomputed_candidate_keys
     )
+    time.sleep(0.0002)
     candidate_keys_by_id: dict[
         int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
     ] = {}
@@ -686,8 +690,8 @@ def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = 
         eligible_source,
         candidate_keys,
     ) in enumerate(unread_candidates):
-        if idx and idx % 128 == 0:
-            time.sleep(0)
+        if idx and idx % 64 == 0:
+            time.sleep(0.0002)
         if item.get("status") == "new" and decision_index.matches_keys(
             *candidate_keys
         ):
@@ -850,8 +854,8 @@ def _rank_scoring_candidates_stage(
     planned_to_read_sources: dict[int, list[str]] = {}
 
     for idx, candidate in enumerate(ranked):
-        if idx and idx % 128 == 0:
-            time.sleep(0)
+        if idx and idx % 64 == 0:
+            time.sleep(0.0002)
         candidate_keys = resolved_keys.get(int(candidate["id"]))
         if candidate_keys is None:
             candidate_keys = book_row_exact_and_prefix_match_keys(candidate)
@@ -1062,8 +1066,7 @@ def _persist_scores_stage(
                 matched_providers = ["goodreads"] if on_to_read else []
             if upd_idx and upd_idx % 64 == 0:
                 verify_active_job_claim(con)
-                if upd_idx % 128 == 0:
-                    time.sleep(0)
+                time.sleep(0.0002)
             cursor = con.execute(
                 "UPDATE candidates SET score=?, explanation=?, score_batch_id=NULL, "
                 "status=CASE WHEN status='new' THEN 'recommended' ELSE status END, "
@@ -1337,7 +1340,7 @@ def _prepare_rebuild_rows_stage(
         known_hashes = doc_hashes_by_type[entity_type]
         for idx, (item, vector) in enumerate(zip(items, vectors)):
             if idx and idx % 64 == 0:
-                time.sleep(0)
+                time.sleep(0.0002)
             entity_id = int(item["id"])
             keep_keys.add((entity_type, entity_id))
             digest = (
@@ -1376,15 +1379,16 @@ def _persist_rebuilt_embeddings_stage(
         check_embedding_target=True,
     ) as con:
         if replacement_rows:
-            for start in range(0, len(replacement_rows), 128):
+            for start in range(0, len(replacement_rows), 64):
                 if start:
                     verify_active_job_claim(con)
+                    time.sleep(0.0002)
                 con.executemany(
                     "INSERT INTO embeddings(entity_type,entity_id,backend,model,vector,dimensions,content_hash) "
                     "VALUES(?,?,?,?,?,?,?) ON CONFLICT(entity_type,entity_id,backend,model) "
                     "DO UPDATE SET vector=excluded.vector,dimensions=excluded.dimensions,"
                     "content_hash=excluded.content_hash,updated_at=CURRENT_TIMESTAMP",
-                    replacement_rows[start : start + 128],
+                    replacement_rows[start : start + 64],
                 )
         verify_active_job_claim(con)
         stale_rowids = [

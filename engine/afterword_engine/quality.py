@@ -69,6 +69,7 @@ from .identity import (
     _AUTHOR_SUFFIXES,
     _OPEN_LIBRARY_EDITION,
     _SERIES_NUMBER,
+    _raw_isbn_disqualified,
     _title_for_catalog_query,
     _title_without_format_suffix,
     book_author_identity_key,
@@ -3875,12 +3876,10 @@ def _projected_verified_identity_row(item: Mapping[str, Any]) -> dict[str, Any]:
     """Project row identity fields while stripping unaccepted or contradicted identifiers."""
 
     projected = dict(item)
-    quality_flags = _parse_quality_flags(
-        projected.get("flags_json")
-        if projected.get("flags_json") is not None
-        else projected.get("quality_flags_json")
-    )
-    if quality_flags & {"identifier_mismatch", "corrupt_isbn"}:
+    if (
+        ("isbn" in projected or "isbn10" in projected or "isbn13" in projected)
+        and _raw_isbn_disqualified(projected)
+    ):
         for key in ("isbn", "isbn10", "isbn13"):
             projected.pop(key, None)
     quality_status = str(projected.get("quality_status") or "").strip().casefold()
