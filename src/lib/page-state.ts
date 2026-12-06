@@ -252,10 +252,11 @@ export function readUrlViewState(
     view === "decisions"
       ? readDecisionFilter(url.searchParams.get("filter"))
       : "all";
-  const digestRequested =
-    view === "discover" && url.searchParams.get("digest") === "1";
+  const digestRequested = url.searchParams.get("digest") === "1";
+  const hasDigestPeriod = url.searchParams.has("digest_period");
+  const rawDigestPeriod = url.searchParams.get("digest_period")?.trim() ?? "";
   const staleDigestPeriod =
-    url.searchParams.has("digest_period") && !digestReviewRequested;
+    hasDigestPeriod && (!rawDigestPeriod || !digestReviewRequested);
   return {
     view,
     decisionFilter,
@@ -273,16 +274,24 @@ export function buildViewUrl(
   },
 ): URL {
   const url = new URL(currentUrl.href);
-  const digestMode = next.view === "discover" && Boolean(next.digestMode);
+  const digestMode = Boolean(next.digestMode);
   if (next.view === "discover" && !digestMode) {
     url.searchParams.delete("view");
   } else {
     url.searchParams.set("view", next.view);
   }
 
-  if (next.view !== "discover" || !digestMode) {
+  if (digestMode) {
+    url.searchParams.set("digest", "1");
+    const rawPeriod = url.searchParams.get("digest_period")?.trim() ?? "";
+    if (next.clearDigestPeriod === true || !rawPeriod) {
+      url.searchParams.delete("digest_period");
+    } else if (url.searchParams.get("digest_period") !== rawPeriod) {
+      url.searchParams.set("digest_period", rawPeriod);
+    }
+  } else {
     url.searchParams.delete("digest");
-    if (next.view !== "discover" || next.clearDigestPeriod !== false) {
+    if (next.clearDigestPeriod !== false) {
       url.searchParams.delete("digest_period");
     }
   }
@@ -440,6 +449,8 @@ export function createUrlNavigationController(
         const nextUrl = buildViewUrl(currentUrl, {
           view: "decisions",
           decisionFilter: nextFilter,
+          digestMode: current.digestMode,
+          clearDigestPeriod: !current.digestMode,
         });
         if (!isSameNavigationUrl(currentUrl, nextUrl)) {
           options.pushUrl(nextUrl);
@@ -462,8 +473,7 @@ export function createUrlNavigationController(
         return;
       }
       const viewChanged = view !== current.view;
-      const keepDigestMode = view === "discover" && current.digestMode;
-      const exitedDigestMode = view !== "discover" && current.digestMode;
+      const keepDigestMode = current.digestMode;
 
       options.onViewEvaluated?.(view);
       options.setState({
@@ -473,9 +483,6 @@ export function createUrlNavigationController(
       });
       if (viewChanged) {
         options.onViewChange?.(view, current.view);
-      }
-      if (exitedDigestMode) {
-        options.onExitDigestMode?.();
       }
       if (view === "decisions") {
         options.onResetDecisionPagination?.();
