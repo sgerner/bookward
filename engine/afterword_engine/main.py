@@ -16,7 +16,7 @@ import time
 import uuid
 import weakref
 from collections import OrderedDict, defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -896,8 +896,8 @@ def queue_digest_if_due():
     return None
 
 
-def _poll_source_schedule_for_profile(
-    profile_id: str, check_enrichment_retries: bool
+def _run_with_profile_scheduler_fence(
+    profile_id: str, action: Callable[[], object]
 ) -> None:
     with profile_scope(profile_id):
         lock = database_lock()
@@ -907,14 +907,62 @@ def _poll_source_schedule_for_profile(
             with lock.try_shared() as acquired:
                 if not acquired:
                     return
-                if (
-                    source_sync_is_due()
-                    and not active_job("sync")
-                    and not active_job("sync_due")
-                ):
-                    enqueue_job("sync_due", dedupe=True)
-                if check_enrichment_retries:
-                    _queue_due_enrichment_retries()
+                action()
+
+
+async def _run_profile_scheduler_loop(
+    stop: asyncio.Event,
+    *,
+    scheduler_label: str,
+    poll_profile: Callable[..., object],
+    initial_delay_offset_seconds: int | float = 0,
+    before_tick: Callable[[], tuple[Any, ...]] | None = None,
+) -> None:
+    try:
+        await asyncio.wait_for(
+            stop.wait(),
+            timeout=SCHEDULER_INITIAL_DELAY_SECONDS + initial_delay_offset_seconds,
+        )
+    except TimeoutError:
+        pass
+    while not stop.is_set():
+        tick_args = before_tick() if before_tick is not None else ()
+        try:
+            active_profiles = await asyncio.to_thread(identity_store.profile_ids)
+        except Exception:
+            LOGGER.exception("%s could not enumerate profiles", scheduler_label)
+            active_profiles = []
+        for profile_id in active_profiles:
+            if stop.is_set():
+                break
+            try:
+                await asyncio.to_thread(poll_profile, profile_id, *tick_args)
+            except (ProfileDeletedError, RestoreEpochError):
+                continue
+            except Exception:
+                # A transient profile database error must not stop schedules
+                # for other profiles or terminate the scheduler.
+                LOGGER.exception("%s failed for profile %s", scheduler_label, profile_id)
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=SCHEDULER_POLL_SECONDS)
+        except TimeoutError:
+            pass
+
+
+def _poll_source_schedule_for_profile(
+    profile_id: str, check_enrichment_retries: bool
+) -> None:
+    def _poll() -> None:
+        if (
+            source_sync_is_due()
+            and not active_job("sync")
+            and not active_job("sync_due")
+        ):
+            enqueue_job("sync_due", dedupe=True)
+        if check_enrichment_retries:
+            _queue_due_enrichment_retries()
+
+    _run_with_profile_scheduler_fence(profile_id, _poll)
 
 
 async def source_scheduler_loop(stop):
@@ -926,80 +974,42 @@ async def source_scheduler_loop(stop):
     """
 
     next_enrichment_retry_check = 0.0
-    try:
-        await asyncio.wait_for(stop.wait(), timeout=SCHEDULER_INITIAL_DELAY_SECONDS)
-    except TimeoutError:
-        pass
-    while not stop.is_set():
+
+    def _before_source_tick() -> tuple[bool]:
+        nonlocal next_enrichment_retry_check
         current_monotonic = asyncio.get_running_loop().time()
         check_enrichment_retries = current_monotonic >= next_enrichment_retry_check
         if check_enrichment_retries:
-            next_enrichment_retry_check = current_monotonic + ENRICHMENT_RETRY_POLL_SECONDS
-        try:
-            active_profiles = await asyncio.to_thread(identity_store.profile_ids)
-        except Exception:
-            LOGGER.exception("Source scheduler could not enumerate profiles")
-            active_profiles = []
-        for profile_id in active_profiles:
-            if stop.is_set():
-                break
-            try:
-                await asyncio.to_thread(
-                    _poll_source_schedule_for_profile,
-                    profile_id,
-                    check_enrichment_retries,
-                )
-            except (ProfileDeletedError, RestoreEpochError):
-                continue
-            except Exception:
-                # A transient profile database error must not stop schedules
-                # for other profiles or terminate the scheduler.
-                LOGGER.exception("Source scheduler failed for profile %s", profile_id)
-        try:
-            await asyncio.wait_for(stop.wait(), timeout=SCHEDULER_POLL_SECONDS)
-        except TimeoutError:
-            pass
+            next_enrichment_retry_check = (
+                current_monotonic + ENRICHMENT_RETRY_POLL_SECONDS
+            )
+        return (check_enrichment_retries,)
+
+    await _run_profile_scheduler_loop(
+        stop,
+        scheduler_label="Source scheduler",
+        poll_profile=_poll_source_schedule_for_profile,
+        before_tick=_before_source_tick,
+    )
 
 
 def _poll_digest_schedule_for_profile(profile_id: str) -> None:
-    with profile_scope(profile_id):
-        lock = database_lock()
-        with lock.scheduler_guard() as can_schedule, bind_request_restore_epoch():
-            if not can_schedule or has_restore_journal():
-                return
-            with lock.try_shared() as acquired:
-                if not acquired:
-                    return
-                if digest_is_due(private_settings()) and not active_job("digest"):
-                    enqueue_job("digest", dedupe=True)
+    def _poll() -> None:
+        if digest_is_due(private_settings()) and not active_job("digest"):
+            enqueue_job("digest", dedupe=True)
+
+    _run_with_profile_scheduler_fence(profile_id, _poll)
 
 
 async def digest_scheduler_loop(stop):
     """Queue the configured weekly digest without relying on host cron."""
 
-    try:
-        await asyncio.wait_for(stop.wait(), timeout=SCHEDULER_INITIAL_DELAY_SECONDS + 2)
-    except TimeoutError:
-        pass
-    while not stop.is_set():
-        try:
-            active_profiles = await asyncio.to_thread(identity_store.profile_ids)
-        except Exception:
-            LOGGER.exception("Digest scheduler could not enumerate profiles")
-            active_profiles = []
-        for profile_id in active_profiles:
-            if stop.is_set():
-                break
-            try:
-                await asyncio.to_thread(_poll_digest_schedule_for_profile, profile_id)
-            except (ProfileDeletedError, RestoreEpochError):
-                continue
-            except Exception:
-                LOGGER.exception("Digest scheduler failed for profile %s", profile_id)
-        try:
-            await asyncio.wait_for(stop.wait(), timeout=SCHEDULER_POLL_SECONDS)
-        except TimeoutError:
-            pass
+    await _run_profile_scheduler_loop(
+        stop,
+        scheduler_label="Digest scheduler",
+        poll_profile=_poll_digest_schedule_for_profile,
+        initial_delay_offset_seconds=2,
+    )
 
 
 @scheduler_fenced()
@@ -1050,45 +1060,18 @@ def queue_goodreads_rss_if_due(current_time=None):
 
 
 def _poll_goodreads_rss_schedule_for_profile(profile_id: str) -> None:
-    with profile_scope(profile_id):
-        lock = database_lock()
-        with lock.scheduler_guard() as can_schedule, bind_request_restore_epoch():
-            if not can_schedule or has_restore_journal():
-                return
-            with lock.try_shared() as acquired:
-                if not acquired:
-                    return
-                queue_goodreads_rss_if_due()
+    _run_with_profile_scheduler_fence(profile_id, lambda: queue_goodreads_rss_if_due())
 
 
 async def goodreads_rss_scheduler_loop(stop):
     """Queue the configured Goodreads feed each night without host cron."""
 
-    try:
-        await asyncio.wait_for(stop.wait(), timeout=SCHEDULER_INITIAL_DELAY_SECONDS + 3)
-    except TimeoutError:
-        pass
-    while not stop.is_set():
-        try:
-            active_profiles = await asyncio.to_thread(identity_store.profile_ids)
-        except Exception:
-            LOGGER.exception("Goodreads RSS scheduler could not enumerate profiles")
-            active_profiles = []
-        for profile_id in active_profiles:
-            if stop.is_set():
-                break
-            try:
-                await asyncio.to_thread(
-                    _poll_goodreads_rss_schedule_for_profile, profile_id
-                )
-            except (ProfileDeletedError, RestoreEpochError):
-                continue
-            except Exception:
-                LOGGER.exception("Goodreads RSS scheduler failed for profile %s", profile_id)
-        try:
-            await asyncio.wait_for(stop.wait(), timeout=SCHEDULER_POLL_SECONDS)
-        except TimeoutError:
-            pass
+    await _run_profile_scheduler_loop(
+        stop,
+        scheduler_label="Goodreads RSS scheduler",
+        poll_profile=_poll_goodreads_rss_schedule_for_profile,
+        initial_delay_offset_seconds=3,
+    )
 
 
 def _finish_read_work_identities_job(result: dict[str, Any]) -> None:
