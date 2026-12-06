@@ -10,7 +10,7 @@ dependencies = [
   "feedparser==6.0.14",
   "fastembed==0.9.1",
   "beautifulsoup4==4.15.0",
-  "cryptography==50.0.2",
+  "cryptography==51.0.0",
   "numpy==2.5.5",
   "scikit-learn==1.9.1",
   "python-multipart==0.0.34",
