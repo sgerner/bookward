@@ -1828,15 +1828,14 @@ describe("+page.svelte URL state & Read history initial render", () => {
       },
     });
 
-    const stripComments = (html: string) => html.replace(/<!--[\s\S]*?-->/g, "");
-    expect(stripComments(idleBody)).toContain("3 deferred");
-    expect(stripComments(idleBody)).toContain(
-      "4 accepted · 3 quarantined (3 provider outage)",
+    expect(idleBody).toContain("3 deferred");
+    expect(idleBody).toMatch(
+      /4 accepted · 3 quarantined(?:<!--\[0?-->)? \(3 provider outage\)/,
     );
-    expect(stripComments(idleBody)).toContain(
+    expect(idleBody).toContain(
       "Catalog provider outage deferred 3 books. Retry now or add a Google Books key.",
     );
-    expect(stripComments(idleBody)).toContain("Retry quarantined books");
+    expect(idleBody).toContain("Retry quarantined books");
     expect(idleBody).toContain('name="retryQuarantined" value="true"');
 
     const pausedRaw = {
@@ -1866,11 +1865,11 @@ describe("+page.svelte URL state & Read history initial render", () => {
       },
     });
 
-    expect(stripComments(pausedBody)).toContain("Paused · 15 left");
-    expect(stripComments(pausedBody)).toContain("Full audit paused");
-    expect(stripComments(pausedBody)).toContain(
-      "4 accepted · 3 quarantined (3 provider outage)",
+    expect(pausedBody).toContain("Paused · 15 left");
+    expect(pausedBody).toContain("Full audit paused");
+    expect(pausedBody).toMatch(
+      /4 accepted · 3 quarantined(?:<!--\[0?-->)? \(3 provider outage\)/,
     );
-    expect(stripComments(pausedBody)).toContain("Retry quarantined books");
+    expect(pausedBody).toContain("Retry quarantined books");
   });
 });
