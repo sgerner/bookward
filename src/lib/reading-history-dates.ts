@@ -321,6 +321,29 @@ export function formatDateConfirmation(
   return `Updated completion date for "${title}" to ${readAt}.`;
 }
 
+export function formatDateRollbackError(title: string, error: unknown): string {
+  const cleanTitle = title.trim();
+  const rawMessage = error instanceof Error ? error.message.trim() : "";
+  if (!cleanTitle) {
+    return (
+      rawMessage ||
+      "Completion date could not be saved. Your change was reverted."
+    );
+  }
+  if (rawMessage && rawMessage.includes(cleanTitle)) {
+    return rawMessage;
+  }
+  if (
+    !rawMessage ||
+    rawMessage === "Completion date could not be saved." ||
+    rawMessage ===
+      "Completion date could not be saved. Your change was reverted."
+  ) {
+    return `Completion date for "${cleanTitle}" could not be saved. Your change was reverted.`;
+  }
+  return `Completion date for "${cleanTitle}" could not be saved: ${rawMessage}`;
+}
+
 export type DateOverridePatch = {
   read_at: string | null;
   source?: string;

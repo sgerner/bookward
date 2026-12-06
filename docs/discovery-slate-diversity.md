@@ -5,15 +5,22 @@ eight `recommended` books after the existing score, interaction
 personalization, and any genre or search filter steps. Full-pool genre summaries
 are computed before filtering, and the anti-redundancy pass runs on the matching
 pool before pagination so filtered views and page boundaries use the same final
-order without carrying over variety notes from excluded genres.
+order without carrying over variety notes from excluded genres. When an active
+search query matches a normalized contributor on the slate, that contributor is
+exempt from the two-book author repeat cap so author searches keep matching
+books in descending score order while unfiltered and genre-only queries retain
+the variety cap.
 
 The pass considers only local swaps. A book can move at most three positions,
 and a replacement must be within five points of the displaced book's score.
 This lets a candidate from as low as rank 11 move into the first eight while
 keeping the rank movement bounded. The pass tries to avoid a third book by any
-normalized contributor (collapsing spaced initials, stripping generational
-suffixes and `(Goodreads Author)` / `(Author)` role notes, splitting inline and
-secondary co-authors, and ignoring placeholder author strings) in the visible
+normalized contributor (folding Latin diacritics and strokes, collapsing spaced
+initials, stripping generational suffixes and `(Goodreads Author)` / `(Author)`
+role notes, retaining co-credited mononyms, excluding `Translator`, `Narrator`,
+`Editor`, `Illustrator`, `Introduction`, `Foreword`, and `Afterword` credits,
+splitting inline and secondary co-authors, and ignoring placeholder author
+strings) in the visible
 slate and pairs whose current hash-valid candidate vectors have cosine
 similarity of at least 0.75. If it cannot find a qualifying alternative, it
 leaves the book in place. Scores remain those produced by the existing ranker as
@@ -28,12 +35,12 @@ only vectors already cached for the current candidate text; serving never
 calls an embedding provider. Missing, stale, malformed, or dimension-mismatched
 vectors simply cannot trigger a similarity swap.
 
-Recommendation-run metadata includes the `discovery-slate-v2` policy version,
+Recommendation-run metadata includes the `discovery-slate-v3` policy version,
 the active bounds, and aggregate swap counts. It does not include author names,
 titles, vectors, or interaction text. The recommendation run's policy version
-also changed to `rating-kernel-recency-era-confidence-interaction-installation-slate-v3`
+also changed to `rating-kernel-recency-era-confidence-interaction-installation-slate-v4`
 so outcomes can be separated from earlier ranking behavior while archived legacy
-runs continue to replay with their original author keys.
+runs continue to replay with their original author keys and explanation rules.
 
 This is a conservative serving heuristic, not evidence that readers prefer a
 more varied list. Evaluate saves, passes, attributed ratings, and later
