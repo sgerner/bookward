@@ -65,6 +65,7 @@ const RESET_ON_SUCCESS_PENDING_KEYS = new Set([
 	'create-api-token',
 	'csv-import',
 	'goodreads-csv',
+	'opml-import',
 	'restore-backup'
 ]);
 

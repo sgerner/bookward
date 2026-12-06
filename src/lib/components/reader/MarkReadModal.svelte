@@ -7,6 +7,7 @@
   import MarkReadErrorAlert from "#lib/components/MarkReadErrorAlert.svelte";
   import ProfileField from "#lib/components/ProfileField.svelte";
   import StarRating from "#lib/components/StarRating.svelte";
+  import ToggleButtonGroup from "#lib/components/ToggleButtonGroup.svelte";
   import type { PageBook } from "./types.js";
 
   let {
@@ -122,21 +123,17 @@
         </p>
 
         <div class="mt-5">
-          <p class="text-sm font-semibold text-surface-950-50">When did you read this book?</p>
-          <div class="mt-2 grid grid-cols-2 gap-2" role="group" aria-label="When did you read this book?">
-            <button
-              type="button"
-              class={`btn btn-sm btn-reflow min-h-10 ${!markReadHistorical ? "preset-filled-primary-500" : "preset-tonal-surface"}`}
-              aria-pressed={!markReadHistorical}
-              onclick={() => (markReadHistorical = false)}
-            >Finished recently</button>
-            <button
-              type="button"
-              class={`btn btn-sm btn-reflow min-h-10 ${markReadHistorical ? "preset-filled-primary-500" : "preset-tonal-surface"}`}
-              aria-pressed={markReadHistorical}
-              onclick={() => (markReadHistorical = true)}
-            >Read in the past</button>
-          </div>
+          <p id="mark-read-timing-heading" class="text-sm font-semibold text-surface-950-50">When did you read this book?</p>
+          <ToggleButtonGroup
+            labelledBy="mark-read-timing-heading"
+            columns={2}
+            class="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2"
+            options={[
+              { value: false, label: "Finished recently" },
+              { value: true, label: "Read in the past" },
+            ]}
+            bind:value={markReadHistorical}
+          />
         </div>
 
         <div class="mt-5">

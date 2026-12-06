@@ -17,7 +17,7 @@ from afterword_engine import main as main_module
 from afterword_engine import profiles
 from afterword_engine.api_tokens import generate_api_token, legacy_hash_api_token
 from afterword_engine.config import Settings, settings
-from afterword_engine.covers import OPEN_LIBRARY_SEARCH
+from afterword_engine.covers import METADATA_NORMALIZATION_VERSION, OPEN_LIBRARY_SEARCH
 from afterword_engine.database import connect, initialize, transaction
 from afterword_engine.main import app
 from afterword_engine.quality import QUALITY_VERSION, audit_candidates
@@ -500,14 +500,23 @@ def test_uvicorn_sigterm_during_active_score_exits_zero_and_requeues_without_tou
                     "INSERT INTO reads(title,author,rating,source) VALUES('Dune','Frank Herbert',5,'test')"
                 )
                 cid = con.execute(
-                    "INSERT INTO candidates(title,author,source_url,source_id,status,normalized_key) "
-                    "VALUES('Hyperion','Dan Simmons','https://example.com/hyperion',?,'new','hyperion-dan-simmons')",
+                    "INSERT INTO candidates("
+                    "title,author,description,cover_url,release_date,date_kind,genres,"
+                    "source_url,source_id,status,normalized_key"
+                    ") VALUES("
+                    "'Hyperion','Dan Simmons','A pilgrimage to the Time Tombs on Hyperion.',"
+                    "'https://covers.openlibrary.org/b/id/12345-L.jpg','1989-01-01','year',"
+                    "'[\"Science Fiction\"]','https://example.com/hyperion',?,'new',"
+                    "'hyperion-dan-simmons'"
+                    ")",
                     (source_id,),
                 ).lastrowid
                 con.execute(
-                    "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.9,audit_version=? "
+                    "UPDATE candidate_quality "
+                    "SET quality_status='accepted',quality_score=0.9,audit_version=?,"
+                    "metadata_version=?,metadata_checked_at=? "
                     "WHERE candidate_id=?",
-                    (QUALITY_VERSION, cid),
+                    (QUALITY_VERSION, METADATA_NORMALIZATION_VERSION, fresh_now, cid),
                 )
                 # Pre-insert an unowned running job from another healthy worker; neither startup
                 # nor SIGTERM shutdown may reclaim it before its 300-second lease expires.
@@ -548,6 +557,10 @@ def test_uvicorn_sigterm_during_active_score_exits_zero_and_requeues_without_tou
                 "-c",
                 (
                     "import signal, sys, uvicorn; "
+                    "sys.path.insert(0, 'tests'); "
+                    "import pytest, conftest; "
+                    "_mp = pytest.MonkeyPatch(); "
+                    "conftest.install_non_loopback_socket_guard(_mp); "
                     "signal.signal(signal.SIGTERM, lambda *_: None); "
                     "sys.exit(uvicorn.main())"
                 ),
@@ -617,6 +630,11 @@ def test_uvicorn_sigterm_during_active_score_exits_zero_and_requeues_without_tou
             "SELECT status,lease_token,attempts FROM jobs WHERE id=?",
             (foreign_job_id,),
         ).fetchone()
+        failed_jobs = con.execute(
+            "SELECT kind,error FROM jobs WHERE status='failed'"
+        ).fetchall()
+
+    assert not failed_jobs, [dict(item) for item in failed_jobs]
 
     assert score_row["status"] == "queued"
     assert score_row["lease_token"] is None
