@@ -5021,13 +5021,16 @@ def test_validate_snapshot_rejects_post_39_migration_versions(database, tmp_path
     import shutil
     import sqlite3
 
-    from afterword_engine.overlap_migration import REVERSIBLE_OVERLAP_MIGRATION_VERSION
+    from afterword_engine.database import GOODREADS_RSS_STATE_REPAIR_MIGRATION_VERSION
 
     snap = backups.create_backup()
     source_snap = backups.backup_directory() / f"{snap['id']}.sqlite3"
-    assert backups._validate_snapshot(source_snap) == REVERSIBLE_OVERLAP_MIGRATION_VERSION
+    assert (
+        backups._validate_snapshot(source_snap)
+        == GOODREADS_RSS_STATE_REPAIR_MIGRATION_VERSION
+    )
 
-    for unmerged_version in (REVERSIBLE_OVERLAP_MIGRATION_VERSION + 1, 387):
+    for unmerged_version in (GOODREADS_RSS_STATE_REPAIR_MIGRATION_VERSION + 1, 387):
         unknown_branch_snap = tmp_path / f"future-migration-{unmerged_version}.sqlite3"
         shutil.copy2(source_snap, unknown_branch_snap)
         with sqlite3.connect(unknown_branch_snap) as con:
