@@ -3,6 +3,8 @@
 import hashlib
 import json
 import re
+import threading
+import time
 import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -10,6 +12,9 @@ from functools import lru_cache
 from urllib.parse import urlparse
 
 from .isbn import canonical_isbn, isbn_parts
+
+
+_WORKER_YIELD_SECONDS = 0.0002
 
 
 _UNABRIDGED = re.compile(r"\s*\(\s*unabridged\s*\)\s*$", re.IGNORECASE)
@@ -1495,7 +1500,10 @@ class AsymmetricIdentityLookup:
         any_keys_set: set[tuple[str, ...]] = set()
         by_exact: dict[tuple[str, ...], list[object]] = {}
         by_any: dict[tuple[str, ...], list[object]] = {}
-        for item in items:
+        in_worker = threading.current_thread() is not threading.main_thread()
+        for idx, item in enumerate(items):
+            if in_worker and idx and idx % 64 == 0:
+                time.sleep(_WORKER_YIELD_SECONDS)
             item_exact, item_prefix = book_row_exact_and_prefix_match_keys(item)
             for key in item_exact:
                 exact_keys_set.add(key)
@@ -1646,7 +1654,10 @@ class ReadIdentityIndex:
         exact_title_keys: set[str] = set()
         unknown_all_titles: set[str] = set()
         unknown_exact_titles: set[str] = set()
-        for read in reads:
+        in_worker = threading.current_thread() is not threading.main_thread()
+        for idx, read in enumerate(reads):
+            if in_worker and idx and idx % 64 == 0:
+                time.sleep(_WORKER_YIELD_SECONDS)
             (
                 read_exact,
                 read_prefix,

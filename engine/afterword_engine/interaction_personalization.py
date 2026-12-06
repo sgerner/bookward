@@ -15,13 +15,32 @@ import sqlite3
 import unicodedata
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
+from contextlib import nullcontext
 from datetime import UTC, date, datetime
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
 
 from .config import settings
 from .database import rows
+
+
+@lru_cache(maxsize=1)
+def _blas_controller():
+    try:
+        from threadpoolctl import ThreadpoolController
+
+        return ThreadpoolController()
+    except Exception:
+        return None
+
+
+def _single_thread_blas():
+    controller = _blas_controller()
+    if controller is None:
+        return nullcontext()
+    return controller.limit(limits=1, user_api="blas")
 from .embeddings import content_hash, resolve_embedding_target
 from .event_reversals import (
     event_not_undone_feedback_sql,
@@ -886,34 +905,35 @@ def _learn_semantic_adjustments(
     pos_span = 1.0 - pos_floor
     neg_span = 1.0 - neg_floor
     adjustments: dict[int, float] = {}
-    for start in range(0, len(candidate_ids), _SEMANTIC_BATCH_SIZE):
-        batch_slice = candidate_matrix[start : start + _SEMANTIC_BATCH_SIZE]
-        if pos_reference_t is not None:
-            pos_sim = (batch_slice @ pos_reference_t).astype(np.float64)
-            pos_rel = np.maximum(pos_sim - pos_floor, 0.0) / pos_span
-            if mature_semantics:
-                pos_rel *= pos_rel
-            w_pos = pos_rel @ pos_weights
-        else:
-            w_pos = np.zeros(len(batch_slice), dtype=np.float64)
+    with _single_thread_blas():
+        for start in range(0, len(candidate_ids), _SEMANTIC_BATCH_SIZE):
+            batch_slice = candidate_matrix[start : start + _SEMANTIC_BATCH_SIZE]
+            if pos_reference_t is not None:
+                pos_sim = (batch_slice @ pos_reference_t).astype(np.float64)
+                pos_rel = np.maximum(pos_sim - pos_floor, 0.0) / pos_span
+                if mature_semantics:
+                    pos_rel *= pos_rel
+                w_pos = pos_rel @ pos_weights
+            else:
+                w_pos = np.zeros(len(batch_slice), dtype=np.float64)
 
-        if neg_reference_t is not None:
-            neg_sim = (batch_slice @ neg_reference_t).astype(np.float64)
-            neg_rel = np.maximum(neg_sim - neg_floor, 0.0) / neg_span
-            w_neg = neg_rel @ neg_weights
-        else:
-            w_neg = np.zeros(len(batch_slice), dtype=np.float64)
+            if neg_reference_t is not None:
+                neg_sim = (batch_slice @ neg_reference_t).astype(np.float64)
+                neg_rel = np.maximum(neg_sim - neg_floor, 0.0) / neg_span
+                w_neg = neg_rel @ neg_weights
+            else:
+                w_neg = np.zeros(len(batch_slice), dtype=np.float64)
 
-        w_tot = w_pos + w_neg
-        active = w_tot > 0.0
-        if not np.any(active):
-            continue
-        posterior_rate = (w_pos + prior_weight * global_rate) / (w_tot + prior_weight)
-        delta = posterior_rate - global_rate
-        scaled = np.clip(max_adj * (delta / _FEATURE_RATE_SCALE), -max_adj, max_adj)
-        keep = active & (np.abs(scaled) >= 0.05)
-        for offset in np.flatnonzero(keep):
-            adjustments[candidate_ids[start + int(offset)]] = float(scaled[offset])
+            w_tot = w_pos + w_neg
+            active = w_tot > 0.0
+            if not np.any(active):
+                continue
+            posterior_rate = (w_pos + prior_weight * global_rate) / (w_tot + prior_weight)
+            delta = posterior_rate - global_rate
+            scaled = np.clip(max_adj * (delta / _FEATURE_RATE_SCALE), -max_adj, max_adj)
+            keep = active & (np.abs(scaled) >= 0.05)
+            for offset in np.flatnonzero(keep):
+                adjustments[candidate_ids[start + int(offset)]] = float(scaled[offset])
 
     return adjustments, len(vector_observations)
 
