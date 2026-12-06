@@ -486,6 +486,67 @@ def _reset_service_auth_warning_state() -> None:
         _service_auth_suppressed_count = 0
 
 
+OIDC_WARNING_CODES: frozenset[str] = frozenset(
+    {
+        "oidc_misconfigured",
+        "oidc_provider_error",
+        "oidc_provider_unavailable",
+    }
+)
+OIDC_WARN_COOLDOWN_SECONDS = 60.0
+_oidc_warn_clock = time.monotonic
+_oidc_warn_lock = threading.Lock()
+_oidc_last_warn_monotonic: dict[str, float] = {}
+_oidc_suppressed_counts: dict[str, int] = {}
+
+
+def _reset_oidc_warning_state() -> None:
+    with _oidc_warn_lock:
+        _oidc_last_warn_monotonic.clear()
+        _oidc_suppressed_counts.clear()
+
+
+def _record_oidc_coded_warning(code: str, status_code: int, detail: str, path: str) -> None:
+    if code not in OIDC_WARNING_CODES:
+        return
+    now = _oidc_warn_clock()
+    with _oidc_warn_lock:
+        last_warn = _oidc_last_warn_monotonic.get(code)
+        if last_warn is not None and (now - last_warn) < OIDC_WARN_COOLDOWN_SECONDS:
+            _oidc_suppressed_counts[code] = _oidc_suppressed_counts.get(code, 0) + 1
+            return
+        suppressed = _oidc_suppressed_counts.pop(code, 0)
+        _oidc_last_warn_monotonic[code] = now
+    safe_path = _sanitize_log_path((path or "").split("?", 1)[0].split("#", 1)[0])
+    safe_detail = re.sub(r"[\x00-\x1f\x7f]", "", detail or "")[:160]
+    for raw_secret in (
+        settings.oidc_client_secret,
+        settings.service_secret,
+        settings.secret_key,
+    ):
+        secret = (raw_secret or "").strip()
+        if secret:
+            safe_detail = safe_detail.replace(secret, "[redacted]")
+    if suppressed > 0:
+        LOGGER.warning(
+            "OIDC request failed (status=%d, code=%s) on %s: %s "
+            "(%d similar OIDC failures suppressed).",
+            status_code,
+            code,
+            safe_path,
+            safe_detail,
+            suppressed,
+        )
+    else:
+        LOGGER.warning(
+            "OIDC request failed (status=%d, code=%s) on %s: %s",
+            status_code,
+            code,
+            safe_path,
+            safe_detail,
+        )
+
+
 def _configured_service_secret() -> str:
     return (settings.service_secret or "").strip()
 
@@ -1834,6 +1895,7 @@ async def lifespan(app):
 @asynccontextmanager
 async def _engine_lifespan(app):
     _reset_service_auth_warning_state()
+    _reset_oidc_warning_state()
     validate_startup_secret_key()
     _warn_if_shared_rate_limit_bucket()
     identity_store.initialize_auth()
@@ -2003,7 +2065,8 @@ async def handle_password_request_aborted_error(
 
 
 @app.exception_handler(CodedHTTPException)
-async def handle_coded_http_exception(_request: Request, exc: CodedHTTPException):
+async def handle_coded_http_exception(request: Request, exc: CodedHTTPException):
+    _record_oidc_coded_warning(exc.code, exc.status_code, str(exc.detail), request.url.path)
     return JSONResponse(
         {"detail": exc.detail, "code": exc.code},
         status_code=exc.status_code,
@@ -2280,7 +2343,11 @@ def auth_config():
     return {
         "setup_required": setup_pending,
         "local_login_enabled": not setup_pending,
-        "oidc_enabled": bool(settings.oidc_issuer and settings.oidc_client_id and settings.oidc_client_secret),
+        "oidc_enabled": bool(
+            (settings.oidc_issuer or "").strip()
+            and (settings.oidc_client_id or "").strip()
+            and (settings.oidc_client_secret or "").strip()
+        ),
     }
 
 

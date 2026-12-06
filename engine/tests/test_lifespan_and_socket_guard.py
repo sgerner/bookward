@@ -547,8 +547,14 @@ def test_uvicorn_sigterm_during_active_score_exits_zero_and_requeues_without_tou
                 sys.executable,
                 "-c",
                 (
-                    "import signal, sys, uvicorn; "
-                    "signal.signal(signal.SIGTERM, lambda *_: None); "
+                    "import signal, sys, uvicorn, afterword_engine.main as m\n"
+                    "async def _noop_meta(*a, **k): return 0\n"
+                    "async def _noop_reads(*a, **k): return {'matched': 0, 'updated': 0, 'remaining': 0}\n"
+                    "m.refresh_missing_candidate_metadata = _noop_meta\n"
+                    "m.candidate_metadata_refresh_remaining = lambda *a, **k: 0\n"
+                    "m.refresh_read_work_identities = _noop_reads\n"
+                    "m.refresh_read_metadata = _noop_reads\n"
+                    "signal.signal(signal.SIGTERM, lambda *_: None)\n"
                     "sys.exit(uvicorn.main())"
                 ),
                 "afterword_engine.main:app",

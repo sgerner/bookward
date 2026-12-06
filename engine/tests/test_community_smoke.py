@@ -183,6 +183,15 @@ server.serve_forever()
 """
 
 
+@pytest.fixture(autouse=True)
+def _isolated_smoke_tmpdir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    isolated_tmp = tmp_path / "smoke-tmp"
+    isolated_tmp.mkdir()
+    for var in ("TMPDIR", "TEMP", "TMP"):
+        monkeypatch.setenv(var, str(isolated_tmp))
+    monkeypatch.setattr(tempfile, "tempdir", str(isolated_tmp))
+
+
 def _smoke_temp_dirs() -> set[Path]:
     tmp_root = Path(tempfile.gettempdir())
     return set(tmp_root.glob("bookward-smoke-*"))

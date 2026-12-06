@@ -1,8 +1,15 @@
+from collections.abc import Mapping
 import os
+from typing import Any
 
 from cryptography.fernet import Fernet
 from pydantic import field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic.fields import FieldInfo
+from pydantic_settings import (
+    BaseSettings,
+    PydanticBaseSettingsSource,
+    SettingsConfigDict,
+)
 
 FERNET_KEY_VALIDATION_MESSAGE = (
     "AFTERWORD_SECRET_KEY must be a valid URL-safe base64-encoded 32-byte Fernet key. "
@@ -26,8 +33,45 @@ def validate_fernet_secret_key(value: str | None) -> str:
     return cleaned
 
 
+class _TrimmedSettingsSource(PydanticBaseSettingsSource):
+    """Strip surrounding whitespace from string settings and ignore blank values."""
+
+    def __init__(
+        self,
+        settings_cls: type[BaseSettings],
+        source: PydanticBaseSettingsSource,
+    ) -> None:
+        super().__init__(settings_cls)
+        self._source = source
+
+    def get_field_value(
+        self,
+        field: FieldInfo,
+        field_name: str,
+    ) -> tuple[Any, str, bool]:
+        return self._source.get_field_value(field, field_name)
+
+    def __call__(self) -> dict[str, Any]:
+        data: Mapping[str, Any] = self._source()
+        normalized: dict[str, Any] = {}
+        for key, value in data.items():
+            if isinstance(value, str):
+                trimmed = value.strip()
+                if not trimmed:
+                    continue
+                normalized[key] = trimmed
+            else:
+                normalized[key] = value
+        return normalized
+
+
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_prefix="AFTERWORD_", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_prefix="AFTERWORD_",
+        env_ignore_empty=True,
+        str_strip_whitespace=True,
+        extra="ignore",
+    )
     db: str = "/data/afterword.db"
     secret_key: str = ""
     backup_dir: str = ""
@@ -95,10 +139,33 @@ class Settings(BaseSettings):
     oidc_redirect_uri: str = ""
     oidc_auto_provision: bool = False
 
+    @field_validator("*", mode="before")
+    @classmethod
+    def _strip_string_inputs(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip()
+        return value
+
     @field_validator("secret_key", mode="before")
     @classmethod
     def _validate_secret_key(cls, value: str | None) -> str:
         return validate_fernet_secret_key(value)
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        return (
+            init_settings,
+            _TrimmedSettingsSource(settings_cls, env_settings),
+            _TrimmedSettingsSource(settings_cls, dotenv_settings),
+            _TrimmedSettingsSource(settings_cls, file_secret_settings),
+        )
 
 
 settings = Settings()
