@@ -1,6 +1,5 @@
 """Pure, bounded vectorized recommendation ranking over precomputed read profiles."""
 
-import math
 import re
 import threading
 import time
@@ -32,7 +31,6 @@ from .subjects import normalize_subjects, resolve_subject_label, subject_display
 
 __all__ = [
     "ReadProfile",
-    "calibrate_publication_era",
     "calibrate_publication_era_with_profile",
     "empty_read_profile",
     "format_era_explanation",
@@ -428,39 +426,6 @@ def calibrate_publication_era_with_profile(
         raise TypeError("read_profile must be a ReadProfile instance")
     return _fit_publication_era_for_profile(
         read_profile,
-        candidates,
-        exclude_candidate_identity=exclude_candidate_identity,
-        publication_era=publication_era,
-    )
-
-
-def calibrate_publication_era(
-    reads: Sequence[dict[str, Any]],
-    read_vectors: Sequence[Sequence[float] | None] | Mapping[int, Sequence[float] | None],
-    candidates: Sequence[dict[str, Any]],
-    *,
-    exclude_candidate_identity: bool = False,
-    publication_era: bool = True,
-    skip_missing_vectors: bool = False,
-):
-    """Fit the optional publication-era signal for a candidate ranking pass."""
-    if not isinstance(read_vectors, Mapping) and len(reads) != len(read_vectors):
-        raise ValueError("items and embedding vectors must have equal lengths")
-    if (
-        not candidates
-        or not publication_era
-        or exclude_candidate_identity
-        or not any(item.get("first_publication_year") is not None for item in candidates)
-    ):
-        return None
-    profile = prepare_read_profile(
-        reads,
-        read_vectors,
-        retain_full_rows=True,
-        skip_missing_vectors=skip_missing_vectors,
-    )
-    return _fit_publication_era_for_profile(
-        profile,
         candidates,
         exclude_candidate_identity=exclude_candidate_identity,
         publication_era=publication_era,
