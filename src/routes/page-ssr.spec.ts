@@ -2454,4 +2454,71 @@ describe("+page.svelte URL state & Read history initial render", () => {
       /<button[^>]*\sdisabled(?:=|[\s>])[^>]*>[^<]*(?:<[^>]+>[^<]*)*Retry failed checks\s*<\/button>/,
     );
   });
+
+  it("scopes embedding form fields by provider mode, populates FastEmbed presets, and renders remote discovery and allowlist guidance", async () => {
+    mockPage.url = new URL("http://bookward.test/?view=settings");
+    mockPage.shallow = null;
+
+    // 1. Local CPU mode: hides Endpoint & API key, locks model to hashing-768, renders Test connection
+    const localRaw = createPageData();
+    localRaw.profile.embedding_backend = "local";
+    localRaw.profile.embedding_model = "hashing-768";
+    const localData = await load({
+      url: mockPage.url,
+      data: localRaw as never,
+    } as never);
+    const localHtml = render(Page, {
+      props: { data: localData as never, form: null },
+    }).body;
+    const localEmbedForm =
+      localHtml.split('id="embedding-settings"')[1]?.split("</form>")[0] ?? "";
+    expect(localEmbedForm).toContain('value="hashing-768"');
+    expect(localEmbedForm).toContain("readonly");
+    expect(localEmbedForm).not.toContain('name="url"');
+    expect(localEmbedForm).not.toContain('name="apiKey"');
+    expect(localEmbedForm).toContain('formaction="?/testEmbeddings"');
+    expect(localEmbedForm).toContain("Test connection");
+    expect(localEmbedForm).toContain("Save provider");
+
+    // 2. FastEmbed mode: hides Endpoint & API key, renders Model preset selector
+    const fastembedRaw = createPageData();
+    fastembedRaw.profile.embedding_backend = "fastembed";
+    fastembedRaw.profile.embedding_model = "BAAI/bge-small-en-v1.5";
+    const fastembedData = await load({
+      url: mockPage.url,
+      data: fastembedRaw as never,
+    } as never);
+    const fastembedHtml = render(Page, {
+      props: { data: fastembedData as never, form: null },
+    }).body;
+    const fastembedForm =
+      fastembedHtml.split('id="embedding-settings"')[1]?.split("</form>")[0] ??
+      "";
+    expect(fastembedForm).toContain("Model preset");
+    expect(fastembedForm).toContain("BAAI/bge-base-en-v1.5");
+    expect(fastembedForm).not.toContain('name="url"');
+    expect(fastembedForm).not.toContain('name="apiKey"');
+
+    // 3. Remote Ollama/OpenAI-compatible mode with unallowlisted host: shows Endpoint, discovery, API key, and AFTERWORD_EMBEDDING_ALLOWED_HOSTS warning
+    const remoteRaw = createPageData();
+    remoteRaw.profile.embedding_backend = "openai-compatible";
+    remoteRaw.profile.embedding_model = "BAAI/bge-m3";
+    remoteRaw.profile.embedding_url = "http://host.docker.internal:8000/v1";
+    remoteRaw.profile.embedding_api_key_set = true;
+    const remoteData = await load({
+      url: mockPage.url,
+      data: remoteRaw as never,
+    } as never);
+    const remoteHtml = render(Page, {
+      props: { data: remoteData as never, form: null },
+    }).body;
+    const remoteForm =
+      remoteHtml.split('id="embedding-settings"')[1]?.split("</form>")[0] ?? "";
+    expect(remoteForm).toContain('name="url"');
+    expect(remoteForm).toContain('name="apiKey"');
+    expect(remoteForm).toContain("Endpoint model discovery");
+    expect(remoteForm).toContain("Discover models");
+    expect(remoteForm).toContain("AFTERWORD_EMBEDDING_ALLOWED_HOSTS");
+    expect(remoteForm).toContain("Already configured · leave blank to keep");
+  });
 });

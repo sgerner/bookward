@@ -2633,10 +2633,18 @@ export const actions: Actions = {
     const backend = z
       .enum(["local", "fastembed", "ollama", "openai-compatible"])
       .safeParse(data.get("backend"));
-    const model = z.string().trim().min(2).safeParse(data.get("model"));
+    const rawModel =
+      backend.success && backend.data === "local"
+        ? String(data.get("model") || "hashing-768")
+        : data.get("model");
+    const model = z.string().trim().min(2).safeParse(rawModel);
     if (!backend.success || !model.success)
       return fail(400, { message: "Choose an embedding backend and model." });
-    const submittedUrl = String(data.get("url") || "");
+    const rawUrl = String(data.get("url") || "");
+    const submittedUrl =
+      backend.data === "ollama" && !rawUrl.trim()
+        ? "http://ollama:11434"
+        : rawUrl;
     const clearApiKey = data.get("clearApiKey") === "on";
     const submittedKey = clearApiKey ? "" : String(data.get("apiKey") || "");
     try {
@@ -2644,7 +2652,7 @@ export const actions: Actions = {
         saved?: boolean;
         rebuild_job_id?: string | number | null;
         job_id?: string | number | null;
-        embedding?: { model?: string };
+        embedding?: { checked?: boolean; model?: string };
         settings?: {
           embedding_backend?: string;
           embedding_model?: string;
@@ -2681,11 +2689,14 @@ export const actions: Actions = {
       const rebuildJobId = normalizeQueuedJobId(
         saved?.rebuild_job_id ?? saved?.job_id,
       );
+      const checked = saved?.embedding?.checked !== false;
       return withQueuedJobId(
         {
           message: rebuildJobId
             ? "Embedding provider saved and checked. Embedding rebuild queued."
-            : "Embedding provider saved and checked.",
+            : checked
+              ? "Embedding provider saved and checked."
+              : "Embedding provider saved.",
           delta: {
             profile: {
               embedding_backend:
@@ -2700,6 +2711,71 @@ export const actions: Actions = {
         },
         rebuildJobId,
       );
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
+  testEmbeddings: async ({ request }) => {
+    const data = await request.formData();
+    const backend = z
+      .enum(["local", "fastembed", "ollama", "openai-compatible"])
+      .safeParse(data.get("backend"));
+    const rawModel =
+      backend.success && backend.data === "local"
+        ? String(data.get("model") || "hashing-768")
+        : data.get("model");
+    const model = z.string().trim().min(2).safeParse(rawModel);
+    if (!backend.success || !model.success) {
+      return fail(400, { message: "Choose an embedding backend and model." });
+    }
+    const rawUrl = String(data.get("url") || "").trim();
+    const submittedUrl =
+      backend.data === "local" || backend.data === "fastembed"
+        ? ""
+        : backend.data === "ollama" && !rawUrl
+          ? "http://ollama:11434"
+          : rawUrl;
+    if (backend.data === "openai-compatible" && !submittedUrl) {
+      return fail(400, {
+        message: "Enter an embedding endpoint URL to test.",
+      });
+    }
+    const clearApiKey = data.get("clearApiKey") === "on";
+    const apiKey = clearApiKey ? "" : String(data.get("apiKey") || "").trim();
+    try {
+      const result = await engine<{
+        ok: boolean;
+        checked?: boolean;
+        backend?: string;
+        model?: string;
+        dimensions?: number;
+        latency_ms?: number;
+      }>(
+        "/api/settings/embeddings/test",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            backend: backend.data,
+            model: model.data,
+            url: submittedUrl,
+            api_key: apiKey || null,
+            clear_api_key: clearApiKey,
+          }),
+          ...(request.signal ? { signal: request.signal } : {}),
+        },
+        120_000,
+      );
+      const resolvedModel = result.model || model.data;
+      const metaParts = [resolvedModel];
+      if (typeof result.dimensions === "number" && result.dimensions > 0) {
+        metaParts.push(`${result.dimensions} dimensions`);
+      }
+      if (typeof result.latency_ms === "number" && result.latency_ms >= 0) {
+        metaParts.push(`${result.latency_ms} ms`);
+      }
+      return {
+        message: `Embedding connection verified (${metaParts.join(" · ")}).`,
+      };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }

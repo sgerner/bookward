@@ -9039,4 +9039,126 @@ describe("page actions", () => {
       ],
     });
   });
+
+  it("reports 'Embedding provider saved.' when configureEmbeddings skips live verification and verifies standalone testEmbeddings without queuing rebuilds", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            saved: true,
+            embedding: { ok: true, checked: false, model: "qwen3-embedding:0.6b" },
+            rebuild_job_id: null,
+            settings: {
+              embedding_backend: "ollama",
+              embedding_model: "qwen3-embedding:0.6b",
+              embedding_url: "http://ollama:11434",
+              embedding_api_key_set: false,
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            ok: true,
+            checked: true,
+            backend: "ollama",
+            model: "qwen3-embedding:0.6b",
+            dimensions: 1024,
+            latency_ms: 19,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            detail: "Embedding connection test failed: HTTP 401: invalid_api_key",
+          }),
+          { status: 502, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            detail: "Embedding connection test failed: HTTP 429: rate limit exceeded",
+          }),
+          { status: 502, headers: { "content-type": "application/json" } },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const unchangedBody = new FormData();
+    unchangedBody.set("backend", "ollama");
+    unchangedBody.set("model", "qwen3-embedding:0.6b");
+    unchangedBody.set("url", "http://ollama:11434");
+    const unchangedSaved = await actions.configureEmbeddings!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: unchangedBody,
+      }),
+    } as never);
+    expect(unchangedSaved).toEqual({
+      message: "Embedding provider saved.",
+      delta: {
+        profile: {
+          embedding_backend: "ollama",
+          embedding_model: "qwen3-embedding:0.6b",
+          embedding_url: "http://ollama:11434",
+          embedding_api_key_set: false,
+        },
+      },
+    });
+
+    const testBody = new FormData();
+    testBody.set("backend", "ollama");
+    testBody.set("model", "qwen3-embedding:0.6b");
+    testBody.set("url", "");
+    const tested = await actions.testEmbeddings!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: testBody,
+      }),
+    } as never);
+    expect(tested).toEqual({
+      message:
+        "Embedding connection verified (qwen3-embedding:0.6b · 1024 dimensions · 19 ms).",
+    });
+    expect(fetchMock.mock.calls[1][0]).toBe(
+      "http://127.0.0.1:8000/api/settings/embeddings/test",
+    );
+    expect(
+      JSON.parse(String((fetchMock.mock.calls[1][1] as RequestInit).body)),
+    ).toEqual({
+      backend: "ollama",
+      model: "qwen3-embedding:0.6b",
+      url: "http://ollama:11434",
+      api_key: null,
+      clear_api_key: false,
+    });
+
+    const failedAuthBody = new FormData();
+    failedAuthBody.set("backend", "openai-compatible");
+    failedAuthBody.set("model", "text-embedding-3-small");
+    failedAuthBody.set("url", "https://api.openai.com/v1");
+    const failed401 = (await actions.testEmbeddings!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: failedAuthBody,
+      }),
+    } as never)) as { status: number; data: { message: string } };
+    expect(failed401.status).toBe(502);
+    expect(failed401.data.message).toContain("HTTP 401: invalid_api_key");
+
+    const failed429 = (await actions.testEmbeddings!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: failedAuthBody,
+      }),
+    } as never)) as { status: number; data: { message: string } };
+    expect(failed429.status).toBe(502);
+    expect(failed429.data.message).toContain("HTTP 429: rate limit exceeded");
+  });
 });

@@ -678,18 +678,27 @@ export function createPendingActionSubmit<
 }): SubmitFunction {
 	const isLlmRerankTest = (pendingKey: string): boolean =>
 		options.key === 'llm-rerank' && pendingKey === 'llm-rerank-test';
+	const isEmbeddingsTest = (pendingKey: string): boolean =>
+		options.key === 'embeddings' && pendingKey === 'embeddings-test';
+	const isStandaloneConnectionTest = (pendingKey: string): boolean =>
+		isLlmRerankTest(pendingKey) || isEmbeddingsTest(pendingKey);
 
 	return createOptimisticSubmit<TState>({
 		key: ({ action }) =>
 			options.key === 'llm-rerank' && Boolean(action?.search.includes('testLlmRerank'))
 				? 'llm-rerank-test'
-				: options.key,
+				: options.key === 'embeddings' && Boolean(action?.search.includes('testEmbeddings'))
+					? 'embeddings-test'
+					: options.key,
 		isPending: options.isPending,
 		shouldCancel: ({ submitter, formElement, formData }, pendingKey) =>
 			(pendingKey !== options.key && Boolean(options.isPending?.(options.key))) ||
 			(options.key === 'llm-rerank' &&
 				pendingKey !== 'llm-rerank-test' &&
 				Boolean(options.isPending?.('llm-rerank-test'))) ||
+			(options.key === 'embeddings' &&
+				pendingKey !== 'embeddings-test' &&
+				Boolean(options.isPending?.('embeddings-test'))) ||
 			Boolean(
 				options.shouldCancel?.({
 					key: options.key,
@@ -703,7 +712,7 @@ export function createPendingActionSubmit<
 		onBeforeOptimistic: ({ formData, submitter, formElement }) =>
 			options.onBeforeOptimistic?.({ formData, submitter, formElement }) as TState,
 		startOptimistic: ({ action, formData, submitter }, _state, pendingKey) =>
-			isLlmRerankTest(pendingKey)
+			isStandaloneConnectionTest(pendingKey)
 				? undefined
 				: options.startOptimistic?.(formData, { action, submitter }),
 		onAfterOptimistic: options.onAfterOptimistic,
@@ -740,7 +749,7 @@ export function createPendingActionSubmit<
 				reloadWorkspace: options.reloadWorkspace,
 				refreshWorkspace: options.refreshWorkspace
 			});
-			if (!resetForm && !isLlmRerankTest(pendingKey)) {
+			if (!resetForm && !isStandaloneConnectionTest(pendingKey)) {
 				clearTransientSecretInputs(ctx.formElement);
 			}
 			options.onSuccess?.({

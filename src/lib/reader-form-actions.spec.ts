@@ -59,6 +59,7 @@ describe('reader-form-actions enhancers and reload policy', () => {
 			'source-schedule',
 			'librarr',
 			'embeddings',
+			'embeddings-test',
 			'google-books',
 			'llm-rerank',
 			'llm-rerank-test',
@@ -965,6 +966,66 @@ describe('reader-form-actions enhancers and reload policy', () => {
 			result: { type: 'success', status: 200, data: { message: 'Verified.' } }
 		});
 		expect(pendingKeys.has('llm-rerank-test')).toBe(false);
+
+		// 3c. embeddings / embeddings-test mutually block duplicate submissions, skip startOptimistic, and preserve transient secret inputs
+		const embPasswordInput = { value: 'sk-unsaved-embedding-key' };
+		const embClearCheckbox = { checked: true };
+		const embFormElement = {
+			querySelectorAll: (selector: string) => {
+				if (selector === 'input[type="password"]') return [embPasswordInput];
+				if (selector.includes('input[type="checkbox"]')) return [embClearCheckbox];
+				return [];
+			}
+		} as unknown as HTMLFormElement;
+		const embStartOptimistic = vi.fn(() => ({ commit: vi.fn(), rollback: vi.fn() }));
+		const embeddingsSubmit = createPendingActionSubmit({
+			key: 'embeddings',
+			isPending,
+			setPending,
+			startOptimistic: embStartOptimistic,
+			announceError: () => {}
+		});
+		const inFlightEmbeddingsTest = embeddingsSubmit({
+			action: new URL('http://bookward.test/?/testEmbeddings'),
+			formData: new FormData(),
+			formElement: embFormElement,
+			submitter: null
+		} as never);
+		expect(pendingKeys.has('embeddings-test')).toBe(true);
+		expect(embStartOptimistic).not.toHaveBeenCalled();
+		const cancelDupEmbeddingsTest = vi.fn();
+		expect(
+			embeddingsSubmit({
+				action: new URL('http://bookward.test/?/testEmbeddings'),
+				formData: new FormData(),
+				formElement: embFormElement,
+				submitter: null,
+				cancel: cancelDupEmbeddingsTest
+			} as never)
+		).toBeUndefined();
+		expect(cancelDupEmbeddingsTest).toHaveBeenCalledTimes(1);
+		const cancelConcurrentEmbeddingsSave = vi.fn();
+		expect(
+			embeddingsSubmit({
+				action: new URL('http://bookward.test/?/configureEmbeddings'),
+				formData: new FormData(),
+				formElement: embFormElement,
+				submitter: null,
+				cancel: cancelConcurrentEmbeddingsSave
+			} as never)
+		).toBeUndefined();
+		expect(cancelConcurrentEmbeddingsSave).toHaveBeenCalledTimes(1);
+		await (inFlightEmbeddingsTest as (arg: unknown) => Promise<void>)({
+			update: vi.fn().mockResolvedValue(undefined),
+			result: {
+				type: 'success',
+				status: 200,
+				data: { message: 'Embedding connection verified.' }
+			}
+		});
+		expect(pendingKeys.has('embeddings-test')).toBe(false);
+		expect(embPasswordInput.value).toBe('sk-unsaved-embedding-key');
+		expect(embClearCheckbox.checked).toBe(true);
 
 		// 4. createSourceEditSubmit: blocks aria-disabled="true" or isPending duplicate submits and recovers after error
 		const ariaDisabledSubmitter = {
