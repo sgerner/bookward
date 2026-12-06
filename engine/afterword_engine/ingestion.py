@@ -373,6 +373,10 @@ FEED_AUTODISCOVERY_TYPES = frozenset(
     }
 )
 COMMENT_FEED_RE = re.compile(r"(?:^|[\W_])comments?(?:$|[\W_\d])", re.I)
+BOOK_FEED_HINT_RE = re.compile(
+    r"(?:^|[\W_])(?:books?|bookshelf|bookshelves|booklists?|reading|reads|literary|literature|novels?|fiction|non[-_]?fiction|bestsellers?)(?:$|[\W_\d])",
+    re.I,
+)
 JSON_FEED_VERSION_RE = re.compile(
     r"^https?://(?:www\.)?jsonfeed\.org/version/1(?:\.\d+)?/?$",
     re.I,
@@ -2951,6 +2955,9 @@ _ACTIVE_SOURCE_SYNC_SLOT: ContextVar[_SourceSyncSlot | None] = ContextVar(
 _LAST_SOURCE_PARSE_URL: ContextVar[str] = ContextVar(
     "bookward_last_source_parse_url", default=""
 )
+_LAST_SOURCE_PARSE_TITLE: ContextVar[str] = ContextVar(
+    "bookward_last_source_parse_title", default=""
+)
 
 
 def _source_client():
@@ -4720,7 +4727,92 @@ def _has_inline_nyt_api_key(url: str) -> bool:
     )
 
 
-async def _fetch_and_parse_source(url, *, include_resolved_url=False):
+async def _discover_best_html_feed(
+    content: bytes, page_url: str, *, original_url: str = ""
+) -> tuple[str, list[dict], str, str, str] | None:
+    candidates = _discover_feed_candidates(content, page_url, original_url=original_url)
+    if not candidates:
+        return None
+    fetched_feeds = 0
+    viable_feeds: list[tuple[tuple[bool, bool, int, bool, int], str, list[dict], str, str, str]] = []
+    has_primary_match = False
+    async with _shared_or_owned_source_client() as client:
+        for candidate in candidates[:SOURCE_MAX_DISCOVERED_CANDIDATES]:
+            if fetched_feeds >= SOURCE_MAX_DISCOVERED_FEEDS:
+                break
+            if candidate["is_comment"] and has_primary_match:
+                continue
+            candidate_url = candidate["url"]
+            if _has_inline_nyt_api_key(candidate_url):
+                continue
+            try:
+                _validate_public_source_url(candidate_url)
+            except ValueError:
+                continue
+            fetched_feeds += 1
+            try:
+                (
+                    feed_content,
+                    feed_content_type,
+                    feed_final_url,
+                    feed_permanent_url,
+                ) = await _call_fetch_bytes(candidate_url, client=client)
+            except (httpx.HTTPError, ValueError):
+                continue
+            if not _is_feed_response(feed_content, feed_content_type):
+                continue
+            feed_parse_url = _strip_url_fragment(feed_final_url) or candidate_url
+            _LAST_SOURCE_PARSE_URL.set(feed_parse_url)
+            _LAST_SOURCE_PARSE_TITLE.set("")
+            feed_items = _clean_parsed_subjects(
+                parse_book_items(feed_content, feed_content_type, feed_parse_url)
+            )
+            feed_title = _LAST_SOURCE_PARSE_TITLE.get()
+            resolvable_items = _filter_resolvable_preview_items(
+                feed_items, feed_parse_url
+            )
+            if not resolvable_items:
+                continue
+            permanent_candidate = _strip_url_fragment(feed_permanent_url)
+            resolved_feed_url = (
+                permanent_candidate
+                if permanent_candidate and not _has_inline_nyt_api_key(permanent_candidate)
+                else candidate_url
+            )
+            score = (
+                not candidate["is_comment"],
+                bool(candidate["has_book_hint"]),
+                len(resolvable_items),
+                bool(feed_title and BOOK_FEED_HINT_RE.search(feed_title)),
+                -int(candidate["order"]),
+            )
+            viable_feeds.append(
+                (
+                    score,
+                    feed_content_type,
+                    feed_items,
+                    feed_parse_url,
+                    resolved_feed_url,
+                    feed_title,
+                )
+            )
+            if not candidate["is_comment"]:
+                has_primary_match = True
+    if not viable_feeds:
+        return None
+    _, best_type, best_items, best_parse_url, best_resolved_url, best_title = max(
+        viable_feeds, key=lambda entry: entry[0]
+    )
+    return best_type, best_items, best_parse_url, best_resolved_url, best_title
+
+
+async def _fetch_and_parse_source(
+    url,
+    *,
+    include_resolved_url=False,
+    lifecycle: str = "permanent",
+):
+    effective_lifecycle = "one_time" if lifecycle == "one_time" else "permanent"
     request_url = _nyt_request_url(_apple_artwork_request_url(url))
     if _is_goodreads_blog_source(url):
         async with _source_client() as client:
@@ -4729,8 +4821,11 @@ async def _fetch_and_parse_source(url, *, include_resolved_url=False):
             )
             parse_url = _strip_url_fragment(final_url) or url
             _LAST_SOURCE_PARSE_URL.set(parse_url)
+            _LAST_SOURCE_PARSE_TITLE.set("")
             items = parse_book_items(content, content_type, parse_url)
+            parsed_title = _LAST_SOURCE_PARSE_TITLE.get()
             items = await enrich_goodreads_blog_items(items, client)
+            _LAST_SOURCE_PARSE_TITLE.set(parsed_title)
             cleaned = _clean_parsed_subjects(items)
             resolved_url = (
                 (_strip_url_fragment(permanent_url) or url)
@@ -4751,53 +4846,66 @@ async def _fetch_and_parse_source(url, *, include_resolved_url=False):
         used_transformed_url = False
         content, content_type, final_url, permanent_url = await _call_fetch_bytes(url)
     parse_url = url if used_transformed_url else (_strip_url_fragment(final_url) or url)
+    page_url = parse_url
+    can_discover_feeds = _should_discover_html_feeds(content, content_type, parse_url)
+
+    if can_discover_feeds and effective_lifecycle == "permanent":
+        discovered_feed = await _discover_best_html_feed(
+            content, page_url, original_url=url
+        )
+        if discovered_feed is not None:
+            (
+                feed_content_type,
+                feed_items,
+                feed_parse_url,
+                resolved_feed_url,
+                feed_title,
+            ) = discovered_feed
+            _LAST_SOURCE_PARSE_URL.set(feed_parse_url)
+            _LAST_SOURCE_PARSE_TITLE.set(feed_title)
+            return (
+                (feed_content_type, feed_items, resolved_feed_url)
+                if include_resolved_url
+                else (feed_content_type, feed_items)
+            )
+
     _LAST_SOURCE_PARSE_URL.set(parse_url)
+    _LAST_SOURCE_PARSE_TITLE.set("")
     items = _clean_parsed_subjects(parse_book_items(content, content_type, parse_url))
+    direct_title = _LAST_SOURCE_PARSE_TITLE.get()
     if not used_transformed_url and _is_goodreads_blog_source(parse_url) and items:
         async with _shared_or_owned_source_client() as client:
             items = _clean_parsed_subjects(await enrich_goodreads_blog_items(items, client))
-    page_url = parse_url
-    if not items and _should_discover_html_feeds(content, content_type, parse_url):
-        candidates = discover_feed_urls(content, page_url, original_url=url)
-        if candidates:
-            fetched_feeds = 0
-            async with _shared_or_owned_source_client() as client:
-                for candidate_url in candidates[:SOURCE_MAX_DISCOVERED_CANDIDATES]:
-                    if fetched_feeds >= SOURCE_MAX_DISCOVERED_FEEDS:
-                        break
-                    try:
-                        _validate_public_source_url(candidate_url)
-                    except ValueError:
-                        continue
-                    fetched_feeds += 1
-                    try:
-                        (
-                            feed_content,
-                            feed_content_type,
-                            feed_final_url,
-                            feed_permanent_url,
-                        ) = await _call_fetch_bytes(candidate_url, client=client)
-                    except (httpx.HTTPError, ValueError):
-                        continue
-                    if not _is_feed_response(feed_content, feed_content_type):
-                        continue
-                    feed_parse_url = _strip_url_fragment(feed_final_url) or candidate_url
-                    feed_items = _clean_parsed_subjects(
-                        parse_book_items(feed_content, feed_content_type, feed_parse_url)
-                    )
-                    if _filter_resolvable_preview_items(feed_items, feed_parse_url):
-                        _LAST_SOURCE_PARSE_URL.set(feed_parse_url)
-                        resolved_feed_url = (
-                            _strip_url_fragment(feed_permanent_url) or candidate_url
-                        )
-                        return (
-                            (feed_content_type, feed_items, resolved_feed_url)
-                            if include_resolved_url
-                            else (feed_content_type, feed_items)
-                        )
+    resolvable_direct_items = _filter_resolvable_preview_items(items, parse_url)
+    if (
+        can_discover_feeds
+        and effective_lifecycle == "one_time"
+        and not resolvable_direct_items
+    ):
+        discovered_feed = await _discover_best_html_feed(
+            content, page_url, original_url=url
+        )
+        if discovered_feed is not None:
+            (
+                feed_content_type,
+                feed_items,
+                feed_parse_url,
+                resolved_feed_url,
+                feed_title,
+            ) = discovered_feed
+            _LAST_SOURCE_PARSE_URL.set(feed_parse_url)
+            _LAST_SOURCE_PARSE_TITLE.set(feed_title)
+            return (
+                (feed_content_type, feed_items, resolved_feed_url)
+                if include_resolved_url
+                else (feed_content_type, feed_items)
+            )
+
+    _LAST_SOURCE_PARSE_URL.set(parse_url)
+    _LAST_SOURCE_PARSE_TITLE.set(direct_title)
     resolved_url = (
         (_strip_url_fragment(permanent_url) or url)
-        if (not used_transformed_url and _filter_resolvable_preview_items(items, parse_url))
+        if (not used_transformed_url and resolvable_direct_items)
         else url
     )
     return (content_type, items, resolved_url) if include_resolved_url else (content_type, items)
@@ -6450,17 +6558,17 @@ def _is_json_feed_link_hint(rels: set[str], title: str, parsed) -> bool:
     return False
 
 
-def discover_feed_urls(content: bytes, page_url: str, original_url: str = "") -> list[str]:
-    """Extract alternate RSS, Atom, and JSON Feed URLs from HTML link tags."""
+def _extract_raw_feed_links(
+    content: bytes, page_url: str, original_url: str = ""
+) -> list[dict]:
     soup = BeautifulSoup(content, "html.parser")
     excluded = {
         key
         for key in (_comparable_url_key(page_url), _comparable_url_key(original_url))
         if key
     }
-    primary_feeds: list[str] = []
-    comment_feeds: list[str] = []
-    for link in soup.find_all("link", href=True):
+    raw_links: list[dict] = []
+    for order, link in enumerate(soup.find_all("link", href=True)):
         raw_rel = link.get("rel")
         rels = {
             part.casefold()
@@ -6485,11 +6593,52 @@ def discover_feed_urls(content: bytes, page_url: str, original_url: str = "") ->
             continue
         if mime_type == "application/json" and not _is_json_feed_link_hint(rels, title, parsed):
             continue
+        path_and_query = f"{parsed.path}?{parsed.query}"
         is_comment = bool(
             COMMENT_FEED_RE.search(title)
-            or COMMENT_FEED_RE.search(f"{parsed.path}?{parsed.query}")
+            or COMMENT_FEED_RE.search(path_and_query)
         )
-        (comment_feeds if is_comment else primary_feeds).append(candidate)
+        has_book_hint = not is_comment and bool(
+            BOOK_FEED_HINT_RE.search(title)
+            or BOOK_FEED_HINT_RE.search(path_and_query)
+        )
+        raw_links.append(
+            {
+                "url": candidate,
+                "title": title,
+                "is_comment": is_comment,
+                "has_book_hint": has_book_hint,
+                "order": order,
+            }
+        )
+    return raw_links
+
+
+def _discover_feed_candidates(
+    content: bytes, page_url: str, original_url: str = ""
+) -> list[dict]:
+    raw_links = _extract_raw_feed_links(content, page_url, original_url=original_url)
+    book_feeds = [item for item in raw_links if not item["is_comment"] and item["has_book_hint"]]
+    primary_feeds = [
+        item for item in raw_links if not item["is_comment"] and not item["has_book_hint"]
+    ]
+    comment_feeds = [item for item in raw_links if item["is_comment"]]
+    ordered: list[dict] = []
+    seen: set[str] = set()
+    for item in [*book_feeds, *primary_feeds, *comment_feeds]:
+        key = _comparable_url_key(item["url"])
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        ordered.append(item)
+    return ordered
+
+
+def discover_feed_urls(content: bytes, page_url: str, original_url: str = "") -> list[str]:
+    """Extract alternate RSS, Atom, and JSON Feed URLs from HTML link tags."""
+    raw_links = _extract_raw_feed_links(content, page_url, original_url=original_url)
+    primary_feeds = [item["url"] for item in raw_links if not item["is_comment"]]
+    comment_feeds = [item["url"] for item in raw_links if item["is_comment"]]
     ordered: list[str] = []
     seen: set[str] = set()
     for candidate in [*primary_feeds, *comment_feeds]:
@@ -6835,7 +6984,15 @@ def _parse_json_feed_items(payload: dict, source_url: str) -> list[dict]:
         title = _clean_text(raw_title, 500) if isinstance(raw_title, str) else ""
         if not title:
             continue
-        author = _json_feed_author(entry) or feed_author or "Unknown author"
+        author = _json_feed_author(entry) or feed_author
+        if not author:
+            split = _split_attributed_book_title(
+                title, source_url, allow_single_word_author=False
+            )
+            if split is not None:
+                title, author = split[0], split[1]
+            else:
+                author = "Unknown author"
         resolved_url = _json_feed_item_url(entry.get("url"), base_url)
         resolved_external_url = _json_feed_item_url(entry.get("external_url"), base_url)
         item_source_url = resolved_url or resolved_external_url or metadata_url(source_url)
@@ -6881,7 +7038,92 @@ def _parse_json_feed_items(payload: dict, source_url: str) -> list[dict]:
     return items
 
 
+_SOURCE_TITLE_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def _clean_source_title(value: object) -> str:
+    if value is None or isinstance(value, (bool, int, float, dict, list, tuple)):
+        return ""
+    sanitized = _SOURCE_TITLE_CONTROL_RE.sub(" ", str(value))
+    cleaned = _clean_xml_text(sanitized, 300)
+    bounded = re.sub(r"\s+", " ", cleaned).strip()[:100].strip()
+    return bounded if len(bounded) >= 2 else ""
+
+
+def _extract_html_document_title(soup: BeautifulSoup) -> str:
+    title_node = soup.find("title")
+    if title_node is not None:
+        title_text = _clean_source_title(title_node.get_text(" ", strip=True))
+        if title_text:
+            return title_text
+    for selector in (
+        'meta[property="og:title"]',
+        'meta[name="twitter:title"]',
+        'meta[property="og:site_name"]',
+    ):
+        meta_node = soup.select_one(selector)
+        if meta_node is not None:
+            meta_title = _clean_source_title(meta_node.get("content"))
+            if meta_title:
+                return meta_title
+    h1_node = soup.find("h1")
+    if h1_node is not None:
+        h1_text = _clean_source_title(h1_node.get_text(" ", strip=True))
+        if h1_text:
+            return h1_text
+    return ""
+
+
+def parse_source_title(content: bytes, content_type: str, source_url: str = "") -> str:
+    lowered_type = str(content_type or "").lower()
+    if (
+        "xml" in lowered_type
+        or "rss" in lowered_type
+        or "atom" in lowered_type
+        or content.lstrip().startswith((b"<?xml", b"<rss", b"<feed", b"<rdf:"))
+    ):
+        feed = feedparser.parse(content)
+        feed_meta = getattr(feed, "feed", None)
+        raw_title = (
+            feed_meta.get("title")
+            if isinstance(feed_meta, dict)
+            else getattr(feed_meta, "title", "")
+        )
+        return _clean_source_title(raw_title)
+    if "json" in lowered_type or "javascript" in lowered_type:
+        try:
+            payload = json.loads(content.removeprefix(b"\xef\xbb\xbf"))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return ""
+        if _is_json_feed_payload(payload):
+            return _clean_source_title(payload.get("title"))
+        if _is_apple_source(source_url) and isinstance(payload, dict):
+            feed = payload.get("feed", {})
+            return _clean_source_title(
+                _apple_value(feed, "title") if isinstance(feed, dict) else ""
+            )
+        if (
+            _source_matches(source_url, "openlibrary.org")
+            and isinstance(payload, dict)
+            and isinstance(payload.get("works"), list)
+        ):
+            return _clean_source_title(payload.get("name"))
+        if _source_matches(source_url, "api.nytimes.com") and isinstance(payload, dict):
+            results = payload.get("results", {})
+            if isinstance(results, dict):
+                return _clean_source_title(
+                    results.get("display_name") or results.get("list_name")
+                )
+        return ""
+    json_feed = _decode_json_feed_bytes(content)
+    if json_feed is not None:
+        return _clean_source_title(json_feed.get("title"))
+    soup = BeautifulSoup(content, "html.parser")
+    return _extract_html_document_title(soup)
+
+
 def parse_book_items(content: bytes, content_type: str, source_url: str):
+    _LAST_SOURCE_PARSE_TITLE.set("")
     lowered_type = str(content_type or "").lower()
     if (
         "xml" in lowered_type
@@ -6895,6 +7137,14 @@ def parse_book_items(content: bytes, content_type: str, source_url: str):
             else []
         )
         feed = feedparser.parse(content)
+        feed_meta = getattr(feed, "feed", None)
+        _LAST_SOURCE_PARSE_TITLE.set(
+            _clean_source_title(
+                feed_meta.get("title")
+                if isinstance(feed_meta, dict)
+                else getattr(feed_meta, "title", "")
+            )
+        )
         if _is_apple_source(source_url):
             entries = [
                 {**entry, "im:image": apple_xml_images[index]}
@@ -6915,9 +7165,14 @@ def parse_book_items(content: bytes, content_type: str, source_url: str):
             return []
         payload = payloads[0]
         if _is_json_feed_payload(payload):
+            _LAST_SOURCE_PARSE_TITLE.set(_clean_source_title(payload.get("title")))
             return _parse_json_feed_items(payload, source_url)
         if _is_apple_source(source_url) and isinstance(payload, dict):
             feed = payload.get("feed", {})
+            if isinstance(feed, dict):
+                _LAST_SOURCE_PARSE_TITLE.set(
+                    _clean_source_title(_apple_value(feed, "title"))
+                )
             entries = feed.get("entry") if isinstance(feed, dict) else None
             if not isinstance(entries, list) or not entries:
                 entries = feed.get("results", []) if isinstance(feed, dict) else []
@@ -6929,18 +7184,34 @@ def parse_book_items(content: bytes, content_type: str, source_url: str):
             and isinstance(payload, dict)
             and isinstance(payload.get("works"), list)
         ):
+            _LAST_SOURCE_PARSE_TITLE.set(_clean_source_title(payload.get("name")))
             return _parse_open_library(payload, source_url)
         if _source_matches(source_url, "api.nytimes.com") and isinstance(payload, dict):
+            results = payload.get("results", {})
+            if isinstance(results, dict):
+                _LAST_SOURCE_PARSE_TITLE.set(
+                    _clean_source_title(
+                        results.get("display_name") or results.get("list_name")
+                    )
+                )
             return _parse_nytimes(payload, source_url)
     else:
         json_feed = _decode_json_feed_bytes(content)
         if json_feed is not None:
+            _LAST_SOURCE_PARSE_TITLE.set(_clean_source_title(json_feed.get("title")))
             return _parse_json_feed_items(json_feed, source_url)
         if _is_goodreads_blog_source(source_url):
+            _LAST_SOURCE_PARSE_TITLE.set(
+                _extract_html_document_title(BeautifulSoup(content, "html.parser"))
+            )
             return _parse_goodreads_blog(content, source_url)
         if _source_matches(source_url, "goodreads.com", "/genres/") or _source_matches(source_url, "www.goodreads.com", "/genres/"):
+            _LAST_SOURCE_PARSE_TITLE.set(
+                _extract_html_document_title(BeautifulSoup(content, "html.parser"))
+            )
             return _parse_goodreads_genre(content, source_url)
         soup = BeautifulSoup(content, "html.parser")
+        _LAST_SOURCE_PARSE_TITLE.set(_extract_html_document_title(soup))
         for node in soup.select('script[type="application/ld+json"]'):
             try: payloads.append(json.loads(node.string or node.get_text() or "null"))
             except json.JSONDecodeError: continue
@@ -8268,17 +8539,27 @@ async def _call_enrich_book_metadata(items, *, feed_url: str | Iterable[str] = "
     return await enrich_book_metadata(items)
 
 
-async def preview_source(url, filters=None):
+async def preview_source(url, filters=None, *, lifecycle: str = "permanent"):
     _LAST_SOURCE_PARSE_URL.set("")
+    _LAST_SOURCE_PARSE_TITLE.set("")
+    effective_lifecycle = "one_time" if lifecycle == "one_time" else "permanent"
     params = inspect.signature(_fetch_and_parse_source).parameters
+    fetch_kwargs = {}
     if "include_resolved_url" in params:
+        fetch_kwargs["include_resolved_url"] = True
+    if "lifecycle" in params or any(
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+    ):
+        fetch_kwargs["lifecycle"] = effective_lifecycle
+    if fetch_kwargs.get("include_resolved_url"):
         content_type, items, resolved_url = await _fetch_and_parse_source(
-            url, include_resolved_url=True
+            url, **fetch_kwargs
         )
     else:
-        content_type, items = await _fetch_and_parse_source(url)
+        content_type, items = await _fetch_and_parse_source(url, **fetch_kwargs)
         resolved_url = url
     parse_url = _LAST_SOURCE_PARSE_URL.get() or resolved_url
+    parsed_title = _LAST_SOURCE_PARSE_TITLE.get()
 
     configured_filters = normalize_source_filters(filters)
     has_genre_filters = bool(
@@ -8374,7 +8655,7 @@ async def preview_source(url, filters=None):
         if filtered or not configured_filters["include_genres"]
         else untagged_items
     )
-    return {
+    result = {
         "url": resolved_url,
         "content_type": content_type,
         "count": len(filtered),
@@ -8382,6 +8663,9 @@ async def preview_source(url, filters=None):
         "untagged_count": len(untagged_items),
         "sample": sample_source[:5],
     }
+    if parsed_title:
+        result["title"] = parsed_title
+    return result
 
 def _load_stored_scan_candidates(possible_keys: list[str]) -> dict[str, dict]:
     stored_candidates = {}
@@ -8532,14 +8816,26 @@ def _finalize_scanned_source_items(
 
 async def scan_source(source):
     _LAST_SOURCE_PARSE_URL.set("")
+    _LAST_SOURCE_PARSE_TITLE.set("")
+    source_lifecycle = (
+        "one_time" if source.get("lifecycle") == "one_time" else "permanent"
+    )
     async with _source_sync_fetch_scope():
         fetch_params = inspect.signature(_fetch_and_parse_source).parameters
+        fetch_kwargs = {}
         if "include_resolved_url" in fetch_params:
+            fetch_kwargs["include_resolved_url"] = True
+        if "lifecycle" in fetch_params or any(
+            param.kind == inspect.Parameter.VAR_KEYWORD
+            for param in fetch_params.values()
+        ):
+            fetch_kwargs["lifecycle"] = source_lifecycle
+        if fetch_kwargs.get("include_resolved_url"):
             _, items, resolved_url = await _fetch_and_parse_source(
-                source["url"], include_resolved_url=True
+                source["url"], **fetch_kwargs
             )
         else:
-            _, items = await _fetch_and_parse_source(source["url"])
+            _, items = await _fetch_and_parse_source(source["url"], **fetch_kwargs)
             resolved_url = source["url"]
     parse_url = _LAST_SOURCE_PARSE_URL.get() or resolved_url
     raw_count = len(items)
