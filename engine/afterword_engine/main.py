@@ -1895,6 +1895,7 @@ async def lifespan(app):
 @asynccontextmanager
 async def _engine_lifespan(app):
     _reset_service_auth_warning_state()
+    _reset_oidc_warning_state()
     validate_startup_secret_key()
     _warn_if_shared_rate_limit_bucket()
     identity_store.initialize_auth()

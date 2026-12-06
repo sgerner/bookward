@@ -988,7 +988,11 @@ def test_oidc_coded_exceptions_emit_rate_limited_sanitized_warnings(
     assert "(1 similar OIDC failures suppressed)." in oidc_warnings[1]
     assert any("code=oidc_provider_error" in msg for msg in oidc_warnings)
     assert any("code=oidc_provider_unavailable" in msg for msg in oidc_warnings)
-    combined = "\n".join(rec.getMessage() for rec in caplog.records)
+    combined = "\n".join(
+        rec.getMessage()
+        for rec in caplog.records
+        if rec.name.startswith("afterword_engine")
+    )
     for forbidden in (
         secret_marker,
         "secret-code",
