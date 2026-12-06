@@ -27,7 +27,7 @@ from urllib.parse import parse_qsl, urlencode, urljoin, urlparse
 import xml.etree.ElementTree as ET
 import feedparser
 import httpx
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Tag
 from .config import settings
 from .covers import (
     METADATA_GENRE_LIMIT,
@@ -129,6 +129,11 @@ _HELD_PROFILE_IMPORTS: ContextVar[tuple[str, ...]] = ContextVar(
 )
 _IMPORT_THREAD_STATE = threading.local()
 _IMPORT_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="bookward-import")
+SOURCE_PARSE_WORKER_CONCURRENCY = 2
+_SOURCE_PARSE_EXECUTOR = ThreadPoolExecutor(
+    max_workers=SOURCE_PARSE_WORKER_CONCURRENCY,
+    thread_name_prefix="bookward-source-parse",
+)
 
 
 def _check_fenced_restore_state(db_path: Path) -> None:
@@ -282,6 +287,23 @@ async def run_in_import_worker(func, /, *args, **kwargs):
                 if future.done() and not future.cancelled():
                     future.exception()
                 raise
+
+
+async def _run_in_source_parse_worker(func, /, *args, **kwargs):
+    """Run synchronous source XML, JSON, and HTML parsing off the event loop."""
+    context = contextvars.copy_context()
+    loop = asyncio.get_running_loop()
+
+    def _call():
+        return func(*args, **kwargs)
+
+    future = loop.run_in_executor(_SOURCE_PARSE_EXECUTOR, context.run, _call)
+    future.add_done_callback(
+        lambda done_future: (
+            None if done_future.cancelled() else done_future.exception()
+        )
+    )
+    return await future
 
 
 async def gather_draining_on_cancel(*coros, return_exceptions: bool = False):
@@ -686,7 +708,14 @@ def apply_eligible_source_attribution(item: dict, eligible_source: dict) -> dict
 
 
 def _clean_text(value, limit=4000):
-    text = BeautifulSoup(html.unescape(str(value or "")), "html.parser").get_text(" ", strip=True)
+    if isinstance(value, Tag):
+        unescaped = value.get_text(" ", strip=True)
+    else:
+        unescaped = html.unescape(str(value or ""))
+    if "<" not in unescaped:
+        text = html.unescape(unescaped)
+    else:
+        text = BeautifulSoup(unescaped, "html.parser").get_text(" ", strip=True)
     return re.sub(r"\s+", " ", text).strip()[:limit]
 
 
@@ -4608,18 +4637,7 @@ async def _goodreads_tooltips(client, resource_ids):
         return await request_batches()
 
 
-async def enrich_goodreads_blog_items(items, client):
-    resource_ids = []
-    for item in items:
-        match = GOODREADS_BOOK_ID_RE.search(item.get("source_url", ""))
-        if match and match.group(1) not in resource_ids:
-            resource_ids.append(match.group(1))
-    try:
-        tooltips = await _goodreads_tooltips(client, resource_ids)
-    except Exception:
-        # The page itself remains a valid source if Goodreads temporarily
-        # blocks or changes the tooltip endpoint; retain card-level metadata.
-        return items
+def _parse_goodreads_blog_tooltips(items, tooltips):
     enriched = []
     for item in items:
         match = GOODREADS_BOOK_ID_RE.search(item.get("source_url", ""))
@@ -4654,6 +4672,25 @@ async def enrich_goodreads_blog_items(items, client):
         }
         enriched.append(updated)
     return enriched
+
+
+async def enrich_goodreads_blog_items(items, client):
+    resource_ids = []
+    for item in items:
+        match = GOODREADS_BOOK_ID_RE.search(item.get("source_url", ""))
+        if match and match.group(1) not in resource_ids:
+            resource_ids.append(match.group(1))
+    try:
+        tooltips = await _goodreads_tooltips(client, resource_ids)
+    except Exception:
+        # The page itself remains a valid source if Goodreads temporarily
+        # blocks or changes the tooltip endpoint; retain card-level metadata.
+        return items
+    if not items or not tooltips:
+        return list(items)
+    return await _run_in_source_parse_worker(
+        _parse_goodreads_blog_tooltips, items, tooltips
+    )
 
 
 def _nyt_request_url(url: str) -> str:
@@ -4720,6 +4757,62 @@ def _has_inline_nyt_api_key(url: str) -> bool:
     )
 
 
+def _finalize_parsed_source_items(items, parse_url: str) -> tuple[list[dict], bool]:
+    cleaned = _clean_parsed_subjects(items)
+    return cleaned, bool(_filter_resolvable_preview_items(cleaned, parse_url))
+
+
+def _parse_initial_source_response(
+    content: bytes,
+    content_type: str,
+    parse_url: str,
+    *,
+    original_url: str = "",
+    check_resolvable: bool = True,
+) -> tuple[list[dict], list[str], bool]:
+    html_soup = None
+    if parse_book_items is _DEFAULT_PARSE_BOOK_ITEMS:
+        raw_items, html_soup = _parse_book_items_with_html_soup(
+            content, content_type, parse_url
+        )
+    else:
+        raw_items = parse_book_items(content, content_type, parse_url)
+    items = _clean_parsed_subjects(raw_items)
+    candidates: list[str] = []
+    if not items and _should_discover_html_feeds(content, content_type, parse_url):
+        if html_soup is not None and discover_feed_urls is _DEFAULT_DISCOVER_FEED_URLS:
+            candidates = _discover_feed_urls_from_soup(
+                html_soup, parse_url, original_url=original_url
+            )
+        else:
+            candidates = discover_feed_urls(
+                content, parse_url, original_url=original_url
+            )
+    has_resolvable = (
+        bool(_filter_resolvable_preview_items(items, parse_url))
+        if check_resolvable and items
+        else False
+    )
+    return items, candidates, has_resolvable
+
+
+def _parse_discovered_feed_response(
+    feed_content: bytes,
+    feed_content_type: str,
+    feed_parse_url: str,
+) -> tuple[bool, list[dict], bool]:
+    if not _is_feed_response(feed_content, feed_content_type):
+        return False, [], False
+    feed_items = _clean_parsed_subjects(
+        parse_book_items(feed_content, feed_content_type, feed_parse_url)
+    )
+    return (
+        True,
+        feed_items,
+        bool(_filter_resolvable_preview_items(feed_items, feed_parse_url)),
+    )
+
+
 async def _fetch_and_parse_source(url, *, include_resolved_url=False):
     request_url = _nyt_request_url(_apple_artwork_request_url(url))
     if _is_goodreads_blog_source(url):
@@ -4729,12 +4822,16 @@ async def _fetch_and_parse_source(url, *, include_resolved_url=False):
             )
             parse_url = _strip_url_fragment(final_url) or url
             _LAST_SOURCE_PARSE_URL.set(parse_url)
-            items = parse_book_items(content, content_type, parse_url)
+            items = await _run_in_source_parse_worker(
+                parse_book_items, content, content_type, parse_url
+            )
             items = await enrich_goodreads_blog_items(items, client)
-            cleaned = _clean_parsed_subjects(items)
+            cleaned, has_resolvable = await _run_in_source_parse_worker(
+                _finalize_parsed_source_items, items, parse_url
+            )
             resolved_url = (
                 (_strip_url_fragment(permanent_url) or url)
-                if _filter_resolvable_preview_items(cleaned, parse_url)
+                if has_resolvable
                 else url
             )
             return (
@@ -4752,52 +4849,69 @@ async def _fetch_and_parse_source(url, *, include_resolved_url=False):
         content, content_type, final_url, permanent_url = await _call_fetch_bytes(url)
     parse_url = url if used_transformed_url else (_strip_url_fragment(final_url) or url)
     _LAST_SOURCE_PARSE_URL.set(parse_url)
-    items = _clean_parsed_subjects(parse_book_items(content, content_type, parse_url))
-    if not used_transformed_url and _is_goodreads_blog_source(parse_url) and items:
+    redirected_goodreads_blog = (
+        not used_transformed_url and _is_goodreads_blog_source(parse_url)
+    )
+    items, candidates, has_resolvable = await _run_in_source_parse_worker(
+        _parse_initial_source_response,
+        content,
+        content_type,
+        parse_url,
+        original_url=url,
+        check_resolvable=not used_transformed_url and not redirected_goodreads_blog,
+    )
+    if redirected_goodreads_blog and items:
         async with _shared_or_owned_source_client() as client:
-            items = _clean_parsed_subjects(await enrich_goodreads_blog_items(items, client))
-    page_url = parse_url
-    if not items and _should_discover_html_feeds(content, content_type, parse_url):
-        candidates = discover_feed_urls(content, page_url, original_url=url)
-        if candidates:
-            fetched_feeds = 0
-            async with _shared_or_owned_source_client() as client:
-                for candidate_url in candidates[:SOURCE_MAX_DISCOVERED_CANDIDATES]:
-                    if fetched_feeds >= SOURCE_MAX_DISCOVERED_FEEDS:
-                        break
-                    try:
-                        _validate_public_source_url(candidate_url)
-                    except ValueError:
-                        continue
-                    fetched_feeds += 1
-                    try:
-                        (
-                            feed_content,
-                            feed_content_type,
-                            feed_final_url,
-                            feed_permanent_url,
-                        ) = await _call_fetch_bytes(candidate_url, client=client)
-                    except (httpx.HTTPError, ValueError):
-                        continue
-                    if not _is_feed_response(feed_content, feed_content_type):
-                        continue
-                    feed_parse_url = _strip_url_fragment(feed_final_url) or candidate_url
-                    feed_items = _clean_parsed_subjects(
-                        parse_book_items(feed_content, feed_content_type, feed_parse_url)
+            enriched_items = await enrich_goodreads_blog_items(items, client)
+        items, has_resolvable = await _run_in_source_parse_worker(
+            _finalize_parsed_source_items, enriched_items, parse_url
+        )
+    if candidates:
+        fetched_feeds = 0
+        async with _shared_or_owned_source_client() as client:
+            for candidate_url in candidates[:SOURCE_MAX_DISCOVERED_CANDIDATES]:
+                if fetched_feeds >= SOURCE_MAX_DISCOVERED_FEEDS:
+                    break
+                try:
+                    _validate_public_source_url(candidate_url)
+                except ValueError:
+                    continue
+                fetched_feeds += 1
+                try:
+                    (
+                        feed_content,
+                        feed_content_type,
+                        feed_final_url,
+                        feed_permanent_url,
+                    ) = await _call_fetch_bytes(candidate_url, client=client)
+                except (httpx.HTTPError, ValueError):
+                    continue
+                feed_parse_url = _strip_url_fragment(feed_final_url) or candidate_url
+                (
+                    is_feed,
+                    feed_items,
+                    feed_has_resolvable,
+                ) = await _run_in_source_parse_worker(
+                    _parse_discovered_feed_response,
+                    feed_content,
+                    feed_content_type,
+                    feed_parse_url,
+                )
+                if not is_feed:
+                    continue
+                if feed_has_resolvable:
+                    _LAST_SOURCE_PARSE_URL.set(feed_parse_url)
+                    resolved_feed_url = (
+                        _strip_url_fragment(feed_permanent_url) or candidate_url
                     )
-                    if _filter_resolvable_preview_items(feed_items, feed_parse_url):
-                        _LAST_SOURCE_PARSE_URL.set(feed_parse_url)
-                        resolved_feed_url = (
-                            _strip_url_fragment(feed_permanent_url) or candidate_url
-                        )
-                        return (
-                            (feed_content_type, feed_items, resolved_feed_url)
-                            if include_resolved_url
-                            else (feed_content_type, feed_items)
-                        )
+                    return (
+                        (feed_content_type, feed_items, resolved_feed_url)
+                        if include_resolved_url
+                        else (feed_content_type, feed_items)
+                    )
     resolved_url = (
         (_strip_url_fragment(permanent_url) or url)
-        if (not used_transformed_url and _filter_resolvable_preview_items(items, parse_url))
+        if (not used_transformed_url and has_resolvable)
         else url
     )
     return (content_type, items, resolved_url) if include_resolved_url else (content_type, items)
@@ -6450,9 +6564,9 @@ def _is_json_feed_link_hint(rels: set[str], title: str, parsed) -> bool:
     return False
 
 
-def discover_feed_urls(content: bytes, page_url: str, original_url: str = "") -> list[str]:
-    """Extract alternate RSS, Atom, and JSON Feed URLs from HTML link tags."""
-    soup = BeautifulSoup(content, "html.parser")
+def _discover_feed_urls_from_soup(
+    soup: BeautifulSoup, page_url: str, original_url: str = ""
+) -> list[str]:
     excluded = {
         key
         for key in (_comparable_url_key(page_url), _comparable_url_key(original_url))
@@ -6499,6 +6613,15 @@ def discover_feed_urls(content: bytes, page_url: str, original_url: str = "") ->
         seen.add(key)
         ordered.append(candidate)
     return ordered
+
+
+def discover_feed_urls(content: bytes, page_url: str, original_url: str = "") -> list[str]:
+    """Extract alternate RSS, Atom, and JSON Feed URLs from HTML link tags."""
+    soup = BeautifulSoup(content, "html.parser")
+    return _discover_feed_urls_from_soup(soup, page_url, original_url=original_url)
+
+
+_DEFAULT_DISCOVER_FEED_URLS = discover_feed_urls
 
 
 _XML_NOISE_TAGS = frozenset(
@@ -6881,7 +7004,13 @@ def _parse_json_feed_items(payload: dict, source_url: str) -> list[dict]:
     return items
 
 
-def parse_book_items(content: bytes, content_type: str, source_url: str):
+def _parse_book_items_with_html_soup(
+    content: bytes,
+    content_type: str,
+    source_url: str,
+    *,
+    html_soup: BeautifulSoup | None = None,
+) -> tuple[list[dict], BeautifulSoup | None]:
     lowered_type = str(content_type or "").lower()
     if (
         "xml" in lowered_type
@@ -6904,18 +7033,18 @@ def parse_book_items(content: bytes, content_type: str, source_url: str):
                 else entry
                 for index, entry in enumerate(feed.entries)
             ]
-            return _parse_apple_entries(entries, source_url)
-        return _parse_xml_feed_items(feed.entries, source_url)
+            return _parse_apple_entries(entries, source_url), None
+        return _parse_xml_feed_items(feed.entries, source_url), None
     payloads = []
     soup = None
     if "json" in lowered_type or "javascript" in lowered_type:
         try:
             payloads = [json.loads(content.removeprefix(b"\xef\xbb\xbf"))]
         except (json.JSONDecodeError, UnicodeDecodeError):
-            return []
+            return [], None
         payload = payloads[0]
         if _is_json_feed_payload(payload):
-            return _parse_json_feed_items(payload, source_url)
+            return _parse_json_feed_items(payload, source_url), None
         if _is_apple_source(source_url) and isinstance(payload, dict):
             feed = payload.get("feed", {})
             entries = feed.get("entry") if isinstance(feed, dict) else None
@@ -6923,24 +7052,24 @@ def parse_book_items(content: bytes, content_type: str, source_url: str):
                 entries = feed.get("results", []) if isinstance(feed, dict) else []
             if not entries and isinstance(payload.get("results"), list):
                 entries = payload["results"]
-            return _parse_apple_entries(entries, source_url)
+            return _parse_apple_entries(entries, source_url), None
         if (
             _source_matches(source_url, "openlibrary.org")
             and isinstance(payload, dict)
             and isinstance(payload.get("works"), list)
         ):
-            return _parse_open_library(payload, source_url)
+            return _parse_open_library(payload, source_url), None
         if _source_matches(source_url, "api.nytimes.com") and isinstance(payload, dict):
-            return _parse_nytimes(payload, source_url)
+            return _parse_nytimes(payload, source_url), None
     else:
         json_feed = _decode_json_feed_bytes(content)
         if json_feed is not None:
-            return _parse_json_feed_items(json_feed, source_url)
+            return _parse_json_feed_items(json_feed, source_url), None
         if _is_goodreads_blog_source(source_url):
-            return _parse_goodreads_blog(content, source_url)
+            return _parse_goodreads_blog(content, source_url), None
         if _source_matches(source_url, "goodreads.com", "/genres/") or _source_matches(source_url, "www.goodreads.com", "/genres/"):
-            return _parse_goodreads_genre(content, source_url)
-        soup = BeautifulSoup(content, "html.parser")
+            return _parse_goodreads_genre(content, source_url), None
+        soup = html_soup if html_soup is not None else BeautifulSoup(content, "html.parser")
         for node in soup.select('script[type="application/ld+json"]'):
             try: payloads.append(json.loads(node.string or node.get_text() or "null"))
             except json.JSONDecodeError: continue
@@ -6950,7 +7079,15 @@ def parse_book_items(content: bytes, content_type: str, source_url: str):
             _merge_book_item(items, item, source_url)
             if len(items) >= settings.source_max_items:
                 break
-    return items[: settings.source_max_items]
+    return items[: settings.source_max_items], soup
+
+
+def parse_book_items(content: bytes, content_type: str, source_url: str):
+    items, _ = _parse_book_items_with_html_soup(content, content_type, source_url)
+    return items
+
+
+_DEFAULT_PARSE_BOOK_ITEMS = parse_book_items
 
 
 async def enrich_book_metadata(items, *, feed_url: str | Iterable[str] = ""):
@@ -7090,18 +7227,17 @@ def _penguin_random_house_book_url(value):
     )
 
 
-def _penguin_random_house_page_metadata(content, source_url):
-    """Extract the full description drawer and selected-edition ISBN from PRH."""
-
+def _penguin_random_house_page_metadata_from_soup(
+    soup: BeautifulSoup, source_url
+) -> dict:
     if not _penguin_random_house_book_url(source_url):
         return {}
-    soup = BeautifulSoup(content, "html.parser")
     description_node = (
         soup.select_one("#book-description-copy .copy-height")
         or soup.select_one("#book-description-copy")
         or soup.select_one(".book-description-content .drawer-copy-text")
     )
-    description = _clean_text(str(description_node), 4000) if description_node else ""
+    description = _clean_text(description_node, 4000) if description_node else ""
     if not description:
         description_meta = (
             soup.select_one('meta[itemprop="description"]')
@@ -7127,14 +7263,36 @@ def _penguin_random_house_page_metadata(content, source_url):
     }
 
 
-async def _load_penguin_random_house_product_items(source_url, client=None):
-    """Fetch and parse one allowlisted publisher page with its page metadata."""
+def _penguin_random_house_page_metadata(content, source_url):
+    """Extract the full description drawer and selected-edition ISBN from PRH."""
 
     if not _penguin_random_house_book_url(source_url):
-        return []
-    content, content_type = await fetch_bytes(source_url, client=client)
-    detail_items = parse_book_items(content, content_type, source_url)
-    page_metadata = _penguin_random_house_page_metadata(content, source_url)
+        return {}
+    soup = BeautifulSoup(content, "html.parser")
+    return _penguin_random_house_page_metadata_from_soup(soup, source_url)
+
+
+_DEFAULT_PENGUIN_RANDOM_HOUSE_PAGE_METADATA = _penguin_random_house_page_metadata
+
+
+def _parse_penguin_random_house_product_items(content, content_type, source_url):
+    html_soup = None
+    if parse_book_items is _DEFAULT_PARSE_BOOK_ITEMS:
+        detail_items, html_soup = _parse_book_items_with_html_soup(
+            content, content_type, source_url
+        )
+    else:
+        detail_items = parse_book_items(content, content_type, source_url)
+    if (
+        html_soup is not None
+        and _penguin_random_house_page_metadata
+        is _DEFAULT_PENGUIN_RANDOM_HOUSE_PAGE_METADATA
+    ):
+        page_metadata = _penguin_random_house_page_metadata_from_soup(
+            html_soup, source_url
+        )
+    else:
+        page_metadata = _penguin_random_house_page_metadata(content, source_url)
     if not detail_items and page_metadata.get("title") and page_metadata.get("author"):
         detail_items = [{**page_metadata, "source_url": source_url}]
     for detail in detail_items:
@@ -7142,6 +7300,20 @@ async def _load_penguin_random_house_product_items(source_url, client=None):
             if not detail.get(field) and page_metadata.get(field):
                 detail[field] = page_metadata[field]
     return detail_items
+
+
+async def _load_penguin_random_house_product_items(source_url, client=None):
+    """Fetch and parse one allowlisted publisher page with its page metadata."""
+
+    if not _penguin_random_house_book_url(source_url):
+        return []
+    content, content_type = await fetch_bytes(source_url, client=client)
+    return await _run_in_source_parse_worker(
+        _parse_penguin_random_house_product_items,
+        content,
+        content_type,
+        source_url,
+    )
 
 
 def _penguin_random_house_item_matches(item, detail):
