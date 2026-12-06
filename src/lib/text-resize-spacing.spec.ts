@@ -358,7 +358,7 @@ async function buildRealComponentHarnessUncached(): Promise<HarnessAssets> {
       target: "esnext",
       minify: false,
       cssCodeSplit: false,
-      rollupOptions: {
+      rolldownOptions: {
         input: "virtual:reflow-harness-entry.ts",
         output: {
           entryFileNames: "assets/entry.js",

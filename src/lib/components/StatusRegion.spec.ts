@@ -6,7 +6,7 @@ import tailwindcss from "@tailwindcss/vite";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { compile, parse } from "svelte/compiler";
 import { render } from "svelte/server";
-import { build, type Plugin, type Rollup } from "vite";
+import { build, type Plugin } from "vite";
 import { LIVE_STATUS_DEBOUNCE_MS, liveStatus } from "../live-status";
 import { CdpBrowserSession, resolveChromeBinary } from "./svelte-dom-test-harness";
 import StatusRegion from "./StatusRegion.svelte";
@@ -1045,7 +1045,7 @@ async function buildTriagePageBundle(): Promise<{ js: string; css: string }> {
       target: "esnext",
       minify: false,
       cssCodeSplit: false,
-      rollupOptions: {
+      rolldownOptions: {
         input: "virtual:triage-focus-entry.svelte.ts",
         output: {
           format: "iife",
@@ -1060,7 +1060,7 @@ async function buildTriagePageBundle(): Promise<{ js: string; css: string }> {
   let css = "";
   for (const output of outputs) {
     if (!("output" in output)) continue;
-    for (const chunk of (output as Rollup.RollupOutput).output) {
+    for (const chunk of output.output) {
       if (chunk.type === "chunk") {
         js += `${chunk.code}\n`;
       } else if (typeof chunk.fileName === "string" && chunk.fileName.endsWith(".css")) {
