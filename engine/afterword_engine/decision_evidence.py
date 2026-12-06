@@ -2194,7 +2194,7 @@ def replay_decision_evidence(record_or_decision: Mapping[str, Any]) -> dict[str,
     request_context = decision.get("request_context") or {}
     ranking_at_raw = request_context.get("ranking_at")
     ranking_at = (
-        datetime.fromisoformat(str(ranking_at_raw).replace("Z", "+00:00"))
+        datetime.fromisoformat(str(ranking_at_raw))
         if isinstance(ranking_at_raw, str) and ranking_at_raw.strip()
         else None
     )

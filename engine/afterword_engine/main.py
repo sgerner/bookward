@@ -761,9 +761,7 @@ def source_sync_due_sources(now=None):
             due.append(source)
             continue
         try:
-            last = datetime.fromisoformat(
-                str(attempt_at).replace(" ", "T").replace("Z", "+00:00")
-            )
+            last = datetime.fromisoformat(str(attempt_at))
         except ValueError:
             due.append(source)
             continue

@@ -1140,7 +1140,7 @@ def maintenance_is_due(now: datetime | None = None) -> bool:
             ).fetchone()
             if not row or not row["value"]:
                 return True
-            last_run = datetime.fromisoformat(str(row["value"]).replace("Z", "+00:00"))
+            last_run = datetime.fromisoformat(str(row["value"]))
             if last_run.tzinfo is None:
                 last_run = last_run.replace(tzinfo=UTC)
     except (sqlite3.Error, OSError, ValueError):

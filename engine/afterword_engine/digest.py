@@ -379,7 +379,7 @@ def digest_is_due(values: dict | None = None, at: datetime | None = None) -> boo
     if any(failed.get("updated_at") for failed in eligible_failures):
         try:
             for failed in eligible_failures:
-                updated = datetime.fromisoformat(str(failed["updated_at"]).replace(" ", "T").replace("Z", "+00:00"))
+                updated = datetime.fromisoformat(str(failed["updated_at"]))
                 if updated.tzinfo is None:
                     updated = updated.replace(tzinfo=UTC)
                 if at - updated < timedelta(minutes=15):

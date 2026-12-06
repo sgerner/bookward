@@ -718,7 +718,7 @@ def _date_value(value):
         except ValueError:
             return None
     try:
-        return datetime.fromisoformat(raw.replace("Z", "+00:00")).date().isoformat()
+        return datetime.fromisoformat(raw).date().isoformat()
     except ValueError:
         pass
     for fmt in ("%Y-%m-%d", "%Y-%m-%dT%H:%M:%S%z", "%B %d, %Y", "%b %d, %Y"):
@@ -743,7 +743,7 @@ def _read_date_value(value):
         year = int(month_match.group(1))
         return raw if 1000 <= year <= 9999 else None
     try:
-        datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        datetime.fromisoformat(raw)
         return raw
     except ValueError:
         pass
@@ -3194,9 +3194,7 @@ def _select_read_work_identity_batch(
         attempted_at = read.get("openlibrary_lookup_attempted_at")
         if attempted_at:
             try:
-                attempted = datetime.fromisoformat(
-                    str(attempted_at).replace("Z", "+00:00")
-                )
+                attempted = datetime.fromisoformat(str(attempted_at))
             except ValueError:
                 attempted = retry_before - timedelta(seconds=1)
             if attempted.tzinfo is None:
@@ -3769,7 +3767,7 @@ def _read_metadata_attempt_is_due(read, retry_before):
     if not attempted_at:
         return True
     try:
-        attempted = datetime.fromisoformat(str(attempted_at).replace("Z", "+00:00"))
+        attempted = datetime.fromisoformat(str(attempted_at))
     except ValueError:
         return True
     if attempted.tzinfo is None:
@@ -7944,8 +7942,6 @@ def _parse_utc_timestamp(value) -> datetime | None:
     raw = str(value or "").strip()
     if not raw:
         return None
-    if raw.endswith("Z"):
-        raw = f"{raw[:-1]}+00:00"
     try:
         parsed = datetime.fromisoformat(raw)
     except ValueError:

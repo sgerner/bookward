@@ -43,7 +43,7 @@ def read_time(value):
         result = None
     try:
         if result is None:
-            result = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            result = datetime.fromisoformat(value)
     except ValueError:
         try:
             result = datetime.strptime(value, "%Y/%m/%d")
