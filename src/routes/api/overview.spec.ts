@@ -64,6 +64,7 @@ describe("/api/overview endpoint", () => {
         reads: 18,
         candidates: 42,
         accepted_candidates: 35,
+        recommended_candidates: 19,
         decision_candidates: 9,
         shortlist_candidates: 4,
       },
@@ -107,6 +108,7 @@ describe("/api/overview endpoint", () => {
     expect(payload.books[0].recommendation_run_id).toBe("run-discover-1234");
     expect(payload.books[1].recommendation_run_id).toBe("");
     expect(payload.shortlistCount).toBe(4);
+    expect(payload.recommendedCandidateCount).toBe(19);
     expect(payload.readCount).toBe(18);
     expect(payload.recommendations_has_more).toBe(true);
     expect(payload.recommendation_genres).toEqual(["Fantasy", "Space Opera"]);

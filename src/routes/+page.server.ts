@@ -353,12 +353,13 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
   const hasDigestReview = Boolean(digestPeriod && review);
   const shouldTrackDiscoverRun =
     activeView === "discover" && !hasDigestReview && !isDataRequest && trackImpressions;
+  const isUntrackedDiscoverLoad =
+    activeView === "discover" && !hasDigestReview && !shouldTrackDiscoverRun;
   const overviewPath = buildEngineOverviewPath({
-    view: activeView,
+    view: isUntrackedDiscoverLoad ? "sources" : activeView,
     filter: decisionFilter,
     recommendationLimit: 24,
     decisionLimit: 24,
-    trackImpressions: activeView === "discover" && !hasDigestReview ? shouldTrackDiscoverRun : undefined,
     trackRecommendations: !(digestPeriod && review),
   });
   const overviewRequest = engine<Overview>(overviewPath);
@@ -425,6 +426,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         history: [],
         readCount: 0,
         shortlistCount: 0,
+        recommendedCandidateCount: 0,
         overviewJobs: IDLE_OVERVIEW_JOBS,
         hydrated: {
           discover: false,
@@ -546,13 +548,13 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     shortlistCount: mappedOverview.shortlistCount,
     candidateCount: mappedOverview.candidateCount,
     acceptedCandidateCount: mappedOverview.acceptedCandidateCount,
+    recommendedCandidateCount: mappedOverview.recommendedCandidateCount,
     priorDecisionCount: mappedOverview.priorDecisionCount,
     preparation: mappedOverview.preparation,
     overviewJobs: mappedOverview.overviewJobs,
-    hydrated:
-      activeView === "discover" && !hasDigestReview && !shouldTrackDiscoverRun
-        ? { ...mappedOverview.hydrated, discover: true }
-        : mappedOverview.hydrated,
+    hydrated: isUntrackedDiscoverLoad
+      ? { ...mappedOverview.hydrated, discover: true }
+      : mappedOverview.hydrated,
     backupStatus,
     catalogQuality,
     digestReview: {
