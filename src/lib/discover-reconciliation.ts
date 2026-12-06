@@ -1,3 +1,4 @@
+import { clientFetchErrorMessage } from "./client-errors.js";
 import {
   appendPagedBooks,
   applyBookStatusDeltas,
@@ -121,6 +122,7 @@ export type DiscoverWorkspaceReloadParams<T extends ReconcilableBook> = {
   nextDecisions: readonly T[];
   nextRunId: string;
   nextRecommendationsHasMore: boolean;
+  nextRecommendedCandidates?: number;
 };
 
 export type DiscoverWorkspaceReloadResult<T extends ReconcilableBook> = {
@@ -166,6 +168,7 @@ export function reconcileDiscoverWorkspaceReload<T extends ReconcilableBook>(
     nextDecisions,
     nextRunId,
     nextRecommendationsHasMore,
+    nextRecommendedCandidates,
   } = params;
 
   if (previousBooksSnapshot === null) {
@@ -178,20 +181,25 @@ export function reconcileDiscoverWorkspaceReload<T extends ReconcilableBook>(
   );
 
   if (!nextRunId) {
-    // Non-Discover and client-invalidation reloads use `track_impressions=false`.
-    // Clear stale overrides (retaining only active in-flight actions) so fresh
-    // server truth in `nextBooks` / `nextDecisions` is never shadowed, while
-    // preserving any active Discover session's remaining recommended slate.
+    // Non-Discover and client-invalidation reloads omit a fresh Discover run
+    // (such as metadata-only `view=sources` reloads). Clear stale overrides
+    // (retaining only active in-flight actions) so fresh server truth in
+    // `nextBooks` / `nextDecisions` is never shadowed, while preserving any
+    // active Discover session's remaining recommended slate.
     const preservedRunId =
       activeRunIdOverride !== null ? activeRunIdOverride : priorRunId;
 
     const nextRecommendedCount = countDistinctRecommended(nextBooks);
+    const hasAvailableRecommended =
+      nextRecommendedCount > 0 ||
+      (typeof nextRecommendedCandidates === "number" &&
+        nextRecommendedCandidates > 0);
 
     if (!preservedRunId) {
       return {
         activeRunIdOverride,
         discoverSessionInitializedOverride:
-          unfilteredDiscoverOffset === 0 && nextRecommendedCount > 0
+          unfilteredDiscoverOffset === 0 && hasAvailableRecommended
             ? false
             : discoverSessionInitializedOverride,
         workspaceBooks: nextBooks.map(clearNonRecommendedRunId),
@@ -237,7 +245,7 @@ export function reconcileDiscoverWorkspaceReload<T extends ReconcilableBook>(
       !unfilteredDiscoverHasMore &&
       preservedWorkspaceRecommended.length === 0 &&
       preservedAdditionalDiscover.length === 0 &&
-      nextRecommendedCount > 0
+      hasAvailableRecommended
     ) {
       return {
         activeRunIdOverride: null,
@@ -419,6 +427,7 @@ export type DiscoverSessionContext = {
   search: string;
   genre: string;
   digestRequested: boolean;
+  digestVisible?: boolean;
   ssrRunId: string;
 };
 
@@ -451,6 +460,7 @@ export type DiscoverSessionSlices<T extends ReconcilableBook> = {
   activeFilterMatcher?: (book: T) => boolean;
   queriedDecisionApiStatus?: "decisions" | "rejected" | "maybe_later";
   hasLoadedQueriedDecisions?: boolean;
+  queriedDecisionMatcher?: (book: T) => boolean;
 };
 
 export type DiscoverSessionStatePatch<T extends ReconcilableBook> = {
@@ -615,6 +625,7 @@ export function createDiscoverSessionController<
       stripUnfilteredRunIds?: boolean;
       queriedDecisionApiStatus?: "decisions" | "rejected" | "maybe_later";
       hasLoadedQueriedDecisions?: boolean;
+      queriedDecisionMatcher?: (book: T) => boolean;
     },
   ) {
     const newerEntries = [...committedDeltas.values()]
@@ -655,6 +666,7 @@ export function createDiscoverSessionController<
       activeFilterMatcher: sliceOptions.activeFilterMatcher,
       queriedDecisionApiStatus: sliceOptions.queriedDecisionApiStatus,
       hasLoadedQueriedDecisions: sliceOptions.hasLoadedQueriedDecisions,
+      queriedDecisionMatcher: sliceOptions.queriedDecisionMatcher,
     });
   }
 
@@ -768,6 +780,7 @@ export function createDiscoverSessionController<
         activeFilterMatcher: slices.activeFilterMatcher,
         queriedDecisionApiStatus: slices.queriedDecisionApiStatus,
         hasLoadedQueriedDecisions: slices.hasLoadedQueriedDecisions,
+        queriedDecisionMatcher: slices.queriedDecisionMatcher,
       },
     );
     if (!applied) return;
@@ -883,7 +896,9 @@ export function createDiscoverSessionController<
 
     options.applyState({
       discoverSessionStarting: true,
-      ...(!ctx.hasActiveFilter ? { discoverLoading: false } : {}),
+      ...(ctx.hasActiveFilter
+        ? { filteredDiscoverPending: true }
+        : { discoverLoading: false }),
       discoverLoadError: "",
       discoverRunRetryMode: "none",
     });
@@ -987,6 +1002,7 @@ export function createDiscoverSessionController<
           stripUnfilteredRunIds: forceNew,
           queriedDecisionApiStatus: latestSlices.queriedDecisionApiStatus,
           hasLoadedQueriedDecisions: latestSlices.hasLoadedQueriedDecisions,
+          queriedDecisionMatcher: latestSlices.queriedDecisionMatcher,
         },
       );
 
@@ -1018,6 +1034,9 @@ export function createDiscoverSessionController<
               ...(latestSlices.filteredDiscoverLoadedKey !== ""
                 ? { filteredDiscoverOffset: appliedNewer.filteredDiscoverOffset }
                 : {}),
+              ...(latestSlices.hasLoadedQueriedDecisions
+                ? { queriedDecisionOffset: appliedNewer.queriedDecisionOffset }
+                : {}),
             }
           : forceNew
             ? { detachedBooks: baseDetached }
@@ -1044,6 +1063,9 @@ export function createDiscoverSessionController<
         activeRunIdOverride: resolvedRunId || null,
         discoverSessionInitializedOverride: true,
         discoverSessionStarting: false,
+        ...(!forceNew && latestCtx.hasActiveFilter && latestCtx.activeView !== "discover"
+          ? { filteredDiscoverPending: false }
+          : {}),
         discoverLoadError: "",
         discoverRunRetryMode: "none",
         ...(latestCtx.activeView === "discover"
@@ -1083,10 +1105,10 @@ export function createDiscoverSessionController<
         ? "refresh"
         : "initial";
       retryMode = nextRetryMode;
-      const message =
-        error instanceof Error && error.message ? error.message : fallbackError;
+      const message = clientFetchErrorMessage(error, fallbackError);
       options.applyState({
         discoverSessionStarting: false,
+        ...(latestCtx.hasActiveFilter ? { filteredDiscoverPending: false } : {}),
         discoverLoadError: message,
         discoverRunRetryMode: nextRetryMode,
       });
@@ -1169,6 +1191,7 @@ export function createDiscoverSessionController<
             {
               queriedDecisionApiStatus: latestSlices.queriedDecisionApiStatus,
               hasLoadedQueriedDecisions: latestSlices.hasLoadedQueriedDecisions,
+              queriedDecisionMatcher: latestSlices.queriedDecisionMatcher,
               activeFilteredKey: key,
               hasLoadedActiveFilter: true,
               activeFilterMatcher: latestSlices.activeFilterMatcher,
@@ -1272,7 +1295,8 @@ export function createDiscoverSessionController<
     if (
       slices.discoverLoading ||
       slices.filteredDiscoverPending ||
-      ctx.digestRequested
+      ctx.digestRequested ||
+      ctx.digestVisible
     ) {
       return undefined;
     }
@@ -1404,6 +1428,7 @@ export function createDiscoverSessionController<
             {
               queriedDecisionApiStatus: latestSlices.queriedDecisionApiStatus,
               hasLoadedQueriedDecisions: latestSlices.hasLoadedQueriedDecisions,
+              queriedDecisionMatcher: latestSlices.queriedDecisionMatcher,
               activeFilteredKey: expectedFilterKey,
               hasLoadedActiveFilter: true,
               activeFilterMatcher: latestSlices.activeFilterMatcher,
@@ -1509,6 +1534,7 @@ export function createDiscoverSessionController<
             activeFilterMatcher: latestSlices.activeFilterMatcher,
             queriedDecisionApiStatus: latestSlices.queriedDecisionApiStatus,
             hasLoadedQueriedDecisions: latestSlices.hasLoadedQueriedDecisions,
+            queriedDecisionMatcher: latestSlices.queriedDecisionMatcher,
           },
         );
 

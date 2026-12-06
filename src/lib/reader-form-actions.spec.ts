@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { READ_DATE_INPUT_VALIDATION_MESSAGE } from '#lib/reading-history-dates.js';
 import {
 	createLibrarrWaitlistSubmit,
 	createMarkReadSubmit,
@@ -58,6 +59,7 @@ describe('reader-form-actions enhancers and reload policy', () => {
 			'source-schedule',
 			'librarr',
 			'embeddings',
+			'embeddings-test',
 			'google-books',
 			'llm-rerank',
 			'llm-rerank-test',
@@ -537,6 +539,81 @@ describe('reader-form-actions enhancers and reload policy', () => {
 		expect(errors.at(-1)).toBe('Client apply failed');
 	});
 
+	it('validates plain-text read_at via parseOptionalReadAtInput in createMarkReadSubmit before optimistic updates and focuses invalid #mark-read-date', async () => {
+		const errors: string[] = [];
+		const pendingCalls: Array<[string, boolean]> = [];
+		const startOptimistic = vi.fn(() => ({}));
+		const focusDateInput = vi.fn();
+		const mockDateInput = {
+			focus: focusDateInput,
+			getAttribute: (name: string) =>
+				name === 'aria-invalid' &&
+				(errors.at(-1)?.includes('YYYY') || errors.at(-1)?.includes('future'))
+					? 'true'
+					: null
+		};
+		const mockFormElement = {
+			querySelector: (selector: string) =>
+				selector.includes('input[name="read_at"]') ? mockDateInput : null
+		} as unknown as HTMLFormElement;
+
+		const submit = createMarkReadSubmit({
+			bookId: 88,
+			setError: (msg) => errors.push(msg),
+			setPending: (key, val) => pendingCalls.push([key, val]),
+			startOptimistic,
+			onSuccess: () => {}
+		});
+
+		for (const invalidValue of ['202605', '2026-02-30', '2999-01-01']) {
+			const cancel = vi.fn();
+			const formData = new FormData();
+			formData.set('read_at', invalidValue);
+			const result = submit({
+				formData,
+				formElement: mockFormElement,
+				submitter: null,
+				cancel
+			} as never);
+			expect(result).toBeUndefined();
+			expect(cancel).toHaveBeenCalledTimes(1);
+		}
+
+		expect(pendingCalls).toEqual([]);
+		expect(startOptimistic).not.toHaveBeenCalled();
+		expect(focusDateInput).toHaveBeenCalledTimes(3);
+		expect(errors).toEqual([
+			'Enter a valid completion date (YYYY, YYYY-MM, or YYYY-MM-DD).',
+			'Enter a valid completion date (YYYY, YYYY-MM, or YYYY-MM-DD).',
+			'Completion date cannot be in the future.'
+		]);
+
+		// Valid slash-separated partial date populates timezone and proceeds to optimistic submit
+		const validCancel = vi.fn();
+		const validForm = new FormData();
+		validForm.set('read_at', '2024/06');
+		const runValid = submit({
+			formData: validForm,
+			formElement: mockFormElement,
+			submitter: null,
+			cancel: validCancel
+		} as never);
+
+		expect(validCancel).not.toHaveBeenCalled();
+		expect(String(validForm.get('timezone') ?? '').length).toBeGreaterThan(0);
+		expect(pendingCalls).toEqual([['shortlist-read-88', true]]);
+		expect(startOptimistic).toHaveBeenCalledTimes(1);
+
+		await (runValid as (arg: unknown) => Promise<void>)({
+			update: vi.fn().mockResolvedValue(undefined),
+			result: { type: 'success', status: 200, data: { message: 'Marked Read.' } }
+		});
+		expect(pendingCalls).toEqual([
+			['shortlist-read-88', true],
+			['shortlist-read-88', false]
+		]);
+	});
+
 	it('orders onBeforeOptimistic, startOptimistic, onAfterOptimistic, and onFinally for focus handoff and rollback', async () => {
 		const events: string[] = [];
 		const undoSubmit = createUndoDecisionSubmit<Record<string, unknown>, { token: string }>({
@@ -733,6 +810,56 @@ describe('reader-form-actions enhancers and reload policy', () => {
 		expect(pendingKeys.has('shortlist-read-77')).toBe(false);
 		expect(markReadSuccess).toHaveBeenCalledTimes(1);
 
+		// Invalid or future read_at dates cancel before setPending or startOptimistic runs
+		const guardedErrors: string[] = [];
+		const guardedPending = vi.fn();
+		const guardedOptimistic = vi.fn();
+		const guardedSubmit = createMarkReadSubmit({
+			bookId: 88,
+			setError: (msg) => guardedErrors.push(msg),
+			setPending: guardedPending,
+			startOptimistic: guardedOptimistic,
+			onSuccess: vi.fn()
+		});
+
+		for (const [invalidDate, expectedMessage] of [
+			['not-a-date', 'Enter a valid completion date (YYYY, YYYY-MM, or YYYY-MM-DD).'],
+			['2024-02-30', 'Enter a valid completion date (YYYY, YYYY-MM, or YYYY-MM-DD).'],
+			['2999-01-01', 'Completion date cannot be in the future.'],
+			['2999-06', 'Completion date cannot be in the future.']
+		] as const) {
+			guardedErrors.length = 0;
+			const invalidForm = new FormData();
+			invalidForm.set('read_at', invalidDate);
+			invalidForm.set('timezone', 'UTC');
+			const cancelInvalid = vi.fn();
+			const resultHandler = guardedSubmit({
+				formData: invalidForm,
+				submitter: null,
+				cancel: cancelInvalid
+			} as never);
+			expect(resultHandler).toBeUndefined();
+			expect(cancelInvalid).toHaveBeenCalledTimes(1);
+			expect(guardedErrors).toEqual([expectedMessage]);
+			expect(guardedPending).not.toHaveBeenCalled();
+			expect(guardedOptimistic).not.toHaveBeenCalled();
+		}
+
+		// Valid partial or full dates pass pre-validation and run optimistic update
+		const validForm = new FormData();
+		validForm.set('read_at', '2024-05');
+		validForm.set('timezone', 'UTC');
+		const cancelValid = vi.fn();
+		const validHandler = guardedSubmit({
+			formData: validForm,
+			submitter: null,
+			cancel: cancelValid
+		} as never);
+		expect(validHandler).toEqual(expect.any(Function));
+		expect(cancelValid).not.toHaveBeenCalled();
+		expect(guardedPending).toHaveBeenCalledWith('shortlist-read-88', true);
+		expect(guardedOptimistic).toHaveBeenCalledTimes(1);
+
 		// 2. createUndoDecisionSubmit: blocks duplicate activation while pending and recovers after error
 		const undoSubmit = createUndoDecisionSubmit({
 			key: 'undo-77',
@@ -839,6 +966,66 @@ describe('reader-form-actions enhancers and reload policy', () => {
 			result: { type: 'success', status: 200, data: { message: 'Verified.' } }
 		});
 		expect(pendingKeys.has('llm-rerank-test')).toBe(false);
+
+		// 3c. embeddings / embeddings-test mutually block duplicate submissions, skip startOptimistic, and preserve transient secret inputs
+		const embPasswordInput = { value: 'sk-unsaved-embedding-key' };
+		const embClearCheckbox = { checked: true };
+		const embFormElement = {
+			querySelectorAll: (selector: string) => {
+				if (selector === 'input[type="password"]') return [embPasswordInput];
+				if (selector.includes('input[type="checkbox"]')) return [embClearCheckbox];
+				return [];
+			}
+		} as unknown as HTMLFormElement;
+		const embStartOptimistic = vi.fn(() => ({ commit: vi.fn(), rollback: vi.fn() }));
+		const embeddingsSubmit = createPendingActionSubmit({
+			key: 'embeddings',
+			isPending,
+			setPending,
+			startOptimistic: embStartOptimistic,
+			announceError: () => {}
+		});
+		const inFlightEmbeddingsTest = embeddingsSubmit({
+			action: new URL('http://bookward.test/?/testEmbeddings'),
+			formData: new FormData(),
+			formElement: embFormElement,
+			submitter: null
+		} as never);
+		expect(pendingKeys.has('embeddings-test')).toBe(true);
+		expect(embStartOptimistic).not.toHaveBeenCalled();
+		const cancelDupEmbeddingsTest = vi.fn();
+		expect(
+			embeddingsSubmit({
+				action: new URL('http://bookward.test/?/testEmbeddings'),
+				formData: new FormData(),
+				formElement: embFormElement,
+				submitter: null,
+				cancel: cancelDupEmbeddingsTest
+			} as never)
+		).toBeUndefined();
+		expect(cancelDupEmbeddingsTest).toHaveBeenCalledTimes(1);
+		const cancelConcurrentEmbeddingsSave = vi.fn();
+		expect(
+			embeddingsSubmit({
+				action: new URL('http://bookward.test/?/configureEmbeddings'),
+				formData: new FormData(),
+				formElement: embFormElement,
+				submitter: null,
+				cancel: cancelConcurrentEmbeddingsSave
+			} as never)
+		).toBeUndefined();
+		expect(cancelConcurrentEmbeddingsSave).toHaveBeenCalledTimes(1);
+		await (inFlightEmbeddingsTest as (arg: unknown) => Promise<void>)({
+			update: vi.fn().mockResolvedValue(undefined),
+			result: {
+				type: 'success',
+				status: 200,
+				data: { message: 'Embedding connection verified.' }
+			}
+		});
+		expect(pendingKeys.has('embeddings-test')).toBe(false);
+		expect(embPasswordInput.value).toBe('sk-unsaved-embedding-key');
+		expect(embClearCheckbox.checked).toBe(true);
 
 		// 4. createSourceEditSubmit: blocks aria-disabled="true" or isPending duplicate submits and recovers after error
 		const ariaDisabledSubmitter = {
@@ -1524,5 +1711,489 @@ describe('Undo decision form enhancement', () => {
 			}
 		]);
 		expect(submitterButton.focus).not.toHaveBeenCalled();
+	});
+
+	it('validates read_at client-side and routes server fieldErrors.read_at with focusFirstInvalidControl in createMarkReadSubmit', async () => {
+		const errors: string[] = [];
+		const fieldErrorsHistory: Array<Record<string, string>> = [];
+		const startOptimistic = vi.fn(() => ({ rollback: vi.fn(), commit: vi.fn() }));
+		const cancelClient = vi.fn();
+
+		let dateInvalid = false;
+		const focusDate = vi.fn();
+		const focusSubmit = vi.fn();
+		const fakeSubmitter = {
+			isConnected: true,
+			hasAttribute: () => false,
+			getAttribute: () => null,
+			focus: focusSubmit
+		} as unknown as HTMLElement;
+		const fakeDateInput = {
+			value: '10/2024',
+			isConnected: true,
+			validity: { badInput: false },
+			closest: () => null,
+			hasAttribute: () => false,
+			focus: focusDate
+		} as unknown as HTMLInputElement;
+		const fakeDoc = {
+			activeElement: fakeSubmitter,
+			body: {},
+			documentElement: {}
+		};
+		const fakeForm = {
+			ownerDocument: fakeDoc,
+			closest: () => null,
+			querySelector: (selector: string) => {
+				if (selector === 'input[name="read_at"]') return fakeDateInput;
+				if (selector.startsWith('[aria-invalid="true"]')) {
+					return dateInvalid ? fakeDateInput : null;
+				}
+				return null;
+			}
+		} as unknown as HTMLFormElement;
+
+		const submit = createMarkReadSubmit({
+			bookId: 55,
+			setError: (msg) => errors.push(msg),
+			setFieldErrors: (fe) => {
+				fieldErrorsHistory.push(fe);
+				dateInvalid = Boolean(fe.read_at);
+			},
+			setPending: () => {},
+			startOptimistic,
+			onSuccess: () => {}
+		});
+
+		// 1. Client-side invalid date cancels before startOptimistic and focuses #mark-read-date
+		const badFormData = new FormData();
+		badFormData.set('read_at', '10/2024');
+		const clientRun = submit({
+			formData: badFormData,
+			formElement: fakeForm,
+			submitter: fakeSubmitter,
+			cancel: cancelClient
+		} as never);
+		expect(clientRun).toBeUndefined();
+		expect(cancelClient).toHaveBeenCalledTimes(1);
+		expect(startOptimistic).not.toHaveBeenCalled();
+		expect(fieldErrorsHistory.at(-1)).toEqual({
+			read_at: 'Enter a valid completion date (YYYY, YYYY-MM, or YYYY-MM-DD).'
+		});
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(focusDate).toHaveBeenCalledTimes(1);
+
+		// 2. Server-side fieldErrors.read_at rolls back and focuses #mark-read-date
+		dateInvalid = false;
+		fakeDateInput.value = '2024-06-01';
+		const validFormData = new FormData();
+		validFormData.set('read_at', '2024-06-01');
+		const serverRun = submit({
+			formData: validFormData,
+			formElement: fakeForm,
+			submitter: fakeSubmitter,
+			cancel: vi.fn()
+		} as never);
+		expect(startOptimistic).toHaveBeenCalledTimes(1);
+		await (serverRun as (arg: unknown) => Promise<void>)({
+			update: vi.fn(),
+			result: {
+				type: 'failure',
+				status: 400,
+				data: {
+					message: 'Completion date cannot be in the future.',
+					fieldErrors: { read_at: 'Completion date cannot be in the future.' }
+				}
+			}
+		});
+		expect(fieldErrorsHistory.at(-1)).toEqual({
+			read_at: 'Completion date cannot be in the future.'
+		});
+		expect(errors.at(-1)).toBe('');
+		expect(focusDate).toHaveBeenCalledTimes(2);
+	});
+});
+
+describe('Consolidated optimistic submit lifecycle parity', () => {
+	it('cancels invalid read_at badInput before pending checks in createMarkReadSubmit and populates timezone when valid', async () => {
+		const errors: string[] = [];
+		const isPending = vi.fn(() => true);
+		const setPending = vi.fn();
+		const startOptimistic = vi.fn();
+		const flushTelemetry = vi.fn();
+
+		const submit = createMarkReadSubmit({
+			bookId: 55,
+			isPending,
+			setError: (msg) => errors.push(msg),
+			setPending,
+			startOptimistic,
+			onSuccess: vi.fn(),
+			flushTelemetry
+		});
+
+		const cancelInvalid = vi.fn();
+		const badDateForm = {
+			querySelector: (selector: string) =>
+				selector === 'input[name="read_at"]' ? { validity: { badInput: true } } : null
+		} as unknown as HTMLFormElement;
+
+		expect(
+			submit({
+				formData: new FormData(),
+				formElement: badDateForm,
+				submitter: null,
+				cancel: cancelInvalid
+			} as never)
+		).toBeUndefined();
+		expect(cancelInvalid).toHaveBeenCalledTimes(1);
+		expect(errors).toEqual([READ_DATE_INPUT_VALIDATION_MESSAGE]);
+		expect(isPending).not.toHaveBeenCalled();
+		expect(setPending).not.toHaveBeenCalled();
+		expect(startOptimistic).not.toHaveBeenCalled();
+		expect(flushTelemetry).not.toHaveBeenCalled();
+
+		// Valid date input populates blank timezone and proceeds through lifecycle
+		isPending.mockReturnValue(false);
+		const validFormData = new FormData();
+		const validDateForm = {
+			querySelector: () => ({ validity: { badInput: false } })
+		} as unknown as HTMLFormElement;
+		const onSuccessResult = vi.fn();
+		const validSubmit = createMarkReadSubmit({
+			bookId: 55,
+			isPending,
+			setError: (msg) => errors.push(msg),
+			setPending,
+			startOptimistic,
+			onSuccess: vi.fn(),
+			onSuccessResult
+		});
+
+		const callback = validSubmit({
+			formData: validFormData,
+			formElement: validDateForm,
+			submitter: null
+		} as never);
+		expect(String(validFormData.get('timezone') ?? '').trim().length).toBeGreaterThan(0);
+
+		await (callback as (arg: unknown) => Promise<void>)({
+			update: vi.fn().mockResolvedValue(undefined),
+			result: { type: 'success', status: 200, data: { message: 'Marked Read.' } }
+		});
+		expect(onSuccessResult).toHaveBeenCalledWith({ message: 'Marked Read.' });
+	});
+
+	it('swallows startOptimistic, rollback, and flushTelemetry failures across all four optimistic enhancers', async () => {
+		// 1. createMarkReadSubmit: rejected flushTelemetry + thrown startOptimistic on success, and thrown rollback on failure
+		const markReadSuccess = vi.fn();
+		const markReadErrors: string[] = [];
+		const markReadSubmit = createMarkReadSubmit({
+			bookId: 101,
+			setError: (msg) => markReadErrors.push(msg),
+			setPending: vi.fn(),
+			startOptimistic: () => {
+				throw new Error('optimistic snapshot failed');
+			},
+			flushTelemetry: async () => {
+				throw new Error('telemetry flush rejected');
+			},
+			onSuccess: markReadSuccess
+		});
+		const runMarkRead = markReadSubmit({ formData: new FormData(), submitter: null } as never);
+		await (runMarkRead as (arg: unknown) => Promise<void>)({
+			update: vi.fn().mockResolvedValue(undefined),
+			result: { type: 'success', status: 200, data: { ok: true } }
+		});
+		expect(markReadSuccess).toHaveBeenCalledTimes(1);
+		expect(markReadErrors).toEqual(['']);
+
+		const markReadRollbackThrow = createMarkReadSubmit({
+			bookId: 102,
+			setError: (msg) => markReadErrors.push(msg),
+			setPending: vi.fn(),
+			startOptimistic: () => ({
+				rollback: () => {
+					throw new Error('rollback crashed');
+				}
+			}),
+			flushTelemetry: () => {
+				throw new Error('sync telemetry throw');
+			},
+			onSuccess: vi.fn()
+		});
+		const runMarkReadFail = markReadRollbackThrow({
+			formData: new FormData(),
+			submitter: null
+		} as never);
+		await (runMarkReadFail as (arg: unknown) => Promise<void>)({
+			update: vi.fn(),
+			result: { type: 'failure', status: 500, data: { message: 'Save failed' } }
+		});
+		expect(markReadErrors.at(-1)).toBe('Save failed');
+
+		// 2. createLibrarrWaitlistSubmit: rejected flushTelemetry + thrown rollback + reloadWorkspace ordering
+		const librarrOrder: string[] = [];
+		const librarrErrors: string[] = [];
+		const librarrSubmit = createLibrarrWaitlistSubmit({
+			bookId: 103,
+			setError: (msg) => librarrErrors.push(msg),
+			setMessage: (msg) => librarrOrder.push(`message:${msg}`),
+			setPending: (_k, val) => librarrOrder.push(`pending:${val}`),
+			startOptimistic: () => {
+				librarrOrder.push('startOptimistic');
+				return {
+					commit: () => librarrOrder.push('commit'),
+					rollback: () => {
+						throw new Error('librarr rollback failed');
+					}
+				};
+			},
+			flushTelemetry: async () => {
+				librarrOrder.push('flushTelemetry');
+				throw new Error('librarr telemetry rejected');
+			},
+			onBeforeReload: () => librarrOrder.push('onBeforeReload'),
+			reloadWorkspace: async () => {
+				librarrOrder.push('reloadWorkspace');
+			},
+			onSuccess: () => librarrOrder.push('onSuccess')
+		});
+		const runLibrarrOk = librarrSubmit({
+			action: new URL('http://bookward.test/?/importLibrar'),
+			formData: new FormData(),
+			submitter: null
+		} as never);
+		await (runLibrarrOk as (arg: unknown) => Promise<void>)({
+			update: vi.fn(async (opts: unknown) => {
+				librarrOrder.push(`update:${JSON.stringify(opts)}`);
+			}),
+			result: {
+				type: 'success',
+				status: 200,
+				data: { reloadWorkspace: true }
+			}
+		});
+		expect(librarrOrder).toEqual([
+			'message:',
+			'pending:true',
+			'startOptimistic',
+			'flushTelemetry',
+			'onBeforeReload',
+			'reloadWorkspace',
+			'update:{"reset":false,"navigate":false,"invalidateAll":false}',
+			'message:Book added to the Librarr wishlist.',
+			'onSuccess',
+			'commit',
+			'pending:false'
+		]);
+
+		const runLibrarrFail = librarrSubmit({
+			action: new URL('http://bookward.test/?/importLibrar'),
+			formData: new FormData(),
+			submitter: null
+		} as never);
+		await (runLibrarrFail as (arg: unknown) => Promise<void>)({
+			update: vi.fn(),
+			result: { type: 'failure', status: 503, data: {} }
+		});
+		expect(librarrErrors.at(-1)).toBe('Librarr could not waitlist that book.');
+
+		// 3. createUndoDecisionSubmit: rejected flushTelemetry + thrown rollback still clears undo key on success and announces on failure
+		const undoCleared: string[] = [];
+		const undoSubmit = createUndoDecisionSubmit({
+			key: 'undo-104',
+			setPending: vi.fn(),
+			startOptimistic: () => ({
+				rollback: () => {
+					throw new Error('undo rollback failed');
+				}
+			}),
+			clearUndoKey: (key) => undoCleared.push(key),
+			announceError: vi.fn(),
+			flushTelemetry: () => Promise.reject(new Error('undo telemetry failed'))
+		});
+		const runUndo = undoSubmit({ formData: new FormData(), submitter: null } as never);
+		await (runUndo as (arg: unknown) => Promise<void>)({
+			update: vi.fn().mockResolvedValue(undefined),
+			result: { type: 'success', status: 200, data: {} }
+		});
+		expect(undoCleared).toEqual(['undo-104']);
+
+		// 4. createPendingActionSubmit: refreshWorkspace fallback + non-Error thrown update() fallback message
+		const pendingAnnounced: string[] = [];
+		const refreshWorkspace = vi.fn().mockResolvedValue(undefined);
+		const pendingSubmit = createPendingActionSubmit({
+			key: 'sync',
+			setPending: vi.fn(),
+			announceError: (msg) => pendingAnnounced.push(msg),
+			refreshWorkspace,
+			startOptimistic: () => ({
+				rollback: () => {
+					throw new Error('pending rollback failed');
+				}
+			}),
+			flushTelemetry: () => Promise.reject(new Error('pending telemetry failed'))
+		});
+		const runPendingThrow = pendingSubmit({
+			action: new URL('http://bookward.test/?/runSync'),
+			formData: new FormData(),
+			submitter: null
+		} as never);
+		await (runPendingThrow as (arg: unknown) => Promise<void>)({
+			update: vi.fn().mockRejectedValue('non-error rejection'),
+			result: { type: 'success', status: 200, data: { reloadWorkspace: true } }
+		});
+		expect(refreshWorkspace).toHaveBeenCalledTimes(1);
+		expect(pendingAnnounced).toEqual([
+			'The request could not be completed. Your change was reverted.'
+		]);
+	});
+
+	it('restores submitter focus only on failure in createMarkReadSubmit and on both outcomes with submit fallback in createLibrarrWaitlistSubmit', async () => {
+		function createMockFocusEnv() {
+			const body = { tagName: 'BODY' };
+			const doc = {
+				body,
+				activeElement: null as unknown,
+				querySelector: vi.fn(() => null)
+			};
+			const makeButton = (disabled = false) => {
+				const btn = {
+					tagName: 'BUTTON',
+					isConnected: true,
+					disabled,
+					tabIndex: 0,
+					getAttribute: () => null,
+					focus: vi.fn(() => {
+						doc.activeElement = btn;
+					})
+				};
+				return btn;
+			};
+			return { doc, body, makeButton };
+		}
+
+		// createMarkReadSubmit: skips focus restore on success (modal closes), restores submitter on failure when focus dropped to body
+		const markEnv = createMockFocusEnv();
+		const markBtn = markEnv.makeButton();
+		markEnv.doc.activeElement = markBtn;
+		const markForm = { ownerDocument: markEnv.doc } as unknown as HTMLFormElement;
+		const markSubmit = createMarkReadSubmit({
+			bookId: 201,
+			setError: vi.fn(),
+			setPending: vi.fn(),
+			startOptimistic: () => ({}),
+			onSuccess: vi.fn()
+		});
+
+		const runMarkSuccess = markSubmit({
+			formData: new FormData(),
+			formElement: markForm,
+			submitter: markBtn as unknown as HTMLElement
+		} as never);
+		markEnv.doc.activeElement = markEnv.body;
+		await (runMarkSuccess as (arg: unknown) => Promise<void>)({
+			update: vi.fn().mockResolvedValue(undefined),
+			result: { type: 'success', status: 200, data: {} }
+		});
+		expect(markBtn.focus).not.toHaveBeenCalled();
+
+		markEnv.doc.activeElement = markBtn;
+		const runMarkFailure = markSubmit({
+			formData: new FormData(),
+			formElement: markForm,
+			submitter: markBtn as unknown as HTMLElement
+		} as never);
+		markEnv.doc.activeElement = markEnv.body;
+		await (runMarkFailure as (arg: unknown) => Promise<void>)({
+			update: vi.fn(),
+			result: { type: 'failure', status: 500, data: { message: 'Engine offline' } }
+		});
+		expect(markBtn.focus).toHaveBeenCalledWith({ preventScroll: true });
+		expect(markEnv.doc.activeElement).toBe(markBtn);
+
+		// createLibrarrWaitlistSubmit: restores focus after success, falling back to enabled submit button when submitter became disabled
+		const librarrEnv = createMockFocusEnv();
+		const primarySubmitter = librarrEnv.makeButton(false);
+		const fallbackSubmitBtn = librarrEnv.makeButton(false);
+		librarrEnv.doc.activeElement = primarySubmitter;
+		const librarrForm = {
+			ownerDocument: librarrEnv.doc,
+			querySelector: (selector: string) =>
+				selector === 'button[type="submit"]:not(:disabled)' ? fallbackSubmitBtn : null
+		} as unknown as HTMLFormElement;
+		const librarrSubmit = createLibrarrWaitlistSubmit({
+			bookId: 202,
+			setError: vi.fn(),
+			setPending: vi.fn()
+		});
+
+		const runLibrarrSuccess = librarrSubmit({
+			action: new URL('http://bookward.test/?/importLibrar'),
+			formData: new FormData(),
+			formElement: librarrForm,
+			submitter: primarySubmitter as unknown as HTMLElement
+		} as never);
+		primarySubmitter.disabled = true;
+		librarrEnv.doc.activeElement = librarrEnv.body;
+		await (runLibrarrSuccess as (arg: unknown) => Promise<void>)({
+			update: vi.fn().mockResolvedValue(undefined),
+			result: { type: 'success', status: 200, data: { message: 'Waitlisted.' } }
+		});
+		expect(primarySubmitter.focus).not.toHaveBeenCalled();
+		expect(fallbackSubmitBtn.focus).toHaveBeenCalledWith({ preventScroll: true });
+		expect(librarrEnv.doc.activeElement).toBe(fallbackSubmitBtn);
+	});
+
+	it('closes MarkReadModal and flushes a Svelte tick before update() mutates page form state', async () => {
+		const callOrder: string[] = [];
+		let dialogOpen = true;
+		const submit = createMarkReadSubmit({
+			bookId: 21,
+			setError: (msg) => {
+				if (msg) callOrder.push(`error:${msg}`);
+			},
+			setPending: () => {},
+			closeModal: () => {
+				dialogOpen = false;
+				callOrder.push('closeModal');
+			},
+			startOptimistic: () => ({
+				beforeUpdate: () => {
+					dialogOpen = false;
+					callOrder.push('beforeUpdate');
+				},
+				commit: () => callOrder.push('commit'),
+				rollback: () => callOrder.push('rollback')
+			}),
+			onSuccess: () => callOrder.push('onSuccess')
+		});
+
+		const runFailure = submit({ formData: new FormData(), submitter: null } as never);
+		await (runFailure as (arg: unknown) => Promise<void>)({
+			update: vi.fn(),
+			result: { type: 'failure', status: 400, data: { message: 'Invalid read date.' } }
+		});
+		expect(dialogOpen).toBe(true);
+		expect(callOrder).toEqual(['rollback', 'error:Invalid read date.']);
+
+		callOrder.length = 0;
+		const runSuccess = submit({ formData: new FormData(), submitter: null } as never);
+		await (runSuccess as (arg: unknown) => Promise<void>)({
+			update: vi.fn(async () => {
+				expect(dialogOpen).toBe(false);
+				callOrder.push('update');
+			}),
+			result: { type: 'success', status: 200, data: { message: 'Marked as read.' } }
+		});
+		expect(callOrder).toEqual([
+			'closeModal',
+			'beforeUpdate',
+			'update',
+			'onSuccess',
+			'commit'
+		]);
 	});
 });

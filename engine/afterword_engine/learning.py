@@ -8,15 +8,19 @@ treating a missing action as a negative label.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
 import re
 import sqlite3
+import threading
 import uuid
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
+from pathlib import Path
 from typing import Any
 
 from .database import (
@@ -53,7 +57,7 @@ from .run_metadata import (
     is_discovery_exposure_snapshot,
     is_discovery_run_metadata,
 )
-from .tenancy import current_profile_id
+from .tenancy import current_profile_id, profile_database_path
 
 
 LOGGER = logging.getLogger(__name__)
@@ -74,6 +78,7 @@ HISTORICAL_READ_SOURCES = frozenset(
     {
         "manual_history",
         "goodreads_csv",
+        "goodreads_rss",
         "storygraph_csv",
         "bookwyrm_csv",
         "calibre_csv",
@@ -239,6 +244,7 @@ def create_recommendation_run(
     surface: str | None = None,
     ranking_metadata: dict[str, Any] | None = None,
     discovery_slate_metadata: dict[str, Any] | None = None,
+    llm_rerank_state: dict[str, Any] | None = None,
     decision_evidence: dict[str, Any] | None = None,
     candidate_match_keys: Mapping[int, Any] | None = None,
 ) -> str:
@@ -299,6 +305,22 @@ def create_recommendation_run(
         metadata["interaction_learning"] = ranking_metadata
     if discovery_slate_metadata:
         metadata["discovery_slate"] = discovery_slate_metadata
+    if llm_rerank_state:
+        rerank_state_copy = dict(llm_rerank_state)
+        metadata["llm_rerank"] = rerank_state_copy
+        try:
+            encoded_probe = json.dumps(
+                metadata, sort_keys=True, separators=(",", ":"), allow_nan=False
+            )
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Event metadata must be JSON serializable") from exc
+        if (
+            len(encoded_probe.encode("utf-8")) > MAX_METADATA_BYTES
+            and "payload" in rerank_state_copy
+        ):
+            metadata["llm_rerank"] = {
+                k: v for k, v in rerank_state_copy.items() if k != "payload"
+            }
     now = utc_now()
     with transaction() as con:
         con.execute(
@@ -772,7 +794,34 @@ def _read_time(value: Any):
             or raw[10:11] not in ("T", "t", " ")
             or raw[13:14] != ":"
         ):
-            return None, False
+            try:
+                rfc_parsed = parsedate_to_datetime(raw)
+            except (TypeError, ValueError, IndexError, OverflowError):
+                return None, False
+            if rfc_parsed is None:
+                return None, False
+            try:
+                utc_dt = (
+                    rfc_parsed.replace(tzinfo=UTC)
+                    if rfc_parsed.tzinfo is None
+                    else rfc_parsed.astimezone(UTC)
+                )
+            except OverflowError:
+                return None, False
+            if not (1000 <= utc_dt.year <= 9999):
+                return None, False
+            if (
+                rfc_parsed.hour == 0
+                and rfc_parsed.minute == 0
+                and rfc_parsed.second == 0
+                and rfc_parsed.microsecond == 0
+            ):
+                utc_day = utc_dt.date()
+                return (
+                    datetime(utc_day.year, utc_day.month, utc_day.day, tzinfo=UTC),
+                    True,
+                )
+            return utc_dt, False
         if len(raw) > 19 and raw[19:20] in (".", ",") and not raw[20:21].isdigit():
             return None, False
         if raw[-1:] in ("Z", "z"):
@@ -1192,6 +1241,234 @@ def _read_event_key_for_candidate(
     return f"read:{read_id:08d}:{candidate_id}"
 
 
+def load_read_events_for_read_in_connection(
+    con,
+    read_id: int,
+    *,
+    manual_read_glob: str | None = None,
+) -> list[dict[str, Any]]:
+    """Load ``read`` recommendation_events linked to ``read_id`` via index seeks."""
+
+    read_id_int = int(read_id)
+    exact_key = f"read:{read_id_int:08d}"
+    prefix_lo = f"{exact_key}:"
+    prefix_hi = f"{exact_key};"
+    prefix_glob = f"{exact_key}:*"
+    effective_manual_glob = (
+        manual_read_glob
+        if manual_read_glob is not None
+        else f"manual-read:*:{read_id_int:08d}"
+    )
+    if not effective_manual_glob.startswith("manual-read:"):
+        raise ValueError("manual_read_glob must start with 'manual-read:'")
+    return [
+        dict(item)
+        for item in con.execute(
+            "SELECT * FROM recommendation_events "
+            "WHERE id IN ("
+            "SELECT id FROM recommendation_events WHERE event_key = ? "
+            "UNION "
+            "SELECT id FROM recommendation_events "
+            "WHERE event_key >= ? AND event_key < ? AND event_key GLOB ? "
+            "UNION "
+            "SELECT id FROM recommendation_events "
+            "WHERE event_key >= 'manual-read:' AND event_key < 'manual-read;' "
+            "AND event_key GLOB ? "
+            "UNION "
+            "SELECT event_id FROM recommendation_outcomes WHERE read_id = ?"
+            ") AND +event_type = 'read' "
+            "ORDER BY id ASC",
+            (
+                exact_key,
+                prefix_lo,
+                prefix_hi,
+                prefix_glob,
+                effective_manual_glob,
+                read_id_int,
+            ),
+        ).fetchall()
+    ]
+
+
+_CANDIDATE_IDENTITY_CACHE_MAX_ENTRIES = 8
+_CANDIDATE_IDENTITY_CACHE: OrderedDict[
+    str,
+    tuple[bytes, AsymmetricIdentityLookup, dict[str, tuple[int, ...]]],
+] = OrderedDict()
+_CANDIDATE_IDENTITY_CACHE_LOCK = threading.Lock()
+
+
+def _connection_database_cache_key(con) -> str:
+    try:
+        cur = con.cursor()
+        try:
+            cur.row_factory = None
+            db_rows = cur.execute("PRAGMA database_list").fetchall()
+        finally:
+            cur.close()
+        for _seq, name, filename in db_rows:
+            if name == "main":
+                if filename:
+                    return str(Path(filename).resolve())
+                return f":memory:{id(con)}"
+    except Exception:
+        pass
+    return str(profile_database_path().resolve())
+
+
+def _candidate_quality_attribution_sql_parts(con) -> tuple[str, str]:
+    available = {
+        str(col[1])
+        for col in con.execute("PRAGMA table_info(candidate_quality)").fetchall()
+    }
+    ol_expr = "q.openlibrary_work_id" if "openlibrary_work_id" in available else "''"
+    provider_id_expr = "q.provider_id" if "provider_id" in available else "''"
+    verified_expr = (
+        "COALESCE(q.isbn_verified,0)" if "isbn_verified" in available else "0"
+    )
+    version_expr = "q.audit_version" if "audit_version" in available else "''"
+    non_quarantine_ol = (
+        f"CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN {ol_expr} ELSE '' END"
+    )
+    non_quarantine_work = (
+        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.work_id ELSE '' END"
+    )
+    non_quarantine_provider = (
+        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.provider ELSE '' END"
+    )
+    non_quarantine_provider_id = (
+        f"CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN {provider_id_expr} ELSE '' END"
+    )
+    non_quarantine_isbn13 = (
+        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.isbn13 ELSE '' END"
+    )
+    non_quarantine_isbn10 = (
+        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.isbn10 ELSE '' END"
+    )
+    non_quarantine_verified = (
+        f"CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN {verified_expr} ELSE 0 END"
+    )
+    json_expr = (
+        "json_array("
+        "c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,"
+        f"{non_quarantine_ol},{non_quarantine_work},{non_quarantine_provider},"
+        f"{non_quarantine_provider_id},{non_quarantine_isbn13},{non_quarantine_isbn10},"
+        f"{non_quarantine_verified},q.quality_status,{version_expr}"
+        ")"
+    )
+    select_projection = (
+        f"{non_quarantine_ol} AS quality_openlibrary_work_id,"
+        f"{non_quarantine_work} AS quality_work_id,"
+        f"{non_quarantine_provider} AS quality_provider,"
+        f"{non_quarantine_provider_id} AS quality_provider_id,"
+        f"{non_quarantine_isbn13} AS quality_isbn13,"
+        f"{non_quarantine_isbn10} AS quality_isbn10,"
+        f"{non_quarantine_verified} AS quality_isbn_verified,"
+        f"q.quality_status quality_status,{version_expr} quality_audit_version"
+    )
+    return json_expr, select_projection
+
+
+def _cached_candidate_identity_lookup_in_connection(
+    con,
+) -> tuple[AsymmetricIdentityLookup, dict[str, tuple[int, ...]], str]:
+    json_expr, select_projection = _candidate_quality_attribution_sql_parts(con)
+    cur = con.cursor()
+    try:
+        cur.row_factory = lambda _cursor, record: record[0]
+        json_rows: list[str] = cur.execute(
+            f"SELECT {json_expr} "
+            "FROM candidates c "
+            "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+            "ORDER BY c.id ASC"
+        ).fetchall()
+    finally:
+        cur.close()
+    fingerprint = hashlib.sha256(
+        "\n".join((str(len(json_rows)), *json_rows)).encode("utf-8")
+    ).digest()
+    database_key = _connection_database_cache_key(con)
+    with _CANDIDATE_IDENTITY_CACHE_LOCK:
+        cached = _CANDIDATE_IDENTITY_CACHE.get(database_key)
+        if cached is not None and cached[0] == fingerprint:
+            _CANDIDATE_IDENTITY_CACHE.move_to_end(database_key)
+            return cached[1], cached[2], select_projection
+
+    exact_keys_set: set[tuple[str, ...]] = set()
+    any_keys_set: set[tuple[str, ...]] = set()
+    by_exact: dict[tuple[str, ...], list[object]] = {}
+    by_any: dict[tuple[str, ...], list[object]] = {}
+    by_identity_raw: dict[str, list[int]] = {}
+    for raw_json in json_rows:
+        (
+            raw_id,
+            title,
+            author,
+            source_url,
+            isbn13,
+            isbn10,
+            q_ol_work_id,
+            q_work_id,
+            q_provider,
+            q_provider_id,
+            q_isbn13,
+            q_isbn10,
+            q_isbn_verified,
+            q_status,
+            q_audit_version,
+        ) = json.loads(raw_json)
+        cand_id = int(raw_id)
+        identity_row = {
+            "id": cand_id,
+            "title": title,
+            "author": author,
+            "source_url": source_url,
+            "isbn13": isbn13,
+            "isbn10": isbn10,
+            "quality_openlibrary_work_id": q_ol_work_id,
+            "quality_work_id": q_work_id,
+            "quality_provider": q_provider,
+            "quality_provider_id": q_provider_id,
+            "quality_isbn13": q_isbn13,
+            "quality_isbn10": q_isbn10,
+            "quality_isbn_verified": q_isbn_verified,
+            "quality_status": q_status,
+            "quality_audit_version": q_audit_version,
+        }
+        cand_exact, cand_prefix = book_row_exact_and_prefix_match_keys(identity_row)
+        for key in cand_exact:
+            exact_keys_set.add(key)
+            any_keys_set.add(key)
+            by_exact.setdefault(key, []).append(cand_id)
+            by_any.setdefault(key, []).append(cand_id)
+        for key in cand_prefix:
+            any_keys_set.add(key)
+            by_any.setdefault(key, []).append(cand_id)
+        cand_book_id = book_identity(title, author)
+        if cand_book_id != "\x1f":
+            by_identity_raw.setdefault(cand_book_id, []).append(cand_id)
+
+    lookup = AsymmetricIdentityLookup(
+        exact_match_keys=frozenset(exact_keys_set),
+        any_match_keys=frozenset(any_keys_set),
+        rows_by_exact_key={key: tuple(ids) for key, ids in by_exact.items()},
+        rows_by_any_key={key: tuple(ids) for key, ids in by_any.items()},
+    )
+    ids_by_book_identity = {
+        key: tuple(ids) for key, ids in by_identity_raw.items()
+    }
+    with _CANDIDATE_IDENTITY_CACHE_LOCK:
+        _CANDIDATE_IDENTITY_CACHE[database_key] = (
+            fingerprint,
+            lookup,
+            ids_by_book_identity,
+        )
+        _CANDIDATE_IDENTITY_CACHE.move_to_end(database_key)
+        while len(_CANDIDATE_IDENTITY_CACHE) > _CANDIDATE_IDENTITY_CACHE_MAX_ENTRIES:
+            _CANDIDATE_IDENTITY_CACHE.popitem(last=False)
+    return lookup, ids_by_book_identity, select_projection
+
+
 def _enrich_single_read_identity_row(con, read_row: Mapping[str, Any]) -> dict[str, Any]:
     from .ingestion import read_identity_rows_with_current_verified_work_ids
 
@@ -1230,31 +1507,61 @@ def select_best_candidate_for_read_in_connection(
     )
     read_isbn_keys = _isbn_match_keys(enriched_read)
     read_exact, read_prefix = book_row_exact_and_prefix_match_keys(enriched_read)
+    extra_fallback_identities: set[str] = set()
     for extra in extra_match_rows:
         if not extra:
             continue
         extra_exact, extra_prefix = book_row_exact_and_prefix_match_keys(extra)
-        read_exact = read_exact | extra_exact
-        read_prefix = read_prefix | extra_prefix
-    matched_by_id: dict[int, dict[str, Any]] = {}
-    quality_projection = _candidate_quality_attribution_projection(con)
-    for item in con.execute(
-        "SELECT c.id,c.title,c.author,c.source_url,c.status,c.score,c.isbn13,c.isbn10,"
-        f"{quality_projection} "
-        "FROM candidates c "
-        "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
-        "ORDER BY c.id ASC"
-    ).fetchall():
-        row_dict = dict(item)
-        cand_exact, cand_prefix = book_row_exact_and_prefix_match_keys(row_dict)
-        if (
-            (
-                exact_identity != "\x1f"
-                and book_identity(row_dict["title"], row_dict["author"]) == exact_identity
+        if extra_exact or extra_prefix:
+            read_exact = read_exact | extra_exact
+            read_prefix = read_prefix | extra_prefix
+        else:
+            extra_identity = book_identity(
+                extra.get("title", ""), extra.get("author", "")
             )
-            or bool(read_exact & (cand_exact | cand_prefix))
-            or bool(read_prefix & cand_exact)
-        ):
+            if extra_identity != "\x1f":
+                extra_fallback_identities.add(extra_identity)
+
+    if (
+        not read_exact
+        and not read_prefix
+        and exact_identity == "\x1f"
+        and not extra_fallback_identities
+    ):
+        return None, None
+
+    candidate_lookup, ids_by_book_identity, quality_projection = (
+        _cached_candidate_identity_lookup_in_connection(con)
+    )
+    matched_ids: set[int] = {
+        int(cand_id)
+        for cand_id in candidate_lookup.matching_rows(
+            enriched_read,
+            candidate_keys=(read_exact, read_prefix),
+        )
+    }
+    if exact_identity != "\x1f":
+        matched_ids.update(ids_by_book_identity.get(exact_identity, ()))
+    for extra_identity in extra_fallback_identities:
+        matched_ids.update(ids_by_book_identity.get(extra_identity, ()))
+    if not matched_ids:
+        return None, None
+
+    matched_by_id: dict[int, dict[str, Any]] = {}
+    sorted_ids = sorted(matched_ids)
+    for start in range(0, len(sorted_ids), 500):
+        chunk = sorted_ids[start : start + 500]
+        placeholders = ",".join("?" for _ in chunk)
+        for item in con.execute(
+            "SELECT c.id,c.title,c.author,c.source_url,c.status,c.score,c.isbn13,c.isbn10,"
+            f"{quality_projection} "
+            "FROM candidates c "
+            "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+            f"WHERE c.id IN ({placeholders}) "
+            "ORDER BY c.id ASC",
+            chunk,
+        ).fetchall():
+            row_dict = dict(item)
             matched_by_id[int(row_dict["id"])] = row_dict
 
     if not matched_by_id:
@@ -1337,22 +1644,7 @@ def sync_read_rating_in_connection(
     if read_time is None and source not in HISTORICAL_READ_SOURCES:
         read_time, day_precision = _read_time(read.get("created_at"))
 
-    existing_events = [
-        dict(item)
-        for item in con.execute(
-            "SELECT * FROM recommendation_events "
-            "WHERE event_type='read' AND ("
-            "event_key=? OR event_key GLOB ? OR event_key GLOB ? OR "
-            "id IN (SELECT event_id FROM recommendation_outcomes WHERE read_id=?)"
-            ") ORDER BY id",
-            (
-                f"read:{read_id:08d}",
-                f"read:{read_id:08d}:*",
-                f"manual-read:*:{read_id:08d}",
-                read_id,
-            ),
-        ).fetchall()
-    ]
+    existing_events = load_read_events_for_read_in_connection(con, read_id)
 
     events_updated = outcomes_created = outcomes_updated = 0
     if existing_events:
@@ -1689,23 +1981,11 @@ def reconcile_read_outcomes_in_connection(
 
     read_id = int(read_row["id"])
     label_placeholders = ",".join("?" for _ in READ_OUTCOME_LABEL_KINDS)
-    existing_events = [
-        dict(item)
-        for item in con.execute(
-            "SELECT id,event_key,candidate_id,run_id,value,source,metadata,occurred_at "
-            "FROM recommendation_events "
-            "WHERE event_type='read' AND ("
-            "event_key=? OR event_key GLOB ? OR event_key GLOB ? OR "
-            "id IN (SELECT event_id FROM recommendation_outcomes WHERE read_id=?)"
-            ") ORDER BY id ASC",
-            (
-                f"read:{read_id:08d}",
-                f"read:{read_id:08d}:*",
-                f"manual-read:[0-9]*:{read_id:08d}",
-                read_id,
-            ),
-        ).fetchall()
-    ]
+    existing_events = load_read_events_for_read_in_connection(
+        con,
+        read_id,
+        manual_read_glob=f"manual-read:[0-9]*:{read_id:08d}",
+    )
     read_time, day_precision = _read_time(read_row.get("read_at"))
     source_name = str(read_row.get("source") or "").strip().casefold()
     if read_time is None and source_name not in HISTORICAL_READ_SOURCES:

@@ -1744,14 +1744,14 @@ describe("+page.svelte drained-slice refills, page-size clamping, single retry a
           await waitFor(() => !document.querySelector('[data-book-card="' + id + '"]'), "filtered card " + id + " removed");
         }
         await waitFor(
-          () => document.querySelectorAll('main [role="alert"]').length > 0,
+          () => document.querySelectorAll('main [role="alert"]:not(.sr-only)').length > 0,
           "filtered refill error alert",
         );
         await wait(40);
         h.flush();
 
         // Exactly ONE alert, ONE Try again button, NO false "No books match these filters", automatic refills stopped (exactly 1 fetch), and focus is not BODY!
-        const filteredErrorAlertCount = document.querySelectorAll('main [role="alert"]').length;
+        const filteredErrorAlertCount = document.querySelectorAll('main [role="alert"]:not(.sr-only)').length;
         const filteredErrorTryAgainCount = Array.from(document.querySelectorAll("main button")).filter(
           (b) => (b.textContent ?? "").trim() === "Try again",
         ).length;

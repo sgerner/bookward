@@ -1,6 +1,6 @@
 <script lang="ts">
   import { enhance, type SubmitFunction } from "$app/forms";
-  import { onDestroy, untrack } from "svelte";
+  import { onDestroy, tick, untrack } from "svelte";
   import { fade, fly } from "svelte/transition";
   import {
     BookOpen,
@@ -11,11 +11,21 @@
     Search,
     X,
   } from "@lucide/svelte";
+  import FormField from "#lib/components/FormField.svelte";
   import ModalDialog from "#lib/components/ModalDialog.svelte";
   import ProfileField from "#lib/components/ProfileField.svelte";
   import StatusRegion from "#lib/components/StatusRegion.svelte";
   import type { FocusTarget } from "#lib/actions/modal-focus.js";
-  import { payloadErrorMessage } from "#lib/client-errors.js";
+  import {
+    clientFetchErrorMessage,
+    payloadErrorMessage,
+  } from "#lib/client-errors.js";
+  import { focusFirstInvalidControl } from "#lib/form-errors.js";
+  import {
+    captureRetryFocusContext,
+    parkRetryFocusTarget,
+    reconcileRetryFocusAfterUpdate,
+  } from "#lib/pending-focus.js";
   import {
     buildLibrarrDownloadPayload,
     canRetryLibrarrSearch,
@@ -105,6 +115,7 @@
   let librarrSearchState = $state<"idle" | "searching" | "ready" | "error">(
     "idle",
   );
+  let librarrQueryError = $state("");
   let librarrSearchError = $state("");
   let librarrQueryInvalid = $state(false);
   let librarrStatusSeq = $state(0);
@@ -115,7 +126,11 @@
   let librarrAddingKey = $state<string | null>(null);
   let librarrBulkAdding = $state(false);
   let librarrAdded = $state<Set<string>>(new Set());
+  let searchInputEl = $state<HTMLInputElement | null>(null);
+  let searchSubmitButtonEl = $state<HTMLButtonElement | null>(null);
+  let searchErrorContainerEl = $state<HTMLDivElement | null>(null);
   let librarrSearchAbortController: AbortController | null = null;
+  let librarrSearchFormEl = $state<HTMLFormElement | null>(null);
   let handledSearchTrigger = -1;
 
   function setLibrarrModalMessage(next: string) {
@@ -160,6 +175,7 @@
     librarrQuery = restored;
     librarrSearchedQuery = restored;
     librarrQueryInvalid = false;
+    librarrQueryError = "";
     librarrSearchError = "";
     librarrWaitlistError = "";
     setLibrarrModalMessage("");
@@ -167,6 +183,7 @@
   }
 
   function handleQueryInput() {
+    if (librarrQueryError) librarrQueryError = "";
     if (librarrQueryInvalid && librarrQuery.trim().length >= 2) {
       librarrQueryInvalid = false;
       librarrSearchError = "";
@@ -281,7 +298,7 @@
       : null;
   }
 
-  const highConfidenceLibrarrResults = $derived(
+  const allHighConfidenceLibrarrResults = $derived(
     librarrResults
       .map((result, index) => ({ result, index, score: resultScore(result) }))
       .filter(
@@ -290,12 +307,20 @@
       ),
   );
 
+  const highConfidenceLibrarrResults = $derived(
+    allHighConfidenceLibrarrResults.filter(
+      (item) => !librarrAdded.has(resultIdentity(item.result)),
+    ),
+  );
+
   const librarrStatusMessage = $derived(
     formatLibrarrSearchStatus({
       state: librarrSearchState,
       resultCount: librarrResults.length,
       mediaType: librarrSearchedMediaType,
-      errorMessage: librarrQueryInvalid ? librarrSearchError : undefined,
+          errorMessage: librarrQueryInvalid
+            ? (librarrQueryError || librarrSearchError)
+            : undefined,
     }),
   );
 
@@ -320,6 +345,20 @@
     return `${resultIdentity(result)}-${index}`;
   }
 
+  function moveFocusBeforeSearchErrorUnmount(): HTMLElement | null {
+    if (
+      typeof document !== "undefined" &&
+      searchErrorContainerEl &&
+      document.activeElement instanceof Node &&
+      searchErrorContainerEl.contains(document.activeElement)
+    ) {
+      const target = searchSubmitButtonEl ?? searchInputEl;
+      target?.focus();
+      return target;
+    }
+    return null;
+  }
+
   function handleLibrarrMediaTypeChange(event: Event) {
     const nextMediaType: MediaType =
       (event.currentTarget as HTMLSelectElement).value === "ebook"
@@ -332,18 +371,31 @@
       void searchLibrarr();
       return;
     }
+    moveFocusBeforeSearchErrorUnmount();
     librarrSearchedMediaType = action.searchedMediaType;
     librarrResults = [];
     librarrAdded = new Set();
     librarrSearchState = action.state;
     librarrQueryInvalid = false;
+    librarrQueryError = "";
     librarrSearchError = "";
     librarrWaitlistError = "";
     setLibrarrModalMessage("");
   }
 
-  async function searchLibrarr() {
+  function getLibrarrDialogElement(): HTMLElement | null {
+    if (typeof document === "undefined") return null;
+    return document.querySelector<HTMLElement>(
+      'dialog[open][aria-labelledby="librarr-search-title"]',
+    );
+  }
+
+  async function searchLibrarr(options: { fromRetry?: boolean } = {}) {
     const query = librarrQuery.trim();
+    const dialogScope = options.fromRetry ? getLibrarrDialogElement() : null;
+    const focusContext = options.fromRetry
+      ? captureRetryFocusContext({ scope: dialogScope })
+      : null;
     abortActiveSearch();
     if (query.length < 2) {
       librarrResults = [];
@@ -351,10 +403,17 @@
       librarrQueryInvalid = true;
       librarrStatusSeq += 1;
       librarrSearchState = "error";
-      librarrSearchError = "Enter at least two characters.";
+      librarrQueryError = "Enter at least two characters.";
+      librarrSearchError = "";
       librarrWaitlistError = "";
       setLibrarrModalMessage("");
+      await tick();
+      focusFirstInvalidControl(librarrSearchFormEl);
       return;
+    }
+    const parkedRetryTarget = moveFocusBeforeSearchErrorUnmount();
+    if (focusContext && parkedRetryTarget) {
+      focusContext.parkedTarget = parkedRetryTarget;
     }
     const searchedMediaType = librarrMediaType;
     librarrSearchedMediaType = searchedMediaType;
@@ -364,10 +423,23 @@
     librarrResults = [];
     librarrAdded = new Set();
     librarrQueryInvalid = false;
+    librarrQueryError = "";
     librarrSearchState = "searching";
     librarrSearchError = "";
     librarrWaitlistError = "";
     setLibrarrModalMessage("");
+    if (focusContext) {
+      void tick().then(() => {
+        if (!open || librarrSearchAbortController !== controller) return;
+        const activeDialog = getLibrarrDialogElement();
+        parkRetryFocusTarget(
+          focusContext,
+          ["[data-librarr-search-submit]", "[data-modal-initial-focus]"],
+          activeDialog,
+        );
+      });
+    }
+    let settledForFocus = false;
     try {
       const params = new URLSearchParams({
         q: query,
@@ -409,6 +481,7 @@
           : [];
         if (librarrSearchAbortController === controller) {
           librarrSearchState = "ready";
+          settledForFocus = true;
         }
       } else {
         if (!response.ok) {
@@ -429,15 +502,41 @@
         );
         librarrSearchState = outcome.state;
         librarrSearchError = outcome.error;
+        settledForFocus = true;
       }
     } catch (error) {
       if (controller.signal.aborted || librarrSearchAbortController !== controller) return;
       librarrSearchState = "error";
-      librarrSearchError =
-        error instanceof Error ? error.message : "Librarr search failed.";
+      librarrSearchError = clientFetchErrorMessage(
+        error,
+        "Librarr search failed.",
+      );
+      settledForFocus = true;
     } finally {
       if (librarrSearchAbortController === controller) {
         librarrSearchAbortController = null;
+      }
+      if (focusContext && settledForFocus && open) {
+        await tick();
+        if (open) {
+          const activeDialog = getLibrarrDialogElement();
+          reconcileRetryFocusAfterUpdate({
+            context: focusContext,
+            outcome: librarrSearchState === "error" ? "error" : "ready",
+            retryTargets: [
+              "[data-librarr-retry]",
+              "[data-librarr-search-submit]",
+              "[data-modal-initial-focus]",
+            ],
+            recoveryTargets: [
+              '[data-librarr-result-action]:not([aria-disabled="true"])',
+              '[data-librarr-waitlist-submit]:not([aria-disabled="true"])',
+              "[data-modal-initial-focus]",
+              "[data-librarr-search-submit]",
+            ],
+            scope: activeDialog,
+          });
+        }
       }
     }
   }
@@ -460,6 +559,7 @@
     librarrAddingKey = identity;
     librarrAdded = new Set([...librarrAdded, identity]);
     librarrQueryInvalid = false;
+    librarrQueryError = "";
     librarrSearchError = "";
     librarrWaitlistError = "";
     setLibrarrModalMessage("");
@@ -497,9 +597,10 @@
         { detached: detachedDownload },
       );
       if (closeAfter) {
-        announceActionSuccess(`${resultTitle(result)} added to Librarr.`);
         closeModal();
-      } else {
+        await tick();
+        announceActionSuccess(`${resultTitle(result)} added to Librarr.`);
+      } else if (!librarrBulkAdding) {
         setLibrarrModalMessage(`${resultTitle(result)} added to Librarr.`);
       }
       return "added";
@@ -507,10 +608,10 @@
       const nextAdded = new Set(librarrAdded);
       nextAdded.delete(identity);
       librarrAdded = nextAdded;
-      librarrSearchError =
-        error instanceof Error
-          ? error.message
-          : "Librarr could not add that book.";
+      librarrSearchError = clientFetchErrorMessage(
+        error,
+        "Librarr could not add that book.",
+      );
       return "failed";
     } finally {
       if (librarrAddingKey === identity) librarrAddingKey = null;
@@ -527,13 +628,15 @@
       return;
     librarrBulkAdding = true;
     librarrQueryInvalid = false;
+    librarrQueryError = "";
     librarrSearchError = "";
     librarrWaitlistError = "";
     setLibrarrModalMessage("");
     let added = 0;
     let alreadyAdded = 0;
     let failed = 0;
-    for (const item of highConfidenceLibrarrResults) {
+    const pendingMatches = [...highConfidenceLibrarrResults];
+    for (const item of pendingMatches) {
       const outcome = await addLibrarrResult(item.result, item.index, false);
       if (outcome === "added") added += 1;
       else if (outcome === "already_added") alreadyAdded += 1;
@@ -554,10 +657,11 @@
       }
     } else if (added || alreadyAdded) {
       const completedCount = added || alreadyAdded;
+      closeModal();
+      await tick();
       announceActionSuccess(
         `${completedCount} high-confidence match${completedCount === 1 ? "" : "es"} added to Librarr.`,
       );
-      closeModal();
     }
   }
 
@@ -579,6 +683,7 @@
       librarrSearchedMediaType = defaultMediaType;
       librarrResults = [];
       librarrQueryInvalid = false;
+      librarrQueryError = "";
       librarrSearchState = "idle";
       librarrSearchError = "";
       librarrWaitlistError = "";
@@ -624,26 +729,41 @@
     </div>
     <div class="min-w-0 p-4 sm:p-6 [@media(min-height:28rem)]:max-h-[calc(100dvh-11rem)] [@media(min-height:28rem)]:min-h-0 [@media(min-height:28rem)]:flex-1 [@media(min-height:28rem)]:overflow-y-auto">
       <form
-        class="flex flex-col gap-3 sm:flex-row sm:items-center"
+        bind:this={librarrSearchFormEl}
+        novalidate
+        class="flex flex-col gap-3 sm:flex-row sm:items-start"
         onsubmit={(event) => {
           event.preventDefault();
           void searchLibrarr();
         }}
       >
-        <label
-          class="input flex min-h-12 min-w-0 flex-1 cursor-text items-center gap-2 py-0!"
-          ><Search size={17} class="shrink-0 text-surface-600-400" /><input
-            id="librarr-query"
-            class="input-ghost min-h-12 min-w-0 flex-1 self-stretch"
-            data-modal-initial-focus
-            bind:value={librarrQuery}
-            oninput={handleQueryInput}
-            aria-label="Search Librarr by title or author"
-            aria-invalid={librarrQueryInvalid ? "true" : undefined}
-            aria-describedby={librarrQueryInvalid ? "librarr-search-error" : undefined}
-            placeholder="Search title or author"
-          /></label
+        <FormField
+          id="librarr-search-query"
+          class="min-w-0 flex-1 grid gap-1.5"
+          hint="Enter at least two characters to search by title or author."
+          error={librarrQueryError}
+          errorRole={librarrQueryInvalid ? null : "alert"}
+          describedBy={librarrSearchError ? "librarr-search-error" : undefined}
         >
+          {#snippet children(field)}
+            <label
+              for="librarr-search-query"
+              class="input flex min-h-12 min-w-0 flex-1 cursor-text items-center gap-2 py-0!"
+            >
+              <span class="sr-only">Search Librarr by title or author</span>
+              <Search size={17} class="shrink-0 text-surface-600-400" aria-hidden="true" /><input
+                {...field}
+                class="input-ghost min-h-12 min-w-0 flex-1 self-stretch"
+                minlength="2"
+                data-modal-initial-focus
+                bind:value={librarrQuery}
+                oninput={handleQueryInput}
+                aria-label="Search Librarr by title or author"
+                placeholder="Search title or author"
+              />
+            </label>
+          {/snippet}
+        </FormField>
         <label class="sr-only" for="librarr-media-type">Format</label
         ><select
           id="librarr-media-type"
@@ -655,7 +775,9 @@
           ></select
         >
         <button
+          bind:this={searchSubmitButtonEl}
           type="submit"
+          data-librarr-search-submit
           class="btn btn-reflow min-h-12 preset-filled-primary-500"
           aria-busy={librarrSearchState === "searching"}
           >{#if librarrSearchState === "searching"}<RefreshCw
@@ -701,30 +823,33 @@
         </div>{/if}
       {#if librarrSearchError}<div
           id="librarr-search-error"
+          bind:this={searchErrorContainerEl}
           in:fly={{ y: -8, duration: motionDuration(180) }}
           class="mt-4 flex flex-wrap items-center justify-between gap-3 preset-tonal-error p-3 text-sm"
           role={librarrQueryInvalid ? undefined : "alert"}
         >
           <div class="flex min-w-0 flex-1 items-start gap-2">
-            <CircleQuestionMark size={16} class="mt-0.5 shrink-0" />
+            <CircleQuestionMark size={16} class="mt-0.5 shrink-0" aria-hidden="true" />
             <span class="text-reflow">{librarrSearchError}</span>
           </div>
           {#if canRetryLibrarrSearch(librarrSearchState, librarrQuery)}
             <button
               type="button"
+              data-librarr-retry
               class="btn btn-sm min-h-9 shrink-0 preset-tonal-surface"
-              onclick={() => void searchLibrarr()}
+              onclick={() => void searchLibrarr({ fromRetry: true })}
             >
               <RefreshCw size={14} /> Retry
             </button>
           {/if}
         </div>{/if}
       {#if librarrWaitlistError}<div
+          id="librarr-waitlist-error"
           in:fly={{ y: -8, duration: motionDuration(180) }}
           class="mt-4 flex items-start gap-2 preset-tonal-error p-3 text-sm"
           role="alert"
         >
-          <CircleQuestionMark size={16} class="mt-0.5 shrink-0" />
+          <CircleQuestionMark size={16} class="mt-0.5 shrink-0" aria-hidden="true" />
           <span class="text-reflow">{librarrWaitlistError}</span>
         </div>{/if}
       {#if librarrSearchState === "searching" && librarrResults.length === 0}
@@ -743,7 +868,7 @@
           Searching Librarr… {librarrResults.length} matches so far
         </div>
       {/if}
-      {#if shouldShowLibrarrEmptyBanner(librarrSearchState, librarrResults.length, librarrSearchError)}
+      {#if shouldShowLibrarrEmptyBanner(librarrSearchState, librarrResults.length, librarrSearchError || librarrQueryError)}
         <div
           in:fade={{ duration: motionDuration(160) }}
           class="grid min-h-48 place-items-center text-center text-sm text-surface-700-300"
@@ -756,6 +881,7 @@
               <form
                 method="POST"
                 action="?/importLibrar"
+                aria-describedby={librarrWaitlistError ? "librarr-waitlist-error" : undefined}
                 class="mt-4 flex min-w-0 max-w-full justify-center"
                 use:enhance={buildWaitlistSubmit(book.id)}
               >
@@ -765,6 +891,7 @@
                 <input type="hidden" name="media_type" value={librarrMediaType} />
                 <button
                   type="submit"
+                  data-librarr-waitlist-submit
                   class="btn btn-sm btn-reflow min-h-11 preset-filled-primary-500"
                   aria-label={`Add ${waitlistFormatLabel} to waitlist: ${book.title} by ${book.author}`}
                   aria-disabled={waitlistDisabled}
@@ -780,7 +907,7 @@
         </div>
       {/if}
       {#if librarrResults.length}
-        {#if highConfidenceLibrarrResults.length > 1}<div class="mt-5 flex flex-wrap items-center justify-between gap-3 border border-primary-500/30 preset-tonal-primary p-3 text-sm"><span><strong>{highConfidenceLibrarrResults.length} high-confidence matches</strong><span class="ml-1 text-surface-700-300">(Librarr score ≥ 90)</span></span><button type="button" class="btn btn-sm btn-reflow min-h-11 preset-filled-primary-500" onclick={() => void addHighConfidenceLibrarrResults()} aria-disabled={waitlistPending || librarrAddingKey !== null || librarrBulkAdding} aria-busy={librarrBulkAdding}>{#if librarrBulkAdding}<RefreshCw size={14} class="animate-spin" /> Adding…{:else}<Library size={14} /> Add high-confidence matches{/if}</button></div>{/if}
+        {#if allHighConfidenceLibrarrResults.length > 1 && highConfidenceLibrarrResults.length > 0}<div class="mt-5 flex flex-wrap items-center justify-between gap-3 border border-primary-500/30 preset-tonal-primary p-3 text-sm"><span><strong>{highConfidenceLibrarrResults.length} high-confidence {highConfidenceLibrarrResults.length === 1 ? "match" : "matches"}</strong><span class="ml-1 text-surface-700-300">(Librarr score ≥ 90)</span></span><button type="button" class="btn btn-sm btn-reflow min-h-11 preset-filled-primary-500" aria-label="Add high-confidence matches to Librarr" onclick={() => void addHighConfidenceLibrarrResults()} aria-disabled={waitlistDisabled || librarrAddingKey !== null || librarrBulkAdding} aria-busy={librarrBulkAdding}>{#if librarrBulkAdding}<RefreshCw size={14} class="animate-spin" /> Adding…{:else}<Library size={14} /> Add high-confidence matches{/if}</button></div>{/if}
         {#if librarrWaitlistAllowed && book}<div
             class="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-surface-200-800/80 preset-tonal-surface p-3 text-sm"
           >
@@ -790,6 +917,7 @@
             <form
               method="POST"
               action="?/importLibrar"
+              aria-describedby={librarrWaitlistError ? "librarr-waitlist-error" : undefined}
               class="min-w-0 max-w-full"
               use:enhance={buildWaitlistSubmit(book.id)}
             >
@@ -799,6 +927,7 @@
               <input type="hidden" name="media_type" value={librarrMediaType} />
               <button
                 type="submit"
+                data-librarr-waitlist-submit
                 class="btn btn-sm btn-reflow min-h-11 preset-tonal-primary"
                 aria-label={`Add ${waitlistFormatLabel} to waitlist: ${book.title} by ${book.author}`}
                 aria-disabled={waitlistDisabled}
@@ -859,10 +988,10 @@
               </div>
               <button
                 type="button"
+                data-librarr-result-action
                 class="btn btn-sm ml-auto min-h-11 min-w-11 shrink-0 preset-tonal-secondary"
                 aria-label={`${librarrAdded.has(resultIdentity(result)) ? "Added" : "Add"} ${resultTitle(result)} to Librarr`}
-                aria-disabled={waitlistPending || librarrAddingKey !== null || librarrBulkAdding ||
-                  librarrAdded.has(resultIdentity(result))}
+                aria-disabled={waitlistDisabled || librarrAdded.has(resultIdentity(result))}
                 aria-busy={librarrAddingKey === resultIdentity(result)}
                 onclick={() => void addLibrarrResult(result, index)}
                 >{#if librarrAddingKey === resultIdentity(result)}<RefreshCw
