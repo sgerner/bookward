@@ -41,25 +41,47 @@ def day_boundary(days, index):
 
 def development_folds(days, train_stop):
     """Three expanding folds; the early development prefix only fits models."""
-    boundaries = [day_boundary(days, value) for value in (300, 500, 700)]
-    if not 0 < boundaries[0] < boundaries[1] < boundaries[2] < train_stop:
-        raise ValueError("Too few whole-day development targets for fixed folds")
+    train_stop = int(train_stop)
+    if train_stop > 700:
+        boundaries = [day_boundary(days, value) for value in (300, 500, 700)]
+        if not 0 < boundaries[0] < boundaries[1] < boundaries[2] < train_stop:
+            raise ValueError("Too few whole-day development targets for fixed folds")
+    else:
+        prefix_days = days[:train_stop]
+        valid_cuts = [
+            idx for idx in range(1, len(prefix_days)) if prefix_days[idx] != prefix_days[idx - 1]
+        ]
+        if len(valid_cuts) < 3:
+            raise ValueError("Too few whole-day development targets for fixed folds")
+        boundaries = []
+        for fraction in (0.25, 0.5, 0.75):
+            target = max(int(train_stop * fraction), (boundaries[-1] + 1) if boundaries else 1)
+            boundaries.append(day_boundary(prefix_days, target))
+        if not 0 < boundaries[0] < boundaries[1] < boundaries[2] < train_stop:
+            boundaries = []
+            for slot, fraction in enumerate((0.25, 0.5, 0.75)):
+                max_pos = len(valid_cuts) - (3 - slot)
+                min_cut = (boundaries[-1] + 1) if boundaries else 1
+                pos = min(max_pos, int(len(valid_cuts) * fraction))
+                while pos < max_pos and valid_cuts[pos] < min_cut:
+                    pos += 1
+                boundaries.append(valid_cuts[pos])
     return [
         {"train_stop": start, "evaluation_start": start, "evaluation_stop": stop}
-        for start, stop in zip(boundaries, boundaries[1:] + [int(train_stop)])
+        for start, stop in zip(boundaries, boundaries[1:] + [train_stop])
     ]
 
 
-def build_features(corpus_path, output_dir, backend, model):
+def build_features(corpus_path, output_dir, backend, model, min_history=ordinal.MIN_HISTORY):
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(output_dir, 0o700)
     data = load_corpus(Path(corpus_path))
-    records, selected, excluded = prepare(data, backend, model)
-    dates, cuts = whole_day_cuts(records)
+    records, selected, excluded = prepare(data, backend, model, min_history=min_history)
+    dates, cuts = whole_day_cuts(records, min_history=min_history)
     with threadpool_limits(limits=1):
         items, vectors, ratings, dates, features, current, interests, audit = ordinal.extract_features(
-            records, with_interests=(3,)
+            records, with_interests=(3,), min_history=min_history
         )
     parity = audit["exact_ranker_parity"]
     if parity["mismatches_at_served_precision"]:
@@ -143,7 +165,7 @@ def build_features(corpus_path, output_dir, backend, model):
     return metadata
 
 
-def build_rich_features(corpus_path, output_dir, views_path, backend, model):
+def build_rich_features(corpus_path, output_dir, views_path, backend, model, min_history=ordinal.MIN_HISTORY):
     """Replay frozen rich vectors with an identical query in both history arms.
 
     This is a separate representation experiment. Its current control uses the
@@ -155,7 +177,7 @@ def build_rich_features(corpus_path, output_dir, views_path, backend, model):
     manifest = json.loads((output_dir / "features-manifest-private.json").read_text())
     with np.load(primary_path, allow_pickle=False) as archive:
         arrays = {key: archive[key].copy() for key in archive.files}
-    records, _, _ = prepare(load_corpus(Path(corpus_path)), backend, model)
+    records, _, _ = prepare(load_corpus(Path(corpus_path)), backend, model, min_history=min_history)
     items = [record[1] for record in records]
     dates = [record[0].date() for record in records]
     actual = np.stack([record[2] for record in records]).astype(np.float32)
@@ -183,13 +205,20 @@ def build_rich_features(corpus_path, output_dir, views_path, backend, model):
             stop = start + 1
             while stop < len(records) and dates[stop] == dates[start]:
                 stop += 1
-            if start >= 100:
+            if start >= min_history:
                 h = np.asarray(sorted(range(start), key=lambda i: items[i]["id"]))
                 targets = np.arange(start, stop)
                 history = [items[i] for i in h]
-                queries = [{"id": items[i]["id"], "title": items[i]["title"],
-                            "author": items[i].get("author", ""), "source_weight": 1.0}
-                           for i in targets]
+                queries = [
+                    {
+                        "id": items[i]["id"],
+                        "title": items[i]["title"],
+                        "author": items[i].get("author", ""),
+                        "additional_authors": items[i].get("additional_authors", ""),
+                        "source_weight": 1.0,
+                    }
+                    for i in targets
+                ]
                 features, scores = ordinal.history_components(history, rich[h], queries, query[targets])
                 direct = rank_candidates(history, rich[h], queries, query[targets])
                 served = np.asarray([row["score"] for row in direct])
@@ -252,11 +281,18 @@ def main():
     parser.add_argument("--backend", default="ollama")
     parser.add_argument("--model", default="qwen3-embedding:4b")
     parser.add_argument("--rich-views", type=Path)
+    parser.add_argument("--min-history", type=int, default=ordinal.MIN_HISTORY)
     args = parser.parse_args()
+    if args.min_history < 1:
+        parser.error("--min-history must be at least 1")
     if args.rich_views:
-        result = build_rich_features(args.corpus, args.output_dir, args.rich_views, args.backend, args.model)
+        result = build_rich_features(
+            args.corpus, args.output_dir, args.rich_views, args.backend, args.model, min_history=args.min_history
+        )
     else:
-        result = build_features(args.corpus, args.output_dir, args.backend, args.model)
+        result = build_features(
+            args.corpus, args.output_dir, args.backend, args.model, min_history=args.min_history
+        )
     print(json.dumps(result, sort_keys=True))
 
 

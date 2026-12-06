@@ -3,6 +3,7 @@
   import { tick, untrack } from "svelte";
   import { BookOpen, Check, RefreshCw, X } from "@lucide/svelte";
   import type { FocusTarget } from "#lib/actions/modal-focus.js";
+  import FormField from "#lib/components/FormField.svelte";
   import ModalDialog from "#lib/components/ModalDialog.svelte";
   import MarkReadErrorAlert from "#lib/components/MarkReadErrorAlert.svelte";
   import ProfileField from "#lib/components/ProfileField.svelte";
@@ -10,13 +11,16 @@
   import {
     FUTURE_READ_DATE_MESSAGE,
     READ_DATE_INPUT_VALIDATION_MESSAGE,
+    READ_DATE_UPDATE_VALIDATION_MESSAGE,
   } from "#lib/reading-history-dates.js";
+  import ToggleButtonGroup from "#lib/components/ToggleButtonGroup.svelte";
   import type { PageBook } from "./types.js";
 
   let {
     book,
     initialHistorical = false,
     error = $bindable(""),
+    fieldErrors = $bindable<Record<string, string>>({}),
     opener = undefined,
     resolveMarkReadFallback = undefined,
     profileId = undefined,
@@ -30,6 +34,7 @@
     book: PageBook | null;
     initialHistorical?: boolean;
     error?: string;
+    fieldErrors?: Record<string, string>;
     opener?: Element | null;
     resolveMarkReadFallback?: FocusTarget | readonly FocusTarget[];
     profileId?: string;
@@ -44,28 +49,42 @@
   let markReadRating = $state<number | null>(0);
   let markReadHistorical = $state(untrack(() => Boolean(initialHistorical)));
   let markReadDate = $state("");
+  let markReadDateInput = $state<HTMLInputElement | null>(null);
   let modalBody = $state<HTMLDivElement | null>(null);
   let previousBookId: number | null = untrack(() => book?.id ?? null);
-
-  const pending = $derived(book ? isPending(`shortlist-read-${book.id}`) : false);
   const hasDateError = $derived(
     Boolean(
-      error &&
-        (error === READ_DATE_INPUT_VALIDATION_MESSAGE ||
-          error === FUTURE_READ_DATE_MESSAGE ||
-          /completion date/i.test(error)),
+      fieldErrors.read_at ||
+        (error &&
+          (error === READ_DATE_INPUT_VALIDATION_MESSAGE ||
+            error === FUTURE_READ_DATE_MESSAGE ||
+            error === READ_DATE_UPDATE_VALIDATION_MESSAGE ||
+            /completion date/i.test(error))),
     ),
   );
+  const readAtError = $derived(
+    fieldErrors.read_at ?? (hasDateError ? error : ""),
+  );
+
+  function clearMarkReadDate() {
+    if (pending) return;
+    markReadDate = "";
+    if (hasDateError) {
+      error = "";
+    }
+    if (fieldErrors.read_at) {
+      const nextErrors = { ...fieldErrors };
+      delete nextErrors.read_at;
+      fieldErrors = nextErrors;
+    }
+    markReadDateInput?.focus();
+  }
+
+  const pending = $derived(book ? isPending(`shortlist-read-${book.id}`) : false);
 
   function handleClose() {
     if (!pending) {
       onClose();
-    }
-  }
-
-  function clearDateError() {
-    if (hasDateError) {
-      error = "";
     }
   }
 
@@ -77,13 +96,16 @@
       markReadRating = 0;
       markReadHistorical = nextHistorical;
       markReadDate = "";
+      fieldErrors = {};
     }
   });
 
   $effect(() => {
-    if (!error) return;
+    if (!error && !readAtError) return;
     void tick().then(() => {
-      modalBody?.querySelector("#mark-read-error")?.scrollIntoView({ block: "nearest" });
+      modalBody
+        ?.querySelector("#mark-read-date-error, #mark-read-error")
+        ?.scrollIntoView({ block: "nearest" });
     });
   });
 </script>
@@ -118,7 +140,7 @@
         class="btn btn-icon btn-sm min-h-9 min-w-9 shrink-0 rounded-full preset-tonal-surface"
         aria-label="Close Mark Read dialog"
         data-modal-initial-focus
-        disabled={pending}
+        aria-disabled={pending}
         onclick={handleClose}
       ><X size={17} /></button>
     </div>
@@ -126,6 +148,7 @@
     <form
       method="POST"
       action="?/markRead"
+      aria-describedby={!readAtError && error ? "mark-read-error" : undefined}
       use:enhance={submitMarkRead(book.id)}
       class="min-w-0 [@media(min-height:28rem)]:flex [@media(min-height:28rem)]:min-h-0 [@media(min-height:28rem)]:flex-1 [@media(min-height:28rem)]:flex-col"
     >
@@ -165,78 +188,70 @@
             : "Add this book to your read history. You can leave a rating now, or keep the moment unrated."}
         </p>
 
-        <div class="mt-4">
-          <p class="text-sm font-semibold text-surface-950-50">When did you read this book?</p>
-          <div class="mt-2 grid grid-cols-2 gap-2" role="group" aria-label="When did you read this book?">
-            <button
-              type="button"
-              class={`btn btn-sm btn-reflow min-h-10 ${!markReadHistorical ? "preset-filled-primary-500" : "preset-tonal-surface"}`}
-              aria-pressed={!markReadHistorical}
-              disabled={pending}
-              onclick={() => {
-                if (!pending) markReadHistorical = false;
-              }}
-            >Finished recently</button>
-            <button
-              type="button"
-              class={`btn btn-sm btn-reflow min-h-10 ${markReadHistorical ? "preset-filled-primary-500" : "preset-tonal-surface"}`}
-              aria-pressed={markReadHistorical}
-              disabled={pending}
-              onclick={() => {
-                if (!pending) markReadHistorical = true;
-              }}
-            >Read in the past</button>
-          </div>
+        <div class="mt-5">
+          <p id="mark-read-timing-heading" class="text-sm font-semibold text-surface-950-50">When did you read this book?</p>
+          <ToggleButtonGroup
+            labelledBy="mark-read-timing-heading"
+            columns={2}
+            class="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2"
+            ariaDisabled={pending}
+            options={[
+              { value: false, label: "Finished recently" },
+              { value: true, label: "Read in the past" },
+            ]}
+            bind:value={markReadHistorical}
+          />
         </div>
 
-        <div class="mt-4">
-          <div class="flex items-baseline justify-between gap-3">
-            <label for="mark-read-date" class="text-sm font-semibold text-surface-950-50">Completion date</label>
-            <span class="text-xs text-surface-600-400">Optional</span>
-          </div>
-          <div class="mt-2 flex flex-wrap items-center gap-2">
-            <input
-              id="mark-read-date"
-              type="text"
-              name="read_at"
-              inputmode="numeric"
-              autocomplete="off"
-              placeholder="YYYY, YYYY-MM, or YYYY-MM-DD"
-              aria-invalid={hasDateError ? "true" : undefined}
-              aria-describedby={hasDateError
-                ? "mark-read-error mark-read-date-hint"
-                : "mark-read-date-hint"}
-              readonly={pending}
-              aria-busy={pending || undefined}
-              onfocus={() => onRefreshToday?.()}
-              oninput={() => {
-                if (!pending) clearDateError();
-              }}
-              bind:value={markReadDate}
-              class="input min-h-10 w-full sm:w-72 text-sm preset-tonal-surface"
-            />
-            {#if markReadDate}
-              <button
-                type="button"
-                class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
-                disabled={pending}
-                onclick={() => {
-                  if (!pending) {
-                    markReadDate = "";
-                    clearDateError();
+        <FormField
+          id="mark-read-date"
+          label="Completion date"
+          labelMeta="Optional"
+          class="mt-4 grid gap-2"
+          labelClass="text-sm font-semibold text-surface-950-50"
+          hint="Enter YYYY, YYYY-MM, or YYYY-MM-DD. Future dates are not allowed."
+          hintClass="text-xs text-surface-600-400"
+          error={readAtError}
+          errorRole="alert"
+        >
+          {#snippet children(field)}
+            <div class="flex flex-wrap items-center gap-2">
+              <input
+                {...field}
+                bind:this={markReadDateInput}
+                type="text"
+                name="read_at"
+                autocomplete="off"
+                placeholder="YYYY, YYYY-MM, or YYYY-MM-DD"
+                readonly={pending}
+                aria-busy={pending || undefined}
+                onfocus={() => onRefreshToday?.()}
+                oninput={() => {
+                  if (!pending && hasDateError) error = "";
+                  if (fieldErrors.read_at) {
+                    const nextErrors = { ...fieldErrors };
+                    delete nextErrors.read_at;
+                    fieldErrors = nextErrors;
                   }
                 }}
-              >Clear date</button>
-            {/if}
-          </div>
-          <p id="mark-read-date-hint" class="mt-1 text-xs text-surface-600-400">
-            Enter a year, month, or exact day. Future dates are not allowed.
-          </p>
-        </div>
+                bind:value={markReadDate}
+                class="input min-h-10 w-full text-sm preset-tonal-surface sm:w-72"
+              />
+              {#if markReadDate}
+                <button
+                  type="button"
+                  class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
+                  aria-disabled={pending}
+                  onclick={clearMarkReadDate}
+                >Clear date</button>
+              {/if}
+            </div>
+          {/snippet}
+        </FormField>
 
         <MarkReadErrorAlert
           id="mark-read-error"
-          message={error}
+          message={readAtError ? "" : error}
           transitionDuration={motionDuration(180)}
         />
 
@@ -248,7 +263,7 @@
           <StarRating
             bind:value={markReadRating}
             labelledBy="mark-read-rating-label"
-            disabled={pending}
+            ariaDisabled={pending}
             busy={pending || undefined}
           />
         </div>
@@ -258,7 +273,7 @@
         <button
           type="button"
           class="btn btn-reflow min-h-11 preset-tonal-surface"
-          disabled={pending}
+          aria-disabled={pending}
           onclick={handleClose}
         >Not yet</button>
         <button
