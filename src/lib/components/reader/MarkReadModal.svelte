@@ -137,7 +137,7 @@
         class="btn btn-icon btn-sm min-h-9 min-w-9 shrink-0 rounded-full preset-tonal-surface"
         aria-label="Close Mark Read dialog"
         data-modal-initial-focus
-        disabled={pending}
+        aria-disabled={pending}
         onclick={handleClose}
       ><X size={17} /></button>
     </div>
@@ -192,7 +192,7 @@
               type="button"
               class={`btn btn-sm btn-reflow min-h-10 ${!markReadHistorical ? "preset-filled-primary-500" : "preset-tonal-surface"}`}
               aria-pressed={!markReadHistorical}
-              disabled={pending}
+              aria-disabled={pending}
               onclick={() => {
                 if (!pending) markReadHistorical = false;
               }}
@@ -201,7 +201,7 @@
               type="button"
               class={`btn btn-sm btn-reflow min-h-10 ${markReadHistorical ? "preset-filled-primary-500" : "preset-tonal-surface"}`}
               aria-pressed={markReadHistorical}
-              disabled={pending}
+              aria-disabled={pending}
               onclick={() => {
                 if (!pending) markReadHistorical = true;
               }}
@@ -247,7 +247,7 @@
                 <button
                   type="button"
                   class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
-                  disabled={pending}
+                  aria-disabled={pending}
                   onclick={clearMarkReadDate}
                 >Clear date</button>
               {/if}
@@ -269,7 +269,7 @@
           <StarRating
             bind:value={markReadRating}
             labelledBy="mark-read-rating-label"
-            disabled={pending}
+            ariaDisabled={pending}
             busy={pending || undefined}
           />
         </div>
@@ -279,7 +279,7 @@
         <button
           type="button"
           class="btn btn-reflow min-h-11 preset-tonal-surface"
-          disabled={pending}
+          aria-disabled={pending}
           onclick={handleClose}
         >Not yet</button>
         <button

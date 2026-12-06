@@ -16,8 +16,16 @@
   import ProfileField from "#lib/components/ProfileField.svelte";
   import StatusRegion from "#lib/components/StatusRegion.svelte";
   import type { FocusTarget } from "#lib/actions/modal-focus.js";
-  import { payloadErrorMessage } from "#lib/client-errors.js";
+  import {
+    clientFetchErrorMessage,
+    payloadErrorMessage,
+  } from "#lib/client-errors.js";
   import { focusFirstInvalidControl } from "#lib/form-errors.js";
+  import {
+    captureRetryFocusContext,
+    parkRetryFocusTarget,
+    reconcileRetryFocusAfterUpdate,
+  } from "#lib/pending-focus.js";
   import {
     buildLibrarrDownloadPayload,
     canRetryLibrarrSearch,
@@ -351,8 +359,19 @@
     setLibrarrModalMessage("");
   }
 
-  async function searchLibrarr() {
+  function getLibrarrDialogElement(): HTMLElement | null {
+    if (typeof document === "undefined") return null;
+    return document.querySelector<HTMLElement>(
+      'dialog[open][aria-labelledby="librarr-search-title"]',
+    );
+  }
+
+  async function searchLibrarr(options: { fromRetry?: boolean } = {}) {
     const query = librarrQuery.trim();
+    const dialogScope = options.fromRetry ? getLibrarrDialogElement() : null;
+    const focusContext = options.fromRetry
+      ? captureRetryFocusContext({ scope: dialogScope })
+      : null;
     abortActiveSearch();
     if (query.length < 2) {
       librarrResults = [];
@@ -381,6 +400,18 @@
     librarrSearchError = "";
     librarrWaitlistError = "";
     setLibrarrModalMessage("");
+    if (focusContext) {
+      void tick().then(() => {
+        if (!open || librarrSearchAbortController !== controller) return;
+        const activeDialog = getLibrarrDialogElement();
+        parkRetryFocusTarget(
+          focusContext,
+          ["[data-librarr-search-submit]", "[data-modal-initial-focus]"],
+          activeDialog,
+        );
+      });
+    }
+    let settledForFocus = false;
     try {
       const params = new URLSearchParams({
         q: query,
@@ -422,6 +453,7 @@
           : [];
         if (librarrSearchAbortController === controller) {
           librarrSearchState = "ready";
+          settledForFocus = true;
         }
       } else {
         if (!response.ok) {
@@ -442,15 +474,41 @@
         );
         librarrSearchState = outcome.state;
         librarrSearchError = outcome.error;
+        settledForFocus = true;
       }
     } catch (error) {
       if (controller.signal.aborted || librarrSearchAbortController !== controller) return;
       librarrSearchState = "error";
-      librarrSearchError =
-        error instanceof Error ? error.message : "Librarr search failed.";
+      librarrSearchError = clientFetchErrorMessage(
+        error,
+        "Librarr search failed.",
+      );
+      settledForFocus = true;
     } finally {
       if (librarrSearchAbortController === controller) {
         librarrSearchAbortController = null;
+      }
+      if (focusContext && settledForFocus && open) {
+        await tick();
+        if (open) {
+          const activeDialog = getLibrarrDialogElement();
+          reconcileRetryFocusAfterUpdate({
+            context: focusContext,
+            outcome: librarrSearchState === "error" ? "error" : "ready",
+            retryTargets: [
+              "[data-librarr-retry]",
+              "[data-librarr-search-submit]",
+              "[data-modal-initial-focus]",
+            ],
+            recoveryTargets: [
+              '[data-librarr-result-action]:not([aria-disabled="true"])',
+              '[data-librarr-waitlist-submit]:not([aria-disabled="true"])',
+              "[data-modal-initial-focus]",
+              "[data-librarr-search-submit]",
+            ],
+            scope: activeDialog,
+          });
+        }
       }
     }
   }
@@ -522,10 +580,10 @@
       const nextAdded = new Set(librarrAdded);
       nextAdded.delete(identity);
       librarrAdded = nextAdded;
-      librarrSearchError =
-        error instanceof Error
-          ? error.message
-          : "Librarr could not add that book.";
+      librarrSearchError = clientFetchErrorMessage(
+        error,
+        "Librarr could not add that book.",
+      );
       return "failed";
     } finally {
       if (librarrAddingKey === identity) librarrAddingKey = null;
@@ -689,6 +747,7 @@
         >
         <button
           type="submit"
+          data-librarr-search-submit
           class="btn btn-reflow min-h-12 preset-filled-primary-500"
           aria-busy={librarrSearchState === "searching"}
           >{#if librarrSearchState === "searching"}<RefreshCw
@@ -745,8 +804,9 @@
           {#if canRetryLibrarrSearch(librarrSearchState, librarrQuery)}
             <button
               type="button"
+              data-librarr-retry
               class="btn btn-sm min-h-9 shrink-0 preset-tonal-surface"
-              onclick={() => void searchLibrarr()}
+              onclick={() => void searchLibrarr({ fromRetry: true })}
             >
               <RefreshCw size={14} /> Retry
             </button>
@@ -800,6 +860,7 @@
                 <input type="hidden" name="media_type" value={librarrMediaType} />
                 <button
                   type="submit"
+                  data-librarr-waitlist-submit
                   class="btn btn-sm btn-reflow min-h-11 preset-filled-primary-500"
                   aria-label={`Add ${waitlistFormatLabel} to waitlist: ${book.title} by ${book.author}`}
                   aria-disabled={waitlistDisabled}
@@ -835,6 +896,7 @@
               <input type="hidden" name="media_type" value={librarrMediaType} />
               <button
                 type="submit"
+                data-librarr-waitlist-submit
                 class="btn btn-sm btn-reflow min-h-11 preset-tonal-primary"
                 aria-label={`Add ${waitlistFormatLabel} to waitlist: ${book.title} by ${book.author}`}
                 aria-disabled={waitlistDisabled}
@@ -895,6 +957,7 @@
               </div>
               <button
                 type="button"
+                data-librarr-result-action
                 class="btn btn-sm ml-auto min-h-11 min-w-11 shrink-0 preset-tonal-secondary"
                 aria-label={`${librarrAdded.has(resultIdentity(result)) ? "Added" : "Add"} ${resultTitle(result)} to Librarr`}
                 aria-disabled={waitlistDisabled || librarrAdded.has(resultIdentity(result))}

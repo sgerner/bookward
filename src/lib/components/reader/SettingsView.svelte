@@ -57,7 +57,10 @@
     shouldPollCatalogAudit,
     type CatalogQuality,
   } from "#lib/catalog-quality.js";
-  import { payloadErrorMessage } from "#lib/client-errors.js";
+  import {
+    clientFetchErrorMessage,
+    payloadErrorMessage,
+  } from "#lib/client-errors.js";
   import {
     canRunDigestNow,
     canTestDigestChannel,
@@ -527,10 +530,10 @@
       llmActiveFilter = "none";
       llmCatalogImmediate = true;
     } catch (error) {
-      llmCatalogError =
-        error instanceof Error
-          ? error.message
-          : "Could not load models.dev catalog.";
+      llmCatalogError = clientFetchErrorMessage(
+        error,
+        "Could not load models.dev catalog.",
+      );
     } finally {
       llmCatalogLoading = false;
     }
@@ -588,10 +591,10 @@
           "Connected, but no installed models were returned. Enter a model ID manually.";
       }
     } catch (error) {
-      llmLocalModelsError =
-        error instanceof Error
-          ? error.message
-          : "Could not discover models from endpoint.";
+      llmLocalModelsError = clientFetchErrorMessage(
+        error,
+        "Could not discover models from endpoint.",
+      );
     } finally {
       llmLocalModelsLoading = false;
     }
@@ -1009,10 +1012,10 @@
       };
     } catch (error) {
       if (controller.signal.aborted) return;
-      digestPreviewError =
-        error instanceof Error
-          ? error.message
-          : "Could not load digest preview.";
+      digestPreviewError = clientFetchErrorMessage(
+        error,
+        "Could not load digest preview.",
+      );
     } finally {
       if (digestPreviewAbortController === controller) {
         digestPreviewAbortController = null;
@@ -3057,6 +3060,7 @@
           <InlineAlert message={historyHydrationError} size="sm" />
           <button
             type="button"
+            data-slice-retry="settings"
             class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500"
             onclick={() => onRetryHistoryHydration?.()}
           ><RefreshCw size={14} /> Try again</button>

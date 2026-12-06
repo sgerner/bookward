@@ -1,4 +1,7 @@
-import { payloadErrorMessage } from "./client-errors.js";
+import {
+  clientFetchErrorMessage,
+  payloadErrorMessage,
+} from "./client-errors.js";
 import {
   parseCalendarDateParts,
   parsePartialCalendarDate,
@@ -165,10 +168,10 @@ export async function runReadingHistoryScoreIdBatches(params: {
       }
       return {
         status: "error",
-        message:
-          error instanceof Error
-            ? error.message
-            : "Reading history scores could not be loaded.",
+        message: clientFetchErrorMessage(
+          error,
+          "Reading history scores could not be loaded.",
+        ),
         remainingIds: targetIds.slice(cursor),
         buffered,
       };
@@ -389,6 +392,11 @@ export function shouldNavigateForWorkspaceReload(params: {
   return !isSameNavigationUrl(params.routedUrl, params.targetUrl);
 }
 
+export type UrlViewEvaluationMeta = {
+  viewChanged: boolean;
+  source: "sync" | "navigate";
+};
+
 export type UrlNavigationControllerOptions = {
   getState: () => UrlViewState;
   setState: (patch: Partial<UrlViewState>) => void;
@@ -396,13 +404,13 @@ export type UrlNavigationControllerOptions = {
   getCurrentLocationUrl: () => URL | null;
   pushUrl: (url: URL) => void;
   scrollToTop?: () => void;
-  onViewEvaluated?: (view: View) => void;
+  onViewEvaluated?: (view: View, meta?: UrlViewEvaluationMeta) => void;
   onResetDiscoverFilters?: () => void;
   onViewChange?: (nextView: View, previousView: View) => void;
   onResetDecisionPagination?: () => void;
   onClearDecisionsError?: () => void;
   onExitDigestMode?: () => void;
-  onRequestReadingHistoryLoad?: () => void;
+  onRequestReadingHistoryLoad?: (meta?: { clearError?: boolean }) => void;
 };
 
 export function createUrlNavigationController(
@@ -415,9 +423,13 @@ export function createUrlNavigationController(
         options.getDigestReviewRequested(),
       );
       const previous = options.getState();
+      const viewChanged = previous.view !== nextUrlState.view;
 
-      options.onViewEvaluated?.(nextUrlState.view);
-      if (previous.view !== nextUrlState.view) {
+      options.onViewEvaluated?.(nextUrlState.view, {
+        viewChanged,
+        source: "sync",
+      });
+      if (viewChanged) {
         options.setState({ view: nextUrlState.view });
         options.onViewChange?.(nextUrlState.view, previous.view);
         options.scrollToTop?.();
@@ -444,7 +456,7 @@ export function createUrlNavigationController(
       }
       options.onClearDecisionsError?.();
       if (nextFilter === "read") {
-        options.onRequestReadingHistoryLoad?.();
+        options.onRequestReadingHistoryLoad?.({ clearError: filterChanged });
       }
       const currentUrl = options.getCurrentLocationUrl();
       if (currentUrl && current.view === "decisions") {
@@ -477,7 +489,10 @@ export function createUrlNavigationController(
       const viewChanged = view !== current.view;
       const keepDigestMode = current.digestMode;
 
-      options.onViewEvaluated?.(view);
+      options.onViewEvaluated?.(view, {
+        viewChanged,
+        source: "navigate",
+      });
       options.setState({
         view,
         decisionFilter: targetFilter,
@@ -489,7 +504,7 @@ export function createUrlNavigationController(
       if (view === "decisions") {
         options.onResetDecisionPagination?.();
         if (targetFilter === "read") {
-          options.onRequestReadingHistoryLoad?.();
+          options.onRequestReadingHistoryLoad?.({ clearError: true });
         }
       }
       const currentUrl = options.getCurrentLocationUrl();
@@ -512,7 +527,10 @@ export function createUrlNavigationController(
     goHome() {
       const current = options.getState();
       const viewChanged = current.view !== "discover";
-      options.onViewEvaluated?.("discover");
+      options.onViewEvaluated?.("discover", {
+        viewChanged,
+        source: "navigate",
+      });
       options.setState({
         view: "discover",
         decisionFilter: "all",
@@ -851,8 +869,7 @@ export async function runPagedRecommendationsRequest<T>(params: {
     if (params.isCurrent && !params.isCurrent()) {
       return { status: "stale" };
     }
-    const message =
-      error instanceof Error && error.message ? error.message : fallbackError;
+    const message = clientFetchErrorMessage(error, fallbackError);
     params.setError?.(message);
     params.onError?.(message);
     return { status: "error", message };
@@ -1232,10 +1249,10 @@ export function createReadingHistoryScoreController<
         }
       } catch (caught) {
         if (runGeneration !== generation) return;
-        error =
-          caught instanceof Error
-            ? caught.message
-            : "Reading history scores could not be loaded.";
+        error = clientFetchErrorMessage(
+          caught,
+          "Reading history scores could not be loaded.",
+        );
         state = "error";
         emit();
       } finally {
