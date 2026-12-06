@@ -129,6 +129,7 @@
 			(account) =>
 				form.formId === `setStatus-${account.id}` ||
 				form.formId === `unlock-${account.id}` ||
+				form.formId === `setRole-${account.id}` ||
 				(account.id !== data.current_user_id &&
 					(form.formId === `resetPassword-${account.id}` ||
 						form.formId === `deleteAccount-${account.id}`))
@@ -295,6 +296,17 @@
 			{@const failedCount = account.recent_failed_attempts ?? 0}
 			{@const statusFormId = `setStatus-${account.id}`}
 			{@const unlockFormId = `unlock-${account.id}`}
+			{@const roleFormId = `setRole-${account.id}`}
+			{@const nextRole = account.role === 'admin' ? 'user' : 'admin'}
+			{@const demoteConfirmTarget = hasLocalUsername ? account.username : account.display_name.trim() || 'DEMOTE'}
+			{@const roleHasError = Boolean(
+				fieldError(form, roleFormId, 'current_password') ||
+					fieldError(form, roleFormId, 'confirm_username') ||
+					formErrorBanner(form, roleFormId)
+			)}
+			{@const roleRateLimited = Boolean(
+				form && form.formId === roleFormId && 'rateLimited' in form && form.rateLimited
+			)}
 			{@const resetFormId = `resetPassword-${account.id}`}
 			{@const deleteFormId = `deleteAccount-${account.id}`}
 			{@const deleteHasError = Boolean(
@@ -343,6 +355,81 @@
 								Unlock
 							</button>
 						</form>
+
+						<details open={roleHasError} class="max-w-full">
+							<summary
+								class="btn btn-sm btn-reflow cursor-pointer {nextRole === 'admin' ? 'preset-tonal-primary' : 'preset-tonal-warning'}"
+								aria-label={nextRole === 'admin' ? `Promote ${headingLabel} to administrator` : `Demote ${headingLabel} to reader`}
+							>
+								{nextRole === 'admin' ? 'Make admin' : 'Make reader'}
+							</summary>
+							<form
+								method="POST"
+								action="?/setRole"
+								use:enhanceValidatedForm={adminEnhanceOptions}
+								class="mt-3 grid max-w-xs min-w-0 gap-3 rounded-xl border border-surface-300-700 bg-surface-50-900 p-3"
+							>
+								<ProfileField profileId={data.user?.profile_id} />
+								<input type="hidden" name="account_id" value={account.id} />
+								<input type="hidden" name="role" value={nextRole} />
+								<p class="text-xs text-surface-700-300">
+									{#if nextRole === 'admin'}
+										Grants account management access while keeping reading history and API tokens intact.
+									{:else}
+										Removes administrator access and signs out active sessions while keeping reading history and API tokens intact.
+									{/if}
+								</p>
+								{#if data.password_enabled !== false}
+									<FormField
+										id={`role-password-${account.id}`}
+										label="Your password"
+										srLabel={`to change role for ${headingLabel}`}
+										error={fieldError(form, roleFormId, 'current_password')}
+										class="grid min-w-0 gap-1"
+										labelClass="block text-xs font-medium text-surface-800-200"
+									>
+										{#snippet children(field)}
+											<input {...field} class="input min-w-0 text-sm" type="password" name="current_password" autocomplete="current-password" required />
+										{/snippet}
+									</FormField>
+								{:else if recentAuthVerified}
+									<p class="text-xs text-surface-700-300">Single sign-on confirmed for the next 10 minutes.</p>
+								{:else}
+									<div class="grid justify-items-start gap-2">
+										<p class="text-xs text-surface-700-300">Confirm with single sign-on within 10 minutes before changing account roles.</p>
+										<a
+											class="btn btn-sm btn-reflow preset-tonal-primary"
+											href="/auth/oidc/start?intent=enroll&amp;profile_id={encodeURIComponent(data.user?.profile_id ?? '')}&amp;next=%2Fadmin"
+										>Confirm with SSO</a>
+									</div>
+								{/if}
+								{#if nextRole === 'user'}
+									<FormField
+										id={`role-confirm-${account.id}`}
+										label={hasLocalUsername ? 'Confirm username' : 'Confirm account'}
+										srLabel={`to demote ${headingLabel}`}
+										hint={`Type ${demoteConfirmTarget} to confirm.`}
+										error={fieldError(form, roleFormId, 'confirm_username')}
+										class="grid min-w-0 gap-1"
+										labelClass="block text-xs font-medium text-surface-800-200"
+									>
+										{#snippet children(field)}
+											<input {...field} class="input min-w-0 text-sm" name="confirm_username" autocomplete="off" required />
+										{/snippet}
+									</FormField>
+								{/if}
+								{#if formErrorBanner(form, roleFormId)}
+									<p class="rounded-xl p-2 text-xs {roleRateLimited ? 'preset-tonal-warning' : 'preset-tonal-error'}" role="alert">{formErrorBanner(form, roleFormId)}</p>
+								{/if}
+								<button
+									class="btn btn-sm btn-reflow {nextRole === 'admin' ? 'preset-filled-primary-500' : 'preset-filled-warning-500'} justify-self-start"
+									type="submit"
+									aria-label={nextRole === 'admin' ? `Confirm promoting ${headingLabel} to administrator` : `Confirm demoting ${headingLabel} to reader`}
+								>
+									{nextRole === 'admin' ? 'Promote to admin' : 'Demote to reader'}
+								</button>
+							</form>
+						</details>
 
 						{#if account.id !== data.current_user_id}
 							{@const confirmTarget = hasLocalUsername ? account.username : account.display_name.trim() || 'DELETE'}
@@ -417,6 +504,9 @@
 				{/if}
 				{#if formErrorBanner(form, statusFormId)}
 					<p class="text-reflow mt-3 rounded-xl p-3 text-sm preset-tonal-error" role="alert">{formErrorBanner(form, statusFormId)}</p>
+				{/if}
+				{#if formSuccessBanner(form, roleFormId)}
+					<p class="mt-3 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, roleFormId)}</p>
 				{/if}
 				{#if account.id !== data.current_user_id}
 					{#if formSuccessBanner(form, resetFormId)}

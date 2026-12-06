@@ -132,6 +132,25 @@
 							{/snippet}
 						</FormField>
 						<FormField
+							id="setup-display-name"
+							label="Display name"
+							labelClass="block text-sm font-semibold text-surface-800-200"
+							hintClass="text-sm font-normal leading-6 text-surface-700-300"
+							hint="Optional — defaults to your username."
+							error={fieldError(form, 'setup', 'display_name')}
+						>
+							{#snippet children(field)}
+								<input
+									{...field}
+									class="input min-h-12 w-full"
+									name="display_name"
+									value={formValue(form, 'setup', 'display_name')}
+									autocomplete="name"
+									maxlength="160"
+								/>
+							{/snippet}
+						</FormField>
+						<FormField
 							id="setup-password"
 							label="Password"
 							labelClass="block text-sm font-semibold text-surface-800-200"

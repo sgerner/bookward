@@ -6662,7 +6662,7 @@
           {/snippet}
           {#snippet children({ close })}
             <div class="border-b border-surface-300-700/40 px-2 pb-3">
-              <p class="text-reflow text-sm font-semibold text-surface-950-50">{data.user?.display_name || data.user?.username || "Account"}</p>
+              <p class="text-reflow text-sm font-semibold text-surface-950-50">{data.user?.display_name?.trim() || (data.user?.has_local_username !== false && !data.user?.username?.trim().toLowerCase().startsWith("oidc:") ? data.user?.username : data.user ? "SSO user" : "") || "Account"}</p>
               {#if data.user?.role}<p class="mt-0.5 text-xs capitalize text-surface-700-300">{data.user.role}</p>{/if}
             </div>
             <div class="grid min-w-0 gap-1 py-2">

@@ -360,7 +360,16 @@ class LocalLoginIn(BaseModel):
 
 
 class InitialAdminIn(LocalLoginIn):
-    pass
+    display_name: str = Field(default="", max_length=160)
+
+
+class AccountProfileIn(BaseModel):
+    display_name: str = Field(default="", max_length=160)
+
+
+class UsernameChangeIn(BaseModel):
+    username: str = Field(min_length=1, max_length=160)
+    current_password: str = Field(default="", max_length=1024)
 
 
 class PasswordChangeIn(BaseModel):
@@ -391,6 +400,12 @@ class HistoryResetIn(BaseModel):
 
 
 class AdminAccountDeleteIn(BaseModel):
+    current_password: str = Field(default="", max_length=1024)
+    confirm_username: str | None = Field(default=None, max_length=160)
+
+
+class AdminAccountRoleIn(BaseModel):
+    role: Literal["user", "admin"]
     current_password: str = Field(default="", max_length=1024)
     confirm_username: str | None = Field(default=None, max_length=160)
 
@@ -2170,7 +2185,7 @@ app.add_middleware(
     # the engine port does not turn every legacy endpoint into a wildcard CORS
     # API.
     allow_origins=[settings.cors_origin],
-    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["accept", "content-type", "authorization", "x-api-key", "idempotency-key", "x-bookward-service", "x-bookward-session", "x-bookward-profile", "x-oidc-state"],
     allow_credentials=False,
 )
@@ -2468,6 +2483,7 @@ async def initial_admin_setup(payload: InitialAdminIn, request: Request):
         account = await identity_store.create_first_admin_async(
             payload.username,
             payload.password,
+            payload.display_name,
             is_disconnected=_request_disconnect_checker(request),
         )
         await asyncio.to_thread(_ensure_profile_database, "legacy")
@@ -2583,6 +2599,87 @@ async def change_password(payload: PasswordChangeIn, request: Request):
         "max_age": identity_store.SESSION_IDLE_HOURS * 3600,
         "username": updated["username"],
         "has_local_username": updated["has_local_username"],
+        "display_name": updated["display_name"],
+    }
+
+
+@app.patch("/auth/account/profile")
+async def update_own_profile(payload: AccountProfileIn, request: Request):
+    account = _principal(request)
+    if account.get("must_change_password"):
+        return JSONResponse(
+            {"detail": FORCED_CREDENTIAL_CHANGE_DETAIL, "code": "must_change_password"},
+            status_code=403,
+            headers={"cache-control": "private, no-store"},
+        )
+    try:
+        updated = await asyncio.to_thread(
+            identity_store.update_account_display_name,
+            account["id"],
+            payload.display_name,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return {
+        "updated": True,
+        "display_name": updated["display_name"],
+        "profile_display_name": updated["profile_display_name"],
+    }
+
+
+@app.post("/auth/account/username")
+async def change_own_username(payload: UsernameChangeIn, request: Request):
+    account = _principal(request)
+    if account.get("must_change_password"):
+        return JSONResponse(
+            {"detail": FORCED_CREDENTIAL_CHANGE_DETAIL, "code": "must_change_password"},
+            status_code=403,
+            headers={"cache-control": "private, no-store"},
+        )
+    local_username = bool(
+        account.get(
+            "has_local_username",
+            identity_store.has_local_username(account.get("username")),
+        )
+    )
+    if not local_username:
+        raise HTTPException(
+            400, "Set a local username and password before renaming your username."
+        )
+    try:
+        clean_username = identity_store.validate_username(payload.username)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if clean_username == account["username"]:
+        raise HTTPException(400, "Enter a different username.")
+    methods = await _verify_account_confirmation(account, payload.current_password, request)
+    try:
+        updated = await asyncio.to_thread(
+            identity_store.update_account_username,
+            account["id"],
+            clean_username,
+        )
+    except sqlite3.IntegrityError as exc:
+        raise HTTPException(409, "That username is already in use") from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    auth_method: Literal["password", "oidc"] = (
+        "password" if methods.get("password_enabled") else "oidc"
+    )
+    raw, session_account = await asyncio.to_thread(
+        _issue_session, account["id"], request, auth_method=auth_method
+    )
+    return {
+        "changed": True,
+        "session_token": raw,
+        "max_age": identity_store.SESSION_IDLE_HOURS * 3600,
+        "username": session_account["username"],
+        "has_local_username": session_account["has_local_username"],
+        "display_name": session_account["display_name"],
     }
 
 
@@ -2795,6 +2892,96 @@ def admin_set_account_status(account_id: str, payload: dict, request: Request):
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     return {"updated": True, "account_id": account_id, "status": status}
+
+
+@app.put("/admin/accounts/{account_id}/role")
+async def admin_set_account_role(
+    account_id: str,
+    payload: AdminAccountRoleIn,
+    request: Request,
+):
+    admin = _require_admin(request)
+    target = await asyncio.to_thread(identity_store.account_by_id, account_id)
+    if not target:
+        raise HTTPException(404, "Account not found")
+    demoting_admin = target["role"] == "admin" and payload.role == "user"
+    if demoting_admin and target["status"] == "active":
+        all_accounts = await asyncio.to_thread(identity_store.accounts_list)
+        remaining_active_admins = [
+            item
+            for item in all_accounts
+            if item["role"] == "admin"
+            and item["status"] == "active"
+            and item["id"] != account_id
+        ]
+        if not remaining_active_admins:
+            raise HTTPException(
+                400, "The installation must retain an active administrator"
+            )
+    if demoting_admin:
+        target_has_local = (
+            bool(target["has_local_username"])
+            if "has_local_username" in target
+            else identity_store.has_local_username(target.get("username"))
+        )
+        expected_confirm = (
+            target["username"]
+            if target_has_local
+            else (str(target.get("display_name") or "").strip() or "DEMOTE")
+        )
+        submitted_confirm = (
+            payload.confirm_username.strip()
+            if payload.confirm_username is not None
+            else ""
+        )
+        accepted_confirms = {expected_confirm}
+        if not target_has_local:
+            accepted_confirms.add(target["username"])
+        if not submitted_confirm or submitted_confirm not in accepted_confirms:
+            raise HTTPException(
+                400, f"Type {expected_confirm} to confirm demoting this administrator"
+            )
+    methods = await _verify_account_confirmation(
+        admin, payload.current_password, request
+    )
+    try:
+        updated = await asyncio.to_thread(
+            identity_store.set_account_role,
+            account_id,
+            payload.role,
+            actor_account_id=admin["id"],
+            actor_label=admin["username"],
+        )
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    response: dict[str, Any] = {
+        "updated": True,
+        "account_id": updated["id"],
+        "username": updated["username"],
+        "has_local_username": updated["has_local_username"],
+        "display_name": updated["display_name"],
+        "role": updated["role"],
+        "previous_role": updated["previous_role"],
+        "revoked_sessions": updated["revoked_sessions"],
+    }
+    if (
+        admin["id"] == account_id
+        and updated["previous_role"] == "admin"
+        and updated["role"] == "user"
+    ):
+        auth_method: Literal["password", "oidc"] = (
+            "password" if methods.get("password_enabled") else "oidc"
+        )
+        raw, _ = await asyncio.to_thread(
+            _issue_session, admin["id"], request, auth_method=auth_method
+        )
+        response["session_token"] = raw
+        response["max_age"] = identity_store.SESSION_IDLE_HOURS * 3600
+    return response
 
 
 @app.delete("/admin/accounts/{account_id}")

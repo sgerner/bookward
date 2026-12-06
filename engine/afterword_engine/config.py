@@ -29,6 +29,7 @@ def validate_fernet_secret_key(value: str | None) -> str:
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="AFTERWORD_", extra="ignore")
     db: str = "/data/afterword.db"
+    auth_display_name: str = ""
     secret_key: str = ""
     backup_dir: str = ""
     backup_interval_hours: int = 24

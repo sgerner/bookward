@@ -52,4 +52,45 @@ describe('login page SSR', () => {
 		expect(deletedRender.body).toContain('role="status"');
 		expect(deletedRender.body).toContain('Your account was deleted.');
 	});
+
+	it('renders an optional Display name input on first-time setup and omits it on regular sign-in', () => {
+		const setupRender = render(LoginPage, {
+			props: {
+				data: {
+					...layoutThemeData,
+					setup_required: true,
+					local_login_enabled: true,
+					oidc_enabled: false,
+					next: '/',
+					auto_sso: false,
+					manual_login: false,
+					error: '',
+					notice: ''
+				},
+				form: null
+			}
+		});
+		expect(setupRender.body).toContain('action="?/setup"');
+		expect(setupRender.body).toContain('id="setup-display-name"');
+		expect(setupRender.body).toContain('name="display_name"');
+		expect(setupRender.body).toContain('Optional — defaults to your username.');
+
+		const loginRender = render(LoginPage, {
+			props: {
+				data: {
+					...layoutThemeData,
+					setup_required: false,
+					local_login_enabled: true,
+					oidc_enabled: false,
+					next: '/',
+					auto_sso: false,
+					manual_login: true,
+					error: '',
+					notice: ''
+				},
+				form: null
+			}
+		});
+		expect(loginRender.body).not.toContain('id="setup-display-name"');
+	});
 });

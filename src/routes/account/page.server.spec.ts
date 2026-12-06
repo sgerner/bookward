@@ -1440,4 +1440,242 @@ describe('account page server', () => {
 			body: JSON.stringify({ current_password: candidate })
 		});
 	});
+
+	it('updates and clears display_name via updateProfile without rotating sessions and syncs locals.user', async () => {
+		const overlongForm = new FormData();
+		overlongForm.set('display_name', 'x'.repeat(161));
+		const overlong = await actions.updateProfile!({
+			request: new Request('https://bookward.test/account?/updateProfile', {
+				method: 'POST',
+				body: overlongForm
+			}),
+			locals: {},
+			setHeaders: vi.fn()
+		} as never);
+		expect(overlong).toMatchObject({
+			status: 400,
+			data: {
+				formId: 'updateProfile',
+				error: true,
+				fieldErrors: { display_name: 'Use 160 characters or fewer.' }
+			}
+		});
+		expect(engine).not.toHaveBeenCalled();
+
+		const locals = {
+			user: {
+				id: 'u-1',
+				profile_id: 'prof-1',
+				username: 'alice',
+				has_local_username: true,
+				display_name: 'Old Name',
+				role: 'user' as const,
+				must_change_password: false
+			}
+		};
+		engine.mockResolvedValueOnce({
+			updated: true,
+			display_name: 'Alice Wonder',
+			profile_display_name: 'Alice Wonder'
+		});
+		const saveForm = new FormData();
+		saveForm.set('display_name', '  Alice Wonder  ');
+		const saved = await actions.updateProfile!({
+			request: new Request('https://bookward.test/account?/updateProfile', {
+				method: 'POST',
+				body: saveForm
+			}),
+			locals,
+			setHeaders: vi.fn()
+		} as never);
+		expect(saved).toEqual({
+			formId: 'updateProfile',
+			message: 'Display name updated.'
+		});
+		expect(locals.user.display_name).toBe('Alice Wonder');
+
+		engine.mockResolvedValueOnce({
+			updated: true,
+			display_name: '',
+			profile_display_name: 'alice'
+		});
+		const clearForm = new FormData();
+		clearForm.set('display_name', '   ');
+		const cleared = await actions.updateProfile!({
+			request: new Request('https://bookward.test/account?/updateProfile', {
+				method: 'POST',
+				body: clearForm
+			}),
+			locals,
+			setHeaders: vi.fn()
+		} as never);
+		expect(cleared).toEqual({
+			formId: 'updateProfile',
+			message: 'Display name cleared.'
+		});
+		expect(locals.user.display_name).toBe('');
+	});
+
+	it('validates, maps 409/429 errors, rotates sessions, and never echoes passwords in changeUsername', async () => {
+		const candidate = makeLongInput();
+		const reservedForm = new FormData();
+		reservedForm.set('username', 'oidc:reserved');
+		reservedForm.set('current_password', candidate);
+		const reserved = await actions.changeUsername!({
+			request: new Request('https://bookward.test/account?/changeUsername', {
+				method: 'POST',
+				body: reservedForm
+			}),
+			cookies: { set: vi.fn() },
+			locals: { user: { username: 'alice' } },
+			url: new URL('https://bookward.test/account')
+		} as never);
+		expect(reserved).toMatchObject({
+			status: 400,
+			data: {
+				formId: 'changeUsername',
+				error: true,
+				fieldErrors: { username: "Usernames cannot start with 'oidc:'." },
+				values: { username: 'oidc:reserved' }
+			}
+		});
+		assertNoPasswordEcho(reserved, candidate);
+		expect(engine).not.toHaveBeenCalled();
+
+		engine.mockRejectedValueOnce(new EngineError('That username is already in use', 409));
+		const conflictForm = new FormData();
+		conflictForm.set('username', 'bob');
+		conflictForm.set('current_password', candidate);
+		const conflict = await actions.changeUsername!({
+			request: new Request('https://bookward.test/account?/changeUsername', {
+				method: 'POST',
+				body: conflictForm
+			}),
+			cookies: { set: vi.fn() },
+			locals: { user: { username: 'alice' } },
+			url: new URL('https://bookward.test/account'),
+			getClientAddress: () => '198.51.100.44'
+		} as never);
+		expect(conflict).toMatchObject({
+			status: 409,
+			data: {
+				formId: 'changeUsername',
+				error: true,
+				fieldErrors: { username: 'That username is already in use' },
+				values: { username: 'bob' }
+			}
+		});
+		assertNoPasswordEcho(conflict, candidate);
+
+		const setHeaders = vi.fn();
+		engine.mockRejectedValueOnce(new EngineError('Too many failed password attempts.', 429, 420));
+		const lockForm = new FormData();
+		lockForm.set('username', 'alicia');
+		lockForm.set('current_password', candidate);
+		const locked = await actions.changeUsername!({
+			request: new Request('https://bookward.test/account?/changeUsername', {
+				method: 'POST',
+				body: lockForm
+			}),
+			cookies: { set: vi.fn() },
+			locals: { user: { username: 'alice' } },
+			url: new URL('https://bookward.test/account'),
+			setHeaders,
+			getClientAddress: () => '198.51.100.44'
+		} as never);
+		expect(setHeaders).toHaveBeenCalledWith({ 'retry-after': '420' });
+		expect(locked).toMatchObject({
+			status: 429,
+			data: {
+				formId: 'changeUsername',
+				rateLimited: true,
+				retryAfterSeconds: 420,
+				values: { username: 'alicia' }
+			}
+		});
+		assertNoPasswordEcho(locked, candidate);
+
+		const cookiesSet = vi.fn();
+		const locals = {
+			user: {
+				id: 'u-1',
+				profile_id: 'prof-1',
+				username: 'alice',
+				has_local_username: true,
+				display_name: '',
+				role: 'user' as const,
+				must_change_password: false
+			}
+		};
+		engine.mockResolvedValueOnce({
+			changed: true,
+			session_token: 'renamed-session-token',
+			max_age: 7200,
+			username: 'alicia',
+			has_local_username: true,
+			display_name: ''
+		});
+		const validForm = new FormData();
+		validForm.set('username', 'alicia');
+		validForm.set('current_password', candidate);
+		await withSessionToken('prior-session', async () => {
+			const ok = await actions.changeUsername!({
+				request: new Request('https://bookward.test/account?/changeUsername', {
+					method: 'POST',
+					body: validForm
+				}),
+				cookies: { set: cookiesSet },
+				locals,
+				url: new URL('https://bookward.test/account'),
+				getClientAddress: () => '198.51.100.44'
+			} as never);
+			expect(ok).toEqual({
+				formId: 'changeUsername',
+				message: 'Username updated.'
+			});
+			expect(currentSessionToken()).toBe('renamed-session-token');
+			expect(locals.user.username).toBe('alicia');
+		});
+		expect(cookiesSet).toHaveBeenCalledWith(
+			'bookward_session',
+			'renamed-session-token',
+			expect.objectContaining({ maxAge: 7200, path: '/' })
+		);
+
+		// Enrolling a local username on an SSO account via changePassword syncs locals.user.display_name
+		const ssoLocals = {
+			user: {
+				id: 'sso-1',
+				profile_id: 'sso-prof',
+				username: 'oidc:opaque',
+				has_local_username: false,
+				display_name: 'SSO user',
+				role: 'user' as const,
+				must_change_password: false
+			}
+		};
+		engine.mockResolvedValueOnce({
+			changed: true,
+			session_token: 'enrolled-session',
+			max_age: 3600,
+			username: 'alice',
+			has_local_username: true,
+			display_name: 'alice'
+		});
+		const enrollForm = new FormData();
+		enrollForm.set('username', 'alice');
+		enrollForm.set('new_password', makeLongInput());
+		await actions.changePassword!({
+			request: new Request('https://bookward.test/account?/changePassword', {
+				method: 'POST',
+				body: enrollForm
+			}),
+			cookies: { set: vi.fn() },
+			locals: ssoLocals,
+			url: new URL('https://bookward.test/account')
+		} as never);
+		expect(ssoLocals.user.username).toBe('alice');
+		expect(ssoLocals.user.has_local_username).toBe(true);
+		expect(ssoLocals.user.display_name).toBe('alice');
+	});
 });

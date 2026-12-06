@@ -327,7 +327,7 @@ describe('admin page SSR', () => {
 		expect(verifiedSsoAdmin.body).not.toContain('Confirm with SSO');
 	});
 
-	it('renders profile IDs, Recovery hold badges, unattached held profiles, CLI commands, and paused pruning notice while keeping one-click registry backup', () => {
+	it('renders profile IDs, recovery holds, backup controls, and step-up account role controls', () => {
 		const { body } = render(AdminPage, {
 			props: {
 				data: {
@@ -338,9 +338,9 @@ describe('admin page SSR', () => {
 					user: {
 						id: 'admin-1',
 						profile_id: 'legacy',
-						username: 'bookward',
+						username: 'owner',
 						has_local_username: true,
-						display_name: '',
+						display_name: 'Owner Admin',
 						role: 'admin',
 						must_change_password: false
 					},
@@ -349,55 +349,64 @@ describe('admin page SSR', () => {
 						{
 							id: 'admin-1',
 							profile_id: 'legacy',
-							username: 'bookward',
-							has_local_username: true,
-							display_name: '',
-							role: 'admin',
-							status: 'active',
-							has_recovery_hold: false
+						username: 'owner',
+						has_local_username: true,
+						display_name: 'Owner Admin',
+						role: 'admin',
+						status: 'active',
+						 has_recovery_hold: false
+					},
+					{
+						id: 'reader-2',
+						profile_id: '7f4c91e2b0484d1aa3c95f8102e4b7d1',
+						username: 'maya',
+						has_local_username: true,
+						display_name: 'Maya Lin',
+						role: 'user',
+						status: 'active',
+						has_recovery_hold: true
+					},
+					{
+						id: 'sso-reader',
+						profile_id: 'profile-sso',
+						username: 'oidc:opaque-reader',
+						has_local_username: false,
+						display_name: 'Casey SSO',
+						role: 'user',
+						status: 'active'
+					}
+				],
+				unattached_held_profiles: [
+					{
+						profile_id: '9b20d4a8e3174c058a6219f04c83e110',
+						profile_status: 'unattached',
+						has_recovery_hold: true
+					}
+				],
+				identityBackup: {
+					enabled: true,
+					interval_hours: 24,
+					retention_count: 7,
+					recovery_hold: false,
+					recovery_hold_at: null,
+					retention_paused: true,
+					last_success_at: '2026-12-04T14:00:00+00:00',
+					last_attempt_at: '2026-12-04T14:00:00+00:00',
+					last_error: null,
+					last_restore_at: null,
+					backups: [
+						{
+							id: 'bookward-auth-20261204T140000Z-a4c91f20',
+							created_at: '2026-12-04T14:00:00+00:00',
+							size_bytes: 14540
 						},
 						{
-							id: 'reader-2',
-							profile_id: '7f4c91e2b0484d1aa3c95f8102e4b7d1',
-							username: 'maya',
-							has_local_username: true,
-							display_name: 'Maya Lin',
-							role: 'user',
-							status: 'active',
-							has_recovery_hold: true
+							id: 'bookward-auth-20261203T140000Z-81d03e7b',
+							created_at: '2026-12-03T14:00:00+00:00',
+							size_bytes: 14131
 						}
-					],
-					unattached_held_profiles: [
-						{
-							profile_id: '9b20d4a8e3174c058a6219f04c83e110',
-							profile_status: 'unattached',
-							has_recovery_hold: true
-						}
-					],
-					identityBackup: {
-						enabled: true,
-						interval_hours: 24,
-						retention_count: 7,
-						recovery_hold: false,
-						recovery_hold_at: null,
-						retention_paused: true,
-						last_success_at: '2026-12-04T14:00:00+00:00',
-						last_attempt_at: '2026-12-04T14:00:00+00:00',
-						last_error: null,
-						last_restore_at: null,
-						backups: [
-							{
-								id: 'bookward-auth-20261204T140000Z-a4c91f20',
-								created_at: '2026-12-04T14:00:00+00:00',
-								size_bytes: 14540
-							},
-							{
-								id: 'bookward-auth-20261203T140000Z-81d03e7b',
-								created_at: '2026-12-03T14:00:00+00:00',
-								size_bytes: 14131
-							}
-						]
-					},
+					]
+				},
 					password_enabled: true
 				},
 				form: null
@@ -423,5 +432,14 @@ describe('admin page SSR', () => {
 		);
 		expect(body).toContain('Create registry backup now');
 		expect(body).not.toContain('confirmRecoveryHold');
+
+		expect(body).toContain('action="?/setRole"');
+		expect(body).toContain('aria-label="Demote Owner Admin to reader"');
+		expect(body).toContain('id="role-password-admin-1"');
+		expect(body).toContain('id="role-confirm-admin-1"');
+		expect(body).toContain('Type owner to confirm.');
+		expect(body).toContain('aria-label="Promote Casey SSO to administrator"');
+		expect(body).toContain('id="role-password-sso-reader"');
+		expect(body).not.toContain('id="role-confirm-sso-reader"');
 	});
 });

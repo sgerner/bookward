@@ -495,6 +495,8 @@ describe('auth form accessibility SSR markup', () => {
 		expect(deleteConfirmTag).toContain('required');
 
 		for (const headingId of [
+			'account-profile-heading',
+			'account-username-heading',
 			'account-password-heading',
 			'account-sso-heading',
 			'account-sessions-heading',
@@ -504,8 +506,8 @@ describe('auth form accessibility SSR markup', () => {
 			expect(accountHtml).toContain(`aria-labelledby="${headingId}"`);
 			expect(accountHtml).toContain(`id="${headingId}"`);
 		}
-		expect(countOpeningTags(accountHtml, 'section')).toBe(5);
-		expect(countOpeningTags(accountHtml, 'section', 'aria-labelledby="')).toBe(5);
+		expect(countOpeningTags(accountHtml, 'section')).toBe(7);
+		expect(countOpeningTags(accountHtml, 'section', 'aria-labelledby="')).toBe(7);
 
 		for (const headingId of [
 			'admin-create-account-heading',
@@ -734,7 +736,7 @@ describe('auth form progressive validation and landmarks in Chromium AXTree', ()
 			.map((n) => ({ role: String(n.role?.value ?? ''), name: String(n.name?.value ?? '') }));
 	}
 
-	it('exposes 5 named region landmarks, unique Current password and Confirmation names, and pattern title hints on /account', async () => {
+	it('exposes 7 named region landmarks, unique Current password and Confirmation names, and pattern title hints on /account', async () => {
 		await session.evaluate(`
 			(() => {
 				window.__setRoute('account', {
@@ -764,6 +766,8 @@ describe('auth form progressive validation and landmarks in Chromium AXTree', ()
 
 		const regions = await getAxNodesByRole('region');
 		expect(regions.map((r) => r.name)).toEqual([
+			'Profile',
+			'Username',
 			'Password',
 			'Single sign-on',
 			'Active sessions',
@@ -776,6 +780,9 @@ describe('auth form progressive validation and landmarks in Chromium AXTree', ()
 		expect(new Set(textboxNames).size).toBe(textboxNames.length);
 		expect([...textboxNames].sort()).toEqual(
 			[
+				'Display name',
+				'New username',
+				'Current password to change your username',
 				'Current password to change your password',
 				'New password',
 				'Current password to reset your reading history',
@@ -785,6 +792,11 @@ describe('auth form progressive validation and landmarks in Chromium AXTree', ()
 			].sort()
 		);
 
+		expect(await session.getAxSummary('#account-username-current-password')).toEqual({
+			role: 'textbox',
+			name: 'Current password to change your username',
+			description: ''
+		});
 		expect(await session.getAxSummary('#account-current-password')).toEqual({
 			role: 'textbox',
 			name: 'Current password to change your password',
@@ -845,6 +857,8 @@ describe('auth form progressive validation and landmarks in Chromium AXTree', ()
 
 		expect(domCheck.resetTitle).toBe('Type RESET in uppercase to confirm.');
 		expect(domCheck.deleteTitle).toBe('Type DELETE in uppercase to confirm.');
+		expect(domCheck.formNoValidateStates['?/updateProfile']).toBe(true);
+		expect(domCheck.formNoValidateStates['?/changeUsername']).toBe(true);
 		expect(domCheck.formNoValidateStates['?/changePassword']).toBe(true);
 		expect(domCheck.formNoValidateStates['?/resetHistory']).toBe(true);
 		expect(domCheck.formNoValidateStates['?/deleteAccount']).toBe(true);
@@ -1324,6 +1338,30 @@ describe('auth form progressive validation and landmarks in Chromium AXTree', ()
 			ariaInvalid: 'true',
 			errorElementText: 'Use a password between 12 and 1024 characters.',
 			activeElementId: 'reset-password-user-2'
+		});
+
+		const adminRoleRes = await submitFormAndInspect({
+			formSelector: 'form[action="?/setRole"]',
+			fillValues: {
+				'input[name="current_password"]': 'AdminValid123!',
+				'input[name="confirm_username"]': ''
+			},
+			failureFormState: {
+				formId: 'setRole-admin-1',
+				error: true,
+				message: 'Type the account identifier to confirm demoting this administrator.',
+				fieldErrors: {
+					confirm_username: 'Type the account identifier to confirm demoting this administrator.'
+				}
+			},
+			expectedErrorControlId: 'role-confirm-admin-1'
+		});
+		expect(adminRoleRes).toMatchObject({
+			noValidate: true,
+			invalidEvents: 0,
+			ariaInvalid: 'true',
+			errorElementText: 'Type the account identifier to confirm demoting this administrator.',
+			activeElementId: 'role-confirm-admin-1'
 		});
 	});
 
