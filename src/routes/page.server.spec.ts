@@ -4213,6 +4213,51 @@ describe("page actions", () => {
         },
       },
     });
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          status: "read",
+          read_id: 20,
+          title: "Good Omens",
+          author: "Terry Pratchett",
+          additional_authors: "Neil Gaiman",
+          isbn: "9780060853983",
+          rating: 4.5,
+          read_at: "2026-05-02",
+          source: "manual",
+          created_at: "2026-05-02T12:00:00Z",
+          already_present: false,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    const metadataBody = new FormData();
+    metadataBody.set("id", "42");
+    metadataBody.set("rating", "4.5");
+    metadataBody.set("read_at", "2026-05-02");
+    const metadataResult = await actions.markRead!({
+      request: new Request("http://afterword.test", { method: "POST", body: metadataBody }),
+    } as never);
+    expect(metadataResult).toEqual({
+      message: "Marked Read and added to your history with a 4.5-star rating.",
+      delta: {
+        books: [{ id: 42, status: "read" }],
+        read: {
+          id: 20,
+          candidate_id: 42,
+          title: "Good Omens",
+          author: "Terry Pratchett",
+          additional_authors: "Neil Gaiman",
+          isbn: "9780060853983",
+          rating: 4.5,
+          read_at: "2026-05-02",
+          source: "manual",
+          created_at: "2026-05-02T12:00:00Z",
+          already_present: false,
+        },
+      },
+    });
   });
   it("loads active catalog sweep progress, remaining rows, and retry status in Settings", async () => {
     const overview = {

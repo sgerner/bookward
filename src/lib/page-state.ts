@@ -19,7 +19,9 @@ export type ReadingHistorySort =
   | "score_high"
   | "score_low"
   | "rating_high"
-  | "title";
+  | "rating_low"
+  | "title"
+  | "author";
 
 export type UrlViewState = {
   view: View;
@@ -1290,6 +1292,7 @@ export function sortReadingHistory<
   T extends {
     id: number;
     title: string;
+    author?: string;
     rating: number | null;
     read_at: string | null;
     created_at: string;
@@ -1355,8 +1358,21 @@ export function sortReadingHistory<
     if (sort === "rating_high") {
       return (right.rating ?? 0) - (left.rating ?? 0) || left.title.localeCompare(right.title);
     }
+    if (sort === "rating_low") {
+      const leftRated = left.rating !== null && left.rating > 0;
+      const rightRated = right.rating !== null && right.rating > 0;
+      if (leftRated !== rightRated) return leftRated ? -1 : 1;
+      if (!leftRated) return left.title.localeCompare(right.title);
+      return left.rating! - right.rating! || left.title.localeCompare(right.title);
+    }
     if (sort === "title") {
       return left.title.localeCompare(right.title);
+    }
+    if (sort === "author") {
+      return (
+        (left.author ?? "").localeCompare(right.author ?? "") ||
+        left.title.localeCompare(right.title)
+      );
     }
     return compareDatedChronology(left, right, false);
   });
@@ -1372,6 +1388,8 @@ export type ReadHistoryDelta = {
   candidate_id?: number;
   title: string;
   author: string;
+  additional_authors?: string;
+  isbn?: string | null;
   rating: number | null;
   read_at: string | null;
   source?: string;
@@ -2038,13 +2056,39 @@ export function applyReadHistoryDelta<
   const existingIndex = params.history.findIndex(
     (item) => item.id === params.delta.id,
   );
+  const existingRecord =
+    existingIndex >= 0
+      ? (params.history[existingIndex] as THistory & {
+          additional_authors?: string;
+          isbn?: string | null;
+          source?: string;
+          created_at?: string;
+        })
+      : undefined;
   const entry = {
-    ...(existingIndex >= 0 ? params.history[existingIndex] : {}),
+    ...(existingRecord ?? {}),
     id: params.delta.id,
     title: params.delta.title,
     author: params.delta.author,
     rating: params.delta.rating,
     read_at: params.delta.read_at,
+    ...(params.delta.additional_authors !== undefined
+      ? {
+          additional_authors:
+            params.delta.additional_authors ||
+            existingRecord?.additional_authors ||
+            "",
+        }
+      : {}),
+    ...(params.delta.isbn !== undefined
+      ? { isbn: params.delta.isbn ?? existingRecord?.isbn ?? null }
+      : {}),
+    ...(params.delta.source !== undefined
+      ? { source: params.delta.source }
+      : {}),
+    ...(params.delta.created_at !== undefined
+      ? { created_at: params.delta.created_at }
+      : {}),
   } as THistory;
 
   const remaining = params.history.filter((item) => item.id !== params.delta.id);

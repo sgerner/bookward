@@ -143,6 +143,10 @@
     type DateOverridePatch,
   } from "#lib/reading-history-dates.js";
   import { applyRatingOverrides } from "#lib/reading-history-ratings.js";
+  import {
+    formatReadContributors,
+    matchesReadingHistorySearch,
+  } from "#lib/reading-history-metadata.js";
   import { formatReadingSourceLabel } from "#lib/reading-sources.js";
   import RemoveReadModal from "./RemoveReadModal.svelte";
   import {
@@ -402,7 +406,6 @@
   );
 
   const matchingReadingHistory = $derived.by(() => {
-    const query = decisionsSearch.trim().toLowerCase();
     const matchesRating = (item: ReadingHistoryItem) => {
       if (readingHistoryRatingFilter === "rated")
         return item.rating !== null && item.rating > 0;
@@ -410,12 +413,9 @@
         return item.rating === null || item.rating <= 0;
       return true;
     };
-    const matchesSearch = (item: ReadingHistoryItem) =>
-      !query ||
-      `${item.title} ${item.author} ${item.source}`.toLowerCase().includes(query);
     return synchronizedReadingHistory.filter(
       (item) =>
-        matchesSearch(item) &&
+        matchesReadingHistorySearch(item, decisionsSearch) &&
         matchesRating(item) &&
         (activeReadingHistorySourceFilter === "all" ||
           item.source === activeReadingHistorySourceFilter),
@@ -790,7 +790,9 @@
         <option value="score_high">Highest Bookward score</option>
         <option value="score_low">Lowest Bookward score</option>
         <option value="rating_high">Highest rating</option>
+        <option value="rating_low">Lowest rating</option>
         <option value="title">Title A–Z</option>
+        <option value="author">Author A–Z</option>
       </LabeledSelect>
     </div>
   {/if}
@@ -819,12 +821,13 @@
     <p class="mb-3 text-xs text-surface-700-300">Showing {visibleReadingHistory.length} of {filteredReadingHistory.length} books</p>
     <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
       {#each visibleReadingHistory as item (item.id)}
+        {@const contributors = formatReadContributors(item.author, item.additional_authors)}
         <article class="card min-w-0 preset-tonal-success p-4">
           <div class="flex flex-wrap items-start gap-3">
             <span class="grid size-9 shrink-0 place-items-center preset-tonal-primary"><BookOpen size={16} /></span>
             <div class="min-w-0 flex-1 basis-[8rem]">
               <h2 class="text-reflow font-semibold leading-5 text-surface-950-50">{item.title}</h2>
-              <p class="text-reflow mt-1 text-sm text-surface-700-300">{item.author}</p>
+              <p class="text-reflow mt-1 text-sm text-surface-700-300">{contributors}</p>
               <p class="mt-2 text-xs text-surface-700-300">Bookward score <span class="font-semibold text-surface-950-50">{item.algorithm_score === null ? isReadingHistoryItemScorePending(item) ? "Calculating…" : "Unavailable" : `${item.algorithm_score.toFixed(1)} / 100`}</span></p>
             </div>
             <div class="ml-auto flex shrink-0 flex-col items-end gap-2">
@@ -948,13 +951,13 @@
                   type="button"
                   data-remove-read-trigger={`history-${item.id}`}
                   class="btn btn-xs btn-reflow min-h-9 preset-tonal-error"
-                  aria-label={`Remove from read: ${item.title} by ${item.author}`}
+                  aria-label={`Remove from read: ${item.title} by ${contributors}`}
                   onclick={(event) =>
                     onRequestRemoveRead({
                       item: {
                         id: item.id,
                         title: item.title,
-                        author: item.author,
+                        author: contributors,
                         source: item.source,
                       },
                       surface: "history",
@@ -979,7 +982,7 @@
           >
             <summary
               class="flex min-h-9 cursor-pointer list-none items-center gap-2 text-left text-sm font-medium text-primary-600-400 [&::-webkit-details-marker]:hidden"
-              aria-label={`Reading details for ${item.title} by ${item.author}`}
+              aria-label={`Reading details for ${item.title} by ${contributors}`}
             >
               <span>Reading details</span>
               <ChevronDown size={15} aria-hidden="true" class="ml-auto transition group-open/details:rotate-180" />
@@ -987,6 +990,9 @@
             <div class="pt-2">
               <dl class="grid gap-2 text-xs">
                 <div class="flex justify-between gap-3"><dt class="text-surface-600-400">Imported from</dt><dd class="text-right text-surface-800-200">{readingSourceLabel(item.source)}</dd></div>
+                {#if item.isbn && item.isbn.trim()}
+                  <div class="flex justify-between gap-3"><dt class="text-surface-600-400">ISBN</dt><dd class="min-w-0 text-reflow text-right font-mono text-surface-800-200">{item.isbn.trim()}</dd></div>
+                {/if}
                 <div class="flex justify-between gap-3"><dt class="text-surface-600-400">Read date</dt><dd class="text-right text-surface-800-200">{formatHistoryDate(item.read_at)}</dd></div>
                 <div class="flex justify-between gap-3"><dt class="text-surface-600-400">Added to Bookward</dt><dd class="text-right text-surface-800-200">{formatHistoryDate(item.created_at)}</dd></div>
               </dl>

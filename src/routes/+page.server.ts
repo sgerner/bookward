@@ -1492,6 +1492,8 @@ export const actions: Actions = {
         read_id?: number;
         title?: string;
         author?: string;
+        additional_authors?: string;
+        isbn?: string | null;
         rating?: number | null;
         read_at?: string | null;
         source?: string;
@@ -1541,6 +1543,12 @@ export const actions: Actions = {
                 candidate_id: id.data,
                 title: typeof result.title === "string" ? result.title : "",
                 author: typeof result.author === "string" ? result.author : "",
+                ...(typeof result.additional_authors === "string"
+                  ? { additional_authors: result.additional_authors }
+                  : {}),
+                ...(typeof result.isbn === "string" || result.isbn === null
+                  ? { isbn: result.isbn }
+                  : {}),
                 rating: result.rating ?? rating ?? null,
                 read_at:
                   result.read_at !== undefined
