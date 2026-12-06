@@ -3788,3 +3788,449 @@ def test_unicode_casefold_source_filter_eligibility_and_live_source_mutation_pat
         ).status_code
         == 200
     )
+
+
+def test_delete_csv_imported_read_reconciles_hidden_editions_and_blocks_rejected_box_sets(
+    database,
+):
+    from afterword_engine.ingestion import import_csv
+
+    client = TestClient(app, headers=authenticated_headers())
+
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+        con.execute("DELETE FROM candidates")
+        alt_source_id = int(
+            con.execute(
+                "INSERT INTO sources(name,kind,url,enabled,weight,is_default) "
+                "VALUES('Second Feed','rss','https://example.invalid/feed2.xml',1,0.5,0)"
+            ).lastrowid
+        )
+        def _upsert_quality(
+            cid: int,
+            *,
+            q_status: str = "accepted",
+            q_score: float = 0.88,
+            flags: list[str] | None = None,
+            ol_work_id: str = "",
+        ) -> None:
+            con.execute(
+                "INSERT INTO candidate_quality("
+                "candidate_id, quality_status, quality_score, metadata_confidence, flags_json, openlibrary_work_id"
+                ") VALUES(?, ?, ?, 0.8, ?, ?) "
+                "ON CONFLICT(candidate_id) DO UPDATE SET "
+                "quality_status=excluded.quality_status, "
+                "quality_score=excluded.quality_score, "
+                "flags_json=excluded.flags_json, "
+                "openlibrary_work_id=excluded.openlibrary_work_id",
+                (
+                    cid,
+                    q_status,
+                    q_score,
+                    json.dumps(flags or [], separators=(",", ":")),
+                    ol_work_id,
+                ),
+            )
+
+        # Book A: clean hidden edition + lower-score sibling edition + rejected box-set twin (discover target)
+        discover_clean_cid = _insert_accepted_candidate(
+            con,
+            title="The Left Hand of Darkness",
+            author="Ursula K. Le Guin",
+            score=89.0,
+            status="recommended",
+        )
+        discover_dup_cid = _insert_accepted_candidate(
+            con,
+            title="The Left Hand of Darkness: A Novel",
+            author="Ursula K. Le Guin",
+            score=74.0,
+            status="recommended",
+            source_id=alt_source_id,
+        )
+        discover_box_set_cid = _insert_accepted_candidate(
+            con,
+            title="The Left Hand of Darkness: Box Set",
+            author="Ursula K. Le Guin",
+            score=0.0,
+            status="rejected",
+            quality_status="rejected",
+            source_id=alt_source_id,
+        )
+        _upsert_quality(discover_clean_cid, ol_work_id="/works/OL59863W")
+        _upsert_quality(discover_dup_cid, ol_work_id="/works/OL59863W")
+        _upsert_quality(
+            discover_box_set_cid,
+            q_status="rejected",
+            q_score=0.0,
+            flags=["box_set"],
+            ol_work_id="/works/OL59863W",
+        )
+
+        # Book B: clean hidden edition + lower-score sibling edition + rejected box-set twin (shortlist target)
+        shortlist_clean_cid = _insert_accepted_candidate(
+            con,
+            title="Hyperion",
+            author="Dan Simmons",
+            score=91.0,
+            status="recommended",
+        )
+        shortlist_dup_cid = _insert_accepted_candidate(
+            con,
+            title="Hyperion: A Novel",
+            author="Dan Simmons",
+            score=76.0,
+            status="recommended",
+            source_id=alt_source_id,
+        )
+        shortlist_box_set_cid = _insert_accepted_candidate(
+            con,
+            title="Hyperion: Box Set",
+            author="Dan Simmons",
+            score=0.0,
+            status="rejected",
+            quality_status="rejected",
+            source_id=alt_source_id,
+        )
+        _upsert_quality(shortlist_clean_cid, ol_work_id="/works/OL1963268W")
+        _upsert_quality(shortlist_dup_cid, ol_work_id="/works/OL1963268W")
+        _upsert_quality(
+            shortlist_box_set_cid,
+            q_status="rejected",
+            q_score=0.0,
+            flags=["box_set"],
+            ol_work_id="/works/OL1963268W",
+        )
+
+        # Book C: matches ONLY a quality_status='rejected' box set
+        only_rejected_cid = _insert_accepted_candidate(
+            con,
+            title="Earthsea Complete Box Set",
+            author="Ursula K. Le Guin",
+            score=0.0,
+            status="rejected",
+            quality_status="rejected",
+        )
+        _upsert_quality(
+            only_rejected_cid,
+            q_status="rejected",
+            q_score=0.0,
+            flags=["box_set"],
+        )
+
+        # Book D: matches ONLY an intrinsic local-defect candidate (unknown_author without ISBN)
+        local_defect_cid = _insert_accepted_candidate(
+            con,
+            title="Orphaned Defect Title",
+            author="Unknown",
+            score=0.0,
+            status="new",
+            quality_status="pending",
+        )
+        _upsert_quality(local_defect_cid, q_status="pending", q_score=0.2)
+
+    csv_bytes = (
+        "Title,Author,My Rating,Date Read,Exclusive Shelf\n"
+        "The Left Hand of Darkness,Ursula K. Le Guin,5,2025/04/10,read\n"
+        "Hyperion,Dan Simmons,4,2025/04/11,read\n"
+        "Earthsea Complete Box Set,Ursula K. Le Guin,4,2025/04/12,read\n"
+        "Orphaned Defect Title,Unknown,3,2025/04/13,read\n"
+    ).encode("utf-8")
+    assert import_csv(csv_bytes) == {"imported": 4, "source": "goodreads_csv"}
+
+    for hidden_cid in (
+        discover_clean_cid,
+        discover_dup_cid,
+        shortlist_clean_cid,
+        shortlist_dup_cid,
+    ):
+        cand_state = row(
+            "SELECT c.status, q.flags_json FROM candidates c "
+            "JOIN candidate_quality q ON q.candidate_id=c.id WHERE c.id=?",
+            (hidden_cid,),
+        )
+        assert cand_state["status"] == "hidden"
+        assert "read_overlap" in json.loads(cand_state["flags_json"])
+
+    read_id_by_title = {
+        r["title"]: int(r["id"])
+        for r in rows("SELECT id, title FROM reads")
+    }
+
+    # 1. Deleting CSV-imported Book A with target_status='discover' restores the clean hidden
+    #    edition to 'recommended', keeps the duplicate hidden, and keeps the box set rejected.
+    del_discover = client.request(
+        "DELETE",
+        f"/api/reading-history/{read_id_by_title['The Left Hand of Darkness']}",
+        json={"target_status": "discover"},
+    )
+    assert del_discover.status_code == 200
+    body_discover = del_discover.json()
+    assert body_discover["restored_candidates"] == [
+        {"id": discover_clean_cid, "status": "recommended"}
+    ]
+    assert body_discover["updated_candidate_ids"] == [discover_clean_cid]
+    assert row(
+        "SELECT c.status, q.flags_json FROM candidates c "
+        "JOIN candidate_quality q ON q.candidate_id=c.id WHERE c.id=?",
+        (discover_clean_cid,),
+    ) == {"status": "recommended", "flags_json": "[]"}
+    assert row(
+        "SELECT c.status, q.flags_json FROM candidates c "
+        "JOIN candidate_quality q ON q.candidate_id=c.id WHERE c.id=?",
+        (discover_dup_cid,),
+    ) == {"status": "hidden", "flags_json": '["duplicate_identity"]'}
+    assert row(
+        "SELECT c.status, q.quality_status, q.flags_json FROM candidates c "
+        "JOIN candidate_quality q ON q.candidate_id=c.id WHERE c.id=?",
+        (discover_box_set_cid,),
+    ) == {
+        "status": "rejected",
+        "quality_status": "rejected",
+        "flags_json": '["box_set"]',
+    }
+
+    # 2. Deleting CSV-imported Book B with target_status='shortlist' promotes the clean hidden
+    #    accepted edition to 'saved', updates sibling overlap flags to shortlisted_overlap,
+    #    and leaves the box-set twin rejected.
+    del_shortlist = client.request(
+        "DELETE",
+        f"/api/reading-history/{read_id_by_title['Hyperion']}",
+        json={"target_status": "shortlist"},
+    )
+    assert del_shortlist.status_code == 200
+    body_shortlist = del_shortlist.json()
+    assert body_shortlist["restored_candidates"] == [
+        {"id": shortlist_clean_cid, "status": "saved"}
+    ]
+    assert body_shortlist["updated_candidate_ids"] == [shortlist_clean_cid]
+    assert row(
+        "SELECT c.status, q.flags_json FROM candidates c "
+        "JOIN candidate_quality q ON q.candidate_id=c.id WHERE c.id=?",
+        (shortlist_clean_cid,),
+    ) == {"status": "saved", "flags_json": "[]"}
+    assert row(
+        "SELECT c.status, q.flags_json FROM candidates c "
+        "JOIN candidate_quality q ON q.candidate_id=c.id WHERE c.id=?",
+        (shortlist_dup_cid,),
+    ) == {"status": "hidden", "flags_json": '["shortlisted_overlap"]'}
+    assert row(
+        "SELECT c.status, q.quality_status, q.flags_json FROM candidates c "
+        "JOIN candidate_quality q ON q.candidate_id=c.id WHERE c.id=?",
+        (shortlist_box_set_cid,),
+    ) == {
+        "status": "rejected",
+        "quality_status": "rejected",
+        "flags_json": '["box_set"]',
+    }
+
+    # 3. Deleting a read matching ONLY a quality_status='rejected' or local-defect candidate
+    #    with target_status='shortlist' promotes zero candidates and returns restored_candidates=[].
+    for rejected_title in ("Earthsea Complete Box Set", "Orphaned Defect Title"):
+        del_rej = client.request(
+            "DELETE",
+            f"/api/reading-history/{read_id_by_title[rejected_title]}",
+            json={"target_status": "shortlist"},
+        )
+        assert del_rej.status_code == 200
+        rej_body = del_rej.json()
+        assert rej_body["restored_candidates"] == []
+        assert rej_body["updated_candidate_ids"] == []
+
+    assert row("SELECT status FROM candidates WHERE id=?", (only_rejected_cid,)) == {
+        "status": "rejected"
+    }
+    assert (
+        row("SELECT COUNT(*) count FROM candidates WHERE status IN ('saved', 'imported')")["count"]
+        == 1
+    )
+
+
+def test_moving_historical_read_to_shortlist_records_save_without_fabricating_outcomes(
+    database,
+):
+    from afterword_engine.ingestion import import_csv
+    from afterword_engine.main import tracked_recommendations
+
+    client = TestClient(app, headers=authenticated_headers())
+
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+        con.execute("DELETE FROM candidates")
+        hist_modal_cid = _insert_accepted_candidate(
+            con,
+            title="Kindred",
+            author="Octavia E. Butler",
+            score=88.0,
+            status="recommended",
+        )
+        csv_past_cid = _insert_accepted_candidate(
+            con,
+            title="Parable of the Sower",
+            author="Octavia E. Butler",
+            score=86.0,
+            status="recommended",
+        )
+        prior_saved_hist_cid = _insert_accepted_candidate(
+            con,
+            title="Wild Seed",
+            author="Octavia E. Butler",
+            score=84.0,
+            status="recommended",
+        )
+        for cid in (hist_modal_cid, csv_past_cid, prior_saved_hist_cid):
+            con.execute(
+                "INSERT INTO candidate_quality("
+                "candidate_id, quality_status, quality_score, metadata_confidence, flags_json"
+                ") VALUES(?, 'accepted', 0.88, 0.8, '[]') "
+                "ON CONFLICT(candidate_id) DO UPDATE SET quality_status='accepted'",
+                (cid,),
+            )
+
+    _, run_id = tracked_recommendations(
+        status="recommended", limit=10, offset=0
+    )
+    assert run_id is not None
+    with transaction() as con:
+        now_iso = datetime.now(UTC).isoformat()
+        con.execute(
+            "UPDATE recommendation_impressions SET visible_at=? WHERE run_id=?",
+            (now_iso, run_id),
+        )
+
+    for cid in (hist_modal_cid, csv_past_cid, prior_saved_hist_cid):
+        assert (
+            row(
+                "SELECT COUNT(*) count FROM recommendation_impressions WHERE candidate_id=?",
+                (cid,),
+            )["count"]
+            == 1
+        )
+
+    # Save prior_saved_hist_cid on Discover first so prior_was_saved=True has real save provenance,
+    # then log it as a historical read.
+    assert (
+        client.post(
+            f"/api/recommendations/{prior_saved_hist_cid}/feedback",
+            json={"action": "save", "run_id": run_id},
+        ).status_code
+        == 200
+    )
+    prior_saved_read_id = int(
+        client.post(
+            f"/api/recommendations/{prior_saved_hist_cid}/read",
+            json={"historical": True, "rating": 4},
+        ).json()["read_id"]
+    )
+
+    # Log hist_modal_cid via MarkReadModal "Read in the past" (historical=True).
+    mark_hist = client.post(
+        f"/api/recommendations/{hist_modal_cid}/read",
+        json={"historical": True, "rating": 5},
+    )
+    assert mark_hist.status_code == 200
+    hist_read_id = int(mark_hist.json()["read_id"])
+    assert (
+        row(
+            "SELECT COUNT(*) count FROM recommendation_outcomes o "
+            "JOIN recommendation_impressions i ON i.id=o.impression_id WHERE i.candidate_id=?",
+            (hist_modal_cid,),
+        )["count"]
+        == 0
+    )
+
+    # Import an unattributed historical CSV read for csv_past_cid (no date / pre-impression).
+    csv_hist = (
+        "Title,Author,My Rating,Date Read,Exclusive Shelf\n"
+        "Parable of the Sower,Octavia E. Butler,5,2018/05/01,read\n"
+    ).encode("utf-8")
+    assert import_csv(csv_hist) == {"imported": 1, "source": "goodreads_csv"}
+    csv_read_id = int(
+        row("SELECT id FROM reads WHERE title='Parable of the Sower'")["id"]
+    )
+
+    # 1. Moving historical=True read to Shortlist records feedback + save event while leaving
+    #    recommendation_outcomes empty on the prior Discover impression.
+    move_hist = client.request(
+        "DELETE",
+        f"/api/reading-history/{hist_read_id}",
+        json={"target_status": "shortlist"},
+    )
+    assert move_hist.status_code == 200
+    assert move_hist.json()["restored_candidates"] == [
+        {"id": hist_modal_cid, "status": "saved"}
+    ]
+    assert row("SELECT status FROM candidates WHERE id=?", (hist_modal_cid,)) == {
+        "status": "saved"
+    }
+    assert (
+        row(
+            "SELECT action, previous_status FROM feedback WHERE candidate_id=? ORDER BY id DESC LIMIT 1",
+            (hist_modal_cid,),
+        )
+        == {"action": "save", "previous_status": "read"}
+    )
+    assert (
+        row(
+            "SELECT event_type, source FROM recommendation_events WHERE candidate_id=? ORDER BY id DESC LIMIT 1",
+            (hist_modal_cid,),
+        )
+        == {"event_type": "save", "source": "ui"}
+    )
+    assert (
+        rows(
+            "SELECT o.* FROM recommendation_outcomes o "
+            "LEFT JOIN recommendation_impressions i ON i.id=o.impression_id "
+            "LEFT JOIN recommendation_events e ON e.id=o.event_id "
+            "WHERE i.candidate_id=? OR e.candidate_id=?",
+            (hist_modal_cid, hist_modal_cid),
+        )
+        == []
+    )
+    assert (
+        rows(
+            "SELECT * FROM recommendation_evidence_outcomes WHERE candidate_id=?",
+            (hist_modal_cid,),
+        )
+        == []
+    )
+
+    # 2. Moving unattributed CSV historical read to Shortlist (via /api/v1 alias) also leaves
+    #    prior Discover impressions free of fabricated outcomes.
+    api_token = profiles.create_profile_api_token("legacy", "v1-hist-delete")["token"]
+    move_csv = TestClient(app).delete(
+        f"/api/v1/reading-history/{csv_read_id}?target_status=shortlist",
+        headers={"Authorization": f"Bearer {api_token}"},
+    )
+    assert move_csv.status_code == 200
+    assert move_csv.json()["restored_candidates"] == [
+        {"id": csv_past_cid, "status": "saved"}
+    ]
+    assert (
+        rows(
+            "SELECT o.* FROM recommendation_outcomes o "
+            "LEFT JOIN recommendation_impressions i ON i.id=o.impression_id "
+            "LEFT JOIN recommendation_events e ON e.id=o.event_id "
+            "WHERE i.candidate_id=? OR e.candidate_id=?",
+            (csv_past_cid, csv_past_cid),
+        )
+        == []
+    )
+
+    # 3. A candidate that WAS genuinely saved before historical=True read still retains its
+    #    prior save outcome provenance when moved back to Shortlist.
+    move_prior_saved = client.request(
+        "DELETE",
+        f"/api/reading-history/{prior_saved_read_id}",
+        json={"target_status": "shortlist"},
+    )
+    assert move_prior_saved.status_code == 200
+    preserved_outcomes = rows(
+        "SELECT o.label, o.label_kind, o.confidence FROM recommendation_outcomes o "
+        "JOIN recommendation_impressions i ON i.id=o.impression_id WHERE i.candidate_id=?",
+        (prior_saved_hist_cid,),
+    )
+    assert preserved_outcomes == [
+        {"label": 1.0, "label_kind": "explicit_feedback", "confidence": 0.8}
+    ]
+

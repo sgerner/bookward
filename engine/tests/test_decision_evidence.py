@@ -3401,3 +3401,253 @@ def test_one_star_shortlisted_read_keeps_negative_personalization_label_across_s
         assert observations_after_read_delete[int(cand_disliked["id"])] == (0.0, 1.0)
         assert observations_after_read_delete[int(cand_librarr["id"])] == (1.0, 0.7)
 
+
+def test_delete_reading_history_scopes_preserved_runs_and_retains_untainted_batch_links(
+    database,
+):
+    import asyncio
+    from fastapi.testclient import TestClient
+    from auth_helpers import authenticated_headers
+    from afterword_engine import profiles
+    from afterword_engine.main import app
+    from afterword_engine.scoring import score_all
+
+    profiles.initialize_auth()
+    client = TestClient(app, headers=authenticated_headers())
+
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+        con.execute("DELETE FROM candidates")
+        anchor_read_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source) "
+                "VALUES('Foundation','Isaac Asimov',5,'2025-01-10','goodreads_csv')"
+            ).lastrowid
+        )
+        unrelated_read_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source) "
+                "VALUES('Unrated Accidental Entry','Someone Else',NULL,'2025-01-11','goodreads_csv')"
+            ).lastrowid
+        )
+        pos_title_read_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source) "
+                "VALUES('Solaris','Stanislaw Lem',5,'2025-01-12','goodreads_csv')"
+            ).lastrowid
+        )
+        neg_dup_read_1 = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source) "
+                "VALUES('Bitter Orbit','Author One',1,'2025-01-13','goodreads_csv')"
+            ).lastrowid
+        )
+        neg_dup_read_2 = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source) "
+                "VALUES('Bitter Orbit','Author Two',2,'2025-01-14','goodreads_csv')"
+            ).lastrowid
+        )
+        promoted_shelf_read_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source) "
+                "VALUES('Shelf Promoted Novel','Shelf Author',4,'2025-01-15','goodreads_csv')"
+            ).lastrowid
+        )
+        untainted_cand = _candidate(con, "Rendezvous with Rama", "Arthur C. Clarke", score=0.0)
+        pos_cand = _candidate(con, "Eden", "Stanislaw Lem", score=0.0)
+        neg_cand = _candidate(con, "Cold Drift", "Author Three", score=0.0)
+        shelf_cand = _candidate(con, "Shelf Promoted Novel", "Shelf Author", score=0.0)
+        for cid in (
+            untainted_cand["id"],
+            pos_cand["id"],
+            neg_cand["id"],
+            shelf_cand["id"],
+        ):
+            con.execute("UPDATE candidates SET status='new', score=0 WHERE id=?", (cid,))
+
+    assert asyncio.run(score_all(backend="local", model="hashing-768")) >= 3
+
+    with transaction() as con:
+        batch_id = str(
+            con.execute(
+                "SELECT score_batch_id FROM candidates WHERE id=?",
+                (untainted_cand["id"],),
+            ).fetchone()[0]
+        )
+        assert batch_id
+        batch_read_ids = {
+            int(r[0])
+            for r in con.execute(
+                "SELECT read_id FROM scoring_batch_reads WHERE batch_id=?",
+                (batch_id,),
+            ).fetchall()
+        }
+        assert {
+            anchor_read_id,
+            unrelated_read_id,
+            pos_title_read_id,
+            neg_dup_read_1,
+            neg_dup_read_2,
+        }.issubset(batch_read_ids)
+
+        # Serve an untainted Discover run via tracked_recommendations linked to batch_id.
+        con.execute(
+            "UPDATE candidates SET status='recommended', explanation=? WHERE id=?",
+            (json.dumps(["Closest highly rated title: Foundation"]), untainted_cand["id"]),
+        )
+        con.execute(
+            "UPDATE candidates SET status='saved' WHERE id IN (?,?)",
+            (pos_cand["id"], neg_cand["id"]),
+        )
+
+    _, untainted_run_id = tracked_recommendations(
+        status="recommended", limit=10, offset=0
+    )
+    assert untainted_run_id is not None
+
+    # Serve a run whose pool explanation carries the deleted positive read's exact title.
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='saved' WHERE id=?", (untainted_cand["id"],))
+        con.execute(
+            "UPDATE candidates SET status='recommended', score=84.0, score_batch_id=?, explanation=? WHERE id=?",
+            (
+                batch_id,
+                json.dumps(["Closest highly rated title: Solaris"]),
+                pos_cand["id"],
+            ),
+        )
+    _, pos_tainted_run_id = tracked_recommendations(
+        status="recommended", limit=10, offset=0
+    )
+    assert pos_tainted_run_id is not None
+
+    # Serve a run whose pool explanation carries a negative 1-2 star title shared by two reads.
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='saved' WHERE id=?", (pos_cand["id"],))
+        con.execute(
+            "UPDATE candidates SET status='recommended', score=61.0, score_batch_id=?, explanation=? WHERE id=?",
+            (
+                batch_id,
+                json.dumps(["Reduced: similar to a 1–2★ book — Bitter Orbit"]),
+                neg_cand["id"],
+            ),
+        )
+    _, neg_tainted_run_id = tracked_recommendations(
+        status="recommended", limit=10, offset=0
+    )
+    assert neg_tainted_run_id is not None
+
+    # Create a run carrying pre-promotion shelf boost evidence for Shelf Promoted Novel.
+    shelf_item_snapshot = {
+        **shelf_cand,
+        "score": 88.0,
+        "score_batch_id": batch_id,
+        "shelf_boost": 6.0,
+        "on_goodreads_to_read": True,
+        "explanation": ["Boosted: matches your Goodreads to-read shelf"],
+    }
+    with connect() as con:
+        ev_shelf = _build(con, [shelf_item_snapshot], [], {})
+    shelf_tainted_run_id = create_recommendation_run(
+        [shelf_item_snapshot], decision_evidence=ev_shelf
+    )
+    with transaction() as con:
+        con.execute(
+            "UPDATE candidates SET status='read', score_batch_id=NULL WHERE id=?",
+            (shelf_cand["id"],),
+        )
+
+    # 1. Deleting an unrated/unrelated read deletes the linked scoring_batches row while
+    #    retaining recommendation_run_evidence_scoring_batches and complete replay on untainted runs.
+    del_unrelated = client.delete(f"/api/reading-history/{unrelated_read_id}")
+    assert del_unrelated.status_code == 200
+    with connect() as con:
+        assert (
+            con.execute("SELECT 1 FROM scoring_batches WHERE id=?", (batch_id,)).fetchone()
+            is None
+        )
+        assert (
+            con.execute(
+                "SELECT 1 FROM scoring_batch_reads WHERE batch_id=?", (batch_id,)
+            ).fetchone()
+            is None
+        )
+        assert (
+            con.execute(
+                "SELECT score_batch_id FROM recommendation_run_evidence_scoring_batches WHERE run_id=?",
+                (untainted_run_id,),
+            ).fetchone()[0]
+            == batch_id
+        )
+        loaded_untainted = load_decision_evidence(con, untainted_run_id)
+        assert loaded_untainted is not None
+        assert loaded_untainted["capture_status"] == "complete"
+        assert verify_decision_evidence_replay(loaded_untainted)["matches_archived"] is True
+        assert load_decision_evidence(con, pos_tainted_run_id) is not None
+        assert load_decision_evidence(con, neg_tainted_run_id) is not None
+        assert load_decision_evidence(con, shelf_tainted_run_id) is not None
+
+    # 2. Deleting a read whose exact title appears in "Closest highly rated title: Solaris"
+    #    purges that tainted recommendation_run_evidence row while preserving recommendation_runs
+    #    and keeping untainted_run_id's snapshot complete.
+    del_pos = client.delete(f"/api/reading-history/{pos_title_read_id}")
+    assert del_pos.status_code == 200
+    with connect() as con:
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_runs WHERE id=?", (pos_tainted_run_id,)
+            ).fetchone()
+            is not None
+        )
+        assert load_decision_evidence(con, pos_tainted_run_id) is None
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_run_evidence_scoring_batches WHERE run_id=?",
+                (pos_tainted_run_id,),
+            ).fetchone()
+            is None
+        )
+        assert load_decision_evidence(con, untainted_run_id) is not None
+
+    # 3. Deleting one negative read when another remaining <=2 star read shares the same title
+    #    keeps neg_tainted_run_id intact; deleting the last negative read with that title purges it.
+    assert client.delete(f"/api/reading-history/{neg_dup_read_1}").status_code == 200
+    with connect() as con:
+        assert load_decision_evidence(con, neg_tainted_run_id) is not None
+
+    assert client.delete(f"/api/reading-history/{neg_dup_read_2}").status_code == 200
+    with connect() as con:
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_runs WHERE id=?", (neg_tainted_run_id,)
+            ).fetchone()
+            is not None
+        )
+        assert load_decision_evidence(con, neg_tainted_run_id) is None
+        assert load_decision_evidence(con, untainted_run_id) is not None
+
+    # 4. Deleting a read with pre-promotion shelf matches purges shelf_tainted_run_id's
+    #    recommendation_run_evidence and tainted shelf exposure while preserving untainted_run_id.
+    assert client.delete(f"/api/reading-history/{promoted_shelf_read_id}").status_code == 200
+    with connect() as con:
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_runs WHERE id=?", (shelf_tainted_run_id,)
+            ).fetchone()
+            is not None
+        )
+        assert load_decision_evidence(con, shelf_tainted_run_id) is None
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_evidence_exposures WHERE run_id=? AND candidate_id=?",
+                (shelf_tainted_run_id, shelf_cand["id"]),
+            ).fetchone()
+            is None
+        )
+        loaded_final = load_decision_evidence(con, untainted_run_id)
+        assert loaded_final is not None
+        assert loaded_final["capture_status"] == "complete"
+        assert verify_decision_evidence_replay(loaded_final)["matches_archived"] is True
+
+

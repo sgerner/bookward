@@ -253,11 +253,14 @@ from .association_sources.librarything import LibraryThingProvider
 from .association_sources.google_books import GoogleBooksAssociatedProvider
 from .quality import (
     CATALOG_QUARANTINE_RETRY_DAYS,
+    DYNAMIC_OVERLAP_FLAGS,
     QUALITY_AUDIT_BATCH_SIZE,
     QUALITY_SWEEP_ACTIVE_KEY,
     _HIDDEN_USER_DISMISSAL_GUARD_SQL,
     _due_candidate_quality_breakdown,
+    _parse_flags_list,
     _scan_due_candidate_quality,
+    _strip_dynamic_flags,
     _utc_audit_timestamp,
     audit_candidates,
     candidate_quality_audit_remaining,
@@ -5976,6 +5979,8 @@ def _candidate_was_actively_imported(
 def _resolve_shortlist_save_provenance(
     con,
     candidate_id: int,
+    *,
+    unattributed_historical_read: bool = False,
 ) -> tuple[bool, str | None, float | None, str | None, float | None, int | None]:
     """Resolve prior saved run_id and explicit_feedback outcome provenance after read purge."""
     cid = int(candidate_id)
@@ -6024,6 +6029,8 @@ def _resolve_shortlist_save_provenance(
         )
     )
     if not prior_was_saved:
+        if unattributed_historical_read:
+            return False, None, None, None, None, None
         return False, None, 1.0, "explicit_feedback", 0.5, None
 
     source_event = prior_event if prior_event is not None else latest_undo_comp
@@ -6181,9 +6188,10 @@ def delete_reading_history_entry(
         deleted_event_ids: set[int] = set()
         deleted_event_keys: set[str] = set()
         deleted_linked_candidate_ids: set[int] = set()
+        had_historical_read_event = False
 
         for erow in con.execute(
-            "SELECT id, event_key, candidate_id FROM recommendation_events "
+            "SELECT id, event_key, candidate_id, metadata FROM recommendation_events "
             "WHERE event_key=? OR event_key GLOB ? "
             "OR event_key GLOB ? "
             "OR event_key GLOB ? "
@@ -6195,6 +6203,31 @@ def delete_reading_history_entry(
                 deleted_event_keys.add(str(erow["event_key"]))
             if erow["candidate_id"] is not None:
                 deleted_linked_candidate_ids.add(int(erow["candidate_id"]))
+            if _event_marked_historical(erow["metadata"]):
+                had_historical_read_event = True
+
+        had_attributed_read_outcome = (
+            con.execute(
+                "SELECT 1 FROM recommendation_outcomes WHERE read_id=? LIMIT 1",
+                (read_id,),
+            ).fetchone()
+            is not None
+        )
+        if not had_attributed_read_outcome and deleted_event_ids:
+            ordered_check_eids = sorted(deleted_event_ids)
+            check_eid_marks = ",".join("?" for _ in ordered_check_eids)
+            had_attributed_read_outcome = (
+                con.execute(
+                    f"SELECT 1 FROM recommendation_outcomes WHERE event_id IN ({check_eid_marks}) LIMIT 1",
+                    ordered_check_eids,
+                ).fetchone()
+                is not None
+            )
+        deleted_source_lower = str(deleted_read.get("source") or "").strip().casefold()
+        is_unattributed_historical_read = had_historical_read_event or (
+            deleted_source_lower in HISTORICAL_READ_SOURCES
+            and not had_attributed_read_outcome
+        )
 
         for arow in con.execute(
             "SELECT DISTINCT event_key FROM recommendation_evidence_events "
@@ -6234,24 +6267,40 @@ def delete_reading_history_entry(
             dict(item)
             for item in con.execute(
                 f"SELECT c.*, {projection}, "
+                "q.flags_json AS flags_json, "
+                "COALESCE(q.quality_score, 0) AS quality_score, "
                 "COALESCE(s.enabled, 0) AS source_enabled "
                 "FROM candidates c "
                 "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
                 "LEFT JOIN sources s ON s.id=c.source_id "
-                "WHERE c.status='read' "
+                f"WHERE c.status='read' OR (c.status='hidden' AND {_HIDDEN_USER_DISMISSAL_GUARD_SQL}) "
                 "ORDER BY c.id"
             ).fetchall()
         ]
         unmatched_candidates: list[dict[str, Any]] = []
+        unmatched_rejected_read_candidates: list[dict[str, Any]] = []
+        reconcile_candidate_ids: set[int] = set()
         for cand in read_candidates:
             cid = int(cand["id"])
-            matched_deleted = cid in deleted_linked_candidate_ids or deleted_index.matches(cand)
+            projected_cand = _projected_verified_identity_row(cand)
+            matched_deleted = cid in deleted_linked_candidate_ids or deleted_index.matches(
+                projected_cand
+            )
             if not matched_deleted:
                 continue
-            matched_remaining = cid in remaining_linked_candidate_ids or remaining_index.matches(cand)
+            matched_remaining = (
+                cid in remaining_linked_candidate_ids
+                or remaining_index.matches(projected_cand)
+            )
             if matched_remaining:
                 still_suppressed_by_other_read = True
-            else:
+                continue
+            reconcile_candidate_ids.add(cid)
+            if is_intrinsically_rejected_candidate(cand, check_local_defects=True):
+                if str(cand["status"]) == "read":
+                    unmatched_rejected_read_candidates.append(cand)
+                continue
+            if effective_target == "discover" or str(cand["status"]) == "read":
                 unmatched_candidates.append(cand)
 
         already_shortlisted_candidates: list[dict[str, Any]] = []
@@ -6260,15 +6309,20 @@ def delete_reading_history_entry(
                 dict(item)
                 for item in con.execute(
                     f"SELECT c.*, {projection}, "
+                    "q.flags_json AS flags_json, "
+                    "COALESCE(q.quality_score, 0) AS quality_score, "
                     "COALESCE(s.enabled, 0) AS source_enabled "
                     "FROM candidates c "
                     "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
                     "LEFT JOIN sources s ON s.id=c.source_id "
-                    "WHERE c.status IN ('saved', 'imported', 'recommended', 'maybe_later', 'new', 'rejected') "
-                    "ORDER BY CASE c.status "
-                    "WHEN 'saved' THEN 0 WHEN 'imported' THEN 0 "
-                    "WHEN 'recommended' THEN 1 WHEN 'maybe_later' THEN 2 "
-                    "WHEN 'new' THEN 3 ELSE 4 END, c.score DESC, c.id DESC"
+                    "WHERE c.status IN ('saved', 'imported', 'recommended', 'hidden', 'maybe_later', 'new', 'rejected') "
+                    "ORDER BY CASE "
+                    "WHEN c.status IN ('saved', 'imported') THEN 0 "
+                    "WHEN c.status = 'recommended' THEN 1 "
+                    f"WHEN c.status = 'hidden' AND {_HIDDEN_USER_DISMISSAL_GUARD_SQL} THEN 1 "
+                    "WHEN c.status = 'maybe_later' THEN 2 "
+                    "WHEN c.status = 'new' THEN 3 "
+                    "ELSE 4 END, c.score DESC, COALESCE(q.quality_score, 0) DESC, c.id DESC"
                 ).fetchall()
             ]
             eligible_catalog_sources = resolve_eligible_candidate_sources(
@@ -6276,6 +6330,9 @@ def delete_reading_history_entry(
                     cand
                     for cand in catalog_candidates
                     if cand["status"] not in {"saved", "imported"}
+                    and not is_intrinsically_rejected_candidate(
+                        cand, check_local_defects=True
+                    )
                 ],
                 con=con,
             )
@@ -6283,15 +6340,25 @@ def delete_reading_history_entry(
             fallback_promotable: dict[str, Any] | None = None
             for cand in catalog_candidates:
                 cid = int(cand["id"])
-                if not (cid in deleted_linked_candidate_ids or deleted_index.matches(cand)):
+                projected_cand = _projected_verified_identity_row(cand)
+                if not (
+                    cid in deleted_linked_candidate_ids
+                    or deleted_index.matches(projected_cand)
+                ):
                     continue
-                if cid in remaining_linked_candidate_ids or remaining_index.matches(cand):
+                if (
+                    cid in remaining_linked_candidate_ids
+                    or remaining_index.matches(projected_cand)
+                ):
                     still_suppressed_by_other_read = True
                     continue
+                reconcile_candidate_ids.add(cid)
                 if cand["status"] in {"saved", "imported"}:
                     already_shortlisted_candidates.append(
                         {"id": cid, "status": str(cand["status"])}
                     )
+                    continue
+                if is_intrinsically_rejected_candidate(cand, check_local_defects=True):
                     continue
                 if (
                     best_promotable is None
@@ -6359,10 +6426,72 @@ def delete_reading_history_entry(
         # read_metadata, metadata_field_provenance, and read embeddings.
         con.execute("DELETE FROM reads WHERE id=?", (read_id,))
 
+        for rrow in con.execute(
+            f"SELECT c.*, {projection}, q.flags_json AS flags_json "
+            "FROM candidates c "
+            "JOIN candidate_quality q ON q.candidate_id=c.id "
+            "WHERE c.status='rejected' AND q.flags_json LIKE '%read_overlap%'"
+        ).fetchall():
+            rcand = dict(rrow)
+            rcid = int(rcand["id"])
+            projected_rcand = _projected_verified_identity_row(rcand)
+            if not (
+                rcid in deleted_linked_candidate_ids
+                or deleted_index.matches(projected_rcand)
+            ):
+                continue
+            if (
+                rcid in remaining_linked_candidate_ids
+                or remaining_index.matches(projected_rcand)
+            ):
+                continue
+            stripped = _strip_dynamic_flags(rcand.get("flags_json"))
+            if stripped != str(rcand.get("flags_json") or "[]"):
+                con.execute(
+                    "UPDATE candidate_quality SET flags_json=?, updated_at=CURRENT_TIMESTAMP "
+                    "WHERE candidate_id=?",
+                    (stripped, rcid),
+                )
+
+        for rej_cand in unmatched_rejected_read_candidates:
+            rcid = int(rej_cand["id"])
+            local_reject = intrinsic_local_rejection_flags(rej_cand)
+            con.execute(
+                "UPDATE candidates SET status='rejected', score=0, explanation='[]', "
+                "score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                (rcid,),
+            )
+            merged_reject = [
+                flag
+                for flag in _parse_flags_list(rej_cand.get("flags_json"))
+                if flag not in DYNAMIC_OVERLAP_FLAGS
+            ]
+            for flag in local_reject:
+                if flag not in merged_reject:
+                    merged_reject.append(flag)
+            encoded_reject = json.dumps(merged_reject, separators=(",", ":"))
+            con.execute(
+                "INSERT INTO candidate_quality("
+                "candidate_id, quality_status, quality_score, flags_json, updated_at"
+                ") VALUES(?, 'rejected', 0, ?, CURRENT_TIMESTAMP) "
+                "ON CONFLICT(candidate_id) DO UPDATE SET "
+                "quality_status='rejected', quality_score=0, "
+                "flags_json=excluded.flags_json, updated_at=CURRENT_TIMESTAMP",
+                (rcid, encoded_reject),
+            )
+
         restored_candidates.extend(already_shortlisted_candidates)
-        for cand in unmatched_candidates:
-            cid = int(cand["id"])
-            if effective_target == "shortlist":
+        if effective_target == "shortlist":
+            for cand in unmatched_candidates:
+                cid = int(cand["id"])
+                reconcile_candidate_ids.add(cid)
+                stripped_flags = _strip_dynamic_flags(cand.get("flags_json"))
+                if stripped_flags != str(cand.get("flags_json") or "[]"):
+                    con.execute(
+                        "UPDATE candidate_quality SET flags_json=?, updated_at=CURRENT_TIMESTAMP "
+                        "WHERE candidate_id=?",
+                        (stripped_flags, cid),
+                    )
                 if cid in imported_candidate_ids:
                     next_status = "imported"
                     con.execute(
@@ -6439,7 +6568,11 @@ def delete_reading_history_entry(
                         save_label_kind,
                         save_confidence,
                         rebind_outcome_id,
-                    ) = _resolve_shortlist_save_provenance(con, cid)
+                    ) = _resolve_shortlist_save_provenance(
+                        con,
+                        cid,
+                        unattributed_historical_read=is_unattributed_historical_read,
+                    )
                     if not prior_was_saved:
                         _clear_explicit_feedback_outcomes(
                             con,
@@ -6469,42 +6602,93 @@ def delete_reading_history_entry(
                             "UPDATE recommendation_outcomes SET event_id=? WHERE id=?",
                             (int(saved_event["id"]), rebind_outcome_id),
                         )
-            else:
-                if _is_candidate_restorable(cand, con=con):
-                    next_status = "recommended"
-                    con.execute(
-                        "UPDATE candidates SET status='recommended', score_batch_id=NULL, "
-                        "updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                        (cid,),
+                updated_candidate_ids.append(cid)
+                restored_candidates.append({"id": cid, "status": next_status})
+
+            shortlist_reconcile_ids = reconcile_candidate_ids | {
+                int(item["id"]) for item in already_shortlisted_candidates
+            }
+            if shortlist_reconcile_ids:
+                reconcile_hidden_candidates(
+                    con, candidate_ids=shortlist_reconcile_ids
+                )
+        else:
+            for cand in unmatched_candidates:
+                cid = int(cand["id"])
+                reconcile_candidate_ids.add(cid)
+                if str(cand["status"]) == "read":
+                    if _is_candidate_restorable(cand, con=con):
+                        con.execute(
+                            "UPDATE candidates SET status='recommended', score_batch_id=NULL, "
+                            "updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                            (cid,),
+                        )
+                    else:
+                        con.execute(
+                            "UPDATE candidates SET status='new', score=0, explanation='[]', "
+                            "score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                            (cid,),
+                        )
+                    stripped_flags = _strip_dynamic_flags(cand.get("flags_json"))
+                    if stripped_flags != str(cand.get("flags_json") or "[]"):
+                        con.execute(
+                            "UPDATE candidate_quality SET flags_json=?, updated_at=CURRENT_TIMESTAMP "
+                            "WHERE candidate_id=?",
+                            (stripped_flags, cid),
+                        )
+
+            if reconcile_candidate_ids:
+                reconcile_hidden_candidates(con, candidate_ids=reconcile_candidate_ids)
+
+            if unmatched_candidates:
+                ordered_um_ids = [int(cand["id"]) for cand in unmatched_candidates]
+                um_marks = ",".join("?" for _ in ordered_um_ids)
+                post_status_by_id = {
+                    int(srow["id"]): str(srow["status"])
+                    for srow in con.execute(
+                        f"SELECT id, status FROM candidates WHERE id IN ({um_marks})",
+                        ordered_um_ids,
+                    ).fetchall()
+                }
+                for cand in unmatched_candidates:
+                    cid = int(cand["id"])
+                    final_status = post_status_by_id.get(cid, "")
+                    if final_status not in {"recommended", "new"}:
+                        continue
+                    if str(cand["status"]) == "hidden":
+                        if final_status == "new":
+                            con.execute(
+                                "UPDATE candidates SET score=0, explanation='[]', "
+                                "score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                                (cid,),
+                            )
+                        else:
+                            con.execute(
+                                "UPDATE candidates SET score_batch_id=NULL, "
+                                "updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                                (cid,),
+                            )
+                    _clear_explicit_feedback_outcomes(
+                        con,
+                        cid,
+                        event_type="restore",
+                        source="ui",
                     )
-                else:
-                    next_status = "new"
-                    con.execute(
-                        "UPDATE candidates SET status='new', score=0, explanation='[]', "
-                        "score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                        (cid,),
+                    feedback_id = int(
+                        con.execute(
+                            "INSERT INTO feedback(candidate_id,action,previous_status) VALUES(?,?,?)",
+                            (cid, "restore", "read"),
+                        ).lastrowid
                     )
-                _clear_explicit_feedback_outcomes(
-                    con,
-                    cid,
-                    event_type="restore",
-                    source="ui",
-                )
-                feedback_id = int(
-                    con.execute(
-                        "INSERT INTO feedback(candidate_id,action,previous_status) VALUES(?,?,?)",
-                        (cid, "restore", "read"),
-                    ).lastrowid
-                )
-                record_event_in_connection(
-                    con,
-                    event_key=f"feedback:{feedback_id}",
-                    candidate_id=cid,
-                    event_type="restore",
-                    source="ui",
-                )
-            updated_candidate_ids.append(cid)
-            restored_candidates.append({"id": cid, "status": next_status})
+                    record_event_in_connection(
+                        con,
+                        event_key=f"feedback:{feedback_id}",
+                        candidate_id=cid,
+                        event_type="restore",
+                        source="ui",
+                    )
+                    updated_candidate_ids.append(cid)
+                    restored_candidates.append({"id": cid, "status": final_status})
 
     _evict_profile_rated_read_vector_cache()
     clear_llm_rerank_cache(current_profile_id() or "legacy")
