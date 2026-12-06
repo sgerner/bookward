@@ -307,7 +307,7 @@ def _parse_event_timestamp(value: object) -> datetime | None:
     elif isinstance(value, str) and value.strip():
         raw = value.strip()
         try:
-            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            parsed = datetime.fromisoformat(raw)
         except ValueError:
             try:
                 parsed = datetime.strptime(raw, "%Y/%m/%d")

@@ -279,7 +279,7 @@ def _fixture_connection(snapshot: Mapping[str, Any]) -> sqlite3.Connection:
 
 
 def _as_datetime(value: Any) -> datetime:
-    parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    parsed = datetime.fromisoformat(str(value))
     return parsed.replace(tzinfo=parsed.tzinfo or UTC).astimezone(UTC)
 
 
