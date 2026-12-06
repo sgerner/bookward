@@ -847,8 +847,12 @@
   );
   const allBooks = $derived.by(() => {
     const byId = new Map<number, PageBook>();
+    const activeShortlistSliceBooks = workspaceShortlistBooks.filter(
+      (item) => item.status === "saved" || item.status === "imported",
+    );
     const orderedSlices = digestRequested
       ? [
+          ...activeShortlistSliceBooks,
           ...(workspaceDigestBooks ?? []),
           ...workspaceDiscoverBooks,
           ...workspaceShortlistBooks,
@@ -860,6 +864,7 @@
           ...detachedBooks.values(),
         ]
       : [
+          ...activeShortlistSliceBooks,
           ...workspaceDiscoverBooks,
           ...workspaceShortlistBooks,
           ...additionalDiscoverBooks,
@@ -874,6 +879,11 @@
       const book = withStatusOverride(raw);
       const existing = byId.get(book.id);
       if (!existing) {
+        byId.set(book.id, book);
+      } else if (
+        existing.status === "recommended" &&
+        (book.status === "saved" || book.status === "imported")
+      ) {
         byId.set(book.id, book);
       } else if (
         digestRequested &&
@@ -1416,7 +1426,7 @@
       () => Object.keys(bookStatusOverrides).length > 0,
     );
     const hydrationSeq =
-      target === "discover" || target === "decisions"
+      target === "discover" || target === "saved" || target === "decisions"
         ? untrack(() => discoverSession.beginReload())
         : null;
 
@@ -1515,6 +1525,19 @@
             }
             detachedBooks = nextDetached;
           }
+          if (hydrationSeq !== null) {
+            discoverSession.reapplyCommittedDeltasAfter(hydrationSeq);
+          }
+          const postReapplyShortlistCount = workspaceShortlistBooks.filter(
+            (book) => book.status === "saved" || book.status === "imported",
+          ).length;
+          const netShortlistDelta =
+            postReapplyShortlistCount - split.shortlistBooks.length;
+          workspaceShortlistCount =
+            typeof payload.shortlistCount === "number"
+              ? Math.max(0, payload.shortlistCount + netShortlistDelta)
+              : postReapplyShortlistCount;
+          baselineShortlistIds = collectCommittedShortlistIds();
           hydratedSlices = { ...hydratedSlices, saved: true };
           recommendationsImmediate = true;
         } else if (target === "decisions") {
@@ -1535,13 +1558,8 @@
           hydratedSlices = { ...hydratedSlices, history: true };
         }
 
-        if (target === "saved") {
-          workspaceShortlistCount =
-            typeof payload.shortlistCount === "number"
-              ? payload.shortlistCount
-              : workspaceShortlistBooks.length;
-          baselineShortlistIds = collectCommittedShortlistIds();
-        } else if (
+        if (
+          target !== "saved" &&
           !hydratedSlices.saved &&
           typeof payload.shortlistCount === "number" &&
           !hadOptimisticOverridesAtStart &&
@@ -3142,7 +3160,18 @@
           recordMutation: false,
         });
         resetReadingHistory();
-        notifications.clearUndoForBook(bookId);
+        const completedIds = new Set<number>([bookId]);
+        if (Array.isArray(responseData?.delta?.books)) {
+          for (const entry of responseData.delta.books) {
+            if (typeof entry?.id === "number" && Number.isInteger(entry.id) && entry.id > 0) {
+              completedIds.add(entry.id);
+            }
+          }
+        }
+        for (const id of completedIds) {
+          notifications.clearUndoForBook(id);
+          undoBookSnapshots.delete(id);
+        }
       },
       flushTelemetry: () => telemetry.flush(),
     });
@@ -3152,7 +3181,8 @@
     bookId: number,
     callbacks: {
       setError: (message: string) => void;
-      setMessage: (message: string) => void;
+      setMessage?: (message: string) => void;
+      onClose?: () => void;
     },
   ): SubmitFunction {
     const expectedEpoch = discoverSession.getEpoch();
@@ -3163,9 +3193,25 @@
         if (discoverSession.getEpoch() !== expectedEpoch) return;
         callbacks.setError(message);
       },
-      setMessage: (message) => {
+      setMessage: callbacks.setMessage
+        ? (message) => {
+            if (discoverSession.getEpoch() !== expectedEpoch) return;
+            callbacks.setMessage?.(message);
+          }
+        : undefined,
+      announceToast: (message, { appliedByFormUpdate }) => {
         if (discoverSession.getEpoch() !== expectedEpoch) return;
-        callbacks.setMessage(message);
+        if (!appliedByFormUpdate) {
+          announceActionSuccess(message);
+        }
+      },
+      onClose: () => {
+        if (discoverSession.getEpoch() !== expectedEpoch) return;
+        if (callbacks.onClose) {
+          callbacks.onClose();
+        } else {
+          closeLibrarrSearch();
+        }
       },
       setPending: withPending,
       startOptimistic: optimisticImport,
@@ -3709,16 +3755,25 @@
     }
   }
 
-  function handleLibrarrBookImported(candidate?: {
-    id?: unknown;
-    status?: unknown;
-  }) {
-    const reconciliation = resolveLibrarrDownloadReconciliation({
-      candidate: {
-        id: candidate?.id ?? librarrSearchBook?.id,
-        status: candidate?.status,
+  function handleLibrarrBookImported(
+    candidate?: {
+      id?: unknown;
+      status?: unknown;
+    },
+    options?: { detached?: boolean },
+  ) {
+    const detached = Boolean(options?.detached);
+    const reconciliation = resolveLibrarrDownloadReconciliation(
+      {
+        candidate: detached
+          ? undefined
+          : {
+              id: candidate?.id ?? librarrSearchBook?.id,
+              status: candidate?.status,
+            },
       },
-    });
+      { detached },
+    );
     if (
       reconciliation.candidateId !== undefined &&
       reconciliation.candidateStatus

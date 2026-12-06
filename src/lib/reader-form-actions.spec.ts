@@ -1497,4 +1497,107 @@ describe('Undo decision form enhancement', () => {
 		expect(errors.at(-1)).toBe('Librarr request failed: upstream unavailable');
 		expect(pendingCalls.at(-1)).toEqual(['import-42', false]);
 	});
+
+	it('closes the modal with one toast notice on waitlist success while keeping submitter focus on failure', async () => {
+		const errors: string[] = [];
+		const modalMessages: string[] = [];
+		const toasts: Array<{ message: string; appliedByFormUpdate: boolean }> = [];
+		const onClose = vi.fn();
+		let pending = false;
+
+		const submitterButton = {
+			tagName: 'BUTTON',
+			isConnected: true,
+			tabIndex: 0,
+			disabled: false,
+			hidden: false,
+			parentElement: null,
+			focus: vi.fn(),
+			hasAttribute: () => false,
+			closest: () => null,
+			getAttribute: (name: string) =>
+				name === 'aria-disabled' ? (pending ? 'true' : 'false') : null
+		} as unknown as HTMLButtonElement;
+		const fakeDoc = {
+			activeElement: submitterButton,
+			contains: () => true
+		} as unknown as Document;
+		const fakeForm = {
+			ownerDocument: fakeDoc,
+			querySelector: () => submitterButton
+		} as unknown as HTMLFormElement;
+
+		const submit = createLibrarrWaitlistSubmit({
+			bookId: 77,
+			isPending: () => pending,
+			setError: (msg) => errors.push(msg),
+			setMessage: (msg) => modalMessages.push(msg),
+			announceToast: (message, meta) => toasts.push({ message, ...meta }),
+			onClose,
+			setPending: (_key, next) => {
+				pending = next;
+			}
+		});
+
+		const formData = new FormData();
+		formData.set('id', '77');
+		formData.set('media_type', 'audiobook');
+
+		// 1. Failure keeps modal open and reconciles focus on the waitlist submitter button.
+		const runFail = submit({
+			action: new URL('http://bookward.test/?/importLibrar'),
+			formData,
+			formElement: fakeForm,
+			submitter: submitterButton,
+			cancel: vi.fn(),
+			controller: new AbortController()
+		} as never);
+		// Simulate focus dropping to body while pending
+		(fakeDoc as { activeElement: unknown }).activeElement = null;
+		await (runFail as (arg: unknown) => Promise<void>)({
+			update: vi.fn(),
+			result: {
+				type: 'failure',
+				status: 500,
+				data: { message: 'Librarr offline', error: true }
+			}
+		});
+		expect(onClose).not.toHaveBeenCalled();
+		expect(toasts).toEqual([]);
+		expect(errors.at(-1)).toBe('Librarr offline');
+		expect(submitterButton.focus).toHaveBeenCalledTimes(1);
+
+		// 2. Success with form message closes modal without duplicate in-modal setMessage or focus steal.
+		submitterButton.focus = vi.fn();
+		(fakeDoc as { activeElement: unknown }).activeElement = submitterButton;
+		modalMessages.length = 0;
+		const runSuccess = submit({
+			action: new URL('http://bookward.test/?/importLibrar'),
+			formData,
+			formElement: fakeForm,
+			submitter: submitterButton,
+			cancel: vi.fn(),
+			controller: new AbortController()
+		} as never);
+		await (runSuccess as (arg: unknown) => Promise<void>)({
+			update: vi.fn().mockResolvedValue(undefined),
+			result: {
+				type: 'success',
+				status: 200,
+				data: {
+					message: 'Book added to the Librarr wishlist.',
+					delta: { books: [{ id: 77, status: 'imported' }] }
+				}
+			}
+		});
+		expect(onClose).toHaveBeenCalledTimes(1);
+		expect(modalMessages).toEqual(['']);
+		expect(toasts).toEqual([
+			{
+				message: 'Book added to the Librarr wishlist.',
+				appliedByFormUpdate: true
+			}
+		]);
+		expect(submitterButton.focus).not.toHaveBeenCalled();
+	});
 });

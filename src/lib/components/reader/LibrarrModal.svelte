@@ -19,7 +19,11 @@
   import {
     buildLibrarrDownloadPayload,
     canRetryLibrarrSearch,
+    defaultLibrarrQueryForBook,
+    doesLibrarrResultShareBookWork,
     finalizeLibrarrStreamState,
+    isLibrarrQueryDetachedFromBook,
+    isLibrarrResultDetachedFromBook,
     librarrFormatChangeAction,
     readLibrarrSearchStream,
     resolveLibrarrResultFormat,
@@ -66,7 +70,8 @@
       bookId: number,
       callbacks: {
         setError: (message: string) => void;
-        setMessage: (message: string) => void;
+        setMessage?: (message: string) => void;
+        onClose?: () => void;
       },
     ) => SubmitFunction;
     recordBookEvent: (
@@ -76,7 +81,10 @@
       explicitRunId?: string,
     ) => void;
     announceActionSuccess: (message: string) => void;
-    onBookImported?: (candidate?: { id?: unknown; status?: unknown }) => void;
+    onBookImported?: (
+      candidate?: { id?: unknown; status?: unknown },
+      options?: { detached?: boolean },
+    ) => void;
     onBulkFinished?: () => void;
     motionDuration: (duration: number) => number;
     motionDelay: (index: number, step?: number) => number;
@@ -84,9 +92,10 @@
   } = $props();
 
   let librarrQuery = $state(
-    untrack(() =>
-      book ? `${book.title} ${book.author}`.trim().slice(0, 200) : "",
-    ),
+    untrack(() => defaultLibrarrQueryForBook(book)),
+  );
+  let librarrSearchedQuery = $state(
+    untrack(() => defaultLibrarrQueryForBook(book)),
   );
   let librarrMediaType = $state<MediaType>(untrack(() => configuredMediaType));
   let librarrSearchedMediaType = $state<MediaType>(
@@ -97,6 +106,8 @@
     "idle",
   );
   let librarrSearchError = $state("");
+  let librarrQueryInvalid = $state(false);
+  let librarrStatusSeq = $state(0);
   let librarrWaitlistError = $state("");
   let librarrSearchMessage = $state("");
   let librarrSearchMessageSeq = $state(0);
@@ -114,6 +125,21 @@
     librarrSearchMessage = next;
   }
 
+  const librarrQueryDetached = $derived(
+    Boolean(book) &&
+      (isLibrarrQueryDetachedFromBook(librarrQuery, book) ||
+        (librarrSearchedQuery !== "" &&
+          isLibrarrQueryDetachedFromBook(librarrSearchedQuery, book))),
+  );
+  const librarrAllResultsDivergent = $derived(
+    Boolean(book) &&
+      librarrResults.length > 0 &&
+      librarrResults.every((result) => !doesLibrarrResultShareBookWork(result, book)),
+  );
+  const librarrWaitlistAllowed = $derived(
+    Boolean(book) && !librarrQueryDetached && !librarrAllResultsDivergent,
+  );
+
   const waitlistFormatLabel = $derived(
     librarrMediaType === "ebook" ? "ebook" : "audiobook",
   );
@@ -128,14 +154,34 @@
     waitlistPending || librarrAddingKey !== null || librarrBulkAdding,
   );
 
+  function resetToBookQuery() {
+    if (!book) return;
+    const restored = defaultLibrarrQueryForBook(book);
+    librarrQuery = restored;
+    librarrSearchedQuery = restored;
+    librarrQueryInvalid = false;
+    librarrSearchError = "";
+    librarrWaitlistError = "";
+    setLibrarrModalMessage("");
+    void searchLibrarr();
+  }
+
+  function handleQueryInput() {
+    if (librarrQueryInvalid && librarrQuery.trim().length >= 2) {
+      librarrQueryInvalid = false;
+      librarrSearchError = "";
+      if (librarrSearchState === "error") {
+        librarrSearchState = "idle";
+      }
+    }
+  }
+
   function buildWaitlistSubmit(bookId: number): SubmitFunction {
     const callbacks = {
       setError: (message: string) => {
         librarrWaitlistError = message;
       },
-      setMessage: (message: string) => {
-        setLibrarrModalMessage(message);
-      },
+      onClose: closeModal,
     };
     if (submitLibrarrWaitlist) {
       return submitLibrarrWaitlist(bookId, callbacks);
@@ -146,7 +192,10 @@
       bookId,
       isPending: () => localWaitlistPending,
       setError: callbacks.setError,
-      setMessage: callbacks.setMessage,
+      announceToast: (message) => {
+        announceActionSuccess(message);
+      },
+      onClose: closeModal,
       setPending: (_key, pending) => {
         localWaitlistPending = pending;
       },
@@ -246,11 +295,13 @@
       state: librarrSearchState,
       resultCount: librarrResults.length,
       mediaType: librarrSearchedMediaType,
+      errorMessage: librarrQueryInvalid ? librarrSearchError : undefined,
     }),
   );
 
   const librarrSearchImmediate = $derived(
     librarrSearchState === "ready" ||
+      (librarrSearchState === "error" && librarrQueryInvalid) ||
       (librarrSearchState === "searching" && librarrResults.length === 0),
   );
 
@@ -285,6 +336,7 @@
     librarrResults = [];
     librarrAdded = new Set();
     librarrSearchState = action.state;
+    librarrQueryInvalid = false;
     librarrSearchError = "";
     librarrWaitlistError = "";
     setLibrarrModalMessage("");
@@ -294,17 +346,24 @@
     const query = librarrQuery.trim();
     abortActiveSearch();
     if (query.length < 2) {
+      librarrResults = [];
+      librarrAdded = new Set();
+      librarrQueryInvalid = true;
+      librarrStatusSeq += 1;
       librarrSearchState = "error";
       librarrSearchError = "Enter at least two characters.";
       librarrWaitlistError = "";
+      setLibrarrModalMessage("");
       return;
     }
     const searchedMediaType = librarrMediaType;
     librarrSearchedMediaType = searchedMediaType;
+    librarrSearchedQuery = query;
     const controller = new AbortController();
     librarrSearchAbortController = controller;
     librarrResults = [];
     librarrAdded = new Set();
+    librarrQueryInvalid = false;
     librarrSearchState = "searching";
     librarrSearchError = "";
     librarrWaitlistError = "";
@@ -314,7 +373,9 @@
         q: query,
         media_type: searchedMediaType,
       });
-      if (book) recordBookEvent(book.id, "librarr_search", { query });
+      if (book && !isLibrarrQueryDetachedFromBook(query, book)) {
+        recordBookEvent(book.id, "librarr_search", { query });
+      }
       let response = await fetch(`/api/librarr/search/stream?${params.toString()}`, {
         headers: { accept: "text/event-stream", ...profileHeaders },
         signal: controller.signal,
@@ -385,21 +446,30 @@
     result: LibrarrResult,
     _index: number,
     closeAfter = true,
-  ) {
+  ): Promise<"added" | "already_added" | "failed"> {
     const identity = resultIdentity(result);
+    if (librarrAdded.has(identity)) {
+      return "already_added";
+    }
     if (
-      librarrAdded.has(identity) ||
       waitlistPending ||
       (closeAfter && (librarrAddingKey !== null || librarrBulkAdding))
-    ) return;
+    ) {
+      return "failed";
+    }
     librarrAddingKey = identity;
     librarrAdded = new Set([...librarrAdded, identity]);
+    librarrQueryInvalid = false;
     librarrSearchError = "";
     librarrWaitlistError = "";
     setLibrarrModalMessage("");
     try {
       const expectedProfile = profileHeaders["x-bookward-profile"] ?? "";
-      const runId = book ? getRunId(book.id) : "";
+      const detachedDownload =
+        !book ||
+        librarrQueryDetached ||
+        isLibrarrResultDetachedFromBook(result, book);
+      const runId = !detachedDownload && book ? getRunId(book.id) : undefined;
       const response = await fetch("/api/librarr/download", {
         method: "POST",
         headers: { "content-type": "application/json", ...profileHeaders },
@@ -407,7 +477,7 @@
           buildLibrarrDownloadPayload(
             librarrSearchedMediaType,
             result,
-            book?.id,
+            detachedDownload ? undefined : book?.id,
             runId,
           ),
         ),
@@ -418,17 +488,21 @@
         detail?: string;
       };
       if ((profileHeaders["x-bookward-profile"] ?? "") !== expectedProfile) {
-        return false;
+        return "failed";
       }
       if (!response.ok)
         throw new Error(payloadErrorMessage(payload, "Librarr could not add that book."));
-      onBookImported?.(payload.candidate);
-      setLibrarrModalMessage(`${resultTitle(result)} added to Librarr.`);
+      onBookImported?.(
+        detachedDownload ? undefined : payload.candidate,
+        { detached: detachedDownload },
+      );
       if (closeAfter) {
         announceActionSuccess(`${resultTitle(result)} added to Librarr.`);
         closeModal();
+      } else {
+        setLibrarrModalMessage(`${resultTitle(result)} added to Librarr.`);
       }
-      return true;
+      return "added";
     } catch (error) {
       const nextAdded = new Set(librarrAdded);
       nextAdded.delete(identity);
@@ -437,7 +511,7 @@
         error instanceof Error
           ? error.message
           : "Librarr could not add that book.";
-      return false;
+      return "failed";
     } finally {
       if (librarrAddingKey === identity) librarrAddingKey = null;
     }
@@ -452,14 +526,17 @@
     )
       return;
     librarrBulkAdding = true;
+    librarrQueryInvalid = false;
     librarrSearchError = "";
     librarrWaitlistError = "";
     setLibrarrModalMessage("");
     let added = 0;
+    let alreadyAdded = 0;
     let failed = 0;
     for (const item of highConfidenceLibrarrResults) {
-      const success = await addLibrarrResult(item.result, item.index, false);
-      if (success) added += 1;
+      const outcome = await addLibrarrResult(item.result, item.index, false);
+      if (outcome === "added") added += 1;
+      else if (outcome === "already_added") alreadyAdded += 1;
       else failed += 1;
     }
     librarrBulkAdding = false;
@@ -467,15 +544,18 @@
       setLibrarrModalMessage(
         added
           ? `${added} high-confidence match${added === 1 ? "" : "es"} added.`
-          : "No high-confidence matches were added.",
+          : alreadyAdded
+            ? `${alreadyAdded} high-confidence match${alreadyAdded === 1 ? "" : "es"} already added.`
+            : "No high-confidence matches were added.",
       );
       librarrSearchError = `${failed} match${failed === 1 ? "" : "es"} could not be added. Review the remaining results and try again.`;
       if (added) {
         onBulkFinished?.();
       }
-    } else if (added) {
+    } else if (added || alreadyAdded) {
+      const completedCount = added || alreadyAdded;
       announceActionSuccess(
-        `${added} high-confidence match${added === 1 ? "" : "es"} added to Librarr.`,
+        `${completedCount} high-confidence match${completedCount === 1 ? "" : "es"} added to Librarr.`,
       );
       closeModal();
     }
@@ -492,12 +572,13 @@
     if (currentTrigger === handledSearchTrigger) return;
     handledSearchTrigger = currentTrigger;
     untrack(() => {
-      librarrQuery = currentBook
-        ? `${currentBook.title} ${currentBook.author}`.trim().slice(0, 200)
-        : "";
+      const initialQuery = defaultLibrarrQueryForBook(currentBook);
+      librarrQuery = initialQuery;
+      librarrSearchedQuery = initialQuery;
       librarrMediaType = defaultMediaType;
       librarrSearchedMediaType = defaultMediaType;
       librarrResults = [];
+      librarrQueryInvalid = false;
       librarrSearchState = "idle";
       librarrSearchError = "";
       librarrWaitlistError = "";
@@ -552,10 +633,14 @@
         <label
           class="input flex min-h-12 min-w-0 flex-1 cursor-text items-center gap-2 py-0!"
           ><Search size={17} class="shrink-0 text-surface-600-400" /><input
+            id="librarr-query"
             class="input-ghost min-h-12 min-w-0 flex-1 self-stretch"
             data-modal-initial-focus
             bind:value={librarrQuery}
+            oninput={handleQueryInput}
             aria-label="Search Librarr by title or author"
+            aria-invalid={librarrQueryInvalid ? "true" : undefined}
+            aria-describedby={librarrQueryInvalid ? "librarr-search-error" : undefined}
             placeholder="Search title or author"
           /></label
         >
@@ -581,6 +666,7 @@
       </form>
       <StatusRegion
         message={librarrStatusMessage}
+        contextKey={`librarr-status-${librarrStatusSeq}`}
         immediate={librarrSearchImmediate}
         announceOnMount
       />
@@ -590,6 +676,22 @@
         immediate
         announceOnMount
       />
+      {#if book && librarrQueryDetached}<div
+          data-librarr-detached-notice
+          class="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-surface-200-800/80 preset-tonal-surface p-3 text-sm"
+        >
+          <span class="text-reflow min-w-0 flex-1 basis-[10rem] text-surface-700-300"
+            >Searching outside <strong class="font-medium text-surface-950-50">{book.title}</strong>. Downloads won’t update this recommendation.</span
+          >
+          <button
+            type="button"
+            data-librarr-reset-query
+            class="btn btn-sm btn-reflow min-h-9 shrink-0 preset-tonal-primary"
+            onclick={resetToBookQuery}
+          >
+            <RefreshCw size={14} /> Reset search
+          </button>
+        </div>{/if}
       {#if librarrSearchMessage}<div
           in:fly={{ y: -8, duration: motionDuration(180) }}
           class="mt-4 flex items-center gap-2 preset-tonal-success p-3 text-sm"
@@ -598,9 +700,10 @@
           <span class="text-reflow">{librarrSearchMessage}</span>
         </div>{/if}
       {#if librarrSearchError}<div
+          id="librarr-search-error"
           in:fly={{ y: -8, duration: motionDuration(180) }}
           class="mt-4 flex flex-wrap items-center justify-between gap-3 preset-tonal-error p-3 text-sm"
-          role="alert"
+          role={librarrQueryInvalid ? undefined : "alert"}
         >
           <div class="flex min-w-0 flex-1 items-start gap-2">
             <CircleQuestionMark size={16} class="mt-0.5 shrink-0" />
@@ -649,7 +752,7 @@
             <BookOpen size={24} class="mx-auto mb-3 text-primary-500" />
             <p class="text-reflow">No {librarrSearchedMediaType} results found.</p>
             <p class="text-reflow mt-1">Try a title, author, or a shorter search.</p>
-            {#if book}
+            {#if librarrWaitlistAllowed && book}
               <form
                 method="POST"
                 action="?/importLibrar"
@@ -677,8 +780,8 @@
         </div>
       {/if}
       {#if librarrResults.length}
-        {#if highConfidenceLibrarrResults.length > 1}<div class="mt-5 flex flex-wrap items-center justify-between gap-3 border border-primary-500/30 preset-tonal-primary p-3 text-sm"><span><strong>{highConfidenceLibrarrResults.length} high-confidence matches</strong><span class="ml-1 text-surface-700-300">(Librarr score ≥ 90)</span></span><button type="button" class="btn btn-sm btn-reflow min-h-11 preset-filled-primary-500" onclick={() => void addHighConfidenceLibrarrResults()} aria-disabled={librarrAddingKey !== null || librarrBulkAdding} aria-busy={librarrBulkAdding}>{#if librarrBulkAdding}<RefreshCw size={14} class="animate-spin" /> Adding…{:else}<Library size={14} /> Add high-confidence matches{/if}</button></div>{/if}
-        {#if book}<div
+        {#if highConfidenceLibrarrResults.length > 1}<div class="mt-5 flex flex-wrap items-center justify-between gap-3 border border-primary-500/30 preset-tonal-primary p-3 text-sm"><span><strong>{highConfidenceLibrarrResults.length} high-confidence matches</strong><span class="ml-1 text-surface-700-300">(Librarr score ≥ 90)</span></span><button type="button" class="btn btn-sm btn-reflow min-h-11 preset-filled-primary-500" onclick={() => void addHighConfidenceLibrarrResults()} aria-disabled={waitlistPending || librarrAddingKey !== null || librarrBulkAdding} aria-busy={librarrBulkAdding}>{#if librarrBulkAdding}<RefreshCw size={14} class="animate-spin" /> Adding…{:else}<Library size={14} /> Add high-confidence matches{/if}</button></div>{/if}
+        {#if librarrWaitlistAllowed && book}<div
             class="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-surface-200-800/80 preset-tonal-surface p-3 text-sm"
           >
             <span class="text-reflow text-surface-700-300"
@@ -758,7 +861,7 @@
                 type="button"
                 class="btn btn-sm ml-auto min-h-11 min-w-11 shrink-0 preset-tonal-secondary"
                 aria-label={`${librarrAdded.has(resultIdentity(result)) ? "Added" : "Add"} ${resultTitle(result)} to Librarr`}
-                aria-disabled={librarrAddingKey !== null || librarrBulkAdding ||
+                aria-disabled={waitlistPending || librarrAddingKey !== null || librarrBulkAdding ||
                   librarrAdded.has(resultIdentity(result))}
                 aria-busy={librarrAddingKey === resultIdentity(result)}
                 onclick={() => void addLibrarrResult(result, index)}

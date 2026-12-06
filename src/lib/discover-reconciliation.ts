@@ -387,11 +387,19 @@ export function mergeDiscoverPaginationSlice<T extends ReconcilableBook>(params:
 
 export function resolveLibrarrDownloadReconciliation(
   payload: { candidate?: { id?: unknown; status?: unknown } } | null | undefined,
+  options?: { detached?: boolean },
 ): {
   candidateId?: number;
   candidateStatus?: string;
   shouldInvalidate: boolean;
 } {
+  if (options?.detached) {
+    return {
+      candidateId: undefined,
+      candidateStatus: undefined,
+      shouldInvalidate: false,
+    };
+  }
   const rawId = payload?.candidate?.id;
   const candidateId =
     typeof rawId === "number" && Number.isInteger(rawId) && rawId > 0

@@ -2780,4 +2780,39 @@ describe("+page.svelte UI form wiring & multi-click Discover session flow", () =
       "run-stale-cached-pre-restore",
     );
   });
+
+  it("leaves candidate attribution and workspace invalidation untouched for detached Librarr downloads", () => {
+    expect(
+      resolveLibrarrDownloadReconciliation(
+        { candidate: { id: 101, status: "imported" } },
+        { detached: true },
+      ),
+    ).toEqual({
+      candidateId: undefined,
+      candidateStatus: undefined,
+      shouldInvalidate: false,
+    });
+
+    expect(resolveLibrarrDownloadReconciliation({}, { detached: true })).toEqual({
+      candidateId: undefined,
+      candidateStatus: undefined,
+      shouldInvalidate: false,
+    });
+
+    expect(
+      resolveLibrarrDownloadReconciliation({
+        candidate: { id: 101, status: "imported" },
+      }),
+    ).toEqual({
+      candidateId: 101,
+      candidateStatus: "imported",
+      shouldInvalidate: false,
+    });
+
+    expect(resolveLibrarrDownloadReconciliation({})).toEqual({
+      candidateId: undefined,
+      candidateStatus: undefined,
+      shouldInvalidate: true,
+    });
+  });
 });
