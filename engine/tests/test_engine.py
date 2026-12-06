@@ -1681,7 +1681,9 @@ def test_failed_discord_delivery_does_not_persist_webhook_secret(database, monke
         lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("162.159.135.42", 443))],
     )
     secret_url = "https://discord.com/api/webhooks/123/webhook-secret"
-    route = respx.post(secret_url).mock(return_value=httpx.Response(500))
+    route = respx.post("https://162.159.135.42/api/webhooks/123/webhook-secret").mock(
+        return_value=httpx.Response(500)
+    )
     config = {
         "digest_enabled": "1",
         "digest_channels": "discord",
@@ -4892,7 +4894,7 @@ def test_digest_scheduler_window_and_preview(database):
 @respx.mock
 def test_discord_digest_is_idempotent_and_records_delivery(database, monkeypatch):
     monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("162.159.135.42", 443))])
-    route = respx.post("https://discord.com/api/webhooks/123/token").mock(return_value=httpx.Response(204))
+    route = respx.post("https://162.159.135.42/api/webhooks/123/token").mock(return_value=httpx.Response(204))
     with transaction() as con:
         con.execute("UPDATE candidates SET status='recommended',score=99")
         con.execute("UPDATE settings SET value='1' WHERE key='digest_enabled'")
@@ -5085,6 +5087,11 @@ def test_smtp_digest_uses_starttls_and_never_exposes_credentials(database, monke
         def send_message(self, message):
             self.message = message
 
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *_a, **_kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 587))],
+    )
     monkeypatch.setattr(digest_module.smtplib, "SMTP", FakeSMTP)
     config = {
         "smtp_host": "smtp.example.com",
@@ -5096,6 +5103,8 @@ def test_smtp_digest_uses_starttls_and_never_exposes_credentials(database, monke
         "email_to": "reader@example.com",
     }
     assert asyncio.run(digest_module._send_email(config, "Subject", "Body")) == "reader@example.com"
+    assert FakeSMTP.instance.host == "93.184.216.34"
+    assert FakeSMTP.instance._host == "smtp.example.com"
     assert FakeSMTP.instance.started_tls is True
     assert FakeSMTP.instance.logged_in == ("smtp-user", "secret-password")
     assert FakeSMTP.instance.message["To"] == "reader@example.com"

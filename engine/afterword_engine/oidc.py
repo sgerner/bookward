@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 import hmac
 import json
@@ -25,7 +25,13 @@ from .http_bounds import (
     ResponseBoundsError,
     ResponseTooLargeError,
     UnsupportedContentTypeError,
-    stream_json_async,
+)
+from .security import (
+    normalize_allowed_host,
+    parse_allowed_hosts,
+    parse_public_target,
+    resolve_pinned_target_async,
+    send_pinned_json_async,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -77,21 +83,42 @@ class _CachedJwks:
     last_forced_refresh_at: float | None = None
 
 
-def valid_oidc_url(value: str, *, allow_local_http: bool = False) -> bool:
+_LOOPBACK_OIDC_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def oidc_allowed_hosts(raw: str | None = None) -> set[str]:
+    source = settings.oidc_allowed_hosts if raw is None else raw
+    return parse_allowed_hosts(source)
+
+
+def valid_oidc_url(
+    value: str,
+    *,
+    allow_local_http: bool = False,
+    allowed_hosts: Iterable[str] | str | None = None,
+) -> bool:
     if any(character.isspace() for character in value):
         return False
     try:
         parsed = urlparse(value)
         hostname = parsed.hostname
-        parsed.port
+        port = parsed.port
     except ValueError:
         return False
+    if port == 0:
+        return False
+    normalized_host = normalize_allowed_host(hostname)
+    allowed = parse_allowed_hosts(allowed_hosts)
     secure = parsed.scheme == "https" or (
-        allow_local_http and parsed.scheme == "http" and hostname in {"localhost", "127.0.0.1"}
+        parsed.scheme == "http"
+        and (
+            (allow_local_http and normalized_host in _LOOPBACK_OIDC_HOSTS)
+            or normalized_host in allowed
+        )
     )
     return bool(
         parsed.netloc
-        and hostname
+        and normalized_host
         and secure
         and parsed.username is None
         and parsed.password is None
@@ -107,16 +134,21 @@ def resolve_oidc_config() -> OidcConfig:
             code="oidc_not_configured",
         )
     issuer = settings.oidc_issuer
-    if not valid_oidc_url(issuer, allow_local_http=True) or "?" in issuer:
+    allowed = oidc_allowed_hosts()
+    if (
+        not valid_oidc_url(issuer, allow_local_http=True, allowed_hosts=allowed)
+        or "?" in issuer
+    ):
         raise CodedHTTPException(
             500,
             "The configured SSO issuer must use HTTPS",
             code="oidc_misconfigured",
         )
     parsed_issuer = urlparse(issuer)
+    normalized_issuer_host = normalize_allowed_host(parsed_issuer.hostname)
     allow_local_http = (
         parsed_issuer.scheme == "http"
-        and parsed_issuer.hostname in {"localhost", "127.0.0.1"}
+        and normalized_issuer_host in _LOOPBACK_OIDC_HOSTS
     )
     discovery_url = f"{issuer.rstrip('/')}/.well-known/openid-configuration"
     redirect_uri = (
@@ -180,13 +212,30 @@ def _validate_discovery_payload(
             "The SSO provider returned invalid discovery metadata",
             code="oidc_provider_error",
         )
+    allowed = oidc_allowed_hosts()
     for field in ("authorization_endpoint", "token_endpoint", "jwks_uri"):
-        if not valid_oidc_url(metadata[field], allow_local_http=allow_local_http):
+        endpoint_url = metadata[field]
+        if not valid_oidc_url(
+            endpoint_url,
+            allow_local_http=allow_local_http,
+            allowed_hosts=allowed,
+        ):
             raise CodedHTTPException(
                 502,
                 "The SSO provider returned an insecure endpoint",
                 code="oidc_provider_error",
             )
+        if field in {"token_endpoint", "jwks_uri"}:
+            endpoint_host = normalize_allowed_host(urlparse(endpoint_url).hostname)
+            if endpoint_host not in allowed:
+                try:
+                    parse_public_target(endpoint_url, allow_http=False)
+                except ValueError as exc:
+                    raise CodedHTTPException(
+                        502,
+                        "The SSO provider returned an insecure endpoint",
+                        code="oidc_provider_error",
+                    ) from exc
     if "token_endpoint_auth_methods_supported" in metadata:
         auth_methods = metadata["token_endpoint_auth_methods_supported"]
         if not isinstance(auth_methods, list) or not all(
@@ -325,6 +374,27 @@ class OidcClient:
     ) -> Any:
         max_bytes = self._max_bytes()
         try:
+            target = await resolve_pinned_target_async(
+                url,
+                allow_http=False,
+                allow_allowlisted_http=True,
+                allowed_hosts=oidc_allowed_hosts(),
+            )
+        except ValueError as exc:
+            detail = str(exc)
+            if detail in {"Host could not be resolved", "Host did not resolve to an address"}:
+                raise CodedHTTPException(
+                    502,
+                    "The SSO provider could not be reached",
+                    code="oidc_provider_unavailable",
+                ) from exc
+            raise CodedHTTPException(
+                502,
+                "The SSO provider returned an insecure endpoint",
+                code="oidc_provider_error",
+            ) from exc
+
+        try:
             async with httpx.AsyncClient(
                 timeout=timeout_seconds,
                 follow_redirects=False,
@@ -336,10 +406,10 @@ class OidcClient:
                 stream_kwargs: dict[str, Any] = {}
                 if auth is not None:
                     stream_kwargs["auth"] = auth
-                _response, payload = await stream_json_async(
-                    client,
+                _response, payload = await send_pinned_json_async(
                     method,
-                    url,
+                    target,
+                    client=client,
                     max_bytes=max_bytes,
                     allowed_content_types=OIDC_JSON_CONTENT_TYPES,
                     allow_missing_content_type=False,

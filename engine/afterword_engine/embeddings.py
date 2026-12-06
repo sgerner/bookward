@@ -17,55 +17,21 @@ from .config import settings
 from .database import SupersededEmbeddingTargetError
 from .http_bounds import stream_json_async
 from .security import (
-    redact_url,
-    resolve_public_target,
+    canonical_service_url,
+    parse_allowed_hosts,
+    resolve_pinned_target_async,
     safe_error_message,
-    sanitize_pinned_error_message,
+    send_pinned_json_async,
 )
-
-_SAFE_EMBEDDING_PATH_RE = re.compile(r"^/[A-Za-z0-9._~/%+:@-]*$")
 
 
 def embedding_allowed_hosts(raw: str | None = None) -> set[str]:
     source = settings.embedding_allowed_hosts if raw is None else raw
-    return {
-        host.strip().lower().rstrip(".").strip("[]")
-        for host in str(source or "").split(",")
-        if host.strip().rstrip(".").strip("[]")
-    }
+    return parse_allowed_hosts(source)
 
 
 def _canonical_embedding_url(base_url: str, suffix: str) -> tuple[httpx.URL, str]:
-    cleaned_base = str(base_url or "").strip().rstrip("/")
-    parsed = urlparse(cleaned_base)
-    try:
-        port = parsed.port
-    except ValueError as exc:
-        raise ValueError("Service URL must be a plain HTTP(S) origin") from exc
-    if (
-        parsed.scheme not in {"http", "https"}
-        or not parsed.hostname
-        or parsed.username
-        or parsed.password
-        or parsed.query
-        or parsed.fragment
-    ):
-        raise ValueError("Service URL must be a plain HTTP(S) origin")
-    base_path = parsed.path.rstrip("/")
-    if "\\" in base_path or any(seg in {".", ".."} for seg in base_path.split("/")):
-        raise ValueError("Service URL must be a plain HTTP(S) origin")
-    full_path = f"{base_path}{suffix}"
-    if not _SAFE_EMBEDDING_PATH_RE.fullmatch(full_path):
-        raise ValueError("Service URL must be a plain HTTP(S) origin")
-    scheme = parsed.scheme.lower()
-    hostname = parsed.hostname.lower().rstrip(".")
-    try:
-        is_ipv6 = ipaddress.ip_address(hostname).version == 6
-    except ValueError:
-        is_ipv6 = False
-    authority_host = f"[{hostname}]" if is_ipv6 else hostname
-    authority = f"{authority_host}:{port}" if port is not None else authority_host
-    return httpx.URL(urlunsplit((scheme, authority, full_path, "", ""))), hostname
+    return canonical_service_url(base_url, suffix)
 
 
 async def _post_embedding_json(
@@ -75,69 +41,28 @@ async def _post_embedding_json(
     json_body: dict,
     headers: dict[str, str] | None = None,
 ):
-    original, hostname = _canonical_embedding_url(base_url, suffix)
-    request_headers = dict(headers or {})
-    if hostname in embedding_allowed_hosts():
-        async with httpx.AsyncClient(
-            timeout=120,
-            follow_redirects=False,
-            trust_env=False,
-        ) as client:
-            _response, payload = await stream_json_async(
-                client,
-                "POST",
-                original,
-                headers=request_headers,
-                json=json_body,
-                max_bytes=settings.embedding_max_bytes,
-                size_error="Embedding response is too large",
-            )
-            return payload
-
-    _, address, resolved_host = await asyncio.to_thread(
-        resolve_public_target,
-        str(original),
+    original, _hostname = _canonical_embedding_url(base_url, suffix)
+    target = await resolve_pinned_target_async(
+        original,
         allow_http=original.scheme == "http",
+        allowed_hosts=embedding_allowed_hosts(),
     )
-    pinned = original.copy_with(host=address)
-    default_port = 443 if original.scheme == "https" else 80
-    host_display = f"[{resolved_host}]" if ":" in resolved_host else resolved_host
-    host_header = (
-        host_display
-        if original.port in (None, default_port)
-        else f"{host_display}:{original.port}"
-    )
-    pinned_headers = {**request_headers, "Host": host_header}
     async with httpx.AsyncClient(
         timeout=120,
         follow_redirects=False,
         trust_env=False,
     ) as client:
-        public_request = client.build_request("POST", redact_url(str(original)))
-        try:
-            _response, payload = await stream_json_async(
-                client,
-                "POST",
-                pinned,
-                headers=pinned_headers,
-                extensions={"sni_hostname": resolved_host},
-                json=json_body,
-                max_bytes=settings.embedding_max_bytes,
-                size_error="Embedding response is too large",
-                public_request=public_request,
-            )
-            return payload
-        except httpx.RequestError as exc:
-            sanitized = sanitize_pinned_error_message(
-                exc,
-                address=address,
-                hostname=resolved_host,
-            )
-            try:
-                rewritten = type(exc)(sanitized, request=public_request)
-            except TypeError:
-                rewritten = httpx.RequestError(sanitized, request=public_request)
-            raise rewritten from None
+        _response, payload = await send_pinned_json_async(
+            "POST",
+            target,
+            client=client,
+            headers=dict(headers or {}),
+            json=json_body,
+            max_bytes=settings.embedding_max_bytes,
+            size_error="Embedding response is too large",
+            json_requester=stream_json_async,
+        )
+        return payload
 
 
 class Embedder:
