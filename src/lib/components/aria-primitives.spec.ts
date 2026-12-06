@@ -1127,7 +1127,10 @@ describe('StarRating and ThemePicker real Svelte 5 client DOM & AXTree interacti
 					<script lang="ts">
 						import StarRating from './StarRating.svelte';
 						import ModalDialog from './ModalDialog.svelte';
+						import RadioGroup from './RadioGroup.svelte';
+						import SegmentedTabs from './SegmentedTabs.svelte';
 						import ThemePicker from './ThemePicker.svelte';
+						import ToggleButtonGroup from './ToggleButtonGroup.svelte';
 						import {
 							createReadingHistoryRatingController,
 							effectiveBookRating,
@@ -1182,6 +1185,66 @@ describe('StarRating and ThemePicker real Svelte 5 client DOM & AXTree interacti
 							submittedNewRatings.push(String(fd.get('rating') ?? ''));
 							closeMarkRead();
 						}
+
+						// Focused Svelte 5 teardown + filtered rating recovery harness
+						let teardownMounted = $state(true);
+						let teardownRadioVal = $state<string | null>('discover');
+						let teardownTabVal = $state('all');
+						let teardownToggleVal = $state('read');
+						let removeReadOpen = $state(false);
+						let removeReadTarget = $state('discover');
+
+						let sliceFilter = $state<'all' | 'rated' | 'unrated'>('unrated');
+						let sliceFailNext = $state(false);
+						let sliceSaveDelayMs = $state(0);
+						let sliceServerItems = $state<Array<{ id: number; title: string; rating: number | null }>>([
+							{ id: 31, title: 'First Unrated', rating: null },
+							{ id: 32, title: 'Second Unrated', rating: null },
+						]);
+						let sliceRoot = $state<HTMLDivElement | null>(null);
+						let sliceOverrides = $state<Record<number, number | null>>({});
+						const sliceDoc = {
+							get activeElement() {
+								return document.activeElement;
+							},
+							get body() {
+								return document.body;
+							},
+							querySelector: (selector: string) => sliceRoot?.querySelector<HTMLElement>(selector) ?? null,
+							querySelectorAll: (selector: string) =>
+								sliceRoot ? sliceRoot.querySelectorAll<HTMLElement>(selector) : [],
+						};
+						const sliceController = createReadingHistoryRatingController({
+							doc: sliceDoc,
+							saveRating: async (id, nextRating) => {
+								if (sliceSaveDelayMs > 0) {
+									await new Promise((r) => setTimeout(r, sliceSaveDelayMs));
+								}
+								if (sliceFailNext) {
+									throw new Error('Slice save failed');
+								}
+								sliceServerItems = sliceServerItems.map((entry) =>
+									entry.id === id ? { ...entry, rating: nextRating } : entry,
+								);
+								return nextRating;
+							},
+							onStateChange: (state) => {
+								sliceOverrides = state.overrides;
+							},
+							afterDomUpdate: () => tick(),
+						});
+						const visibleSliceItems = $derived(
+							sliceServerItems
+								.map((entry) => ({
+									...entry,
+									rating: effectiveBookRating(entry.id, entry.rating, sliceOverrides),
+								}))
+								.filter((entry) => {
+									if (sliceFilter === 'rated') return entry.rating !== null && entry.rating > 0;
+									if (sliceFilter === 'unrated') return entry.rating === null || entry.rating <= 0;
+									return true;
+								}),
+						);
 					</script>
 
 					<button id="before-controls" type="button">Before</button>
@@ -1273,13 +1336,127 @@ describe('StarRating and ThemePicker real Svelte 5 client DOM & AXTree interacti
 
 					<button id="after-controls" type="button">After</button>
 					<output id="commit-log">{String(fractionalRating)}|{commitLog.map((v) => String(v)).join(',')}</output>
+
+					<div id="teardown-controls">
+						<button id="toggle-teardown" type="button" onclick={() => (teardownMounted = !teardownMounted)}>
+							Toggle teardown
+						</button>
+						<button id="open-remove-read" type="button" onclick={() => (removeReadOpen = true)}>
+							Open remove read
+						</button>
+						{#if teardownMounted}
+							<div id="teardown-radio-host">
+								<RadioGroup
+									label="Teardown destination"
+									items={[
+										{ value: 'discover', label: 'Return to Discover' },
+										{ value: 'shortlist', label: 'Move to Shortlist' },
+									]}
+									bind:value={teardownRadioVal}
+								/>
+							</div>
+							<div id="teardown-star-host">
+								<StarRating value={4} label="Teardown rating" groupKey="teardown-40" />
+							</div>
+							<div id="teardown-tabs-host">
+								<SegmentedTabs
+									ariaLabel="Teardown tabs"
+									idPrefix="teardown-tab"
+									tabs={[
+										{ value: 'all', label: 'All' },
+										{ value: 'permanent', label: 'Permanent' },
+									]}
+									bind:value={teardownTabVal}
+								/>
+							</div>
+							<div id="teardown-toggle-host">
+								<ToggleButtonGroup
+									ariaLabel="Teardown toggles"
+									options={[
+										{ value: 'all', label: 'All' },
+										{ value: 'read', label: 'Read' },
+									]}
+									bind:value={teardownToggleVal}
+								/>
+							</div>
+						{/if}
+						{#if removeReadOpen}
+							<ModalDialog
+								open={removeReadOpen}
+								ariaLabelledby="teardown-remove-title"
+								onClose={() => (removeReadOpen = false)}
+							>
+								<h2 id="teardown-remove-title">Remove from read</h2>
+								<RadioGroup
+									labelledBy="teardown-remove-title"
+									items={[
+										{ value: 'discover', label: 'Return to Discover' },
+										{ value: 'shortlist', label: 'Move to Shortlist' },
+									]}
+									bind:value={removeReadTarget}
+								>
+									{#snippet item(entry, state)}
+										<button
+											type="button"
+											role="radio"
+											aria-checked={state.checked}
+											tabindex={state.tabIndex}
+											data-teardown-remove-radio={entry.value}
+											data-modal-initial-focus={state.checked ? '' : undefined}
+											onclick={state.select}
+										>
+											{entry.label}
+										</button>
+									{/snippet}
+								</RadioGroup>
+							</ModalDialog>
+						{/if}
+					</div>
+
+					<div id="slice-recovery-host" bind:this={sliceRoot}>
+						<label for="reading-history-rating-filter">Rating</label>
+						<select id="reading-history-rating-filter" bind:value={sliceFilter}>
+							<option value="all">Any rating</option>
+							<option value="rated">Rated</option>
+							<option value="unrated">Unrated</option>
+						</select>
+						<button id="slice-fail-on" type="button" onclick={() => (sliceFailNext = true)}>Fail next</button>
+						<button id="slice-fail-off" type="button" onclick={() => (sliceFailNext = false)}>Allow next</button>
+						<button id="slice-delay-40" type="button" onclick={() => (sliceSaveDelayMs = 40)}>Delay 40</button>
+						<button id="slice-delay-0" type="button" onclick={() => (sliceSaveDelayMs = 0)}>Delay 0</button>
+						{#each visibleSliceItems as entry (entry.id)}
+							<div data-slice-card={entry.id}>
+								<StarRating
+									value={entry.rating}
+									label={'Rating for ' + entry.title}
+									groupKey={'history-' + entry.id}
+									onchange={(next, trigger, clearedViaButton) => {
+										void sliceController.update(entry, next, 'history', trigger, clearedViaButton);
+									}}
+								/>
+							</div>
+						{/each}
+					</div>
 				`,
 				'src/lib/components/__virtual_radiogroup_entry.ts': `
 					import { flushSync, mount } from 'svelte';
 					import RadioHost from './__virtual_RadioHost.svelte';
 
+					const runtimeErrors: string[] = [];
+					window.addEventListener('error', (event) => {
+						runtimeErrors.push(String(event.error?.message ?? event.message ?? event.error));
+					});
+					window.addEventListener('unhandledrejection', (event) => {
+						runtimeErrors.push(
+							event.reason instanceof Error ? event.reason.message : String(event.reason),
+						);
+					});
+
 					mount(RadioHost, { target: document.getElementById('app')! });
-					(window as unknown as { __flush: typeof flushSync }).__flush = flushSync;
+					Object.assign(window, {
+						__flush: flushSync,
+						__runtimeErrors: runtimeErrors,
+					});
 				`,
 			},
 		});
@@ -1742,6 +1919,216 @@ describe('StarRating and ThemePicker real Svelte 5 client DOM & AXTree interacti
 			afterCancelEscapeState: 'false|0|',
 			reopenedAfterEscapeHidden: '',
 			afterRatedSubmitState: 'false|0|;4.25',
+		});
+	});
+
+	it('unmounts focused rovingFocus primitives and Escape modals without Svelte 5 state_unsafe_mutation errors, and recovers focus on virtual-cursor clicks and save rollbacks', async () => {
+		await session.evaluate(`window.__runtimeErrors.length = 0`);
+
+		// 1. Unmount focused RadioGroup, StarRating, SegmentedTabs, and ToggleButtonGroup via Svelte 5 {#if} teardown
+		for (const focusSelector of [
+			'#teardown-radio-host [role="radio"][tabindex="0"]',
+			'#teardown-star-host [role="radio"][tabindex="0"]',
+			'#teardown-tabs-host [role="tab"][tabindex="0"]',
+			'#teardown-toggle-host button[tabindex="0"]',
+		]) {
+			const errorsAfterCycle = await session.evaluate<string[]>(`
+				(() => {
+					const target = document.querySelector(${JSON.stringify(focusSelector)});
+					target.focus();
+					document.getElementById('toggle-teardown').click();
+					window.__flush();
+					document.getElementById('toggle-teardown').click();
+					window.__flush();
+					return [...window.__runtimeErrors];
+				})()
+			`);
+			expect(errorsAfterCycle, `unexpected error unmounting ${focusSelector}`).toEqual([]);
+		}
+
+		// 2. Open RemoveRead-style {#if} ModalDialog with data-modal-initial-focus on checked radio, and MarkRead dialog with focused StarRating, then close each via real Escape key
+		const focusedRemoveRadio = await session.evaluate<string | null>(`
+			(() => {
+				document.getElementById('open-remove-read').focus();
+				document.getElementById('open-remove-read').click();
+				window.__flush();
+				return document.activeElement?.getAttribute('data-teardown-remove-radio') ?? null;
+			})()
+		`);
+		expect(focusedRemoveRadio).toBe('discover');
+
+		await session.send('Input.dispatchKeyEvent', {
+			type: 'rawKeyDown',
+			key: 'Escape',
+			code: 'Escape',
+			windowsVirtualKeyCode: 27,
+			nativeVirtualKeyCode: 27,
+		});
+		await session.send('Input.dispatchKeyEvent', {
+			type: 'keyUp',
+			key: 'Escape',
+			code: 'Escape',
+			windowsVirtualKeyCode: 27,
+			nativeVirtualKeyCode: 27,
+		});
+
+		const afterRemoveEscape = await session.evaluate<{
+			errors: string[];
+			restoredId: string | null;
+		}>(`
+			(() => {
+				window.__flush();
+				document.getElementById('open-mark-read').focus();
+				document.getElementById('open-mark-read').click();
+				window.__flush();
+				document.querySelector('#mark-read-star-host [role="radio"][tabindex="0"]').focus();
+				return {
+					errors: [...window.__runtimeErrors],
+					restoredId: 'open-remove-read',
+				};
+			})()
+		`);
+		expect(afterRemoveEscape.errors).toEqual([]);
+
+		await session.send('Input.dispatchKeyEvent', {
+			type: 'rawKeyDown',
+			key: 'Escape',
+			code: 'Escape',
+			windowsVirtualKeyCode: 27,
+			nativeVirtualKeyCode: 27,
+		});
+		await session.send('Input.dispatchKeyEvent', {
+			type: 'keyUp',
+			key: 'Escape',
+			code: 'Escape',
+			windowsVirtualKeyCode: 27,
+			nativeVirtualKeyCode: 27,
+		});
+
+		const afterMarkReadEscapeErrors = await session.evaluate<string[]>(`
+			(() => {
+				window.__flush();
+				return [...window.__runtimeErrors];
+			})()
+		`);
+		expect(afterMarkReadEscapeErrors).toEqual([]);
+
+		// 3. Virtual-cursor click (star 1 focused while star 4 .click() fires) on filtered "unrated" slice recovers focus to next card, then to #reading-history-rating-filter when slice empties
+		const virtualCursorOutcome = await session.evaluate<{
+			focusedAfterFirstCard: string | null;
+			focusedAfterLastCard: string | null;
+			errors: string[];
+		}>(`
+			(async () => {
+				const star31One = document.querySelector('[data-rating-star="history-31-1"]');
+				const star31Four = document.querySelector('[data-rating-star="history-31-4"]');
+				star31One.focus();
+				star31Four.click();
+				window.__flush();
+				await new Promise((r) => setTimeout(r, 20));
+				window.__flush();
+				const focusedAfterFirstCard = document.activeElement?.getAttribute('data-rating-star') ?? null;
+
+				const star32Five = document.querySelector('[data-rating-star="history-32-5"]');
+				star32Five.click();
+				window.__flush();
+				await new Promise((r) => setTimeout(r, 20));
+				window.__flush();
+				const focusedAfterLastCard = document.activeElement?.id ?? null;
+
+				return {
+					focusedAfterFirstCard,
+					focusedAfterLastCard,
+					errors: [...window.__runtimeErrors],
+				};
+			})()
+		`);
+		expect(virtualCursorOutcome).toEqual({
+			focusedAfterFirstCard: 'history-32-1',
+			focusedAfterLastCard: 'reading-history-rating-filter',
+			errors: [],
+		});
+
+		// 4. Failed-save rollback unmount: rate unrated card while on "all", switch to "rated" while PUT is in flight, keep focus on rated star -> rollback unmounts card and moves focus to remaining rated card / filter without errors
+		const rollbackUnmountOutcome = await session.evaluate<{
+			focusedAfterRollbackToRemaining: string | null;
+			focusedAfterRollbackToEmpty: string | null;
+			errors: string[];
+		}>(`
+			(async () => {
+				const filterEl = document.getElementById('reading-history-rating-filter');
+				filterEl.value = 'all';
+				filterEl.dispatchEvent(new Event('change', { bubbles: true }));
+				window.__flush();
+
+				// Clear 31 back to null so 31 is unrated and 32 is rated (5)
+				document.querySelector('[data-rating-clear="history-31"]').click();
+				await new Promise((r) => setTimeout(r, 20));
+				window.__flush();
+
+				document.getElementById('slice-fail-on').click();
+				document.getElementById('slice-delay-40').click();
+				window.__flush();
+
+				// Optimistically rate 31 -> 4 while save will fail after 40ms
+				const star31Four = document.querySelector('[data-rating-star="history-31-4"]');
+				star31Four.focus();
+				star31Four.click();
+				window.__flush();
+
+				// Switch filter to "rated" (both 31 and 32 visible) and focus 31's star 4 before rollback settles
+				filterEl.value = 'rated';
+				filterEl.dispatchEvent(new Event('change', { bubbles: true }));
+				window.__flush();
+				document.querySelector('[data-rating-star="history-31-4"]').focus();
+
+				await new Promise((r) => setTimeout(r, 70));
+				window.__flush();
+				const focusedAfterRollbackToRemaining =
+					document.activeElement?.getAttribute('data-rating-star') ?? null;
+
+				// Now clear 32 under "all" so both are unrated, then optimistically rate 32 -> 3 with failure so "rated" empties on rollback
+				filterEl.value = 'all';
+				filterEl.dispatchEvent(new Event('change', { bubbles: true }));
+				document.getElementById('slice-fail-off').click();
+				document.getElementById('slice-delay-0').click();
+				window.__flush();
+				document.querySelector('[data-rating-clear="history-32"]').click();
+				await new Promise((r) => setTimeout(r, 20));
+				window.__flush();
+
+				document.getElementById('slice-fail-on').click();
+				document.getElementById('slice-delay-40').click();
+				window.__flush();
+				const star32Three = document.querySelector('[data-rating-star="history-32-3"]');
+				star32Three.focus();
+				star32Three.click();
+				window.__flush();
+
+				filterEl.value = 'rated';
+				filterEl.dispatchEvent(new Event('change', { bubbles: true }));
+				window.__flush();
+				document.querySelector('[data-rating-star="history-32-3"]').focus();
+
+				await new Promise((r) => setTimeout(r, 70));
+				window.__flush();
+				const focusedAfterRollbackToEmpty = document.activeElement?.id ?? null;
+
+				document.getElementById('slice-fail-off').click();
+				document.getElementById('slice-delay-0').click();
+				window.__flush();
+
+				return {
+					focusedAfterRollbackToRemaining,
+					focusedAfterRollbackToEmpty,
+					errors: [...window.__runtimeErrors],
+				};
+			})()
+		`);
+		expect(rollbackUnmountOutcome).toEqual({
+			focusedAfterRollbackToRemaining: 'history-32-5',
+			focusedAfterRollbackToEmpty: 'reading-history-rating-filter',
+			errors: [],
 		});
 	});
 });

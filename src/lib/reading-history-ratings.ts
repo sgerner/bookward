@@ -284,7 +284,72 @@ export function createReadingHistoryRatingController(
   let pendingIds = new Set<number>();
   const inFlightIds = new Set<number>();
   const inFlightPromises = new Map<number, Promise<void>>();
-  const queuedById = new Map<number, { title: string; rating: number | null }>();
+  const queuedById = new Map<
+    number,
+    {
+      title: string;
+      rating: number | null;
+      surface: RatingSurface;
+      triggerElement: unknown;
+    }
+  >();
+
+  function captureSurfaceGroupFocus(params: {
+    doc: FocusDocumentLike | null;
+    surface: RatingSurface;
+    itemId: number;
+    triggerElement?: unknown;
+  }): { hadFocus: boolean; previousIndex: number } {
+    const { doc, surface, itemId, triggerElement = null } = params;
+    const active = doc?.activeElement as FocusableElementLike | null | undefined;
+    if (
+      !doc ||
+      !active ||
+      (doc.body !== undefined && active === doc.body) ||
+      active.isConnected === false
+    ) {
+      return { hadFocus: false, previousIndex: -1 };
+    }
+
+    const targetGroupKey = `${surface}-${itemId}`;
+    const groups = doc.querySelectorAll
+      ? Array.from(doc.querySelectorAll(`[data-rating-group^="${surface}-"]`))
+      : null;
+    const groupIndex = groups
+      ? groups.findIndex(
+          (group) =>
+            group.getAttribute?.("data-rating-group") === targetGroupKey ||
+            (triggerElement != null && group.contains?.(triggerElement) === true),
+        )
+      : -1;
+    const targetGroup =
+      (groupIndex >= 0 && groups ? groups[groupIndex] : null) ??
+      (doc.querySelector(`[data-rating-group="${targetGroupKey}"]`) as
+        | FocusGroupElementLike
+        | null) ??
+      (triggerElement != null &&
+      typeof (triggerElement as { closest?: unknown }).closest === "function"
+        ? ((
+            triggerElement as {
+              closest: (selector: string) => FocusGroupElementLike | null;
+            }
+          ).closest("[data-rating-group]") ?? null)
+        : null);
+
+    const triggerConnected =
+      triggerElement != null &&
+      (triggerElement as FocusableElementLike).isConnected !== false;
+    const hadFocus = Boolean(
+      (triggerConnected && active === triggerElement) ||
+        (targetGroup &&
+          (active === targetGroup || targetGroup.contains?.(active) === true)),
+    );
+
+    return {
+      hadFocus,
+      previousIndex: hadFocus ? groupIndex : -1,
+    };
+  }
 
   const emitState = () => {
     options.onStateChange?.({
@@ -345,18 +410,12 @@ export function createReadingHistoryRatingController(
         : typeof document !== "undefined"
           ? (document as unknown as FocusDocumentLike)
           : null;
-    const hadFocus = Boolean(
-      resolvedDoc && triggerElement != null && resolvedDoc.activeElement === triggerElement,
-    );
-    const targetGroupKey = `${surface}-${item.id}`;
-    const previousIndex =
-      hadFocus && resolvedDoc?.querySelectorAll
-        ? Array.from(resolvedDoc.querySelectorAll(`[data-rating-group^="${surface}-"]`)).findIndex(
-            (group) =>
-              group.getAttribute?.("data-rating-group") === targetGroupKey ||
-              (triggerElement != null && group.contains?.(triggerElement) === true),
-          )
-        : -1;
+    const { hadFocus, previousIndex } = captureSurfaceGroupFocus({
+      doc: resolvedDoc,
+      surface,
+      itemId: item.id,
+      triggerElement,
+    });
 
     if (!hasOwn(committed, item.id)) {
       committed = { ...committed, [item.id]: currentRating };
@@ -384,7 +443,12 @@ export function createReadingHistoryRatingController(
     }
 
     if (inFlightIds.has(item.id)) {
-      queuedById.set(item.id, { title: item.title, rating: nextRating });
+      queuedById.set(item.id, {
+        title: item.title,
+        rating: nextRating,
+        surface,
+        triggerElement,
+      });
       return inFlightPromises.get(item.id) ?? Promise.resolve();
     }
 
@@ -392,9 +456,16 @@ export function createReadingHistoryRatingController(
     const runPromise = (async () => {
       let targetTitle = item.title;
       let targetRating: number | null = nextRating;
+      let targetSurface: RatingSurface = surface;
+      let targetTriggerElement: unknown = triggerElement;
       let mutatedOnServerInRun = false;
       let lastCommittedSource: string | undefined = undefined;
       let lastCommittedJobId: string | null = null;
+      let postSettleFocus: {
+        hadFocus: boolean;
+        previousIndex: number;
+        surface: RatingSurface;
+      } | null = null;
 
       try {
         while (true) {
@@ -415,6 +486,16 @@ export function createReadingHistoryRatingController(
             if (queued !== undefined) {
               queuedById.delete(item.id);
               if (queued.rating === savedRating) {
+                const commitFocus = captureSurfaceGroupFocus({
+                  doc: resolvedDoc,
+                  surface: queued.surface,
+                  itemId: item.id,
+                  triggerElement: queued.triggerElement,
+                });
+                postSettleFocus = {
+                  ...commitFocus,
+                  surface: queued.surface,
+                };
                 overrides = { ...overrides, [item.id]: savedRating };
                 emitState();
                 options.onItemRatingChange?.(item.id, savedRating);
@@ -429,9 +510,21 @@ export function createReadingHistoryRatingController(
               }
               targetTitle = queued.title;
               targetRating = queued.rating;
+              targetSurface = queued.surface;
+              targetTriggerElement = queued.triggerElement;
               continue;
             }
 
+            const commitFocus = captureSurfaceGroupFocus({
+              doc: resolvedDoc,
+              surface: targetSurface,
+              itemId: item.id,
+              triggerElement: targetTriggerElement,
+            });
+            postSettleFocus = {
+              ...commitFocus,
+              surface: targetSurface,
+            };
             overrides = { ...overrides, [item.id]: savedRating };
             emitState();
             options.onItemRatingChange?.(item.id, savedRating);
@@ -449,9 +542,21 @@ export function createReadingHistoryRatingController(
               queuedById.delete(item.id);
               targetTitle = queued.title;
               targetRating = queued.rating;
+              targetSurface = queued.surface;
+              targetTriggerElement = queued.triggerElement;
               continue;
             }
 
+            const rollbackFocus = captureSurfaceGroupFocus({
+              doc: resolvedDoc,
+              surface: targetSurface,
+              itemId: item.id,
+              triggerElement: targetTriggerElement,
+            });
+            postSettleFocus = {
+              ...rollbackFocus,
+              surface: targetSurface,
+            };
             const revertedRating = hasOwn(committed, item.id) ? committed[item.id] : null;
             overrides = { ...overrides, [item.id]: revertedRating };
             emitState();
@@ -477,6 +582,19 @@ export function createReadingHistoryRatingController(
           pendingIds = nextPending;
         }
         emitState();
+      }
+
+      if (postSettleFocus?.hadFocus && resolvedDoc) {
+        const flush = options.afterDomUpdate ?? (() => Promise.resolve());
+        await flush();
+        preserveRatingFocusAfterUpdate({
+          doc: resolvedDoc,
+          surface: postSettleFocus.surface,
+          itemId: item.id,
+          hadFocus: true,
+          clearedViaButton: false,
+          previousIndex: postSettleFocus.previousIndex,
+        });
       }
     })();
 

@@ -1700,6 +1700,11 @@ describe("rejected lazy chunk imports across Reading History, Librarr, and view 
           const chunkAttempts: Record<string, number> = {};
           const unhandledRejections: string[] = [];
 
+          window.addEventListener('error', (event) => {
+            unhandledRejections.push(
+              String(event.error?.message ?? event.message ?? event.error),
+            );
+          });
           window.addEventListener('unhandledrejection', (event) => {
             unhandledRejections.push(
               event.reason instanceof Error
@@ -2066,6 +2071,72 @@ describe("rejected lazy chunk imports across Reading History, Librarr, and view 
       unhandled: [],
       alertText: "Reading history could not be loaded.",
       recoveredCount: 1,
+    });
+
+    // Entry point 5: Popstate teardown from focused ReadingHistoryPanel restores connected focus without state_unsafe_mutation or body focus theft on initial hydration
+    const popstateFocusOutcome = await session.evaluate<{
+      unhandled: string[];
+      initialHydrationTag: string | null;
+      focusedAfterHistoryPopstate: string | null;
+      focusedHistoryFilterPressed: string | null;
+      focusedAfterDiscoverPopstate: string | null;
+    }>(`(async () => {
+      window.__resetTelemetry();
+      window.__remount('http://bookward.test/?view=decisions');
+      await new Promise((r) => setTimeout(r, 20));
+      const initialHydrationTag = document.activeElement?.tagName ?? null;
+
+      window.__remount('http://bookward.test/?view=decisions&filter=read');
+      for (let i = 0; i < 30 && !document.querySelector('[data-rating-star="history-11-5"]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+
+      // Focus StarRating radio inside ReadingHistoryPanel, then popstate to ?view=decisions (All filter)
+      const duneFiveStar = document.querySelector('[data-rating-star="history-11-5"]');
+      duneFiveStar.focus();
+      window.history.pushState({}, '', new URL('http://bookward.test/?view=decisions'));
+      window.dispatchEvent(new PopStateEvent('popstate'));
+      window.__flush();
+      await new Promise((r) => setTimeout(r, 25));
+
+      const focusedAfterHistoryPopstate = document.activeElement?.textContent?.trim() ?? null;
+      const focusedHistoryFilterPressed =
+        document.activeElement?.closest('[aria-label="Filter history"]')
+          ? document.activeElement.getAttribute('aria-pressed')
+          : null;
+
+      // Return to ReadingHistoryPanel, focus #reading-history-rating-filter, then popstate back to Discover (/)
+      window.history.pushState({}, '', new URL('http://bookward.test/?view=decisions&filter=read'));
+      window.dispatchEvent(new PopStateEvent('popstate'));
+      window.__flush();
+      for (let i = 0; i < 30 && !document.getElementById('reading-history-rating-filter'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+
+      document.getElementById('reading-history-rating-filter').focus();
+      window.history.pushState({}, '', new URL('http://bookward.test/'));
+      window.dispatchEvent(new PopStateEvent('popstate'));
+      window.__flush();
+      await new Promise((r) => setTimeout(r, 25));
+
+      const focusedAfterDiscoverPopstate =
+        document.activeElement?.getAttribute('data-card-action') ?? null;
+
+      return {
+        unhandled: [...window.__unhandledRejections],
+        initialHydrationTag,
+        focusedAfterHistoryPopstate,
+        focusedHistoryFilterPressed,
+        focusedAfterDiscoverPopstate,
+      };
+    })()`);
+
+    expect(popstateFocusOutcome).toEqual({
+      unhandled: [],
+      initialHydrationTag: "BODY",
+      focusedAfterHistoryPopstate: "All",
+      focusedHistoryFilterPressed: "true",
+      focusedAfterDiscoverPopstate: "save",
     });
   });
 

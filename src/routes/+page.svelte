@@ -307,7 +307,17 @@
     if (SourcesViewComponent) return Promise.resolve(SourcesViewComponent);
     sourcesViewPromise ??= import("#lib/components/reader/SourcesView.svelte")
       .then((mod) => {
+        const hadFocus = typeof document !== "undefined" && !isFocusLost();
         SourcesViewComponent = mod.default;
+        if (hadFocus) {
+          void tick().then(() => {
+            if (activeView === "sources" && isFocusLost()) {
+              resolveFocusTarget(["[data-view-heading]"])?.focus({
+                preventScroll: true,
+              });
+            }
+          });
+        }
         return mod.default;
       })
       .catch((error) => {
@@ -321,7 +331,22 @@
     if (SettingsViewComponent) return Promise.resolve(SettingsViewComponent);
     settingsViewPromise ??= import("#lib/components/reader/SettingsView.svelte")
       .then((mod) => {
+        const hadFocus = typeof document !== "undefined" && !isFocusLost();
         SettingsViewComponent = mod.default;
+        if (hadFocus) {
+          void tick().then(() => {
+            if (
+              activeView === "settings" &&
+              !pendingSettingsSectionId &&
+              !restoreFenced &&
+              isFocusLost()
+            ) {
+              resolveFocusTarget(["[data-view-heading]"])?.focus({
+                preventScroll: true,
+              });
+            }
+          });
+        }
         return mod.default;
       })
       .catch((error) => {
@@ -1867,7 +1892,32 @@
       }
       return;
     }
+    const hadConnectedFocus = untrack(() => !isFocusLost());
+    const previousState = untrack(() => ({
+      view: activeView,
+      decisionFilter,
+      digestMode,
+    }));
     urlNavigation.syncFromUrl(url);
+    const navigationChanged = untrack(
+      () =>
+        previousState.view !== activeView ||
+        previousState.decisionFilter !== decisionFilter ||
+        previousState.digestMode !== digestMode,
+    );
+    if (hadConnectedFocus && navigationChanged && typeof window !== "undefined") {
+      void tick().then(() => {
+        if (!isFocusLost()) return;
+        const targets: FocusTarget[] =
+          activeView === "decisions"
+            ? [
+                '[aria-label="Filter history"] button[aria-pressed="true"]',
+                ...resolveCardHandoffTargets(null, { preferPrimaryAction: true }),
+              ]
+            : resolveCardHandoffTargets(null, { preferPrimaryAction: true });
+        resolveFocusTarget(targets)?.focus({ preventScroll: true });
+      });
+    }
   }
   function selectDecisionFilter(nextFilter: DecisionFilter) {
     const inDecisionsView = activeView === "decisions";
