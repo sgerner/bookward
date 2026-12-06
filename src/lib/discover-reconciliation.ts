@@ -121,6 +121,7 @@ export type DiscoverWorkspaceReloadParams<T extends ReconcilableBook> = {
   nextDecisions: readonly T[];
   nextRunId: string;
   nextRecommendationsHasMore: boolean;
+  nextRecommendedCandidates?: number;
 };
 
 export type DiscoverWorkspaceReloadResult<T extends ReconcilableBook> = {
@@ -166,6 +167,7 @@ export function reconcileDiscoverWorkspaceReload<T extends ReconcilableBook>(
     nextDecisions,
     nextRunId,
     nextRecommendationsHasMore,
+    nextRecommendedCandidates,
   } = params;
 
   if (previousBooksSnapshot === null) {
@@ -178,20 +180,25 @@ export function reconcileDiscoverWorkspaceReload<T extends ReconcilableBook>(
   );
 
   if (!nextRunId) {
-    // Non-Discover and client-invalidation reloads use `track_impressions=false`.
-    // Clear stale overrides (retaining only active in-flight actions) so fresh
-    // server truth in `nextBooks` / `nextDecisions` is never shadowed, while
-    // preserving any active Discover session's remaining recommended slate.
+    // Non-Discover and client-invalidation reloads omit a fresh Discover run
+    // (such as metadata-only `view=sources` reloads). Clear stale overrides
+    // (retaining only active in-flight actions) so fresh server truth in
+    // `nextBooks` / `nextDecisions` is never shadowed, while preserving any
+    // active Discover session's remaining recommended slate.
     const preservedRunId =
       activeRunIdOverride !== null ? activeRunIdOverride : priorRunId;
 
     const nextRecommendedCount = countDistinctRecommended(nextBooks);
+    const hasAvailableRecommended =
+      nextRecommendedCount > 0 ||
+      (typeof nextRecommendedCandidates === "number" &&
+        nextRecommendedCandidates > 0);
 
     if (!preservedRunId) {
       return {
         activeRunIdOverride,
         discoverSessionInitializedOverride:
-          unfilteredDiscoverOffset === 0 && nextRecommendedCount > 0
+          unfilteredDiscoverOffset === 0 && hasAvailableRecommended
             ? false
             : discoverSessionInitializedOverride,
         workspaceBooks: nextBooks.map(clearNonRecommendedRunId),
@@ -237,7 +244,7 @@ export function reconcileDiscoverWorkspaceReload<T extends ReconcilableBook>(
       !unfilteredDiscoverHasMore &&
       preservedWorkspaceRecommended.length === 0 &&
       preservedAdditionalDiscover.length === 0 &&
-      nextRecommendedCount > 0
+      hasAvailableRecommended
     ) {
       return {
         activeRunIdOverride: null,
