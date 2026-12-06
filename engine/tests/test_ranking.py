@@ -1217,3 +1217,34 @@ def test_contributor_key_compatibility_with_variant_deduplication_and_multi_excl
     )[0]
     assert bridged_ranked["score"] == baseline_only["score"]
     assert "You rated a book by this author highly" not in bridged_ranked["explanation"]
+
+
+def test_negative_llm_deltas_and_listwise_nudges_classify_and_sort_as_caveats():
+    from afterword_engine.ranking import is_caveat_explanation, normalize_explanation_items
+
+    assert is_caveat_explanation("Reduced: LLM delta (-1.20): Older classic canon") is True
+    assert is_caveat_explanation("Reduced: LLM rerank (-4.00): Good secondary pick") is True
+    assert is_caveat_explanation("LLM delta (-0.65): Slower pacing than favorites") is True
+    assert is_caveat_explanation("LLM rerank (-1.10): Lower fit") is True
+
+    assert is_caveat_explanation("LLM delta (+1.00): Contemporary speculative match") is False
+    assert is_caveat_explanation("LLM rerank: Strong thematic fit") is False
+
+    mixed = [
+        "Reduced: LLM delta (-1.20): Older classic canon",
+        "From Speculative Feed",
+        "Moved up for variety so one author does not crowd your top picks",
+        "LLM delta (+1.00): Contemporary speculative match",
+        "Closest highly rated title: Hyperion",
+        "Reduced: LLM rerank (-0.80): Secondary option",
+    ]
+    normalized = normalize_explanation_items(mixed)
+    assert normalized == [
+        "LLM delta (+1.00): Contemporary speculative match",
+        "Closest highly rated title: Hyperion",
+        "From Speculative Feed",
+        "Moved up for variety so one author does not crowd your top picks",
+        "Reduced: LLM delta (-1.20): Older classic canon",
+        "Reduced: LLM rerank (-0.80): Secondary option",
+    ]
+
