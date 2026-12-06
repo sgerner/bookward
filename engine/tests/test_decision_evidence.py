@@ -1062,6 +1062,37 @@ def test_purge_read_ids_matches_all_four_key_patterns_batching_and_preserve_runs
                 )
 
 
+def _seed_verified_openlibrary_year(con, candidate_id: int, work_id: str, year: int) -> None:
+    con.execute(
+        "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.85,"
+        "metadata_confidence=0.8,provider='openlibrary',work_id=? WHERE candidate_id=?",
+        (work_id, candidate_id),
+    )
+    con.execute(
+        "INSERT OR REPLACE INTO metadata_field_provenance("
+        "entity_type,entity_id,field,provider,provider_id,confidence,source_payload"
+        ") VALUES('candidate',?,'release_date','openlibrary',?,0.95,?)",
+        (
+            candidate_id,
+            work_id,
+            json.dumps(
+                {
+                    "field": "release_date",
+                    "field_provenance": {
+                        "provider": "openlibrary",
+                        "provider_id": work_id,
+                    },
+                    "payload": {
+                        "key": work_id,
+                        "publication_date": str(year),
+                        "publication_date_source_field": "first_publish_year",
+                    },
+                }
+            ),
+        ),
+    )
+
+
 def test_era_profile_fields_replay_reproduces_observed_books_and_era_adjustments(database):
     previous_exploration = settings.exploration_enabled
     settings.exploration_enabled = False
@@ -1071,6 +1102,7 @@ def test_era_profile_fields_replay_reproduces_observed_books_and_era_adjustments
             source_id = con.execute("SELECT id FROM sources WHERE is_default=1 LIMIT 1").fetchone()[0]
             # Seed 22 historical acted candidates: 11 classic 1960s-1970s saves, 11 2020s rejects.
             for idx in range(11):
+                classic_year = 1965 if idx == 0 else 1970 + (idx % 9)
                 classic_id = con.execute(
                     "INSERT INTO candidates(title,author,description,genres,score,status,source_id,normalized_key,release_date) "
                     "VALUES(?,?,?,?,75.0,'saved',?,?,?)",
@@ -1081,12 +1113,11 @@ def test_era_profile_fields_replay_reproduces_observed_books_and_era_adjustments
                         json.dumps(["Space opera"]),
                         source_id,
                         f"classic-era-save-{idx}",
-                        f"197{idx % 9}-06-15",
+                        "2024-11-15",
                     ),
                 ).lastrowid
-                con.execute(
-                    "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.85,metadata_confidence=0.8 WHERE candidate_id=?",
-                    (classic_id,),
+                _seed_verified_openlibrary_year(
+                    con, classic_id, f"/works/OL700{idx:02d}W", classic_year
                 )
                 con.execute(
                     "INSERT INTO recommendation_events(event_key,candidate_id,event_type,source,occurred_at) "
@@ -1094,6 +1125,7 @@ def test_era_profile_fields_replay_reproduces_observed_books_and_era_adjustments
                     (f"era-save-{idx}", classic_id, f"2026-10-{10 + (idx % 10):02d}T12:00:00+00:00"),
                 )
 
+                modern_year = 2020 + (idx % 5)
                 modern_id = con.execute(
                     "INSERT INTO candidates(title,author,description,genres,score,status,source_id,normalized_key,release_date) "
                     "VALUES(?,?,?,?,75.0,'excluded',?,?,?)",
@@ -1104,12 +1136,11 @@ def test_era_profile_fields_replay_reproduces_observed_books_and_era_adjustments
                         json.dumps(["Cyberpunk"]),
                         source_id,
                         f"modern-era-reject-{idx}",
-                        f"202{idx % 5}-04-10",
+                        f"{modern_year}-04-10",
                     ),
                 ).lastrowid
-                con.execute(
-                    "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.85,metadata_confidence=0.8 WHERE candidate_id=?",
-                    (modern_id,),
+                _seed_verified_openlibrary_year(
+                    con, modern_id, f"/works/OL800{idx:02d}W", modern_year
                 )
                 con.execute(
                     "INSERT INTO recommendation_events(event_key,candidate_id,event_type,source,occurred_at) "
@@ -1118,17 +1149,33 @@ def test_era_profile_fields_replay_reproduces_observed_books_and_era_adjustments
                 )
 
             cand_modern = _candidate(con, "Live Modern Candidate", "Z. New", score=78.0)
-            cand_classic = _candidate(con, "Live Classic Candidate", "Y. Vintage", score=77.6)
+            # 1965 Open Library classic (Stoner) with a 2025 paperback reprint release_date
+            # and a stored 1960s batch boost explanation.
+            cand_classic = _candidate(con, "Stoner", "John Williams", score=77.6)
             con.execute(
                 "UPDATE candidates SET release_date='2024-09-01' WHERE id=?",
                 (cand_modern["id"],),
             )
+            _seed_verified_openlibrary_year(
+                con, cand_modern["id"], "/works/OL90001W", 2024
+            )
             con.execute(
-                "UPDATE candidates SET release_date='1974-03-01' WHERE id=?",
-                (cand_classic["id"],),
+                "UPDATE candidates SET release_date='2025-02-04',explanation=? WHERE id=?",
+                (
+                    json.dumps(
+                        [
+                            "Matches your high ratings for books from the 1960s",
+                            "From Default feed",
+                        ]
+                    ),
+                    cand_classic["id"],
+                ),
+            )
+            _seed_verified_openlibrary_year(
+                con, cand_classic["id"], "/works/OL1922526W", 1965
             )
             cand_modern["release_date"] = "2024-09-01"
-            cand_classic["release_date"] = "1974-03-01"
+            cand_classic["release_date"] = "2025-02-04"
             vectors = {
                 int(cand_modern["id"]): np.asarray([1.0, 0.2, 0.1], dtype=np.float32),
                 int(cand_classic["id"]): np.asarray([0.2, 1.0, 0.1], dtype=np.float32),
@@ -1142,12 +1189,28 @@ def test_era_profile_fields_replay_reproduces_observed_books_and_era_adjustments
         with connect() as con:
             record = load_decision_evidence(con, run_id)
 
+        served_by_id = {item["id"]: item for item in served}
+        stoner_served = served_by_id[cand_classic["id"]]
+        assert stoner_served["score"] > 77.6
+        assert (
+            "Matches your high ratings for books from the 1960s"
+            in stoner_served["explanation"]
+        )
+        assert not any(
+            "Lowered" in line and "publication era" in line
+            for line in stoner_served["explanation"]
+        )
+
         assert record["capture_status"] == "complete"
         decision = record["decision"]
         assert decision["schema_version"] == EVIDENCE_SCHEMA_VERSION == 2
         assert decision["policy"]["ranking"]["applied"] is True
         assert decision["policy"]["ranking"]["observed_books"] == 22
         assert any(item.get("release_date") for item in decision["interaction_profile"])
+        assert any(
+            item.get("first_publication_year") == 1965
+            for item in decision["interaction_profile"]
+        )
 
         replayed = replay_decision_evidence(record)
         assert replayed["verification"]["matches_archived"] is True

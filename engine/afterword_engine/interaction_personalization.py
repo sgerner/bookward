@@ -50,6 +50,7 @@ from .event_reversals import (
     normalize_event_order_id,
 )
 from .identity import (
+    _clean_author_display,
     book_identity,
     book_row_author_display_map,
     book_row_author_identity_keys_readonly,
@@ -594,7 +595,11 @@ def _book_features(
         if len([value for value in keys if value.startswith("subject:")]) >= _MAX_SUBJECTS_PER_CANDIDATE:
             break
 
-    raw_year = item.get("first_publication_year") or item.get("release_date")
+    raw_year = (
+        item.get("first_publication_year") or item.get("release_date")
+        if legacy_author_keys
+        else item.get("first_publication_year")
+    )
     if raw_year is not None:
         match = re.match(r"^(\d{4})", str(raw_year).strip())
         if match:
@@ -1094,7 +1099,8 @@ def personalize_recommendations(
                     else:
                         author_key = feature.removeprefix("author:")
                         author_labels = book_row_author_display_map(item)
-                        author_label = author_labels.get(author_key) or author_key
+                        raw_label = author_labels.get(author_key) or author_key
+                        author_label = _clean_author_display(raw_label) or author_key
                         detail = f"author {author_label}"
                 elif feature.startswith("era:"):
                     detail = "publication era"

@@ -8010,6 +8010,21 @@ def test_open_tracker_csv_and_tsv_formats_normalize_fields_and_scale_calibre_rat
     }
     assert row("SELECT COUNT(*) count FROM reads WHERE title='Custom Shelf Only'")["count"] == 0
 
+    librarything_role_tsv = (
+        "Book ID\tTitle\tAuthor (First, Last)\tAuthor (Last, First)\tOther Authors\tISBNs\tStars\tCollections\tDate Read\n"
+        "103\tThe Odyssey\t\tHomer\tWilson, Emily (Translator); Knox, Bernard (Introduction)\t[0393356256]\t5\tYour library\tJune 1, 2024\n"
+    ).encode("utf-8")
+    assert import_csv(librarything_role_tsv) == {"imported": 1, "source": "librarything_tsv"}
+    assert row(
+        "SELECT author, additional_authors, rating, read_at, source FROM reads WHERE title='The Odyssey'"
+    ) == {
+        "author": "Homer",
+        "additional_authors": "Emily Wilson (Translator), Bernard Knox (Introduction)",
+        "rating": 5.0,
+        "read_at": "2024-06-01",
+        "source": "librarything_tsv",
+    }
+
 
 def test_csv_upload_routes_handle_all_seven_trackers_and_clear_demo_reads(database):
     samples = [

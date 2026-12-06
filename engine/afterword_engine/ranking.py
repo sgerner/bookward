@@ -63,7 +63,10 @@ _LEGACY_PERSONALIZATION_PREFIXES = (
 _PERSONALIZATION_POSITIVE_PREFIX = "Raised using books you shortlisted, added to Librarr, or rated highly"
 _LEGACY_FATIGUE_REASON = "Lowered slightly after appearing on several recent days without a decision"
 _FATIGUE_REASON = "Lowered after appearing on several recent days without a decision"
-_PAREN_DETAILS_RE = re.compile(r"^((?:Raised|Lowered) using [^(]+\()([^()]+)(\))$")
+_PAREN_DETAILS_RE = re.compile(r"^((?:Raised|Lowered) using [^(]+\()(.+)(\))$")
+_DETAIL_FEATURE_SPLIT_RE = re.compile(
+    r",\s*(?=(?:author|subject|era)\s+|publication\s+era\b)"
+)
 
 
 def _normalize_feature_token(
@@ -84,6 +87,11 @@ def _normalize_feature_token(
             raw_key = next(iter(raw_keys))
             if raw_key in author_labels:
                 return f"author {author_labels[raw_key]}"
+        single_map = book_author_display_map(raw_author, include_secondary=True)
+        if len(single_map) == 1:
+            only_label = next(iter(single_map.values()))
+            if only_label and only_label != raw_author:
+                return f"author {only_label}"
         cleaned_raw = _clean_author_display(raw_author)
         if cleaned_raw and cleaned_raw != raw_author:
             return f"author {cleaned_raw}"
@@ -176,7 +184,9 @@ def normalize_explanation_items(
                     subject_display_map(genres, limit=8) if genres is not None else {}
                 )
             if author_labels is None:
-                author_labels = book_author_display_map(author, additional_authors)
+                author_labels = book_author_display_map(
+                    author, additional_authors, include_secondary=True
+                )
             prefix, raw_details, suffix = paren_match.groups()
             normalized_tokens = [
                 _normalize_feature_token(
@@ -184,7 +194,7 @@ def normalize_explanation_items(
                     subject_labels=subject_labels,
                     author_labels=author_labels,
                 )
-                for part in raw_details.split(",")
+                for part in _DETAIL_FEATURE_SPLIT_RE.split(raw_details)
             ]
             item = f"{prefix}{', '.join(normalized_tokens)}{suffix}"
 

@@ -2215,19 +2215,74 @@ def _split_author_contributors(value: object) -> tuple[str, str]:
     return primary, additional
 
 
+_TRAILING_ROLE_NOTES_RE = re.compile(r"(?:\s*\([^()]+\))+\s*$")
+
+
+def _detach_trailing_role_notes(raw: str) -> tuple[str, str]:
+    """Detach trailing parenthetical role notes so comma inversion never splits around them."""
+
+    if not raw or not raw.endswith(")"):
+        return raw, ""
+    match = _TRAILING_ROLE_NOTES_RE.search(raw)
+    if not match:
+        return raw, ""
+    role_block = match.group(0)
+    # Only detach when every trailing parenthetical is a recognized primary or secondary role note.
+    from .identity import _PAREN_GROUP_RE, _classify_role_paren
+
+    groups = _PAREN_GROUP_RE.findall(role_block)
+    if not groups or any(_classify_role_paren(group) is None for group in groups):
+        return raw, ""
+    core = raw[: match.start()].strip()
+    if not core:
+        return raw, ""
+    normalized_roles = " ".join(f"({group.strip()})" for group in groups)
+    return core, f" {normalized_roles}"
+
+
+def _looks_like_librarything_inverted_single(raw: str) -> bool:
+    core, _role_suffix = _detach_trailing_role_notes(raw.strip())
+    if "," not in core or "(" in core:
+        return False
+    parts = [part.strip() for part in core.split(",") if part.strip()]
+    if len(parts) == 3 and (
+        parts[2].rstrip(".").casefold() in _STORYGRAPH_AUTHOR_SUFFIXES
+        or parts[1].rstrip(".").casefold() in _STORYGRAPH_AUTHOR_SUFFIXES
+    ):
+        return True
+    if len(parts) != 2:
+        return False
+    if parts[1].rstrip(".").casefold() in _STORYGRAPH_AUTHOR_SUFFIXES:
+        return True
+    left_words = parts[0].split()
+    right_words = parts[1].split()
+    surname_ok = (
+        len(left_words) == 1
+        or (len(left_words) == 2 and left_words[0].casefold() in _SURNAME_PARTICLES)
+    )
+    given_ok = (
+        len(right_words) == 1
+        or any(len(word.rstrip(".")) == 1 for word in right_words)
+    )
+    return surname_ok and given_ok
+
+
 def _flip_last_first_author(value: object) -> str:
     raw = str(value or "").strip()
     if not raw or "," not in raw:
         return raw[:300]
-    parts = [part.strip() for part in raw.split(",") if part.strip()]
+    core, role_suffix = _detach_trailing_role_notes(raw)
+    if "," not in core:
+        return f"{core}{role_suffix}"[:300]
+    parts = [part.strip() for part in core.split(",") if part.strip()]
     if len(parts) == 2:
         if parts[1].rstrip(".").casefold() in _STORYGRAPH_AUTHOR_SUFFIXES:
-            return f"{parts[0]}, {parts[1]}"[:300]
-        return f"{parts[1]} {parts[0]}"[:300]
+            return f"{parts[0]}, {parts[1]}{role_suffix}"[:300]
+        return f"{parts[1]} {parts[0]}{role_suffix}"[:300]
     if len(parts) == 3 and parts[2].rstrip(".").casefold() in _STORYGRAPH_AUTHOR_SUFFIXES:
-        return f"{parts[1]} {parts[0]}, {parts[2]}"[:300]
+        return f"{parts[1]} {parts[0]}, {parts[2]}{role_suffix}"[:300]
     if len(parts) == 3 and parts[1].rstrip(".").casefold() in _STORYGRAPH_AUTHOR_SUFFIXES:
-        return f"{parts[2]} {parts[0]}, {parts[1]}"[:300]
+        return f"{parts[2]} {parts[0]}, {parts[1]}{role_suffix}"[:300]
     return raw[:300]
 
 
@@ -2294,11 +2349,24 @@ def _librarything_authors(row_map: dict[str, str]) -> tuple[str, str]:
         return primary, ""
     if ";" in secondary_raw or "|" in secondary_raw or "&" in secondary_raw:
         raw_parts = re.split(r"\s*[;|&]\s*", secondary_raw)
-    else:
+    elif _looks_like_librarything_inverted_single(secondary_raw):
         raw_parts = [secondary_raw]
+    else:
+        sec_primary, sec_rest = _split_author_contributors(secondary_raw)
+        raw_parts = [part for part in (sec_primary, sec_rest) if part]
     secondary_parts: list[str] = []
     for part in raw_parts:
+        # LibraryThing exposes translator/editor credits as "Other Authors";
+        # keep their role notes instead of applying StoryGraph's author-only filter.
         cleaned = _clean_storygraph_coauthor(part)
+        if not cleaned:
+            cleaned = re.sub(
+                r"\s*\((?:author|co-author|coauthor|writer)\)\s*$",
+                "",
+                part,
+                flags=re.IGNORECASE,
+            )
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
         if not cleaned:
             continue
         flipped = _flip_last_first_author(cleaned)

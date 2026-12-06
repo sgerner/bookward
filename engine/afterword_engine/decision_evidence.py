@@ -2287,24 +2287,35 @@ def replay_decision_evidence(record_or_decision: Mapping[str, Any]) -> dict[str,
                     top_k=top_k,
                     max_nudge=max_delta,
                 )
-        configured_slate_size = (
-            int(slate_policy["slate_size"])
-            if "slate_size" in slate_policy and int(slate_policy["slate_size"]) > 0
-            else DEFAULT_SLATE_SIZE
-        )
-        diversified, slate_diag = diversify_discovery_slate(
-            recommended,
-            vector_map,
-            slate_size=configured_slate_size,
-            max_displacement=int(slate_policy.get("max_displacement", MAX_DISPLACEMENT)),
-            max_score_sacrifice=float(
-                slate_policy.get("max_score_sacrifice", MAX_SCORE_SACRIFICE)
-            ),
-            legacy_author_keys=use_legacy_slate,
-        )
-        replayed_final = diversified + [
-            item for item in replayed_personalized if item.get("status") != "recommended"
-        ]
+        if slate_policy.get("reason") == "digest_review":
+            slate_diag = empty_slate_diagnostics(
+                "digest_review",
+                policy_version=(
+                    "discovery-slate-v1" if use_legacy_slate else "discovery-slate-v2"
+                ),
+            )
+            replayed_final = recommended + [
+                item for item in replayed_personalized if item.get("status") != "recommended"
+            ]
+        else:
+            configured_slate_size = (
+                int(slate_policy["slate_size"])
+                if "slate_size" in slate_policy and int(slate_policy["slate_size"]) > 0
+                else DEFAULT_SLATE_SIZE
+            )
+            diversified, slate_diag = diversify_discovery_slate(
+                recommended,
+                vector_map,
+                slate_size=configured_slate_size,
+                max_displacement=int(slate_policy.get("max_displacement", MAX_DISPLACEMENT)),
+                max_score_sacrifice=float(
+                    slate_policy.get("max_score_sacrifice", MAX_SCORE_SACRIFICE)
+                ),
+                legacy_author_keys=use_legacy_slate,
+            )
+            replayed_final = diversified + [
+                item for item in replayed_personalized if item.get("status") != "recommended"
+            ]
     else:
         slate_diag = empty_slate_diagnostics(
             "no_recommended_candidates",

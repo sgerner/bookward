@@ -48,10 +48,42 @@ _TRAILING_PAREN = re.compile(r"^(.*?)\s*\(([^()]+)\)\s*$")
 _TITLE_SEPARATOR = re.compile(r"\s+(?:-|–|—)\s+|\s*:\s*")
 _RIGHT_TITLE_SEPARATOR = re.compile(r"^(.*)(?:\s+(?:-|–|—)\s+|\s*:\s*)(.+?)\s*$")
 _AUTHOR_SUFFIXES = {"jr", "sr", "ii", "iii", "iv", "v", "vi", "vii", "viii"}
+_PRIMARY_ROLE_CLAUSE_RE = re.compile(
+    r"^(?:goodreads\s+|primary\s+|original\s+|lead\s+)?(?:authors?|co-?authors?|writers?|creators?)$",
+    re.IGNORECASE,
+)
+_SECONDARY_ROLE_CLAUSE_RE = re.compile(
+    r"^(?:(?:series|general|volume|contributing|consulting|associate|managing|guest|anthology)\s+)?"
+    r"(?:"
+    r"translators?|translations?|translated(?:\s+by\b.*)?|trans\.?|tr\.?"
+    r"|narrators?|narrations?|narrated(?:\s+by\b.*)?|readers?|read\s+by\b.*|performers?|performed(?:\s+by\b.*)?"
+    r"|editors?|edited(?:\s+by\b.*)?|eds?\.?|compilers?|compiled(?:\s+by\b.*)?"
+    r"|illustrators?|illustrations?|illustrated(?:\s+by\b.*)?|illus\.?"
+    r"|artists?|cover\s+(?:artists?|illustrators?|design(?:ers?)?)|photographers?"
+    r"|introduction(?:\s+by\b.*)?|introducers?|forewords?(?:\s+by\b.*)?|afterwords?(?:\s+by\b.*)?"
+    r"|prefaces?(?:\s+by\b.*)?|commentary|commentators?|notes|annotations?|annotated(?:\s+by\b.*)?"
+    r"|adapters?|adaptations?|adapted(?:\s+by\b.*)?|contributors?"
+    r")$",
+    re.IGNORECASE,
+)
+_ROLE_CLAUSE_SPLIT_RE = re.compile(r"\s*(?:,|;|&|/|\band\b)\s*", re.IGNORECASE)
+_PAREN_GROUP_RE = re.compile(r"\(([^()]+)\)")
 _AUTHOR_ROLE_NOTE = re.compile(r"\s*\((?:goodreads\s+)?author\)", re.IGNORECASE)
+_AUTHOR_CONJUNCTION_SEPARATOR = re.compile(
+    r"\s*(?:;|&|\||/|\band\b|\bwith\b)\s*",
+    re.IGNORECASE,
+)
+_AUTHOR_COMMA_SEPARATOR = re.compile(r"\s*,\s*")
 _AUTHOR_SEPARATOR = re.compile(
     r"\s*(?:,|;|&|/|\band\b|\bwith\b)\s*",
     re.IGNORECASE,
+)
+_ET_AL_SUFFIX_RE = re.compile(r"(?:\s*,?\s*\bet\s+al\.?)+\s*$", re.IGNORECASE)
+_INVERTED_SURNAME_PARTICLES = frozenset(
+    {"da", "de", "del", "della", "des", "di", "du", "el", "la", "le", "st", "van", "von"}
+)
+_INVERTED_COMPOUND_PARTICLES = frozenset(
+    {("de", "la"), ("van", "der"), ("van", "den"), ("von", "der")}
 )
 _NON_AUTHOR_KEYS = {
     "",
@@ -661,36 +693,171 @@ def book_author_identity_key(value: object) -> str:
     return _author_match_key(value)
 
 
-def _book_author_identity_keys_uncached(*values: object) -> set[str]:
-    keys: set[str] = set()
-    for raw_value in values:
-        text = unicodedata.normalize("NFKC", str(raw_value or "")).strip()
-        if not text:
-            continue
-        text = _AUTHOR_ROLE_NOTE.sub("", text).strip()
-        if not text:
-            continue
-        segments = [part.strip() for part in _AUTHOR_SEPARATOR.split(text) if part.strip()]
-        normalized_segments = [
-            key
-            for segment in segments
-            if (key := _author_match_key(segment)) and key not in _NON_AUTHOR_KEYS
-        ]
-        if not normalized_segments:
-            continue
-        if len(normalized_segments) == 1:
-            keys.add(normalized_segments[0])
-            continue
-        full_contributors = [
-            key for key in normalized_segments if len(key.split()) >= 2
-        ]
-        if full_contributors:
-            keys.update(full_contributors)
+def _classify_role_paren(inner: str) -> str | None:
+    """Return 'primary', 'secondary', or None for parenthetical content."""
+
+    clauses = [part.strip() for part in _ROLE_CLAUSE_SPLIT_RE.split(inner) if part.strip()]
+    if not clauses:
+        return None
+    saw_primary = False
+    saw_secondary = False
+    for clause in clauses:
+        if _PRIMARY_ROLE_CLAUSE_RE.match(clause):
+            saw_primary = True
+        elif _SECONDARY_ROLE_CLAUSE_RE.match(clause):
+            saw_secondary = True
         else:
-            fallback = _author_match_key(text)
-            if fallback and fallback not in _NON_AUTHOR_KEYS:
-                keys.add(fallback)
-    return keys
+            return None
+    if saw_primary:
+        return "primary"
+    if saw_secondary:
+        return "secondary"
+    return None
+
+
+def _strip_and_classify_contributor_roles(text: str) -> tuple[str, bool, bool]:
+    """Return ``(cleaned_text, is_secondary, saw_any_role)`` for a contributor segment."""
+
+    if "(" not in text:
+        cleaned = _ET_AL_SUFFIX_RE.sub("", text).strip()
+        return " ".join(cleaned.split()), False, False
+    saw_primary = False
+    saw_secondary = False
+
+    def _replace(match: re.Match[str]) -> str:
+        nonlocal saw_primary, saw_secondary
+        kind = _classify_role_paren(match.group(1))
+        if kind == "primary":
+            saw_primary = True
+            return " "
+        if kind == "secondary":
+            saw_secondary = True
+            return " "
+        return match.group(0)
+
+    stripped = _PAREN_GROUP_RE.sub(_replace, text)
+    stripped = _ET_AL_SUFFIX_RE.sub("", stripped).strip()
+    cleaned = " ".join(stripped.split())
+    is_secondary = saw_secondary and not saw_primary
+    return cleaned, is_secondary, (saw_primary or saw_secondary)
+
+
+def _split_outside_parens(text: str, sep_re: re.Pattern[str]) -> list[str]:
+    if "(" not in text:
+        return [part.strip() for part in sep_re.split(text) if part.strip()]
+    masked_chars: list[str] = []
+    depth = 0
+    for ch in text:
+        if ch == "(":
+            depth += 1
+            masked_chars.append("\x00")
+        elif ch == ")" and depth > 0:
+            depth -= 1
+            masked_chars.append("\x00")
+        elif depth > 0:
+            masked_chars.append("\x00")
+        else:
+            masked_chars.append(ch)
+    masked = "".join(masked_chars)
+    parts: list[str] = []
+    start = 0
+    for match in sep_re.finditer(masked):
+        piece = text[start : match.start()].strip()
+        if piece:
+            parts.append(piece)
+        start = match.end()
+    tail = text[start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _looks_like_inverted_author_pair(
+    key0: str,
+    has_role0: bool,
+    key1: str,
+) -> bool:
+    if has_role0 or not key0 or not key1:
+        return False
+    if key0 in _NON_AUTHOR_KEYS or key1 in _NON_AUTHOR_KEYS:
+        return False
+    words0 = key0.split()
+    surname_ok = (
+        len(words0) == 1
+        or (len(words0) == 2 and words0[0] in _INVERTED_SURNAME_PARTICLES)
+        or (len(words0) == 3 and (words0[0], words0[1]) in _INVERTED_COMPOUND_PARTICLES)
+    )
+    if not surname_ok:
+        return False
+    words1 = key1.split()
+    return len(words1) == 1 or (len(words1) == 2 and len(words1[-1]) == 1)
+
+
+def _iter_classified_contributors(raw_value: object) -> list[tuple[str, str, bool]]:
+    """Return ``(match_key, clean_display, is_secondary)`` tuples for a contributor string."""
+
+    raw_text = unicodedata.normalize("NFKC", str(raw_value or "")).strip()
+    if not raw_text:
+        return []
+    raw_text = _ET_AL_SUFFIX_RE.sub("", raw_text).strip()
+    if not raw_text:
+        return []
+    results: list[tuple[str, str, bool]] = []
+    for conj_chunk in _split_outside_parens(raw_text, _AUTHOR_CONJUNCTION_SEPARATOR):
+        comma_parts = _split_outside_parens(conj_chunk, _AUTHOR_COMMA_SEPARATOR)
+        if not comma_parts:
+            continue
+        parsed_parts: list[tuple[str, bool, bool]] = []
+        for raw_part in comma_parts:
+            cleaned, is_sec, saw_role = _strip_and_classify_contributor_roles(raw_part)
+            if not cleaned:
+                continue
+            suffix_token = cleaned.rstrip(".").casefold()
+            if suffix_token in _AUTHOR_SUFFIXES and parsed_parts:
+                prev_clean, prev_sec, prev_saw_role = parsed_parts[-1]
+                # A role note placed after ", Jr." applies to the preceding contributor.
+                if saw_role:
+                    merged_sec = (prev_sec or is_sec) and not (
+                        (prev_saw_role and not prev_sec) or (saw_role and not is_sec)
+                    )
+                    parsed_parts[-1] = (prev_clean, merged_sec, True)
+                continue
+            parsed_parts.append((cleaned, is_sec, saw_role))
+        if not parsed_parts:
+            continue
+        if len(parsed_parts) == 1:
+            cleaned, is_sec, _ = parsed_parts[0]
+            key = _author_match_key(cleaned)
+            if key and key not in _NON_AUTHOR_KEYS:
+                results.append((key, cleaned, is_sec))
+            continue
+        if len(parsed_parts) == 2:
+            (clean0, _sec0, saw_role0), (clean1, sec1, _saw_role1) = parsed_parts
+            key0 = _author_match_key(clean0)
+            key1 = _author_match_key(clean1)
+            if _looks_like_inverted_author_pair(key0, saw_role0, key1):
+                combined_label = f"{clean0}, {clean1}"
+                combined_key = _author_match_key(combined_label)
+                if combined_key and combined_key not in _NON_AUTHOR_KEYS:
+                    results.append((combined_key, combined_label, sec1))
+                continue
+        for cleaned, is_sec, _ in parsed_parts:
+            key = _author_match_key(cleaned)
+            if key and key not in _NON_AUTHOR_KEYS:
+                results.append((key, cleaned, is_sec))
+    return results
+
+
+def _book_author_identity_keys_uncached(*values: object) -> set[str]:
+    primary_keys: set[str] = set()
+    secondary_keys: set[str] = set()
+    for raw_value in values:
+        for key, _label, is_secondary in _iter_classified_contributors(raw_value):
+            if is_secondary:
+                secondary_keys.add(key)
+            else:
+                primary_keys.add(key)
+    return primary_keys if primary_keys else secondary_keys
 
 
 @lru_cache(maxsize=4096)
@@ -720,62 +887,65 @@ def _clean_author_display(value: object) -> str:
     text = unicodedata.normalize("NFKC", str(value or "")).strip()
     if not text:
         return ""
-    text = _AUTHOR_ROLE_NOTE.sub("", text).strip()
-    text = re.sub(r"(?:\s*,?\s*\bet\s+al\.?)+\s*$", "", text, flags=re.IGNORECASE).strip()
-    return " ".join(text.split())
+    cleaned, _is_secondary, _saw_role = _strip_and_classify_contributor_roles(text)
+    return cleaned
+
+
+def _classified_author_display_pairs_uncached(
+    raw_value: object,
+) -> tuple[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...]]:
+    primary_pairs: list[tuple[str, str]] = []
+    secondary_pairs: list[tuple[str, str]] = []
+    for key, label, is_secondary in _iter_classified_contributors(raw_value):
+        if is_secondary:
+            secondary_pairs.append((key, label))
+        else:
+            primary_pairs.append((key, label))
+    return tuple(primary_pairs), tuple(secondary_pairs)
 
 
 def _single_author_display_pairs_uncached(
     raw_value: object,
 ) -> tuple[tuple[str, str], ...]:
-    text = _clean_author_display(raw_value)
-    if not text:
-        return ()
-    segments = [
-        cleaned
-        for part in _AUTHOR_SEPARATOR.split(text)
-        if (cleaned := _clean_author_display(part))
-    ]
-    segment_pairs = [
-        (key, segment)
-        for segment in segments
-        if (key := _author_match_key(segment)) and key not in _NON_AUTHOR_KEYS
-    ]
-    if not segment_pairs:
-        return ()
-    if len(segment_pairs) == 1:
-        return (segment_pairs[0],)
-    full_pairs = [
-        (key, label) for key, label in segment_pairs if len(key.split()) >= 2
-    ]
-    if full_pairs:
-        return tuple(full_pairs)
-    fallback = _author_match_key(text)
-    if fallback and fallback not in _NON_AUTHOR_KEYS:
-        return ((fallback, text),)
-    return ()
+    primary_pairs, secondary_pairs = _classified_author_display_pairs_uncached(
+        raw_value
+    )
+    return primary_pairs if primary_pairs else secondary_pairs
 
 
 @lru_cache(maxsize=4096)
-def _cached_single_author_display_pairs(value: str) -> tuple[tuple[str, str], ...]:
-    return _single_author_display_pairs_uncached(value)
+def _cached_single_author_display_pairs(
+    value: str,
+) -> tuple[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...]]:
+    return _classified_author_display_pairs_uncached(value)
 
 
-def book_author_display_map(*values: object) -> dict[str, str]:
+def book_author_display_map(
+    *values: object,
+    include_secondary: bool = False,
+) -> dict[str, str]:
     """Map normalized contributor keys to clean human-readable contributor names."""
 
-    labels: dict[str, str] = {}
+    primary_labels: dict[str, str] = {}
+    secondary_labels: dict[str, str] = {}
     for raw_value in values:
         if raw_value is None or raw_value == "":
             continue
-        pairs = (
+        primary_pairs, secondary_pairs = (
             _cached_single_author_display_pairs(raw_value)
             if type(raw_value) is str and len(raw_value) <= 512
-            else _single_author_display_pairs_uncached(raw_value)
+            else _classified_author_display_pairs_uncached(raw_value)
         )
-        for key, label in pairs:
-            labels.setdefault(key, label)
-    return labels
+        for key, label in primary_pairs:
+            primary_labels.setdefault(key, label)
+        for key, label in secondary_pairs:
+            secondary_labels.setdefault(key, label)
+    if include_secondary and primary_labels:
+        merged = dict(primary_labels)
+        for key, label in secondary_labels.items():
+            merged.setdefault(key, label)
+        return merged
+    return primary_labels if primary_labels else secondary_labels
 
 
 def book_row_author_display_map(item) -> dict[str, str]:
