@@ -218,6 +218,7 @@ from .learning import (
     create_recommendation_run,
     build_decision_evidence,
     is_discovery_run_metadata,
+    load_read_events_for_read_in_connection,
     reconcile_read_outcomes_in_connection,
     record_event_in_connection,
     record_events,
@@ -8107,23 +8108,11 @@ def _mark_candidate_read_in_connection(
     if existing_is_real:
         assert existing is not None
         existing_id_int = int(existing["id"])
-        existing_read_events = [
-            dict(item)
-            for item in con.execute(
-                "SELECT id,event_key,candidate_id,run_id,metadata "
-                "FROM recommendation_events "
-                "WHERE event_type='read' AND ("
-                "event_key=? OR event_key GLOB ? OR event_key GLOB ? OR "
-                "id IN (SELECT event_id FROM recommendation_outcomes WHERE read_id=?)"
-                ") ORDER BY id ASC",
-                (
-                    f"read:{existing_id_int:08d}",
-                    f"read:{existing_id_int:08d}:*",
-                    f"manual-read:[0-9]*:{existing_id_int:08d}",
-                    existing_id_int,
-                ),
-            ).fetchall()
-        ]
+        existing_read_events = load_read_events_for_read_in_connection(
+            con,
+            existing_id_int,
+            manual_read_glob=f"manual-read:[0-9]*:{existing_id_int:08d}",
+        )
         was_historical_triage = any(
             str(ev["event_key"]).startswith("manual-read:")
             and _event_marked_historical(ev.get("metadata"))
