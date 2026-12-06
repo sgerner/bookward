@@ -295,6 +295,84 @@ describe("+page.svelte URL state & Read history initial render", () => {
     expect(unreadableRender.body).not.toContain("?/dismissRecoveryHold");
   });
 
+  it("stacks backup directory read error under recovery hold without misleading zero-snapshot copy in Settings", async () => {
+    mockPage.url = new URL("http://bookward.test/?view=settings");
+    mockPage.shallow = null;
+
+    const directoryErrorMessage =
+      "Could not read the private Bookward backup directory. Check container read and execute permissions on the mounted backup path.";
+    const unreadableDirRaw = createPageData();
+    Object.assign(unreadableDirRaw.backupStatus, {
+      enabled: true,
+      recovery_hold: true,
+      recovery_hold_at: "2026-11-21T20:00:00+00:00",
+      last_success_at: null,
+      last_error: directoryErrorMessage,
+      backups: [],
+    });
+    const unreadableDirData = await load({
+      url: mockPage.url,
+      data: unreadableDirRaw as never,
+    } as never);
+    const unreadableDirRender = render(Page, {
+      props: {
+        data: unreadableDirData as never,
+        form: null,
+      },
+    });
+    expect(unreadableDirRender.body).toContain("Recovery hold · backups paused");
+    expect(unreadableDirRender.body).toContain(
+      "Recovery hold active — scheduled backups are paused",
+    );
+    expect(unreadableDirRender.body).toContain(
+      "Automatic snapshots and retention pruning remain paused while recovery snapshots on disk cannot be listed.",
+    );
+    expect(unreadableDirRender.body).toContain(
+      "afterword_engine.auth_admin release-hold",
+    );
+    expect(unreadableDirRender.body).toContain(directoryErrorMessage);
+    expect(unreadableDirRender.body).toContain(
+      "Snapshots cannot be listed until backup directory access recovers.",
+    );
+    expect(unreadableDirRender.body).toContain(
+      "Recovery snapshots are unavailable because the backup directory could not be read.",
+    );
+    expect(unreadableDirRender.body).not.toContain("0 recovery snapshots");
+    expect(unreadableDirRender.body).not.toContain(
+      "Create a backup before using restore.",
+    );
+    expect(unreadableDirRender.body).not.toContain(
+      "No backup files are available yet.",
+    );
+    expect(unreadableDirRender.body).not.toContain("?/dismissRecoveryHold");
+
+    const emptyHoldRaw = createPageData();
+    Object.assign(emptyHoldRaw.backupStatus, {
+      enabled: true,
+      recovery_hold: true,
+      recovery_hold_at: "2026-11-21T20:00:00+00:00",
+      last_error: null,
+      backups: [],
+    });
+    const emptyHoldData = await load({
+      url: mockPage.url,
+      data: emptyHoldRaw as never,
+    } as never);
+    const emptyHoldRender = render(Page, {
+      props: {
+        data: emptyHoldData as never,
+        form: null,
+      },
+    });
+    expect(emptyHoldRender.body).not.toContain("0 recovery snapshots");
+    expect(emptyHoldRender.body).not.toContain(
+      "Create a backup before using restore.",
+    );
+    expect(emptyHoldRender.body).toContain(
+      "No readable recovery snapshots were found in the backup directory.",
+    );
+  });
+
   it("renders Weekly digest preview action, off-schedule channel controls, and per-channel delivery statuses", async () => {
     mockPage.url = new URL("http://bookward.test/?view=settings");
     mockPage.shallow = null;
