@@ -24,8 +24,10 @@ describe("reading-history endpoints", () => {
     engineMock.mockResolvedValue([
       {
         id: 3,
-        title: "The Left Hand of Darkness",
-        author: "Ursula K. Le Guin",
+        title: "Good Omens",
+        author: "Terry Pratchett",
+        additional_authors: "Neil Gaiman",
+        isbn: "9780060853983",
         rating: null,
         read_at: "2026-10-01",
         source: "manual",
@@ -44,7 +46,10 @@ describe("reading-history endpoints", () => {
       items: [
         expect.objectContaining({
           id: 3,
-          title: "The Left Hand of Darkness",
+          title: "Good Omens",
+          author: "Terry Pratchett",
+          additional_authors: "Neil Gaiman",
+          isbn: "9780060853983",
           rating: null,
         }),
       ],
@@ -56,6 +61,8 @@ describe("reading-history endpoints", () => {
       id: 3,
       title: "The Left Hand of Darkness",
       author: "Ursula K. Le Guin",
+      additional_authors: "Charlie Jane Anders",
+      isbn: "9780441478125",
       rating: 5,
       read_at: "2026-10-01",
       source: "manual",
@@ -82,6 +89,8 @@ describe("reading-history endpoints", () => {
         id: 3,
         title: "The Left Hand of Darkness",
         author: "Ursula K. Le Guin",
+        additional_authors: "Charlie Jane Anders",
+        isbn: "9780441478125",
         rating: 5,
         read_at: "2026-10-01",
         source: "manual",
@@ -563,7 +572,9 @@ describe("+page.svelte shared date session & Recent reads synchronization (Chrom
               id: num,
               title: 'Archive Book ' + num,
               author: 'Archive Author ' + num,
-              rating: 4,
+              additional_authors: num === 303 ? 'Neil Gaiman' : '',
+              isbn: num === 303 ? '9780060853983' : null,
+              rating: num === 303 ? 0.25 : num === 304 ? null : 4,
               read_at: '2025-03-' + day,
               source: 'goodreads_csv',
               created_at: '2025-03-' + day + 'T12:00:00Z',
@@ -622,6 +633,8 @@ describe("+page.svelte shared date session & Recent reads synchronization (Chrom
           // @ts-ignore
           window.__scorePhase = 'initial';
           // @ts-ignore
+          window.__scoreFetchCount = 0;
+          // @ts-ignore
           window.__datePutMode = 'immediate';
           // @ts-ignore
           window.__resolvePendingDatePut = null;
@@ -640,6 +653,8 @@ describe("+page.svelte shared date session & Recent reads synchronization (Chrom
               });
             }
             if (parsed.pathname === '/api/reading-history/scores') {
+              // @ts-ignore
+              window.__scoreFetchCount = (window.__scoreFetchCount ?? 0) + 1;
               // @ts-ignore
               const refreshed = window.__scorePhase === 'refreshed';
               const requestedIds = (parsed.searchParams.get('ids') ?? '')
@@ -769,6 +784,8 @@ describe("+page.svelte shared date session & Recent reads synchronization (Chrom
               id: r.id,
               title: r.title,
               author: r.author,
+              additional_authors: r.additional_authors ?? '',
+              isbn: r.isbn ?? null,
               rating: r.rating,
               read_at: r.read_at,
             })),
@@ -1121,5 +1138,167 @@ describe("+page.svelte shared date session & Recent reads synchronization (Chrom
       "Piranesi",
     ]);
     expect(rollbackState.recentFourStarChecked301).toBe("true");
+  });
+
+  it("renders multi-author contributors and ISBN details, matches co-author/ISBN/source search, and sorts by Lowest rating and Author A–Z without extra score requests", async () => {
+    const uiCheck = await session.evaluate<{
+      recentByline303: string;
+      historyCardByline303: string;
+      isbnRow303: string | null;
+      isbnRow302: string | null;
+      coauthorMatches: string[];
+      isbn10Matches: string[];
+      sourceLabelMatches: string[];
+      lowestRatingTitles: string[];
+      authorSortFirst: string;
+      authorSortLast: string;
+      scoreFetchesDelta: number;
+      bylineAfterRate303: string;
+      isbnAfterRate303: string | null;
+    }>(`
+      (async () => {
+        // Ensure we start on Settings to inspect Recent reads contributor rendering.
+        const settingsBtn = [...document.querySelectorAll('header nav button')].find((b) =>
+          (b.textContent ?? '').includes('Settings'),
+        );
+        settingsBtn.click();
+        window.__flush();
+        await new Promise((r) => setTimeout(r, 30));
+        window.__flush();
+
+        const recentHeading = [...document.querySelectorAll('h2')].find((h) =>
+          (h.textContent ?? '').trim() === 'Recent reads',
+        );
+        const recentSection = recentHeading.closest('section');
+        const recentCard303 = [...recentSection.querySelectorAll('span.font-medium')]
+          .find((el) => (el.textContent ?? '').trim() === 'Archive Book 303')
+          ?.parentElement;
+        const recentByline303 = (recentCard303?.querySelector('small')?.textContent ?? '').trim();
+
+        // Navigate to Reading History
+        document.getElementById('recent-reads-view-history').click();
+        window.__flush();
+        for (let i = 0; i < 40; i++) {
+          if (document.getElementById('read-date-303')) break;
+          await new Promise((r) => setTimeout(r, 15));
+          window.__flush();
+        }
+        await new Promise((r) => setTimeout(r, 40));
+        window.__flush();
+
+        const getVisibleCardTitles = () =>
+          [...document.querySelectorAll('article.card h2')].map((el) => (el.textContent ?? '').trim());
+
+        const card303 = [...document.querySelectorAll('article.card')].find(
+          (card) => (card.querySelector('h2')?.textContent ?? '').trim() === 'Archive Book 303',
+        );
+        const historyCardByline303 = (card303?.querySelector('h2 + p')?.textContent ?? '').trim();
+
+        const openDetailsAndReadIsbn = (label) => {
+          const summary = document.querySelector(\`summary[aria-label="\${label}"]\`);
+          const details = summary.closest('details');
+          if (!details.open) {
+            summary.click();
+            window.__flush();
+          }
+          const isbnRow = [...details.querySelectorAll('dl > div')].find(
+            (row) => (row.querySelector('dt')?.textContent ?? '').trim() === 'ISBN',
+          );
+          return isbnRow ? (isbnRow.querySelector('dd')?.textContent ?? '').trim() : null;
+        };
+
+        const isbnRow303 = openDetailsAndReadIsbn(
+          'Reading details for Archive Book 303 by Archive Author 303, Neil Gaiman',
+        );
+        const isbnRow302 = openDetailsAndReadIsbn(
+          'Reading details for Piranesi by Susanna Clarke',
+        );
+
+        const scoreFetchesBefore = window.__scoreFetchCount ?? 0;
+
+        const searchInput = document.querySelector('input[aria-label="Search reading history"]');
+        const setSearch = (val) => {
+          searchInput.value = val;
+          searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+          window.__flush();
+        };
+
+        setSearch('Neil Gaiman');
+        const coauthorMatches = getVisibleCardTitles();
+
+        setSearch('0-06-085398-0');
+        const isbn10Matches = getVisibleCardTitles();
+
+        setSearch('Added in Bookward');
+        const sourceLabelMatches = getVisibleCardTitles();
+
+        setSearch('');
+
+        const sortSelect = [...document.querySelectorAll('select')].find((sel) =>
+          [...sel.options].some((opt) => opt.value === 'rating_low'),
+        );
+        sortSelect.value = 'rating_low';
+        sortSelect.dispatchEvent(new Event('change', { bubbles: true }));
+        window.__flush();
+        const lowestRatingTitles = getVisibleCardTitles();
+
+        sortSelect.value = 'author';
+        sortSelect.dispatchEvent(new Event('change', { bubbles: true }));
+        window.__flush();
+        const authorSortedTitles = getVisibleCardTitles();
+
+        const scoreFetchesDelta = (window.__scoreFetchCount ?? 0) - scoreFetchesBefore;
+
+        // Inline rating edit on 303 preserves contributor byline and ISBN without page refresh
+        document.querySelector('[data-rating-star="history-303-5"]').click();
+        await new Promise((r) => setTimeout(r, 40));
+        window.__flush();
+
+        const updatedCard303 = [...document.querySelectorAll('article.card')].find(
+          (card) => (card.querySelector('h2')?.textContent ?? '').trim() === 'Archive Book 303',
+        );
+        const bylineAfterRate303 = (updatedCard303?.querySelector('h2 + p')?.textContent ?? '').trim();
+        const isbnAfterRate303 = openDetailsAndReadIsbn(
+          'Reading details for Archive Book 303 by Archive Author 303, Neil Gaiman',
+        );
+
+        return {
+          recentByline303,
+          historyCardByline303,
+          isbnRow303,
+          isbnRow302,
+          coauthorMatches,
+          isbn10Matches,
+          sourceLabelMatches,
+          lowestRatingTitles,
+          authorSortFirst: authorSortedTitles[0] ?? '',
+          authorSortLast: authorSortedTitles[authorSortedTitles.length - 1] ?? '',
+          scoreFetchesDelta,
+          bylineAfterRate303,
+          isbnAfterRate303,
+        };
+      })()
+    `);
+
+    expect(uiCheck.recentByline303).toBe("Archive Author 303, Neil Gaiman");
+    expect(uiCheck.historyCardByline303).toBe("Archive Author 303, Neil Gaiman");
+    expect(uiCheck.isbnRow303).toBe("9780060853983");
+    expect(uiCheck.isbnRow302).toBeNull();
+    expect(uiCheck.coauthorMatches).toEqual(["Archive Book 303"]);
+    expect(uiCheck.isbn10Matches).toEqual(["Archive Book 303"]);
+    expect(uiCheck.sourceLabelMatches).toEqual([
+      "The Dispossessed",
+      "Station Eleven",
+      "Piranesi",
+    ]);
+    expect(uiCheck.lowestRatingTitles[0]).toBe("Archive Book 303");
+    expect(uiCheck.lowestRatingTitles[uiCheck.lowestRatingTitles.length - 1]).toBe(
+      "Archive Book 304",
+    );
+    expect(uiCheck.authorSortFirst).toBe("Archive Book 303");
+    expect(uiCheck.authorSortLast).toBe("The Dispossessed");
+    expect(uiCheck.scoreFetchesDelta).toBe(0);
+    expect(uiCheck.bylineAfterRate303).toBe("Archive Author 303, Neil Gaiman");
+    expect(uiCheck.isbnAfterRate303).toBe("9780060853983");
   });
 });
