@@ -1,6 +1,6 @@
 <script lang="ts">
   import { enhance, type SubmitFunction } from "$app/forms";
-  import { onDestroy, untrack } from "svelte";
+  import { onDestroy, tick, untrack } from "svelte";
   import { fade, fly } from "svelte/transition";
   import {
     BookOpen,
@@ -423,10 +423,12 @@
       if (!response.ok)
         throw new Error(payloadErrorMessage(payload, "Librarr could not add that book."));
       onBookImported?.(payload.candidate);
-      setLibrarrModalMessage(`${resultTitle(result)} added to Librarr.`);
       if (closeAfter) {
-        announceActionSuccess(`${resultTitle(result)} added to Librarr.`);
         closeModal();
+        await tick();
+        announceActionSuccess(`${resultTitle(result)} added to Librarr.`);
+      } else if (!librarrBulkAdding) {
+        setLibrarrModalMessage(`${resultTitle(result)} added to Librarr.`);
       }
       return true;
     } catch (error) {
@@ -474,10 +476,11 @@
         onBulkFinished?.();
       }
     } else if (added) {
+      closeModal();
+      await tick();
       announceActionSuccess(
         `${added} high-confidence match${added === 1 ? "" : "es"} added to Librarr.`,
       );
-      closeModal();
     }
   }
 

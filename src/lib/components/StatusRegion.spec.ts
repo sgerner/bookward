@@ -120,6 +120,18 @@ describe("StatusRegion SSR markup", () => {
     expect(body).toContain('class="text-xs"');
     expect(body).toContain('role="status"');
   });
+
+  it("supports static role=alert with aria-live=assertive for WCAG ARIA19 error regions", () => {
+    const { body } = render(StatusRegion, {
+      props: { message: "Invalid date.", role: "alert" },
+    });
+
+    expect(body).toContain('role="alert"');
+    expect(body).toContain('aria-live="assertive"');
+    expect(body).toContain('aria-atomic="true"');
+    expect(body).toContain('class="sr-only"');
+    expect(body).not.toContain("Invalid date.");
+  });
 });
 
 describe("StatusRegion liveStatus DOM action", () => {
@@ -274,7 +286,7 @@ describe("StatusRegion liveStatus DOM action", () => {
 });
 
 describe("+page.svelte live region and alert wiring", () => {
-  it("pre-mounts recommendation and Reading History StatusRegions outside conditional empty/read branches", () => {
+  it("hoists recommendation and Reading History StatusRegions to persistent shell level outside activeView branches", () => {
     const { source, fragment } = readPageAst();
     const snippets = collectNodes(
       fragment,
@@ -285,33 +297,49 @@ describe("+page.svelte live region and alert wiring", () => {
     );
     expect(recommendationSnippet).toBeDefined();
 
-    const statusRegions = collectNodes(
+    const snippetStatusRegions = collectNodes(
       recommendationSnippet!.node,
       (node) => node.type === "Component" && node.name === "StatusRegion",
     );
-    expect(statusRegions).toHaveLength(2);
+    expect(snippetStatusRegions).toHaveLength(0);
 
-    const [recStatus, readHistoryStatus] = statusRegions;
-    expect(getAttrRaw(source, recStatus.node, "contextKey")).toContain("view");
-    expect(getAttrRaw(source, recStatus.node, "paused")).toContain("activeView !== view");
+    const shellRecRegions = collectNodes(
+      fragment,
+      (node) =>
+        node.type === "Component" &&
+        node.name === "StatusRegion" &&
+        getAttrRaw(source, node, "message").includes("shellRecommendationStatus.message"),
+    );
+    expect(shellRecRegions).toHaveLength(1);
+    expect(getAttrRaw(source, shellRecRegions[0].node, "contextKey")).toContain("activeView");
+    expect(getAttrRaw(source, shellRecRegions[0].node, "announceOnMount")).toContain(
+      "shellRecommendationStatus.loading",
+    );
     expect(
-      recStatus.ancestors.some((ancestor) => ancestor.type === "IfBlock"),
+      shellRecRegions[0].ancestors.some(
+        (ancestor) => ancestor.type === "IfBlock" || ancestor.type === "SnippetBlock",
+      ),
     ).toBe(false);
 
-    expect(getAttrRaw(source, readHistoryStatus.node, "contextKey")).toContain(
+    const shellReadHistoryRegions = collectNodes(
+      fragment,
+      (node) =>
+        node.type === "Component" &&
+        node.name === "StatusRegion" &&
+        getAttrRaw(source, node, "message").includes("readingHistoryStatusMessage"),
+    );
+    expect(shellReadHistoryRegions).toHaveLength(1);
+    expect(getAttrRaw(source, shellReadHistoryRegions[0].node, "contextKey")).toContain(
       "decisions-read",
     );
-    expect(getAttrRaw(source, readHistoryStatus.node, "paused")).toContain(
-      'activeView !== "decisions"',
+    expect(getAttrRaw(source, shellReadHistoryRegions[0].node, "announceOnMount")).toContain(
+      "Loading your read books…",
     );
-    const readIfAncestors = readHistoryStatus.ancestors.filter(
-      (ancestor) => ancestor.type === "IfBlock",
-    );
-    // Mounted inside `{#if view === "decisions"}` at snippet root, NOT inside the `{:else}` Read-only branch.
-    expect(readIfAncestors).toHaveLength(1);
     expect(
-      source.slice(readIfAncestors[0].start ?? 0, (readIfAncestors[0].start ?? 0) + 40),
-    ).toContain('view === "decisions"');
+      shellReadHistoryRegions[0].ancestors.some(
+        (ancestor) => ancestor.type === "IfBlock" || ancestor.type === "SnippetBlock",
+      ),
+    ).toBe(false);
 
     // No raw role="status" or aria-live elements inside recommendationView
     const rawLiveNodes = collectNodes(
@@ -324,6 +352,46 @@ describe("+page.svelte live region and alert wiring", () => {
         ),
     );
     expect(rawLiveNodes).toHaveLength(0);
+  });
+
+  it("pre-mounts persistent loading and alert StatusRegions in #backup-recovery outside {#if backupStatus}", () => {
+    const { source, fragment } = readPageAst();
+    const backupSections = collectNodes(
+      fragment,
+      (node) =>
+        node.type === "RegularElement" &&
+        node.name === "section" &&
+        getAttrRaw(source, node, "id").includes("backup-recovery"),
+    );
+    expect(backupSections).toHaveLength(1);
+
+    const backupStatusRegions = collectNodes(
+      backupSections[0].node,
+      (node) => node.type === "Component" && node.name === "StatusRegion",
+    );
+    expect(backupStatusRegions).toHaveLength(2);
+
+    for (const region of backupStatusRegions) {
+      expect(getAttrRaw(source, region.node, "announceOnMount")).toBeTruthy();
+      const insideBackupIf = region.ancestors.some(
+        (ancestor) =>
+          ancestor.type === "IfBlock" &&
+          source.slice(ancestor.start ?? 0, (ancestor.start ?? 0) + 40).includes("backupStatus"),
+      );
+      expect(insideBackupIf).toBe(false);
+    }
+
+    const loadingRegion = backupStatusRegions.find(({ node }) =>
+      getAttrRaw(source, node, "message").includes("Loading backup status…"),
+    );
+    const errorAlertRegion = backupStatusRegions.find(({ node }) =>
+      getAttrRaw(source, node, "role").includes("alert"),
+    );
+    expect(loadingRegion).toBeDefined();
+    expect(errorAlertRegion).toBeDefined();
+    expect(getAttrRaw(source, errorAlertRegion!.node, "message")).toContain(
+      "restoreFenceDetail",
+    );
   });
 
   it("routes Librarr modal status updates through StatusRegion without conditional role=status elements", () => {
@@ -457,12 +525,29 @@ describe("+page.svelte live region and alert wiring", () => {
       fragment,
       (node) =>
         node.type === "RegularElement" &&
-        getAttrRaw(source, node, "role").includes("formIsError"),
+        (getAttrRaw(source, node, "role").includes("formIsError") ||
+          getAttrRaw(source, node, "aria-live").includes("formIsError")),
     );
-    expect(toastLiveNodes).toHaveLength(1);
+    expect(toastLiveNodes).toHaveLength(0);
+
+    const transientNoticeRegions = allStatusRegions.filter(({ node }) =>
+      getAttrRaw(source, node, "message").includes("transientNotice"),
+    );
+    expect(transientNoticeRegions).toHaveLength(2);
+    for (const region of transientNoticeRegions) {
+      expect(getAttrRaw(source, region.node, "contextKey")).toContain(
+        "transientNotice.id",
+      );
+      expect(getAttrRaw(source, region.node, "announceOnMount")).toBeTruthy();
+      expect(
+        region.ancestors.some((ancestor) => ancestor.type === "IfBlock"),
+      ).toBe(false);
+    }
     expect(
-      toastLiveNodes[0].ancestors.some((ancestor) => ancestor.type === "IfBlock"),
-    ).toBe(false);
+      transientNoticeRegions.filter(({ node }) =>
+        getAttrRaw(source, node, "role").includes("alert"),
+      ),
+    ).toHaveLength(1);
 
     const rawStatusElements = collectNodes(
       fragment,
@@ -470,10 +555,6 @@ describe("+page.svelte live region and alert wiring", () => {
         if (node.type !== "RegularElement") return false;
         const roleAttr = getAttrRaw(source, node, "role");
         const ariaLiveAttr = getAttrRaw(source, node, "aria-live");
-        // Only the intentional pre-mounted toast notification uses dynamic `formIsError` role/aria-live.
-        if (roleAttr.includes("formIsError") || ariaLiveAttr.includes("formIsError")) {
-          return false;
-        }
         return roleAttr.includes("status") || Boolean(ariaLiveAttr);
       },
     );
@@ -655,7 +736,7 @@ async function buildTriagePageBundle(): Promise<{ js: string; css: string }> {
       }
       if (id === virtualEntryId) {
         return `
-          import { flushSync, mount } from 'svelte';
+          import { flushSync, mount, unmount } from 'svelte';
           import { setHarnessUrl } from '$app/state';
           import '${join(ROUTES_DIR, "layout.css")}';
           import HomePage from '${join(ROUTES_DIR, "+page.svelte")}';
@@ -711,6 +792,35 @@ async function buildTriagePageBundle(): Promise<{ js: string; css: string }> {
                 nyt_api_key_set: false,
                 google_books_api_key_set: false,
                 source_sync_interval_hours: 24,
+                digest: {
+                  enabled: false,
+                  channels: [],
+                  day: 1,
+                  time: '08:00',
+                  timezone: 'UTC',
+                  minimum_score: 75,
+                  maximum_books: 5,
+                  only_new: true,
+                  app_url: 'http://bookward.test',
+                  discord_webhook_set: false,
+                  email_to: '',
+                  email_from: '',
+                  smtp_host: '',
+                  smtp_port: 587,
+                  smtp_security: 'starttls',
+                  smtp_username_set: false,
+                  smtp_password_set: false,
+                  last_period: '',
+                  last_delivery: null,
+                },
+                llm_rerank: {
+                  enabled: false,
+                  provider: '',
+                  api_url: '',
+                  model: '',
+                  api_key_set: false,
+                },
+                api_tokens: [],
               },
             },
             form: null,
@@ -911,19 +1021,41 @@ async function buildTriagePageBundle(): Promise<{ js: string; css: string }> {
             return { type: 'success', status: 200, data: {} };
           };
 
-          window.__mountTriageApp = () => {
+          let mountedApp = null;
+          window.__mountTriageApp = (url = 'http://bookward.test/', dataPatch = {}) => {
+            if (mountedApp) {
+              unmount(mountedApp);
+              mountedApp = null;
+            }
             importedWaitlistScopes.clear();
             window.__librarrWaitlistCalls = [];
             window.__refreshAllCount = 0;
             const target = document.getElementById('app');
             target.innerHTML = '';
-            setHarnessUrl('http://bookward.test/');
             flushSync(() => {
-              mount(HomePage, { target, props: state });
+              state.form = null;
+              if (dataPatch && Object.keys(dataPatch).length > 0) {
+                state.data = {
+                  ...state.data,
+                  ...dataPatch,
+                  profile: dataPatch.profile
+                    ? { ...state.data.profile, ...dataPatch.profile }
+                    : state.data.profile,
+                };
+              }
+            });
+            window.history.replaceState({}, '', url);
+            setHarnessUrl(url);
+            flushSync(() => {
+              mountedApp = mount(HomePage, { target, props: state });
             });
           };
 
           window.__mountHistoryRestorationApp = () => {
+            if (mountedApp) {
+              unmount(mountedApp);
+              mountedApp = null;
+            }
             const target = document.getElementById('app');
             target.innerHTML = '';
             previousStatuses.clear();
@@ -1017,7 +1149,7 @@ async function buildTriagePageBundle(): Promise<{ js: string; css: string }> {
             });
             setHarnessUrl('http://bookward.test/?view=decisions');
             flushSync(() => {
-              mount(HomePage, { target, props: state });
+              mountedApp = mount(HomePage, { target, props: state });
             });
           };
         `;
@@ -1804,5 +1936,501 @@ describe("triage focus handoff and Undo StatusRegion in headless Chromium", () =
     expect(report.note505AfterFilterClear).toBe("");
     expect(report.note506AfterFilterClear).toBe("");
     expect(report.note507AfterFilterClear).toBe("");
+  }, 60_000);
+
+  it("closes MarkReadModal and LibrarrModal before mutating #main-content live regions, keys repeated notices, and persists backup/view StatusRegions", async () => {
+    await browser.loadBundle(bundle);
+
+    const report = await browser.evaluate<{
+      markReadDialogOpenDuringNotice: number[];
+      markReadNoticeText: string;
+      librarrSingleDialogOpenDuringNotice: number[];
+      librarrSingleNoticeText: string;
+      librarrBulkDialogOpenDuringNotice: number[];
+      librarrBulkNoticeText: string;
+      repeatedPoliteMutations: string[];
+      repeatedAlertMutations: string[];
+      alertRoleStayedStatic: boolean;
+      politeRoleStayedStatic: boolean;
+      backupLoadingAnnouncement: string;
+      backupErrorAlertAnnouncement: string;
+      backupLoadingClearedAfterResolve: string;
+      backupNodesPreserved: boolean;
+      backupVisibleAndLiveAlertTexts: string[];
+      fencedDuplicateSuppressed: string;
+      viewSwitchNodesPreserved: boolean;
+      shortlistLoadingAnnouncement: string;
+      shortlistResolvedAnnouncement: string;
+      decisionsLoadingAnnouncement: string;
+      decisionsResolvedAnnouncement: string;
+      hydratedReturnSilent: string;
+    }>(`(async () => {
+      const wait = (ms = 20) => new Promise((r) => setTimeout(r, ms));
+      const waitFor = async (predicate, label = 'condition', timeoutMs = 2000) => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          if (predicate()) return;
+          await wait(10);
+        }
+        throw new Error('Timed out waiting for ' + label);
+      };
+
+      let librarrSearchResults = [
+        { id: 'lib-1', title: 'Book Alpha Hardcover', author: 'Author 101', score: 96, format: 'audiobook' },
+      ];
+      let holdBackups = false;
+      let holdBackupsResolver = null;
+      let holdOverview = false;
+      let holdOverviewResolver = null;
+      const originalFetch = window.fetch;
+      window.fetch = async (input, init) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        if (url.includes('/api/librarr/search/stream')) {
+          return new Response('Not supported', { status: 404 });
+        }
+        if (url.includes('/api/librarr/search')) {
+          return new Response(JSON.stringify({ results: librarrSearchResults }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (url.includes('/api/librarr/download')) {
+          return new Response(
+            JSON.stringify({ candidate: { id: 101, status: 'imported' } }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (url.includes('/api/backups')) {
+          if (holdBackups) {
+            const payload = await new Promise((resolve) => {
+              holdBackupsResolver = resolve;
+            });
+            return new Response(JSON.stringify(payload), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          return new Response(
+            JSON.stringify({
+              enabled: true,
+              interval_hours: 24,
+              retention_count: 7,
+              retention_enabled: true,
+              evidence_rotation_enabled: false,
+              evidence_used_bytes: 0,
+              evidence_quota_bytes: 1024,
+              evidence_status: 'ok',
+              database_size_bytes: 4096,
+              backup_total_size_bytes: 0,
+              last_success_at: null,
+              last_error: null,
+              recovery_hold: false,
+              recovery_hold_at: null,
+              backups: [],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (url.includes('/api/overview')) {
+          if (holdOverview) {
+            const payload = await new Promise((resolve) => {
+              holdOverviewResolver = resolve;
+            });
+            return new Response(JSON.stringify(payload), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          return new Response(JSON.stringify({ history: [], hydrated: { history: true } }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (url.includes('/api/candidates/quality') || url.includes('/api/llm/models')) {
+          return new Response(JSON.stringify({ providers: [], audit: { active: false } }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (url.includes('/api/jobs') || url.includes('/api/telemetry')) {
+          return new Response(JSON.stringify({ jobs: [] }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return originalFetch ? originalFetch(input, init) : new Response('{}', { status: 200 });
+      };
+
+      // 1. MarkReadModal + LibrarrModal (single & bulk) close <dialog> BEFORE mutating #main-content live regions
+      window.__mountTriageApp('http://bookward.test/');
+      await wait(25);
+
+      const topLiveRegions = Array.from(
+        document.querySelectorAll('#main-content > div > [role="status"], #main-content > div > [role="alert"]'),
+      );
+      const alertNoticeRegion = topLiveRegions[0];
+      const politeNoticeRegion = topLiveRegions[2];
+
+      const noticeEvents = [];
+      const modalGateObserver = new MutationObserver(() => {
+        const text = (politeNoticeRegion.textContent || '').trim();
+        if (text) {
+          noticeEvents.push({
+            text,
+            openDialogs: document.querySelectorAll('dialog[open]').length,
+          });
+        }
+      });
+      modalGateObserver.observe(politeNoticeRegion, {
+        childList: true,
+        characterData: true,
+        subtree: true,
+      });
+
+      // 1a. MarkReadModal submit
+      const menuTrigger101 = document.querySelector('button[aria-controls="read-menu-panel-101"]');
+      menuTrigger101.click();
+      await waitFor(() => Boolean(document.querySelector('#read-menu-panel-101:not([hidden]) button')), 'read menu 101');
+      document.querySelector('#read-menu-panel-101:not([hidden]) button').click();
+      await waitFor(() => Boolean(document.querySelector('dialog[open] form button[type="submit"]')), 'markRead dialog');
+      noticeEvents.length = 0;
+      document.querySelector('dialog[open] form button[type="submit"]').click();
+      await waitFor(
+        () => noticeEvents.some((e) => e.text === 'Marked as read.'),
+        'Marked as read notice',
+      );
+      const markReadDialogOpenDuringNotice = noticeEvents.map((e) => e.openDialogs);
+      const markReadNoticeText = politeNoticeRegion.textContent || '';
+
+      // 1b. LibrarrModal single-item Add
+      const librarrBtn102 = document.querySelector('[data-book-card="102"] [data-card-action="librarr"]');
+      librarrBtn102.click();
+      await waitFor(
+        () =>
+          Boolean(document.querySelector('dialog[open][aria-labelledby="librarr-search-title"]')) &&
+          Array.from(document.querySelectorAll('dialog[open] button')).some((b) => (b.textContent || '').trim() === 'Add'),
+        'Librarr single search results',
+      );
+      noticeEvents.length = 0;
+      const singleAddBtn = Array.from(document.querySelectorAll('dialog[open] button')).find(
+        (b) => (b.textContent || '').trim() === 'Add',
+      );
+      singleAddBtn.click();
+      await waitFor(
+        () => noticeEvents.some((e) => e.text === 'Book Alpha Hardcover added to Librarr.'),
+        'Librarr single add notice',
+      );
+      const librarrSingleDialogOpenDuringNotice = noticeEvents.map((e) => e.openDialogs);
+      const librarrSingleNoticeText = politeNoticeRegion.textContent || '';
+
+      // 1c. LibrarrModal bulk high-confidence Add
+      librarrSearchResults = [
+        { id: 'lib-2a', title: 'Book Gamma Part 1', author: 'Author 103', score: 95, format: 'audiobook' },
+        { id: 'lib-2b', title: 'Book Gamma Part 2', author: 'Author 103', score: 92, format: 'audiobook' },
+      ];
+      const librarrBtn103 = document.querySelector('[data-book-card="103"] [data-card-action="librarr"]');
+      librarrBtn103.click();
+      await waitFor(
+        () =>
+          Array.from(document.querySelectorAll('dialog[open] button')).some((b) =>
+            (b.textContent || '').includes('Add high-confidence matches'),
+          ),
+        'Librarr bulk button',
+      );
+      noticeEvents.length = 0;
+      const bulkAddBtn = Array.from(document.querySelectorAll('dialog[open] button')).find((b) =>
+        (b.textContent || '').includes('Add high-confidence matches'),
+      );
+      bulkAddBtn.click();
+      await waitFor(
+        () => noticeEvents.some((e) => e.text === '2 high-confidence matches added to Librarr.'),
+        'Librarr bulk add notice',
+      );
+      const librarrBulkDialogOpenDuringNotice = noticeEvents.map((e) => e.openDialogs);
+      const librarrBulkNoticeText = politeNoticeRegion.textContent || '';
+      modalGateObserver.disconnect();
+
+      // 2. Repeated identical polite notices (<5000ms) and error alerts (<6500ms) clear to "" and restore
+      let alertRoleStayedStatic = true;
+      let politeRoleStayedStatic = true;
+      const checkStaticRoles = () => {
+        if (
+          alertNoticeRegion.getAttribute('role') !== 'alert' ||
+          alertNoticeRegion.getAttribute('aria-live') !== 'assertive'
+        ) {
+          alertRoleStayedStatic = false;
+        }
+        if (
+          politeNoticeRegion.getAttribute('role') !== 'status' ||
+          politeNoticeRegion.getAttribute('aria-live') !== 'polite'
+        ) {
+          politeRoleStayedStatic = false;
+        }
+      };
+
+      window.__setPageForm({ message: 'Source preference updated.' });
+      await waitFor(() => politeNoticeRegion.textContent === 'Source preference updated.', 'first polite notice');
+      checkStaticRoles();
+
+      const repeatedPoliteMutations = [];
+      const politeRepeatObserver = new MutationObserver(() => {
+        checkStaticRoles();
+        repeatedPoliteMutations.push(politeNoticeRegion.textContent ?? '');
+      });
+      politeRepeatObserver.observe(politeNoticeRegion, {
+        childList: true,
+        characterData: true,
+        subtree: true,
+      });
+      window.__setPageForm({ message: 'Source preference updated.' });
+      await waitFor(() => repeatedPoliteMutations.length >= 2, 'repeated polite notice');
+      politeRepeatObserver.disconnect();
+
+      window.__setPageForm({ message: 'Enter a valid date.', error: true });
+      await waitFor(() => alertNoticeRegion.textContent === 'Enter a valid date.', 'first error alert');
+      checkStaticRoles();
+
+      const repeatedAlertMutations = [];
+      const alertRepeatObserver = new MutationObserver(() => {
+        checkStaticRoles();
+        repeatedAlertMutations.push(alertNoticeRegion.textContent ?? '');
+      });
+      alertRepeatObserver.observe(alertNoticeRegion, {
+        childList: true,
+        characterData: true,
+        subtree: true,
+      });
+      window.__setPageForm({ message: 'Enter a valid date.', error: true });
+      await waitFor(() => repeatedAlertMutations.length >= 2, 'repeated error alert');
+      alertRepeatObserver.disconnect();
+
+      // 3. Settings #backup-recovery persistent StatusRegions during loading, last_error, and restoreFence
+      holdBackups = true;
+      holdBackupsResolver = null;
+      window.__mountTriageApp('http://bookward.test/', {
+        backupStatus: null,
+        restoreFenced: false,
+        restoreFenceDetail: '',
+      });
+      await wait(20);
+      const settingsNav = Array.from(document.querySelectorAll('header nav button')).find((b) =>
+        (b.textContent || '').includes('Settings'),
+      );
+      settingsNav.click();
+      await waitFor(
+        () => Boolean(document.querySelector('#backup-recovery')) && Boolean(holdBackupsResolver),
+        'Settings #backup-recovery mount and /api/backups fetch',
+      );
+      const backupPoliteBefore = document.querySelector('#backup-recovery [role="status"]');
+      const backupAlertBefore = document.querySelector('#backup-recovery [role="alert"]');
+      await waitFor(
+        () => (backupPoliteBefore?.textContent || '').trim() === 'Loading backup status…',
+        'backup loading status announcement',
+      );
+      const backupLoadingAnnouncement = (backupPoliteBefore?.textContent || '').trim();
+
+      holdBackups = false;
+      holdBackupsResolver({
+        enabled: true,
+        interval_hours: 24,
+        retention_count: 7,
+        retention_enabled: true,
+        evidence_rotation_enabled: false,
+        evidence_used_bytes: 0,
+        evidence_quota_bytes: 1024,
+        evidence_status: 'ok',
+        database_size_bytes: 4096,
+        backup_total_size_bytes: 0,
+        last_success_at: null,
+        last_error: 'Backup snapshot failed: disk full.',
+        recovery_hold: false,
+        recovery_hold_at: null,
+        backups: [],
+      });
+      holdBackupsResolver = null;
+      await waitFor(
+        () => (backupAlertBefore?.textContent || '').trim() === 'Backup snapshot failed: disk full.',
+        'backup last_error alert announcement (section=' + (document.querySelector('#backup-recovery')?.textContent || '').slice(0, 120) + ')',
+      );
+      const backupPoliteAfter = document.querySelector('#backup-recovery [role="status"]');
+      const backupAlertAfter = document.querySelector('#backup-recovery [role="alert"]');
+      const backupNodesPreserved =
+        backupPoliteBefore === backupPoliteAfter && backupAlertBefore === backupAlertAfter;
+      const backupErrorAlertAnnouncement = (backupAlertAfter?.textContent || '').trim();
+      const backupLoadingClearedAfterResolve = (backupPoliteAfter?.textContent || '').trim();
+      const backupVisibleAndLiveAlertTexts = Array.from(
+        document.querySelectorAll('#backup-recovery [role="alert"]'),
+      )
+        .map((el) => (el.textContent || '').trim())
+        .filter(Boolean);
+
+      // Verify no duplicate alert when restoreFenced already renders restoreFenceDetail in role="alert"
+      window.__mountTriageApp('http://bookward.test/?view=settings', {
+        backupStatus: {
+          enabled: true,
+          interval_hours: 24,
+          retention_count: 7,
+          retention_enabled: true,
+          evidence_rotation_enabled: false,
+          evidence_used_bytes: 0,
+          evidence_quota_bytes: 1024,
+          evidence_status: 'ok',
+          database_size_bytes: 4096,
+          backup_total_size_bytes: 0,
+          last_success_at: null,
+          last_error: 'Interrupted restore journal detected.',
+          recovery_hold: false,
+          recovery_hold_at: null,
+          backups: [],
+        },
+        restoreFenced: true,
+        restoreFenceDetail: 'Interrupted restore journal detected.',
+      });
+      await waitFor(() => Boolean(document.querySelector('#backup-recovery')), 'fenced #backup-recovery');
+      await wait(30);
+      const fencedSrAlert = document.querySelector('#backup-recovery [role="alert"].sr-only');
+      const fencedDuplicateSuppressed = (fencedSrAlert?.textContent || '').trim();
+
+      // 4. Hoisted shell recommendation & reading-history StatusRegions stay mounted across view switches
+      window.__mountTriageApp('http://bookward.test/', {
+        books: [
+          { id: 101, title: 'Book Alpha', author: 'Author 101', status: 'recommended', score: 94, genres: ['Sci-Fi'], synopsis: 'S', reason: 'R', cover_url: '', recommendation_run_id: 'run-triage-1' },
+        ],
+        decisions: [],
+        shortlistCount: 2,
+        hydrated: { discover: true, saved: false, decisions: false, history: false },
+        restoreFenced: false,
+        restoreFenceDetail: '',
+      });
+      await wait(25);
+      const shellRegionsOnDiscover = Array.from(
+        document.querySelectorAll('#main-content > div > [role="status"]'),
+      );
+      const shellRecRegion = shellRegionsOnDiscover[2];
+      const shellReadHistoryRegion = shellRegionsOnDiscover[3];
+
+      // Switch to unhydrated Shortlist -> announces Loading your shortlist…, then resolves
+      holdOverview = true;
+      holdOverviewResolver = null;
+      const shortlistNav = Array.from(document.querySelectorAll('header nav button')).find((b) =>
+        (b.textContent || '').includes('Shortlist'),
+      );
+      shortlistNav.click();
+      await waitFor(
+        () =>
+          (shellRecRegion?.textContent || '').trim() === 'Loading your shortlist…' &&
+          Boolean(holdOverviewResolver),
+        'shortlist hydration loading announcement',
+      );
+      const shortlistLoadingAnnouncement = (shellRecRegion?.textContent || '').trim();
+      holdOverview = false;
+      holdOverviewResolver({
+        books: [
+          { id: 201, title: 'Saved Delta', author: 'Author 201', status: 'saved', score: 92, genres: ['Sci-Fi'], synopsis: 'S', reason: 'R', cover_url: '' },
+          { id: 202, title: 'Saved Epsilon', author: 'Author 202', status: 'saved', score: 91, genres: ['Sci-Fi'], synopsis: 'S', reason: 'R', cover_url: '' },
+        ],
+        shortlistCount: 2,
+      });
+      holdOverviewResolver = null;
+      await waitFor(
+        () => (shellRecRegion?.textContent || '').trim() === 'Showing 2 shortlist books.',
+        'shortlist hydrated announcement',
+      );
+      const shortlistResolvedAnnouncement = (shellRecRegion?.textContent || '').trim();
+
+      // Switch to unhydrated History (decisions) -> announces Loading past decisions…, then resolves
+      holdOverview = true;
+      holdOverviewResolver = null;
+      const historyNav = Array.from(document.querySelectorAll('header nav button')).find((b) =>
+        (b.textContent || '').includes('History'),
+      );
+      historyNav.click();
+      await waitFor(
+        () =>
+          (shellRecRegion?.textContent || '').trim() === 'Loading past decisions…' &&
+          Boolean(holdOverviewResolver),
+        'decisions hydration loading announcement',
+      );
+      const decisionsLoadingAnnouncement = (shellRecRegion?.textContent || '').trim();
+      holdOverview = false;
+      holdOverviewResolver({
+        decisions: [
+          { id: 301, title: 'Deferred Zeta', author: 'Author 301', status: 'maybe_later', score: 88, genres: ['Sci-Fi'], synopsis: 'S', reason: 'R', cover_url: '' },
+        ],
+        decisions_has_more: false,
+        decision_genres: ['Sci-Fi'],
+      });
+      holdOverviewResolver = null;
+      await waitFor(
+        () => (shellRecRegion?.textContent || '').trim() === 'Showing 1 past decision.',
+        'decisions hydrated announcement',
+      );
+      const decisionsResolvedAnnouncement = (shellRecRegion?.textContent || '').trim();
+
+      // Return to already-hydrated Discover -> clears silently without re-mounting nodes
+      const discoverNav = Array.from(document.querySelectorAll('header nav button')).find((b) =>
+        (b.textContent || '').includes('Discover'),
+      );
+      discoverNav.click();
+      await wait(40);
+      const shellRegionsAfterRoundtrip = Array.from(
+        document.querySelectorAll('#main-content > div > [role="status"]'),
+      );
+      const viewSwitchNodesPreserved =
+        shellRecRegion === shellRegionsAfterRoundtrip[2] &&
+        shellReadHistoryRegion === shellRegionsAfterRoundtrip[3];
+      const hydratedReturnSilent = (shellRecRegion?.textContent || '').trim();
+
+      window.fetch = originalFetch;
+      return {
+        markReadDialogOpenDuringNotice,
+        markReadNoticeText,
+        librarrSingleDialogOpenDuringNotice,
+        librarrSingleNoticeText,
+        librarrBulkDialogOpenDuringNotice,
+        librarrBulkNoticeText,
+        repeatedPoliteMutations,
+        repeatedAlertMutations,
+        alertRoleStayedStatic,
+        politeRoleStayedStatic,
+        backupLoadingAnnouncement,
+        backupErrorAlertAnnouncement,
+        backupLoadingClearedAfterResolve,
+        backupNodesPreserved,
+        backupVisibleAndLiveAlertTexts,
+        fencedDuplicateSuppressed,
+        viewSwitchNodesPreserved,
+        shortlistLoadingAnnouncement,
+        shortlistResolvedAnnouncement,
+        decisionsLoadingAnnouncement,
+        decisionsResolvedAnnouncement,
+        hydratedReturnSilent,
+      };
+    })()`);
+
+    expect(report.markReadDialogOpenDuringNotice).toEqual([0]);
+    expect(report.markReadNoticeText).toBe("Marked as read.");
+    expect(report.librarrSingleDialogOpenDuringNotice).toEqual([0]);
+    expect(report.librarrSingleNoticeText).toBe("Book Alpha Hardcover added to Librarr.");
+    expect(report.librarrBulkDialogOpenDuringNotice).toEqual([0]);
+    expect(report.librarrBulkNoticeText).toBe("2 high-confidence matches added to Librarr.");
+    expect(report.repeatedPoliteMutations).toEqual(["", "Source preference updated."]);
+    expect(report.repeatedAlertMutations).toEqual(["", "Enter a valid date."]);
+    expect(report.alertRoleStayedStatic).toBe(true);
+    expect(report.politeRoleStayedStatic).toBe(true);
+    expect(report.backupLoadingAnnouncement).toBe("Loading backup status…");
+    expect(report.backupErrorAlertAnnouncement).toBe("Backup snapshot failed: disk full.");
+    expect(report.backupLoadingClearedAfterResolve).toBe("");
+    expect(report.backupNodesPreserved).toBe(true);
+    expect(report.backupVisibleAndLiveAlertTexts).toEqual([
+      "Backup snapshot failed: disk full.",
+    ]);
+    expect(report.fencedDuplicateSuppressed).toBe("");
+    expect(report.viewSwitchNodesPreserved).toBe(true);
+    expect(report.shortlistLoadingAnnouncement).toBe("Loading your shortlist…");
+    expect(report.shortlistResolvedAnnouncement).toBe("Showing 2 shortlist books.");
+    expect(report.decisionsLoadingAnnouncement).toBe("Loading past decisions…");
+    expect(report.decisionsResolvedAnnouncement).toBe("Showing 1 past decision.");
+    expect(report.hydratedReturnSilent).toBe("");
   }, 60_000);
 });

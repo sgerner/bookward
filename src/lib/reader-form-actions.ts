@@ -15,6 +15,7 @@ export type ActionResultLike = {
 };
 
 export type OptimisticChange = {
+	beforeUpdate?: () => void;
 	commit?: (result?: ActionResultLike) => void;
 	rollback?: () => void;
 };
@@ -141,6 +142,7 @@ export function createMarkReadSubmit<TData = Record<string, unknown>>(options: {
 	startOptimistic: (formData: FormData) => OptimisticChange | void;
 	onSuccess: (data?: TData, formData?: FormData) => void;
 	getView?: () => string;
+	closeModal?: () => void;
 	onSuccessResult?: (data: Record<string, unknown> | undefined) => void;
 	flushTelemetry?: () => Promise<void> | void;
 }): SubmitFunction {
@@ -207,6 +209,9 @@ export function createMarkReadSubmit<TData = Record<string, unknown>>(options: {
 					options.setError(actionResultMessage(result));
 					return;
 				}
+				options.closeModal?.();
+				change?.beforeUpdate?.();
+				await tick();
 				await update({ reset: false, navigate: false, invalidateAll: false });
 				const payload =
 					result.type === 'success' ? (result.data as TData | undefined) : undefined;

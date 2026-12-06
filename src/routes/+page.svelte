@@ -3045,6 +3045,10 @@
       getView: () => activeView,
       setError: (message) => {
         if (discoverSession.getEpoch() !== expectedEpoch) return;
+        if (markReadBook === null && message) {
+          announceActionError(message);
+          return;
+        }
         markReadError = message;
       },
       setPending: (key, pending) => {
@@ -3894,9 +3898,9 @@
   function optimisticShortlistRead(formData: FormData) {
     const change = optimisticRead(formData);
     return {
+      beforeUpdate: () => closeMarkRead(),
       commit: (result?: ActionResultLike) => {
         change?.commit?.(result);
-        closeMarkRead();
       },
       rollback: () => change?.rollback?.(),
     };
@@ -5844,6 +5848,102 @@
       window.removeEventListener("keydown", onKeydown);
     };
   });
+
+  const shellRecommendationStatus = $derived.by(() => {
+    if (
+      activeView !== "discover" &&
+      activeView !== "saved" &&
+      activeView !== "decisions"
+    ) {
+      return { message: "", loading: false };
+    }
+    const view = activeView;
+    if (view === "decisions" && decisionFilter === "read") {
+      return { message: "", loading: false };
+    }
+    const viewSearch = searchForView(view);
+    const viewGenre = genreForView(view);
+    const viewHasFilter = Boolean(viewSearch.trim() || viewGenre.trim());
+    const viewSliceHydrated =
+      view === "discover"
+        ? digestRequested || hydratedSlices.discover
+        : view === "saved"
+          ? hydratedSlices.saved
+          : decisionFilter === "read" || hydratedSlices.decisions;
+    const viewHydrationError = !viewSliceHydrated
+      ? sliceHydrationErrors[view]
+      : "";
+    const viewUnhydratedLoading = !viewSliceHydrated && !viewHydrationError;
+    const rawViewBooks =
+      view === "discover"
+        ? discoverViewBooks
+        : view === "saved"
+          ? shortlistBooks
+          : decisionBooks;
+    const viewBooks = viewSliceHydrated ? rawViewBooks : [];
+    const viewVisibleBooks = !viewSliceHydrated
+      ? []
+      : view === "discover"
+        ? discoverViewVisibleBooks
+        : viewBooks;
+    const viewPaginationError = !viewSliceHydrated
+      ? ""
+      : view === "discover"
+        ? discoverLoadError
+        : view === "decisions" && decisionFilter !== "read"
+          ? decisionsLoadError
+          : "";
+    const viewEmptyRefillLoading =
+      viewSliceHydrated &&
+      viewVisibleBooks.length === 0 &&
+      ((view === "discover" &&
+        !digestRequested &&
+        (discoverLoading ||
+          discoverSessionStarting ||
+          (effectiveDiscoverHasMore &&
+            hasUncommittedBookStatusOverrides &&
+            !discoverLoadError))) ||
+        (view === "decisions" &&
+          decisionFilter !== "read" &&
+          (decisionsLoading ||
+            (decisionsHasMore &&
+              hasUncommittedBookStatusOverrides &&
+              !decisionsLoadError))));
+    const viewInitialLoading =
+      viewSliceHydrated &&
+      ((view === "discover" &&
+        hasActiveDiscoverFilter &&
+        (filteredDiscoverPending ||
+          (discoverLoading &&
+            filteredDiscoverLoadedKey !== activeDiscoverFilterKey))) ||
+        (view === "decisions" &&
+          isQueriedDecisionMode &&
+          (queriedDecisionPending ||
+            (decisionsLoading &&
+              queriedDecisionLoadedKey !== activeDecisionQueryKey))) ||
+        viewEmptyRefillLoading);
+    const loading = viewUnhydratedLoading || viewInitialLoading;
+    return {
+      message: formatRecommendationStatus({
+        view,
+        visibleCount: viewVisibleBooks.length,
+        matchedCount: viewBooks.length,
+        shortlistTotalCount,
+        totalDecisionCount: unfilteredDecisionBooks.length,
+        hasActiveFilter: viewHasFilter,
+        decisionFilter,
+        digestVisible,
+        digestRequested,
+        discoverHasMore: effectiveDiscoverHasMore,
+        decisionsHasMore,
+        hydrating: viewUnhydratedLoading,
+        loading: viewInitialLoading,
+        hasError: Boolean(viewHydrationError || viewPaginationError),
+        emptyDiscoverState,
+      }),
+      loading,
+    };
+  });
 </script>
 
 <svelte:window onfocus={refreshLocalToday} />
@@ -5968,15 +6068,22 @@
     <div
       class="mx-auto min-w-0 w-full max-w-7xl px-4 pb-10 pt-8 sm:px-6 lg:px-8 lg:pb-14 lg:pt-12"
     >
-      <div
-        class="sr-only"
-        role={formIsError ? "alert" : "status"}
-        aria-live={formIsError ? "assertive" : "polite"}
-        aria-atomic="true"
-      >{transientNotice?.message ?? ""}</div>
+      <StatusRegion
+        role="alert"
+        message={transientNotice && formIsError ? transientNotice.message : ""}
+        contextKey={transientNotice && formIsError ? String(transientNotice.id) : undefined}
+        immediate
+        announceOnMount
+      />
       <StatusRegion
         message={formatUndoBannerStatus(undoBanner)}
         contextKey={undoBanner?.key}
+        immediate
+        announceOnMount
+      />
+      <StatusRegion
+        message={transientNotice && !formIsError ? transientNotice.message : ""}
+        contextKey={transientNotice && !formIsError ? String(transientNotice.id) : undefined}
         immediate
         announceOnMount
       />
@@ -6221,24 +6328,6 @@
           viewHasMoreDiscoverBooks && !viewEmptyRefillLoading}
         {@const viewShowDecisionFooter =
           viewHasMoreDecisions && !viewEmptyRefillLoading}
-        {@const totalDecisionBooks = unfilteredDecisionBooks.length}
-        {@const recommendationStatusMessage = formatRecommendationStatus({
-          view,
-          visibleCount: viewVisibleBooks.length,
-          matchedCount: viewBooks.length,
-          shortlistTotalCount,
-          totalDecisionCount: totalDecisionBooks,
-          hasActiveFilter: viewHasFilter,
-          decisionFilter,
-          digestVisible,
-          digestRequested,
-          discoverHasMore: effectiveDiscoverHasMore,
-          decisionsHasMore,
-          hydrating: viewUnhydratedLoading,
-          loading: viewInitialLoading,
-          hasError: Boolean(viewHydrationError || viewPaginationError),
-          emptyDiscoverState,
-        })}
         <section class="mb-8 flex min-w-0 flex-col gap-5 px-1 sm:px-0 xl:flex-row xl:items-end xl:justify-between">
           <h1
             tabindex="-1"
@@ -6286,19 +6375,7 @@
               {/if}
           </div>
         </section>
-        <StatusRegion
-          message={view === "decisions" && decisionFilter === "read" ? "" : recommendationStatusMessage}
-          immediate={recommendationsImmediate}
-          contextKey={view}
-          paused={activeView !== view}
-        />
         {#if view === "decisions"}
-          <StatusRegion
-            message={decisionFilter === "read" ? readingHistoryStatusMessage : ""}
-            immediate={readingHistoryImmediate}
-            contextKey="decisions-read"
-            paused={activeView !== "decisions"}
-          />
           <section class="mb-6" aria-label="History filters">
             <div class="flex flex-wrap gap-2" role="group" aria-label="Filter history">
               <button type="button" class={`btn btn-sm min-h-10 ${decisionFilter === "all" ? "preset-filled-primary-500" : "preset-tonal-surface"}`} aria-pressed={decisionFilter === "all"} onclick={() => selectDecisionFilter("all")}>All</button>
@@ -6825,6 +6902,18 @@
         {/if}
       {/snippet}
 
+      <StatusRegion
+        message={shellRecommendationStatus.message}
+        immediate={recommendationsImmediate}
+        contextKey={activeView}
+        announceOnMount={shellRecommendationStatus.loading}
+      />
+      <StatusRegion
+        message={activeView === "decisions" && decisionFilter === "read" ? readingHistoryStatusMessage : ""}
+        immediate={readingHistoryImmediate}
+        contextKey={activeView === "decisions" ? "decisions-read" : activeView}
+        announceOnMount={activeView === "decisions" && decisionFilter === "read" && readingHistoryStatusMessage === "Loading your read books…"}
+      />
       <!-- Layer each view in the same grid cell so fade intros/outros overlap instead of leaving a blank frame. -->
       <div class="grid min-h-[20rem] min-w-0">
 
