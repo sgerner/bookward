@@ -81,6 +81,135 @@ export function reconcilePendingFocusAfterUpdate(params: {
 	resolveFocusTarget(candidates, doc as unknown as ParentNode)?.focus({ preventScroll: true });
 }
 
+export type RetryFocusOutcome = 'ready' | 'error';
+
+export type RetryFocusScopeLike = {
+	contains?: (node: Node | null) => boolean;
+};
+
+export type RetryFocusContext = {
+	doc: PendingFocusDocumentLike | null;
+	priorActive: Element | null;
+	hadFocusBeforeRetry: boolean;
+	parkedTarget: HTMLElement | null;
+};
+
+function toFocusCandidateList(
+	target: FocusTarget | readonly FocusTarget[] | undefined
+): FocusTarget[] {
+	if (target === undefined) return [];
+	if (Array.isArray(target)) return [...target];
+	return [target as FocusTarget];
+}
+
+export function captureRetryFocusContext(params?: {
+	doc?: PendingFocusDocumentLike | null;
+	scope?: RetryFocusScopeLike | null;
+}): RetryFocusContext {
+	const doc =
+		params?.doc !== undefined
+			? params.doc
+			: typeof document !== 'undefined'
+				? document
+				: null;
+	const active = doc?.activeElement;
+	const priorActive = active && typeof active === 'object' ? (active as Element) : null;
+	const scope = params?.scope ?? null;
+	const inScope =
+		scope && typeof scope.contains === 'function'
+			? Boolean(priorActive && scope.contains(priorActive as unknown as Node))
+			: true;
+	const hadFocusBeforeRetry = Boolean(
+		doc && (!isDocumentFocusLost(doc, active) || (scope && active === scope)) && inScope
+	);
+	return {
+		doc,
+		priorActive,
+		hadFocusBeforeRetry,
+		parkedTarget: null
+	};
+}
+
+export function parkRetryFocusTarget(
+	context: RetryFocusContext | null | undefined,
+	targets: FocusTarget | readonly FocusTarget[],
+	root?: (ParentNode & RetryFocusScopeLike) | null
+): HTMLElement | null {
+	const doc = context?.doc;
+	if (!doc || (!context?.hadFocusBeforeRetry && !root)) return null;
+	const active = doc.activeElement;
+	const escapedScope = Boolean(
+		root &&
+			typeof root.contains === 'function' &&
+			(!active || !root.contains(active as unknown as Node))
+	);
+	if (!isDocumentFocusLost(doc, active) && !escapedScope) {
+		return null;
+	}
+	const searchRoot = root ?? (doc as unknown as ParentNode);
+	const target = resolveFocusTarget(toFocusCandidateList(targets), searchRoot);
+	if (target) {
+		target.focus({ preventScroll: true });
+		if (context) {
+			context.parkedTarget = target;
+		}
+		return target;
+	}
+	return null;
+}
+
+export function reconcileRetryFocusAfterUpdate(params: {
+	context: RetryFocusContext | null | undefined;
+	outcome: RetryFocusOutcome;
+	retryTargets?: FocusTarget | readonly FocusTarget[];
+	recoveryTargets?: FocusTarget | readonly FocusTarget[];
+	scope?: (ParentNode & RetryFocusScopeLike) | null;
+}): HTMLElement | null {
+	const { context, outcome, retryTargets, recoveryTargets, scope } = params;
+	const doc = context?.doc;
+	if (!doc) return null;
+
+	const active = doc.activeElement;
+	const focusLost = isDocumentFocusLost(doc, active);
+	const escapedScope = Boolean(
+		scope &&
+			typeof scope.contains === 'function' &&
+			(!active || !scope.contains(active as unknown as Node))
+	);
+	if (!context?.hadFocusBeforeRetry && !escapedScope) {
+		return null;
+	}
+
+	const stoodOnParked = Boolean(context?.parkedTarget && active === context.parkedTarget);
+	const stoodOnPriorTrigger = Boolean(context?.priorActive && active === context.priorActive);
+
+	if (!focusLost && !escapedScope && !stoodOnParked) {
+		if (outcome === 'error' && stoodOnPriorTrigger) {
+			return active as HTMLElement;
+		}
+		if (!(outcome === 'ready' && stoodOnPriorTrigger)) {
+			return null;
+		}
+	}
+
+	const retryList = toFocusCandidateList(retryTargets);
+	const recoveryList = toFocusCandidateList(recoveryTargets);
+	const candidates =
+		outcome === 'error' ? [...retryList, ...recoveryList] : [...recoveryList, ...retryList];
+	const searchRoot = scope ?? (doc as unknown as ParentNode);
+	const target = resolveFocusTarget(candidates, searchRoot);
+	if (target) {
+		target.focus({ preventScroll: true });
+		return target;
+	}
+	if (scope && typeof (scope as unknown as HTMLElement).focus === 'function') {
+		const scopeElement = scope as unknown as HTMLElement;
+		scopeElement.focus({ preventScroll: true });
+		return scopeElement;
+	}
+	return null;
+}
+
 export type ReadHistoryDateFocusKind = 'input' | 'save' | 'clear';
 
 export function captureReadHistoryDateFocus(

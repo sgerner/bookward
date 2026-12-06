@@ -1,5 +1,9 @@
 <script module lang="ts">
-  import { payloadErrorMessage } from "#lib/client-errors.js";
+  import {
+    clientFetchErrorMessage,
+    ensureTerminalPunctuation,
+    payloadErrorMessage,
+  } from "#lib/client-errors.js";
   import {
     createReadingHistoryScoreController,
     READING_HISTORY_SCORE_BATCH_SIZE,
@@ -126,7 +130,9 @@
   } from "#lib/page-state.js";
   import {
     captureReadHistoryDateFocus,
+    captureRetryFocusContext,
     reconcileReadHistoryDateFocus,
+    reconcileRetryFocusAfterUpdate,
   } from "#lib/pending-focus.js";
   import {
     applyDateOverrides,
@@ -492,9 +498,16 @@
     statusMessage = computedStatusMessage;
   });
 
-  async function loadReadingHistory() {
+  const READING_HISTORY_RECOVERY_TARGETS = [
+    'section[aria-label="Read books"] article [role="radio"][tabindex="0"]',
+    'section[aria-label="Read books"] article button:not(:disabled)',
+    "#reading-history-rating-filter",
+  ] as const;
+
+  async function loadReadingHistory(options: { fromRetry?: boolean } = {}) {
     if (readingHistoryState === "loading" || readingHistoryState === "ready")
       return;
+    const focusContext = options.fromRetry ? captureRetryFocusContext() : null;
     const generation = ++readingHistoryGeneration;
     const controller = activeScoreBundle.controller;
     const scoreGeneration = controller.nextGeneration();
@@ -538,15 +551,45 @@
           controller.getGeneration(),
         );
       }
+      if (focusContext) {
+        await tick();
+        reconcileRetryFocusAfterUpdate({
+          context: focusContext,
+          outcome: "ready",
+          retryTargets: "[data-reading-history-retry]",
+          recoveryTargets: READING_HISTORY_RECOVERY_TARGETS,
+        });
+      }
     } catch (error) {
       if (generation !== readingHistoryGeneration) return;
-      readingHistoryError =
-        error instanceof Error
-          ? error.message
-          : "Reading history could not be loaded.";
+      readingHistoryError = clientFetchErrorMessage(
+        error,
+        "Reading history could not be loaded.",
+      );
       readingHistoryState = "error";
       syncCacheSnapshot();
+      if (focusContext) {
+        await tick();
+        reconcileRetryFocusAfterUpdate({
+          context: focusContext,
+          outcome: "error",
+          retryTargets: "[data-reading-history-retry]",
+          recoveryTargets: READING_HISTORY_RECOVERY_TARGETS,
+        });
+      }
     }
+  }
+
+  async function retryReadingHistoryScoring() {
+    const focusContext = captureRetryFocusContext();
+    await activeScoreBundle.controller.retry();
+    await tick();
+    reconcileRetryFocusAfterUpdate({
+      context: focusContext,
+      outcome: readingHistoryScoreState === "error" ? "error" : "ready",
+      retryTargets: "[data-reading-history-score-retry]",
+      recoveryTargets: READING_HISTORY_RECOVERY_TARGETS,
+    });
   }
 
   function invalidateReadingHistoryScores() {
@@ -736,9 +779,9 @@
       <InlineAlert
         tone="warning"
         size="sm"
-        message={`${readingHistoryScoreError} Scores loaded for ${scoredReadingHistoryCount} of ${readingHistory.length} books.`}
+        message={`${ensureTerminalPunctuation(readingHistoryScoreError)} Scores loaded for ${scoredReadingHistoryCount} of ${readingHistory.length} books.`}
       />
-      <button type="button" class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" onclick={() => void activeScoreBundle.controller.retry()}>Retry scoring</button>
+      <button type="button" data-reading-history-score-retry class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" onclick={() => void retryReadingHistoryScoring()}>Retry scoring</button>
     </div>
   {/if}
   {#if readingHistoryState === "idle" || readingHistoryState === "loading"}
@@ -746,7 +789,7 @@
   {:else if readingHistoryState === "error"}
     <div class="card flex min-h-48 flex-col items-center justify-center gap-3 preset-tonal-surface p-8 text-center">
       <InlineAlert message={readingHistoryError} />
-      <button type="button" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" onclick={() => void loadReadingHistory()}><RefreshCw size={14} /> Try again</button>
+      <button type="button" data-reading-history-retry class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" onclick={() => void loadReadingHistory({ fromRetry: true })}><RefreshCw size={14} /> Try again</button>
     </div>
   {:else if readingHistoryState === "ready" && filteredReadingHistory.length > 0}
     <p class="mb-3 text-xs text-surface-700-300">Showing {visibleReadingHistory.length} of {filteredReadingHistory.length} books</p>

@@ -372,6 +372,62 @@ describe("URL view state helpers", () => {
       digestMode: true,
     });
   });
+
+  it("reports viewChanged=false on same-view syncFromUrl and viewChanged=true only on actual view transitions", () => {
+    const evaluations: Array<{
+      view: View;
+      viewChanged: boolean | undefined;
+      source: string | undefined;
+    }> = [];
+    const readingHistoryRequests: Array<boolean | undefined> = [];
+    let state: UrlViewState = {
+      view: "sources",
+      decisionFilter: "all",
+      digestMode: false,
+    };
+
+    const controller = createUrlNavigationController({
+      getState: () => ({ ...state }),
+      setState: (patch) => {
+        state = { ...state, ...patch };
+      },
+      getDigestReviewRequested: () => false,
+      getCurrentLocationUrl: () => new URL("http://bookward.test/?view=sources"),
+      pushUrl: () => {},
+      onViewEvaluated: (view, meta) => {
+        evaluations.push({
+          view,
+          viewChanged: meta?.viewChanged,
+          source: meta?.source,
+        });
+      },
+      onRequestReadingHistoryLoad: (meta) => {
+        readingHistoryRequests.push(meta?.clearError);
+      },
+    });
+
+    // Initial mount / repeated URL sync on ?view=sources has viewChanged: false
+    controller.syncFromUrl(new URL("http://bookward.test/?view=sources"));
+    controller.syncFromUrl(new URL("http://bookward.test/?view=sources&foo=1"));
+    expect(evaluations).toEqual([
+      { view: "sources", viewChanged: false, source: "sync" },
+      { view: "sources", viewChanged: false, source: "sync" },
+    ]);
+
+    // Navigating to settings sets viewChanged: true
+    controller.go("settings");
+    // Subsequent shallow URL sync after state updated to settings has viewChanged: false
+    controller.syncFromUrl(new URL("http://bookward.test/?view=settings"));
+    expect(evaluations.slice(2)).toEqual([
+      { view: "settings", viewChanged: true, source: "navigate" },
+      { view: "settings", viewChanged: false, source: "sync" },
+    ]);
+
+    // Navigating to History -> Read sets clearError: true; duplicate Read filter click sets clearError: false
+    controller.go("decisions", "read");
+    controller.selectDecisionFilter("read");
+    expect(readingHistoryRequests).toEqual([true, false]);
+  });
 });
 
 describe("paged card reconciliation past item 24", () => {
@@ -1735,6 +1791,27 @@ describe("paged recommendation fetch, abort, and deduplication helpers", () => {
     });
     expect(errorMessage).toBe("Database locked");
     expect(loadedCards).toEqual([]);
+
+    // Offline network TypeError maps to view-specific fallback copy instead of raw "Failed to fetch".
+    const offlineOutcome = await runPagedRecommendationsRequest<TrackedTestBook>({
+      query: { status: "decisions", limit: 24, offset: 0 },
+      fallbackError: "Past decisions could not be loaded.",
+      fetchFn: vi
+        .fn<typeof fetch>()
+        .mockRejectedValueOnce(new TypeError("Failed to fetch")),
+      getController: () => controller,
+      setController: (next) => {
+        controller = next;
+      },
+      setError: (next) => {
+        errorMessage = next;
+      },
+    });
+    expect(offlineOutcome).toEqual({
+      status: "error",
+      message: "Past decisions could not be loaded.",
+    });
+    expect(errorMessage).toBe("Past decisions could not be loaded.");
   });
 
   it("serializes seed_run_id, reads recommendation headers, and clears recommendation_run_id on non-recommended deltas", async () => {
@@ -2324,6 +2401,38 @@ describe("on-demand reading-history score controller and ID batching", () => {
     expect(scoreState.scoredCount).toBe(450);
     expect(requestedBatches.map((b) => b.length)).toEqual([200, 200, 200, 50]);
     expect(items.every((item) => item.algorithm_score !== null)).toBe(true);
+
+    // Offline network TypeError in fetchBatch normalizes to fallback copy instead of "Failed to fetch".
+    const offlineItems = makeReadItems(5);
+    let offlineScoreState: ReadingHistoryScoreControllerState = {
+      state: "idle",
+      error: "",
+      scoredCount: 0,
+      bufferedCount: 0,
+      attemptedIds: new Set(),
+    };
+    const offlineController = createReadingHistoryScoreController<MockReadItem>({
+      getItems: () => offlineItems,
+      setItems: () => {},
+      getContext: () => ({
+        isOpen: true,
+        ready: true,
+        sort: "recent",
+        visibleItems: offlineItems,
+        matchingItems: offlineItems,
+      }),
+      fetchBatch: async () => {
+        throw new TypeError("Failed to fetch");
+      },
+      onStateChange: (next) => {
+        offlineScoreState = next;
+      },
+    });
+    await offlineController.onHistoryLoaded(offlineItems);
+    expect(offlineScoreState.state).toBe("error");
+    expect(offlineScoreState.error).toBe(
+      "Reading history scores could not be loaded.",
+    );
   });
 
   it("reuses one continuation contract across exact-full final pages, mixed pages, zero-exposure pages, and status transitions", async () => {
