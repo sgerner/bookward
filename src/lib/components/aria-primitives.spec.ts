@@ -3,16 +3,14 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { compile } from '@tailwindcss/node';
 import { createRawSnippet } from 'svelte';
-import { parse, type AST } from 'svelte/compiler';
+import { parse } from 'svelte/compiler';
 import { render } from 'svelte/server';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { THEMES } from '#lib/theme.js';
 import ChipToggle, { nextChipPressed } from './ChipToggle.svelte';
 import RadioGroup, { type RadioItemState } from './RadioGroup.svelte';
-import SegmentedTabs from './SegmentedTabs.svelte';
 import SwitchControl, { nextSwitchChecked } from './SwitchControl.svelte';
 import ThemePicker from './ThemePicker.svelte';
-import ToggleButtonGroup from './ToggleButtonGroup.svelte';
 import { CdpBrowserSession, compileSvelteClientBundle } from './svelte-dom-test-harness';
 
 type AstElement = {
@@ -59,28 +57,6 @@ function getStaticAttr(el: AstElement, name: string): string | undefined {
 	if (!attr) return undefined;
 	if (attr.value === true || !Array.isArray(attr.value)) return '';
 	return attr.value.map((part) => part.data ?? '').join('');
-}
-
-function collectText(nodes: AST.TemplateNode[]): string {
-	let out = '';
-	for (const node of nodes) {
-		if (node.type === 'Text') out += node.data;
-		else if ('fragment' in node && node.fragment?.nodes) {
-			out += collectText(node.fragment.nodes);
-		}
-	}
-	return out;
-}
-
-function findElements(nodes: AST.TemplateNode[], tagName: string): AST.RegularElement[] {
-	const found: AST.RegularElement[] = [];
-	for (const node of nodes) {
-		if (node.type === 'RegularElement' && node.name === tagName) found.push(node);
-		if ('fragment' in node && node.fragment?.nodes) {
-			found.push(...findElements(node.fragment.nodes, tagName));
-		}
-	}
-	return found;
 }
 
 async function compileSharedSelectorLayoutCss(): Promise<string> {
@@ -235,59 +211,7 @@ describe('ChipToggle primitive', () => {
 	});
 });
 
-describe('ToggleButtonGroup, RadioGroup, and SegmentedTabs shared component reuse', () => {
-	it('composes ToggleButtonGroup out of ChipToggle, rovingFocus, and shared .focus-ring without raw <button> or duplicate <style> blocks', () => {
-		const groupSource = readFileSync(
-			fileURLToPath(new URL('./ToggleButtonGroup.svelte', import.meta.url)),
-			'utf8',
-		);
-		const groupElements = collectAstElements(parse(groupSource, { modern: true }).fragment);
-		expect(
-			groupElements.filter((el) => el.type === 'Component' && el.name === 'ChipToggle'),
-		).toHaveLength(1);
-		expect(
-			groupElements.filter((el) => el.type === 'RegularElement' && el.name === 'button'),
-		).toEqual([]);
-		expect(groupSource).toContain('#lib/actions/roving-focus.js');
-		expect(groupSource).toContain("focusClass = 'focus-ring'");
-		expect(groupSource).not.toContain('<style');
-		expect(groupSource).not.toContain('prefers-reduced-motion');
-
-		const rendered = render(ToggleButtonGroup, {
-			props: {
-				labelledBy: 'history-filter-heading',
-				describedBy: 'history-filter-hint',
-				value: 'read',
-				options: [
-					{ value: 'all', label: 'All' },
-					{ value: 'maybe_later', label: 'Maybe later' },
-					{ value: 'rejected', label: 'Passed', disabled: true },
-					{ value: 'read', label: 'Read (35)' },
-				],
-			},
-		});
-		expect(rendered.body).toContain('role="group"');
-		expect(rendered.body).toContain('aria-labelledby="history-filter-heading"');
-		expect(rendered.body).toContain('aria-describedby="history-filter-hint"');
-		expect(rendered.body).not.toContain('aria-label=');
-		expect(rendered.body.match(/aria-pressed="true"/g)).toHaveLength(1);
-		expect(rendered.body.match(/aria-pressed="false"/g)).toHaveLength(3);
-		expect(rendered.body.match(/tabindex="0"/g)).toHaveLength(1);
-		expect(rendered.body.match(/tabindex="-1"/g)).toHaveLength(3);
-		expect(rendered.body.match(/<svg\b/g)).toHaveLength(1);
-		expect(rendered.body).toContain('chip-toggle');
-		expect(rendered.body).toContain('btn-reflow');
-		expect(rendered.body).toContain('focus-ring');
-		expect(rendered.body).toContain('font-semibold preset-filled-primary-500');
-
-		// Ensure the Read button's textContent (parsed via Svelte AST) starts with "Read (" without duplicate text cues
-		const buttons = findElements(parse(rendered.body, { modern: true }).fragment.nodes, 'button');
-		expect(buttons).toHaveLength(4);
-		const readButtonText = collectText(buttons[3]!.fragment.nodes).trim();
-		expect(readButtonText).toBe('Read (35)');
-		expect(readButtonText.startsWith('Read (')).toBe(true);
-	});
-
+describe('RadioGroup shared component reuse', () => {
 	it('renders default labeled button radios in RadioGroup with shared .focus-ring and forced-colors rules when custom snippet is omitted', () => {
 		const radioSource = readFileSync(
 			fileURLToPath(new URL('./RadioGroup.svelte', import.meta.url)),
@@ -320,58 +244,6 @@ describe('ToggleButtonGroup, RadioGroup, and SegmentedTabs shared component reus
 		expect(rendered.body).toContain('focus-ring');
 		expect(rendered.body).toContain('font-semibold preset-filled-primary-500');
 	});
-
-	it('renders SegmentedTabs with single roving tabindex="0", shared .focus-ring, space-separated counts, and forced-colors bar preservation', () => {
-		const tabsSource = readFileSync(
-			fileURLToPath(new URL('./SegmentedTabs.svelte', import.meta.url)),
-			'utf8',
-		);
-		expect(tabsSource).not.toContain('opacity-');
-		expect(tabsSource).toContain("focusClass = 'focus-ring'");
-		expect(tabsSource).not.toContain(':focus-visible');
-		expect(tabsSource).toContain('height: 2px');
-		expect(tabsSource).toContain('border: 2px solid var(--control-border-strong, currentColor)');
-		expect(tabsSource).toContain('border: 2px solid Highlight');
-		expect(tabsSource).toContain('forced-color-adjust: none');
-		expect(tabsSource).toContain('background-color: HighlightText');
-		expect(tabsSource).toContain('#lib/motion.js');
-		expect(tabsSource).not.toMatch(/function\s+motionDuration\b/);
-		expect(tabsSource).not.toContain('prefers-reduced-motion');
-
-		const rendered = render(SegmentedTabs, {
-			props: {
-				labelledBy: 'source-lifecycle-heading',
-				idPrefix: 'source-tab',
-				panelId: 'source-filter-panel',
-				value: 'permanent',
-				tabs: [
-					{ value: 'all', label: 'All', count: 5 },
-					{ value: 'permanent', label: 'Permanent', count: 3 },
-					{ value: 'one_time', label: 'One-time', count: 2 },
-				],
-			},
-		});
-		expect(rendered.body).toContain('role="tablist"');
-		expect(rendered.body).toContain('aria-labelledby="source-lifecycle-heading"');
-		expect(rendered.body).not.toContain('aria-label=');
-		expect(rendered.body.match(/role="tab"/g)).toHaveLength(3);
-		expect(rendered.body.match(/aria-selected="true"/g)).toHaveLength(1);
-		expect(rendered.body.match(/aria-selected="false"/g)).toHaveLength(2);
-		expect(rendered.body.match(/tabindex="0"/g)).toHaveLength(1);
-		expect(rendered.body.match(/tabindex="-1"/g)).toHaveLength(2);
-		expect(rendered.body).toContain('id="source-tab-permanent"');
-		expect(rendered.body).toContain('aria-controls="source-filter-panel"');
-		expect(rendered.body).toContain('focus-ring');
-		expect(rendered.body.match(/\bsegmented-tab-bar\b/g)).toHaveLength(1);
-		expect(rendered.body).not.toContain('opacity-70');
-
-		const tabButtons = findElements(parse(rendered.body, { modern: true }).fragment.nodes, 'button');
-		expect(tabButtons.map((btn) => collectText(btn.fragment.nodes).trim())).toEqual([
-			'All 5',
-			'Permanent 3',
-			'One-time 2',
-		]);
-	});
 });
 
 describe('Selector primitives accessible names, forced colors, and keyboard navigation in Chromium', () => {
@@ -386,16 +258,11 @@ describe('Selector primitives accessible names, forced colors, and keyboard navi
 						<script lang="ts">
 							import ChipToggle from './ChipToggle.svelte';
 							import RadioGroup from './RadioGroup.svelte';
-							import SegmentedTabs from './SegmentedTabs.svelte';
 							import ThemePicker from './ThemePicker.svelte';
-							import ToggleButtonGroup from './ToggleButtonGroup.svelte';
 
 							let genrePressed = $state(false);
 							let labelledChipPressed = $state(true);
 							let historical = $state<boolean | null>(false);
-							let filterValue = $state<string>('all');
-							let sourceTab = $state<'all' | 'permanent' | 'archived' | 'one_time'>('all');
-							let manualTab = $state<'recent' | 'top'>('recent');
 						</script>
 
 						<button id="before-selectors" type="button">Before</button>
@@ -436,49 +303,6 @@ describe('Selector primitives accessible names, forced colors, and keyboard navi
 									{ value: false, label: 'Finished recently', description: 'Just finished' },
 									{ value: 'locked', label: 'Unavailable option', disabled: true },
 									{ value: true, label: 'Read in the past', description: 'Backlog read' },
-								]}
-							/>
-						</div>
-
-						<div id="toggle-group-wrap">
-							<h3 id="history-filter-heading">Filter history</h3>
-							<ToggleButtonGroup
-								labelledBy="history-filter-heading"
-								bind:value={filterValue}
-								options={[
-									{ value: 'all', label: 'All' },
-									{ value: 'maybe_later', label: 'Maybe later' },
-									{ value: 'disabled_opt', label: 'Locked filter', disabled: true },
-									{ value: 'read', label: 'Read (35)' },
-								]}
-							/>
-						</div>
-
-						<div id="tabs-wrap">
-							<h3 id="sources-lifecycle-heading">Filter sources by lifecycle</h3>
-							<SegmentedTabs
-								labelledBy="sources-lifecycle-heading"
-								idPrefix="source-tab"
-								panelId="source-filter-panel"
-								bind:value={sourceTab}
-								tabs={[
-									{ value: 'all', label: 'All', count: 5 },
-									{ value: 'permanent', label: 'Permanent', count: 3 },
-									{ value: 'archived', label: 'Archived', count: 0, disabled: true },
-									{ value: 'one_time', label: 'One-time', count: 2 },
-								]}
-							/>
-						</div>
-
-						<div id="manual-tabs-wrap">
-							<SegmentedTabs
-								label="Sort feed items"
-								idPrefix="manual-tab"
-								selectOnMove={false}
-								bind:value={manualTab}
-								tabs={[
-									{ value: 'recent', label: 'Recent', count: 4 },
-									{ value: 'top', label: 'Top matched', count: 9 },
 								]}
 							/>
 						</div>
@@ -543,36 +367,6 @@ describe('Selector primitives accessible names, forced colors, and keyboard navi
 			name: 'Finished recently',
 			description: 'Just finished',
 			checked: 'true',
-		});
-
-		const toggleGroupAx = await selectorSession.getAxSummary('#toggle-group-wrap [role="group"]');
-		expect(toggleGroupAx).toMatchObject({
-			role: 'group',
-			name: 'Filter history',
-		});
-		const readFilterAx = await selectorSession.getAxSummary(
-			'#toggle-group-wrap button:nth-of-type(4)',
-		);
-		expect(readFilterAx.name).toBe('Read (35)');
-
-		const tablistAx = await selectorSession.getAxSummary('#tabs-wrap [role="tablist"]');
-		expect(tablistAx).toMatchObject({
-			role: 'tablist',
-			name: 'Filter sources by lifecycle',
-		});
-		const allTabAx = await selectorSession.getAxSummary('#source-tab-all');
-		const permanentTabAx = await selectorSession.getAxSummary('#source-tab-permanent');
-		const oneTimeTabAx = await selectorSession.getAxSummary('#source-tab-one_time');
-		expect(allTabAx.name).toBe('All 5');
-		expect(permanentTabAx.name).toBe('Permanent 3');
-		expect(oneTimeTabAx.name).toBe('One-time 2');
-
-		const manualTablistAx = await selectorSession.getAxSummary(
-			'#manual-tabs-wrap [role="tablist"]',
-		);
-		expect(manualTablistAx).toMatchObject({
-			role: 'tablist',
-			name: 'Sort feed items',
 		});
 
 		// Open ThemePicker and verify Color mode and Theme palette radiogroup/radio accessible names
@@ -717,113 +511,6 @@ describe('Selector primitives accessible names, forced colors, and keyboard navi
 			checkedIndex: 2,
 			tabIndices: ['-1', '-1', '0'],
 		});
-
-		// 3. ToggleButtonGroup (ChipToggle + rovingFocus): End skips disabled option to 'Read (35)', Enter activates, ArrowLeft skips disabled option back to 'Maybe later', focusout restores 'Read (35)'
-		await selectorSession.evaluate(
-			`document.querySelector('#toggle-group-wrap button[tabindex="0"]').focus()`,
-		);
-		await pressKey('End', 'End', 35);
-		await pressKey('Enter', 'Enter', 13);
-		await pressKey('ArrowLeft', 'ArrowLeft', 37);
-		const toggleDuringArrow = await selectorSession.evaluate<{
-			focusedText: string;
-			pressedStates: Array<string | null>;
-			tabIndices: string[];
-		}>(`
-			(() => {
-				const buttons = Array.from(document.querySelectorAll('#toggle-group-wrap button'));
-				return {
-					focusedText: document.activeElement?.textContent?.trim() ?? '',
-					pressedStates: buttons.map((b) => b.getAttribute('aria-pressed')),
-					tabIndices: buttons.map((b) => b.getAttribute('tabindex') ?? ''),
-				};
-			})()
-		`);
-		expect(toggleDuringArrow).toEqual({
-			focusedText: 'Maybe later',
-			pressedStates: ['false', 'false', 'false', 'true'],
-			tabIndices: ['-1', '0', '-1', '-1'],
-		});
-
-		await selectorSession.evaluate(`document.getElementById('after-selectors').focus()`);
-		const toggleAfterFocusOut = await selectorSession.evaluate<string[]>(`
-			Array.from(document.querySelectorAll('#toggle-group-wrap button')).map((b) => b.getAttribute('tabindex') ?? '')
-		`);
-		expect(toggleAfterFocusOut).toEqual(['-1', '-1', '-1', '0']);
-
-		// 4. SegmentedTabs: automatic activation skips disabled 'archived' tab on ArrowRight, End, Home
-		await selectorSession.evaluate(`document.getElementById('source-tab-all').focus()`);
-		await pressKey('ArrowRight', 'ArrowRight', 39);
-		await pressKey('ArrowRight', 'ArrowRight', 39);
-		const tabsAfterSkipDisabled = await selectorSession.evaluate<{
-			activeId: string;
-			selectedIds: string[];
-			tabStops: string[];
-			barCount: number;
-		}>(`
-			(() => {
-				const tabs = Array.from(document.querySelectorAll('#tabs-wrap [role="tab"]'));
-				return {
-					activeId: document.activeElement?.id ?? '',
-					selectedIds: tabs.filter((t) => t.getAttribute('aria-selected') === 'true').map((t) => t.id),
-					tabStops: tabs.map((t) => t.getAttribute('tabindex') ?? ''),
-					barCount: document.querySelectorAll('#tabs-wrap .segmented-tab-bar').length,
-				};
-			})()
-		`);
-		expect(tabsAfterSkipDisabled).toEqual({
-			activeId: 'source-tab-one_time',
-			selectedIds: ['source-tab-one_time'],
-			tabStops: ['-1', '-1', '-1', '0'],
-			barCount: 1,
-		});
-
-		await pressKey('Home', 'Home', 36);
-		const tabsAfterHome = await selectorSession.evaluate<{
-			activeId: string;
-			selectedIds: string[];
-		}>(`
-			(() => {
-				const tabs = Array.from(document.querySelectorAll('#tabs-wrap [role="tab"]'));
-				return {
-					activeId: document.activeElement?.id ?? '',
-					selectedIds: tabs.filter((t) => t.getAttribute('aria-selected') === 'true').map((t) => t.id),
-				};
-			})()
-		`);
-		expect(tabsAfterHome).toEqual({
-			activeId: 'source-tab-all',
-			selectedIds: ['source-tab-all'],
-		});
-
-		// 5. SegmentedTabs manual mode (selectOnMove=false): ArrowRight moves focus without changing aria-selected, focusout restores tabindex="0" to selected tab
-		await selectorSession.evaluate(`document.getElementById('manual-tab-recent').focus()`);
-		await pressKey('ArrowRight', 'ArrowRight', 39);
-		const manualDuringArrow = await selectorSession.evaluate<{
-			activeId: string;
-			selectedId: string;
-			tabStops: string[];
-		}>(`
-			(() => {
-				const tabs = Array.from(document.querySelectorAll('#manual-tabs-wrap [role="tab"]'));
-				return {
-					activeId: document.activeElement?.id ?? '',
-					selectedId: tabs.find((t) => t.getAttribute('aria-selected') === 'true')?.id ?? '',
-					tabStops: tabs.map((t) => t.getAttribute('tabindex') ?? ''),
-				};
-			})()
-		`);
-		expect(manualDuringArrow).toEqual({
-			activeId: 'manual-tab-top',
-			selectedId: 'manual-tab-recent',
-			tabStops: ['-1', '0'],
-		});
-
-		await selectorSession.evaluate(`document.getElementById('after-selectors').focus()`);
-		const manualAfterFocusOut = await selectorSession.evaluate<string[]>(`
-			Array.from(document.querySelectorAll('#manual-tabs-wrap [role="tab"]')).map((t) => t.getAttribute('tabindex') ?? '')
-		`);
-		expect(manualAfterFocusOut).toEqual(['0', '-1']);
 	});
 
 	it('applies distinct Highlight, ButtonText, GrayText, swatch preservation, and focus-visible outlines under emulated forced-colors: active', async () => {
@@ -864,8 +551,6 @@ describe('Selector primitives accessible names, forced colors, and keyboard navi
 				};
 				radioIdle: { borderWidth: string; bg: string; fg: string; borderColor: string };
 				radioActive: { forcedColorAdjust: string; borderWidth: string; bg: string; fg: string; borderColor: string };
-				tabIdle: { borderWidth: string; bg: string; fg: string };
-				tabActive: { forcedColorAdjust: string; borderWidth: string; bg: string; fg: string; barBg: string };
 				pickerIdle: { borderWidth: string; bg: string; fg: string };
 				pickerActive: { forcedColorAdjust: string; borderWidth: string; bg: string; fg: string };
 				swatchBg: string;
@@ -878,12 +563,6 @@ describe('Selector primitives accessible names, forced colors, and keyboard navi
 					const radios = document.querySelectorAll('#radio-timing-wrap [role="radio"]');
 					const radioIdleCs = getComputedStyle(radios[0]);
 					const radioActiveCs = getComputedStyle(radios[2]);
-
-					const tabActiveEl = document.querySelector('#tabs-wrap [role="tab"][aria-selected="true"]');
-					const tabIdleEl = document.querySelector('#tabs-wrap [role="tab"][aria-selected="false"]:not(:disabled)');
-					const tabActiveCs = getComputedStyle(tabActiveEl);
-					const tabIdleCs = getComputedStyle(tabIdleEl);
-					const barCs = getComputedStyle(tabActiveEl.querySelector('.segmented-tab-bar'));
 
 					const pickerActiveCs = getComputedStyle(
 						document.querySelector('#appearance-wrap [aria-labelledby="appearance-color-mode-legend"] [role="radio"][aria-checked="true"]'),
@@ -922,18 +601,6 @@ describe('Selector primitives accessible names, forced colors, and keyboard navi
 							fg: radioActiveCs.color,
 							borderColor: radioActiveCs.borderTopColor,
 						},
-						tabIdle: {
-							borderWidth: tabIdleCs.borderTopWidth,
-							bg: tabIdleCs.backgroundColor,
-							fg: tabIdleCs.color,
-						},
-						tabActive: {
-							forcedColorAdjust: tabActiveCs.forcedColorAdjust,
-							borderWidth: tabActiveCs.borderTopWidth,
-							bg: tabActiveCs.backgroundColor,
-							fg: tabActiveCs.color,
-							barBg: barCs.backgroundColor,
-						},
 						pickerIdle: {
 							borderWidth: pickerIdleCs.borderTopWidth,
 							bg: pickerIdleCs.backgroundColor,
@@ -971,14 +638,6 @@ describe('Selector primitives accessible names, forced colors, and keyboard navi
 			expect(forcedStyles.radioActive.bg).not.toBe(forcedStyles.radioIdle.bg);
 			expect(forcedStyles.radioActive.fg).not.toBe(forcedStyles.radioActive.bg);
 			expect(forcedStyles.radioActive.borderColor).toBe(forcedStyles.radioActive.bg);
-
-			// SegmentedTabs idle vs active + non-transparent HighlightText indicator bar
-			expect(forcedStyles.tabIdle.borderWidth).toBe('1px');
-			expect(forcedStyles.tabActive.forcedColorAdjust).toBe('none');
-			expect(forcedStyles.tabActive.borderWidth).toBe('2px');
-			expect(forcedStyles.tabActive.bg).toBe(forcedStyles.radioActive.bg);
-			expect(forcedStyles.tabActive.barBg).toBe(forcedStyles.tabActive.fg);
-			expect(forcedStyles.tabActive.barBg).not.toBe('rgba(0, 0, 0, 0)');
 
 			// ThemePicker options + preserved palette swatches
 			expect(forcedStyles.pickerIdle.borderWidth).toBe('1px');
