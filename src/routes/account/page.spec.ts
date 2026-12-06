@@ -216,6 +216,25 @@ describe('account page SSR', () => {
 		expect(renderMessages[7]).toContain('confirmation expired');
 		expect(renderMessages[8]).toContain('Too many single sign-on attempts');
 		expect(renderMessages[9]).toContain('Single sign-on confirmation is temporarily unavailable');
+
+		expect(
+			render(AccountPage, { props: { data: { ...baseData, linkError: 'callback_https' }, form: null } }).body
+		).toContain('The SSO callback URL must use HTTPS. Update AFTERWORD_PUBLIC_URL');
+		expect(
+			render(AccountPage, { props: { data: { ...baseData, linkError: 'issuer_https' }, form: null } }).body
+		).toContain('The configured SSO issuer must use HTTPS');
+		expect(
+			render(AccountPage, { props: { data: { ...baseData, linkError: 'misconfigured' }, form: null } }).body
+		).toContain('Single sign-on is misconfigured on this server');
+		expect(
+			render(AccountPage, { props: { data: { ...baseData, linkError: 'provider_error' }, form: null } }).body
+		).toContain('The SSO provider returned an invalid discovery');
+		expect(
+			render(AccountPage, { props: { data: { ...baseData, enrollError: 'callback_https' }, form: null } }).body
+		).toContain('The SSO callback URL must use HTTPS. Update AFTERWORD_PUBLIC_URL');
+		expect(
+			render(AccountPage, { props: { data: { ...baseData, enrollError: 'provider_error' }, form: null } }).body
+		).toContain('The SSO provider returned an invalid discovery');
 	});
 
 	it('renders updated Reset reading history copy with unchanged confirmation inputs and dispatches bookward:logout on delete redirect', () => {

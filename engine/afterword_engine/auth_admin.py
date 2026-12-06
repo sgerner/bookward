@@ -21,6 +21,7 @@ from .backups import (
     dismiss_recovery_hold,
     identity_backup_status,
     guard_against_offline_auth_restore,
+    profile_restore_lock,
     restore_auth_backup,
 )
 from .database import is_profile_tombstoned
@@ -291,12 +292,39 @@ def main(argv: list[str] | None = None):
             parser.error(
                 "Releasing a recovery hold resumes scheduled backups and retention pruning for the current database; pass --confirm to proceed"
             )
+        try:
+            with guard_against_offline_auth_restore():
+                if target in _AUTH_HOLD_TARGETS:
+                    with profile_restore_lock(auth_path(), purpose="release-hold"):
+                        result = dismiss_auth_recovery_hold(confirm=True)
+                        had_hold = bool(result.get("released"))
+                else:
+                    known_profiles = {"legacy"}
+                    if auth_path().is_file():
+                        known_profiles.update(profile_ids(active_only=False))
+                    if target not in known_profiles:
+                        known_profiles.update(
+                            item["profile_id"]
+                            for item in profiles_journal_summary(
+                                include_recovery_hold=True
+                            )
+                        )
+                    if target not in known_profiles:
+                        safe_target = target.replace("\r", "").replace("\n", "")
+                        if target != "legacy" and is_profile_tombstoned(target):
+                            parser.error(
+                                "Account deletion is incomplete; retry deleting this account"
+                            )
+                        parser.error(f"Profile not found: {safe_target}")
+                    with (
+                        profile_scope(target),
+                        profile_restore_lock(purpose="release-hold"),
+                    ):
+                        result = dismiss_recovery_hold(confirm=True)
+                        had_hold = bool(result.get("released"))
+        except (ProfileDeletedError, BackupError, ValueError) as exc:
+            parser.error(str(exc))
         if target in _AUTH_HOLD_TARGETS:
-            try:
-                result = dismiss_auth_recovery_hold(confirm=True)
-                had_hold = bool(result.get("released"))
-            except (BackupError, ValueError) as exc:
-                parser.error(str(exc))
             LOGGER.warning(
                 "Operator released identity-registry recovery hold actor=cli target=auth-registry released=%s",
                 had_hold,
@@ -309,25 +337,6 @@ def main(argv: list[str] | None = None):
             else:
                 print("No active recovery hold found for auth-registry.")
             return
-        known_profiles = {"legacy"}
-        if auth_path().is_file():
-            known_profiles.update(profile_ids(active_only=False))
-        if target not in known_profiles:
-            known_profiles.update(item["profile_id"] for item in profiles_journal_summary())
-        if target not in known_profiles:
-            safe_target = target.replace("\r", "").replace("\n", "")
-            try:
-                if target != "legacy" and is_profile_tombstoned(target):
-                    parser.error("Account deletion is incomplete; retry deleting this account")
-            except ValueError as exc:
-                parser.error(str(exc))
-            parser.error(f"Profile not found: {safe_target}")
-        try:
-            with profile_scope(target):
-                result = dismiss_recovery_hold(confirm=True)
-                had_hold = bool(result.get("released"))
-        except (ProfileDeletedError, BackupError, ValueError) as exc:
-            parser.error(str(exc))
         safe_profile = target.replace("\r", "").replace("\n", "")
         LOGGER.warning(
             "Operator released recovery hold actor=cli profile_id=%s released=%s",

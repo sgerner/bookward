@@ -84,6 +84,43 @@ describe('login page loader', () => {
 			notice: 'Account access was revoked; remaining profile cleanup will finish automatically.',
 			error: ''
 		});
+
+		for (const [code, expectedSnippet, expectedTone] of [
+			['callback_https', 'The SSO callback URL must use HTTPS. Update AFTERWORD_PUBLIC_URL', 'error'],
+			['issuer_https', 'The configured SSO issuer must use HTTPS', 'error'],
+			['misconfigured', 'Single sign-on is misconfigured on this server', 'error'],
+			['provider_error', 'The SSO provider returned an invalid discovery', 'error'],
+			['unavailable', 'Single sign-on is temporarily unavailable', 'error'],
+			['rate_limited', 'Too many single sign-on attempts', 'warning']
+		] as const) {
+			const recovered = await load({
+				url: new URL(`https://bookward.test/login?error=${code}&next=%2Faccount`)
+			} as never);
+			expect(recovered).toMatchObject({
+				auto_sso: true,
+				local_login_enabled: true,
+				next: '/account',
+				error: expect.stringContaining(expectedSnippet),
+				error_tone: expectedTone
+			});
+		}
+		const unhydratedLoginAction = await load({
+			url: new URL('https://bookward.test/login?/login')
+		} as never);
+		expect(unhydratedLoginAction).toMatchObject({
+			auto_sso: true,
+			manual_login: false,
+			oidc_enabled: true
+		});
+
+		const manualLoginAction = await load({
+			url: new URL('https://bookward.test/login?/login&manual=1')
+		} as never);
+		expect(manualLoginAction).toMatchObject({
+			auto_sso: true,
+			manual_login: true,
+			oidc_enabled: true
+		});
 	});
 
 	it('keeps the local form when no OIDC provider is configured', async () => {

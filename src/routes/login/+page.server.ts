@@ -11,7 +11,11 @@ import {
 	throwEngineUnavailable
 } from '#lib/server/engine.js';
 import { formatWaitDuration } from '#lib/lockout-ui.js';
-import { authenticatedLoginRedirectTarget } from '#lib/server/oidc-recovery.js';
+import {
+	authenticatedLoginRedirectTarget,
+	parseLoginOidcError,
+	resolveLoginOidcAlert
+} from '#lib/server/oidc-recovery.js';
 import {
 	currentClientIp,
 	currentClientLabel,
@@ -39,15 +43,10 @@ export const load: PageServerLoad = async ({ url, locals }) => {
 		throwEngineUnavailable(error);
 	}
 	const next = authenticatedLoginRedirectTarget(url);
-	const errorCode = url.searchParams.get('error');
-	const error =
-		errorCode === 'disabled'
-			? 'This account is disabled. Contact an administrator to restore access.'
-			: errorCode === 'unlinked'
-				? 'This SSO identity is not linked yet. Sign in with your local account and link it from Account settings.'
-				: errorCode === 'sso'
-					? 'Single sign-on could not be completed. Try again or use your username and password.'
-					: '';
+	const errorCode = parseLoginOidcError(url.searchParams.get('error'));
+	const errorAlert = resolveLoginOidcAlert(errorCode);
+	const error = errorAlert?.message ?? '';
+	const error_tone = errorAlert?.tone ?? 'error';
 	const deletedCode = url.searchParams.get('deleted');
 	const notice =
 		deletedCode === 'cleanup'
@@ -57,11 +56,20 @@ export const load: PageServerLoad = async ({ url, locals }) => {
 				: '';
 	const autoSso = env.OIDC_AUTO_LOGIN?.trim().toLowerCase() === 'true' && config.oidc_enabled;
 	const manualLogin = url.searchParams.get('manual') === '1';
-	const ssoFailed = errorCode === 'sso' || errorCode === 'unlinked' || errorCode === 'disabled';
-	if (autoSso && !config.setup_required && !manualLogin && !ssoFailed && !notice) {
+	const loginAction = url.searchParams.has('/login');
+	const ssoFailed = Boolean(errorCode);
+	if (autoSso && !config.setup_required && !manualLogin && !loginAction && !ssoFailed && !notice) {
 		throw redirect(303, `/auth/oidc/start?intent=login&next=${encodeURIComponent(next)}`);
 	}
-	return { ...config, next, auto_sso: autoSso, manual_login: manualLogin, error, notice };
+	return {
+		...config,
+		next,
+		auto_sso: autoSso,
+		manual_login: manualLogin,
+		error,
+		error_tone,
+		notice
+	};
 };
 
 const formFail = (

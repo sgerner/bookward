@@ -1,6 +1,7 @@
 import { fail, redirect } from '@sveltejs/kit';
 import type { Actions, PageServerLoad } from './$types';
 import { SESSION_COOKIE, sessionCookieOptions } from '#lib/server/cookies.js';
+import { parseEnrollError, type EnrollErrorCode } from '#lib/oidc-account-state.js';
 import { EngineError, engine, throwEngineUnavailable } from '#lib/server/engine.js';
 import { runPasswordConfirmedAction } from '#lib/server/password-reauth.js';
 import { setCurrentSessionToken } from '#lib/server/request-context.js';
@@ -17,12 +18,21 @@ type Account = {
 	locked_bucket_count?: number;
 	lockout_retry_after_seconds?: number;
 	has_restore_journal?: boolean;
+	has_recovery_hold?: boolean;
 };
 type UnattachedFencedProfile = {
 	profile_id: string;
 	profile_display_name?: string;
 	profile_status?: string;
 	has_restore_journal: boolean;
+	has_recovery_hold?: boolean;
+};
+type UnattachedHeldProfile = {
+	profile_id: string;
+	profile_display_name?: string;
+	profile_status?: string;
+	has_restore_journal?: boolean;
+	has_recovery_hold: boolean;
 };
 type IdentityBackupStatus = {
 	enabled: boolean;
@@ -30,6 +40,7 @@ type IdentityBackupStatus = {
 	retention_count?: number;
 	recovery_hold: boolean;
 	recovery_hold_at?: string | null;
+	retention_paused?: boolean;
 	last_success_at: string | null;
 	last_attempt_at: string | null;
 	last_error: string | null;
@@ -62,30 +73,10 @@ const failure = (
 	});
 };
 
-export type AdminEnrollErrorCode =
-	| '1'
-	| 'no_identity'
-	| 'mismatch'
-	| 'stale_auth'
-	| 'expired'
-	| 'rate_limited'
-	| 'unavailable';
-
-const ADMIN_ENROLL_ERROR_CODES = new Set<AdminEnrollErrorCode>([
-	'1',
-	'no_identity',
-	'mismatch',
-	'stale_auth',
-	'expired',
-	'rate_limited',
-	'unavailable'
-]);
+export type AdminEnrollErrorCode = EnrollErrorCode;
 
 function parseAdminEnrollError(raw: string | null): AdminEnrollErrorCode | false {
-	if (!raw) return false;
-	return ADMIN_ENROLL_ERROR_CODES.has(raw as AdminEnrollErrorCode)
-		? (raw as AdminEnrollErrorCode)
-		: '1';
+	return parseEnrollError(raw);
 }
 
 export const load: PageServerLoad = async ({ locals, url }) => {
@@ -97,6 +88,7 @@ export const load: PageServerLoad = async ({ locals, url }) => {
 	let result: {
 		accounts: Account[];
 		unattached_fenced_profiles?: UnattachedFencedProfile[];
+		unattached_held_profiles?: UnattachedHeldProfile[];
 	};
 	let rawIdentityBackup: IdentityBackupStatus | null;
 	let methods: {
@@ -109,6 +101,7 @@ export const load: PageServerLoad = async ({ locals, url }) => {
 			engine<{
 				accounts: Account[];
 				unattached_fenced_profiles?: UnattachedFencedProfile[];
+				unattached_held_profiles?: UnattachedHeldProfile[];
 			}>('/admin/accounts'),
 			engine<IdentityBackupStatus>('/admin/auth-backups').catch(() => null),
 			engine<{
@@ -124,8 +117,14 @@ export const load: PageServerLoad = async ({ locals, url }) => {
 		if (error instanceof EngineError && error.status === 403) throw redirect(303, '/');
 		throwEngineUnavailable(error);
 	}
-	const identityBackup = rawIdentityBackup
-		? { ...rawIdentityBackup, recovery_hold: Boolean(rawIdentityBackup.recovery_hold) }
+	const identityBackup: IdentityBackupStatus | null = rawIdentityBackup
+		? {
+				...rawIdentityBackup,
+				recovery_hold: Boolean(rawIdentityBackup.recovery_hold),
+				retention_paused: Boolean(
+					rawIdentityBackup.retention_paused ?? rawIdentityBackup.recovery_hold
+				)
+			}
 		: null;
 	const accounts = result.accounts.map((account) => {
 		const hasLocal =
@@ -135,7 +134,10 @@ export const load: PageServerLoad = async ({ locals, url }) => {
 		return {
 			...account,
 			username: hasLocal ? account.username : '',
-			has_local_username: hasLocal
+			has_local_username: hasLocal,
+			...(typeof account.has_recovery_hold === 'boolean'
+				? { has_recovery_hold: Boolean(account.has_recovery_hold) }
+				: {})
 		};
 	});
 	const unattached_fenced_profiles = Array.isArray(result.unattached_fenced_profiles)
@@ -143,11 +145,17 @@ export const load: PageServerLoad = async ({ locals, url }) => {
 				Boolean(item?.profile_id && item.has_restore_journal)
 			)
 		: [];
+	const unattached_held_profiles = Array.isArray(result.unattached_held_profiles)
+		? result.unattached_held_profiles.filter((item) =>
+				Boolean(item?.profile_id && item.has_recovery_hold)
+			)
+		: [];
 	const enrollmentVerified = Boolean(methods.enrollment_verified);
 	const recentAuthVerified = Boolean(methods.recent_auth_verified ?? enrollmentVerified);
 	return {
 		accounts,
 		...(unattached_fenced_profiles.length > 0 ? { unattached_fenced_profiles } : {}),
+		...(unattached_held_profiles.length > 0 ? { unattached_held_profiles } : {}),
 		current_user_id: locals.user.id,
 		identityBackup,
 		password_enabled: methods.password_enabled,

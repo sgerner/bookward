@@ -72,13 +72,12 @@ def schedule_embedding_rebuild_for_target_change(
 
 
 def schedule_eager_rescore_if_needed(connection=None) -> str:
-    """Queue a deduplicated ``score`` job unless ``score`` is active or ``rebuild_embeddings`` is queued."""
+    """Queue a deduplicated ``score`` job unless ``score`` or ``rebuild_embeddings`` is already queued."""
 
     def _schedule(con) -> str:
         existing = con.execute(
             "SELECT id FROM jobs "
-            "WHERE (kind='score' AND status IN ('queued','running')) "
-            "   OR (kind='rebuild_embeddings' AND status='queued') "
+            "WHERE kind IN ('score','rebuild_embeddings') AND status='queued' "
             "ORDER BY CASE WHEN kind='rebuild_embeddings' THEN 0 ELSE 1 END, created_at ASC "
             "LIMIT 1"
         ).fetchone()

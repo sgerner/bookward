@@ -3,6 +3,7 @@ import {
 	ADMIN_DELETE_DEFERRED_MESSAGE,
 	ENGINE_UNAVAILABLE_MESSAGE,
 	EngineError,
+	IMPORT_QUEUE_FULL_MESSAGE,
 	SELF_DELETE_DEFERRED_MESSAGE,
 	SERVICE_AUTH_MISMATCH_CODE,
 	SERVICE_AUTH_MISMATCH_MESSAGE,
@@ -145,6 +146,15 @@ describe('private engine client', () => {
 		expect(
 			sanitizeEngineMessage('API token verification is busy. Try again shortly.', 503)
 		).toBe('API token verification is busy. Try again shortly.');
+		expect(sanitizeEngineMessage(IMPORT_QUEUE_FULL_MESSAGE, 503)).toBe(
+			IMPORT_QUEUE_FULL_MESSAGE
+		);
+		expect(
+			sanitizeEngineMessage(`${IMPORT_QUEUE_FULL_MESSAGE} /data/afterword.db`, 503)
+		).toBe(ENGINE_UNAVAILABLE_MESSAGE);
+		expect(
+			sanitizeEngineMessage(`${IMPORT_QUEUE_FULL_MESSAGE} sqlite3.OperationalError`, 503)
+		).toBe(ENGINE_UNAVAILABLE_MESSAGE);
 		expect(sanitizeEngineMessage(SELF_DELETE_DEFERRED_MESSAGE, 503)).toBe(
 			SELF_DELETE_DEFERRED_MESSAGE
 		);
@@ -178,6 +188,15 @@ describe('private engine client', () => {
 		expect(
 			sanitizeEngineMessage('LLM connection verification failed: timed out after 8s', 502)
 		).toBe('LLM connection verification failed: timed out after 8s');
+		expect(
+			sanitizeEngineMessage('Embedding connection test failed: HTTP 401: invalid_api_key', 502)
+		).toBe('Embedding connection test failed: HTTP 401: invalid_api_key');
+		expect(
+			sanitizeEngineMessage(
+				'Embedding connection test failed: sqlite3.OperationalError /var/lib/engine.db',
+				502
+			)
+		).toBe(ENGINE_UNAVAILABLE_MESSAGE);
 		expect(
 			sanitizeEngineMessage('LLM connection check failed: sqlite3.OperationalError /var/lib/engine.db', 502)
 		).toBe(ENGINE_UNAVAILABLE_MESSAGE);

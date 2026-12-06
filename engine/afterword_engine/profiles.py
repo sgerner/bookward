@@ -19,7 +19,7 @@ import secrets
 import sqlite3
 import threading
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Literal
 
@@ -213,6 +213,8 @@ CREATE TABLE IF NOT EXISTS api_tokens (
     name TEXT NOT NULL,
     token_prefix TEXT NOT NULL,
     token_hash TEXT NOT NULL UNIQUE,
+    scope TEXT NOT NULL DEFAULT 'read_write' CHECK(scope IN ('read','read_write')),
+    expires_at TEXT,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     last_used_at TEXT,
     revoked_at TEXT
@@ -317,6 +319,8 @@ class _CachedTokenDigest:
     token_id: int
     profile_id: str
     account_id: str | None
+    scope: str = "read_write"
+    expires_at: str | None = None
 
 
 _AUTH_CACHE_LOCK = threading.Lock()
@@ -703,6 +707,14 @@ def initialize_auth(display_name: str | None = None) -> None:
             "CREATE INDEX IF NOT EXISTS idx_login_attempts_attempted_at "
             "ON login_attempts(attempted_at)"
         )
+        token_columns = {row[1] for row in con.execute("PRAGMA table_info(api_tokens)")}
+        if "scope" not in token_columns:
+            con.execute(
+                "ALTER TABLE api_tokens ADD COLUMN scope TEXT NOT NULL DEFAULT 'read_write' "
+                "CHECK(scope IN ('read','read_write'))"
+            )
+        if "expires_at" not in token_columns:
+            con.execute("ALTER TABLE api_tokens ADD COLUMN expires_at TEXT")
         transaction_sql = con.execute(
             "SELECT sql FROM sqlite_master WHERE type='table' AND name='auth_transactions'"
         ).fetchone()
@@ -759,35 +771,31 @@ def initialize_auth(display_name: str | None = None) -> None:
             if display_name is not None
             else os.getenv("AFTERWORD_AUTH_DISPLAY_NAME", settings.auth_display_name)
         )
-        if count == 0 and supplied_password:
-            # Existing Basic-auth deployments may already use a shorter
-            # password. Preserve that credential during migration; new local
-            # passwords still follow the stronger minimum.
-            clean = supplied_username.strip()
-            if not clean or len(clean) > 160 or len(supplied_password) > 1024:
-                raise ValueError("The existing Basic-auth credentials are invalid.")
-            try:
-                clean_display = validate_display_name(supplied_display_name)
-            except ValueError as exc:
-                raise ValueError("The existing Basic-auth credentials are invalid.") from exc
-            resolved_display = clean_display or clean
-            encoded = PASSWORD_HASHER.hash(supplied_password)
-            con.execute(
-                "UPDATE profiles SET display_name=? WHERE id='legacy'",
-                (resolved_display,),
-            )
-            con.execute(
-                "INSERT INTO accounts(id,profile_id,username,normalized_username,display_name,role,password_hash) "
-                "VALUES(?,?,?,?,?,'admin',?)",
-                (
-                    uuid.uuid4().hex,
-                    "legacy",
-                    clean,
-                    normalize_username(clean),
-                    resolved_display,
-                    encoded,
-                ),
-            )
+        if count == 0:
+            if supplied_password.strip():
+                # Existing Basic-auth deployments may already use a shorter
+                # password. Preserve that credential during migration; new local
+                # passwords still follow the stronger minimum.
+                clean = validate_username(supplied_username)
+                if len(supplied_password) > 1024:
+                    raise ValueError("AFTERWORD_AUTH_PASSWORD must not exceed 1024 characters.")
+                try:
+                    clean_display = validate_display_name(supplied_display_name)
+                except ValueError as exc:
+                    raise ValueError("The existing Basic-auth credentials are invalid.") from exc
+                resolved_display = clean_display or clean
+                encoded = PASSWORD_HASHER.hash(supplied_password)
+                con.execute(
+                    "UPDATE profiles SET display_name=? WHERE id='legacy'",
+                    (resolved_display,),
+                )
+                con.execute(
+                    "INSERT INTO accounts(id,profile_id,username,normalized_username,display_name,role,password_hash) "
+                    "VALUES(?,?,?,?,?,'admin',?)",
+                    (uuid.uuid4().hex, "legacy", clean, normalize_username(clean), resolved_display, encoded),
+                )
+            elif supplied_username.strip():
+                validate_username(supplied_username)
         # Older releases stored a setup-token digest here. First-admin setup
         # is now an atomic first-visitor claim, so remove any obsolete digest.
         con.execute("DELETE FROM auth_meta WHERE key='setup_token_hash'")
@@ -1478,7 +1486,7 @@ def _emit_rate_limit_warning(
 
 def _parse_attempt_time(raw: str, fallback: datetime) -> datetime:
     try:
-        parsed = datetime.fromisoformat(str(raw).replace(" ", "T").replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(str(raw))
     except ValueError:
         return fallback
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
@@ -1574,6 +1582,7 @@ def accounts_list():
         item["locked_bucket_count"] = locked_count
         item["lockout_retry_after_seconds"] = max_retry_after
         item["has_restore_journal"] = _safe_has_restore_journal(str(item["profile_id"]))
+        item["has_recovery_hold"] = _safe_has_recovery_hold(str(item["profile_id"]))
         result.append(item)
     return result
 
@@ -1991,7 +2000,7 @@ def _session_timestamp_active(raw_expiry: str | None, now: datetime) -> bool:
     if not raw_expiry:
         return False
     try:
-        parsed = datetime.fromisoformat(str(raw_expiry).replace(" ", "T").replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(str(raw_expiry))
     except ValueError:
         return False
     if parsed.tzinfo is None:
@@ -2579,19 +2588,32 @@ def reset_profile_history(profile_id: str | None = None) -> dict:
 
 
 def link_oidc_identity(account_id: str, issuer: str, subject: str, email: str = "") -> None:
+    clean_email = email.strip()[:320]
+    changed = False
     with auth_connect() as con:
         con.execute("BEGIN IMMEDIATE")
         existing = con.execute(
-            "SELECT account_id FROM oidc_identities WHERE issuer=? AND subject=?",
+            "SELECT id, account_id, email FROM oidc_identities WHERE issuer=? AND subject=?",
             (issuer, subject),
         ).fetchone()
         if existing and existing["account_id"] != account_id:
             con.rollback()
             raise PermissionError("This identity is already linked to another account.")
-        con.execute(
-            "INSERT OR IGNORE INTO oidc_identities(account_id,issuer,subject,email) VALUES(?,?,?,?)",
-            (account_id, issuer, subject, email[:320]),
-        )
+        if existing:
+            if clean_email and not str(existing["email"] or "").strip():
+                con.execute(
+                    "UPDATE oidc_identities SET email=? WHERE id=?",
+                    (clean_email, existing["id"]),
+                )
+                changed = True
+        else:
+            con.execute(
+                "INSERT INTO oidc_identities(account_id,issuer,subject,email) VALUES(?,?,?,?)",
+                (account_id, issuer, subject, clean_email),
+            )
+            changed = True
+    if changed:
+        invalidate_auth_caches(account_id=account_id)
 
 
 def auth_methods(account_id: str):
@@ -2663,12 +2685,102 @@ def account_for_oidc_identity(issuer: str, subject: str):
     return resolution.account if resolution.status == "active" else None
 
 
+_PLACEHOLDER_OIDC_DISPLAY_NAMES: frozenset[str] = frozenset({"", "SSO user"})
+
+
+def refresh_oidc_identity(
+    issuer: str,
+    subject: str,
+    email: str = "",
+    display_name: str = "",
+) -> OidcIdentityResolution:
+    from .database import is_profile_tombstoned
+
+    clean_email = email.strip()[:320]
+    clean_display = display_name.strip()[:160]
+    if clean_display in _PLACEHOLDER_OIDC_DISPLAY_NAMES:
+        clean_display = ""
+    candidate_display = (clean_display or clean_email)[:160]
+    mutated_account_id: str | None = None
+    mutated_profile_id: str | None = None
+
+    with auth_connect() as con:
+        con.execute("BEGIN IMMEDIATE")
+        found = con.execute(
+            "SELECT a.*, p.status AS profile_status, p.display_name AS profile_display_name, "
+            "i.id AS identity_id, i.email AS identity_email "
+            "FROM oidc_identities i "
+            "JOIN accounts a ON a.id=i.account_id "
+            "JOIN profiles p ON p.id=a.profile_id "
+            "WHERE i.issuer=? AND i.subject=?",
+            (issuer, subject),
+        ).fetchone()
+        if not found:
+            con.rollback()
+            return OidcIdentityResolution(status="unlinked", account=None)
+        profile_id = str(found["profile_id"])
+        if (
+            found["status"] != "active"
+            or found["profile_status"] != "active"
+            or is_profile_tombstoned(profile_id)
+        ):
+            con.rollback()
+            return OidcIdentityResolution(status="disabled", account=None)
+
+        stored_email = str(found["identity_email"] or "")
+        email_changed = bool(clean_email) and stored_email != clean_email
+        stored_account_display = str(found["display_name"] or "")
+        account_display_changed = (
+            bool(candidate_display)
+            and stored_account_display.strip() in _PLACEHOLDER_OIDC_DISPLAY_NAMES
+            and stored_account_display != candidate_display
+        )
+        stored_profile_display = str(found["profile_display_name"] or "")
+        profile_display_changed = (
+            bool(candidate_display)
+            and stored_profile_display.strip() in _PLACEHOLDER_OIDC_DISPLAY_NAMES
+            and stored_profile_display != candidate_display
+        )
+
+        if not (email_changed or account_display_changed or profile_display_changed):
+            con.rollback()
+            return OidcIdentityResolution(status="active", account=_account(found))
+
+        if email_changed:
+            con.execute(
+                "UPDATE oidc_identities SET email=? WHERE id=?",
+                (clean_email, found["identity_id"]),
+            )
+        if account_display_changed:
+            con.execute(
+                "UPDATE accounts SET display_name=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                (candidate_display, found["id"]),
+            )
+        if profile_display_changed:
+            con.execute(
+                "UPDATE profiles SET display_name=? WHERE id=?",
+                (candidate_display, profile_id),
+            )
+        refreshed = con.execute("SELECT * FROM accounts WHERE id=?", (found["id"],)).fetchone()
+        con.commit()
+        mutated_account_id = str(found["id"])
+        mutated_profile_id = profile_id
+        account = _account(refreshed)
+
+    invalidate_auth_caches(account_id=mutated_account_id, profile_id=mutated_profile_id)
+    return OidcIdentityResolution(status="active", account=account)
+
+
 def create_oidc_account(issuer: str, subject: str, email: str = "", display_name: str = ""):
     from .database import is_profile_tombstoned
 
     profile_id = uuid.uuid4().hex
     account_id = uuid.uuid4().hex
-    display = (display_name.strip() or email.strip() or "SSO user")[:160]
+    clean_email = email.strip()[:320]
+    clean_display = display_name.strip()[:160]
+    if clean_display in _PLACEHOLDER_OIDC_DISPLAY_NAMES:
+        clean_display = ""
+    display = (clean_display or clean_email or "SSO user")[:160]
     stable_login = oidc_surrogate_username(issuer, subject)
     with auth_connect() as con:
         con.execute("BEGIN IMMEDIATE")
@@ -2694,7 +2806,7 @@ def create_oidc_account(issuer: str, subject: str, email: str = "", display_name
         )
         con.execute(
             "INSERT INTO oidc_identities(account_id,issuer,subject,email) VALUES(?,?,?,?)",
-            (account_id, issuer, subject, email[:320]),
+            (account_id, issuer, subject, clean_email),
         )
         found = con.execute("SELECT * FROM accounts WHERE id=?", (account_id,)).fetchone()
         return _account(found)
@@ -2746,18 +2858,167 @@ def consume_oidc_transaction(state: str, csrf: str, session_token: str | None = 
         return dict(found)
 
 
-def create_profile_api_token(profile_id: str, name: str):
+DEFAULT_API_TOKEN_SCOPE = "read"
+ALLOWED_API_TOKEN_SCOPES: frozenset[str] = frozenset({"read", "read_write"})
+DEFAULT_API_TOKEN_EXPIRATION = "90d"
+API_TOKEN_EXPIRATION_PRESET_DAYS: dict[str, int | None] = {
+    "7d": 7,
+    "30d": 30,
+    "90d": 90,
+    "1y": 365,
+    "never": None,
+}
+MIN_CUSTOM_API_TOKEN_DAYS = 1
+MAX_CUSTOM_API_TOKEN_DAYS = 366
+_UNSET = object()
+
+
+def validate_api_token_scope(scope: str | None) -> str:
+    if scope is None:
+        return DEFAULT_API_TOKEN_SCOPE
+    clean = str(scope).strip()
+    if clean not in ALLOWED_API_TOKEN_SCOPES:
+        raise ValueError("Token scope must be 'read' or 'read_write'.")
+    return clean
+
+
+def is_api_token_expired(expires_at: str | None, *, now: datetime | None = None) -> bool:
+    if expires_at is None:
+        return False
+    cleaned = str(expires_at).strip()
+    if not cleaned:
+        return True
+    try:
+        parsed = datetime.fromisoformat(cleaned.replace(" ", "T").replace("Z", "+00:00"))
+    except ValueError:
+        return True
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    else:
+        parsed = parsed.astimezone(UTC)
+    ref_now = utc_now() if now is None else (
+        now.replace(tzinfo=UTC) if now.tzinfo is None else now.astimezone(UTC)
+    )
+    return parsed <= ref_now
+
+
+def resolve_api_token_expires_at(
+    *,
+    expiration: str | None = None,
+    expires_at: str | None | object = _UNSET,
+    now: datetime | None = None,
+) -> str | None:
+    ref_now = utc_now() if now is None else (
+        now.replace(tzinfo=UTC) if now.tzinfo is None else now.astimezone(UTC)
+    )
+    has_explicit_expires = expires_at is not _UNSET
+    clean_preset = (
+        expiration.strip()
+        if isinstance(expiration, str) and expiration.strip()
+        else None
+    )
+    if clean_preset is None and not has_explicit_expires:
+        return iso(ref_now + timedelta(days=90))
+    if clean_preset in API_TOKEN_EXPIRATION_PRESET_DAYS:
+        if has_explicit_expires and expires_at is not None and str(expires_at).strip():
+            raise ValueError(
+                "Preset token expirations cannot also specify a custom expiration date."
+            )
+        days = API_TOKEN_EXPIRATION_PRESET_DAYS[clean_preset]
+        return None if days is None else iso(ref_now + timedelta(days=days))
+    if clean_preset is None and has_explicit_expires and expires_at is None:
+        return None
+    if clean_preset not in (None, "custom"):
+        raise ValueError("Choose a valid token expiration preset.")
+    if (
+        not has_explicit_expires
+        or expires_at is None
+        or not isinstance(expires_at, str)
+        or not expires_at.strip()
+    ):
+        raise ValueError("Choose a custom expiration date between 1 and 366 days from today.")
+    raw_expires = expires_at.strip()
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw_expires):
+        try:
+            parsed_date = date.fromisoformat(raw_expires)
+        except ValueError as exc:
+            raise ValueError(
+                "Choose a custom expiration date between 1 and 366 days from today."
+            ) from exc
+        delta_days = (parsed_date - ref_now.date()).days
+        if delta_days < MIN_CUSTOM_API_TOKEN_DAYS or delta_days > MAX_CUSTOM_API_TOKEN_DAYS:
+            raise ValueError(
+                "Choose a custom expiration date between 1 and 366 days from today."
+            )
+        return iso(
+            datetime(
+                parsed_date.year,
+                parsed_date.month,
+                parsed_date.day,
+                23,
+                59,
+                59,
+                tzinfo=UTC,
+            )
+        )
+    try:
+        parsed_dt = datetime.fromisoformat(
+            raw_expires.replace(" ", "T").replace("Z", "+00:00")
+        )
+    except ValueError as exc:
+        raise ValueError(
+            "Choose a custom expiration date between 1 and 366 days from today."
+        ) from exc
+    if parsed_dt.tzinfo is None:
+        parsed_dt = parsed_dt.replace(tzinfo=UTC)
+    else:
+        parsed_dt = parsed_dt.astimezone(UTC)
+    min_dt = ref_now + timedelta(days=MIN_CUSTOM_API_TOKEN_DAYS) - timedelta(minutes=1)
+    max_dt = ref_now + timedelta(
+        days=MAX_CUSTOM_API_TOKEN_DAYS, hours=23, minutes=59, seconds=59
+    )
+    if parsed_dt < min_dt or parsed_dt > max_dt:
+        raise ValueError(
+            "Choose a custom expiration date between 1 and 366 days from today."
+        )
+    return iso(parsed_dt)
+
+
+def create_profile_api_token(
+    profile_id: str,
+    name: str,
+    *,
+    scope: str = DEFAULT_API_TOKEN_SCOPE,
+    expiration: str | None = None,
+    expires_at: str | None | object = _UNSET,
+    now: datetime | None = None,
+):
     clean_name = name.strip()
     if not clean_name or len(clean_name) > 120:
         raise ValueError("Token name must contain 1 to 120 characters.")
+    clean_scope = validate_api_token_scope(scope)
+    resolved_expires_at = resolve_api_token_expires_at(
+        expiration=expiration,
+        expires_at=expires_at,
+        now=now,
+    )
     raw = generate_api_token()
     with auth_connect() as con:
         cursor = con.execute(
-            "INSERT INTO api_tokens(profile_id,name,token_prefix,token_hash) VALUES(?,?,?,?)",
-            (profile_id, clean_name, token_prefix(raw), hash_api_token(raw)),
+            "INSERT INTO api_tokens(profile_id,name,token_prefix,token_hash,scope,expires_at) "
+            "VALUES(?,?,?,?,?,?)",
+            (
+                profile_id,
+                clean_name,
+                token_prefix(raw),
+                hash_api_token(raw),
+                clean_scope,
+                resolved_expires_at,
+            ),
         )
         found = con.execute(
-            "SELECT id,name,token_prefix,created_at,last_used_at,revoked_at FROM api_tokens WHERE id=?",
+            "SELECT id,name,token_prefix,scope,expires_at,created_at,last_used_at,revoked_at "
+            "FROM api_tokens WHERE id=?",
             (cursor.lastrowid,),
         ).fetchone()
     return {**dict(found), "token": raw}
@@ -2765,10 +3026,16 @@ def create_profile_api_token(profile_id: str, name: str):
 
 def list_profile_api_tokens(profile_id: str):
     with auth_connect() as con:
-        return [dict(row) for row in con.execute(
-            "SELECT id,name,token_prefix,created_at,last_used_at,revoked_at FROM api_tokens "
-            "WHERE profile_id=? ORDER BY created_at DESC,id DESC", (profile_id,)
-        )]
+        return [
+            dict(row)
+            for row in con.execute(
+                "SELECT id,name,token_prefix,scope,expires_at,created_at,last_used_at,revoked_at "
+                "FROM api_tokens "
+                "WHERE profile_id=? AND revoked_at IS NULL "
+                "ORDER BY created_at DESC,id DESC",
+                (profile_id,),
+            )
+        ]
 
 
 def revoke_profile_api_token(profile_id: str, token_id: int):
@@ -2784,12 +3051,20 @@ def revoke_profile_api_token(profile_id: str, token_id: int):
 
 
 _ACTIVE_TOKEN_QUERY = (
-    "SELECT t.id,t.name,t.profile_id,t.token_hash,a.id AS account_id "
+    "SELECT t.id,t.name,t.profile_id,t.token_hash,t.scope,t.expires_at,a.id AS account_id "
     "FROM api_tokens t "
     "JOIN profiles p ON p.id=t.profile_id "
     "LEFT JOIN accounts a ON a.profile_id=p.id "
     "WHERE t.token_hash=? AND t.revoked_at IS NULL "
+    "AND (t.expires_at IS NULL OR COALESCE(julianday(t.expires_at) > julianday(?), 0)) "
     "AND p.status='active' AND COALESCE(a.status,'active')='active'"
+)
+
+_ACTIVE_PREFIX_QUERY = (
+    "SELECT 1 FROM api_tokens "
+    "WHERE token_prefix=? AND revoked_at IS NULL "
+    "AND (expires_at IS NULL OR COALESCE(julianday(expires_at) > julianday(?), 0)) "
+    "LIMIT 1"
 )
 
 
@@ -2799,19 +3074,28 @@ def authenticate_api_token(token: str):
     Verified PBKDF2 digests are cached in memory by ``HMAC-SHA256`` so repeat
     requests avoid recomputing the 600,000-iteration derivation, while every
     call still queries ``auth.sqlite3`` to enforce immediate token revocation,
-    active profile status, and active owning-account status (when an account
-    exists for the profile).
+    token expiration, active profile status, and active owning-account status
+    (when an account exists for the profile).
     """
     if not is_valid_api_token_format(token):
         return None
+    now_dt = utc_now()
+    now_iso = iso(now_dt)
     cache_key = _token_cache_key(token)
     cached = _get_cached_token_digest(cache_key)
     current_hash: str | None = cached.token_hash if cached is not None else None
     legacy_hash: str | None = None
 
-    if current_hash is not None:
+    if cached is not None and current_hash is not None:
+        if is_api_token_expired(cached.expires_at, now=now_dt):
+            invalidate_auth_caches(
+                cache_key=cache_key,
+                token_id=cached.token_id,
+                profile_id=cached.profile_id,
+            )
+            return None
         with auth_connect() as con:
-            found = con.execute(_ACTIVE_TOKEN_QUERY, (current_hash,)).fetchone()
+            found = con.execute(_ACTIVE_TOKEN_QUERY, (current_hash, now_iso)).fetchone()
             if found is not None:
                 return _complete_api_token_auth(
                     con,
@@ -2820,18 +3104,28 @@ def authenticate_api_token(token: str):
                     resolved_hash=current_hash,
                     expected_hash=current_hash,
                     needs_upgrade=False,
+                    now_iso=now_iso,
                 )
-            invalidate_auth_caches(cache_key=cache_key)
+            invalidate_auth_caches(
+                cache_key=cache_key,
+                token_id=cached.token_id,
+                profile_id=cached.profile_id,
+            )
+            if (
+                con.execute(
+                    "SELECT 1 FROM api_tokens WHERE token_hash=? LIMIT 1",
+                    (current_hash,),
+                ).fetchone()
+                is not None
+            ):
+                return None
             legacy_candidate = legacy_hash_api_token(token)
             has_legacy = (
-                con.execute(_ACTIVE_TOKEN_QUERY, (legacy_candidate,)).fetchone()
+                con.execute(_ACTIVE_TOKEN_QUERY, (legacy_candidate, now_iso)).fetchone()
                 is not None
             )
             has_active_prefix = (
-                con.execute(
-                    "SELECT 1 FROM api_tokens WHERE token_prefix=? AND revoked_at IS NULL LIMIT 1",
-                    (token_prefix(token),),
-                ).fetchone()
+                con.execute(_ACTIVE_PREFIX_QUERY, (token_prefix(token), now_iso)).fetchone()
                 is not None
             )
             if not has_legacy and not has_active_prefix:
@@ -2843,23 +3137,30 @@ def authenticate_api_token(token: str):
     should_check_fallback = False
 
     with auth_connect() as con:
-        found = con.execute(_ACTIVE_TOKEN_QUERY, (current_hash,)).fetchone()
+        found = con.execute(_ACTIVE_TOKEN_QUERY, (current_hash, now_iso)).fetchone()
         needs_upgrade = False
         expected_hash = current_hash
         if found is None:
-            found = con.execute(_ACTIVE_TOKEN_QUERY, (legacy_hash,)).fetchone()
+            found = con.execute(_ACTIVE_TOKEN_QUERY, (legacy_hash, now_iso)).fetchone()
             if found is not None:
                 expected_hash = legacy_hash
                 needs_upgrade = legacy_hash != current_hash
             else:
                 # A concurrent legacy upgrade may have committed between the two
                 # lookups, so look for the upgraded hash once more before failing.
-                found = con.execute(_ACTIVE_TOKEN_QUERY, (current_hash,)).fetchone()
+                found = con.execute(_ACTIVE_TOKEN_QUERY, (current_hash, now_iso)).fetchone()
                 if found is None:
+                    if (
+                        con.execute(
+                            "SELECT 1 FROM api_tokens WHERE token_hash=? LIMIT 1",
+                            (current_hash,),
+                        ).fetchone()
+                        is not None
+                    ):
+                        return None
                     should_check_fallback = (
                         con.execute(
-                            "SELECT 1 FROM api_tokens WHERE token_prefix=? AND revoked_at IS NULL LIMIT 1",
-                            (token_prefix(token),),
+                            _ACTIVE_PREFIX_QUERY, (token_prefix(token), now_iso)
                         ).fetchone()
                         is not None
                     )
@@ -2873,24 +3174,25 @@ def authenticate_api_token(token: str):
                 resolved_hash=current_hash,
                 expected_hash=expected_hash,
                 needs_upgrade=needs_upgrade,
+                now_iso=now_iso,
             )
 
     fallback_hashes = fallback_api_token_hashes(token)
     if not fallback_hashes:
         return None
     with auth_connect() as con:
-        found = con.execute(_ACTIVE_TOKEN_QUERY, (current_hash,)).fetchone()
+        found = con.execute(_ACTIVE_TOKEN_QUERY, (current_hash, now_iso)).fetchone()
         expected_hash = current_hash
         needs_upgrade = False
         if found is None:
             for candidate_hash in fallback_hashes:
-                found = con.execute(_ACTIVE_TOKEN_QUERY, (candidate_hash,)).fetchone()
+                found = con.execute(_ACTIVE_TOKEN_QUERY, (candidate_hash, now_iso)).fetchone()
                 if found is not None:
                     expected_hash = candidate_hash
                     needs_upgrade = candidate_hash != current_hash
                     break
             if found is None:
-                found = con.execute(_ACTIVE_TOKEN_QUERY, (current_hash,)).fetchone()
+                found = con.execute(_ACTIVE_TOKEN_QUERY, (current_hash, now_iso)).fetchone()
                 if found is None:
                     return None
         return _complete_api_token_auth(
@@ -2900,6 +3202,7 @@ def authenticate_api_token(token: str):
             resolved_hash=current_hash,
             expected_hash=expected_hash,
             needs_upgrade=needs_upgrade,
+            now_iso=now_iso,
         )
 
 
@@ -2911,6 +3214,7 @@ def _complete_api_token_auth(
     resolved_hash: str,
     expected_hash: str,
     needs_upgrade: bool,
+    now_iso: str,
 ) -> dict | None:
     from .database import is_profile_tombstoned
 
@@ -2926,11 +3230,12 @@ def _complete_api_token_auth(
         updated = con.execute(
             "UPDATE api_tokens SET token_hash=?,last_used_at=CURRENT_TIMESTAMP "
             "WHERE id=? AND token_hash=? AND revoked_at IS NULL "
+            "AND (expires_at IS NULL OR COALESCE(julianday(expires_at) > julianday(?), 0)) "
             "AND EXISTS ("
             "SELECT 1 FROM profiles p LEFT JOIN accounts a ON a.profile_id=p.id "
             "WHERE p.id=? AND p.status='active' AND COALESCE(a.status,'active')='active'"
             ")",
-            (resolved_hash, found["id"], expected_hash, found["profile_id"]),
+            (resolved_hash, found["id"], expected_hash, now_iso, found["profile_id"]),
         ).rowcount
         if not updated:
             # Another caller may have completed the identical legacy upgrade
@@ -2938,21 +3243,23 @@ def _complete_api_token_auth(
             updated = con.execute(
                 "UPDATE api_tokens SET last_used_at=CURRENT_TIMESTAMP "
                 "WHERE id=? AND token_hash=? AND revoked_at IS NULL "
+                "AND (expires_at IS NULL OR COALESCE(julianday(expires_at) > julianday(?), 0)) "
                 "AND EXISTS ("
                 "SELECT 1 FROM profiles p LEFT JOIN accounts a ON a.profile_id=p.id "
                 "WHERE p.id=? AND p.status='active' AND COALESCE(a.status,'active')='active'"
                 ")",
-                (found["id"], resolved_hash, found["profile_id"]),
+                (found["id"], resolved_hash, now_iso, found["profile_id"]),
             ).rowcount
     else:
         updated = con.execute(
             "UPDATE api_tokens SET last_used_at=CURRENT_TIMESTAMP "
             "WHERE id=? AND token_hash=? AND revoked_at IS NULL "
+            "AND (expires_at IS NULL OR COALESCE(julianday(expires_at) > julianday(?), 0)) "
             "AND EXISTS ("
             "SELECT 1 FROM profiles p LEFT JOIN accounts a ON a.profile_id=p.id "
             "WHERE p.id=? AND p.status='active' AND COALESCE(a.status,'active')='active'"
             ")",
-            (found["id"], expected_hash, found["profile_id"]),
+            (found["id"], expected_hash, now_iso, found["profile_id"]),
         ).rowcount
     if not updated:
         con.rollback()
@@ -2969,6 +3276,12 @@ def _complete_api_token_auth(
         ).fetchone()
         account_id = owner["id"] if owner is not None else None
     con.commit()
+    token_scope = (
+        found["scope"]
+        if found["scope"] in ALLOWED_API_TOKEN_SCOPES
+        else "read_write"
+    )
+    token_expires_at = found["expires_at"]
     _store_cached_token_digest(
         cache_key,
         _CachedTokenDigest(
@@ -2976,6 +3289,8 @@ def _complete_api_token_auth(
             token_id=int(found["id"]),
             profile_id=found["profile_id"],
             account_id=account_id,
+            scope=token_scope,
+            expires_at=token_expires_at,
         ),
     )
     return {
@@ -2983,6 +3298,8 @@ def _complete_api_token_auth(
         "name": found["name"],
         "profile_id": found["profile_id"],
         "token_hash": resolved_hash,
+        "scope": token_scope,
+        "expires_at": token_expires_at,
     }
 
 
@@ -2993,12 +3310,25 @@ def migrate_legacy_api_tokens(legacy_rows: list[dict]):
             con.rollback()
             return
         for token in legacy_rows:
+            raw_scope = token.get("scope")
+            migrated_scope = (
+                raw_scope if raw_scope in ALLOWED_API_TOKEN_SCOPES else "read_write"
+            )
             con.execute(
-                "INSERT OR IGNORE INTO api_tokens(id,profile_id,name,token_prefix,token_hash,created_at,last_used_at,revoked_at) "
-                "VALUES(?,?,?,?,?,?,?,?)",
+                "INSERT OR IGNORE INTO api_tokens("
+                "id,profile_id,name,token_prefix,token_hash,scope,expires_at,created_at,last_used_at,revoked_at"
+                ") VALUES(?,?,?,?,?,?,?,?,?,?)",
                 (
-                    token["id"], "legacy", token["name"], token["token_prefix"],
-                    token["token_hash"], token["created_at"], token["last_used_at"], token["revoked_at"],
+                    token["id"],
+                    "legacy",
+                    token["name"],
+                    token["token_prefix"],
+                    token["token_hash"],
+                    migrated_scope,
+                    token.get("expires_at"),
+                    token["created_at"],
+                    token["last_used_at"],
+                    token["revoked_at"],
                 ),
             )
         con.execute(
@@ -3019,7 +3349,7 @@ def profile_ids(active_only: bool = True) -> list[str]:
         return [row[0] for row in con.execute(f"SELECT id FROM profiles {where} ORDER BY created_at,id")]
 
 
-def profiles_journal_summary(*, include_recovery_hold: bool = False) -> list[dict]:
+def profiles_journal_summary(*, include_recovery_hold: bool = True) -> list[dict]:
     from .backups import _profile_id_from_profiles_entry
     from .database import is_profile_tombstoned
     from .tenancy import profile_database_path
@@ -3074,9 +3404,9 @@ def profiles_journal_summary(*, include_recovery_hold: bool = False) -> list[dic
             legacy_entry["has_recovery_hold"] = _safe_has_recovery_hold("legacy")
         rows.insert(0, legacy_entry)
         seen_ids.add("legacy")
+    unattached_ids: set[str] = set()
     profiles_dir = Path(settings.db).parent / "profiles"
     if profiles_dir.is_dir() and not profiles_dir.is_symlink():
-        unattached_ids: set[str] = set()
         try:
             for entry in profiles_dir.iterdir():
                 if entry.is_symlink() or not entry.is_file():
@@ -3086,30 +3416,44 @@ def profiles_journal_summary(*, include_recovery_hold: bool = False) -> list[dic
                     unattached_ids.add(pid)
         except OSError:
             pass
-        for pid in sorted(unattached_ids):
-            try:
-                if is_profile_tombstoned(pid):
-                    continue
-            except ValueError:
-                continue
-            has_journal = _safe_has_restore_journal(pid)
-            if not has_journal and not profile_database_path(pid).is_file():
-                continue
-            seen_ids.add(pid)
-            rows.append(
-                {
-                    "profile_id": pid,
-                    "profile_display_name": "",
-                    "profile_status": "unattached",
-                    "account_id": None,
-                    "username": None,
-                    "account_display_name": None,
-                    "account_status": None,
-                    "has_restore_journal": has_journal,
-                }
-            )
     if include_recovery_hold:
-        for entry in rows:
-            if "has_recovery_hold" not in entry:
-                entry["has_recovery_hold"] = _safe_has_recovery_hold(entry["profile_id"])
+        configured_backup = str(settings.backup_dir or "").strip()
+        backup_base = (
+            Path(configured_backup)
+            if configured_backup
+            else Path(settings.db).parent / "backups"
+        )
+        if backup_base.is_dir() and not backup_base.is_symlink():
+            try:
+                for entry in backup_base.iterdir():
+                    if entry.is_symlink() or not entry.is_dir():
+                        continue
+                    if re.fullmatch(r"[0-9a-f]{32}", entry.name) and entry.name not in seen_ids:
+                        unattached_ids.add(entry.name)
+            except OSError:
+                pass
+    for pid in sorted(unattached_ids):
+        try:
+            if is_profile_tombstoned(pid):
+                continue
+        except ValueError:
+            continue
+        has_journal = _safe_has_restore_journal(pid)
+        has_hold = _safe_has_recovery_hold(pid) if include_recovery_hold else False
+        if not has_journal and not has_hold and not profile_database_path(pid).is_file():
+            continue
+        seen_ids.add(pid)
+        unattached_entry = {
+            "profile_id": pid,
+            "profile_display_name": "",
+            "profile_status": "unattached",
+            "account_id": None,
+            "username": None,
+            "account_display_name": None,
+            "account_status": None,
+            "has_restore_journal": has_journal,
+        }
+        if include_recovery_hold:
+            unattached_entry["has_recovery_hold"] = has_hold
+        rows.append(unattached_entry)
     return rows
