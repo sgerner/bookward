@@ -2234,19 +2234,32 @@ def reset_profile_history(profile_id: str | None = None) -> dict:
 
 
 def link_oidc_identity(account_id: str, issuer: str, subject: str, email: str = "") -> None:
+    clean_email = email.strip()[:320]
+    changed = False
     with auth_connect() as con:
         con.execute("BEGIN IMMEDIATE")
         existing = con.execute(
-            "SELECT account_id FROM oidc_identities WHERE issuer=? AND subject=?",
+            "SELECT id, account_id, email FROM oidc_identities WHERE issuer=? AND subject=?",
             (issuer, subject),
         ).fetchone()
         if existing and existing["account_id"] != account_id:
             con.rollback()
             raise PermissionError("This identity is already linked to another account.")
-        con.execute(
-            "INSERT OR IGNORE INTO oidc_identities(account_id,issuer,subject,email) VALUES(?,?,?,?)",
-            (account_id, issuer, subject, email[:320]),
-        )
+        if existing:
+            if clean_email and not str(existing["email"] or "").strip():
+                con.execute(
+                    "UPDATE oidc_identities SET email=? WHERE id=?",
+                    (clean_email, existing["id"]),
+                )
+                changed = True
+        else:
+            con.execute(
+                "INSERT INTO oidc_identities(account_id,issuer,subject,email) VALUES(?,?,?,?)",
+                (account_id, issuer, subject, clean_email),
+            )
+            changed = True
+    if changed:
+        invalidate_auth_caches(account_id=account_id)
 
 
 def auth_methods(account_id: str):
@@ -2318,12 +2331,102 @@ def account_for_oidc_identity(issuer: str, subject: str):
     return resolution.account if resolution.status == "active" else None
 
 
+_PLACEHOLDER_OIDC_DISPLAY_NAMES: frozenset[str] = frozenset({"", "SSO user"})
+
+
+def refresh_oidc_identity(
+    issuer: str,
+    subject: str,
+    email: str = "",
+    display_name: str = "",
+) -> OidcIdentityResolution:
+    from .database import is_profile_tombstoned
+
+    clean_email = email.strip()[:320]
+    clean_display = display_name.strip()[:160]
+    if clean_display in _PLACEHOLDER_OIDC_DISPLAY_NAMES:
+        clean_display = ""
+    candidate_display = (clean_display or clean_email)[:160]
+    mutated_account_id: str | None = None
+    mutated_profile_id: str | None = None
+
+    with auth_connect() as con:
+        con.execute("BEGIN IMMEDIATE")
+        found = con.execute(
+            "SELECT a.*, p.status AS profile_status, p.display_name AS profile_display_name, "
+            "i.id AS identity_id, i.email AS identity_email "
+            "FROM oidc_identities i "
+            "JOIN accounts a ON a.id=i.account_id "
+            "JOIN profiles p ON p.id=a.profile_id "
+            "WHERE i.issuer=? AND i.subject=?",
+            (issuer, subject),
+        ).fetchone()
+        if not found:
+            con.rollback()
+            return OidcIdentityResolution(status="unlinked", account=None)
+        profile_id = str(found["profile_id"])
+        if (
+            found["status"] != "active"
+            or found["profile_status"] != "active"
+            or is_profile_tombstoned(profile_id)
+        ):
+            con.rollback()
+            return OidcIdentityResolution(status="disabled", account=None)
+
+        stored_email = str(found["identity_email"] or "")
+        email_changed = bool(clean_email) and stored_email != clean_email
+        stored_account_display = str(found["display_name"] or "")
+        account_display_changed = (
+            bool(candidate_display)
+            and stored_account_display.strip() in _PLACEHOLDER_OIDC_DISPLAY_NAMES
+            and stored_account_display != candidate_display
+        )
+        stored_profile_display = str(found["profile_display_name"] or "")
+        profile_display_changed = (
+            bool(candidate_display)
+            and stored_profile_display.strip() in _PLACEHOLDER_OIDC_DISPLAY_NAMES
+            and stored_profile_display != candidate_display
+        )
+
+        if not (email_changed or account_display_changed or profile_display_changed):
+            con.rollback()
+            return OidcIdentityResolution(status="active", account=_account(found))
+
+        if email_changed:
+            con.execute(
+                "UPDATE oidc_identities SET email=? WHERE id=?",
+                (clean_email, found["identity_id"]),
+            )
+        if account_display_changed:
+            con.execute(
+                "UPDATE accounts SET display_name=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                (candidate_display, found["id"]),
+            )
+        if profile_display_changed:
+            con.execute(
+                "UPDATE profiles SET display_name=? WHERE id=?",
+                (candidate_display, profile_id),
+            )
+        refreshed = con.execute("SELECT * FROM accounts WHERE id=?", (found["id"],)).fetchone()
+        con.commit()
+        mutated_account_id = str(found["id"])
+        mutated_profile_id = profile_id
+        account = _account(refreshed)
+
+    invalidate_auth_caches(account_id=mutated_account_id, profile_id=mutated_profile_id)
+    return OidcIdentityResolution(status="active", account=account)
+
+
 def create_oidc_account(issuer: str, subject: str, email: str = "", display_name: str = ""):
     from .database import is_profile_tombstoned
 
     profile_id = uuid.uuid4().hex
     account_id = uuid.uuid4().hex
-    display = (display_name.strip() or email.strip() or "SSO user")[:160]
+    clean_email = email.strip()[:320]
+    clean_display = display_name.strip()[:160]
+    if clean_display in _PLACEHOLDER_OIDC_DISPLAY_NAMES:
+        clean_display = ""
+    display = (clean_display or clean_email or "SSO user")[:160]
     stable_login = oidc_surrogate_username(issuer, subject)
     with auth_connect() as con:
         con.execute("BEGIN IMMEDIATE")
@@ -2349,7 +2452,7 @@ def create_oidc_account(issuer: str, subject: str, email: str = "", display_name
         )
         con.execute(
             "INSERT INTO oidc_identities(account_id,issuer,subject,email) VALUES(?,?,?,?)",
-            (account_id, issuer, subject, email[:320]),
+            (account_id, issuer, subject, clean_email),
         )
         found = con.execute("SELECT * FROM accounts WHERE id=?", (account_id,)).fetchone()
         return _account(found)
