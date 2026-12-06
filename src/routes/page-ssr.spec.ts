@@ -1246,6 +1246,12 @@ describe("+page.svelte URL state & Read history initial render", () => {
     });
     expect(settingsRender.body).toContain('id="csv-import-settings"');
     expect(settingsRender.body).toContain('action="?/importCsv"');
+    expect(settingsRender.body).toContain(
+      'accept=".csv,.tsv,.txt,text/csv,text/tab-separated-values,text/plain"',
+    );
+    expect(settingsRender.body).toContain(
+      "plain-text <code>.txt</code> TSV exports",
+    );
   });
 
   it("renders SSR pending action notices as 'In progress' and marks matching header and Settings controls busy", async () => {
