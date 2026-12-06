@@ -54,6 +54,12 @@ import {
 } from "#lib/server/recommendations.js";
 import { hasCachedFormData, requestFormData } from "#lib/server/request-context.js";
 import { z } from "zod";
+import {
+  DEFAULT_API_TOKEN_EXPIRATION,
+  DEFAULT_API_TOKEN_SCOPE,
+  validateCustomApiTokenDate,
+  type ApiTokenScope,
+} from "#lib/api-tokens.js";
 import { fallbackBackupStatus, type BackupStatus } from "#lib/backup-status.js";
 import {
   INVALID_LLM_RERANK_MODE_MESSAGE,
@@ -147,6 +153,13 @@ type Overview = {
     goodreads_rss_last_error?: string;
     librarr_media_type: "ebook" | "audiobook";
     google_books_api_key_set?: boolean;
+    associations?: {
+      openlibrary_enabled: boolean;
+      openlibrary_contact: string;
+      librarything_enabled: boolean;
+      librarything_api_key_set: boolean;
+      google_books_api_key_set: boolean;
+    };
     source_sync_interval_hours: number;
     digest: DigestSettings;
     llm_rerank?: {
@@ -166,6 +179,8 @@ type Overview = {
       id: number;
       name: string;
       token_prefix: string;
+      scope?: "read" | "read_write";
+      expires_at?: string | null;
       created_at: string;
       last_used_at: string | null;
       revoked_at: string | null;
@@ -344,6 +359,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         ...status,
         recovery_hold: Boolean(status.recovery_hold),
         recovery_hold_at: status.recovery_hold_at ?? null,
+        retention_paused: Boolean(status.retention_paused ?? status.recovery_hold),
       }))
       .catch(() => fallbackBackupStatus);
   const digestFlagged = url.searchParams.get("digest") === "1";
@@ -363,13 +379,23 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
   }
   const hasDigestReview = Boolean(digestPeriod && review);
   const hasDigestReviewOnDiscover = activeView === "discover" && hasDigestReview;
+  const isDigestThresholdPreview =
+    activeView === "discover" &&
+    url.searchParams.get("digest") === "1" &&
+    !url.searchParams.has("digest_period");
   const shouldTrackDiscoverRun =
     activeView === "discover" &&
     !hasDigestReviewOnDiscover &&
+    !isDigestThresholdPreview &&
     !isDataRequest &&
     trackImpressions;
+  const isUntrackedDiscoverLoad =
+    activeView === "discover" &&
+    !hasDigestReviewOnDiscover &&
+    !isDigestThresholdPreview &&
+    !shouldTrackDiscoverRun;
   const overviewPath = buildEngineOverviewPath({
-    view: activeView,
+    view: isUntrackedDiscoverLoad ? "sources" : activeView,
     filter: decisionFilter,
     recommendationLimit: 24,
     decisionLimit: 24,
@@ -377,7 +403,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
       activeView === "discover" && !hasDigestReviewOnDiscover
         ? shouldTrackDiscoverRun
         : undefined,
-    trackRecommendations: !hasDigestReviewOnDiscover,
+    trackRecommendations: !hasDigestReview,
   });
   const overviewRequest = engine<Overview>(overviewPath);
   const isDigestPreviewRequested =
@@ -619,11 +645,12 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     shortlistCount: mappedOverview.shortlistCount,
     candidateCount: mappedOverview.candidateCount,
     acceptedCandidateCount: mappedOverview.acceptedCandidateCount,
+    recommendedCandidateCount: mappedOverview.recommendedCandidateCount,
     priorDecisionCount: mappedOverview.priorDecisionCount,
     preparation: mappedOverview.preparation,
     overviewJobs: mappedOverview.overviewJobs,
     hydrated:
-      activeView === "discover" && !hasDigestReviewOnDiscover && !shouldTrackDiscoverRun
+      isUntrackedDiscoverLoad
         ? { ...mappedOverview.hydrated, discover: true }
         : mappedOverview.hydrated,
     backupStatus,
@@ -858,7 +885,9 @@ const updateSourceLifecycle = async (
     return fail(engineStatus(error), { message: message(error) });
   }
 };
-type SyncedShelves = Partial<Record<"to-read" | "currently-reading", number>>;
+type SyncedShelves = Partial<
+  Record<"to-read" | "currently-reading" | "did-not-finish", number>
+>;
 
 function formatSyncedShelvesSummary(
   shelves?: SyncedShelves | null,
@@ -870,11 +899,16 @@ function formatSyncedShelvesSummary(
       0,
       Math.trunc(Number(shelves["currently-reading"] ?? 0) || 0),
     );
-    const total = toRead + currentlyReading;
+    const didNotFinish = Math.max(
+      0,
+      Math.trunc(Number(shelves["did-not-finish"] ?? 0) || 0),
+    );
+    const total = toRead + currentlyReading + didNotFinish;
     if (total > 0) {
       const parts: string[] = [];
       if (toRead > 0) parts.push(`${toRead} to-read`);
       if (currentlyReading > 0) parts.push(`${currentlyReading} currently-reading`);
+      if (didNotFinish > 0) parts.push(`${didNotFinish} did-not-finish`);
       const shelfNoun = total === 1 ? "shelf book" : "shelf books";
       return `${total} ${shelfNoun} (${parts.join(", ")})`;
     }
@@ -911,7 +945,8 @@ async function handleCsvImport(request: Request) {
       job_id?: string | number | null;
     }>(
       "/api/import/csv",
-      { method: "POST", body },
+      { method: "POST", body, signal: request.signal },
+      120_000,
     );
     const provider = formatReadingSourceProvider(result.source);
     const noun = result.imported === 1 ? "book" : "books";
@@ -957,10 +992,12 @@ async function handleCsvImport(request: Request) {
 }
 type OpmlEngineResponse = {
   imported: number;
+  reactivated?: number;
   duplicates: number;
   skipped: number;
   skip_reasons?: Array<{ url: string; reason: string }>;
   job_id?: string | null;
+  candidate_eligibility?: unknown;
 };
 async function handleOpmlImport(request: Request) {
   let incoming: FormData;
@@ -994,8 +1031,12 @@ async function handleOpmlImport(request: Request) {
       body,
     });
     const imported = Math.max(0, Number(result.imported ?? 0));
+    const reactivated = Math.max(0, Number(result.reactivated ?? 0));
     const duplicates = Math.max(0, Number(result.duplicates ?? 0));
     const skipped = Math.max(0, Number(result.skipped ?? 0));
+    const candidateEligibility = toCandidateEligibilityDelta(
+      result.candidate_eligibility,
+    );
     const skipReasons = Array.isArray(result.skip_reasons)
       ? result.skip_reasons.slice(0, 25).map((entry) => ({
           url: String(entry?.url ?? ""),
@@ -1010,24 +1051,30 @@ async function handleOpmlImport(request: Request) {
       notes.push(`${skipped} skipped`);
     }
     const suffix = notes.length ? ` (${notes.join(", ")})` : "";
-    const noun =
+    const sourceNoun = (count: number) =>
       lifecycle === "one_time"
-        ? imported === 1
+        ? count === 1
           ? "one-time import"
           : "one-time imports"
-        : imported === 1
+        : count === 1
           ? "permanent source"
           : "permanent sources";
     const summary =
-      imported > 0
-        ? `Added ${imported} ${noun}${suffix}; background scan queued.`
-        : `No new sources added${suffix}.`;
+      imported > 0 && reactivated > 0
+        ? `Added ${imported} ${sourceNoun(imported)} and reactivated ${reactivated} paused ${sourceNoun(reactivated)}${suffix}; background scan queued.`
+        : imported > 0
+          ? `Added ${imported} ${sourceNoun(imported)}${suffix}; background scan queued.`
+          : reactivated > 0
+            ? `Reactivated ${reactivated} paused ${sourceNoun(reactivated)}${suffix}; background scan queued.`
+            : `No new sources added${suffix}.`;
     return withQueuedJobId(
       {
         message: summary,
-        ...(imported > 0 ? { reloadWorkspace: true } : {}),
+        ...(imported > 0 || reactivated > 0 ? { reloadWorkspace: true } : {}),
+        ...(candidateEligibility ? { delta: { candidateEligibility } } : {}),
         opmlImport: {
           imported,
+          ...(reactivated > 0 ? { reactivated } : {}),
           duplicates,
           skipped,
           skipReasons,
@@ -1230,22 +1277,43 @@ export const actions: Actions = {
     }
   },
   createApiToken: async ({ request }) => {
-    const name = z.string().trim().min(1).max(100).safeParse(
-      (await request.formData()).get("name"),
-    );
+    const data = await request.formData();
+    const name = z.string().trim().min(1).max(100).safeParse(data.get("name"));
     if (!name.success) return fail(400, { message: "Give the API token a name." });
+    const scope = z.enum(["read", "read_write"]).safeParse(
+      data.get("scope") ?? DEFAULT_API_TOKEN_SCOPE,
+    );
+    if (!scope.success) return fail(400, { message: "Choose a valid API token scope." });
+    const expiration = z
+      .enum(["7d", "30d", "90d", "1y", "custom", "never"])
+      .safeParse(data.get("expiration") ?? DEFAULT_API_TOKEN_EXPIRATION);
+    if (!expiration.success)
+      return fail(400, { message: "Choose a valid API token expiration." });
+    const customExpiration =
+      expiration.data === "custom"
+        ? validateCustomApiTokenDate(formText(data, "expires_at"))
+        : null;
+    if (customExpiration && !customExpiration.ok)
+      return fail(400, { message: customExpiration.message });
     try {
       const result = await engine<{
         id?: number;
         name?: string;
         token_prefix?: string;
+        scope?: ApiTokenScope;
+        expires_at?: string | null;
         created_at?: string;
         last_used_at?: string | null;
         revoked_at?: string | null;
         token: string;
       }>("/api/settings/api-tokens", {
         method: "POST",
-        body: JSON.stringify({ name: name.data }),
+        body: JSON.stringify({
+          name: name.data,
+          scope: scope.data,
+          expiration: expiration.data,
+          ...(customExpiration?.ok ? { expires_at: customExpiration.value } : {}),
+        }),
       });
       const tokenMetadata =
         typeof result.id === "number"
@@ -1256,6 +1324,8 @@ export const actions: Actions = {
                 typeof result.token_prefix === "string"
                   ? result.token_prefix
                   : result.token.slice(0, 12),
+              scope: result.scope ?? scope.data,
+              expires_at: result.expires_at ?? null,
               created_at:
                 typeof result.created_at === "string"
                   ? result.created_at
@@ -1290,7 +1360,17 @@ export const actions: Actions = {
         delta: {
           apiTokenRevokedId: id.data,
           ...(Array.isArray(result?.tokens)
-            ? { profile: { api_tokens: result.tokens } }
+            ? {
+                profile: {
+                  api_tokens: result.tokens
+                    .filter((token) => !token.revoked_at)
+                    .map((token) => ({
+                      ...token,
+                      scope: token.scope ?? "read_write",
+                      expires_at: token.expires_at ?? null,
+                    })),
+                },
+              }
             : {}),
         },
       };
@@ -1477,7 +1557,10 @@ export const actions: Actions = {
       });
     }
     if (!parsedReadAt.ok) {
-      return fail(400, { message: parsedReadAt.message });
+      return fail(400, {
+        message: parsedReadAt.message,
+        fieldErrors: { read_at: parsedReadAt.message },
+      });
     }
     try {
       const result = await engine<{
@@ -1485,6 +1568,8 @@ export const actions: Actions = {
         read_id?: number;
         title?: string;
         author?: string;
+        additional_authors?: string;
+        isbn?: string;
         rating?: number | null;
         read_at?: string | null;
         source?: string;
@@ -1534,6 +1619,10 @@ export const actions: Actions = {
                 candidate_id: id.data,
                 title: typeof result.title === "string" ? result.title : "",
                 author: typeof result.author === "string" ? result.author : "",
+                ...(typeof result.additional_authors === "string"
+                  ? { additional_authors: result.additional_authors }
+                  : {}),
+                ...(typeof result.isbn === "string" ? { isbn: result.isbn } : {}),
                 rating: result.rating ?? rating ?? null,
                 read_at:
                   result.read_at !== undefined
@@ -1586,16 +1675,20 @@ export const actions: Actions = {
     const confirmZeroMatch = ["1", "true"].includes(formText(data, "confirmZeroMatch").toLowerCase());
     if (!url.success || !label.success)
       return fail(400, { message: "Add a valid name and public URL." });
-    const name = label.data ?? new URL(url.data).hostname.replace(/^www\./i, "");
     try {
       const preview = await engine<{
         count: number;
         raw_count?: number;
         untagged_count?: number;
         url?: string;
+        title?: string;
       }>("/api/sources/preview", {
         method: "POST",
-        body: JSON.stringify({ url: url.data, filters }),
+        body: JSON.stringify({
+          url: url.data,
+          filters,
+          ...(lifecycle === "one_time" ? { lifecycle } : {}),
+        }),
       });
       const untaggedCount =
         typeof preview.untagged_count === "number" ? preview.untagged_count : 0;
@@ -1603,6 +1696,19 @@ export const actions: Actions = {
         typeof preview.raw_count === "number"
           ? preview.raw_count
           : preview.count + untaggedCount;
+      const previewTitle =
+        typeof preview.title === "string"
+          ? preview.title
+              .replace(/[\u0000-\u001f\u007f-\u009f]/g, " ")
+              .replace(/\s+/g, " ")
+              .trim()
+              .slice(0, 100)
+          : "";
+      const name =
+        label.data ??
+        (previewTitle.length >= 2
+          ? previewTitle
+          : new URL(url.data).hostname.replace(/^www\./i, "").replace(/\.$/, ""));
       const hasDeferredUntagged =
         filters.include_genres.length > 0 && untaggedCount > 0 && rawCount > 0;
       const hasFilters = Boolean(filters.include_genres.length || filters.exclude_genres.length);
@@ -1632,8 +1738,10 @@ export const actions: Actions = {
           : url.data;
       const created = await engine<{
         id?: number;
+        reactivated?: boolean;
         job_id?: string | number | null;
         source?: Overview["sources"][number] | null;
+        candidate_eligibility?: unknown;
       }>("/api/sources", {
         method: "POST",
         body: JSON.stringify({
@@ -1644,6 +1752,10 @@ export const actions: Actions = {
         }),
       });
       const jobId = normalizeQueuedJobId(created?.job_id);
+      const reactivated = Boolean(created?.reactivated);
+      const candidateEligibility = toCandidateEligibilityDelta(
+        created?.candidate_eligibility,
+      );
       const detectedSummary =
         filters.include_genres.length > 0 && untaggedCount > 0
           ? preview.count > 0
@@ -1668,12 +1780,36 @@ export const actions: Actions = {
               last_attempted_at: null,
             })
           : null;
-      const messageText = zeroMatch
-        ? `Zero-match ${lifecycle === "one_time" ? "one-time import" : "permanent source"} confirmed and added; its first scan is queued (0 of ${rawCount} book${rawCount === 1 ? "" : "s"} matched).`
-        : `${lifecycle === "one_time" ? "One-time import" : "Permanent source"} added; its first scan is queued (${detectedSummary}).`;
+      const lifecycleLabel =
+        lifecycle === "one_time" ? "one-time import" : "permanent source";
+      const capitalizedLifecycleLabel =
+        lifecycle === "one_time" ? "One-time import" : "Permanent source";
+      const messageText = reactivated
+        ? zeroMatch
+          ? `Zero-match ${lifecycleLabel} confirmed and reactivated; a fresh scan is queued (0 of ${rawCount} book${rawCount === 1 ? "" : "s"} matched).`
+          : `${capitalizedLifecycleLabel} reactivated; a fresh scan is queued (${detectedSummary}).`
+        : zeroMatch
+          ? `Zero-match ${lifecycleLabel} confirmed and added; its first scan is queued (0 of ${rawCount} book${rawCount === 1 ? "" : "s"} matched).`
+          : `${capitalizedLifecycleLabel} added; its first scan is queued (${detectedSummary}).`;
+      const deltaPayload = {
+        ...(sourceUpsert ? { sourceUpsert } : {}),
+        ...(reactivated && typeof sourceUpsert?.id === "number"
+          ? {
+              sourceToggle: {
+                id: sourceUpsert.id,
+                enabled: 1,
+                isDefault: false,
+                demotedCandidates: 0,
+                affectedRecommended: 0,
+                purgedDemo: 0,
+              },
+            }
+          : {}),
+        ...(candidateEligibility ? { candidateEligibility } : {}),
+      };
       return {
         message: messageText,
-        ...(sourceUpsert ? { delta: { sourceUpsert } } : {}),
+        ...(Object.keys(deltaPayload).length > 0 ? { delta: deltaPayload } : {}),
         ...(jobId ? { job_id: jobId } : {}),
         ...(jobId && typeof created?.id === "number" ? { source_id: created.id } : {}),
       };
@@ -1952,6 +2088,10 @@ export const actions: Actions = {
     const submittedUrlRaw = formText(data, "url");
     const currentUrlRaw = formText(data, "currentUrl");
     const intent = formText(data, "intent") || "save";
+    const sourceLifecycle = z
+      .enum(["permanent", "one_time"])
+      .catch("permanent")
+      .parse(data.get("lifecycle"));
     const confirmZeroMatch = ["1", "true"].includes(
       formText(data, "confirmZeroMatch").toLowerCase(),
     );
@@ -1989,6 +2129,7 @@ export const actions: Actions = {
           raw_count?: number;
           untagged_count?: number;
           url?: string;
+          sample?: Array<{ title?: unknown; author?: unknown }>;
         }>(
           "/api/sources/preview",
           {
@@ -1996,6 +2137,9 @@ export const actions: Actions = {
             body: JSON.stringify({
               url: targetUrl,
               filters,
+              ...(sourceLifecycle === "one_time"
+                ? { lifecycle: sourceLifecycle }
+                : {}),
             }),
           },
         );
@@ -2013,6 +2157,27 @@ export const actions: Actions = {
             : preview.count + previewUntaggedCount;
 
         if (intent === "preview") {
+          const sample = Array.isArray(preview.sample)
+            ? preview.sample
+                .slice(0, 5)
+                .flatMap((item) => {
+                  const title =
+                    typeof item?.title === "string"
+                      ? item.title.replace(/\s+/g, " ").trim().slice(0, 300)
+                      : "";
+                  if (!title) return [];
+                  const rawAuthor =
+                    typeof item?.author === "string"
+                      ? item.author.replace(/\s+/g, " ").trim().slice(0, 200)
+                      : "";
+                  const author = ["unknown", "unknown author"].includes(
+                    rawAuthor.toLowerCase(),
+                  )
+                    ? ""
+                    : rawAuthor;
+                  return [{ title, author }];
+                })
+            : [];
           const messageText =
             hasIncludeGenres && previewUntaggedCount > 0 && previewRawCount > 0
               ? previewCount === 0
@@ -2033,6 +2198,7 @@ export const actions: Actions = {
               untaggedCount: previewUntaggedCount,
               includeGenres: includeGenresRaw,
               excludeGenres: excludeGenresRaw,
+              ...(sample.length ? { sample } : {}),
             },
           };
         }
@@ -2619,10 +2785,18 @@ export const actions: Actions = {
     const backend = z
       .enum(["local", "fastembed", "ollama", "openai-compatible"])
       .safeParse(data.get("backend"));
-    const model = z.string().trim().min(2).safeParse(data.get("model"));
+    const rawModel =
+      backend.success && backend.data === "local"
+        ? String(data.get("model") || "hashing-768")
+        : data.get("model");
+    const model = z.string().trim().min(2).safeParse(rawModel);
     if (!backend.success || !model.success)
       return fail(400, { message: "Choose an embedding backend and model." });
-    const submittedUrl = String(data.get("url") || "");
+    const rawUrl = String(data.get("url") || "");
+    const submittedUrl =
+      backend.data === "ollama" && !rawUrl.trim()
+        ? "http://ollama:11434"
+        : rawUrl;
     const clearApiKey = data.get("clearApiKey") === "on";
     const submittedKey = clearApiKey ? "" : String(data.get("apiKey") || "");
     try {
@@ -2630,7 +2804,7 @@ export const actions: Actions = {
         saved?: boolean;
         rebuild_job_id?: string | number | null;
         job_id?: string | number | null;
-        embedding?: { model?: string };
+        embedding?: { checked?: boolean; model?: string };
         settings?: {
           embedding_backend?: string;
           embedding_model?: string;
@@ -2667,11 +2841,14 @@ export const actions: Actions = {
       const rebuildJobId = normalizeQueuedJobId(
         saved?.rebuild_job_id ?? saved?.job_id,
       );
+      const checked = saved?.embedding?.checked !== false;
       return withQueuedJobId(
         {
           message: rebuildJobId
             ? "Embedding provider saved and checked. Embedding rebuild queued."
-            : "Embedding provider saved and checked.",
+            : checked
+              ? "Embedding provider saved and checked."
+              : "Embedding provider saved.",
           delta: {
             profile: {
               embedding_backend:
@@ -2686,6 +2863,71 @@ export const actions: Actions = {
         },
         rebuildJobId,
       );
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
+  testEmbeddings: async ({ request }) => {
+    const data = await request.formData();
+    const backend = z
+      .enum(["local", "fastembed", "ollama", "openai-compatible"])
+      .safeParse(data.get("backend"));
+    const rawModel =
+      backend.success && backend.data === "local"
+        ? String(data.get("model") || "hashing-768")
+        : data.get("model");
+    const model = z.string().trim().min(2).safeParse(rawModel);
+    if (!backend.success || !model.success) {
+      return fail(400, { message: "Choose an embedding backend and model." });
+    }
+    const rawUrl = String(data.get("url") || "").trim();
+    const submittedUrl =
+      backend.data === "local" || backend.data === "fastembed"
+        ? ""
+        : backend.data === "ollama" && !rawUrl
+          ? "http://ollama:11434"
+          : rawUrl;
+    if (backend.data === "openai-compatible" && !submittedUrl) {
+      return fail(400, {
+        message: "Enter an embedding endpoint URL to test.",
+      });
+    }
+    const clearApiKey = data.get("clearApiKey") === "on";
+    const apiKey = clearApiKey ? "" : String(data.get("apiKey") || "").trim();
+    try {
+      const result = await engine<{
+        ok: boolean;
+        checked?: boolean;
+        backend?: string;
+        model?: string;
+        dimensions?: number;
+        latency_ms?: number;
+      }>(
+        "/api/settings/embeddings/test",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            backend: backend.data,
+            model: model.data,
+            url: submittedUrl,
+            api_key: apiKey || null,
+            clear_api_key: clearApiKey,
+          }),
+          ...(request.signal ? { signal: request.signal } : {}),
+        },
+        120_000,
+      );
+      const resolvedModel = result.model || model.data;
+      const metaParts = [resolvedModel];
+      if (typeof result.dimensions === "number" && result.dimensions > 0) {
+        metaParts.push(`${result.dimensions} dimensions`);
+      }
+      if (typeof result.latency_ms === "number" && result.latency_ms >= 0) {
+        metaParts.push(`${result.latency_ms} ms`);
+      }
+      return {
+        message: `Embedding connection verified (${metaParts.join(" · ")}).`,
+      };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }
@@ -2725,6 +2967,7 @@ export const actions: Actions = {
       const queuedIds = collectQueuedJobIds(
         result.job_ids?.metadata,
         result.job_ids?.read_metadata,
+        result.job_ids?.candidate_quality_recovery,
       );
       if (result.validation_status === "deferred") {
         return {
@@ -2739,6 +2982,63 @@ export const actions: Actions = {
         message: "Google Books API key verified and saved; metadata refresh queued.",
         delta,
         ...(queuedIds.length ? { job_ids: queuedIds } : {}),
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
+  clearNytKey: async () => {
+    try {
+      const result = await engine<{
+        saved: boolean;
+        api_key_set: boolean;
+      }>("/api/settings/nyt", {
+        method: "PUT",
+        body: JSON.stringify({ api_key: "" }),
+      });
+      return {
+        message: "New York Times Books API key cleared.",
+        reloadWorkspace: false,
+        delta: {
+          profile: {
+            nyt_api_key_set: Boolean(result.api_key_set),
+          },
+        },
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
+  clearLibraryThingKey: async () => {
+    try {
+      const current = await engine<{
+        openlibrary_enabled?: boolean;
+        openlibrary_contact?: string;
+        librarything_enabled?: boolean;
+      }>("/api/associations/settings");
+      const saved = await engine<{
+        saved: boolean;
+        associations?: Overview["settings"]["associations"];
+      }>("/api/associations/settings", {
+        method: "PUT",
+        body: JSON.stringify({
+          openlibrary_enabled: Boolean(current?.openlibrary_enabled),
+          openlibrary_contact: String(current?.openlibrary_contact ?? ""),
+          librarything_enabled: false,
+          librarything_api_key: "",
+          google_books_api_key: null,
+        }),
+      });
+      return {
+        message: current?.librarything_enabled
+          ? "LibraryThing API key cleared and recommendations provider disabled."
+          : "LibraryThing API key cleared.",
+        reloadWorkspace: false,
+        delta: {
+          profile: {
+            ...(saved?.associations ? { associations: saved.associations } : {}),
+          },
+        },
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
@@ -2871,19 +3171,47 @@ export const actions: Actions = {
         "/api/embeddings/rebuild",
         { method: "POST", body: "{}" },
       );
-      const job = await waitForJob(result.job_id, 20);
-      if (job.status === "complete")
+      const job = await waitForJob(result.job_id, 20, 500, true);
+      if (job.status === "complete") {
+        let skipped = false;
+        let followupJobId: string | null = null;
+        if (job.result) {
+          try {
+            const parsed = JSON.parse(job.result) as {
+              skipped?: unknown;
+              followup_job_id?: unknown;
+            };
+            skipped = Boolean(parsed?.skipped);
+            followupJobId = normalizeQueuedJobId(parsed?.followup_job_id);
+          } catch {
+            // A malformed optional result should not fail a completed rebuild.
+          }
+        }
+        if (skipped) {
+          if (followupJobId)
+            return {
+              message: `Embedding rebuild is still running (${followupJobId.slice(0, 8)}).`,
+              job_id: followupJobId,
+              pending: true,
+              reloadWorkspace: false,
+            };
+          return {
+            message: "Embedding rebuild was superseded by a newer update.",
+            reloadWorkspace: false,
+          };
+        }
         return {
           message: "Embeddings rebuilt and recommendations refreshed.",
           reloadWorkspace: true,
         };
+      }
       if (job.status === "failed")
         return fail(502, {
           message: sanitizeJobError(job.error) || "Embedding rebuild failed.",
         });
       return {
-        message: `Embedding rebuild is still running (${result.job_id.slice(0, 8)}).`,
-        job_id: result.job_id,
+        message: `Embedding rebuild is still running (${(job.job_id ?? result.job_id).slice(0, 8)}).`,
+        job_id: job.job_id ?? result.job_id,
         pending: true,
         reloadWorkspace: false,
       };
@@ -2897,7 +3225,7 @@ export const actions: Actions = {
         method: "POST",
         body: "{}",
       });
-      const job = await waitForJob(result.job_id, 20);
+      const job = await waitForJob(result.job_id, 20, 500, true);
       if (job.status === "complete") {
         try {
           const parsed = job.result ? JSON.parse(job.result) as { errors?: unknown[] } : {};
@@ -2920,8 +3248,8 @@ export const actions: Actions = {
           message: sanitizeJobError(job.error) || "Recommendation refresh failed.",
         });
       return {
-        message: `Refresh is still running (${result.job_id.slice(0, 8)}).`,
-        job_id: result.job_id,
+        message: `Refresh is still running (${(job.job_id ?? result.job_id).slice(0, 8)}).`,
+        job_id: job.job_id ?? result.job_id,
         pending: true,
         reloadWorkspace: false,
       };
@@ -3020,8 +3348,10 @@ export const actions: Actions = {
       return fail(engineStatus(error), { message: message(error) });
     }
   },
-  retryCatalogAudit: async () => {
+  retryCatalogAudit: async (event) => {
     try {
+      const form = event?.request ? await event.request.formData() : null;
+      const retryQuarantined = form?.get("retryQuarantined") === "true";
       const queued = await engine<{
         job_id: string;
         mode?: string;
@@ -3029,7 +3359,9 @@ export const actions: Actions = {
         quality_summary?: unknown;
       }>("/api/candidates/audit", {
         method: "POST",
-        body: JSON.stringify({ retry: true }),
+        body: JSON.stringify(
+          retryQuarantined ? { retry_quarantined: true } : { retry: true },
+        ),
       });
       const job = await waitForJob(queued.job_id, 2, 250);
       if (job.status === "failed")
@@ -3074,8 +3406,12 @@ export const actions: Actions = {
           followupJobIds,
         );
       }
+      const retryMessage =
+        retryQuarantined && typeof queued.remaining === "number"
+          ? `Quarantined book retry queued in bounded 50-book batches (${queued.remaining} book${queued.remaining === 1 ? "" : "s"} remaining).`
+          : `Catalog audit retry queued (${queued.job_id.slice(0, 8)}).`;
       return {
-        message: `Catalog audit retry queued (${queued.job_id.slice(0, 8)}).`,
+        message: retryMessage,
         job_id: queued.job_id,
         pending: true,
         reloadWorkspace: false,
@@ -3094,7 +3430,7 @@ export const actions: Actions = {
                   : {}),
                 job_id: queued.job_id,
                 last_error: null,
-                can_retry: false,
+                ...(!retryQuarantined ? { can_retry: false } : {}),
               },
             },
       };
@@ -3391,17 +3727,49 @@ export const actions: Actions = {
   },
 };
 
-async function waitForJob(jobId: string, maxAttempts = 30, delayMs = 500) {
+async function waitForJob(
+  jobId: string,
+  maxAttempts = 30,
+  delayMs = 500,
+  followContinuations = false,
+) {
+  let currentJobId = jobId;
+  let latestJob = {
+    status: "queued",
+    error: null as string | null,
+    result: null as string | null,
+    job_id: currentJobId,
+  };
+  const seenJobIds = new Set([jobId]);
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     await new Promise((resolve) => setTimeout(resolve, delayMs));
     const job = await engine<{
       status: string;
       error: string | null;
       result: string | null;
-    }>(`/api/jobs/${jobId}`);
-    if (job.status === "complete" || job.status === "failed") return job;
+    }>(`/api/jobs/${currentJobId}`);
+    latestJob = { ...job, job_id: currentJobId };
+    if (job.status === "complete" || job.status === "failed") {
+      if (followContinuations && job.status === "complete" && job.result) {
+        try {
+          const result = JSON.parse(job.result) as {
+            followup_job_id?: unknown;
+            skipped?: unknown;
+          };
+          const nextJobId = normalizeQueuedJobId(result?.followup_job_id);
+          if (!result?.skipped && nextJobId && !seenJobIds.has(nextJobId)) {
+            seenJobIds.add(nextJobId);
+            currentJobId = nextJobId;
+            continue;
+          }
+        } catch {
+          // Ignore malformed optional continuation metadata.
+        }
+      }
+      return latestJob;
+    }
   }
-  return { status: "queued", error: null, result: null };
+  return latestJob;
 }
 
 type DigestJobResult = {

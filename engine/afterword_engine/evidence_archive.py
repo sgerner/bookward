@@ -6,6 +6,9 @@ import hashlib
 import json
 import math
 import re
+import threading
+import time
+import weakref
 import zlib
 from collections.abc import Callable, Iterable, Mapping
 from datetime import UTC, datetime
@@ -21,6 +24,12 @@ MAX_FIELD_BYTES = 24 * 1024
 MAX_JSON_DEPTH = 8
 MAX_VECTOR_DIMENSIONS = 8_192
 SUPPORTED_ARCHIVE_SCHEMA_VERSIONS = frozenset({1, 2})
+WORKER_YIELD_SECONDS = 0.0002
+
+
+def worker_yield() -> None:
+    if threading.current_thread() is not threading.main_thread():
+        time.sleep(WORKER_YIELD_SECONDS)
 
 _ALLOWED_VECTOR_LINK_TABLES: dict[tuple[str, str], tuple[str, str]] = {
     ("recommendation_run_evidence_vectors", "run_id"): (
@@ -53,16 +62,33 @@ def utc_now() -> str:
 
 
 class RawJsonState:
-    __slots__ = ("dirty", "root", "raw_json")
+    __slots__ = ("dirty", "_root_ref", "raw_json")
 
     def __init__(self) -> None:
         self.dirty = False
-        self.root: Any = None
+        self._root_ref: tuple[bool, Any] | None = None
         self.raw_json: bytes | None = None
+
+    @property
+    def root(self) -> Any:
+        if self._root_ref is None:
+            return None
+        is_weak, target = self._root_ref
+        return target() if is_weak else target
+
+    @root.setter
+    def root(self, value: Any) -> None:
+        if value is None:
+            self._root_ref = None
+            return
+        try:
+            self._root_ref = (True, weakref.ref(value))
+        except TypeError:
+            self._root_ref = (False, value)
 
 
 class TrackedDict(dict[str, Any]):
-    __slots__ = ("_state",)
+    __slots__ = ("_state", "__weakref__")
 
     def __init__(self, *args: Any, state: RawJsonState, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -102,7 +128,7 @@ class TrackedDict(dict[str, Any]):
 
 
 class TrackedList(list[Any]):
-    __slots__ = ("_state",)
+    __slots__ = ("_state", "__weakref__")
 
     def __init__(self, iterable: Iterable[Any] = (), *, state: RawJsonState) -> None:
         super().__init__(iterable)
@@ -674,7 +700,10 @@ def persist_vector_artifacts(
     collision_label: str,
 ) -> None:
     insert_link_sql, _ = _ALLOWED_VECTOR_LINK_TABLES[(link_table, owner_column)]
-    for descriptor, raw, artifact_hash in vector_records:
+    in_worker = threading.current_thread() is not threading.main_thread()
+    for idx, (descriptor, raw, artifact_hash) in enumerate(vector_records):
+        if in_worker and idx and idx % 64 == 0:
+            time.sleep(WORKER_YIELD_SECONDS)
         connection.execute(
             "INSERT OR IGNORE INTO recommendation_evidence_vectors("
             "artifact_hash,backend,model,dimensions,encoding,vector) "
