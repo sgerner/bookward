@@ -6636,9 +6636,14 @@ def test_update_source_guardrails_protect_builtin_association_and_seeded_default
         )
         assert to_one_time.status_code == 200
         assert to_one_time.json()["lifecycle"] == "one_time"
+        assert to_one_time.json()["job_id"] is None
         assert row(
-            "SELECT last_scanned_at FROM sources WHERE id=?", (seeded["id"],)
-        )["last_scanned_at"] is None
+            "SELECT last_scanned_at, last_status FROM sources WHERE id=?",
+            (seeded["id"],),
+        ) == {
+            "last_scanned_at": "2026-01-01T00:00:00+00:00",
+            "last_status": "ok:3",
+        }
 
         to_permanent = client.put(
             f"/api/sources/{seeded['id']}", json={"lifecycle": "permanent"}

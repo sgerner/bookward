@@ -239,6 +239,7 @@ type TrackedJobEntry = {
 	announceCompletion: boolean;
 	trackedSeq: number;
 	followupDepth: number;
+	batchDepth: number;
 	consecutivePollErrors: number;
 	inFlight: boolean;
 	abortController: AbortController | null;
@@ -598,14 +599,15 @@ export function createJobTracker(options: CreateJobTrackerOptions = {}) {
 	function registerSingleJob(
 		rawId: string,
 		input: Omit<TrackJobInput, 'jobIds'>,
-		followupDepth = 0
+		followupDepth = 0,
+		batchDepth = 0
 	): boolean {
 		const trimmed = rawId.trim();
 		if (!isUuidJobId(trimmed)) return false;
-		if ((followupDepth > 0 || input.skipIfSettled) && settledIds.has(trimmed)) {
+		if ((followupDepth > 0 || batchDepth > 0 || input.skipIfSettled) && settledIds.has(trimmed)) {
 			return false;
 		}
-		if (followupDepth === 0 && !input.skipIfSettled) {
+		if (followupDepth === 0 && batchDepth === 0 && !input.skipIfSettled) {
 			settledIds.delete(trimmed);
 		}
 		const incomingSeq = input.trackedSeq ?? 0;
@@ -657,6 +659,7 @@ export function createJobTracker(options: CreateJobTrackerOptions = {}) {
 			announceCompletion: Boolean(input.announceCompletion),
 			trackedSeq: incomingSeq,
 			followupDepth,
+			batchDepth,
 			consecutivePollErrors: 0,
 			inFlight: false,
 			abortController: null
@@ -806,7 +809,7 @@ export function createJobTracker(options: CreateJobTrackerOptions = {}) {
 						if (
 							isUuidJobId(rawBatchFollowup) &&
 							rawBatchFollowup.trim() !== entry.id &&
-							entry.followupDepth < MAX_BATCH_FOLLOWUP_DEPTH
+							entry.batchDepth < MAX_BATCH_FOLLOWUP_DEPTH
 						) {
 							registerSingleJob(
 								rawBatchFollowup,
@@ -817,26 +820,39 @@ export function createJobTracker(options: CreateJobTrackerOptions = {}) {
 									announceCompletion: entry.announceCompletion,
 									trackedSeq: entry.trackedSeq
 								},
-								entry.followupDepth + 1
+								entry.followupDepth,
+								entry.batchDepth + 1
 							);
 						}
 
 						if (entry.followupDepth < MAX_FOLLOWUP_DEPTH) {
-							for (const followupKey of ['score_job_id', 'job_id'] as const) {
+							for (const followupKey of [
+								'quality_job_id',
+								'metadata_job_id',
+								'score_job_id',
+								'job_id'
+							] as const) {
 								const followupId = result[followupKey];
 								if (isUuidJobId(followupId) && followupId.trim() !== entry.id) {
+									const kindHint =
+										followupKey === 'quality_job_id'
+											? 'candidate_quality_recovery'
+											: followupKey === 'metadata_job_id'
+												? 'metadata'
+												: followupKey === 'score_job_id' || entry.kind === 'goodreads_rss'
+													? 'score'
+													: undefined;
 									registerSingleJob(
 										followupId,
 										{
 											actionKey: entry.actionKey,
-											kindHint:
-												followupKey === 'score_job_id' || entry.kind === 'goodreads_rss'
-													? 'score'
-													: undefined,
+											kindHint,
+											sourceId: null,
 											announceCompletion: false,
 											trackedSeq: entry.trackedSeq
 										},
-										entry.followupDepth + 1
+										entry.followupDepth + 1,
+										0
 									);
 								}
 							}
@@ -1141,6 +1157,20 @@ export function createActionJobCoordinator(options: ActionJobCoordinatorOptions)
 		return trackedSeq >= minSeq;
 	}
 
+	function applySettledSources(
+		rawSources: unknown,
+		seq: number,
+		skipSourceId: number | null = null
+	): void {
+		if (!Array.isArray(rawSources)) return;
+		for (const rawSource of rawSources) {
+			const upserted = toSettledSourceRecord(rawSource);
+			if (upserted && upserted.id !== skipSourceId && isSourceFresh(upserted.id, seq)) {
+				options.applyDelta({ sourceUpsert: upserted });
+			}
+		}
+	}
+
 	function recordAction(
 		actionKey: string,
 		meta: { sourceId?: number | null } = {}
@@ -1276,6 +1306,7 @@ export function createActionJobCoordinator(options: ActionJobCoordinatorOptions)
 			}
 
 			if (kind === 'candidate_quality' || kind === 'candidate_quality_recovery') {
+				applySettledSources(result?.sources, seq);
 				if (seq >= catalogQualitySeq) {
 					if (result?.quality_summary) {
 						options.applyDelta({
@@ -1309,8 +1340,13 @@ export function createActionJobCoordinator(options: ActionJobCoordinatorOptions)
 			}
 
 			if (kind === 'metadata') {
+				applySettledSources(result?.sources, seq);
 				const updatedCount = typeof result?.metadata === 'number' ? result.metadata : 0;
-				if (!isUuidJobId(result?.score_job_id) && updatedCount > 0) {
+				if (
+					!isUuidJobId(result?.followup_job_id) &&
+					!isUuidJobId(result?.score_job_id) &&
+					updatedCount > 0
+				) {
 					needsDiscoverRefresh = true;
 				}
 				continue;
@@ -1335,10 +1371,12 @@ export function createActionJobCoordinator(options: ActionJobCoordinatorOptions)
 					job.sourceId ??
 					parseSourceJobKind(kind) ??
 					(typeof result?.source_id === 'number' ? result.source_id : null);
+				let appliedPrimary = false;
 				if (sourceId !== null && isSourceFresh(sourceId, seq)) {
 					const upserted = toSettledSourceRecord(result?.source);
 					if (upserted) {
 						options.applyDelta({ sourceUpsert: upserted });
+						appliedPrimary = true;
 					} else if (!result?.skipped && typeof result?.collected === 'number') {
 						options.applyDelta({
 							sourcePatch: {
@@ -1346,8 +1384,10 @@ export function createActionJobCoordinator(options: ActionJobCoordinatorOptions)
 								last_status: result.collected > 0 ? `ok:${result.collected}` : 'empty:0'
 							}
 						});
+						appliedPrimary = true;
 					}
 				}
+				applySettledSources(result?.sources, seq, appliedPrimary ? sourceId : null);
 				if (!isUuidJobId(result?.score_job_id)) {
 					const changed =
 						didSourceJobChangeCandidates(result) ||
@@ -1365,14 +1405,7 @@ export function createActionJobCoordinator(options: ActionJobCoordinatorOptions)
 			}
 
 			if (kind === 'sync' || kind === 'sync_due') {
-				if (Array.isArray(result?.sources)) {
-					for (const rawSource of result.sources) {
-						const upserted = toSettledSourceRecord(rawSource);
-						if (upserted && isSourceFresh(upserted.id, seq)) {
-							options.applyDelta({ sourceUpsert: upserted });
-						}
-					}
-				}
+				applySettledSources(result?.sources, seq);
 				if (result?.skipped !== 'not_due' && result?.skipped !== 'all_sources_failed') {
 					needsDiscoverRefresh = true;
 					resetsPagination = true;
@@ -1472,13 +1505,8 @@ export function createActionJobCoordinator(options: ActionJobCoordinatorOptions)
 				}
 			}
 
-			if ((kind === 'sync' || kind === 'sync_due') && Array.isArray(result?.sources)) {
-				for (const rawSource of result.sources) {
-					const upserted = toSettledSourceRecord(rawSource);
-					if (upserted && isSourceFresh(upserted.id, seq)) {
-						options.applyDelta({ sourceUpsert: upserted });
-					}
-				}
+			if (kind === 'sync' || kind === 'sync_due') {
+				applySettledSources(result?.sources, seq);
 			}
 
 			// If initial SSR load reported preparation active and the background job failed,

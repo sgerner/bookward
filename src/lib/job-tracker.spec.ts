@@ -971,4 +971,221 @@ describe('job-tracker', () => {
 
 		tracker.destroy();
 	});
+
+	it('chains quality_job_id and metadata_job_id across >4 batches, updates SourcesView in place via sourceUpsert without Discover reloads, and drops stale source records', async () => {
+		const { createActionJobCoordinator } = await import('./job-tracker');
+
+		const QUALITY_BATCH_UUIDS = Array.from(
+			{ length: 6 },
+			(_, idx) => `11111111-2222-4333-8444-${String(idx + 1).padStart(12, '0')}`
+		);
+		const META_BATCH_1_UUID = '22222222-3333-4444-8555-000000000001';
+		const META_BATCH_2_UUID = '22222222-3333-4444-8555-000000000002';
+		const FINAL_SCORE_UUID = '33333333-4444-4555-8666-000000000001';
+
+		let activeView: 'discover' | 'sources' | 'settings' | 'decisions' | 'saved' = 'sources';
+		const appliedDeltas: Array<Record<string, unknown>> = [];
+		const discoverRefreshes: Array<{ resetPagination: boolean; refreshDecisions: boolean }> = [];
+
+		const fetchMock = vi
+			.fn()
+			// 1. Initial source:21 scan returns ok:60, chains quality_job_id -> QUALITY_BATCH_UUIDS[0]
+			.mockResolvedValueOnce(
+				Response.json({
+					id: SOURCE_UUID,
+					kind: 'source:21',
+					status: 'complete',
+					result: {
+						collected: 60,
+						scored: 50,
+						source_id: 21,
+						source: {
+							id: 21,
+							name: 'Large Sci-Fi Feed',
+							url: 'https://books.example/scifi.xml',
+							enabled: 1,
+							kind: 'web',
+							is_default: 0,
+							lifecycle: 'permanent',
+							last_status: 'ok:60',
+							last_scanned_at: '2026-12-06T00:00:00Z'
+						},
+						sources: [],
+						quality_job_id: QUALITY_BATCH_UUIDS[0]
+					},
+					error: null
+				})
+			);
+
+		// 2. Six candidate_quality_recovery batches (> MAX_FOLLOWUP_DEPTH = 4) chained via followup_job_id;
+		//    final recovery batch chains metadata_job_id -> META_BATCH_1_UUID and updates source #22 to unverified:0.
+		for (let i = 0; i < QUALITY_BATCH_UUIDS.length; i += 1) {
+			const isLast = i === QUALITY_BATCH_UUIDS.length - 1;
+			fetchMock.mockResolvedValueOnce(
+				Response.json({
+					id: QUALITY_BATCH_UUIDS[i],
+					kind: 'candidate_quality_recovery',
+					status: 'complete',
+					result: {
+						audited: 10,
+						followup_deferred: false,
+						followup_job_id: isLast ? null : QUALITY_BATCH_UUIDS[i + 1],
+						metadata_job_id: isLast ? META_BATCH_1_UUID : null,
+						sources: isLast
+							? [
+									{
+										id: 22,
+										name: 'Unverified Blog',
+										url: 'https://books.example/blog.xml',
+										enabled: 1,
+										kind: 'web',
+										is_default: 0,
+										lifecycle: 'permanent',
+										last_status: 'unverified:0',
+										last_scanned_at: '2026-12-06T00:00:00Z'
+									}
+								]
+							: []
+					},
+					error: null
+				})
+			);
+		}
+
+		// 3. Two metadata batches: batch 1 chains followup_job_id -> META_BATCH_2_UUID;
+		//    batch 2 transitions source #21 to filtered:0, includes stale source #23, and chains score_job_id.
+		fetchMock
+			.mockResolvedValueOnce(
+				Response.json({
+					id: META_BATCH_1_UUID,
+					kind: 'metadata',
+					status: 'complete',
+					result: {
+						metadata: 10,
+						remaining: 5,
+						followup_job_id: META_BATCH_2_UUID,
+						score_job_id: null,
+						sources: []
+					},
+					error: null
+				})
+			)
+			.mockResolvedValueOnce(
+				Response.json({
+					id: META_BATCH_2_UUID,
+					kind: 'metadata',
+					status: 'complete',
+					result: {
+						metadata: 5,
+						remaining: 0,
+						followup_job_id: null,
+						score_job_id: FINAL_SCORE_UUID,
+						sources: [
+							{
+								id: 21,
+								name: 'Large Sci-Fi Feed',
+								url: 'https://books.example/scifi.xml',
+								enabled: 1,
+								kind: 'web',
+								is_default: 0,
+								lifecycle: 'permanent',
+								last_status: 'filtered:0',
+								last_scanned_at: '2026-12-06T00:00:00Z'
+							},
+							{
+								id: 23,
+								name: 'Edited Newer Source',
+								url: 'https://books.example/stale.xml',
+								enabled: 1,
+								kind: 'web',
+								is_default: 0,
+								lifecycle: 'permanent',
+								last_status: 'filtered:0',
+								last_scanned_at: '2026-12-06T00:00:00Z'
+							}
+						]
+					},
+					error: null
+				})
+			)
+			.mockResolvedValueOnce(
+				Response.json({
+					id: FINAL_SCORE_UUID,
+					kind: 'score',
+					status: 'complete',
+					result: { scored: 40 },
+					error: null
+				})
+			);
+
+		let coordinator!: ReturnType<typeof createActionJobCoordinator>;
+		const tracker = createJobTracker({
+			fetchImpl: fetchMock as unknown as typeof fetch,
+			onSettled: async (batch) => {
+				await coordinator.handleSettledBatch(batch);
+			}
+		});
+
+		coordinator = createActionJobCoordinator({
+			getActiveView: () => activeView,
+			getTrackerState: () => tracker.getState(),
+			applyDelta: (delta) => appliedDeltas.push(delta as Record<string, unknown>),
+			refreshDiscoverWorkspace: async (opts) => {
+				discoverRefreshes.push(opts);
+			}
+		});
+
+		const initialSeq = coordinator.recordAction('refresh-source-21', { sourceId: 21 });
+		tracker.track({
+			jobIds: [SOURCE_UUID],
+			actionKey: 'refresh-source-21',
+			sourceId: 21,
+			trackedSeq: initialSeq
+		});
+
+		// Simulate a newer user edit on source #23 while the background chain is running:
+		coordinator.recordAction('update-source-23', { sourceId: 23 });
+
+		// Advance through all 10 chained jobs (1 source + 6 quality recovery + 2 metadata + 1 score):
+		for (let step = 0; step < 10; step += 1) {
+			await vi.advanceTimersByTimeAsync(JOB_POLL_INTERVAL_MS);
+		}
+
+		expect(fetchMock).toHaveBeenCalledTimes(10);
+		expect(tracker.getState().activeCount).toBe(0);
+		// Zero Discover reloads while user stays on SourcesView!
+		expect(discoverRefreshes).toEqual([]);
+		expect(coordinator.hasPendingDiscoverRefresh()).toBe(true);
+
+		const upsertedSources = appliedDeltas
+			.filter((delta) => 'sourceUpsert' in delta)
+			.map((delta) => delta.sourceUpsert as { id: number; last_status: string | null });
+		expect(upsertedSources).toEqual([
+			expect.objectContaining({
+				id: 21,
+				name: 'Large Sci-Fi Feed',
+				label: 'Large Sci-Fi Feed',
+				is_custom: true,
+				last_status: 'ok:60'
+			}),
+			expect.objectContaining({
+				id: 22,
+				name: 'Unverified Blog',
+				label: 'Unverified Blog',
+				is_custom: true,
+				last_status: 'unverified:0'
+			}),
+			expect.objectContaining({
+				id: 21,
+				name: 'Large Sci-Fi Feed',
+				label: 'Large Sci-Fi Feed',
+				is_custom: true,
+				last_status: 'filtered:0'
+			})
+		]);
+		// Source #23 had a newer sequence number and was NOT overwritten by the older background chain.
+		expect(upsertedSources.some((s) => s.id === 23)).toBe(false);
+
+		tracker.destroy();
+	});
 });
