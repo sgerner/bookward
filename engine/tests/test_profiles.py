@@ -3226,6 +3226,7 @@ def test_oidc_login_routes_a_stable_identity_to_its_profile(identity_store, monk
     issuer = "https://identity.example"
     client_id = "bookward-client"
     monkeypatch.setattr(settings, "oidc_issuer", issuer)
+    monkeypatch.setattr(settings, "oidc_allowed_hosts", "identity.example")
     monkeypatch.setattr(settings, "oidc_client_id", client_id)
     monkeypatch.setattr(settings, "oidc_client_secret", "test-client-secret")
     monkeypatch.setattr(settings, "oidc_redirect_uri", "https://bookward.example/auth/oidc/callback")
@@ -3342,6 +3343,7 @@ def test_oidc_callback_rejects_invalid_state_and_id_token_claims(
     issuer = "https://identity.example"
     client_id = "bookward-client"
     monkeypatch.setattr(settings, "oidc_issuer", issuer)
+    monkeypatch.setattr(settings, "oidc_allowed_hosts", "identity.example")
     monkeypatch.setattr(settings, "oidc_client_id", client_id)
     monkeypatch.setattr(settings, "oidc_client_secret", "test-client-secret")
     monkeypatch.setattr(settings, "oidc_redirect_uri", "https://bookward.example/auth/oidc/callback")
@@ -4516,6 +4518,7 @@ def test_oidc_account_enrolls_unique_local_username_and_blocks_lockout_unlink(
     issuer = "https://identity.example"
     client_id = "bookward-client"
     monkeypatch.setattr(settings, "oidc_issuer", issuer)
+    monkeypatch.setattr(settings, "oidc_allowed_hosts", "identity.example")
     monkeypatch.setattr(settings, "oidc_client_id", client_id)
     monkeypatch.setattr(settings, "oidc_client_secret", "test-client-secret")
     monkeypatch.setattr(settings, "oidc_redirect_uri", "https://bookward.example/auth/oidc/callback")
@@ -5981,6 +5984,7 @@ def test_session_metadata_allowlist_and_trusted_proxy_ip_prefix_across_auth_endp
         issuer = "https://idp.session.example"
         client_id = "bookward-session-client"
         monkeypatch.setattr(settings, "oidc_issuer", issuer)
+        monkeypatch.setattr(settings, "oidc_allowed_hosts", "idp.session.example")
         monkeypatch.setattr(settings, "oidc_client_id", client_id)
         monkeypatch.setattr(settings, "oidc_client_secret", "oidc-session-secret")
         monkeypatch.setattr(
@@ -6267,6 +6271,7 @@ def test_admin_create_account_and_oidc_callback_queue_deduplicated_sync_for_unsc
     issuer = "https://identity.example"
     client_id = "bookward-client"
     monkeypatch.setattr(settings, "oidc_issuer", issuer)
+    monkeypatch.setattr(settings, "oidc_allowed_hosts", "identity.example")
     monkeypatch.setattr(settings, "oidc_client_id", client_id)
     monkeypatch.setattr(settings, "oidc_client_secret", "test-client-secret")
     monkeypatch.setattr(
@@ -7276,4 +7281,3 @@ def test_api_token_expiration_presets_custom_bounds_zero_pbkdf2_eviction_and_rev
                 "SELECT revoked_at FROM api_tokens WHERE id=?", (default_tok["id"],)
             ).fetchone()
         assert stored_revoked is not None and stored_revoked["revoked_at"] is not None
-

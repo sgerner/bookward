@@ -227,14 +227,20 @@ async function buildRealComponentHarnessUncached(): Promise<HarnessAssets> {
             const onSubmit = (event) => {
               event.preventDefault();
               if (typeof submit === 'function') {
-                submit({
+                let cancelled = false;
+                const handleResult = submit({
                   action: new URL(formElement.action || window.location.href),
                   formData: new FormData(formElement),
                   formElement,
                   controller: new AbortController(),
                   submitter: event.submitter ?? null,
-                  cancel: () => {},
+                  cancel: () => {
+                    cancelled = true;
+                  },
                 });
+                if (!cancelled && typeof handleResult === 'function') {
+                  window.__lastEnhanceResultHandler = handleResult;
+                }
               }
             };
             formElement.addEventListener('submit', onSubmit);
@@ -358,7 +364,7 @@ async function buildRealComponentHarnessUncached(): Promise<HarnessAssets> {
       target: "esnext",
       minify: false,
       cssCodeSplit: false,
-      rollupOptions: {
+      rolldownOptions: {
         input: "virtual:reflow-harness-entry.ts",
         output: {
           entryFileNames: "assets/entry.js",
@@ -413,6 +419,10 @@ async function buildRealComponentHarnessUncached(): Promise<HarnessAssets> {
     <button id="plain-utility-btn" class="btn h-10 text-left whitespace-nowrap">Plain utility button</button>
     <button id="reflow-btn" class="btn btn-reflow w-36">Save Librarr connection settings</button>
     <button id="reflow-overridden-btn" class="btn btn-reflow h-12 text-left whitespace-nowrap">Utility wins over layer</button>
+    <code id="inline-code-probe">afterword_engine.auth_admin release-hold auth --confirm</code>
+    <code id="nowrap-code-probe" class="code-reflow whitespace-nowrap">no wrap</code>
+    <pre id="pre-code-wrapper"><code id="pre-code-probe">line 1
+  line 2</code></pre>
   </div>
   <div id="app"></div>
   <script type="module" src="/assets/entry.js"></script>
@@ -445,6 +455,16 @@ async function withHarnessServer<T>(
   const server = http.createServer((req, res) => {
     const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
     if (reqUrl.pathname === "/api/librarr/search/stream") {
+      if ((reqUrl.searchParams.get("q") ?? "").includes("gateway-error-320x256")) {
+        res.writeHead(502, { "content-type": "application/json; charset=utf-8" });
+        res.end(
+          JSON.stringify({
+            detail:
+              "Librarr gateway request failed for https://librarr-internal-gateway.cluster.example.org/api/v1/search/audiobooks/extremely-long-unbroken-diagnostic-endpoint-path-segment-320x256",
+          }),
+        );
+        return;
+      }
       res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
       res.end(
         `event: results\ndata: ${JSON.stringify(librarrResultsPayload)}\n\nevent: complete\ndata: {}\n\n`,
@@ -746,6 +766,7 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
       "header-reflow",
       "text-reflow",
       "url-reflow",
+      "code-reflow",
       "btn-reflow",
       "btn",
       "badge",
@@ -756,6 +777,9 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
 
     expect(compiledCss).toMatch(/@layer\s+[^;]*components\s*,\s*utilities\s*;/);
     expect(compiledCss).toContain("@layer components");
+    expect(compiledCss).toMatch(
+      /@layer components\s*\{[\s\S]*?:where\(code\):not\(pre code\)[\s\S]*?\.code-reflow\s*\{/,
+    );
     // Only #274's narrow <= 24rem media block may target .btn:not(.btn-icon); no viewport-wide .btn or .badge overrides
     const withoutNarrowBtnMedia = compiledCss.replace(
       /@media\s*\(max-width:\s*24rem\)\s*\{[\s\S]*?\n\}/g,
@@ -826,7 +850,7 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
             await new Promise((r) => setTimeout(r, 50));
           }
 
-          // 1. Verify Tailwind utility cascade wins on plain .btn AND .btn-reflow above 24rem
+          // 1. Verify Tailwind utility cascade wins on plain .btn AND .btn-reflow above 24rem, and inline code wraps while <pre><code> preserves pre
           const cascadeMetrics = await cdp.eval<{
             plainHeight: string;
             plainAlign: string;
@@ -835,12 +859,18 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
             overrideHeight: string;
             overrideAlign: string;
             overrideWrap: string;
+            inlineCodeWrap: string;
+            nowrapCodeWrap: string;
+            preCodeWrap: string;
           }>(`(() => {
             const probe = document.getElementById('cascade-probe');
             probe.hidden = false;
             const plain = getComputedStyle(document.getElementById('plain-utility-btn'));
             const reflowEl = document.getElementById('reflow-btn');
             const overridden = getComputedStyle(document.getElementById('reflow-overridden-btn'));
+            const inlineCode = getComputedStyle(document.getElementById('inline-code-probe'));
+            const nowrapCode = getComputedStyle(document.getElementById('nowrap-code-probe'));
+            const preCode = getComputedStyle(document.getElementById('pre-code-probe'));
             const out = {
               plainHeight: plain.height,
               plainAlign: plain.textAlign,
@@ -849,6 +879,9 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
               overrideHeight: overridden.height,
               overrideAlign: overridden.textAlign,
               overrideWrap: overridden.whiteSpace,
+              inlineCodeWrap: inlineCode.whiteSpace,
+              nowrapCodeWrap: nowrapCode.whiteSpace,
+              preCodeWrap: preCode.whiteSpace,
             };
             probe.hidden = true;
             return out;
@@ -861,6 +894,9 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
             overrideHeight: "48px",
             overrideAlign: "left",
             overrideWrap: "nowrap",
+            inlineCodeWrap: "normal",
+            nowrapCodeWrap: "nowrap",
+            preCodeWrap: "pre",
           });
 
           await cdp.send("Emulation.setDeviceMetricsOverride", {
@@ -1094,11 +1130,22 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
                   password_enabled: true,
                   oidc_identities: [{ id: 1, issuer: 'https://auth.example.org/application/o/bookward/', email: 'alexandra@example.org' }],
                 },
+                sessions: [
+                  {
+                    id: 'sess-current',
+                    current: true,
+                    created_at: '2026-11-24T01:00:00Z',
+                    last_seen_at: '2026-11-24T02:00:00Z',
+                    expires_at: '2026-12-24T02:00:00Z',
+                    user_agent_summary: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0',
+                    ip_prefix: '2001:db8:85a3:0000::/64',
+                  },
+                ],
               },
               form: null,
             })`,
           );
-          await checkVisibleButtons("account", { checkPageOverflow: false });
+          await checkVisibleButtons("account", { checkPageOverflow: true });
 
           await cdp.eval(
             `window.__harness.mountRoute('admin', {
@@ -1106,20 +1153,63 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
                 user: { id: 'u-1', username: 'alexandra', display_name: 'Alexandra', role: 'admin', profile_id: 'p-1' },
                 current_user_id: 'u-1',
                 accounts: [
-                  { id: 'u-1', username: 'alexandra', display_name: 'Alexandra', role: 'admin', status: 'active' },
-                  { id: 'u-2', username: 'marcus-reader', display_name: 'Marcus Reader', role: 'user', status: 'active' },
+                  {
+                    id: 'u-1',
+                    username: 'alexandra',
+                    display_name: 'Alexandra',
+                    role: 'admin',
+                    status: 'active',
+                    has_restore_journal: true,
+                    locked_bucket_count: 2,
+                    lockout_retry_after_seconds: 900,
+                    recent_failed_attempts: 5,
+                  },
+                  {
+                    id: 'u-2',
+                    username: 'marcus-reader-long-identifier',
+                    display_name: 'Marcus Reader',
+                    role: 'user',
+                    status: 'active',
+                    password_enabled: false,
+                    oidc_identity_count: 1,
+                    recent_failed_attempts: 3,
+                  },
                 ],
-                identityBackup: null,
+                unattached_fenced_profiles: [
+                  {
+                    profile_id: 'fenced-profile-9f8e7d6c5b4a3f2e1d0c',
+                    book_count: 42,
+                    read_count: 19,
+                    source_count: 4,
+                  },
+                ],
+                identityBackup: {
+                  enabled: true,
+                  interval_hours: 24,
+                  retention_count: 7,
+                  retention_enabled: true,
+                  last_success_at: '2026-11-24T02:00:00Z',
+                  last_error: null,
+                  next_backup_at: '2026-11-25T02:00:00Z',
+                  recovery_hold: true,
+                  recovery_hold_at: '2026-11-28T18:30:00Z',
+                  backups: [],
+                },
               },
               form: null,
             })`,
           );
-          await checkVisibleButtons("admin", { checkPageOverflow: false });
+          await checkVisibleButtons("admin", { checkPageOverflow: true });
 
           await cdp.eval(
             `window.__harness.mountRoute('error', {}, { status: 404, error: { message: 'Not found' } })`,
           );
-          await checkVisibleButtons("error:404", { checkPageOverflow: false });
+          await checkVisibleButtons("error:404", { checkPageOverflow: true });
+
+          await cdp.eval(
+            `window.__harness.mountRoute('error', {}, { status: 503, error: { message: 'Service secret mismatch', code: 'service_auth_mismatch' } })`,
+          );
+          await checkVisibleButtons("error:503", { checkPageOverflow: true });
 
           // 5. Remount REAL +page.svelte and verify ModalDialog (Mark Read & Librarr) reflow + single-scroll + focus trapping
           await cdp.eval(
@@ -1319,6 +1409,348 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
             restoredOverflow: "auto",
             restoredFocusStartsWithFind: true,
           });
+
+          // 6. Verify WCAG 1.4.10 Reflow at 320x256 (100% font size) across Settings, LibrarrModal error URL, /account, /admin, and +error
+          await cdp.send("Emulation.setDeviceMetricsOverride", {
+            width: 320,
+            height: 256,
+            deviceScaleFactor: 2,
+            mobile: false,
+          });
+          await cdp.eval(`document.getElementById('mode-override').textContent = ''`);
+
+          // 6a. Settings at 320x256 with recovery hold + API tokens inline <code>
+          const settingsHoldData = {
+            ...homeData,
+            backupStatus: {
+              ...homeData.backupStatus,
+              recovery_hold: true,
+              recovery_hold_at: "2026-11-24T02:00:00Z",
+            },
+          };
+          await cdp.eval(
+            `window.__harness.mountRoute('home', { data: ${JSON.stringify(settingsHoldData)}, form: null }, { href: '${baseUrl}/?view=settings' })`,
+          );
+          await new Promise((r) => setTimeout(r, 40));
+
+          const settingsReflow320 = await cdp.eval<{
+            scrollWidth: number;
+            matchedCodeSnippets: string[];
+            nonNormalCodeCount: number;
+            clippedCodeSnippets: string[];
+          }>(`(() => {
+            for (const details of document.querySelectorAll('details')) {
+              details.open = true;
+            }
+            const codes = Array.from(document.querySelectorAll('#main-content code')).filter(
+              (el) => el.getClientRects().length > 0 && !el.closest('pre'),
+            );
+            const nonNormalCodeCount = codes.filter(
+              (el) => getComputedStyle(el).whiteSpace !== 'normal',
+            ).length;
+            const clippedCodeSnippets = codes
+              .filter((el) => {
+                const rect = el.getBoundingClientRect();
+                const parent = el.parentElement;
+                return (
+                  rect.right > 320 + 1.5 ||
+                  rect.left < -1.5 ||
+                  (parent ? parent.scrollWidth > parent.clientWidth + 2 : false)
+                );
+              })
+              .map((el) => (el.textContent || '').trim());
+            const expectedTargets = [
+              'afterword_engine.auth_admin release-hold',
+              'Authorization: Bearer <token>',
+              'bkw_live_98ab…',
+              'to-read',
+              'currently-reading',
+            ];
+            const matchedCodeSnippets = expectedTargets.filter((snippet) =>
+              codes.some((el) => (el.textContent || '').includes(snippet)),
+            );
+            return {
+              scrollWidth: document.documentElement.scrollWidth,
+              matchedCodeSnippets,
+              nonNormalCodeCount,
+              clippedCodeSnippets,
+            };
+          })()`);
+          expect(settingsReflow320.scrollWidth).toBeLessThanOrEqual(320);
+          expect(settingsReflow320.matchedCodeSnippets).toEqual([
+            "afterword_engine.auth_admin release-hold",
+            "Authorization: Bearer <token>",
+            "bkw_live_98ab…",
+            "to-read",
+            "currently-reading",
+          ]);
+          expect(settingsReflow320.nonNormalCodeCount).toBe(0);
+          expect(settingsReflow320.clippedCodeSnippets).toEqual([]);
+
+          // 6b. LibrarrModal search error with long unbroken URL at 320x256
+          await cdp.eval(
+            `window.__harness.mountRoute('home', { data: ${JSON.stringify(homeData)}, form: null }, { href: '${baseUrl}/' })`,
+          );
+          await cdp.eval(`(() => {
+            const findBtn = document.querySelector('button[aria-label^="Find in Librarr:"]');
+            findBtn.click();
+          })()`);
+          for (let attempt = 0; attempt < 40; attempt++) {
+            const opened = await cdp.eval<boolean>(
+              "Boolean(document.querySelector('dialog[open][aria-labelledby=\"librarr-search-title\"] input[aria-label=\"Search Librarr by title or author\"]'))",
+            );
+            if (opened) break;
+            await new Promise((r) => setTimeout(r, 25));
+          }
+          await cdp.eval(`(() => {
+            const dialog = document.querySelector('dialog[open][aria-labelledby="librarr-search-title"]');
+            const input = dialog.querySelector('input[aria-label="Search Librarr by title or author"]');
+            input.value = 'gateway-error-320x256';
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+            dialog.querySelector('form button[type="submit"]').click();
+          })()`);
+          for (let attempt = 0; attempt < 40; attempt++) {
+            const hasAlert = await cdp.eval<boolean>(
+              "Boolean(document.querySelector('dialog[open][aria-labelledby=\"librarr-search-title\"] [role=\"alert\"] span.text-reflow'))",
+            );
+            if (hasAlert) break;
+            await new Promise((r) => setTimeout(r, 25));
+          }
+
+          const librarrErrorReflow320 = await cdp.eval<{
+            scrollWidth: number;
+            hasLongUrl: boolean;
+            spanScrollMatchesClient: boolean;
+            fitsInsideDialog: boolean;
+          }>(`(() => {
+            const dialog = document.querySelector('dialog[open][aria-labelledby="librarr-search-title"]');
+            const span = dialog.querySelector('[role="alert"] span.text-reflow');
+            const dr = dialog.getBoundingClientRect();
+            const sr = span.getBoundingClientRect();
+            const closeBtn = dialog.querySelector('button[aria-label="Close Librarr search"]');
+            closeBtn.click();
+            return {
+              scrollWidth: document.documentElement.scrollWidth,
+              hasLongUrl: (span.textContent || '').includes('https://librarr-internal-gateway.cluster.example.org/'),
+              spanScrollMatchesClient: span.scrollWidth === span.clientWidth,
+              fitsInsideDialog: sr.right <= dr.right + 1 && sr.left >= dr.left - 1,
+            };
+          })()`);
+          expect(librarrErrorReflow320).toEqual({
+            scrollWidth: 320,
+            hasLongUrl: true,
+            spanScrollMatchesClient: true,
+            fitsInsideDialog: true,
+          });
+
+          // 6c. /account connected OIDC rows and disclosures at 320x256
+          await cdp.eval(
+            `window.__harness.mountRoute('account', {
+              data: {
+                user: { id: 'u-1', username: 'alexandra-montgomery-archivist', display_name: 'Alexandra Montgomery-Archivist', role: 'admin', profile_id: 'p-1' },
+                forcePasswordChange: false,
+                reauthenticationRequired: false,
+                linkError: false,
+                identityLinked: false,
+                oidcEnabled: true,
+                methods: {
+                  password_enabled: true,
+                  oidc_identities: [
+                    {
+                      id: 1,
+                      issuer: 'https://sso-identity-gateway.enterprise.example.org/application/o/bookward-production-tenant/',
+                      email: 'alexandra.montgomery.archivist+bookward-sso@enterprise-mail.example.org',
+                    },
+                  ],
+                },
+                sessions: [
+                  {
+                    id: 'sess-current',
+                    current: true,
+                    created_at: '2026-11-24T01:00:00Z',
+                    last_seen_at: '2026-11-24T02:00:00Z',
+                    expires_at: '2026-12-24T02:00:00Z',
+                    user_agent_summary: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0',
+                    ip_prefix: '2001:db8:85a3:0000::/64',
+                  },
+                ],
+              },
+              form: null,
+            })`,
+          );
+          const accountReflow320 = await cdp.eval<{
+            scrollWidth: number;
+            clippedElements: string[];
+          }>(`(() => {
+            for (const details of document.querySelectorAll('details')) {
+              details.open = true;
+            }
+            const clippedElements = Array.from(document.querySelectorAll('.text-reflow, .btn'))
+              .filter((el) => el.getClientRects().length > 0 && el.scrollWidth > el.clientWidth + 2)
+              .map((el) => (el.textContent || '').trim().slice(0, 60));
+            return {
+              scrollWidth: document.documentElement.scrollWidth,
+              clippedElements,
+            };
+          })()`);
+          expect(accountReflow320.scrollWidth).toBeLessThanOrEqual(320);
+          expect(accountReflow320.clippedElements).toEqual([]);
+
+          // 6d. /admin account cards, reset-password wrappers, fenced profiles, and recovery-hold <code> at 320x256
+          await cdp.eval(
+            `window.__harness.mountRoute('admin', {
+              data: {
+                user: { id: 'u-1', username: 'alexandra', display_name: 'Alexandra', role: 'admin', profile_id: 'p-1' },
+                current_user_id: 'u-1',
+                accounts: [
+                  {
+                    id: 'u-1',
+                    username: 'alexandra-montgomery-archivist',
+                    display_name: 'Alexandra Montgomery-Archivist',
+                    role: 'admin',
+                    status: 'active',
+                    has_restore_journal: true,
+                    locked_bucket_count: 2,
+                    lockout_retry_after_seconds: 900,
+                    recent_failed_attempts: 5,
+                  },
+                  {
+                    id: 'u-2',
+                    username: 'marcus-aurelius-reader-account',
+                    display_name: 'Marcus Aurelius Reader Account',
+                    role: 'user',
+                    status: 'active',
+                    password_enabled: false,
+                    oidc_identity_count: 1,
+                    recent_failed_attempts: 3,
+                  },
+                ],
+                unattached_fenced_profiles: [
+                  {
+                    profile_id: 'fenced-profile-9f8e7d6c5b4a3f2e1d0c9b8a',
+                    book_count: 42,
+                    read_count: 19,
+                    source_count: 4,
+                  },
+                ],
+                identityBackup: {
+                  enabled: true,
+                  interval_hours: 24,
+                  retention_count: 7,
+                  retention_enabled: true,
+                  last_success_at: '2026-11-24T02:00:00Z',
+                  last_error: null,
+                  next_backup_at: '2026-11-25T02:00:00Z',
+                  recovery_hold: true,
+                  recovery_hold_at: '2026-11-28T18:30:00Z',
+                  backups: [],
+                },
+              },
+              form: null,
+            })`,
+          );
+          const adminReflow320 = await cdp.eval<{
+            scrollWidth: number;
+            matchedCodeSnippets: string[];
+            nonNormalCodeCount: number;
+            clippedCodeSnippets: string[];
+            clippedElements: string[];
+          }>(`(() => {
+            for (const details of document.querySelectorAll('details')) {
+              details.open = true;
+            }
+            const codes = Array.from(document.querySelectorAll('code')).filter(
+              (el) => el.getClientRects().length > 0 && !el.closest('pre'),
+            );
+            const nonNormalCodeCount = codes.filter(
+              (el) => getComputedStyle(el).whiteSpace !== 'normal',
+            ).length;
+            const clippedCodeSnippets = codes
+              .filter((el) => {
+                const rect = el.getBoundingClientRect();
+                const parent = el.parentElement;
+                return (
+                  rect.right > 320 + 1.5 ||
+                  rect.left < -1.5 ||
+                  (parent ? parent.scrollWidth > parent.clientWidth + 2 : false)
+                );
+              })
+              .map((el) => (el.textContent || '').trim());
+            const expectedTargets = [
+              'auth-registry',
+              'afterword_engine.auth_admin release-hold auth --confirm',
+            ];
+            const matchedCodeSnippets = expectedTargets.filter((snippet) =>
+              codes.some((el) => (el.textContent || '').includes(snippet)),
+            );
+            const clippedElements = Array.from(document.querySelectorAll('.text-reflow, .btn'))
+              .filter((el) => el.getClientRects().length > 0 && el.scrollWidth > el.clientWidth + 2)
+              .map((el) => (el.textContent || '').trim().slice(0, 60));
+            return {
+              scrollWidth: document.documentElement.scrollWidth,
+              matchedCodeSnippets,
+              nonNormalCodeCount,
+              clippedCodeSnippets,
+              clippedElements,
+            };
+          })()`);
+          expect(adminReflow320.scrollWidth).toBeLessThanOrEqual(320);
+          expect(adminReflow320.matchedCodeSnippets).toEqual([
+            "auth-registry",
+            "afterword_engine.auth_admin release-hold auth --confirm",
+          ]);
+          expect(adminReflow320.nonNormalCodeCount).toBe(0);
+          expect(adminReflow320.clippedCodeSnippets).toEqual([]);
+          expect(adminReflow320.clippedElements).toEqual([]);
+
+          // 6e. +error.svelte service_auth_mismatch inline <code> at 320x256
+          await cdp.eval(
+            `window.__harness.mountRoute('error', {}, { status: 503, error: { message: 'Service secret mismatch', code: 'service_auth_mismatch' } })`,
+          );
+          const errorReflow320 = await cdp.eval<{
+            scrollWidth: number;
+            matchedCodeSnippets: string[];
+            nonNormalCodeCount: number;
+            clippedCodeSnippets: string[];
+          }>(`(() => {
+            for (const details of document.querySelectorAll('details')) {
+              details.open = true;
+            }
+            const codes = Array.from(document.querySelectorAll('code')).filter(
+              (el) => el.getClientRects().length > 0 && !el.closest('pre'),
+            );
+            const nonNormalCodeCount = codes.filter(
+              (el) => getComputedStyle(el).whiteSpace !== 'normal',
+            ).length;
+            const clippedCodeSnippets = codes
+              .filter((el) => {
+                const rect = el.getBoundingClientRect();
+                const parent = el.parentElement;
+                return (
+                  rect.right > 320 + 1.5 ||
+                  rect.left < -1.5 ||
+                  (parent ? parent.scrollWidth > parent.clientWidth + 2 : false)
+                );
+              })
+              .map((el) => (el.textContent || '').trim());
+            const expectedTargets = ['ENGINE_SERVICE_SECRET', 'AFTERWORD_SERVICE_SECRET'];
+            const matchedCodeSnippets = expectedTargets.filter((snippet) =>
+              codes.some((el) => (el.textContent || '').includes(snippet)),
+            );
+            return {
+              scrollWidth: document.documentElement.scrollWidth,
+              matchedCodeSnippets,
+              nonNormalCodeCount,
+              clippedCodeSnippets,
+            };
+          })()`);
+          expect(errorReflow320.scrollWidth).toBeLessThanOrEqual(320);
+          expect(errorReflow320.matchedCodeSnippets).toEqual([
+            "ENGINE_SERVICE_SECRET",
+            "AFTERWORD_SERVICE_SECRET",
+          ]);
+          expect(errorReflow320.nonNormalCodeCount).toBe(0);
+          expect(errorReflow320.clippedCodeSnippets).toEqual([]);
         });
       });
     },
@@ -2293,6 +2725,376 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
           },
           { disableSmoothScrolling: false },
         );
+      });
+    },
+    90_000,
+  );
+
+  it(
+    "pins MarkReadModal footer with wide completion date at 1280x800, preserves single-scroll reflow at 320x256, rejects invalid dates pre-optimistically with aria-invalid, and blocks dismissal while saving",
+    async () => {
+      const chromeBinary = resolveChromeBinary();
+      const assets = await buildRealComponentHarness();
+      const homeData = {
+        ...createHomeFixtureData(),
+        digestReview: { requested: false, ids: [], books: [] },
+      };
+
+      await withHarnessServer(assets, async (baseUrl) => {
+        await withHeadlessChrome(chromeBinary, async (cdp) => {
+          await cdp.send("Emulation.setDeviceMetricsOverride", {
+            width: 1280,
+            height: 800,
+            deviceScaleFactor: 2,
+            mobile: false,
+          });
+          await cdp.send("Page.navigate", { url: `${baseUrl}/?view=saved` });
+          for (let attempt = 0; attempt < 60; attempt++) {
+            const ready = await cdp.eval<boolean>(
+              "Boolean(window.__harness && typeof window.__harness.mountRoute === 'function')",
+            );
+            if (ready) break;
+            await new Promise((r) => setTimeout(r, 50));
+          }
+
+          await cdp.eval(
+            `window.__harness.mountRoute('home', { data: ${JSON.stringify(homeData)}, form: null }, { href: '${baseUrl}/?view=saved' })`,
+          );
+
+          await cdp.eval(`(() => {
+            const markBtn = document.querySelector('button[aria-label^="Mark Read:"]');
+            markBtn.focus();
+            markBtn.click();
+          })()`);
+
+          const desktopMetrics = await cdp.eval<{
+            dialogDisplay: string;
+            dialogFlexDirection: string;
+            dialogOverflowY: string;
+            headerShrink: string;
+            footerShrink: string;
+            bodyOverflowY: string;
+            footerVisibleWithoutOuterScroll: boolean;
+            buttonsUnclipped: boolean;
+            dateInputWidth: number;
+            placeholderFitsWithoutClipping: boolean;
+          }>(`(async () => {
+            for (let i = 0; i < 40 && !document.querySelector('dialog[open][aria-labelledby="mark-read-title"]'); i++) {
+              await new Promise((r) => setTimeout(r, 20));
+            }
+            const dialog = document.querySelector('dialog[open][aria-labelledby="mark-read-title"]');
+            const [, header, form] = Array.from(dialog.children);
+            const [body, footer] = Array.from(form.children);
+            const dateInput = dialog.querySelector('#mark-read-date');
+            const dialogCs = getComputedStyle(dialog);
+            const headerCs = getComputedStyle(header);
+            const footerCs = getComputedStyle(footer);
+            const bodyCs = getComputedStyle(body);
+            const inputCs = getComputedStyle(dateInput);
+
+            const dr = dialog.getBoundingClientRect();
+            const fr = footer.getBoundingClientRect();
+            const footerBtns = Array.from(footer.querySelectorAll('button'));
+            const buttonsUnclipped = footerBtns.every(
+              (btn) =>
+                btn.scrollWidth <= btn.clientWidth + 2 &&
+                btn.getBoundingClientRect().bottom <= dr.bottom + 1.5 &&
+                btn.getBoundingClientRect().top >= dr.top - 1.5,
+            );
+
+            const canvas = document.createElement('canvas');
+            const ctx = canvas.getContext('2d');
+            ctx.font = \`\${inputCs.fontStyle} \${inputCs.fontWeight} \${inputCs.fontSize} \${inputCs.fontFamily}\`;
+            const placeholderWidth = ctx.measureText(dateInput.placeholder).width;
+            const innerWidth =
+              dateInput.clientWidth -
+              parseFloat(inputCs.paddingLeft) -
+              parseFloat(inputCs.paddingRight);
+
+            return {
+              dialogDisplay: dialogCs.display,
+              dialogFlexDirection: dialogCs.flexDirection,
+              dialogOverflowY: dialogCs.overflowY,
+              headerShrink: headerCs.flexShrink,
+              footerShrink: footerCs.flexShrink,
+              bodyOverflowY: bodyCs.overflowY,
+              footerVisibleWithoutOuterScroll:
+                dialog.scrollTop === 0 && fr.bottom <= dr.bottom + 1.5 && fr.top >= dr.top,
+              buttonsUnclipped,
+              dateInputWidth: Math.round(dateInput.getBoundingClientRect().width),
+              placeholderFitsWithoutClipping: placeholderWidth <= innerWidth,
+            };
+          })()`);
+
+          expect(desktopMetrics).toEqual({
+            dialogDisplay: "flex",
+            dialogFlexDirection: "column",
+            dialogOverflowY: "hidden",
+            headerShrink: "0",
+            footerShrink: "0",
+            bodyOverflowY: "auto",
+            footerVisibleWithoutOuterScroll: true,
+            buttonsUnclipped: true,
+            dateInputWidth: 288,
+            placeholderFitsWithoutClipping: true,
+          });
+
+          // Switch to 320x256 (< 28rem height) and verify single-scroll reflow on <dialog>
+          await cdp.send("Emulation.setDeviceMetricsOverride", {
+            width: 320,
+            height: 256,
+            deviceScaleFactor: 2,
+            mobile: true,
+          });
+          await new Promise((r) => setTimeout(r, 30));
+
+          const reflow320x256 = await cdp.eval<{
+            dialogOverflowY: string;
+            bodyOverflowY: string;
+            nestedScrollCount: number;
+            horizontallyClippedControls: number;
+            submitReachableOnScroll: boolean;
+          }>(`(() => {
+            const dialog = document.querySelector('dialog[open][aria-labelledby="mark-read-title"]');
+            const [, , form] = Array.from(dialog.children);
+            const [body] = Array.from(form.children);
+            const nestedScrollCount = Array.from(dialog.querySelectorAll('*')).filter((el) => {
+              const oy = getComputedStyle(el).overflowY;
+              return oy === 'auto' || oy === 'scroll';
+            }).length;
+            const controls = Array.from(
+              dialog.querySelectorAll('button, input:not([type="hidden"]), select'),
+            );
+            const horizontallyClippedControls = controls.filter((el) => {
+              const r = el.getBoundingClientRect();
+              return r.width > 0 && (r.left < -0.5 || r.right > 320.5);
+            }).length;
+            dialog.scrollTop = dialog.scrollHeight;
+            const submitRect = dialog.querySelector('button[type="submit"]').getBoundingClientRect();
+            const submitReachableOnScroll =
+              submitRect.top >= 0 && submitRect.bottom <= window.innerHeight + 1;
+            dialog.scrollTop = 0;
+            return {
+              dialogOverflowY: getComputedStyle(dialog).overflowY,
+              bodyOverflowY: getComputedStyle(body).overflowY,
+              nestedScrollCount,
+              horizontallyClippedControls,
+              submitReachableOnScroll,
+            };
+          })()`);
+
+          expect(reflow320x256).toEqual({
+            dialogOverflowY: "auto",
+            bodyOverflowY: "visible",
+            nestedScrollCount: 0,
+            horizontallyClippedControls: 0,
+            submitReachableOnScroll: true,
+          });
+
+          // Return to 1280x800 and verify pre-optimistic date rejection, aria-invalid reset on input, and pending close guards
+          await cdp.send("Emulation.setDeviceMetricsOverride", {
+            width: 1280,
+            height: 800,
+            deviceScaleFactor: 2,
+            mobile: false,
+          });
+
+          const interactionAudit = await cdp.eval<{
+            cardCountBefore: number;
+            cardCountAfterInvalidDate: number;
+            pendingTriggeredOnInvalid: boolean;
+            invalidAriaInvalid: string | null;
+            invalidAriaDescribedby: string | null;
+            invalidAlertId: string | null;
+            invalidAlertText: string;
+            afterEditAriaInvalid: string | null;
+            afterEditAriaDescribedby: string | null;
+            afterEditAlertPresent: boolean;
+            pendingActiveElementId: string | null;
+            pendingDateReadOnly: boolean;
+            pendingSubmitAriaDisabled: string | null;
+            pendingCloseDisabled: boolean;
+            pendingCancelDisabled: boolean;
+            pendingToggleDisabled: boolean;
+            pendingClearDisabled: boolean;
+            pendingStarDisabled: boolean;
+            stillOpenAfterEscapeAndBackdropAndButtons: boolean;
+            after503AriaInvalid: string | null;
+            after503AlertText: string;
+            closedAfterSuccess: boolean;
+          }>(`(async () => {
+            window.__lastEnhanceResultHandler = null;
+            const dialog = document.querySelector('dialog[open][aria-labelledby="mark-read-title"]');
+            const form = dialog.querySelector('form');
+            const dateInput = dialog.querySelector('#mark-read-date');
+            const submitBtn = dialog.querySelector('button[type="submit"]');
+            const closeBtn = dialog.querySelector('button[aria-label="Close Mark Read dialog"]');
+            const cancelBtn = Array.from(dialog.querySelectorAll('button[type="button"]')).find(
+              (b) => (b.textContent || '').trim() === 'Not yet',
+            );
+
+            const cardCountBefore = document.querySelectorAll('[data-book-card]').length;
+
+            // 1. Submit invalid future date -> cancels before setPending or startOptimistic
+            dateInput.focus();
+            dateInput.value = '2999-01-01';
+            dateInput.dispatchEvent(new Event('input', { bubbles: true }));
+            await new Promise((r) => setTimeout(r, 15));
+            form.requestSubmit(submitBtn);
+            await new Promise((r) => setTimeout(r, 20));
+
+            const cardCountAfterInvalidDate = document.querySelectorAll('[data-book-card]').length;
+            const pendingTriggeredOnInvalid = window.__lastEnhanceResultHandler !== null;
+            const invalidAlert = dialog.querySelector('#mark-read-date-error[role="alert"]');
+            const invalidAriaInvalid = dateInput.getAttribute('aria-invalid');
+            const invalidAriaDescribedby = dateInput.getAttribute('aria-describedby');
+            const invalidAlertId = invalidAlert ? invalidAlert.id : null;
+            const invalidAlertText = invalidAlert ? (invalidAlert.textContent || '').trim() : '';
+
+            // 2. Edit input -> clears stale date error and resets aria-invalid immediately
+            dateInput.value = '2024-05';
+            dateInput.dispatchEvent(new Event('input', { bubbles: true }));
+            await new Promise((r) => setTimeout(r, 20));
+
+            const afterEditAriaInvalid = dateInput.getAttribute('aria-invalid');
+            const afterEditAriaDescribedby = dateInput.getAttribute('aria-describedby');
+            const afterEditAlertPresent = Boolean(dialog.querySelector('#mark-read-error'));
+
+            // 3. Submit valid date from focused #mark-read-date -> enters pending state and blocks dismissal
+            dateInput.focus();
+            form.requestSubmit(submitBtn);
+            await new Promise((r) => setTimeout(r, 20));
+
+            const pendingActiveElementId = document.activeElement ? document.activeElement.id : null;
+            const pendingDateReadOnly = dateInput.readOnly;
+            const pendingSubmitAriaDisabled = submitBtn.getAttribute('aria-disabled');
+            const pendingCloseDisabled = closeBtn.getAttribute('aria-disabled') === 'true';
+            const pendingCancelDisabled = cancelBtn.getAttribute('aria-disabled') === 'true';
+            const toggleBtns = Array.from(
+              dialog.querySelectorAll('[role="group"][aria-label="When did you read this book?"] button'),
+            );
+            const pendingToggleDisabled = toggleBtns.every(
+              (b) => b.getAttribute('aria-disabled') === 'true' || b.disabled,
+            );
+            const clearBtn = Array.from(dialog.querySelectorAll('button[type="button"]')).find(
+              (b) => (b.textContent || '').trim() === 'Clear date',
+            );
+            const pendingClearDisabled = Boolean(
+              clearBtn && (clearBtn.getAttribute('aria-disabled') === 'true' || clearBtn.disabled),
+            );
+            const pendingStarDisabled = Array.from(
+              dialog.querySelectorAll('.star-rating-btn, .star-rating-select'),
+            ).every(
+              (el) => el.getAttribute('aria-disabled') === 'true' || el.disabled,
+            );
+
+            // Attempt Escape, backdrop click, Close click, and Cancel click while pending
+            dialog.dispatchEvent(new Event('cancel', { cancelable: true }));
+            dialog.dispatchEvent(
+              new MouseEvent('click', {
+                bubbles: true,
+                cancelable: true,
+                detail: 1,
+                clientX: 2,
+                clientY: 2,
+              }),
+            );
+            closeBtn.click();
+            cancelBtn.click();
+            await new Promise((r) => setTimeout(r, 20));
+            const stillOpenAfterEscapeAndBackdropAndButtons = Boolean(
+              document.querySelector('dialog[open][aria-labelledby="mark-read-title"]'),
+            );
+
+            // 4. Resolve with non-date 503 failure -> keeps modal open, omits aria-invalid on #mark-read-date
+            await window.__lastEnhanceResultHandler({
+              update: async () => {},
+              result: {
+                type: 'failure',
+                status: 503,
+                data: {
+                  message: "Bookward's recommendation engine is unavailable.",
+                  error: true,
+                },
+              },
+            });
+            await new Promise((r) => setTimeout(r, 25));
+            const after503AriaInvalid = dateInput.getAttribute('aria-invalid');
+            const after503AlertText = (
+              dialog.querySelector('#mark-read-error')?.textContent || ''
+            ).trim();
+
+            // 5. Retry and resolve with 200 success -> force-closes modal cleanly
+            window.__lastEnhanceResultHandler = null;
+            form.requestSubmit(submitBtn);
+            await new Promise((r) => setTimeout(r, 20));
+            await window.__lastEnhanceResultHandler({
+              update: async () => {},
+              result: {
+                type: 'success',
+                status: 200,
+                data: { message: 'Marked Read.' },
+              },
+            });
+            for (let i = 0; i < 20 && document.querySelector('dialog[open][aria-labelledby="mark-read-title"]'); i++) {
+              await new Promise((r) => setTimeout(r, 20));
+            }
+            const closedAfterSuccess = !document.querySelector(
+              'dialog[open][aria-labelledby="mark-read-title"]',
+            );
+
+            return {
+              cardCountBefore,
+              cardCountAfterInvalidDate,
+              pendingTriggeredOnInvalid,
+              invalidAriaInvalid,
+              invalidAriaDescribedby,
+              invalidAlertId,
+              invalidAlertText,
+              afterEditAriaInvalid,
+              afterEditAriaDescribedby,
+              afterEditAlertPresent,
+              pendingActiveElementId,
+              pendingDateReadOnly,
+              pendingSubmitAriaDisabled,
+              pendingCloseDisabled,
+              pendingCancelDisabled,
+              pendingToggleDisabled,
+              pendingClearDisabled,
+              pendingStarDisabled,
+              stillOpenAfterEscapeAndBackdropAndButtons,
+              after503AriaInvalid,
+              after503AlertText,
+              closedAfterSuccess,
+            };
+          })()`);
+
+          expect(interactionAudit.cardCountBefore).toBeGreaterThan(0);
+          expect(interactionAudit).toEqual({
+            cardCountBefore: interactionAudit.cardCountBefore,
+            cardCountAfterInvalidDate: interactionAudit.cardCountBefore,
+            pendingTriggeredOnInvalid: false,
+            invalidAriaInvalid: "true",
+            invalidAriaDescribedby: "mark-read-date-error mark-read-date-hint",
+            invalidAlertId: "mark-read-date-error",
+            invalidAlertText: "Completion date cannot be in the future.",
+            afterEditAriaInvalid: null,
+            afterEditAriaDescribedby: "mark-read-date-hint",
+            afterEditAlertPresent: false,
+            pendingActiveElementId: "mark-read-date",
+            pendingDateReadOnly: true,
+            pendingSubmitAriaDisabled: "true",
+            pendingCloseDisabled: true,
+            pendingCancelDisabled: true,
+            pendingToggleDisabled: true,
+            pendingClearDisabled: true,
+            pendingStarDisabled: true,
+            stillOpenAfterEscapeAndBackdropAndButtons: true,
+            after503AriaInvalid: null,
+            after503AlertText: "Bookward's recommendation engine is unavailable.",
+            closedAfterSuccess: true,
+          });
+        });
       });
     },
     90_000,

@@ -3,6 +3,7 @@ import {
   CATALOG_QUALITY_POLL_INTERVAL_MS,
   createCatalogQualityPoller,
   DEFAULT_CATALOG_QUALITY,
+  getQuarantinedOutageCount,
   normalizeCatalogQuality,
   type CatalogQuality,
 } from "#lib/catalog-quality.js";
@@ -96,6 +97,42 @@ describe("GET /api/candidates/quality", () => {
     expect(response.headers.get("cache-control")).toBe("private, no-store");
     expect(await response.json()).toEqual(DEFAULT_CATALOG_QUALITY);
     expect(normalizeCatalogQuality(undefined)).toEqual(DEFAULT_CATALOG_QUALITY);
+  });
+
+  it("normalizes quarantine_outage_count and computes getQuarantinedOutageCount with flag fallbacks", () => {
+    const withExplicitOutage = normalizeCatalogQuality({
+      statuses: [
+        { quality_status: "accepted", count: 4 },
+        { quality_status: "quarantine", count: 5 },
+      ],
+      quarantine_outage_count: 3.9,
+      flags: {
+        catalog_provider_unavailable: 7,
+        catalog_provider_rate_limited: 2,
+      },
+    });
+    expect(withExplicitOutage.quarantine_outage_count).toBe(3);
+    expect(getQuarantinedOutageCount(withExplicitOutage)).toBe(3);
+
+    const withFallbackFlags = normalizeCatalogQuality({
+      statuses: [
+        { quality_status: "accepted", count: 10 },
+        { quality_status: "quarantine", count: 4 },
+      ],
+      flags: {
+        catalog_provider_unavailable: 3,
+        catalog_provider_rate_limited: 6,
+      },
+    });
+    expect("quarantine_outage_count" in withFallbackFlags).toBe(false);
+    expect(getQuarantinedOutageCount(withFallbackFlags)).toBe(4);
+
+    const zeroQuarantined = normalizeCatalogQuality({
+      statuses: [{ quality_status: "accepted", count: 10 }],
+      quarantine_outage_count: 2,
+      flags: { catalog_provider_unavailable: 5 },
+    });
+    expect(getQuarantinedOutageCount(zeroQuarantined)).toBe(0);
   });
 
   it("forwards engine error status with a clean JSON message and maps upstream EngineError codes", async () => {

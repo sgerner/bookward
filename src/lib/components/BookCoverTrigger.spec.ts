@@ -47,6 +47,7 @@ describe('BookCoverTrigger component and +page.svelte wiring', () => {
 				score: 94,
 				hasCover: true,
 				expanded: true,
+				ariaControls: 'book-rationale-42',
 				children: coverImageSnippet,
 			},
 		});
@@ -54,6 +55,7 @@ describe('BookCoverTrigger component and +page.svelte wiring', () => {
 		expect(body).not.toContain('aria-label=');
 		expect(body).toContain('aria-labelledby="cover-42-title cover-42-action"');
 		expect(body).toContain('aria-expanded="true"');
+		expect(body).toContain('aria-controls="book-rationale-42"');
 		expect(body).toContain('focus-ring-inset');
 		expect(body).not.toContain('focus-visible:outline-primary-500');
 		expect(body).toContain('alt=""');
@@ -98,7 +100,14 @@ describe('BookCoverTrigger component and +page.svelte wiring', () => {
 		const [trigger] = triggers;
 		const attrNames = (trigger.attributes ?? []).map((attr) => attr.name);
 		expect(attrNames).toEqual(
-			expect.arrayContaining(['title', 'score', 'hasCover', 'expanded', 'onclick']),
+			expect.arrayContaining([
+				'title',
+				'score',
+				'hasCover',
+				'expanded',
+				'ariaControls',
+				'onclick',
+			]),
 		);
 		expect(attrNames).not.toContain('coverUrl');
 		expect(attrNames).not.toContain('loading');

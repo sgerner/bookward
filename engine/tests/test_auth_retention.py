@@ -475,4 +475,3 @@ def test_prune_auth_registry_deletes_expired_api_tokens_after_30_days(
     assert recent_expired["id"] in remaining_ids
     assert old_expired_iso["id"] not in remaining_ids
     assert old_expired_space["id"] not in remaining_ids
-

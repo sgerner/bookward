@@ -152,7 +152,8 @@ describe('OIDC callback route', () => {
 			['enroll', 400, 'no_linked_identity', '/account?enroll_error=no_identity'],
 			['enroll', 400, 'invalid_state', '/account?enroll_error=expired'],
 			['enroll', 429, 'rate_limited', '/account?enroll_error=rate_limited'],
-			['enroll', 502, 'oidc_provider_error', '/account?enroll_error=unavailable']
+			['enroll', 502, 'oidc_provider_error', '/account?enroll_error=provider_error'],
+			['enroll', 503, 'oidc_provider_unavailable', '/account?enroll_error=unavailable']
 		];
 
 		for (const [intent, status, code, expectedLocation] of cases) {
@@ -249,6 +250,39 @@ describe('OIDC callback route', () => {
 		} as never)).rejects.toMatchObject({
 			status: 303,
 			location: '/account?force_password_change=1&next=%2Fadmin'
+		});
+
+		// Login callback forwards specific OIDC misconfiguration and provider codes
+		engine.mockRejectedValueOnce(
+			new EngineError('The SSO callback URL must use HTTPS', 500, undefined, undefined, 'oidc_misconfigured')
+		);
+		await expect(GET({
+			url: new URL('https://bookward.test/auth/oidc/callback?code=c&state=s'),
+			locals: {},
+			cookies: makeCookies({
+				oidc_state: 'csrf-value',
+				oidc_intent: 'login',
+				oidc_next: '/account'
+			})
+		} as never)).rejects.toMatchObject({
+			status: 303,
+			location: '/login?error=callback_https&next=%2Faccount'
+		});
+
+		engine.mockRejectedValueOnce(
+			new EngineError('The SSO provider token request failed', 502, undefined, undefined, 'oidc_provider_error')
+		);
+		await expect(GET({
+			url: new URL('https://bookward.test/auth/oidc/callback?code=c&state=s'),
+			locals: {},
+			cookies: makeCookies({
+				oidc_state: 'csrf-value',
+				oidc_intent: 'login',
+				oidc_next: '/'
+			})
+		} as never)).rejects.toMatchObject({
+			status: 303,
+			location: '/login?error=provider_error'
 		});
 	});
 });

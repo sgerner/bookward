@@ -2738,3 +2738,816 @@ def test_edited_starter_demo_reads_promote_to_manual_history_and_survive_all_dem
     assert toggle_resp.status_code == 200
     assert row("SELECT COUNT(*) count FROM reads WHERE source='demo'")["count"] == 0
     assert_promoted_intact()
+
+
+def test_load_read_events_uses_index_seeks_and_preserves_manual_and_outcome_branches(
+    database,
+):
+    from afterword_engine.database import MIGRATIONS
+    from afterword_engine.learning import load_read_events_for_read_in_connection
+
+    assert MIGRATIONS[-1][0] >= 42
+    headers = authenticated_headers()
+    client = TestClient(app, headers=headers)
+
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+        con.execute("DELETE FROM candidates")
+        source_id = con.execute("SELECT id FROM sources WHERE is_default=1 LIMIT 1").fetchone()[0]
+        run_id = "run-event-plan-0001"
+        con.execute(
+            "INSERT INTO recommendation_runs(id,policy,policy_version,candidate_count,created_at) "
+            "VALUES(?,'adaptive','v1',10,'2026-08-01T00:00:00+00:00')",
+            (run_id,),
+        )
+
+        cids: list[int] = []
+        for idx in range(5):
+            cid = int(
+                con.execute(
+                    "INSERT INTO candidates(title,author,genres,description,score,status,source_id,normalized_key) "
+                    "VALUES(?,?,'[\"speculative\"]','Synopsis',80.0,'recommended',?,?)",
+                    (
+                        f"Plan Target Book {idx}",
+                        f"Plan Author {idx}",
+                        source_id,
+                        f"plan-book-{idx}",
+                    ),
+                ).lastrowid
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',metadata_confidence=1.0 "
+                "WHERE candidate_id=?",
+                (cid,),
+            )
+            cids.append(cid)
+
+        imp_id = int(
+            con.execute(
+                "INSERT INTO recommendation_impressions("
+                "run_id,candidate_id,rank,score,propensity,presented_at"
+                ") VALUES(?,?,1,80.0,0.5,'2026-08-01T01:00:00+00:00')",
+                (run_id, cids[3]),
+            ).lastrowid
+        )
+        target_read_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source) "
+                "VALUES('Plan Target Book 0','Plan Author 0',4,'2026-08-10','goodreads_csv')"
+            ).lastrowid
+        )
+        other_read_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source) "
+                "VALUES('Other Read','Other Author',3,'2026-08-10','goodreads_csv')"
+            ).lastrowid
+        )
+
+        # Populate unrelated retained read and non-read events to ensure no type-index scan
+        con.executemany(
+            "INSERT INTO recommendation_events(event_key,candidate_id,event_type,value,source,metadata) "
+            "VALUES(?,?,'read',4.0,'read_import','{\"read_source\":\"goodreads_csv\"}')",
+            [
+                (
+                    f"manual-read:{cids[0]}:{9000 + i:08d}"
+                    if i < 40
+                    else f"read:{9000 + i:08d}",
+                    cids[i % len(cids)],
+                )
+                for i in range(300)
+            ],
+        )
+
+        ev_exact = int(
+            con.execute(
+                "INSERT INTO recommendation_events(event_key,candidate_id,event_type,value,source,metadata) "
+                "VALUES(?,?,'read',4.0,'read_import','{\"read_source\":\"goodreads_csv\"}')",
+                (f"read:{target_read_id:08d}", cids[0]),
+            ).lastrowid
+        )
+        ev_suffixed = int(
+            con.execute(
+                "INSERT INTO recommendation_events(event_key,candidate_id,event_type,value,source,metadata) "
+                "VALUES(?,?,'read',4.0,'read_import','{\"read_source\":\"goodreads_csv\"}')",
+                (f"read:{target_read_id:08d}:{cids[1]}", cids[1]),
+            ).lastrowid
+        )
+        ev_manual_digits = int(
+            con.execute(
+                "INSERT INTO recommendation_events(event_key,candidate_id,event_type,value,source,metadata) "
+                "VALUES(?,?,'read',4.0,'manual_read','{\"read_source\":\"manual_history\",\"historical\":true}')",
+                (f"manual-read:{cids[2]}:{target_read_id:08d}", cids[2]),
+            ).lastrowid
+        )
+        ev_manual_legacy = int(
+            con.execute(
+                "INSERT INTO recommendation_events(event_key,candidate_id,event_type,value,source,metadata) "
+                "VALUES(?,?,'read',4.0,'manual_read','{\"read_source\":\"manual_history\"}')",
+                (f"manual-read:legacy:{target_read_id:08d}", cids[1]),
+            ).lastrowid
+        )
+        ev_outcome_linked = int(
+            con.execute(
+                "INSERT INTO recommendation_events(event_key,run_id,candidate_id,event_type,value,source,metadata) "
+                "VALUES('custom-linked-read-event',?,?,'read',4.0,'read_import','{\"read_source\":\"goodreads_csv\"}')",
+                (run_id, cids[3]),
+            ).lastrowid
+        )
+        con.execute(
+            "INSERT INTO recommendation_outcomes(impression_id,event_id,read_id,label,label_kind,confidence) "
+            "VALUES(?,?,?,1.0,'rating_positive',1.0)",
+            (imp_id, ev_outcome_linked, target_read_id),
+        )
+        # Boundary & non-read decoys that must NOT be returned
+        save_ev = int(
+            con.execute(
+                "INSERT INTO recommendation_events(event_key,run_id,candidate_id,event_type,source) "
+                "VALUES('decoy-save-linked',?,?,'save','feedback')",
+                (run_id, cids[4]),
+            ).lastrowid
+        )
+        imp_decoy = int(
+            con.execute(
+                "INSERT INTO recommendation_impressions(run_id,candidate_id,rank,score,propensity,presented_at) "
+                "VALUES(?,?,2,79.0,0.5,'2026-08-01T01:00:00+00:00')",
+                (run_id, cids[4]),
+            ).lastrowid
+        )
+        con.execute(
+            "INSERT INTO recommendation_outcomes(impression_id,event_id,read_id,label,label_kind,confidence) "
+            "VALUES(?,?,?,1.0,'saved',0.6)",
+            (imp_decoy, save_ev, target_read_id),
+        )
+        con.execute(
+            "INSERT INTO recommendation_events(event_key,candidate_id,event_type,value,source) "
+            "VALUES(?,?,'read',4.0,'read_import')",
+            (f"read:{target_read_id:08d};decoy", cids[4]),
+        )
+        con.execute(
+            "INSERT INTO recommendation_events(event_key,candidate_id,event_type,value,source) "
+            "VALUES(?,?,'read',4.0,'manual_read')",
+            (f"manual-read:{cids[2]}:{other_read_id:08d}", cids[2]),
+        )
+
+        captured_sql: list[str] = []
+        con.set_trace_callback(captured_sql.append)
+        try:
+            all_matched = load_read_events_for_read_in_connection(con, target_read_id)
+            digits_matched = load_read_events_for_read_in_connection(
+                con,
+                target_read_id,
+                manual_read_glob=f"manual-read:[0-9]*:{target_read_id:08d}",
+            )
+        finally:
+            con.set_trace_callback(None)
+
+        assert [int(item["id"]) for item in all_matched] == [
+            ev_exact,
+            ev_suffixed,
+            ev_manual_digits,
+            ev_manual_legacy,
+            ev_outcome_linked,
+        ]
+        assert [int(item["id"]) for item in digits_matched] == [
+            ev_exact,
+            ev_suffixed,
+            ev_manual_digits,
+            ev_outcome_linked,
+        ]
+
+        event_select_sql = next(
+            stmt for stmt in captured_sql if "FROM recommendation_events" in stmt
+        )
+        plan_lines = [
+            " ".join(str(col) for col in item)
+            for item in con.execute(f"EXPLAIN QUERY PLAN {event_select_sql}").fetchall()
+        ]
+        assert not any("SCAN" in line for line in plan_lines), plan_lines
+        assert not any(
+            "idx_recommendation_events_type_time" in line for line in plan_lines
+        ), plan_lines
+        assert any(
+            "sqlite_autoindex_recommendation_events_1" in line for line in plan_lines
+        ), plan_lines
+        assert any(
+            "idx_recommendation_outcomes_read" in line for line in plan_lines
+        ), plan_lines
+        assert any(
+            "SEARCH recommendation_events USING INTEGER PRIMARY KEY" in line
+            for line in plan_lines
+        ), plan_lines
+
+        # Set up historical triage preservation check on _mark_candidate_read_in_connection
+        triage_cid = int(
+            con.execute(
+                "INSERT INTO candidates(title,author,genres,description,score,status,source_id,normalized_key) "
+                "VALUES('Triaged Classic','Elena Vance','[\"fiction\"]','Synopsis',85.0,'recommended',?,'triaged::vance')",
+                (source_id,),
+            ).lastrowid
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',metadata_confidence=1.0 "
+            "WHERE candidate_id=?",
+            (triage_cid,),
+        )
+        con.execute(
+            "INSERT INTO recommendation_impressions(run_id,candidate_id,rank,score,propensity,presented_at) "
+            "VALUES(?,?,3,85.0,0.5,'2026-08-01T02:00:00+00:00')",
+            (run_id, triage_cid),
+        )
+
+    first_triage = client.post(
+        f"/api/recommendations/{triage_cid}/read",
+        json={"historical": True},
+    )
+    assert first_triage.status_code == 200
+    triaged_read = row("SELECT * FROM reads WHERE title='Triaged Classic'")
+    assert triaged_read is not None
+    assert triaged_read["read_at"] is None
+    assert (
+        row(
+            "SELECT * FROM recommendation_outcomes WHERE read_id=?",
+            (int(triaged_read["id"]),),
+        )
+        is None
+    )
+
+    # Re-marking without historical=True preserves historical triage (no false attribution)
+    second_mark = client.post(
+        f"/api/recommendations/{triage_cid}/read",
+        json={"rating": 5},
+    )
+    assert second_mark.status_code == 200
+    triaged_after = row("SELECT * FROM reads WHERE id=?", (int(triaged_read["id"]),))
+    assert triaged_after["read_at"] is None
+    assert float(triaged_after["rating"]) == 5.0
+    assert (
+        row(
+            "SELECT * FROM recommendation_outcomes WHERE read_id=?",
+            (int(triaged_read["id"]),),
+        )
+        is None
+    )
+
+
+def test_candidate_identity_cache_parity_fallbacks_uncommitted_edits_and_lru_bounds(
+    tmp_path: Path, monkeypatch
+):
+    from afterword_engine import learning as learning_mod
+    from afterword_engine.learning import select_best_candidate_for_read_in_connection
+
+    db_path = tmp_path / "cache_parity.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=False)
+    headers = authenticated_headers()
+    client = TestClient(app, headers=headers)
+
+    with transaction() as con:
+        source_id = con.execute("SELECT id FROM sources LIMIT 1").fetchone()[0]
+        run_id = "run-cache-parity-01"
+        con.execute(
+            "INSERT INTO recommendation_runs(id,policy,policy_version,candidate_count,created_at) "
+            "VALUES(?,'adaptive','v1',25,'2026-08-01T00:00:00+00:00')",
+            (run_id,),
+        )
+
+        def insert_candidate(
+            title: str,
+            author: str,
+            *,
+            score: float = 75.0,
+            status: str = "recommended",
+            isbn13: str = "",
+            work_id: str = "",
+            provider: str = "",
+            quality_status: str = "accepted",
+            exposed_at: str | None = None,
+            rank: int = 1,
+        ) -> int:
+            cid = int(
+                con.execute(
+                    "INSERT INTO candidates(title,author,genres,description,score,status,source_id,isbn13,normalized_key) "
+                    "VALUES(?,?,'[\"fiction\"]','Synopsis',?,?,?,?,?)",
+                    (
+                        title,
+                        author,
+                        score,
+                        status,
+                        source_id,
+                        isbn13,
+                        f"{title.casefold()}::{author.casefold()}::{score}::{isbn13}",
+                    ),
+                ).lastrowid
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status=?,metadata_confidence=1.0,"
+                "work_id=?,provider=?,isbn13=?,isbn_verified=?,audit_version='candidate-quality-v6' "
+                "WHERE candidate_id=?",
+                (
+                    quality_status,
+                    work_id,
+                    provider,
+                    isbn13,
+                    1 if isbn13 else 0,
+                    cid,
+                ),
+            )
+            if exposed_at is not None:
+                con.execute(
+                    "INSERT INTO recommendation_impressions("
+                    "run_id,candidate_id,rank,score,propensity,presented_at"
+                    ") VALUES(?,?,?,?,0.5,?)",
+                    (run_id, cid, rank, score, exposed_at),
+                )
+            return cid
+
+        for idx in range(20):
+            insert_candidate(
+                f"Background Catalog Title {idx}",
+                f"Background Writer {idx}",
+                exposed_at="2026-08-02T00:00:00+00:00",
+                rank=idx + 10,
+            )
+
+        # 1. _NON_AUTHOR_KEYS book_identity fallback ("Anonymous", "Various Authors")
+        anon_cid = insert_candidate(
+            "Sir Gawain and the Green Knight",
+            "Anonymous",
+            score=83.0,
+            exposed_at="2026-08-03T12:00:00+00:00",
+            rank=1,
+        )
+        insert_candidate(
+            "The Cloud of Unknowing",
+            "Anonymous",
+            score=91.0,
+            exposed_at="2026-08-03T13:00:00+00:00",
+            rank=2,
+        )
+        various_exposed_cid = insert_candidate(
+            "Arabic Star Tales",
+            "Various Authors",
+            score=86.0,
+            exposed_at="2026-08-04T12:00:00+00:00",
+            rank=3,
+        )
+        various_clicked_cid = insert_candidate(
+            "Arabic Star Tales (Unabridged)",
+            "Various Authors",
+            score=79.0,
+            status="saved",
+            exposed_at=None,
+        )
+
+        # 2. Cross-edition extra_match_rows link via shared ISBN when existing read lacks ISBN
+        edition_exposed_cid = insert_candidate(
+            "Solaris",
+            "Stanislaw Lem",
+            score=89.0,
+            isbn13="9780156027601",
+            exposed_at="2026-08-05T09:00:00+00:00",
+            rank=4,
+        )
+        edition_clicked_cid = insert_candidate(
+            "Solaris: Definitive Edition",
+            "Stanisław Lem & Bill Johnston",
+            score=77.0,
+            status="saved",
+            isbn13="9780156027601",
+            exposed_at=None,
+        )
+        con.execute(
+            "INSERT INTO reads(title,author,rating,read_at,source) "
+            "VALUES('Solaris: Definitive Edition','Stanisław Lem & Bill Johnston',NULL,'2026-08-12T10:00:00+00:00','manual')"
+        )
+
+        # 3. Two candidates for score/status live-column refresh check without cache rebuild
+        twin_low_cid = insert_candidate(
+            "The Left Hand of Darkness",
+            "Ursula K. Le Guin",
+            score=72.0,
+            status="recommended",
+            exposed_at="2026-08-06T10:00:00+00:00",
+            rank=5,
+        )
+        twin_high_cid = insert_candidate(
+            "The Left Hand of Darkness: 50th Anniversary Edition",
+            "Ursula K. Le Guin",
+            score=88.0,
+            status="recommended",
+            exposed_at="2026-08-06T10:00:00+00:00",
+            rank=6,
+        )
+
+        anon_read_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source) "
+                "VALUES('Sir Gawain and the Green Knight','Anonymous',NULL,'2026-08-15','goodreads_csv')"
+            ).lastrowid
+        )
+        twin_read_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source) "
+                "VALUES('The Left Hand of Darkness: A Novel','Ursula K. Le Guin',5,'2026-08-16','goodreads_csv')"
+            ).lastrowid
+        )
+
+    # _NON_AUTHOR_KEYS inline PUT attributes to matching "Anonymous" work without matching unrelated "Anonymous" books
+    anon_put = client.put(f"/api/reading-history/{anon_read_id}", json={"rating": 5})
+    assert anon_put.status_code == 200
+    anon_outcome = row(
+        "SELECT o.*, e.candidate_id FROM recommendation_outcomes o "
+        "JOIN recommendation_events e ON e.id=o.event_id WHERE o.read_id=?",
+        (anon_read_id,),
+    )
+    assert anon_outcome is not None
+    assert int(anon_outcome["candidate_id"]) == anon_cid
+
+    # Cross-edition Mark Read links unexposed clicked edition to exposed sibling edition via extra_match_rows
+    mark_edition = client.post(
+        f"/api/recommendations/{edition_clicked_cid}/read",
+        json={"rating": 4},
+    )
+    assert mark_edition.status_code == 200
+    edition_read = row("SELECT * FROM reads WHERE title='Solaris: Definitive Edition'")
+    edition_outcome = row(
+        "SELECT o.*, e.candidate_id FROM recommendation_outcomes o "
+        "JOIN recommendation_events e ON e.id=o.event_id WHERE o.read_id=?",
+        (int(edition_read["id"]),),
+    )
+    assert edition_outcome is not None
+    assert int(edition_outcome["candidate_id"]) == edition_exposed_cid
+
+    # _NON_AUTHOR_KEYS extra_match_rows fallback on Mark Read ("Various Authors")
+    mark_various = client.post(
+        f"/api/recommendations/{various_clicked_cid}/read",
+        json={"rating": 5},
+    )
+    assert mark_various.status_code == 200
+    various_read = row("SELECT * FROM reads WHERE author='Various Authors'")
+    various_outcome = row(
+        "SELECT o.*, e.candidate_id FROM recommendation_outcomes o "
+        "JOIN recommendation_events e ON e.id=o.event_id WHERE o.read_id=?",
+        (int(various_read["id"]),),
+    )
+    assert various_outcome is not None
+    assert int(various_outcome["candidate_id"]) == various_exposed_cid
+
+    # Warm cache hit avoids reparsing catalog candidates while still reading live score/status via WHERE c.id IN (...)
+    real_parse_keys = learning_mod.book_row_exact_and_prefix_match_keys
+    parse_calls: list[object] = []
+
+    def counting_parse_keys(item):
+        parse_calls.append(item)
+        return real_parse_keys(item)
+
+    monkeypatch.setattr(
+        learning_mod, "book_row_exact_and_prefix_match_keys", counting_parse_keys
+    )
+
+    read_dt = datetime(2026, 8, 16, tzinfo=UTC)
+    with transaction() as con:
+        twin_read = dict(con.execute("SELECT * FROM reads WHERE id=?", (twin_read_id,)).fetchone())
+        parse_calls.clear()
+        best_before, imp_before = select_best_candidate_for_read_in_connection(
+            con, twin_read, read_time=read_dt, day_precision=True
+        )
+        assert best_before is not None and imp_before is not None
+        assert int(best_before["id"]) == twin_high_cid
+        # Warm cache: only enriched_read was parsed (1 call, 0 catalog candidate reparses)
+        assert len(parse_calls) == 1
+
+        # Mutate live score & status without changing identity columns -> still a cache hit, but new winner!
+        con.execute(
+            "UPDATE candidates SET status='rejected', score=40.0 WHERE id=?",
+            (twin_high_cid,),
+        )
+        con.execute("UPDATE candidates SET score=96.0 WHERE id=?", (twin_low_cid,))
+        parse_calls.clear()
+        candidate_sql: list[str] = []
+        con.set_trace_callback(
+            lambda sql: candidate_sql.append(sql)
+            if "FROM candidates c" in sql and "c.score" in sql
+            else None
+        )
+        try:
+            best_after, imp_after = select_best_candidate_for_read_in_connection(
+                con, twin_read, read_time=read_dt, day_precision=True
+            )
+        finally:
+            con.set_trace_callback(None)
+        assert len(parse_calls) == 1
+        assert best_after is not None and imp_after is not None
+        assert int(best_after["id"]) == twin_low_cid
+        assert float(best_after["score"]) == 96.0
+        assert len(candidate_sql) == 1
+        assert "WHERE c.id IN (" in candidate_sql[0]
+
+    # Uncommitted candidate & quarantine edits on active connection invalidate digest immediately, and rollback restores cleanliness
+    uncommitted_read = {
+        "id": None,
+        "title": "Ephemeral Uncommitted Book",
+        "author": "Nora K. Sterling",
+        "isbn": "9780316509879",
+    }
+    with pytest.raises(RuntimeError, match="abort-uncommitted"):
+        with transaction() as con:
+            uncommitted_cid = int(
+                con.execute(
+                    "INSERT INTO candidates(title,author,genres,description,score,status,source_id,normalized_key) "
+                    "VALUES('Translated Edition','Other Name','[\"fiction\"]','Synopsis',91.0,'recommended',?,'uncommitted::1')",
+                    (source_id,),
+                ).lastrowid
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='quarantine',isbn13='9780316509879',"
+                "isbn_verified=1,audit_version='candidate-quality-v6' WHERE candidate_id=?",
+                (uncommitted_cid,),
+            )
+            # Quarantined quality ISBN must NOT match
+            quarantined_match, _ = select_best_candidate_for_read_in_connection(
+                con, uncommitted_read, read_time=None, day_precision=True
+            )
+            assert quarantined_match is None
+
+            # Accepting candidate_quality inside same uncommitted transaction immediately enables match
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted' WHERE candidate_id=?",
+                (uncommitted_cid,),
+            )
+            accepted_match, _ = select_best_candidate_for_read_in_connection(
+                con, uncommitted_read, read_time=None, day_precision=True
+            )
+            assert accepted_match is not None
+            assert int(accepted_match["id"]) == uncommitted_cid
+            raise RuntimeError("abort-uncommitted")
+
+    with transaction() as con:
+        rolled_back_match, _ = select_best_candidate_for_read_in_connection(
+            con, uncommitted_read, read_time=None, day_precision=True
+        )
+        assert rolled_back_match is None
+
+    # Verify 8-entry LRU cap across 10 distinct SQLite databases
+    first_db_key: str | None = None
+    for db_idx in range(10):
+        extra_db = tmp_path / f"lru_{db_idx}.db"
+        monkeypatch.setattr(settings, "db", str(extra_db))
+        initialize(seed_demo=False)
+        with transaction() as con:
+            if db_idx == 0:
+                first_db_key = str(extra_db.resolve())
+            src_id = con.execute("SELECT id FROM sources LIMIT 1").fetchone()[0]
+            con.execute(
+                "INSERT INTO candidates(title,author,genres,description,score,status,source_id,normalized_key) "
+                "VALUES(?,?,'[\"fiction\"]','Synopsis',70.0,'recommended',?,?)",
+                (f"LRU Book {db_idx}", f"LRU Author {db_idx}", src_id, f"lru::{db_idx}"),
+            )
+            found, _ = select_best_candidate_for_read_in_connection(
+                con,
+                {"id": None, "title": f"LRU Book {db_idx}", "author": f"LRU Author {db_idx}"},
+                read_time=None,
+                day_precision=True,
+            )
+            assert found is not None
+        assert len(learning_mod._CANDIDATE_IDENTITY_CACHE) <= 8
+
+    assert len(learning_mod._CANDIDATE_IDENTITY_CACHE) == 8
+    assert first_db_key not in learning_mod._CANDIDATE_IDENTITY_CACHE
+
+
+def test_inline_rating_edit_and_candidate_selection_latency_bounds(
+    tmp_path: Path, monkeypatch
+):
+    import statistics
+    import time
+    from afterword_engine import learning as learning_mod
+    from afterword_engine.learning import select_best_candidate_for_read_in_connection
+
+    db_path = tmp_path / "scale_bounds.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=False)
+    headers = authenticated_headers()
+    client = TestClient(app, headers=headers)
+
+    num_candidates = 2500
+    num_reads = 5000
+    with transaction() as con:
+        source_id = con.execute("SELECT id FROM sources LIMIT 1").fetchone()[0]
+        run_id = "run-scale-bounds-01"
+        con.execute(
+            "INSERT INTO recommendation_runs(id,policy,policy_version,candidate_count,created_at) "
+            "VALUES(?,'adaptive','v1',?,'2026-08-01T00:00:00+00:00')",
+            (run_id, num_candidates),
+        )
+        cids: list[int] = []
+        for idx in range(num_candidates):
+            cid = int(
+                con.execute(
+                    "INSERT INTO candidates(title,author,source_url,isbn13,isbn10,score,status,source_id,normalized_key) "
+                    "VALUES(?,?,?,?,?,75.0,'recommended',?,?)",
+                    (
+                        f"Scale Catalog Work {idx}: A Collector's Novel",
+                        f"Scale Writer {idx % 500}",
+                        f"https://openlibrary.org/works/OL{500000 + idx}W",
+                        f"9780005{idx:06d}",
+                        "",
+                        source_id,
+                        f"scale-work-{idx}",
+                    ),
+                ).lastrowid
+            )
+            cids.append(cid)
+        con.executemany(
+            "UPDATE candidate_quality SET quality_status='accepted',openlibrary_work_id=?,"
+            "work_id=?,provider='openlibrary',provider_id=?,isbn13=?,isbn_verified=1,"
+            "audit_version='candidate-quality-v6' WHERE candidate_id=?",
+            [
+                (
+                    f"/works/OL{500000 + idx}W",
+                    f"/works/OL{500000 + idx}W",
+                    f"/works/OL{500000 + idx}W",
+                    f"9780005{idx:06d}",
+                    cid,
+                )
+                for idx, cid in enumerate(cids)
+            ],
+        )
+        con.executemany(
+            "INSERT INTO recommendation_impressions(run_id,candidate_id,rank,score,propensity,presented_at) "
+            "VALUES(?,?,?,82.0,0.5,'2026-08-02T00:00:00+00:00')",
+            [(run_id, cid, idx + 1) for idx, cid in enumerate(cids[:30])],
+        )
+        con.executemany(
+            "INSERT INTO reads(title,author,rating,read_at,source) VALUES(?,?,?,?,?)",
+            [
+                (
+                    f"Archived Read {r}",
+                    f"Archived Author {r % 1200}",
+                    4.0,
+                    "2026-08-10",
+                    "goodreads_csv",
+                )
+                for r in range(num_reads)
+            ],
+        )
+        con.executemany(
+            "INSERT INTO recommendation_events(event_key,candidate_id,event_type,value,source,metadata) "
+            "VALUES(?,?,?,?,?,?)",
+            [
+                (
+                    f"manual-read:{cids[r % len(cids)]}:{r + 1:08d}"
+                    if r < 200
+                    else f"read:{r + 1:08d}",
+                    cids[r % len(cids)],
+                    "read",
+                    4.0,
+                    "read_import",
+                    '{"read_source":"goodreads_csv","time_precision":"day"}',
+                )
+                for r in range(num_reads)
+            ],
+        )
+        target_read_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source) "
+                "VALUES('Scale Catalog Work 7','Scale Writer 7',NULL,'2026-08-20','goodreads_csv')"
+            ).lastrowid
+        )
+        target_read = dict(
+            con.execute("SELECT * FROM reads WHERE id=?", (target_read_id,)).fetchone()
+        )
+
+    read_dt = datetime(2026, 8, 20, tzinfo=UTC)
+    select_samples_ms: list[float] = []
+    with transaction() as con:
+        warm_cand, warm_imp = select_best_candidate_for_read_in_connection(
+            con, target_read, read_time=read_dt, day_precision=True
+        )
+        assert warm_cand is not None and warm_imp is not None
+        assert int(warm_cand["id"]) == cids[7]
+        for _ in range(5):
+            t0 = time.perf_counter()
+            cand, imp = select_best_candidate_for_read_in_connection(
+                con, target_read, read_time=read_dt, day_precision=True
+            )
+            select_samples_ms.append((time.perf_counter() - t0) * 1000.0)
+            assert cand is not None and imp is not None
+
+    assert statistics.median(select_samples_ms) < 120.0, select_samples_ms
+
+    # Warm up HTTP route and measure inline date+rating reconciliation latency
+    warmup = client.put(f"/api/reading-history/{target_read_id}", json={"rating": 5})
+    assert warmup.status_code == 200
+    real_parse = learning_mod.book_row_exact_and_prefix_match_keys
+    warm_parses: list[int] = []
+
+    def count_parses(item):
+        warm_parses.append(1)
+        return real_parse(item)
+
+    monkeypatch.setattr(learning_mod, "book_row_exact_and_prefix_match_keys", count_parses)
+    put_samples_ms: list[float] = []
+    for idx in range(5):
+        warm_parses.clear()
+        t0 = time.perf_counter()
+        resp = client.put(
+            f"/api/reading-history/{target_read_id}",
+            json={
+                "rating": 4.5 if idx % 2 == 0 else 5,
+                "read_at": f"2026-08-{20 + idx:02d}",
+            },
+        )
+        put_samples_ms.append((time.perf_counter() - t0) * 1000.0)
+        assert resp.status_code == 200
+        assert len(warm_parses) == 1
+
+    assert statistics.median(put_samples_ms) < 250.0, put_samples_ms
+
+
+def test_reading_history_and_mark_read_expose_contributors_and_isbn(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "ratings-metadata.db"))
+    monkeypatch.setattr(settings, "backup_dir", str(tmp_path / "backups"))
+    initialize(seed_demo=False)
+    headers = authenticated_headers()
+    client = TestClient(app, headers=headers)
+    token_resp = client.post(
+        "/api/settings/api-tokens",
+        json={"name": "metadata-cli", "scope": "read_write"},
+    )
+    assert token_resp.status_code == 200
+    v1_client = TestClient(
+        app,
+        headers={"Authorization": f"Bearer {token_resp.json()['token']}"},
+    )
+
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+        con.execute("DELETE FROM candidates")
+        source_id = con.execute("SELECT id FROM sources WHERE is_default=1 LIMIT 1").fetchone()[0]
+        coauthored_read_id = con.execute(
+            "INSERT INTO reads(title,author,additional_authors,isbn,rating,read_at,source) "
+            "VALUES('Good Omens','Terry Pratchett','Neil Gaiman','9780060853983',4.5,'2026-07-01','goodreads_csv')"
+        ).lastrowid
+        plain_read_id = con.execute(
+            "INSERT INTO reads(title,author,additional_authors,isbn,rating,read_at,source) "
+            "VALUES('Piranesi','Susanna Clarke','','',5,'2026-07-02','manual')"
+        ).lastrowid
+        cand_existing_read_id = con.execute(
+            "INSERT INTO candidates(title,author,isbn13,genres,description,score,status,source_id,normalized_key) "
+            "VALUES('Good Omens','Terry Pratchett','9780060853983','[\"fantasy\"]','Apocalyptic comedy.',82,'saved',?,?)",
+            (source_id, "good omens::terry pratchett"),
+        ).lastrowid
+        cand_new_read_id = con.execute(
+            "INSERT INTO candidates(title,author,isbn13,genres,description,score,status,source_id,normalized_key) "
+            "VALUES('The Talisman','Stephen King, Peter Straub','9781451697216','[\"fantasy\"]','Quest novel.',79,'saved',?,?)",
+            (source_id, "the talisman::stephen king, peter straub"),
+        ).lastrowid
+
+    for api_client, prefix in ((client, "/api"), (v1_client, "/api/v1")):
+        listed = api_client.get(f"{prefix}/reading-history")
+        assert listed.status_code == 200
+        by_id = {item["id"]: item for item in listed.json()}
+        assert by_id[coauthored_read_id]["additional_authors"] == "Neil Gaiman"
+        assert by_id[coauthored_read_id]["isbn"] == "9780060853983"
+        assert by_id[plain_read_id]["additional_authors"] == ""
+        assert by_id[plain_read_id]["isbn"] is None
+
+    # Inline rating and completion-date edits preserve additional_authors and isbn across internal & v1 endpoints
+    put_internal = client.put(
+        f"/api/reading-history/{coauthored_read_id}",
+        json={"rating": 4.75},
+    )
+    assert put_internal.status_code == 200
+    assert put_internal.json()["additional_authors"] == "Neil Gaiman"
+    assert put_internal.json()["isbn"] == "9780060853983"
+
+    put_v1_date = v1_client.put(
+        f"/api/v1/reading-history/{coauthored_read_id}",
+        json={"read_at": "2026-07-15"},
+    )
+    assert put_v1_date.status_code == 200
+    assert put_v1_date.json()["additional_authors"] == "Neil Gaiman"
+    assert put_v1_date.json()["isbn"] == "9780060853983"
+
+    # Marking a candidate read returns stored additional_authors and isbn on both /api and /api/v1
+    mark_existing = client.post(
+        f"/api/recommendations/{cand_existing_read_id}/read",
+        json={"rating": 5},
+    )
+    assert mark_existing.status_code == 200
+    mark_existing_body = mark_existing.json()
+    assert mark_existing_body["read_id"] == coauthored_read_id
+    assert mark_existing_body["additional_authors"] == "Neil Gaiman"
+    assert mark_existing_body["isbn"] == "9780060853983"
+
+    mark_new_v1 = v1_client.post(
+        f"/api/v1/recommendations/{cand_new_read_id}/read",
+        json={"rating": 4.25},
+    )
+    assert mark_new_v1.status_code == 200
+    mark_new_body = mark_new_v1.json()
+    assert mark_new_body["isbn"] == "9781451697216"
+    assert mark_new_body["additional_authors"] == ""
