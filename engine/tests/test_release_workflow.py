@@ -1619,8 +1619,86 @@ def test_publish_workflow_serializes_duplicate_tag_runs_and_ghcr_pushes():
     }
 
 
+def _validate_publish_oci_annotations(publish: dict) -> list[str]:
+    errors: list[str] = []
+    steps = publish.get("jobs", {}).get("publish", {}).get("steps", [])
+    steps_by_id = {
+        step["id"]: step
+        for step in steps
+        if isinstance(step, dict) and isinstance(step.get("id"), str)
+    }
+
+    expected_pairs = (
+        ("web-metadata", "web-build", "bookward"),
+        ("engine-metadata", "engine-build", "bookward-engine"),
+    )
+    for meta_id, build_id, image_title in expected_pairs:
+        meta_step = steps_by_id.get(meta_id)
+        if not isinstance(meta_step, dict):
+            errors.append(f"Missing metadata step {meta_id!r}")
+            continue
+
+        meta_env = meta_step.get("env")
+        levels_raw = (
+            meta_env.get("DOCKER_METADATA_ANNOTATIONS_LEVELS", "")
+            if isinstance(meta_env, dict)
+            else ""
+        )
+        levels = [part.strip() for part in str(levels_raw).split(",") if part.strip()]
+        if len(levels) != 2 or set(levels) != {"manifest", "index"}:
+            errors.append(
+                f"{meta_id} must set env.DOCKER_METADATA_ANNOTATIONS_LEVELS to manifest,index"
+            )
+
+        meta_with = meta_step.get("with")
+        if not isinstance(meta_with, dict):
+            errors.append(f"{meta_id} missing with inputs")
+            continue
+
+        expected_title = f"org.opencontainers.image.title={image_title}"
+        label_lines = [
+            line.strip()
+            for line in str(meta_with.get("labels", "")).splitlines()
+            if line.strip()
+        ]
+        if expected_title not in label_lines:
+            errors.append(f"{meta_id} with.labels must include {expected_title}")
+
+        annotation_lines = [
+            line.strip()
+            for line in str(meta_with.get("annotations", "")).splitlines()
+            if line.strip()
+        ]
+        if expected_title not in annotation_lines:
+            errors.append(f"{meta_id} with.annotations must include {expected_title}")
+
+        build_step = steps_by_id.get(build_id)
+        if not isinstance(build_step, dict):
+            errors.append(f"Missing build step {build_id!r}")
+            continue
+
+        build_with = build_step.get("with")
+        if not isinstance(build_with, dict):
+            errors.append(f"{build_id} missing with inputs")
+            continue
+
+        expected_labels = f"${{{{ steps.{meta_id}.outputs.labels }}}}"
+        if build_with.get("labels") != expected_labels:
+            errors.append(f"{build_id} must set labels to {expected_labels}")
+
+        expected_annotations = f"${{{{ steps.{meta_id}.outputs.annotations }}}}"
+        if build_with.get("annotations") != expected_annotations:
+            errors.append(f"{build_id} must set annotations to {expected_annotations}")
+
+        if "provenance" in build_with:
+            errors.append(f"{build_id} must leave provenance unset for default public attestations")
+
+    return errors
+
+
 def test_publish_job_determines_latest_release_after_lock_with_full_tag_history():
     publish = _load_workflow(PUBLISH_WORKFLOW_PATH)
+    assert _validate_publish_oci_annotations(publish) == []
     steps = publish["jobs"]["publish"]["steps"]
 
     step_indices = {
@@ -1648,20 +1726,62 @@ def test_publish_job_determines_latest_release_after_lock_with_full_tag_history(
     )
     assert release_idx < engine_meta_idx < push_engine_idx < promote_idx
 
-    for build_idx in (push_web_idx, push_engine_idx):
+    for build_idx, meta_id in (
+        (push_web_idx, "web-metadata"),
+        (push_engine_idx, "engine-metadata"),
+    ):
         build_with = steps[build_idx]["with"]
         assert "tags" not in build_with
         assert "push" not in build_with
+        assert "provenance" not in build_with
         assert build_with["sbom"] is True
+        assert build_with["labels"] == f"${{{{ steps.{meta_id}.outputs.labels }}}}"
+        assert build_with["annotations"] == f"${{{{ steps.{meta_id}.outputs.annotations }}}}"
         assert "push-by-digest=true" in build_with["outputs"]
         assert "name-canonical=true" in build_with["outputs"]
 
     checkout_step = steps[checkout_idx]
     assert checkout_step.get("with", {}).get("fetch-depth") == 0
 
-    for meta_idx in (web_meta_idx, engine_meta_idx):
-        tags_cfg = steps[meta_idx]["with"]["tags"]
+    for meta_idx, expected_title in (
+        (web_meta_idx, "bookward"),
+        (engine_meta_idx, "bookward-engine"),
+    ):
+        meta_step = steps[meta_idx]
+        assert meta_step["env"]["DOCKER_METADATA_ANNOTATIONS_LEVELS"] == "manifest,index"
+        tags_cfg = meta_step["with"]["tags"]
         assert "steps.release.outputs.latest == 'true'" in tags_cfg
+        assert meta_step["with"]["labels"].strip() == f"org.opencontainers.image.title={expected_title}"
+        assert meta_step["with"]["annotations"].strip() == (
+            f"org.opencontainers.image.title={expected_title}"
+        )
+
+    manifest_only = _load_workflow(PUBLISH_WORKFLOW_PATH)
+    manifest_only["jobs"]["publish"]["steps"][web_meta_idx]["env"][
+        "DOCKER_METADATA_ANNOTATIONS_LEVELS"
+    ] = "manifest"
+    assert (
+        "web-metadata must set env.DOCKER_METADATA_ANNOTATIONS_LEVELS to manifest,index"
+        in _validate_publish_oci_annotations(manifest_only)
+    )
+
+    missing_engine_title = _load_workflow(PUBLISH_WORKFLOW_PATH)
+    missing_engine_title["jobs"]["publish"]["steps"][engine_meta_idx]["with"][
+        "annotations"
+    ] = "org.opencontainers.image.title=bookward\n"
+    assert (
+        "engine-metadata with.annotations must include org.opencontainers.image.title=bookward-engine"
+        in _validate_publish_oci_annotations(missing_engine_title)
+    )
+
+    missing_build_annotations = _load_workflow(PUBLISH_WORKFLOW_PATH)
+    missing_build_annotations["jobs"]["publish"]["steps"][push_web_idx]["with"].pop(
+        "annotations", None
+    )
+    assert (
+        "web-build must set annotations to ${{ steps.web-metadata.outputs.annotations }}"
+        in _validate_publish_oci_annotations(missing_build_annotations)
+    )
 
 
 @pytest.mark.parametrize(

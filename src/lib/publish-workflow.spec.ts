@@ -559,12 +559,70 @@ function validatePublishWorkflowPolicy(workflowSource: string): string[] {
     errors.push("release step must write lowercase owner output to GITHUB_OUTPUT");
   }
 
-  const expectedBuilds: Array<{ id: string; idx: number; context: string; repoPath: string }> = [
-    { id: "web-build", idx: webBuildIdx, context: ".", repoPath: "bookward" },
-    { id: "engine-build", idx: engineBuildIdx, context: "./engine", repoPath: "bookward-engine" },
+  const expectedBuilds: Array<{
+    id: string;
+    idx: number;
+    metaId: string;
+    metaIdx: number;
+    context: string;
+    repoPath: string;
+  }> = [
+    {
+      id: "web-build",
+      idx: webBuildIdx,
+      metaId: "web-metadata",
+      metaIdx: webMetaIdx,
+      context: ".",
+      repoPath: "bookward",
+    },
+    {
+      id: "engine-build",
+      idx: engineBuildIdx,
+      metaId: "engine-metadata",
+      metaIdx: engineMetaIdx,
+      context: "./engine",
+      repoPath: "bookward-engine",
+    },
   ];
 
   for (const spec of expectedBuilds) {
+    const metaStep = steps[spec.metaIdx];
+    const expectedImageName = `ghcr.io/\${{ steps.release.outputs.owner }}/${spec.repoPath}`;
+    if (!metaStep.uses?.startsWith("docker/metadata-action@")) {
+      errors.push(`${spec.metaId} must use docker/metadata-action`);
+    }
+    if (metaStep.with.images !== expectedImageName) {
+      errors.push(`${spec.metaId} must set images to ${expectedImageName}`);
+    }
+    const annotationLevels = (metaStep.env.DOCKER_METADATA_ANNOTATIONS_LEVELS ?? "")
+      .split(",")
+      .map((level) => level.trim())
+      .filter(Boolean);
+    if (
+      annotationLevels.length !== 2 ||
+      !annotationLevels.includes("manifest") ||
+      !annotationLevels.includes("index")
+    ) {
+      errors.push(
+        `${spec.metaId} must set env.DOCKER_METADATA_ANNOTATIONS_LEVELS to manifest,index`,
+      );
+    }
+    const expectedTitleEntry = `org.opencontainers.image.title=${spec.repoPath}`;
+    const labelLines = (metaStep.with.labels ?? "")
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    if (!labelLines.includes(expectedTitleEntry)) {
+      errors.push(`${spec.metaId} with.labels must include ${expectedTitleEntry}`);
+    }
+    const annotationLines = (metaStep.with.annotations ?? "")
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    if (!annotationLines.includes(expectedTitleEntry)) {
+      errors.push(`${spec.metaId} with.annotations must include ${expectedTitleEntry}`);
+    }
+
     const step = steps[spec.idx];
     if (!step.uses?.startsWith("docker/build-push-action@")) {
       errors.push(`${spec.id} must use docker/build-push-action`);
@@ -584,9 +642,16 @@ function validatePublishWorkflowPolicy(workflowSource: string): string[] {
     if (step.with.provenance === "false") {
       errors.push(`${spec.id} must not disable default provenance attestations`);
     }
+    const expectedLabelsExpr = `\${{ steps.${spec.metaId}.outputs.labels }}`;
+    if (step.with.labels !== expectedLabelsExpr) {
+      errors.push(`${spec.id} must set labels to ${expectedLabelsExpr}`);
+    }
+    const expectedAnnotationsExpr = `\${{ steps.${spec.metaId}.outputs.annotations }}`;
+    if (step.with.annotations !== expectedAnnotationsExpr) {
+      errors.push(`${spec.id} must set annotations to ${expectedAnnotationsExpr}`);
+    }
 
     const outputs = parseCsvMap(step.with.outputs ?? "");
-    const expectedImageName = `ghcr.io/\${{ steps.release.outputs.owner }}/${spec.repoPath}`;
     if (outputs.get("type") !== "image") {
       errors.push(`${spec.id} outputs must set type=image`);
     }
@@ -819,10 +884,22 @@ describe("GHCR publish workflow digest-before-tag guardrails", () => {
     const steps = publishJob?.steps ?? [];
     const webMeta = steps.find((step) => step.id === "web-metadata");
     const engineMeta = steps.find((step) => step.id === "engine-metadata");
+    const webBuild = steps.find((step) => step.id === "web-build");
+    const engineBuild = steps.find((step) => step.id === "engine-build");
     expect(webMeta?.with.images).toBe("ghcr.io/${{ steps.release.outputs.owner }}/bookward");
     expect(engineMeta?.with.images).toBe(
       "ghcr.io/${{ steps.release.outputs.owner }}/bookward-engine",
     );
+    expect(webMeta?.env.DOCKER_METADATA_ANNOTATIONS_LEVELS).toBe("manifest,index");
+    expect(engineMeta?.env.DOCKER_METADATA_ANNOTATIONS_LEVELS).toBe("manifest,index");
+    expect(webMeta?.with.annotations?.trim()).toBe("org.opencontainers.image.title=bookward");
+    expect(engineMeta?.with.annotations?.trim()).toBe(
+      "org.opencontainers.image.title=bookward-engine",
+    );
+    expect(webBuild?.with.annotations).toBe("${{ steps.web-metadata.outputs.annotations }}");
+    expect(engineBuild?.with.annotations).toBe("${{ steps.engine-metadata.outputs.annotations }}");
+    expect(webBuild?.with.provenance).toBeUndefined();
+    expect(engineBuild?.with.provenance).toBeUndefined();
   });
 
   it("enforces vMAJOR.MINOR.PATCH tag refs in release-ref and rejects branches or non-release tags", () => {
@@ -1044,6 +1121,54 @@ describe("GHCR publish workflow digest-before-tag guardrails", () => {
     const regressedMissingDigestFlag = publishSource.replace(",push-by-digest=true", "");
     expect(validatePublishWorkflowPolicy(regressedMissingDigestFlag)).toContain(
       "web-build outputs must set push-by-digest=true",
+    );
+
+    const regressedMissingAnnotationLevels = publishSource.replace(
+      "        env:\n          DOCKER_METADATA_ANNOTATIONS_LEVELS: manifest,index\n",
+      "",
+    );
+    expect(validatePublishWorkflowPolicy(regressedMissingAnnotationLevels)).toContain(
+      "web-metadata must set env.DOCKER_METADATA_ANNOTATIONS_LEVELS to manifest,index",
+    );
+
+    const regressedManifestOnlyAnnotationLevels = publishSource.replace(
+      "DOCKER_METADATA_ANNOTATIONS_LEVELS: manifest,index",
+      "DOCKER_METADATA_ANNOTATIONS_LEVELS: manifest",
+    );
+    expect(validatePublishWorkflowPolicy(regressedManifestOnlyAnnotationLevels)).toContain(
+      "web-metadata must set env.DOCKER_METADATA_ANNOTATIONS_LEVELS to manifest,index",
+    );
+
+    const regressedMissingMetaTitleAnnotation = publishSource.replace(
+      "          annotations: |\n            org.opencontainers.image.title=bookward\n",
+      "",
+    );
+    expect(validatePublishWorkflowPolicy(regressedMissingMetaTitleAnnotation)).toContain(
+      "web-metadata with.annotations must include org.opencontainers.image.title=bookward",
+    );
+
+    const regressedMismatchedEngineTitleAnnotation = publishSource.replace(
+      "          annotations: |\n            org.opencontainers.image.title=bookward-engine",
+      "          annotations: |\n            org.opencontainers.image.title=bookward",
+    );
+    expect(validatePublishWorkflowPolicy(regressedMismatchedEngineTitleAnnotation)).toContain(
+      "engine-metadata with.annotations must include org.opencontainers.image.title=bookward-engine",
+    );
+
+    const regressedMissingBuildAnnotations = publishSource.replace(
+      "          annotations: ${{ steps.web-metadata.outputs.annotations }}\n",
+      "",
+    );
+    expect(validatePublishWorkflowPolicy(regressedMissingBuildAnnotations)).toContain(
+      "web-build must set annotations to ${{ steps.web-metadata.outputs.annotations }}",
+    );
+
+    const regressedCrossWiredEngineBuildAnnotations = publishSource.replace(
+      "          annotations: ${{ steps.engine-metadata.outputs.annotations }}",
+      "          annotations: ${{ steps.web-metadata.outputs.annotations }}",
+    );
+    expect(validatePublishWorkflowPolicy(regressedCrossWiredEngineBuildAnnotations)).toContain(
+      "engine-build must set annotations to ${{ steps.engine-metadata.outputs.annotations }}",
     );
 
     const regressedScriptInterpolation = publishSource.replace(
