@@ -42,6 +42,7 @@ from .identity import (
     book_identity,
     book_row_exact_and_prefix_match_keys,
 )
+from .ranking import is_caveat_explanation
 from .security import (
     redact_url,
     resolve_public_target,
@@ -95,7 +96,7 @@ _RERANK_CACHE_BY_PROFILE: OrderedDict[
 _BACKGROUND_RERANK_EXECUTOR = ThreadPoolExecutor(
     max_workers=MAX_BACKGROUND_RERANK_JOBS, thread_name_prefix="bookward-llm-rerank"
 )
-_PENDING_RERANKS: dict[str, threading.Event] = {}
+_PENDING_RERANKS: dict[tuple[str, str], threading.Event] = {}
 
 _STATE_LOCK = threading.Lock()
 _CIRCUIT_BREAKER: OrderedDict[str, dict[str, Any]] = OrderedDict()
@@ -364,20 +365,9 @@ def canonical_llm_endpoint_key(
     return (scheme, host, int(port), canonical_path)
 
 
-def normalized_llm_origin(url: str, mode: str = "") -> str:
-    """Return canonical scheme://host[:non_default_port] for credential-reuse checks."""
-    key = canonical_llm_endpoint_key(url, mode)
-    if key is None:
-        return ""
-    scheme, host, port, _path = key
-    default_port = 443 if scheme == "https" else 80
-    formatted_host = _format_host_for_authority(host)
-    port_suffix = f":{port}" if port != default_port else ""
-    return f"{scheme}://{formatted_host}{port_suffix}"
-
-
-def canonical_llm_url(url: str, mode: str = "") -> str:
-    """Return canonical scheme://host[:non_default_port]/normalized-path[?query]."""
+def _format_canonical_llm_endpoint(
+    url: str, mode: str = "", *, include_path: bool = False
+) -> str:
     key = canonical_llm_endpoint_key(url, mode)
     if key is None:
         return ""
@@ -385,7 +375,18 @@ def canonical_llm_url(url: str, mode: str = "") -> str:
     default_port = 443 if scheme == "https" else 80
     formatted_host = _format_host_for_authority(host)
     port_suffix = f":{port}" if port != default_port else ""
-    return f"{scheme}://{formatted_host}{port_suffix}{canonical_path}"
+    path_suffix = canonical_path if include_path else ""
+    return f"{scheme}://{formatted_host}{port_suffix}{path_suffix}"
+
+
+def normalized_llm_origin(url: str, mode: str = "") -> str:
+    """Return canonical scheme://host[:non_default_port] for credential-reuse checks."""
+    return _format_canonical_llm_endpoint(url, mode, include_path=False)
+
+
+def canonical_llm_url(url: str, mode: str = "") -> str:
+    """Return canonical scheme://host[:non_default_port]/normalized-path[?query]."""
+    return _format_canonical_llm_endpoint(url, mode, include_path=True)
 
 
 def is_custom_llm_endpoint(
@@ -837,6 +838,7 @@ def clear_llm_rerank_cache(profile_id: str | None = None) -> None:
             _RERANK_CACHE_BY_PROFILE.clear()
             for cancelled in _PENDING_RERANKS.values():
                 cancelled.set()
+            _PENDING_RERANKS.clear()
         else:
             scopes = {_profile_cache_scope(profile_id)}
             try:
@@ -854,7 +856,10 @@ def clear_llm_rerank_cache(profile_id: str | None = None) -> None:
                     pass
             for scope in scopes:
                 _RERANK_CACHE_BY_PROFILE.pop(scope, None)
-                cancelled = _PENDING_RERANKS.get(scope)
+            for pending_key in [
+                key for key in _PENDING_RERANKS if key[0] in scopes
+            ]:
+                cancelled = _PENDING_RERANKS.pop(pending_key, None)
                 if cancelled is not None:
                     cancelled.set()
     with _STATE_LOCK:
@@ -1391,14 +1396,9 @@ def build_rerank_prompt(
     return messages
 
 
-def apply_llm_rerank_adjustments(
-    candidates: Sequence[dict[str, Any]],
-    adjustments: Sequence[dict[str, Any]],
-    *,
-    top_k: int = 24,
-    max_delta: float = 1.2,
-) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Apply bounded calibrated LLM score adjustments without zero-delta noise or unnecessary resorts."""
+def _prepare_rerank_slate(
+    candidates: Sequence[dict[str, Any]], top_k: int
+) -> tuple[list[dict[str, Any]], int, list[dict[str, Any]], list[dict[str, Any]], dict[int, dict[str, Any]]]:
     items = [
         {**dict(c), "explanation": list(c.get("explanation") or [])}
         if "explanation" in c
@@ -1406,9 +1406,59 @@ def apply_llm_rerank_adjustments(
         for c in candidates
     ]
     limit = max(0, int(top_k))
-    head = items[:limit]
-    tail = items[limit:]
+    head, tail = items[:limit], items[limit:]
     by_id = {int(c["id"]): c for c in head if c.get("id") is not None}
+    return items, limit, head, tail, by_id
+
+
+def _sort_reranked_head(head: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        row
+        for _idx, row in sorted(
+            enumerate(head),
+            key=lambda pair: (-float(pair[1].get("score") or 0.0), pair[0]),
+        )
+    ]
+
+
+def _insert_llm_explanation(
+    existing_list: list[str],
+    message: str,
+    *,
+    positive: bool,
+    legacy_append: bool = False,
+) -> list[str]:
+    if message in existing_list:
+        return existing_list
+    if legacy_append or not positive or not existing_list:
+        return [*existing_list, message]
+    insert_at = next(
+        (
+            idx
+            for idx, line in enumerate(existing_list)
+            if line.strip().casefold().startswith("from ")
+            or line.strip().casefold().startswith("moved up ")
+            or is_caveat_explanation(line)
+        ),
+        len(existing_list),
+    )
+    return [
+        *existing_list[:insert_at],
+        message,
+        *existing_list[insert_at:],
+    ]
+
+
+def apply_llm_rerank_adjustments(
+    candidates: Sequence[dict[str, Any]],
+    adjustments: Sequence[dict[str, Any]],
+    *,
+    top_k: int = 24,
+    max_delta: float = 1.2,
+    legacy_explanations: bool = False,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Apply bounded calibrated LLM score adjustments without zero-delta noise or unnecessary resorts."""
+    items, limit, head, tail, by_id = _prepare_rerank_slate(candidates, top_k)
     if len(by_id) < 2:
         return items, {"applied": False, "reason": "insufficient_candidates"}
 
@@ -1440,8 +1490,18 @@ def apply_llm_rerank_adjustments(
             reason = " ".join(str(entry.get("reason") or "").split())[:140]
             if reason:
                 explanation = list(cand.get("explanation") or [])
-                explanation.append(f"LLM delta ({applied_delta:+.2f}): {reason}")
-                cand["explanation"] = explanation
+                positive = applied_delta > 0
+                formatted = (
+                    f"LLM delta ({applied_delta:+.2f}): {reason}"
+                    if legacy_explanations or positive
+                    else f"Reduced: LLM delta ({applied_delta:+.2f}): {reason}"
+                )
+                cand["explanation"] = _insert_llm_explanation(
+                    explanation,
+                    formatted,
+                    positive=positive,
+                    legacy_append=legacy_explanations,
+                )
             validated_adjustments.append(
                 {
                     "id": cid,
@@ -1462,14 +1522,7 @@ def apply_llm_rerank_adjustments(
             "adjustments": [],
         }
 
-    reranked_head = [
-        row
-        for _idx, row in sorted(
-            enumerate(head),
-            key=lambda pair: (-float(pair[1].get("score") or 0.0), pair[0]),
-        )
-    ]
-    return reranked_head + tail, {
+    return _sort_reranked_head(head) + tail, {
         "applied": True,
         "adjusted_count": adjusted_count,
         "mode": "adjustments",
@@ -1485,18 +1538,10 @@ def apply_llm_rerank_order(
     *,
     top_k: int = 24,
     max_nudge: float = 1.2,
+    legacy_explanations: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Apply validated LLM listwise ordering with a bounded score nudge (backward compatibility)."""
-    items = [
-        {**dict(c), "explanation": list(c.get("explanation") or [])}
-        if "explanation" in c
-        else dict(c)
-        for c in candidates
-    ]
-    limit = max(0, int(top_k))
-    head = items[:limit]
-    tail = items[limit:]
-    by_id = {int(c["id"]): c for c in head if c.get("id") is not None}
+    items, limit, head, tail, by_id = _prepare_rerank_slate(candidates, top_k)
     if len(by_id) < 2:
         return items, {"applied": False, "reason": "insufficient_candidates"}
 
@@ -1534,21 +1579,24 @@ def apply_llm_rerank_order(
             cand["score"] = new_score
             if cid in reasons:
                 explanation = list(cand.get("explanation") or [])
-                explanation.append(f"LLM rerank: {reasons[cid]}")
-                cand["explanation"] = explanation
+                positive = applied_nudge > 0
+                formatted = (
+                    f"LLM rerank: {reasons[cid]}"
+                    if legacy_explanations or positive
+                    else f"Reduced: LLM rerank ({applied_nudge:+.2f}): {reasons[cid]}"
+                )
+                cand["explanation"] = _insert_llm_explanation(
+                    explanation,
+                    formatted,
+                    positive=positive,
+                    legacy_append=legacy_explanations,
+                )
 
-    reranked_head = [
-        row
-        for _idx, row in sorted(
-            enumerate(head),
-            key=lambda pair: (-float(pair[1].get("score") or 0.0), pair[0]),
-        )
-    ]
     validated_rankings = [
         {"id": cid, **({"reason": reasons[cid]} if cid in reasons else {})}
         for cid in ordered_ids
     ]
-    return reranked_head + tail, {
+    return _sort_reranked_head(head) + tail, {
         "applied": True,
         "reranked_count": len(reasons) or n,
         "mode": "listwise",
@@ -2385,16 +2433,25 @@ def _submit_rerank_refresh(
     *,
     api_key: str = "",
 ) -> bool:
+    pending_key = (scope, cache_key)
     cancelled = threading.Event()
     with _RERANK_CACHE_LOCK:
         cached = _RERANK_CACHE_BY_PROFILE.get(scope, {}).get(cache_key)
-        if (
-            scope in _PENDING_RERANKS
-            or len(_PENDING_RERANKS) >= MAX_BACKGROUND_RERANK_JOBS
-            or (cached is not None and cached[0] > time.monotonic())
+        if pending_key in _PENDING_RERANKS or (
+            cached is not None and cached[0] > time.monotonic()
         ):
             return False
-        _PENDING_RERANKS[scope] = cancelled
+        for superseded_key in [
+            key
+            for key in _PENDING_RERANKS
+            if key[0] == scope and key[1] != cache_key
+        ]:
+            superseded = _PENDING_RERANKS.pop(superseded_key, None)
+            if superseded is not None:
+                superseded.set()
+        if len(_PENDING_RERANKS) >= MAX_BACKGROUND_RERANK_JOBS:
+            return False
+        _PENDING_RERANKS[pending_key] = cancelled
 
     caller_context = contextvars.copy_context()
 
@@ -2409,15 +2466,15 @@ def _submit_rerank_refresh(
             )
         finally:
             with _RERANK_CACHE_LOCK:
-                if _PENDING_RERANKS.get(scope) is cancelled:
-                    _PENDING_RERANKS.pop(scope, None)
+                if _PENDING_RERANKS.get(pending_key) is cancelled:
+                    _PENDING_RERANKS.pop(pending_key, None)
 
     try:
         _BACKGROUND_RERANK_EXECUTOR.submit(run)
     except RuntimeError:
         with _RERANK_CACHE_LOCK:
-            if _PENDING_RERANKS.get(scope) is cancelled:
-                _PENDING_RERANKS.pop(scope, None)
+            if _PENDING_RERANKS.get(pending_key) is cancelled:
+                _PENDING_RERANKS.pop(pending_key, None)
         return False
     return True
 
@@ -2778,6 +2835,41 @@ def _extract_response_payload(parsed: Any) -> tuple[str, list[dict[str, Any]]]:
     raise ValueError("LLM completion JSON did not contain adjustments or rankings")
 
 
+def _dispatch_chat_completion_payload(
+    api_url: str,
+    api_key: str,
+    model: str,
+    messages: list[dict[str, str]],
+    *,
+    timeout_seconds: float | None = None,
+    allowed_hosts: set[str] | None = None,
+    mode: str = "",
+    sanitize_payload_error: bool = False,
+) -> tuple[str, list[dict[str, Any]]]:
+    resolved_mode = normalize_llm_rerank_mode(mode, allow_blank=True)
+    adapter = get_llm_reranker_adapter(resolved_mode, allow_blank=True)
+    key = str(api_key or "").strip()
+    strict_body, plain_body = adapter.build_chat_request_bodies(model=model, messages=messages)
+    parsed = send_pinned_llm_json_request(
+        method="POST",
+        api_url=api_url,
+        api_key=key,
+        json_body=strict_body,
+        fallback_json_body=plain_body if resolved_mode in {"ollama", "openai-compatible"} else None,
+        timeout_seconds=timeout_seconds,
+        allowed_hosts=allowed_hosts,
+        mode=resolved_mode,
+        endpoint="chat",
+        response_parser=lambda resp: _extract_response_content(resp, mode=resolved_mode),
+    )
+    try:
+        return _extract_response_payload(parsed)
+    except Exception as exc:
+        if sanitize_payload_error:
+            raise RuntimeError(sanitize_llm_error(exc, api_key=key)) from exc
+        raise
+
+
 def probe_llm_reranker(
     *,
     api_url: str,
@@ -2790,9 +2882,7 @@ def probe_llm_reranker(
     """Send a lightweight JSON probe synchronously to verify live LLM endpoint connectivity and credentials."""
     resolved_mode = normalize_llm_rerank_mode(mode, allow_blank=True)
     adapter = get_llm_reranker_adapter(resolved_mode, allow_blank=True)
-    requires_key = (
-        True if not resolved_mode else adapter.requires_api_key
-    )
+    requires_key = True if not resolved_mode else adapter.requires_api_key
     key = str(api_key or "").strip()
     chosen_model = str(model or "").strip()
     raw_url = adapter.resolve_default_url(str(api_url or ""))
@@ -2801,34 +2891,19 @@ def probe_llm_reranker(
     if not chosen_model:
         raise ValueError("A model is required to test the LLM reranker")
     probe_messages = [
-        {
-            "role": "system",
-            "content": 'Connection check. Return strict JSON: {"adjustments": []}',
-        },
-        {
-            "role": "user",
-            "content": '{"candidates": []}',
-        },
+        {"role": "system", "content": 'Connection check. Return strict JSON: {"adjustments": []}'},
+        {"role": "user", "content": '{"candidates": []}'},
     ]
-    strict_body, plain_body = adapter.build_chat_request_bodies(
-        model=chosen_model, messages=probe_messages
-    )
-    parsed = send_pinned_llm_json_request(
-        method="POST",
-        api_url=raw_url,
-        api_key=key,
-        json_body=strict_body,
-        fallback_json_body=plain_body if resolved_mode in {"ollama", "openai-compatible"} else None,
+    _dispatch_chat_completion_payload(
+        raw_url,
+        key,
+        chosen_model,
+        probe_messages,
         timeout_seconds=timeout_seconds,
         allowed_hosts=allowed_hosts,
         mode=resolved_mode,
-        endpoint="chat",
-        response_parser=lambda resp: _extract_response_content(resp, mode=resolved_mode),
+        sanitize_payload_error=True,
     )
-    try:
-        _extract_response_payload(parsed)
-    except Exception as exc:
-        raise RuntimeError(sanitize_llm_error(exc, api_key=key)) from exc
     return {"ok": True, "checked": True, "model": chosen_model}
 
 
@@ -2898,6 +2973,118 @@ def _resolve_rerank_target(
     return norm_mode, adapter, resolved_url, key
 
 
+def _prepare_rerank_cache_lookup(
+    reads: Sequence[dict[str, Any]],
+    safe_candidates: list[dict[str, Any]],
+    *,
+    interaction_events: Sequence[dict[str, Any]] | None = None,
+    profile_id: str | None = None,
+    database_path: str | Path | None = None,
+    api_url: str | None = None,
+    api_key: str | None = None,
+    model: str | None = None,
+    top_k: int | None = None,
+    max_delta: float | None = None,
+    allowed_hosts: set[str] | None = None,
+    mode: str = "",
+    strict_url_validation: bool = False,
+    resolved_key_sink: list[str] | None = None,
+) -> tuple[tuple[list[dict[str, Any]], dict[str, Any]] | None, tuple[Any, ...] | None]:
+    unconfigured = (safe_candidates, {"applied": False, "reason": "not_configured"})
+    try:
+        norm_mode, adapter, resolved_url, key = _resolve_rerank_target(
+            mode=mode, api_url=api_url, api_key=api_key
+        )
+    except ValueError as exc:
+        if strict_url_validation:
+            LOGGER.warning("Invalid LLM reranker mode; falling back to base order: %s", exc)
+        return unconfigured, None
+
+    if resolved_key_sink is not None:
+        resolved_key_sink[0] = key
+
+    chosen_model = (model if model is not None else settings.llm_rerank_model).strip()
+    k = top_k if top_k is not None else settings.llm_rerank_top_k
+    delta = max_delta if max_delta is not None else settings.llm_rerank_max_delta
+    if (
+        (adapter.requires_api_key and not key)
+        or not resolved_url
+        or not chosen_model
+        or len(safe_candidates) < 2
+    ):
+        return unconfigured, None
+
+    if strict_url_validation:
+        url = _validate_llm_url_structure(
+            resolved_url,
+            allowed_hosts=allowed_hosts,
+            has_api_key=(adapter.requires_api_key or bool(key)),
+            mode=norm_mode,
+            endpoint="chat",
+        )[1]
+    else:
+        url = canonical_llm_url(resolved_url, norm_mode) or _normalize_chat_url(resolved_url)
+        if not url:
+            return unconfigured, None
+
+    try:
+        messages, _payload, evidence_count = _build_rerank_prompt_data(
+            reads, safe_candidates, interaction_events=interaction_events, top_k=k, max_delta=delta
+        )
+    except Exception:
+        if strict_url_validation:
+            raise
+        return None, None
+
+    if evidence_count == 0:
+        return (
+            safe_candidates,
+            {"applied": False, "adjusted_count": 0, "reason": "insufficient_evidence"},
+        ), None
+
+    db_path = _resolve_cache_database_path(profile_id, database_path)
+    restore_epoch, epoch_current = _resolve_cache_restore_epoch(db_path)
+    if not strict_url_validation and not epoch_current:
+        return None, None
+
+    scope = _profile_cache_scope(profile_id, db_path)
+    cache_key = _build_cache_key(
+        profile_scope=scope,
+        url=url,
+        model=chosen_model,
+        top_k=k,
+        max_delta=delta,
+        messages=messages,
+        candidates=safe_candidates,
+        reads=reads,
+        interaction_events=interaction_events,
+        mode=norm_mode,
+        database_path=db_path,
+        restore_epoch=restore_epoch,
+    )
+    if epoch_current:
+        cached_hit = _cache_get(scope, cache_key)
+        if cached_hit is not None and _recorded_db_restore_epoch(db_path) <= restore_epoch:
+            kind, payload_items = cached_hit
+            reranked, diag = _apply_parsed_payload(
+                safe_candidates, kind, payload_items, top_k=k, max_delta=delta, cached=True
+            )
+            return (
+                reranked,
+                {
+                    **diag,
+                    "cache_key": cache_key,
+                    "restore_epoch": restore_epoch,
+                },
+            ), None
+    if not strict_url_validation:
+        return None, None
+    return None, (
+        norm_mode, resolved_url, key, chosen_model, k, delta,
+        messages, db_path, restore_epoch, epoch_current, scope, cache_key,
+    )
+
+
 def try_cached_rerank(
     reads: Sequence[dict[str, Any]],
     candidates: Sequence[dict[str, Any]],
@@ -2918,78 +3105,77 @@ def try_cached_rerank(
         or _build_rerank_prompt_data is not _DEFAULT_PROMPT_DATA_FN
     ):
         return None
-    safe_candidates = [dict(c) for c in candidates]
-    try:
-        norm_mode, adapter, resolved_url, key = _resolve_rerank_target(
-            mode=mode, api_url=api_url, api_key=api_key
-        )
-    except ValueError:
-        return safe_candidates, {"applied": False, "reason": "not_configured"}
-    url = canonical_llm_url(resolved_url, norm_mode) or _normalize_chat_url(resolved_url)
-    chosen_model = (model if model is not None else settings.llm_rerank_model).strip()
-    k = top_k if top_k is not None else settings.llm_rerank_top_k
-    delta = max_delta if max_delta is not None else settings.llm_rerank_max_delta
+    cached_result, _ = _prepare_rerank_cache_lookup(
+        reads,
+        [dict(c) for c in candidates],
+        interaction_events=interaction_events,
+        profile_id=profile_id,
+        database_path=database_path,
+        api_url=api_url,
+        api_key=api_key,
+        model=model,
+        top_k=top_k,
+        max_delta=max_delta,
+        mode=mode,
+    )
+    return cached_result
 
-    if (
-        (adapter.requires_api_key and not key)
-        or not url
-        or not chosen_model
-        or len(safe_candidates) < 2
-    ):
-        return safe_candidates, {"applied": False, "reason": "not_configured"}
 
-    try:
-        messages, _payload, evidence_count = _build_rerank_prompt_data(
-            reads,
-            safe_candidates,
-            interaction_events=interaction_events,
-            top_k=k,
-            max_delta=delta,
-        )
-    except Exception:
-        return None
-
-    if evidence_count == 0:
-        return safe_candidates, {
-            "applied": False,
-            "adjusted_count": 0,
-            "reason": "insufficient_evidence",
-        }
-
+def resolve_rerank_restore_epoch(
+    profile_id: str | None = None,
+    database_path: str | Path | None = None,
+) -> tuple[Path, int, bool]:
+    """Resolve canonical database path and current restore epoch for seed-run fencing."""
     db_path = _resolve_cache_database_path(profile_id, database_path)
-    restore_epoch, epoch_current = _resolve_cache_restore_epoch(db_path)
+    epoch, epoch_current = _resolve_cache_restore_epoch(db_path)
+    if epoch_current and _recorded_db_restore_epoch(db_path) > epoch:
+        epoch_current = False
+    return db_path.resolve(), int(epoch), bool(epoch_current)
+
+
+def replay_cached_rerank_by_key(
+    candidates: Sequence[dict[str, Any]],
+    *,
+    cache_key: str,
+    profile_id: str | None = None,
+    database_path: str | Path | None = None,
+    expected_restore_epoch: int | None = None,
+    top_k: int | None = None,
+    max_delta: float | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]] | None:
+    """Replay cached LLM adjustments or rankings by exact cache key under restore-epoch fencing."""
+    cleaned_key = str(cache_key or "").strip()
+    if not cleaned_key or not re.fullmatch(r"[0-9a-f]{64}", cleaned_key):
+        return None
+    db_path, current_epoch, epoch_current = resolve_rerank_restore_epoch(
+        profile_id, database_path
+    )
     if not epoch_current:
         return None
-
+    if expected_restore_epoch is not None and int(expected_restore_epoch) != current_epoch:
+        return None
     scope = _profile_cache_scope(profile_id, db_path)
-    cache_key = _build_cache_key(
-        profile_scope=scope,
-        url=url,
-        model=chosen_model,
-        top_k=k,
-        max_delta=delta,
-        messages=messages,
-        candidates=safe_candidates,
-        reads=reads,
-        interaction_events=interaction_events,
-        mode=norm_mode,
-        database_path=db_path,
-        restore_epoch=restore_epoch,
-    )
-    cached_hit = _cache_get(scope, cache_key)
+    cached_hit = _cache_get(scope, cleaned_key)
     if cached_hit is None:
         return None
-    if _recorded_db_restore_epoch(db_path) > restore_epoch:
+    if _recorded_db_restore_epoch(db_path) > current_epoch:
         return None
+    k = top_k if top_k is not None else settings.llm_rerank_top_k
+    delta = max_delta if max_delta is not None else settings.llm_rerank_max_delta
     kind, payload_items = cached_hit
-    return _apply_parsed_payload(
-        safe_candidates,
+    reranked, diag = _apply_parsed_payload(
+        [dict(c) for c in candidates],
         kind,
         payload_items,
         top_k=k,
         max_delta=delta,
         cached=True,
     )
+    return reranked, {
+        **diag,
+        "cache_key": cleaned_key,
+        "restore_epoch": current_epoch,
+    }
 
 
 def _request_rerank_payload(
@@ -3003,28 +3189,10 @@ def _request_rerank_payload(
 ) -> tuple[str, list[dict[str, Any]]]:
     provider_started = time.perf_counter()
     try:
-        resolved_mode = normalize_llm_rerank_mode(mode, allow_blank=True)
-        adapter = get_llm_reranker_adapter(resolved_mode, allow_blank=True)
-        strict_body, plain_body = adapter.build_chat_request_bodies(
-            model=chosen_model, messages=messages
+        return _dispatch_chat_completion_payload(
+            url, key, chosen_model, messages,
+            timeout_seconds=timeout, allowed_hosts=allowed_hosts, mode=mode,
         )
-        parsed = send_pinned_llm_json_request(
-            method="POST",
-            api_url=url,
-            api_key=key,
-            json_body=strict_body,
-            fallback_json_body=(
-                plain_body if resolved_mode in {"ollama", "openai-compatible"} else None
-            ),
-            timeout_seconds=timeout,
-            allowed_hosts=allowed_hosts,
-            mode=resolved_mode,
-            endpoint="chat",
-            response_parser=lambda resp: _extract_response_content(
-                resp, mode=resolved_mode
-            ),
-        )
-        return _extract_response_payload(parsed)
     finally:
         PERFORMANCE_LOGGER.info(
             "bookward_llm_provider elapsed_ms=%.1f",
@@ -3053,85 +3221,32 @@ def rerank_with_llm_sync(
     """Apply cached reranking, refresh asynchronously on serving misses, or rerank synchronously."""
     _set_last_rerank_error("")
     safe_candidates = [dict(c) for c in candidates]
-    key = ""
+    key_sink = [""]
     try:
-        try:
-            norm_mode, adapter, resolved_url, key = _resolve_rerank_target(
-                mode=mode, api_url=api_url, api_key=api_key
-            )
-        except ValueError as exc:
-            LOGGER.warning("Invalid LLM reranker mode; falling back to base order: %s", exc)
-            return safe_candidates, {"applied": False, "reason": "not_configured"}
-
-        chosen_model = (
-            model if model is not None else settings.llm_rerank_model
-        ).strip()
-        k = top_k if top_k is not None else settings.llm_rerank_top_k
-        delta = max_delta if max_delta is not None else settings.llm_rerank_max_delta
-        timeout = _bounded_timeout(timeout_seconds)
-
-        if (
-            (adapter.requires_api_key and not key)
-            or not resolved_url
-            or not chosen_model
-            or len(safe_candidates) < 2
-        ):
-            return safe_candidates, {"applied": False, "reason": "not_configured"}
-
-        _cleaned, url, _req_host, _hosts = _validate_llm_url_structure(
-            resolved_url,
-            allowed_hosts=allowed_hosts,
-            has_api_key=(adapter.requires_api_key or bool(key)),
-            mode=norm_mode,
-            endpoint="chat",
-        )
-
-        messages, _payload, evidence_count = _build_rerank_prompt_data(
+        cached_result, prepared = _prepare_rerank_cache_lookup(
             reads,
             safe_candidates,
             interaction_events=interaction_events,
-            top_k=k,
-            max_delta=delta,
+            profile_id=profile_id,
+            database_path=database_path,
+            api_url=api_url,
+            api_key=api_key,
+            model=model,
+            top_k=top_k,
+            max_delta=max_delta,
+            allowed_hosts=allowed_hosts,
+            mode=mode,
+            strict_url_validation=True,
+            resolved_key_sink=key_sink,
         )
-        if evidence_count == 0:
-            return safe_candidates, {
-                "applied": False,
-                "adjusted_count": 0,
-                "reason": "insufficient_evidence",
-            }
-
-        db_path = _resolve_cache_database_path(profile_id, database_path)
-        expected_restore_epoch, epoch_current = _resolve_cache_restore_epoch(db_path)
-        scope = _profile_cache_scope(profile_id, db_path)
-        cache_key = _build_cache_key(
-            profile_scope=scope,
-            url=url,
-            model=chosen_model,
-            top_k=k,
-            max_delta=delta,
-            messages=messages,
-            candidates=safe_candidates,
-            reads=reads,
-            interaction_events=interaction_events,
-            mode=norm_mode,
-            database_path=db_path,
-            restore_epoch=expected_restore_epoch,
-        )
-        if epoch_current:
-            cached_hit = _cache_get(scope, cache_key)
-            if (
-                cached_hit is not None
-                and _recorded_db_restore_epoch(db_path) <= expected_restore_epoch
-            ):
-                kind, payload_items = cached_hit
-                return _apply_parsed_payload(
-                    safe_candidates,
-                    kind,
-                    payload_items,
-                    top_k=k,
-                    max_delta=delta,
-                    cached=True,
-                )
+        if cached_result is not None:
+            return cached_result
+        assert prepared is not None
+        (
+            norm_mode, resolved_url, key, chosen_model, k, delta,
+            messages, db_path, expected_restore_epoch, epoch_current, scope, cache_key,
+        ) = prepared
+        timeout = _bounded_timeout(timeout_seconds)
 
         def call_provider() -> tuple[str, list[dict[str, Any]]]:
             if norm_mode:
@@ -3268,9 +3383,13 @@ def rerank_with_llm_sync(
                 db_path=db_path,
                 expected_restore_epoch=expected_restore_epoch,
             )
-        return reranked, diag
+        return reranked, {
+            **diag,
+            "cache_key": cache_key,
+            "restore_epoch": expected_restore_epoch,
+        }
     except Exception as exc:
-        err = sanitize_llm_error(exc, api_key=key)
+        err = sanitize_llm_error(exc, api_key=key_sink[0])
         _set_last_rerank_error(err)
         LOGGER.warning("LLM reranker failed; falling back to base order: %s", err)
         return [dict(c) for c in safe_candidates], {

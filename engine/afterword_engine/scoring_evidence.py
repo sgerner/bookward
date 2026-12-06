@@ -77,6 +77,8 @@ _identity_hash = _evidence_archive.identity_hash
 _safe_identifier = _evidence_archive.safe_identifier
 _utc_now = _evidence_archive.utc_now
 _EvidenceLimitError = _evidence_archive.EvidenceLimitError
+_WORKER_YIELD_SECONDS = _evidence_archive.WORKER_YIELD_SECONDS
+_worker_yield = _evidence_archive.worker_yield
 
 _HEX64_RE = re.compile(r"[0-9a-f]{64}")
 
@@ -110,19 +112,23 @@ def _canonical_evidence_json(evidence: Mapping[str, Any]) -> bytes:
     """Encode large evidence dicts in worker-thread slices with exact canonical_json byte parity."""
     dump = _evidence_archive.canonical_json
     encoded_pairs: list[bytes] = []
-    for key in sorted(evidence):
+    for key_idx, key in enumerate(sorted(evidence)):
+        if key_idx:
+            _worker_yield()
         encoded_key = dump(key)
         value = evidence[key]
-        if isinstance(value, list) and len(value) > 64:
+        if isinstance(value, list) and len(value) > 24:
             chunks: list[bytes] = []
-            for start in range(0, len(value), 64):
+            for start in range(0, len(value), 24):
                 if start:
-                    time.sleep(0)
-                chunks.append(dump(value[start : start + 64])[1:-1])
+                    _worker_yield()
+                chunks.append(dump(value[start : start + 24])[1:-1])
+            _worker_yield()
             encoded_val = b"[" + b",".join(chunks) + b"]"
         else:
             encoded_val = dump(value)
         encoded_pairs.append(encoded_key + b":" + encoded_val)
+    _worker_yield()
     return b"{" + b",".join(encoded_pairs) + b"}"
 
 
@@ -308,12 +314,14 @@ def build_scoring_batch_evidence(
             raise _LimitError("candidate_vector_missing")
 
         in_worker = threading.current_thread() is not threading.main_thread()
+        if in_worker:
+            time.sleep(_WORKER_YIELD_SECONDS)
         raw_state = _RawJsonState()
         read_snapshots_list: list[dict[str, Any]] = []
         read_identity_list: list[dict[str, Any]] = []
         for idx, item in enumerate(all_reads):
-            if in_worker and idx and idx % 128 == 0:
-                time.sleep(0)
+            if in_worker and idx and idx % 64 == 0:
+                time.sleep(_WORKER_YIELD_SECONDS)
             snap = _snapshot(item, READ_FIELDS, state=raw_state)
             read_snapshots_list.append(snap)
             id_pairs: list[tuple[str, Any]] = []
@@ -332,16 +340,16 @@ def build_scoring_batch_evidence(
         rated_read_ids = [int(item["id"]) for item in reads]
         rated_read_snapshots_list: list[dict[str, Any]] = []
         for idx, item in enumerate(reads):
-            if in_worker and idx and idx % 128 == 0:
-                time.sleep(0)
+            if in_worker and idx and idx % 64 == 0:
+                time.sleep(_WORKER_YIELD_SECONDS)
             rated_read_snapshots_list.append(
                 _snapshot(item, READ_FIELDS, state=raw_state)
             )
         rated_read_snapshots = _TrackedList(rated_read_snapshots_list, state=raw_state)
         candidate_snapshots_list: list[dict[str, Any]] = []
         for idx, item in enumerate(candidate_items):
-            if in_worker and idx and idx % 128 == 0:
-                time.sleep(0)
+            if in_worker and idx and idx % 64 == 0:
+                time.sleep(_WORKER_YIELD_SECONDS)
             candidate_snapshots_list.append(
                 _snapshot(item, CANDIDATE_FIELDS, state=raw_state)
             )
@@ -433,8 +441,8 @@ def build_scoring_batch_evidence(
         candidate_descriptors = {}
         source_hashes: dict[tuple[str, int], str] = {}
         for out_idx, candidate_id in enumerate(candidate_ids):
-            if in_worker and out_idx and out_idx % 128 == 0:
-                time.sleep(0)
+            if in_worker and out_idx and out_idx % 64 == 0:
+                time.sleep(_WORKER_YIELD_SECONDS)
             output = output_by_id[candidate_id]
             try:
                 score = float(output["score"])
@@ -483,7 +491,9 @@ def build_scoring_batch_evidence(
             outputs_list.append(_TrackedDict(output_pairs, state=raw_state))
         outputs = _TrackedList(outputs_list, state=raw_state)
 
-        for read in reads:
+        for read_idx, read in enumerate(reads):
+            if in_worker and read_idx and read_idx % 128 == 0:
+                time.sleep(_WORKER_YIELD_SECONDS)
             read_id = int(read["id"])
             read_key = ("read", read_id)
             if read_key in source_hashes:
@@ -599,7 +609,7 @@ def build_scoring_batch_evidence(
         seen_vector_keys: set[tuple[str, int]] = set()
         for spec_idx, (entity_type, entity_id, vector) in enumerate(vector_specs):
             if in_worker and spec_idx and spec_idx % 64 == 0:
-                time.sleep(0)
+                time.sleep(_WORKER_YIELD_SECONDS)
             key = (entity_type, int(entity_id))
             if key in seen_vector_keys:
                 raise _LimitError("duplicate_vector_identity")
@@ -697,14 +707,18 @@ def build_scoring_batch_evidence(
         )
         vector_manifest = _TrackedList(vector_manifest_list, state=raw_state)
         vector_artifacts = _TrackedList(vector_artifacts_list, state=raw_state)
-        candidate_descriptor_list = _TrackedList(
-            (
+        candidate_descriptors_items: list[_TrackedDict] = []
+        for desc_idx, candidate_id in enumerate(candidate_ids):
+            if in_worker and desc_idx and desc_idx % 128 == 0:
+                time.sleep(_WORKER_YIELD_SECONDS)
+            candidate_descriptors_items.append(
                 _TrackedDict(
                     [("candidate_id", candidate_id), *candidate_descriptors[candidate_id].items()],
                     state=raw_state,
                 )
-                for candidate_id in candidate_ids
-            ),
+            )
+        candidate_descriptor_list = _TrackedList(
+            candidate_descriptors_items,
             state=raw_state,
         )
         evidence = _TrackedDict(
@@ -1161,8 +1175,8 @@ def persist_scoring_batch(
         vector_bytes_total = 0
         seen_vector_keys: set[tuple[str, int]] = set()
         for desc_idx, descriptor in enumerate(artifacts):
-            if in_worker and desc_idx and desc_idx % 256 == 0:
-                time.sleep(0)
+            if in_worker and desc_idx and desc_idx % 128 == 0:
+                time.sleep(_WORKER_YIELD_SECONDS)
             if not isinstance(descriptor, Mapping):
                 raise TypeError("Vector artifact must be a mapping")
             raw = descriptor.get("vector_bytes")
@@ -1217,7 +1231,9 @@ def persist_scoring_batch(
             raise _LimitError("candidate_limit_exceeded")
         candidate_records: list[tuple[int, float, str, str]] = []
         seen_candidate_ids: set[int] = set()
-        for item in candidates:
+        for cand_idx, item in enumerate(candidates):
+            if in_worker and cand_idx and cand_idx % 128 == 0:
+                time.sleep(_WORKER_YIELD_SECONDS)
             if not isinstance(item, Mapping):
                 raise _LimitError("invalid_candidate_manifest")
             candidate_id = _positive_int(item.get("candidate_id"), "invalid_candidate_manifest")
@@ -1427,13 +1443,17 @@ def persist_scoring_batch(
         owner_column="batch_id",
         collision_label="Scoring",
     )
-    for candidate_id, score, identity_hash, input_hash in candidate_records:
+    for cand_idx, (candidate_id, score, identity_hash, input_hash) in enumerate(candidate_records):
+        if in_worker and cand_idx and cand_idx % 128 == 0:
+            time.sleep(_WORKER_YIELD_SECONDS)
         connection.execute(
             "INSERT INTO scoring_batch_candidates(batch_id,candidate_id,score,identity_hash,input_content_hash) "
             "VALUES(?,?,?,?,?)",
             (batch_id, candidate_id, score, identity_hash, input_hash),
         )
-    for read_id in read_ids:
+    for read_idx, read_id in enumerate(read_ids):
+        if in_worker and read_idx and read_idx % 128 == 0:
+            time.sleep(_WORKER_YIELD_SECONDS)
         connection.execute(
             "INSERT INTO scoring_batch_reads(batch_id,read_id) VALUES(?,?)",
             (batch_id, read_id),

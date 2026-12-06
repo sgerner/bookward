@@ -44,7 +44,10 @@ from afterword_engine.ranking import (
     _top_weighted,
 )
 from afterword_engine.covers import METADATA_GENRE_LIMIT
-from afterword_engine.identity import book_identity, read_metadata_identity_hash
+from afterword_engine.identity import (
+    book_row_author_identity_keys_readonly,
+    read_metadata_identity_hash,
+)
 from afterword_engine.subjects import normalize_subjects
 from evaluate_next_five import development_folds as frozen_development_folds
 from evaluate_ranking import load_corpus, prepare, tail_metrics_at_k
@@ -512,14 +515,17 @@ def score_from_similarities(
     negative_max = float(negative_values.max()) if len(negative_values) else 0.0
     positive_top = float(_top_weighted(positive_values.reshape(1, -1), default=0.25)[0])
 
-    author = book_identity("", candidate.get("author", ""))
-    author_ratings = [
-        float(row.get("rating") or 0)
-        for row in history
-        if book_identity("", row.get("author", "")) == author
-    ]
+    candidate_authors = book_row_author_identity_keys_readonly(candidate)
+    if candidate_authors:
+        author_ratings = [
+            float(ratings[index])
+            for index, row in enumerate(history)
+            if candidate_authors & book_row_author_identity_keys_readonly(row)
+        ]
+    else:
+        author_ratings = []
     global_mean = float(ratings.mean()) if len(ratings) else 3.0
-    author_mean = float(np.mean(author_ratings)) if author_ratings else 0.0
+    author_mean = sum(author_ratings) / len(author_ratings) if author_ratings else 0.0
     author_delta = (
         (len(author_ratings) * author_mean + 5.0 * global_mean) / (len(author_ratings) + 5.0)
         - global_mean

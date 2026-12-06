@@ -37,7 +37,17 @@ from .ingestion import (
     resolve_eligible_candidate_sources,
 )
 from .quality import _projected_verified_identity_row, active_decision_identity_index
-from .security import BLOCKED_HOSTS, safe_error_message, validate_public_url
+from .security import (
+    BLOCKED_HOSTS,
+    PinnedRequestTarget,
+    PublicTarget,
+    parse_allowed_hosts,
+    resolve_pinned_target,
+    resolve_public_target_address,
+    safe_error_message,
+    send_pinned_bytes_async,
+    validate_public_url,
+)
 
 
 CHANNELS = {"discord", "email"}
@@ -248,7 +258,7 @@ def has_digest_channel_credentials(config: dict, channel: str) -> bool:
     return False
 
 
-def validate_discord_webhook_url(webhook: str) -> str:
+def _validate_discord_webhook_syntax(webhook: str) -> str:
     url = str(webhook or "").strip()
     if not url:
         raise ValueError("Discord webhook URL is required when Discord is enabled")
@@ -260,19 +270,36 @@ def validate_discord_webhook_url(webhook: str) -> str:
     hostname = (parsed.hostname or "").lower().rstrip(".")
     if hostname not in DISCORD_WEBHOOK_HOSTS:
         raise ValueError("Discord webhook URL must point to Discord")
+    return url
+
+
+def validate_discord_webhook_url(webhook: str) -> str:
+    url = _validate_discord_webhook_syntax(webhook)
     validate_public_url(url)
     return url
 
 
+_DEFAULT_VALIDATE_DISCORD_WEBHOOK_URL = validate_discord_webhook_url
+
+
+def _resolve_discord_webhook_target(webhook: str) -> PinnedRequestTarget:
+    if validate_discord_webhook_url is not _DEFAULT_VALIDATE_DISCORD_WEBHOOK_URL:
+        url = validate_discord_webhook_url(webhook)
+    else:
+        url = _validate_discord_webhook_syntax(webhook)
+    return resolve_pinned_target(url, allow_http=False)
+
+
 def _allowed_smtp_hosts() -> set[str]:
-    return {
-        item.strip().lower().rstrip(".").strip("[]")
-        for item in str(settings.smtp_allowed_hosts or "").split(",")
-        if item.strip()
-    }
+    return parse_allowed_hosts(settings.smtp_allowed_hosts)
 
 
-def validate_smtp_host(host: str, allowed_hosts: set[str] | None = None) -> str:
+def _resolve_smtp_target(
+    host: str,
+    *,
+    port: int = 587,
+    allowed_hosts: set[str] | None = None,
+) -> tuple[str, str]:
     cleaned = str(host or "").strip()
     if not cleaned:
         raise ValueError("SMTP host is required when email is enabled")
@@ -286,17 +313,15 @@ def validate_smtp_host(host: str, allowed_hosts: set[str] | None = None) -> str:
     if not candidate:
         raise ValueError("SMTP host must be a hostname or IP address")
     normalized = candidate.lower().rstrip(".")
+    if not normalized:
+        raise ValueError("SMTP host must be a hostname or IP address")
     allowed = (
         _allowed_smtp_hosts()
         if allowed_hosts is None
-        else {
-            item.strip().lower().rstrip(".").strip("[]")
-            for item in allowed_hosts
-            if item.strip()
-        }
+        else parse_allowed_hosts(allowed_hosts)
     )
     if normalized in allowed:
-        return cleaned
+        return candidate, normalized
     if (
         normalized in BLOCKED_HOSTS
         or normalized.endswith(".localhost")
@@ -309,11 +334,58 @@ def validate_smtp_host(host: str, allowed_hosts: set[str] | None = None) -> str:
     except ValueError:
         if ":" in candidate:
             raise ValueError("SMTP host must not include a port") from None
-        return cleaned
+        try:
+            resolved_ip = resolve_public_target_address(
+                PublicTarget("https", normalized, int(port))
+            )
+        except ValueError as exc:
+            detail = str(exc)
+            if "could not be resolved" in detail:
+                raise ValueError("SMTP host could not be resolved") from exc
+            if "did not resolve" in detail:
+                raise ValueError("SMTP host did not resolve to an address") from exc
+            raise ValueError(
+                "SMTP host cannot target loopback, private, or local addresses"
+            ) from exc
+        return resolved_ip, normalized
+    if "%" in candidate:
+        raise ValueError("SMTP host cannot target loopback, private, or local addresses")
     effective_ip = ip.ipv4_mapped if getattr(ip, "ipv4_mapped", None) is not None else ip
     if not effective_ip.is_global:
         raise ValueError("SMTP host cannot target loopback, private, or local addresses")
+    return str(ip), str(ip)
+
+
+def validate_smtp_host(host: str, allowed_hosts: set[str] | None = None) -> str:
+    cleaned = str(host or "").strip()
+    _resolve_smtp_target(cleaned, allowed_hosts=allowed_hosts)
     return cleaned
+
+
+_DEFAULT_VALIDATE_SMTP_HOST = validate_smtp_host
+_STDLIB_SMTP_SSL = smtplib.SMTP_SSL
+
+
+class _PinnedSMTP_SSL(smtplib.SMTP_SSL):
+    def __init__(
+        self,
+        connect_host: str,
+        port: int,
+        *,
+        server_hostname: str,
+        timeout: float,
+        context: ssl.SSLContext,
+    ) -> None:
+        self._tls_server_hostname = server_hostname
+        super().__init__(connect_host, port, timeout=timeout, context=context)
+        self._host = server_hostname
+
+    def _get_socket(self, host, port, timeout):
+        new_socket = smtplib.SMTP._get_socket(self, host, port, timeout)
+        return self.context.wrap_socket(
+            new_socket,
+            server_hostname=self._tls_server_hostname,
+        )
 
 
 def _valid_email(value: str) -> bool:
@@ -410,12 +482,14 @@ def _candidate_rows(config: dict, include_seen: bool = False) -> list[dict]:
     )
     query = (
         "SELECT c.*, s.name AS source_name,"
+        "COALESCE(s.enabled, 0) AS source_enabled,"
         "q.openlibrary_work_id quality_openlibrary_work_id,"
         "q.work_id quality_work_id,"
         "q.provider quality_provider,q.provider_id AS quality_provider_id,"
         "q.isbn13 quality_isbn13,"
         "q.isbn10 quality_isbn10,"
         "COALESCE(q.isbn_verified,0) quality_isbn_verified,"
+        "COALESCE(q.flags_json,'[]') AS flags_json,"
         "q.quality_status quality_status,q.audit_version quality_audit_version FROM candidates c "
         "LEFT JOIN sources s ON s.id=c.source_id "
         "JOIN candidate_quality q ON q.candidate_id=c.id "
@@ -456,6 +530,7 @@ def _candidate_rows(config: dict, include_seen: bool = False) -> list[dict]:
         "q.provider_id AS quality_provider_id,"
         "q.isbn13 quality_isbn13,q.isbn10 quality_isbn10,"
         "COALESCE(q.isbn_verified,0) quality_isbn_verified,"
+        "COALESCE(q.flags_json,'[]') AS flags_json,"
         "q.quality_status quality_status,q.audit_version quality_audit_version "
         "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
         "WHERE c.status IN ('saved','imported')"
@@ -575,16 +650,24 @@ def _discord_payload(items: list[dict], config: dict, key: str, test=False) -> d
 
 
 async def _send_discord(config: dict, payload: dict) -> str:
-    webhook_url = validate_discord_webhook_url(config.get("discord_webhook_url", ""))
+    target = await asyncio.to_thread(
+        _resolve_discord_webhook_target,
+        config.get("discord_webhook_url", ""),
+    )
     try:
-        async with httpx.AsyncClient(timeout=15, follow_redirects=False, trust_env=False) as client:
+        async with httpx.AsyncClient(
+            timeout=15,
+            follow_redirects=False,
+            trust_env=False,
+        ) as client:
             # Enforce this at delivery too, including retries of old payloads.
-            await stream_bytes_async(
-                client,
+            await send_pinned_bytes_async(
                 "POST",
-                webhook_url,
+                target,
+                client=client,
                 json={
-                    **payload, "allowed_mentions": {"parse": []},
+                    **payload,
+                    "allowed_mentions": {"parse": []},
                 },
                 max_bytes=settings.discord_max_bytes,
                 size_error="Discord webhook response is too large",
@@ -597,15 +680,28 @@ async def _send_discord(config: dict, payload: dict) -> str:
 
 
 def _smtp_send(config: dict, subject: str, body: str) -> str:
-    host = validate_smtp_host(config.get("smtp_host", ""))
-    if host.startswith("[") and host.endswith("]"):
-        host = host[1:-1]
+    raw_host = config.get("smtp_host", "")
+    port = int(config["smtp_port"])
+    if validate_smtp_host is not _DEFAULT_VALIDATE_SMTP_HOST:
+        raw_host = validate_smtp_host(raw_host)
+    connect_host, server_hostname = _resolve_smtp_target(raw_host, port=port)
     security_mode = config["smtp_security"]
     context = ssl.create_default_context()
     if security_mode == "ssl":
-        client = smtplib.SMTP_SSL(host, config["smtp_port"], timeout=20, context=context)
+        if smtplib.SMTP_SSL is _STDLIB_SMTP_SSL and connect_host != server_hostname:
+            client = _PinnedSMTP_SSL(
+                connect_host,
+                port,
+                server_hostname=server_hostname,
+                timeout=20,
+                context=context,
+            )
+        else:
+            client = smtplib.SMTP_SSL(connect_host, port, timeout=20, context=context)
+            client._host = server_hostname
     else:
-        client = smtplib.SMTP(host, config["smtp_port"], timeout=20)
+        client = smtplib.SMTP(connect_host, port, timeout=20)
+        client._host = server_hostname
     with client:
         client.ehlo()
         if security_mode == "starttls":

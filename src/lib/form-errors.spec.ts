@@ -286,4 +286,119 @@ describe('form-errors utilities', () => {
 		expect(destroySpy).toHaveBeenCalledTimes(1);
 		expect(formElement.noValidate).toBe(false);
 	});
+
+	it('snapshots submit-control ARIA state before onStart, marks controls aria-disabled and active submitter aria-busy while pending, and restores before onFinish or on destroy', async () => {
+		let capturedSubmit:
+			| ((input: unknown) => ((outcome: unknown) => Promise<void>) | undefined)
+			| undefined;
+		enhanceMock.mockImplementationOnce((_formEl, submitFn) => {
+			capturedSubmit = submitFn;
+			return { destroy: vi.fn() };
+		});
+
+		const createMockButton = (initialAttrs: Record<string, string> = {}) => {
+			const attrs = new Map<string, string>(Object.entries(initialAttrs));
+			return {
+				disabled: false,
+				attrs,
+				getAttribute: (name: string) => attrs.get(name) ?? null,
+				setAttribute: (name: string, value: string) => {
+					attrs.set(name, value);
+				},
+				removeAttribute: (name: string) => {
+					attrs.delete(name);
+				},
+				hasAttribute: (name: string) => attrs.has(name)
+			} as unknown as HTMLElement & { attrs: Map<string, string> };
+		};
+
+		const primaryBtn = createMockButton();
+		const secondaryBtn = createMockButton({ 'aria-disabled': 'false', 'aria-busy': 'false' });
+		const formElement = {
+			noValidate: false,
+			querySelectorAll: vi.fn(() => [primaryBtn, secondaryBtn]),
+			querySelector: vi.fn(() => null)
+		} as unknown as HTMLFormElement;
+
+		const observedDuringCallbacks: Array<{
+			phase: string;
+			primaryDisabled: string | null;
+			primaryBusy: string | null;
+			secondaryDisabled: string | null;
+			secondaryBusy: string | null;
+		}> = [];
+
+		const snapshotState = (phase: string) => {
+			observedDuringCallbacks.push({
+				phase,
+				primaryDisabled: primaryBtn.getAttribute('aria-disabled'),
+				primaryBusy: primaryBtn.getAttribute('aria-busy'),
+				secondaryDisabled: secondaryBtn.getAttribute('aria-disabled'),
+				secondaryBusy: secondaryBtn.getAttribute('aria-busy')
+			});
+		};
+
+		const action = enhanceValidatedForm(formElement, {
+			onStart: () => {
+				// Mutating reactive state in onStart (like /login submitting = true) happens AFTER prior ARIA snapshot was captured
+				snapshotState('onStart');
+			},
+			onFinish: () => {
+				// Prior ARIA attributes must already be restored BEFORE onFinish runs
+				snapshotState('onFinish');
+			}
+		});
+
+		// 1. Submit via secondaryBtn: both submit controls get aria-disabled="true", only secondaryBtn gets aria-busy="true"
+		const finishFirst = capturedSubmit!({ formElement, submitter: secondaryBtn })!;
+		expect(primaryBtn.getAttribute('aria-disabled')).toBe('true');
+		expect(primaryBtn.getAttribute('aria-busy')).toBeNull();
+		expect(secondaryBtn.getAttribute('aria-disabled')).toBe('true');
+		expect(secondaryBtn.getAttribute('aria-busy')).toBe('true');
+		expect((primaryBtn as unknown as { disabled: boolean }).disabled).toBe(false);
+		expect((secondaryBtn as unknown as { disabled: boolean }).disabled).toBe(false);
+
+		await finishFirst({
+			result: { type: 'success', status: 200 },
+			update: vi.fn().mockResolvedValue(undefined)
+		});
+
+		expect(observedDuringCallbacks).toEqual([
+			{
+				phase: 'onStart',
+				primaryDisabled: 'true',
+				primaryBusy: null,
+				secondaryDisabled: 'true',
+				secondaryBusy: 'true'
+			},
+			{
+				phase: 'onFinish',
+				primaryDisabled: null,
+				primaryBusy: null,
+				secondaryDisabled: 'false',
+				secondaryBusy: 'false'
+			}
+		]);
+
+		// 2. Submit without explicit submitter (e.g. form.requestSubmit()): first submit control gets aria-busy="true", and destroy() mid-flight restores prior attributes
+		const finishSecond = capturedSubmit!({ formElement })!;
+		expect(primaryBtn.getAttribute('aria-disabled')).toBe('true');
+		expect(primaryBtn.getAttribute('aria-busy')).toBe('true');
+		expect(secondaryBtn.getAttribute('aria-disabled')).toBe('true');
+		expect(secondaryBtn.getAttribute('aria-busy')).toBe('false');
+
+		action.destroy();
+		expect(primaryBtn.getAttribute('aria-disabled')).toBeNull();
+		expect(primaryBtn.getAttribute('aria-busy')).toBeNull();
+		expect(secondaryBtn.getAttribute('aria-disabled')).toBe('false');
+		expect(secondaryBtn.getAttribute('aria-busy')).toBe('false');
+
+		// Settling the in-flight callback after destroy() stays idempotent
+		await finishSecond({
+			result: { type: 'success', status: 200 },
+			update: vi.fn().mockResolvedValue(undefined)
+		});
+		expect(primaryBtn.getAttribute('aria-disabled')).toBeNull();
+		expect(secondaryBtn.getAttribute('aria-disabled')).toBe('false');
+	});
 });
