@@ -780,7 +780,7 @@
         </div>
       {/if}
       {#if librarrResults.length}
-        {#if highConfidenceLibrarrResults.length > 1}<div class="mt-5 flex flex-wrap items-center justify-between gap-3 border border-primary-500/30 preset-tonal-primary p-3 text-sm"><span><strong>{highConfidenceLibrarrResults.length} high-confidence matches</strong><span class="ml-1 text-surface-700-300">(Librarr score ≥ 90)</span></span><button type="button" class="btn btn-sm btn-reflow min-h-11 preset-filled-primary-500" onclick={() => void addHighConfidenceLibrarrResults()} aria-disabled={waitlistPending || librarrAddingKey !== null || librarrBulkAdding} aria-busy={librarrBulkAdding}>{#if librarrBulkAdding}<RefreshCw size={14} class="animate-spin" /> Adding…{:else}<Library size={14} /> Add high-confidence matches{/if}</button></div>{/if}
+        {#if highConfidenceLibrarrResults.length > 1}<div class="mt-5 flex flex-wrap items-center justify-between gap-3 border border-primary-500/30 preset-tonal-primary p-3 text-sm"><span><strong>{highConfidenceLibrarrResults.length} high-confidence matches</strong><span class="ml-1 text-surface-700-300">(Librarr score ≥ 90)</span></span><button type="button" class="btn btn-sm btn-reflow min-h-11 preset-filled-primary-500" onclick={() => void addHighConfidenceLibrarrResults()} aria-label={`Add ${highConfidenceLibrarrResults.length} high-confidence matches to Librarr`} aria-disabled={waitlistDisabled} aria-busy={librarrBulkAdding}>{#if librarrBulkAdding}<RefreshCw size={14} class="animate-spin" /> Adding…{:else}<Library size={14} /> Add high-confidence matches{/if}</button></div>{/if}
         {#if librarrWaitlistAllowed && book}<div
             class="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-surface-200-800/80 preset-tonal-surface p-3 text-sm"
           >
@@ -861,8 +861,7 @@
                 type="button"
                 class="btn btn-sm ml-auto min-h-11 min-w-11 shrink-0 preset-tonal-secondary"
                 aria-label={`${librarrAdded.has(resultIdentity(result)) ? "Added" : "Add"} ${resultTitle(result)} to Librarr`}
-                aria-disabled={waitlistPending || librarrAddingKey !== null || librarrBulkAdding ||
-                  librarrAdded.has(resultIdentity(result))}
+                aria-disabled={waitlistDisabled || librarrAdded.has(resultIdentity(result))}
                 aria-busy={librarrAddingKey === resultIdentity(result)}
                 onclick={() => void addLibrarrResult(result, index)}
                 >{#if librarrAddingKey === resultIdentity(result)}<RefreshCw

@@ -833,7 +833,14 @@
               onchange={(nextRating, trigger, clearedViaButton) =>
                 void ratingSession.controller.update(item, nextRating, "history", trigger, clearedViaButton)}
             />
-            <div class="flex flex-wrap items-center gap-1.5">
+            <form
+              novalidate
+              class="flex flex-wrap items-center gap-1.5"
+              onsubmit={(event) => {
+                event.preventDefault();
+                void saveReadHistoryDate(item, undefined, event.submitter);
+              }}
+            >
               <label class="sr-only" for={`read-date-${item.id}`}>Completion date for {item.title}</label>
               <input
                 id={`read-date-${item.id}`}
@@ -847,7 +854,6 @@
                   : `read-date-hint-${item.id}`}
                 value={readDateDrafts[item.id] ?? toReadAtInputValue(item.read_at)}
                 readonly={pendingReadDateIds.has(item.id)}
-                aria-disabled={pendingReadDateIds.has(item.id)}
                 aria-busy={pendingReadDateIds.has(item.id)}
                 onfocus={() => onRefreshToday?.()}
                 oninput={(event) => {
@@ -872,7 +878,7 @@
                 }}
               />
               <button
-                type="button"
+                type="submit"
                 class="btn btn-xs btn-reflow min-h-9 preset-tonal-secondary"
                 aria-label={`Save completion date for ${item.title}`}
                 data-save-read-date={item.id}
@@ -883,13 +889,6 @@
                 }) && !pendingReadDateIds.has(item.id)}
                 aria-disabled={pendingReadDateIds.has(item.id)}
                 aria-busy={pendingReadDateIds.has(item.id)}
-                onclick={(event) => {
-                  if (pendingReadDateIds.has(item.id)) {
-                    event.preventDefault();
-                    return;
-                  }
-                  void saveReadHistoryDate(item, undefined, event.currentTarget);
-                }}
               >Save date</button>
               {#if item.read_at}
                 <button
@@ -908,7 +907,7 @@
                   }}
                 >Clear date</button>
               {/if}
-            </div>
+            </form>
             {#if readDateErrors[item.id]}
               <p id={`read-date-error-${item.id}`} class="text-reflow mt-1 text-[11px] font-medium leading-4 text-error-600-400">
                 {readDateErrors[item.id]}
