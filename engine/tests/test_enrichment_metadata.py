@@ -2219,7 +2219,13 @@ def test_concurrent_lookup_preserves_surviving_provider_when_other_fails(
         rate_limited: set[str] = set()
         async with _provider_client(handler) as client:
             first = await _audit_one(
-                {"id": 101, "title": "Resilient Book", "author": "Steady Author", "isbn13": requested_isbn},
+                {
+                    "id": 101,
+                    "title": "Resilient Book",
+                    "author": "Steady Author",
+                    "isbn13": requested_isbn,
+                    "_enabled_source_urls": (),
+                },
                 client,
                 {},
                 rate_limited_providers=rate_limited,
@@ -2229,7 +2235,13 @@ def test_concurrent_lookup_preserves_surviving_provider_when_other_fails(
                 ol_gate[:] = [asyncio.Event()]
                 ol_gate[0].set()
                 second = await _audit_one(
-                    {"id": 102, "title": "Resilient Book", "author": "Steady Author", "isbn13": requested_isbn},
+                    {
+                        "id": 102,
+                        "title": "Resilient Book",
+                        "author": "Steady Author",
+                        "isbn13": requested_isbn,
+                        "_enabled_source_urls": (),
+                    },
                     client,
                     {},
                     rate_limited_providers=rate_limited,

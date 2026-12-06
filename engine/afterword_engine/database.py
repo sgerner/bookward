@@ -5000,29 +5000,59 @@ def recompute_candidate_sources(
     *,
     source_id: int | None = None,
 ) -> int:
-    """Materialize primary candidates.source_id strictly from candidate_sources."""
+    """Materialize primary candidates.source_id and source_url from candidate_sources."""
 
     if candidate_ids is not None:
         ids = sorted({int(cid) for cid in candidate_ids})
         if not ids:
             return 0
         updated = 0
-        for start in range(0, len(ids), 500):
-            batch = ids[start : start + 500]
+        for start in range(0, len(ids), 400):
+            batch = ids[start : start + 400]
             marks = ",".join("?" for _ in batch)
             updated += con.execute(
                 f"""UPDATE candidates
                 SET source_id = resolved.next_source_id,
+                    source_url = resolved.next_source_url,
                     updated_at = CURRENT_TIMESTAMP
                 FROM (
-                    SELECT c.id AS candidate_id, best.source_id AS next_source_id
+                    SELECT
+                        c.id AS candidate_id,
+                        best.source_id AS next_source_id,
+                        CASE
+                            WHEN best.source_id IS NULL THEN c.source_url
+                            WHEN length(best.cs_source_url) > 0 THEN best.cs_source_url
+                            WHEN c.source_id IS NOT best.source_id
+                              OR (
+                                  length(c.source_url) > 0
+                                  AND EXISTS (
+                                      SELECT 1 FROM candidate_sources cs_other
+                                      JOIN sources s_other ON s_other.id = cs_other.source_id
+                                      WHERE cs_other.candidate_id = c.id
+                                        AND cs_other.source_id != best.source_id
+                                        AND (
+                                            cs_other.source_url = c.source_url
+                                            OR s_other.url = c.source_url
+                                        )
+                                  )
+                              )
+                            THEN best.fallback_url
+                            ELSE c.source_url
+                        END AS next_source_url
                     FROM candidates c
                     LEFT JOIN (
-                        SELECT candidate_id, source_id
+                        SELECT candidate_id, source_id, cs_source_url, fallback_url
                         FROM (
                             SELECT
                                 cs.candidate_id,
                                 cs.source_id,
+                                cs.source_url AS cs_source_url,
+                                CASE
+                                    WHEN s.kind != 'association'
+                                     AND (s.url LIKE 'https://%' OR s.url LIKE 'http://%')
+                                    THEN s.url
+                                    ELSE ''
+                                END AS fallback_url,
                                 ROW_NUMBER() OVER (
                                     PARTITION BY cs.candidate_id
                                     ORDER BY {_CANDIDATE_SOURCE_PRIORITY_ORDER}
@@ -5034,9 +5064,12 @@ def recompute_candidate_sources(
                         WHERE rn = 1
                     ) AS best ON best.candidate_id = c.id
                     WHERE c.id IN ({marks})
-                      AND c.source_id IS NOT best.source_id
                 ) AS resolved
-                WHERE candidates.id = resolved.candidate_id""",
+                WHERE candidates.id = resolved.candidate_id
+                  AND (
+                      candidates.source_id IS NOT resolved.next_source_id
+                      OR candidates.source_url IS NOT resolved.next_source_url
+                  )""",
                 (*batch, *batch),
             ).rowcount
         return max(0, updated)
@@ -5051,11 +5084,18 @@ def recompute_candidate_sources(
                     SELECT id FROM candidates WHERE source_id = ?
                 ),
                 best AS (
-                    SELECT candidate_id, source_id
+                    SELECT candidate_id, source_id, cs_source_url, fallback_url
                     FROM (
                         SELECT
                             cs.candidate_id,
                             cs.source_id,
+                            cs.source_url AS cs_source_url,
+                            CASE
+                                WHEN s.kind != 'association'
+                                 AND (s.url LIKE 'https://%' OR s.url LIKE 'http://%')
+                                THEN s.url
+                                ELSE ''
+                            END AS fallback_url,
                             ROW_NUMBER() OVER (
                                 PARTITION BY cs.candidate_id
                                 ORDER BY {_CANDIDATE_SOURCE_PRIORITY_ORDER}
@@ -5067,17 +5107,43 @@ def recompute_candidate_sources(
                     WHERE rn = 1
                 ),
                 resolved AS (
-                    SELECT c.id AS candidate_id, best.source_id AS next_source_id
+                    SELECT
+                        c.id AS candidate_id,
+                        best.source_id AS next_source_id,
+                        CASE
+                            WHEN best.source_id IS NULL THEN c.source_url
+                            WHEN length(best.cs_source_url) > 0 THEN best.cs_source_url
+                            WHEN c.source_id IS NOT best.source_id
+                              OR (
+                                  length(c.source_url) > 0
+                                  AND EXISTS (
+                                      SELECT 1 FROM candidate_sources cs_other
+                                      JOIN sources s_other ON s_other.id = cs_other.source_id
+                                      WHERE cs_other.candidate_id = c.id
+                                        AND cs_other.source_id != best.source_id
+                                        AND (
+                                            cs_other.source_url = c.source_url
+                                            OR s_other.url = c.source_url
+                                        )
+                                  )
+                              )
+                            THEN best.fallback_url
+                            ELSE c.source_url
+                        END AS next_source_url
                     FROM candidates c
                     JOIN affected a ON a.candidate_id = c.id
                     LEFT JOIN best ON best.candidate_id = c.id
-                    WHERE c.source_id IS NOT best.source_id
                 )
                 UPDATE candidates
                 SET source_id = resolved.next_source_id,
+                    source_url = resolved.next_source_url,
                     updated_at = CURRENT_TIMESTAMP
                 FROM resolved
-                WHERE candidates.id = resolved.candidate_id""",
+                WHERE candidates.id = resolved.candidate_id
+                  AND (
+                      candidates.source_id IS NOT resolved.next_source_id
+                      OR candidates.source_url IS NOT resolved.next_source_url
+                  )""",
                 (sid, sid),
             ).rowcount,
         )

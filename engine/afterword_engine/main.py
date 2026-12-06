@@ -7911,12 +7911,14 @@ def _enabled_candidate_sources_by_id(
     weight_expr = "s.weight" if "weight" in source_cols else "1.0"
     kind_expr = "s.kind" if "kind" in source_cols else "'web'"
     enabled_expr = "s.enabled" if "enabled" in source_cols else "1"
+    url_expr = "s.url" if "url" in source_cols else "''"
     enabled_by_candidate: dict[int, dict[str, Any]] = {}
     for start in range(0, len(unique_ids), 400):
         batch = unique_ids[start : start + 400]
         placeholders = ",".join("?" for _ in batch)
         sql = (
-            f"SELECT cs.candidate_id AS candidate_id, s.id, s.name, {weight_expr} AS weight "
+            f"SELECT cs.candidate_id AS candidate_id, s.id, s.name, {url_expr} AS url, "
+            f"cs.source_url AS candidate_source_url, {weight_expr} AS weight "
             "FROM candidate_sources cs "
             "JOIN sources s ON s.id = cs.source_id "
             f"WHERE cs.candidate_id IN ({placeholders}) AND {enabled_expr} = 1 "
@@ -7933,6 +7935,71 @@ def _enabled_candidate_sources_by_id(
             cid = int(source_row["candidate_id"])
             enabled_by_candidate.setdefault(cid, source_row)
     return enabled_by_candidate
+
+
+def _enabled_candidate_cover_urls_by_id(
+    candidate_ids: Sequence[int],
+    *,
+    connection=None,
+) -> dict[int, tuple[str, ...]]:
+    unique_ids = list(dict.fromkeys(int(cid) for cid in candidate_ids))
+    if not unique_ids or not has_candidate_sources_table(connection):
+        return {}
+    source_cols = ingestion._sources_table_columns(connection)
+    weight_expr = "s.weight" if "weight" in source_cols else "1.0"
+    kind_expr = "s.kind" if "kind" in source_cols else "'web'"
+    enabled_expr = "s.enabled" if "enabled" in source_cols else "1"
+    url_expr = "s.url" if "url" in source_cols else "''"
+    urls_by_candidate: dict[int, list[str]] = {}
+    for start in range(0, len(unique_ids), 400):
+        batch = unique_ids[start : start + 400]
+        placeholders = ",".join("?" for _ in batch)
+        sql = (
+            f"SELECT cs.candidate_id AS candidate_id, cs.source_url AS candidate_source_url, {url_expr} AS url "
+            "FROM candidate_sources cs "
+            "JOIN sources s ON s.id = cs.source_id "
+            f"WHERE cs.candidate_id IN ({placeholders}) AND {enabled_expr} = 1 "
+            "ORDER BY cs.candidate_id ASC, "
+            f"CASE WHEN {kind_expr} != 'association' THEN 1 ELSE 0 END DESC, "
+            f"{weight_expr} DESC, s.id ASC"
+        )
+        fetched = (
+            [dict(row_item) for row_item in connection.execute(sql, batch).fetchall()]
+            if connection is not None
+            else rows(sql, batch)
+        )
+        for source_row in fetched:
+            cid = int(source_row["candidate_id"])
+            bucket = urls_by_candidate.setdefault(cid, [])
+            for raw_url in (source_row.get("candidate_source_url"), source_row.get("url")):
+                cleaned = str(raw_url or "").strip()
+                if cleaned and cleaned not in bucket:
+                    bucket.append(cleaned)
+    return {cid: tuple(urls) for cid, urls in urls_by_candidate.items() if urls}
+
+
+def _attach_enabled_candidate_cover_urls(
+    items: list[dict[str, Any]],
+    *,
+    connection=None,
+) -> list[dict[str, Any]]:
+    if not items:
+        return items
+    candidate_ids = [
+        int(item["id"])
+        for item in items
+        if item.get("id") is not None
+    ]
+    if not candidate_ids:
+        return items
+    cover_urls_by_id = _enabled_candidate_cover_urls_by_id(
+        candidate_ids, connection=connection
+    )
+    for item in items:
+        raw_id = item.get("id")
+        if raw_id is not None:
+            item["_enabled_cover_urls"] = cover_urls_by_id.get(int(raw_id), ())
+    return items
 
 
 def _primary_source_filters_by_id(
@@ -8298,7 +8365,10 @@ def _recommendation_rows(
         page_summary["has_more"] = bool(end is not None and len(visible) > end)
     sliced = visible[offset:end]
     if is_decision_archive:
-        return _enrich_decision_archive_rows(sliced, connection=connection)
+        return _attach_enabled_candidate_cover_urls(
+            _enrich_decision_archive_rows(sliced, connection=connection),
+            connection=connection,
+        )
     shortlist_indices = [
         idx
         for idx, item in enumerate(sliced)
@@ -8317,39 +8387,60 @@ def _recommendation_rows(
     for item in sliced:
         if item.get("status") == "recommended" and "source_filter_eligible" not in item:
             item["source_filter_eligible"] = True
-    return sliced
+    return _attach_enabled_candidate_cover_urls(sliced, connection=connection)
 
 
 def _format_recommendation_urls(items):
-    missing_source_ids = {
+    unhydrated_candidate_ids = [
+        int(item["id"])
+        for item in items
+        if item.get("id") is not None and "_enabled_cover_urls" not in item
+    ]
+    fallback_cover_urls_by_id: dict[int, tuple[str, ...]] = {}
+    if unhydrated_candidate_ids:
+        try:
+            fallback_cover_urls_by_id = _enabled_candidate_cover_urls_by_id(
+                unhydrated_candidate_ids
+            )
+        except sqlite3.OperationalError:
+            fallback_cover_urls_by_id = {}
+    missing_source_ids = [
         int(item["source_id"])
         for item in items
         if item.get("source_id") is not None
+        and bool(item.get("source_enabled", 1))
         and "_source_feed_url" not in item
         and "_eligible_source_feed_url" not in item
         and "source_feed_url" not in item
-    }
+    ]
     source_urls_by_id: dict[int, str] = {}
     if missing_source_ids:
-        placeholders = ",".join("?" for _ in missing_source_ids)
+        unique_missing_ids = list(dict.fromkeys(missing_source_ids))
         try:
-            source_urls_by_id = {
-                int(src["id"]): str(src["url"] or "")
+            source_cols = ingestion._sources_table_columns()
+            enabled_clause = " AND enabled = 1" if "enabled" in source_cols else ""
+            for start in range(0, len(unique_missing_ids), 400):
+                batch = unique_missing_ids[start : start + 400]
+                placeholders = ",".join("?" for _ in batch)
                 for src in rows(
-                    f"SELECT id, url FROM sources WHERE id IN ({placeholders})",
-                    tuple(missing_source_ids),
-                )
-            }
+                    f"SELECT id, url FROM sources WHERE id IN ({placeholders}){enabled_clause}",
+                    tuple(batch),
+                ):
+                    source_urls_by_id[int(src["id"])] = str(src["url"] or "")
         except sqlite3.OperationalError:
             source_urls_by_id = {}
     for item in items:
         source_url = item.get("source_url", "")
+        source_is_enabled = bool(item.get("source_enabled", 1))
         primary_feed_url = item.pop("_source_feed_url", None)
         eligible_feed_url = item.pop("_eligible_source_feed_url", None)
-        explicit_feed_url = item.get("source_feed_url", "")
+        enabled_cover_urls = item.pop("_enabled_cover_urls", None)
+        if enabled_cover_urls is None and item.get("id") is not None:
+            enabled_cover_urls = fallback_cover_urls_by_id.get(int(item["id"]), ())
+        explicit_feed_url = item.get("source_feed_url", "") if source_is_enabled else ""
         fallback_id_url = (
             source_urls_by_id.get(int(item["source_id"]), "")
-            if item.get("source_id") is not None
+            if source_is_enabled and item.get("source_id") is not None
             else ""
         )
         feed_urls = tuple(
@@ -8357,7 +8448,8 @@ def _format_recommendation_urls(items):
                 str(candidate_url)
                 for candidate_url in (
                     eligible_feed_url,
-                    primary_feed_url,
+                    primary_feed_url if source_is_enabled else None,
+                    *(enabled_cover_urls or ()),
                     explicit_feed_url,
                     fallback_id_url,
                 )
@@ -8368,7 +8460,7 @@ def _format_recommendation_urls(items):
             item["title"],
             item["author"],
             item.get("cover_url", ""),
-            source_url,
+            source_url if source_is_enabled else "",
             feed_urls[0] if len(feed_urls) == 1 else feed_urls,
         )
         item["source_url"] = canonical_book_source_url(

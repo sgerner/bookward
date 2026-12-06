@@ -605,6 +605,7 @@ def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = 
     candidates = rows(
         "SELECT c.*, COALESCE(s.name, '') AS source_name, "
         "COALESCE(s.weight, 1.0) AS source_weight, "
+        "COALESCE(s.enabled, 0) AS source_enabled, "
         "COALESCE(q.openlibrary_work_id, '') AS quality_openlibrary_work_id, "
         "COALESCE(q.work_id, '') AS quality_work_id, "
         "COALESCE(q.provider, '') AS quality_provider, "

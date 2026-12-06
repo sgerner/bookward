@@ -482,6 +482,7 @@ def _candidate_rows(config: dict, include_seen: bool = False) -> list[dict]:
     )
     query = (
         "SELECT c.*, s.name AS source_name,"
+        "COALESCE(s.enabled, 0) AS source_enabled,"
         "q.openlibrary_work_id quality_openlibrary_work_id,"
         "q.work_id quality_work_id,"
         "q.provider quality_provider,q.provider_id AS quality_provider_id,"

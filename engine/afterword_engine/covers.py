@@ -302,25 +302,31 @@ def _comparable_cover_host(host: str) -> str:
 
 
 def _iter_allowed_cover_source_urls(
-    source_url: str = "",
+    source_url: str | Iterable[str] = "",
     feed_url: str | Iterable[str] = "",
 ):
-    if source_url:
-        yield source_url
-    if isinstance(feed_url, str):
+    if isinstance(source_url, str) and isinstance(feed_url, str):
+        if source_url:
+            yield source_url
         if feed_url and feed_url != source_url:
             yield feed_url
-    elif isinstance(feed_url, Iterable):
-        seen = {source_url} if source_url else set()
-        for candidate in feed_url:
-            if isinstance(candidate, str) and candidate and candidate not in seen:
-                seen.add(candidate)
-                yield candidate
+        return
+    seen: set[str] = set()
+    for group in (source_url, feed_url):
+        if isinstance(group, str):
+            if group and group not in seen:
+                seen.add(group)
+                yield group
+        elif isinstance(group, Iterable):
+            for candidate in group:
+                if isinstance(candidate, str) and candidate and candidate not in seen:
+                    seen.add(candidate)
+                    yield candidate
 
 
 def _safe_parsed_cover_url(
     parsed: httpx.URL | None,
-    source_url: str = "",
+    source_url: str | Iterable[str] = "",
     feed_url: str | Iterable[str] = "",
 ) -> str:
     if (
@@ -347,7 +353,15 @@ def _safe_parsed_cover_url(
         matched = False
         for candidate_source_url in _iter_allowed_cover_source_urls(source_url, feed_url):
             source = _parse_cover_url(candidate_source_url)
-            source_host = _comparable_cover_host(source.host or "") if source else ""
+            if (
+                source is None
+                or source.scheme != "https"
+                or not source.host
+                or source.username
+                or source.password
+            ):
+                continue
+            source_host = _comparable_cover_host(source.host)
             if source_host and cover_host == source_host:
                 matched = True
                 break
@@ -361,7 +375,7 @@ def _safe_parsed_cover_url(
 
 def safe_cover_url(
     value: object,
-    source_url: str = "",
+    source_url: str | Iterable[str] = "",
     feed_url: str | Iterable[str] = "",
 ) -> str:
     """Return a browser-safe HTTPS cover URL or an empty string.
@@ -377,7 +391,7 @@ def safe_cover_url(
 
 def _usable_cover_url(
     supplied: object,
-    source_url: str = "",
+    source_url: str | Iterable[str] = "",
     feed_url: str | Iterable[str] = "",
 ) -> str:
     parsed = _parse_cover_url(supplied)
@@ -1651,7 +1665,7 @@ def fallback_cover_url(
     title: str,
     author: str,
     supplied: object = "",
-    source_url: str = "",
+    source_url: str | Iterable[str] = "",
     feed_url: str | Iterable[str] = "",
 ) -> str:
     """Synchronous, network-free fallback for API responses and bootstrapping."""

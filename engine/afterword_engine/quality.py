@@ -55,6 +55,7 @@ from .covers import (
 )
 from .database import (
     _verify_active_write_context,
+    _CANDIDATE_SOURCE_PRIORITY_ORDER,
     connect,
     fenced_async,
     persist_metadata_field_provenance,
@@ -2150,6 +2151,34 @@ def _publication_date_kind(value: object) -> str:
     return str(kind or "")
 
 
+def _candidate_enabled_source_urls(candidate: Mapping[str, Any]) -> tuple[str, ...]:
+    preloaded = candidate.get("_enabled_source_urls")
+    if isinstance(preloaded, Iterable) and not isinstance(preloaded, (str, bytes)):
+        urls = [str(url).strip() for url in preloaded if str(url).strip()]
+    else:
+        urls = []
+        raw_id = candidate.get("id")
+        if raw_id is not None:
+            try:
+                for record in rows(
+                    "SELECT cs.source_url FROM candidate_sources cs "
+                    "JOIN sources s ON s.id = cs.source_id "
+                    "WHERE cs.candidate_id = ? AND s.enabled = 1 AND cs.source_url != '' "
+                    f"ORDER BY {_CANDIDATE_SOURCE_PRIORITY_ORDER}",
+                    (int(raw_id),),
+                ):
+                    url = str(record.get("source_url") or "").strip()
+                    if url and url not in urls:
+                        urls.append(url)
+            except sqlite3.OperationalError:
+                pass
+    if bool(candidate.get("source_enabled", 1)):
+        primary = str(candidate.get("source_url") or "").strip()
+        if primary and primary not in urls:
+            urls.insert(0, primary)
+    return tuple(urls)
+
+
 async def _audit_one(
     candidate: dict[str, Any],
     client: httpx.AsyncClient,
@@ -2158,13 +2187,28 @@ async def _audit_one(
     rate_limited_providers: set[str] | None = None,
 ):
     flags = local_flags(candidate)
+    enabled_source_urls = _candidate_enabled_source_urls(candidate)
+    primary_source_url = str(candidate.get("source_url") or "")
+    isbn_urls = list(
+        dict.fromkeys(
+            url for url in (primary_source_url, *enabled_source_urls) if url
+        )
+    )
     source_isbn13, source_isbn10 = isbn_parts_from_source(
         [candidate.get("isbn13"), candidate.get("isbn10"), candidate.get("isbn")],
-        candidate.get("source_url", ""),
+        isbn_urls[0] if isbn_urls else "",
     )
-    source_work_id = book_openlibrary_work_id(
-        {"source_url": candidate.get("source_url", "")}
-    )
+    if not (source_isbn13 or source_isbn10):
+        for extra_url in isbn_urls[1:]:
+            source_isbn13, source_isbn10 = isbn_parts_from_source((), extra_url)
+            if source_isbn13 or source_isbn10:
+                break
+    source_work_id = book_openlibrary_work_id(candidate)
+    if not source_work_id:
+        for extra_url in isbn_urls:
+            source_work_id = book_openlibrary_work_id({"source_url": extra_url})
+            if source_work_id:
+                break
     source_identifiers = {
         "isbn13": source_isbn13,
         "isbn10": source_isbn10,
@@ -2417,17 +2461,20 @@ async def _audit_one(
                     or candidate.get("work_id")
                     or ""
                 ).strip(),
-                "openlibrary_work_id": book_openlibrary_work_id(
-                    {
-                        "openlibrary_work_id": candidate.get("_existing_openlibrary_work_id")
-                        or candidate.get("openlibrary_work_id")
-                        or "",
-                        "quality_provider": existing_provider,
-                        "quality_work_id": candidate.get("_existing_work_id")
-                        or candidate.get("work_id")
-                        or "",
-                        "source_url": candidate.get("source_url", ""),
-                    }
+                "openlibrary_work_id": (
+                    book_openlibrary_work_id(
+                        {
+                            "openlibrary_work_id": candidate.get("_existing_openlibrary_work_id")
+                            or candidate.get("openlibrary_work_id")
+                            or "",
+                            "quality_provider": existing_provider,
+                            "quality_work_id": candidate.get("_existing_work_id")
+                            or candidate.get("work_id")
+                            or "",
+                            "source_url": candidate.get("source_url", ""),
+                        }
+                    )
+                    or source_work_id
                 ),
                 "isbn13": str(candidate.get("_existing_quality_isbn13") or "").strip()
                 or ("" if "identifier_mismatch" in preserved_flags else source_isbn13),
@@ -2501,6 +2548,36 @@ def _candidate_fields_complete(candidate: dict[str, Any]) -> bool:
             genres = [genres] if genres.strip() else []
     genres = _catalog_genres(genres, limit=METADATA_GENRE_LIMIT)
     cover_url = str(candidate.get("cover_url") or "")
+    source_is_enabled = bool(candidate.get("source_enabled", 1))
+    enabled_source_urls = _candidate_enabled_source_urls(candidate)
+    preloaded_feeds = candidate.get("_enabled_feed_urls")
+    enabled_feed_urls = [
+        str(url).strip()
+        for url in (
+            preloaded_feeds
+            if isinstance(preloaded_feeds, Iterable)
+            and not isinstance(preloaded_feeds, (str, bytes))
+            else ()
+        )
+        if str(url).strip()
+    ]
+    if source_is_enabled and candidate.get("source_root"):
+        root_url = str(candidate["source_root"]).strip()
+        if root_url and root_url not in enabled_feed_urls:
+            enabled_feed_urls.insert(0, root_url)
+    primary_cover_source = (
+        str(candidate.get("source_url") or "") if source_is_enabled else ""
+    )
+    allowed_sources: str | tuple[str, ...] = (
+        tuple(dict.fromkeys(url for url in (primary_cover_source, *enabled_source_urls) if url))
+        if enabled_source_urls
+        else primary_cover_source
+    )
+    allowed_feeds: str | tuple[str, ...] = (
+        enabled_feed_urls[0]
+        if len(enabled_feed_urls) == 1
+        else tuple(enabled_feed_urls)
+    )
     return bool(
         _clean_metadata_text(candidate.get("description"))
         and genres
@@ -2509,8 +2586,8 @@ def _candidate_fields_complete(candidate: dict[str, Any]) -> bool:
         and not is_weak_cover_url(cover_url)
         and safe_cover_url(
             cover_url,
-            str(candidate.get("source_url") or ""),
-            str(candidate.get("source_root") or ""),
+            allowed_sources,
+            allowed_feeds,
         )
     )
 
@@ -2542,6 +2619,15 @@ def _attach_catalog_provenance_flags(
         with connect() as shared_con:
             return _attach_catalog_provenance_flags(candidates, con=shared_con)
     catalog_ids: set[int] = set()
+    enabled_source_urls_by_id: dict[int, list[str]] = {}
+    enabled_feed_urls_by_id: dict[int, list[str]] = {}
+    has_cs = (
+        _query_row(
+            con,
+            "SELECT 1 AS present FROM sqlite_master WHERE type='table' AND name='candidate_sources'",
+        )
+        is not None
+    )
     candidate_ids = [int(item["id"]) for item in candidates]
     for start in range(0, len(candidate_ids), 400):
         batch = candidate_ids[start : start + 400]
@@ -2554,8 +2640,32 @@ def _attach_catalog_provenance_flags(
             tuple(batch),
         ):
             catalog_ids.add(int(item["entity_id"]))
+        if has_cs:
+            for cs_row in _query_rows(
+                con,
+                "SELECT cs.candidate_id, cs.source_url, s.url AS feed_url "
+                "FROM candidate_sources cs "
+                "JOIN sources s ON s.id = cs.source_id "
+                f"WHERE cs.candidate_id IN ({placeholders}) AND s.enabled = 1 "
+                f"ORDER BY cs.candidate_id ASC, {_CANDIDATE_SOURCE_PRIORITY_ORDER}",
+                tuple(batch),
+            ):
+                cid = int(cs_row["candidate_id"])
+                src_url = str(cs_row.get("source_url") or "").strip()
+                feed_url = str(cs_row.get("feed_url") or "").strip()
+                if src_url:
+                    src_bucket = enabled_source_urls_by_id.setdefault(cid, [])
+                    if src_url not in src_bucket:
+                        src_bucket.append(src_url)
+                if feed_url:
+                    feed_bucket = enabled_feed_urls_by_id.setdefault(cid, [])
+                    if feed_url not in feed_bucket:
+                        feed_bucket.append(feed_url)
     for candidate in candidates:
-        candidate["_has_catalog_provenance"] = int(candidate["id"]) in catalog_ids
+        cid = int(candidate["id"])
+        candidate["_has_catalog_provenance"] = cid in catalog_ids
+        candidate["_enabled_source_urls"] = tuple(enabled_source_urls_by_id.get(cid, ()))
+        candidate["_enabled_feed_urls"] = tuple(enabled_feed_urls_by_id.get(cid, ()))
     return candidates
 
 
@@ -2950,7 +3060,7 @@ def count_candidate_quality_audit_candidates(
 
 
 _AUDIT_CANDIDATE_SELECT = (
-    "SELECT c.*,s.url AS source_root,"
+    "SELECT c.*,s.url AS source_root,COALESCE(s.enabled, 1) AS source_enabled,"
     "q.quality_status AS _existing_quality_status,"
     "q.quality_score AS _existing_quality_score,"
     "q.flags_json AS _existing_flags_json,"
@@ -3874,6 +3984,29 @@ def _store_result(
         provenance_refresh_fields.add("cover_url")
     if store_release_date or (is_catalog_date and can_reconcile_catalog_fields):
         provenance_refresh_fields.add("release_date")
+
+    result_cover_provider = str(result.get("cover_provider") or "").strip().lower()
+    result_has_catalog_cover = bool(
+        result.get("cover_url")
+        and result_cover_provider
+        and result_cover_provider not in {"source", "penguinrandomhouse"}
+    )
+    purge_stale_source_cover = bool(
+        (store_cover and next_cover and result_has_catalog_cover)
+        or (
+            "cover_url" in catalog_provenance_fields
+            and not is_transient_outage
+            and result_has_catalog_cover
+            and str(candidate.get("cover_url") or "") == str(result.get("cover_url") or "")
+        )
+    )
+    if purge_stale_source_cover:
+        con.execute(
+            "DELETE FROM metadata_field_provenance "
+            "WHERE entity_type='candidate' AND entity_id=? AND field='cover_url' "
+            "AND provider='source'",
+            (candidate_id,),
+        )
 
     for field in provenance_refresh_fields:
         con.execute(
