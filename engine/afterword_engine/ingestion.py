@@ -15,14 +15,14 @@ import time
 import unicodedata
 import weakref
 from collections import deque
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar
 from datetime import UTC, date, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse
 import xml.etree.ElementTree as ET
 import feedparser
@@ -3385,6 +3385,70 @@ async def refresh_read_work_identities(
     }
 
 
+def _index_verified_read_metadata_rows(metadata_rows) -> dict[int, dict]:
+    """Index verified ``read_metadata`` rows by integer ``read_id`` (last row wins)."""
+
+    metadata_by_read_id: dict[int, dict] = {}
+    for metadata in metadata_rows:
+        try:
+            metadata_by_read_id[int(metadata["read_id"])] = dict(metadata)
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+    return metadata_by_read_id
+
+
+def _apply_verified_read_metadata(
+    item: dict,
+    metadata: Mapping[str, Any] | None,
+) -> dict:
+    if metadata is None:
+        return item
+
+    if str(metadata.get("identity_hash") or "") != read_metadata_identity_hash(item):
+        return item
+    if str(metadata.get("identity_provider") or "").strip().casefold() != "openlibrary":
+        return item
+
+    work_id = book_openlibrary_work_id(
+        {"openlibrary_work_id": metadata.get("verified_work_id") or ""}
+    )
+    provider_work_id = book_openlibrary_work_id(
+        {"openlibrary_work_id": metadata.get("identity_provider_id") or ""}
+    )
+    if not work_id or work_id != provider_work_id:
+        return item
+
+    current_work_id = book_openlibrary_work_id(item)
+    if current_work_id and current_work_id != work_id:
+        return item
+
+    item.update(
+        quality_work_id=work_id,
+        quality_provider="openlibrary",
+        read_metadata_work_id=work_id,
+        read_metadata_identity_provider="openlibrary",
+        read_metadata_identity_provider_id=provider_work_id,
+        read_metadata_identity_hash=str(metadata["identity_hash"]),
+    )
+    return item
+
+
+def _project_read_identity_row(
+    read,
+    metadata_by_read_id: Mapping[int, Mapping[str, Any]],
+) -> dict:
+    """Copy ``read`` and project fresh verified metadata from ``metadata_by_read_id``."""
+
+    item = dict(read)
+    if not metadata_by_read_id:
+        return item
+    try:
+        metadata = metadata_by_read_id.get(int(item["id"]))
+    except (KeyError, TypeError, ValueError, OverflowError):
+        metadata = None
+    return _apply_verified_read_metadata(item, metadata)
+
+
 def read_identity_rows_with_current_verified_work_ids(reads, metadata_rows):
     """Project fresh, provider-consistent verified work IDs onto read rows.
 
@@ -3395,56 +3459,37 @@ def read_identity_rows_with_current_verified_work_ids(reads, metadata_rows):
     row is ignored so the projection cannot replace a raw identity key.
     """
 
-    metadata_by_read_id = {}
-    for metadata in metadata_rows:
-        try:
-            metadata_by_read_id[int(metadata["read_id"])] = dict(metadata)
-        except (KeyError, TypeError, ValueError, OverflowError):
-            continue
+    read_items = [dict(read) for read in reads]
+    if not read_items or not metadata_rows:
+        return read_items
 
-    projected = []
-    for read in reads:
-        item = dict(read)
+    if len(read_items) == 1:
+        item = read_items[0]
+        try:
+            target_read_id = int(item["id"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return read_items
+        matched_metadata: dict | None = None
+        for metadata in metadata_rows:
+            try:
+                if int(metadata["read_id"]) != target_read_id:
+                    continue
+                matched_metadata = dict(metadata)
+            except (KeyError, TypeError, ValueError, OverflowError):
+                continue
+        return [_apply_verified_read_metadata(item, matched_metadata)]
+
+    metadata_by_read_id = _index_verified_read_metadata_rows(metadata_rows)
+    if not metadata_by_read_id:
+        return read_items
+
+    for item in read_items:
         try:
             metadata = metadata_by_read_id.get(int(item["id"]))
         except (KeyError, TypeError, ValueError, OverflowError):
             metadata = None
-        if metadata is None:
-            projected.append(item)
-            continue
-
-        if str(metadata.get("identity_hash") or "") != read_metadata_identity_hash(item):
-            projected.append(item)
-            continue
-        if str(metadata.get("identity_provider") or "").strip().casefold() != "openlibrary":
-            projected.append(item)
-            continue
-
-        work_id = book_openlibrary_work_id(
-            {"openlibrary_work_id": metadata.get("verified_work_id") or ""}
-        )
-        provider_work_id = book_openlibrary_work_id(
-            {"openlibrary_work_id": metadata.get("identity_provider_id") or ""}
-        )
-        if not work_id or work_id != provider_work_id:
-            projected.append(item)
-            continue
-
-        current_work_id = book_openlibrary_work_id(item)
-        if current_work_id and current_work_id != work_id:
-            projected.append(item)
-            continue
-
-        item.update(
-            quality_work_id=work_id,
-            quality_provider="openlibrary",
-            read_metadata_work_id=work_id,
-            read_metadata_identity_provider="openlibrary",
-            read_metadata_identity_provider_id=provider_work_id,
-            read_metadata_identity_hash=str(metadata["identity_hash"]),
-        )
-        projected.append(item)
-    return projected
+        _apply_verified_read_metadata(item, metadata)
+    return read_items
 
 
 def load_verified_read_metadata_rows_in_connection(con) -> list[dict]:
@@ -3544,10 +3589,13 @@ class ExistingReadReconciler:
                 "SELECT * FROM reads WHERE source!='demo' ORDER BY id"
             ).fetchall()
         ]
-        self._metadata_rows = load_verified_read_metadata_rows_in_connection(con)
-        self.items = read_identity_rows_with_current_verified_work_ids(
-            raw_reads, self._metadata_rows
+        self._metadata_by_read_id = _index_verified_read_metadata_rows(
+            load_verified_read_metadata_rows_in_connection(con)
         )
+        self.items = [
+            _project_read_identity_row(item, self._metadata_by_read_id)
+            for item in raw_reads
+        ]
         self._by_exact_pair: dict[tuple[str, str], int] = {
             (str(item["title"]), str(item["author"])): idx
             for idx, item in enumerate(self.items)
@@ -3558,9 +3606,7 @@ class ExistingReadReconciler:
         self._touched_items: list[dict] = []
 
     def _project_row(self, row_dict: dict) -> dict:
-        return read_identity_rows_with_current_verified_work_ids(
-            [row_dict], self._metadata_rows
-        )[0]
+        return _project_read_identity_row(row_dict, self._metadata_by_read_id)
 
     def find_match(self, query_item: dict) -> tuple[dict | None, int | None, bool]:
         pair = (
@@ -3774,11 +3820,7 @@ class ExistingReadReconciler:
                 ),
             )
             if isbn_changed:
-                self._metadata_rows = [
-                    meta
-                    for meta in self._metadata_rows
-                    if int(meta.get("read_id") or 0) != read_id
-                ]
+                self._metadata_by_read_id.pop(read_id, None)
             updated = dict(
                 self.con.execute("SELECT * FROM reads WHERE id=?", (read_id,)).fetchone()
             )
@@ -5298,7 +5340,7 @@ def _upsert_imported_reads(
                 )
             )
 
-    shelf_delete_keys_by_sources: dict[tuple[str, ...], list[tuple[str, str]]] = {}
+    shelf_delete_keys_by_sources: dict[tuple[str, ...], dict[tuple[str, str], None]] = {}
     identity_rows_by_sources: dict[tuple[str, ...], list[dict]] = {}
 
     def _normalize_scope(sources: Iterable[str]) -> tuple[str, ...]:
@@ -5308,9 +5350,7 @@ def _upsert_imported_reads(
         source_scope = _normalize_scope(sources)
         if not source_scope:
             return
-        keys = shelf_delete_keys_by_sources.setdefault(source_scope, [])
-        if key not in keys:
-            keys.append(key)
+        shelf_delete_keys_by_sources.setdefault(source_scope, {}).setdefault(key, None)
 
     def add_identity_row(sources: Iterable[str], row_dict: dict) -> None:
         source_scope = _normalize_scope(sources)
