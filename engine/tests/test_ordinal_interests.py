@@ -142,13 +142,31 @@ def test_bottom_tail_ties_match_the_raw_ranking_report():
     )
 
 
-def test_ordinal_fit_rejects_fractional_or_out_of_range_ratings():
-    X = np.arange(5, dtype=np.float64)[:, None]
+def test_ordinal_fit_supports_quarter_stars_and_rejects_non_quarter_or_out_of_range_ratings():
+    rng = np.random.default_rng(77)
+    quarter_ratings = np.array([0.25, 1.25, 2.5, 3.5, 4.75] * 8, dtype=np.float64)
+    X_valid = np.column_stack([quarter_ratings + rng.normal(0.0, 0.1, size=len(quarter_ratings)),
+                               np.linspace(-1.0, 1.0, len(quarter_ratings))])
+    model = evaluator.fit_ordinal(X_valid, quarter_ratings)
+    probs = evaluator.ordinal_probabilities(model, evaluator.ordinal_scores(model, X_valid))
+    expected = evaluator.ordinal_expected_ratings(model, X_valid)
 
-    with pytest.raises(ValueError, match="integer stars"):
-        evaluator.fit_ordinal(X, np.array([1, 2, 3.5, 4, 5]))
-    with pytest.raises(ValueError, match="integer stars"):
-        evaluator.fit_ordinal(X, np.array([0, 2, 3, 4, 5]))
+    np.testing.assert_allclose(model["levels"], [0.25, 1.25, 2.5, 3.5, 4.75])
+    assert len(model["thresholds"]) == 4
+    assert np.all(np.diff(model["thresholds"]) > 0)
+    np.testing.assert_allclose(probs.sum(axis=1), 1.0, atol=1e-12)
+    assert np.all((expected >= 0.25) & (expected <= 4.75))
+
+    X = np.arange(5, dtype=np.float64)[:, None]
+    for invalid in (
+        np.array([0.0, 2.0, 3.0, 4.0, 5.0]),
+        np.array([-0.25, 2.0, 3.0, 4.0, 5.0]),
+        np.array([1.0, 2.0, 3.0, 4.0, 5.25]),
+        np.array([1.0, 2.0, 3.3, 4.0, 5.0]),
+        np.array([1.0, 2.125, 3.0, 4.0, 5.0]),
+    ):
+        with pytest.raises(ValueError, match="quarter-star"):
+            evaluator.fit_ordinal(X, invalid)
 
 
 def test_ordinal_fit_fails_closed_when_optimizer_does_not_converge(monkeypatch):

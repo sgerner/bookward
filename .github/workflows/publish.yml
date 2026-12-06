@@ -85,6 +85,8 @@ jobs:
       - name: Extract web image metadata
         id: web-metadata
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
+        env:
+          DOCKER_METADATA_ANNOTATIONS_LEVELS: manifest,index
         with:
           images: ghcr.io/${{ steps.release.outputs.owner }}/bookward
           flavor: latest=false
@@ -93,10 +95,14 @@ jobs:
             type=raw,value=latest,enable=${{ steps.release.outputs.latest == 'true' }}
           labels: |
             org.opencontainers.image.title=bookward
+          annotations: |
+            org.opencontainers.image.title=bookward
 
       - name: Extract engine image metadata
         id: engine-metadata
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
+        env:
+          DOCKER_METADATA_ANNOTATIONS_LEVELS: manifest,index
         with:
           images: ghcr.io/${{ steps.release.outputs.owner }}/bookward-engine
           flavor: latest=false
@@ -104,6 +110,8 @@ jobs:
             type=ref,event=tag
             type=raw,value=latest,enable=${{ steps.release.outputs.latest == 'true' }}
           labels: |
+            org.opencontainers.image.title=bookward-engine
+          annotations: |
             org.opencontainers.image.title=bookward-engine
 
       - name: Publish Bookward image
@@ -113,6 +121,7 @@ jobs:
           context: .
           sbom: true
           labels: ${{ steps.web-metadata.outputs.labels }}
+          annotations: ${{ steps.web-metadata.outputs.annotations }}
           outputs: type=image,name=ghcr.io/${{ steps.release.outputs.owner }}/bookward,push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=bookward
 
@@ -123,6 +132,7 @@ jobs:
           context: ./engine
           sbom: true
           labels: ${{ steps.engine-metadata.outputs.labels }}
+          annotations: ${{ steps.engine-metadata.outputs.annotations }}
           outputs: type=image,name=ghcr.io/${{ steps.release.outputs.owner }}/bookward-engine,push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=bookward-engine
 

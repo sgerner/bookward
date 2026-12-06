@@ -31,6 +31,7 @@
 		buttonClass = 'btn btn-sm btn-reflow min-h-10 min-w-0',
 		class: className = 'flex flex-wrap gap-2',
 		disabled = false,
+		ariaDisabled = false,
 		onSelect,
 		onClear,
 	}: {
@@ -51,6 +52,7 @@
 		buttonClass?: string;
 		class?: string;
 		disabled?: boolean;
+		ariaDisabled?: boolean;
 		onSelect?: (nextValue: Value) => void;
 		onClear?: () => void;
 	} = $props();
@@ -101,7 +103,7 @@
 
 	function activateOptionIndex(index: number) {
 		const option = options[index];
-		if (!option || disabled || option.disabled) return;
+		if (!option || disabled || ariaDisabled || option.disabled) return;
 		const enabledPos = enabledIndices.indexOf(index);
 		if (enabledPos >= 0) {
 			focusedEnabledPos = enabledPos;
@@ -147,6 +149,7 @@
 		<ChipToggle
 			{pressed}
 			disabled={isDisabled}
+			ariaDisabled={ariaDisabled && !isDisabled}
 			tabIndex={!isDisabled && activeOptionIndex === index ? 0 : -1}
 			label={option.label}
 			ariaLabel={option.ariaLabel}

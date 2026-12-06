@@ -55,10 +55,29 @@ describe("PopoverDialog", () => {
 
     expect(body).toContain('aria-controls="profile-menu-panel"');
     expect(body).toContain('data-card-action="read-menu"');
+    expect(body).not.toContain('aria-busy=');
     expect(body).toContain('aria-expanded="true"');
     expect(body).toContain('id="profile-menu-panel"');
     expect(body).toContain('aria-label="Profile"');
     expect(body).not.toMatch(/<div[^>]*id="profile-menu-panel"[^>]*hidden/);
+  });
+
+  it("exposes aria-busy=\"true\" on the trigger button when triggerBusy is true", () => {
+    const { body } = render(PopoverDialog, {
+      props: {
+        panelId: "read-menu-panel-601",
+        triggerLabel: "More options for Ancillary Justice",
+        triggerCardAction: "read-menu",
+        triggerBusy: true,
+        dialogLabel: "More options for Ancillary Justice",
+        trigger: triggerSnippet,
+        children: panelSnippet,
+      },
+    });
+
+    expect(body).toMatch(
+      /<button[^>]*data-card-action="read-menu"[^>]*aria-busy="true"[^>]*aria-controls="read-menu-panel-601"/,
+    );
   });
 
   it("renders ThemePicker with a mounted named dialog in both standard and compact modes", () => {

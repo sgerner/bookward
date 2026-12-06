@@ -4527,8 +4527,14 @@ def test_scheduled_auth_backup_preserves_snapshots_during_profile_recovery(datab
     )
 
     assert backups.auth_backup_is_due()
-    assert backups._run_scheduled_auth_backup() is None
+    status = backups.identity_backup_status()
+    assert status["recovery_hold"] is False
+    assert status["retention_paused"] is True
+    scheduled = backups._run_scheduled_auth_backup()
+    assert scheduled is not None
+    assert scheduled["id"] != aged
     assert (backups.auth_backup_directory() / f"{aged}.sqlite3").is_file()
+    assert (backups.auth_backup_directory() / f"{scheduled['id']}.sqlite3").is_file()
 
 
 def test_admin_accounts_and_auth_admin_cli_list_and_clear_restore_journals(
@@ -5015,7 +5021,9 @@ def test_interrupted_restore_fresh_registry_and_confirmed_manual_backup_retain_s
         assert not (legacy_bdir / f"{legacy_aged}.sqlite3").exists()
         assert not (legacy_bdir / f"{legacy_aged}.secret.key").exists()
     kept_auth = backups.identity_backup_status()["backups"]
-    assert {item["id"] for item in kept_auth} == expected_auth_ids
+    kept_auth_ids = {item["id"] for item in kept_auth}
+    assert expected_auth_ids < kept_auth_ids
+    assert len(kept_auth_ids) == len(expected_auth_ids) + 1
 
 def test_validate_snapshot_rejects_post_39_migration_versions(database, tmp_path):
     import shutil
@@ -5164,3 +5172,764 @@ def test_restore_backup_and_interrupted_recovery_clear_and_fence_llm_rerank_cach
         assert scope not in llm_reranker._RERANK_CACHE_BY_PROFILE
     finally:
         llm_reranker.clear_llm_rerank_state(clear_all=True)
+
+
+def test_profile_holds_pause_auth_pruning_across_manual_scrub_retry_and_fail_closed(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+    monkeypatch.setattr(settings, "backup_interval_hours", 24)
+    monkeypatch.setattr(settings, "backup_retention_count", 1)
+    monkeypatch.delenv("AFTERWORD_SECRET_KEY", raising=False)
+
+    now = datetime.now(UTC)
+    profiles.initialize_auth()
+    admin = profiles.create_first_admin("admin-owner", f"cred-{uuid.uuid4().hex}")
+    held_reader = profiles.create_account(
+        "held-reader", f"cred-{uuid.uuid4().hex}", "Held Reader"
+    )
+    doomed_reader = profiles.create_account(
+        "doomed-reader", f"cred-{uuid.uuid4().hex}", "Doomed Reader"
+    )
+    retry_reader = profiles.create_account(
+        "retry-reader", f"cred-{uuid.uuid4().hex}", "Retry Reader"
+    )
+    unattached_account = profiles.create_account(
+        "unattached-seed", f"cred-{uuid.uuid4().hex}", "Unattached Seed"
+    )
+
+    for pid in (
+        "legacy",
+        held_reader["profile_id"],
+        doomed_reader["profile_id"],
+        retry_reader["profile_id"],
+        unattached_account["profile_id"],
+    ):
+        with profile_scope(pid):
+            initialize(seed_demo=False)
+
+    # Convert unattached_account's profile into an unattached profile on disk (without tombstoning).
+    unattached_pid = unattached_account["profile_id"]
+    with profiles.auth_connect() as con:
+        con.execute("DELETE FROM accounts WHERE id=?", (unattached_account["id"],))
+        con.execute("DELETE FROM profiles WHERE id=?", (unattached_pid,))
+        con.commit()
+
+    # Arm a recovery hold on held_reader first.
+    with profile_scope(held_reader["profile_id"]):
+        with transaction() as con:
+            con.execute(
+                "INSERT OR REPLACE INTO settings(key,value,secret) VALUES(?,?,0)",
+                (backups.RECOVERY_HOLD_KEY, now.isoformat()),
+            )
+
+    snap_initial = _backdate_auth_snapshot(
+        backups.create_auth_backup()["id"], now - timedelta(hours=50)
+    )
+    expected_ids = {snap_initial}
+
+    # Scheduled auth backup runs despite attached profile hold and keeps snap_initial.
+    snap_sched = backups._run_scheduled_auth_backup()
+    assert snap_sched is not None
+    snap_sched_aged = _backdate_auth_snapshot(
+        snap_sched["id"], now - timedelta(hours=26)
+    )
+    expected_ids.add(snap_sched_aged)
+    assert {item["id"] for item in backups.identity_backup_status()["backups"]} == expected_ids
+
+    # Manual POST /admin/auth-backups/create creates a snapshot without pruning older ones.
+    admin_session, _ = profiles.create_session(admin["id"])
+    client = TestClient(app, headers={"x-bookward-session": admin_session})
+    manual_resp = client.post("/admin/auth-backups/create")
+    assert manual_resp.status_code == 200
+    manual_payload = manual_resp.json()
+    expected_ids.add(manual_payload["backup"]["id"])
+    assert manual_payload["status"]["recovery_hold"] is False
+    assert manual_payload["status"]["retention_paused"] is True
+    assert {item["id"] for item in manual_payload["status"]["backups"]} == expected_ids
+
+    # Account deletion scrubs doomed_reader from all retained snapshots and creates a new snapshot without pruning.
+    profiles.delete_account(doomed_reader["id"], actor_account_id=admin["id"])
+    post_delete_ids = {item["id"] for item in backups.identity_backup_status()["backups"]}
+    assert expected_ids < post_delete_ids
+    assert len(post_delete_ids) == len(expected_ids) + 1
+    expected_ids = post_delete_ids
+    for auth_id in expected_ids:
+        with sqlite3.connect(
+            backups.auth_backup_directory() / f"{auth_id}.sqlite3"
+        ) as con:
+            assert (
+                con.execute(
+                    "SELECT 1 FROM accounts WHERE id=?", (doomed_reader["id"],)
+                ).fetchone()
+                is None
+            )
+
+    # Switch from attached hold to unattached profile hold and test retry_pending_auth_backup_scrubs + /admin/accounts.
+    from afterword_engine import auth_admin
+
+    auth_admin.main(["release-hold", held_reader["profile_id"], "--confirm"])
+    with profile_scope(unattached_pid):
+        with transaction() as con:
+            con.execute(
+                "INSERT OR REPLACE INTO settings(key,value,secret) VALUES(?,?,0)",
+                (backups.RECOVERY_HOLD_KEY, now.isoformat()),
+            )
+
+    listing = client.get("/admin/accounts")
+    assert listing.status_code == 200
+    listing_json = listing.json()
+    accounts_by_id = {item["id"]: item for item in listing_json["accounts"]}
+    assert accounts_by_id[admin["id"]]["has_recovery_hold"] is False
+    assert accounts_by_id[held_reader["id"]]["has_recovery_hold"] is False
+    assert [item["profile_id"] for item in listing_json["unattached_held_profiles"]] == [
+        unattached_pid
+    ]
+    assert listing_json["unattached_held_profiles"][0]["has_recovery_hold"] is True
+
+    # Simulate pending scrub replayed via retry_pending_auth_backup_scrubs while unattached hold is active.
+    backups.record_pending_auth_backup_scrub(
+        retry_reader["id"], retry_reader["profile_id"], "retry-reader"
+    )
+    with profiles.auth_connect() as con:
+        con.execute("DELETE FROM accounts WHERE id=?", (retry_reader["id"],))
+        con.commit()
+    retried = backups.retry_pending_auth_backup_scrubs(create_snapshot=True)
+    assert retried == 1
+    post_retry_ids = {item["id"] for item in backups.identity_backup_status()["backups"]}
+    assert expected_ids < post_retry_ids
+    expected_ids = post_retry_ids
+
+    # When auth_recovery_hold_active is true, scheduled auth backup skips creation and both flags are True;
+    # backup_status on an unheld profile also reports retention_paused: True.
+    with profiles.auth_connect() as con:
+        con.execute(
+            "INSERT OR REPLACE INTO auth_meta(key,value) VALUES(?,?)",
+            (backups.AUTH_BACKUP_HOLD_KEY, now.isoformat()),
+        )
+        con.commit()
+    monkeypatch.setattr(backups, "_utc_now", lambda: now + timedelta(hours=30))
+    assert backups._run_scheduled_auth_backup() is None
+    held_auth_status = backups.identity_backup_status()
+    assert held_auth_status["recovery_hold"] is True
+    assert held_auth_status["retention_paused"] is True
+    with profile_scope("legacy"):
+        legacy_status = backups.backup_status()
+        assert legacy_status["recovery_hold"] is False
+        assert legacy_status["retention_paused"] is True
+
+    # Release both holds, then corrupt held_reader DB so hold state is unreadable -> pruning fails closed!
+    auth_admin.main(["release-hold", "auth", "--confirm"])
+    auth_admin.main(["release-hold", unattached_pid, "--confirm"])
+    with profile_scope("legacy"):
+        assert backups.backup_status()["retention_paused"] is False
+    assert backups.identity_backup_status()["retention_paused"] is False
+
+    with profile_scope(held_reader["profile_id"]):
+        corrupt_path = profile_database_path()
+    corrupt_path.write_bytes(b"corrupt-sqlite-header-bytes")
+    assert backups.identity_backup_status()["recovery_hold"] is False
+    assert backups.identity_backup_status()["retention_paused"] is True
+    after_corrupt_manual = backups.create_auth_backup()["id"]
+    expected_ids.add(after_corrupt_manual)
+    assert {item["id"] for item in backups.identity_backup_status()["backups"]} == expected_ids
+
+
+def test_auth_admin_release_hold_enforces_cross_process_restore_locks(
+    tmp_path: Path, monkeypatch
+):
+    import os
+    import subprocess
+    import sys
+
+    db_path = tmp_path / "data" / "afterword.db"
+    backup_dir = tmp_path / "backups"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    monkeypatch.setattr(settings, "backup_dir", str(backup_dir))
+    monkeypatch.delenv("AFTERWORD_SECRET_KEY", raising=False)
+
+    now_iso = datetime.now(UTC).isoformat()
+    profiles.initialize_auth()
+    profiles.create_first_admin("lock-admin", f"cred-{uuid.uuid4().hex}")
+    reader = profiles.create_account("lock-reader", f"cred-{uuid.uuid4().hex}")
+
+    for pid in ("legacy", reader["profile_id"]):
+        with profile_scope(pid):
+            initialize(seed_demo=False)
+            with transaction() as con:
+                con.execute(
+                    "INSERT OR REPLACE INTO settings(key,value,secret) VALUES(?,?,0)",
+                    (backups.RECOVERY_HOLD_KEY, now_iso),
+                )
+    with profiles.auth_connect() as con:
+        con.execute(
+            "INSERT OR REPLACE INTO auth_meta(key,value) VALUES(?,?)",
+            (backups.AUTH_BACKUP_HOLD_KEY, now_iso),
+        )
+        con.commit()
+
+    env = {k: v for k, v in os.environ.items() if k != "AFTERWORD_SECRET_KEY"}
+    env["AFTERWORD_DB"] = str(db_path)
+    env["AFTERWORD_BACKUP_DIR"] = str(backup_dir)
+
+    locker_code = (
+        "import fcntl, os, pathlib, sys\n"
+        "p = pathlib.Path(sys.argv[1])\n"
+        "p.parent.mkdir(parents=True, exist_ok=True, mode=0o700)\n"
+        "fd = os.open(p, os.O_RDWR | os.O_CREAT, 0o600)\n"
+        "fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+        "sys.stdout.write('LOCKED\\n')\n"
+        "sys.stdout.flush()\n"
+        "sys.stdin.readline()\n"
+    )
+
+    def _hold_exclusive_lock(lock_file: Path):
+        proc = subprocess.Popen(
+            [sys.executable, "-c", locker_code, str(lock_file)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert proc.stdout is not None
+        assert proc.stdout.readline().strip() == "LOCKED"
+        return proc
+
+    def _stop_locker(proc: subprocess.Popen[str]) -> None:
+        try:
+            if proc.stdin is not None:
+                proc.stdin.write("\n")
+                proc.stdin.flush()
+        finally:
+            proc.wait(timeout=5)
+
+    # 1) Exclusive auth_restore_lock blocks both profile and auth release-hold CLI invocations.
+    auth_lock_proc = _hold_exclusive_lock(backups.auth_restore_lock_path())
+    try:
+        for target in (reader["profile_id"], "auth"):
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "afterword_engine.auth_admin",
+                    "release-hold",
+                    target,
+                    "--confirm",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            assert res.returncode != 0
+            assert "offline identity-registry restore" in res.stderr.lower()
+    finally:
+        _stop_locker(auth_lock_proc)
+
+    with profile_scope(reader["profile_id"]):
+        assert backups.recovery_hold_active() is True
+    assert backups.auth_recovery_hold_active() is True
+
+    # 2) Exclusive profile_restore_lock blocks profile and auth release-hold CLI invocations.
+    with profile_scope(reader["profile_id"]):
+        reader_lock_path = backups.profile_restore_lock_path()
+    prof_lock_proc = _hold_exclusive_lock(reader_lock_path)
+    try:
+        res = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "afterword_engine.auth_admin",
+                "release-hold",
+                reader["profile_id"],
+                "--confirm",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert res.returncode != 0
+        assert "restore or journal recovery" in res.stderr.lower()
+    finally:
+        _stop_locker(prof_lock_proc)
+
+    auth_prof_lock_proc = _hold_exclusive_lock(
+        backups.profile_restore_lock_path(profiles.auth_path())
+    )
+    try:
+        res_auth = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "afterword_engine.auth_admin",
+                "release-hold",
+                "auth",
+                "--confirm",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert res_auth.returncode != 0
+        assert "restore or journal recovery" in res_auth.stderr.lower()
+    finally:
+        _stop_locker(auth_prof_lock_proc)
+
+    with profile_scope(reader["profile_id"]):
+        assert backups.recovery_hold_active() is True
+    assert backups.auth_recovery_hold_active() is True
+
+    # 3) Once locks are released, CLI release-hold succeeds cleanly.
+    ok_prof = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "afterword_engine.auth_admin",
+            "release-hold",
+            reader["profile_id"],
+            "--confirm",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert f"Released recovery hold for profile {reader['profile_id']}." in ok_prof.stdout
+    ok_auth = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "afterword_engine.auth_admin",
+            "release-hold",
+            "auth",
+            "--confirm",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "Released recovery hold for auth-registry." in ok_auth.stdout
+    with profile_scope(reader["profile_id"]):
+        assert backups.recovery_hold_active() is False
+    assert backups.auth_recovery_hold_active() is False
+
+
+def test_identity_backup_status_tie_breaks_identical_second_and_mtime_ns(
+    tmp_path: Path, monkeypatch
+):
+    import os
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+    monkeypatch.delenv("AFTERWORD_SECRET_KEY", raising=False)
+    profiles.initialize_auth()
+    profiles.create_first_admin("tie-admin", f"cred-{uuid.uuid4().hex}")
+
+    first = backups.create_auth_backup()
+    second = backups.create_auth_backup()
+    auth_dir = backups.auth_backup_directory()
+    shared_stamp = "20261206T091100Z"
+    id_a = f"bookward-auth-{shared_stamp}-aaaa1111"
+    id_b = f"bookward-auth-{shared_stamp}-bbbb2222"
+    path_a = auth_dir / f"{id_a}.sqlite3"
+    path_b = auth_dir / f"{id_b}.sqlite3"
+    (auth_dir / f"{first['id']}.sqlite3").rename(path_a)
+    (auth_dir / f"{second['id']}.sqlite3").rename(path_b)
+
+    # Higher mtime_ns wins within the same 1-second timestamp.
+    os.utime(path_a, ns=(1_800_000_000_000_000_100, 1_800_000_000_000_000_100))
+    os.utime(path_b, ns=(1_800_000_000_000_000_200, 1_800_000_000_000_000_200))
+    assert [item["id"] for item in backups.identity_backup_status()["backups"]] == [
+        id_b,
+        id_a,
+    ]
+    os.utime(path_a, ns=(1_800_000_000_000_000_300, 1_800_000_000_000_000_300))
+    assert [item["id"] for item in backups.identity_backup_status()["backups"]] == [
+        id_a,
+        id_b,
+    ]
+
+    # Identical second and identical mtime_ns tie-breaks deterministically by ID.
+    os.utime(path_a, ns=(1_800_000_000_000_000_300, 1_800_000_000_000_000_300))
+    os.utime(path_b, ns=(1_800_000_000_000_000_300, 1_800_000_000_000_000_300))
+    assert [item["id"] for item in backups.identity_backup_status()["backups"]] == [
+        id_b,
+        id_a,
+    ]
+
+@pytest.mark.parametrize(
+    "chmod_errno",
+    [1, 13, 95, 30],  # EPERM, EACCES, ENOTSUP/EOPNOTSUPP, EROFS
+)
+def test_host_owned_backup_mount_tolerates_chmod_errors_across_endpoints(
+    database, monkeypatch, caplog, chmod_errno
+):
+    import os
+    from afterword_engine import secret_migration, snapshot_manifests
+
+    mount_dir = database / f"host-backups-{chmod_errno}"
+    mount_dir.mkdir(mode=0o775)
+    monkeypatch.setattr(settings, "backup_dir", str(mount_dir))
+
+    headers = authenticated_headers()
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO reads(title,author,source) VALUES(?,?,?)",
+            ("Mounted snapshot book", "Author", "test"),
+        )
+        con.execute(
+            "INSERT INTO settings(key,value,secret) VALUES(?,?,1)",
+            ("mounted_integration_token", seal("tok")),
+        )
+
+    backups._CHMOD_WARNED_INODES.clear()
+    secret_migration._CHMOD_WARNED_INODES.clear()
+    snapshot_manifests._CHMOD_WARNED_INODES.clear()
+
+    real_os_chmod = os.chmod
+    real_path_chmod = Path.chmod
+    real_fchmod = getattr(os, "fchmod", None)
+    mount_resolved = mount_dir.resolve(strict=False)
+    dir_chmod_attempts = 0
+
+    def _is_under_mount(target: Path) -> bool:
+        resolved = target.resolve(strict=False)
+        return resolved == mount_resolved or mount_resolved in resolved.parents
+
+    def fake_os_chmod(path, mode, *args, **kwargs):
+        nonlocal dir_chmod_attempts
+        if isinstance(path, int):
+            raise PermissionError(chmod_errno, "chmod rejected on mounted fd")
+        candidate = Path(os.fsdecode(path))
+        if _is_under_mount(candidate):
+            if candidate.resolve(strict=False) == mount_resolved:
+                dir_chmod_attempts += 1
+            raise PermissionError(chmod_errno, "chmod rejected on host-owned mount")
+        return real_os_chmod(path, mode, *args, **kwargs)
+
+    def fake_path_chmod(self: Path, mode: int, *, follow_symlinks: bool = True):
+        nonlocal dir_chmod_attempts
+        if _is_under_mount(self):
+            if self.resolve(strict=False) == mount_resolved:
+                dir_chmod_attempts += 1
+            raise PermissionError(chmod_errno, "chmod rejected on host-owned mount")
+        return real_path_chmod(self, mode, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(os, "chmod", fake_os_chmod)
+    monkeypatch.setattr(Path, "chmod", fake_path_chmod)
+    if real_fchmod is not None:
+
+        def fake_fchmod(fd: int, mode: int):
+            fd_target = Path(f"/proc/self/fd/{fd}")
+            if fd_target.exists() and _is_under_mount(fd_target):
+                raise PermissionError(chmod_errno, "fchmod rejected on host-owned mount")
+            return real_fchmod(fd, mode)
+
+        monkeypatch.setattr(os, "fchmod", fake_fchmod)
+
+    caplog.set_level(logging.WARNING)
+    client = TestClient(app, headers=headers)
+
+    created_resp = client.post("/api/backups/create")
+    assert created_resp.status_code == 200, created_resp.text
+    created_payload = created_resp.json()
+    backup_id = created_payload["backup"]["id"]
+    assert created_payload["status"]["last_error"] is None
+
+    list_resp_1 = client.get("/api/backups")
+    list_resp_2 = client.get("/api/backups")
+    assert list_resp_1.status_code == 200
+    assert list_resp_2.status_code == 200
+    assert list_resp_1.json()["last_error"] is None
+    assert [b["id"] for b in list_resp_1.json()["backups"]] == [backup_id]
+    assert dir_chmod_attempts >= 3
+
+    mount_inode = os.lstat(mount_dir)
+    dir_warnings = [
+        rec
+        for rec in caplog.records
+        if "Could not restrict permissions on backup directory" in rec.getMessage()
+    ]
+    assert len(dir_warnings) == 1
+    assert mount_inode.st_ino > 0
+
+    with transaction() as con:
+        con.execute("DELETE FROM reads WHERE title='Mounted snapshot book'")
+
+    restore_resp = client.post(f"/api/backups/{backup_id}/restore")
+    assert restore_resp.status_code == 200, restore_resp.text
+    assert restore_resp.json()["status"]["last_error"] is None
+    assert (
+        row("SELECT title FROM reads WHERE title='Mounted snapshot book'")["title"]
+        == "Mounted snapshot book"
+    )
+    assert private_setting("mounted_integration_token") == "tok"
+
+    auth_resp = client.post("/admin/auth-backups/create")
+    assert auth_resp.status_code == 200, auth_resp.text
+    assert auth_resp.json()["status"]["last_error"] is None
+    assert len(auth_resp.json()["status"]["backups"]) == 1
+
+
+def test_backup_directory_rejects_symlinks_and_inaccessible_paths_without_path_leaks(
+    database, monkeypatch
+):
+    import errno
+    import os
+
+    real_target = database / "real-target"
+    real_target.mkdir(mode=0o700)
+    symlink_dir = database / "symlink-backups"
+    symlink_dir.symlink_to(real_target)
+    monkeypatch.setattr(settings, "backup_dir", str(symlink_dir))
+
+    with pytest.raises(backups.BackupError) as sym_exc:
+        backups._ensure_private_directory(symlink_dir)
+    assert str(symlink_dir) not in str(sym_exc.value)
+    assert str(real_target) not in str(sym_exc.value)
+
+    if os.geteuid() != 0:
+        readonly_dir = database / "readonly-backups"
+        readonly_dir.mkdir(mode=0o500)
+        readonly_resolved = readonly_dir.resolve(strict=False)
+        monkeypatch.setattr(settings, "backup_dir", str(readonly_dir))
+        headers = authenticated_headers()
+        real_os_chmod = os.chmod
+        real_path_chmod = Path.chmod
+
+        def deny_readonly_chmod(path, mode, *args, **kwargs):
+            if not isinstance(path, int) and Path(os.fsdecode(path)).resolve(strict=False) == readonly_resolved:
+                raise PermissionError(errno.EPERM, "Operation not permitted")
+            return real_os_chmod(path, mode, *args, **kwargs)
+
+        def deny_readonly_path_chmod(self: Path, mode: int, *, follow_symlinks: bool = True):
+            if self.resolve(strict=False) == readonly_resolved:
+                raise PermissionError(errno.EPERM, "Operation not permitted")
+            return real_path_chmod(self, mode, follow_symlinks=follow_symlinks)
+
+        monkeypatch.setattr(os, "chmod", deny_readonly_chmod)
+        monkeypatch.setattr(Path, "chmod", deny_readonly_path_chmod)
+        client = TestClient(app, headers=headers)
+        try:
+            resp = client.post("/api/backups/create")
+            assert resp.status_code == 500
+            detail = resp.json()["detail"]
+            assert str(readonly_dir) not in detail
+            assert "Errno" not in detail
+        finally:
+            real_os_chmod(readonly_dir, 0o700)
+
+
+def test_database_and_wal_chmod_eperm_succeeds_and_deduplicates_per_inode(
+    database, monkeypatch, caplog
+):
+    import errno
+    import os
+
+    headers = authenticated_headers()
+    wal_conn = sqlite3.connect(settings.db)
+    wal_conn.execute("PRAGMA journal_mode=WAL")
+    wal_conn.execute(
+        "INSERT INTO reads(title,author,source) VALUES(?,?,?)",
+        ("WAL active row", "Author", "test"),
+    )
+    wal_conn.commit()
+    db_file = Path(settings.db).resolve()
+    wal_file = Path(f"{settings.db}-wal").resolve()
+    assert wal_file.exists()
+
+    db_module._CHMOD_WARNED_INODES.clear()
+    real_path_chmod = Path.chmod
+    chmod_calls = {db_file: 0, wal_file: 0}
+
+    def fake_path_chmod(self: Path, mode: int, *, follow_symlinks: bool = True):
+        resolved = self.resolve(strict=False)
+        if resolved in chmod_calls:
+            chmod_calls[resolved] += 1
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+        return real_path_chmod(self, mode, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "chmod", fake_path_chmod)
+    caplog.set_level(logging.WARNING)
+    try:
+        con = connect()
+        con.close()
+
+        client = TestClient(app, headers=headers)
+        overview_resp = client.get("/api/overview")
+        assert overview_resp.status_code == 200, overview_resp.text
+
+        retention_off = client.post("/api/backups/retention", json={"enabled": False})
+        assert retention_off.status_code == 200, retention_off.text
+        assert retention_off.json()["retention_enabled"] is False
+
+        retention_on = client.post("/api/backups/retention", json={"enabled": True})
+        assert retention_on.status_code == 200, retention_on.text
+        assert retention_on.json()["retention_enabled"] is True
+
+        # Every connection and transaction must still attempt chmod(0o600) without caching.
+        assert chmod_calls[db_file] >= 4
+        assert chmod_calls[wal_file] >= 4
+
+        db_warnings = [
+            rec
+            for rec in caplog.records
+            if f"Could not restrict permissions on existing database file {db_file}:"
+            in rec.getMessage()
+        ]
+        wal_warnings = [
+            rec
+            for rec in caplog.records
+            if f"Could not restrict permissions on existing database file {wal_file}:"
+            in rec.getMessage()
+        ]
+        assert len(db_warnings) == 1
+        assert len(wal_warnings) == 1
+    finally:
+        wal_conn.close()
+
+    # Symlinked sidecars must still raise PermissionError rather than being tolerated.
+    shm_target = database / "outside-shm"
+    shm_target.write_bytes(b"x")
+    shm_link = Path(f"{settings.db}-shm")
+    shm_link.unlink(missing_ok=True)
+    shm_link.symlink_to(shm_target)
+    try:
+        with pytest.raises(PermissionError):
+            db_module._restrict_database_files()
+    finally:
+        shm_link.unlink(missing_ok=True)
+        if os.geteuid() != 0:
+            unreadable = database / "unreadable.db"
+            unreadable.write_bytes(b"sqlite")
+            chmod_calls[unreadable.resolve()] = 0
+            os.chmod(unreadable, 0o000)
+            monkeypatch.setattr(settings, "db", str(unreadable))
+            try:
+                with pytest.raises(PermissionError):
+                    db_module._restrict_database_files()
+            finally:
+                os.chmod(unreadable, 0o600)
+
+
+def test_finally_teardown_isolates_restrict_database_files_errors(
+    database, monkeypatch, caplog
+):
+    import errno
+
+    headers = authenticated_headers()
+    real_restrict = db_module._restrict_database_files
+    fail_next_teardown = False
+
+    def flaky_restrict() -> None:
+        nonlocal fail_next_teardown
+        if fail_next_teardown:
+            fail_next_teardown = False
+            raise OSError(errno.EIO, "unexpected teardown io error")
+        real_restrict()
+
+    monkeypatch.setattr(db_module, "_restrict_database_files", flaky_restrict)
+    monkeypatch.setattr(backups, "_restrict_database_files", flaky_restrict)
+    caplog.set_level(logging.WARNING)
+
+    orig_connect = db_module.connect
+
+    def connect_then_arm_teardown_failure(*args, **kwargs):
+        nonlocal fail_next_teardown
+        con = orig_connect(*args, **kwargs)
+        fail_next_teardown = True
+        return con
+
+    monkeypatch.setattr(db_module, "connect", connect_then_arm_teardown_failure)
+
+    client = TestClient(app, headers=headers)
+    resp = client.post("/api/backups/retention", json={"enabled": False})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["retention_enabled"] is False
+
+    monkeypatch.setattr(db_module, "connect", orig_connect)
+    monkeypatch.setattr(db_module, "_restrict_database_files", real_restrict)
+    fail_next_teardown = True
+    backups._checkpoint_wal_unlocked(Path(settings.db))
+
+    fail_next_teardown = True
+    compacted = backups.compact_database()
+    assert compacted["auto_vacuum_mode"] == "incremental"
+    assert any(
+        "Could not restrict database file permissions after" in rec.getMessage()
+        for rec in caplog.records
+    )
+
+
+def test_unreadable_backup_directory_under_recovery_hold_sets_sanitized_last_error(
+    database, monkeypatch
+):
+    import errno
+    import os
+
+    if os.geteuid() == 0:
+        pytest.skip("chmod 0000 read denial requires non-root UID")
+
+    mount_dir = database / "private-mounted-backups"
+    mount_dir.mkdir(mode=0o700)
+    mount_resolved = mount_dir.resolve(strict=False)
+    monkeypatch.setattr(settings, "backup_dir", str(mount_dir))
+
+    headers = authenticated_headers()
+    reader = profiles.create_account("hold-reader", f"cred-{uuid.uuid4().hex}")
+    profiles.update_password(reader["id"], f"cred-{uuid.uuid4().hex}")
+    reader_session, _ = profiles.create_session(reader["id"])
+    reader_headers = {"x-bookward-session": reader_session}
+
+    snap = backups.create_backup()
+    with transaction() as con:
+        con.execute(
+            "INSERT OR REPLACE INTO settings(key,value,secret) VALUES(?,?,0)",
+            (backups.RECOVERY_HOLD_KEY, "2026-11-21T20:00:00+00:00"),
+        )
+
+    real_os_chmod = os.chmod
+    real_path_chmod = Path.chmod
+
+    def deny_mount_chmod(path, mode, *args, **kwargs):
+        if not isinstance(path, int) and Path(os.fsdecode(path)).resolve(strict=False) == mount_resolved:
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+        return real_os_chmod(path, mode, *args, **kwargs)
+
+    def deny_mount_path_chmod(self: Path, mode: int, *, follow_symlinks: bool = True):
+        if self.resolve(strict=False) == mount_resolved:
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+        return real_path_chmod(self, mode, follow_symlinks=follow_symlinks)
+
+    real_os_chmod(mount_dir, 0o000)
+    monkeypatch.setattr(os, "chmod", deny_mount_chmod)
+    monkeypatch.setattr(Path, "chmod", deny_mount_path_chmod)
+    try:
+        client = TestClient(app)
+        legacy_resp = client.get("/api/backups", headers=headers)
+        assert legacy_resp.status_code == 200, legacy_resp.text
+        legacy_body = legacy_resp.json()
+        assert legacy_body["recovery_hold"] is True
+        assert legacy_body["recovery_hold_at"] == "2026-11-21T20:00:00+00:00"
+        assert legacy_body["backups"] == []
+        assert legacy_body["last_error"] == backups.BACKUP_DIRECTORY_READ_ERROR
+        assert str(mount_dir) not in legacy_resp.text
+        assert "Permission denied" not in legacy_resp.text
+
+        secondary_resp = client.get("/api/backups", headers=reader_headers)
+        assert secondary_resp.status_code == 200, secondary_resp.text
+        secondary_body = secondary_resp.json()
+        assert secondary_body["backups"] == []
+        assert secondary_body["last_error"] == backups.BACKUP_DIRECTORY_READ_ERROR
+        assert str(mount_dir) not in secondary_resp.text
+    finally:
+        monkeypatch.setattr(os, "chmod", real_os_chmod)
+        monkeypatch.setattr(Path, "chmod", real_path_chmod)
+        real_os_chmod(mount_dir, 0o700)
+
+    recovered_resp = TestClient(app, headers=headers).get("/api/backups")
+    assert recovered_resp.status_code == 200
+    recovered_body = recovered_resp.json()
+    assert recovered_body["last_error"] is None
+    assert [item["id"] for item in recovered_body["backups"]] == [snap["id"]]

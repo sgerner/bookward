@@ -2,7 +2,11 @@ import { describe, expect, it } from 'vitest';
 import {
   buildLibrarrDownloadPayload,
   canRetryLibrarrSearch,
+  defaultLibrarrQueryForBook,
+  doesLibrarrResultShareBookWork,
   finalizeLibrarrStreamState,
+  isLibrarrQueryDetachedFromBook,
+  isLibrarrResultDetachedFromBook,
   librarrFormatChangeAction,
   parseFrame,
   parseStreamErrorMessage,
@@ -187,5 +191,74 @@ describe('Librarr modal state helpers', () => {
     expect(canRetryLibrarrSearch('ready', 'Dune')).toBe(false);
     expect(canRetryLibrarrSearch('searching', 'Dune')).toBe(false);
     expect(canRetryLibrarrSearch('idle', 'Dune')).toBe(false);
+  });
+
+  it('detects query and result divergence from the opened book and omits attribution fields when detached', () => {
+    const book = {
+      title: 'Station Eleven: A Novel',
+      author: 'Emily St. John Mandel',
+    };
+
+    expect(defaultLibrarrQueryForBook(book)).toBe(
+      'Station Eleven: A Novel Emily St. John Mandel',
+    );
+    expect(isLibrarrQueryDetachedFromBook(defaultLibrarrQueryForBook(book), book)).toBe(
+      false,
+    );
+    expect(isLibrarrQueryDetachedFromBook('Station Eleven', book)).toBe(false);
+    expect(isLibrarrQueryDetachedFromBook('Station Eleven Mandel', book)).toBe(false);
+    expect(isLibrarrQueryDetachedFromBook('The Glass Hotel', book)).toBe(true);
+    expect(isLibrarrQueryDetachedFromBook('Emily St. John Mandel', book)).toBe(true);
+    expect(isLibrarrQueryDetachedFromBook('   ', book)).toBe(true);
+
+    // Same work & edition variations remain attached
+    expect(
+      isLibrarrResultDetachedFromBook(
+        { title: 'Station Eleven (Unabridged)', author: 'Mandel, Emily St. John' },
+        book,
+      ),
+    ).toBe(false);
+
+    // Study guides share base work context for waitlist prompt, but detach download attribution
+    expect(
+      doesLibrarrResultShareBookWork(
+        { title: 'Station Eleven (Abridged Study Guide)', author: 'Emily St. John Mandel' },
+        book,
+      ),
+    ).toBe(true);
+    expect(
+      isLibrarrResultDetachedFromBook(
+        { title: 'Station Eleven (Abridged Study Guide)', author: 'Emily St. John Mandel' },
+        book,
+      ),
+    ).toBe(true);
+
+    // Sequels, different books, and homonyms by different authors diverge completely
+    const dune = { title: 'Dune', author: 'Frank Herbert' };
+    expect(
+      isLibrarrResultDetachedFromBook({ title: 'Dune Messiah', author: 'Frank Herbert' }, dune),
+    ).toBe(true);
+    expect(
+      doesLibrarrResultShareBookWork({ title: 'Piranesi', author: 'Susanna Clarke' }, dune),
+    ).toBe(false);
+    expect(
+      isLibrarrResultDetachedFromBook(
+        { title: 'Station Eleven', author: 'Author 202' },
+        book,
+      ),
+    ).toBe(true);
+
+    const detachedPayload = buildLibrarrDownloadPayload(
+      'ebook',
+      { id: 'res-9', title: 'Piranesi' },
+      undefined,
+      'run_should_be_omitted_1234',
+    );
+    expect(detachedPayload).toEqual({
+      media_type: 'ebook',
+      result: { id: 'res-9', title: 'Piranesi' },
+    });
+    expect('candidate_id' in detachedPayload).toBe(false);
+    expect('run_id' in detachedPayload).toBe(false);
   });
 });

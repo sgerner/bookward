@@ -31,15 +31,24 @@ from evaluate_ranking import (
 )
 
 
-def whole_day_cuts(records):
+def whole_day_cuts(records, min_history=100):
     dates = [row[0].date() for row in records]
+    n = len(records)
+    warmup_stop = 0
+    if min_history > 0 and int(n * 0.6) <= min_history:
+        warmup_stop = min(int(min_history), n)
+        while 0 < warmup_stop < n and dates[warmup_stop] == dates[warmup_stop - 1]:
+            warmup_stop += 1
+        if warmup_stop >= n:
+            warmup_stop = 0
+    span = n - warmup_stop
     cuts = []
     for fraction in (0.6, 0.8):
-        cut = int(len(records) * fraction)
-        while cut < len(records) and dates[cut] == dates[cut - 1]:
+        cut = warmup_stop + int(span * fraction)
+        while 0 < cut < n and dates[cut] == dates[cut - 1]:
             cut += 1
         cuts.append(cut)
-    if cuts[0] >= cuts[1] or cuts[1] >= len(records):
+    if cuts[0] <= warmup_stop or cuts[0] >= cuts[1] or cuts[1] >= n:
         raise ValueError("Not enough distinct read dates for chronological validation and test")
     return dates, cuts
 
@@ -48,12 +57,14 @@ def replay(records, min_history=100, *, history_mode="expanding", cuts=None):
     """A target day's reads and cross-split duplicate editions never enter its history."""
     if history_mode not in HISTORY_MODES:
         raise ValueError(f"Unsupported history_mode {history_mode!r}; expected one of {HISTORY_MODES}")
+    if min_history < 1:
+        raise ValueError("min_history must be at least 1")
     dates = [row[0].date() for row in records]
     items = [row[1] for row in records]
     vectors = np.stack([row[2] for row in records])
     n = len(records)
     if history_mode == "frozen-prefix" and cuts is None:
-        _, cuts = whole_day_cuts(records)
+        _, cuts = whole_day_cuts(records, min_history=min_history)
     current = np.full(n, np.nan)
     earlier = np.full(n, np.nan)
     prior_mean = np.full(n, np.nan)
@@ -220,15 +231,20 @@ def raw_ranking_metrics(ratings, scores):
     }
 
 
-def evaluate(records, *, history_mode="expanding"):
+def evaluate(records, *, history_mode="expanding", min_history=100):
     if history_mode not in HISTORY_MODES:
         raise ValueError(f"Unsupported history_mode {history_mode!r}; expected one of {HISTORY_MODES}")
-    _, (train_stop, validation_stop) = whole_day_cuts(records)
+    if min_history < 1:
+        raise ValueError("min_history must be at least 1")
+    _, (train_stop, validation_stop) = whole_day_cuts(records, min_history=min_history)
     if history_mode == "expanding":
-        ratings, current, earlier, prior_mean, prior_median = replay(records)
+        ratings, current, earlier, prior_mean, prior_median = (
+            replay(records) if min_history == 100 else replay(records, min_history=min_history)
+        )
     else:
         ratings, current, earlier, prior_mean, prior_median = replay(
             records,
+            min_history=min_history,
             history_mode=history_mode,
             cuts=(train_stop, validation_stop),
         )
@@ -320,9 +336,19 @@ def main():
         default="expanding",
         help="History window for held-out splits (default: strictly earlier-day expanding history)",
     )
+    parser.add_argument(
+        "--min-history",
+        type=int,
+        default=100,
+        help="Minimum strictly earlier reads required before scoring a target (default: 100)",
+    )
     args = parser.parse_args()
-    records, pair, excluded = prepare(load_corpus(args.corpus), args.backend, args.model)
-    result = evaluate(records, history_mode=args.history_mode)
+    if args.min_history < 1:
+        parser.error("--min-history must be at least 1")
+    records, pair, excluded = prepare(
+        load_corpus(args.corpus), args.backend, args.model, min_history=args.min_history
+    )
+    result = evaluate(records, history_mode=args.history_mode, min_history=args.min_history)
     result.update({"backend": pair[0], "model": pair[1], "works": len(records), "excluded": excluded})
     print(json.dumps(result, indent=2))
 
