@@ -501,20 +501,25 @@ def test_uvicorn_sigterm_during_active_score_exits_zero_and_requeues_without_tou
                 )
                 cid = con.execute(
                     "INSERT INTO candidates("
-                    "title,author,description,cover_url,release_date,genres,"
-                    "source_url,source_id,status,normalized_key"
-                    ") VALUES("
-                    "'Hyperion','Dan Simmons','A pilgrimage to the Time Tombs.',"
-                    "'https://covers.openlibrary.org/b/id/12345-L.jpg','1989',"
-                    "'[\"Science Fiction\"]','https://example.com/hyperion',?,'new',"
-                    "'hyperion-dan-simmons'"
-                    ")",
-                    (source_id,),
+                    "title,author,description,cover_url,source_url,source_id,"
+                    "release_date,date_kind,genres,status,normalized_key"
+                    ") VALUES(?,?,?,?,?,?,?,?,?,'new','hyperion-dan-simmons')",
+                    (
+                        "Hyperion",
+                        "Dan Simmons",
+                        "Seven pilgrims travel to the Time Tombs on Hyperion.",
+                        "https://covers.openlibrary.org/b/id/12345-L.jpg",
+                        "https://example.com/hyperion",
+                        source_id,
+                        "1989-05-01",
+                        "day",
+                        '["Science Fiction"]',
+                    ),
                 ).lastrowid
                 con.execute(
                     "UPDATE candidate_quality "
-                    "SET quality_status='accepted',quality_score=0.9,audit_version=?,"
-                    "metadata_version=?,metadata_checked_at=? "
+                    "SET quality_status='accepted',quality_score=0.9,"
+                    "audit_version=?,metadata_version=?,metadata_checked_at=? "
                     "WHERE candidate_id=?",
                     (QUALITY_VERSION, METADATA_NORMALIZATION_VERSION, fresh_now, cid),
                 )
@@ -550,25 +555,48 @@ def test_uvicorn_sigterm_during_active_score_exits_zero_and_requeues_without_tou
         )
         env.pop("AFTERWORD_SECRET_KEY", None)
 
-        subprocess_bootstrap = (
-            "import signal, sys, uvicorn, httpcore._backends.anyio as ha, httpcore._backends.sync as hs\n"
-            "from tests.conftest import _is_loopback_host\n"
-            "_orig_async = ha.AnyIOBackend.connect_tcp\n"
-            "_orig_sync = hs.SyncBackend.connect_tcp\n"
-            "async def _guarded_async(self, host, port, *a, **kw):\n"
-            "    if not _is_loopback_host(host):\n"
-            "        raise RuntimeError(f'Blocked non-loopback connection to {host}:{port}')\n"
-            "    return await _orig_async(self, host, port, *a, **kw)\n"
-            "def _guarded_sync(self, host, port, *a, **kw):\n"
-            "    if not _is_loopback_host(host):\n"
-            "        raise RuntimeError(f'Blocked non-loopback connection to {host}:{port}')\n"
-            "    return _orig_sync(self, host, port, *a, **kw)\n"
-            "ha.AnyIOBackend.connect_tcp = _guarded_async\n"
-            "hs.SyncBackend.connect_tcp = _guarded_sync\n"
-            "signal.signal(signal.SIGTERM, lambda *_: None)\n"
-            "sys.exit(uvicorn.main())\n"
+        subprocess_bootstrap = "\n".join(
+            [
+                "import anyio._core._sockets as anyio_sockets",
+                "import httpcore._backends.anyio as httpcore_anyio",
+                "import httpcore._backends.sync as httpcore_sync",
+                "import ipaddress, signal, socket, sys, uvicorn",
+                "def _is_loopback(host):",
+                "    text = (host.decode('ascii', 'ignore') if isinstance(host, bytes) else str(host or '')).strip().lower().rstrip('.').strip('[]').split('%', 1)[0]",
+                "    if text == 'localhost': return True",
+                "    try:",
+                "        ip = ipaddress.ip_address(text)",
+                "        return bool(ip.is_loopback or (getattr(ip, 'ipv4_mapped', None) and ip.ipv4_mapped.is_loopback))",
+                "    except ValueError:",
+                "        return False",
+                "_orig_create_conn = socket.create_connection",
+                "def _guarded_create_conn(address, *a, **kw):",
+                "    if not (isinstance(address, tuple) and address and _is_loopback(address[0])):",
+                "        raise RuntimeError(f'Blocked unmocked non-loopback connection to {address!r}')",
+                "    return _orig_create_conn(address, *a, **kw)",
+                "socket.create_connection = _guarded_create_conn",
+                "_orig_anyio_tcp = anyio_sockets.connect_tcp",
+                "async def _guarded_anyio_tcp(remote_host, remote_port, *a, **kw):",
+                "    if not _is_loopback(remote_host):",
+                "        raise RuntimeError(f'Blocked unmocked non-loopback connection to {remote_host}:{remote_port}')",
+                "    return await _orig_anyio_tcp(remote_host, remote_port, *a, **kw)",
+                "anyio_sockets.connect_tcp = _guarded_anyio_tcp",
+                "_orig_sync_tcp = httpcore_sync.SyncBackend.connect_tcp",
+                "def _guarded_sync_tcp(self, host, port, *a, **kw):",
+                "    if not _is_loopback(host):",
+                "        raise RuntimeError(f'Blocked unmocked non-loopback connection to {host}:{port}')",
+                "    return _orig_sync_tcp(self, host, port, *a, **kw)",
+                "httpcore_sync.SyncBackend.connect_tcp = _guarded_sync_tcp",
+                "_orig_async_tcp = httpcore_anyio.AnyIOBackend.connect_tcp",
+                "async def _guarded_async_tcp(self, host, port, *a, **kw):",
+                "    if not _is_loopback(host):",
+                "        raise RuntimeError(f'Blocked unmocked non-loopback connection to {host}:{port}')",
+                "    return await _orig_async_tcp(self, host, port, *a, **kw)",
+                "httpcore_anyio.AnyIOBackend.connect_tcp = _guarded_async_tcp",
+                "signal.signal(signal.SIGTERM, lambda *_: None)",
+                "sys.exit(uvicorn.main())",
+            ]
         )
-
         engine_dir = Path(__file__).resolve().parents[1]
         proc = subprocess.Popen(
             [
@@ -590,7 +618,7 @@ def test_uvicorn_sigterm_during_active_score_exits_zero_and_requeues_without_tou
             text=True,
         )
         try:
-            health_deadline = time.monotonic() + 15.0
+            health_deadline = time.monotonic() + 10.0
             healthy = False
             while time.monotonic() < health_deadline:
                 if proc.poll() is not None:
@@ -609,12 +637,12 @@ def test_uvicorn_sigterm_during_active_score_exits_zero_and_requeues_without_tou
             score_resp = httpx.post(
                 f"http://127.0.0.1:{uvicorn_port}/api/v1/score",
                 headers={"Authorization": f"Bearer {api_token}"},
-                timeout=10.0,
+                timeout=5.0,
             )
             assert score_resp.status_code == 200
             score_job_id = score_resp.json()["job_id"]
 
-            assert embed_request_started.wait(timeout=10.0), (
+            assert embed_request_started.wait(timeout=5.0), (
                 "Active score job never reached mock embedding endpoint"
             )
 

@@ -1,9 +1,11 @@
 import type { SubmitFunction } from '$app/forms';
 import { tick } from 'svelte';
 import { actionResultMessage } from '#lib/action-result-message.js';
-import { reconcilePendingFocusAfterUpdate } from '#lib/pending-focus.js';
 import {
-	parseOptionalReadAtInput,
+	reconcilePendingFocusAfterUpdate,
+	type PendingFocusDocumentLike
+} from '#lib/pending-focus.js';
+import {
 	READ_DATE_INPUT_VALIDATION_MESSAGE,
 	resolveBrowserTimeZone,
 } from '#lib/reading-history-dates.js';
@@ -134,182 +136,151 @@ function applySubmitterFormData(
 	}
 }
 
-export function createMarkReadSubmit<TData = Record<string, unknown>>(options: {
-	bookId: number;
-	isPending?: (key: string) => boolean;
-	setError: (message: string) => void;
-	setPending: (key: string, pending: boolean) => void;
-	startOptimistic: (formData: FormData) => OptimisticChange | void;
-	onSuccess: (data?: TData, formData?: FormData) => void;
-	getView?: () => string;
-	onSuccessResult?: (data: Record<string, unknown> | undefined) => void;
-	flushTelemetry?: () => Promise<void> | void;
-}): SubmitFunction {
-	const key = `shortlist-read-${options.bookId}`;
-	return ({ formData, formElement, submitter, cancel }) => {
-		const resolvedSubmitter = submitter ?? null;
-		if (
-			options.isPending?.(key) ||
-			resolvedSubmitter?.getAttribute?.('aria-disabled') === 'true'
-		) {
-			cancel?.();
-			return;
-		}
-		let timezone = String(formData.get('timezone') ?? '').trim();
-		if (!timezone) {
-			timezone = resolveBrowserTimeZone();
-			if (timezone) formData.set('timezone', timezone);
-		}
-		const dateInput = formElement?.querySelector?.('input[name="read_at"]') as
-			| HTMLInputElement
-			| null
-			| undefined;
-		if (dateInput?.validity?.badInput) {
-			options.setError(READ_DATE_INPUT_VALIDATION_MESSAGE);
-			dateInput.focus?.();
-			cancel?.();
-			return;
-		}
-		const rawReadAtEntry = formData.get('read_at');
-		if (rawReadAtEntry !== null && typeof rawReadAtEntry !== 'string') {
-			options.setError(READ_DATE_INPUT_VALIDATION_MESSAGE);
-			dateInput?.focus?.();
-			cancel?.();
-			return;
-		}
-		const rawReadAt =
-			typeof rawReadAtEntry === 'string'
-				? rawReadAtEntry
-				: typeof dateInput?.value === 'string'
-					? dateInput.value
-					: '';
-		const parsedReadAt = parseOptionalReadAtInput(rawReadAt, timezone || undefined);
-		if (!parsedReadAt.ok) {
-			options.setError(parsedReadAt.message);
-			dateInput?.focus?.();
-			cancel?.();
-			return;
-		}
-		const view = options.getView?.();
-		if (view && !formData.has('view')) {
-			formData.set('view', view);
-		}
-		const doc =
-			formElement?.ownerDocument ??
-			(typeof document !== 'undefined' ? document : undefined);
-		const hadFocus = Boolean(resolvedSubmitter && doc?.activeElement === resolvedSubmitter);
-		options.setError('');
-		options.setPending(key, true);
-		let change: OptimisticChange | void;
-		try {
-			change = options.startOptimistic(formData);
-		} catch {
-			change = undefined;
-		}
-		const pendingFlush = options.flushTelemetry?.();
-		const handleResult: ReturnType<SubmitFunction> = async ({ update, result }) => {
-			if (pendingFlush !== undefined) {
-				try {
-					await pendingFlush;
-				} catch {
-					// Telemetry is advisory and must not fail user actions.
-				}
-			}
-			const succeeded = result.type === 'success' || result.type === 'redirect';
-			let failed = !succeeded;
-			const rollback = () => {
-				try {
-					change?.rollback?.();
-				} catch {
-					// A rollback must never obscure the action result.
-				}
-			};
-			try {
-				if (!succeeded) {
-					rollback();
-					options.setError(actionResultMessage(result));
-					return;
-				}
-				await update({ reset: false, navigate: false, invalidateAll: false });
-				const payload =
-					result.type === 'success' ? (result.data as TData | undefined) : undefined;
-				options.onSuccess(payload, formData);
-				options.onSuccessResult?.(
-					result.type === 'success'
-						? (result.data as Record<string, unknown> | undefined)
-						: undefined
-				);
-				change?.commit?.(result);
-			} catch (error) {
-				failed = true;
-				rollback();
-				options.setError(
-					error instanceof Error
-						? error.message
-						: 'The request could not be completed. Your change was reverted.'
-				);
-			} finally {
-				options.setPending(key, false);
-				if (failed) {
-					await tick();
-					if (dateInput?.getAttribute?.('aria-invalid') === 'true') {
-						dateInput.focus?.();
-					} else if (hadFocus) {
-						reconcilePendingFocusAfterUpdate({
-							doc,
-							submitter: resolvedSubmitter,
-							hadFocus
-						});
-					}
-				}
-			}
-		};
-		return handleResult;
+type SubmitResultInput = Parameters<Exclude<Awaited<ReturnType<SubmitFunction>>, void>>[0];
+type SubmitResult = SubmitResultInput['result'];
+type SubmitUpdate = SubmitResultInput['update'];
+type PendingFocusFallback = Parameters<typeof reconcilePendingFocusAfterUpdate>[0]['fallback'];
+
+type SubmitterFocusSnapshot = {
+	doc: PendingFocusDocumentLike | undefined;
+	submitter: HTMLElement | null;
+	hadFocus: boolean;
+};
+
+function captureSubmitterFocus(
+	formElement: HTMLFormElement | undefined,
+	submitter: HTMLElement | null
+): SubmitterFocusSnapshot {
+	const doc =
+		formElement?.ownerDocument ?? (typeof document !== 'undefined' ? document : undefined);
+	return {
+		doc,
+		submitter,
+		hadFocus: Boolean(submitter && doc?.activeElement === submitter)
 	};
 }
 
-export function createLibrarrWaitlistSubmit<TData = Record<string, unknown>>(options: {
-	bookId: number;
-	isPending?: (key: string) => boolean;
-	setError: (message: string) => void;
-	setMessage?: (message: string) => void;
-	announceToast?: (
-		message: string,
-		meta: { appliedByFormUpdate: boolean }
-	) => void;
-	onClose?: () => void;
-	setPending: (key: string, pending: boolean) => void;
-	startOptimistic?: (formData: FormData) => OptimisticChange | void;
-	flushTelemetry?: () => Promise<void> | void;
+async function restoreSubmitterFocusAfterUpdate(
+	snapshot: SubmitterFocusSnapshot,
+	fallback?: PendingFocusFallback
+): Promise<void> {
+	if (!snapshot.hadFocus) return;
+	await tick();
+	reconcilePendingFocusAfterUpdate({
+		doc: snapshot.doc,
+		submitter: snapshot.submitter,
+		hadFocus: snapshot.hadFocus,
+		fallback
+	});
+}
+
+async function runWorkspaceUpdate(params: {
+	update: SubmitUpdate;
+	reload: boolean;
+	reset?: boolean;
 	onBeforeReload?: () => void;
 	reloadWorkspace?: () => Promise<void>;
-	onSuccess?: (data?: TData, formData?: FormData) => void;
+	refreshWorkspace?: () => Promise<void>;
+}): Promise<void> {
+	const { update, reload, reset = false, onBeforeReload, reloadWorkspace, refreshWorkspace } =
+		params;
+	if (reload) onBeforeReload?.();
+	const workspaceReloader = reload ? (reloadWorkspace ?? refreshWorkspace) : undefined;
+	if (workspaceReloader) await workspaceReloader();
+	await update({
+		reset,
+		navigate: false,
+		invalidateAll: reload && !workspaceReloader
+	});
+}
+
+type OptimisticSubmitContext = {
+	action: URL;
+	formData: FormData;
+	formElement?: HTMLFormElement;
+	submitter: HTMLElement | null;
+};
+
+type OptimisticResultContext<TState> = {
+	result: SubmitResult;
+	successData: Record<string, unknown> | undefined;
+	update: SubmitUpdate;
+	ctx: OptimisticSubmitContext;
+	state: TState;
+	pendingKey: string;
+};
+
+function createOptimisticSubmit<TState = void>(config: {
+	key: string | ((ctx: OptimisticSubmitContext) => string);
+	validateBeforeGuard?: (ctx: OptimisticSubmitContext) => boolean;
+	isPending?: (key: string) => boolean;
+	shouldCancel?: (ctx: OptimisticSubmitContext, pendingKey: string) => boolean;
+	getView?: () => string;
+	setPending: (key: string, pending: boolean) => void;
+	onBeforeOptimistic?: (ctx: OptimisticSubmitContext, pendingKey: string) => TState;
+	startOptimistic?: (
+		ctx: OptimisticSubmitContext,
+		state: TState,
+		pendingKey: string
+	) => OptimisticChange | void;
+	onAfterOptimistic?: (state: TState) => void;
+	flushTelemetry?: () => Promise<void> | void;
+	reportError: (message: string) => void;
+	onSuccess: (params: OptimisticResultContext<TState>) => Promise<void> | void;
+	onNonSuccess: (params: OptimisticResultContext<TState>) => Promise<void> | void;
+	onFinally?: (params: {
+		failed: boolean;
+		result: SubmitResult;
+		ctx: OptimisticSubmitContext;
+		state: TState;
+	}) => Promise<void> | void;
 }): SubmitFunction {
-	const key = `import-${options.bookId}`;
 	return ({ action, formData, formElement, submitter, cancel }) => {
 		const resolvedSubmitter = submitter ?? null;
+		const ctx: OptimisticSubmitContext = {
+			action,
+			formData,
+			formElement,
+			submitter: resolvedSubmitter
+		};
+		if (config.validateBeforeGuard && !config.validateBeforeGuard(ctx)) {
+			cancel?.();
+			return;
+		}
+		const pendingKey = typeof config.key === 'function' ? config.key(ctx) : config.key;
 		if (
-			options.isPending?.(key) ||
+			config.isPending?.(pendingKey) ||
+			config.shouldCancel?.(ctx, pendingKey) ||
 			resolvedSubmitter?.getAttribute?.('aria-disabled') === 'true'
 		) {
 			cancel?.();
 			return;
 		}
+		const view = config.getView?.();
+		if (view && !formData.has('view')) {
+			formData.set('view', view);
+		}
 		applySubmitterFormData(formData, resolvedSubmitter);
-		const doc =
-			formElement?.ownerDocument ??
-			(typeof document !== 'undefined' ? document : undefined);
-		const hadFocus = Boolean(resolvedSubmitter && doc?.activeElement === resolvedSubmitter);
-		options.setError('');
-		options.setMessage?.('');
-		options.setPending(key, true);
+		const state = config.onBeforeOptimistic
+			? config.onBeforeOptimistic(ctx, pendingKey)
+			: (undefined as TState);
+		config.setPending(pendingKey, true);
 		let change: OptimisticChange | void;
 		try {
-			change = options.startOptimistic?.(formData);
+			change = config.startOptimistic?.(ctx, state, pendingKey);
 		} catch {
 			change = undefined;
 		}
-		const pendingFlush = options.flushTelemetry?.();
+		config.onAfterOptimistic?.(state);
+		let pendingFlush: Promise<void> | void;
+		try {
+			pendingFlush = config.flushTelemetry?.();
+			if (pendingFlush && typeof (pendingFlush as Promise<void>).catch === 'function') {
+				void pendingFlush.catch(() => {});
+			}
+		} catch {
+			pendingFlush = undefined;
+		}
 		return async ({ update, result }) => {
 			if (pendingFlush !== undefined) {
 				try {
@@ -327,87 +298,151 @@ export function createLibrarrWaitlistSubmit<TData = Record<string, unknown>>(opt
 					// A rollback must never obscure the action result.
 				}
 			};
+			const successData =
+				result.type === 'success'
+					? (result.data as Record<string, unknown> | undefined)
+					: undefined;
+			const resultCtx: OptimisticResultContext<TState> = {
+				result,
+				successData,
+				update,
+				ctx,
+				state,
+				pendingKey
+			};
 			try {
 				if (!succeeded) {
 					rollback();
-					options.setError(
-						actionResultMessage(result, 'Librarr could not waitlist that book.')
-					);
+					await config.onNonSuccess(resultCtx);
 					return;
 				}
-				const rawData =
-					result.type === 'success'
-						? (result.data as Record<string, unknown> | undefined)
-						: undefined;
-				const reloadWorkspace = shouldReloadPendingAction({
-					key,
-					action,
-					formData,
-					resultData: rawData
-				});
-				const payload =
-					result.type === 'success' ? (result.data as TData | undefined) : undefined;
-				const hasFormMessage =
-					typeof rawData?.message === 'string' && Boolean(rawData.message.trim());
-				const resolvedMessage = hasFormMessage
-					? (rawData!.message as string).trim()
-					: 'Book added to the Librarr wishlist.';
-				options.onSuccess?.(payload, formData);
+				await config.onSuccess(resultCtx);
 				change?.commit?.(result);
-				if (options.onClose) {
-					options.onClose();
-					await tick();
-				}
-				if (reloadWorkspace) {
-					options.onBeforeReload?.();
-				}
-				if (reloadWorkspace && options.reloadWorkspace) {
-					await options.reloadWorkspace();
-					await update({
-						reset: false,
-						navigate: false,
-						invalidateAll: false
-					});
-				} else {
-					await update({
-						reset: false,
-						navigate: false,
-						invalidateAll: reloadWorkspace
-					});
-				}
-				options.announceToast?.(resolvedMessage, {
-					appliedByFormUpdate: hasFormMessage
-				});
-				if (!options.onClose) {
-					options.setMessage?.(resolvedMessage);
-				}
 			} catch (error) {
 				failed = true;
 				rollback();
-				options.setError(
+				config.reportError(
 					error instanceof Error
 						? error.message
 						: 'The request could not be completed. Your change was reverted.'
 				);
 			} finally {
-				options.setPending(key, false);
-				if (failed && hadFocus) {
-					await tick();
-					reconcilePendingFocusAfterUpdate({
-						doc,
-						submitter: resolvedSubmitter,
-						hadFocus,
-						fallback: [
-							() =>
-								formElement?.querySelector<HTMLElement>(
-									'button[type="submit"]:not(:disabled)'
-								) ?? null
-						]
-					});
-				}
+				config.setPending(pendingKey, false);
+				await config.onFinally?.({ failed, result, ctx, state });
 			}
 		};
 	};
+}
+
+export function createMarkReadSubmit<TData = Record<string, unknown>>(options: {
+	bookId: number;
+	isPending?: (key: string) => boolean;
+	setError: (message: string) => void;
+	setPending: (key: string, pending: boolean) => void;
+	startOptimistic: (formData: FormData) => OptimisticChange | void;
+	onSuccess: (data?: TData, formData?: FormData) => void;
+	getView?: () => string;
+	onSuccessResult?: (data: Record<string, unknown> | undefined) => void;
+	flushTelemetry?: () => Promise<void> | void;
+}): SubmitFunction {
+	return createOptimisticSubmit<SubmitterFocusSnapshot>({
+		key: `shortlist-read-${options.bookId}`,
+		validateBeforeGuard: ({ formData, formElement }) => {
+			const dateInput = formElement?.querySelector?.('input[name="read_at"]') as
+				| HTMLInputElement
+				| null
+				| undefined;
+			if (dateInput?.validity?.badInput) {
+				options.setError(READ_DATE_INPUT_VALIDATION_MESSAGE);
+				return false;
+			}
+			if (!String(formData.get('timezone') ?? '').trim()) {
+				const timezone = resolveBrowserTimeZone();
+				if (timezone) formData.set('timezone', timezone);
+			}
+			return true;
+		},
+		isPending: options.isPending,
+		getView: options.getView,
+		setPending: options.setPending,
+		onBeforeOptimistic: ({ formElement, submitter }) => {
+			const focus = captureSubmitterFocus(formElement, submitter);
+			options.setError('');
+			return focus;
+		},
+		startOptimistic: ({ formData }) => options.startOptimistic(formData),
+		flushTelemetry: options.flushTelemetry,
+		reportError: options.setError,
+		onNonSuccess: ({ result }) => {
+			options.setError(actionResultMessage(result));
+		},
+		onSuccess: async ({ successData, update, ctx }) => {
+			await runWorkspaceUpdate({ update, reload: false });
+			options.onSuccess(successData as TData | undefined, ctx.formData);
+			options.onSuccessResult?.(successData);
+		},
+		onFinally: async ({ failed, state }) => {
+			if (failed) await restoreSubmitterFocusAfterUpdate(state);
+		}
+	});
+}
+
+export function createLibrarrWaitlistSubmit<TData = Record<string, unknown>>(options: {
+	bookId: number;
+	isPending?: (key: string) => boolean;
+	setError: (message: string) => void;
+	setMessage?: (message: string) => void;
+	setPending: (key: string, pending: boolean) => void;
+	startOptimistic?: (formData: FormData) => OptimisticChange | void;
+	flushTelemetry?: () => Promise<void> | void;
+	onBeforeReload?: () => void;
+	reloadWorkspace?: () => Promise<void>;
+	onSuccess?: (data?: TData, formData?: FormData) => void;
+}): SubmitFunction {
+	return createOptimisticSubmit<SubmitterFocusSnapshot>({
+		key: `import-${options.bookId}`,
+		isPending: options.isPending,
+		setPending: options.setPending,
+		onBeforeOptimistic: ({ formElement, submitter }) => {
+			const focus = captureSubmitterFocus(formElement, submitter);
+			options.setError('');
+			options.setMessage?.('');
+			return focus;
+		},
+		startOptimistic: ({ formData }) => options.startOptimistic?.(formData),
+		flushTelemetry: options.flushTelemetry,
+		reportError: options.setError,
+		onNonSuccess: ({ result }) => {
+			options.setError(actionResultMessage(result, 'Librarr could not waitlist that book.'));
+		},
+		onSuccess: async ({ successData, update, ctx, pendingKey }) => {
+			const reloadWorkspace = shouldReloadPendingAction({
+				key: pendingKey,
+				action: ctx.action,
+				formData: ctx.formData,
+				resultData: successData
+			});
+			await runWorkspaceUpdate({
+				update,
+				reload: reloadWorkspace,
+				onBeforeReload: options.onBeforeReload,
+				reloadWorkspace: options.reloadWorkspace
+			});
+			const resolvedMessage =
+				typeof successData?.message === 'string' && successData.message.trim()
+					? successData.message.trim()
+					: 'Book added to the Librarr wishlist.';
+			options.setMessage?.(resolvedMessage);
+			options.onSuccess?.(successData as TData | undefined, ctx.formData);
+		},
+		onFinally: ({ ctx, state }) =>
+			restoreSubmitterFocusAfterUpdate(state, [
+				() =>
+					ctx.formElement?.querySelector<HTMLElement>(
+						'button[type="submit"]:not(:disabled)'
+					) ?? null
+			])
+	});
 }
 
 export function createUndoDecisionSubmit<
@@ -444,102 +479,65 @@ export function createUndoDecisionSubmit<
 		state: TState;
 	}) => void | Promise<void>;
 }): SubmitFunction {
-	return ({ formData, submitter, cancel }) => {
-		const resolvedSubmitter = submitter ?? null;
+	const isTerminalResult = (result: SubmitResult): boolean => {
+		const succeeded = result.type === 'success' || result.type === 'redirect';
+		const status =
+			'status' in result && typeof result.status === 'number' ? result.status : undefined;
+		return !succeeded && isTerminalUndoErrorStatus(status);
+	};
 
-		if (
-			options.isPending?.(options.key) ||
-			resolvedSubmitter?.getAttribute?.('aria-disabled') === 'true'
-		) {
-			cancel?.();
-			return;
-		}
-		const view = options.getView?.();
-		if (view && !formData.has('view')) {
-			formData.set('view', view);
-		}
-		const ids = parseUndoFormIds(formData);
-		const state = options.onBeforeOptimistic?.({
-			formData,
-			submitter: resolvedSubmitter,
-			ids
-		}) as TState;
-		options.setPending(options.key, true);
-		let change: OptimisticChange | void;
-		try {
-			change = options.startOptimistic(formData);
-		} catch {
-			change = undefined;
-		}
-		options.onAfterOptimistic?.(state);
-		const pendingFlush = options.flushTelemetry?.();
-		return async ({ update, result }) => {
-			if (pendingFlush !== undefined) {
-				try {
-					await pendingFlush;
-				} catch {
-					// Telemetry is advisory and must not fail user actions.
-				}
+	return createOptimisticSubmit<{ ids: number[]; callerState: TState }>({
+		key: options.key,
+		isPending: options.isPending,
+		getView: options.getView,
+		setPending: options.setPending,
+		onBeforeOptimistic: ({ formData, submitter }) => {
+			const ids = parseUndoFormIds(formData);
+			const callerState = options.onBeforeOptimistic?.({
+				formData,
+				submitter,
+				ids
+			}) as TState;
+			return { ids, callerState };
+		},
+		startOptimistic: ({ formData }) => options.startOptimistic(formData),
+		onAfterOptimistic: ({ callerState }) => options.onAfterOptimistic?.(callerState),
+		flushTelemetry: options.flushTelemetry,
+		reportError: options.announceError,
+		onNonSuccess: async ({ result, update, ctx, state }) => {
+			const terminalConflict = isTerminalResult(result);
+			if (terminalConflict) {
+				options.clearUndoSnapshots?.(state.ids);
+				options.clearUndoKey(options.key);
 			}
-			const succeeded = result.type === 'success' || result.type === 'redirect';
-			let failed = !succeeded;
-			const status =
-				'status' in result && typeof result.status === 'number' ? result.status : undefined;
-			const terminalConflict = !succeeded && isTerminalUndoErrorStatus(status);
-			const rollback = () => {
-				try {
-					change?.rollback?.();
-				} catch {
-					// A rollback must never obscure the action result.
-				}
-			};
-			try {
-				if (!succeeded) {
-					rollback();
-				}
-				if (terminalConflict) {
-					options.clearUndoSnapshots?.(ids);
-					options.clearUndoKey(options.key);
-				}
-				if (result.type === 'error') {
-					options.announceError(actionResultMessage(result));
-					return;
-				}
-				await update({ reset: false, navigate: false, invalidateAll: false });
-				if (succeeded) {
-					options.clearUndoKey(options.key);
-					const payload =
-						result.type === 'success' ? (result.data as TData | undefined) : undefined;
-					options.onSuccess?.(payload, formData);
-					change?.commit?.(result);
-				} else if (result.type === 'failure') {
-					options.onFailure?.({
-						status: result.status,
-						terminalConflict,
-						ids,
-						data: result.data as TData | undefined,
-						formData
-					});
-				}
-			} catch (error) {
-				failed = true;
-				rollback();
-				options.announceError(
-					error instanceof Error
-						? error.message
-						: 'The request could not be completed. Your change was reverted.'
-				);
-			} finally {
-				options.setPending(options.key, false);
-				await options.onFinally?.({
-					failed,
+			if (result.type === 'error') {
+				options.announceError(actionResultMessage(result));
+				return;
+			}
+			await runWorkspaceUpdate({ update, reload: false });
+			if (result.type === 'failure') {
+				options.onFailure?.({
+					status: result.status,
 					terminalConflict,
-					submitter: resolvedSubmitter,
-					state
+					ids: state.ids,
+					data: result.data as TData | undefined,
+					formData: ctx.formData
 				});
 			}
-		};
-	};
+		},
+		onSuccess: async ({ successData, update, ctx }) => {
+			await runWorkspaceUpdate({ update, reload: false });
+			options.clearUndoKey(options.key);
+			options.onSuccess?.(successData as TData | undefined, ctx.formData);
+		},
+		onFinally: ({ failed, result, ctx, state }) =>
+			options.onFinally?.({
+				failed,
+				terminalConflict: isTerminalResult(result),
+				submitter: ctx.submitter,
+				state: state.callerState
+			})
+	});
 }
 
 export function createPendingActionSubmit<
@@ -592,141 +590,90 @@ export function createPendingActionSubmit<
 		state: TState;
 	}) => void | Promise<void>;
 }): SubmitFunction {
-	return ({ action, formData, formElement, submitter, cancel }) => {
-		const resolvedSubmitter = submitter ?? null;
-		const isLlmTest =
-			options.key === 'llm-rerank' && Boolean(action?.search.includes('testLlmRerank'));
-		const pendingKey = isLlmTest ? 'llm-rerank-test' : options.key;
-		if (
-			options.isPending?.(options.key) ||
-			options.isPending?.(pendingKey) ||
-			(options.key === 'llm-rerank' && options.isPending?.('llm-rerank-test')) ||
-			options.shouldCancel?.({
-				key: options.key,
-				submitter: resolvedSubmitter,
-				formElement,
-				formData
-			}) ||
-			resolvedSubmitter?.getAttribute?.('aria-disabled') === 'true'
-		) {
-			cancel?.();
-			return;
-		}
-		const view = options.getView?.();
-		if (view && !formData.has('view')) {
-			formData.set('view', view);
-		}
-		applySubmitterFormData(formData, resolvedSubmitter);
-		const state = options.onBeforeOptimistic?.({
-			formData,
-			submitter: resolvedSubmitter,
-			formElement
-		}) as TState;
-		options.setPending(pendingKey, true);
-		let change: OptimisticChange | void;
-		if (!isLlmTest) {
-			try {
-				change = options.startOptimistic?.(formData, { action, submitter: resolvedSubmitter });
-			} catch {
-				change = undefined;
-			}
-		}
-		options.onAfterOptimistic?.(state);
-		const pendingFlush = options.flushTelemetry?.();
-		return async ({ update, result }) => {
-			if (pendingFlush !== undefined) {
-				try {
-					await pendingFlush;
-				} catch {
-					// Telemetry is advisory and must not fail user actions.
-				}
-			}
-			const succeeded = result.type === 'success' || result.type === 'redirect';
-			let failed = !succeeded;
-			const rollback = () => {
-				try {
-					change?.rollback?.();
-				} catch {
-					// A rollback must never obscure the action result.
-				}
-			};
-			try {
-				if (!succeeded) {
-					rollback();
-				}
-				if (result.type === 'error') {
-					options.announceError(actionResultMessage(result));
-					return;
-				}
-				const rawData =
-					result.type === 'success' || result.type === 'failure'
-						? (result.data as Record<string, unknown> | undefined)
-						: undefined;
-				const reloadWorkspace = succeeded
-					? shouldReloadPendingAction({
-							key: pendingKey,
-							action,
-							formData,
-							resultData: rawData,
-							shouldReloadSourceToggle: options.shouldReloadSourceToggle
-						})
-					: false;
-				const resetForm = succeeded && shouldResetPendingForm(pendingKey);
-				if (reloadWorkspace) options.onBeforeReload?.();
-				const workspaceReloader = options.reloadWorkspace ?? options.refreshWorkspace;
-				if (reloadWorkspace && workspaceReloader) {
-					await workspaceReloader();
-					await update({
-						reset: resetForm,
-						navigate: false,
-						invalidateAll: false
-					});
-				} else {
-					await update({
-						reset: resetForm,
-						navigate: false,
-						invalidateAll: reloadWorkspace
-					});
-				}
-				if (succeeded) {
-					if (!resetForm && !isLlmTest) {
-						clearTransientSecretInputs(formElement);
-					}
-					options.onSuccess?.({
-						key: pendingKey,
-						data: rawData as TData | undefined,
-						formData,
-						state,
-						reloadedWorkspace: reloadWorkspace,
-						formElement
-					});
-					change?.commit?.(result);
-				} else if (result.type === 'failure' && rawData) {
-					options.onFailureData?.({
-						key: pendingKey,
-						data: rawData as TData | undefined,
-						formData
-					});
-				}
-			} catch (error) {
-				failed = true;
-				rollback();
-				options.announceError(
-					error instanceof Error
-						? error.message
-						: 'The request could not be completed. Your change was reverted.'
-				);
-			} finally {
-				options.setPending(pendingKey, false);
-				await options.onFinally?.({
-					failed,
-					submitter: resolvedSubmitter,
+	const isLlmRerankTest = (pendingKey: string): boolean =>
+		options.key === 'llm-rerank' && pendingKey === 'llm-rerank-test';
+
+	return createOptimisticSubmit<TState>({
+		key: ({ action }) =>
+			options.key === 'llm-rerank' && Boolean(action?.search.includes('testLlmRerank'))
+				? 'llm-rerank-test'
+				: options.key,
+		isPending: options.isPending,
+		shouldCancel: ({ submitter, formElement, formData }, pendingKey) =>
+			(pendingKey !== options.key && Boolean(options.isPending?.(options.key))) ||
+			(options.key === 'llm-rerank' &&
+				pendingKey !== 'llm-rerank-test' &&
+				Boolean(options.isPending?.('llm-rerank-test'))) ||
+			Boolean(
+				options.shouldCancel?.({
+					key: options.key,
+					submitter,
 					formElement,
-					state
+					formData
+				})
+			),
+		getView: options.getView,
+		setPending: options.setPending,
+		onBeforeOptimistic: ({ formData, submitter, formElement }) =>
+			options.onBeforeOptimistic?.({ formData, submitter, formElement }) as TState,
+		startOptimistic: ({ action, formData, submitter }, _state, pendingKey) =>
+			isLlmRerankTest(pendingKey)
+				? undefined
+				: options.startOptimistic?.(formData, { action, submitter }),
+		onAfterOptimistic: options.onAfterOptimistic,
+		flushTelemetry: options.flushTelemetry,
+		reportError: options.announceError,
+		onNonSuccess: async ({ result, update, ctx, pendingKey }) => {
+			if (result.type === 'error') {
+				options.announceError(actionResultMessage(result));
+				return;
+			}
+			await runWorkspaceUpdate({ update, reload: false, reset: false });
+			if (result.type === 'failure' && result.data) {
+				options.onFailureData?.({
+					key: pendingKey,
+					data: result.data as TData,
+					formData: ctx.formData
 				});
 			}
-		};
-	};
+		},
+		onSuccess: async ({ successData, update, ctx, state, pendingKey }) => {
+			const reloadWorkspace = shouldReloadPendingAction({
+				key: pendingKey,
+				action: ctx.action,
+				formData: ctx.formData,
+				resultData: successData,
+				shouldReloadSourceToggle: options.shouldReloadSourceToggle
+			});
+			const resetForm = shouldResetPendingForm(pendingKey);
+			await runWorkspaceUpdate({
+				update,
+				reload: reloadWorkspace,
+				reset: resetForm,
+				onBeforeReload: options.onBeforeReload,
+				reloadWorkspace: options.reloadWorkspace,
+				refreshWorkspace: options.refreshWorkspace
+			});
+			if (!resetForm && !isLlmRerankTest(pendingKey)) {
+				clearTransientSecretInputs(ctx.formElement);
+			}
+			options.onSuccess?.({
+				key: pendingKey,
+				data: successData as TData | undefined,
+				formData: ctx.formData,
+				state,
+				reloadedWorkspace: reloadWorkspace,
+				formElement: ctx.formElement
+			});
+		},
+		onFinally: ({ failed, ctx, state }) =>
+			options.onFinally?.({
+				failed,
+				submitter: ctx.submitter,
+				formElement: ctx.formElement,
+				state
+			})
+	});
 }
 
 export function createSourceEditSubmit<
