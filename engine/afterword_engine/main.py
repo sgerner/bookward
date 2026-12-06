@@ -3566,7 +3566,15 @@ def _matches_recommendation_filter(
     if genre_norm and not any(value.casefold() == genre_norm for value in genres):
         return False
     if search_norm:
-        series_label = item.get("series_label") or derive_series_label(item.get("title"), raw_genres) or ""
+        if "series_label" in item and item["series_label"] != "":
+            series_label = item["series_label"] or ""
+        else:
+            series_sources = (
+                item["_raw_genres"]
+                if isinstance(item.get("_raw_genres"), list)
+                else raw_genres
+            )
+            series_label = derive_series_label(item.get("title"), series_sources) or ""
         haystack = (
             f"{item.get('title', '')} {item.get('author', '')} {series_label} "
             f"{' '.join(genres)} {item.get('description', '')}"
@@ -4043,6 +4051,7 @@ def _prepare_tracked_recommendations(
                 candidate_ids=candidate_ids,
                 retain_digest_duplicates=surface == "digest_review",
                 format_urls=False,
+                hydrate_series=False,
                 candidate_match_keys=candidate_match_keys,
             )
             if not is_filtered:
@@ -4217,6 +4226,7 @@ def _prepare_tracked_recommendations(
                 candidate_ids=candidate_ids,
                 retain_digest_duplicates=surface == "digest_review",
                 format_urls=False,
+                hydrate_series=False,
                 candidate_match_keys=candidate_match_keys,
             )
     else:
@@ -4235,13 +4245,17 @@ def _prepare_tracked_recommendations(
             candidate_ids=candidate_ids,
             retain_digest_duplicates=surface == "digest_review",
             format_urls=False,
+            hydrate_series=False,
         )
         if limit is None:
+            _hydrate_recommendation_series_labels(batch, connection=connection)
             recommendations = _format_recommendation_urls(batch)
             has_more = False
         else:
             cap = max(0, int(limit))
-            recommendations = _format_recommendation_urls(batch[:cap])
+            sliced_batch = batch[:cap]
+            _hydrate_recommendation_series_labels(sliced_batch, connection=connection)
+            recommendations = _format_recommendation_urls(sliced_batch)
             has_more = len(batch) > cap
         if page_summary is not None:
             page_summary["has_more"] = has_more
@@ -4359,7 +4373,9 @@ def _complete_tracked_recommendations(
         # recommendation run or explore the tail.
         return _result(recommendations, "", prepared["has_more"])
 
-    def _assemble_fallback_slate(raw_pool: list[dict[str, Any]]):
+    def _assemble_fallback_slate(
+        raw_pool: list[dict[str, Any]], *, fb_connection=connection
+    ):
         fallback_recommended = [
             item for item in raw_pool if item.get("status") == "recommended"
         ]
@@ -4370,16 +4386,32 @@ def _complete_tracked_recommendations(
             pool_summary["recommended_total"] = len(fallback_recommended)
             pool_summary["recommendation_genres"] = _distinct_genres(fallback_recommended)
         if is_filtered:
-            fallback_recommended = [
-                item
-                for item in fallback_recommended
-                if _matches_recommendation_filter(item, search=search, genre=genre)
-            ]
-            fallback_other = [
-                item
-                for item in fallback_other
-                if _matches_recommendation_filter(item, search=search, genre=genre)
-            ]
+            if genre and genre.strip():
+                fallback_recommended = [
+                    item
+                    for item in fallback_recommended
+                    if _matches_recommendation_filter(item, genre=genre)
+                ]
+                fallback_other = [
+                    item
+                    for item in fallback_other
+                    if _matches_recommendation_filter(item, genre=genre)
+                ]
+            if search and search.strip():
+                _hydrate_recommendation_series_labels(
+                    [*fallback_recommended, *fallback_other],
+                    connection=fb_connection,
+                )
+                fallback_recommended = [
+                    item
+                    for item in fallback_recommended
+                    if _matches_recommendation_filter(item, search=search)
+                ]
+                fallback_other = [
+                    item
+                    for item in fallback_other
+                    if _matches_recommendation_filter(item, search=search)
+                ]
         if settings.exploration_enabled and fallback_recommended:
             fallback_recommended = epsilon_tail_explore(
                 fallback_recommended,
@@ -4400,6 +4432,9 @@ def _complete_tracked_recommendations(
             limit=limit,
             offset=offset,
             recommended_limit=recommended_limit,
+        )
+        _hydrate_recommendation_series_labels(
+            fb_recommendations, connection=fb_connection
         )
         _format_recommendation_urls(fb_recommendations)
         fb_learning_metadata = {
@@ -4528,14 +4563,32 @@ def _complete_tracked_recommendations(
                 item for item in ranked if item.get("status") != "recommended"
             ]
             if is_filtered:
-                recommended = [
-                    item for item in recommended
-                    if _matches_recommendation_filter(item, search=search, genre=genre)
-                ]
-                non_recommended = [
-                    item for item in non_recommended
-                    if _matches_recommendation_filter(item, search=search, genre=genre)
-                ]
+                if genre and genre.strip():
+                    recommended = [
+                        item
+                        for item in recommended
+                        if _matches_recommendation_filter(item, genre=genre)
+                    ]
+                    non_recommended = [
+                        item
+                        for item in non_recommended
+                        if _matches_recommendation_filter(item, genre=genre)
+                    ]
+                if search and search.strip():
+                    _hydrate_recommendation_series_labels(
+                        [*recommended, *non_recommended],
+                        connection=connection,
+                    )
+                    recommended = [
+                        item
+                        for item in recommended
+                        if _matches_recommendation_filter(item, search=search)
+                    ]
+                    non_recommended = [
+                        item
+                        for item in non_recommended
+                        if _matches_recommendation_filter(item, search=search)
+                    ]
             if recommended:
                 diversified, discovery_metadata = diversify_discovery_slate(
                     recommended, cached_vectors
@@ -4576,6 +4629,9 @@ def _complete_tracked_recommendations(
                 offset=offset,
                 recommended_limit=recommended_limit,
             )
+            _hydrate_recommendation_series_labels(
+                recommendations, connection=connection
+            )
             _format_recommendation_urls(recommendations)
         except Exception:
             LOGGER.exception(
@@ -4595,6 +4651,18 @@ def _complete_tracked_recommendations(
                     candidate_ids=candidate_ids,
                     retain_digest_duplicates=surface == "digest_review",
                     format_urls=False,
+                    hydrate_series=False,
+                )
+                (
+                    recommendations,
+                    discovery_slice,
+                    has_more,
+                    exposure_offset,
+                    run_limit,
+                    learning_metadata,
+                    discovery_metadata,
+                ) = _assemble_fallback_slate(
+                    post_fallback_pool, fb_connection=connection
                 )
             else:
                 with connect() as fallback_con:
@@ -4609,16 +4677,19 @@ def _complete_tracked_recommendations(
                         candidate_ids=candidate_ids,
                         retain_digest_duplicates=surface == "digest_review",
                         format_urls=False,
+                        hydrate_series=False,
                     )
-            (
-                recommendations,
-                discovery_slice,
-                has_more,
-                exposure_offset,
-                run_limit,
-                learning_metadata,
-                discovery_metadata,
-            ) = _assemble_fallback_slate(post_fallback_pool)
+                    (
+                        recommendations,
+                        discovery_slice,
+                        has_more,
+                        exposure_offset,
+                        run_limit,
+                        learning_metadata,
+                        discovery_metadata,
+                    ) = _assemble_fallback_slate(
+                        post_fallback_pool, fb_connection=fallback_con
+                    )
     else:
         (
             recommendations,
@@ -7859,6 +7930,37 @@ def _format_recommendation_urls(items):
     return items
 
 
+def _hydrate_recommendation_series_labels(items, connection=None):
+    raw_genres_by_index: list[list[Any]] = []
+    missing_ids: list[int] = []
+    for item in items:
+        popped_raw = item.pop("_raw_genres", None)
+        raw_genres_by_index.append(
+            popped_raw
+            if isinstance(popped_raw, list)
+            else _parse_json_list(item.get("genres"))
+        )
+        needs_series = "series_label" not in item or item["series_label"] == ""
+        if needs_series and item.get("id") is not None:
+            missing_ids.append(int(item["id"]))
+    provenance_series_map = (
+        _load_candidate_provenance_series_tags(missing_ids, connection)
+        if missing_ids
+        else {}
+    )
+    for item, raw_genres in zip(items, raw_genres_by_index, strict=True):
+        if "series_label" not in item or item["series_label"] == "":
+            prov_tags = (
+                provenance_series_map.get(int(item["id"]), [])
+                if item.get("id") is not None
+                else []
+            )
+            item["series_label"] = derive_series_label(
+                item.get("title"), [*raw_genres, *prov_tags]
+            )
+    return items
+
+
 def recommendation_list(
     connection=None,
     *,
@@ -7874,6 +7976,7 @@ def recommendation_list(
     candidate_ids: Sequence[int] | None = None,
     retain_digest_duplicates: bool = False,
     format_urls: bool = True,
+    hydrate_series: bool = True,
     page_summary: dict[str, Any] | None = None,
     candidate_match_keys: dict[
         int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
@@ -7935,19 +8038,12 @@ def recommendation_list(
             candidate_ids=candidate_ids,
             retain_digest_duplicates=retain_digest_duplicates,
         )
-    provenance_series_map = _load_candidate_provenance_series_tags(
-        [int(item["id"]) for item in result if item.get("id") is not None],
-        connection,
-    )
     for item in result:
         item["source_enabled"] = bool(item.get("source_enabled", 1))
         if "source_filter_eligible" in item:
             item["source_filter_eligible"] = bool(item["source_filter_eligible"])
         raw_genres = _parse_json_list(item.get("genres"))
-        prov_tags = provenance_series_map.get(int(item["id"]), []) if item.get("id") is not None else []
-        item["series_label"] = item.get("series_label") or derive_series_label(
-            item.get("title"), [*raw_genres, *prov_tags]
-        )
+        item["_raw_genres"] = raw_genres
         item["genres"] = normalize_subjects(raw_genres, limit=8)
         item["explanation"] = normalize_explanation_items(
             _parse_json_list(item.get("explanation")),
@@ -7955,6 +8051,8 @@ def recommendation_list(
             author=item.get("author"),
             release_date=item.get("release_date"),
         )
+    if hydrate_series:
+        _hydrate_recommendation_series_labels(result, connection=connection)
     if format_urls:
         _format_recommendation_urls(result)
     return result
