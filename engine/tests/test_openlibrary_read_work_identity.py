@@ -313,16 +313,23 @@ def test_refresh_read_work_identities_resolves_coauthor_collisions_without_suffi
 
     async def fake_edition_lookup(_client, isbn13):
         looked_up.append(isbn13)
-        work_map = {
-            ISBN13: "/works/OL111W",
-            secondary_isbn: "/works/OL222W",
+        edition_map = {
+            ISBN13: {
+                "title": "Northern Lights",
+                "authors": [{"name": "Philip Pullman"}],
+                "isbn_13": [ISBN13],
+                "works": [{"key": "/works/OL111W"}],
+            },
+            secondary_isbn: {
+                "title": "Good Omens",
+                "authors": [{"name": "Neil Gaiman"}, {"name": "Terry Pratchett"}],
+                "isbn_13": [secondary_isbn],
+                "works": [{"key": "/works/OL222W"}],
+            },
         }
         return httpx.Response(
             200,
-            json={
-                "isbn_13": [isbn13],
-                "works": [{"key": work_map[isbn13]}],
-            },
+            json=edition_map[isbn13],
             request=httpx.Request("GET", f"https://openlibrary.org/isbn/{isbn13}.json"),
         )
 
@@ -342,3 +349,248 @@ def test_refresh_read_work_identities_resolves_coauthor_collisions_without_suffi
     assert row("SELECT openlibrary_work_id FROM reads WHERE id=?", (read_suffix,)) == {
         "openlibrary_work_id": ""
     }
+
+
+def test_isbnless_read_with_imported_work_id_is_selected_and_enriched_by_refresh_read_metadata(
+    database, monkeypatch
+):
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+
+    openlibrary_csv = (
+        "Work ID,Title,Authors,ISBN,Bookshelf,My Ratings,RatingsDate\n"
+        "OL45804W,The Left Hand of Darkness,Ursula K. Le Guin,,Already Read,5,2025-02-10\n"
+        ",ISBNless Without Work ID,Ursula K. Le Guin,,Already Read,4,2025-02-11\n"
+    ).encode("utf-8")
+    assert ingestion.import_csv(openlibrary_csv) == {
+        "imported": 2,
+        "source": "openlibrary_csv",
+    }
+
+    due_rows = ingestion._read_metadata_rows()
+    assert [r["title"] for r in due_rows] == ["The Left Hand of Darkness"]
+    assert ingestion.read_metadata_refresh_remaining() == 1
+
+    called_works: list[str] = []
+
+    async def fake_resolve_work_metadata(work_id, *, title="", author="", client=None):
+        called_works.append(work_id)
+        return {
+            "work_id": work_id,
+            "provider": "openlibrary",
+            "provider_id": work_id,
+            "catalog_title": title,
+            "description": "A human envoy visits the winter planet Gethen.",
+            "description_kind": "synopsis",
+            "genres": ["Science fiction", "Hugo Award"],
+            "cover_url": "https://covers.openlibrary.org/b/id/12345-L.jpg",
+            "release_date": "1969",
+            "date_kind": "first_published",
+            "metadata_provenance": {
+                "fetched_at": "2026-01-01T00:00:00+00:00",
+                "fetch_trace": [
+                    {
+                        "provider": "openlibrary",
+                        "provider_id": work_id,
+                        "query_kind": "work",
+                        "status": "matched",
+                        "http_status": 200,
+                        "matched_count": 1,
+                    }
+                ],
+                "fields": {
+                    "description": {
+                        "provider": "openlibrary",
+                        "provider_id": work_id,
+                        "kind": "synopsis",
+                    },
+                    "genres": {
+                        "sources": [
+                            {"provider": "openlibrary", "provider_id": work_id}
+                        ]
+                    },
+                    "cover": {
+                        "provider": "openlibrary",
+                        "provider_id": work_id,
+                    },
+                    "release_date": {
+                        "provider": "openlibrary",
+                        "provider_id": work_id,
+                        "kind": "first_published",
+                    },
+                },
+                "source_payloads": [
+                    {
+                        "provider": "openlibrary",
+                        "provider_id": work_id,
+                        "payload": {
+                            "title": title,
+                            "authors": [author],
+                            "genres": ["Science fiction", "Hugo Award"],
+                        },
+                    }
+                ],
+            },
+        }
+
+    monkeypatch.setattr(
+        ingestion, "resolve_openlibrary_work_metadata", fake_resolve_work_metadata
+    )
+    summary = asyncio.run(ingestion.refresh_read_metadata())
+    assert summary == {"checked": 1, "updated": 1, "lookup_failures": 0, "remaining": 0}
+    assert called_works == ["/works/OL45804W"]
+    cached = row(
+        "SELECT m.verified_work_id, m.identity_provider, m.description "
+        "FROM read_metadata m JOIN reads r ON r.id = m.read_id "
+        "WHERE r.title = 'The Left Hand of Darkness'"
+    )
+    assert cached == {
+        "verified_work_id": "/works/OL45804W",
+        "identity_provider": "openlibrary",
+        "description": "A human envoy visits the winter planet Gethen.",
+    }
+    assert ingestion.read_metadata_refresh_remaining() == 0
+@respx.mock
+def test_refresh_read_work_identities_verifies_title_and_author_and_preserves_read_metadata(
+    database, monkeypatch
+):
+    pin_openlibrary_dns(monkeypatch)
+    wrong_title_isbn = "9780143127550"
+    wrong_author_isbn = "9780804172448"
+    valid_work_author_isbn = "9780062316097"
+
+    with transaction() as con:
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE url='builtin://upcoming'"
+        ).fetchone()[0]
+        con.execute("DELETE FROM reads")
+        con.execute("UPDATE candidates SET status='rejected'")
+        for idx, (title, author, work_id) in enumerate(
+            [
+                ("Unread Book One", "Emily St. John Mandel", "/works/OL901W"),
+                ("Unread Book Two", "Yuval Noah Harari", "/works/OL902W"),
+            ],
+            start=1,
+        ):
+            cid = con.execute(
+                "INSERT INTO candidates(title,author,source_url,source_id,score,status,normalized_key) "
+                "VALUES(?,?,?,?,?,'recommended',?)",
+                (title, author, f"https://example.test/c-{idx}", source_id, 95, f"cand-{idx}"),
+            ).lastrowid
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',provider='openlibrary',"
+                "provider_id=?,work_id=? WHERE candidate_id=?",
+                (work_id, work_id, cid),
+            )
+
+        r_wrong_title = con.execute(
+            "INSERT INTO reads(title,author,isbn,rating,read_at,source) VALUES(?,?,?,?,?,'goodreads_csv')",
+            ("Sea of Tranquility", "Emily St. John Mandel", wrong_title_isbn, 5.0, "2024-02-01"),
+        ).lastrowid
+        r_wrong_author = con.execute(
+            "INSERT INTO reads(title,author,isbn,rating,read_at,source) VALUES(?,?,?,?,?,'goodreads_csv')",
+            ("Station Eleven", "Emily St. John Mandel", wrong_author_isbn, 4.5, "2024-03-01"),
+        ).lastrowid
+        r_valid = con.execute(
+            "INSERT INTO reads(title,author,isbn,rating,read_at,source) VALUES(?,?,?,?,?,'goodreads_csv')",
+            ("Sapiens", "Yuval Noah Harari", valid_work_author_isbn, 4.0, "2024-04-01"),
+        ).lastrowid
+        for rid, isbn in ((r_wrong_title, wrong_title_isbn), (r_wrong_author, wrong_author_isbn)):
+            con.execute(
+                "INSERT INTO read_metadata(read_id,verified_work_id,identity_provider,identity_provider_id,"
+                "identity_hash,description,description_kind,genres,metadata_checked_at) "
+                "VALUES(?,'','google_books','gb-1','hash','Verified cached synopsis.','synopsis','[\"Fiction\"]','2026-10-01T00:00:00Z')",
+                (rid,),
+            )
+            con.execute(
+                "INSERT INTO metadata_field_provenance(entity_type,entity_id,field,provider,provider_id,confidence) "
+                "VALUES('read',?,'description','google_books','gb-1',1.0)",
+                (rid,),
+            )
+
+    slot_calls = []
+
+    async def record_slot():
+        slot_calls.append(1)
+
+    monkeypatch.setattr(covers, "wait_for_openlibrary_request_slot", record_slot)
+
+    respx.get(f"https://{PINNED_ADDRESS}/isbn/{wrong_title_isbn}.json").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "title": "Completely Different Book",
+                "authors": [{"key": "/authors/OL10A"}],
+                "isbn_13": [wrong_title_isbn],
+                "works": [{"key": "/works/OL777W"}],
+            },
+        )
+    )
+    respx.get(f"https://{PINNED_ADDRESS}/authors/OL10A.json").mock(
+        return_value=httpx.Response(200, json={"name": "Emily St. John Mandel"})
+    )
+    respx.get(f"https://{PINNED_ADDRESS}/isbn/{wrong_author_isbn}.json").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "title": "Station Eleven",
+                "authors": [{"key": "/authors/OL20A"}],
+                "isbn_13": [wrong_author_isbn],
+                "works": [{"key": "/works/OL888W"}],
+            },
+        )
+    )
+    respx.get(f"https://{PINNED_ADDRESS}/authors/OL20A.json").mock(
+        return_value=httpx.Response(200, json={"name": "Someone Else"})
+    )
+    respx.get(f"https://{PINNED_ADDRESS}/isbn/{valid_work_author_isbn}.json").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "isbn_13": [valid_work_author_isbn],
+                "works": [{"key": "/works/OL555W"}],
+            },
+        )
+    )
+    respx.get(f"https://{PINNED_ADDRESS}/works/OL555W.json").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "key": "/works/OL555W",
+                "title": "Sapiens",
+                "authors": [{"author": {"key": "/authors/OL30A"}}],
+            },
+        )
+    )
+    respx.get(f"https://{PINNED_ADDRESS}/authors/OL30A.json").mock(
+        return_value=httpx.Response(200, json={"name": "Yuval Noah Harari"})
+    )
+
+    stats = asyncio.run(ingestion.refresh_read_work_identities())
+    assert stats == {"checked": 3, "matched": 1, "lookup_failures": 0, "remaining": 0}
+    assert len(slot_calls) == 7  # 3 editions + 1 work + 3 authors all rate-limited and pinned
+
+    assert row("SELECT openlibrary_work_id,title,author,isbn,rating,read_at FROM reads WHERE id=?", (r_wrong_title,)) == {
+        "openlibrary_work_id": "",
+        "title": "Sea of Tranquility",
+        "author": "Emily St. John Mandel",
+        "isbn": wrong_title_isbn,
+        "rating": 5.0,
+        "read_at": "2024-02-01",
+    }
+    assert row("SELECT openlibrary_work_id FROM reads WHERE id=?", (r_wrong_author,))["openlibrary_work_id"] == ""
+    assert row("SELECT openlibrary_work_id FROM reads WHERE id=?", (r_valid,))["openlibrary_work_id"] == "/works/OL555W"
+
+    # Verified read_metadata and metadata_field_provenance stay untouched when work identity mismatches.
+    for rid in (r_wrong_title, r_wrong_author):
+        assert row("SELECT description FROM read_metadata WHERE read_id=?", (rid,)) == {
+            "description": "Verified cached synopsis."
+        }
+        assert (
+            row(
+                "SELECT COUNT(*) AS count FROM metadata_field_provenance WHERE entity_type='read' AND entity_id=?",
+                (rid,),
+            )["count"]
+            == 1
+        )
+

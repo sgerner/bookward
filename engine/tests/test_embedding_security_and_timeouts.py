@@ -155,7 +155,12 @@ def test_allowlisted_and_public_redirects_and_errors_fail_closed_and_scrub_upstr
     )
 
     with TestClient(app, headers=authenticated_headers()) as client:
-        for _ in range(3):
+        expected_ollama_Substrings = (
+            "Redirects are not allowed",
+            "HTTP 401: unauthorized secret backend",
+            "HTTP 503",
+        )
+        for expected_msg in expected_ollama_Substrings:
             failed = client.put(
                 "/api/settings",
                 json={
@@ -166,19 +171,19 @@ def test_allowlisted_and_public_redirects_and_errors_fail_closed_and_scrub_upstr
             )
             assert failed.status_code == 400
             detail = failed.json()["detail"]
+            assert expected_msg in detail
             for forbidden in (
                 "302",
-                "401",
-                "503",
                 "169.254.169.254",
                 "meta-data",
                 "Redirect location",
                 "Unauthorized",
                 "Service Unavailable",
+                "upstream gateway",
             ):
                 assert forbidden not in detail
 
-        for _ in range(2):
+        for expected_public_msg in ("Redirects are not allowed", "HTTP 404"):
             failed_public = client.put(
                 "/api/settings",
                 json={
@@ -190,7 +195,15 @@ def test_allowlisted_and_public_redirects_and_errors_fail_closed_and_scrub_upstr
             )
             assert failed_public.status_code == 400
             detail_public = failed_public.json()["detail"]
-            for forbidden in ("302", "404", "127.0.0.1", PUBLIC_IP, "Not Found", "Redirect location"):
+            assert expected_public_msg in detail_public
+            for forbidden in (
+                "302",
+                "127.0.0.1",
+                PUBLIC_IP,
+                "Not Found",
+                "not found",
+                "Redirect location",
+            ):
                 assert forbidden not in detail_public
 
         _assert_no_saved_embedding_settings()
@@ -460,3 +473,219 @@ def test_update_settings_discards_pending_changes_when_caller_disconnects(
     assert preserved["embedding_backend"] == "local"
     assert preserved["embedding_model"] == "hashing-768"
     assert preserved["embedding_url"] == "http://ollama:11434"
+
+
+@respx.mock
+def test_embedding_discovery_test_and_save_enforce_origin_scoped_keys_and_skip_rebuilds(
+    database, monkeypatch
+) -> None:
+    monkeypatch.setattr(settings, "embedding_allowed_hosts", "ollama")
+
+    def fake_getaddrinfo(host, port, *_a, **_kw):
+        ip = "192.168.65.254" if host == "host.docker.internal" else PUBLIC_IP
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port or 443))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+
+    captured_auth: list[tuple[str, str, str | None]] = []
+
+    def handle_public(req: httpx.Request) -> httpx.Response:
+        logical_host = req.headers.get("host", "")
+        auth = req.headers.get("authorization")
+        captured_auth.append((logical_host, req.url.path, auth))
+        if logical_host == "origin-a.example":
+            if auth != "Bearer sk-origin-a-secret123":
+                return httpx.Response(
+                    401, json={"error": {"message": "Missing or invalid Origin A key"}}
+                )
+            if req.url.path.endswith("/models"):
+                return httpx.Response(
+                    200,
+                    json={"data": [{"id": "bge-m3"}, {"id": "nomic-embed-text"}]},
+                )
+            return httpx.Response(
+                200,
+                json={"data": [{"index": 0, "embedding": [0.2, 0.4, 0.8]}]},
+            )
+        if logical_host == "origin-b.example":
+            if auth is not None:
+                raise AssertionError(
+                    f"Saved Origin A Bearer token leaked to Origin B: {auth}"
+                )
+            if req.url.path.endswith("/models"):
+                return httpx.Response(200, json={"data": [{"id": "bge-base"}]})
+            return httpx.Response(
+                200,
+                json={"data": [{"index": 0, "embedding": [0.5, 0.5]}]},
+            )
+        if logical_host == "ratelimited.example":
+            return httpx.Response(
+                429, json={"error": {"message": "Too many embedding requests"}}
+            )
+        return httpx.Response(404, json={"error": "model not found"})
+
+    respx.route(host=PUBLIC_IP).mock(side_effect=handle_public)
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        # 1. Local and FastEmbed presets via GET /api/embeddings/models
+        fastembed_res = client.get("/api/embeddings/models?backend=fastembed")
+        assert fastembed_res.status_code == 200
+        preset_ids = [m["id"] for m in fastembed_res.json()["models"]]
+        assert "BAAI/bge-small-en-v1.5" in preset_ids
+
+        # 2. Unallowlisted local/container host surfaces AFTERWORD_EMBEDDING_ALLOWED_HOSTS guidance
+        blocked_local = client.post(
+            "/api/settings/embeddings/test",
+            json={
+                "backend": "ollama",
+                "model": "qwen3-embedding:0.6b",
+                "url": "http://host.docker.internal:11434",
+            },
+        )
+        assert blocked_local.status_code == 400
+        assert "AFTERWORD_EMBEDDING_ALLOWED_HOSTS" in blocked_local.json()["detail"]
+
+        # 3. Save Origin A with API key
+        saved_a = client.put(
+            "/api/settings",
+            json={
+                "embedding_backend": "openai-compatible",
+                "embedding_model": "bge-m3",
+                "embedding_url": "https://origin-a.example/v1",
+                "embedding_api_key": "sk-origin-a-secret123",
+            },
+        )
+        assert saved_a.status_code == 200
+        assert saved_a.json()["embedding"]["checked"] is True
+
+        # Unchanged save skips probe and reports checked: False
+        unchanged_a = client.put(
+            "/api/settings",
+            json={
+                "embedding_backend": "openai-compatible",
+                "embedding_model": "bge-m3",
+                "embedding_url": "https://origin-a.example/v1",
+                "embedding_api_key": "",
+            },
+        )
+        assert unchanged_a.status_code == 200
+        assert unchanged_a.json()["embedding"]["checked"] is False
+
+        with transaction() as con:
+            con.execute("DELETE FROM jobs WHERE kind='rebuild_embeddings'")
+            gen_before = con.execute(
+                "SELECT value FROM settings WHERE key='embedding_target_generation'"
+            ).fetchone()[0]
+
+        # 4. Standalone test on Origin A reuses saved key without queuing rebuild_embeddings
+        test_a = client.post(
+            "/api/settings/embeddings/test",
+            json={
+                "backend": "openai-compatible",
+                "model": "bge-m3",
+                "url": "https://origin-a.example/v1/embeddings",
+            },
+        )
+        assert test_a.status_code == 200
+        body_a = test_a.json()
+        assert body_a["ok"] is True
+        assert body_a["dimensions"] == 3
+        assert isinstance(body_a["latency_ms"], int)
+
+        # 5. Standalone test on rate-limited host surfaces HTTP 429 without queuing rebuilds
+        test_429 = client.post(
+            "/api/settings/embeddings/test",
+            json={
+                "backend": "openai-compatible",
+                "model": "bge-m3",
+                "url": "https://ratelimited.example/v1",
+            },
+        )
+        assert test_429.status_code == 502
+        assert "HTTP 429: Too many embedding requests" in test_429.json()["detail"]
+
+        # 6. GET /api/embeddings/models ignores use_saved_key even on saved Origin A
+        get_models_a = client.get(
+            "/api/embeddings/models",
+            params={
+                "backend": "openai-compatible",
+                "url": "https://origin-a.example/v1",
+                "use_saved_key": "true",
+            },
+        )
+        assert get_models_a.status_code == 502
+        assert "HTTP 401" in get_models_a.json()["detail"]
+
+        # 7. POST /api/embeddings/models defaults use_saved_key=False, allows True on Origin A, blocks Origin B
+        post_default_false = client.post(
+            "/api/embeddings/models",
+            json={
+                "backend": "openai-compatible",
+                "url": "https://origin-a.example/v1",
+            },
+        )
+        assert post_default_false.status_code == 502
+        assert "HTTP 401" in post_default_false.json()["detail"]
+
+        post_saved_ok = client.post(
+            "/api/embeddings/models",
+            json={
+                "backend": "openai-compatible",
+                "url": "https://origin-a.example/v1/embeddings",
+                "use_saved_key": True,
+            },
+        )
+        assert post_saved_ok.status_code == 200
+        assert [m["id"] for m in post_saved_ok.json()["models"]] == [
+            "bge-m3",
+            "nomic-embed-text",
+        ]
+
+        post_cross_origin = client.post(
+            "/api/embeddings/models",
+            json={
+                "backend": "openai-compatible",
+                "url": "https://origin-b.example/v1",
+                "use_saved_key": True,
+            },
+        )
+        assert post_cross_origin.status_code == 400
+        assert "origin match" in post_cross_origin.json()["detail"]
+
+        # 8. Testing Origin B with blank key never forwards saved Origin A token and never queues rebuilds
+        test_b = client.post(
+            "/api/settings/embeddings/test",
+            json={
+                "backend": "openai-compatible",
+                "model": "bge-base",
+                "url": "https://origin-b.example/v1",
+            },
+        )
+        assert test_b.status_code == 200
+        assert test_b.json()["dimensions"] == 2
+
+        with transaction() as con:
+            rebuild_jobs = con.execute(
+                "SELECT COUNT(*) FROM jobs WHERE kind='rebuild_embeddings'"
+            ).fetchone()[0]
+            gen_after = con.execute(
+                "SELECT value FROM settings WHERE key='embedding_target_generation'"
+            ).fetchone()[0]
+        assert rebuild_jobs == 0
+        assert gen_after == gen_before
+        assert private_settings()["embedding_url"] == "https://origin-a.example/v1"
+        assert private_settings()["embedding_api_key"] == "sk-origin-a-secret123"
+
+        # 9. Saving Origin B with blank key never sends Origin A token and clears stored key
+        saved_b = client.put(
+            "/api/settings",
+            json={
+                "embedding_backend": "openai-compatible",
+                "embedding_model": "bge-base",
+                "embedding_url": "https://origin-b.example/v1",
+                "embedding_api_key": "",
+            },
+        )
+        assert saved_b.status_code == 200
+        assert saved_b.json()["settings"]["embedding_api_key_set"] is False
+        assert private_settings()["embedding_api_key"] == ""
