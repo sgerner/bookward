@@ -44,6 +44,7 @@ from .database import (
     fenced_async,
     initialize,
     is_profile_tombstoned,
+    llm_rerank_settings,
     load_private_settings as _load_private_settings,
     normalize_key,
     private_setting,
@@ -4967,6 +4968,9 @@ def tracked_recommendations(
 
 
 OverviewView = Literal["discover", "saved", "decisions", "sources", "settings"]
+_OVERVIEW_VIEWS: frozenset[str] = frozenset(
+    {"discover", "saved", "decisions", "sources", "settings"}
+)
 
 
 def _shortlist_candidate_count(connection) -> int:
@@ -5190,7 +5194,10 @@ def overview_payload(
     filter: str | None = None,
     track_recommendations: bool = True,
     track_impressions: bool = True,
+    slice_only: bool = False,
 ):
+    if slice_only and view not in _OVERVIEW_VIEWS:
+        raise HTTPException(400, "slice_only requires a valid view parameter")
     effective_track = bool(track_recommendations and track_impressions)
     deferred_prepared = None
     recommendations: list[dict[str, Any]] = []
@@ -5212,10 +5219,17 @@ def overview_payload(
         else None
     )
     normalized_filter = (filter or "all").strip().casefold()
+    sources_list: list[dict[str, Any]] | None = None
+    settings_payload: dict[str, Any] | None = None
     with connect() as connection:
+        count_tables = (
+            ("reads", "candidates")
+            if slice_only
+            else ("reads", "candidates", "sources")
+        )
         counts = {
             name: connection.execute(f"SELECT COUNT(*) count FROM {name}").fetchone()["count"]
-            for name in ("reads", "candidates", "sources")
+            for name in count_tables
         }
         counts["accepted_candidates"] = connection.execute(
             """
@@ -5225,17 +5239,18 @@ def overview_payload(
             WHERE q.quality_status = 'accepted'
             """
         ).fetchone()["count"]
-        counts["recommended_candidates"] = connection.execute(
-            """
-            SELECT COUNT(*) count
-            FROM candidates c
-            JOIN candidate_quality q ON q.candidate_id = c.id
-            JOIN sources s ON s.id = c.source_id
-            WHERE c.status = 'recommended'
-              AND q.quality_status = 'accepted'
-              AND s.enabled = 1
-            """
-        ).fetchone()["count"]
+        if not slice_only:
+            counts["recommended_candidates"] = connection.execute(
+                """
+                SELECT COUNT(*) count
+                FROM candidates c
+                JOIN candidate_quality q ON q.candidate_id = c.id
+                JOIN sources s ON s.id = c.source_id
+                WHERE c.status = 'recommended'
+                  AND q.quality_status = 'accepted'
+                  AND s.enabled = 1
+                """
+            ).fetchone()["count"]
         counts["decision_candidates"] = connection.execute(
             f"""
             SELECT COUNT(*) count
@@ -5245,7 +5260,10 @@ def overview_payload(
             """
         ).fetchone()["count"]
         preparation, jobs_payload = _overview_job_state(connection)
-        private, unreadable_secrets = _load_private_settings(connection)
+        private: dict[str, str] | None = None
+        unreadable_secrets: list[str] = []
+        if not slice_only:
+            private, unreadable_secrets = _load_private_settings(connection)
         if view is None:
             read_index, projected_reads = _load_recommendation_read_context(connection)
             identity_context = _recommendation_identity_context(
@@ -5375,18 +5393,19 @@ def overview_payload(
             hydrated["history"] = True
         else:
             counts["shortlist_candidates"] = _shortlist_candidate_count(connection)
-        sources_list = [
-            _serialize_source(item)
-            for item in connection.execute(
-                "SELECT * FROM sources ORDER BY is_default DESC,name"
-            ).fetchall()
-        ]
-        settings_payload = safe_settings(
-            include_api_tokens=include_api_tokens,
-            connection=connection,
-            private=private,
-            unreadable_secrets=unreadable_secrets,
-        )
+        if not slice_only:
+            sources_list = [
+                _serialize_source(item)
+                for item in connection.execute(
+                    "SELECT * FROM sources ORDER BY is_default DESC,name"
+                ).fetchall()
+            ]
+            settings_payload = safe_settings(
+                include_api_tokens=include_api_tokens,
+                connection=connection,
+                private=private,
+                unreadable_secrets=unreadable_secrets,
+            )
 
     if deferred_prepared is not None:
         recommendations, run_id, recommendations_has_more = _complete_tracked_recommendations(
@@ -5396,7 +5415,8 @@ def overview_payload(
             track_impressions=effective_track,
             _return_has_more=True,
         )
-        settings_payload["llm_rerank"] = safe_llm_rerank_settings(connection=None)
+        if settings_payload is not None:
+            settings_payload["llm_rerank"] = safe_llm_rerank_settings(connection=None)
     effective_run_id = str(run_id or "")
     recommendations = [
         {
@@ -5432,10 +5452,11 @@ def overview_payload(
         "decisions_has_more": decisions_has_more,
         "decision_genres": decision_genres,
         "recommendation_run_id": effective_run_id,
-        "sources": sources_list,
         "history": history_list,
-        "settings": settings_payload,
     }
+    if not slice_only:
+        payload["sources"] = sources_list
+        payload["settings"] = settings_payload
     if hydrated is not None:
         payload["hydrated"] = hydrated
     return payload
@@ -5458,6 +5479,7 @@ def overview(
     filter: Annotated[str | None, Query(max_length=32)] = None,
     track_recommendations: bool = Query(default=True),
     track_impressions: bool = Query(default=True),
+    slice_only: bool = Query(default=False),
 ):
     return overview_payload(
         recommendation_limit=recommendation_limit,
@@ -5466,6 +5488,7 @@ def overview(
         filter=filter,
         track_recommendations=track_recommendations,
         track_impressions=track_impressions,
+        slice_only=slice_only,
     )
 
 
@@ -11810,7 +11833,7 @@ def safe_association_settings(connection=None, private=None):
 
 def effective_llm_rerank_settings(connection=None, private=None) -> dict:
     if private is None:
-        private = private_settings(connection)
+        private = llm_rerank_settings(connection)
     enabled = (
         private["llm_rerank_enabled"] == "1"
         if "llm_rerank_enabled" in private

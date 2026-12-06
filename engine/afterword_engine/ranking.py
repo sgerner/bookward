@@ -4,6 +4,8 @@ import re
 import threading
 import time
 from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
@@ -257,6 +259,23 @@ def _metadata_confidence(candidate: Mapping[str, Any]) -> float:
 _UNSET = object()
 
 
+@lru_cache(maxsize=1)
+def _blas_controller():
+    try:
+        from threadpoolctl import ThreadpoolController
+
+        return ThreadpoolController()
+    except Exception:
+        return None
+
+
+def _single_thread_blas():
+    controller = _blas_controller()
+    if controller is None:
+        return nullcontext()
+    return controller.limit(limits=1, user_api="blas")
+
+
 def _resolve_candidate_inputs(
     candidates: Sequence[dict[str, Any]],
     candidate_vectors: Sequence[Sequence[float] | None] | Mapping[int, Sequence[float] | None],
@@ -354,8 +373,8 @@ def _fit_publication_era_for_profile(
     def baseline_score(history_rows, history_vectors, query_rows, query_vectors):
         nonlocal fold_counter
         fold_counter += 1
-        if in_worker and fold_counter % 8 == 0:
-            time.sleep(0)
+        if in_worker:
+            time.sleep(0.0002)
         subset_indices: list[int] | None = None
         if len(history_rows) == len(history_vectors):
             if len(history_rows) == 0:
@@ -456,7 +475,10 @@ def rank_candidates_with_profile(
     if len(resolved_candidates) == 0:
         return []
 
+    in_worker = threading.current_thread() is not threading.main_thread()
     candidate_matrix = normalized_vector_matrix(resolved_vectors, dimensions or None)
+    if in_worker:
+        time.sleep(0.0002)
 
     if era_fit is _UNSET:
         era_fit = _fit_publication_era_for_profile(
@@ -486,29 +508,29 @@ def rank_candidates_with_profile(
     negative_titles = read_profile.negative_titles
     use_legacy_authors = read_profile.legacy_author_keys
 
-    in_worker = threading.current_thread() is not threading.main_thread()
     results: list[dict[str, Any]] = []
     for start in range(0, len(resolved_candidates), _BATCH_SIZE):
         if in_worker and start:
-            time.sleep(0)
+            time.sleep(0.0002)
         batch = resolved_candidates[start : start + _BATCH_SIZE]
         batch_len = len(batch)
         vectors = candidate_matrix[start : start + batch_len]
-        positive_sim = (
-            vectors @ pos_matrix.T
-            if pos_count
-            else np.empty((batch_len, 0), dtype=np.float32)
-        )
-        negative_sim = (
-            vectors @ neg_matrix.T
-            if neg_count
-            else np.empty((batch_len, 0), dtype=np.float32)
-        )
-        all_sim = (
-            vectors @ all_matrix.T
-            if n_total
-            else np.empty((batch_len, 0), dtype=np.float32)
-        )
+        with _single_thread_blas():
+            positive_sim = (
+                vectors @ pos_matrix.T
+                if pos_count
+                else np.empty((batch_len, 0), dtype=np.float32)
+            )
+            negative_sim = (
+                vectors @ neg_matrix.T
+                if neg_count
+                else np.empty((batch_len, 0), dtype=np.float32)
+            )
+            all_sim = (
+                vectors @ all_matrix.T
+                if n_total
+                else np.empty((batch_len, 0), dtype=np.float32)
+            )
         if pos_count:
             batch_pos_argmax = np.argmax(positive_sim, axis=1)
             batch_pos_max = positive_sim[np.arange(batch_len), batch_pos_argmax]
@@ -517,7 +539,11 @@ def rank_candidates_with_profile(
             batch_neg_argmax = np.argmax(negative_sim, axis=1)
             batch_neg_max = negative_sim[np.arange(batch_len), batch_neg_argmax]
 
+        if in_worker:
+            time.sleep(0.0002)
         for offset, candidate in enumerate(batch):
+            if in_worker and offset and offset % 16 == 0:
+                time.sleep(0.0002)
             raw_author = candidate.get("author", "")
             excluded_indices: list[int] = []
             if exclude_candidate_identity:

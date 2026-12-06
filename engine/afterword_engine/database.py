@@ -32,6 +32,7 @@ from .scoring_batch_lineage import (
     SCORING_BATCH_LINEAGE_MIGRATION_MARKER,
     SCORING_BATCH_LINEAGE_MIGRATION_VERSION,
 )
+from . import secrets as _secrets_module
 from .secrets import (
     auth_registry_key_path,
     installation_key_path,
@@ -39,6 +40,8 @@ from .secrets import (
     seal,
     unseal,
 )
+
+_DEFAULT_UNSEAL = unseal
 from .tenancy import (
     ProfileDeletedError,
     active_restore_epoch_binding,
@@ -4747,6 +4750,10 @@ def rows(query: str, params=()):
         return [dict(row) for row in con.execute(query, params).fetchall()]
 
 
+def _active_unseal():
+    return unseal if unseal is not _DEFAULT_UNSEAL else _secrets_module.unseal
+
+
 def private_setting(key: str, default: str = "", connection=None) -> str:
     """Read one setting, decrypting it when the database marks it secret."""
 
@@ -4766,7 +4773,7 @@ def private_setting(key: str, default: str = "", connection=None) -> str:
             return default
         raw_value, secret = found["value"], found["secret"]
     decoded, _ = decode_setting_value(
-        key, raw_value, secret, default=default, unseal_fn=unseal
+        key, raw_value, secret, default=default, unseal_fn=_active_unseal()
     )
     return decoded
 
@@ -4779,13 +4786,32 @@ def load_private_settings(connection=None) -> tuple[dict[str, str], list[str]]:
         if connection is not None
         else rows("SELECT key,value,secret FROM settings")
     )
-    return diagnose_private_settings(items, unseal_fn=unseal)
+    return diagnose_private_settings(items, unseal_fn=_active_unseal())
 
 
 def private_settings(connection=None) -> dict[str, str]:
     """Read all settings, decrypting rows that the database marks secret."""
 
     decoded, _ = load_private_settings(connection)
+    return decoded
+
+
+def load_llm_rerank_settings(connection=None) -> tuple[dict[str, str], list[str]]:
+    """Read only llm_rerank_* settings rows, returning decoded values and unreadable keys."""
+
+    query = "SELECT key,value,secret FROM settings WHERE key GLOB 'llm_rerank_*'"
+    items = (
+        connection.execute(query).fetchall()
+        if connection is not None
+        else rows(query)
+    )
+    return diagnose_private_settings(items, unseal_fn=_active_unseal())
+
+
+def llm_rerank_settings(connection=None) -> dict[str, str]:
+    """Read only llm_rerank_* settings rows, decrypting rows marked secret."""
+
+    decoded, _ = load_llm_rerank_settings(connection)
     return decoded
 
 

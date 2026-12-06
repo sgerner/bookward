@@ -7,6 +7,7 @@ import hashlib
 import ipaddress
 import os
 import re
+import threading
 import time
 from typing import Any
 from urllib.parse import urlparse, urlunsplit
@@ -177,12 +178,13 @@ class LocalHashingEmbedder(Embedder):
     def _embed_sync(self, texts: list[str]) -> list[list[float]]:
         if not texts:
             return []
+        in_worker = threading.current_thread() is not threading.main_thread()
         vectors: list[list[float]] = []
-        for start in range(0, len(texts), 32):
-            if start:
-                time.sleep(0)
+        for start in range(0, len(texts), 16):
+            if start and in_worker:
+                time.sleep(0.0002)
             batch = (
-                self.vectorizer.transform(texts[start : start + 32])
+                self.vectorizer.transform(texts[start : start + 16])
                 .toarray()
                 .astype("float32")
             )
@@ -192,12 +194,13 @@ class LocalHashingEmbedder(Embedder):
     def _embed_numpy_sync(self, texts: list[str]) -> list[np.ndarray]:
         if not texts:
             return []
+        in_worker = threading.current_thread() is not threading.main_thread()
         vectors: list[np.ndarray] = []
-        for start in range(0, len(texts), 32):
-            if start:
-                time.sleep(0)
+        for start in range(0, len(texts), 16):
+            if start and in_worker:
+                time.sleep(0.0002)
             batch = (
-                self.vectorizer.transform(texts[start : start + 32])
+                self.vectorizer.transform(texts[start : start + 16])
                 .toarray()
                 .astype("float32")
             )

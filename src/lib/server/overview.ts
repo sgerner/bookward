@@ -101,6 +101,7 @@ export function buildEngineOverviewPath(
     decisionLimit?: number;
     trackImpressions?: boolean;
     trackRecommendations?: boolean;
+    sliceOnly?: boolean;
   } = {},
 ): string {
   const params = new URLSearchParams({
@@ -118,6 +119,9 @@ export function buildEngineOverviewPath(
   }
   if (options.trackRecommendations === false) {
     params.set("track_recommendations", "false");
+  }
+  if (options.sliceOnly) {
+    params.set("slice_only", "true");
   }
   return `/api/overview?${params.toString()}`;
 }
