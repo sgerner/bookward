@@ -440,6 +440,8 @@ def test_uvicorn_sigterm_during_active_score_exits_zero_and_requeues_without_tou
     import uuid
     from datetime import UTC, datetime
 
+    from afterword_engine.ingestion import METADATA_NORMALIZATION_VERSION
+
     db_path = tmp_path / "sigterm-engine.db"
     backup_dir = tmp_path / "backups"
     backup_dir.mkdir()
@@ -500,14 +502,23 @@ def test_uvicorn_sigterm_during_active_score_exits_zero_and_requeues_without_tou
                     "INSERT INTO reads(title,author,rating,source) VALUES('Dune','Frank Herbert',5,'test')"
                 )
                 cid = con.execute(
-                    "INSERT INTO candidates(title,author,source_url,source_id,status,normalized_key) "
-                    "VALUES('Hyperion','Dan Simmons','https://example.com/hyperion',?,'new','hyperion-dan-simmons')",
+                    "INSERT INTO candidates("
+                    "title,author,description,cover_url,release_date,genres,"
+                    "source_url,source_id,status,normalized_key"
+                    ") VALUES("
+                    "'Hyperion','Dan Simmons','Classic science fiction novel',"
+                    "'https://covers.openlibrary.org/b/id/1-L.jpg','1989-05-01',"
+                    "'[\"Science Fiction\"]','https://example.com/hyperion',?,'new',"
+                    "'hyperion-dan-simmons'"
+                    ")",
                     (source_id,),
                 ).lastrowid
                 con.execute(
-                    "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.9,audit_version=? "
+                    "UPDATE candidate_quality "
+                    "SET quality_status='accepted',quality_score=0.9,audit_version=?,"
+                    "metadata_version=?,metadata_checked_at=? "
                     "WHERE candidate_id=?",
-                    (QUALITY_VERSION, cid),
+                    (QUALITY_VERSION, METADATA_NORMALIZATION_VERSION, fresh_now, cid),
                 )
                 # Pre-insert an unowned running job from another healthy worker; neither startup
                 # nor SIGTERM shutdown may reclaim it before its 300-second lease expires.

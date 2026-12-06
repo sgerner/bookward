@@ -12,6 +12,7 @@ from datetime import UTC, date, datetime
 from email.utils import parsedate_to_datetime
 import json
 from pathlib import Path
+import re
 import sqlite3
 import sys
 import warnings
@@ -32,6 +33,11 @@ from afterword_engine.scoring import document
 HISTORY_MODES = ("expanding", "frozen-prefix")
 
 
+_YEAR_ONLY_RE = re.compile(r"^\d{4}$")
+_YEAR_MONTH_RE = re.compile(r"^(\d{4})[-/](0[1-9]|1[0-2])$")
+_MONTH_NAME_FORMATS = ("%B %d, %Y", "%b %d, %Y", "%d %B %Y", "%d %b %Y")
+
+
 def read_time(value):
     if isinstance(value, datetime):
         result = value
@@ -40,19 +46,39 @@ def read_time(value):
     elif not isinstance(value, str):
         return None
     else:
+        raw = value.strip()
+        if not raw:
+            return None
+        if _YEAR_ONLY_RE.fullmatch(raw):
+            year = int(raw)
+            return datetime(year, 1, 1, tzinfo=UTC) if 1000 <= year <= 9999 else None
+        month_match = _YEAR_MONTH_RE.fullmatch(raw)
+        if month_match:
+            year = int(month_match.group(1))
+            month = int(month_match.group(2))
+            return datetime(year, month, 1, tzinfo=UTC) if 1000 <= year <= 9999 else None
         result = None
-    try:
-        if result is None:
-            result = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
         try:
-            result = datetime.strptime(value, "%Y/%m/%d")
+            result = datetime.fromisoformat(raw.replace("Z", "+00:00"))
         except ValueError:
             try:
-                result = parsedate_to_datetime(value)
-            except (ValueError, TypeError, AttributeError, IndexError):
-                return None
-    return result.replace(tzinfo=result.tzinfo or UTC).astimezone(UTC)
+                result = datetime.strptime(raw, "%Y/%m/%d")
+            except ValueError:
+                for fmt in _MONTH_NAME_FORMATS:
+                    try:
+                        result = datetime.strptime(raw, fmt)
+                        break
+                    except ValueError:
+                        continue
+                if result is None:
+                    try:
+                        result = parsedate_to_datetime(raw)
+                    except (ValueError, TypeError, AttributeError, IndexError, OverflowError):
+                        return None
+    try:
+        return result.replace(tzinfo=result.tzinfo or UTC).astimezone(UTC)
+    except OverflowError:
+        return None
 
 
 def _catalog_confidence_from_quality(quality_score, quality_status):
@@ -110,9 +136,11 @@ def _normalize_loaded_corpus(data, *, has_sources_table=False, has_quality_table
             if "catalog_confidence" not in item:
                 item["catalog_confidence"] = (
                     _catalog_confidence_from_quality(
-                        qual.get("quality_score") if qual else None,
-                        qual.get("quality_status") if qual else None,
+                        qual.get("quality_score"),
+                        qual.get("quality_status"),
                     )
+                    if qual is not None
+                    else None
                 )
         elif (
             "catalog_confidence" not in item
@@ -240,17 +268,22 @@ def load_corpus(path):
                 if "catalog_confidence" not in cand_cols:
                     if {"quality_score", "quality_status"} <= quality_cols:
                         select_parts.append(
-                            "CASE WHEN q.quality_score > 0 THEN q.quality_score "
+                            "CASE WHEN q.candidate_id IS NULL THEN NULL "
+                            "WHEN q.quality_score > 0 THEN q.quality_score "
                             "WHEN q.quality_status = 'accepted' THEN 0.85 ELSE 0.0 END "
                             "AS catalog_confidence"
                         )
                     elif "quality_score" in quality_cols:
                         select_parts.append(
-                            "CASE WHEN q.quality_score > 0 THEN q.quality_score ELSE 0.0 END "
+                            "CASE WHEN q.candidate_id IS NULL THEN NULL "
+                            "WHEN q.quality_score > 0 THEN q.quality_score ELSE 0.0 END "
                             "AS catalog_confidence"
                         )
                     else:
-                        select_parts.append("0.0 AS catalog_confidence")
+                        select_parts.append(
+                            "CASE WHEN q.candidate_id IS NULL THEN NULL ELSE 0.0 END "
+                            "AS catalog_confidence"
+                        )
             cand_sql = f"SELECT {', '.join(select_parts)} FROM candidates c {' '.join(joins)}"
             candidates = [dict(r) for r in con.execute(cand_sql)]
         else:
@@ -344,7 +377,9 @@ def load_corpus(path):
         )
 
 
-def prepare(data, backend, model):
+def prepare(data, backend, model, min_history=100):
+    if min_history < 1:
+        raise ValueError("min_history must be at least 1")
     pairs = {(e["backend"], e["model"]) for e in data["embeddings"]
              if e["entity_type"] == "read"
              and (not backend or e["backend"] == backend)
@@ -395,8 +430,10 @@ def prepare(data, backend, model):
         seen_title_keys.update(single.title_keys)
         seen_unknown_author_title_keys.update(single.unknown_author_title_keys)
         records.append((date, item, vector))
-    if len(records) < 100:
-        raise ValueError("At least 100 dated, distinct rated works with valid vectors are required")
+    if len(records) < min_history:
+        raise ValueError(
+            f"At least {min_history} dated, distinct rated works with valid vectors are required"
+        )
     return records, selected, excluded
 
 
@@ -996,7 +1033,7 @@ def evaluate_splits(records, *, history_mode="expanding"):
     cuts = []
     for fraction in (.6, .8):
         cut = int(len(records) * fraction)
-        while cut < len(records) and dates[cut] == dates[cut - 1]:
+        while 0 < cut < len(records) and dates[cut] == dates[cut - 1]:
             cut += 1
         cuts.append(cut)
     items = [record[1] for record in records]
@@ -1080,15 +1117,25 @@ def main():
         help="History window for held-out rating splits (default: strictly earlier-day expanding history)",
     )
     parser.add_argument(
+        "--min-history",
+        type=int,
+        default=100,
+        help="Minimum dated, distinct rated works required for evaluation (default: 100)",
+    )
+    parser.add_argument(
         "--require-catalog-provenance",
         action="store_true",
         help="Fail closed when evaluated feedback candidates lack source_weight or catalog_confidence",
     )
     args = parser.parse_args()
+    if args.min_history < 1:
+        parser.error("--min-history must be at least 1")
     data = load_corpus(args.corpus)
     if args.require_catalog_provenance and data.get("candidates"):
         assess_candidate_provenance(data["candidates"], strict=True)
-    records, selected, excluded = prepare(data, args.backend, args.model)
+    records, selected, excluded = prepare(
+        data, args.backend, args.model, min_history=args.min_history
+    )
     protocol, splits = evaluate_splits(records, history_mode=args.history_mode)
     output = {
         "backend": selected[0],
