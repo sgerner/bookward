@@ -295,27 +295,6 @@ def _boundaries(
     return chosen
 
 
-def _history_before(
-    rows: Sequence[Mapping[str, Any]],
-    cutoff: date,
-    *,
-    row_ratings: Sequence[float | None] | None = None,
-    row_days: Sequence[date | None] | None = None,
-) -> list[int]:
-    # Unknown-date labels cannot be proven earlier than a held-out query, so
-    # they are never admitted into chronological callback history.
-    if row_ratings is not None and row_days is not None:
-        return [
-            index
-            for index, (rating, day) in enumerate(zip(row_ratings, row_days))
-            if rating is not None and day is not None and day < cutoff
-        ]
-    return [
-        index for index, row in enumerate(rows)
-        if _rating(row) is not None and (day := _row_day(row)) is not None and day < cutoff
-    ]
-
-
 def _residuals_for_training(
     scores: np.ndarray,
     ratings: np.ndarray,

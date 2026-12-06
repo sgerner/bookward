@@ -1,12 +1,27 @@
 import { describe, expect, it, vi } from 'vitest';
 import { render } from 'svelte/server';
 import MarkReadErrorAlert from './MarkReadErrorAlert.svelte';
+import MarkReadModal from './reader/MarkReadModal.svelte';
+import type { PageBook } from './reader/types.js';
 import { createMarkReadSubmit } from '#lib/reader-form-actions.js';
+import {
+	FUTURE_READ_DATE_MESSAGE,
+	READ_DATE_INPUT_VALIDATION_MESSAGE
+} from '#lib/reading-history-dates.js';
+
+const sampleBook: PageBook = {
+	id: 42,
+	title: 'The Last Contract of Isako',
+	author: 'Fonda Lee',
+	status: 'shortlist',
+	cover_url: null
+} as unknown as PageBook;
 
 describe('MarkReadErrorAlert and createMarkReadSubmit', () => {
-	it('renders nothing when empty and renders an inline alert inside the dialog when set', () => {
+	it('renders nothing when empty and renders an inline alert with id="mark-read-error" when set', () => {
 		const empty = render(MarkReadErrorAlert, { props: { message: '' } });
 		expect(empty.body).not.toContain('role="alert"');
+		expect(empty.body).not.toContain('id="mark-read-error"');
 
 		const shown = render(MarkReadErrorAlert, {
 			props: {
@@ -14,8 +29,76 @@ describe('MarkReadErrorAlert and createMarkReadSubmit', () => {
 				transitionDuration: 0
 			}
 		});
+		expect(shown.body).toContain('id="mark-read-error"');
 		expect(shown.body).toContain('role="alert"');
 		expect(shown.body).toContain("Bookward's recommendation engine is unavailable.");
+
+		const customId = render(MarkReadErrorAlert, {
+			props: {
+				id: 'custom-mark-read-alert',
+				message: READ_DATE_INPUT_VALIDATION_MESSAGE,
+				transitionDuration: 0
+			}
+		});
+		expect(customId.body).toContain('id="custom-mark-read-alert"');
+	});
+
+	it('wires aria-invalid and error-first aria-describedby on #mark-read-date only for date errors and locks controls while pending', () => {
+		const baseProps = {
+			book: sampleBook,
+			isPending: () => false,
+			submitMarkRead: () => () => {},
+			motionDuration: () => 0,
+			onClose: () => {}
+		};
+
+		for (const dateError of [READ_DATE_INPUT_VALIDATION_MESSAGE, FUTURE_READ_DATE_MESSAGE]) {
+			const withDateError = render(MarkReadModal, {
+				props: {
+					...baseProps,
+					error: dateError
+				}
+			}).body;
+			expect(withDateError).toContain('id="mark-read-date-error"');
+			expect(withDateError).toContain('id="mark-read-date"');
+			expect(withDateError).toContain('aria-invalid="true"');
+			expect(withDateError).toContain(
+				'aria-describedby="mark-read-date-error mark-read-date-hint"'
+			);
+			expect(withDateError).toContain('sm:w-72');
+		}
+
+		const withServer503 = render(MarkReadModal, {
+			props: {
+				...baseProps,
+				error: "Bookward's recommendation engine is unavailable."
+			}
+		}).body;
+		expect(withServer503).toContain('id="mark-read-error"');
+		expect(withServer503).not.toContain('aria-invalid="true"');
+		expect(withServer503).toMatch(
+			/id="mark-read-date"[^>]*aria-describedby="mark-read-date-hint"/
+		);
+
+		const whilePending = render(MarkReadModal, {
+			props: {
+				...baseProps,
+				isPending: (key: string) => key === 'shortlist-read-42'
+			}
+		}).body;
+		expect(whilePending).toMatch(
+			/id="mark-read-date"[^>]*readonly(?:=""|(?=[\s>]))[^>]*aria-busy="true"/
+		);
+		expect(whilePending).not.toMatch(/id="mark-read-date"[^>]*\sdisabled(?:=""|(?=[\s>]))/);
+		expect(whilePending).toMatch(
+			/aria-label="Close Mark Read dialog"[^>]*aria-disabled="true"/
+		);
+		expect(whilePending).toMatch(
+			/<button[^>]*aria-disabled="true"[^>]*>Not yet<\/button>/
+		);
+		expect(whilePending).toMatch(
+			/type="submit"[^>]*aria-disabled="true"[^>]*aria-busy="true"/
+		);
 	});
 
 	it('rolls back optimistic state and sets inline modal error on failure or error without closing', async () => {
