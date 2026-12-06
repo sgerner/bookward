@@ -971,10 +971,12 @@ async function handleCsvImport(request: Request) {
 }
 type OpmlEngineResponse = {
   imported: number;
+  reactivated?: number;
   duplicates: number;
   skipped: number;
   skip_reasons?: Array<{ url: string; reason: string }>;
   job_id?: string | null;
+  candidate_eligibility?: unknown;
 };
 async function handleOpmlImport(request: Request) {
   let incoming: FormData;
@@ -1008,8 +1010,12 @@ async function handleOpmlImport(request: Request) {
       body,
     });
     const imported = Math.max(0, Number(result.imported ?? 0));
+    const reactivated = Math.max(0, Number(result.reactivated ?? 0));
     const duplicates = Math.max(0, Number(result.duplicates ?? 0));
     const skipped = Math.max(0, Number(result.skipped ?? 0));
+    const candidateEligibility = toCandidateEligibilityDelta(
+      result.candidate_eligibility,
+    );
     const skipReasons = Array.isArray(result.skip_reasons)
       ? result.skip_reasons.slice(0, 25).map((entry) => ({
           url: String(entry?.url ?? ""),
@@ -1024,24 +1030,30 @@ async function handleOpmlImport(request: Request) {
       notes.push(`${skipped} skipped`);
     }
     const suffix = notes.length ? ` (${notes.join(", ")})` : "";
-    const noun =
+    const sourceNoun = (count: number) =>
       lifecycle === "one_time"
-        ? imported === 1
+        ? count === 1
           ? "one-time import"
           : "one-time imports"
-        : imported === 1
+        : count === 1
           ? "permanent source"
           : "permanent sources";
     const summary =
-      imported > 0
-        ? `Added ${imported} ${noun}${suffix}; background scan queued.`
-        : `No new sources added${suffix}.`;
+      imported > 0 && reactivated > 0
+        ? `Added ${imported} ${sourceNoun(imported)} and reactivated ${reactivated} paused ${sourceNoun(reactivated)}${suffix}; background scan queued.`
+        : imported > 0
+          ? `Added ${imported} ${sourceNoun(imported)}${suffix}; background scan queued.`
+          : reactivated > 0
+            ? `Reactivated ${reactivated} paused ${sourceNoun(reactivated)}${suffix}; background scan queued.`
+            : `No new sources added${suffix}.`;
     return withQueuedJobId(
       {
         message: summary,
-        ...(imported > 0 ? { reloadWorkspace: true } : {}),
+        ...(imported > 0 || reactivated > 0 ? { reloadWorkspace: true } : {}),
+        ...(candidateEligibility ? { delta: { candidateEligibility } } : {}),
         opmlImport: {
           imported,
+          ...(reactivated > 0 ? { reactivated } : {}),
           duplicates,
           skipped,
           skipReasons,
@@ -1646,8 +1658,10 @@ export const actions: Actions = {
           : url.data;
       const created = await engine<{
         id?: number;
+        reactivated?: boolean;
         job_id?: string | number | null;
         source?: Overview["sources"][number] | null;
+        candidate_eligibility?: unknown;
       }>("/api/sources", {
         method: "POST",
         body: JSON.stringify({
@@ -1658,6 +1672,10 @@ export const actions: Actions = {
         }),
       });
       const jobId = normalizeQueuedJobId(created?.job_id);
+      const reactivated = Boolean(created?.reactivated);
+      const candidateEligibility = toCandidateEligibilityDelta(
+        created?.candidate_eligibility,
+      );
       const detectedSummary =
         filters.include_genres.length > 0 && untaggedCount > 0
           ? preview.count > 0
@@ -1682,12 +1700,36 @@ export const actions: Actions = {
               last_attempted_at: null,
             })
           : null;
-      const messageText = zeroMatch
-        ? `Zero-match ${lifecycle === "one_time" ? "one-time import" : "permanent source"} confirmed and added; its first scan is queued (0 of ${rawCount} book${rawCount === 1 ? "" : "s"} matched).`
-        : `${lifecycle === "one_time" ? "One-time import" : "Permanent source"} added; its first scan is queued (${detectedSummary}).`;
+      const lifecycleLabel =
+        lifecycle === "one_time" ? "one-time import" : "permanent source";
+      const capitalizedLifecycleLabel =
+        lifecycle === "one_time" ? "One-time import" : "Permanent source";
+      const messageText = reactivated
+        ? zeroMatch
+          ? `Zero-match ${lifecycleLabel} confirmed and reactivated; a fresh scan is queued (0 of ${rawCount} book${rawCount === 1 ? "" : "s"} matched).`
+          : `${capitalizedLifecycleLabel} reactivated; a fresh scan is queued (${detectedSummary}).`
+        : zeroMatch
+          ? `Zero-match ${lifecycleLabel} confirmed and added; its first scan is queued (0 of ${rawCount} book${rawCount === 1 ? "" : "s"} matched).`
+          : `${capitalizedLifecycleLabel} added; its first scan is queued (${detectedSummary}).`;
+      const deltaPayload = {
+        ...(sourceUpsert ? { sourceUpsert } : {}),
+        ...(reactivated && typeof sourceUpsert?.id === "number"
+          ? {
+              sourceToggle: {
+                id: sourceUpsert.id,
+                enabled: 1,
+                isDefault: false,
+                demotedCandidates: 0,
+                affectedRecommended: 0,
+                purgedDemo: 0,
+              },
+            }
+          : {}),
+        ...(candidateEligibility ? { candidateEligibility } : {}),
+      };
       return {
         message: messageText,
-        ...(sourceUpsert ? { delta: { sourceUpsert } } : {}),
+        ...(Object.keys(deltaPayload).length > 0 ? { delta: deltaPayload } : {}),
         ...(jobId ? { job_id: jobId } : {}),
         ...(jobId && typeof created?.id === "number" ? { source_id: created.id } : {}),
       };

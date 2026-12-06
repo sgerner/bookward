@@ -22,6 +22,7 @@ from pydantic import HttpUrl, TypeAdapter, ValidationError
 from .database import DEFAULT_SOURCE_URLS, rows, transaction
 from .ingestion import normalize_source_filters
 from .rebuild_scheduling import enqueue_followup_job
+from .quality import reconcile_reenabled_sources
 from .security import PublicTarget, redact_url, safe_error_message
 from . import security
 
@@ -442,6 +443,15 @@ def _fallback_hostname_title(normalized_url: str) -> str:
     return "Book feed"
 
 
+def _is_paused_custom_source(source: Mapping[str, Any]) -> bool:
+    return bool(
+        source.get("kind") == "web"
+        and not source.get("is_default")
+        and source.get("url") not in DEFAULT_SOURCE_URLS
+        and not source.get("enabled")
+    )
+
+
 def import_opml_sources(
     content: bytes,
     *,
@@ -450,7 +460,7 @@ def import_opml_sources(
     reject_inline_nyt_key: Callable[[str], None] | None = None,
     validate_url: Callable[[str], str] | None = None,
 ) -> dict[str, Any]:
-    """Parse an OPML upload, validate feeds, insert new sources, and queue one sync job."""
+    """Parse an OPML upload, validate feeds, insert or reactivate sources, and queue one sync job."""
 
     if lifecycle not in {"permanent", "one_time"}:
         raise ValueError("Source lifecycle must be 'permanent' or 'one_time'")
@@ -478,11 +488,20 @@ def import_opml_sources(
             raise ValueError(f"OPML exceeds the {OPML_MAX_UNIQUE_FEEDS}-feed limit")
 
     existing_urls: set[str] = set()
-    for existing in rows("SELECT url FROM sources"):
+    paused_custom_by_url: dict[str, dict[str, Any]] = {}
+    for existing in rows(
+        "SELECT id, name, url, kind, enabled, is_default FROM sources"
+    ):
         stored_url = str(existing["url"] or "").strip()
-        if stored_url:
+        if not stored_url:
+            continue
+        canonical_key = parse_url_once(stored_url)[0]
+        if _is_paused_custom_source(existing):
+            paused_custom_by_url.setdefault(stored_url, existing)
+            paused_custom_by_url.setdefault(canonical_key, existing)
+        else:
             existing_urls.add(stored_url)
-            existing_urls.add(parse_url_once(stored_url)[0])
+            existing_urls.add(canonical_key)
 
     url_validator = validate_url or security.validate_public_url
     is_default_public_validator = (
@@ -558,6 +577,8 @@ def import_opml_sources(
     )
 
     to_insert: list[tuple[str, str]] = []
+    to_reactivate: list[tuple[int, str, str]] = []
+    planned_reactivate_ids: set[int] = set()
     duplicates = 0
     skipped = 0
     skip_reasons: list[dict[str, str]] = []
@@ -601,6 +622,34 @@ def import_opml_sources(
             duplicates += 1
             continue
 
+        canonical_key = parse_url_once(raw_url)[0]
+        paused_source = (
+            paused_custom_by_url.get(raw_url)
+            or paused_custom_by_url.get(canonical_key)
+            or paused_custom_by_url.get(normalized_url)
+        )
+        if paused_source is not None:
+            paused_id = int(paused_source["id"])
+            if paused_id in planned_reactivate_ids:
+                duplicates += 1
+                continue
+            existing_name = str(paused_source.get("name") or "").strip()
+            reactivated_name = (
+                title[:100].strip()
+                if len(title) >= 2
+                else (
+                    existing_name
+                    if len(existing_name) >= 2
+                    else _fallback_hostname_title(normalized_url)
+                )
+            )
+            if len(reactivated_name) < 2:
+                reactivated_name = _fallback_hostname_title(normalized_url)
+            planned_reactivate_ids.add(paused_id)
+            to_reactivate.append((paused_id, reactivated_name, normalized_url))
+            existing_urls.add(normalized_url)
+            continue
+
         name = (
             title[:100].strip()
             if len(title) >= 2
@@ -613,7 +662,8 @@ def import_opml_sources(
         existing_urls.add(normalized_url)
 
     source_ids: list[int] = []
-    if to_insert:
+    reactivated_source_ids: list[int] = []
+    if to_insert or to_reactivate:
         filters_json = json.dumps(normalized_filters)
         with transaction() as con:
             for name, normalized_url in to_insert:
@@ -627,15 +677,57 @@ def import_opml_sources(
                         source_ids.append(int(cursor.lastrowid))
                 except sqlite3.IntegrityError:
                     duplicates += 1
+            for paused_id, reactivated_name, normalized_url in to_reactivate:
+                try:
+                    if lifecycle == "one_time":
+                        cursor = con.execute(
+                            "UPDATE sources SET name=?,url=?,enabled=1,lifecycle=?,filters=?,"
+                            "last_scanned_at=NULL,last_attempted_at=NULL "
+                            "WHERE id=? AND enabled=0",
+                            (
+                                reactivated_name,
+                                normalized_url,
+                                lifecycle,
+                                filters_json,
+                                paused_id,
+                            ),
+                        )
+                    else:
+                        cursor = con.execute(
+                            "UPDATE sources SET name=?,url=?,enabled=1,lifecycle=?,filters=? "
+                            "WHERE id=? AND enabled=0",
+                            (
+                                reactivated_name,
+                                normalized_url,
+                                lifecycle,
+                                filters_json,
+                                paused_id,
+                            ),
+                        )
+                    if cursor.rowcount > 0:
+                        reactivated_source_ids.append(paused_id)
+                    else:
+                        duplicates += 1
+                except sqlite3.IntegrityError:
+                    duplicates += 1
+            if reactivated_source_ids:
+                reconcile_reenabled_sources(con, reactivated_source_ids)
 
     imported = len(source_ids)
-    job_id = enqueue_followup_job("sync") if imported > 0 else None
+    reactivated = len(reactivated_source_ids)
+    job_id = (
+        enqueue_followup_job("sync")
+        if imported > 0 or reactivated > 0
+        else None
+    )
     return {
         "imported": imported,
+        "reactivated": reactivated,
         "duplicates": duplicates,
         "skipped": skipped,
         "skip_reasons": skip_reasons,
         "source_ids": source_ids,
+        "reactivated_source_ids": reactivated_source_ids,
         "lifecycle": lifecycle,
         "filters": normalized_filters,
         "job_id": job_id,

@@ -1303,3 +1303,364 @@ def test_opml_sync_promotes_permanent_redirects_and_autodiscovered_feeds_in_expo
     )
     assert atuan["source_url"] == "https://ephemeral-cdn.example/books/atuan"
     assert atuan["cover_url"] == "https://ephemeral-cdn.example/covers/atuan.jpg"
+
+
+def test_post_source_reactivates_paused_custom_feed_restores_eligibility_and_rejects_active_or_builtin_duplicates(
+    database, monkeypatch: pytest.MonkeyPatch
+):
+    _mock_public_dns(
+        monkeypatch,
+        {
+            "custom-revive.example": "93.184.216.50",
+            "locusmag.com": "93.184.216.51",
+        },
+    )
+    headers = authenticated_headers()
+    with TestClient(app) as client:
+        created = client.post(
+            "/api/sources",
+            headers=headers,
+            json={
+                "name": "Original Custom Feed",
+                "url": "https://custom-revive.example/feed.xml",
+                "lifecycle": "permanent",
+                "filters": {"include_genres": ["fantasy"], "exclude_genres": []},
+            },
+        )
+        assert created.status_code == 200, created.text
+        source_id = created.json()["id"]
+
+        with transaction() as con:
+            con.execute("DELETE FROM jobs")
+            rec_id = int(
+                con.execute(
+                    "INSERT INTO candidates(title,author,description,genres,score,explanation,status,source_id,normalized_key) "
+                    "VALUES(?,?,?,?,?,?,?,?,?)",
+                    (
+                        "The Forgotten Archive",
+                        "Ada Example",
+                        "A speculative novel.",
+                        json.dumps(["Science Fiction"]),
+                        82.0,
+                        json.dumps(["From Original Custom Feed"]),
+                        "recommended",
+                        source_id,
+                        "the forgotten archive::ada example",
+                    ),
+                ).lastrowid
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.9,metadata_confidence=0.85 WHERE candidate_id=?",
+                (rec_id,),
+            )
+            con.execute(
+                "INSERT OR REPLACE INTO candidate_sources(candidate_id,source_id,source_url) VALUES(?,?,?)",
+                (rec_id, source_id, "https://custom-revive.example/books/archive"),
+            )
+
+            passed_id = int(
+                con.execute(
+                    "INSERT INTO candidates(title,author,description,genres,score,explanation,status,source_id,normalized_key) "
+                    "VALUES(?,?,?,?,?,?,?,?,?)",
+                    (
+                        "Starlight Ledger",
+                        "Ada Example",
+                        "A space opera novel.",
+                        json.dumps(["Science Fiction"]),
+                        78.0,
+                        json.dumps(["From Original Custom Feed"]),
+                        "rejected",
+                        source_id,
+                        "starlight ledger::ada example",
+                    ),
+                ).lastrowid
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.88,metadata_confidence=0.85 WHERE candidate_id=?",
+                (passed_id,),
+            )
+            con.execute(
+                "INSERT OR REPLACE INTO candidate_sources(candidate_id,source_id,source_url) VALUES(?,?,?)",
+                (passed_id, source_id, "https://custom-revive.example/books/ledger"),
+            )
+
+        assert (
+            client.post(
+                f"/api/recommendations/{passed_id}/feedback",
+                headers=headers,
+                json={"action": "maybe_later"},
+            ).status_code
+            == 200
+        )
+
+        # Pause the custom source: row remains non-destructively in sources, recommended candidate demotes to 'new', and decision becomes ineligible.
+        paused = client.put(f"/api/sources/{source_id}/toggle", headers=headers)
+        assert paused.status_code == 200, paused.text
+        assert paused.json()["enabled"] == 0
+        assert row("SELECT status FROM candidates WHERE id=?", (rec_id,))["status"] == "new"
+        paused_patches = {
+            item["id"]: item for item in paused.json()["candidate_eligibility"]
+        }
+        assert paused_patches[passed_id]["source_enabled"] is False
+        assert paused_patches[passed_id]["source_filter_eligible"] is False
+
+        # Posting enabled=False for a paused custom source must still return 409.
+        disabled_dup = client.post(
+            "/api/sources",
+            headers=headers,
+            json={
+                "name": "Still Disabled",
+                "url": "https://custom-revive.example/feed.xml",
+                "enabled": False,
+            },
+        )
+        assert disabled_dup.status_code == 409
+
+        # Submitting the paused custom URL (even with canonical uppercase host + :443) reactivates in place!
+        revived = client.post(
+            "/api/sources",
+            headers=headers,
+            json={
+                "name": "Revived Sci-Fi Feed",
+                "url": "https://CUSTOM-REVIVE.example:443/feed.xml",
+                "weight": 1.5,
+                "lifecycle": "one_time",
+                "filters": {
+                    "include_genres": ["science fiction"],
+                    "exclude_genres": ["romance"],
+                },
+            },
+        )
+        assert revived.status_code == 200, revived.text
+        revived_body = revived.json()
+        assert revived_body["id"] == source_id
+        assert revived_body["reactivated"] is True
+        assert revived_body["job_id"] is not None
+        assert revived_body["source"]["id"] == source_id
+        assert revived_body["source"]["enabled"] == 1
+        assert revived_body["source"]["name"] == "Revived Sci-Fi Feed"
+        assert revived_body["source"]["lifecycle"] == "one_time"
+        assert revived_body["source"]["filters"] == {
+            "include_genres": ["science fiction"],
+            "exclude_genres": ["romance"],
+        }
+
+        # Non-destructive preservation: same source_id, historical candidate_sources intact, decision eligibility restored!
+        assert (
+            row("SELECT COUNT(*) count FROM candidate_sources WHERE source_id=?", (source_id,))[
+                "count"
+            ]
+            == 2
+        )
+        patches = {
+            item["id"]: item for item in revived_body["candidate_eligibility"]
+        }
+        assert patches[passed_id]["source_id"] == source_id
+        assert patches[passed_id]["source_enabled"] is True
+        assert patches[passed_id]["source_filter_eligible"] is True
+
+        queued = rows("SELECT id, kind, status FROM jobs WHERE kind=?", (f"source:{source_id}",))
+        assert len(queued) == 1
+        assert queued[0]["id"] == revived_body["job_id"]
+
+        # Submitting again while active must return 409.
+        active_dup = client.post(
+            "/api/sources",
+            headers=headers,
+            json={
+                "name": "Duplicate Active",
+                "url": "https://custom-revive.example/feed.xml",
+            },
+        )
+        assert active_dup.status_code == 409
+
+        # Pausing a bundled starter web source and posting its URL via /api/sources must still return 409.
+        default_src = row(
+            "SELECT id, url FROM sources WHERE url='https://openlibrary.org/subjects/mystery_and_detective_stories.json?limit=50'"
+        )
+        assert default_src is not None
+        with transaction() as con:
+            con.execute("UPDATE sources SET enabled=0 WHERE id=?", (default_src["id"],))
+        _mock_public_dns(
+            monkeypatch,
+            {
+                "custom-revive.example": "93.184.216.50",
+                "openlibrary.org": "93.184.216.52",
+            },
+        )
+        builtin_dup = client.post(
+            "/api/sources",
+            headers=headers,
+            json={
+                "name": "Attempt Default Override",
+                "url": default_src["url"],
+            },
+        )
+        assert builtin_dup.status_code == 409
+        assert (
+            row("SELECT enabled FROM sources WHERE id=?", (default_src["id"],))["enabled"]
+            == 0
+        )
+
+
+def test_opml_import_reactivates_paused_custom_sources_restores_eligibility_and_dedupes_sync_job(
+    database, monkeypatch: pytest.MonkeyPatch
+):
+    default_src = row(
+        "SELECT id, url FROM sources WHERE url='https://openlibrary.org/subjects/mystery_and_detective_stories.json?limit=50'"
+    )
+    assert default_src is not None
+    default_host = "openlibrary.org"
+    _mock_public_dns(
+        monkeypatch,
+        {
+            "paused-one.example": "93.184.216.61",
+            "paused-two.example": "93.184.216.62",
+            "already-active.example": "93.184.216.63",
+            default_host: "93.184.216.64",
+        },
+    )
+
+    headers = authenticated_headers()
+    with TestClient(app) as client:
+        s1 = client.post(
+            "/api/sources",
+            headers=headers,
+            json={"name": "Paused One", "url": "https://paused-one.example/rss.xml"},
+        ).json()["id"]
+        s2 = client.post(
+            "/api/sources",
+            headers=headers,
+            json={"name": "Paused Two", "url": "https://paused-two.example/atom.xml"},
+        ).json()["id"]
+        s_active = client.post(
+            "/api/sources",
+            headers=headers,
+            json={"name": "Active Three", "url": "https://already-active.example/rss.xml"},
+        ).json()["id"]
+
+        with transaction() as con:
+            con.execute(
+                "UPDATE sources SET enabled=0, last_scanned_at='2026-10-01T00:00:00Z' WHERE id IN (?,?,?)",
+                (s1, s2, default_src["id"]),
+            )
+            con.execute("DELETE FROM jobs")
+            cand_id = int(
+                con.execute(
+                    "INSERT INTO candidates(title,author,description,genres,score,explanation,status,source_id,normalized_key) "
+                    "VALUES(?,?,?,?,?,?,?,?,?)",
+                    (
+                        "OPML Restored Book",
+                        "Author One",
+                        "Restored when feed is re-enabled via OPML.",
+                        json.dumps(["Fantasy"]),
+                        84.0,
+                        json.dumps(["From Paused One"]),
+                        "hidden",
+                        s1,
+                        "opml restored book::author one",
+                    ),
+                ).lastrowid
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.9,metadata_confidence=0.85 WHERE candidate_id=?",
+                (cand_id,),
+            )
+            con.execute(
+                "INSERT OR REPLACE INTO candidate_sources(candidate_id,source_id,source_url) VALUES(?,?,?)",
+                (cand_id, s1, "https://paused-one.example/books/1"),
+            )
+            rejected_id = int(
+                con.execute(
+                    "INSERT INTO candidates(title,author,description,genres,score,explanation,status,source_id,normalized_key) "
+                    "VALUES(?,?,?,?,?,?,?,?,?)",
+                    (
+                        "OPML Passed Book",
+                        "Author Two",
+                        "Passed book whose eligibility updates.",
+                        json.dumps(["Fantasy"]),
+                        79.0,
+                        json.dumps(["From Paused Two"]),
+                        "maybe_later",
+                        s2,
+                        "opml passed book::author two",
+                    ),
+                ).lastrowid
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.88,metadata_confidence=0.85 WHERE candidate_id=?",
+                (rejected_id,),
+            )
+            con.execute(
+                "INSERT OR REPLACE INTO candidate_sources(candidate_id,source_id,source_url) VALUES(?,?,?)",
+                (rejected_id, s2, "https://paused-two.example/books/2"),
+            )
+
+        opml_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline type="rss" text="Revived One" xmlUrl="https://PAUSED-ONE.example:443/rss.xml" />
+    <outline type="rss" text="Duplicate One" xmlUrl="https://paused-one.example/rss.xml" />
+    <outline type="rss" text="" xmlUrl="https://paused-two.example/atom.xml" />
+    <outline type="rss" text="Active Three" xmlUrl="https://already-active.example/rss.xml" />
+    <outline type="rss" text="Paused Default" xmlUrl="{default_src['url']}" />
+  </body>
+</opml>
+""".encode("utf-8")
+
+        resp = client.post(
+            "/api/sources/opml",
+            headers=headers,
+            files={"file": ("reactivate.opml", opml_xml, "text/x-opml")},
+            data={
+                "lifecycle": "one_time",
+                "filters": json.dumps(
+                    {"include_genres": ["fantasy"], "exclude_genres": ["horror"]}
+                ),
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["imported"] == 0
+        assert body["reactivated"] == 2
+        assert body["reactivated_source_ids"] == [s1, s2]
+        assert body["duplicates"] == 3
+        assert body["skipped"] == 0
+        assert body["job_id"] is not None
+
+        # Exactly one deduplicated sync job queued
+        sync_jobs = rows("SELECT id, kind, status FROM jobs WHERE kind='sync'")
+        assert len(sync_jobs) == 1
+        assert sync_jobs[0]["id"] == body["job_id"]
+
+        # Reactivated custom rows kept their IDs, updated settings, and cleared one_time scan timestamps
+        updated_s1 = row("SELECT * FROM sources WHERE id=?", (s1,))
+        updated_s2 = row("SELECT * FROM sources WHERE id=?", (s2,))
+        assert updated_s1["enabled"] == 1
+        assert updated_s1["name"] == "Revived One"
+        assert updated_s1["lifecycle"] == "one_time"
+        assert updated_s1["last_scanned_at"] is None
+        assert json.loads(updated_s1["filters"]) == {
+            "include_genres": ["fantasy"],
+            "exclude_genres": ["horror"],
+        }
+        assert updated_s2["enabled"] == 1
+        assert updated_s2["name"] == "Paused Two"  # preserved existing name when OPML title was empty
+        assert updated_s2["lifecycle"] == "one_time"
+
+        # Active source untouched and paused default source NOT reactivated
+        assert row("SELECT enabled FROM sources WHERE id=?", (s_active,))["enabled"] == 1
+        assert (
+            row("SELECT enabled FROM sources WHERE id=?", (default_src["id"],))["enabled"]
+            == 0
+        )
+
+        # Hidden candidate with positive score restored to 'recommended' and candidate_eligibility patches returned
+        assert (
+            row("SELECT status FROM candidates WHERE id=?", (cand_id,))["status"]
+            == "recommended"
+        )
+        patches = {item["id"]: item for item in body["candidate_eligibility"]}
+        assert patches[rejected_id]["source_id"] == s2
+        assert patches[rejected_id]["source_enabled"] is True
+        assert patches[rejected_id]["source_filter_eligible"] is True

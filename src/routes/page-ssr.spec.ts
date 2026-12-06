@@ -2521,4 +2521,401 @@ describe("+page.svelte URL state & Read history initial render", () => {
     expect(remoteForm).toContain("AFTERWORD_EMBEDDING_ALLOWED_HOSTS");
     expect(remoteForm).toContain("Already configured · leave blank to keep");
   });
+
+  it("renders Sources triage controls, health-first ordering, Refresh all states, header sync tooltip, and OPML reactivation summary", async () => {
+    mockPage.url = new URL("http://bookward.test/?view=sources");
+    mockPage.shallow = null;
+
+    const raw = createPageData();
+    raw.sources = [
+      {
+        id: 10,
+        name: "Paused Archive",
+        label: "Paused Archive",
+        url: "https://archive.example/rss.xml",
+        enabled: 0,
+        kind: "web",
+        is_default: 0,
+        is_custom: true,
+        lifecycle: "permanent",
+        filters: { include_genres: [], exclude_genres: [] },
+        last_status: "error:Connection refused",
+        last_scanned_at: null,
+        last_attempted_at: null,
+      },
+      {
+        id: 11,
+        name: "Healthy Indie",
+        label: "Healthy Indie",
+        url: "https://indie.example/books.xml",
+        enabled: 1,
+        kind: "web",
+        is_default: 0,
+        is_custom: true,
+        lifecycle: "permanent",
+        filters: { include_genres: [], exclude_genres: [] },
+        last_status: "ok:12",
+        last_scanned_at: "2026-10-12T10:00:00Z",
+        last_attempted_at: "2026-10-12T10:00:00Z",
+      },
+      {
+        id: 12,
+        name: "Empty Warning Feed",
+        label: "Empty Warning Feed",
+        url: "https://empty.example/atom.xml",
+        enabled: 1,
+        kind: "web",
+        is_default: 0,
+        is_custom: true,
+        lifecycle: "permanent",
+        filters: { include_genres: [], exclude_genres: [] },
+        last_status: "empty:0",
+        last_scanned_at: "2026-10-11T10:00:00Z",
+        last_attempted_at: "2026-10-12T10:00:00Z",
+      },
+      {
+        id: 13,
+        name: "Broken Endpoint",
+        label: "Broken Endpoint",
+        url: "https://broken.example/feed.xml",
+        enabled: 1,
+        kind: "web",
+        is_default: 0,
+        is_custom: true,
+        lifecycle: "permanent",
+        filters: { include_genres: [], exclude_genres: [] },
+        last_status: "error:Client error '404 Not Found'",
+        last_scanned_at: "2026-10-09T10:00:00Z",
+        last_attempted_at: "2026-10-12T10:00:00Z",
+      },
+    ] as never;
+
+    const data = await load({
+      url: mockPage.url,
+      data: raw as never,
+    } as never);
+    const { body } = render(Page, {
+      props: {
+        data: data as never,
+        form: null,
+      },
+    });
+
+    expect(body).toContain('id="sources-search-input"');
+    expect(body).toContain('aria-label="Filter sources by status"');
+    expect(body).toContain(
+      'title="Refresh all active feeds and recommendations"',
+    );
+    expect(body).toMatch(
+      /action="\?\/runSync"[\s\S]*?aria-disabled="false"[\s\S]*?Refresh all/,
+    );
+
+    const errorIdx = body.indexOf("Broken Endpoint");
+    const warningIdx = body.indexOf("Empty Warning Feed");
+    const demoIdx = body.indexOf("Bookward demo books");
+    const healthyIdx = body.indexOf("Healthy Indie");
+    const pausedIdx = body.indexOf("Paused Archive");
+    expect(errorIdx).toBeGreaterThan(-1);
+    expect(errorIdx).toBeLessThan(warningIdx);
+    expect(warningIdx).toBeLessThan(demoIdx);
+    expect(demoIdx).toBeLessThan(healthyIdx);
+    expect(healthyIdx).toBeLessThan(pausedIdx);
+
+    // Sync pending: header tooltip and Sources Refresh all button reflect running sync
+    const pendingRender = render(Page, {
+      props: {
+        data: data as never,
+        form: {
+          pending: true,
+          message: "Refresh is still running.",
+          job_id: "00000000-0000-4000-8000-000000000099",
+        } as never,
+      },
+    });
+    expect(pendingRender.body).toContain(
+      'title="Refreshing active feeds and recommendations…"',
+    );
+    expect(pendingRender.body).toMatch(
+      /action="\?\/runSync"[\s\S]*?aria-disabled="true"[\s\S]*?aria-busy="true"[\s\S]*?Refresh all/,
+    );
+
+    // Zero active sources: Refresh all button is natively disabled
+    const zeroActiveRaw = createPageData();
+    zeroActiveRaw.profile.default_source_enabled = 0;
+    zeroActiveRaw.sources = [
+      {
+        id: 10,
+        name: "Paused Archive",
+        label: "Paused Archive",
+        url: "https://archive.example/rss.xml",
+        enabled: 0,
+        kind: "web",
+        is_default: 0,
+        is_custom: true,
+        lifecycle: "permanent",
+        filters: { include_genres: [], exclude_genres: [] },
+        last_status: null,
+        last_scanned_at: null,
+        last_attempted_at: null,
+      },
+    ] as never;
+    const zeroActiveData = await load({
+      url: mockPage.url,
+      data: zeroActiveRaw as never,
+    } as never);
+    const zeroActiveRender = render(Page, {
+      props: {
+        data: zeroActiveData as never,
+        form: null,
+      },
+    });
+    expect(zeroActiveRender.body).toMatch(
+      /action="\?\/runSync"[\s\S]*?<button[^>]*disabled[^>]*aria-disabled="true"[\s\S]*?Refresh all/,
+    );
+
+    // OPML reactivation summary in banner and StatusRegion
+    const opmlReactivatedRender = render(Page, {
+      props: {
+        data: data as never,
+        form: {
+          message:
+            "Added 1 permanent source and reactivated 2 paused permanent sources; background scan queued.",
+          opmlImport: {
+            imported: 1,
+            reactivated: 2,
+            duplicates: 1,
+            skipped: 0,
+            skipReasons: [],
+          },
+        } as never,
+      },
+    });
+    expect(opmlReactivatedRender.body).toContain(
+      "1 added · 2 reactivated · 1 duplicate · 0 skipped",
+    );
+  })
+
+  it(
+    "filters Sources client-side by search and status chips across lifecycle tabs with zero network requests and live StatusRegion announcements",
+    async () => {
+      mockPage.url = new URL("http://bookward.test/?view=sources");
+      mockPage.shallow = null;
+
+      const rawData = createPageData();
+      rawData.sources = [
+        {
+          id: 21,
+          name: "Healthy Sci-Fi",
+          label: "Healthy Sci-Fi",
+          url: "https://scifi.example/rss.xml",
+          enabled: 1,
+          kind: "web",
+          is_default: 0,
+          is_custom: true,
+          lifecycle: "permanent",
+          filters: { include_genres: [], exclude_genres: [] },
+          last_status: "ok:15",
+          last_scanned_at: "2026-10-12T10:00:00Z",
+          last_attempted_at: "2026-10-12T10:00:00Z",
+        },
+        {
+          id: 22,
+          name: "Broken Magazine",
+          label: "Broken Magazine",
+          url: "https://broken-mag.example/feed.xml",
+          enabled: 1,
+          kind: "web",
+          is_default: 0,
+          is_custom: true,
+          lifecycle: "permanent",
+          filters: { include_genres: [], exclude_genres: [] },
+          last_status: "error:Timeout",
+          last_scanned_at: null,
+          last_attempted_at: "2026-10-12T10:00:00Z",
+        },
+        {
+          id: 23,
+          name: "Paused Awards",
+          label: "Paused Awards",
+          url: "https://awards.example/atom.xml",
+          enabled: 0,
+          kind: "web",
+          is_default: 0,
+          is_custom: true,
+          lifecycle: "permanent",
+          filters: { include_genres: [], exclude_genres: [] },
+          last_status: "ok:8",
+          last_scanned_at: "2026-10-01T10:00:00Z",
+          last_attempted_at: "2026-10-01T10:00:00Z",
+        },
+        {
+          id: 24,
+          name: "Seasonal Roundup",
+          label: "Seasonal Roundup",
+          url: "https://seasonal.example/2026.xml",
+          enabled: 1,
+          kind: "web",
+          is_default: 0,
+          is_custom: true,
+          lifecycle: "one_time",
+          filters: { include_genres: [], exclude_genres: [] },
+          last_status: "filtered:0",
+          last_scanned_at: null,
+          last_attempted_at: "2026-10-12T10:00:00Z",
+        },
+        {
+          id: 25,
+          name: "Paused Summer List",
+          label: "Paused Summer List",
+          url: "pasted://25",
+          enabled: 0,
+          kind: "pasted",
+          is_default: 0,
+          is_custom: true,
+          lifecycle: "permanent",
+          filters: { include_genres: [], exclude_genres: [] },
+          last_status: "ok:4",
+          last_scanned_at: "2026-10-05T10:00:00Z",
+          last_attempted_at: "2026-10-05T10:00:00Z",
+        },
+      ] as never;
+
+      const domData = await load({
+        url: mockPage.url,
+        data: rawData as never,
+      } as never);
+
+      const bundle = await compileSvelteClientBundle({
+        entryFile: "src/routes/__sources_triage_entry.ts",
+        includeTailwindAndLayoutCss: false,
+        files: {
+          "src/routes/__sources_triage_entry.ts": `
+            import { mount } from 'svelte';
+            import Page from './+page.svelte';
+            import { page } from '$app/state';
+
+            window.__triageFetchCalls = [];
+            window.fetch = async (input) => {
+              const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+              window.__triageFetchCalls.push(url);
+              return new Response('{}', {
+                status: 202,
+                headers: { 'content-type': 'application/json' },
+              });
+            };
+            navigator.sendBeacon = () => true;
+
+            const initialUrl = new URL('http://bookward.test/?view=sources');
+            window.history.replaceState({}, '', initialUrl.toString());
+            page.url = initialUrl;
+            page.data = ${JSON.stringify(domData)};
+            mount(Page, {
+              target: document.getElementById('app'),
+              props: { data: page.data, form: null },
+            });
+          `,
+        },
+      });
+
+      const session = await CdpBrowserSession.launch({ width: 1024, height: 768 });
+      try {
+        await session.loadBundle(bundle);
+        const result = await session.evaluate<{
+          initialHeadings: string[];
+          attentionHeadings: string[];
+          attentionAnnouncement: string;
+          urlSearchHeadings: string[];
+          oneTimeAttentionHeadings: string[];
+          oneTimeAnnouncement: string;
+          pastedSearchByInternalUrlHeadings: string[];
+          fetchCalls: string[];
+        }>(`
+          (async () => {
+            await new Promise((r) => setTimeout(r, 30));
+            const panelHeadings = () =>
+              Array.from(document.querySelectorAll('#sources-active-panel h3')).map((h) =>
+                (h.textContent ?? '').trim(),
+              );
+            const liveStatuses = () =>
+              Array.from(document.querySelectorAll('[role="status"]'))
+                .map((el) => (el.textContent ?? '').trim())
+                .filter(Boolean)
+                .join(' | ');
+            const clickChip = (label) => {
+              const btn = Array.from(
+                document.querySelectorAll('[aria-label="Filter sources by status"] button'),
+              ).find((b) => (b.textContent ?? '').includes(label));
+              btn?.click();
+            };
+
+            const initialHeadings = panelHeadings();
+
+            clickChip('Needs attention');
+            await new Promise((r) => setTimeout(r, 40));
+            const attentionHeadings = panelHeadings();
+            const attentionAnnouncement = liveStatuses();
+
+            clickChip('All');
+            await new Promise((r) => setTimeout(r, 20));
+            const searchInput = document.getElementById('sources-search-input');
+            searchInput.value = 'AWARDS.EXAMPLE';
+            searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+            await new Promise((r) => setTimeout(r, 220));
+            const urlSearchHeadings = panelHeadings();
+
+            const clearBtn = document.querySelector('[aria-label="Clear source search"]');
+            clearBtn?.click();
+            await new Promise((r) => setTimeout(r, 30));
+
+            document.getElementById('sources-panel-tab-one_time')?.click();
+            await new Promise((r) => setTimeout(r, 30));
+            clickChip('Needs attention');
+            await new Promise((r) => setTimeout(r, 40));
+            const oneTimeAttentionHeadings = panelHeadings();
+            const oneTimeAnnouncement = liveStatuses();
+
+            clickChip('All');
+            document.getElementById('sources-panel-tab-pasted')?.click();
+            await new Promise((r) => setTimeout(r, 30));
+            searchInput.value = 'pasted://';
+            searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+            await new Promise((r) => setTimeout(r, 60));
+            const pastedSearchByInternalUrlHeadings = panelHeadings();
+
+            return {
+              initialHeadings,
+              attentionHeadings,
+              attentionAnnouncement,
+              urlSearchHeadings,
+              oneTimeAttentionHeadings,
+              oneTimeAnnouncement,
+              pastedSearchByInternalUrlHeadings,
+              fetchCalls: window.__triageFetchCalls,
+            };
+          })()
+        `);
+
+        expect(result.initialHeadings).toEqual([
+          "Broken Magazine",
+          "Bookward demo books",
+          "Healthy Sci-Fi",
+          "Paused Awards",
+        ]);
+        expect(result.attentionHeadings).toEqual(["Broken Magazine"]);
+        expect(result.attentionAnnouncement).toContain(
+          "1 of 4 permanent sources matches these filters.",
+        );
+        expect(result.urlSearchHeadings).toEqual(["Paused Awards"]);
+        expect(result.oneTimeAttentionHeadings).toEqual(["Seasonal Roundup"]);
+        expect(result.oneTimeAnnouncement).toContain(
+          "1 of 1 one-time import matches these filters.",
+        );
+        expect(result.pastedSearchByInternalUrlHeadings).toEqual([]);
+        expect(result.fetchCalls).toEqual([]);
+      } finally {
+        await session.close();
+      }
+    },
+    30_000,
+  )
 });
