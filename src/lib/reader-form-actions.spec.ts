@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { READ_DATE_INPUT_VALIDATION_MESSAGE } from '#lib/reading-history-dates.js';
 import {
 	createLibrarrWaitlistSubmit,
 	createMarkReadSubmit,
@@ -1421,5 +1422,338 @@ describe('Undo decision form enhancement', () => {
 		expect(updateFailure).not.toHaveBeenCalled();
 		expect(errors.at(-1)).toBe('Librarr request failed: upstream unavailable');
 		expect(pendingCalls.at(-1)).toEqual(['import-42', false]);
+	});
+});
+
+describe('Consolidated optimistic submit lifecycle parity', () => {
+	it('cancels invalid read_at badInput before pending checks in createMarkReadSubmit and populates timezone when valid', async () => {
+		const errors: string[] = [];
+		const isPending = vi.fn(() => true);
+		const setPending = vi.fn();
+		const startOptimistic = vi.fn();
+		const flushTelemetry = vi.fn();
+
+		const submit = createMarkReadSubmit({
+			bookId: 55,
+			isPending,
+			setError: (msg) => errors.push(msg),
+			setPending,
+			startOptimistic,
+			onSuccess: vi.fn(),
+			flushTelemetry
+		});
+
+		const cancelInvalid = vi.fn();
+		const badDateForm = {
+			querySelector: (selector: string) =>
+				selector === 'input[name="read_at"]' ? { validity: { badInput: true } } : null
+		} as unknown as HTMLFormElement;
+
+		expect(
+			submit({
+				formData: new FormData(),
+				formElement: badDateForm,
+				submitter: null,
+				cancel: cancelInvalid
+			} as never)
+		).toBeUndefined();
+		expect(cancelInvalid).toHaveBeenCalledTimes(1);
+		expect(errors).toEqual([READ_DATE_INPUT_VALIDATION_MESSAGE]);
+		expect(isPending).not.toHaveBeenCalled();
+		expect(setPending).not.toHaveBeenCalled();
+		expect(startOptimistic).not.toHaveBeenCalled();
+		expect(flushTelemetry).not.toHaveBeenCalled();
+
+		// Valid date input populates blank timezone and proceeds through lifecycle
+		isPending.mockReturnValue(false);
+		const validFormData = new FormData();
+		const validDateForm = {
+			querySelector: () => ({ validity: { badInput: false } })
+		} as unknown as HTMLFormElement;
+		const onSuccessResult = vi.fn();
+		const validSubmit = createMarkReadSubmit({
+			bookId: 55,
+			isPending,
+			setError: (msg) => errors.push(msg),
+			setPending,
+			startOptimistic,
+			onSuccess: vi.fn(),
+			onSuccessResult
+		});
+
+		const callback = validSubmit({
+			formData: validFormData,
+			formElement: validDateForm,
+			submitter: null
+		} as never);
+		expect(String(validFormData.get('timezone') ?? '').trim().length).toBeGreaterThan(0);
+
+		await (callback as (arg: unknown) => Promise<void>)({
+			update: vi.fn().mockResolvedValue(undefined),
+			result: { type: 'success', status: 200, data: { message: 'Marked Read.' } }
+		});
+		expect(onSuccessResult).toHaveBeenCalledWith({ message: 'Marked Read.' });
+	});
+
+	it('swallows startOptimistic, rollback, and flushTelemetry failures across all four optimistic enhancers', async () => {
+		// 1. createMarkReadSubmit: rejected flushTelemetry + thrown startOptimistic on success, and thrown rollback on failure
+		const markReadSuccess = vi.fn();
+		const markReadErrors: string[] = [];
+		const markReadSubmit = createMarkReadSubmit({
+			bookId: 101,
+			setError: (msg) => markReadErrors.push(msg),
+			setPending: vi.fn(),
+			startOptimistic: () => {
+				throw new Error('optimistic snapshot failed');
+			},
+			flushTelemetry: async () => {
+				throw new Error('telemetry flush rejected');
+			},
+			onSuccess: markReadSuccess
+		});
+		const runMarkRead = markReadSubmit({ formData: new FormData(), submitter: null } as never);
+		await (runMarkRead as (arg: unknown) => Promise<void>)({
+			update: vi.fn().mockResolvedValue(undefined),
+			result: { type: 'success', status: 200, data: { ok: true } }
+		});
+		expect(markReadSuccess).toHaveBeenCalledTimes(1);
+		expect(markReadErrors).toEqual(['']);
+
+		const markReadRollbackThrow = createMarkReadSubmit({
+			bookId: 102,
+			setError: (msg) => markReadErrors.push(msg),
+			setPending: vi.fn(),
+			startOptimistic: () => ({
+				rollback: () => {
+					throw new Error('rollback crashed');
+				}
+			}),
+			flushTelemetry: () => {
+				throw new Error('sync telemetry throw');
+			},
+			onSuccess: vi.fn()
+		});
+		const runMarkReadFail = markReadRollbackThrow({
+			formData: new FormData(),
+			submitter: null
+		} as never);
+		await (runMarkReadFail as (arg: unknown) => Promise<void>)({
+			update: vi.fn(),
+			result: { type: 'failure', status: 500, data: { message: 'Save failed' } }
+		});
+		expect(markReadErrors.at(-1)).toBe('Save failed');
+
+		// 2. createLibrarrWaitlistSubmit: rejected flushTelemetry + thrown rollback + reloadWorkspace ordering
+		const librarrOrder: string[] = [];
+		const librarrErrors: string[] = [];
+		const librarrSubmit = createLibrarrWaitlistSubmit({
+			bookId: 103,
+			setError: (msg) => librarrErrors.push(msg),
+			setMessage: (msg) => librarrOrder.push(`message:${msg}`),
+			setPending: (_k, val) => librarrOrder.push(`pending:${val}`),
+			startOptimistic: () => {
+				librarrOrder.push('startOptimistic');
+				return {
+					commit: () => librarrOrder.push('commit'),
+					rollback: () => {
+						throw new Error('librarr rollback failed');
+					}
+				};
+			},
+			flushTelemetry: async () => {
+				librarrOrder.push('flushTelemetry');
+				throw new Error('librarr telemetry rejected');
+			},
+			onBeforeReload: () => librarrOrder.push('onBeforeReload'),
+			reloadWorkspace: async () => {
+				librarrOrder.push('reloadWorkspace');
+			},
+			onSuccess: () => librarrOrder.push('onSuccess')
+		});
+		const runLibrarrOk = librarrSubmit({
+			action: new URL('http://bookward.test/?/importLibrar'),
+			formData: new FormData(),
+			submitter: null
+		} as never);
+		await (runLibrarrOk as (arg: unknown) => Promise<void>)({
+			update: vi.fn(async (opts: unknown) => {
+				librarrOrder.push(`update:${JSON.stringify(opts)}`);
+			}),
+			result: {
+				type: 'success',
+				status: 200,
+				data: { reloadWorkspace: true }
+			}
+		});
+		expect(librarrOrder).toEqual([
+			'message:',
+			'pending:true',
+			'startOptimistic',
+			'flushTelemetry',
+			'onBeforeReload',
+			'reloadWorkspace',
+			'update:{"reset":false,"navigate":false,"invalidateAll":false}',
+			'message:Book added to the Librarr wishlist.',
+			'onSuccess',
+			'commit',
+			'pending:false'
+		]);
+
+		const runLibrarrFail = librarrSubmit({
+			action: new URL('http://bookward.test/?/importLibrar'),
+			formData: new FormData(),
+			submitter: null
+		} as never);
+		await (runLibrarrFail as (arg: unknown) => Promise<void>)({
+			update: vi.fn(),
+			result: { type: 'failure', status: 503, data: {} }
+		});
+		expect(librarrErrors.at(-1)).toBe('Librarr could not waitlist that book.');
+
+		// 3. createUndoDecisionSubmit: rejected flushTelemetry + thrown rollback still clears undo key on success and announces on failure
+		const undoCleared: string[] = [];
+		const undoSubmit = createUndoDecisionSubmit({
+			key: 'undo-104',
+			setPending: vi.fn(),
+			startOptimistic: () => ({
+				rollback: () => {
+					throw new Error('undo rollback failed');
+				}
+			}),
+			clearUndoKey: (key) => undoCleared.push(key),
+			announceError: vi.fn(),
+			flushTelemetry: () => Promise.reject(new Error('undo telemetry failed'))
+		});
+		const runUndo = undoSubmit({ formData: new FormData(), submitter: null } as never);
+		await (runUndo as (arg: unknown) => Promise<void>)({
+			update: vi.fn().mockResolvedValue(undefined),
+			result: { type: 'success', status: 200, data: {} }
+		});
+		expect(undoCleared).toEqual(['undo-104']);
+
+		// 4. createPendingActionSubmit: refreshWorkspace fallback + non-Error thrown update() fallback message
+		const pendingAnnounced: string[] = [];
+		const refreshWorkspace = vi.fn().mockResolvedValue(undefined);
+		const pendingSubmit = createPendingActionSubmit({
+			key: 'sync',
+			setPending: vi.fn(),
+			announceError: (msg) => pendingAnnounced.push(msg),
+			refreshWorkspace,
+			startOptimistic: () => ({
+				rollback: () => {
+					throw new Error('pending rollback failed');
+				}
+			}),
+			flushTelemetry: () => Promise.reject(new Error('pending telemetry failed'))
+		});
+		const runPendingThrow = pendingSubmit({
+			action: new URL('http://bookward.test/?/runSync'),
+			formData: new FormData(),
+			submitter: null
+		} as never);
+		await (runPendingThrow as (arg: unknown) => Promise<void>)({
+			update: vi.fn().mockRejectedValue('non-error rejection'),
+			result: { type: 'success', status: 200, data: { reloadWorkspace: true } }
+		});
+		expect(refreshWorkspace).toHaveBeenCalledTimes(1);
+		expect(pendingAnnounced).toEqual([
+			'The request could not be completed. Your change was reverted.'
+		]);
+	});
+
+	it('restores submitter focus only on failure in createMarkReadSubmit and on both outcomes with submit fallback in createLibrarrWaitlistSubmit', async () => {
+		function createMockFocusEnv() {
+			const body = { tagName: 'BODY' };
+			const doc = {
+				body,
+				activeElement: null as unknown,
+				querySelector: vi.fn(() => null)
+			};
+			const makeButton = (disabled = false) => {
+				const btn = {
+					tagName: 'BUTTON',
+					isConnected: true,
+					disabled,
+					tabIndex: 0,
+					getAttribute: () => null,
+					focus: vi.fn(() => {
+						doc.activeElement = btn;
+					})
+				};
+				return btn;
+			};
+			return { doc, body, makeButton };
+		}
+
+		// createMarkReadSubmit: skips focus restore on success (modal closes), restores submitter on failure when focus dropped to body
+		const markEnv = createMockFocusEnv();
+		const markBtn = markEnv.makeButton();
+		markEnv.doc.activeElement = markBtn;
+		const markForm = { ownerDocument: markEnv.doc } as unknown as HTMLFormElement;
+		const markSubmit = createMarkReadSubmit({
+			bookId: 201,
+			setError: vi.fn(),
+			setPending: vi.fn(),
+			startOptimistic: () => ({}),
+			onSuccess: vi.fn()
+		});
+
+		const runMarkSuccess = markSubmit({
+			formData: new FormData(),
+			formElement: markForm,
+			submitter: markBtn as unknown as HTMLElement
+		} as never);
+		markEnv.doc.activeElement = markEnv.body;
+		await (runMarkSuccess as (arg: unknown) => Promise<void>)({
+			update: vi.fn().mockResolvedValue(undefined),
+			result: { type: 'success', status: 200, data: {} }
+		});
+		expect(markBtn.focus).not.toHaveBeenCalled();
+
+		markEnv.doc.activeElement = markBtn;
+		const runMarkFailure = markSubmit({
+			formData: new FormData(),
+			formElement: markForm,
+			submitter: markBtn as unknown as HTMLElement
+		} as never);
+		markEnv.doc.activeElement = markEnv.body;
+		await (runMarkFailure as (arg: unknown) => Promise<void>)({
+			update: vi.fn(),
+			result: { type: 'failure', status: 500, data: { message: 'Engine offline' } }
+		});
+		expect(markBtn.focus).toHaveBeenCalledWith({ preventScroll: true });
+		expect(markEnv.doc.activeElement).toBe(markBtn);
+
+		// createLibrarrWaitlistSubmit: restores focus after success, falling back to enabled submit button when submitter became disabled
+		const librarrEnv = createMockFocusEnv();
+		const primarySubmitter = librarrEnv.makeButton(false);
+		const fallbackSubmitBtn = librarrEnv.makeButton(false);
+		librarrEnv.doc.activeElement = primarySubmitter;
+		const librarrForm = {
+			ownerDocument: librarrEnv.doc,
+			querySelector: (selector: string) =>
+				selector === 'button[type="submit"]:not(:disabled)' ? fallbackSubmitBtn : null
+		} as unknown as HTMLFormElement;
+		const librarrSubmit = createLibrarrWaitlistSubmit({
+			bookId: 202,
+			setError: vi.fn(),
+			setPending: vi.fn()
+		});
+
+		const runLibrarrSuccess = librarrSubmit({
+			action: new URL('http://bookward.test/?/importLibrar'),
+			formData: new FormData(),
+			formElement: librarrForm,
+			submitter: primarySubmitter as unknown as HTMLElement
+		} as never);
+		primarySubmitter.disabled = true;
+		librarrEnv.doc.activeElement = librarrEnv.body;
+		await (runLibrarrSuccess as (arg: unknown) => Promise<void>)({
+			update: vi.fn().mockResolvedValue(undefined),
+			result: { type: 'success', status: 200, data: { message: 'Waitlisted.' } }
+		});
+		expect(primarySubmitter.focus).not.toHaveBeenCalled();
+		expect(fallbackSubmitBtn.focus).toHaveBeenCalledWith({ preventScroll: true });
+		expect(librarrEnv.doc.activeElement).toBe(fallbackSubmitBtn);
 	});
 });
