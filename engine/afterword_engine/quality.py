@@ -63,7 +63,6 @@ from .database import (
 from .event_reversals import event_not_undone_feedback_sql, feedback_active_sql
 from .http_bounds import JSON_CONTENT_TYPES, stream_response_async
 from .identity import (
-    AsymmetricIdentityLookup,
     ReadIdentityIndex,
     WorkIdentityIndex,
     _AUTHOR_SUFFIXES,
@@ -72,12 +71,8 @@ from .identity import (
     _title_for_catalog_query,
     _title_without_format_suffix,
     book_author_identity_key,
-    book_identity,
-    book_identity_match_index,
     book_openlibrary_work_id,
     book_row_exact_and_prefix_match_keys,
-    book_row_identity_match_keys,
-    book_rows_match_asymmetrically,
     canonical_part,
     normalize_key,
     extract_series_info,

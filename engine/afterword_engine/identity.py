@@ -937,22 +937,6 @@ def _split_title_match_keys(value: object) -> tuple[set[str], set[str]]:
     return _split_title_match_keys_uncached(value)
 
 
-def _title_match_keys(value: object) -> set[str]:
-    """Return the full title and a safe subtitle-free comparison key.
-
-    Catalogs frequently disagree about whether a subtitle is included. The
-    prefix is accepted for subtitle-shaped, article-led extensions when the
-    base has at least three words, or two words with one unusually distinctive
-    long word, and for explicit genre or edition subtitles on shorter titles.
-    Number-led series titles such as ``The Lord of the Rings: The Two Towers``
-    are kept distinct, as are short series titles such as ``Dune`` and ``Dune:
-    Messiah``.
-    """
-
-    exact_keys, prefix_keys = _split_title_match_keys(value)
-    return exact_keys | prefix_keys
-
-
 def _quality_isbn_usable(item) -> bool:
     """Whether ``quality_isbn13`` / ``quality_isbn10`` may participate in dedupe.
 
@@ -1156,26 +1140,6 @@ def _author_title_keys_from_state(
     return set()
 
 
-def _author_title_keys_for_row(
-    title_keys: set[str],
-    author: object,
-    additional_authors: object = "",
-    *,
-    include_individual_contributors: bool = True,
-) -> set[tuple[str, str]]:
-    if not title_keys:
-        return set()
-    author_keys, unknown_author_key = _author_identity_state(
-        author, additional_authors
-    )
-    return _author_title_keys_from_state(
-        title_keys,
-        author_keys,
-        unknown_author_key,
-        include_individual_contributors=include_individual_contributors,
-    )
-
-
 def _parse_row_identity(
     item,
 ) -> tuple[
@@ -1368,12 +1332,6 @@ class WorkIdentityIndex:
         return key in self.exact_keys or key in self.prefix_keys
 
 
-def book_rows_match_identity(left, right) -> bool:
-    """Return whether two rows describe the same work under two-tier matching."""
-
-    return book_rows_match_asymmetrically(left, right)
-
-
 def book_row_identity_match_keys(item) -> WorkIdentityIndex:
     """Return two-tier exact and prefix identity keys for a read, shelf, or candidate row."""
 
@@ -1510,29 +1468,6 @@ class AsymmetricIdentityLookup:
             any_match_keys=frozenset(any_keys_set),
             rows_by_exact_key={key: tuple(rows) for key, rows in by_exact.items()},
             rows_by_any_key={key: tuple(rows) for key, rows in by_any.items()},
-        )
-
-    @classmethod
-    def from_precomputed_keys(
-        cls,
-        key_pairs: Iterable[
-            tuple[
-                set[tuple[str, ...]] | frozenset[tuple[str, ...]],
-                set[tuple[str, ...]] | frozenset[tuple[str, ...]],
-            ]
-        ],
-    ) -> "AsymmetricIdentityLookup":
-        exact_keys_set: set[tuple[str, ...]] = set()
-        any_keys_set: set[tuple[str, ...]] = set()
-        for item_exact, item_prefix in key_pairs:
-            exact_keys_set.update(item_exact)
-            any_keys_set.update(item_exact)
-            any_keys_set.update(item_prefix)
-        return cls(
-            exact_match_keys=frozenset(exact_keys_set),
-            any_match_keys=frozenset(any_keys_set),
-            rows_by_exact_key={},
-            rows_by_any_key={},
         )
 
     def __bool__(self) -> bool:

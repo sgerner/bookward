@@ -30,9 +30,7 @@ from afterword_engine.exploration import epsilon_tail_explore
 from afterword_engine.identity import (
     ReadIdentityIndex,
     book_identity,
-    book_identity_match_index,
     book_row_exact_and_prefix_match_keys,
-    book_row_identity_match_keys,
 )
 from afterword_engine.ingestion import read_identity_rows_with_current_verified_work_ids
 from afterword_engine.quality import active_decision_identity_index

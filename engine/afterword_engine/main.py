@@ -292,7 +292,6 @@ from .identity import (
     _split_title_match_keys,
     book_author_identity_key,
     book_identity,
-    book_identity_match_index,
     book_openlibrary_work_id,
     book_row_author_identity_keys,
     book_row_exact_and_prefix_match_keys,

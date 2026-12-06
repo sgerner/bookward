@@ -24,7 +24,7 @@ from afterword_engine.event_reversals import (
     is_feedback_undone,
     parse_undo_feedback_event_id,
 )
-from afterword_engine.identity import ReadIdentityIndex, book_identity
+from afterword_engine.identity import ReadIdentityIndex
 from afterword_engine.ingestion import read_identity_rows_with_current_verified_work_ids
 from afterword_engine.scoring import document
 

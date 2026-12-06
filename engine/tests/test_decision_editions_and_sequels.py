@@ -16,7 +16,7 @@ from afterword_engine.identity import (
     WorkIdentityIndex,
     book_identity_match_index,
     book_row_identity_match_keys,
-    book_rows_match_identity,
+    book_rows_match_asymmetrically,
 )
 from afterword_engine.ingestion import (
     _select_read_work_identity_batch,
@@ -136,13 +136,13 @@ def test_two_tier_work_identity_index_blocks_prefix_to_prefix_while_matching_bar
     waste_lands = {"title": "The Dark Tower: The Waste Lands", "author": "Stephen King"}
 
     # Bare title matches subtitled edition in both directions.
-    assert book_rows_match_identity(bare, gunslinger)
-    assert book_rows_match_identity(gunslinger, bare)
+    assert book_rows_match_asymmetrically(bare, gunslinger)
+    assert book_rows_match_asymmetrically(gunslinger, bare)
     assert book_row_identity_match_keys(bare) & book_identity_match_index([gunslinger])
     assert book_row_identity_match_keys(gunslinger) & book_identity_match_index([bare])
 
     # Format variants of the same installment match on exact keys.
-    assert book_rows_match_identity(gunslinger, gunslinger_audio)
+    assert book_rows_match_asymmetrically(gunslinger, gunslinger_audio)
     assert book_row_identity_match_keys(gunslinger_audio) & book_identity_match_index([gunslinger])
 
     # Distinct sequels sharing the prefix never collide against each other.
