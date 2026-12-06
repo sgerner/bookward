@@ -1306,33 +1306,27 @@ describe("triage focus handoff and Undo StatusRegion in headless Chromium", () =
     );
   }, 60_000);
 
-  it("supports empty-state and mismatched-results waitlist actions in LibrarrModal with in-memory shortlist updates, StatusRegion announcements, and 320x256 reflow", async () => {
+  it("supports empty-state and mismatched-results waitlist actions in LibrarrModal with modal close, single toast notice, in-memory shortlist updates, and 320x256 reflow", async () => {
     await browser.loadBundle(bundle);
 
-    const modalReport = await browser.evaluate<{
+    const preReflowReport = await browser.evaluate<{
       emptyBannerHasWaitlist: boolean;
       errorAlertText: string;
       emptyBannerStillVisibleAfterError: boolean;
       focusPreservedOnError: boolean;
-      firstSubmitStatus: string;
-      focusPreservedOnFirstSubmit: boolean;
-      duplicateStatus: string;
-      consecutiveDuplicateMutations: string[];
-      mismatchedPromptVisible: boolean;
-      waitlistBeforeResultArticles: boolean;
-      secondFormatStatus: string;
-      waitlistCalls: Array<{
-        id: number;
-        mediaType: string;
-        runId: string;
-        duplicate: boolean;
-      }>;
-      refreshAllCount: number;
+      modalClosedAfterFirstSubmit: boolean;
+      toastNotInertAfterClose: boolean;
+      firstSubmitToastText: string;
+      firstSubmitToastAnnouncements: string[];
+      focusAfterFirstClose: string;
       discoverHas101AfterClose: boolean;
-      focusAfterClose: string;
       shortlistHas101: boolean;
       importedCardHasWaitlistButton: boolean;
       savedCardHasWaitlistButton: boolean;
+      duplicateClosedModal: boolean;
+      duplicateToastText: string;
+      mismatchedPromptVisible: boolean;
+      waitlistBeforeResultArticles: boolean;
     }>(`(async () => {
       const originalFetch = window.fetch.bind(window);
       window.fetch = async (input, init) => {
@@ -1379,6 +1373,22 @@ describe("triage focus handoff and Undo StatusRegion in headless Chromium", () =
       };
       await wait(20);
 
+      const toastLiveRegion = document.querySelector('#main-content > div > div.sr-only');
+      const toastAnnouncements = [];
+      let toastMutedBehindModal = false;
+      const toastObserver = new MutationObserver(() => {
+        const txt = (toastLiveRegion?.textContent || '').trim();
+        if (txt) {
+          toastAnnouncements.push(txt);
+          if (document.querySelector('dialog[open]')) {
+            toastMutedBehindModal = true;
+          }
+        }
+      });
+      if (toastLiveRegion) {
+        toastObserver.observe(toastLiveRegion, { childList: true, characterData: true, subtree: true });
+      }
+
       // 1. Open LibrarrModal from Discover card 101 ('recommended'); configured format is 'audiobook' -> empty results.
       const find101 = document.querySelector('[data-book-card="101"] [data-card-action="librarr"]');
       find101.focus();
@@ -1393,14 +1403,6 @@ describe("triage focus handoff and Undo StatusRegion in headless Chromium", () =
         'empty-state waitlist button',
       );
       const dialog = document.querySelector('dialog[open][aria-labelledby="librarr-search-title"]');
-      const modalStatusRegions = Array.from(dialog.querySelectorAll('[role="status"]'));
-      const actionLiveRegion = modalStatusRegions[1];
-      const liveMutations = [];
-      const observer = new MutationObserver(() => {
-        liveMutations.push(actionLiveRegion.textContent ?? '');
-      });
-      observer.observe(actionLiveRegion, { childList: true, characterData: true, subtree: true });
-
       const emptyWaitlistBtn = dialog.querySelector(
         'button[aria-label="Add audiobook to waitlist: Book Alpha by Author 101"]',
       );
@@ -1419,88 +1421,112 @@ describe("triage focus handoff and Undo StatusRegion in headless Chromium", () =
         dialog.textContent.includes('No audiobook results found.') && document.contains(emptyWaitlistBtn);
       const focusPreservedOnError = document.activeElement === emptyWaitlistBtn;
 
-      // 3. Submit waitlist for discovered Book 101 ('audiobook') -> moves to shortlist in memory without workspace reload.
+      // 3. Submit waitlist for discovered Book 101 ('audiobook') -> closes modal, hands off focus, and announces once on active view.
+      toastAnnouncements.length = 0;
       emptyWaitlistBtn.click();
       await waitFor(
-        () => actionLiveRegion.textContent === 'Book added to the Librarr wishlist.',
-        'first waitlist StatusRegion announcement',
+        () => !document.querySelector('dialog[open]'),
+        'modal close after first waitlist submit',
       );
-      await wait(15);
-      const firstSubmitStatus = actionLiveRegion.textContent ?? '';
-      const focusPreservedOnFirstSubmit = document.activeElement === emptyWaitlistBtn;
+      await wait(20);
+      const modalClosedAfterFirstSubmit = !document.querySelector('dialog[open]');
+      const mountedToastStack = document.querySelector('[data-sticky-toast-stack]');
+      const toastNotInertAfterClose =
+        Boolean(mountedToastStack) && !mountedToastStack.hasAttribute('inert') && !toastMutedBehindModal;
+      const firstSubmitToastText = (toastLiveRegion?.textContent || '').trim();
+      const firstSubmitToastAnnouncements = [...toastAnnouncements];
 
-      // 4. Repeat same (101, audiobook) -> duplicate message shown & announced; third click re-announces identical message.
-      emptyWaitlistBtn.click();
-      await waitFor(
-        () => actionLiveRegion.textContent === 'Book is already on the Librarr wishlist for this format.',
-        'duplicate waitlist StatusRegion announcement',
+      const activeEl = document.activeElement;
+      const activeCard = activeEl?.closest?.('[data-book-card]')?.getAttribute('data-book-card') || '';
+      const activeAction = activeEl?.getAttribute?.('data-card-action') || '';
+      const focusAfterFirstClose = activeCard + ':' + activeAction;
+      const discoverHas101AfterClose = Boolean(document.querySelector('[data-book-card="101"]'));
+
+      // 4. Switch to Shortlist -> card 101 is imported; repeat audiobook waitlist closes modal and announces duplicate status once.
+      const shortlistNav = Array.from(document.querySelectorAll('button')).find((b) =>
+        (b.textContent || '').includes('Shortlist'),
       );
-      const duplicateStatus = actionLiveRegion.textContent ?? '';
+      shortlistNav.click();
+      await waitFor(() => Boolean(document.querySelector('[data-book-card="101"]')), 'shortlist card 101');
+      const card101 = document.querySelector('[data-book-card="101"]');
+      const card201 = document.querySelector('[data-book-card="201"]');
+      const shortlistHas101 = Boolean(card101);
+      const importedCardHasWaitlistButton = Boolean(card101?.querySelector('[data-card-action="import"]'));
+      const savedCardHasWaitlistButton = Boolean(card201?.querySelector('[data-card-action="import"]'));
 
-      liveMutations.length = 0;
-      emptyWaitlistBtn.click();
+      const shortlistFind101 = card101.querySelector('[data-card-action="librarr"]');
+      shortlistFind101.focus();
+      shortlistFind101.click();
       await waitFor(
         () =>
-          liveMutations.includes('') &&
-          liveMutations.at(-1) === 'Book is already on the Librarr wishlist for this format.',
-        'consecutive duplicate StatusRegion re-announcement',
+          Boolean(
+            document.querySelector(
+              'dialog[open] button[aria-label="Add audiobook to waitlist: Book Alpha by Author 101"]',
+            ),
+          ),
+        'reopened empty-state waitlist button',
       );
-      const consecutiveDuplicateMutations = [...liveMutations];
+      toastAnnouncements.length = 0;
+      document
+        .querySelector('dialog[open] button[aria-label="Add audiobook to waitlist: Book Alpha by Author 101"]')
+        .click();
+      await waitFor(() => !document.querySelector('dialog[open]'), 'modal close after duplicate waitlist');
+      await wait(20);
+      const duplicateClosedModal = !document.querySelector('dialog[open]');
+      const duplicateToastText = (toastLiveRegion?.textContent || '').trim();
 
-      // 5. Switch modal format selector to 'ebook' -> mismatched edition results appear alongside 'Add ebook to waitlist'.
-      const formatSelect = dialog.querySelector('#librarr-media-type');
+      // 5. Reopen on Shortlist card 101 and switch format selector to 'ebook' -> mismatched edition results appear alongside 'Add ebook to waitlist'.
+      const reopenFind101 = document.querySelector('[data-book-card="101"] [data-card-action="librarr"]');
+      reopenFind101.focus();
+      reopenFind101.click();
+      await waitFor(
+        () => Boolean(document.querySelector('dialog[open] #librarr-media-type')),
+        'reopened modal for ebook switch',
+      );
+      const dialog2 = document.querySelector('dialog[open][aria-labelledby="librarr-search-title"]');
+      const formatSelect = dialog2.querySelector('#librarr-media-type');
       formatSelect.value = 'ebook';
       formatSelect.dispatchEvent(new Event('change', { bubbles: true }));
       await waitFor(
         () =>
-          Boolean(dialog.querySelector('article')) &&
+          Boolean(dialog2.querySelector('article')) &&
           Boolean(
-            dialog.querySelector('button[aria-label="Add ebook to waitlist: Book Alpha by Author 101"]'),
+            dialog2.querySelector('button[aria-label="Add ebook to waitlist: Book Alpha by Author 101"]'),
           ),
         'mismatched ebook results + waitlist button',
       );
-      const ebookWaitlistBtn = dialog.querySelector(
+      const ebookWaitlistBtn = dialog2.querySelector(
         'button[aria-label="Add ebook to waitlist: Book Alpha by Author 101"]',
       );
-      const firstArticleBtn = dialog.querySelector('article button');
-      const mismatchedPromptVisible = dialog.textContent.includes('Don’t see the right ebook edition?');
+      const firstArticleBtn = dialog2.querySelector('article button');
+      const mismatchedPromptVisible = dialog2.textContent.includes('Don’t see the right ebook edition?');
       const waitlistBeforeResultArticles = Boolean(
         ebookWaitlistBtn.compareDocumentPosition(firstArticleBtn) & Node.DOCUMENT_POSITION_FOLLOWING,
       );
 
-      // 6. Second-format waitlist ('ebook') on now-'imported' Book 101 succeeds without 409 and announces fresh wishlist status.
-      ebookWaitlistBtn.focus();
-      ebookWaitlistBtn.click();
-      await waitFor(
-        () => actionLiveRegion.textContent === 'Book added to the Librarr wishlist.',
-        'second-format waitlist StatusRegion announcement',
-      );
-      const secondFormatStatus = actionLiveRegion.textContent ?? '';
-
-      observer.disconnect();
+      toastObserver.disconnect();
       return {
         emptyBannerHasWaitlist,
         errorAlertText,
         emptyBannerStillVisibleAfterError,
         focusPreservedOnError,
-        firstSubmitStatus,
-        focusPreservedOnFirstSubmit,
-        duplicateStatus,
-        consecutiveDuplicateMutations,
+        modalClosedAfterFirstSubmit,
+        toastNotInertAfterClose,
+        firstSubmitToastText,
+        firstSubmitToastAnnouncements,
+        focusAfterFirstClose,
+        discoverHas101AfterClose,
+        shortlistHas101,
+        importedCardHasWaitlistButton,
+        savedCardHasWaitlistButton,
+        duplicateClosedModal,
+        duplicateToastText,
         mismatchedPromptVisible,
         waitlistBeforeResultArticles,
-        secondFormatStatus,
-        waitlistCalls: window.__librarrWaitlistCalls,
-        refreshAllCount: window.__refreshAllCount,
-        discoverHas101AfterClose: false,
-        focusAfterClose: '',
-        shortlistHas101: false,
-        importedCardHasWaitlistButton: false,
-        savedCardHasWaitlistButton: false,
       };
     })()`);
 
-    // 7. Verify 320x256 WCAG 1.4.10 reflow inside the open LibrarrModal before closing.
+    // 6. Verify 320x256 WCAG 1.4.10 reflow inside the open LibrarrModal before submitting second-format waitlist.
     await browser.setViewport(320, 256);
     const reflow320x256 = await browser.evaluate<{
       calloutOverflowPx: number;
@@ -1520,13 +1546,18 @@ describe("triage focus handoff and Undo StatusRegion in headless Chromium", () =
     expect(reflow320x256.buttonOverflowPx).toBeLessThanOrEqual(1);
     expect(reflow320x256.buttonMinHeightPx).toBeGreaterThanOrEqual(44);
 
+    // 7. Submit second-format waitlist ('ebook') -> closes modal with one fresh wishlist toast notice and zero workspace reloads.
     await browser.setViewport(1280, 900);
-    const postCloseReport = await browser.evaluate<{
-      discoverHas101AfterClose: boolean;
-      focusAfterClose: string;
-      shortlistHas101: boolean;
-      importedCardHasWaitlistButton: boolean;
-      savedCardHasWaitlistButton: boolean;
+    const postSecondFormatReport = await browser.evaluate<{
+      modalClosedOnEbookWaitlist: boolean;
+      secondFormatToastText: string;
+      waitlistCalls: Array<{
+        id: number;
+        mediaType: string;
+        runId: string;
+        duplicate: boolean;
+      }>;
+      refreshAllCount: number;
     }>(`(async () => {
       const wait = (ms = 20) => new Promise((r) => setTimeout(r, ms));
       const waitFor = async (predicate, timeoutMs = 1500) => {
@@ -1535,65 +1566,53 @@ describe("triage focus handoff and Undo StatusRegion in headless Chromium", () =
           if (predicate()) return;
           await wait(10);
         }
-        throw new Error('Timed out after modal close');
+        throw new Error('Timed out after ebook waitlist submit');
       };
-      const closeBtn = document.querySelector('dialog[open] button[aria-label="Close Librarr search"]');
-      closeBtn.click();
-      await waitFor(() => !document.querySelector('dialog[open]'));
-      await wait(15);
-
-      const activeEl = document.activeElement;
-      const activeCard = activeEl?.closest?.('[data-book-card]')?.getAttribute('data-book-card') || '';
-      const activeAction = activeEl?.getAttribute?.('data-card-action') || '';
-      const focusAfterClose = activeCard + ':' + activeAction;
-      const discoverHas101AfterClose = Boolean(document.querySelector('[data-book-card="101"]'));
-
-      const shortlistNav = Array.from(document.querySelectorAll('button')).find((b) =>
-        (b.textContent || '').includes('Shortlist'),
+      const toastLiveRegion = document.querySelector('#main-content > div > div.sr-only');
+      const ebookWaitlistBtn = document.querySelector(
+        'dialog[open] button[aria-label="Add ebook to waitlist: Book Alpha by Author 101"]',
       );
-      shortlistNav.click();
-      await waitFor(() => Boolean(document.querySelector('[data-book-card="101"]')));
-      const card101 = document.querySelector('[data-book-card="101"]');
-      const card201 = document.querySelector('[data-book-card="201"]');
+      ebookWaitlistBtn.focus();
+      ebookWaitlistBtn.click();
+      await waitFor(() => !document.querySelector('dialog[open]'));
+      await wait(20);
       return {
-        discoverHas101AfterClose,
-        focusAfterClose,
-        shortlistHas101: Boolean(card101),
-        importedCardHasWaitlistButton: Boolean(card101?.querySelector('[data-card-action="import"]')),
-        savedCardHasWaitlistButton: Boolean(card201?.querySelector('[data-card-action="import"]')),
+        modalClosedOnEbookWaitlist: !document.querySelector('dialog[open]'),
+        secondFormatToastText: (toastLiveRegion?.textContent || '').trim(),
+        waitlistCalls: window.__librarrWaitlistCalls,
+        refreshAllCount: window.__refreshAllCount,
       };
     })()`);
 
-    expect(modalReport.emptyBannerHasWaitlist).toBe(true);
-    expect(modalReport.errorAlertText).toContain("Simulated server failure.");
-    expect(modalReport.emptyBannerStillVisibleAfterError).toBe(true);
-    expect(modalReport.focusPreservedOnError).toBe(true);
-    expect(modalReport.firstSubmitStatus).toBe("Book added to the Librarr wishlist.");
-    expect(modalReport.focusPreservedOnFirstSubmit).toBe(true);
-    expect(modalReport.duplicateStatus).toBe(
+    expect(preReflowReport.emptyBannerHasWaitlist).toBe(true);
+    expect(preReflowReport.errorAlertText).toContain("Simulated server failure.");
+    expect(preReflowReport.emptyBannerStillVisibleAfterError).toBe(true);
+    expect(preReflowReport.focusPreservedOnError).toBe(true);
+    expect(preReflowReport.modalClosedAfterFirstSubmit).toBe(true);
+    expect(preReflowReport.toastNotInertAfterClose).toBe(true);
+    expect(preReflowReport.firstSubmitToastText).toBe("Book added to the Librarr wishlist.");
+    expect(preReflowReport.firstSubmitToastAnnouncements).toEqual([
+      "Book added to the Librarr wishlist.",
+    ]);
+    expect(preReflowReport.focusAfterFirstClose).toBe("102:librarr");
+    expect(preReflowReport.discoverHas101AfterClose).toBe(false);
+    expect(preReflowReport.shortlistHas101).toBe(true);
+    expect(preReflowReport.importedCardHasWaitlistButton).toBe(false);
+    expect(preReflowReport.savedCardHasWaitlistButton).toBe(true);
+    expect(preReflowReport.duplicateClosedModal).toBe(true);
+    expect(preReflowReport.duplicateToastText).toBe(
       "Book is already on the Librarr wishlist for this format.",
     );
-    expect(modalReport.consecutiveDuplicateMutations).toEqual([
-      "",
-      "Book is already on the Librarr wishlist for this format.",
-    ]);
-    expect(modalReport.mismatchedPromptVisible).toBe(true);
-    expect(modalReport.waitlistBeforeResultArticles).toBe(true);
-    expect(modalReport.secondFormatStatus).toBe("Book added to the Librarr wishlist.");
-    expect(modalReport.waitlistCalls).toEqual([
+    expect(preReflowReport.mismatchedPromptVisible).toBe(true);
+    expect(preReflowReport.waitlistBeforeResultArticles).toBe(true);
+    expect(postSecondFormatReport.modalClosedOnEbookWaitlist).toBe(true);
+    expect(postSecondFormatReport.secondFormatToastText).toBe("Book added to the Librarr wishlist.");
+    expect(postSecondFormatReport.waitlistCalls).toEqual([
       { id: 101, mediaType: "audiobook", runId: "run-triage-1", duplicate: false },
-      { id: 101, mediaType: "audiobook", runId: "", duplicate: true },
       { id: 101, mediaType: "audiobook", runId: "", duplicate: true },
       { id: 101, mediaType: "ebook", runId: "", duplicate: false },
     ]);
-    expect(modalReport.refreshAllCount).toBe(0);
-    expect(postCloseReport).toEqual({
-      discoverHas101AfterClose: false,
-      focusAfterClose: "102:librarr",
-      shortlistHas101: true,
-      importedCardHasWaitlistButton: false,
-      savedCardHasWaitlistButton: true,
-    });
+    expect(postSecondFormatReport.refreshAllCount).toBe(0);
   }, 60_000);
 
   it("exposes Shortlist and Mark Read on passed History cards, preserves focus handoff, and disables Return to Discover across source, null quality, and live genre filter rules", async () => {
@@ -1804,5 +1823,296 @@ describe("triage focus handoff and Undo StatusRegion in headless Chromium", () =
     expect(report.note505AfterFilterClear).toBe("");
     expect(report.note506AfterFilterClear).toBe("");
     expect(report.note507AfterFilterClear).toBe("");
+  }, 60_000);
+
+  it("guards detached Librarr attribution, short-query validation announcements, waitlist pending states, and bulk high-confidence retries in Chromium", async () => {
+    await browser.loadBundle(bundle);
+    await browser.setViewport(1280, 900);
+
+    const guardReport = await browser.evaluate<{
+      shortQueryClearedResults: boolean;
+      shortQueryAriaInvalid: string | null;
+      shortQueryDescribedBy: string | null;
+      shortQueryAlertRoleCount: number;
+      shortQueryRepeatMutations: string[];
+      detachedNoticeVisible: boolean;
+      waitlistHiddenWhenDetached: boolean;
+      resetRestoredQuery: string;
+      waitlistVisibleAfterReset: boolean;
+      detachedDownloadBody: Record<string, unknown>;
+      discoverStillHas101And102: boolean;
+      refreshCountAfterDetachedDownload: number;
+      bulkDisabledWhileWaitlistPending: boolean;
+      addDisabledWhileWaitlistPending: boolean;
+      bulkFirstAttemptError: string;
+      bulkRetryClosedWithoutError: boolean;
+      bulkDownloadPayloadsCount: number;
+    }>(`(async () => {
+      const downloadPayloads = [];
+      let failSecondBulkDownloadOnce = true;
+      let releaseWaitlistDispatch = null;
+      const originalDispatch = window.__triageServerDispatch;
+      window.__triageServerDispatch = async (actionUrl, formData) => {
+        const act = decodeURIComponent(actionUrl.search);
+        if (act.includes('/importLibrar') && window.__holdNextWaitlist) {
+          window.__holdNextWaitlist = false;
+          await new Promise((resolve) => {
+            releaseWaitlistDispatch = resolve;
+          });
+          return { type: 'failure', status: 500, data: { message: 'Waitlist held test cancelled', error: true } };
+        }
+        return originalDispatch(actionUrl, formData);
+      };
+
+      const originalFetch = window.fetch.bind(window);
+      window.fetch = async (input, init) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        if (url.includes('/api/librarr/search/stream')) {
+          return new Response('', { status: 404 });
+        }
+        if (url.includes('/api/librarr/search')) {
+          const parsed = new URL(url, window.location.origin);
+          const q = (parsed.searchParams.get('q') || '').trim();
+          let results = [];
+          if (q.toLowerCase().includes('book beta')) {
+            results = [
+              { id: 'beta-1', title: 'Book Beta', author: 'Author 102', format: 'audiobook', score: 96 },
+            ];
+          } else {
+            results = [
+              { id: 'alpha-1', title: 'Book Alpha (Unabridged)', author: 'Author 101', format: 'audiobook', score: 95 },
+              { id: 'alpha-2', title: 'Book Alpha: Collector Edition', author: 'Author 101', format: 'audiobook', score: 92 },
+            ];
+          }
+          return new Response(JSON.stringify({ results }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (url.includes('/api/librarr/download')) {
+          const parsedBody = JSON.parse(String(init?.body || '{}'));
+          downloadPayloads.push(parsedBody);
+          if (parsedBody?.result?.id === 'alpha-2' && failSecondBulkDownloadOnce) {
+            failSecondBulkDownloadOnce = false;
+            return new Response(JSON.stringify({ message: 'Temporary indexer error' }), {
+              status: 502,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          if (parsedBody.candidate_id) {
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                candidate: { id: parsedBody.candidate_id, status: 'imported' },
+              }),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+          }
+          return new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (url.includes('/api/telemetry')) {
+          return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        return originalFetch(input, init);
+      };
+
+      window.__mountTriageApp();
+      const wait = (ms = 20) => new Promise((r) => setTimeout(r, ms));
+      const waitFor = async (predicate, label = 'condition', timeoutMs = 2000) => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          if (predicate()) return;
+          await wait(10);
+        }
+        throw new Error('Timed out waiting for ' + label);
+      };
+      await wait(20);
+
+      // 1. Open LibrarrModal on Discover card 101 ('Book Alpha'); initial search populates 2 results.
+      const find101 = document.querySelector('[data-book-card="101"] [data-card-action="librarr"]');
+      find101.focus();
+      find101.click();
+      await waitFor(
+        () => document.querySelectorAll('dialog[open] article').length === 2,
+        'initial 2 results',
+      );
+      let dialog = document.querySelector('dialog[open][aria-labelledby="librarr-search-title"]');
+      const statusRegion = dialog.querySelector('[role="status"]');
+      const statusMutations = [];
+      const statusObserver = new MutationObserver(() => {
+        statusMutations.push(statusRegion.textContent ?? '');
+      });
+      statusObserver.observe(statusRegion, { childList: true, characterData: true, subtree: true });
+
+      // 2. Enter < 2 characters ('x') and submit twice -> clears results, marks input aria-invalid="true", and re-announces on repeat submit.
+      const queryInput = dialog.querySelector('#librarr-query');
+      queryInput.value = 'x';
+      queryInput.dispatchEvent(new Event('input', { bubbles: true }));
+      statusMutations.length = 0;
+      const searchForm = queryInput.closest('form');
+      searchForm.requestSubmit();
+      await waitFor(
+        () => statusMutations.includes('Enter at least two characters.'),
+        'first short-query StatusRegion announcement',
+      );
+      const shortQueryClearedResults = dialog.querySelectorAll('article').length === 0;
+      const shortQueryAriaInvalid = queryInput.getAttribute('aria-invalid');
+      const shortQueryDescribedBy = queryInput.getAttribute('aria-describedby');
+      const shortQueryAlertRoleCount = dialog.querySelectorAll('[role="alert"]').length;
+
+      statusMutations.length = 0;
+      searchForm.requestSubmit();
+      await waitFor(
+        () =>
+          statusMutations.includes('') &&
+          statusMutations.at(-1) === 'Enter at least two characters.',
+        'repeat short-query StatusRegion announcement',
+      );
+      const shortQueryRepeatMutations = [...statusMutations];
+
+      // 3. Edit query to another Discover card ('Book Beta') -> shows detached notice + reset button, hides waitlist prompt.
+      queryInput.value = 'Book Beta';
+      queryInput.dispatchEvent(new Event('input', { bubbles: true }));
+      searchForm.requestSubmit();
+      await waitFor(
+        () =>
+          dialog.querySelectorAll('article').length === 1 &&
+          Boolean(dialog.querySelector('[data-librarr-detached-notice]')),
+        'detached search results and notice',
+      );
+      const detachedNoticeVisible = Boolean(dialog.querySelector('[data-librarr-detached-notice]'));
+      const waitlistHiddenWhenDetached = !dialog.querySelector('form[action*="?/importLibrar"]');
+
+      // Click Reset search -> restores original book query ('Book Alpha Author 101') and re-enables waitlist prompt.
+      dialog.querySelector('[data-librarr-reset-query]').click();
+      await waitFor(
+        () =>
+          dialog.querySelectorAll('article').length === 2 &&
+          !dialog.querySelector('[data-librarr-detached-notice]'),
+        'reset back to attached book query',
+      );
+      const resetRestoredQuery = queryInput.value;
+      const waitlistVisibleAfterReset = Boolean(dialog.querySelector('form[action*="?/importLibrar"]'));
+
+      // 4. Search 'Book Beta' again and download -> omits candidate_id & run_id and leaves BOTH card 101 and card 102 unchanged on Discover!
+      queryInput.value = 'Book Beta';
+      queryInput.dispatchEvent(new Event('input', { bubbles: true }));
+      searchForm.requestSubmit();
+      await waitFor(
+        () =>
+          dialog.querySelectorAll('article').length === 1 &&
+          Boolean(dialog.querySelector('button[aria-label="Add Book Beta to Librarr"]')),
+        'detached Book Beta result button',
+      );
+      statusObserver.disconnect();
+      dialog.querySelector('button[aria-label="Add Book Beta to Librarr"]').click();
+      await waitFor(() => !document.querySelector('dialog[open]'), 'modal close after detached download');
+      await wait(20);
+      const detachedDownloadBody = downloadPayloads[0] || {};
+      const discoverStillHas101And102 =
+        Boolean(document.querySelector('[data-book-card="101"]')) &&
+        Boolean(document.querySelector('[data-book-card="102"]'));
+      const refreshCountAfterDetachedDownload = window.__refreshAllCount;
+
+      // 5. Reopen on card 101 -> verify waitlist pending disables bulk & per-result Add buttons, then test bulk retry accounting!
+      document.querySelector('[data-book-card="101"] [data-card-action="librarr"]').click();
+      await waitFor(
+        () => document.querySelectorAll('dialog[open] article').length === 2,
+        'reopened modal with 2 high-confidence matches',
+      );
+      dialog = document.querySelector('dialog[open][aria-labelledby="librarr-search-title"]');
+
+      window.__holdNextWaitlist = true;
+      const waitlistBtn = dialog.querySelector(
+        'button[aria-label="Add audiobook to waitlist: Book Alpha by Author 101"]',
+      );
+      waitlistBtn.click();
+      await waitFor(
+        () => waitlistBtn.getAttribute('aria-busy') === 'true',
+        'waitlist in-flight pending state',
+      );
+      const bulkBtn = Array.from(dialog.querySelectorAll('button')).find((b) =>
+        (b.textContent || '').includes('Add high-confidence matches'),
+      );
+      const firstAddBtn = dialog.querySelector('article button');
+      const bulkDisabledWhileWaitlistPending = bulkBtn?.getAttribute('aria-disabled') === 'true';
+      const addDisabledWhileWaitlistPending = firstAddBtn?.getAttribute('aria-disabled') === 'true';
+      releaseWaitlistDispatch?.();
+      await waitFor(
+        () => waitlistBtn.getAttribute('aria-busy') === 'false',
+        'waitlist hold released',
+      );
+
+      // 6. Bulk high-confidence attempt 1: alpha-1 succeeds, alpha-2 fails -> 1 match could not be added.
+      downloadPayloads.length = 0;
+      bulkBtn.click();
+      await waitFor(
+        () =>
+          Boolean(dialog.querySelector('#librarr-search-error')) &&
+          bulkBtn.getAttribute('aria-busy') === 'false',
+        'bulk partial failure alert',
+      );
+      const bulkFirstAttemptError = (dialog.querySelector('#librarr-search-error')?.textContent || '').trim();
+
+      // Bulk retry attempt 2: alpha-1 returns 'already_added' (no duplicate POST), alpha-2 succeeds -> closes modal without error!
+      bulkBtn.click();
+      await waitFor(() => !document.querySelector('dialog[open]'), 'modal close on bulk retry completion');
+      await wait(20);
+      const bulkRetryClosedWithoutError = !document.querySelector('dialog[open]');
+      const bulkDownloadPayloadsCount = downloadPayloads.length;
+
+      return {
+        shortQueryClearedResults,
+        shortQueryAriaInvalid,
+        shortQueryDescribedBy,
+        shortQueryAlertRoleCount,
+        shortQueryRepeatMutations,
+        detachedNoticeVisible,
+        waitlistHiddenWhenDetached,
+        resetRestoredQuery,
+        waitlistVisibleAfterReset,
+        detachedDownloadBody,
+        discoverStillHas101And102,
+        refreshCountAfterDetachedDownload,
+        bulkDisabledWhileWaitlistPending,
+        addDisabledWhileWaitlistPending,
+        bulkFirstAttemptError,
+        bulkRetryClosedWithoutError,
+        bulkDownloadPayloadsCount,
+      };
+    })()`);
+
+    expect(guardReport.shortQueryClearedResults).toBe(true);
+    expect(guardReport.shortQueryAriaInvalid).toBe("true");
+    expect(guardReport.shortQueryDescribedBy).toBe("librarr-search-error");
+    expect(guardReport.shortQueryAlertRoleCount).toBe(0);
+    expect(guardReport.shortQueryRepeatMutations).toContain("Enter at least two characters.");
+    expect(guardReport.detachedNoticeVisible).toBe(true);
+    expect(guardReport.waitlistHiddenWhenDetached).toBe(true);
+    expect(guardReport.resetRestoredQuery).toBe("Book Alpha Author 101");
+    expect(guardReport.waitlistVisibleAfterReset).toBe(true);
+    expect(guardReport.detachedDownloadBody).toEqual({
+      media_type: "audiobook",
+      result: {
+        id: "beta-1",
+        title: "Book Beta",
+        author: "Author 102",
+        format: "audiobook",
+        score: 96,
+      },
+    });
+    expect("candidate_id" in guardReport.detachedDownloadBody).toBe(false);
+    expect("run_id" in guardReport.detachedDownloadBody).toBe(false);
+    expect(guardReport.discoverStillHas101And102).toBe(true);
+    expect(guardReport.refreshCountAfterDetachedDownload).toBe(0);
+    expect(guardReport.bulkDisabledWhileWaitlistPending).toBe(true);
+    expect(guardReport.addDisabledWhileWaitlistPending).toBe(true);
+    expect(guardReport.bulkFirstAttemptError).toContain("1 match could not be added.");
+    expect(guardReport.bulkRetryClosedWithoutError).toBe(true);
+    // Attempt 1 sent alpha-1 + alpha-2 (2 requests); Attempt 2 skipped alpha-1 and sent only alpha-2 (1 request) -> 3 total
+    expect(guardReport.bulkDownloadPayloadsCount).toBe(3);
   }, 60_000);
 });
