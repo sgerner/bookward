@@ -17,7 +17,7 @@ from afterword_engine import main as main_module
 from afterword_engine import profiles
 from afterword_engine.api_tokens import generate_api_token, legacy_hash_api_token
 from afterword_engine.config import Settings, settings
-from afterword_engine.covers import OPEN_LIBRARY_SEARCH
+from afterword_engine.covers import METADATA_NORMALIZATION_VERSION, OPEN_LIBRARY_SEARCH
 from afterword_engine.database import connect, initialize, transaction
 from afterword_engine.main import app
 from afterword_engine.quality import QUALITY_VERSION, audit_candidates
@@ -108,6 +108,7 @@ def test_lifespan_starts_and_stops_workers_schedulers_and_queues_backfills_when_
     with profile_scope("legacy"):
         initialize(seed_demo=False)
         with transaction() as con:
+            con.execute("UPDATE sources SET enabled=1 WHERE url='builtin://upcoming'")
             source_id = con.execute(
                 "SELECT id FROM sources WHERE url='builtin://upcoming'"
             ).fetchone()[0]
@@ -120,6 +121,22 @@ def test_lifespan_starts_and_stops_workers_schedulers_and_queues_backfills_when_
                 "UPDATE candidate_quality SET quality_status='pending',audit_version=? "
                 "WHERE candidate_id=?",
                 (QUALITY_VERSION, cid),
+            )
+            accepted_cid = con.execute(
+                "INSERT INTO candidates(title,author,source_url,source_id,status,normalized_key) "
+                "VALUES('Accepted Book','A Writer','https://example.com/accepted',?,'new','accepted-book')",
+                (source_id,),
+            ).lastrowid
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.9,"
+                "audit_version=?,provider='openlibrary',provider_id='OL999W',"
+                "work_id='openlibrary:OL999W',openlibrary_work_id='OL999W' "
+                "WHERE candidate_id=?",
+                (QUALITY_VERSION, accepted_cid),
+            )
+            con.execute(
+                "INSERT INTO reads(title,author,isbn,rating,source) "
+                "VALUES('Other Book','A Writer','9780593135204',5,'test')"
             )
 
     started: list[str] = []
@@ -177,11 +194,7 @@ def test_lifespan_starts_and_stops_workers_schedulers_and_queues_backfills_when_
             "read_work_identities",
             "read_metadata",
         }
-        assert alice_kinds == {
-            "metadata",
-            "read_work_identities",
-            "read_metadata",
-        }
+        assert alice_kinds == set()
 
     assert set(stopped) == expected_loops
 
@@ -500,14 +513,18 @@ def test_uvicorn_sigterm_during_active_score_exits_zero_and_requeues_without_tou
                     "INSERT INTO reads(title,author,rating,source) VALUES('Dune','Frank Herbert',5,'test')"
                 )
                 cid = con.execute(
-                    "INSERT INTO candidates(title,author,source_url,source_id,status,normalized_key) "
-                    "VALUES('Hyperion','Dan Simmons','https://example.com/hyperion',?,'new','hyperion-dan-simmons')",
+                    "INSERT INTO candidates(title,author,description,cover_url,release_date,genres,"
+                    "source_url,source_id,status,normalized_key) "
+                    "VALUES('Hyperion','Dan Simmons','Far-future pilgrimage to the Time Tombs.',"
+                    "'https://covers.openlibrary.org/b/id/12345-L.jpg','1989-05-01','[\"Science Fiction\"]',"
+                    "'https://example.com/hyperion',?,'new','hyperion-dan-simmons')",
                     (source_id,),
                 ).lastrowid
                 con.execute(
-                    "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.9,audit_version=? "
+                    "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.9,"
+                    "audit_version=?,metadata_version=?,metadata_checked_at=? "
                     "WHERE candidate_id=?",
-                    (QUALITY_VERSION, cid),
+                    (QUALITY_VERSION, METADATA_NORMALIZATION_VERSION, fresh_now, cid),
                 )
                 # Pre-insert an unowned running job from another healthy worker; neither startup
                 # nor SIGTERM shutdown may reclaim it before its 300-second lease expires.
@@ -524,6 +541,10 @@ def test_uvicorn_sigterm_during_active_score_exits_zero_and_requeues_without_tou
                         1,
                     ),
                 )
+            assert main_module.candidate_metadata_refresh_remaining() == 0
+            assert main_module.read_metadata_refresh_remaining() == 0
+            assert main_module.read_work_identities_refresh_remaining() == 0
+            assert main_module._has_due_quality_recovery() is False
 
         env = os.environ.copy()
         env.update(
@@ -546,10 +567,26 @@ def test_uvicorn_sigterm_during_active_score_exits_zero_and_requeues_without_tou
             [
                 sys.executable,
                 "-c",
-                (
-                    "import signal, sys, uvicorn; "
-                    "signal.signal(signal.SIGTERM, lambda *_: None); "
-                    "sys.exit(uvicorn.main())"
+                "\n".join(
+                    [
+                        "import signal, socket, sys, uvicorn",
+                        "_orig_connect = socket.socket.connect",
+                        "_orig_connect_ex = socket.socket.connect_ex",
+                        "def _check_loopback(addr):",
+                        "    host = addr[0] if isinstance(addr, tuple) and addr else None",
+                        "    ok = host is None or host == 'localhost' or (",
+                        "        isinstance(host, str)",
+                        "        and (host.startswith('127.') or host in ('::1', '[::1]'))",
+                        "    )",
+                        "    if not ok:",
+                        "        sys.stderr.write(f'EXTERNAL_SOCKET_ATTEMPT:{addr}\\n')",
+                        "        sys.stderr.flush()",
+                        "        raise OSError(f'Blocked non-loopback socket to {addr}')",
+                        "socket.socket.connect = lambda self, a: (_check_loopback(a), _orig_connect(self, a))[1]",
+                        "socket.socket.connect_ex = lambda self, a: (_check_loopback(a), _orig_connect_ex(self, a))[1]",
+                        "signal.signal(signal.SIGTERM, lambda *_: None)",
+                        "sys.exit(uvicorn.main())",
+                    ]
                 ),
                 "afterword_engine.main:app",
                 "--host",
@@ -599,6 +636,7 @@ def test_uvicorn_sigterm_during_active_score_exits_zero_and_requeues_without_tou
             exit_code = proc.wait(timeout=10.0)
             shutdown_elapsed = time.monotonic() - sigterm_sent_at
             output = proc.stdout.read() if proc.stdout else ""
+            assert "EXTERNAL_SOCKET_ATTEMPT:" not in output, output
             assert exit_code == 0, f"Expected exit code 0 on SIGTERM, got {exit_code}:\n{output}"
             assert shutdown_elapsed < 10.0
         finally:
@@ -644,3 +682,97 @@ def test_uvicorn_sigterm_during_active_score_exits_zero_and_requeues_without_tou
         sync_detail = client.get(f"/api/v1/jobs/{sync_id}", headers=auth_headers)
         assert sync_detail.status_code == 200
         assert sync_detail.json()["status"] == "queued"
+
+
+def test_claim_profile_job_prioritizes_interactive_jobs_ahead_of_backfills_and_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import uuid
+    from afterword_engine import jobs as jobs_module
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "priority.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+    monkeypatch.delenv("AFTERWORD_SECRET_KEY", raising=False)
+
+    profiles.initialize_auth()
+    profiles.create_first_admin("owner", "owner-password-with-enough-length")
+
+    def claim_next_kind() -> str | None:
+        status, job, lease_token, epoch = jobs_module._claim_profile_job(
+            "legacy",
+            time.monotonic(),
+            set(),
+            {},
+            {},
+            {},
+            {},
+            set(),
+        )
+        if status != "claimed" or job is None:
+            return None
+        assert lease_token is not None and epoch is not None
+        jobs_module._complete_claimed_job(
+            "legacy", job["id"], lease_token, epoch, {"ok": True}
+        )
+        return str(job["kind"])
+
+    with profile_scope("legacy"):
+        initialize(seed_demo=False)
+        with transaction() as con:
+            con.execute("DELETE FROM jobs")
+            # Insert recovery and backfills at an EARLIER timestamp than interactive jobs.
+            for kind in (
+                "candidate_quality_recovery",
+                "metadata",
+                "read_work_identities",
+                "read_metadata",
+                "sync_due",
+            ):
+                con.execute(
+                    "INSERT INTO jobs(id,kind,status,created_at) VALUES(?,?,'queued','2026-12-06 00:00:01')",
+                    (str(uuid.uuid4()), kind),
+                )
+            interactive_kinds = [
+                "score",
+                "rebuild_embeddings",
+                "digest:test:discord",
+                "digest:manual",
+                "digest:force",
+                "notification_retry:42",
+                "sync",
+                "source:7",
+                "candidate_quality",
+            ]
+            for kind in interactive_kinds:
+                con.execute(
+                    "INSERT INTO jobs(id,kind,status,created_at) VALUES(?,?,'queued','2026-12-06 00:00:05')",
+                    (str(uuid.uuid4()), kind),
+                )
+
+    claimed_order: list[str] = []
+    while (claimed := claim_next_kind()) is not None:
+        claimed_order.append(claimed)
+
+    assert claimed_order == [
+        *interactive_kinds,
+        "metadata",
+        "read_work_identities",
+        "read_metadata",
+        "sync_due",
+        "candidate_quality_recovery",
+    ]
+
+    # Also verify same-second inserts where read_work_identities and read_metadata have smaller rowids than score.
+    with profile_scope("legacy"), transaction() as con:
+        con.execute("DELETE FROM jobs")
+        for kind in ("read_work_identities", "read_metadata", "score"):
+            con.execute(
+                "INSERT INTO jobs(id,kind,status,created_at) VALUES(?,?,'queued','2026-12-06 01:00:00')",
+                (str(uuid.uuid4()), kind),
+            )
+
+    same_second_order: list[str] = []
+    while (claimed := claim_next_kind()) is not None:
+        same_second_order.append(claimed)
+
+    assert same_second_order == ["score", "read_work_identities", "read_metadata"]
