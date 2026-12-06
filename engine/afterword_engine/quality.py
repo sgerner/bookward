@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
+from contextlib import contextmanager
 from difflib import SequenceMatcher
 import hashlib
 import json
@@ -52,13 +53,17 @@ from .covers import (
     safe_cover_url,
 )
 from .database import (
+    _verify_active_write_context,
     connect,
+    fenced_async,
     persist_metadata_field_provenance,
     private_setting,
     row,
     rows,
     transaction,
     upsert_settings,
+    verify_connection_restore_fence,
+    verify_restore_fence,
 )
 from .event_reversals import event_not_undone_feedback_sql, feedback_active_sql
 from .http_bounds import JSON_CONTENT_TYPES, stream_response_async
@@ -79,9 +84,20 @@ from .identity import (
 )
 import sqlite3
 from .isbn import canonical_isbn, isbn_parts, isbn_parts_from_source
-from .jobs import current_job_stop_requested, update_job_progress
+from .jobs import (
+    active_job_claim,
+    current_job_stop_requested,
+    fenced_write_transaction,
+    run_fenced_write_stage,
+    update_job_progress,
+    verify_active_job_claim,
+)
 from .subjects import extract_series_subjects
 from .tenancy import profile_database_path
+
+
+_DEFAULT_PRIVATE_SETTING = private_setting
+_DEDUPE_YIELD_INTERVAL = 32
 
 
 LOGGER = logging.getLogger(__name__)
@@ -4188,6 +4204,14 @@ def recover_stale_hidden_candidates(
     return len(recoverable_ids)
 
 
+def _dedupe_checkpoint(step: int = 0, *, interval: int = _DEDUPE_YIELD_INTERVAL) -> None:
+    if step == 0 or step % interval == 0:
+        _verify_active_write_context()
+        verify_restore_fence(for_write=True)
+        if step > 0:
+            time.sleep(0)
+
+
 def _dedupe_and_hide(
     con,
     *,
@@ -4196,6 +4220,7 @@ def _dedupe_and_hide(
 ) -> int:
     """Suppress read/shortlist overlaps and duplicate editions in status='hidden' and restore newly eligible rows."""
 
+    _dedupe_checkpoint()
     changed = 0
     candidate_status_updates: list[tuple[int]] = []
     rejected_status_updates: list[tuple[int]] = []
@@ -4256,7 +4281,7 @@ def _dedupe_and_hide(
     )
     quality_projection = _quality_identity_projection(con, include_flags=True)
 
-    pool = con.execute(
+    pool_cursor = con.execute(
         f"""SELECT c.id,c.title,c.author,c.description,c.cover_url,c.score,
         c.status,c.source_id,c.isbn13,c.isbn10,c.source_url,c.genres,
         {has_source_expr} AS has_source,
@@ -4269,7 +4294,18 @@ def _dedupe_and_hide(
         LEFT JOIN sources s ON s.id=c.source_id
         WHERE (c.status IN ('new','recommended') AND q.candidate_id IS NOT NULL)
            OR (c.status='hidden' AND {_HIDDEN_USER_DISMISSAL_GUARD_SQL})"""
-    ).fetchall()
+    )
+    pool: list[Any] = []
+    if hasattr(pool_cursor, "fetchmany"):
+        while True:
+            chunk_rows = pool_cursor.fetchmany(256)
+            if not chunk_rows:
+                break
+            if pool:
+                _dedupe_checkpoint(len(pool), interval=1)
+            pool.extend(chunk_rows)
+    else:
+        pool = pool_cursor.fetchall()
 
     legacy_recoverable_rejected = con.execute(
         f"""SELECT c.id,c.title,c.author,c.description,c.cover_url,c.score,
@@ -4307,6 +4343,10 @@ def _dedupe_and_hide(
             read_rows, read_metadata_rows
         )
     )
+    _dedupe_checkpoint(
+        len(read_rows) if len(read_rows) >= _DEDUPE_YIELD_INTERVAL else 0,
+        interval=1,
+    )
     if read_rows:
         rejected_without_read_overlap = con.execute(
             f"""SELECT c.id,c.title,c.author,c.isbn13,c.isbn10,c.source_url,
@@ -4317,7 +4357,8 @@ def _dedupe_and_hide(
             AND q.flags_json NOT LIKE '%"read_overlap"%'"""
         ).fetchall()
         flag_updates: list[tuple[str, int]] = []
-        for item in rejected_without_read_overlap:
+        for rej_idx, item in enumerate(rejected_without_read_overlap):
+            _dedupe_checkpoint(rej_idx)
             projected_rej = _projected_verified_identity_row(item)
             if target_work_index is not None and (
                 int(item["id"]) not in (scoped_ids or set())
@@ -4333,6 +4374,7 @@ def _dedupe_and_hide(
                     (json.dumps(merged_flags, separators=(",", ":")), int(item["id"]))
                 )
         if flag_updates:
+            _dedupe_checkpoint()
             con.executemany(
                 "UPDATE candidate_quality SET flags_json=?,updated_at=CURRENT_TIMESTAMP "
                 "WHERE candidate_id=?",
@@ -4341,26 +4383,48 @@ def _dedupe_and_hide(
 
     if target_work_index is not None:
         effective_scoped = scoped_ids or set()
-        pool = [
-            item
-            for item in pool
-            if int(item["id"]) in effective_scoped
-            or target_work_index.matches(_projected_verified_identity_row(item))
-        ]
-        legacy_recoverable_rejected = [
-            raw_item
-            for raw_item in legacy_recoverable_rejected
-            if int(raw_item["id"]) in effective_scoped
-            or target_work_index.matches({**dict(raw_item), "quality_status": "accepted"})
-        ]
+        scoped_pool = []
+        for scope_idx, item in enumerate(pool):
+            _dedupe_checkpoint(scope_idx)
+            if int(item["id"]) in effective_scoped or target_work_index.matches(
+                _projected_verified_identity_row(item)
+            ):
+                scoped_pool.append(item)
+        pool = scoped_pool
+        scoped_legacy = []
+        for leg_scope_idx, raw_item in enumerate(legacy_recoverable_rejected):
+            _dedupe_checkpoint(leg_scope_idx)
+            if int(raw_item["id"]) in effective_scoped or target_work_index.matches(
+                {**dict(raw_item), "quality_status": "accepted"}
+            ):
+                scoped_legacy.append(raw_item)
+        legacy_recoverable_rejected = scoped_legacy
 
     if not pool and not legacy_recoverable_rejected:
         return 0
 
-    eligible_source_ids = set(
-        resolve_eligible_candidate_sources(
-            [dict(item) for item in (*pool, *legacy_recoverable_rejected)], con=con
+    combined_source_rows = (*pool, *legacy_recoverable_rejected)
+    eligible_source_ids: set[int] = set()
+    for src_batch_start in range(0, len(combined_source_rows), 400):
+        if src_batch_start > 0:
+            _dedupe_checkpoint(src_batch_start, interval=1)
+        batch_slice = combined_source_rows[src_batch_start : src_batch_start + 400]
+        source_batch_dicts: list[dict[str, Any]] = []
+        for src_idx, raw_src_item in enumerate(batch_slice):
+            _dedupe_checkpoint(src_idx)
+            source_batch_dicts.append(dict(raw_src_item))
+        eligible_source_ids.update(
+            resolve_eligible_candidate_sources(
+                source_batch_dicts,
+                con=con,
+            )
         )
+    del combined_source_rows
+    _dedupe_checkpoint(
+        len(pool) + len(legacy_recoverable_rejected)
+        if (len(pool) + len(legacy_recoverable_rejected)) >= _DEDUPE_YIELD_INTERVAL
+        else 0,
+        interval=1,
     )
 
     def reject_intrinsically_invalid_candidate(item, local_reject_flags: list[str]) -> None:
@@ -4403,13 +4467,16 @@ def _dedupe_and_hide(
 
     shortlist_projection = _quality_identity_projection(con, include_flags=False)
     shortlisted_index = WorkIdentityIndex()
-    for srow in con.execute(
-        f"""SELECT c.title,c.author,c.isbn13,c.isbn10,c.source_url,
-        {shortlist_projection}
-        FROM candidates c
-        LEFT JOIN candidate_quality q ON q.candidate_id=c.id
-        WHERE c.status IN ('saved','imported')"""
-    ).fetchall():
+    for srow_idx, srow in enumerate(
+        con.execute(
+            f"""SELECT c.title,c.author,c.isbn13,c.isbn10,c.source_url,
+            {shortlist_projection}
+            FROM candidates c
+            LEFT JOIN candidate_quality q ON q.candidate_id=c.id
+            WHERE c.status IN ('saved','imported')"""
+        ).fetchall()
+    ):
+        _dedupe_checkpoint(srow_idx)
         projected_srow = _projected_verified_identity_row(srow)
         s_keys = book_row_exact_and_prefix_match_keys(projected_srow)
         if not read_index.matches(projected_srow, candidate_keys=s_keys):
@@ -4433,9 +4500,11 @@ def _dedupe_and_hide(
         currently_reading_index = WorkIdentityIndex.from_items(currently_reading_rows)
     else:
         currently_reading_index = WorkIdentityIndex()
+    _dedupe_checkpoint()
 
     eligible: list[tuple[Any, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]]] = []
-    for item in pool:
+    for pool_idx, item in enumerate(pool):
+        _dedupe_checkpoint(pool_idx)
         is_hidden = str(item["status"]) == "hidden"
         local_reject = intrinsic_local_rejection_flags(item) if is_hidden else []
         if (
@@ -4467,7 +4536,8 @@ def _dedupe_and_hide(
     eligible_legacy_recoverable: list[
         tuple[dict[str, Any], tuple[set[tuple[str, ...]], set[tuple[str, ...]]]]
     ] = []
-    for raw_item in legacy_recoverable_rejected:
+    for rec_idx, raw_item in enumerate(legacy_recoverable_rejected):
+        _dedupe_checkpoint(rec_idx)
         item_dict = dict(raw_item)
         if local_flags(item_dict):
             continue
@@ -4492,30 +4562,48 @@ def _dedupe_and_hide(
         legacy_recoverable_by_id[cid] = item_dict
         eligible_legacy_recoverable.append((item_dict, rec_keys))
 
-    accepted_sourced = [
-        (item, cand_keys)
-        for item, cand_keys in eligible
-        if str(item["quality_status"]) == "accepted" and int(item["has_source"] or 0) == 1
-    ]
-    other_eligible = [
-        item
-        for item, _cand_keys in eligible
-        if not (str(item["quality_status"]) == "accepted" and int(item["has_source"] or 0) == 1)
-    ]
-    ordered = sorted(
-        [*accepted_sourced, *eligible_legacy_recoverable],
-        key=lambda pair: (
-            -int(int(pair[0]["id"]) in eligible_source_ids),
-            -int(pair[0]["source_enabled"] or 0),
-            -float(pair[0]["quality_score"] or 0),
-            -int(bool(pair[0]["description"])),
-            -int(bool(pair[0]["cover_url"])),
-            -float(pair[0]["score"] or 0),
-            int(pair[0]["id"]),
-        ),
-    )
+    accepted_sourced: list[
+        tuple[Any, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]]
+    ] = []
+    other_eligible: list[Any] = []
+    for part_idx, (item, cand_keys) in enumerate(eligible):
+        _dedupe_checkpoint(part_idx)
+        if str(item["quality_status"]) == "accepted" and int(item["has_source"] or 0) == 1:
+            accepted_sourced.append((item, cand_keys))
+        else:
+            other_eligible.append(item)
+
+    keyed_ordered: list[
+        tuple[
+            tuple[int, int, float, int, int, float, int],
+            tuple[Any, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]],
+        ]
+    ] = []
+    for rank_idx, pair in enumerate((*accepted_sourced, *eligible_legacy_recoverable)):
+        _dedupe_checkpoint(rank_idx)
+        row_item = pair[0]
+        cid = int(row_item["id"])
+        keyed_ordered.append(
+            (
+                (
+                    -int(cid in eligible_source_ids),
+                    -int(row_item["source_enabled"] or 0),
+                    -float(row_item["quality_score"] or 0),
+                    -int(bool(row_item["description"])),
+                    -int(bool(row_item["cover_url"])),
+                    -float(row_item["score"] or 0),
+                    cid,
+                ),
+                pair,
+            )
+        )
+    keyed_ordered.sort(key=lambda entry: entry[0])
+    if len(keyed_ordered) >= _DEDUPE_YIELD_INTERVAL:
+        _dedupe_checkpoint(len(keyed_ordered), interval=1)
+
     seen_index = WorkIdentityIndex()
-    for item, (exact_keys, prefix_keys) in ordered:
+    for ord_idx, (_rank_key, (item, (exact_keys, prefix_keys))) in enumerate(keyed_ordered):
+        _dedupe_checkpoint(ord_idx)
         cid = int(item["id"])
         if seen_index.matches_keys(exact_keys, prefix_keys):
             if cid in legacy_recoverable_by_id:
@@ -4535,33 +4623,40 @@ def _dedupe_and_hide(
         else:
             restore_candidate(item)
 
-    for item in other_eligible:
+    for oth_idx, item in enumerate(other_eligible):
+        _dedupe_checkpoint(oth_idx)
         restore_candidate(item)
 
+    _dedupe_checkpoint()
     if candidate_status_updates:
+        _verify_active_write_context()
         con.executemany(
             "UPDATE candidates SET status='hidden',updated_at=CURRENT_TIMESTAMP WHERE id=?",
             candidate_status_updates,
         )
     if rejected_status_updates:
+        _verify_active_write_context()
         con.executemany(
             "UPDATE candidates SET status='rejected',score=0,explanation='[]',score_batch_id=NULL,"
             "updated_at=CURRENT_TIMESTAMP WHERE id=?",
             rejected_status_updates,
         )
     if promoted_ids:
+        _verify_active_write_context()
         con.executemany(
             "UPDATE candidates SET status='recommended',score_batch_id=NULL,"
             "updated_at=CURRENT_TIMESTAMP WHERE id=?",
             ((cid,) for cid in promoted_ids),
         )
     if reset_to_new_ids:
+        _verify_active_write_context()
         con.executemany(
             "UPDATE candidates SET status='new',score=0,explanation='[]',score_batch_id=NULL,"
             "updated_at=CURRENT_TIMESTAMP WHERE id=?",
             ((cid,) for cid in reset_to_new_ids),
         )
     if quality_rejection_updates:
+        _verify_active_write_context()
         con.executemany(
             "INSERT INTO candidate_quality("
             "candidate_id,quality_status,quality_score,flags_json,updated_at"
@@ -4572,16 +4667,19 @@ def _dedupe_and_hide(
             quality_rejection_updates,
         )
     if quality_flag_updates:
+        _verify_active_write_context()
         con.executemany(
             "UPDATE candidate_quality SET flags_json=?,updated_at=CURRENT_TIMESTAMP WHERE candidate_id=?",
             quality_flag_updates,
         )
     if legacy_hidden_dup_ids:
+        _verify_active_write_context()
         encoded_dup_flag = json.dumps(["duplicate_identity"], separators=(",", ":"))
         con.executemany(
             "UPDATE candidates SET status='hidden',updated_at=CURRENT_TIMESTAMP WHERE id=?",
             ((cid,) for cid in legacy_hidden_dup_ids),
         )
+        _verify_active_write_context()
         con.executemany(
             "UPDATE candidate_quality SET quality_status='accepted',flags_json=?,"
             "updated_at=CURRENT_TIMESTAMP WHERE candidate_id=?",
@@ -4589,15 +4687,18 @@ def _dedupe_and_hide(
         )
         changed += len(legacy_hidden_dup_ids)
     if legacy_recovered_rows:
+        _verify_active_write_context()
         con.executemany(
             "UPDATE candidates SET status=?,score_batch_id=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
             legacy_recovered_rows,
         )
+        _verify_active_write_context()
         con.executemany(
             "UPDATE candidate_quality SET quality_status='accepted',flags_json='[]',"
             "updated_at=CURRENT_TIMESTAMP WHERE candidate_id=?",
             ((cid,) for _status, cid in legacy_recovered_rows),
         )
+    _dedupe_checkpoint()
     return changed
 
 
@@ -4675,6 +4776,204 @@ def reconcile_hidden_candidates(
     )
 
 
+async def _checkpoint_audit_stage(*, for_write: bool = True) -> None:
+    """Yield to the event loop and enforce cancellation, claim, and restore fencing."""
+
+    await asyncio.sleep(0)
+    verify_restore_fence(for_write=for_write)
+    if for_write:
+        verify_active_job_claim()
+
+
+@contextmanager
+def _audit_write_transaction():
+    """Open BEGIN IMMEDIATE fenced against restore epoch and active job claim when present."""
+
+    if active_job_claim() is not None:
+        with fenced_write_transaction() as con:
+            yield con
+    else:
+        with transaction() as con:
+            yield con
+
+
+def _count_audit_candidates_stage(
+    *,
+    include_quarantined: bool = False,
+    quarantine_before: str | None = None,
+    audited_before: str | None = None,
+) -> tuple[int, dict[str, int]]:
+    verify_restore_fence()
+    with connect() as con:
+        verify_connection_restore_fence(con)
+        due_total, breakdown = _due_candidate_quality_breakdown(
+            include_quarantined=include_quarantined,
+            quarantine_before=quarantine_before,
+            audited_before=audited_before,
+            con=con,
+        )
+        verify_connection_restore_fence(con)
+    return due_total, breakdown
+
+
+def _select_audit_candidates_stage(
+    *,
+    only_pending: bool,
+    retry_quarantined: bool,
+    limit: int | None,
+    quarantine_before: str | None,
+    audited_before: str | None,
+    dry_run: bool,
+) -> tuple[list[dict[str, Any]], str]:
+    for_write = not dry_run
+    verify_restore_fence(for_write=for_write)
+    if for_write:
+        verify_active_job_claim()
+    with connect() as con:
+        verify_connection_restore_fence(con, for_write=for_write)
+        if for_write:
+            verify_active_job_claim(con)
+        if only_pending or retry_quarantined:
+            candidates = candidate_quality_audit_candidates(
+                limit=limit if limit is not None else QUALITY_AUDIT_BATCH_SIZE,
+                include_quarantined=retry_quarantined,
+                quarantine_before=quarantine_before,
+                audited_before=audited_before,
+                con=con,
+            )
+        else:
+            candidates = full_quality_audit_candidates(
+                limit=limit,
+                audited_before=audited_before,
+                con=con,
+            )
+        if candidates:
+            if private_setting is _DEFAULT_PRIVATE_SETTING:
+                raw_api_key = private_setting(
+                    "association_google_books_api_key", "", connection=con
+                )
+            else:
+                raw_api_key = private_setting("association_google_books_api_key", "")
+            google_books_api_key = raw_api_key.strip()
+        else:
+            google_books_api_key = ""
+        verify_connection_restore_fence(con, for_write=for_write)
+        if for_write:
+            verify_active_job_claim(con)
+    return candidates, google_books_api_key
+
+
+def _empty_audit_dedupe_stage(*, job_id: str | None = None) -> int:
+    verify_restore_fence(for_write=True)
+    verify_active_job_claim()
+    with _audit_write_transaction() as con:
+        deduped = _dedupe_and_hide(con)
+        _verify_active_write_context()
+        update_job_progress(1.0, job_id=job_id, con=con)
+    return deduped
+
+
+def _plan_dry_run_subbatch_stage(
+    chunk: list[dict[str, Any]],
+    chunk_results: list[dict[str, Any]],
+) -> tuple[dict[str, int], int, int]:
+    verify_restore_fence()
+    batch_counts = {"accepted": 0, "quarantine": 0, "rejected": 0}
+    batch_would_enrich = 0
+    batch_would_clear = 0
+    with connect() as con:
+        verify_connection_restore_fence(con)
+        for idx, (candidate, result) in enumerate(zip(chunk, chunk_results)):
+            if idx:
+                verify_restore_fence()
+                time.sleep(0)
+            plan = _plan_store_result(con, candidate, result)
+            eff_status = plan["effective_status"]
+            batch_counts[eff_status] = batch_counts.get(eff_status, 0) + 1
+            if plan["any_candidate_change"]:
+                batch_would_enrich += 1
+            if plan["cleared_fields"]:
+                batch_would_clear += 1
+        verify_connection_restore_fence(con)
+    return batch_counts, batch_would_enrich, batch_would_clear
+
+
+def _persist_audit_subbatch_stage(
+    chunk: list[dict[str, Any]],
+    chunk_results: list[dict[str, Any]],
+    *,
+    audited_after_chunk: int,
+    total_selected: int,
+    job_id: str | None = None,
+) -> tuple[dict[str, int], int, int]:
+    verify_restore_fence(for_write=True)
+    verify_active_job_claim()
+    batch_counts = {"accepted": 0, "quarantine": 0, "rejected": 0}
+    batch_status_changed = 0
+    batch_enriched = 0
+    with _audit_write_transaction() as con:
+        for idx, (candidate, result) in enumerate(zip(chunk, chunk_results)):
+            _verify_active_write_context()
+            verify_restore_fence(for_write=True)
+            if idx:
+                time.sleep(0)
+            plan = _plan_store_result(con, candidate, result)
+            eff_status = plan["effective_status"]
+            batch_counts[eff_status] = batch_counts.get(eff_status, 0) + 1
+            previous_quality_status = str(
+                candidate.get("_existing_quality_status")
+                or candidate.get("_quality_status")
+                or "pending"
+            )
+            previous_candidate_status = str(candidate.get("status") or "new")
+            if eff_status != previous_quality_status or (
+                eff_status == "rejected"
+                and previous_candidate_status in {"new", "recommended"}
+            ):
+                batch_status_changed += 1
+            if _store_result(con, candidate, result, plan=plan):
+                batch_enriched += 1
+        _verify_active_write_context()
+        update_job_progress(
+            audited_after_chunk / total_selected, job_id=job_id, con=con
+        )
+    return batch_counts, batch_status_changed, batch_enriched
+
+
+def _dedupe_audit_candidates_stage() -> int:
+    verify_restore_fence(for_write=True)
+    verify_active_job_claim()
+    with _audit_write_transaction() as con:
+        return _dedupe_and_hide(con)
+
+
+def _count_remaining_audit_candidates_stage(
+    *,
+    include_quarantined: bool = False,
+    quarantine_before: str | None = None,
+    audited_before: str | None = None,
+    for_write: bool = False,
+) -> int:
+    verify_restore_fence(for_write=for_write)
+    if for_write:
+        verify_active_job_claim()
+    with connect() as con:
+        verify_connection_restore_fence(con, for_write=for_write)
+        if for_write:
+            verify_active_job_claim(con)
+        total = count_candidate_quality_audit_candidates(
+            include_quarantined=include_quarantined,
+            quarantine_before=quarantine_before,
+            audited_before=audited_before,
+            con=con,
+        )
+        verify_connection_restore_fence(con, for_write=for_write)
+        if for_write:
+            verify_active_job_claim(con)
+    return total
+
+
+@fenced_async
 async def audit_candidates(
     *,
     only_pending: bool = False,
@@ -4699,11 +4998,14 @@ async def audit_candidates(
     )
 
     if count_only:
-        due_total, breakdown = _due_candidate_quality_breakdown(
-            include_quarantined=retry_quarantined,
-            quarantine_before=effective_quarantine_before,
-            audited_before=audited_before,
+        due_total, breakdown = await asyncio.to_thread(
+            lambda: _count_audit_candidates_stage(
+                include_quarantined=retry_quarantined,
+                quarantine_before=effective_quarantine_before,
+                audited_before=audited_before,
+            )
         )
+        await _checkpoint_audit_stage(for_write=False)
         if only_pending:
             effective_limit = (
                 max(1, min(int(limit), QUALITY_AUDIT_BATCH_SIZE))
@@ -4734,18 +5036,18 @@ async def audit_candidates(
             "quality_version": QUALITY_VERSION,
         }
 
-    if only_pending or retry_quarantined:
-        candidates = candidate_quality_audit_candidates(
-            limit=limit if limit is not None else QUALITY_AUDIT_BATCH_SIZE,
-            include_quarantined=retry_quarantined,
+    for_write = not dry_run
+    candidates, google_books_api_key = await asyncio.to_thread(
+        lambda: _select_audit_candidates_stage(
+            only_pending=only_pending,
+            retry_quarantined=retry_quarantined,
+            limit=limit,
             quarantine_before=effective_quarantine_before,
             audited_before=audited_before,
+            dry_run=dry_run,
         )
-    else:
-        candidates = full_quality_audit_candidates(
-            limit=limit,
-            audited_before=audited_before,
-        )
+    )
+    await _checkpoint_audit_stage(for_write=for_write)
 
     if not candidates:
         if dry_run:
@@ -4764,9 +5066,10 @@ async def audit_candidates(
                 "elapsed_seconds": 0.0,
                 "quality_version": QUALITY_VERSION,
             }
-        with transaction() as con:
-            deduped = _dedupe_and_hide(con)
-            update_job_progress(1.0, job_id=job_id, con=con)
+        deduped = await run_fenced_write_stage(
+            _empty_audit_dedupe_stage,
+            job_id=job_id,
+        )
         return {
             "audited": 0,
             "accepted": 0,
@@ -4793,7 +5096,6 @@ async def audit_candidates(
     semaphore = asyncio.Semaphore(CATALOG_CONCURRENCY)
     cache: dict[tuple[str, ...], asyncio.Task[dict[str, Any] | None]] = {}
     rate_limited_providers: set[str] = set()
-    google_books_api_key = private_setting("association_google_books_api_key", "").strip()
     counts = {"accepted": 0, "quarantine": 0, "rejected": 0}
     enriched = 0
     deduped = 0
@@ -4829,40 +5131,40 @@ async def audit_candidates(
                 break
             chunk = candidates[start : start + QUALITY_AUDIT_SUBBATCH_SIZE]
             chunk_results = await asyncio.gather(*(run(candidate) for candidate in chunk))
+            await _checkpoint_audit_stage(for_write=for_write)
             if dry_run:
-                with connect() as con:
-                    for candidate, result in zip(chunk, chunk_results):
-                        plan = _plan_store_result(con, candidate, result)
-                        eff_status = plan["effective_status"]
-                        counts[eff_status] = counts.get(eff_status, 0) + 1
-                        if plan["any_candidate_change"]:
-                            would_enrich += 1
-                        if plan["cleared_fields"]:
-                            would_clear += 1
+                (
+                    batch_counts,
+                    batch_would_enrich,
+                    batch_would_clear,
+                ) = await asyncio.to_thread(
+                    _plan_dry_run_subbatch_stage,
+                    chunk,
+                    chunk_results,
+                )
+                for key, value in batch_counts.items():
+                    counts[key] = counts.get(key, 0) + value
+                would_enrich += batch_would_enrich
+                would_clear += batch_would_clear
                 audited_count += len(chunk)
             else:
-                with transaction() as con:
-                    for candidate, result in zip(chunk, chunk_results):
-                        plan = _plan_store_result(con, candidate, result)
-                        eff_status = plan["effective_status"]
-                        counts[eff_status] = counts.get(eff_status, 0) + 1
-                        previous_quality_status = str(
-                            candidate.get("_existing_quality_status")
-                            or candidate.get("_quality_status")
-                            or "pending"
-                        )
-                        previous_candidate_status = str(candidate.get("status") or "new")
-                        if eff_status != previous_quality_status or (
-                            eff_status == "rejected"
-                            and previous_candidate_status in {"new", "recommended"}
-                        ):
-                            status_changed += 1
-                        if _store_result(con, candidate, result, plan=plan):
-                            enriched += 1
-                    audited_count += len(chunk)
-                    update_job_progress(
-                        audited_count / total_selected, job_id=job_id, con=con
-                    )
+                (
+                    batch_counts,
+                    batch_status_changed,
+                    batch_enriched,
+                ) = await run_fenced_write_stage(
+                    _persist_audit_subbatch_stage,
+                    chunk,
+                    chunk_results,
+                    audited_after_chunk=audited_count + len(chunk),
+                    total_selected=total_selected,
+                    job_id=job_id,
+                )
+                for key, value in batch_counts.items():
+                    counts[key] = counts.get(key, 0) + value
+                status_changed += batch_status_changed
+                enriched += batch_enriched
+                audited_count += len(chunk)
 
             elapsed_so_far = max(0.0, _audit_monotonic() - started_at)
             snapshot = {
@@ -4887,21 +5189,25 @@ async def audit_candidates(
                 elapsed_so_far,
                 dry_run,
             )
+            await _checkpoint_audit_stage(for_write=for_write)
             if audited_count < total_selected and current_job_stop_requested(stop):
                 stopped = True
                 break
 
     elapsed = round(max(0.0, _audit_monotonic() - started_at), 3)
     if dry_run:
-        due_total = (
-            count_candidate_quality_audit_candidates(
-                include_quarantined=retry_quarantined,
-                quarantine_before=effective_quarantine_before,
-                audited_before=audited_before,
+        if only_pending or retry_quarantined:
+            await _checkpoint_audit_stage(for_write=False)
+            due_total = await asyncio.to_thread(
+                lambda: _count_remaining_audit_candidates_stage(
+                    include_quarantined=retry_quarantined,
+                    quarantine_before=effective_quarantine_before,
+                    audited_before=audited_before,
+                    for_write=False,
+                )
             )
-            if (only_pending or retry_quarantined)
-            else total_selected
-        )
+        else:
+            due_total = total_selected
         return {
             "dry_run": True,
             "audited": audited_count,
@@ -4917,18 +5223,21 @@ async def audit_candidates(
         }
 
     if audited_count > 0:
-        with transaction() as con:
-            deduped = _dedupe_and_hide(con)
-            status_changed += deduped
-    remaining = (
-        count_candidate_quality_audit_candidates(
-            include_quarantined=retry_quarantined,
-            quarantine_before=effective_quarantine_before,
-            audited_before=audited_before,
+        await _checkpoint_audit_stage(for_write=True)
+        deduped = await run_fenced_write_stage(_dedupe_audit_candidates_stage)
+        status_changed += deduped
+    if include_remaining and (only_pending or retry_quarantined):
+        await _checkpoint_audit_stage(for_write=True)
+        remaining = await asyncio.to_thread(
+            lambda: _count_remaining_audit_candidates_stage(
+                include_quarantined=retry_quarantined,
+                quarantine_before=effective_quarantine_before,
+                audited_before=audited_before,
+                for_write=True,
+            )
         )
-        if include_remaining and (only_pending or retry_quarantined)
-        else 0
-    )
+    else:
+        remaining = 0
     report: dict[str, Any] = {
         "audited": audited_count,
         **counts,
