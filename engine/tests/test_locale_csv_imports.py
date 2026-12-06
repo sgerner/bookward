@@ -48,7 +48,7 @@ def test_semicolon_csv_imports_across_all_seven_trackers_with_decimal_comma_rati
                 "isbn": "9782070360024",
                 "source": "goodreads_csv",
             },
-            {"to-read": 1, "currently-reading": 0},
+            {"to-read": 1, "currently-reading": 0, "did-not-finish": 0},
         ),
         (
             "storygraph_csv",
@@ -66,7 +66,7 @@ def test_semicolon_csv_imports_across_all_seven_trackers_with_decimal_comma_rati
                 "isbn": "9782070360420",
                 "source": "storygraph_csv",
             },
-            {"to-read": 0, "currently-reading": 1},
+            {"to-read": 0, "currently-reading": 1, "did-not-finish": 0},
         ),
         (
             "bookwyrm_csv",
@@ -84,7 +84,7 @@ def test_semicolon_csv_imports_across_all_seven_trackers_with_decimal_comma_rati
                 "isbn": "9780156027601",
                 "source": "bookwyrm_csv",
             },
-            {"to-read": 1, "currently-reading": 0},
+            {"to-read": 1, "currently-reading": 0, "did-not-finish": 0},
         ),
         (
             "calibre_csv",
@@ -102,7 +102,7 @@ def test_semicolon_csv_imports_across_all_seven_trackers_with_decimal_comma_rati
                 "isbn": "9783518366752",
                 "source": "calibre_csv",
             },
-            {"to-read": 1, "currently-reading": 0},
+            {"to-read": 1, "currently-reading": 0, "did-not-finish": 0},
         ),
         (
             "openlibrary_csv",
@@ -119,7 +119,7 @@ def test_semicolon_csv_imports_across_all_seven_trackers_with_decimal_comma_rati
                 "isbn": "9789722110211",
                 "source": "openlibrary_csv",
             },
-            {"to-read": 0, "currently-reading": 0},
+            {"to-read": 0, "currently-reading": 0, "did-not-finish": 0},
         ),
         (
             "openreads_csv",
@@ -136,7 +136,7 @@ def test_semicolon_csv_imports_across_all_seven_trackers_with_decimal_comma_rati
                 "isbn": "9782070466764",
                 "source": "openreads_csv",
             },
-            {"to-read": 0, "currently-reading": 0},
+            {"to-read": 0, "currently-reading": 0, "did-not-finish": 0},
         ),
         (
             "librarything_tsv",
@@ -153,7 +153,7 @@ def test_semicolon_csv_imports_across_all_seven_trackers_with_decimal_comma_rati
                 "isbn": "9780802130303",
                 "source": "librarything_tsv",
             },
-            {"to-read": 0, "currently-reading": 0},
+            {"to-read": 0, "currently-reading": 0, "did-not-finish": 0},
         ),
     ]
 
