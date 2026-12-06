@@ -770,7 +770,17 @@ describe("status message formatters", () => {
         digestRequested: false,
         discoverHasMore: true,
       }),
-    ).toBe("More recommendations are available.");
+    ).toBe("No digest picks yet.");
+
+    expect(
+      formatRecommendationStatus({
+        ...base,
+        view: "discover",
+        digestVisible: true,
+        digestRequested: false,
+        discoverHasMore: false,
+      }),
+    ).toBe("No digest picks yet.");
 
     expect(
       formatRecommendationStatus({

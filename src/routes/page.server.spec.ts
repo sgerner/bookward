@@ -7484,7 +7484,7 @@ describe("page actions", () => {
     expect(restored.delta).toEqual({ backupStatus: restoredStatus });
   });
 
-  it("scopes recommendation_run_id to recommended items and keeps digest=1 without digest_period free of digest review fetches", async () => {
+  it("scopes recommendation_run_id to recommended items and suppresses initial impression tracking on digest=1 without digest_period", async () => {
     const overview = {
       recommendation_run_id: "run-discover-9000",
       recommendations: [
@@ -7546,19 +7546,53 @@ describe("page actions", () => {
     );
     vi.stubGlobal("fetch", fetchMock);
 
+    const standardDiscover = (await load({
+      url: new URL("http://afterword.test/?view=discover"),
+      locals: { user: null },
+    } as never)) as {
+      recommendation_run_id: string;
+      books: Array<{ id: number; status: string; recommendation_run_id: string }>;
+    };
+    expect(String(fetchMock.mock.calls[0][0])).toBe(
+      "http://127.0.0.1:8000/api/overview?recommendation_limit=24&decision_limit=24&view=discover",
+    );
+    expect(standardDiscover.recommendation_run_id).toBe("run-discover-9000");
+    expect(
+      standardDiscover.books.map((book) => ({
+        id: book.id,
+        status: book.status,
+        recommendation_run_id: book.recommendation_run_id,
+      })),
+    ).toEqual([
+      {
+        id: 101,
+        status: "recommended",
+        recommendation_run_id: "run-discover-9000",
+      },
+      {
+        id: 102,
+        status: "saved",
+        recommendation_run_id: "",
+      },
+    ]);
+
+    fetchMock.mockClear();
     const loaded = (await load({
       url: new URL("http://afterword.test/?view=discover&digest=1"),
       locals: { user: null },
     } as never)) as {
+      recommendation_run_id: string;
+      hydrated: Record<string, boolean>;
       books: Array<{ id: number; status: string; recommendation_run_id: string }>;
       digestReview: { requested: boolean; ids: number[]; books: unknown[] };
     };
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(String(fetchMock.mock.calls[0][0])).toContain(
-      "/api/overview?recommendation_limit=24&decision_limit=24&view=discover",
+    expect(String(fetchMock.mock.calls[0][0])).toBe(
+      "http://127.0.0.1:8000/api/overview?recommendation_limit=24&decision_limit=24&view=discover&track_impressions=false",
     );
-    expect(String(fetchMock.mock.calls[0][0])).not.toContain("track_recommendations=false");
+    expect(loaded.recommendation_run_id).toBe("");
+    expect(loaded.hydrated.discover).toBe(true);
     expect(loaded.digestReview).toEqual({
       requested: false,
       ids: [],
@@ -7572,7 +7606,7 @@ describe("page actions", () => {
       {
         id: 101,
         status: "recommended",
-        recommendation_run_id: "run-discover-9000",
+        recommendation_run_id: "",
       },
       {
         id: 102,
