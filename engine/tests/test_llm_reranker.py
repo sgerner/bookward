@@ -7758,3 +7758,487 @@ def test_stale_cached_and_inflight_llm_rerank_fenced_across_same_path_backup_res
         assert [item["id"] for item in after_restore_filtered] == [c1, c2]
     finally:
         reranker_module.clear_llm_rerank_state(clear_all=True)
+
+
+def test_consolidated_endpoint_and_slate_helpers_preserve_origin_url_and_zero_delta_order() -> None:
+    import afterword_engine.llm_reranker as reranker_module
+    from afterword_engine.llm_reranker import (
+        apply_llm_rerank_adjustments,
+        apply_llm_rerank_order,
+        canonical_llm_url,
+        normalized_llm_origin,
+    )
+
+    # 1. Origin vs canonical URL formatting across ports, IPv6, query params, and modes
+    azure = "https://EXAMPLE.openai.azure.com:443/openai/deployments/gpt4/chat/completions?api-version=2024-10-21"
+    assert normalized_llm_origin(azure, "openai-compatible") == "https://example.openai.azure.com"
+    assert (
+        canonical_llm_url(azure, "openai-compatible")
+        == "https://example.openai.azure.com/openai/deployments/gpt4/chat/completions?api-version=2024-10-21"
+    )
+    assert reranker_module._format_canonical_llm_endpoint(
+        azure, "openai-compatible", include_path=False
+    ) == normalized_llm_origin(azure, "openai-compatible")
+    assert reranker_module._format_canonical_llm_endpoint(
+        azure, "openai-compatible", include_path=True
+    ) == canonical_llm_url(azure, "openai-compatible")
+
+    ipv6_url = "http://[::1]:8080/v1"
+    assert normalized_llm_origin(ipv6_url, "openai-compatible") == "http://[::1]:8080"
+    assert (
+        canonical_llm_url(ipv6_url, "openai-compatible")
+        == "http://[::1]:8080/v1/chat/completions"
+    )
+
+    ollama_subpath = "http://ollama:11434/proxy/api/chat"
+    assert normalized_llm_origin(ollama_subpath, "ollama") == "http://ollama:11434"
+    assert canonical_llm_url(ollama_subpath, "ollama") == "http://ollama:11434/proxy"
+    assert normalized_llm_origin("not-a-url") == ""
+    assert canonical_llm_url("not-a-url") == ""
+
+    # 2. Zero-delta adjustments skip head sorting and preserve diversified/swapped order & tail
+    diversified_slate = [
+        {"id": 10, "title": "Swapped Diverse", "score": 88.0, "explanation": ["Base"]},
+        {"id": 11, "title": "Higher Repeat", "score": 91.0, "explanation": ["Base"]},
+        {"id": 12, "title": "Tail Item", "score": 95.0},
+    ]
+    zero_out, zero_diag = apply_llm_rerank_adjustments(
+        diversified_slate,
+        [{"id": 10, "delta": 0.0, "reason": "No-op"}, {"id": 11, "delta": 0.004, "reason": "Tiny"}],
+        top_k=2,
+        max_delta=1.2,
+    )
+    assert zero_diag["applied"] is True
+    assert zero_diag["adjusted_count"] == 0
+    assert [c["id"] for c in zero_out] == [10, 11, 12]
+    # Caller explanation lists are shallow-cloned, not aliased
+    assert zero_out[0]["explanation"] is not diversified_slate[0]["explanation"]
+    assert "explanation" not in zero_out[2]
+
+    # Non-zero adjustment resorts head with (-score, index) tie-breaking while keeping tail untouched
+    tied_out, tied_diag = apply_llm_rerank_adjustments(
+        [
+            {"id": 20, "title": "First Tie", "score": 89.0, "explanation": []},
+            {"id": 21, "title": "Boosted Tie", "score": 88.0, "explanation": []},
+            {"id": 22, "title": "Untouched Tail", "score": 99.0},
+        ],
+        [{"id": 21, "delta": 1.0, "reason": "Tie boost"}],
+        top_k=2,
+        max_delta=1.2,
+    )
+    assert tied_diag["adjusted_count"] == 1
+    assert [c["id"] for c in tied_out] == [20, 21, 22]
+
+    listwise_out, listwise_diag = apply_llm_rerank_order(
+        [
+            {"id": 30, "title": "First", "score": 80.0, "explanation": ["Seed"]},
+            {"id": 31, "title": "Second", "score": 79.5, "explanation": ["Seed"]},
+            {"id": 32, "title": "Tail", "score": 99.0},
+        ],
+        [{"id": 31, "reason": "Preferred"}, {"id": 30}],
+        top_k=2,
+        max_nudge=1.2,
+    )
+    assert listwise_diag["applied"] is True
+    assert [c["id"] for c in listwise_out] == [31, 30, 32]
+
+
+def test_consolidated_chat_dispatch_preserves_probe_sanitization_and_rerank_timing(
+    monkeypatch, caplog
+) -> None:
+    import logging
+    import pytest
+    import afterword_engine.llm_reranker as reranker_module
+
+    def fake_pinned_request(**kwargs):
+        return {"unexpected": f"echo {kwargs['api_key']}"}
+
+    monkeypatch.setattr(
+        reranker_module, "send_pinned_llm_json_request", fake_pinned_request
+    )
+
+    with caplog.at_level(logging.INFO, logger="uvicorn.error.bookward.performance"):
+        with pytest.raises(RuntimeError) as probe_exc:
+            reranker_module.probe_llm_reranker(
+                api_url="https://api.openai.com/v1/chat/completions",
+                api_key="sk-probe-secret-token",
+                model="gpt-4o-mini",
+            )
+        assert "sk-probe-secret-token" not in str(probe_exc.value)
+        assert "adjustments or rankings" in str(probe_exc.value)
+        assert "bookward_llm_provider" not in caplog.text
+
+        with pytest.raises(ValueError, match="adjustments or rankings"):
+            reranker_module._request_rerank_payload(
+                "https://api.openai.com/v1/chat/completions",
+                "sk-rerank-secret-token",
+                "gpt-4o-mini",
+                5.0,
+                [{"role": "user", "content": "{}"}],
+            )
+        assert "bookward_llm_provider elapsed_ms=" in caplog.text
+
+
+def test_consolidated_cache_lookup_monkeypatch_seams_url_fallback_and_key_redaction(
+    tmp_path: Path, monkeypatch, caplog
+) -> None:
+    import logging
+    from afterword_engine.config import settings
+    from afterword_engine.database import initialize
+    import afterword_engine.llm_reranker as reranker_module
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "seam-parity.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+    initialize(seed_demo=False)
+    reranker_module.clear_llm_rerank_state(clear_all=True)
+
+    reads = [{"title": "Dune", "author": "Frank Herbert", "rating": 5.0}]
+    candidates = [
+        {"id": 1, "title": "Alpha", "author": "A", "score": 82.0},
+        {"id": 2, "title": "Beta", "author": "B", "score": 81.2},
+    ]
+
+    # 1. Positional call contract on _request_rerank_payload across mode / allowed_hosts variants
+    recorded_positional: list[tuple] = []
+
+    def spy_request_payload(*pos_args):
+        recorded_positional.append(pos_args)
+        return "adjustments", [{"id": 2, "delta": 1.0, "reason": "Positional spy"}]
+
+    monkeypatch.setattr(reranker_module, "_request_rerank_payload", spy_request_payload)
+    reranker_module.rerank_with_llm_sync(
+        reads,
+        candidates,
+        profile_id="pos-1",
+        api_url="https://api.openai.com/v1/chat/completions",
+        api_key="sk-pos",
+        model="gpt-4o-mini",
+    )
+    reranker_module.rerank_with_llm_sync(
+        reads,
+        candidates,
+        profile_id="pos-2",
+        api_url="https://api.openai.com/v1/chat/completions",
+        api_key="sk-pos",
+        model="gpt-4o-mini",
+        allowed_hosts={"ollama"},
+    )
+    reranker_module.rerank_with_llm_sync(
+        reads,
+        candidates,
+        profile_id="pos-3",
+        api_url="https://api.openai.com/v1/chat/completions",
+        api_key="sk-pos",
+        model="gpt-4o-mini",
+        allowed_hosts={"ollama"},
+        mode="cloud",
+    )
+    assert [len(call) for call in recorded_positional] == [5, 6, 7]
+
+    # 2. Invalid mode: try_cached_rerank returns not_configured silently; rerank_with_llm_sync logs warning
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=reranker_module.LOGGER.name):
+        cached_bad_mode = reranker_module.try_cached_rerank(
+            reads,
+            candidates,
+            api_url="https://api.openai.com/v1/chat/completions",
+            api_key="sk-mode",
+            model="gpt-4o-mini",
+            mode="bogus-mode",
+        )
+        assert cached_bad_mode == (candidates, {"applied": False, "reason": "not_configured"})
+        assert "Invalid LLM reranker mode" not in caplog.text
+
+        sync_bad_mode = reranker_module.rerank_with_llm_sync(
+            reads,
+            candidates,
+            api_url="https://api.openai.com/v1/chat/completions",
+            api_key="sk-mode",
+            model="gpt-4o-mini",
+            mode="bogus-mode",
+        )
+        assert sync_bad_mode == (candidates, {"applied": False, "reason": "not_configured"})
+        assert "Invalid LLM reranker mode" in caplog.text
+
+    # 3. URL fallback parity: cleartext cloud HTTP URL falls back to _normalize_chat_url in try_cached_rerank
+    # while rerank_with_llm_sync enforces _validate_llm_url_structure and falls back safely.
+    cleartext_cloud_url = "http://example.com/v1"
+    normalized_fallback = reranker_module._normalize_chat_url(cleartext_cloud_url)
+    assert reranker_module.canonical_llm_url(cleartext_cloud_url, "cloud") == ""
+    assert normalized_fallback == "http://example.com/v1/chat/completions"
+
+    db_path = Path(settings.db)
+    scope = reranker_module._profile_cache_scope("url-parity", db_path)
+    messages = reranker_module.build_rerank_prompt(
+        reads, candidates, top_k=24, max_delta=1.2
+    )
+    fallback_key = reranker_module._build_cache_key(
+        profile_scope=scope,
+        url=normalized_fallback,
+        model="gpt-4o-mini",
+        top_k=24,
+        max_delta=1.2,
+        messages=messages,
+        candidates=candidates,
+        reads=reads,
+        interaction_events=None,
+        mode="cloud",
+        database_path=db_path,
+        restore_epoch=0,
+    )
+    assert reranker_module._cache_put(
+        scope,
+        fallback_key,
+        "adjustments",
+        [{"id": 2, "delta": 1.0, "reason": "Fallback URL cache hit"}],
+        db_path=db_path,
+        expected_restore_epoch=0,
+    )
+    cached_fallback_hit = reranker_module.try_cached_rerank(
+        reads,
+        candidates,
+        profile_id="url-parity",
+        database_path=db_path,
+        api_url=cleartext_cloud_url,
+        api_key="sk-cleartext-secret",
+        model="gpt-4o-mini",
+        top_k=24,
+        max_delta=1.2,
+        mode="cloud",
+    )
+    assert cached_fallback_hit is not None
+    assert [c["id"] for c in cached_fallback_hit[0]] == [2, 1]
+
+    strict_out, strict_diag = reranker_module.rerank_with_llm_sync(
+        reads,
+        candidates,
+        profile_id="url-parity",
+        database_path=db_path,
+        api_url=cleartext_cloud_url,
+        api_key="sk-cleartext-secret",
+        model="gpt-4o-mini",
+        top_k=24,
+        max_delta=1.2,
+        mode="cloud",
+    )
+    assert strict_diag == {"applied": False, "reason": "fallback"}
+    assert [c["id"] for c in strict_out] == [1, 2]
+
+    # 4. Monkeypatch seams & resolved env API key redaction when _build_rerank_prompt_data raises
+    monkeypatch.setattr(
+        settings, "llm_rerank_api_url", "https://api.openai.com/v1/chat/completions"
+    )
+    monkeypatch.setattr(settings, "llm_rerank_api_key", "sk-resolved-env-secret-999")
+    monkeypatch.setattr(settings, "llm_rerank_mode", "cloud")
+
+    def leaking_prompt_builder(*args, **kwargs):
+        raise RuntimeError("Prompt failure echoing sk-resolved-env-secret-999")
+
+    monkeypatch.setattr(
+        reranker_module, "_build_rerank_prompt_data", leaking_prompt_builder
+    )
+    assert (
+        reranker_module.try_cached_rerank(
+            reads,
+            candidates,
+            profile_id="url-parity",
+            database_path=db_path,
+            model="gpt-4o-mini",
+        )
+        is None
+    )
+    err_out, err_diag = reranker_module.rerank_with_llm_sync(
+        reads,
+        candidates,
+        profile_id="url-parity",
+        database_path=db_path,
+        model="gpt-4o-mini",
+    )
+    assert err_diag == {"applied": False, "reason": "fallback"}
+    assert [c["id"] for c in err_out] == [1, 2]
+    assert "sk-resolved-env-secret-999" not in reranker_module.last_rerank_error()
+    assert "[redacted]" in reranker_module.last_rerank_error()
+    reranker_module.clear_llm_rerank_state(clear_all=True)
+
+
+def test_consolidated_cache_lookup_fences_stale_bound_and_post_lookup_restore_epochs(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from afterword_engine.config import settings
+    from afterword_engine.database import (
+        initialize,
+        record_restore_epoch,
+        recorded_restore_epoch,
+    )
+    import afterword_engine.llm_reranker as reranker_module
+    from afterword_engine.tenancy import restore_epoch_scope
+
+    db_path = tmp_path / "fence-parity.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    monkeypatch.setattr(settings, "backup_dir", "")
+    initialize(seed_demo=False)
+    reranker_module.clear_llm_rerank_state(clear_all=True)
+
+    reads = [{"title": "Dune", "author": "Frank Herbert", "rating": 5.0}]
+    candidates = [
+        {"id": 1, "title": "Alpha", "author": "A", "score": 82.0},
+        {"id": 2, "title": "Beta", "author": "B", "score": 81.2},
+    ]
+
+    # 1. Stale bound epoch: try_cached_rerank returns None BEFORE _build_cache_key/_cache_get,
+    # while rerank_with_llm_sync preserves queued=False (background) and stale_restore_epoch (sync).
+    epoch_0 = recorded_restore_epoch(db_path)
+    record_restore_epoch(epoch_0 + 1, db_path)
+
+    cache_key_calls = 0
+    orig_build_cache_key = reranker_module._build_cache_key
+
+    def counting_build_cache_key(**kwargs):
+        nonlocal cache_key_calls
+        cache_key_calls += 1
+        return orig_build_cache_key(**kwargs)
+
+    monkeypatch.setattr(reranker_module, "_build_cache_key", counting_build_cache_key)
+    monkeypatch.setattr(
+        reranker_module,
+        "_request_rerank_payload",
+        lambda *args: ("adjustments", [{"id": 2, "delta": 1.0, "reason": "Boost"}]),
+    )
+
+    with restore_epoch_scope(epoch_0, db_path):
+        assert (
+            reranker_module.try_cached_rerank(
+                reads,
+                candidates,
+                profile_id="fence-prof",
+                database_path=db_path,
+                api_url="https://api.openai.com/v1/chat/completions",
+                api_key="sk-fence",
+                model="gpt-4o-mini",
+            )
+            is None
+        )
+        assert cache_key_calls == 0
+
+        bg_out, bg_diag = reranker_module.rerank_with_llm_sync(
+            reads,
+            candidates,
+            profile_id="fence-prof",
+            database_path=db_path,
+            api_url="https://api.openai.com/v1/chat/completions",
+            api_key="sk-fence",
+            model="gpt-4o-mini",
+            background_on_miss=True,
+        )
+        assert bg_diag == {
+            "applied": False,
+            "reason": "cache_miss",
+            "cached": False,
+            "queued": False,
+        }
+        assert [c["id"] for c in bg_out] == [1, 2]
+
+        sync_out, sync_diag = reranker_module.rerank_with_llm_sync(
+            reads,
+            candidates,
+            profile_id="fence-prof",
+            database_path=db_path,
+            api_url="https://api.openai.com/v1/chat/completions",
+            api_key="sk-fence",
+            model="gpt-4o-mini",
+            background_on_miss=False,
+        )
+        assert sync_diag == {"applied": False, "reason": "stale_restore_epoch"}
+        assert [c["id"] for c in sync_out] == [1, 2]
+
+    # 2. Post-lookup _recorded_db_restore_epoch check fences concurrent epoch advance during _cache_get
+    monkeypatch.setattr(reranker_module, "_build_cache_key", orig_build_cache_key)
+    epoch_current = recorded_restore_epoch(db_path)
+    scope = reranker_module._profile_cache_scope("fence-prof", db_path)
+    messages = reranker_module.build_rerank_prompt(
+        reads, candidates, top_k=24, max_delta=1.2
+    )
+    warm_key = orig_build_cache_key(
+        profile_scope=scope,
+        url="https://api.openai.com/v1/chat/completions",
+        model="gpt-4o-mini",
+        top_k=24,
+        max_delta=1.2,
+        messages=messages,
+        candidates=candidates,
+        reads=reads,
+        interaction_events=None,
+        mode="",
+        database_path=db_path,
+        restore_epoch=epoch_current,
+    )
+    orig_cache_get = reranker_module._cache_get
+
+    def advancing_cache_get(profile_scope: str, cache_key: str):
+        hit = orig_cache_get(profile_scope, cache_key)
+        if hit is not None:
+            record_restore_epoch(recorded_restore_epoch(db_path) + 1, db_path)
+        return hit
+
+    monkeypatch.setattr(reranker_module, "_cache_get", advancing_cache_get)
+    assert reranker_module._cache_put(
+        scope,
+        warm_key,
+        "adjustments",
+        [{"id": 2, "delta": 1.0, "reason": "Stale race hit"}],
+        db_path=db_path,
+        expected_restore_epoch=epoch_current,
+    )
+    assert (
+        reranker_module.try_cached_rerank(
+            reads,
+            candidates,
+            profile_id="fence-prof",
+            database_path=db_path,
+            api_url="https://api.openai.com/v1/chat/completions",
+            api_key="sk-fence",
+            model="gpt-4o-mini",
+            top_k=24,
+            max_delta=1.2,
+        )
+        is None
+    )
+
+    epoch_next = recorded_restore_epoch(db_path)
+    warm_key_next = orig_build_cache_key(
+        profile_scope=scope,
+        url="https://api.openai.com/v1/chat/completions",
+        model="gpt-4o-mini",
+        top_k=24,
+        max_delta=1.2,
+        messages=messages,
+        candidates=candidates,
+        reads=reads,
+        interaction_events=None,
+        mode="",
+        database_path=db_path,
+        restore_epoch=epoch_next,
+    )
+    assert reranker_module._cache_put(
+        scope,
+        warm_key_next,
+        "adjustments",
+        [{"id": 2, "delta": 1.0, "reason": "Stale race hit 2"}],
+        db_path=db_path,
+        expected_restore_epoch=epoch_next,
+    )
+    raced_out, raced_diag = reranker_module.rerank_with_llm_sync(
+        reads,
+        candidates,
+        profile_id="fence-prof",
+        database_path=db_path,
+        api_url="https://api.openai.com/v1/chat/completions",
+        api_key="sk-fence",
+        model="gpt-4o-mini",
+        top_k=24,
+        max_delta=1.2,
+    )
+    assert raced_diag == {"applied": False, "reason": "stale_restore_epoch"}
+    assert [c["id"] for c in raced_out] == [1, 2]
+    reranker_module.clear_llm_rerank_state(clear_all=True)
+
