@@ -210,20 +210,20 @@ def test_reconciler_preindexes_metadata_projects_in_memory_and_invalidates_chang
             )
 
     index_calls = 0
-    original_index = ingestion._index_verified_read_metadata_by_read_id
+    original_index = ingestion._index_verified_read_metadata_rows
 
     def counting_index(metadata_rows):
         nonlocal index_calls
         index_calls += 1
         return original_index(metadata_rows)
 
-    monkeypatch.setattr(ingestion, "_index_verified_read_metadata_by_read_id", counting_index)
+    monkeypatch.setattr(ingestion, "_index_verified_read_metadata_rows", counting_index)
 
     executed_sql: list[str] = []
     with transaction() as con:
         reconciler = ingestion.ExistingReadReconciler(con)
         assert index_calls == 1
-        assert set(reconciler.metadata_by_read_id.keys()) == {keep_id, change_id}
+        assert set(reconciler._metadata_by_read_id.keys()) == {keep_id, change_id}
 
         con.set_trace_callback(executed_sql.append)
         try:
@@ -268,8 +268,8 @@ def test_reconciler_preindexes_metadata_projects_in_memory_and_invalidates_chang
         assert not any(
             "SELECT * FROM reads WHERE id=" in stmt for stmt in executed_sql
         )
-        assert keep_id in reconciler.metadata_by_read_id
-        assert change_id not in reconciler.metadata_by_read_id
+        assert keep_id in reconciler._metadata_by_read_id
+        assert change_id not in reconciler._metadata_by_read_id
 
         by_title = {item["title"]: item for item in reconciler.items}
         assert by_title["Piranesi"]["read_metadata_work_id"] == "/works/OL100W"
@@ -645,14 +645,14 @@ def test_warm_20k_csv_reimport_completes_without_rebuilding_metadata_by_read_id_
         )
 
     index_rebuilds = 0
-    original_index = ingestion._index_verified_read_metadata_by_read_id
+    original_index = ingestion._index_verified_read_metadata_rows
 
     def spy_index(metadata_rows):
         nonlocal index_rebuilds
         index_rebuilds += 1
         return original_index(metadata_rows)
 
-    monkeypatch.setattr(ingestion, "_index_verified_read_metadata_by_read_id", spy_index)
+    monkeypatch.setattr(ingestion, "_index_verified_read_metadata_rows", spy_index)
 
     started = time.perf_counter()
     warm = ingestion.import_csv(payload, include_shelves=True)

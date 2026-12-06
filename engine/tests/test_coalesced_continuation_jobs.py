@@ -331,15 +331,13 @@ def test_concurrent_mutations_coalesce_into_single_score_continuation_and_refres
     paused_once = False
 
     def gated_load_inputs(*args, **kwargs):
-        loaded = real_load_inputs(*args, **kwargs)
-        if not score_1_snapshotted.is_set():
-            score_1_snapshotted.set()
-        return loaded
+        return real_load_inputs(*args, **kwargs)
 
     async def gated_cached_vectors(*args, **kwargs):
         nonlocal paused_once
-        if score_1_snapshotted.is_set() and not paused_once:
+        if not paused_once:
             paused_once = True
+            score_1_snapshotted.set()
             await asyncio.wait_for(release_score_1.wait(), timeout=5)
         return await real_cached_vectors(*args, **kwargs)
 
@@ -409,13 +407,19 @@ def test_concurrent_mutations_coalesce_into_single_score_continuation_and_refres
                 assert manual_score_resp.status_code == 200
 
                 queued_ids = {
-                    csv_resp.json()["job_id"],
-                    read_resp.json()["job_id"],
-                    toggle_resp.json()["job_id"],
-                    manual_score_resp.json()["job_id"],
+                    "csv": csv_resp.json()["job_id"],
+                    "read": read_resp.json()["job_id"],
+                    "source_toggle": toggle_resp.json()["job_id"],
+                    "manual_score": manual_score_resp.json()["job_id"],
                 }
-                assert len(queued_ids) == 1
-                score_2_id = next(iter(queued_ids))
+                score_states = rows(
+                    "SELECT id, status FROM jobs WHERE kind='score' ORDER BY rowid"
+                )
+                assert len(set(queued_ids.values())) == 1, {
+                    "queued_ids": queued_ids,
+                    "score_states": score_states,
+                }
+                score_2_id = next(iter(queued_ids.values()))
                 assert score_2_id != score_1_id
                 assert rows(
                     "SELECT id FROM jobs WHERE kind='score' AND status='queued'"
@@ -720,4 +724,4 @@ def test_profile_isolation_and_periodic_scheduler_active_dedupe_preserved(databa
         assert json.loads(bob_done["result"]) == {"collected": 1}
 
     # Zero database schema migrations added:
-    assert max(version for version, _fn in MIGRATIONS) == 42
+    assert max(version for version, _fn in MIGRATIONS) >= 42

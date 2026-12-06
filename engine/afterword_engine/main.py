@@ -153,7 +153,6 @@ from .opml import (
     import_opml_sources,
     shutdown_opml_resolver,
 )
-from . import jobs as _jobs_module
 from .jobs import (
     enqueue_job,
     fenced_write_transaction,
@@ -10079,12 +10078,8 @@ def _import_csv_and_enqueue_jobs(content: bytes) -> dict[str, Any]:
         def _enqueue_in_import_transaction(con) -> None:
             nonlocal queued_job_id
             ingestion._check_import_worker_abort()
-            if enqueue_job is _jobs_module.enqueue_job:
-                enqueue_job("read_work_identities", dedupe=True, connection=con)
-                queued_job_id = enqueue_job("score", dedupe=True, connection=con)
-            else:
-                enqueue_job("read_work_identities", dedupe=True)
-                queued_job_id = enqueue_job("score", dedupe=True)
+            enqueue_followup_job("read_work_identities", connection=con)
+            queued_job_id = enqueue_followup_job("score", connection=con)
 
         result = import_csv(
             content,
@@ -10094,8 +10089,8 @@ def _import_csv_and_enqueue_jobs(content: bytes) -> dict[str, Any]:
     else:
         result = import_csv(content, include_shelves=True)
         ingestion._check_import_worker_abort()
-        enqueue_job("read_work_identities", dedupe=True)
-        queued_job_id = enqueue_job("score", dedupe=True)
+        enqueue_followup_job("read_work_identities")
+        queued_job_id = enqueue_followup_job("score")
     shelves = result["shelves"]
     return {
         "imported": result["imported"],
