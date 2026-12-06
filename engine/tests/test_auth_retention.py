@@ -415,3 +415,64 @@ def test_prune_auth_registry_preserves_active_sessions_and_unexpired_auth_state(
     assert recent_revoked_token["id"] in restored_tokens
     assert restored_tokens[recent_revoked_token["id"]] is not None
     assert old_revoked_token["id"] not in restored_tokens
+
+
+def test_prune_auth_registry_deletes_expired_api_tokens_after_30_days(
+    identity_store, monkeypatch
+):
+    now_dt = datetime(2026, 12, 6, 12, 0, 0, tzinfo=UTC)
+    monkeypatch.setattr(profiles, "utc_now", lambda: now_dt)
+
+    reader = profiles.create_account("expiry-retention-reader", _synthetic_input("expiry"))
+    never_token = profiles.create_profile_api_token(
+        reader["profile_id"], "Never expires", expiration="never"
+    )
+    future_token = profiles.create_profile_api_token(
+        reader["profile_id"], "Future expiry", expiration="30d"
+    )
+    recent_expired = profiles.create_profile_api_token(
+        reader["profile_id"], "Recently expired", expiration="7d"
+    )
+    old_expired_iso = profiles.create_profile_api_token(
+        reader["profile_id"], "Old expired ISO", expiration="7d"
+    )
+    old_expired_space = profiles.create_profile_api_token(
+        reader["profile_id"], "Old expired SQLite", expiration="7d"
+    )
+
+    assert profiles.authenticate_api_token(never_token["token"]) is not None
+    assert profiles.authenticate_api_token(old_expired_iso["token"]) is not None
+    assert profiles.has_cached_api_token(old_expired_iso["token"]) is True
+
+    with profiles.auth_connect() as con:
+        con.execute(
+            "UPDATE api_tokens SET expires_at=? WHERE id=?",
+            (profiles.iso(now_dt - timedelta(days=10)), recent_expired["id"]),
+        )
+        con.execute(
+            "UPDATE api_tokens SET expires_at=? WHERE id=?",
+            (profiles.iso(now_dt - timedelta(days=31)), old_expired_iso["id"]),
+        )
+        con.execute(
+            "UPDATE api_tokens SET expires_at=? WHERE id=?",
+            (
+                (now_dt - timedelta(days=32)).strftime("%Y-%m-%d %H:%M:%S"),
+                old_expired_space["id"],
+            ),
+        )
+
+    summary = auth_retention.prune_auth_registry(now=now_dt)
+    assert summary["pruned_api_tokens"] == 2
+    assert profiles.has_cached_api_token(old_expired_iso["token"]) is False
+    assert profiles.has_cached_api_token(never_token["token"]) is True
+
+    with profiles.auth_connect() as con:
+        remaining_ids = {
+            row["id"] for row in con.execute("SELECT id FROM api_tokens").fetchall()
+        }
+    assert never_token["id"] in remaining_ids
+    assert future_token["id"] in remaining_ids
+    assert recent_expired["id"] in remaining_ids
+    assert old_expired_iso["id"] not in remaining_ids
+    assert old_expired_space["id"] not in remaining_ids
+

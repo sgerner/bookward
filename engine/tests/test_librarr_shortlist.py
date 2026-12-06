@@ -271,7 +271,10 @@ def test_adaptive_shortlist_restore_moves_non_restorable_books_to_dormant_new_an
     reads_before = row("SELECT COUNT(*) count FROM reads")["count"]
 
     with TestClient(app, headers=authenticated_headers()) as client:
-        token = client.post("/api/settings/api-tokens", json={"name": "Adaptive Shortlist"}).json()["token"]
+        token = client.post(
+            "/api/settings/api-tokens",
+            json={"name": "Adaptive Shortlist", "scope": "read_write"},
+        ).json()["token"]
         v1_headers = {"Authorization": f"Bearer {token}"}
 
         # History (rejected) still enforces _ensure_candidate_restorable HTTP 409.
@@ -854,7 +857,10 @@ def test_import_waitlist_supports_discovered_and_second_format_across_internal_a
     respx.post("http://librarr:5051/api/wishlist").mock(side_effect=handle_secondary)
 
     with TestClient(app, headers=authenticated_headers()) as client:
-        token = client.post("/api/settings/api-tokens", json={"name": f"wl-{uuid4().hex[:8]}"}).json()["token"]
+        token = client.post(
+            "/api/settings/api-tokens",
+            json={"name": f"wl-{uuid4().hex[:8]}", "scope": "read_write"},
+        ).json()["token"]
         v1_headers = {"Authorization": f"Bearer {token}"}
 
         # 1. Discovered ('recommended') book waitlisted from search modal with explicit 'ebook'

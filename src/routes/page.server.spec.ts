@@ -6480,7 +6480,7 @@ describe("page actions", () => {
     }
   });
 
-  it("includes non-secret API token metadata in createApiToken and revokeApiToken deltas", async () => {
+  it("includes non-secret API token metadata in createApiToken and excludes revoked rows from revokeApiToken deltas", async () => {
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce(
@@ -6489,6 +6489,8 @@ describe("page actions", () => {
             id: 11,
             name: "Kobo Sync",
             token_prefix: "bkw_live_abc",
+            scope: "read",
+            expires_at: "2027-02-26T10:00:00+00:00",
             created_at: "2026-11-28T10:00:00Z",
             last_used_at: null,
             revoked_at: null,
@@ -6507,9 +6509,19 @@ describe("page actions", () => {
                 id: 11,
                 name: "Kobo Sync",
                 token_prefix: "bkw_live_abc",
+                scope: "read",
+                expires_at: "2027-02-26T10:00:00+00:00",
                 created_at: "2026-11-28T10:00:00Z",
                 last_used_at: null,
                 revoked_at: "2026-11-28T10:05:00Z",
+              },
+              {
+                id: 12,
+                name: "Legacy Automation",
+                token_prefix: "bkw_live_def",
+                created_at: "2026-10-01T08:00:00Z",
+                last_used_at: "2026-11-01T09:15:00Z",
+                revoked_at: null,
               },
             ],
           }),
@@ -6526,11 +6538,18 @@ describe("page actions", () => {
       token: string;
       delta: { apiTokenAdded: Record<string, unknown> };
     };
+    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({
+      name: "Kobo Sync",
+      scope: "read",
+      expiration: "90d",
+    });
     expect(created.token).toBe(fixtureCreatedToken);
     expect(created.delta.apiTokenAdded).toEqual({
       id: 11,
       name: "Kobo Sync",
       token_prefix: "bkw_live_abc",
+      scope: "read",
+      expires_at: "2027-02-26T10:00:00+00:00",
       created_at: "2026-11-28T10:00:00Z",
       last_used_at: null,
       revoked_at: null,
@@ -6549,16 +6568,91 @@ describe("page actions", () => {
         profile: {
           api_tokens: [
             {
-              id: 11,
-              name: "Kobo Sync",
-              token_prefix: "bkw_live_abc",
-              created_at: "2026-11-28T10:00:00Z",
-              last_used_at: null,
-              revoked_at: "2026-11-28T10:05:00Z",
+              id: 12,
+              name: "Legacy Automation",
+              token_prefix: "bkw_live_def",
+              scope: "read_write",
+              expires_at: null,
+              created_at: "2026-10-01T08:00:00Z",
+              last_used_at: "2026-11-01T09:15:00Z",
+              revoked_at: null,
             },
           ],
         },
       },
+    });
+  });
+
+  it("validates API token scope and custom expiration bounds before calling the engine", async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          id: 19,
+          name: "Custom Writer",
+          token_prefix: "bkw_live_xyz",
+          scope: "read_write",
+          expires_at: "2027-01-15T23:59:59+00:00",
+          created_at: "2026-12-06T12:00:00Z",
+          last_used_at: null,
+          revoked_at: null,
+          token: fixtureCreatedToken,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const invalidScopeBody = new FormData();
+    invalidScopeBody.set("name", "Bad Scope");
+    invalidScopeBody.set("scope", "admin");
+    await expect(
+      actions.createApiToken!({
+        request: new Request("http://afterword.test", {
+          method: "POST",
+          body: invalidScopeBody,
+        }),
+      } as never),
+    ).resolves.toMatchObject({ status: 400 });
+
+    const invalidCustomBody = new FormData();
+    invalidCustomBody.set("name", "Too Far");
+    invalidCustomBody.set("scope", "read");
+    invalidCustomBody.set("expiration", "custom");
+    invalidCustomBody.set("expires_at", "2099-01-01");
+    await expect(
+      actions.createApiToken!({
+        request: new Request("http://afterword.test", {
+          method: "POST",
+          body: invalidCustomBody,
+        }),
+      } as never),
+    ).resolves.toMatchObject({ status: 400 });
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    const validCustomDate = new Date(Date.now() + 14 * 86_400_000)
+      .toISOString()
+      .slice(0, 10);
+    const validBody = new FormData();
+    validBody.set("name", "Custom Writer");
+    validBody.set("scope", "read_write");
+    validBody.set("expiration", "custom");
+    validBody.set("expires_at", validCustomDate);
+    const created = (await actions.createApiToken!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: validBody,
+      }),
+    } as never)) as { delta: { apiTokenAdded: Record<string, unknown> } };
+    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({
+      name: "Custom Writer",
+      scope: "read_write",
+      expiration: "custom",
+      expires_at: validCustomDate,
+    });
+    expect(created.delta.apiTokenAdded).toMatchObject({
+      id: 19,
+      scope: "read_write",
+      expires_at: "2027-01-15T23:59:59+00:00",
     });
   });
 

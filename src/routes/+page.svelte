@@ -2702,6 +2702,16 @@
       workspaceProfile = {
         ...workspaceProfile,
         ...delta.profile,
+        ...(Array.isArray(delta.profile.api_tokens)
+          ? {
+              api_tokens: delta.profile.api_tokens.filter(
+                (token) =>
+                  !token.revoked_at &&
+                  (typeof delta.apiTokenRevokedId !== "number" ||
+                    token.id !== delta.apiTokenRevokedId),
+              ),
+            }
+          : {}),
       };
     }
     if (delta.apiTokenAdded) {
@@ -2710,18 +2720,17 @@
         ...workspaceProfile,
         api_tokens: [
           added,
-          ...workspaceProfile.api_tokens.filter((token) => token.id !== added.id),
+          ...workspaceProfile.api_tokens.filter(
+            (token) => !token.revoked_at && token.id !== added.id,
+          ),
         ],
       };
     }
-    if (
-      typeof delta.apiTokenRevokedId === "number" &&
-      !Array.isArray(delta.profile?.api_tokens)
-    ) {
+    if (typeof delta.apiTokenRevokedId === "number") {
       workspaceProfile = {
         ...workspaceProfile,
         api_tokens: workspaceProfile.api_tokens.filter(
-          (token) => token.id !== delta.apiTokenRevokedId,
+          (token) => !token.revoked_at && token.id !== delta.apiTokenRevokedId,
         ),
       };
     }
