@@ -29,7 +29,7 @@ def test_third_author_repeat_uses_close_candidate_with_bounded_displacement():
 
     assert [item["id"] for item in ranked] == [1, 2, 4, 3, 5]
     assert [item["score"] for item in ranked] == [100, 99, 97, 98, 40]
-    assert diagnostics["policy_version"] == "discovery-slate-v2"
+    assert diagnostics["policy_version"] == "discovery-slate-v3"
     assert diagnostics["applied"] is True
     assert diagnostics["author_repeat_swaps"] == 1
     assert diagnostics["similarity_swaps"] == 0
@@ -236,8 +236,8 @@ def test_diversity_layer_is_deterministic_before_paginated_responses(tmp_path: P
         (full_run_id,),
     )
     metadata = json.loads(run["metadata"])
-    assert run["policy_version"] == "rating-kernel-recency-era-confidence-interaction-installation-slate-v3"
-    assert metadata["discovery_slate"]["policy_version"] == "discovery-slate-v2"
+    assert run["policy_version"] == "rating-kernel-recency-era-confidence-interaction-installation-slate-v4"
+    assert metadata["discovery_slate"]["policy_version"] == "discovery-slate-v3"
     assert metadata["discovery_slate"]["author_repeat_swaps"] > 0
     assert "Series Author" not in json.dumps(metadata["discovery_slate"])
 
@@ -373,3 +373,34 @@ def test_mixed_coauthor_identities_skip_saturated_partner_and_reuse_identity_cac
     assert contributor_counts["ab meridian"] == 2
     assert contributor_counts["cd relay"] == 2
     assert all(count <= 2 for count in contributor_counts.values())
+
+
+def test_slate_caps_mixed_accented_bylines_retains_mononyms_and_ignores_non_author_roles():
+    recommendations = [
+        book(1, "José Saramago", 100.0),
+        book(2, "Homer, Emily Wilson (Translator)", 99.6),
+        book(3, "Jose Saramago, Giovanni Pontiero (Translator)", 99.2),
+        book(4, "Homer & Robert Fagles (Translator)", 98.8),
+        # Distinct authors sharing the same Narrator / Translator / Editor / Foreword credits
+        # must NOT be treated as author repeats!
+        book(5, "Octavia E. Butler, Bahni Turpin (Narrator)", 98.4),
+        book(6, "N. K. Jemisin, Bahni Turpin (Narrator)", 98.0),
+        # Slot 7 (index 6) overflows José/Jose Saramago across mixed accents.
+        book(7, "José Saramago (Goodreads Author), Bahni Turpin (Narrator)", 97.6),
+        # Slot 8 (index 7) overflows mononym Homer alongside non-author credit.
+        book(8, "Homer, Bernard Knox (Introduction)", 97.2),
+        book(9, "Ursula K. Le Guin, Bahni Turpin [Narrator]", 96.8),
+        book(10, "Stanisław Lem, Emily Wilson (Editor), Neil Gaiman (Foreword)", 96.4),
+    ]
+
+    ranked, diagnostics = diversify_discovery_slate(recommendations, slate_size=8)
+
+    top_eight_ids = [item["id"] for item in ranked[:8]]
+    # Books 5, 6, 9, 10 all occupy top 8 without false narrator/editor swaps, while
+    # 3rd Saramago (id=7) and 3rd Homer (id=8) are pushed out of the top 8!
+    assert top_eight_ids == [1, 2, 3, 4, 5, 6, 9, 10]
+    assert [item["id"] for item in ranked[8:]] == [7, 8]
+    assert diagnostics["policy_version"] == "discovery-slate-v3"
+    assert diagnostics["applied"] is True
+    assert diagnostics["author_repeat_swaps"] == 2
+

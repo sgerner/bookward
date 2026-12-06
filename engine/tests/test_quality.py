@@ -5413,3 +5413,59 @@ def test_dedupe_and_serving_coordinate_two_tier_asymmetric_identity_and_eligible
         )["quality_status"]
         == "rejected"
     )
+
+
+def test_quality_similarity_accepts_accented_and_stroked_latin_while_preserving_script_guards():
+    from afterword_engine.quality import (
+        _author_has_homonym_conflict,
+        _author_similarity,
+        _is_accepted_match,
+        _non_latin_scripts,
+        _single_author_matches,
+        _title_similarity,
+        catalog_title_allowed,
+    )
+
+    author_pairs = [
+        ("Stanisław Lem", "Stanislaw Lem"),
+        ("Karel Čapek", "Karel Capek"),
+        ("K. Čapek", "Karel Capek"),
+        ("José Saramago", "Jose Saramago"),
+        ("Karl Ove Knausgård", "Karl Ove Knausgard"),
+        ("Jo Nesbø", "Jo Nesbo"),
+        ("Sjón", "Sjon"),
+        ("Þórbergur Þórðarson", "Thorbergur Thordarson"),
+        ("Ngũgĩ wa Thiong'o", "Ngugi wa Thiong'o"),
+    ]
+    for accented_author, ascii_author in author_pairs:
+        assert _single_author_matches(accented_author, ascii_author), (
+            accented_author,
+            ascii_author,
+        )
+        score_fwd = _author_similarity(accented_author, ascii_author)
+        score_rev = _author_similarity(ascii_author, accented_author)
+        assert score_fwd >= 0.85, (accented_author, ascii_author, score_fwd)
+        assert score_rev >= 0.85, (ascii_author, accented_author, score_rev)
+
+        title_score = _title_similarity("Les Misérables", "Les Miserables")
+        assert title_score == 1.0
+        candidate_match = {
+            "quality_score": round(0.55 * title_score + 0.45 * score_fwd, 4),
+            "title_match": title_score,
+            "author_match": score_fwd,
+        }
+        assert _is_accepted_match(candidate_match) is True
+
+    # Homonym conflict detection still blocks distinct given names on folded surnames.
+    assert _author_similarity("Josef Čapek", "Karel Capek") == 0.55
+    assert _author_has_homonym_conflict("Josef Čapek", "Karel Capek") is True
+
+    # Non-Latin script guards remain intact.
+    assert _non_latin_scripts("Stanisław Lem — Les Misérables") == set()
+    assert _non_latin_scripts("Война и мир") == {"cyrillic"}
+    assert _non_latin_scripts("Ὀδύσσεια") == {"greek"}
+    assert _non_latin_scripts("バトル・ロワイアル") == {"cjk"}
+    assert _non_latin_scripts("채식주의자") == {"hangul"}
+    assert catalog_title_allowed("Solaris", "Солярис") is False
+    assert _title_similarity("Solaris", "Солярис") == 0.0
+
