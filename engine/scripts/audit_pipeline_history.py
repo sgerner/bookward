@@ -84,7 +84,7 @@ def _parse_time(value: Any) -> tuple[datetime | None, bool, bool]:
                 if day_precision and "/" in raw:
                     parsed = datetime.strptime(raw, "%Y/%m/%d")
                 else:
-                    parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+                    parsed = datetime.fromisoformat(raw)
             except ValueError:
                 return None, day_precision, False
     else:

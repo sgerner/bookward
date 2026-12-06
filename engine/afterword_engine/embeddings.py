@@ -5,8 +5,10 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 import hashlib
 import ipaddress
+import json
 import os
 import re
+import threading
 import time
 from typing import Any
 from urllib.parse import urlparse, urlunsplit
@@ -15,24 +17,205 @@ import numpy as np
 from sklearn.feature_extraction.text import HashingVectorizer
 from .config import settings
 from .database import SupersededEmbeddingTargetError
-from .http_bounds import stream_json_async
+from .http_bounds import (
+    ERROR_BODY_MAX_BYTES,
+    JSON_CONTENT_TYPES,
+    ResponseBoundsError,
+    read_bounded_bytes_async,
+    read_bounded_json_async,
+    stream_json_async,
+)
 from .security import (
+    parse_allowed_hosts,
     redact_url,
-    resolve_public_target,
+    resolve_pinned_target_async,
     safe_error_message,
     sanitize_pinned_error_message,
 )
 
 _SAFE_EMBEDDING_PATH_RE = re.compile(r"^/[A-Za-z0-9._~/%+:@-]*$")
+_BEARER_SECRET_RE = re.compile(r"(?i)\bbearer\s+[^\s,;\"']+")
+_KEY_TOKEN_RE = re.compile(r"\b(?:sk|rk|pk|gsk|xai|AIza)[A-Za-z0-9_-]{8,}\b")
+_DEFAULT_STREAM_JSON_ASYNC = stream_json_async
+
+_OLLAMA_EMBEDDING_KNOWN_SUFFIXES: tuple[str, ...] = (
+    "/api/embed",
+    "/api/embeddings",
+    "/api/tags",
+    "/v1/embeddings",
+    "/v1/models",
+    "/api",
+    "/v1",
+)
+_OPENAI_EMBEDDING_KNOWN_SUFFIXES: tuple[str, ...] = (
+    "/v1/embeddings",
+    "/embeddings",
+    "/v1/models",
+    "/models",
+    "/v1",
+)
+
+FASTEMBED_MODEL_PRESETS: tuple[dict[str, Any], ...] = (
+    {
+        "id": "BAAI/bge-small-en-v1.5",
+        "name": "BGE Small EN v1.5 · 384d (fast default)",
+        "dimensions": 384,
+    },
+    {
+        "id": "BAAI/bge-base-en-v1.5",
+        "name": "BGE Base EN v1.5 · 768d (balanced)",
+        "dimensions": 768,
+    },
+    {
+        "id": "BAAI/bge-large-en-v1.5",
+        "name": "BGE Large EN v1.5 · 1024d (highest quality)",
+        "dimensions": 1024,
+    },
+    {
+        "id": "sentence-transformers/all-MiniLM-L6-v2",
+        "name": "All-MiniLM-L6-v2 · 384d (lightweight)",
+        "dimensions": 384,
+    },
+    {
+        "id": "snowflake/snowflake-arctic-embed-s",
+        "name": "Snowflake Arctic Embed S · 384d",
+        "dimensions": 384,
+    },
+    {
+        "id": "snowflake/snowflake-arctic-embed-m",
+        "name": "Snowflake Arctic Embed M · 768d",
+        "dimensions": 768,
+    },
+    {
+        "id": "jinaai/jina-embeddings-v2-small-en",
+        "name": "Jina Embeddings v2 Small EN · 512d (8k context)",
+        "dimensions": 512,
+    },
+    {
+        "id": "jinaai/jina-embeddings-v2-base-en",
+        "name": "Jina Embeddings v2 Base EN · 768d (8k context)",
+        "dimensions": 768,
+    },
+    {
+        "id": "mixedbread-ai/mxbai-embed-large-v1",
+        "name": "Mixedbread Embed Large v1 · 1024d",
+        "dimensions": 1024,
+    },
+)
 
 
 def embedding_allowed_hosts(raw: str | None = None) -> set[str]:
     source = settings.embedding_allowed_hosts if raw is None else raw
-    return {
-        host.strip().lower().rstrip(".").strip("[]")
-        for host in str(source or "").split(",")
-        if host.strip().rstrip(".").strip("[]")
-    }
+    return parse_allowed_hosts(source)
+
+
+def looks_like_local_embedding_host(host: str) -> bool:
+    cleaned = str(host or "").strip().lower().strip("[]").rstrip(".")
+    if not cleaned:
+        return False
+    try:
+        addr = ipaddress.ip_address(cleaned)
+        if addr.is_link_local or addr.is_multicast or addr.is_unspecified:
+            return False
+        return bool(addr.is_loopback or addr.is_private)
+    except ValueError:
+        pass
+    if cleaned == "localhost" or cleaned.endswith(
+        (".localhost", ".local", ".internal", ".lan", ".home.arpa")
+    ):
+        return True
+    return "." not in cleaned
+
+
+def sanitize_embedding_error(
+    error: object,
+    *,
+    api_key: str = "",
+    limit: int = 500,
+) -> str:
+    cleaned = safe_error_message(error, limit=max(limit * 2, 1000))
+    secret = str(api_key or "").strip()
+    if secret:
+        cleaned = cleaned.replace(secret, "[redacted]")
+    cleaned = _BEARER_SECRET_RE.sub("Bearer [redacted]", cleaned)
+    cleaned = _KEY_TOKEN_RE.sub("[redacted]", cleaned)
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", cleaned).strip()
+    return (cleaned or "Request failed")[:limit]
+
+
+def _strip_embedding_known_suffix(path: str, backend: str) -> str:
+    cleaned = (path or "").rstrip("/")
+    if not cleaned:
+        return ""
+    norm_backend = str(backend or "").strip().lower()
+    suffixes = (
+        _OLLAMA_EMBEDDING_KNOWN_SUFFIXES
+        if norm_backend == "ollama"
+        else _OPENAI_EMBEDDING_KNOWN_SUFFIXES
+        if norm_backend == "openai-compatible"
+        else ()
+    )
+    for suffix in suffixes:
+        if cleaned.endswith(suffix):
+            return cleaned[: -len(suffix)].rstrip("/")
+    return cleaned
+
+
+def canonical_embedding_endpoint_key(
+    url: str,
+    backend: str = "",
+) -> tuple[str, str, int, str] | None:
+    raw = str(url or "").strip()
+    if not raw or "\\" in raw:
+        return None
+    parsed = urlparse(raw)
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if (
+        parsed.scheme.lower() not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+        or port == 0
+    ):
+        return None
+    raw_path = parsed.path or ""
+    if "%" in raw_path or any(seg in {".", ".."} for seg in raw_path.split("/")):
+        return None
+    if raw_path and not _SAFE_EMBEDDING_PATH_RE.fullmatch(raw_path):
+        return None
+    scheme = parsed.scheme.lower()
+    hostname = parsed.hostname.lower().rstrip(".")
+    if not hostname:
+        return None
+    resolved_port = (
+        int(port)
+        if port is not None
+        else (443 if scheme == "https" else 80)
+    )
+    base_path = _strip_embedding_known_suffix(raw_path, backend)
+    return (scheme, hostname, resolved_port, base_path)
+
+
+def canonical_embedding_url(url: str, backend: str = "") -> str:
+    key = canonical_embedding_endpoint_key(url, backend)
+    if key is None:
+        return ""
+    scheme, hostname, port, base_path = key
+    try:
+        is_ipv6 = ipaddress.ip_address(hostname).version == 6
+    except ValueError:
+        is_ipv6 = False
+    authority_host = f"[{hostname}]" if is_ipv6 else hostname
+    default_port = 443 if scheme == "https" else 80
+    authority = (
+        authority_host if port == default_port else f"{authority_host}:{port}"
+    )
+    return urlunsplit((scheme, authority, base_path, "", ""))
 
 
 def _canonical_embedding_url(base_url: str, suffix: str) -> tuple[httpx.URL, str]:
@@ -49,12 +232,15 @@ def _canonical_embedding_url(base_url: str, suffix: str) -> tuple[httpx.URL, str
         or parsed.password
         or parsed.query
         or parsed.fragment
+        or port == 0
     ):
         raise ValueError("Service URL must be a plain HTTP(S) origin")
     base_path = parsed.path.rstrip("/")
-    if "\\" in base_path or any(seg in {".", ".."} for seg in base_path.split("/")):
+    if "\\" in base_path or "%" in base_path or any(
+        seg in {".", ".."} for seg in base_path.split("/")
+    ):
         raise ValueError("Service URL must be a plain HTTP(S) origin")
-    full_path = f"{base_path}{suffix}"
+    full_path = f"{base_path}{suffix}" or "/"
     if not _SAFE_EMBEDDING_PATH_RE.fullmatch(full_path):
         raise ValueError("Service URL must be a plain HTTP(S) origin")
     scheme = parsed.scheme.lower()
@@ -68,70 +254,204 @@ def _canonical_embedding_url(base_url: str, suffix: str) -> tuple[httpx.URL, str
     return httpx.URL(urlunsplit((scheme, authority, full_path, "", ""))), hostname
 
 
-async def _post_embedding_json(
+
+def _extract_error_detail_from_bytes(
+    err_raw: bytes,
+    *,
+    api_key: str = "",
+    pinned_address: str = "",
+    logical_host: str = "",
+) -> str:
+    if not err_raw or not err_raw.strip():
+        return ""
+    try:
+        err_body = json.loads(err_raw)
+    except Exception:
+        return ""
+    detail = ""
+    if isinstance(err_body, Mapping):
+        raw_err = err_body.get("error")
+        if isinstance(raw_err, Mapping):
+            detail = str(raw_err.get("message") or "").strip()
+        elif isinstance(raw_err, str):
+            detail = raw_err.strip()
+    if not detail:
+        return ""
+    if pinned_address and logical_host and pinned_address != logical_host:
+        detail = sanitize_pinned_error_message(
+            detail,
+            address=pinned_address,
+            hostname=logical_host,
+            limit=300,
+        )
+    return sanitize_embedding_error(detail, api_key=api_key, limit=300)
+
+
+def _format_embedding_http_status_error(
+    exc: httpx.HTTPStatusError,
+    *,
+    api_key: str = "",
+) -> str:
+    raw_msg = str(exc or "").strip()
+    if raw_msg.startswith("HTTP "):
+        return sanitize_embedding_error(raw_msg, api_key=api_key, limit=500)
+    response = getattr(exc, "response", None)
+    status_code = int(getattr(response, "status_code", 0) or 0)
+    if 300 <= status_code < 400 or getattr(response, "is_redirect", False):
+        return "Redirects are not allowed for the embedding endpoint"
+    if status_code >= 400:
+        detail = ""
+        if response is not None:
+            try:
+                content = response.content[:ERROR_BODY_MAX_BYTES]
+                detail = _extract_error_detail_from_bytes(content, api_key=api_key)
+            except Exception:
+                detail = ""
+        return f"HTTP {status_code}: {detail}" if detail else f"HTTP {status_code}"
+    return "Embedding provider returned an unsuccessful response"
+
+
+async def _stream_embedding_json(
+    client: httpx.AsyncClient,
+    method: str,
+    url: httpx.URL,
+    *,
+    headers: dict[str, str],
+    json_body: dict[str, Any] | None = None,
+    extensions: dict[str, Any] | None = None,
+    max_bytes: int,
+    size_error: str,
+    public_request: httpx.Request | None = None,
+    api_key: str = "",
+    pinned_address: str = "",
+    logical_host: str = "",
+) -> Any:
+    request_kwargs: dict[str, Any] = {"headers": headers}
+    if json_body is not None:
+        request_kwargs["json"] = json_body
+    if extensions is not None:
+        request_kwargs["extensions"] = extensions
+
+    if stream_json_async is not _DEFAULT_STREAM_JSON_ASYNC:
+        extra_kwargs: dict[str, Any] = {}
+        if public_request is not None:
+            extra_kwargs["public_request"] = public_request
+        _response, payload = await stream_json_async(
+            client,
+            method,
+            url,
+            max_bytes=max_bytes,
+            size_error=size_error,
+            **request_kwargs,
+            **extra_kwargs,
+        )
+        return payload
+
+    request = client.build_request(method, url, **request_kwargs)
+    response = await client.send(request, stream=True)
+    try:
+        effective_request = (
+            public_request if public_request is not None else response.request
+        )
+        status_code = int(getattr(response, "status_code", 200))
+        if 300 <= status_code < 400 or getattr(response, "is_redirect", False):
+            raise ValueError("Redirects are not allowed for the embedding endpoint")
+        if status_code >= 400:
+            detail = ""
+            error_cap = min(max_bytes, ERROR_BODY_MAX_BYTES)
+            if error_cap > 0:
+                try:
+                    err_raw = await read_bounded_bytes_async(
+                        response,
+                        max_bytes=error_cap,
+                        allowed_content_types=JSON_CONTENT_TYPES,
+                        allow_missing_content_type=True,
+                    )
+                    detail = _extract_error_detail_from_bytes(
+                        err_raw,
+                        api_key=api_key,
+                        pinned_address=pinned_address,
+                        logical_host=logical_host,
+                    )
+                except Exception:
+                    detail = ""
+            msg = f"HTTP {status_code}: {detail}" if detail else f"HTTP {status_code}"
+            sanitized_response = httpx.Response(status_code, request=effective_request)
+            raise httpx.HTTPStatusError(
+                msg,
+                request=effective_request,
+                response=sanitized_response,
+            )
+        return await read_bounded_json_async(
+            response,
+            max_bytes=max_bytes,
+            allowed_content_types=JSON_CONTENT_TYPES,
+            allow_missing_content_type=True,
+            size_error=size_error,
+        )
+    finally:
+        await response.aclose()
+
+
+async def _request_embedding_json(
+    method: str,
     base_url: str,
     suffix: str,
     *,
-    json_body: dict,
+    json_body: dict[str, Any] | None = None,
     headers: dict[str, str] | None = None,
-):
+    api_key: str = "",
+    timeout_seconds: float = 120.0,
+    size_error: str = "Embedding response is too large",
+) -> Any:
+    verb = method.strip().upper() or "POST"
     original, hostname = _canonical_embedding_url(base_url, suffix)
-    request_headers = dict(headers or {})
-    if hostname in embedding_allowed_hosts():
-        async with httpx.AsyncClient(
-            timeout=120,
-            follow_redirects=False,
-            trust_env=False,
-        ) as client:
-            _response, payload = await stream_json_async(
-                client,
-                "POST",
-                original,
-                headers=request_headers,
-                json=json_body,
-                max_bytes=settings.embedding_max_bytes,
-                size_error="Embedding response is too large",
-            )
-            return payload
-
-    _, address, resolved_host = await asyncio.to_thread(
-        resolve_public_target,
-        str(original),
+    target = await resolve_pinned_target_async(
+        original,
         allow_http=original.scheme == "http",
+        allowed_hosts=embedding_allowed_hosts(),
     )
-    pinned = original.copy_with(host=address)
-    default_port = 443 if original.scheme == "https" else 80
-    host_display = f"[{resolved_host}]" if ":" in resolved_host else resolved_host
-    host_header = (
-        host_display
-        if original.port in (None, default_port)
-        else f"{host_display}:{original.port}"
-    )
-    pinned_headers = {**request_headers, "Host": host_header}
+    request_headers = dict(headers or {})
+    request_url = original
+    extensions: dict[str, Any] | None = None
+    if target.pinned and target.address:
+        request_url = original.copy_with(host=target.address)
+        default_port = 443 if original.scheme == "https" else 80
+        display_host = f"[{target.hostname}]" if ":" in target.hostname else target.hostname
+        host_header = (
+            display_host
+            if original.port in (None, default_port)
+            else f"{display_host}:{original.port}"
+        )
+        request_headers["Host"] = host_header
+        extensions = {"sni_hostname": target.hostname}
+
     async with httpx.AsyncClient(
-        timeout=120,
+        timeout=timeout_seconds,
         follow_redirects=False,
         trust_env=False,
     ) as client:
-        public_request = client.build_request("POST", redact_url(str(original)))
+        public_request = client.build_request(verb, redact_url(str(original)))
         try:
-            _response, payload = await stream_json_async(
+            return await _stream_embedding_json(
                 client,
-                "POST",
-                pinned,
-                headers=pinned_headers,
-                extensions={"sni_hostname": resolved_host},
-                json=json_body,
+                verb,
+                request_url,
+                headers=request_headers,
+                extensions=extensions,
+                json_body=json_body,
                 max_bytes=settings.embedding_max_bytes,
-                size_error="Embedding response is too large",
+                size_error=size_error,
                 public_request=public_request,
+                api_key=api_key,
+                pinned_address=target.address or "",
+                logical_host=target.hostname or hostname,
             )
-            return payload
         except httpx.RequestError as exc:
             sanitized = sanitize_pinned_error_message(
                 exc,
-                address=address,
-                hostname=resolved_host,
+                address=target.address or "",
+                hostname=target.hostname or hostname,
             )
             try:
                 rewritten = type(exc)(sanitized, request=public_request)
@@ -140,26 +460,157 @@ async def _post_embedding_json(
             raise rewritten from None
 
 
+
+async def _post_embedding_json(
+    base_url: str,
+    suffix: str,
+    *,
+    json_body: dict,
+    headers: dict[str, str] | None = None,
+    api_key: str = "",
+):
+    return await _request_embedding_json(
+        "POST",
+        base_url,
+        suffix,
+        json_body=json_body,
+        headers=headers,
+        api_key=api_key,
+    )
+
+
+def _parse_discovered_embedding_models(
+    backend: str,
+    payload: Any,
+) -> list[dict[str, str]]:
+    if not isinstance(payload, Mapping):
+        if backend == "ollama":
+            raise ValueError("Ollama /api/tags response must be a JSON object")
+        raise ValueError("Models endpoint response must be a JSON object")
+
+    raw_items: Any
+    if backend == "ollama":
+        raw_items = payload.get("models")
+        if not isinstance(raw_items, list):
+            raise ValueError("Ollama /api/tags response must contain a models list")
+    else:
+        raw_items = payload.get("data")
+        if not isinstance(raw_items, list):
+            raw_items = payload.get("models")
+        if not isinstance(raw_items, list):
+            raise ValueError("Models endpoint response must contain a data list")
+
+    seen: set[str] = set()
+    models: list[dict[str, str]] = []
+    for item in raw_items:
+        if not isinstance(item, Mapping):
+            continue
+        if backend == "ollama":
+            model_id = str(item.get("name") or item.get("model") or "").strip()
+            display_name = str(item.get("name") or model_id).strip()
+        else:
+            model_id = str(item.get("id") or item.get("name") or "").strip()
+            display_name = str(item.get("name") or model_id).strip()
+        if not model_id or model_id in seen:
+            continue
+        seen.add(model_id)
+        models.append({"id": model_id, "name": display_name or model_id})
+    models.sort(key=lambda entry: entry["name"].casefold())
+    return models
+
+
+def _discovery_base_and_suffix(backend: str, raw_url: str) -> tuple[str, str]:
+    cleaned = str(raw_url or "").strip().rstrip("/")
+    if not cleaned:
+        raise ValueError("Enter an endpoint URL to load models")
+    parsed = urlparse(cleaned)
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError("Service URL must be a plain HTTP(S) origin")
+    base_path = _strip_embedding_known_suffix(parsed.path or "", backend)
+    base = urlunsplit((parsed.scheme, parsed.netloc, base_path, "", "")).rstrip("/")
+    if backend == "ollama":
+        return base, "/api/tags"
+    if (parsed.path or "").rstrip("/").endswith("/models"):
+        return cleaned, ""
+    if (parsed.path or "").rstrip("/").endswith("/embeddings"):
+        trimmed_path = (parsed.path or "").rstrip("/")[: -len("/embeddings")]
+        return (
+            urlunsplit((parsed.scheme, parsed.netloc, trimmed_path, "", "")).rstrip("/"),
+            "/models",
+        )
+    if (parsed.path or "").rstrip("/").endswith("/v1"):
+        return cleaned, "/models"
+    return base, "/v1/models"
+
+
+async def discover_embedding_models(
+    *,
+    backend: str,
+    url: str,
+    api_key: str = "",
+    timeout_seconds: float = 10.0,
+) -> list[dict[str, str]]:
+    norm_backend = str(backend or "").strip().lower()
+    if norm_backend not in {"ollama", "openai-compatible"}:
+        raise ValueError(
+            "Remote embedding model discovery is supported for ollama and openai-compatible backends"
+        )
+    key = str(api_key or "").strip()
+    base_url, suffix = _discovery_base_and_suffix(norm_backend, url)
+    headers: dict[str, str] = {"accept": "application/json"}
+    if key:
+        headers["authorization"] = f"Bearer {key}"
+    try:
+        payload = await _request_embedding_json(
+            "GET",
+            base_url,
+            suffix,
+            headers=headers,
+            api_key=key,
+            timeout_seconds=timeout_seconds,
+            size_error="Embedding model discovery response is too large",
+        )
+        return _parse_discovered_embedding_models(norm_backend, payload)
+    except httpx.HTTPStatusError as exc:
+        raise RuntimeError(
+            _format_embedding_http_status_error(exc, api_key=key)
+        ) from exc
+    except ResponseBoundsError:
+        raise
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise RuntimeError(sanitize_embedding_error(exc, api_key=key)) from exc
+
+
 class Embedder:
     name = "base"
     model = ""
     async def embed(self, texts: list[str]) -> list[list[float]]: raise NotImplementedError
     async def health(self):
         started = time.perf_counter()
+        api_key = str(getattr(self, "key", "") or "")
         try:
             vectors = await self.embed(["Bookward embedding health check"])
             dimensions = len(vectors[0]) if vectors else 0
             if not dimensions: raise ValueError("Provider returned an empty vector")
             return {"ok": True, "backend": self.name, "model": self.model, "dimensions":dimensions, "latency_ms":round((time.perf_counter()-started)*1000)}
-        except httpx.HTTPStatusError:
+        except httpx.HTTPStatusError as exc:
             return {
                 "ok": False,
                 "backend": self.name,
                 "model": self.model,
-                "error": "Embedding provider returned an unsuccessful response",
+                "error": _format_embedding_http_status_error(exc, api_key=api_key),
             }
         except Exception as exc:
-            return {"ok":False,"backend":self.name,"model":self.model,"error":safe_error_message(exc, limit=500)}
+            return {"ok":False,"backend":self.name,"model":self.model,"error":sanitize_embedding_error(exc, api_key=api_key, limit=500)}
 
 class LocalHashingEmbedder(Embedder):
     name = "local"
@@ -177,12 +628,13 @@ class LocalHashingEmbedder(Embedder):
     def _embed_sync(self, texts: list[str]) -> list[list[float]]:
         if not texts:
             return []
+        in_worker = threading.current_thread() is not threading.main_thread()
         vectors: list[list[float]] = []
-        for start in range(0, len(texts), 32):
-            if start:
-                time.sleep(0)
+        for start in range(0, len(texts), 16):
+            if start and in_worker:
+                time.sleep(0.0002)
             batch = (
-                self.vectorizer.transform(texts[start : start + 32])
+                self.vectorizer.transform(texts[start : start + 16])
                 .toarray()
                 .astype("float32")
             )
@@ -192,12 +644,13 @@ class LocalHashingEmbedder(Embedder):
     def _embed_numpy_sync(self, texts: list[str]) -> list[np.ndarray]:
         if not texts:
             return []
+        in_worker = threading.current_thread() is not threading.main_thread()
         vectors: list[np.ndarray] = []
-        for start in range(0, len(texts), 32):
-            if start:
-                time.sleep(0)
+        for start in range(0, len(texts), 16):
+            if start and in_worker:
+                time.sleep(0.0002)
             batch = (
-                self.vectorizer.transform(texts[start : start + 32])
+                self.vectorizer.transform(texts[start : start + 16])
                 .toarray()
                 .astype("float32")
             )
@@ -230,8 +683,13 @@ class OllamaEmbedder(Embedder):
     name = "ollama"
     def __init__(self, url, model): self.url, self.model = str(url or "").strip().rstrip('/'), model
     async def embed(self, texts):
+        base_url = self.url
+        for known_suffix in ("/api/embed", "/api"):
+            if base_url.endswith(known_suffix):
+                base_url = base_url[: -len(known_suffix)].rstrip("/")
+                break
         payload = await _post_embedding_json(
-            self.url,
+            base_url,
             "/api/embed",
             json_body={"model": self.model, "input": texts},
         )
@@ -273,12 +731,18 @@ class OpenAICompatibleEmbedder(Embedder):
     def __init__(self, url, model, key): self.url, self.model, self.key = str(url or "").strip().rstrip('/'), model, key
     async def embed(self, texts):
         headers = {"authorization": f"Bearer {self.key}"} if self.key else {}
-        suffix = "/embeddings" if self.url.endswith("/v1") else "/v1/embeddings"
+        if self.url.endswith("/embeddings"):
+            suffix = ""
+        elif self.url.endswith("/v1"):
+            suffix = "/embeddings"
+        else:
+            suffix = "/v1/embeddings"
         payload = await _post_embedding_json(
             self.url,
             suffix,
             headers=headers,
             json_body={"model": self.model, "input": texts},
+            api_key=self.key or "",
         )
         return _ordered_openai_embeddings(payload, len(texts))
 
