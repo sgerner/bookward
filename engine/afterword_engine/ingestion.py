@@ -64,7 +64,6 @@ from .identity import (
     ReadIdentityIndex,
     WorkIdentityIndex,
     _isbn_match_keys,
-    book_author_identity_key,
     book_author_identity_keys,
     book_catalog_title_identity_key,
     book_identity,
@@ -5089,7 +5088,6 @@ def _upsert_imported_reads(
     extra_shelf_delete_sources: Iterable[str] = (),
 ) -> None:
     """Reconcile imported reads against variants, delete promoted tracker shelves, and update shortlist."""
-    from .identity import AsymmetricIdentityLookup
 
     normalized_rows: list[tuple] = []
     for raw_item in read_rows:
@@ -5424,7 +5422,6 @@ def purge_deleted_shelf_evidence(
     """
     if not previous_rows:
         return None
-    from .identity import AsymmetricIdentityLookup
     from .shelf_evidence_index import shelf_provider_for_source
 
     shelf_cols = {
