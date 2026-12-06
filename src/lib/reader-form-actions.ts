@@ -246,6 +246,11 @@ export function createLibrarrWaitlistSubmit<TData = Record<string, unknown>>(opt
 	isPending?: (key: string) => boolean;
 	setError: (message: string) => void;
 	setMessage?: (message: string) => void;
+	announceToast?: (
+		message: string,
+		meta: { appliedByFormUpdate: boolean }
+	) => void;
+	onClose?: () => void;
 	setPending: (key: string, pending: boolean) => void;
 	startOptimistic?: (formData: FormData) => OptimisticChange | void;
 	flushTelemetry?: () => Promise<void> | void;
@@ -287,6 +292,7 @@ export function createLibrarrWaitlistSubmit<TData = Record<string, unknown>>(opt
 				}
 			}
 			const succeeded = result.type === 'success' || result.type === 'redirect';
+			let failed = !succeeded;
 			const rollback = () => {
 				try {
 					change?.rollback?.();
@@ -312,6 +318,19 @@ export function createLibrarrWaitlistSubmit<TData = Record<string, unknown>>(opt
 					formData,
 					resultData: rawData
 				});
+				const payload =
+					result.type === 'success' ? (result.data as TData | undefined) : undefined;
+				const hasFormMessage =
+					typeof rawData?.message === 'string' && Boolean(rawData.message.trim());
+				const resolvedMessage = hasFormMessage
+					? (rawData!.message as string).trim()
+					: 'Book added to the Librarr wishlist.';
+				options.onSuccess?.(payload, formData);
+				change?.commit?.(result);
+				if (options.onClose) {
+					options.onClose();
+					await tick();
+				}
 				if (reloadWorkspace) {
 					options.onBeforeReload?.();
 				}
@@ -329,16 +348,14 @@ export function createLibrarrWaitlistSubmit<TData = Record<string, unknown>>(opt
 						invalidateAll: reloadWorkspace
 					});
 				}
-				const payload =
-					result.type === 'success' ? (result.data as TData | undefined) : undefined;
-				const resolvedMessage =
-					typeof rawData?.message === 'string' && rawData.message.trim()
-						? rawData.message.trim()
-						: 'Book added to the Librarr wishlist.';
-				options.setMessage?.(resolvedMessage);
-				options.onSuccess?.(payload, formData);
-				change?.commit?.(result);
+				options.announceToast?.(resolvedMessage, {
+					appliedByFormUpdate: hasFormMessage
+				});
+				if (!options.onClose) {
+					options.setMessage?.(resolvedMessage);
+				}
 			} catch (error) {
+				failed = true;
 				rollback();
 				options.setError(
 					error instanceof Error
@@ -347,7 +364,7 @@ export function createLibrarrWaitlistSubmit<TData = Record<string, unknown>>(opt
 				);
 			} finally {
 				options.setPending(key, false);
-				if (hadFocus) {
+				if (failed && hadFocus) {
 					await tick();
 					reconcilePendingFocusAfterUpdate({
 						doc,
