@@ -31,12 +31,23 @@ def test_untrusted_catalog_text_cannot_trigger_discord_mentions():
 
 
 def test_legacy_discord_payloads_also_disable_mentions_on_delivery(monkeypatch):
-    monkeypatch.setattr(digest, "validate_public_url", lambda url: None)
+    import socket
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *_a, **_kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("162.159.135.42", 443))],
+    )
     url = "https://discord.com/api/webhooks/test"
     with respx.mock as router:
-        route = router.post(url).mock(return_value=httpx.Response(204))
+        route = router.post("https://162.159.135.42/api/webhooks/test").mock(
+            return_value=httpx.Response(204)
+        )
         asyncio.run(digest._send_discord({"discord_webhook_url": url}, {"content": "@everyone"}))
-        assert json.loads(route.calls[0].request.content)["allowed_mentions"] == {"parse": []}
+        sent = route.calls[0].request
+        assert sent.headers["host"] == "discord.com"
+        assert sent.extensions["sni_hostname"] == "discord.com"
+        assert json.loads(sent.content)["allowed_mentions"] == {"parse": []}
 
 
 def test_removing_successful_channel_does_not_block_partial_delivery_retry(tmp_path, monkeypatch):
@@ -208,7 +219,9 @@ def test_saving_channels_while_schedule_off_validates_and_enables_test_delivery(
 
     with respx.mock(assert_all_called=False) as router:
         webhook_url = "https://discord.com/api/webhooks/999/webhook-id"
-        discord_route = router.post(webhook_url).mock(return_value=httpx.Response(204))
+        discord_route = router.post("https://162.159.135.42/api/webhooks/999/webhook-id").mock(
+            return_value=httpx.Response(204)
+        )
 
         client = TestClient(app)
         headers = _auth_headers(client)
@@ -483,6 +496,7 @@ def test_existing_install_with_custom_loopback_app_url_is_preserved_on_upgrade(t
     "blocked_host",
     [
         "127.0.0.1",
+        "0.0.0.0",
         "::1",
         "[::1]",
         "::ffff:127.0.0.1",
@@ -491,17 +505,41 @@ def test_existing_install_with_custom_loopback_app_url_is_preserved_on_upgrade(t
         "169.254.169.254",
         "localhost",
         "mail.local",
+        "host.docker.internal",
+        "engine",
+        "ollama",
+        "127.0.0.1.nip.io",
+        "unspecified.example",
     ],
 )
 def test_smtp_host_rejects_loopback_private_and_local_targets_unless_allowlisted(
     tmp_path, monkeypatch, blocked_host
 ):
+    import socket
     from fastapi.testclient import TestClient
     from afterword_engine.main import app
 
+    dns_map = {
+        "host.docker.internal": "192.168.65.2",
+        "engine": "172.18.0.3",
+        "ollama": "172.18.0.4",
+        "127.0.0.1.nip.io": "127.0.0.1",
+        "unspecified.example": "0.0.0.0",
+    }
+
+    def fake_getaddrinfo(host, port, *_args, **_kwargs):
+        normalized = str(host).lower().rstrip(".")
+        if normalized in dns_map:
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (dns_map[normalized], port))]
+        raise socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
     monkeypatch.setattr(settings, "db", str(tmp_path / "smtp-guard.db"))
     monkeypatch.setattr(settings, "smtp_allowed_hosts", "")
     initialize()
+
+    with pytest.raises(ValueError, match="SMTP host"):
+        digest.validate_smtp_host(blocked_host)
 
     client = TestClient(app)
     headers = _auth_headers(client)
@@ -537,6 +575,7 @@ def test_smtp_host_rejects_loopback_private_and_local_targets_unless_allowlisted
 
     # Explicit operator allowlist permits local mail relays (e.g. self-hosted bridge).
     monkeypatch.setattr(settings, "smtp_allowed_hosts", blocked_host)
+    assert digest.validate_smtp_host(blocked_host) == blocked_host
     allowed = client.put(
         "/api/digest/settings",
         headers=headers,
@@ -635,7 +674,9 @@ def test_stateless_channel_test_writes_zero_delivery_rows_and_preserves_failed_w
     assert [item["id"] for item in deliveries_list] == ["weekly-fail-1"]
 
     with respx.mock(assert_all_called=False) as router:
-        router.post(webhook_url).mock(return_value=httpx.Response(204))
+        router.post(str(httpx.URL(webhook_url).copy_with(host="162.159.135.42"))).mock(
+            return_value=httpx.Response(204)
+        )
         count_before = len(rows("SELECT id FROM notification_deliveries"))
         outcome = asyncio.run(handle_job("digest:test:discord"))
         assert outcome["status"] == "sent"
@@ -653,7 +694,9 @@ def test_stateless_channel_test_writes_zero_delivery_rows_and_preserves_failed_w
         )
         con.execute("UPDATE settings SET value='00:00' WHERE key='digest_time'")
     with respx.mock(assert_all_called=False) as router:
-        router.post(webhook_url).mock(return_value=httpx.Response(502))
+        router.post(str(httpx.URL(webhook_url).copy_with(host="162.159.135.42"))).mock(
+            return_value=httpx.Response(502)
+        )
         failed_test = asyncio.run(handle_job("digest:test:discord"))
         assert failed_test["status"] == "failed"
         assert failed_test["deliveries"][0]["channel"] == "discord"
@@ -793,7 +836,9 @@ def test_off_schedule_saved_credentials_validate_and_allow_test_without_enabling
     assert "off-schedule-secret" not in json.dumps(saved_discord.json())
 
     with respx.mock(assert_all_called=False) as router:
-        route = router.post(webhook_url).mock(return_value=httpx.Response(204))
+        route = router.post(str(httpx.URL(webhook_url).copy_with(host="162.159.135.42"))).mock(
+            return_value=httpx.Response(204)
+        )
         test_discord = client.post("/api/digest/test", headers=headers, json={"channel": "discord"})
         assert test_discord.status_code == 200
         result = asyncio.run(handle_job("digest:test:discord"))
@@ -966,3 +1011,181 @@ def test_digest_preview_v1_and_internal_endpoints_are_non_mutating_and_safe(
     assert digest.safe_digest_settings(private_settings()) == safe_digest_before
     assert rows("SELECT * FROM recommendation_runs ORDER BY id") == runs_before
     assert rows("SELECT * FROM recommendation_impressions ORDER BY id") == impressions_before
+
+
+def test_smtp_send_pins_non_allowlisted_socket_and_verifies_tls_against_hostname(monkeypatch):
+    import smtplib
+    import socket
+    import ssl
+
+    public_ip = "93.184.216.34"
+    lookup_count = 0
+
+    def flip_after_first_lookup(host, port, *_args, **_kwargs):
+        nonlocal lookup_count
+        lookup_count += 1
+        assert host == "smtp.example.com"
+        if lookup_count == 1:
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (public_ip, port))]
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", flip_after_first_lookup)
+    monkeypatch.setattr(settings, "smtp_allowed_hosts", "")
+
+    tcp_targets: list[tuple[str, int]] = []
+    tls_server_hostnames: list[str] = []
+
+    class DummySocket:
+        def close(self):
+            return None
+
+    class DummyTLSContext:
+        def wrap_socket(self, sock, *, server_hostname=None):
+            tls_server_hostnames.append(server_hostname)
+            return sock
+
+    monkeypatch.setattr(ssl, "create_default_context", lambda: DummyTLSContext())
+    monkeypatch.setattr(
+        smtplib.SMTP,
+        "_get_socket",
+        lambda self, host, port, timeout: (tcp_targets.append((host, port)), DummySocket())[1],
+    )
+    monkeypatch.setattr(
+        smtplib.SMTP,
+        "connect",
+        lambda self, host="localhost", port=0, source_address=None: (
+            setattr(self, "sock", self._get_socket(host, port, self.timeout)),
+            (220, b"ready"),
+        )[1],
+    )
+    monkeypatch.setattr(smtplib.SMTP, "ehlo", lambda self, name="": (250, b"STARTTLS"))
+    monkeypatch.setattr(
+        smtplib.SMTP,
+        "has_extn",
+        lambda self, opt: opt.lower() == "starttls",
+    )
+    monkeypatch.setattr(
+        smtplib.SMTP,
+        "docmd",
+        lambda self, cmd, args="": (221, b"bye") if cmd.upper() == "QUIT" else (220, b"ready"),
+    )
+    monkeypatch.setattr(smtplib.SMTP, "send_message", lambda self, message: {})
+    monkeypatch.setattr(smtplib.SMTP, "quit", lambda self: (221, b"bye"))
+
+    # 1. STARTTLS pins TCP to public_ip in a single DNS lookup and verifies TLS against smtp.example.com.
+    digest._smtp_send(
+        {
+            "smtp_host": "smtp.example.com",
+            "smtp_port": 587,
+            "smtp_security": "starttls",
+            "smtp_username": "",
+            "smtp_password": "",
+            "email_from": "bookward@example.com",
+            "email_to": "reader@example.com",
+        },
+        "Subject",
+        "Body",
+    )
+    assert lookup_count == 1
+    assert tcp_targets == [(public_ip, 587)]
+    assert tls_server_hostnames == ["smtp.example.com"]
+
+    # 2. Implicit SSL (465) also pins TCP to public_ip and verifies TLS against smtp.example.com.
+    lookup_count = 0
+    tcp_targets.clear()
+    tls_server_hostnames.clear()
+    digest._smtp_send(
+        {
+            "smtp_host": "smtp.example.com",
+            "smtp_port": 465,
+            "smtp_security": "ssl",
+            "smtp_username": "",
+            "smtp_password": "",
+            "email_from": "bookward@example.com",
+            "email_to": "reader@example.com",
+        },
+        "Subject",
+        "Body",
+    )
+    assert lookup_count == 1
+    assert tcp_targets == [(public_ip, 465)]
+    assert tls_server_hostnames == ["smtp.example.com"]
+
+    # 3. Allowlisted SMTP relays skip resolve_public_target_address and connect directly by hostname.
+    lookup_count = 0
+    tcp_targets.clear()
+    tls_server_hostnames.clear()
+    monkeypatch.setattr(settings, "smtp_allowed_hosts", "mailpit")
+    digest._smtp_send(
+        {
+            "smtp_host": "mailpit",
+            "smtp_port": 1025,
+            "smtp_security": "starttls",
+            "smtp_username": "",
+            "smtp_password": "",
+            "email_from": "bookward@example.com",
+            "email_to": "reader@example.com",
+        },
+        "Subject",
+        "Body",
+    )
+    assert lookup_count == 0
+    assert tcp_targets == [("mailpit", 1025)]
+    assert tls_server_hostnames == ["mailpit"]
+
+
+@respx.mock
+def test_send_discord_offloads_dns_and_pins_transport_with_error_sanitization(monkeypatch):
+    import socket
+    import threading
+    import uuid
+
+    public_ip = "162.159.135.42"
+    dns_threads: list[int] = []
+
+    def offloop_getaddrinfo(host, port, *_args, **_kwargs):
+        dns_threads.append(threading.get_ident())
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (public_ip, port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", offloop_getaddrinfo)
+    observed_clients: list[dict] = []
+    real_client = httpx.AsyncClient
+
+    def spy_client(*args, **kwargs):
+        observed_clients.append(dict(kwargs))
+        return real_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", spy_client)
+
+    hook_token = f"hook-{uuid.uuid4().hex}"
+    webhook_url = f"https://discord.com/api/webhooks/4242/{hook_token}"
+    pinned_route = respx.post(f"https://{public_ip}/api/webhooks/4242/{hook_token}").mock(
+        return_value=httpx.Response(204)
+    )
+
+    async def run_check():
+        loop_thread = threading.get_ident()
+        await digest._send_discord({"discord_webhook_url": webhook_url}, {"content": "hello"})
+        return loop_thread
+
+    loop_tid = asyncio.run(run_check())
+    assert len(dns_threads) == 1
+    assert dns_threads[0] != loop_tid
+    assert pinned_route.call_count == 1
+    sent = pinned_route.calls[0].request
+    assert sent.url.host == public_ip
+    assert sent.headers["host"] == "discord.com"
+    assert sent.extensions["sni_hostname"] == "discord.com"
+    assert observed_clients[0]["follow_redirects"] is False
+    assert observed_clients[0]["trust_env"] is False
+
+    respx.routes.clear()
+    respx.post(f"https://{public_ip}/api/webhooks/4242/{hook_token}").mock(
+        side_effect=httpx.ConnectTimeout(f"Timed out connecting to {public_ip}:443 for {webhook_url}")
+    )
+    with pytest.raises(RuntimeError, match="Discord webhook request failed") as err_info:
+        asyncio.run(digest._send_discord({"discord_webhook_url": webhook_url}, {"content": "hello"}))
+    assert public_ip not in str(err_info.value)
+    assert hook_token not in str(err_info.value)
+    assert public_ip not in str(err_info.value.__cause__)
+    assert hook_token not in str(err_info.value.__cause__)

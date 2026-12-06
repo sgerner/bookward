@@ -402,7 +402,10 @@ def test_empty_and_zero_match_filter_scans_retain_candidates_and_guard_one_time_
         re_enabled = client.put(f"/api/sources/{one_time_empty_id}/toggle")
         assert re_enabled.status_code == 200
         reset_row = row("SELECT last_scanned_at, last_attempted_at FROM sources WHERE id=?", (one_time_empty_id,))
-        assert reset_row == {"last_scanned_at": None, "last_attempted_at": None}
+        assert reset_row == {
+            "last_scanned_at": None,
+            "last_attempted_at": one_time_empty["last_attempted_at"],
+        }
 
 
 @respx.mock
@@ -1866,3 +1869,480 @@ def test_quality_recovery_cooldown_is_isolated_per_profile_and_cleans_up_deleted
     assert executed.count((bob["profile_id"], "candidate_quality_recovery")) == 2
     assert (bob["profile_id"], "sync") in executed
 
+
+@respx.mock
+def test_post_audit_source_health_reconciles_deferred_genre_filters_and_job_deltas(
+    database, monkeypatch
+):
+    from afterword_engine.ingestion import METADATA_NORMALIZATION_VERSION
+    from afterword_engine.main import (
+        QUALITY_AUDIT_BATCH_SIZE,
+        sync_post_audit_source_health,
+    )
+    from afterword_engine.quality import APPLE_BOOKS_SEARCH, QUALITY_VERSION
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ],
+    )
+    with transaction() as con:
+        con.execute("UPDATE sources SET enabled=0")
+        con.execute("DELETE FROM candidates")
+        perm_include_id = con.execute(
+            "INSERT INTO sources(name,url,enabled,kind,lifecycle,filters) "
+            "VALUES(?,?,1,'web','permanent',?)",
+            (
+                "Sci-Fi Include Feed",
+                "https://books.example.test/scifi-include.xml",
+                '{"include_genres":["Science Fiction"],"exclude_genres":[]}',
+            ),
+        ).lastrowid
+        one_time_exclude_id = con.execute(
+            "INSERT INTO sources(name,url,enabled,kind,lifecycle,filters) "
+            "VALUES(?,?,1,'web','one_time',?)",
+            (
+                "No Romance One-Time",
+                "https://books.example.test/no-romance.xml",
+                '{"include_genres":[],"exclude_genres":["Romance"]}',
+            ),
+        ).lastrowid
+        retained_zero_match_id = con.execute(
+            "INSERT INTO sources(name,url,enabled,kind,lifecycle,filters,last_status,last_scanned_at,last_attempted_at) "
+            "VALUES(?,?,1,'web','permanent',?,'filtered:0','2026-04-01T00:00:00+00:00','2026-04-02T00:00:00+00:00')",
+            (
+                "Zero Match Rescan",
+                "https://books.example.test/zero-match.xml",
+                '{"include_genres":["Fantasy"],"exclude_genres":[]}',
+            ),
+        ).lastrowid
+        retained_cand_id = con.execute(
+            "INSERT INTO candidates(title,author,genres,source_id,status,normalized_key) "
+            "VALUES(?,?,?,?,?,?)",
+            (
+                "Older Fantasy Keeper",
+                "Robin Hobb",
+                "Fantasy",
+                retained_zero_match_id,
+                "recommended",
+                "older fantasy keeper robin hobb",
+            ),
+        ).lastrowid
+        con.execute(
+            "INSERT OR IGNORE INTO candidate_sources(candidate_id,source_id) VALUES(?,?)",
+            (retained_cand_id, retained_zero_match_id),
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',audit_version=?,audited_at=CURRENT_TIMESTAMP,"
+            "metadata_version=?,metadata_checked_at=CURRENT_TIMESTAMP WHERE candidate_id=?",
+            (QUALITY_VERSION, METADATA_NORMALIZATION_VERSION, retained_cand_id),
+        )
+
+    def untagged_feed_router(request: httpx.Request) -> httpx.Response:
+        title = (
+            "Sense and Sensibility"
+            if request.url.path == "/no-romance.xml"
+            else "Pride and Prejudice"
+        )
+        body = f"""<?xml version="1.0"?>
+        <rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/">
+          <channel><title>Untagged Feed</title>
+            <item>
+              <title>{title}</title>
+              <dc:creator>Jane Austen</dc:creator>
+              <link>https://books.example.test/books/{request.url.path.lstrip('/')}</link>
+            </item>
+          </channel>
+        </rss>"""
+        return httpx.Response(
+            200, headers={"content-type": "application/rss+xml"}, text=body
+        )
+
+    respx.get(url__regex=r"^https://93\.184\.216\.34/.*").mock(
+        side_effect=untagged_feed_router
+    )
+    respx.get(OPEN_LIBRARY_SEARCH).mock(
+        side_effect=lambda req: httpx.Response(
+            200,
+            json={
+                "docs": [
+                    {
+                        "key": "/works/OL1W",
+                        "title": req.url.params.get("title", "Pride and Prejudice"),
+                        "author_name": ["Jane Austen"],
+                        "subject": ["Romance", "Classics"],
+                    }
+                ]
+            },
+        )
+    )
+    respx.get(GOOGLE_BOOKS_SEARCH).mock(return_value=httpx.Response(200, json={"items": []}))
+    respx.get(APPLE_BOOKS_SEARCH).mock(return_value=httpx.Response(200, json={"results": []}))
+
+    async def no_inline_scan_enrichment(items):
+        return [dict(item) for item in items]
+
+    monkeypatch.setattr(
+        "afterword_engine.ingestion.enrich_book_metadata",
+        no_inline_scan_enrichment,
+    )
+
+    # 1. Scanning untagged permanent & one_time feeds whose enriched catalog subjects fail
+    #    include_genres / exclude_genres reconciles both to filtered:0 and emits serialized sources.
+    perm_result = asyncio.run(handle_job(f"source:{perm_include_id}"))
+    assert perm_result["collected"] == 1
+    assert perm_result["source"]["id"] == perm_include_id
+    assert perm_result["source"]["last_status"] == "filtered:0"
+    assert any(
+        s["id"] == perm_include_id and s["last_status"] == "filtered:0"
+        for s in perm_result["sources"]
+    )
+    assert row("SELECT last_status FROM sources WHERE id=?", (perm_include_id,))["last_status"] == "filtered:0"
+
+    one_time_result = asyncio.run(handle_job(f"source:{one_time_exclude_id}"))
+    assert one_time_result["collected"] == 1
+    assert one_time_result["source"]["id"] == one_time_exclude_id
+    assert one_time_result["source"]["last_status"] == "filtered:0"
+    assert any(
+        s["id"] == one_time_exclude_id and s["last_status"] == "filtered:0"
+        for s in one_time_result["sources"]
+    )
+    assert (
+        row("SELECT last_status FROM sources WHERE id=?", (one_time_exclude_id,))["last_status"]
+        == "filtered:0"
+    )
+    assert asyncio.run(handle_job(f"source:{one_time_exclude_id}")) == {
+        "source_id": one_time_exclude_id,
+        "skipped": "already_scanned",
+    }
+
+    # Retained candidates from an older scan must NOT clobber a newer zero-match scan's filtered:0.
+    assert (
+        row("SELECT last_status FROM sources WHERE id=?", (retained_zero_match_id,))["last_status"]
+        == "filtered:0"
+    )
+
+    # 2. Wait while untagged accepted rows still await refresh_missing_candidate_metadata,
+    #    then transition to filtered:0 via handle_job("metadata") with serialized sources delta.
+    with transaction() as con:
+        awaiting_meta_source_id = con.execute(
+            "INSERT INTO sources(name,url,enabled,kind,lifecycle,filters,last_status,last_scanned_at,last_attempted_at) "
+            "VALUES(?,?,1,'web','permanent',?,'ok:1','2026-04-05T00:00:00+00:00','2026-04-05T00:00:00+00:00')",
+            (
+                "Awaiting Metadata Feed",
+                "https://books.example.test/awaiting-metadata.xml",
+                '{"include_genres":["Mystery"],"exclude_genres":[]}',
+            ),
+        ).lastrowid
+        awaiting_cand_id = con.execute(
+            "INSERT INTO candidates(title,author,genres,source_id,status,normalized_key) "
+            "VALUES(?,?,?,?,?,?)",
+            (
+                "Untagged Pending Genre Lookup",
+                "Jane Austen",
+                "",
+                awaiting_meta_source_id,
+                "new",
+                "untagged pending genre lookup jane austen",
+            ),
+        ).lastrowid
+        con.execute(
+            "INSERT OR IGNORE INTO candidate_sources(candidate_id,source_id) VALUES(?,?)",
+            (awaiting_cand_id, awaiting_meta_source_id),
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',audit_version=?,audited_at=CURRENT_TIMESTAMP,"
+            "metadata_checked_at=NULL,metadata_version='' WHERE candidate_id=?",
+            (QUALITY_VERSION, awaiting_cand_id),
+        )
+
+    assert sync_post_audit_source_health() == 0
+    assert (
+        row("SELECT last_status FROM sources WHERE id=?", (awaiting_meta_source_id,))["last_status"]
+        == "ok:1"
+    )
+
+    respx.get(OPEN_LIBRARY_SEARCH).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "docs": [
+                    {
+                        "key": "/works/OL2W",
+                        "title": "Untagged Pending Genre Lookup",
+                        "author_name": ["Jane Austen"],
+                        "subject": ["Romance"],
+                    }
+                ]
+            },
+        )
+    )
+    meta_job_result = asyncio.run(handle_job("metadata"))
+    assert any(
+        s["id"] == awaiting_meta_source_id and s["last_status"] == "filtered:0"
+        for s in meta_job_result["sources"]
+    )
+    assert (
+        row("SELECT last_status FROM sources WHERE id=?", (awaiting_meta_source_id,))["last_status"]
+        == "filtered:0"
+    )
+
+    # 3. Multi-batch (>QUALITY_AUDIT_BATCH_SIZE) feed: source:{id} queues quality_job_id,
+    #    and handle_job("candidate_quality") / ("candidate_quality_recovery") emit changed sources
+    #    both when filtered:0 is reached and when matching accepted books restore ok:{eligible_count}.
+    with transaction() as con:
+        large_source_id = con.execute(
+            "INSERT INTO sources(name,url,enabled,kind,lifecycle,filters,last_status,last_scanned_at,last_attempted_at) "
+            "VALUES(?,?,1,'web','permanent',?,'ok:55','2026-04-06T00:00:00+00:00','2026-04-06T00:00:00+00:00')",
+            (
+                "Large Filtered Batch Feed",
+                "https://books.example.test/large-batch.xml",
+                '{"include_genres":["Science Fiction"],"exclude_genres":[]}',
+            ),
+        ).lastrowid
+        batch_cand_ids = []
+        for idx in range(QUALITY_AUDIT_BATCH_SIZE + 5):
+            cid = con.execute(
+                "INSERT INTO candidates(title,author,genres,source_id,status,normalized_key) "
+                "VALUES(?,?,?,?,?,?)",
+                (
+                    f"Batch Romance Book {idx}",
+                    "Jane Austen",
+                    "Romance",
+                    large_source_id,
+                    "new",
+                    f"batch romance book {idx} jane austen",
+                ),
+            ).lastrowid
+            batch_cand_ids.append(cid)
+            con.execute(
+                "INSERT OR IGNORE INTO candidate_sources(candidate_id,source_id) VALUES(?,?)",
+                (cid, large_source_id),
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='pending',metadata_version=?,metadata_checked_at=CURRENT_TIMESTAMP "
+                "WHERE candidate_id=?",
+                (METADATA_NORMALIZATION_VERSION, cid),
+            )
+
+    respx.get(OPEN_LIBRARY_SEARCH).mock(
+        side_effect=lambda req: httpx.Response(
+            200,
+            json={
+                "docs": [
+                    {
+                        "key": "/works/OL3W",
+                        "title": req.url.params.get("title", "Batch Romance Book 0"),
+                        "author_name": ["Jane Austen"],
+                        "subject": ["Romance"],
+                    }
+                ]
+            },
+        )
+    )
+    batch_1 = asyncio.run(handle_job("candidate_quality"))
+    assert batch_1["remaining"] == 5
+    assert batch_1["followup_job_id"] is not None
+    # Still 5 pending rows -> not yet filtered:0
+    assert row("SELECT last_status FROM sources WHERE id=?", (large_source_id,))["last_status"] == "ok:55"
+
+    batch_2 = asyncio.run(handle_job("candidate_quality"))
+    assert batch_2["remaining"] == 0
+    assert any(
+        s["id"] == large_source_id and s["last_status"] == "filtered:0"
+        for s in batch_2["sources"]
+    )
+    assert (
+        row("SELECT last_status FROM sources WHERE id=?", (large_source_id,))["last_status"]
+        == "filtered:0"
+    )
+
+    # Now add 2 matching Science Fiction books in pending audit state to large_source_id (filtered:0)
+    # and run candidate_quality_recovery -> restores last_status to ok:2 and emits serialized source!
+    with transaction() as con:
+        for idx in range(2):
+            match_cid = con.execute(
+                "INSERT INTO candidates(title,author,genres,source_id,status,normalized_key) "
+                "VALUES(?,?,?,?,?,?)",
+                (
+                    f"Dune Chronicles {idx}",
+                    "Frank Herbert",
+                    "Science Fiction",
+                    large_source_id,
+                    "new",
+                    f"dune chronicles {idx} frank herbert",
+                ),
+            ).lastrowid
+            con.execute(
+                "INSERT OR IGNORE INTO candidate_sources(candidate_id,source_id) VALUES(?,?)",
+                (match_cid, large_source_id),
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='pending',metadata_version=?,metadata_checked_at=CURRENT_TIMESTAMP "
+                "WHERE candidate_id=?",
+                (METADATA_NORMALIZATION_VERSION, match_cid),
+            )
+
+    respx.get(OPEN_LIBRARY_SEARCH).mock(
+        side_effect=lambda req: httpx.Response(
+            200,
+            json={
+                "docs": [
+                    {
+                        "key": "/works/OL4W",
+                        "title": req.url.params.get("title", "Dune Chronicles 0"),
+                        "author_name": ["Frank Herbert"],
+                        "subject": ["Science Fiction"],
+                    }
+                ]
+            },
+        )
+    )
+    recovery_res = asyncio.run(handle_job("candidate_quality_recovery"))
+    assert any(
+        s["id"] == large_source_id and s["last_status"] == "ok:2"
+        for s in recovery_res["sources"]
+    )
+    assert (
+        row("SELECT last_status FROM sources WHERE id=?", (large_source_id,))["last_status"]
+        == "ok:2"
+    )
+
+
+def test_one_time_error_retry_and_completed_snapshot_lifecycle_toggle_contracts(database):
+    from datetime import UTC, datetime, timedelta
+
+    from afterword_engine.main import (
+        SOURCE_SYNC_ERROR_RETRY_SECONDS,
+        source_sync_due_sources,
+    )
+
+    base_now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
+    recent_attempt = (base_now - timedelta(seconds=SOURCE_SYNC_ERROR_RETRY_SECONDS - 60)).isoformat()
+    due_attempt = (base_now - timedelta(seconds=SOURCE_SYNC_ERROR_RETRY_SECONDS + 60)).isoformat()
+    old_attempt = (base_now - timedelta(days=3)).isoformat()
+
+    with transaction() as con:
+        con.execute("UPDATE sources SET enabled=0")
+        recent_err_id = con.execute(
+            "INSERT INTO sources(name,url,enabled,kind,lifecycle,last_scanned_at,last_attempted_at,last_status) "
+            "VALUES(?,?,1,'web','one_time',NULL,?,?)",
+            ("Recent Error One-Time", "https://books.example.test/recent-err.xml", recent_attempt, "error:timeout"),
+        ).lastrowid
+        due_err_id = con.execute(
+            "INSERT INTO sources(name,url,enabled,kind,lifecycle,last_scanned_at,last_attempted_at,last_status) "
+            "VALUES(?,?,1,'web','one_time',NULL,?,?)",
+            ("OPML Imported Retryable One-Time", "https://books.example.test/due-err.xml", due_attempt, "error:HTTP 503"),
+        ).lastrowid
+        completed_ok_id = con.execute(
+            "INSERT INTO sources(name,url,enabled,kind,lifecycle,last_scanned_at,last_attempted_at,last_status) "
+            "VALUES(?,?,1,'web','one_time',?,?,?)",
+            ("Completed OK One-Time", "https://books.example.test/ok-one-time.xml", old_attempt, due_attempt, "error:HTTP 503"),
+        ).lastrowid
+        completed_empty_id = con.execute(
+            "INSERT INTO sources(name,url,enabled,kind,lifecycle,last_scanned_at,last_attempted_at,last_status) "
+            "VALUES(?,?,1,'web','one_time',NULL,?,?)",
+            ("Completed Empty One-Time", "https://books.example.test/empty-one-time.xml", old_attempt, "empty:0"),
+        ).lastrowid
+        completed_filtered_id = con.execute(
+            "INSERT INTO sources(name,url,enabled,kind,lifecycle,last_scanned_at,last_attempted_at,last_status) "
+            "VALUES(?,?,1,'web','one_time',NULL,?,?)",
+            ("Completed Filtered One-Time", "https://books.example.test/filtered-one-time.xml", old_attempt, "filtered:0"),
+        ).lastrowid
+        completed_unverified_id = con.execute(
+            "INSERT INTO sources(name,url,enabled,kind,lifecycle,last_scanned_at,last_attempted_at,last_status) "
+            "VALUES(?,?,1,'web','one_time',NULL,?,?)",
+            ("Completed Unverified One-Time", "https://books.example.test/unverified-one-time.xml", old_attempt, "unverified:0"),
+        ).lastrowid
+        pasted_err_id = con.execute(
+            "INSERT INTO sources(name,url,enabled,kind,lifecycle,last_scanned_at,last_attempted_at,last_status) "
+            "VALUES(?,?,1,'pasted','one_time',NULL,?,?)",
+            ("Pasted List", "pasted://12345", due_attempt, "error:parse"),
+        ).lastrowid
+
+    # AC 3: source_sync_due_sources retries failed one_time web sources with last_scanned_at IS NULL
+    # only after SOURCE_SYNC_ERROR_RETRY_SECONDS and never schedules completed or pasted one_time sources.
+    due_ids = [s["id"] for s in source_sync_due_sources(now=base_now)]
+    assert due_ids == [due_err_id]
+    assert recent_err_id not in due_ids
+    assert completed_ok_id not in due_ids
+    assert completed_empty_id not in due_ids
+    assert completed_filtered_id not in due_ids
+    assert completed_unverified_id not in due_ids
+    assert pasted_err_id not in due_ids
+
+    # AC 4: Switching completed permanent sources (ok:N, empty:0, filtered:0, unverified:0) to one_time
+    # preserves last_scanned_at, last_attempted_at, and last_status and queues zero source:{id} jobs.
+    with transaction() as con:
+        perm_snapshots = [
+            con.execute(
+                "INSERT INTO sources(name,url,enabled,kind,lifecycle,last_scanned_at,last_attempted_at,last_status) "
+                "VALUES(?,?,1,'web','permanent',?,?,?)",
+                (f"Completed Perm {idx}", f"https://books.example.test/perm-{idx}.xml", scanned, attempted, status),
+            ).lastrowid
+            for idx, (scanned, attempted, status) in enumerate(
+                [
+                    ("2026-05-01T00:00:00+00:00", "2026-05-01T00:00:00+00:00", "ok:4"),
+                    (None, "2026-05-02T00:00:00+00:00", "empty:0"),
+                    (None, "2026-05-03T00:00:00+00:00", "filtered:0"),
+                    ("2026-05-04T00:00:00+00:00", "2026-05-04T00:00:00+00:00", "unverified:0"),
+                ]
+            )
+        ]
+
+    with TestClient(app, headers=_auth_headers()) as client:
+        for sid in perm_snapshots:
+            before = row(
+                "SELECT last_scanned_at,last_attempted_at,last_status FROM sources WHERE id=?",
+                (sid,),
+            )
+            resp = client.put(f"/api/sources/{sid}", json={"lifecycle": "one_time"})
+            assert resp.status_code == 200
+            body = resp.json()
+            assert body["lifecycle"] == "one_time"
+            assert body["job_id"] is None
+            assert body["source"]["last_scanned_at"] == before["last_scanned_at"]
+            assert body["source"]["last_attempted_at"] == before["last_attempted_at"]
+            assert body["source"]["last_status"] == before["last_status"]
+            after = row(
+                "SELECT last_scanned_at,last_attempted_at,last_status FROM sources WHERE id=?",
+                (sid,),
+            )
+            assert after == before
+            assert row("SELECT id FROM jobs WHERE kind=?", (f"source:{sid}",)) is None
+
+        # AC 5: Re-enabling disabled one_time sources with last_attempted_at and empty:0, filtered:0,
+        # or unverified:0 preserves last_attempted_at and queues score only; error: clears last_attempted_at
+        # and queues source:{id}.
+        for completed_sid in (
+            completed_empty_id,
+            completed_filtered_id,
+            completed_unverified_id,
+        ):
+            assert client.put(f"/api/sources/{completed_sid}/toggle").status_code == 200
+            re_on = client.put(f"/api/sources/{completed_sid}/toggle")
+            assert re_on.status_code == 200
+            queued_id = re_on.json()["job_id"]
+            assert queued_id is not None
+            assert row("SELECT kind FROM jobs WHERE id=?", (queued_id,))["kind"] == "score"
+            assert (
+                row("SELECT last_attempted_at FROM sources WHERE id=?", (completed_sid,))[
+                    "last_attempted_at"
+                ]
+                == old_attempt
+            )
+
+        assert client.put(f"/api/sources/{due_err_id}/toggle").status_code == 200
+        err_re_on = client.put(f"/api/sources/{due_err_id}/toggle")
+        assert err_re_on.status_code == 200
+        err_job_id = err_re_on.json()["job_id"]
+        assert err_job_id is not None
+        assert row("SELECT kind FROM jobs WHERE id=?", (err_job_id,))["kind"] == f"source:{due_err_id}"
+        assert (
+            row("SELECT last_attempted_at FROM sources WHERE id=?", (due_err_id,))[
+                "last_attempted_at"
+            ]
+            is None
+        )

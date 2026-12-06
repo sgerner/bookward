@@ -219,7 +219,7 @@ def test_provider_unavailable_quarantine_retries_after_backoff(database):
 
 
 def test_bounded_quality_recovery_selects_due_rows_and_skips_curated(database):
-    assert QUALITY_VERSION == "candidate-quality-v6"
+    assert QUALITY_VERSION == "candidate-quality-v7"
     old_accepted = add_candidate("Old Accepted ISBN", "A Writer", isbn13="9780307474278")
     old_quarantine = add_candidate("Old Quarantine ISBN", "A Writer", isbn10="0307474275")
     quality_isbn_accepted = add_candidate("Old Accepted Quality ISBN", "A Writer")
@@ -248,7 +248,7 @@ def test_bounded_quality_recovery_selects_due_rows_and_skips_curated(database):
             (old_quarantine, "quarantine", "candidate-quality-v2"),
             (quality_isbn_accepted, "accepted", "candidate-quality-v3"),
             (quality_isbn_quarantine, "quarantine", "candidate-quality-v2"),
-            (other_stamp_catalog_accepted, "accepted", "candidate-quality-v7"),
+            (other_stamp_catalog_accepted, "accepted", "candidate-quality-v8"),
             (v4_no_isbn_catalog_accepted, "accepted", "candidate-quality-v4"),
             (v4_no_isbn_unattributed, "accepted", "candidate-quality-v4"),
             (v4_no_isbn_quarantine, "quarantine", "candidate-quality-v4"),
@@ -270,7 +270,7 @@ def test_bounded_quality_recovery_selects_due_rows_and_skips_curated(database):
                 (status, version, candidate_id),
             )
         for cat_cid, work_id in (
-            (other_stamp_catalog_accepted, "/works/OLV7W"),
+            (other_stamp_catalog_accepted, "/works/OLV8W"),
             (v4_no_isbn_catalog_accepted, "/works/OLV4W"),
         ):
             con.execute(
@@ -705,6 +705,251 @@ def test_google_books_override_preserves_openlibrary_work_id_for_read_overlap_de
 
 
 @respx.mock
+def test_google_only_reissue_isbn_recovers_openlibrary_work_id_and_work_date_for_read_dedupe(database):
+    from afterword_engine.database import persist_metadata_field_provenance
+    from afterword_engine.quality import _dedupe_and_hide
+
+    reissue_isbn = "9780063999992"
+    source_dated_isbn = "9780441007318"
+    ol_verified_isbn = "9781416556961"
+
+    reissue_id = add_candidate("The Dispossessed", "Ursula K. Le Guin", isbn13=reissue_isbn)
+    source_dated_id = add_candidate(
+        "The Left Hand of Darkness",
+        "Ursula K. Le Guin",
+        isbn13=source_dated_isbn,
+    )
+    ol_verified_id = add_candidate(
+        "The Lathe of Heaven",
+        "Ursula K. Le Guin",
+        isbn13=ol_verified_isbn,
+    )
+    with transaction() as con:
+        source_id = con.execute("SELECT id FROM sources WHERE url='builtin://upcoming'").fetchone()[0]
+        con.execute("UPDATE sources SET enabled=1 WHERE id=?", (source_id,))
+        con.execute(
+            "UPDATE candidates SET release_date='2026-10-14',date_kind='day' WHERE id=?",
+            (reissue_id,),
+        )
+        persist_metadata_field_provenance(
+            con,
+            "candidate",
+            reissue_id,
+            "release_date",
+            {
+                "metadata_provenance": {
+                    "fields": {
+                        "release_date": {
+                            "provider": "google_books",
+                            "provider_id": "gb-reissue-dispossessed",
+                            "kind": "day",
+                        }
+                    },
+                    "fetch_trace": [],
+                    "source_payloads": [],
+                }
+            },
+            default_provider="google_books",
+            default_provider_id="gb-reissue-dispossessed",
+        )
+        con.execute(
+            "UPDATE candidates SET release_date='2026-11-01',date_kind='source' WHERE id=?",
+            (source_dated_id,),
+        )
+        persist_metadata_field_provenance(
+            con,
+            "candidate",
+            source_dated_id,
+            "release_date",
+            {
+                "metadata_provenance": {
+                    "fields": {
+                        "release_date": {
+                            "provider": "source",
+                            "provider_id": str(source_id),
+                            "kind": "source_item",
+                        }
+                    },
+                    "fetch_trace": [],
+                    "source_payloads": [],
+                }
+            },
+            default_provider="source",
+            default_provider_id=str(source_id),
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='pending',audit_version=? "
+            "WHERE candidate_id IN (?,?,?)",
+            (QUALITY_VERSION, reissue_id, source_dated_id, ol_verified_id),
+        )
+
+    def ol_handler(request):
+        isbn = request.url.params.get("isbn", "")
+        title = request.url.params.get("title", "")
+        if isbn == ol_verified_isbn:
+            return httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "/works/OL59852W",
+                            "title": "The Lathe of Heaven",
+                            "author_name": ["Ursula K. Le Guin"],
+                            "isbn": [ol_verified_isbn],
+                            "first_publish_year": 1971,
+                        }
+                    ]
+                },
+            )
+        if isbn:
+            return httpx.Response(200, json={"docs": []})
+        if "Dispossessed" in title:
+            return httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "/works/OL59863W",
+                            "title": "The Dispossessed",
+                            "author_name": ["Ursula K. Le Guin"],
+                            "first_publish_year": 1974,
+                            "isbn": ["9780060512750"],
+                            "subject": ["Juvenile Fiction"],
+                            "cover_i": 99999,
+                        }
+                    ]
+                },
+            )
+        if "Left Hand" in title:
+            return httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "/works/OL59864W",
+                            "title": "The Left Hand of Darkness",
+                            "author_name": ["Ursula K. Le Guin"],
+                            "first_publish_date": "1969-03-01",
+                            "isbn": ["9780441478125"],
+                        }
+                    ]
+                },
+            )
+        if "Lathe" in title:
+            return httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "/works/OL999999W",
+                            "title": "The Lathe of Heaven",
+                            "author_name": ["Ursula K. Le Guin"],
+                            "first_publish_year": 2025,
+                            "isbn": ["9780061120084"],
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"docs": []})
+
+    def gb_handler(request):
+        q = request.url.params.get("q", "")
+        if f"isbn:{reissue_isbn}" in q:
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": "gb-reissue-dispossessed",
+                            "volumeInfo": {
+                                "title": "The Dispossessed",
+                                "authors": ["Ursula K. Le Guin"],
+                                "description": "A physicist travels between twin worlds in search of a unified theory of time.",
+                                "publishedDate": "2026-10-14",
+                                "categories": ["Science Fiction"],
+                                "industryIdentifiers": [
+                                    {"type": "ISBN_13", "identifier": reissue_isbn},
+                                ],
+                                "imageLinks": {
+                                    "thumbnail": "https://books.google.com/books/content?id=gb-reissue-dispossessed"
+                                },
+                            },
+                        }
+                    ]
+                },
+            )
+        if f"isbn:{source_dated_isbn}" in q:
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": "gb-reissue-lefthand",
+                            "volumeInfo": {
+                                "title": "The Left Hand of Darkness",
+                                "authors": ["Ursula K. Le Guin"],
+                                "description": "An envoy visits the winter planet Gethen to invite its nations into an interstellar league.",
+                                "publishedDate": "2026-11-01",
+                                "categories": ["Science Fiction"],
+                                "industryIdentifiers": [
+                                    {"type": "ISBN_13", "identifier": source_dated_isbn},
+                                ],
+                                "imageLinks": {
+                                    "thumbnail": "https://books.google.com/books/content?id=gb-reissue-lefthand"
+                                },
+                            },
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"items": []})
+
+    respx.get(OPEN_LIBRARY_SEARCH).mock(side_effect=ol_handler)
+    respx.get(GOOGLE_BOOKS_SEARCH).mock(side_effect=gb_handler)
+
+    result = asyncio.run(audit_candidates(only_pending=True))
+    assert result["accepted"] == 3
+
+    reissue_q = row("SELECT * FROM candidate_quality WHERE candidate_id=?", (reissue_id,))
+    assert reissue_q["provider"] == "google_books"
+    assert reissue_q["provider_id"] == "gb-reissue-dispossessed"
+    assert reissue_q["openlibrary_work_id"] == "/works/OL59863W"
+    assert reissue_q["isbn13"] == reissue_isbn
+    assert reissue_q["isbn_verified"] == 1
+
+    reissue_cand = row("SELECT * FROM candidates WHERE id=?", (reissue_id,))
+    assert reissue_cand["release_date"] == "1974-01-01"
+    assert reissue_cand["date_kind"] == "year"
+    assert reissue_cand["cover_url"] == "https://books.google.com/books/content?id=gb-reissue-dispossessed"
+    reissue_genres = {item.casefold() for item in json.loads(reissue_cand["genres"])}
+    assert "science fiction" in reissue_genres
+    assert "juvenile fiction" not in reissue_genres
+
+    source_dated_q = row("SELECT * FROM candidate_quality WHERE candidate_id=?", (source_dated_id,))
+    source_dated_cand = row("SELECT * FROM candidates WHERE id=?", (source_dated_id,))
+    assert source_dated_q["openlibrary_work_id"] == "/works/OL59864W"
+    assert source_dated_cand["release_date"] == "2026-11-01"
+    assert source_dated_cand["date_kind"] == "source"
+
+    ol_verified_q = row("SELECT * FROM candidate_quality WHERE candidate_id=?", (ol_verified_id,))
+    ol_verified_cand = row("SELECT * FROM candidates WHERE id=?", (ol_verified_id,))
+    assert ol_verified_q["openlibrary_work_id"] == "/works/OL59852W"
+    assert ol_verified_cand["release_date"] == "1971-01-01"
+
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO reads(title,author,rating,source,openlibrary_work_id) "
+            "VALUES('Les Dépossédés','U. Le Guin',5,'goodreads_csv','/works/OL59863W')"
+        )
+        deduped = _dedupe_and_hide(con)
+    assert deduped == 1
+    assert row("SELECT status FROM candidates WHERE id=?", (reissue_id,))["status"] == "hidden"
+    assert "read_overlap" in json.loads(
+        row("SELECT flags_json FROM candidate_quality WHERE candidate_id=?", (reissue_id,))["flags_json"]
+    )
+
+
+@respx.mock
 def test_unverified_title_search_box_set_isbn_keeps_unread_sequels_eligible(database):
     box_set_isbn = "9780345538376"
     with transaction() as con:
@@ -792,7 +1037,7 @@ def test_unverified_title_search_box_set_isbn_keeps_unread_sequels_eligible(data
     assert row("SELECT status FROM candidates WHERE id=?", (unread_sequel_id,))["status"] == "new"
     assert row("SELECT status FROM candidates WHERE id=?", (second_sequel_id,))["status"] == "new"
 
-    assert dup_q["isbn_verified"] == 1
+    assert dup_q["isbn_verified"] == 0
     assert dup_q["quality_status"] == "rejected"
     assert "read_overlap" in json.loads(dup_q["flags_json"])
     assert row("SELECT status FROM candidates WHERE id=?", (verified_duplicate_id,))["status"] == "rejected"
@@ -2821,28 +3066,53 @@ def test_audit_skips_apple_books_for_isbn_when_primaries_healthy_but_falls_back_
 
     ol_route = respx.get(OPEN_LIBRARY_SEARCH).mock(return_value=httpx.Response(200, json={"docs": []}))
     gb_route = respx.get(GOOGLE_BOOKS_SEARCH).mock(return_value=httpx.Response(200, json={"items": []}))
-    apple_route = respx.get(APPLE_BOOKS_SEARCH).mock(
-        return_value=httpx.Response(
-            200,
-            json={
-                "results": [
-                    {
-                        "trackId": 6758952748,
-                        "trackName": "Outage ISBN Candidate",
-                        "artistName": "Cassandra Khaw",
-                        "description": "Matched via Apple fallback during Google Books 429.",
-                    }
-                ]
-            },
-        )
-    )
+
+    def apple_handler(request):
+        term = request.url.params.get("term", "")
+        if "Healthy Primary Unmatched ISBN" in term:
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "trackId": 6758952747,
+                            "trackName": "Healthy Primary Unmatched ISBN",
+                            "artistName": "Cassandra Khaw",
+                            "description": "Matched via Apple Books fallback when primary ISBN and title queries miss.",
+                        }
+                    ]
+                },
+            )
+        if "Outage ISBN Candidate" in term:
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "trackId": 6758952748,
+                            "trackName": "Outage ISBN Candidate",
+                            "artistName": "Cassandra Khaw",
+                            "description": "Matched via Apple fallback during Google Books 429.",
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"results": []})
+
+    apple_route = respx.get(APPLE_BOOKS_SEARCH).mock(side_effect=apple_handler)
 
     healthy_result = asyncio.run(audit_candidates(only_pending=True))
     healthy_quality = row("SELECT * FROM candidate_quality WHERE candidate_id=?", (healthy_isbn_id,))
-    assert healthy_result["quarantine"] == 1
-    assert len(apple_route.calls) == 0
-    assert healthy_quality["quality_status"] == "quarantine"
-    assert json.loads(healthy_quality["flags_json"]) == ["catalog_unmatched"]
+    assert healthy_result["accepted"] == 1
+    assert len(apple_route.calls) == 1
+    assert healthy_quality["quality_status"] == "accepted"
+    assert healthy_quality["provider"] == "apple_books"
+    assert healthy_quality["provider_id"] == "6758952747"
+    assert healthy_quality["work_id"] == "6758952747"
+    assert healthy_quality["isbn13"] == "9780307474278"
+    assert healthy_quality["isbn10"] == "0307474275"
+    assert healthy_quality["isbn_verified"] == 0
+    assert json.loads(healthy_quality["flags_json"]) == []
 
     outage_isbn_id = add_candidate(
         "Outage ISBN Candidate",
@@ -2861,14 +3131,174 @@ def test_audit_skips_apple_books_for_isbn_when_primaries_healthy_but_falls_back_
     outage_result = asyncio.run(audit_candidates(only_pending=True))
     outage_quality = row("SELECT * FROM candidate_quality WHERE candidate_id=?", (outage_isbn_id,))
     assert outage_result["accepted"] == 1
-    assert len(apple_route.calls) == 1
+    assert len(apple_route.calls) == 2
     assert outage_quality["quality_status"] == "accepted"
     assert outage_quality["provider"] == "apple_books"
     assert outage_quality["provider_id"] == "6758952748"
     assert outage_quality["work_id"] == "6758952748"
     assert outage_quality["isbn13"] == "9780061120084"
     assert outage_quality["isbn10"] == "0061120081"
+    assert outage_quality["isbn_verified"] == 0
     assert "catalog_primary_unavailable" in json.loads(outage_quality["flags_json"])
+
+
+@respx.mock
+def test_complete_frontlist_isbn_runs_title_and_apple_fallbacks_and_preserves_source_health(database):
+    from afterword_engine.main import sync_post_audit_source_health
+    from afterword_engine.quality import _candidate_fields_complete
+
+    with transaction() as con:
+        web_source_id = con.execute(
+            "INSERT INTO sources(name,url,kind,enabled,last_status) "
+            "VALUES('Publisher Frontlist','https://www.penguinrandomhouse.com/frontlist','web',1,'ok:3')"
+        ).lastrowid
+
+    def insert_complete_frontlist_candidate(title: str, author: str, *, isbn13: str, isbn10: str = "") -> int:
+        with transaction() as con:
+            cid = con.execute(
+                """INSERT INTO candidates(
+                    title,author,description,cover_url,release_date,date_kind,genres,
+                    isbn13,isbn10,source_url,source_id,status,normalized_key
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,'new',?)""",
+                (
+                    title,
+                    author,
+                    "A complete publisher-supplied frontlist synopsis for an upcoming hardcover novel.",
+                    "https://images.penguinrandomhouse.com/cover/frontlist.jpg",
+                    "2027-04-06",
+                    "source",
+                    '["Literary fiction"]',
+                    isbn13,
+                    isbn10,
+                    "https://www.penguinrandomhouse.com/books/999/frontlist/",
+                    web_source_id,
+                    f"{title.lower().replace(' ', '-')}-{author.lower().replace(' ', '-')}",
+                ),
+            ).lastrowid
+            con.execute(
+                "INSERT OR IGNORE INTO candidate_sources(candidate_id,source_id) VALUES(?,?)",
+                (cid, web_source_id),
+            )
+            con.execute(
+                "INSERT OR REPLACE INTO candidate_quality(candidate_id,quality_status,audit_version) "
+                "VALUES(?,'pending',?)",
+                (cid, QUALITY_VERSION),
+            )
+        stored = row("SELECT * FROM candidates WHERE id=?", (cid,))
+        assert _candidate_fields_complete(stored) is True
+        return int(cid)
+
+    stage2_unverified_id = insert_complete_frontlist_candidate(
+        "Upcoming Stage Two Work",
+        "N. K. Jemisin",
+        isbn13="9780316509886",
+        isbn10="0316509884",
+    )
+    stage2_verified_id = insert_complete_frontlist_candidate(
+        "Upcoming Stage Two Verified ISBN",
+        "Emily St. John Mandel",
+        isbn13="9780593321447",
+        isbn10="0593321448",
+    )
+    stage3_apple_id = insert_complete_frontlist_candidate(
+        "Upcoming Apple Frontlist",
+        "Rebecca Roanhorse",
+        isbn13="9781982195991",
+    )
+
+    def ol_handler(request):
+        if request.url.params.get("isbn"):
+            return httpx.Response(200, json={"docs": []})
+        title = request.url.params.get("title", "")
+        if "Upcoming Stage Two Work" in title:
+            return httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "/works/OL888001W",
+                            "title": "Upcoming Stage Two Work",
+                            "author_name": ["N. K. Jemisin"],
+                            "first_publish_year": 2027,
+                            "isbn": ["9780316509879"],
+                        }
+                    ]
+                },
+            )
+        if "Upcoming Stage Two Verified ISBN" in title:
+            return httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "/works/OL888002W",
+                            "title": "Upcoming Stage Two Verified ISBN",
+                            "author_name": ["Emily St. John Mandel"],
+                            "first_publish_year": 2027,
+                            "isbn": ["9780593321447"],
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"docs": []})
+
+    def apple_handler(request):
+        term = request.url.params.get("term", "")
+        if "Upcoming Apple Frontlist" in term and request.url.params.get("media") == "ebook":
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "trackId": 1999888777,
+                            "trackName": "Upcoming Apple Frontlist",
+                            "artistName": "Rebecca Roanhorse",
+                            "description": "Apple Books pre-order listing.",
+                            "genres": ["Sci-Fi & Fantasy", "Books"],
+                            "releaseDate": "2027-04-06T07:00:00Z",
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"results": []})
+
+    respx.get(OPEN_LIBRARY_SEARCH).mock(side_effect=ol_handler)
+    respx.get(GOOGLE_BOOKS_SEARCH).mock(return_value=httpx.Response(200, json={"items": []}))
+    respx.get(APPLE_BOOKS_SEARCH).mock(side_effect=apple_handler)
+
+    audit_result = asyncio.run(audit_candidates(only_pending=True))
+    assert audit_result["accepted"] == 3
+    assert audit_result["quarantine"] == 0
+
+    assert sync_post_audit_source_health() == 0
+    assert row("SELECT last_status FROM sources WHERE id=?", (web_source_id,))["last_status"] == "ok:3"
+
+    q_stage2_unverified = row("SELECT * FROM candidate_quality WHERE candidate_id=?", (stage2_unverified_id,))
+    assert q_stage2_unverified["quality_status"] == "accepted"
+    assert q_stage2_unverified["provider"] == "openlibrary"
+    assert q_stage2_unverified["openlibrary_work_id"] == "/works/OL888001W"
+    assert q_stage2_unverified["isbn13"] == "9780316509886"
+    assert q_stage2_unverified["isbn10"] == "0316509884"
+    assert q_stage2_unverified["isbn_verified"] == 0
+    assert row("SELECT release_date,date_kind FROM candidates WHERE id=?", (stage2_unverified_id,)) == {
+        "release_date": "2027-04-06",
+        "date_kind": "source",
+    }
+
+    q_stage2_verified = row("SELECT * FROM candidate_quality WHERE candidate_id=?", (stage2_verified_id,))
+    assert q_stage2_verified["quality_status"] == "accepted"
+    assert q_stage2_verified["openlibrary_work_id"] == "/works/OL888002W"
+    assert q_stage2_verified["isbn13"] == "9780593321447"
+    assert q_stage2_verified["isbn10"] == "0593321448"
+    assert q_stage2_verified["isbn_verified"] == 1
+
+    q_stage3_apple = row("SELECT * FROM candidate_quality WHERE candidate_id=?", (stage3_apple_id,))
+    assert q_stage3_apple["quality_status"] == "accepted"
+    assert q_stage3_apple["provider"] == "apple_books"
+    assert q_stage3_apple["work_id"] == "1999888777"
+    assert q_stage3_apple["isbn13"] == "9781982195991"
+    assert q_stage3_apple["isbn_verified"] == 0
+    assert json.loads(q_stage3_apple["flags_json"]) == []
 
 
 @respx.mock
@@ -3971,13 +4401,14 @@ def test_reversible_overlap_reconciliation_across_undo_source_toggle_and_serving
         row("SELECT flags_json FROM candidate_quality WHERE candidate_id=?", (w1_b,))["flags_json"]
     ) == []
 
-    # Re-enabling Feed A and calling demote_orphaned_recommended_candidates after disabling Feed B flips back to w1_a.
+    # Re-enabling Feed A and calling demote_orphaned_recommended_candidates after disabling Feed B
+    # un-hides w1_a into 'new' because disabling Feed A cleared w1_a's score to 0.
     toggle_source(src_a)
     with transaction() as con:
         con.execute("UPDATE sources SET enabled=0 WHERE id=?", (src_b,))
         demote_orphaned_recommended_candidates(con, source_id=src_b)
     assert row("SELECT status FROM candidates WHERE id=?", (w1_b,))["status"] == "hidden"
-    assert row("SELECT status FROM candidates WHERE id=?", (w1_a,))["status"] == "recommended"
+    assert row("SELECT status FROM candidates WHERE id=?", (w1_a,))["status"] == "new"
 
     # Marking w1_a as read hides any duplicate edition on enabled sources as read_overlap.
     toggle_source(src_b)
@@ -4008,16 +4439,19 @@ def test_isolated_overlap_migration_recovers_prior_overlap_rejections_without_ex
         load_decision_evidence,
         verify_decision_evidence_replay,
     )
+    from afterword_engine.database import GOODREADS_RSS_STATE_REPAIR_MIGRATION_VERSION
     from afterword_engine.learning import create_recommendation_run
     from afterword_engine.overlap_migration import REVERSIBLE_OVERLAP_MIGRATION_VERSION
 
-    assert REVERSIBLE_OVERLAP_MIGRATION_VERSION == MIGRATIONS[-1][0]
-    assert [version for version, _ in MIGRATIONS] == list(range(1, REVERSIBLE_OVERLAP_MIGRATION_VERSION + 1))
+    assert REVERSIBLE_OVERLAP_MIGRATION_VERSION in dict(MIGRATIONS)
+    assert MIGRATIONS[-1][0] >= REVERSIBLE_OVERLAP_MIGRATION_VERSION
+    assert [version for version, _ in MIGRATIONS] == list(range(1, len(MIGRATIONS) + 1))
+    assert GOODREADS_RSS_STATE_REPAIR_MIGRATION_VERSION == MIGRATIONS[-1][0]
     db_module._validate_migrations()
 
     for invalid_migrations in (
         [*MIGRATIONS[:-1], (408, "-- gap")],
-        [*MIGRATIONS, (REVERSIBLE_OVERLAP_MIGRATION_VERSION, "-- duplicate")],
+        [*MIGRATIONS, (GOODREADS_RSS_STATE_REPAIR_MIGRATION_VERSION, "-- duplicate")],
         [MIGRATIONS[1], MIGRATIONS[0], *MIGRATIONS[2:]],
     ):
         monkeypatch.setattr(db_module, "MIGRATIONS", invalid_migrations)
@@ -4026,7 +4460,11 @@ def test_isolated_overlap_migration_recovers_prior_overlap_rejections_without_ex
     monkeypatch.setattr(db_module, "MIGRATIONS", MIGRATIONS)
 
     monkeypatch.setattr(settings, "db", str(tmp_path / "overlap_migration.db"))
-    monkeypatch.setattr(db_module, "MIGRATIONS", MIGRATIONS[:-1])
+    monkeypatch.setattr(
+        db_module,
+        "MIGRATIONS",
+        [entry for entry in MIGRATIONS if entry[0] < REVERSIBLE_OVERLAP_MIGRATION_VERSION],
+    )
     initialize(seed_demo=False)
 
     with transaction() as con:
@@ -4044,15 +4482,16 @@ def test_isolated_overlap_migration_recovers_prior_overlap_rejections_without_ex
             status: str = "rejected",
             q_status: str = "rejected",
             q_score: float = 0.88,
+            score: float = 0.0,
             flags: list[str],
             provider: str = "openlibrary",
             work_id: str = "",
             audited_at: str | None = "2026-04-01 00:00:00",
         ) -> int:
             cid = con.execute(
-                "INSERT INTO candidates(title,author,description,source_id,status,normalized_key) "
-                "VALUES(?,?,?,?,?,?) RETURNING id",
-                (title, author, "Legacy synopsis.", src_id, status, f"{title.lower()}|{author.lower()}"),
+                "INSERT INTO candidates(title,author,description,source_id,status,score,normalized_key) "
+                "VALUES(?,?,?,?,?,?,?) RETURNING id",
+                (title, author, "Legacy synopsis.", src_id, status, score, f"{title.lower()}|{author.lower()}"),
             ).fetchone()[0]
             con.execute(
                 "INSERT OR IGNORE INTO candidate_sources(candidate_id,source_id,source_url) VALUES(?,?,?)",
@@ -4070,6 +4509,13 @@ def test_isolated_overlap_migration_recovers_prior_overlap_rejections_without_ex
             "Author One",
             flags=["read_overlap"],
             work_id="/works/OLREC1",
+        )
+        recovered_scored_overlap = _insert_legacy(
+            "Recovered Scored Overlap",
+            "Author One Scored",
+            score=87.5,
+            flags=["read_overlap"],
+            work_id="/works/OLREC1S",
         )
         still_read_overlap = _insert_legacy(
             "Still Read Book",
@@ -4206,12 +4652,17 @@ def test_isolated_overlap_migration_recovers_prior_overlap_rejections_without_ex
     applied_versions = [
         item["version"] for item in rows("SELECT version FROM schema_migrations ORDER BY version")
     ]
-    assert applied_versions == list(range(1, REVERSIBLE_OVERLAP_MIGRATION_VERSION + 1))
+    assert applied_versions == list(range(1, len(MIGRATIONS) + 1))
 
-    assert row("SELECT status FROM candidates WHERE id=?", (recovered_demo_overlap,))["status"] == "recommended"
+    assert row("SELECT status FROM candidates WHERE id=?", (recovered_demo_overlap,))["status"] == "new"
     assert row(
         "SELECT quality_status, flags_json FROM candidate_quality WHERE candidate_id=?",
         (recovered_demo_overlap,),
+    ) == {"quality_status": "accepted", "flags_json": "[]"}
+    assert row("SELECT status FROM candidates WHERE id=?", (recovered_scored_overlap,))["status"] == "recommended"
+    assert row(
+        "SELECT quality_status, flags_json FROM candidate_quality WHERE candidate_id=?",
+        (recovered_scored_overlap,),
     ) == {"quality_status": "accepted", "flags_json": "[]"}
 
     assert row("SELECT status FROM candidates WHERE id=?", (still_read_overlap,))["status"] == "hidden"
@@ -4220,7 +4671,7 @@ def test_isolated_overlap_migration_recovers_prior_overlap_rejections_without_ex
         (still_read_overlap,),
     ) == {"quality_status": "accepted", "flags_json": '["read_overlap"]'}
 
-    assert row("SELECT status FROM candidates WHERE id=?", (recovered_shortlist_overlap,))["status"] == "recommended"
+    assert row("SELECT status FROM candidates WHERE id=?", (recovered_shortlist_overlap,))["status"] == "new"
     assert row(
         "SELECT quality_status, flags_json FROM candidate_quality WHERE candidate_id=?",
         (recovered_shortlist_overlap,),
@@ -4988,19 +5439,21 @@ def test_restoring_hidden_candidates_leaves_intrinsically_rejected_items_rejecte
             *,
             status: str = "hidden",
             q_status: str = "rejected",
+            score: float = 0.0,
             flags: list[str] | None = None,
             isbn13: str = "",
             work_id: str = "",
         ) -> int:
             cid = con.execute(
-                "INSERT INTO candidates(title,author,description,source_id,status,isbn13,normalized_key) "
-                "VALUES(?,?,?,?,?,?,?) RETURNING id",
+                "INSERT INTO candidates(title,author,description,source_id,status,score,isbn13,normalized_key) "
+                "VALUES(?,?,?,?,?,?,?,?) RETURNING id",
                 (
                     title,
                     author,
                     "Candidate synopsis.",
                     src_id,
                     status,
+                    score,
                     isbn13,
                     f"{title.lower()}|{author.lower()}|{status}",
                 ),
@@ -5080,8 +5533,21 @@ def test_restoring_hidden_candidates_leaves_intrinsically_rejected_items_rejecte
             "N. K. Jemisin",
             status="hidden",
             q_status="accepted",
+            score=0.0,
             flags=["read_overlap"],
             work_id="/works/OL17363125W",
+        )
+        con.execute(
+            "INSERT INTO reads(title,author,rating,source) VALUES('Dune','Frank Herbert',5,'demo')"
+        )
+        demo_scored_overlap = _make_row(
+            "Dune",
+            "Frank Herbert",
+            status="hidden",
+            q_status="accepted",
+            score=89.0,
+            flags=["read_overlap"],
+            work_id="/works/OL893415W",
         )
 
         reconcile_hidden_candidates(con)
@@ -5107,7 +5573,8 @@ def test_restoring_hidden_candidates_leaves_intrinsically_rejected_items_rejecte
         "SELECT quality_status FROM candidate_quality WHERE candidate_id=?",
         (demo_local_study_guide,),
     )["quality_status"] == "rejected"
-    assert row("SELECT status FROM candidates WHERE id=?", (demo_valid_overlap,))["status"] == "recommended"
+    assert row("SELECT status FROM candidates WHERE id=?", (demo_valid_overlap,))["status"] == "new"
+    assert row("SELECT status FROM candidates WHERE id=?", (demo_scored_overlap,))["status"] == "recommended"
 
     # 3. Undo & bulk-undo of feedback whose previous_status was 'hidden' (or 'recommended') on an intrinsically rejected item
     #    must leave status='rejected' and never expose it in Discover.
@@ -5437,3 +5904,488 @@ def test_dedupe_and_serving_coordinate_two_tier_asymmetric_identity_and_eligible
         )["quality_status"]
         == "rejected"
     )
+
+
+def test_quality_similarity_accepts_accented_and_stroked_latin_while_preserving_script_guards():
+    from afterword_engine.quality import (
+        _author_has_homonym_conflict,
+        _author_similarity,
+        _is_accepted_match,
+        _non_latin_scripts,
+        _single_author_matches,
+        _title_similarity,
+        catalog_title_allowed,
+    )
+
+    author_pairs = [
+        ("Stanisław Lem", "Stanislaw Lem"),
+        ("Karel Čapek", "Karel Capek"),
+        ("K. Čapek", "Karel Capek"),
+        ("José Saramago", "Jose Saramago"),
+        ("Karl Ove Knausgård", "Karl Ove Knausgard"),
+        ("Jo Nesbø", "Jo Nesbo"),
+        ("Sjón", "Sjon"),
+        ("Þórbergur Þórðarson", "Thorbergur Thordarson"),
+        ("Ngũgĩ wa Thiong'o", "Ngugi wa Thiong'o"),
+    ]
+    for accented_author, ascii_author in author_pairs:
+        assert _single_author_matches(accented_author, ascii_author), (
+            accented_author,
+            ascii_author,
+        )
+        score_fwd = _author_similarity(accented_author, ascii_author)
+        score_rev = _author_similarity(ascii_author, accented_author)
+        assert score_fwd >= 0.85, (accented_author, ascii_author, score_fwd)
+        assert score_rev >= 0.85, (ascii_author, accented_author, score_rev)
+
+        title_score = _title_similarity("Les Misérables", "Les Miserables")
+        assert title_score == 1.0
+        candidate_match = {
+            "quality_score": round(0.55 * title_score + 0.45 * score_fwd, 4),
+            "title_match": title_score,
+            "author_match": score_fwd,
+        }
+        assert _is_accepted_match(candidate_match) is True
+
+    # Homonym conflict detection still blocks distinct given names on folded surnames.
+    assert _author_similarity("Josef Čapek", "Karel Capek") == 0.55
+    assert _author_has_homonym_conflict("Josef Čapek", "Karel Capek") is True
+
+    # Non-Latin script guards remain intact.
+    assert _non_latin_scripts("Stanisław Lem — Les Misérables") == set()
+    assert _non_latin_scripts("Война и мир") == {"cyrillic"}
+    assert _non_latin_scripts("Ὀδύσσεια") == {"greek"}
+    assert _non_latin_scripts("バトル・ロワイアル") == {"cjk"}
+    assert _non_latin_scripts("채식주의자") == {"hangul"}
+    assert catalog_title_allowed("Solaris", "Солярис") is False
+    assert _title_similarity("Solaris", "Солярис") == 0.0
+@respx.mock
+def test_contradicted_candidate_isbn_clears_verified_flag_preserves_other_work_and_isolates_decisions(database):
+    from afterword_engine.main import FeedbackIn, feedback, recommendation_list
+    from afterword_engine.quality import (
+        _DISQUALIFYING_DECISION_FLAGS,
+        _dedupe_and_hide,
+        _projected_verified_identity_row,
+        candidate_quality_audit_candidates,
+        is_eligible_decision_row,
+    )
+
+    assert {"corrupt_isbn", "identifier_mismatch"} <= _DISQUALIFYING_DECISION_FLAGS
+
+    stolen_isbn = "9780441172719"  # Dune's ISBN erroneously attached to Left Hand of Darkness
+    real_left_hand_isbn = "9780441478125"
+
+    with transaction() as con:
+        con.execute("UPDATE sources SET enabled=1 WHERE url='builtin://upcoming'")
+
+    poisoned_cid = add_candidate(
+        "The Left Hand of Darkness",
+        "Ursula K. Le Guin",
+        isbn13=stolen_isbn,
+    )
+    dune_cid = add_candidate(
+        "Dune",
+        "Frank Herbert",
+        isbn13=stolen_isbn,
+    )
+    v6_verified_cid = add_candidate(
+        "Legacy V6 Verified Row",
+        "A Writer",
+        isbn13="9780307474278",
+    )
+    v6_unverified_cid = add_candidate(
+        "Legacy V6 Unverified Row",
+        "A Writer",
+    )
+    with transaction() as con:
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='pending',audit_version=? WHERE candidate_id IN (?,?)",
+            (QUALITY_VERSION, poisoned_cid, dune_cid),
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',audit_version='candidate-quality-v6',"
+            "provider='openlibrary',provider_id='/works/OLV6VERW',work_id='/works/OLV6VERW',"
+            "isbn13='9780307474278',isbn_verified=1 WHERE candidate_id=?",
+            (v6_verified_cid,),
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',audit_version='candidate-quality-v6',"
+            "provider='openlibrary',provider_id='/works/OLV6UNVERW',work_id='/works/OLV6UNVERW',"
+            "isbn_verified=0 WHERE candidate_id=?",
+            (v6_unverified_cid,),
+        )
+
+    due_ids = {int(item["id"]) for item in candidate_quality_audit_candidates(limit=50)}
+    assert v6_verified_cid in due_ids
+    assert v6_unverified_cid not in due_ids
+
+    def ol_handler(request):
+        isbn = request.url.params.get("isbn", "")
+        title = request.url.params.get("title", "")
+        if isbn == stolen_isbn:
+            return httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "/works/OLDUNE1W",
+                            "title": "Dune",
+                            "author_name": ["Frank Herbert"],
+                            "isbn": [stolen_isbn],
+                        }
+                    ]
+                },
+            )
+        if "Left Hand" in title:
+            return httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "/works/OLLHOD1W",
+                            "title": "The Left Hand of Darkness",
+                            "author_name": ["Ursula K. Le Guin"],
+                            "isbn": [real_left_hand_isbn],
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"docs": []})
+
+    respx.get(OPEN_LIBRARY_SEARCH).mock(side_effect=ol_handler)
+    respx.get(GOOGLE_BOOKS_SEARCH).mock(return_value=httpx.Response(200, json={"items": []}))
+
+    asyncio.run(audit_candidates(only_pending=True))
+
+    poisoned_q = row("SELECT * FROM candidate_quality WHERE candidate_id=?", (poisoned_cid,))
+    dune_q = row("SELECT * FROM candidate_quality WHERE candidate_id=?", (dune_cid,))
+    assert poisoned_q["quality_status"] == "accepted"
+    assert poisoned_q["isbn_verified"] == 0
+    assert poisoned_q["isbn13"] == real_left_hand_isbn
+    assert "identifier_mismatch" in json.loads(poisoned_q["flags_json"])
+
+    assert dune_q["quality_status"] == "accepted"
+    assert dune_q["isbn_verified"] == 1
+    assert dune_q["isbn13"] == stolen_isbn
+
+    with transaction() as con:
+        con.execute(
+            "UPDATE candidates SET status='recommended',score=90 WHERE id IN (?,?)",
+            (poisoned_cid, dune_cid),
+        )
+        _dedupe_and_hide(con)
+
+    # Both books remain visible and distinct despite sharing raw candidate isbn13.
+    assert row("SELECT status FROM candidates WHERE id=?", (poisoned_cid,))["status"] == "recommended"
+    assert row("SELECT status FROM candidates WHERE id=?", (dune_cid,))["status"] == "recommended"
+
+    projected = _projected_verified_identity_row(
+        {
+            **row("SELECT * FROM candidates WHERE id=?", (poisoned_cid,)),
+            "quality_status": poisoned_q["quality_status"],
+            "flags_json": poisoned_q["flags_json"],
+        }
+    )
+    assert "isbn13" not in projected
+    assert "isbn10" not in projected
+    assert "isbn" not in projected
+    assert not is_eligible_decision_row(
+        {
+            "quality_status": poisoned_q["quality_status"],
+            "flags_json": poisoned_q["flags_json"],
+        }
+    )
+
+    # Passing on the identifier_mismatch row must not suppress Dune or clean editions.
+    feedback(poisoned_cid, FeedbackIn(action="reject"))
+    visible_ids = {item["id"] for item in recommendation_list(status="recommended", limit=None)}
+    assert dune_cid in visible_ids
+
+
+@respx.mock
+def test_corrupt_isbn_flags_locally_retries_quarantine_across_v4_to_v7_and_accepts_title_author(database):
+    from afterword_engine.main import FeedbackIn, feedback, recommendation_list
+    from afterword_engine.quality import (
+        _due_audit_reason,
+        is_eligible_decision_row,
+        local_flags,
+    )
+
+    bad_isbn = "9780307474279"  # bad check digit
+    assert "corrupt_isbn" in local_flags({"title": "Valid Title", "author": "A Writer", "isbn13": bad_isbn})
+
+    for version in (
+        "candidate-quality-v4",
+        "candidate-quality-v5",
+        "candidate-quality-v6",
+        "candidate-quality-v7",
+    ):
+        due_quarantine = {
+            "quality_status": "quarantine",
+            "audit_version": version,
+            "flags_json": '["catalog_unmatched","corrupt_isbn"]',
+            "audited_at": "2026-09-01T00:00:00+00:00",
+            "c_isbn13": bad_isbn,
+            "c_isbn10": "",
+            "q_isbn13": "",
+            "q_isbn10": "",
+            "source_url": "",
+            "q_provider": "",
+            "q_metadata_provider": "",
+            "has_catalog_provenance": 0,
+            "q_isbn_verified": 0,
+            "quarantine_due": 1,
+            "outage_due": 0,
+        }
+        assert (
+            _due_audit_reason(
+                due_quarantine,
+                include_quarantined=True,
+            )
+            == "quarantine_retry"
+        )
+        accepted_corrupt = {
+            **due_quarantine,
+            "quality_status": "accepted",
+            "q_provider": "openlibrary",
+        }
+        if version != "candidate-quality-v7":
+            assert (
+                _due_audit_reason(
+                    accepted_corrupt,
+                    include_quarantined=True,
+                )
+                is None
+            )
+
+    with transaction() as con:
+        con.execute("UPDATE sources SET enabled=1 WHERE url='builtin://upcoming'")
+    corrupt_cid = add_candidate("Kindred", "Octavia E. Butler", isbn13=bad_isbn)
+    unrelated_cid = add_candidate("Parable of the Sower", "Octavia E. Butler", isbn13="9780446675505")
+    with transaction() as con:
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='quarantine',audit_version='candidate-quality-v5',"
+            "flags_json='[\"catalog_unmatched\",\"corrupt_isbn\"]',audited_at='2026-01-01T00:00:00+00:00' "
+            "WHERE candidate_id=?",
+            (corrupt_cid,),
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',audit_version=?,quality_score=0.95,"
+            "provider='openlibrary',provider_id='/works/OLPARABLEW',work_id='/works/OLPARABLEW',"
+            "isbn13='9780446675505',isbn_verified=1 WHERE candidate_id=?",
+            (QUALITY_VERSION, unrelated_cid),
+        )
+        con.execute(
+            "UPDATE candidates SET status='recommended',score=88 WHERE id=?",
+            (unrelated_cid,),
+        )
+
+    respx.get(OPEN_LIBRARY_SEARCH).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "docs": [
+                    {
+                        "key": "/works/OLKINDREDW",
+                        "title": "Kindred",
+                        "author_name": ["Octavia E. Butler"],
+                        "isbn": ["9780807083697"],
+                    }
+                ]
+            },
+        )
+    )
+    respx.get(GOOGLE_BOOKS_SEARCH).mock(return_value=httpx.Response(200, json={"items": []}))
+
+    stats = asyncio.run(audit_candidates(only_pending=True))
+    assert stats["accepted"] >= 1
+    q_row = row("SELECT * FROM candidate_quality WHERE candidate_id=?", (corrupt_cid,))
+    assert q_row["quality_status"] == "accepted"
+    assert q_row["audit_version"] == QUALITY_VERSION
+    assert q_row["isbn_verified"] == 0
+    assert "corrupt_isbn" in json.loads(q_row["flags_json"])
+    assert not is_eligible_decision_row(
+        {"quality_status": q_row["quality_status"], "flags_json": q_row["flags_json"]}
+    )
+
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='recommended',score=89 WHERE id=?", (corrupt_cid,))
+    feedback(corrupt_cid, FeedbackIn(action="maybe_later"))
+    visible_ids = {item["id"] for item in recommendation_list(status="recommended", limit=None)}
+    assert unrelated_cid in visible_ids
+
+
+def test_mark_read_variant_edition_and_reconcile_hidden_read_identity_index(database):
+    from afterword_engine import profiles
+    from afterword_engine.ingestion import read_metadata_identity_hash
+    from afterword_engine.main import MarkReadIn, mark_recommendation_read
+    from afterword_engine.quality import quality_summary, reconcile_hidden_candidates
+
+    profiles.initialize_auth()
+
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+        con.execute("UPDATE candidates SET status='rejected'")
+        con.execute("UPDATE candidate_quality SET flags_json='[]'")
+        src_id = con.execute(
+            "INSERT INTO sources(name,url,kind,enabled) "
+            "VALUES('Variant Feed','https://example.com/variant','rss',1) RETURNING id"
+        ).fetchone()[0]
+
+        # Existing UK-titled read row with Open Library work ID.
+        uk_read_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,openlibrary_work_id,rating,source) "
+                "VALUES(?,?,?,?,?)",
+                (
+                    "Harry Potter and the Philosopher's Stone",
+                    "J. K. Rowling",
+                    "/works/OL82563W",
+                    4.0,
+                    "goodreads_csv",
+                ),
+            ).lastrowid
+        )
+
+        # US-titled shortlisted candidate to be marked read via mark_recommendation_read.
+        us_saved_cid = int(
+            con.execute(
+                "INSERT INTO candidates(title,author,description,source_id,status,score,normalized_key) "
+                "VALUES(?,?,?,?,?,91.0,'hp-us-saved') RETURNING id",
+                (
+                    "Harry Potter and the Sorcerer's Stone",
+                    "J. K. Rowling",
+                    "US hardcover edition.",
+                    src_id,
+                    "saved",
+                ),
+            ).fetchone()[0]
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.95,"
+            "provider='openlibrary',work_id='/works/OL82563W',openlibrary_work_id='/works/OL82563W',"
+            "flags_json='[]',audit_version=? WHERE candidate_id=?",
+            (QUALITY_VERSION, us_saved_cid),
+        )
+
+        # Unread recommended sibling + rejected sibling of the same work.
+        unread_rec_sibling = int(
+            con.execute(
+                "INSERT INTO candidates(title,author,description,source_id,status,score,normalized_key) "
+                "VALUES(?,?,?,?,?,87.0,'hp-us-illustrated') RETURNING id",
+                (
+                    "Harry Potter and the Sorcerer's Stone (Illustrated Edition)",
+                    "J. K. Rowling",
+                    "Illustrated edition.",
+                    src_id,
+                    "recommended",
+                ),
+            ).fetchone()[0]
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.90,"
+            "provider='openlibrary',work_id='/works/OL82563W',openlibrary_work_id='/works/OL82563W',"
+            "flags_json='[]',audit_version=? WHERE candidate_id=?",
+            (QUALITY_VERSION, unread_rec_sibling),
+        )
+
+        unread_rej_sibling = int(
+            con.execute(
+                "INSERT INTO candidates(title,author,description,source_id,status,score,normalized_key) "
+                "VALUES(?,?,?,?,?,0.0,'hp-uk-audio') RETURNING id",
+                (
+                    "Harry Potter and the Philosopher's Stone (Audio)",
+                    "J. K. Rowling",
+                    "Audio edition.",
+                    src_id,
+                    "rejected",
+                ),
+            ).fetchone()[0]
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='rejected',quality_score=0.0,"
+            "provider='openlibrary',work_id='/works/OL82563W',openlibrary_work_id='/works/OL82563W',"
+            "flags_json='[\"audio_edition\"]',audit_version=? WHERE candidate_id=?",
+            (QUALITY_VERSION, unread_rej_sibling),
+        )
+
+    baseline_read_overlap = int(quality_summary()["flags"].get("read_overlap", 0))
+
+    completed = mark_recommendation_read(
+        us_saved_cid, MarkReadIn(rating=5.0, read_at="2026-10-15")
+    )
+    assert int(completed["read_id"]) == uk_read_id
+    assert completed["title"] == "Harry Potter and the Philosopher's Stone"
+
+    assert row("SELECT status FROM candidates WHERE id=?", (unread_rec_sibling,))["status"] == "hidden"
+    assert "read_overlap" in json.loads(
+        row(
+            "SELECT flags_json FROM candidate_quality WHERE candidate_id=?",
+            (unread_rec_sibling,),
+        )["flags_json"]
+    )
+    assert "read_overlap" in json.loads(
+        row(
+            "SELECT flags_json FROM candidate_quality WHERE candidate_id=?",
+            (unread_rej_sibling,),
+        )["flags_json"]
+    )
+    after_mark_read_overlap = int(quality_summary()["flags"].get("read_overlap", 0))
+    assert after_mark_read_overlap == baseline_read_overlap + 2
+
+    # Direct scoped reconcile_hidden_candidates(candidate_ids=[...]) on a status='read' candidate
+    # matches reads + read_metadata via ReadIdentityIndex instead of exact title/author SQL.
+    with transaction() as con:
+        rm_read_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,isbn,rating,source) "
+                "VALUES('Northern Lights','Philip Pullman','9780439951784',5,'goodreads_csv')"
+            ).lastrowid
+        )
+        rm_read_row = dict(
+            con.execute("SELECT * FROM reads WHERE id=?", (rm_read_id,)).fetchone()
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO read_metadata"
+            "(read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash) "
+            "VALUES(?,'/works/OL34125W','openlibrary','/works/OL34125W',?)",
+            (rm_read_id, read_metadata_identity_hash(rm_read_row)),
+        )
+
+        us_read_cand = int(
+            con.execute(
+                "INSERT INTO candidates(title,author,description,source_id,status,score,normalized_key) "
+                "VALUES('The Golden Compass','Philip Pullman','US edition.',?,'read',90.0,'gc-us-read') RETURNING id",
+                (src_id,),
+            ).fetchone()[0]
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.94,"
+            "provider='openlibrary',work_id='/works/OL34125W',openlibrary_work_id='/works/OL34125W',"
+            "flags_json='[]',audit_version=? WHERE candidate_id=?",
+            (QUALITY_VERSION, us_read_cand),
+        )
+
+        uk_unread_sibling = int(
+            con.execute(
+                "INSERT INTO candidates(title,author,description,source_id,status,score,normalized_key) "
+                "VALUES('Northern Lights (Deluxe Edition)','Philip Pullman','UK deluxe.',?,'recommended',88.0,'nl-uk-deluxe') RETURNING id",
+                (src_id,),
+            ).fetchone()[0]
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.91,"
+            "flags_json='[]',audit_version=? WHERE candidate_id=?",
+            (QUALITY_VERSION, uk_unread_sibling),
+        )
+
+        reconcile_hidden_candidates(con, candidate_ids=[us_read_cand])
+
+    assert row("SELECT status FROM candidates WHERE id=?", (uk_unread_sibling,))["status"] == "hidden"
+    assert "read_overlap" in json.loads(
+        row(
+            "SELECT flags_json FROM candidate_quality WHERE candidate_id=?",
+            (uk_unread_sibling,),
+        )["flags_json"]
+    )
+    assert int(quality_summary()["flags"].get("read_overlap", 0)) == after_mark_read_overlap + 1

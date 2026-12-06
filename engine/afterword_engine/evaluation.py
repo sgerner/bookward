@@ -51,7 +51,17 @@ DEFAULT_MINIMUMS = {
 }
 
 HISTORICAL_READ_SOURCES = frozenset(
-    {"manual_history", "goodreads_csv", "storygraph_csv"}
+    {
+        "manual_history",
+        "goodreads_csv",
+        "goodreads_rss",
+        "storygraph_csv",
+        "bookwyrm_csv",
+        "calibre_csv",
+        "openlibrary_csv",
+        "openreads_csv",
+        "librarything_tsv",
+    }
 )
 INACTIVE_CANDIDATE_STATUSES = frozenset({"rejected", "hidden"})
 
@@ -97,7 +107,7 @@ def _time(value: Any) -> datetime | None:
         if not raw:
             return None
         try:
-            result = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            result = datetime.fromisoformat(raw)
         except (TypeError, ValueError):
             try:
                 result = parsedate_to_datetime(raw)

@@ -1574,6 +1574,8 @@ def test_isbn_search_rejects_returned_identifiers_that_contradict_query():
                     }]},
                 )
             return httpx.Response(200, json={"items": []})
+        if request.url.host == "itunes.apple.com":
+            return httpx.Response(200, json={"results": []})
         raise AssertionError(f"Unexpected provider request: {request.url.host}{request.url.path}")
 
     async def run():
@@ -1591,7 +1593,11 @@ def test_isbn_search_rejects_returned_identifiers_that_contradict_query():
     assert match is None
     assert any(params.get("isbn") == [requested_isbn] for host, params in seen if host == "openlibrary.org")
     assert any(params.get("q") == [f"isbn:{requested_isbn}"] for host, params in seen if host == "www.googleapis.com")
-    assert len(seen) == 4  # The two rejected ISBN results are followed by title/author retries.
+    assert [params.get("media") for host, params in seen if host == "itunes.apple.com"] == [
+        ["ebook"],
+        ["audiobook"],
+    ]
+    assert len(seen) == 6  # Rejected ISBN results are followed by title/author and Apple Books retries.
 
 
 def test_verified_openlibrary_work_fetch_requires_exact_key_and_prefers_synopsis():
@@ -1940,7 +1946,12 @@ def test_provisional_isbn_skips_quality_fallback_and_runs_metadata_fallbacks_con
     match = asyncio.run(run_quality())
     assert match is not None
     assert match["provider"] == "google_books"
-    assert sorted(quality_calls) == [("google_books", "isbn"), ("openlibrary", "isbn")]
+    assert match["isbn_verified"] is True
+    assert sorted(quality_calls) == [
+        ("google_books", "isbn"),
+        ("openlibrary", "isbn"),
+        ("openlibrary", "title"),
+    ]
 
     fallback_gate: list[asyncio.Event] = []
     metadata_events: list[tuple[str, str]] = []
@@ -2080,16 +2091,17 @@ def test_concurrent_workers_space_openlibrary_starts_with_fake_clock_without_blo
     # fetched_at comes from the wall clock (second resolution), so the first and last
     # lookups can straddle a second boundary; compare everything else.
     assert _without_fetched_at(results[0]) == _without_fetched_at(results[-1])
+    expected_ol_starts = 24 if resolver_kind == "quality" else 12
     assert ol_peak == 1
     assert gb_peak == 8
-    assert len(ol_starts) == 12
+    assert len(ol_starts) == expected_ol_starts
     assert len(gb_starts) == 12
     assert gb_starts[:8] == [10.0] * 8
     assert all(
         later - earlier >= covers.OPEN_LIBRARY_MIN_REQUEST_INTERVAL_SECONDS
         for earlier, later in zip(ol_starts, ol_starts[1:])
     )
-    assert ol_starts == [10.0 + offset for offset in range(12)]
+    assert ol_starts == [10.0 + offset for offset in range(expected_ol_starts)]
 
 
 @pytest.mark.parametrize(
@@ -2219,7 +2231,13 @@ def test_concurrent_lookup_preserves_surviving_provider_when_other_fails(
         rate_limited: set[str] = set()
         async with _provider_client(handler) as client:
             first = await _audit_one(
-                {"id": 101, "title": "Resilient Book", "author": "Steady Author", "isbn13": requested_isbn},
+                {
+                    "id": 101,
+                    "title": "Resilient Book",
+                    "author": "Steady Author",
+                    "isbn13": requested_isbn,
+                    "_enabled_source_urls": (),
+                },
                 client,
                 {},
                 rate_limited_providers=rate_limited,
@@ -2229,7 +2247,13 @@ def test_concurrent_lookup_preserves_surviving_provider_when_other_fails(
                 ol_gate[:] = [asyncio.Event()]
                 ol_gate[0].set()
                 second = await _audit_one(
-                    {"id": 102, "title": "Resilient Book", "author": "Steady Author", "isbn13": requested_isbn},
+                    {
+                        "id": 102,
+                        "title": "Resilient Book",
+                        "author": "Steady Author",
+                        "isbn13": requested_isbn,
+                        "_enabled_source_urls": (),
+                    },
                     client,
                     {},
                     rate_limited_providers=rate_limited,
@@ -2359,3 +2383,42 @@ def test_metadata_lookup_strips_format_and_series_suffixes_while_preserving_veri
 
     assert mismatch["description"] == ""
     assert mismatch["genres"] == []
+
+
+def test_resolve_openlibrary_work_metadata_fetches_real_work_authors_without_echoing_caller():
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.path)
+        if request.url.path == "/works/OL707W.json":
+            return httpx.Response(
+                200,
+                json={
+                    "key": "/works/OL707W",
+                    "title": "Homonym Title",
+                    "description": "Synopsis from a different author's work.",
+                    "authors": [{"author": {"key": "/authors/OL77A"}}],
+                    "subjects": ["Drama"],
+                },
+            )
+        if request.url.path == "/authors/OL77A.json":
+            return httpx.Response(200, json={"name": "Different Author"})
+        return httpx.Response(404)
+
+    async def run():
+        async with _provider_client(handler) as client:
+            return await resolve_openlibrary_work_metadata(
+                "/works/OL707W",
+                "Homonym Title",
+                "Expected Reader Author",
+                client=client,
+            )
+
+    metadata = asyncio.run(run())
+    assert calls == ["/works/OL707W.json", "/authors/OL77A.json"]
+    assert metadata["catalog_title"] == "Homonym Title"
+    assert metadata["catalog_author"] == "Different Author"
+    assert metadata["author_match"] == 0.0
+    assert metadata["metadata_provenance"]["source_payloads"][0]["payload"]["authors"] == [
+        "Different Author"
+    ]

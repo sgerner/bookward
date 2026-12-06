@@ -302,25 +302,31 @@ def _comparable_cover_host(host: str) -> str:
 
 
 def _iter_allowed_cover_source_urls(
-    source_url: str = "",
+    source_url: str | Iterable[str] = "",
     feed_url: str | Iterable[str] = "",
 ):
-    if source_url:
-        yield source_url
-    if isinstance(feed_url, str):
+    if isinstance(source_url, str) and isinstance(feed_url, str):
+        if source_url:
+            yield source_url
         if feed_url and feed_url != source_url:
             yield feed_url
-    elif isinstance(feed_url, Iterable):
-        seen = {source_url} if source_url else set()
-        for candidate in feed_url:
-            if isinstance(candidate, str) and candidate and candidate not in seen:
-                seen.add(candidate)
-                yield candidate
+        return
+    seen: set[str] = set()
+    for group in (source_url, feed_url):
+        if isinstance(group, str):
+            if group and group not in seen:
+                seen.add(group)
+                yield group
+        elif isinstance(group, Iterable):
+            for candidate in group:
+                if isinstance(candidate, str) and candidate and candidate not in seen:
+                    seen.add(candidate)
+                    yield candidate
 
 
 def _safe_parsed_cover_url(
     parsed: httpx.URL | None,
-    source_url: str = "",
+    source_url: str | Iterable[str] = "",
     feed_url: str | Iterable[str] = "",
 ) -> str:
     if (
@@ -347,7 +353,15 @@ def _safe_parsed_cover_url(
         matched = False
         for candidate_source_url in _iter_allowed_cover_source_urls(source_url, feed_url):
             source = _parse_cover_url(candidate_source_url)
-            source_host = _comparable_cover_host(source.host or "") if source else ""
+            if (
+                source is None
+                or source.scheme != "https"
+                or not source.host
+                or source.username
+                or source.password
+            ):
+                continue
+            source_host = _comparable_cover_host(source.host)
             if source_host and cover_host == source_host:
                 matched = True
                 break
@@ -361,7 +375,7 @@ def _safe_parsed_cover_url(
 
 def safe_cover_url(
     value: object,
-    source_url: str = "",
+    source_url: str | Iterable[str] = "",
     feed_url: str | Iterable[str] = "",
 ) -> str:
     """Return a browser-safe HTTPS cover URL or an empty string.
@@ -377,7 +391,7 @@ def safe_cover_url(
 
 def _usable_cover_url(
     supplied: object,
-    source_url: str = "",
+    source_url: str | Iterable[str] = "",
     feed_url: str | Iterable[str] = "",
 ) -> str:
     parsed = _parse_cover_url(supplied)
@@ -1353,6 +1367,72 @@ async def resolve_book_metadata(
     return result
 
 
+def _extract_openlibrary_author_refs(payload: object) -> tuple[list[str], list[str]]:
+    """Extract inline author names and canonical Open Library author keys."""
+
+    if not isinstance(payload, dict):
+        return [], []
+    inline_names: list[str] = []
+    seen_names: set[str] = set()
+    author_keys: list[str] = []
+    seen_keys: set[str] = set()
+
+    def add_name(raw_name: object) -> None:
+        cleaned = _clean_metadata_text(raw_name, 200)
+        key = cleaned.casefold()
+        if cleaned and key not in seen_names:
+            seen_names.add(key)
+            inline_names.append(cleaned)
+
+    def add_key(raw_key: object) -> None:
+        key_str = str(raw_key or "").strip()
+        if re.fullmatch(r"/authors/OL\d+A", key_str) and key_str not in seen_keys:
+            seen_keys.add(key_str)
+            author_keys.append(key_str)
+
+    raw_author_names = payload.get("author_name")
+    if isinstance(raw_author_names, str):
+        add_name(raw_author_names)
+    elif isinstance(raw_author_names, (list, tuple)):
+        for item in raw_author_names:
+            add_name(item)
+
+    raw_authors = payload.get("authors")
+    if isinstance(raw_authors, (list, tuple)):
+        for entry in raw_authors:
+            if isinstance(entry, str):
+                if entry.startswith("/authors/"):
+                    add_key(entry)
+                else:
+                    add_name(entry)
+            elif isinstance(entry, dict):
+                add_name(entry.get("name") or entry.get("personal_name"))
+                add_key(entry.get("key"))
+                nested = entry.get("author")
+                if isinstance(nested, dict):
+                    add_name(nested.get("name") or nested.get("personal_name"))
+                    add_key(nested.get("key"))
+                elif isinstance(nested, str):
+                    add_key(nested)
+
+    return inline_names, author_keys[:8]
+
+
+async def _request_openlibrary_catalog_json(
+    client: httpx.AsyncClient,
+    path: str,
+) -> httpx.Response:
+    if isinstance(getattr(client, "_transport", None), httpx.MockTransport):
+        return await _openlibrary_request(client, f"{OPEN_LIBRARY_WEB}{path}")
+    from . import ingestion
+
+    return await ingestion._request_openlibrary_json(
+        client,
+        path,
+        raise_for_status=False,
+    )
+
+
 async def resolve_openlibrary_work_metadata(
     work_id: str,
     title: str = "",
@@ -1404,25 +1484,82 @@ async def resolve_openlibrary_work_metadata(
         "query_kind": "verified_work_id",
         "status": "request_error",
     }
+    traces: list[dict[str, object]] = [trace]
     payload: object = None
-    try:
-        url = f"{OPEN_LIBRARY_WEB}{work_id}.json"
-        if client is None:
-            async with metadata_client() as owned_client:
-                response = await _openlibrary_request(owned_client, url)
-        else:
-            response = await _openlibrary_request(client, url)
-        trace["http_status"] = response.status_code
-        if response.is_error:
-            trace["status"] = _classify_catalog_http_error(response)
-        else:
+    resolved_authors: list[str] = []
+
+    async def _fetch_with(active_client: httpx.AsyncClient) -> None:
+        nonlocal payload, resolved_authors
+        try:
+            response = await _request_openlibrary_catalog_json(
+                active_client,
+                f"{work_id}.json",
+            )
+            trace["http_status"] = response.status_code
+            if response.is_error:
+                trace["status"] = _classify_catalog_http_error(response)
+                return
             try:
                 payload = response.json()
             except ValueError:
                 payload = None
                 trace["status"] = "invalid_json"
-    except Exception as exc:
-        trace["error_type"] = type(exc).__name__
+                return
+        except Exception as exc:
+            trace["error_type"] = type(exc).__name__
+            return
+
+        if not isinstance(payload, dict) or str(payload.get("key") or "") != work_id:
+            return
+
+        inline_authors, author_keys = _extract_openlibrary_author_refs(payload)
+        resolved_authors = list(inline_authors)
+        seen_authors = {item.casefold() for item in resolved_authors}
+        for author_key in author_keys:
+            author_trace: dict[str, object] = {
+                "provider": "openlibrary",
+                "provider_id": author_key,
+                "fetched_at": _utc_now(),
+                "query_kind": "verified_work_author",
+                "status": "request_error",
+            }
+            try:
+                author_resp = await _request_openlibrary_catalog_json(
+                    active_client,
+                    f"{author_key}.json",
+                )
+                author_trace["http_status"] = author_resp.status_code
+                if author_resp.is_error:
+                    author_trace["status"] = _classify_catalog_http_error(author_resp)
+                    traces.append(author_trace)
+                    continue
+                try:
+                    author_payload = author_resp.json()
+                except ValueError:
+                    author_trace["status"] = "invalid_json"
+                    traces.append(author_trace)
+                    continue
+                if isinstance(author_payload, dict):
+                    author_name = _clean_metadata_text(
+                        author_payload.get("name") or author_payload.get("personal_name"),
+                        200,
+                    )
+                    if author_name and author_name.casefold() not in seen_authors:
+                        seen_authors.add(author_name.casefold())
+                        resolved_authors.append(author_name)
+                    author_trace["status"] = "matched" if author_name else "no_match"
+                else:
+                    author_trace["status"] = "invalid_response"
+                traces.append(author_trace)
+            except Exception as exc:
+                author_trace["error_type"] = type(exc).__name__
+                traces.append(author_trace)
+
+    if client is None:
+        async with metadata_client() as owned_client:
+            await _fetch_with(owned_client)
+    else:
+        await _fetch_with(client)
 
     fields: dict[str, object] = {}
     source_payloads: list[dict[str, object]] = []
@@ -1432,6 +1569,21 @@ async def resolve_openlibrary_work_metadata(
         if returned_id != work_id:
             trace["status"] = "work_id_mismatch"
         else:
+            catalog_title = _clean_metadata_text(payload.get("title"), 500)
+            catalog_author = _clean_metadata_text(", ".join(resolved_authors), 300)
+            wanted_title = _normalized_title(title)
+            wanted_author = str(author or "").strip()
+            title_match = (
+                1.0
+                if not wanted_title or _title_matches(wanted_title, catalog_title)
+                else 0.0
+            )
+            author_match = (
+                1.0
+                if not wanted_author
+                or (bool(resolved_authors) and _author_matches(wanted_author, resolved_authors))
+                else 0.0
+            )
             synopsis = _clean_metadata_text(payload.get("description"))
             opening_sentence = _clean_metadata_text(payload.get("first_sentence"), 1500)
             description = synopsis or opening_sentence
@@ -1444,8 +1596,10 @@ async def resolve_openlibrary_work_metadata(
             genres = _catalog_genres(payload.get("subjects"), limit=METADATA_GENRE_LIMIT)
             work_series_tags = extract_series_subjects(payload.get("subjects"))
             result.update({
-                "catalog_title": _clean_metadata_text(payload.get("title"), 500),
-                "catalog_author": _clean_metadata_text(author, 300),
+                "catalog_title": catalog_title,
+                "catalog_author": catalog_author,
+                "title_match": title_match,
+                "author_match": author_match,
                 "description": description,
                 "description_provider": "openlibrary" if description else "",
                 "description_provider_id": work_id if description else "",
@@ -1481,7 +1635,8 @@ async def resolve_openlibrary_work_metadata(
             trace["available_fields"] = [field for field in ("description", "genres", "cover_url", "release_date") if result.get(field)]
             work_payload: dict[str, object] = {
                 "key": returned_id,
-                "title": _clean_metadata_text(payload.get("title"), 500),
+                "title": catalog_title,
+                "authors": resolved_authors,
                 "description": synopsis,
                 "opening_sentence": opening_sentence,
                 "genres": genres,
@@ -1500,7 +1655,7 @@ async def resolve_openlibrary_work_metadata(
         "fetched_at": fetched_at,
         "normalization_version": METADATA_NORMALIZATION_VERSION,
         "fields": fields,
-        "fetch_trace": [trace],
+        "fetch_trace": traces,
         "source_payloads": source_payloads,
     }
     return result
@@ -1510,7 +1665,7 @@ def fallback_cover_url(
     title: str,
     author: str,
     supplied: object = "",
-    source_url: str = "",
+    source_url: str | Iterable[str] = "",
     feed_url: str | Iterable[str] = "",
 ) -> str:
     """Synchronous, network-free fallback for API responses and bootstrapping."""
