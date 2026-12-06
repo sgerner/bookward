@@ -1147,6 +1147,7 @@ def test_two_consecutive_settings_changes_during_inflight_rebuild_dedupe_followu
                     "embeddings": 0,
                     "scored": 0,
                     "skipped": "superseded_embedding_target",
+                    "followup_job_id": job_2,
                 }
 
                 # Superseded job_1 must NOT have written ollama vectors, published ollama scores, or pruned local/legacy caches.
@@ -1331,6 +1332,7 @@ def test_same_backend_model_endpoint_changes_and_aba_reverts_fence_rebuild_score
                     "embeddings": 0,
                     "scored": 0,
                     "skipped": "superseded_embedding_target",
+                    "followup_job_id": job_2,
                 }
                 assert json.loads(j2_done["result"]) == {"embeddings": 8, "scored": 4}
             finally:
@@ -1964,6 +1966,7 @@ def test_job_deduplication_across_schema_36_upgrade_crash_recovery_and_eager_res
         "embeddings": 0,
         "scored": 0,
         "skipped": "superseded_by_queued_job",
+        "followup_job_id": "already-queued-next",
     }
 
     # 4) Direct handle_job("rebuild_embeddings") superseded without an existing queued rebuild enqueues a single continuation.
@@ -3351,4 +3354,3 @@ def test_unhiding_unscored_siblings_and_saving_unscored_history_gate_rank_zero_a
         assert saved_row["status"] == "saved"
         assert float(saved_row["score"]) > 0
         assert saved_row["score_batch_id"]
-
