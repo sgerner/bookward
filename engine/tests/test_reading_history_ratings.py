@@ -109,7 +109,9 @@ def test_public_v1_reading_history_rating_authentication_and_profile_isolation(d
             "INSERT INTO reads(title,author,rating,read_at,source) "
             "VALUES('The Spear Cuts Through Water','Simon Jimenez',NULL,'2026-09-01','manual')"
         ).lastrowid
-    token_resp = client.post("/api/settings/api-tokens", json={"name": "rating-cli"})
+    token_resp = client.post(
+        "/api/settings/api-tokens", json={"name": "rating-cli", "scope": "read_write"}
+    )
     assert token_resp.status_code == 200
     raw_token = token_resp.json()["token"]
 
@@ -151,7 +153,9 @@ def test_public_v1_reading_history_rating_authentication_and_profile_isolation(d
     )
     with profile_scope(other_account["profile_id"]):
         initialize()
-    other_token = profiles.create_profile_api_token(other_account["profile_id"], "other-cli")["token"]
+    other_token = profiles.create_profile_api_token(
+        other_account["profile_id"], "other-cli", scope="read_write"
+    )["token"]
     other_client = TestClient(app, headers={"Authorization": f"Bearer {other_token}"})
     not_found = other_client.put(f"/api/v1/reading-history/{read_id}", json={"rating": 5})
     assert not_found.status_code == 404
@@ -2044,7 +2048,9 @@ def test_unrated_refreshes_preserve_cleared_ratings_and_completed_unrated_outcom
         )
 
     client = TestClient(app, headers=headers)
-    token = client.post("/api/settings/api-tokens", json={"name": "clear-check"}).json()[
+    token = client.post(
+        "/api/settings/api-tokens", json={"name": "clear-check", "scope": "read_write"}
+    ).json()[
         "token"
     ]
     v1_client = TestClient(app, headers={"Authorization": f"Bearer {token}"})

@@ -7050,3 +7050,230 @@ def test_resolve_session_preserves_438_read_only_window_and_60s_idle_renewal_acr
         assert row["idle_expires_at"] == profiles.iso(
             current_time + timedelta(hours=profiles.SESSION_IDLE_HOURS)
         )
+
+
+def test_api_tokens_schema_upgrade_defaults_existing_and_legacy_rows_to_read_write_without_expiry(
+    tmp_path, monkeypatch
+):
+    import sqlite3
+    from cryptography.fernet import Fernet
+    from afterword_engine.api_tokens import hash_api_token
+
+    database_path = tmp_path / "schema-upgrade.db"
+    monkeypatch.setattr(settings, "db", str(database_path))
+    monkeypatch.setattr(settings, "backup_dir", "")
+    monkeypatch.delenv("AFTERWORD_SECRET_KEY", raising=False)
+
+    legacy_root_key = Fernet.generate_key()
+    primary_registry_key = Fernet.generate_key()
+    database_path.with_name("secret.key").write_bytes(legacy_root_key)
+    database_path.with_name("auth_registry.secret.key").write_bytes(primary_registry_key)
+
+    # Seed legacy profile DB with a legacy SHA-256 token before auth registry exists.
+    with profile_scope("legacy"):
+        initialize(seed_demo=False)
+        with transaction() as con:
+            legacy_raw = generate_api_token()
+            con.execute(
+                "INSERT INTO api_tokens(id,name,token_prefix,token_hash) VALUES(2,?,?,?)",
+                ("Legacy migrated", legacy_raw[:12], legacy_hash_api_token(legacy_raw)),
+            )
+
+    # Seed a pre-migration auth.sqlite3 whose api_tokens table has NO scope or expires_at columns,
+    # including a fallback-key hashed token to verify fallback hash upgrade too.
+    auth_db = profiles.auth_path()
+    auth_db.parent.mkdir(parents=True, exist_ok=True)
+    pre_existing_raw = generate_api_token()
+    with sqlite3.connect(auth_db) as con:
+        con.executescript(
+            """
+            CREATE TABLE profiles (
+                id TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL DEFAULT 'My profile',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                status TEXT NOT NULL DEFAULT 'active'
+            );
+            CREATE TABLE api_tokens (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+                name TEXT NOT NULL,
+                token_prefix TEXT NOT NULL,
+                token_hash TEXT NOT NULL UNIQUE,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                last_used_at TEXT,
+                revoked_at TEXT
+            );
+            """
+        )
+        con.execute("INSERT INTO profiles(id, status) VALUES('legacy', 'active')")
+        con.execute(
+            "INSERT INTO api_tokens(profile_id, name, token_prefix, token_hash) VALUES('legacy', ?, ?, ?)",
+            (
+                "Pre-upgrade registry",
+                pre_existing_raw[:12],
+                hash_api_token(pre_existing_raw, key=legacy_root_key),
+            ),
+        )
+
+    # Running initialize_auth() twice verifies idempotent ALTER TABLE migration,
+    # followed by migrate_legacy_api_tokens(legacy_tokens) as executed during engine startup.
+    profiles.initialize_auth()
+    profiles.initialize_auth()
+    with profile_scope("legacy"), connect() as con:
+        legacy_tokens = [
+            dict(r)
+            for r in con.execute(
+                "SELECT id,name,token_prefix,token_hash,created_at,last_used_at,revoked_at FROM api_tokens"
+            ).fetchall()
+        ]
+    profiles.migrate_legacy_api_tokens(legacy_tokens)
+    profiles.create_first_admin("upgrade-owner", f"pw-{uuid.uuid4().hex}")
+
+    listed = {item["name"]: item for item in profiles.list_profile_api_tokens("legacy")}
+    assert listed["Pre-upgrade registry"]["scope"] == "read_write"
+    assert listed["Pre-upgrade registry"]["expires_at"] is None
+    assert listed["Legacy migrated"]["scope"] == "read_write"
+    assert listed["Legacy migrated"]["expires_at"] is None
+
+    # Both upgraded tokens authenticate with scope='read_write', retain mutating /api/v1 access,
+    # and upgrade their stored hashes to the primary registry key.
+    with TestClient(app) as client:
+        assert (
+            client.post(
+                "/api/v1/sync", headers={"Authorization": f"Bearer {pre_existing_raw}"}
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                "/api/v1/sync", headers={"Authorization": f"Bearer {legacy_raw}"}
+            ).status_code
+            == 200
+        )
+
+    with profiles.auth_connect() as con:
+        rows_by_name = {
+            r["name"]: r
+            for r in con.execute("SELECT name, token_hash, scope, expires_at FROM api_tokens").fetchall()
+        }
+    assert rows_by_name["Pre-upgrade registry"]["token_hash"] == hash_api_token(pre_existing_raw)
+    assert rows_by_name["Legacy migrated"]["token_hash"] == hash_api_token(legacy_raw)
+
+
+def test_api_token_expiration_presets_custom_bounds_zero_pbkdf2_eviction_and_revoked_filtering(
+    identity_store, monkeypatch
+):
+    from datetime import UTC, datetime, timedelta
+    from afterword_engine.api_tokens import hash_api_token
+
+    current_time = datetime(2026, 12, 6, 10, 0, 0, tzinfo=UTC)
+    monkeypatch.setattr(profiles, "utc_now", lambda: current_time)
+
+    reader = profiles.create_account("token-expiry-reader", f"pw-{uuid.uuid4().hex}")
+    profiles.update_password(reader["id"], f"cred-{uuid.uuid4().hex}")
+    profile_id = reader["profile_id"]
+    with profile_scope(profile_id):
+        initialize(seed_demo=False)
+    reader_session, _ = profiles.create_session(reader["id"])
+
+    # Default token: read-only scope and 90-day expiration.
+    default_tok = profiles.create_profile_api_token(profile_id, "Default 90d")
+    assert default_tok["scope"] == "read"
+    assert default_tok["expires_at"] == profiles.iso(current_time + timedelta(days=90))
+
+    # Presets: 7d, 30d, 1y, never, and custom bounds (1..366 days).
+    tok_7d = profiles.create_profile_api_token(profile_id, "Seven days", expiration="7d")
+    tok_30d = profiles.create_profile_api_token(profile_id, "Thirty days", expiration="30d")
+    tok_1y = profiles.create_profile_api_token(profile_id, "One year", expiration="1y")
+    tok_never = profiles.create_profile_api_token(
+        profile_id, "Never expires", scope="read_write", expiration="never"
+    )
+    tok_custom_min = profiles.create_profile_api_token(
+        profile_id, "Custom 1d", expiration="custom", expires_at="2026-12-07"
+    )
+    tok_custom_max = profiles.create_profile_api_token(
+        profile_id, "Custom 366d", expiration="custom", expires_at="2027-12-07"
+    )
+    assert tok_7d["expires_at"] == profiles.iso(current_time + timedelta(days=7))
+    assert tok_30d["expires_at"] == profiles.iso(current_time + timedelta(days=30))
+    assert tok_1y["expires_at"] == profiles.iso(current_time + timedelta(days=365))
+    assert tok_never["expires_at"] is None
+    assert tok_never["scope"] == "read_write"
+    assert tok_custom_min["expires_at"] == "2026-12-07T23:59:59+00:00"
+    assert tok_custom_max["expires_at"] == "2027-12-07T23:59:59+00:00"
+
+    for invalid_date in ("", "2026-12-06", "2026-12-05", "2027-12-08", "not-a-date"):
+        with pytest.raises(ValueError):
+            profiles.create_profile_api_token(
+                profile_id, "Invalid custom", expiration="custom", expires_at=invalid_date
+            )
+    with pytest.raises(ValueError):
+        profiles.create_profile_api_token(profile_id, "Bad scope", scope="admin")
+
+    derivations = 0
+
+    def counting_hash(raw: str) -> str:
+        nonlocal derivations
+        derivations += 1
+        return hash_api_token(raw)
+
+    monkeypatch.setattr(profiles, "hash_api_token", counting_hash)
+    profiles.invalidate_auth_caches(clear_all=True)
+
+    with TestClient(app) as client:
+        # Warm tok_7d in _VERIFIED_TOKEN_DIGESTS (1 PBKDF2 derivation) and inspect cached metadata.
+        warm = client.get(
+            "/api/v1/overview", headers={"Authorization": f"Bearer {tok_7d['token']}"}
+        )
+        assert warm.status_code == 200
+        assert derivations == 1
+        cache_entry = profiles._VERIFIED_TOKEN_DIGESTS[profiles._token_cache_key(tok_7d["token"])]
+        assert cache_entry.scope == "read"
+        assert cache_entry.expires_at == tok_7d["expires_at"]
+
+        # Advance time past tok_7d's expiration: returns 401 with WWW-Authenticate: Bearer,
+        # evicts _VERIFIED_TOKEN_DIGESTS, and performs ZERO PBKDF2 derivations on the cached entry!
+        current_time = current_time + timedelta(days=7, seconds=1)
+        expired_first = client.get(
+            "/api/v1/overview", headers={"Authorization": f"Bearer {tok_7d['token']}"}
+        )
+        assert expired_first.status_code == 401
+        assert expired_first.headers.get("www-authenticate") == "Bearer"
+        assert profiles.has_cached_api_token(tok_7d["token"]) is False
+        assert derivations == 1
+
+        # Subsequent uncached call performs only the single primary lookup (no fallback derivations)
+        # and does not re-populate _VERIFIED_TOKEN_DIGESTS.
+        expired_second = client.get(
+            "/api/v1/overview", headers={"Authorization": f"Bearer {tok_7d['token']}"}
+        )
+        assert expired_second.status_code == 401
+        assert profiles.has_cached_api_token(tok_7d["token"]) is False
+        assert derivations == 2
+
+        # Revoking a token hides it from list_profile_api_tokens, DELETE response tokens,
+        # and GET /api/overview while preserving the row in auth.sqlite3 for 30-day retention.
+        fresh_session, _ = profiles.create_session(reader["id"])
+        del_res = client.delete(
+            f"/api/settings/api-tokens/{default_tok['id']}",
+            headers={"x-bookward-session": fresh_session},
+        )
+        assert del_res.status_code == 200
+        returned_ids = {item["id"] for item in del_res.json()["tokens"]}
+        assert default_tok["id"] not in returned_ids
+        assert default_tok["id"] not in {
+            item["id"] for item in profiles.list_profile_api_tokens(profile_id)
+        }
+        overview_res = client.get(
+            "/api/overview", headers={"x-bookward-session": fresh_session}
+        )
+        assert overview_res.status_code == 200
+        assert default_tok["id"] not in {
+            item["id"] for item in overview_res.json()["settings"]["api_tokens"]
+        }
+        with profiles.auth_connect() as con:
+            stored_revoked = con.execute(
+                "SELECT revoked_at FROM api_tokens WHERE id=?", (default_tok["id"],)
+            ).fetchone()
+        assert stored_revoked is not None and stored_revoked["revoked_at"] is not None
+

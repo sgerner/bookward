@@ -6086,7 +6086,8 @@ def test_update_custom_source_persists_name_and_url_and_returns_409_on_duplicate
             con.execute("DROP INDEX idx_test_unique_source_name")
 
     token = client.post(
-        "/api/settings/api-tokens", json={"name": "Source update v1"}
+        "/api/settings/api-tokens",
+        json={"name": "Source update v1", "scope": "read_write"},
     ).json()["token"]
     v1_headers = {"Authorization": f"Bearer {token}"}
     v1_ok = client.put(
@@ -6694,7 +6695,8 @@ def test_refresh_single_source_scans_one_time_and_preserves_recommended_scores(
     ) == {"status": "recommended", "score": 92.4}
 
     token = client.post(
-        "/api/settings/api-tokens", json={"name": "Source refresh v1"}
+        "/api/settings/api-tokens",
+        json={"name": "Source refresh v1", "scope": "read_write"},
     ).json()["token"]
     v1_refreshed = client.post(
         f"/api/v1/sources/{source_id}/refresh",
@@ -8609,3 +8611,123 @@ def test_scan_source_url_promotion_enforces_security_uniqueness_rewrite_and_conc
         )["count"]
         == 1
     )
+
+
+def test_api_v1_read_only_and_read_write_scopes_enforce_least_privilege_across_all_37_endpoints(
+    database,
+):
+    from fastapi.routing import APIRoute
+    from afterword_engine.main import api_v1
+
+    get_routes: list[tuple[str, str]] = []
+    mutating_routes: list[tuple[str, str]] = []
+    for route in api_v1.routes:
+        if not isinstance(route, APIRoute):
+            continue
+        for method in sorted(route.methods):
+            if method in {"HEAD", "OPTIONS"}:
+                continue
+            if method == "GET":
+                get_routes.append((method, route.path))
+            else:
+                mutating_routes.append((method, route.path))
+
+    assert len(get_routes) == 15
+    assert len(mutating_routes) == 22
+
+    # Seed a candidate, a reading-history entry, a custom source, and a completed job so real IDs exist.
+    with transaction() as con:
+        source_id = con.execute(
+            "INSERT INTO sources(name, url, kind, enabled, is_default) VALUES(?, ?, 'web', 1, 0)",
+            ("Scope Test Feed", "https://scope.example.test/feed.xml"),
+        ).lastrowid
+        candidate_id = con.execute(
+            "INSERT INTO candidates(title, author, source_url, source_id, normalized_key, status) "
+            "VALUES(?, ?, ?, ?, ?, 'recommended')",
+            (
+                "Scope Candidate",
+                "Test Author",
+                "https://scope.example.test/book",
+                source_id,
+                "scope candidate::test author",
+            ),
+        ).lastrowid
+        read_id = con.execute(
+            "INSERT INTO reads(title, author, rating, source) VALUES(?, ?, 4.0, 'manual')",
+            ("Scope Read Entry", "Test Author"),
+        ).lastrowid
+        con.execute(
+            "INSERT INTO jobs(id, kind, status, created_at) VALUES('scope-job-1', 'score', 'complete', CURRENT_TIMESTAMP)"
+        )
+
+    session_headers = authenticated_headers()
+    with TestClient(app) as client:
+        read_created = client.post(
+            "/api/settings/api-tokens",
+            json={"name": "Read automation"},
+            headers=session_headers,
+        )
+        assert read_created.status_code == 200
+        assert read_created.json()["scope"] == "read"
+        assert read_created.json()["expires_at"] is not None
+        read_headers = {"Authorization": f"Bearer {read_created.json()['token']}"}
+
+        write_created = client.post(
+            "/api/settings/api-tokens",
+            json={"name": "Write automation", "scope": "read_write", "expiration": "never"},
+            headers=session_headers,
+        )
+        assert write_created.status_code == 200
+        assert write_created.json()["scope"] == "read_write"
+        assert write_created.json()["expires_at"] is None
+        write_headers = {"Authorization": f"Bearer {write_created.json()['token']}"}
+
+        def materialize_path(template: str) -> str:
+            resolved = (
+                template.replace("{candidate_id}", str(candidate_id))
+                .replace("{read_id}", str(read_id))
+                .replace("{source_id}", str(source_id))
+                .replace("{job_id}", "scope-job-1")
+                .replace("{provider}", "nytimes")
+            )
+            if resolved in {"/api/v1/librarr/search", "/api/v1/librarr/search/stream"}:
+                return f"{resolved}?q=Scope"
+            return resolved
+
+        # 1) All 15 GET /api/v1 endpoints pass read-scope authorization (and core read endpoints return 200).
+        for _method, route_path in get_routes:
+            url = materialize_path(route_path)
+            res = client.get(url, headers=read_headers)
+            assert res.status_code not in {401, 403}, f"GET {url} unexpectedly returned {res.status_code}"
+            if not route_path.startswith("/api/v1/librarr/"):
+                assert res.status_code == 200, f"GET {url} expected 200, got {res.status_code}"
+
+        # 2) All 22 mutating (POST, PUT, DELETE) /api/v1 endpoints return 403 Forbidden for a read token.
+        for method, route_path in mutating_routes:
+            url = materialize_path(route_path)
+            res = client.request(method, url, json={}, headers=read_headers)
+            assert res.status_code == 403, f"{method} {url} expected 403, got {res.status_code}"
+            assert res.json()["detail"] == "This API token has read-only access"
+
+        # Reading history entry is still untouched after blocked DELETE/PUT.
+        assert row("SELECT rating FROM reads WHERE id=?", (read_id,))["rating"] == 4.0
+
+        # 3) Read-write token succeeds on mutating /api/v1 endpoints (sync, rating update, delete).
+        assert client.post("/api/v1/sync", headers=write_headers).status_code == 200
+        assert (
+            client.put(
+                f"/api/v1/reading-history/{read_id}",
+                json={"rating": 4.5},
+                headers=write_headers,
+            ).status_code
+            == 200
+        )
+        assert (
+            client.delete(
+                f"/api/v1/reading-history/{read_id}",
+                headers=write_headers,
+            ).status_code
+            == 200
+        )
+        assert row("SELECT id FROM reads WHERE id=?", (read_id,)) is None
+
