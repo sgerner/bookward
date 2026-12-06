@@ -30,6 +30,12 @@
 	const loginRateLimited = $derived(
 		Boolean(form && form.formId === 'login' && 'rateLimited' in form && form.rateLimited)
 	);
+	const loginAction = $derived(
+		data.manual_login || data.error || data.notice ? '?/login&manual=1' : '?/login'
+	);
+	const oidcStartHref = $derived(
+		`/auth/oidc/start?intent=login&next=${encodeURIComponent(data.next)}${data.manual_login ? '&prompt=select_account' : ''}`
+	);
 	const loginEnhanceOptions: EnhanceValidatedFormOptions = {
 		setFormError: setHookFormError,
 		shouldCancel: () => submitting,
@@ -193,7 +199,7 @@
 							class={`mt-5 border ${data.error_tone === 'warning' ? 'border-warning-500/30' : 'border-error-500/30'} leading-6`}
 						/>
 					{/if}
-					<form class="mt-8 grid gap-5" method="POST" action="?/login" use:enhanceValidatedForm={loginEnhanceOptions}>
+					<form class="mt-8 grid gap-5" method="POST" action={loginAction} use:enhanceValidatedForm={loginEnhanceOptions}>
 						<input type="hidden" name="next" value={data.next} />
 						{#if loginBanner}
 							{#if loginRateLimited}
@@ -266,7 +272,7 @@
 						<div class="my-6 flex items-center gap-3 text-xs font-semibold uppercase tracking-[0.16em] text-surface-600-400">
 							<span class="h-px flex-1 bg-surface-300-700/50"></span><span>or</span><span class="h-px flex-1 bg-surface-300-700/50"></span>
 						</div>
-						<a class="btn btn-reflow min-h-12 w-full justify-between preset-tonal-surface text-left" href={`/auth/oidc/start?intent=login&next=${encodeURIComponent(data.next)}`}>
+						<a class="btn btn-reflow min-h-12 w-full justify-between preset-tonal-surface text-left" href={oidcStartHref}>
 							<span class="inline-flex min-w-0 items-center gap-2"><KeyRound size={16} class="shrink-0" /> <span>Continue with single sign-on</span></span><ArrowRight size={16} class="shrink-0" />
 						</a>
 					{/if}

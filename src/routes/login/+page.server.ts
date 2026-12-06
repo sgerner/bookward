@@ -56,8 +56,9 @@ export const load: PageServerLoad = async ({ url, locals }) => {
 				: '';
 	const autoSso = env.OIDC_AUTO_LOGIN?.trim().toLowerCase() === 'true' && config.oidc_enabled;
 	const manualLogin = url.searchParams.get('manual') === '1';
+	const loginAction = url.searchParams.has('/login');
 	const ssoFailed = Boolean(errorCode);
-	if (autoSso && !config.setup_required && !manualLogin && !ssoFailed && !notice) {
+	if (autoSso && !config.setup_required && !manualLogin && !loginAction && !ssoFailed && !notice) {
 		throw redirect(303, `/auth/oidc/start?intent=login&next=${encodeURIComponent(next)}`);
 	}
 	return {

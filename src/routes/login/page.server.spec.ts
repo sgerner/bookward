@@ -104,6 +104,23 @@ describe('login page loader', () => {
 				error_tone: expectedTone
 			});
 		}
+		const unhydratedLoginAction = await load({
+			url: new URL('https://bookward.test/login?/login')
+		} as never);
+		expect(unhydratedLoginAction).toMatchObject({
+			auto_sso: true,
+			manual_login: false,
+			oidc_enabled: true
+		});
+
+		const manualLoginAction = await load({
+			url: new URL('https://bookward.test/login?/login&manual=1')
+		} as never);
+		expect(manualLoginAction).toMatchObject({
+			auto_sso: true,
+			manual_login: true,
+			oidc_enabled: true
+		});
 	});
 
 	it('keeps the local form when no OIDC provider is configured', async () => {
