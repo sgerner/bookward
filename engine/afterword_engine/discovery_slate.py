@@ -16,11 +16,15 @@ from typing import Any
 
 import numpy as np
 
-from .identity import book_row_author_identity_keys_readonly
+from .identity import (
+    book_row_author_identity_keys_readonly,
+    book_row_slate_author_keys_readonly,
+)
 from .ranking import is_caveat_explanation
 
 
-POLICY_VERSION = "discovery-slate-v2"
+POLICY_VERSION = "discovery-slate-v3"
+V2_POLICY_VERSION = "discovery-slate-v2"
 LEGACY_POLICY_VERSION = "discovery-slate-v1"
 DEFAULT_SLATE_SIZE = 8
 MAX_DISPLACEMENT = 3
@@ -54,19 +58,32 @@ def _legacy_author_key(item: Mapping[str, Any]) -> str:
 
 
 def _author_keys(
-    item: Mapping[str, Any], *, legacy_author_keys: bool = False
+    item: Mapping[str, Any],
+    *,
+    legacy_author_keys: bool = False,
+    v2_author_keys: bool = False,
 ) -> frozenset[str] | set[str]:
     if legacy_author_keys:
         key = _legacy_author_key(item)
         return frozenset((key,)) if key else frozenset()
-    return book_row_author_identity_keys_readonly(item)
+    if v2_author_keys:
+        return book_row_author_identity_keys_readonly(item)
+    return book_row_slate_author_keys_readonly(item)
 
 
 def _resolve_slate_contributor_keys(
-    items: Iterable[Mapping[str, Any]], *, legacy_author_keys: bool = False
+    items: Iterable[Mapping[str, Any]],
+    *,
+    legacy_author_keys: bool = False,
+    v2_author_keys: bool = False,
 ) -> list[frozenset[str] | set[str]]:
     return [
-        _author_keys(item, legacy_author_keys=legacy_author_keys) for item in items
+        _author_keys(
+            item,
+            legacy_author_keys=legacy_author_keys,
+            v2_author_keys=v2_author_keys,
+        )
+        for item in items
     ]
 
 
@@ -179,6 +196,7 @@ def diversify_discovery_slate(
     max_displacement: int = MAX_DISPLACEMENT,
     max_score_sacrifice: float = MAX_SCORE_SACRIFICE,
     legacy_author_keys: bool = False,
+    v2_author_keys: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Reduce third-and-later author repeats and near-duplicate pairs locally.
 
@@ -203,7 +221,9 @@ def diversify_discovery_slate(
 
     items = [dict(item) for item in recommendations]
     author_sets = _resolve_slate_contributor_keys(
-        items, legacy_author_keys=legacy_author_keys
+        items,
+        legacy_author_keys=legacy_author_keys,
+        v2_author_keys=v2_author_keys,
     )
     original_positions = list(range(len(items)))
     slate_size = min(int(slate_size), len(items))
@@ -211,7 +231,11 @@ def diversify_discovery_slate(
     vectors = candidate_vectors or {}
     normalized_vectors: dict[int, np.ndarray | None] = {}
     active_policy_version = (
-        LEGACY_POLICY_VERSION if legacy_author_keys else POLICY_VERSION
+        LEGACY_POLICY_VERSION
+        if legacy_author_keys
+        else V2_POLICY_VERSION
+        if v2_author_keys
+        else POLICY_VERSION
     )
     diagnostics = empty_diagnostics(
         "no_qualifying_swaps", policy_version=active_policy_version
