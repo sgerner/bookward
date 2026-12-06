@@ -44,6 +44,14 @@ export function formatScanDateLabel(value: string | null | undefined): string | 
   return date.toLocaleDateString("en-US", { month: "short", day: "numeric" });
 }
 
+function parseDeferredCount(status: string | null | undefined): number | null {
+  if (!status?.startsWith("deferred:")) return null;
+  const raw = status.slice("deferred:".length).trim();
+  if (!/^\d+$/.test(raw)) return 0;
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : 0;
+}
+
 export function sourceScanTone(
   value: string | null | undefined,
   status: string | null | undefined,
@@ -51,7 +59,12 @@ export function sourceScanTone(
 ): SourceScanTone {
   if (isSourceScanActive(options)) return "idle";
   if (status?.startsWith("error:")) return "error";
-  if (status === "empty:0" || status === "filtered:0" || status === "unverified:0") {
+  if (
+    status === "empty:0" ||
+    status === "filtered:0" ||
+    status === "unverified:0" ||
+    status?.startsWith("deferred:")
+  ) {
     return "warning";
   }
   if (value) return "healthy";
@@ -78,6 +91,14 @@ export function formatSourceScanStatus(
   if (status === "filtered:0") {
     const warning = "Warning: 0 books matched genre filters (existing candidates kept)";
     return goodDate ? `Last good scan ${goodDate} · ${warning}` : warning;
+  }
+  const deferredCount = parseDeferredCount(status);
+  if (deferredCount !== null) {
+    const deferredLabel =
+      deferredCount > 0
+        ? `Catalog verification deferred (${deferredCount} ${deferredCount === 1 ? "book" : "books"} queued for retry)`
+        : "Catalog verification deferred";
+    return goodDate ? `Scanned ${goodDate} · ${deferredLabel}` : deferredLabel;
   }
   if (status === "unverified:0") {
     const warning = "Warning: 0 books passed catalog verification";

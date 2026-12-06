@@ -3261,18 +3261,19 @@ def test_boot_worker_throttles_quality_recovery_across_multiple_profiles(tmp_pat
                     completed_recovery += con.execute(
                         "SELECT COUNT(*) FROM jobs WHERE kind='candidate_quality_recovery' AND status='complete'"
                     ).fetchone()[0]
-            if non_recovery_remaining == 0 and completed_recovery >= 1:
-                # Give worker_loop one extra beat to ensure it does not claim any more throttled recovery batches
+            if non_recovery_remaining == 0 and completed_recovery >= len(profile_list):
+                # Give worker_loop one extra beat to ensure each profile's follow-up batch stays throttled
                 time.sleep(0.15)
                 break
             time.sleep(0.05)
 
         assert non_recovery_remaining == 0
-        assert len(audited_batches) == 1
-        assert sum(count for _, count in audited_batches) == QUALITY_AUDIT_BATCH_SIZE
+        assert sorted(audited_batches) == sorted(
+            (pid, QUALITY_AUDIT_BATCH_SIZE) for pid in profile_list
+        )
         # Intermediate recovery pass defers score_all when nothing was rejected/deduped/enriched
         assert score_calls == []
-        # Both profiles still have queued recovery continuations waiting for the cooldown window
+        # Both profiles still have queued recovery continuations waiting for their per-profile cooldown window
         queued_continuations = 0
         for pid in profile_list:
             with profile_scope(pid), connect() as con:

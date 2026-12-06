@@ -71,6 +71,7 @@ _CATALOG_PROVIDER_FAILURE_STATUSES = frozenset({
     "rate_limited",
     "credential_error",
     "server_error",
+    "timeout",
     "http_error",
     "request_error",
     "invalid_json",
