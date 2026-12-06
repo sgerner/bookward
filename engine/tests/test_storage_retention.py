@@ -22,6 +22,7 @@ import afterword_engine.main as main_module
 from afterword_engine.config import Settings, settings
 from afterword_engine.database import (
     MIGRATIONS,
+    OUTCOME_EVIDENCE_INDEX_MIGRATION_VERSION,
     SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION,
     connect,
     initialize,
@@ -1779,3 +1780,393 @@ def test_side_effect_free_backups_and_compaction_only_recovery(
         assert status["live_size_bytes"] == payload["after_bytes"]
         assert status["evidence_quota_bytes"] == 2 * 1024 * 1024 * 1024
         assert status["evidence_status"] == "healthy"
+
+
+def test_migration_43_upgrades_pre_43_database_idempotently(tmp_path: Path, monkeypatch):
+    assert OUTCOME_EVIDENCE_INDEX_MIGRATION_VERSION == 43
+    assert OUTCOME_EVIDENCE_INDEX_MIGRATION_VERSION in dict(MIGRATIONS)
+    assert MIGRATIONS[-1][0] >= OUTCOME_EVIDENCE_INDEX_MIGRATION_VERSION
+
+    db_path = tmp_path / "upgrade-m43.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    monkeypatch.setattr(settings, "backup_dir", "")
+
+    pre_43 = [item for item in MIGRATIONS if item[0] < OUTCOME_EVIDENCE_INDEX_MIGRATION_VERSION]
+    monkeypatch.setattr("afterword_engine.database.MIGRATIONS", pre_43)
+    initialize(seed_demo=False)
+
+    expected_indexes = {
+        "recommendation_outcomes": {"idx_recommendation_outcomes_event"},
+        "recommendation_evidence_outcomes": {
+            "idx_recommendation_evidence_outcomes_event_key",
+            "idx_recommendation_evidence_outcomes_candidate",
+        },
+        "recommendation_evidence_exposures": {
+            "idx_recommendation_evidence_exposures_candidate",
+        },
+    }
+
+    with connect() as con:
+        for table_name, names in expected_indexes.items():
+            existing = {
+                str(item["name"])
+                for item in con.execute(f"PRAGMA index_list('{table_name}')").fetchall()
+            }
+            assert existing.isdisjoint(names)
+
+        con.execute(
+            "INSERT INTO sources(id, name, url, kind, enabled) "
+            "VALUES(941, 'Outcome Feed', 'https://example.com/outcomes.xml', 'rss', 1)"
+        )
+        con.execute(
+            "INSERT INTO candidates(id, source_id, title, author, status, normalized_key) "
+            "VALUES(601, 941, 'Outcome Book One', 'Author One', 'recommended', 'outcome book one|author one'),"
+            "(602, 941, 'Outcome Book Two', 'Author Two', 'recommended', 'outcome book two|author two')"
+        )
+        con.execute(
+            "INSERT INTO recommendation_runs(id, policy, policy_version, candidate_count) "
+            "VALUES('m43-run-1', 'test', 'v1', 2)"
+        )
+        imp_one = int(
+            con.execute(
+                "INSERT INTO recommendation_impressions("
+                "run_id, candidate_id, rank, score, propensity, presented_at"
+                ") VALUES('m43-run-1', 601, 1, 91.0, 1.0, '2026-11-20T10:00:00Z') RETURNING id"
+            ).fetchone()[0]
+        )
+        imp_two = int(
+            con.execute(
+                "INSERT INTO recommendation_impressions("
+                "run_id, candidate_id, rank, score, propensity, presented_at"
+                ") VALUES('m43-run-1', 602, 2, 87.0, 0.8, '2026-11-20T10:00:00Z') RETURNING id"
+            ).fetchone()[0]
+        )
+        ev_one = int(
+            con.execute(
+                "INSERT INTO recommendation_events("
+                "event_key, run_id, candidate_id, event_type, source, occurred_at"
+                ") VALUES('feedback:701', 'm43-run-1', 601, 'save', 'ui', '2026-11-20T10:05:00Z') RETURNING id"
+            ).fetchone()[0]
+        )
+        ev_two = int(
+            con.execute(
+                "INSERT INTO recommendation_events("
+                "event_key, run_id, candidate_id, event_type, source, occurred_at"
+                ") VALUES('feedback:702', 'm43-run-1', 602, 'reject', 'ui', '2026-11-20T10:06:00Z') RETURNING id"
+            ).fetchone()[0]
+        )
+        con.execute(
+            "INSERT INTO recommendation_outcomes("
+            "impression_id, event_id, label, label_kind, confidence, attributed_at"
+            ") VALUES(?, ?, 1.0, 'explicit_feedback', 0.8, '2026-11-20T10:05:00Z'),"
+            "(?, ?, 0.0, 'explicit_feedback', 0.8, '2026-11-20T10:06:00Z')",
+            (imp_one, ev_one, imp_two, ev_two),
+        )
+        con.execute(
+            "INSERT INTO recommendation_evidence_exposures("
+            "run_id, candidate_id, identity_hash, rank, score, propensity, presented_at, candidate_snapshot_json"
+            ") VALUES('m43-run-1', 601, 'hash-601', 1, 91.0, 1.0, '2026-11-20T10:00:00Z', '{\"id\":601}'),"
+            "('m43-run-1', 602, 'hash-602', 2, 87.0, 0.8, '2026-11-20T10:00:00Z', '{\"id\":602}')"
+        )
+        con.execute(
+            "INSERT INTO recommendation_evidence_events("
+            "event_key, revision, run_id, candidate_id, event_type, source, occurred_at"
+            ") VALUES('feedback:701', 1, 'm43-run-1', 601, 'save', 'ui', '2026-11-20T10:05:00Z')"
+        )
+        con.execute(
+            "INSERT INTO recommendation_evidence_outcomes("
+            "run_id, event_key, event_revision, candidate_id, rank, score, propensity, "
+            "presented_at, label, label_kind, confidence, attributed_at"
+            ") VALUES('m43-run-1', 'feedback:701', 1, 601, 1, 91.0, 1.0, "
+            "'2026-11-20T10:00:00Z', 1.0, 'explicit_feedback', 0.8, '2026-11-20T10:05:00Z')"
+        )
+        con.commit()
+        before_used_bytes = int(
+            con.execute(
+                "SELECT used_bytes FROM recommendation_evidence_budget WHERE id=1"
+            ).fetchone()["used_bytes"]
+        )
+        assert before_used_bytes > 0
+
+    monkeypatch.undo()
+    monkeypatch.setattr(settings, "db", str(db_path))
+    monkeypatch.setattr(settings, "backup_dir", "")
+    initialize(seed_demo=False)
+    initialize(seed_demo=False)
+
+    with connect() as con:
+        versions = [
+            int(item[0])
+            for item in con.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()
+        ]
+        assert versions == [version for version, _ in MIGRATIONS]
+
+        for table_name, names in expected_indexes.items():
+            existing = {
+                str(item["name"])
+                for item in con.execute(f"PRAGMA index_list('{table_name}')").fetchall()
+            }
+            assert names.issubset(existing)
+
+        key_cols = [
+            (str(item["name"]), int(item["desc"]))
+            for item in con.execute(
+                "PRAGMA index_xinfo('idx_recommendation_evidence_outcomes_event_key')"
+            ).fetchall()
+            if int(item["key"]) == 1
+        ]
+        assert key_cols == [("event_key", 0), ("event_revision", 1), ("id", 1)]
+
+        after_used_bytes = int(
+            con.execute(
+                "SELECT used_bytes FROM recommendation_evidence_budget WHERE id=1"
+            ).fetchone()["used_bytes"]
+        )
+        assert after_used_bytes == before_used_bytes
+
+        with pytest.raises(
+            sqlite3.IntegrityError, match="recommendation evidence outcomes are immutable"
+        ):
+            con.execute("UPDATE recommendation_evidence_outcomes SET label=0.0")
+        with pytest.raises(
+            sqlite3.IntegrityError, match="recommendation evidence exposures are immutable"
+        ):
+            con.execute("UPDATE recommendation_evidence_exposures SET score=0.0")
+
+        assert int(con.execute("PRAGMA foreign_keys").fetchone()[0]) == 1
+        idx_rootpage = int(
+            con.execute(
+                "SELECT rootpage FROM sqlite_master "
+                "WHERE type='index' AND name='idx_recommendation_outcomes_event'"
+            ).fetchone()[0]
+        )
+        fk_opcodes = con.execute(
+            "EXPLAIN DELETE FROM recommendation_events WHERE id=?",
+            (ev_one,),
+        ).fetchall()
+        assert any(
+            str(op["opcode"]) == "OpenRead" and int(op["p2"]) == idx_rootpage
+            for op in fk_opcodes
+        )
+
+        con.execute("DELETE FROM recommendation_events WHERE id=?", (ev_one,))
+        con.commit()
+        remaining_event_ids = [
+            int(item["event_id"])
+            for item in con.execute(
+                "SELECT event_id FROM recommendation_outcomes ORDER BY event_id"
+            ).fetchall()
+        ]
+        assert remaining_event_ids == [ev_two]
+        assert con.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
+def test_outcome_and_exposure_queries_use_migration_43_indexes(database):
+    with transaction() as con:
+        _source_id, candidate_ids = _seed_source_and_candidates(con)
+        cand_a, cand_b = candidate_ids[0], candidate_ids[1]
+        con.execute(
+            "INSERT INTO recommendation_runs(id, policy, policy_version, candidate_count) "
+            "VALUES('plan-run-1', 'test', 'v1', 2)"
+        )
+        imp_a = int(
+            con.execute(
+                "INSERT INTO recommendation_impressions("
+                "run_id, candidate_id, rank, score, propensity, presented_at"
+                ") VALUES('plan-run-1', ?, 1, 92.0, 1.0, '2026-11-21T12:00:00Z') RETURNING id",
+                (cand_a,),
+            ).fetchone()[0]
+        )
+        ev_a = int(
+            con.execute(
+                "INSERT INTO recommendation_events("
+                "event_key, run_id, candidate_id, event_type, source, occurred_at"
+                ") VALUES('feedback:901', 'plan-run-1', ?, 'save', 'ui', '2026-11-21T12:05:00Z') RETURNING id",
+                (cand_a,),
+            ).fetchone()[0]
+        )
+        con.execute(
+            "INSERT INTO recommendation_outcomes("
+            "impression_id, event_id, label, label_kind, confidence, attributed_at"
+            ") VALUES(?, ?, 1.0, 'explicit_feedback', 0.8, '2026-11-21T12:05:00Z')",
+            (imp_a, ev_a),
+        )
+        con.execute(
+            "INSERT INTO recommendation_evidence_exposures("
+            "run_id, candidate_id, identity_hash, rank, score, propensity, presented_at, candidate_snapshot_json"
+            ") VALUES('plan-run-1', ?, 'hash-plan-a', 1, 92.0, 1.0, '2026-11-21T12:00:00Z', '{}')",
+            (cand_a,),
+        )
+        con.execute(
+            "INSERT INTO recommendation_evidence_events("
+            "event_key, revision, run_id, candidate_id, event_type, source, occurred_at"
+            ") VALUES('feedback:901', 1, 'plan-run-1', ?, 'save', 'ui', '2026-11-21T12:05:00Z')",
+            (cand_a,),
+        )
+        con.execute(
+            "INSERT INTO recommendation_evidence_outcomes("
+            "run_id, event_key, event_revision, candidate_id, rank, score, propensity, "
+            "presented_at, label, label_kind, confidence, attributed_at"
+            ") VALUES('plan-run-1', 'feedback:901', 1, ?, 1, 92.0, 1.0, "
+            "'2026-11-21T12:00:00Z', 1.0, 'explicit_feedback', 0.8, '2026-11-21T12:05:00Z')",
+            (cand_a,),
+        )
+
+    def _plan_detail(con: sqlite3.Connection, sql: str, params: tuple[object, ...] = ()) -> str:
+        plan_rows = con.execute(f"EXPLAIN QUERY PLAN {sql}", params).fetchall()
+        return " | ".join(str(item["detail"]) for item in plan_rows)
+
+    with connect() as con:
+        # 1. Live outcome existence & superseded read-outcome deletes by event_id (learning.py)
+        live_exists_plan = _plan_detail(
+            con,
+            "SELECT 1 FROM recommendation_outcomes WHERE event_id=? LIMIT 1",
+            (ev_a,),
+        )
+        assert "idx_recommendation_outcomes_event (event_id=?)" in live_exists_plan
+        assert "SCAN recommendation_outcomes" not in live_exists_plan
+
+        live_read_delete_plan = _plan_detail(
+            con,
+            "DELETE FROM recommendation_outcomes "
+            "WHERE event_id=? AND label_kind IN ('read','rating_positive','rating_negative')",
+            (ev_a,),
+        )
+        assert "idx_recommendation_outcomes_event (event_id=?)" in live_read_delete_plan
+        assert "SCAN recommendation_outcomes" not in live_read_delete_plan
+
+        # 2. Triage/undo live outcome deletes by event_key and by candidate_id (main.py)
+        clear_by_key_plan = _plan_detail(
+            con,
+            "DELETE FROM recommendation_outcomes "
+            "WHERE label_kind IN ('explicit_feedback') AND event_id=("
+            "SELECT id FROM recommendation_events WHERE event_key=?)",
+            ("feedback:901",),
+        )
+        assert "idx_recommendation_outcomes_event (event_id=?)" in clear_by_key_plan
+        assert "SCAN recommendation_outcomes" not in clear_by_key_plan
+
+        clear_by_candidate_plan = _plan_detail(
+            con,
+            "DELETE FROM recommendation_outcomes "
+            "WHERE label_kind IN ('explicit_feedback') AND ("
+            "event_id IN (SELECT id FROM recommendation_events WHERE candidate_id=?) "
+            "OR impression_id IN (SELECT id FROM recommendation_impressions WHERE candidate_id=?))",
+            (cand_a, cand_a),
+        )
+        assert "idx_recommendation_outcomes_event (event_id=?)" in clear_by_candidate_plan
+        assert "SCAN recommendation_outcomes" not in clear_by_candidate_plan
+
+        # 3. Evidence archival & undo prior-outcome lookups (decision_evidence.py & main.py)
+        evidence_key_exists_plan = _plan_detail(
+            con,
+            "SELECT 1 FROM recommendation_evidence_outcomes WHERE event_key=? LIMIT 1",
+            ("feedback:901",),
+        )
+        assert (
+            "idx_recommendation_evidence_outcomes_event_key (event_key=?)"
+            in evidence_key_exists_plan
+        )
+        assert "SCAN recommendation_evidence_outcomes" not in evidence_key_exists_plan
+
+        max_revision_plan = _plan_detail(
+            con,
+            "SELECT MAX("
+            "COALESCE((SELECT MAX(revision) FROM recommendation_evidence_events WHERE event_key=?),0),"
+            "COALESCE((SELECT MAX(event_revision) FROM recommendation_evidence_outcomes WHERE event_key=?),0)"
+            ")+1 AS revision",
+            ("feedback:901", "feedback:901"),
+        )
+        assert (
+            "idx_recommendation_evidence_outcomes_event_key (event_key=?)"
+            in max_revision_plan
+        )
+        assert "SCAN recommendation_evidence_outcomes" not in max_revision_plan
+
+        undo_prior_outcome_or_plan = _plan_detail(
+            con,
+            "SELECT 1 FROM recommendation_evidence_outcomes "
+            "WHERE event_key=? OR candidate_id=? LIMIT 1",
+            ("feedback:901", cand_b),
+        )
+        assert "idx_recommendation_evidence_outcomes_event_key" in undo_prior_outcome_or_plan
+        assert "idx_recommendation_evidence_outcomes_candidate" in undo_prior_outcome_or_plan
+        assert "SCAN recommendation_evidence_outcomes" not in undo_prior_outcome_or_plan
+
+        exposure_candidate_plan = _plan_detail(
+            con,
+            "SELECT 1 FROM recommendation_evidence_exposures WHERE candidate_id=? LIMIT 1",
+            (cand_a,),
+        )
+        assert (
+            "idx_recommendation_evidence_exposures_candidate (candidate_id=?)"
+            in exposure_candidate_plan
+        )
+        assert "SCAN recommendation_evidence_exposures" not in exposure_candidate_plan
+
+        undo_ordered_outcome_plan = _plan_detail(
+            con,
+            "SELECT run_id,confidence "
+            "FROM recommendation_evidence_outcomes "
+            "WHERE event_key=? AND label_kind='explicit_feedback' "
+            "ORDER BY event_revision DESC, id DESC LIMIT 1",
+            ("feedback:901",),
+        )
+        assert (
+            "idx_recommendation_evidence_outcomes_event_key (event_key=?)"
+            in undo_ordered_outcome_plan
+        )
+        assert "USE TEMP B-TREE FOR ORDER BY" not in undo_ordered_outcome_plan
+        assert "SCAN recommendation_evidence_outcomes" not in undo_ordered_outcome_plan
+
+        # 4. Outcome evidence retraction by event_key and by candidate_id (decision_evidence.py)
+        retract_by_key_plan = _plan_detail(
+            con,
+            "SELECT DISTINCT o.event_key FROM recommendation_evidence_outcomes o "
+            "WHERE o.event_key=? AND o.label_kind IN ('explicit_feedback') AND o.event_revision=MAX("
+            "COALESCE((SELECT MAX(o2.event_revision) FROM recommendation_evidence_outcomes o2 "
+            "WHERE o2.event_key=o.event_key),0),"
+            "COALESCE((SELECT MAX(e.revision) FROM recommendation_evidence_events e "
+            "WHERE e.event_key=o.event_key),0)"
+            ") ORDER BY o.id",
+            ("feedback:901",),
+        )
+        assert "idx_recommendation_evidence_outcomes_event_key" in retract_by_key_plan
+        assert "SCAN o" not in retract_by_key_plan
+        assert "SCAN o2" not in retract_by_key_plan
+
+        retract_by_candidate_plan = _plan_detail(
+            con,
+            "SELECT DISTINCT o.event_key FROM recommendation_evidence_outcomes o "
+            "WHERE o.candidate_id=? AND o.label_kind IN ('explicit_feedback') AND o.event_revision=MAX("
+            "COALESCE((SELECT MAX(o2.event_revision) FROM recommendation_evidence_outcomes o2 "
+            "WHERE o2.event_key=o.event_key),0),"
+            "COALESCE((SELECT MAX(e.revision) FROM recommendation_evidence_events e "
+            "WHERE e.event_key=o.event_key),0)"
+            ") ORDER BY o.id",
+            (cand_a,),
+        )
+        assert "idx_recommendation_evidence_outcomes_candidate (candidate_id=?)" in retract_by_candidate_plan
+        assert "idx_recommendation_evidence_outcomes_event_key (event_key=?)" in retract_by_candidate_plan
+        assert "SCAN o" not in retract_by_candidate_plan
+        assert "SCAN o2" not in retract_by_candidate_plan
+
+        # 5. Reading-history deletion outcome cleanup (main.py)
+        history_live_delete_plan = _plan_detail(
+            con,
+            "DELETE FROM recommendation_outcomes WHERE event_id IN (?, ?)",
+            (ev_a, ev_a + 1),
+        )
+        assert "idx_recommendation_outcomes_event (event_id=?)" in history_live_delete_plan
+        assert "SCAN recommendation_outcomes" not in history_live_delete_plan
+
+        history_evidence_delete_plan = _plan_detail(
+            con,
+            "DELETE FROM recommendation_evidence_outcomes WHERE event_key IN (?, ?)",
+            ("feedback:901", "feedback:902"),
+        )
+        assert (
+            "idx_recommendation_evidence_outcomes_event_key (event_key=?)"
+            in history_evidence_delete_plan
+        )
+        assert "SCAN recommendation_evidence_outcomes" not in history_evidence_delete_plan

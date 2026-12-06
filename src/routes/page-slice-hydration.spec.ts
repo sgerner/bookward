@@ -12,10 +12,21 @@ describe('+page.svelte interactive slice retention, refill, home reset, and stat
 		bundle = await compileSvelteClientBundle({
 			entryFile: '__virtual__/page-slice-entry.js',
 			files: {
+				'__virtual__/PageHost.svelte': `
+					<script>
+						import Page from '../src/routes/+page.svelte';
+						let { initialData } = $props();
+						let currentData = $state(initialData);
+						export function setData(next) {
+							currentData = next;
+						}
+					</script>
+					<Page data={currentData} form={null} />
+				`,
 				'__virtual__/page-slice-entry.js': `
 					import { mount, unmount, flushSync } from 'svelte';
 					import { page } from '$app/state';
-					import Page from '../src/routes/+page.svelte';
+					import PageHost from './PageHost.svelte';
 
 					let mounted = null;
 					const fetchQueue = [];
@@ -86,6 +97,9 @@ describe('+page.svelte interactive slice retention, refill, home reset, and stat
 									headers: { 'content-type': 'application/json' },
 								}),
 							);
+						}
+						if (url.startsWith('/api/jobs/') && typeof window.__mockJobHandler === 'function') {
+							return window.__mockJobHandler(url, init);
 						}
 						return originalFetch(input, init);
 					};
@@ -256,13 +270,17 @@ describe('+page.svelte interactive slice retention, refill, home reset, and stat
 							window.history.replaceState({}, '', initialUrl);
 							page.url = new URL(initialUrl, 'http://bookward.test');
 							page.shallow = null;
-							mounted = mount(Page, {
+							mounted = mount(PageHost, {
 								target,
 								props: {
-									data: createBaseData(overrides),
-									form: null,
+									initialData: createBaseData(overrides),
 								},
 							});
+							flushSync();
+						},
+						updateData(overrides = {}) {
+							if (!mounted) throw new Error('Scenario not mounted');
+							mounted.setData(createBaseData(overrides));
 							flushSync();
 						},
 						visibleCardTitles() {
@@ -925,5 +943,263 @@ describe('+page.svelte interactive slice retention, refill, home reset, and stat
 			{ action: '?/decide', status: 'recommended', id: '902', run_id: null },
 			{ action: '?/decide', status: 'saved', id: '902', run_id: null },
 		]);
+	});
+
+	it('retains prior Discover genres on untracked metadata reloads, starts cold-start runs when recommendedCandidateCount exceeds zero, and runs one personalization pass on sequential refreshes', async () => {
+		const outcome = await session.evaluate<{
+			initialGenres: string[];
+			afterUntrackedReloadGenres: string[];
+			afterUnhydratedGenres: string[];
+			afterEmptyPollFetches: string[];
+			afterCandidatePollFetches: string[];
+			afterCandidatePollTitles: string[];
+			afterSyncRefreshFetches: string[];
+			afterSyncRefreshTitles: string[];
+			afterJobRefreshFetches: string[];
+			afterJobRefreshTitles: string[];
+		}>(`(async () => {
+			const h = window.__harness;
+			h.clearLogs();
+
+			// 1) Initial tracked Discover SSR load with deep-catalog genres ('Mystery', 'Science Fiction')
+			//    not present on the visible card ('Fantasy' only).
+			h.mountScenario('/', {
+				recommendation_run_id: 'run-initial-1',
+				books: [
+					h.makeBook({
+						id: 1,
+						title: 'Top Fantasy Pick',
+						genres: ['Fantasy'],
+						recommendation_run_id: 'run-initial-1',
+					}),
+				],
+				recommendations_has_more: true,
+				recommendation_genres: ['Fantasy', 'Mystery', 'Science Fiction'],
+				recommendedCandidateCount: 25,
+				hydrated: { discover: true, saved: false, decisions: false, history: false },
+			});
+			const initialGenres = h.genreOptions();
+
+			// Untracked metadata-only reload (view=sources -> books: [], recommendation_run_id: '', recommendation_genres: [])
+			h.updateData({
+				recommendation_run_id: '',
+				books: [],
+				recommendations_has_more: false,
+				recommendation_genres: [],
+				recommendedCandidateCount: 25,
+				hydrated: { discover: true, saved: false, decisions: false, history: false },
+			});
+			const afterUntrackedReloadGenres = h.genreOptions();
+
+			// Navigating to an unhydrated Discover payload clears workspaceRecommendationGenres cleanly
+			h.updateData({
+				recommendation_run_id: '',
+				books: [],
+				recommendations_has_more: false,
+				recommendation_genres: [],
+				recommendedCandidateCount: 25,
+				hydrated: { discover: false, saved: false, decisions: false, history: false },
+			});
+			const afterUnhydratedGenres = h.genreOptions();
+
+			// 2) Cold-start empty Discover session: polling with recommendedCandidateCount: 0 stays idle,
+			//    then recommendedCandidateCount: 2 triggers a single tracked GET /api/recommendations run.
+			h.clearLogs();
+			h.mountScenario('/', {
+				recommendation_run_id: '',
+				books: [],
+				recommendations_has_more: false,
+				recommendation_genres: [],
+				recommendedCandidateCount: 0,
+				hydrated: { discover: true, saved: false, decisions: false, history: false },
+			});
+			await new Promise((r) => setTimeout(r, 20));
+			h.updateData({
+				recommendation_run_id: '',
+				books: [],
+				recommendations_has_more: false,
+				recommendation_genres: [],
+				recommendedCandidateCount: 0,
+				hydrated: { discover: true, saved: false, decisions: false, history: false },
+			});
+			await new Promise((r) => setTimeout(r, 20));
+			const afterEmptyPollFetches = [...h.fetchLog];
+
+			const resolveColdStart = h.enqueueDeferredFetch();
+			h.updateData({
+				recommendation_run_id: '',
+				books: [],
+				recommendations_has_more: false,
+				recommendation_genres: [],
+				recommendedCandidateCount: 2,
+				hydrated: { discover: true, saved: false, decisions: false, history: false },
+			});
+			await new Promise((r) => setTimeout(r, 20));
+			resolveColdStart({
+				items: [
+					h.makeBook({
+						id: 501,
+						title: 'Newly Scored Book',
+						genres: ['Science Fiction'],
+						recommendation_run_id: 'run-cold-start',
+					}),
+				],
+				has_more: false,
+				recommendation_run_id: 'run-cold-start',
+			});
+			await new Promise((r) => setTimeout(r, 25));
+			const afterCandidatePollFetches = [...h.fetchLog];
+			const afterCandidatePollTitles = h.visibleCardTitles();
+
+			// 3) Sequential Discover refresh via setPending("sync") on an empty session transitioning
+			//    to recommendedCandidateCount > 0 during refreshAll() executes ONE personalization pass.
+			h.clearLogs();
+			h.mountScenario('/', {
+				recommendation_run_id: '',
+				books: [],
+				recommendations_has_more: false,
+				recommendation_genres: [],
+				recommendedCandidateCount: 0,
+				hydrated: { discover: true, saved: false, decisions: false, history: false },
+			});
+			await new Promise((r) => setTimeout(r, 20));
+			window.__mockRefreshAll = async () => {
+				h.updateData({
+					recommendation_run_id: '',
+					books: [],
+					recommendations_has_more: false,
+					recommendation_genres: [],
+					recommendedCandidateCount: 3,
+					hydrated: { discover: true, saved: false, decisions: false, history: false },
+				});
+			};
+			const resolveSyncRun = h.enqueueDeferredFetch();
+			const syncForm = document.querySelector('form[action="?/runSync"]');
+			syncForm.requestSubmit();
+			await new Promise((r) => setTimeout(r, 30));
+			resolveSyncRun({
+				items: [
+					h.makeBook({
+						id: 601,
+						title: 'Single Pass Sync Pick',
+						genres: ['Mystery'],
+						recommendation_run_id: 'run-sync-single',
+					}),
+				],
+				has_more: false,
+				recommendation_run_id: 'run-sync-single',
+			});
+			await new Promise((r) => setTimeout(r, 30));
+			window.__mockRefreshAll = undefined;
+			const afterSyncRefreshFetches = [...h.fetchLog];
+			const afterSyncRefreshTitles = h.visibleCardTitles();
+
+			// 4) Settled score job via actionJobCoordinator.refreshDiscoverWorkspace on an empty session
+			//    transitioning to recommendedCandidateCount > 0 during refreshAll() executes ONE personalization pass.
+			h.clearLogs();
+			const scoreJobId = '11111111-1111-4111-8111-111111111111';
+			let notifyJobPolled;
+			const jobPolled = new Promise((r) => {
+				notifyJobPolled = r;
+			});
+			window.__mockJobHandler = () => {
+				notifyJobPolled?.();
+				return Promise.resolve(
+					new Response(
+						JSON.stringify({ id: scoreJobId, kind: 'score', status: 'completed' }),
+						{ status: 200, headers: { 'content-type': 'application/json' } },
+					),
+				);
+			};
+			window.__mockRefreshAll = async () => {
+				h.updateData({
+					recommendation_run_id: '',
+					books: [],
+					recommendations_has_more: false,
+					recommendation_genres: [],
+					recommendedCandidateCount: 4,
+					overviewJobs: {
+						active: false,
+						sync: false,
+						score: false,
+						source_ids: [],
+						job_ids: [],
+						entries: [],
+					},
+					hydrated: { discover: true, saved: false, decisions: false, history: false },
+				});
+			};
+			const resolveJobRun = h.enqueueDeferredFetch();
+			h.mountScenario('/', {
+				recommendation_run_id: '',
+				books: [],
+				recommendations_has_more: false,
+				recommendation_genres: [],
+				recommendedCandidateCount: 0,
+				overviewJobs: {
+					active: true,
+					sync: false,
+					score: true,
+					source_ids: [],
+					job_ids: [scoreJobId],
+					entries: [{ id: scoreJobId, kind: 'score', source_id: null }],
+				},
+				hydrated: { discover: true, saved: false, decisions: false, history: false },
+			});
+			await jobPolled;
+			await new Promise((r) => setTimeout(r, 30));
+			resolveJobRun({
+				items: [
+					h.makeBook({
+						id: 701,
+						title: 'Single Pass Job Pick',
+						genres: ['Fantasy'],
+						recommendation_run_id: 'run-job-single',
+					}),
+				],
+				has_more: false,
+				recommendation_run_id: 'run-job-single',
+			});
+			await new Promise((r) => setTimeout(r, 40));
+			window.__mockJobHandler = undefined;
+			window.__mockRefreshAll = undefined;
+			const afterJobRefreshFetches = [...h.fetchLog];
+			const afterJobRefreshTitles = h.visibleCardTitles();
+
+			return {
+				initialGenres,
+				afterUntrackedReloadGenres,
+				afterUnhydratedGenres,
+				afterEmptyPollFetches,
+				afterCandidatePollFetches,
+				afterCandidatePollTitles,
+				afterSyncRefreshFetches,
+				afterSyncRefreshTitles,
+				afterJobRefreshFetches,
+				afterJobRefreshTitles,
+			};
+		})()`);
+
+		expect(outcome.initialGenres).toEqual(['All genres', 'Fantasy', 'Mystery', 'Science Fiction']);
+		expect(outcome.afterUntrackedReloadGenres).toEqual([
+			'All genres',
+			'Fantasy',
+			'Mystery',
+			'Science Fiction',
+		]);
+		expect(outcome.afterUnhydratedGenres).toEqual([]);
+		expect(outcome.afterEmptyPollFetches).toEqual([]);
+		expect(outcome.afterCandidatePollFetches).toEqual([
+			'/api/recommendations?status=recommended&limit=24&offset=0',
+		]);
+		expect(outcome.afterCandidatePollTitles).toEqual(['Newly Scored Book']);
+		expect(outcome.afterSyncRefreshFetches).toEqual([
+			'/api/recommendations?status=recommended&limit=24&offset=0',
+		]);
+		expect(outcome.afterSyncRefreshTitles).toEqual(['Single Pass Sync Pick']);
+		expect(outcome.afterJobRefreshFetches).toEqual([
+			'/api/recommendations?status=recommended&limit=24&offset=0',
+		]);
+		expect(outcome.afterJobRefreshTitles).toEqual(['Single Pass Job Pick']);
 	});
 });

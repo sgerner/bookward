@@ -1,7 +1,10 @@
 import { fail, redirect } from '@sveltejs/kit';
 import type { Actions, PageServerLoad } from './$types';
+import { SESSION_COOKIE, sessionCookieOptions } from '#lib/server/cookies.js';
+import { parseEnrollError, type EnrollErrorCode } from '#lib/oidc-account-state.js';
 import { EngineError, engine, throwEngineUnavailable } from '#lib/server/engine.js';
 import { runPasswordConfirmedAction } from '#lib/server/password-reauth.js';
+import { setCurrentSessionToken } from '#lib/server/request-context.js';
 
 type Account = {
 	id: string;
@@ -15,12 +18,21 @@ type Account = {
 	locked_bucket_count?: number;
 	lockout_retry_after_seconds?: number;
 	has_restore_journal?: boolean;
+	has_recovery_hold?: boolean;
 };
 type UnattachedFencedProfile = {
 	profile_id: string;
 	profile_display_name?: string;
 	profile_status?: string;
 	has_restore_journal: boolean;
+	has_recovery_hold?: boolean;
+};
+type UnattachedHeldProfile = {
+	profile_id: string;
+	profile_display_name?: string;
+	profile_status?: string;
+	has_restore_journal?: boolean;
+	has_recovery_hold: boolean;
 };
 type IdentityBackupStatus = {
 	enabled: boolean;
@@ -28,6 +40,7 @@ type IdentityBackupStatus = {
 	retention_count?: number;
 	recovery_hold: boolean;
 	recovery_hold_at?: string | null;
+	retention_paused?: boolean;
 	last_success_at: string | null;
 	last_attempt_at: string | null;
 	last_error: string | null;
@@ -35,7 +48,10 @@ type IdentityBackupStatus = {
 	backups: Array<{ id: string; created_at: string; size_bytes: number }>;
 };
 const hasControlCharacters = (value: string) =>
-	[...value].some((character) => character.charCodeAt(0) < 32);
+	[...value].some((character) => {
+		const code = character.charCodeAt(0);
+		return code < 32 || code === 127;
+	});
 
 const failure = (
 	formId: string,
@@ -57,30 +73,10 @@ const failure = (
 	});
 };
 
-export type AdminEnrollErrorCode =
-	| '1'
-	| 'no_identity'
-	| 'mismatch'
-	| 'stale_auth'
-	| 'expired'
-	| 'rate_limited'
-	| 'unavailable';
-
-const ADMIN_ENROLL_ERROR_CODES = new Set<AdminEnrollErrorCode>([
-	'1',
-	'no_identity',
-	'mismatch',
-	'stale_auth',
-	'expired',
-	'rate_limited',
-	'unavailable'
-]);
+export type AdminEnrollErrorCode = EnrollErrorCode;
 
 function parseAdminEnrollError(raw: string | null): AdminEnrollErrorCode | false {
-	if (!raw) return false;
-	return ADMIN_ENROLL_ERROR_CODES.has(raw as AdminEnrollErrorCode)
-		? (raw as AdminEnrollErrorCode)
-		: '1';
+	return parseEnrollError(raw);
 }
 
 export const load: PageServerLoad = async ({ locals, url }) => {
@@ -92,6 +88,7 @@ export const load: PageServerLoad = async ({ locals, url }) => {
 	let result: {
 		accounts: Account[];
 		unattached_fenced_profiles?: UnattachedFencedProfile[];
+		unattached_held_profiles?: UnattachedHeldProfile[];
 	};
 	let rawIdentityBackup: IdentityBackupStatus | null;
 	let methods: {
@@ -104,6 +101,7 @@ export const load: PageServerLoad = async ({ locals, url }) => {
 			engine<{
 				accounts: Account[];
 				unattached_fenced_profiles?: UnattachedFencedProfile[];
+				unattached_held_profiles?: UnattachedHeldProfile[];
 			}>('/admin/accounts'),
 			engine<IdentityBackupStatus>('/admin/auth-backups').catch(() => null),
 			engine<{
@@ -119,8 +117,14 @@ export const load: PageServerLoad = async ({ locals, url }) => {
 		if (error instanceof EngineError && error.status === 403) throw redirect(303, '/');
 		throwEngineUnavailable(error);
 	}
-	const identityBackup = rawIdentityBackup
-		? { ...rawIdentityBackup, recovery_hold: Boolean(rawIdentityBackup.recovery_hold) }
+	const identityBackup: IdentityBackupStatus | null = rawIdentityBackup
+		? {
+				...rawIdentityBackup,
+				recovery_hold: Boolean(rawIdentityBackup.recovery_hold),
+				retention_paused: Boolean(
+					rawIdentityBackup.retention_paused ?? rawIdentityBackup.recovery_hold
+				)
+			}
 		: null;
 	const accounts = result.accounts.map((account) => {
 		const hasLocal =
@@ -130,7 +134,10 @@ export const load: PageServerLoad = async ({ locals, url }) => {
 		return {
 			...account,
 			username: hasLocal ? account.username : '',
-			has_local_username: hasLocal
+			has_local_username: hasLocal,
+			...(typeof account.has_recovery_hold === 'boolean'
+				? { has_recovery_hold: Boolean(account.has_recovery_hold) }
+				: {})
 		};
 	});
 	const unattached_fenced_profiles = Array.isArray(result.unattached_fenced_profiles)
@@ -138,11 +145,17 @@ export const load: PageServerLoad = async ({ locals, url }) => {
 				Boolean(item?.profile_id && item.has_restore_journal)
 			)
 		: [];
+	const unattached_held_profiles = Array.isArray(result.unattached_held_profiles)
+		? result.unattached_held_profiles.filter((item) =>
+				Boolean(item?.profile_id && item.has_recovery_hold)
+			)
+		: [];
 	const enrollmentVerified = Boolean(methods.enrollment_verified);
 	const recentAuthVerified = Boolean(methods.recent_auth_verified ?? enrollmentVerified);
 	return {
 		accounts,
 		...(unattached_fenced_profiles.length > 0 ? { unattached_fenced_profiles } : {}),
+		...(unattached_held_profiles.length > 0 ? { unattached_held_profiles } : {}),
 		current_user_id: locals.user.id,
 		identityBackup,
 		password_enabled: methods.password_enabled,
@@ -354,6 +367,103 @@ export const actions: Actions = {
 		return {
 			formId: 'deleteAccount',
 			message: `Account ${deletedLabel} deleted.`
+		};
+	},
+	setRole: async (event) => {
+		const { request, cookies, locals, url } = event;
+		const form = await request.formData();
+		const account_id = String(form.get('account_id') || '').trim();
+		const role = String(form.get('role') || '').trim();
+		const confirm_username = String(form.get('confirm_username') || '').trim();
+		const formId = account_id ? `setRole-${account_id}` : 'setRole';
+		if (!account_id) {
+			return fail(400, {
+				formId,
+				message: 'Choose a valid account.',
+				error: true as const,
+				fieldErrors: {}
+			});
+		}
+		if (role !== 'user' && role !== 'admin') {
+			return fail(400, {
+				formId,
+				message: 'Choose a valid account role.',
+				error: true as const,
+				fieldErrors: { role: 'Choose a valid account role.' }
+			});
+		}
+		const fieldErrors: Record<string, string> = {};
+		if (role === 'user' && !confirm_username) {
+			fieldErrors.confirm_username =
+				'Type the account identifier to confirm demoting this administrator.';
+		}
+		const outcome = await runPasswordConfirmedAction({
+			event,
+			form,
+			formId,
+			requireCurrentPassword: true,
+			fieldErrors,
+			validationMessage: (errors) =>
+				errors.confirm_username ?? errors.current_password ?? 'Account role could not be updated.',
+			fallbackMessage: 'Account role could not be updated.',
+			errorMatchers: [
+				{
+					status: 400,
+					pattern: /confirm demoting this administrator/i,
+					field: 'confirm_username'
+				}
+			],
+			execute: (current_password) =>
+				engine<{
+					updated: boolean;
+					account_id: string;
+					username: string;
+					has_local_username?: boolean;
+					display_name?: string;
+					role: 'user' | 'admin';
+					previous_role?: 'user' | 'admin';
+					revoked_sessions?: number;
+					session_token?: string;
+					max_age?: number;
+				}>(`/admin/accounts/${encodeURIComponent(account_id)}/role`, {
+					method: 'PUT',
+					body: JSON.stringify({
+						role,
+						current_password,
+						...(confirm_username ? { confirm_username } : {})
+					})
+				})
+		});
+		if (!outcome.ok) return outcome.failure;
+		const updated = outcome.data;
+		if (updated.session_token && typeof updated.max_age === 'number') {
+			cookies.set(
+				SESSION_COOKIE,
+				updated.session_token,
+				sessionCookieOptions(url, updated.max_age)
+			);
+			setCurrentSessionToken(updated.session_token);
+			if (locals?.user && locals.user.id === account_id) {
+				locals.user = { ...locals.user, role: updated.role };
+				if (updated.role !== 'admin') {
+					throw redirect(303, '/account');
+				}
+			}
+		}
+		const hasLocal =
+			typeof updated.has_local_username === 'boolean'
+				? updated.has_local_username
+				: Boolean(updated.username.trim()) &&
+					!updated.username.trim().toLowerCase().startsWith('oidc:');
+		const label = hasLocal
+			? updated.username
+			: updated.display_name?.trim() || 'SSO-only account';
+		return {
+			formId,
+			message:
+				updated.role === 'admin'
+					? `${label} is now an administrator.`
+					: `${label} is now a reader.`
 		};
 	},
 	createAuthBackup: async ({ setHeaders }) => {

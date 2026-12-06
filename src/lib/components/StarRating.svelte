@@ -11,6 +11,7 @@
 		size?: 'sm' | 'md';
 		busy?: boolean;
 		disabled?: boolean;
+		ariaDisabled?: boolean;
 		selectOnMove?: boolean;
 		groupKey?: string;
 		onchange?: (
@@ -29,6 +30,7 @@
 		size,
 		busy,
 		disabled = false,
+		ariaDisabled = false,
 		selectOnMove,
 		groupKey,
 		onchange,
@@ -113,6 +115,7 @@
 	}
 
 	function handleFineSelectChange(event: Event & { currentTarget: HTMLSelectElement }) {
+		if (ariaDisabled) return;
 		const raw = event.currentTarget.value;
 		if (!raw) {
 			if (normalizedValue !== null) {
@@ -129,6 +132,7 @@
 	}
 
 	function clearFromButton(trigger: HTMLElement) {
+		if (ariaDisabled) return;
 		if (onchange) {
 			onchange(null, trigger, true);
 			value = clearToNull ? null : 0;
@@ -159,6 +163,7 @@
 		describedBy={isFractional ? fractionalDescriptionId : undefined}
 		{busy}
 		{disabled}
+		{ariaDisabled}
 		columns={1}
 		selectOnMove={resolvedSelectOnMove}
 		clearable
@@ -175,6 +180,7 @@
 				type="button"
 				role="radio"
 				{disabled}
+				aria-disabled={ariaDisabled || undefined}
 				class={`star-rating-btn grid place-items-center disabled:cursor-not-allowed disabled:opacity-60 ${
 					resolvedSize === 'sm' ? 'size-9 rounded-lg text-base' : 'size-11 rounded-xl text-xl'
 				}`}
@@ -225,6 +231,7 @@
 	<select
 		id={fineSelectId}
 		{disabled}
+		aria-disabled={ariaDisabled || undefined}
 		aria-busy={busy}
 		data-rating-select={groupKey}
 		value={fineSelectValue}
@@ -251,6 +258,7 @@
 		<button
 			type="button"
 			{disabled}
+			aria-disabled={ariaDisabled || undefined}
 			aria-busy={busy}
 			data-rating-clear={groupKey}
 			class={`star-rating-clear btn btn-sm btn-reflow preset-tonal-surface ${

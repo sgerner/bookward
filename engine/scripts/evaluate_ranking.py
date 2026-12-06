@@ -25,7 +25,7 @@ from afterword_engine.event_reversals import (
     is_feedback_undone,
     parse_undo_feedback_event_id,
 )
-from afterword_engine.identity import ReadIdentityIndex, book_identity
+from afterword_engine.identity import ReadIdentityIndex
 from afterword_engine.ingestion import read_identity_rows_with_current_verified_work_ids
 from afterword_engine.scoring import document
 
@@ -59,7 +59,7 @@ def read_time(value):
             return datetime(year, month, 1, tzinfo=UTC) if 1000 <= year <= 9999 else None
         result = None
         try:
-            result = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            result = datetime.fromisoformat(raw)
         except ValueError:
             try:
                 result = datetime.strptime(raw, "%Y/%m/%d")
