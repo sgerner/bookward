@@ -4057,7 +4057,7 @@ def _normalize_stored_rfc2822_date(value: object) -> str | None:
     ):
         return None
     try:
-        datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        datetime.fromisoformat(raw)
         return None
     except ValueError:
         pass

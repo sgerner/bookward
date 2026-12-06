@@ -2889,7 +2889,7 @@ def is_api_token_expired(expires_at: str | None, *, now: datetime | None = None)
     if not cleaned:
         return True
     try:
-        parsed = datetime.fromisoformat(cleaned.replace(" ", "T").replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(cleaned)
     except ValueError:
         return True
     if parsed.tzinfo is None:
@@ -2962,9 +2962,7 @@ def resolve_api_token_expires_at(
             )
         )
     try:
-        parsed_dt = datetime.fromisoformat(
-            raw_expires.replace(" ", "T").replace("Z", "+00:00")
-        )
+        parsed_dt = datetime.fromisoformat(raw_expires)
     except ValueError as exc:
         raise ValueError(
             "Choose a custom expiration date between 1 and 366 days from today."
