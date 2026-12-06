@@ -23,7 +23,7 @@ ENGINE_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ENGINE_ROOT / 'scripts'))
 sys.path.insert(0, str(ENGINE_ROOT))
 
-from afterword_engine.identity import book_identity
+from afterword_engine.identity import book_row_author_identity_keys_readonly
 from afterword_engine.ranking import (
     _KERNEL_ESS_PRIOR,
     _KERNEL_FULL_HISTORY,
@@ -79,21 +79,34 @@ def scores_for_group(history, history_vectors, queries, query_vectors):
     sims = qvec @ hvec.T if len(history) else np.empty((len(queries), 0), dtype=np.float32)
     ratings = np.asarray([float(x.get('rating') or 0) for x in history], dtype=np.float64)
     read_days = np.asarray([_read_day(x.get('read_at')).toordinal() if _read_day(x.get('read_at')) else np.nan for x in history], dtype=np.float64)
-    positive_mask = ratings >= 4
-    negative_mask = (ratings > 0) & (ratings <= 2)
+    positive_mask = ratings >= 3.5
+    negative_mask = (ratings > 0) & (ratings <= 2.5)
     global_mean = float(ratings.mean()) if len(ratings) else 3.0
-    author_ratings = defaultdict(list)
-    for item, rating in zip(history, ratings):
-        author_ratings[book_identity('', item.get('author', ''))].append(float(rating))
-    base_authors = {key: values for key, values in author_ratings.items()}
+    author_history_indices = defaultdict(list)
+    for index, item in enumerate(history):
+        for author_key in book_row_author_identity_keys_readonly(item):
+            author_history_indices[author_key].append(index)
     outputs = {key: np.empty(len(queries), dtype=np.float64) for key in VARIANTS}
 
     for row, candidate in enumerate(queries):
         sim = sims[row].astype(np.float64)
         centered_sim = np.clip(sim - (float(sim.mean()) if len(sim) else 0.0) + .25, 0.0, 1.0) if len(sim) else sim
-        author = book_identity('', candidate.get('author', ''))
-        values = base_authors.get(author, [])
-        author_mean = float(np.mean(values)) if values else global_mean
+        candidate_authors = book_row_author_identity_keys_readonly(candidate)
+        if not candidate_authors:
+            values = []
+        elif len(candidate_authors) == 1:
+            only_author = next(iter(candidate_authors))
+            values = [float(ratings[index]) for index in author_history_indices.get(only_author, ())]
+        else:
+            matched_indices = sorted(
+                {
+                    index
+                    for author_key in candidate_authors
+                    for index in author_history_indices.get(author_key, ())
+                }
+            )
+            values = [float(ratings[index]) for index in matched_indices]
+        author_mean = sum(values) / len(values) if values else global_mean
         author_delta = ((len(values) * author_mean + 5 * global_mean) / (len(values) + 5) - global_mean) if values else 0.0
         stronger_author_delta = ((len(values) * author_mean + 3 * global_mean) / (len(values) + 3) - global_mean) if values else 0.0
         if len(sim) and np.any(sim > 0):
@@ -302,7 +315,7 @@ def bootstrap_auc_deltas(ratings, baseline_scores, candidate_scores, iterations,
     }
 
 
-def fit_evaluation(ratings, predictions, cuts, bootstrap_iterations, bootstrap_seed):
+def fit_evaluation(ratings, predictions, cuts, bootstrap_iterations, bootstrap_seed, *, minimum_history=MIN_HISTORY):
     train_stop, validation_stop = cuts
     usable = np.isfinite(predictions['current'])
     train = np.flatnonzero(usable & (np.arange(len(ratings)) < train_stop))
@@ -322,9 +335,9 @@ def fit_evaluation(ratings, predictions, cuts, bootstrap_iterations, bootstrap_s
         calibrated[name] = {'method': method, 'validation_mae': val_mae}
         val_results[name] = metrics(ratings[validation], scores[validation], model(scores[validation]))
     validation_ratings = ratings[validation]
-    if not np.any(validation_ratings >= 4):
+    if not np.any(validation_ratings >= 3.5):
         raise ValueError('Validation split contains no 4–5 star reads; balanced selection is undefined.')
-    if not np.any(validation_ratings <= 2):
+    if not np.any((validation_ratings > 0) & (validation_ratings <= 2.5)):
         raise ValueError('Validation split contains no 1–2 star reads; balanced selection is undefined.')
     if val_results['current']['auc_high_4plus'] is None:
         raise ValueError('Validation split cannot compute high AUC without both high and 1–3 star reads.')
@@ -359,7 +372,7 @@ def fit_evaluation(ratings, predictions, cuts, bootstrap_iterations, bootstrap_s
                       if high_delta is not None and low_delta is not None else None)
     return {
         'split': {'train': int(len(train)), 'validation': int(len(validation)), 'test': int(len(test)),
-                  'minimum_history': MIN_HISTORY,
+                  'minimum_history': int(minimum_history),
                   'protocol': 'whole-day 60/20/20 chronological split; expanding history with only strictly earlier read days; validation selects formula and calibrator; current and the validation-selected formula are evaluated on the latest 20%'},
         'validation_selection_objective': 'Maximize the unweighted mean of high 4–5 vs 1–3 AUC and low 1–2 vs 3–5 AUC; ties keep the first declared alternative; choose current if no alternative beats it.',
         'validation': val_results,
@@ -587,6 +600,7 @@ def main():
     parser.add_argument('--model', help='embedding model to evaluate')
     parser.add_argument('--bootstrap-iterations', type=int, default=2000)
     parser.add_argument('--bootstrap-seed', type=int, default=20260930)
+    parser.add_argument('--min-history', type=int, default=MIN_HISTORY)
     parser.add_argument(
         '--require-catalog-provenance',
         action='store_true',
@@ -595,19 +609,26 @@ def main():
     args = parser.parse_args()
     if args.bootstrap_iterations < 0:
         parser.error('--bootstrap-iterations must be non-negative')
+    if args.min_history < 1:
+        parser.error('--min-history must be at least 1')
 
     data = load_corpus(args.corpus)
     if args.require_catalog_provenance and data.get('candidates'):
         assess_candidate_provenance(data['candidates'], strict=True)
-    records, selected, excluded = prepare(data, args.backend, args.model)
-    items, vectors, ratings, dates, predictions, parity = replay(records)
-    cuts = whole_day_cuts(records)[1]
+    records, selected, excluded = prepare(
+        data, args.backend, args.model, min_history=args.min_history
+    )
+    items, vectors, ratings, dates, predictions, parity = replay(
+        records, min_history=args.min_history
+    )
+    cuts = whole_day_cuts(records, min_history=args.min_history)[1]
     fitted = fit_evaluation(
         ratings,
         predictions,
         cuts,
         bootstrap_iterations=args.bootstrap_iterations,
         bootstrap_seed=args.bootstrap_seed,
+        minimum_history=args.min_history,
     )
     fitted['algorithm_hypotheses'] = HYPOTHESES
     fitted['comparison_references'] = {
