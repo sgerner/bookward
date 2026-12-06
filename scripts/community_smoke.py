@@ -577,6 +577,7 @@ def main(
             AFTERWORD_AUTH_PASSWORD="",
             AFTERWORD_SERVICE_SECRET=service_id,
             AFTERWORD_SOURCE_SYNC_INTERVAL_HOURS="0",
+            AFTERWORD_ENABLE_BACKGROUND_LOOPS="false",
             AFTERWORD_EMBEDDING_BACKEND="local",
             AFTERWORD_EMBEDDING_MODEL="hashing-768",
             AFTERWORD_EMBEDDING_API_KEY="",

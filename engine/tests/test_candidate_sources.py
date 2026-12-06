@@ -258,10 +258,11 @@ def test_migration_backfills_candidate_sources_handles_null_and_dangling_sources
         == "2026-01-05 06:07:08"
     )
 
-    # Migration 36 recovers previously catalog-verified duplicate_identity candidates.
+    # Migration 36/42 recovers previously catalog-verified duplicate_identity candidates
+    # into 'new' when unscored (score <= 0) so they await scoring before entering Discover.
     assert (
         row("SELECT status FROM candidates WHERE id=?", (rejected_duplicate_cid,))["status"]
-        == "recommended"
+        == "new"
     )
     assert row(
         "SELECT quality_status,flags_json FROM candidate_quality WHERE candidate_id=?",
@@ -964,6 +965,8 @@ def test_scoring_work_lookup_serving_and_digest_include_shared_active_candidate(
         return httpx.Response(
             200,
             json={
+                "title": "Earlier Voyage",
+                "authors": [{"name": "Elena Vance"}],
                 "isbn_13": ["9780306406157"],
                 "works": [{"key": "/works/OL11111W"}],
             },
@@ -1678,7 +1681,8 @@ def test_coverless_higher_weight_scan_preserves_enabled_publisher_cover_and_batc
         _candidate_fields_complete,
     )
 
-    assert MIGRATIONS[-1][0] == 42
+    # This integration branch already includes PR #584/#585 migrations 43 and 44.
+    assert MIGRATIONS[-1][0] == 44
     monkeypatch.setattr("afterword_engine.main.enqueue_job", lambda *_args, **_kwargs: "job-stub")
 
     publisher_cover = "https://publisher.example/assets/covers/winter-harbor.jpg"
@@ -1821,4 +1825,3 @@ def test_coverless_higher_weight_scan_preserves_enabled_publisher_cover_and_batc
     sample_bulk = next(item for item in served_bulk if item["id"] == bulk_ids[-1])
     assert sample_bulk["source_url"] == "https://heavy-digest.example/picks/batch-419"
     assert sample_bulk["cover_url"] == publisher_cover
-
