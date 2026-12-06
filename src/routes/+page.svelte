@@ -5921,6 +5921,9 @@
               aria-disabled={isPending("sync")}
               aria-label="Refresh recommendations"
               aria-busy={isPending("sync")}
+              title={isPending("sync")
+                ? "Refreshing active feeds and recommendations…"
+                : "Refresh all active feeds and recommendations"}
               ><RefreshCw
                 size={17}
                 class={isPending("sync") ? "animate-spin" : ""}
@@ -6870,6 +6873,7 @@
                 profile={workspaceProfile}
                 {formState}
                 {activeView}
+                {restoreFenced}
                 {defaultSourceEnabled}
                 {activeSourceCount}
                 {sourceEnabled}

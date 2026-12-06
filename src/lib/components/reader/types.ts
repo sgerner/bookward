@@ -104,6 +104,7 @@ export type FormState =
       };
       opmlImport?: {
         imported: number;
+        reactivated?: number;
         duplicates: number;
         skipped: number;
         skipReasons: Array<{ url: string; reason: string }>;

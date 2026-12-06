@@ -13,6 +13,7 @@
     Sparkles,
     TriangleAlert,
     Upload,
+    X,
   } from "@lucide/svelte";
   import InlineAlert from "#lib/components/InlineAlert.svelte";
   import ProfileField from "#lib/components/ProfileField.svelte";
@@ -20,7 +21,17 @@
   import SwitchControl from "#lib/components/SwitchControl.svelte";
   import type { View } from "#lib/page-state.js";
   import { createSourceEditSubmit } from "#lib/reader-form-actions.js";
-  import { formatSourceScanStatus, sourceScanTone } from "#lib/source-health.js";
+  import {
+    formatSourceFilterStatus,
+    formatSourceScanStatus,
+    matchesSourceSearch,
+    matchesSourceStatusFilter,
+    normalizeSourceSearchQuery,
+    sortSourcesForTriage,
+    sourceNeedsAttention,
+    sourceScanTone,
+    type SourceStatusFilter,
+  } from "#lib/source-health.js";
   import type {
     ActionResponseData,
     FormState,
@@ -41,6 +52,7 @@
     profile,
     formState: formStateProp,
     activeView,
+    restoreFenced = false,
     defaultSourceEnabled,
     activeSourceCount,
     sourceEnabled,
@@ -60,6 +72,7 @@
     profile: PageProfile;
     formState: FormState;
     activeView: View;
+    restoreFenced?: boolean;
     defaultSourceEnabled: boolean;
     activeSourceCount: number;
     sourceEnabled: (source: { id: number; enabled: number }) => boolean;
@@ -99,6 +112,9 @@
     ),
   );
   let pasteText = $state("");
+  let sourceSearch = $state("");
+  let statusFilter = $state<SourceStatusFilter>("all");
+  let filterStatusImmediate = $state(false);
   let openSourceEditIds = $state(new Set<number>());
   let sourceEditDrafts = $state<Record<number, { label: string; url: string }>>(
     {},
@@ -122,6 +138,227 @@
   const pastedSources = $derived(
     sources.filter((source) => source.kind === "pasted"),
   );
+
+  const sortedPermanentSources = $derived(
+    sortSourcesForTriage(permanentSources, sourceEnabled),
+  );
+  const sortedOneTimeSources = $derived(
+    sortSourcesForTriage(oneTimeSources, sourceEnabled),
+  );
+  const sortedPastedSources = $derived(
+    sortSourcesForTriage(pastedSources, sourceEnabled),
+  );
+
+  const hasActiveSourceFilter = $derived(
+    Boolean(normalizeSourceSearchQuery(sourceSearch)) || statusFilter !== "all",
+  );
+
+  function sourceMatchesFilters(
+    source: PageSource,
+    query: string,
+    filter: SourceStatusFilter,
+  ): boolean {
+    return (
+      matchesSourceSearch(source, query) &&
+      matchesSourceStatusFilter(
+        {
+          enabled: sourceEnabled(source),
+          lastScannedAt: source.last_scanned_at,
+          lastStatus: source.last_status,
+        },
+        filter,
+      )
+    );
+  }
+
+  const defaultDemoSearchTarget = {
+    label: "Bookward demo books Bundled sample",
+    kind: "builtin",
+  };
+
+  const defaultSourceMatchesSearch = $derived(
+    matchesSourceSearch(defaultDemoSearchTarget, sourceSearch),
+  );
+  const showDefaultSource = $derived(
+    defaultSourceMatchesSearch &&
+      matchesSourceStatusFilter({ enabled: defaultSourceEnabled }, statusFilter),
+  );
+
+  const filteredPermanentSources = $derived(
+    sortedPermanentSources.filter((source) =>
+      sourceMatchesFilters(source, sourceSearch, statusFilter),
+    ),
+  );
+  const permanentAttentionSources = $derived(
+    filteredPermanentSources.filter(
+      (source) =>
+        sourceEnabled(source) &&
+        sourceNeedsAttention(source.last_scanned_at, source.last_status),
+    ),
+  );
+  const permanentHealthySources = $derived(
+    filteredPermanentSources.filter(
+      (source) =>
+        sourceEnabled(source) &&
+        !sourceNeedsAttention(source.last_scanned_at, source.last_status),
+    ),
+  );
+  const permanentPausedSources = $derived(
+    filteredPermanentSources.filter((source) => !sourceEnabled(source)),
+  );
+
+  const filteredOneTimeSources = $derived(
+    sortedOneTimeSources.filter((source) =>
+      sourceMatchesFilters(source, sourceSearch, statusFilter),
+    ),
+  );
+  const filteredPastedSources = $derived(
+    sortedPastedSources.filter((source) =>
+      sourceMatchesFilters(source, sourceSearch, statusFilter),
+    ),
+  );
+
+  const activeTriagePool = $derived(
+    activePanel === "one_time"
+      ? sortedOneTimeSources
+      : activePanel === "pasted"
+        ? sortedPastedSources
+        : sortedPermanentSources,
+  );
+  const includeDefaultInChipCounts = $derived(
+    activePanel === "permanent" || activePanel === "import",
+  );
+
+  function countForStatusChip(chip: SourceStatusFilter): number {
+    const matchingCustom = activeTriagePool.filter(
+      (source) =>
+        matchesSourceSearch(source, sourceSearch) &&
+        matchesSourceStatusFilter(
+          {
+            enabled: sourceEnabled(source),
+            lastScannedAt: source.last_scanned_at,
+            lastStatus: source.last_status,
+          },
+          chip,
+        ),
+    ).length;
+    const matchingDefault =
+      includeDefaultInChipCounts &&
+      defaultSourceMatchesSearch &&
+      matchesSourceStatusFilter({ enabled: defaultSourceEnabled }, chip)
+        ? 1
+        : 0;
+    return matchingCustom + matchingDefault;
+  }
+
+  const statusChips = $derived<
+    Array<{ value: SourceStatusFilter; label: string; count: number }>
+  >([
+    { value: "all", label: "All", count: countForStatusChip("all") },
+    { value: "active", label: "Active", count: countForStatusChip("active") },
+    {
+      value: "needs_attention",
+      label: "Needs attention",
+      count: countForStatusChip("needs_attention"),
+    },
+    { value: "paused", label: "Paused", count: countForStatusChip("paused") },
+  ]);
+
+  const triageStatusMessage = $derived.by(() => {
+    if (activePanel === "import") return "";
+    if (activePanel === "permanent") {
+      return formatSourceFilterStatus({
+        matchedCount:
+          filteredPermanentSources.length + (showDefaultSource ? 1 : 0),
+        totalCount: permanentSources.length + 1,
+        panelNoun: "permanent source",
+        hasActiveFilter: hasActiveSourceFilter,
+      });
+    }
+    if (activePanel === "one_time") {
+      return formatSourceFilterStatus({
+        matchedCount: filteredOneTimeSources.length,
+        totalCount: oneTimeSources.length,
+        panelNoun: "one-time import",
+        hasActiveFilter: hasActiveSourceFilter,
+      });
+    }
+    return formatSourceFilterStatus({
+      matchedCount: filteredPastedSources.length,
+      totalCount: pastedSources.length,
+      panelNoun: "pasted list",
+      hasActiveFilter: hasActiveSourceFilter,
+    });
+  });
+
+  function ensureListPanelForTriage(
+    nextQuery: string,
+    nextStatus: SourceStatusFilter,
+  ) {
+    if (activePanel !== "import") return;
+    const permanentMatches =
+      permanentSources.some((source) =>
+        sourceMatchesFilters(source, nextQuery, nextStatus),
+      ) ||
+      (matchesSourceSearch(defaultDemoSearchTarget, nextQuery) &&
+        matchesSourceStatusFilter(
+          { enabled: defaultSourceEnabled },
+          nextStatus,
+        ));
+    if (permanentMatches) {
+      activePanel = "permanent";
+    } else if (
+      oneTimeSources.some((source) =>
+        sourceMatchesFilters(source, nextQuery, nextStatus),
+      )
+    ) {
+      activePanel = "one_time";
+    } else if (
+      pastedSources.some((source) =>
+        sourceMatchesFilters(source, nextQuery, nextStatus),
+      )
+    ) {
+      activePanel = "pasted";
+    } else {
+      activePanel = "permanent";
+    }
+  }
+
+  function updateSourceSearch(nextValue: string, immediate = false) {
+    filterStatusImmediate = immediate;
+    sourceSearch = nextValue;
+    if (normalizeSourceSearchQuery(nextValue)) {
+      ensureListPanelForTriage(nextValue, statusFilter);
+    }
+  }
+
+  function selectStatusFilter(nextFilter: SourceStatusFilter) {
+    filterStatusImmediate = true;
+    statusFilter = nextFilter;
+    ensureListPanelForTriage(sourceSearch, nextFilter);
+  }
+
+  function clearSourceFilters() {
+    filterStatusImmediate = true;
+    sourceSearch = "";
+    statusFilter = "all";
+  }
+
+  function formatOpmlSummary(
+    opml: NonNullable<NonNullable<FormState>["opmlImport"]>,
+    separator: ", " | " · ",
+  ): string {
+    const reactivated = opml.reactivated ?? 0;
+    const parts = [`${opml.imported} added`];
+    if (reactivated > 0) {
+      parts.push(`${reactivated} reactivated`);
+    }
+    parts.push(
+      `${opml.duplicates} duplicate${opml.duplicates === 1 ? "" : "s"}`,
+      `${opml.skipped} skipped`,
+    );
+    return parts.join(separator);
+  }
 
   const pasteLineCount = $derived(
     pasteText
@@ -603,17 +840,119 @@
   </div>
 {/snippet}
 
-<section class="mb-6 flex min-w-0 flex-wrap items-end justify-between gap-3">
-  <h1
-    tabindex="-1"
-    data-view-heading
-    class="text-reflow text-4xl font-semibold tracking-tight text-surface-950-50 sm:text-5xl"
-  >
-    Choose your sources.
-  </h1>
-  <span class="badge preset-tonal-surface text-xs font-medium">
-    {activeSourceCount} active
-  </span>
+{#snippet defaultSourceRow()}
+  <div class="flex min-h-20 flex-wrap items-center gap-4 border-b border-surface-200-800 py-4 last:border-b-0">
+    <span class="grid size-10 shrink-0 place-items-center preset-tonal-tertiary">
+      <Sparkles size={18} />
+    </span>
+    <div class="min-w-0 flex-1 basis-[8rem]">
+      <h3 class="text-reflow font-medium text-surface-950-50">
+        Bookward demo books
+      </h3>
+      <span class="mt-0.5 block text-xs text-surface-600-400">Bundled sample</span>
+    </div>
+    <form
+      class="ml-auto shrink-0"
+      method="POST"
+      action="?/toggleDefault"
+      use:enhance={setPending("toggle-default", () => optimisticDefaultToggle())}
+    >
+      <ProfileField profileId={data.user?.profile_id} view={activeView} />
+      <SwitchControl
+        type="submit"
+        tone="primary"
+        checked={defaultSourceEnabled}
+        ariaLabel="Toggle Bookward demo books"
+        busy={isPending("toggle-default")}
+      />
+    </form>
+  </div>
+{/snippet}
+
+<section class="mb-6 space-y-4">
+  <div class="flex min-w-0 flex-wrap items-end justify-between gap-3">
+    <h1
+      tabindex="-1"
+      data-view-heading
+      class="text-reflow text-4xl font-semibold tracking-tight text-surface-950-50 sm:text-5xl"
+    >
+      Choose your sources.
+    </h1>
+    <div class="flex min-w-0 flex-wrap items-center gap-2">
+      <span class="badge preset-tonal-surface text-xs font-medium">
+        {activeSourceCount} active
+      </span>
+      <form
+        method="POST"
+        action="?/runSync"
+        use:enhance={setPending("sync")}
+      >
+        <ProfileField profileId={data.user?.profile_id} view={activeView} />
+        <button
+          type="submit"
+          class="btn btn-sm btn-reflow min-h-10 preset-tonal-primary"
+          disabled={restoreFenced || activeSourceCount === 0}
+          aria-disabled={restoreFenced || activeSourceCount === 0 || isPending("sync")}
+          aria-busy={isPending("sync")}
+        >
+          {#if isPending("sync")}
+            <RefreshCw size={15} class="animate-spin" />
+          {:else}
+            <RefreshCw size={15} />
+          {/if}
+          Refresh all
+        </button>
+      </form>
+    </div>
+  </div>
+
+  <div class="flex min-w-0 flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+    <div class="relative flex min-w-0 flex-1 items-center gap-1.5">
+      <label for="sources-search-input" class="sr-only">Search sources</label>
+      <Search
+        size={16}
+        aria-hidden="true"
+        class="pointer-events-none absolute left-3 text-surface-600-400"
+      />
+      <input
+        id="sources-search-input"
+        type="search"
+        value={sourceSearch}
+        oninput={(event) => updateSourceSearch(event.currentTarget.value)}
+        class="input min-h-11 w-full min-w-0 max-w-full pl-9 text-sm"
+        aria-label="Search sources"
+        placeholder="Search sources by name or URL"
+      />
+      {#if sourceSearch}
+        <button
+          type="button"
+          class="btn btn-icon btn-sm min-h-9 min-w-9 shrink-0 preset-tonal-surface"
+          aria-label="Clear source search"
+          onclick={() => updateSourceSearch("", true)}
+        >
+          <X size={15} />
+        </button>
+      {/if}
+    </div>
+
+    <div
+      class="flex min-w-0 flex-wrap items-center gap-1.5"
+      role="group"
+      aria-label="Filter sources by status"
+    >
+      {#each statusChips as chip (chip.value)}
+        <button
+          type="button"
+          class={`btn btn-sm btn-reflow min-h-9 ${statusFilter === chip.value ? "preset-filled-secondary-500" : "preset-tonal-surface"}`}
+          aria-pressed={statusFilter === chip.value}
+          onclick={() => selectStatusFilter(chip.value)}
+        >
+          <span>{chip.label}</span>
+          <span class="text-xs opacity-80">{chip.count}</span>
+        </button>
+      {/each}
+    </div>
+  </div>
 </section>
 
 <StatusRegion
@@ -622,10 +961,17 @@
     : formState?.pastedSourceImport
       ? `Imported ${formState.pastedSourceImport.imported} book${formState.pastedSourceImport.imported === 1 ? "" : "s"} from ${formState.pastedSourceImport.name}.`
       : formState?.opmlImport
-        ? `${formState.opmlImport.imported} added, ${formState.opmlImport.duplicates} duplicate${formState.opmlImport.duplicates === 1 ? "" : "s"}, ${formState.opmlImport.skipped} skipped.`
+        ? `${formatOpmlSummary(formState.opmlImport, ", ")}.`
         : ""}
   immediate
   paused={activeView !== "sources"}
+/>
+
+<StatusRegion
+  message={triageStatusMessage}
+  immediate={filterStatusImmediate}
+  contextKey={`sources-${activePanel}`}
+  paused={activeView !== "sources" || activePanel === "import"}
 />
 
 <div
@@ -641,7 +987,7 @@
       aria-controls="sources-active-panel"
       aria-selected={activePanel === tab.value}
       tabindex={activePanel === tab.value ? 0 : -1}
-      class={`text-reflow flex min-h-10 min-w-0 flex-1 items-center justify-center gap-1.5 px-3 py-2 text-sm font-medium transition sm:flex-none sm:px-4 ${activePanel === tab.value ? "preset-filled-primary-500 shadow-sm" : "text-surface-700-300 hover:preset-tonal-primary"}`}
+      class={`text-reflow flex min-h-10 min-w-0 flex-1 basis-[7rem] items-center justify-center gap-1.5 px-3 py-2 text-sm font-medium transition sm:flex-none sm:basis-auto sm:px-4 ${activePanel === tab.value ? "preset-filled-primary-500 shadow-sm" : "text-surface-700-300 hover:preset-tonal-primary"}`}
       onclick={() => (activePanel = tab.value)}
       onkeydown={(event) => handlePanelKeydown(event, tab.value)}
     >
@@ -688,7 +1034,7 @@
                 aria-controls="import-mode-panel"
                 aria-selected={importMode === mode.value}
                 tabindex={importMode === mode.value ? 0 : -1}
-                class={`text-reflow flex min-h-9 min-w-0 flex-1 items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium transition sm:flex-none sm:px-4 ${importMode === mode.value ? "preset-filled-secondary-500" : "text-surface-700-300 hover:preset-tonal-secondary"}`}
+                class={`text-reflow flex min-h-9 min-w-0 flex-1 basis-[6.5rem] items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium transition sm:flex-none sm:basis-auto sm:px-4 ${importMode === mode.value ? "preset-filled-secondary-500" : "text-surface-700-300 hover:preset-tonal-secondary"}`}
                 onclick={() => (importMode = mode.value)}
                 onkeydown={(event) => handleImportModeKeydown(event, mode.value)}
               >
@@ -1042,7 +1388,7 @@
                         class={`border-l-2 p-3 text-xs leading-5 ${formState.opmlImport.skipped > 0 ? "border-warning-500 preset-tonal-warning" : "border-success-500 preset-tonal-success"}`}
                       >
                         <p class="text-reflow font-medium">
-                          {formState.opmlImport.imported} added · {formState.opmlImport.duplicates} duplicate{formState.opmlImport.duplicates === 1 ? "" : "s"} · {formState.opmlImport.skipped} skipped
+                          {formatOpmlSummary(formState.opmlImport, " · ")}
                         </p>
                         {#if formState.opmlImport.skipReasons.length > 0}
                           <ul class="mt-2 space-y-1">
@@ -1105,43 +1451,62 @@
           </button>
         </form>
 
-        <div class="divide-y divide-surface-200-800">
-          <div class="flex min-h-20 flex-wrap items-center gap-4 py-4">
-            <span class="grid size-10 shrink-0 place-items-center preset-tonal-tertiary">
-              <Sparkles size={18} />
-            </span>
-            <div class="min-w-0 flex-1 basis-[8rem]">
-              <h3 class="text-reflow font-medium text-surface-950-50">
-                Bookward demo books
-              </h3>
-              <span class="mt-0.5 block text-xs text-surface-600-400">Bundled sample</span>
-            </div>
-            <form
-              class="ml-auto shrink-0"
-              method="POST"
-              action="?/toggleDefault"
-              use:enhance={setPending("toggle-default", () => optimisticDefaultToggle())}
-            >
-              <ProfileField profileId={data.user?.profile_id} view={activeView} />
-              <SwitchControl
-                type="submit"
-                tone="primary"
-                checked={defaultSourceEnabled}
-                ariaLabel="Toggle Bookward demo books"
-                busy={isPending("toggle-default")}
-              />
-            </form>
-          </div>
-          {#each permanentSources as source, index (source.id)}
-            {@render sourceRow(source, index)}
-          {/each}
-        </div>
-      {:else if activePanel === "one_time"}
-        {#if oneTimeSources.length}
+        {#if permanentAttentionSources.length || permanentHealthySources.length || permanentPausedSources.length || showDefaultSource}
           <div>
-            {#each oneTimeSources as source, index (source.id)}
+            {#each permanentAttentionSources as source, index (source.id)}
               {@render sourceRow(source, index)}
             {/each}
+            {#if showDefaultSource && defaultSourceEnabled}
+              {@render defaultSourceRow()}
+            {/if}
+            {#each permanentHealthySources as source, index (source.id)}
+              {@render sourceRow(source, permanentAttentionSources.length + index)}
+            {/each}
+            {#if showDefaultSource && !defaultSourceEnabled}
+              {@render defaultSourceRow()}
+            {/if}
+            {#each permanentPausedSources as source, index (source.id)}
+              {@render sourceRow(
+                source,
+                permanentAttentionSources.length + permanentHealthySources.length + index,
+              )}
+            {/each}
+          </div>
+        {:else}
+          <div class="py-8 text-center">
+            <p class="text-sm text-surface-600-400">
+              No permanent sources match these filters.
+            </p>
+            {#if hasActiveSourceFilter}
+              <button
+                type="button"
+                class="btn btn-sm btn-reflow min-h-9 mt-3 preset-tonal-secondary"
+                onclick={clearSourceFilters}
+              >
+                Clear filters
+              </button>
+            {/if}
+          </div>
+        {/if}
+      {:else if activePanel === "one_time"}
+        {#if filteredOneTimeSources.length}
+          <div>
+            {#each filteredOneTimeSources as source, index (source.id)}
+              {@render sourceRow(source, index)}
+            {/each}
+          </div>
+        {:else if oneTimeSources.length && hasActiveSourceFilter}
+          <div class="py-8 text-center">
+            <p class="text-sm text-surface-600-400">
+              No one-time imports match these filters.
+            </p>
+            <button
+              type="button"
+              class="btn btn-sm btn-reflow min-h-9 mt-3 preset-tonal-secondary"
+              onclick={clearSourceFilters}
+            >
+              Clear filters
+            </button>
           </div>
         {:else}
           <div class="py-8 text-center">
@@ -1157,11 +1522,24 @@
           </div>
         {/if}
       {:else}
-        {#if pastedSources.length}
+        {#if filteredPastedSources.length}
           <div>
-            {#each pastedSources as source, index (source.id)}
+            {#each filteredPastedSources as source, index (source.id)}
               {@render sourceRow(source, index)}
             {/each}
+          </div>
+        {:else if pastedSources.length && hasActiveSourceFilter}
+          <div class="py-8 text-center">
+            <p class="text-sm text-surface-600-400">
+              No pasted lists match these filters.
+            </p>
+            <button
+              type="button"
+              class="btn btn-sm btn-reflow min-h-9 mt-3 preset-tonal-secondary"
+              onclick={clearSourceFilters}
+            >
+              Clear filters
+            </button>
           </div>
         {:else}
           <div class="py-8 text-center">

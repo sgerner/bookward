@@ -141,6 +141,7 @@ from .opml import (
     OPML_FILENAME,
     OPML_MAX_BYTES,
     OPMLTooLargeError,
+    _canonical_url_key,
     export_sources_opml,
     import_opml_sources,
     shutdown_opml_resolver,
@@ -271,6 +272,7 @@ from .quality import (
     prepare_candidate_quality_batch,
     quality_summary,
     reconcile_hidden_candidates,
+    reconcile_reenabled_sources,
     _projected_verified_identity_row,
     active_decision_identity_index,
 )
@@ -9775,17 +9777,110 @@ def add_pasted_source(payload: PastedSourceIn):
 
 @app.post("/api/sources")
 def add_source(payload: SourceIn):
-    _reject_inline_nyt_key(str(payload.url))
-    try: validate_public_url(str(payload.url))
-    except ValueError as exc: raise HTTPException(400,safe_error_message(exc))
+    normalized_url = str(payload.url)
+    _reject_inline_nyt_key(normalized_url)
+    try:
+        validate_public_url(normalized_url)
+    except ValueError as exc:
+        raise HTTPException(400, safe_error_message(exc)) from exc
+    cleaned_name = payload.name.strip()
+    if len(cleaned_name) < 2 or len(cleaned_name) > 100:
+        raise HTTPException(400, "Source name must be between 2 and 100 characters")
+    canonical_target = _canonical_url_key(normalized_url)
+    filters_dict = payload.filters.model_dump()
+    filters_json = json.dumps(filters_dict)
+    reactivated = False
+    source_id: int | None = None
     with transaction() as con:
-        try: cursor=con.execute("INSERT INTO sources(name,url,enabled,weight,lifecycle,filters) VALUES(?,?,?,?,?,?)",(payload.name,str(payload.url),payload.enabled,payload.weight,payload.lifecycle,json.dumps(payload.filters.model_dump())))
-        except Exception as exc: raise HTTPException(409,"Source already exists") from exc
-        created = con.execute("SELECT * FROM sources WHERE id=?", (cursor.lastrowid,)).fetchone()
-    job_id = enqueue_job(f"source:{cursor.lastrowid}", dedupe=True) if payload.enabled else None
+        existing = con.execute(
+            "SELECT * FROM sources WHERE url=?",
+            (normalized_url,),
+        ).fetchone()
+        if existing is None:
+            for candidate_source in con.execute("SELECT * FROM sources").fetchall():
+                stored_url = str(candidate_source["url"] or "").strip()
+                if stored_url and _canonical_url_key(stored_url) == canonical_target:
+                    existing = candidate_source
+                    break
+        if existing is not None:
+            if (
+                existing["enabled"]
+                or not _is_custom_source(existing)
+                or not payload.enabled
+            ):
+                raise HTTPException(409, "Source already exists")
+            source_id = int(existing["id"])
+            reactivated = True
+            try:
+                if payload.lifecycle == "one_time":
+                    con.execute(
+                        "UPDATE sources SET name=?,url=?,enabled=1,weight=?,lifecycle=?,filters=?,"
+                        "last_scanned_at=NULL,last_attempted_at=NULL WHERE id=?",
+                        (
+                            cleaned_name,
+                            normalized_url,
+                            payload.weight,
+                            payload.lifecycle,
+                            filters_json,
+                            source_id,
+                        ),
+                    )
+                else:
+                    con.execute(
+                        "UPDATE sources SET name=?,url=?,enabled=1,weight=?,lifecycle=?,filters=? WHERE id=?",
+                        (
+                            cleaned_name,
+                            normalized_url,
+                            payload.weight,
+                            payload.lifecycle,
+                            filters_json,
+                            source_id,
+                        ),
+                    )
+            except sqlite3.IntegrityError as exc:
+                raise HTTPException(409, "Source already exists") from exc
+            reconcile_reenabled_sources(con, (source_id,))
+            created = con.execute(
+                "SELECT * FROM sources WHERE id=?", (source_id,)
+            ).fetchone()
+        else:
+            try:
+                cursor = con.execute(
+                    "INSERT INTO sources(name,url,enabled,weight,lifecycle,filters) VALUES(?,?,?,?,?,?)",
+                    (
+                        cleaned_name,
+                        normalized_url,
+                        payload.enabled,
+                        payload.weight,
+                        payload.lifecycle,
+                        filters_json,
+                    ),
+                )
+            except Exception as exc:
+                raise HTTPException(409, "Source already exists") from exc
+            source_id = int(cursor.lastrowid) if cursor.lastrowid is not None else None
+            created = con.execute(
+                "SELECT * FROM sources WHERE id=?", (source_id,)
+            ).fetchone()
+    if reactivated and source_id is not None:
+        _bump_source_scan_generation(source_id)
+        job_id = enqueue_followup_job(f"source:{source_id}")
+        return {
+            "id": source_id,
+            "reactivated": True,
+            "filters": filters_dict,
+            "job_id": job_id,
+            "source": _serialize_source(created) if created else None,
+            "candidate_eligibility": _candidate_eligibility_patches(),
+        }
+    job_id = (
+        enqueue_job(f"source:{source_id}", dedupe=True)
+        if payload.enabled and source_id is not None
+        else None
+    )
     return {
-        "id": cursor.lastrowid,
-        "filters": payload.filters.model_dump(),
+        "id": source_id,
+        "filters": filters_dict,
         "job_id": job_id,
         "source": _serialize_source(created) if created else None,
     }
@@ -9966,7 +10061,7 @@ async def _import_opml_request(
     )
 
     try:
-        return await asyncio.to_thread(
+        result = await asyncio.to_thread(
             import_opml_sources,
             content,
             lifecycle=lifecycle_literal,
@@ -9978,6 +10073,17 @@ async def _import_opml_request(
         raise HTTPException(413, safe_error_message(exc)) from exc
     except ValueError as exc:
         raise HTTPException(400, safe_error_message(exc)) from exc
+    reactivated_ids = result.get("reactivated_source_ids") or []
+    if reactivated_ids:
+        for reactivated_id in reactivated_ids:
+            _bump_source_scan_generation(int(reactivated_id))
+        result = {
+            **result,
+            "candidate_eligibility": await asyncio.to_thread(
+                _candidate_eligibility_patches
+            ),
+        }
+    return result
 
 
 @app.get("/api/sources/opml")
@@ -10027,13 +10133,13 @@ def _toggle_source_row(con, source_id: int, source) -> tuple[bool, int, int, int
         "WHERE id=?",
         (source_id,),
     )
-    recompute_candidate_sources(con, source_id=source_id)
     if not became_enabled:
+        recompute_candidate_sources(con, source_id=source_id)
         demoted_candidates = demote_orphaned_recommended_candidates(con, source_id=source_id)
         if _is_builtin_demo_source(source):
             purged_demo = purge_demo_reads(con)
     else:
-        reconcile_hidden_candidates(con)
+        reconcile_reenabled_sources(con, (source_id,))
     return (
         became_enabled,
         purged_demo,
