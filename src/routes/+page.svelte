@@ -2966,7 +2966,8 @@
         source.last_attempted_at &&
           (source.last_status === "empty:0" ||
             source.last_status === "filtered:0" ||
-            source.last_status === "unverified:0"),
+            source.last_status === "unverified:0" ||
+            source.last_status?.startsWith("deferred:")),
       )
     );
   }
@@ -3491,6 +3492,8 @@
       return "digest-retry";
     if (msg.startsWith("Running digest") || msg.startsWith("Digest is still running"))
       return "digest-run";
+    if (msg.startsWith("Quarantined book retry"))
+      return "catalog-audit-quarantine";
     if (msg.startsWith("Full catalog audit")) return "catalog-audit-full";
     if (msg.startsWith("Catalog audit")) return "catalog-audit-incremental";
     if (msg.includes("Recommendation refresh is still running"))
@@ -4487,7 +4490,8 @@
         source.last_attempted_at &&
         (source.last_status === "empty:0" ||
           source.last_status === "filtered:0" ||
-          source.last_status === "unverified:0")
+          source.last_status === "unverified:0" ||
+          source.last_status?.startsWith("deferred:"))
       )
     );
   }

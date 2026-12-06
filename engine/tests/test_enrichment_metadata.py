@@ -2179,14 +2179,7 @@ def test_concurrent_lookup_preserves_surviving_provider_when_other_fails(
         if failure_mode == "http_503"
         else "http_error"
     )
-    # The audit path (quality.py) keeps the coarser ``http_error`` status for 5xx.
-    expected_audit_failure_status = (
-        "request_error"
-        if failure_mode == "connect_error"
-        else "rate_limited"
-        if failure_mode == "http_429"
-        else "http_error"
-    )
+    expected_audit_failure_status = expected_failure_status
     expected_audit_flags = (
         ["catalog_provider_rate_limited", "catalog_provider_unavailable"]
         if failure_mode == "http_429"

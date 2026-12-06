@@ -38,6 +38,7 @@ from .covers import (
     _CATALOG_PROVIDER_FAILURE_STATUSES,
     _bounded_source_payload,
     _catalog_genres,
+    _classify_catalog_http_error,
     _clean_metadata_text,
     _field_provenance,
     _isbn_identifier_evidence,
@@ -984,8 +985,11 @@ async def _fetch_catalog_json(
         )
         fetch_trace["http_status"] = response.status_code
         if response.is_error:
+            classified = _classify_catalog_http_error(response)
             fetch_trace["status"] = (
-                "rate_limited" if response.status_code in rate_limit_statuses else "http_error"
+                "rate_limited"
+                if classified == "rate_limited" or response.status_code in rate_limit_statuses
+                else classified
             )
             return None
         try:
@@ -1081,7 +1085,7 @@ async def _open_library_match(
         params=params,
         trace=trace,
         request=_openlibrary_request,
-        rate_limit_statuses=frozenset(),
+        rate_limit_statuses={429},
     )
     if fetched is None:
         return None
@@ -1452,6 +1456,27 @@ async def _apple_books_match(
     )
 
 
+_RATE_LIMIT_PROBE_GATES: OrderedDict[
+    int, tuple[set[str], dict[str, asyncio.Lock], set[str]]
+] = OrderedDict()
+
+
+def _rate_limit_probe_state(
+    rate_limited_providers: set[str],
+) -> tuple[dict[str, asyncio.Lock], set[str]]:
+    key = id(rate_limited_providers)
+    existing = _RATE_LIMIT_PROBE_GATES.get(key)
+    if existing is not None and existing[0] is rate_limited_providers:
+        _RATE_LIMIT_PROBE_GATES.move_to_end(key)
+        return existing[1], existing[2]
+    locks: dict[str, asyncio.Lock] = {}
+    probed: set[str] = set()
+    _RATE_LIMIT_PROBE_GATES[key] = (rate_limited_providers, locks, probed)
+    while len(_RATE_LIMIT_PROBE_GATES) > 64:
+        _RATE_LIMIT_PROBE_GATES.popitem(last=False)
+    return locks, probed
+
+
 async def resolve_catalog_match(
     title: str,
     author: str,
@@ -1513,8 +1538,9 @@ async def resolve_catalog_match(
             author_override: str | None = None,
         ):
             provider_name = "openlibrary" if lookup_provider is _open_library_match else "google_books"
-            if rate_limited_providers is not None and provider_name in rate_limited_providers:
-                return None, [
+
+            def _skipped_trace() -> list[dict[str, Any]]:
+                return [
                     {
                         "provider": provider_name,
                         "fetched_at": _utc_now(),
@@ -1524,25 +1550,45 @@ async def resolve_catalog_match(
                         "skipped": True,
                     }
                 ]
-            kwargs: dict[str, Any] = (
-                {"google_books_api_key": google_books_api_key}
-                if lookup_provider is _google_books_match
-                else {}
-            )
-            if query_isbn and not isbn_arg:
-                kwargs["expected_isbn"] = query_isbn
-            provider_traces: list[dict[str, Any]] = []
-            result = await lookup_provider(
-                title,
-                author if author_override is None else author_override,
-                client,
-                isbn=isbn_arg,
-                trace=provider_traces,
-                pollution_flags=detected_pollution,
-                **kwargs,
-            )
-            _record_rate_limits(provider_traces)
-            return result, provider_traces
+
+            if rate_limited_providers is not None and provider_name in rate_limited_providers:
+                return None, _skipped_trace()
+
+            async def _run_provider():
+                kwargs: dict[str, Any] = (
+                    {"google_books_api_key": google_books_api_key}
+                    if lookup_provider is _google_books_match
+                    else {}
+                )
+                if query_isbn and not isbn_arg:
+                    kwargs["expected_isbn"] = query_isbn
+                provider_traces: list[dict[str, Any]] = []
+                result = await lookup_provider(
+                    title,
+                    author if author_override is None else author_override,
+                    client,
+                    isbn=isbn_arg,
+                    trace=provider_traces,
+                    pollution_flags=detected_pollution,
+                    **kwargs,
+                )
+                _record_rate_limits(provider_traces)
+                return result, provider_traces
+
+            if rate_limited_providers is not None:
+                probe_locks, probed_providers = _rate_limit_probe_state(rate_limited_providers)
+                if provider_name not in probed_providers:
+                    probe_lock = probe_locks.setdefault(provider_name, asyncio.Lock())
+                    async with probe_lock:
+                        if provider_name in rate_limited_providers:
+                            return None, _skipped_trace()
+                        if provider_name not in probed_providers:
+                            result, provider_traces = await _run_provider()
+                            probed_providers.add(provider_name)
+                            return result, provider_traces
+                if provider_name in rate_limited_providers:
+                    return None, _skipped_trace()
+            return await _run_provider()
 
         if query_isbn:
             # Query both providers concurrently so a strong identity record with
@@ -1624,18 +1670,7 @@ async def resolve_catalog_match(
             and not any(accepted(value) for value in matches)
             and (not query_isbn or primary_unavailable)
         ):
-            if rate_limited_providers is not None and "apple_books" in rate_limited_providers:
-                fetch_trace.append(
-                    {
-                        "provider": "apple_books",
-                        "fetched_at": _utc_now(),
-                        "query_kind": "title_author_ebook",
-                        "status": "rate_limited",
-                        "http_status": 429,
-                        "skipped": True,
-                    }
-                )
-            else:
+            async def _run_apple_fallback() -> None:
                 apple_match = await _apple_books_match(
                     title,
                     effective_author,
@@ -1667,6 +1702,41 @@ async def resolve_catalog_match(
                     _record_rate_limits()
                     if audio_match:
                         matches.append(audio_match)
+
+            def _append_skipped_apple_trace() -> None:
+                fetch_trace.append(
+                    {
+                        "provider": "apple_books",
+                        "fetched_at": _utc_now(),
+                        "query_kind": "title_author_ebook",
+                        "status": "rate_limited",
+                        "http_status": 429,
+                        "skipped": True,
+                    }
+                )
+
+            if rate_limited_providers is not None and "apple_books" in rate_limited_providers:
+                _append_skipped_apple_trace()
+            elif rate_limited_providers is not None:
+                probe_locks, probed_providers = _rate_limit_probe_state(rate_limited_providers)
+                ran_under_probe = False
+                if "apple_books" not in probed_providers:
+                    apple_lock = probe_locks.setdefault("apple_books", asyncio.Lock())
+                    async with apple_lock:
+                        if "apple_books" in rate_limited_providers:
+                            _append_skipped_apple_trace()
+                            ran_under_probe = True
+                        elif "apple_books" not in probed_providers:
+                            await _run_apple_fallback()
+                            probed_providers.add("apple_books")
+                            ran_under_probe = True
+                if not ran_under_probe:
+                    if "apple_books" in rate_limited_providers:
+                        _append_skipped_apple_trace()
+                    else:
+                        await _run_apple_fallback()
+            else:
+                await _run_apple_fallback()
 
         provider_unavailable = any(
             trace.get("status") in _CATALOG_PROVIDER_FAILURE_STATUSES
@@ -2463,7 +2533,7 @@ def candidate_quality_audit_eligibility(
         "OR (q.quality_status IN ('accepted','quarantine') "
         "AND (q.flags_json LIKE '%catalog_provider_unavailable%' "
         "OR (q.quality_status='accepted' AND q.flags_json LIKE '%catalog_primary_unavailable%')) "
-        "AND julianday(COALESCE(q.audited_at,q.updated_at))<=julianday(?)) "
+        "AND (q.audited_at IS NULL OR julianday(COALESCE(q.audited_at,q.updated_at))<=julianday(?))) "
         "OR (q.quality_status='accepted' AND q.provider='apple_books' "
         "AND COALESCE(q.work_id,'')='' AND COALESCE(q.provider_id,'')!='' "
         "AND (q.audited_at IS NULL OR julianday(COALESCE(q.audited_at,q.updated_at))<=julianday(?))) "
@@ -2628,7 +2698,7 @@ def _due_candidate_quality_page_rows(
         "q.provider AS q_provider,q.provider_id AS q_provider_id,q.work_id AS q_work_id,"
         "COALESCE(q.openlibrary_work_id,'') AS q_openlibrary_work_id,"
         "q.audited_at AS q_audited_at,q.metadata_provider AS q_metadata_provider,"
-        "CASE WHEN julianday(COALESCE(q.audited_at,q.updated_at))<=julianday(?) THEN 1 ELSE 0 END AS outage_due,"
+        "CASE WHEN q.audited_at IS NULL OR julianday(COALESCE(q.audited_at,q.updated_at))<=julianday(?) THEN 1 ELSE 0 END AS outage_due,"
         "CASE WHEN julianday(COALESCE(q.audited_at,q.updated_at))<=julianday(?) THEN 1 ELSE 0 END AS quarantine_due,"
         "CASE WHEN q.quality_status='accepted' AND COALESCE(q.audit_version,'')!=? "
         "AND TRIM(COALESCE(q.provider,''), ' ' || char(9,10,13))='' "
@@ -3362,7 +3432,11 @@ def _google_books_outage_retry_status(
 ) -> str:
     if not any(
         flag in flags
-        for flag in ("catalog_provider_unavailable", "catalog_provider_rate_limited")
+        for flag in (
+            "catalog_provider_unavailable",
+            "catalog_provider_rate_limited",
+            "catalog_primary_unavailable",
+        )
     ):
         return ""
     provenance = result.get("metadata_provenance")
@@ -3411,6 +3485,7 @@ def _store_result(
     audited_at = _utc_audit_timestamp()
 
     if plan["branch"] == "preserve_accepted_outage":
+        preserved_retry_status = _google_books_outage_retry_status(result, flags)
         con.execute(
             """UPDATE candidate_quality SET
                 flags_json=?,
@@ -3418,6 +3493,7 @@ def _store_result(
                 isbn13=CASE WHEN isbn13!='' THEN isbn13 ELSE ? END,
                 isbn10=CASE WHEN isbn10!='' THEN isbn10 ELSE ? END,
                 isbn_verified=CASE WHEN isbn_verified=1 THEN 1 ELSE ? END,
+                metadata_retry_status=CASE WHEN ?!='' THEN ? ELSE metadata_retry_status END,
                 audit_version=?,
                 audited_at=?,
                 updated_at=CURRENT_TIMESTAMP
@@ -3428,6 +3504,8 @@ def _store_result(
                 str(result.get("isbn13", "")),
                 str(result.get("isbn10", "")),
                 int(bool(result.get("isbn_verified"))),
+                preserved_retry_status,
+                preserved_retry_status,
                 QUALITY_VERSION,
                 audited_at,
                 candidate_id,
@@ -3570,7 +3648,15 @@ def _store_result(
         metadata_provider = existing_provider
         metadata_provider_id = existing_provider_id
 
-    is_transient_outage = int(bool(plan["transient_outage"]))
+    has_primary_fallback_outage = "catalog_primary_unavailable" in flags
+    is_transient_outage = int(
+        bool(plan["transient_outage"] or has_primary_fallback_outage)
+    )
+    accepted_retry_status = (
+        _google_books_outage_retry_status(result, flags)
+        if is_transient_outage
+        else ""
+    )
     initial_checked_at = None if is_transient_outage else audited_at
     initial_metadata_version = (
         "" if is_transient_outage else METADATA_NORMALIZATION_VERSION
@@ -3609,7 +3695,11 @@ def _store_result(
             audit_version=excluded.audit_version,
             metadata_provider=excluded.metadata_provider,
             metadata_provider_id=excluded.metadata_provider_id,
-            metadata_retry_status=CASE WHEN excluded.quality_status='accepted' THEN metadata_retry_status ELSE excluded.metadata_retry_status END,
+            metadata_retry_status=CASE
+                WHEN excluded.metadata_retry_status!='' THEN excluded.metadata_retry_status
+                WHEN ?=0 AND candidate_quality.metadata_retry_status IN ('google_books_transient','google_books_error') THEN ''
+                ELSE candidate_quality.metadata_retry_status
+            END,
             metadata_checked_at=CASE
                 WHEN ?=1 THEN candidate_quality.metadata_checked_at
                 ELSE COALESCE(candidate_quality.metadata_checked_at, excluded.metadata_checked_at)
@@ -3638,10 +3728,11 @@ def _store_result(
             QUALITY_VERSION,
             metadata_provider,
             metadata_provider_id,
-            "",
+            accepted_retry_status,
             initial_checked_at,
             initial_metadata_version,
             audited_at,
+            is_transient_outage,
             is_transient_outage,
             is_transient_outage,
             is_transient_outage,
@@ -5352,11 +5443,12 @@ def quality_summary(
         }
 
     flag_counts: dict[str, int] = {}
+    quarantine_outage_count = 0
     for item in _query_rows(
         con,
-        "SELECT flags_json, COUNT(*) AS count FROM candidate_quality "
+        "SELECT quality_status, flags_json, COUNT(*) AS count FROM candidate_quality "
         "WHERE flags_json IS NOT NULL AND flags_json != '' AND flags_json != '[]' "
-        "GROUP BY flags_json",
+        "GROUP BY quality_status, flags_json",
     ):
         row_count = int(item.get("count") or 0)
         if row_count <= 0:
@@ -5366,9 +5458,14 @@ def quality_summary(
         except (TypeError, ValueError, json.JSONDecodeError):
             flags = []
         if isinstance(flags, list):
-            for flag in flags:
-                key = str(flag)
+            normalized_flags = [str(flag) for flag in flags]
+            for key in normalized_flags:
                 flag_counts[key] = flag_counts.get(key, 0) + row_count
+            if str(item.get("quality_status") or "") == "quarantine" and (
+                "catalog_provider_unavailable" in normalized_flags
+                or "catalog_provider_rate_limited" in normalized_flags
+            ):
+                quarantine_outage_count += row_count
 
     sweep_state = _load_sweep_state_and_jobs(con)
     target_mode, target_cutoff = _resolve_sweep_remaining_scope(*sweep_state)
@@ -5397,6 +5494,7 @@ def quality_summary(
         "statuses": summary,
         "identifiers": identifiers,
         "flags": dict(sorted(flag_counts.items(), key=lambda item: (-item[1], item[0]))),
+        "quarantine_outage_count": quarantine_outage_count,
         "due": due_total,
         "due_breakdown": due_breakdown,
         "quarantine_retry_days": CATALOG_QUARANTINE_RETRY_DAYS,

@@ -43,6 +43,7 @@
   import {
     createCatalogQualityPoller,
     EMPTY_CATALOG_QUALITY,
+    getQuarantinedOutageCount,
     normalizeCatalogQuality,
     shouldPollCatalogAudit,
     type CatalogQuality,
@@ -677,6 +678,9 @@
       pending: counts.pending ?? 0,
     };
   });
+  const catalogOutageQuarantineCount = $derived(
+    getQuarantinedOutageCount(catalogQuality),
+  );
   const catalogAuditPercent = $derived(
     Math.round(Math.max(0, Math.min(1, catalogAudit.progress)) * 100),
   );
@@ -1945,7 +1949,9 @@
             ? "preset-tonal-error"
             : catalogAudit.active
               ? "preset-tonal-secondary"
-              : catalogAudit.remaining > 0
+              : catalogAudit.status === "paused" ||
+                  catalogAudit.remaining > 0 ||
+                  catalogOutageQuarantineCount > 0
                 ? "preset-tonal-warning"
                 : "preset-tonal-success"
         }`}
@@ -1958,6 +1964,8 @@
           Paused · {catalogAudit.remaining} left
         {:else if catalogAudit.remaining > 0}
           {catalogAudit.remaining} due
+        {:else if catalogOutageQuarantineCount > 0}
+          {catalogOutageQuarantineCount} deferred
         {:else}
           Up to date
         {/if}
@@ -1987,7 +1995,7 @@
         </strong>
       </div>
       <p class="text-xs text-surface-600-400">
-        {catalogStatusCounts.accepted} accepted · {catalogStatusCounts.quarantine} quarantined{#if catalogStatusCounts.pending > 0} · {catalogStatusCounts.pending} pending{/if}
+        {catalogStatusCounts.accepted} accepted · {catalogStatusCounts.quarantine} quarantined{#if catalogOutageQuarantineCount > 0}{" "}({catalogOutageQuarantineCount} provider outage){/if}{#if catalogStatusCounts.pending > 0}{" "}· {catalogStatusCounts.pending} pending{/if}
       </p>
       {#if catalogAudit.active}
         <div class="pt-1">
@@ -2050,6 +2058,45 @@
                 size={14}
                 class="animate-spin"
               />{:else}<RefreshCw size={14} />{/if} Retry
+          </button>
+        </form>
+      </div>
+    {/if}
+
+    {#if catalogStatusCounts.quarantine > 0}
+      <div
+        class="mt-4 flex flex-wrap items-center justify-between gap-3 border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm"
+      >
+        <div class="flex min-w-0 flex-1 basis-[12rem] items-start gap-2.5">
+          <TriangleAlert size={16} class="mt-0.5 shrink-0" />
+          <span class="min-w-0 flex-1 text-xs leading-5">
+            {#if catalogOutageQuarantineCount > 0}
+              Catalog provider outage deferred {catalogOutageQuarantineCount} {catalogOutageQuarantineCount === 1 ? "book" : "books"}. {profile.google_books_api_key_set
+                ? "Retry now to re-verify."
+                : "Retry now or add a Google Books key."}
+            {:else}
+              {catalogStatusCounts.quarantine} quarantined {catalogStatusCounts.quarantine === 1 ? "book" : "books"} waiting on the scheduled retry window.
+            {/if}
+          </span>
+        </div>
+        <form
+          method="POST"
+          action="?/retryCatalogAudit"
+          use:enhance={setPending("catalog-audit-quarantine")}
+        >
+          <ProfileField profileId={data.user?.profile_id} view={activeView} />
+          <input type="hidden" name="retryQuarantined" value="true" />
+          <button
+            class="btn btn-sm btn-reflow min-h-9 preset-filled-warning-500"
+            type="submit"
+            disabled={catalogAudit.active}
+            aria-disabled={isPending("catalog-audit-quarantine") || isCatalogAuditActive}
+            aria-busy={isPending("catalog-audit-quarantine")}
+          >
+            {#if isPending("catalog-audit-quarantine")}<RefreshCw
+                size={14}
+                class="animate-spin"
+              />{:else}<RefreshCw size={14} />{/if} Retry quarantined books
           </button>
         </form>
       </div>

@@ -22,6 +22,7 @@ export type CatalogQuality = {
     with_catalog_match: number;
   };
   flags: Record<string, number>;
+  quarantine_outage_count?: number;
   version: string;
   audit: CatalogAuditStatus;
 };
@@ -134,6 +135,12 @@ export function normalizeCatalogQuality(raw: unknown): CatalogQuality {
       flags[key] = value;
     }
   }
+  const quarantineOutageCount =
+    typeof record.quarantine_outage_count === "number" &&
+    Number.isFinite(record.quarantine_outage_count) &&
+    record.quarantine_outage_count >= 0
+      ? Math.floor(record.quarantine_outage_count)
+      : undefined;
   return {
     statuses,
     identifiers: {
@@ -154,6 +161,9 @@ export function normalizeCatalogQuality(raw: unknown): CatalogQuality {
           : 0,
     },
     flags,
+    ...(quarantineOutageCount !== undefined
+      ? { quarantine_outage_count: quarantineOutageCount }
+      : {}),
     version: typeof record.version === "string" ? record.version : "",
     audit: {
       status,
@@ -183,6 +193,38 @@ export function normalizeCatalogQuality(raw: unknown): CatalogQuality {
       can_retry: Boolean(auditRaw.can_retry || status === "failed"),
     },
   };
+}
+
+export function getQuarantinedOutageCount(
+  quality:
+    | Pick<CatalogQuality, "statuses" | "flags" | "quarantine_outage_count">
+    | null
+    | undefined,
+): number {
+  if (!quality) return 0;
+  const quarantineCount = quality.statuses.reduce(
+    (sum, item) =>
+      item.quality_status === "quarantine" && Number.isFinite(item.count)
+        ? sum + Math.max(0, Math.floor(item.count))
+        : sum,
+    0,
+  );
+  if (quarantineCount <= 0) return 0;
+  if (
+    typeof quality.quarantine_outage_count === "number" &&
+    Number.isFinite(quality.quarantine_outage_count)
+  ) {
+    return Math.min(
+      quarantineCount,
+      Math.max(0, Math.floor(quality.quarantine_outage_count)),
+    );
+  }
+  const providerOutageFlags = Math.max(
+    0,
+    Math.floor(quality.flags?.catalog_provider_unavailable ?? 0),
+    Math.floor(quality.flags?.catalog_provider_rate_limited ?? 0),
+  );
+  return Math.min(quarantineCount, providerOutageFlags);
 }
 
 export function shouldPollCatalogAudit(
