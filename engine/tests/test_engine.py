@@ -1520,6 +1520,449 @@ def test_parse_book_items_extracts_rss_and_atom_categories_and_strips_noise():
     ]
 
 
+def test_parse_book_items_extracts_entry_html_books_across_rss_atom_and_json_feeds_without_byline_pollution(
+    monkeypatch,
+):
+    rss = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"
+         xmlns:dc="http://purl.org/dc/elements/1.1/"
+         xmlns:content="http://purl.org/rss/1.0/modules/content/">
+      <channel>
+        <title>Speculative Dispatches</title>
+        <item>
+          <title>State of Speculative Publishing This Spring</title>
+          <dc:creator>Alex Journalist</dc:creator>
+          <description>&lt;p&gt;Industry notes and convention updates without book listings.&lt;/p&gt;</description>
+          <link>https://newsletter.example.test/posts/publishing-notes</link>
+        </item>
+        <item>
+          <title>10 Sci-Fi Books Arriving in February 2026</title>
+          <dc:creator>Alex Journalist</dc:creator>
+          <enclosure url="https://newsletter.example.test/images/roundup-banner.jpg" type="image/jpeg" length="12000" />
+          <description>Here are the biggest releases arriving this month.</description>
+          <category>Science Fiction</category>
+          <category>Books</category>
+          <content:encoded><![CDATA[
+            <h3><a href="https://bookshop.org/p/books/loss-protocol">Loss Protocol</a> by Paul McAuley (February 12th)</h3>
+            <p>Deep-space salvage goes wrong.</p>
+            <article class="book-card">
+              <h3 class="book-title"><a href="/books/guardian">A Guardian and a Thief</a></h3>
+              <span class="author-name">by Megha Majumdar</span>
+              <span class="genre-tag">Literary Fiction</span>
+              <div class="description"><p>Loyalty and survival in a flooded city.</p></div>
+              <img data-lazy-src="/covers/guardian.jpg" src="data:image/svg+xml;base64,placeholder" />
+            </article>
+          ]]></content:encoded>
+          <link>https://newsletter.example.test/2026/02/february-books</link>
+        </item>
+        <item>
+          <title>Midweek Classic Spotlight</title>
+          <dc:creator>Alex Journalist</dc:creator>
+          <enclosure url="https://newsletter.example.test/covers/dune.jpg" type="image/jpeg" length="14000" />
+          <category>Classic Science Fiction</category>
+          <description>&amp;lt;script type=&amp;quot;application/ld+json&amp;quot;&amp;gt;{&amp;quot;@context&amp;quot;:&amp;quot;https://schema.org&amp;quot;,&amp;quot;@type&amp;quot;:&amp;quot;Book&amp;quot;,&amp;quot;name&amp;quot;:&amp;quot;Dune&amp;quot;,&amp;quot;isbn&amp;quot;:&amp;quot;9780441172719&amp;quot;}&amp;lt;/script&amp;gt;&amp;lt;p&amp;gt;Paul Atreides arrives on Arrakis.&amp;lt;/p&amp;gt;</description>
+          <link>https://newsletter.example.test/posts/dune-spotlight</link>
+        </item>
+        <item>
+          <title>Book Review: Piranesi by Susanna Clarke</title>
+          <dc:creator>Alex Journalist</dc:creator>
+          <description>A boundless House of statues and tides.</description>
+          <category>Fantasy</category>
+          <link>https://newsletter.example.test/reviews/piranesi</link>
+        </item>
+        <item>
+          <title>The Left Hand of Darkness</title>
+          <author_name>Ursula K. Le Guin</author_name>
+          <book_description>An envoy visits the winter planet Gethen.</book_description>
+          <content:encoded><![CDATA[<h3>Compared with Ancillary Justice by Ann Leckie</h3><p>Comparative review note.</p>]]></content:encoded>
+          <link>https://newsletter.example.test/books/gethen</link>
+        </item>
+      </channel>
+    </rss>"""
+
+    monkeypatch.setattr(settings, "source_max_items", 2)
+    capped_rss = parse_book_items(
+        rss, "application/rss+xml", "https://newsletter.example.test/rss.xml"
+    )
+    assert [(item["title"], item["author"]) for item in capped_rss] == [
+        ("A Guardian and a Thief", "Megha Majumdar"),
+        ("Loss Protocol", "Paul McAuley"),
+    ]
+
+    monkeypatch.setattr(settings, "source_max_items", 250)
+    rss_items = parse_book_items(
+        rss, "application/rss+xml", "https://newsletter.example.test/rss.xml"
+    )
+    assert [(item["title"], item["author"]) for item in rss_items] == [
+        ("A Guardian and a Thief", "Megha Majumdar"),
+        ("Loss Protocol", "Paul McAuley"),
+        ("Dune", "Unknown author"),
+        ("Piranesi", "Susanna Clarke"),
+        ("The Left Hand of Darkness", "Ursula K. Le Guin"),
+    ]
+    by_title = {item["title"]: item for item in rss_items}
+    assert by_title["Loss Protocol"]["release_date"] == "2026-02-12"
+    assert by_title["Loss Protocol"]["cover_url"] == ""
+    assert by_title["Loss Protocol"]["description"] == "Deep-space salvage goes wrong."
+    assert by_title["Loss Protocol"]["genres"] == ["Science Fiction"]
+    assert by_title["A Guardian and a Thief"]["cover_url"] == "https://newsletter.example.test/covers/guardian.jpg"
+    assert by_title["A Guardian and a Thief"]["source_url"] == "https://newsletter.example.test/books/guardian"
+    assert by_title["A Guardian and a Thief"]["genres"] == ["Literary Fiction"]
+    assert by_title["Dune"]["isbn13"] == "9780441172719"
+    assert by_title["Dune"]["cover_url"] == "https://newsletter.example.test/covers/dune.jpg"
+    assert by_title["Dune"]["description"] == "Paul Atreides arrives on Arrakis."
+    assert by_title["Dune"]["genres"] == ["Classic Science Fiction"]
+
+    atom = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <feed xmlns="http://www.w3.org/2005/Atom">
+      <title>Transfer Orbit</title>
+      <entry>
+        <title>Weekly Streaming Adaptation Notes</title>
+        <author><name>Andrew Liptak</name></author>
+        <link href="https://www.andrewliptak.com/streaming-notes/" />
+        <summary>Adaptation news without book picks.</summary>
+      </entry>
+      <entry>
+        <title>New Science Fiction Books Out This Week</title>
+        <author><name>Andrew Liptak</name></author>
+        <link href="https://www.andrewliptak.com/new-scifi-books-2026/" />
+        <category term="Science Fiction" />
+        <content type="xhtml">
+          <div xmlns="http://www.w3.org/1999/xhtml">
+            <h3><a href="https://bookshop.org/p/books/orbital">Orbital</a> by Samantha Harvey</h3>
+            <p>Six astronauts orbit Earth over twenty-four hours.</p>
+            <h3><a href="https://bookshop.org/p/books/translation-state">Translation State</a> by Ann Leckie</h3>
+            <p>An interstellar mystery of identity and diplomacy.</p>
+          </div>
+        </content>
+      </entry>
+    </feed>"""
+    atom_roundup = parse_book_items(
+        atom, "application/atom+xml", "https://www.andrewliptak.com/atom.xml"
+    )
+    assert [(item["title"], item["author"], item["genres"]) for item in atom_roundup] == [
+        ("Orbital", "Samantha Harvey", ["Science Fiction"]),
+        ("Translation State", "Ann Leckie", ["Science Fiction"]),
+    ]
+
+    json_feed = {
+        "version": "https://jsonfeed.org/version/1.1",
+        "title": "Book Newsletter",
+        "authors": [{"name": "Desk Editor"}],
+        "home_page_url": "https://newsletter.example.test/",
+        "feed_url": "https://newsletter.example.test/feed.json",
+        "items": [
+            {
+                "id": "thread-1",
+                "title": "Open Subscriber Discussion Thread",
+                "content_html": "<p>Tell us what you are reading this weekend.</p>",
+                "url": "/posts/open-thread",
+            },
+            {
+                "id": "roundup-1",
+                "title": "Spring Fantasy & Speculative Preview",
+                "image": "/banners/spring-roundup.jpg",
+                "summary": "Two standout speculative releases to preorder.",
+                "tags": ["Fantasy", "Book Reviews"],
+                "url": "/posts/spring-preview",
+                "content_html": (
+                    "<section>"
+                    "<h3><a href='/books/call-and-response'>Call and Response</a></h3>"
+                    "<h4>Christopher Caldwell. Neon Hemlock, $28 (188p) ISBN 978-1-966503-14-9</h4>"
+                    "<p>Stories of the fantastic.</p>"
+                    "<h3><a href='https://bookshop.org/p/books/spear'>The Spear Cuts Through Water</a> by Simon Jimenez</h3>"
+                    "<p>A mythic journey across a fallen empire.</p>"
+                    "</section>"
+                ),
+            },
+            {
+                "id": "review-1",
+                "title": "Review of Martyr! by Kaveh Akbar",
+                "authors": [{"name": "Desk Editor"}],
+                "summary": "A poet searches for meaning across art and grief.",
+                "url": "/reviews/martyr",
+                "tags": ["Literary Fiction"],
+            },
+        ],
+    }
+    json_items = parse_book_items(
+        json.dumps(json_feed).encode("utf-8"),
+        "application/feed+json",
+        "https://newsletter.example.test/feed.json",
+    )
+    assert [(item["title"], item["author"]) for item in json_items] == [
+        ("Call and Response", "Christopher Caldwell"),
+        ("The Spear Cuts Through Water", "Simon Jimenez"),
+        ("Martyr!", "Kaveh Akbar"),
+    ]
+    assert json_items[0]["isbn13"] == "9781966503149"
+    assert json_items[0]["cover_url"] == ""
+    assert json_items[0]["description"] == "Stories of the fantastic."
+    assert json_items[0]["genres"] == ["Fantasy"]
+    assert json_items[1]["cover_url"] == ""
+    assert json_items[1]["genres"] == ["Fantasy"]
+    assert json_items[2]["author"] == "Kaveh Akbar"
+
+
+@respx.mock
+def test_roundup_feeds_autodiscover_and_pass_opml_sync_verification(database, monkeypatch):
+    from afterword_engine.quality import APPLE_BOOKS_SEARCH, audit_candidates
+
+    dns_map = {
+        "www.andrewliptak.com": "93.184.216.34",
+        "andrewliptak.com": "93.184.216.34",
+        "dispatches.example.test": "93.184.216.35",
+        "shelf.example.test": "93.184.216.36",
+    }
+
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        ip = dns_map.get(str(host).lower().rstrip("."), "93.184.216.34")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+
+    with transaction() as con:
+        con.execute("UPDATE sources SET enabled=0 WHERE kind='web'")
+        con.execute("DELETE FROM candidates")
+
+    editorial_rss = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"
+         xmlns:dc="http://purl.org/dc/elements/1.1/"
+         xmlns:content="http://purl.org/rss/1.0/modules/content/">
+      <channel>
+        <title>Transfer Orbit</title>
+        <link>https://www.andrewliptak.com/</link>
+        <item>
+          <title>Convention Schedule and Travel Notes</title>
+          <dc:creator>Andrew Liptak</dc:creator>
+          <description>&lt;p&gt;Panels and travel plans for the month.&lt;/p&gt;</description>
+          <link>https://www.andrewliptak.com/convention-schedule/</link>
+        </item>
+        <item>
+          <title>New Sci-Fi and Fantasy Books in February 2026</title>
+          <dc:creator>Andrew Liptak</dc:creator>
+          <link>https://www.andrewliptak.com/sci-fi-books-february-2026/</link>
+          <category>Science Fiction</category>
+          <content:encoded><![CDATA[
+            <h3><a href="https://bookshop.org/p/books/loss-protocol">Loss Protocol</a> by Paul McAuley (February 12th)</h3>
+            <p>Deep-space mystery aboard an abandoned station.</p>
+            <script type="application/ld+json">
+              {"@context": "https://schema.org", "@type": "Book", "name": "Dune", "isbn": "9780441172719"}
+            </script>
+          ]]></content:encoded>
+        </item>
+      </channel>
+    </rss>"""
+
+    essays_only_rss = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/">
+      <channel>
+        <title>Editorial Essays</title>
+        <item>
+          <title>Why Science Fiction Television Budgets Changed</title>
+          <dc:creator>Andrew Liptak</dc:creator>
+          <description>Commentary without books.</description>
+          <link>https://www.andrewliptak.com/tv-budgets/</link>
+        </item>
+      </channel>
+    </rss>"""
+
+    respx.get("https://93.184.216.34/").mock(
+        return_value=httpx.Response(
+            200,
+            headers={"content-type": "text/html; charset=utf-8"},
+            text=(
+                "<html><head>"
+                "<link rel='alternate' type='application/rss+xml' href='/essays.xml' />"
+                "<link rel='alternate' type='application/rss+xml' href='/rss.xml' />"
+                "</head><body><h1>Transfer Orbit</h1><p>Speculative fiction newsletter.</p></body></html>"
+            ),
+        )
+    )
+    respx.get("https://93.184.216.34/essays.xml").mock(
+        return_value=httpx.Response(
+            200, headers={"content-type": "application/rss+xml"}, content=essays_only_rss
+        )
+    )
+    respx.get("https://93.184.216.34/rss.xml").mock(
+        return_value=httpx.Response(
+            200, headers={"content-type": "application/rss+xml"}, content=editorial_rss
+        )
+    )
+    respx.get("https://93.184.216.35/feed.json").mock(
+        return_value=httpx.Response(
+            200,
+            headers={"content-type": "application/feed+json"},
+            text=json.dumps(
+                {
+                    "version": "https://jsonfeed.org/version/1.1",
+                    "title": "Weekend Book Roundup",
+                    "authors": [{"name": "Newsletter Critic"}],
+                    "items": [
+                        {
+                            "id": "housekeeping",
+                            "title": "Holiday Mailbag",
+                            "content_html": "<p>Reader questions and schedule updates.</p>",
+                            "url": "https://dispatches.example.test/posts/mailbag",
+                        },
+                        {
+                            "id": "roundup",
+                            "title": "Two Must-Read Fantasy Novels",
+                            "url": "https://dispatches.example.test/posts/two-novels",
+                            "content_html": (
+                                "<h3><a href='https://bookshop.org/p/books/piranesi'>Piranesi</a> by Susanna Clarke</h3>"
+                                "<p>A house of infinite halls and statues.</p>"
+                                "<h3><a href='https://bookshop.org/p/books/loss-protocol'>Loss Protocol</a> by Paul McAuley</h3>"
+                                "<p>Deep-space mystery.</p>"
+                            ),
+                        },
+                    ],
+                }
+            ),
+        )
+    )
+    respx.get("https://93.184.216.36/atom.xml").mock(
+        return_value=httpx.Response(
+            200,
+            headers={"content-type": "application/atom+xml"},
+            content=b"""<?xml version="1.0" encoding="UTF-8"?>
+            <feed xmlns="http://www.w3.org/2005/Atom">
+              <title>Reader Shelf</title>
+              <entry>
+                <title>Orbital</title>
+                <author><name>Samantha Harvey</name></author>
+                <link href="https://shelf.example.test/books/orbital" />
+                <summary>Six astronauts circle Earth.</summary>
+              </entry>
+            </feed>""",
+        )
+    )
+
+    def ol_handler(request: httpx.Request) -> httpx.Response:
+        params = dict(request.url.params)
+        query_blob = " ".join(str(v) for v in params.values())
+        if params.get("isbn") == "9780441172719" or "Dune" in query_blob:
+            return httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "/works/OL893415W",
+                            "title": "Dune",
+                            "author_name": ["Frank Herbert"],
+                            "isbn": ["9780441172719"],
+                        }
+                    ]
+                },
+            )
+        if "Loss Protocol" in query_blob:
+            return httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "/works/OL900001W",
+                            "title": "Loss Protocol",
+                            "author_name": ["Paul McAuley"],
+                            "isbn": ["9781399610001"],
+                        }
+                    ]
+                },
+            )
+        if "Piranesi" in query_blob:
+            return httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "/works/OL20856847W",
+                            "title": "Piranesi",
+                            "author_name": ["Susanna Clarke"],
+                            "isbn": ["9781635575637"],
+                        }
+                    ]
+                },
+            )
+        if "Orbital" in query_blob:
+            return httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "/works/OL900002W",
+                            "title": "Orbital",
+                            "author_name": ["Samantha Harvey"],
+                            "isbn": ["9780802161543"],
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"docs": []})
+
+    respx.get(OPEN_LIBRARY_SEARCH).mock(side_effect=ol_handler)
+    respx.get(url__regex=r"^https://openlibrary\.org/works/OL\d+W\.json$").mock(
+        return_value=httpx.Response(200, json={"description": "Catalog work description."})
+    )
+    respx.get(GOOGLE_BOOKS_SEARCH).mock(return_value=httpx.Response(200, json={"items": []}))
+    respx.get(APPLE_BOOKS_SEARCH).mock(return_value=httpx.Response(200, json={"results": []}))
+
+    preview = asyncio.run(preview_source("https://www.andrewliptak.com/"))
+    assert preview["url"] == "https://www.andrewliptak.com/rss.xml"
+    assert preview["count"] == 2
+    assert [(item["title"], item["author"]) for item in preview["sample"]] == [
+        ("Dune", "Unknown author"),
+        ("Loss Protocol", "Paul McAuley"),
+    ]
+
+    opml_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <opml version="2.0">
+      <body>
+        <outline type="rss" text="Transfer Orbit" xmlUrl="https://www.andrewliptak.com/rss.xml" />
+        <outline type="rss" text="Weekend Roundup" xmlUrl="https://dispatches.example.test/feed.json" />
+        <outline type="rss" text="Reader Shelf" xmlUrl="https://shelf.example.test/atom.xml" />
+      </body>
+    </opml>"""
+
+    headers = authenticated_headers()
+    with TestClient(app) as client:
+        imported = client.post(
+            "/api/sources/opml",
+            headers=headers,
+            files={"file": ("roundups.opml", opml_xml, "text/x-opml")},
+        )
+        assert imported.status_code == 200, imported.text
+        source_ids = tuple(imported.json()["source_ids"])
+        assert len(source_ids) == 3
+
+    sync_result = asyncio.run(handle_job("sync"))
+    assert not sync_result["errors"]
+    asyncio.run(audit_candidates(only_pending=False))
+    main.sync_post_audit_source_health()
+
+    source_statuses = {
+        item["name"]: item["last_status"]
+        for item in rows("SELECT name, last_status FROM sources WHERE id IN (?,?,?)", source_ids)
+    }
+    assert source_statuses == {
+        "Transfer Orbit": "ok:2",
+        "Weekend Roundup": "ok:2",
+        "Reader Shelf": "ok:1",
+    }
+    stored = {
+        (item["title"], item["author"]): item["quality_status"]
+        for item in rows(
+            "SELECT c.title, c.author, q.quality_status "
+            "FROM candidates c JOIN candidate_quality q ON q.candidate_id = c.id"
+        )
+    }
+    assert stored == {
+        ("Loss Protocol", "Paul McAuley"): "accepted",
+        ("Dune", "Frank Herbert"): "accepted",
+        ("Piranesi", "Susanna Clarke"): "accepted",
+        ("Orbital", "Samantha Harvey"): "accepted",
+    }
+
+
 def test_scan_source_applies_filters_and_removes_stale_unmatched_candidates(database, monkeypatch):
     async def fake_fetch(_url):
         return "application/json", [
