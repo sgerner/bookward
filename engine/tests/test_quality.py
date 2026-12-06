@@ -5413,3 +5413,179 @@ def test_dedupe_and_serving_coordinate_two_tier_asymmetric_identity_and_eligible
         )["quality_status"]
         == "rejected"
     )
+
+
+def test_mark_read_variant_edition_and_reconcile_hidden_read_identity_index(database):
+    from afterword_engine import profiles
+    from afterword_engine.ingestion import read_metadata_identity_hash
+    from afterword_engine.main import MarkReadIn, mark_recommendation_read
+    from afterword_engine.quality import quality_summary, reconcile_hidden_candidates
+
+    profiles.initialize_auth()
+
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+        con.execute("UPDATE candidates SET status='rejected'")
+        con.execute("UPDATE candidate_quality SET flags_json='[]'")
+        src_id = con.execute(
+            "INSERT INTO sources(name,url,kind,enabled) "
+            "VALUES('Variant Feed','https://example.com/variant','rss',1) RETURNING id"
+        ).fetchone()[0]
+
+        # Existing UK-titled read row with Open Library work ID.
+        uk_read_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,openlibrary_work_id,rating,source) "
+                "VALUES(?,?,?,?,?)",
+                (
+                    "Harry Potter and the Philosopher's Stone",
+                    "J. K. Rowling",
+                    "/works/OL82563W",
+                    4.0,
+                    "goodreads_csv",
+                ),
+            ).lastrowid
+        )
+
+        # US-titled shortlisted candidate to be marked read via mark_recommendation_read.
+        us_saved_cid = int(
+            con.execute(
+                "INSERT INTO candidates(title,author,description,source_id,status,score,normalized_key) "
+                "VALUES(?,?,?,?,?,91.0,'hp-us-saved') RETURNING id",
+                (
+                    "Harry Potter and the Sorcerer's Stone",
+                    "J. K. Rowling",
+                    "US hardcover edition.",
+                    src_id,
+                    "saved",
+                ),
+            ).fetchone()[0]
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.95,"
+            "provider='openlibrary',work_id='/works/OL82563W',openlibrary_work_id='/works/OL82563W',"
+            "flags_json='[]',audit_version=? WHERE candidate_id=?",
+            (QUALITY_VERSION, us_saved_cid),
+        )
+
+        # Unread recommended sibling + rejected sibling of the same work.
+        unread_rec_sibling = int(
+            con.execute(
+                "INSERT INTO candidates(title,author,description,source_id,status,score,normalized_key) "
+                "VALUES(?,?,?,?,?,87.0,'hp-us-illustrated') RETURNING id",
+                (
+                    "Harry Potter and the Sorcerer's Stone (Illustrated Edition)",
+                    "J. K. Rowling",
+                    "Illustrated edition.",
+                    src_id,
+                    "recommended",
+                ),
+            ).fetchone()[0]
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.90,"
+            "provider='openlibrary',work_id='/works/OL82563W',openlibrary_work_id='/works/OL82563W',"
+            "flags_json='[]',audit_version=? WHERE candidate_id=?",
+            (QUALITY_VERSION, unread_rec_sibling),
+        )
+
+        unread_rej_sibling = int(
+            con.execute(
+                "INSERT INTO candidates(title,author,description,source_id,status,score,normalized_key) "
+                "VALUES(?,?,?,?,?,0.0,'hp-uk-audio') RETURNING id",
+                (
+                    "Harry Potter and the Philosopher's Stone (Audio)",
+                    "J. K. Rowling",
+                    "Audio edition.",
+                    src_id,
+                    "rejected",
+                ),
+            ).fetchone()[0]
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='rejected',quality_score=0.0,"
+            "provider='openlibrary',work_id='/works/OL82563W',openlibrary_work_id='/works/OL82563W',"
+            "flags_json='[\"audio_edition\"]',audit_version=? WHERE candidate_id=?",
+            (QUALITY_VERSION, unread_rej_sibling),
+        )
+
+    baseline_read_overlap = int(quality_summary()["flags"].get("read_overlap", 0))
+
+    completed = mark_recommendation_read(
+        us_saved_cid, MarkReadIn(rating=5.0, read_at="2026-10-15")
+    )
+    assert int(completed["read_id"]) == uk_read_id
+    assert completed["title"] == "Harry Potter and the Philosopher's Stone"
+
+    assert row("SELECT status FROM candidates WHERE id=?", (unread_rec_sibling,))["status"] == "hidden"
+    assert "read_overlap" in json.loads(
+        row(
+            "SELECT flags_json FROM candidate_quality WHERE candidate_id=?",
+            (unread_rec_sibling,),
+        )["flags_json"]
+    )
+    assert "read_overlap" in json.loads(
+        row(
+            "SELECT flags_json FROM candidate_quality WHERE candidate_id=?",
+            (unread_rej_sibling,),
+        )["flags_json"]
+    )
+    after_mark_read_overlap = int(quality_summary()["flags"].get("read_overlap", 0))
+    assert after_mark_read_overlap == baseline_read_overlap + 2
+
+    # Direct scoped reconcile_hidden_candidates(candidate_ids=[...]) on a status='read' candidate
+    # matches reads + read_metadata via ReadIdentityIndex instead of exact title/author SQL.
+    with transaction() as con:
+        rm_read_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,isbn,rating,source) "
+                "VALUES('Northern Lights','Philip Pullman','9780439951784',5,'goodreads_csv')"
+            ).lastrowid
+        )
+        rm_read_row = dict(
+            con.execute("SELECT * FROM reads WHERE id=?", (rm_read_id,)).fetchone()
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO read_metadata"
+            "(read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash) "
+            "VALUES(?,'/works/OL34125W','openlibrary','/works/OL34125W',?)",
+            (rm_read_id, read_metadata_identity_hash(rm_read_row)),
+        )
+
+        us_read_cand = int(
+            con.execute(
+                "INSERT INTO candidates(title,author,description,source_id,status,score,normalized_key) "
+                "VALUES('The Golden Compass','Philip Pullman','US edition.',?,'read',90.0,'gc-us-read') RETURNING id",
+                (src_id,),
+            ).fetchone()[0]
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.94,"
+            "provider='openlibrary',work_id='/works/OL34125W',openlibrary_work_id='/works/OL34125W',"
+            "flags_json='[]',audit_version=? WHERE candidate_id=?",
+            (QUALITY_VERSION, us_read_cand),
+        )
+
+        uk_unread_sibling = int(
+            con.execute(
+                "INSERT INTO candidates(title,author,description,source_id,status,score,normalized_key) "
+                "VALUES('Northern Lights (Deluxe Edition)','Philip Pullman','UK deluxe.',?,'recommended',88.0,'nl-uk-deluxe') RETURNING id",
+                (src_id,),
+            ).fetchone()[0]
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.91,"
+            "flags_json='[]',audit_version=? WHERE candidate_id=?",
+            (QUALITY_VERSION, uk_unread_sibling),
+        )
+
+        reconcile_hidden_candidates(con, candidate_ids=[us_read_cand])
+
+    assert row("SELECT status FROM candidates WHERE id=?", (uk_unread_sibling,))["status"] == "hidden"
+    assert "read_overlap" in json.loads(
+        row(
+            "SELECT flags_json FROM candidate_quality WHERE candidate_id=?",
+            (uk_unread_sibling,),
+        )["flags_json"]
+    )
+    assert int(quality_summary()["flags"].get("read_overlap", 0)) == after_mark_read_overlap + 1
