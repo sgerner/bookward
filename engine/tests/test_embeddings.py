@@ -109,3 +109,148 @@ def test_openai_compatible_embedder_omits_bearer_header_when_key_is_blank(monkey
     authenticated = OpenAICompatibleEmbedder("http://vllm:8000/v1", "bge-m3", "k-tok")
     assert asyncio.run(authenticated.embed(["hello"])) == [[0.5, 0.5]]
     assert captured_headers[-1] == {"authorization": "Bearer k-tok"}
+
+
+def test_canonical_embedding_endpoint_key_normalizes_suffixes_and_isolates_origins():
+    assert embeddings.canonical_embedding_endpoint_key(
+        "http://OLLAMA.:11434/api/embed/", "ollama"
+    ) == ("http", "ollama", 11434, "")
+    assert embeddings.canonical_embedding_endpoint_key(
+        "https://api.openai.com/v1", "openai-compatible"
+    ) == embeddings.canonical_embedding_endpoint_key(
+        "https://api.openai.com/v1/embeddings", "openai-compatible"
+    )
+    assert embeddings.canonical_embedding_endpoint_key(
+        "https://proxy.example/tenant-a/v1", "openai-compatible"
+    ) != embeddings.canonical_embedding_endpoint_key(
+        "https://proxy.example/tenant-b/v1", "openai-compatible"
+    )
+    assert (
+        embeddings.canonical_embedding_endpoint_key(
+            "https://user:pass@api.openai.com/v1", "openai-compatible"
+        )
+        is None
+    )
+
+
+def test_embedder_health_unmasks_http_401_404_429_and_redacts_secrets(monkeypatch):
+    import httpx
+    import respx
+
+    monkeypatch.setattr(embeddings.settings, "embedding_allowed_hosts", "vllm,ollama")
+
+    with respx.mock:
+        respx.post("http://vllm:8000/v1/embeddings").mock(
+            side_effect=[
+                httpx.Response(
+                    401,
+                    json={
+                        "error": {
+                            "message": "Invalid key sk-supersecret123456 for Bearer tok-abc"
+                        }
+                    },
+                ),
+                httpx.Response(
+                    429,
+                    json={"error": {"message": "Rate limit exceeded for embeddings"}},
+                ),
+            ]
+        )
+        respx.post("http://ollama:11434/api/embed").mock(
+            return_value=httpx.Response(
+                404,
+                json={"error": "model 'missing-embed:latest' not found"},
+            )
+        )
+
+        auth_embedder = OpenAICompatibleEmbedder(
+            "http://vllm:8000/v1", "text-embedding-3-small", "my-custom-key"
+        )
+        res_401 = asyncio.run(auth_embedder.health())
+        assert res_401["ok"] is False
+        assert res_401["error"].startswith("HTTP 401: Invalid key [redacted]")
+        assert "sk-supersecret123456" not in res_401["error"]
+        assert "tok-abc" not in res_401["error"]
+
+        res_429 = asyncio.run(auth_embedder.health())
+        assert res_429["ok"] is False
+        assert res_429["error"] == "HTTP 429: Rate limit exceeded for embeddings"
+
+        ollama_embedder = embeddings.OllamaEmbedder(
+            "http://ollama:11434", "missing-embed:latest"
+        )
+        res_404 = asyncio.run(ollama_embedder.health())
+        assert res_404["ok"] is False
+        assert res_404["error"] == "HTTP 404: model 'missing-embed:latest' not found"
+
+
+def test_discover_embedding_models_pins_public_ip_and_parses_ollama_and_openai(
+    monkeypatch,
+):
+    import socket
+    import httpx
+    import respx
+
+    public_ip = "93.184.216.34"
+    monkeypatch.setattr(embeddings.settings, "embedding_allowed_hosts", "ollama")
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *_a, **_kw: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", (public_ip, 443))
+        ],
+    )
+
+    with respx.mock:
+        ollama_tags = respx.get("http://ollama:11434/api/tags").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {"name": "qwen3-embedding:0.6b"},
+                        {"name": "nomic-embed-text:latest"},
+                    ]
+                },
+            )
+        )
+        openai_models = respx.get(f"https://{public_ip}/v1/models").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"id": "text-embedding-3-large"},
+                        {"id": "text-embedding-3-small"},
+                    ]
+                },
+            )
+        )
+
+        discovered_ollama = asyncio.run(
+            embeddings.discover_embedding_models(
+                backend="ollama",
+                url="http://ollama:11434",
+            )
+        )
+        assert [m["id"] for m in discovered_ollama] == [
+            "nomic-embed-text:latest",
+            "qwen3-embedding:0.6b",
+        ]
+        assert ollama_tags.call_count == 1
+
+        discovered_openai = asyncio.run(
+            embeddings.discover_embedding_models(
+                backend="openai-compatible",
+                url="https://embeddings.example/v1/embeddings",
+                api_key="sk-disc-secret123",
+            )
+        )
+        assert [m["id"] for m in discovered_openai] == [
+            "text-embedding-3-large",
+            "text-embedding-3-small",
+        ]
+        assert openai_models.call_count == 1
+        sent = openai_models.calls[0].request
+        assert sent.url.host == public_ip
+        assert sent.headers["host"] == "embeddings.example"
+        assert sent.headers["authorization"] == "Bearer sk-disc-secret123"
+        assert sent.extensions["sni_hostname"] == "embeddings.example"

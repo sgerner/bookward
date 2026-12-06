@@ -93,11 +93,18 @@ from .maintenance import set_storage_retention_enabled
 from .embeddings import (
     EmbeddingTargetFence,
     EmbeddingTargetSupersededError,
+    FASTEMBED_MODEL_PRESETS,
+    IN_PROCESS_EMBEDDING_BACKENDS,
+    canonical_embedding_endpoint_key,
+    discover_embedding_models,
     embedding_allowed_hosts,
     embedding_target_fence_from_settings,
     embedding_target_fence_scope,
     get_embedder,
+    looks_like_local_embedding_host,
+    normalize_embedding_url,
     resolve_embedding_target,
+    sanitize_embedding_error,
     verify_embedding_target_fence,
 )
 from .covers import canonical_book_source_url, fallback_cover_url, validate_google_books_api_key
@@ -3258,6 +3265,123 @@ class ApiTokenCreateIn(BaseModel):
     name: str = Field(min_length=1, max_length=100)
 
 
+SUPPORTED_EMBEDDING_BACKENDS = frozenset(
+    {"local", "fastembed", "ollama", "openai-compatible"}
+)
+
+
+def _validate_embedding_service_url(url: str) -> str:
+    allowed = embedding_allowed_hosts()
+    try:
+        return validate_service_url(url, allowed)
+    except ValueError as exc:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").strip().lower().strip("[]").rstrip(".")
+        msg = str(exc)
+        if (
+            host
+            and host != "metadata.google.internal"
+            and host not in allowed
+            and looks_like_local_embedding_host(host)
+            and "AFTERWORD_EMBEDDING_ALLOWED_HOSTS" not in msg
+        ):
+            raise ValueError(
+                f"{msg}; add trusted local runtime hosts to AFTERWORD_EMBEDDING_ALLOWED_HOSTS"
+            ) from exc
+        raise
+
+
+def _embedding_targets_match(
+    *,
+    source_backend: str,
+    source_url: str,
+    target_backend: str,
+    target_url: str,
+) -> bool:
+    norm_source_backend = str(source_backend or "").strip().lower()
+    norm_target_backend = str(target_backend or "").strip().lower()
+    if not norm_source_backend or norm_source_backend != norm_target_backend:
+        return False
+    if norm_target_backend in IN_PROCESS_EMBEDDING_BACKENDS:
+        return normalize_embedding_url(source_url) == normalize_embedding_url(
+            target_url
+        )
+    source_key = canonical_embedding_endpoint_key(
+        source_url, norm_source_backend
+    )
+    target_key = canonical_embedding_endpoint_key(
+        target_url, norm_target_backend
+    )
+    return source_key is not None and source_key == target_key
+
+
+def _default_embedding_target_matches(
+    *,
+    target_backend: str,
+    target_url: str,
+) -> bool:
+    default_backend = (
+        str(settings.embedding_backend or "local").strip().lower() or "local"
+    )
+    default_url = str(settings.embedding_url or "").strip()
+    return _embedding_targets_match(
+        source_backend=default_backend,
+        source_url=default_url,
+        target_backend=target_backend,
+        target_url=target_url,
+    )
+
+
+def _saved_embedding_target_matches(
+    stored: Mapping[str, Any],
+    *,
+    target_backend: str,
+    target_url: str,
+) -> bool:
+    saved_backend = str(
+        stored.get("embedding_backend", settings.embedding_backend) or ""
+    ).strip()
+    saved_url = str(
+        stored.get("embedding_url", settings.embedding_url) or ""
+    ).strip()
+    if not saved_url and saved_backend.lower() == "ollama":
+        saved_url = str(settings.embedding_url or "").strip()
+    effective_target_url = str(target_url or "").strip()
+    if (
+        not effective_target_url
+        and str(target_backend or "").strip().lower() == "ollama"
+    ):
+        effective_target_url = str(settings.embedding_url or "").strip()
+    return _embedding_targets_match(
+        source_backend=saved_backend,
+        source_url=saved_url,
+        target_backend=target_backend,
+        target_url=effective_target_url,
+    )
+
+
+def _resolve_saved_embedding_api_key(
+    stored: Mapping[str, Any],
+    *,
+    target_backend: str,
+    target_url: str,
+) -> str:
+    if not _saved_embedding_target_matches(
+        stored,
+        target_backend=target_backend,
+        target_url=target_url,
+    ):
+        return ""
+    if "embedding_api_key" in stored:
+        return str(stored.get("embedding_api_key") or "").strip()
+    if _default_embedding_target_matches(
+        target_backend=target_backend,
+        target_url=target_url,
+    ):
+        return str(settings.embedding_api_key or "").strip()
+    return ""
+
+
 class EngineSettings(BaseModel):
     embedding_backend: str = "local"
     embedding_model: str = "hashing-768"
@@ -3278,7 +3402,7 @@ class EngineSettings(BaseModel):
         check_librarr_host: bool = True,
     ):
         if validate_embedding:
-            if self.embedding_backend not in {"local","fastembed","ollama","openai-compatible"}: raise ValueError("Unsupported embedding backend")
+            if self.embedding_backend not in SUPPORTED_EMBEDDING_BACKENDS: raise ValueError("Unsupported embedding backend")
             _, resolved_model = resolve_embedding_target(self.embedding_backend, self.embedding_model)
             if self.embedding_backend == "openai-compatible" and not resolved_model:
                 raise ValueError("OpenAI-compatible providers require an explicit model name")
@@ -3287,7 +3411,7 @@ class EngineSettings(BaseModel):
             if parsed and (parsed.username or parsed.password or parsed.query or parsed.fragment): raise ValueError("embedding URL cannot contain credentials, query parameters, or fragments")
             if self.embedding_backend in {"ollama","openai-compatible"} and not self.embedding_url: raise ValueError("Remote embedding providers require an endpoint URL")
             if check_embedding_host and self.embedding_url:
-                validate_service_url(self.embedding_url, embedding_allowed_hosts())
+                _validate_embedding_service_url(self.embedding_url)
         if validate_librarr:
             parsed = urlparse(self.librarr_url) if self.librarr_url else None
             if parsed and parsed.scheme not in {"http","https"}: raise ValueError("Librarr URL must use HTTP or HTTPS")
@@ -3405,6 +3529,22 @@ class LLMModelsDiscoverIn(BaseModel):
 
     def validate_values(self) -> None:
         llm_reranker.normalize_llm_rerank_mode(self.mode or "ollama")
+
+
+class EmbeddingModelsDiscoverIn(BaseModel):
+    backend: str | None = Field(default=None, max_length=40)
+    url: str = Field(default="", max_length=500)
+    api_key: str | None = Field(default=None, max_length=500)
+    use_saved_key: bool = False
+
+
+class EmbeddingTestIn(BaseModel):
+    backend: str | None = Field(default=None, max_length=40)
+    model: str = Field(default="", max_length=200)
+    url: str = Field(default="", max_length=500)
+    api_key: str | None = Field(default=None, max_length=500)
+    clear_api_key: bool = False
+    use_saved_key: bool | None = None
 
 
 def _persist_llm_rerank_status(
@@ -11081,6 +11221,328 @@ async def discover_llm_models(payload: LLMModelsDiscoverIn):
     )
 
 
+async def _resolve_embedding_models_response(
+    *,
+    backend: str,
+    url: str = "",
+    api_key: str = "",
+    use_saved_key: bool = False,
+) -> dict[str, Any]:
+    resolved_backend = str(backend or "").strip().lower()
+    if resolved_backend not in SUPPORTED_EMBEDDING_BACKENDS:
+        raise HTTPException(
+            400,
+            "Unsupported embedding backend; expected local, fastembed, ollama, or openai-compatible",
+        )
+    if resolved_backend == "local":
+        return {
+            "backend": "local",
+            "url": "",
+            "models": [{"id": "hashing-768", "name": "hashing-768"}],
+        }
+    if resolved_backend == "fastembed":
+        return {
+            "backend": "fastembed",
+            "url": "",
+            "models": [dict(entry) for entry in FASTEMBED_MODEL_PRESETS],
+        }
+
+    current = await asyncio.to_thread(private_settings)
+    stored_backend = str(
+        current.get("embedding_backend") or settings.embedding_backend
+    ).strip().lower()
+    stored_url = str(current.get("embedding_url") or "").strip()
+    target_url = str(url or "").strip()
+    if not target_url:
+        if stored_backend == resolved_backend and stored_url:
+            target_url = stored_url
+        elif resolved_backend == "ollama":
+            target_url = (
+                str(settings.embedding_url or "http://ollama:11434").strip()
+                or "http://ollama:11434"
+            )
+    if not target_url:
+        raise HTTPException(
+            400, "Remote embedding providers require an endpoint URL"
+        )
+
+    supplied_key = str(api_key or "").strip()
+    if supplied_key:
+        resolved_key = supplied_key
+    elif use_saved_key:
+        if not _saved_embedding_target_matches(
+            current,
+            target_backend=resolved_backend,
+            target_url=target_url,
+        ):
+            raise HTTPException(
+                400,
+                "Saved embedding API key can only be reused when the backend and endpoint origin match the saved settings",
+            )
+        resolved_key = _resolve_saved_embedding_api_key(
+            current,
+            target_backend=resolved_backend,
+            target_url=target_url,
+        )
+        if not resolved_key:
+            raise HTTPException(
+                400, "No saved API key is available for this embedding endpoint"
+            )
+    else:
+        resolved_key = ""
+
+    try:
+        parsed = urlparse(target_url)
+        if parsed.scheme not in {"http", "https"}:
+            raise ValueError("embedding URL must use HTTP or HTTPS")
+        if (
+            not parsed.hostname
+            or parsed.username
+            or parsed.password
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError(
+                "embedding URL cannot contain credentials, query parameters, or fragments"
+            )
+        await asyncio.to_thread(_validate_embedding_service_url, target_url)
+    except ValueError as exc:
+        raise HTTPException(
+            400,
+            sanitize_embedding_error(exc, api_key=resolved_key or supplied_key),
+        ) from exc
+
+    try:
+        models = await discover_embedding_models(
+            backend=resolved_backend,
+            url=target_url,
+            api_key=resolved_key,
+        )
+    except ResponseBoundsError as exc:
+        raise HTTPException(
+            502,
+            f"Unable to fetch models from {resolved_backend} endpoint: {sanitize_embedding_error(exc, api_key=resolved_key)}",
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            400, sanitize_embedding_error(exc, api_key=resolved_key)
+        ) from exc
+    except Exception as exc:
+        raise HTTPException(
+            502,
+            f"Unable to fetch models from {resolved_backend} endpoint: {sanitize_embedding_error(exc, api_key=resolved_key)}",
+        ) from exc
+
+    return {
+        "backend": resolved_backend,
+        "url": target_url,
+        "models": models,
+    }
+
+
+@app.get("/api/embeddings/models")
+async def embedding_models_catalog(
+    backend: str = "ollama",
+    url: str = "",
+):
+    """Return presets for in-process embedding backends or discover remote models without saved credentials."""
+    return await _resolve_embedding_models_response(
+        backend=backend,
+        url=url,
+        use_saved_key=False,
+    )
+
+
+@app.post("/api/embeddings/models")
+async def discover_embedding_models_route(payload: EmbeddingModelsDiscoverIn):
+    raw_backend = (
+        "ollama"
+        if payload.backend is None
+        else (payload.backend.strip() or "ollama")
+    )
+    return await _resolve_embedding_models_response(
+        backend=raw_backend,
+        url=payload.url,
+        api_key=(payload.api_key or "").strip(),
+        use_saved_key=payload.use_saved_key,
+    )
+
+
+async def _run_test_embedding_settings(
+    payload: EmbeddingTestIn,
+    *,
+    default_use_saved_key: bool | None,
+) -> dict[str, Any]:
+    current = await asyncio.to_thread(private_settings)
+    stored_backend = (
+        str(current.get("embedding_backend") or settings.embedding_backend)
+        .strip()
+        .lower()
+        or "local"
+    )
+    raw_backend = (
+        stored_backend
+        if payload.backend is None or not payload.backend.strip()
+        else payload.backend.strip().lower()
+    )
+    if raw_backend not in SUPPORTED_EMBEDDING_BACKENDS:
+        raise HTTPException(400, "Unsupported embedding backend")
+
+    raw_url = str(payload.url or "").strip()
+    if raw_backend in IN_PROCESS_EMBEDDING_BACKENDS:
+        effective_url = ""
+    elif raw_url:
+        effective_url = raw_url
+    else:
+        stored_url = str(current.get("embedding_url") or "").strip()
+        if stored_backend == raw_backend and stored_url:
+            effective_url = stored_url
+        elif raw_backend == "ollama":
+            effective_url = (
+                str(settings.embedding_url or "http://ollama:11434").strip()
+                or "http://ollama:11434"
+            )
+        else:
+            effective_url = ""
+
+    raw_model = str(payload.model or "").strip()
+    if raw_backend == "local":
+        resolved_model = "hashing-768"
+    elif raw_model:
+        _, resolved_model = resolve_embedding_target(raw_backend, raw_model)
+    elif stored_backend == raw_backend and current.get("embedding_model"):
+        _, resolved_model = resolve_embedding_target(
+            raw_backend, current.get("embedding_model")
+        )
+    else:
+        _, resolved_model = resolve_embedding_target(raw_backend, "")
+
+    provided_key = (
+        "" if payload.clear_api_key else str(payload.api_key or "").strip()
+    )
+    effective_use_saved_key = (
+        default_use_saved_key
+        if payload.use_saved_key is None
+        else payload.use_saved_key
+    )
+    same_saved_target = _saved_embedding_target_matches(
+        current,
+        target_backend=raw_backend,
+        target_url=effective_url,
+    )
+    if payload.clear_api_key:
+        resolved_key = ""
+    elif provided_key:
+        resolved_key = provided_key
+    elif effective_use_saved_key is True:
+        if not same_saved_target:
+            raise HTTPException(
+                400,
+                "Saved embedding API key can only be reused when the backend and endpoint origin match the saved settings",
+            )
+        resolved_key = _resolve_saved_embedding_api_key(
+            current,
+            target_backend=raw_backend,
+            target_url=effective_url,
+        )
+        if not resolved_key:
+            raise HTTPException(
+                400, "No saved API key is available for this embedding endpoint"
+            )
+    elif effective_use_saved_key is None and same_saved_target:
+        resolved_key = _resolve_saved_embedding_api_key(
+            current,
+            target_backend=raw_backend,
+            target_url=effective_url,
+        )
+    else:
+        resolved_key = ""
+
+    try:
+        await asyncio.to_thread(
+            lambda: EngineSettings(
+                embedding_backend=raw_backend,
+                embedding_model=resolved_model,
+                embedding_url=effective_url,
+                embedding_api_key=resolved_key,
+            ).validate_values(
+                validate_embedding=True,
+                validate_librarr=False,
+                check_embedding_host=raw_backend in {"ollama", "openai-compatible"},
+                check_librarr_host=False,
+            )
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            400,
+            sanitize_embedding_error(exc, api_key=resolved_key or provided_key),
+        ) from exc
+
+    async def _probe_provider():
+        embedder = await asyncio.to_thread(
+            get_embedder,
+            raw_backend,
+            resolved_model,
+            effective_url,
+            resolved_key,
+        )
+        return embedder, await embedder.health()
+
+    try:
+        embedder, health = await asyncio.wait_for(
+            _probe_provider(),
+            timeout=EMBEDDING_VERIFICATION_TIMEOUT_SECONDS,
+        )
+    except TimeoutError as exc:
+        raise HTTPException(
+            502,
+            "Embedding connection test failed: verification timed out after 90 seconds",
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            400,
+            sanitize_embedding_error(exc, api_key=resolved_key),
+        ) from exc
+    except Exception as exc:
+        raise HTTPException(
+            502,
+            f"Embedding connection test failed: {sanitize_embedding_error(exc, api_key=resolved_key)}",
+        ) from exc
+
+    if not health.get("ok"):
+        raise HTTPException(
+            502,
+            f"Embedding connection test failed: {sanitize_embedding_error(health.get('error', 'unknown error'), api_key=resolved_key)}",
+        )
+
+    return {
+        "ok": True,
+        "checked": True,
+        "backend": getattr(embedder, "name", raw_backend),
+        "model": getattr(embedder, "model", resolved_model),
+        "dimensions": int(health.get("dimensions") or 0),
+        "latency_ms": int(health.get("latency_ms") or 0),
+    }
+
+
+@app.post("/api/settings/embeddings/test")
+async def test_embedding_settings(payload: EmbeddingTestIn = EmbeddingTestIn()):
+    return await _run_test_embedding_settings(
+        payload,
+        default_use_saved_key=None,
+    )
+
+
+@app.post("/api/embeddings/test")
+async def test_embedding_endpoint_alias(
+    payload: EmbeddingTestIn = EmbeddingTestIn(),
+):
+    return await _run_test_embedding_settings(
+        payload,
+        default_use_saved_key=False,
+    )
+
+
 def _validate_source_update_guardrails(source: dict[str, Any] | sqlite3.Row, payload: SourceUpdateIn):
     if source["kind"] in {"builtin", "association"} or source["is_default"]:
         if payload.name is not None:
@@ -11921,24 +12383,6 @@ async def update_settings(payload: EngineSettings, request: Request):
         "librarr_api_key": payload.clear_librarr_api_key,
     }
 
-    def _merge_settings(stored: dict) -> tuple[dict, dict]:
-        base = {
-            "embedding_backend": stored.get("embedding_backend", settings.embedding_backend),
-            "embedding_model": stored.get("embedding_model", settings.embedding_model),
-            "embedding_url": stored.get("embedding_url", settings.embedding_url),
-            "embedding_api_key": stored.get("embedding_api_key", settings.embedding_api_key),
-            "librarr_url": stored.get("librarr_url", ""),
-            "librarr_api_key": stored.get("librarr_api_key", ""),
-            "librarr_media_type": stored.get("librarr_media_type", "audiobook"),
-        }
-        merged = {**base, **updates}
-        for key in ("embedding_api_key", "librarr_api_key"):
-            if not merged[key] and not clear_flags[key]:
-                merged[key] = stored.get(key, "")
-        return base, merged
-
-    current, _ = await asyncio.to_thread(_load_private_settings)
-    current_values, values = _merge_settings(current)
     effective_fields_set = set(payload.model_fields_set)
     if payload.clear_embedding_api_key:
         effective_fields_set.add("embedding_api_key")
@@ -11946,6 +12390,57 @@ async def update_settings(payload: EngineSettings, request: Request):
         effective_fields_set.add("librarr_api_key")
     has_embedding_fields = any(key in effective_fields_set for key in embedding_fields)
     has_librarr_fields = any(key in effective_fields_set for key in librarr_fields)
+
+    def _merge_settings(stored: dict) -> tuple[dict, dict, bool]:
+        stored_backend = stored.get("embedding_backend", settings.embedding_backend)
+        stored_url = stored.get("embedding_url", settings.embedding_url)
+        if "embedding_api_key" in stored:
+            base_embedding_key = stored.get("embedding_api_key", "")
+        elif _default_embedding_target_matches(
+            target_backend=stored_backend,
+            target_url=stored_url,
+        ):
+            base_embedding_key = settings.embedding_api_key
+        else:
+            base_embedding_key = ""
+        base = {
+            "embedding_backend": stored_backend,
+            "embedding_model": stored.get("embedding_model", settings.embedding_model),
+            "embedding_url": stored_url,
+            "embedding_api_key": base_embedding_key,
+            "librarr_url": stored.get("librarr_url", ""),
+            "librarr_api_key": stored.get("librarr_api_key", ""),
+            "librarr_media_type": stored.get("librarr_media_type", "audiobook"),
+        }
+        merged = {**base, **updates}
+        if not merged["librarr_api_key"] and not clear_flags["librarr_api_key"]:
+            merged["librarr_api_key"] = stored.get("librarr_api_key", "")
+
+        if not has_embedding_fields:
+            merged["embedding_api_key"] = base_embedding_key
+            return base, merged, True
+
+        same_embedding_target = _saved_embedding_target_matches(
+            stored,
+            target_backend=merged["embedding_backend"],
+            target_url=merged["embedding_url"],
+        )
+        if clear_flags["embedding_api_key"]:
+            merged["embedding_api_key"] = ""
+        elif updates.get("embedding_api_key"):
+            merged["embedding_api_key"] = updates["embedding_api_key"]
+        elif same_embedding_target:
+            merged["embedding_api_key"] = _resolve_saved_embedding_api_key(
+                stored,
+                target_backend=merged["embedding_backend"],
+                target_url=merged["embedding_url"],
+            )
+        else:
+            merged["embedding_api_key"] = ""
+        return base, merged, same_embedding_target
+
+    current, _ = await asyncio.to_thread(_load_private_settings)
+    current_values, values, _same_initial_target = _merge_settings(current)
     try:
         await asyncio.to_thread(
             lambda: EngineSettings(**values).validate_values(
@@ -12002,14 +12497,15 @@ async def update_settings(payload: EngineSettings, request: Request):
         except ValueError as exc:
             raise HTTPException(
                 400,
-                f"Embedding provider check failed: {safe_error_message(exc)}",
+                f"Embedding provider check failed: {sanitize_embedding_error(exc, api_key=values['embedding_api_key'])}",
             ) from exc
         if not health.get("ok"):
             raise HTTPException(
                 400,
-                f"Embedding provider check failed: {safe_error_message(health.get('error','unknown error'))}",
+                f"Embedding provider check failed: {sanitize_embedding_error(health.get('error', 'unknown error'), api_key=values['embedding_api_key'])}",
             )
         resolved_test_backend = getattr(test, "name", values["embedding_backend"])
+        health = {**health, "checked": True}
         updates["embedding_backend"] = resolved_test_backend
         updates["embedding_model"] = test.model
         values["embedding_backend"] = resolved_test_backend
@@ -12033,7 +12529,7 @@ async def update_settings(payload: EngineSettings, request: Request):
         with transaction() as con:
             stored_tx, unreadable_tx = _load_private_settings(con)
             stored_before = stored_tx
-            before_values, final_values = _merge_settings(stored_before)
+            before_values, final_values, same_tx_target = _merge_settings(stored_before)
             if (
                 not payload.clear_librarr_api_key
                 and "librarr_url" in effective_fields_set
@@ -12054,7 +12550,9 @@ async def update_settings(payload: EngineSettings, request: Request):
             untouched_engine_secrets = [
                 key
                 for key in ("embedding_api_key", "librarr_api_key")
-                if not clear_flags[key] and not updates.get(key)
+                if not clear_flags[key]
+                and not updates.get(key)
+                and (key != "embedding_api_key" or same_tx_target)
             ]
             to_write = filter_untouched_unreadable_writes(
                 final_values, unreadable_tx, untouched_engine_secrets

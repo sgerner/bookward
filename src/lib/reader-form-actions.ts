@@ -552,11 +552,19 @@ export function createPendingActionSubmit<
 		const resolvedSubmitter = submitter ?? null;
 		const isLlmTest =
 			options.key === 'llm-rerank' && Boolean(action?.search.includes('testLlmRerank'));
-		const pendingKey = isLlmTest ? 'llm-rerank-test' : options.key;
+		const isEmbeddingsTest =
+			options.key === 'embeddings' && Boolean(action?.search.includes('testEmbeddings'));
+		const isStandaloneConnectionTest = isLlmTest || isEmbeddingsTest;
+		const pendingKey = isLlmTest
+			? 'llm-rerank-test'
+			: isEmbeddingsTest
+				? 'embeddings-test'
+				: options.key;
 		if (
 			options.isPending?.(options.key) ||
 			options.isPending?.(pendingKey) ||
 			(options.key === 'llm-rerank' && options.isPending?.('llm-rerank-test')) ||
+			(options.key === 'embeddings' && options.isPending?.('embeddings-test')) ||
 			options.shouldCancel?.({
 				key: options.key,
 				submitter: resolvedSubmitter,
@@ -580,7 +588,7 @@ export function createPendingActionSubmit<
 		}) as TState;
 		options.setPending(pendingKey, true);
 		let change: OptimisticChange | void;
-		if (!isLlmTest) {
+		if (!isStandaloneConnectionTest) {
 			try {
 				change = options.startOptimistic?.(formData, { action, submitter: resolvedSubmitter });
 			} catch {
@@ -645,7 +653,7 @@ export function createPendingActionSubmit<
 					});
 				}
 				if (succeeded) {
-					if (!resetForm && !isLlmTest) {
+					if (!resetForm && !isStandaloneConnectionTest) {
 						clearTransientSecretInputs(formElement);
 					}
 					options.onSuccess?.({

@@ -68,6 +68,13 @@
     parseLlmRerankMode,
     type LlmRerankMode,
   } from "#lib/llm-rerank.js";
+  import {
+    checkEmbeddingHostGuidance,
+    DEFAULT_EMBEDDING_MODELS,
+    FASTEMBED_MODEL_PRESETS,
+    isInProcessEmbeddingBackend,
+    normalizedEmbeddingEndpointKey,
+  } from "#lib/embeddings.js";
   import { formatLlmCatalogStatus } from "#lib/live-status.js";
   import type { DecisionFilter, View } from "#lib/page-state.js";
   import RemoveReadModal from "./RemoveReadModal.svelte";
@@ -263,33 +270,179 @@
   let embeddingBackendOverride = $state<string | null>(null);
   let embeddingModelOverride = $state<string | null>(null);
   let embeddingUrlOverride = $state<string | null>(null);
+  let embeddingApiKeyDraft = $state("");
+  let embeddingClearApiKey = $state(false);
+  let embeddingDiscoveredModels = $state<LlmModelItem[]>([]);
+  let embeddingModelsLoaded = $state(false);
+  let embeddingModelsLoading = $state(false);
+  let embeddingModelsError = $state("");
+  let embeddingModelsImmediate = $state(false);
+  let embeddingModelSearch = $state("");
 
   const embeddingBackend = $derived(
     embeddingBackendOverride ?? profile.embedding_backend,
   );
+  const embeddingInProcess = $derived(
+    isInProcessEmbeddingBackend(embeddingBackend),
+  );
   const embeddingModel = $derived(
-    embeddingModelOverride ?? profile.embedding_model,
+    embeddingBackend === "local"
+      ? "hashing-768"
+      : (embeddingModelOverride ?? profile.embedding_model),
   );
   const embeddingUrl = $derived(
     embeddingUrlOverride ?? profile.embedding_url,
   );
-
-  const DEFAULT_EMBEDDING_MODELS: Record<string, string> = {
-    local: "hashing-768",
-    fastembed: "BAAI/bge-small-en-v1.5",
-    ollama: "qwen3-embedding:0.6b",
-    "openai-compatible": "",
-  };
+  const effectiveEmbeddingUrl = $derived(
+    embeddingInProcess
+      ? ""
+      : embeddingUrl.trim() ||
+          (embeddingBackend === "ollama" ? "http://ollama:11434" : ""),
+  );
+  const embeddingHostGuidance = $derived(
+    checkEmbeddingHostGuidance({
+      backend: embeddingBackend,
+      url: embeddingUrl,
+    }),
+  );
+  const canReuseSavedEmbeddingKey = $derived.by(() => {
+    if (!profile.embedding_api_key_set || embeddingClearApiKey) return false;
+    if (embeddingBackend !== profile.embedding_backend) return false;
+    if (embeddingInProcess) return true;
+    const savedEffectiveUrl =
+      (profile.embedding_url ?? "").trim() ||
+      (profile.embedding_backend === "ollama" ? "http://ollama:11434" : "");
+    const targetEndpoint = normalizedEmbeddingEndpointKey(
+      effectiveEmbeddingUrl,
+      embeddingBackend,
+    );
+    const savedEndpoint = normalizedEmbeddingEndpointKey(
+      savedEffectiveUrl,
+      profile.embedding_backend,
+    );
+    return Boolean(targetEndpoint && targetEndpoint === savedEndpoint);
+  });
+  const filteredEmbeddingModels = $derived.by(() => {
+    const q = embeddingModelSearch.trim().toLowerCase();
+    if (!q) return embeddingDiscoveredModels;
+    return embeddingDiscoveredModels.filter(
+      (m) =>
+        m.name.toLowerCase().includes(q) || m.id.toLowerCase().includes(q),
+    );
+  });
+  const embeddingModelsStatusMessage = $derived.by(() => {
+    if (
+      embeddingInProcess ||
+      embeddingModelsLoading ||
+      Boolean(embeddingModelsError) ||
+      !embeddingModelsLoaded ||
+      embeddingDiscoveredModels.length === 0
+    ) {
+      return "";
+    }
+    const q = embeddingModelSearch.trim();
+    const total = embeddingDiscoveredModels.length;
+    const matched = filteredEmbeddingModels.length;
+    if (q) {
+      if (matched === 0) {
+        return `No discovered embedding models match "${q}".`;
+      }
+      return `${matched} of ${total} discovered embedding ${total === 1 ? "model matches" : "models match"}.`;
+    }
+    return `Discovered ${total} embedding ${total === 1 ? "model" : "models"}.`;
+  });
+  const selectedFastembedPreset = $derived(
+    FASTEMBED_MODEL_PRESETS.some((preset) => preset.id === embeddingModel)
+      ? embeddingModel
+      : "__custom__",
+  );
 
   function handleEmbeddingBackendChange(event: Event) {
     const nextBackend = (event.currentTarget as HTMLSelectElement).value;
+    embeddingDiscoveredModels = [];
+    embeddingModelsLoaded = false;
+    embeddingModelsError = "";
+    embeddingModelsImmediate = false;
+    embeddingModelSearch = "";
     if (nextBackend === profile.embedding_backend) {
       embeddingBackendOverride = null;
       embeddingModelOverride = null;
+      embeddingUrlOverride = null;
       return;
     }
     embeddingBackendOverride = nextBackend;
-    embeddingModelOverride = DEFAULT_EMBEDDING_MODELS[nextBackend] ?? "";
+    embeddingModelOverride =
+      (DEFAULT_EMBEDDING_MODELS as Record<string, string>)[nextBackend] ?? "";
+    if (nextBackend === "ollama") {
+      if (!embeddingUrl.trim()) {
+        embeddingUrlOverride = "http://ollama:11434";
+      }
+    } else if (nextBackend === "openai-compatible") {
+      if (embeddingUrl.trim() === "http://ollama:11434") {
+        embeddingUrlOverride = "";
+      }
+    }
+  }
+
+  async function loadEmbeddingModels() {
+    if (embeddingModelsLoading || embeddingInProcess) return;
+    embeddingModelsLoading = true;
+    embeddingModelsError = "";
+    try {
+      const typedKey = embeddingApiKeyDraft.trim();
+      const targetUrl = effectiveEmbeddingUrl;
+      const reuseSavedKey = !typedKey && canReuseSavedEmbeddingKey;
+      let response: Response;
+      if (typedKey || reuseSavedKey) {
+        response = await fetch("/api/embeddings/models", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            ...(data.user?.profile_id ? profileHeaders : {}),
+          },
+          body: JSON.stringify({
+            backend: embeddingBackend,
+            url: targetUrl,
+            api_key: typedKey,
+            use_saved_key: reuseSavedKey,
+          }),
+        });
+      } else {
+        const params = new URLSearchParams({
+          backend: embeddingBackend,
+        });
+        if (targetUrl) params.set("url", targetUrl);
+        response = await fetch(`/api/embeddings/models?${params.toString()}`, {
+          headers: data.user?.profile_id ? profileHeaders : undefined,
+        });
+      }
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        embeddingModelsError = payloadErrorMessage(
+          body,
+          "Could not discover models from endpoint.",
+        );
+        return;
+      }
+      const models = Array.isArray(body?.models) ? body.models : [];
+      embeddingDiscoveredModels = models;
+      embeddingModelsLoaded = true;
+      embeddingModelsImmediate = true;
+      if (!embeddingModel.trim() && models.length > 0) {
+        embeddingModelOverride = models[0].id;
+      }
+      if (models.length === 0) {
+        embeddingModelsError =
+          "Connected, but no installed models were returned. Enter a model ID manually.";
+      }
+    } catch (error) {
+      embeddingModelsError =
+        error instanceof Error
+          ? error.message
+          : "Could not discover models from endpoint.";
+    } finally {
+      embeddingModelsLoading = false;
+    }
   }
 
   let llmCatalogProviders = $state<LlmCatalogProvider[]>([]);
@@ -966,6 +1119,8 @@
         embeddingBackendOverride = null;
         embeddingModelOverride = null;
         embeddingUrlOverride = null;
+        embeddingApiKeyDraft = "";
+        embeddingClearApiKey = false;
       },
       rollback: () => {
         embeddingBackendOverride = null;
@@ -1725,12 +1880,18 @@
       use:enhance={setPending("embeddings", optimisticEmbeddings)}
     >
       <ProfileField profileId={data.user?.profile_id} view={activeView} />
+      <StatusRegion
+        message={embeddingModelsStatusMessage}
+        immediate={embeddingModelsImmediate}
+        contextKey={`embedding-models-${embeddingBackend}`}
+        paused={activeView !== "settings"}
+      />
       {#if hasUnreadableSecret("embedding_api_key")}
         <p class="border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm leading-6" role="alert">
           Saved embedding API key could not be decrypted with the current encryption key. Enter a new API key or clear the saved key.
         </p>
       {/if}
-      <label class="block text-sm font-medium text-surface-800-200"
+      <label class="block min-w-0 text-sm font-medium text-surface-800-200"
         >Provider<select
           class="select mt-2"
           name="backend"
@@ -1753,51 +1914,200 @@
               "openai-compatible"}>OpenAI-compatible API</option
           ></select
         ></label
-      ><label class="block text-sm font-medium text-surface-800-200"
-        >Model<input
-          class="input mt-2"
-          name="model"
-          value={embeddingModel}
-          oninput={(event) =>
-            (embeddingModelOverride = (
-              event.currentTarget as HTMLInputElement
-            ).value)}
-          placeholder="qwen3-embedding:0.6b"
-          required
-        /></label
-      ><label class="block text-sm font-medium text-surface-800-200"
-        >Endpoint<input
-          class="input mt-2"
-          name="url"
-          type="url"
-          value={embeddingUrl}
-          placeholder="http://ollama:11434"
-        /></label
-      ><label class="block text-sm font-medium text-surface-800-200"
-        >API key<input
-          class="input mt-2"
-          name="apiKey"
-          type="password"
-          placeholder={profile.embedding_api_key_set
-            ? "Already configured · leave blank to keep"
-            : "Optional"}
-        /></label
-      >{#if profile.embedding_api_key_set || hasUnreadableSecret("embedding_api_key")}
+      >
+      {#if embeddingBackend === "local"}
+        <label class="block min-w-0 text-sm font-medium text-surface-800-200"
+          >Model<input
+            class="input mt-2 opacity-80"
+            name="model"
+            value="hashing-768"
+            readonly
+            required
+          /><span class="mt-1 block text-xs font-normal text-surface-600-400"
+            >Fixed 768-dimension local CPU hashing vectorizer · no network or model download required.</span
+          ></label
+        >
+      {:else if embeddingBackend === "fastembed"}
+        <label class="block min-w-0 text-sm font-medium text-surface-800-200"
+          >Model preset<select
+            class="select mt-2"
+            value={selectedFastembedPreset}
+            onchange={(event) => {
+              const chosen = (event.currentTarget as HTMLSelectElement).value;
+              if (chosen !== "__custom__") {
+                embeddingModelOverride = chosen;
+              }
+            }}
+          >
+            {#each FASTEMBED_MODEL_PRESETS as preset (preset.id)}
+              <option value={preset.id}>{preset.name}</option>
+            {/each}
+            <option value="__custom__">Custom FastEmbed model…</option>
+          </select></label
+        >
+        <label class="block min-w-0 text-sm font-medium text-surface-800-200"
+          >Model<input
+            class="input mt-2"
+            name="model"
+            value={embeddingModel}
+            oninput={(event) =>
+              (embeddingModelOverride = (
+                event.currentTarget as HTMLInputElement
+              ).value)}
+            placeholder="BAAI/bge-small-en-v1.5"
+            required
+          /></label
+        >
+      {:else}
+        <label class="block min-w-0 text-sm font-medium text-surface-800-200"
+          >Endpoint<input
+            class="input mt-2"
+            name="url"
+            type="url"
+            value={embeddingUrl}
+            oninput={(event) =>
+              (embeddingUrlOverride = (
+                event.currentTarget as HTMLInputElement
+              ).value)}
+            placeholder={embeddingBackend === "ollama"
+              ? "http://ollama:11434"
+              : "http://vllm:8000/v1"}
+          /></label
+        >
+        <InlineAlert
+          message={embeddingHostGuidance.warningMessage}
+          tone="warning"
+          size="sm"
+          class="break-words"
+        />
+        <div class="min-w-0 space-y-3 border border-surface-300-700/50 p-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="text-xs font-semibold uppercase tracking-wide text-surface-600-400"
+              >{embeddingBackend === "ollama"
+                ? "Installed Ollama models"
+                : "Endpoint model discovery"}</span
+            >
+            <button
+              type="button"
+              class="btn btn-sm btn-reflow min-h-9 preset-tonal-secondary"
+              onclick={() => void loadEmbeddingModels()}
+              aria-disabled={embeddingModelsLoading}
+              aria-busy={embeddingModelsLoading}
+            >
+              {#if embeddingModelsLoading}<RefreshCw
+                  size={14}
+                  class="animate-spin"
+                />{:else}<Search size={14} />{/if}
+              {embeddingDiscoveredModels.length
+                ? "Refresh models"
+                : embeddingBackend === "ollama"
+                  ? "Load installed models"
+                  : "Discover models"}
+            </button>
+          </div>
+          <InlineAlert message={embeddingModelsError} size="sm" class="break-words" />
+          {#if embeddingDiscoveredModels.length > 0}
+            <div class="grid min-w-0 gap-3 sm:grid-cols-2">
+              {#if embeddingDiscoveredModels.length > 5}
+                <label class="block min-w-0 text-xs font-medium text-surface-700-300"
+                  >Filter discovered models<input
+                    class="input mt-1"
+                    type="search"
+                    bind:value={embeddingModelSearch}
+                    oninput={() => {
+                      embeddingModelsImmediate = false;
+                    }}
+                    placeholder="Search model name…"
+                  /></label
+                >
+              {/if}
+              <label class={`block min-w-0 text-xs font-medium text-surface-700-300 ${embeddingDiscoveredModels.length <= 5 ? "sm:col-span-2" : ""}`}
+                >Available models<select
+                  class="select mt-1"
+                  value={embeddingModel}
+                  onchange={(event) => {
+                    embeddingModelOverride = (
+                      event.currentTarget as HTMLSelectElement
+                    ).value;
+                  }}
+                >
+                  <option value="">Choose discovered model…</option>
+                  {#each filteredEmbeddingModels as model (model.id)}
+                    <option value={model.id}
+                      >{model.name === model.id
+                        ? model.id
+                        : `${model.name} (${model.id})`}</option
+                    >
+                  {/each}
+                </select></label
+              >
+            </div>
+          {/if}
+        </div>
+        <label class="block min-w-0 text-sm font-medium text-surface-800-200"
+          >Model<input
+            class="input mt-2"
+            name="model"
+            value={embeddingModel}
+            oninput={(event) =>
+              (embeddingModelOverride = (
+                event.currentTarget as HTMLInputElement
+              ).value)}
+            placeholder={embeddingBackend === "ollama"
+              ? "qwen3-embedding:0.6b"
+              : "text-embedding-3-small"}
+            required
+          /></label
+        >
+        <label class="block min-w-0 text-sm font-medium text-surface-800-200"
+          >API key (optional)<input
+            class="input mt-2"
+            name="apiKey"
+            type="password"
+            bind:value={embeddingApiKeyDraft}
+            placeholder={profile.embedding_api_key_set && !embeddingClearApiKey
+              ? canReuseSavedEmbeddingKey
+                ? "Already configured · leave blank to keep"
+                : "Enter new API key for updated endpoint"
+              : "Leave blank when server requires no key"}
+          /></label
+        >
+      {/if}
+      {#if profile.embedding_api_key_set || hasUnreadableSecret("embedding_api_key")}
         <label
           class="flex min-h-10 cursor-pointer items-center gap-3 text-xs text-surface-700-300"
-          ><input class="checkbox size-6 shrink-0" type="checkbox" name="clearApiKey" />
+          ><input
+            class="checkbox size-6 shrink-0"
+            type="checkbox"
+            name="clearApiKey"
+            bind:checked={embeddingClearApiKey}
+          />
           Clear saved embedding API key</label
         >
-      {/if}<button
-        class="btn btn-reflow min-h-11 w-full preset-filled-primary-500"
-        type="submit"
-        aria-disabled={isPending("embeddings")}
-        aria-busy={isPending("embeddings")}
-        >{#if isPending("embeddings")}<RefreshCw
-            size={16}
-            class="animate-spin"
-          />{:else}<Check size={16} />{/if} Save and test provider</button
-      >
+      {/if}
+      <div class="grid gap-2 sm:grid-cols-2">
+        <button
+          class="btn btn-reflow min-h-11 w-full preset-tonal-secondary"
+          type="submit"
+          formaction="?/testEmbeddings"
+          aria-disabled={isPending("embeddings") || isPending("embeddings-test")}
+          aria-busy={isPending("embeddings-test")}
+          >{#if isPending("embeddings-test")}<RefreshCw
+              size={16}
+              class="animate-spin"
+            />{:else}<Send size={16} />{/if} Test connection</button
+        >
+        <button
+          class="btn btn-reflow min-h-11 w-full preset-filled-primary-500"
+          type="submit"
+          aria-disabled={isPending("embeddings") || isPending("embeddings-test")}
+          aria-busy={isPending("embeddings")}
+          >{#if isPending("embeddings")}<RefreshCw
+              size={16}
+              class="animate-spin"
+            />{:else}<Check size={16} />{/if} Save provider</button
+        >
+      </div>
     </form>
     <div
       in:fly={{ y: 8, duration: motionDuration(220) }}
