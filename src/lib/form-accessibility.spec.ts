@@ -4,6 +4,11 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import LoginPage from '../routes/login/+page.svelte';
 import AccountPage from '../routes/account/+page.svelte';
 import AdminPage from '../routes/admin/+page.svelte';
+import MarkReadModal from './components/reader/MarkReadModal.svelte';
+import {
+	FUTURE_READ_DATE_MESSAGE,
+	READ_DATE_INPUT_VALIDATION_MESSAGE
+} from './reading-history-dates';
 import { CdpBrowserSession, compileSvelteClientBundle } from './components/svelte-dom-test-harness';
 
 function duplicateIds(html: string): string[] {
@@ -517,6 +522,70 @@ describe('auth form accessibility SSR markup', () => {
 		expect(countOpeningTags(adminHtml, 'article')).toBe(2);
 		expect(countOpeningTags(adminHtml, 'article', 'aria-labelledby="')).toBe(2);
 	});
+
+	it('omits inputmode="numeric" on #mark-read-date and scopes aria-invalid + #mark-read-error aria-describedby to date validation errors', () => {
+		const sampleBook = {
+			id: 55,
+			title: 'Piranesi',
+			author: 'Susanna Clarke',
+			status: 'shortlist'
+		};
+
+		const validHtml = render(MarkReadModal, {
+			props: {
+				book: sampleBook as never,
+				error: '',
+				isPending: () => false,
+				submitMarkRead: () => () => {},
+				motionDuration: () => 0,
+				onClose: () => {}
+			}
+		}).body;
+		expect(duplicateIds(validHtml)).toEqual([]);
+		const validDateTag = openingTagById(validHtml, 'mark-read-date') ?? '';
+		expect(validDateTag).not.toContain('inputmode=');
+		expect(validDateTag).not.toContain('aria-invalid');
+		expect(validDateTag).toContain('aria-describedby="mark-read-date-hint"');
+
+		const serverBannerHtml = render(MarkReadModal, {
+			props: {
+				book: sampleBook as never,
+				error: 'Database busy, try again.',
+				isPending: () => false,
+				submitMarkRead: () => () => {},
+				motionDuration: () => 0,
+				onClose: () => {}
+			}
+		}).body;
+		const bannerDateTag = openingTagById(serverBannerHtml, 'mark-read-date') ?? '';
+		expect(bannerDateTag).not.toContain('aria-invalid');
+		expect(bannerDateTag).toContain('aria-describedby="mark-read-date-hint"');
+		expect(serverBannerHtml).toContain('id="mark-read-error"');
+
+		for (const dateErrorMessage of [
+			READ_DATE_INPUT_VALIDATION_MESSAGE,
+			FUTURE_READ_DATE_MESSAGE
+		]) {
+			const invalidHtml = render(MarkReadModal, {
+				props: {
+					book: sampleBook as never,
+					error: dateErrorMessage,
+					isPending: () => false,
+					submitMarkRead: () => () => {},
+					motionDuration: () => 0,
+					onClose: () => {}
+				}
+			}).body;
+			expect(duplicateIds(invalidHtml)).toEqual([]);
+			const invalidDateTag = openingTagById(invalidHtml, 'mark-read-date') ?? '';
+			expect(invalidDateTag).not.toContain('inputmode=');
+			expect(invalidDateTag).toContain('aria-invalid="true"');
+			expect(invalidDateTag).toContain(
+				'aria-describedby="mark-read-error mark-read-date-hint"'
+			);
+			expect(invalidHtml).toContain('id="mark-read-error"');
+		}
+	});
 });
 
 type RawAxNode = {
@@ -537,20 +606,62 @@ describe('auth form progressive validation and landmarks in Chromium AXTree', ()
 						import LoginPage from '../routes/login/+page.svelte';
 						import AccountPage from '../routes/account/+page.svelte';
 						import AdminPage from '../routes/admin/+page.svelte';
+						import MarkReadModal from './components/reader/MarkReadModal.svelte';
+						import ReadingHistoryPanel from './components/reader/ReadingHistoryPanel.svelte';
+						import { createMarkReadSubmit } from './reader-form-actions.ts';
 
-						let activeRoute = $state<'login' | 'account' | 'admin' | null>(null);
+						let activeRoute = $state<'login' | 'account' | 'admin' | 'reader-dates' | null>(null);
 						let routeData = $state<Record<string, unknown>>({});
 						let routeForm = $state<Record<string, unknown> | null>(null);
 
+						let markReadBook = $state<Record<string, unknown> | null>(null);
+						let markReadError = $state('');
+						let markReadPending = $state(false);
+						let historyCacheKey = $state<object>({});
+						let historySessionKey = $state<object>({});
+						let historyStatusMessage = $state('');
+						let historyAnnouncedErrors = $state<string[]>([]);
+
+						const submitMarkRead = (bookId: number) =>
+							createMarkReadSubmit({
+								bookId,
+								isPending: () => markReadPending,
+								setError: (msg) => {
+									markReadError = msg;
+								},
+								setPending: (_key, pending) => {
+									markReadPending = pending;
+								},
+								startOptimistic: () => ({}),
+								onSuccess: () => {
+									markReadBook = null;
+									markReadError = '';
+								}
+							});
+
 						(window as unknown as Record<string, unknown>).__setRoute = (
-							nextRoute: 'login' | 'account' | 'admin' | null,
+							nextRoute: 'login' | 'account' | 'admin' | 'reader-dates' | null,
 							nextData: Record<string, unknown> = {},
 							nextForm: Record<string, unknown> | null = null,
 						) => {
 							activeRoute = nextRoute;
 							routeData = nextData;
 							routeForm = nextForm;
+							if (nextRoute === 'reader-dates') {
+								historyCacheKey = {};
+								historySessionKey = {};
+								historyStatusMessage = '';
+								historyAnnouncedErrors = [];
+								markReadError = '';
+								markReadBook = (nextData.markReadBook as Record<string, unknown> | null) ?? null;
+							}
 						};
+
+						(window as unknown as Record<string, unknown>).__getReaderDateState = () => ({
+							markReadError,
+							historyStatusMessage,
+							historyAnnouncedErrors
+						});
 
 						(window as unknown as Record<string, unknown>).__setForm = (
 							nextForm: Record<string, unknown> | null,
@@ -565,6 +676,36 @@ describe('auth form progressive validation and landmarks in Chromium AXTree', ()
 						<AccountPage data={routeData as never} form={routeForm as never} />
 					{:else if activeRoute === 'admin'}
 						<AdminPage data={routeData as never} form={routeForm as never} />
+					{:else if activeRoute === 'reader-dates'}
+						<h1 data-view-heading tabindex="-1">Read books</h1>
+						<ReadingHistoryPanel
+							cacheKey={historyCacheKey}
+							sessionKey={historySessionKey}
+							serverHistory={[]}
+							decisionsSearch=""
+							bind:statusMessage={historyStatusMessage}
+							browserTimeZone="UTC"
+							profileHeaders={{}}
+							announceActionSuccess={(msg) => {
+								historyStatusMessage = msg;
+							}}
+							announceActionError={(msg) => {
+								historyAnnouncedErrors = [...historyAnnouncedErrors, msg];
+							}}
+						/>
+						{#if markReadBook}
+							<MarkReadModal
+								book={markReadBook as never}
+								bind:error={markReadError}
+								isPending={() => markReadPending}
+								{submitMarkRead}
+								motionDuration={() => 0}
+								onClose={() => {
+									markReadBook = null;
+									markReadError = '';
+								}}
+							/>
+						{/if}
 					{/if}
 				`,
 				'src/lib/__virtual_form_a11y_entry.ts': `
@@ -1415,5 +1556,253 @@ describe('auth form progressive validation and landmarks in Chromium AXTree', ()
 			return window.__deleteTestState().deleteAttempts;
 		})()`);
 		expect(adminRetryAttempts).toBe(2);
+	});
+
+	it('validates completion dates, handles Enter vs IME composition, exposes AXTree error descriptions, and resets stale source filters in MarkReadModal and ReadingHistoryPanel', async () => {
+		await session.evaluate(`
+			(() => {
+				const initialItems = [
+					{
+						id: 301,
+						title: 'Piranesi',
+						author: 'Susanna Clarke',
+						rating: 5,
+						source: 'manual',
+						read_at: '2025-04-10',
+						created_at: '2025-04-10T00:00:00Z',
+						algorithm_score: 91.2,
+						algorithm_explanation: [],
+						rank_score: null
+					},
+					{
+						id: 302,
+						title: 'The Left Hand of Darkness',
+						author: 'Ursula K. Le Guin',
+						rating: 4.5,
+						source: 'goodreads_csv',
+						read_at: '2024-08',
+						created_at: '2024-08-01T00:00:00Z',
+						algorithm_score: 88.4,
+						algorithm_explanation: [],
+						rank_score: null
+					}
+				];
+				const putCalls = [];
+				window.__putCalls = putCalls;
+				window.fetch = async (input, init) => {
+					const url = typeof input === 'string' ? input : input.url;
+					if (url.startsWith('/api/reading-history/scores')) {
+						return new Response(JSON.stringify({ scores: [] }), {
+							status: 200,
+							headers: { 'Content-Type': 'application/json' }
+						});
+					}
+					if (url === '/api/reading-history') {
+						return new Response(JSON.stringify({ items: initialItems }), {
+							status: 200,
+							headers: { 'Content-Type': 'application/json' }
+						});
+					}
+					if (url.startsWith('/api/reading-history/') && init?.method === 'PUT') {
+						const body = JSON.parse(String(init.body ?? '{}'));
+						putCalls.push({ url, body });
+						const nextReadAt = body.read_at ?? null;
+						const nextSource = nextReadAt === null ? 'manual_history' : 'manual';
+						return new Response(
+							JSON.stringify({ item: { id: 301, read_at: nextReadAt, source: nextSource } }),
+							{ status: 200, headers: { 'Content-Type': 'application/json' } }
+						);
+					}
+					throw new Error('Unexpected fetch: ' + url);
+				};
+
+				window.__setRoute('reader-dates', {
+					markReadBook: { id: 401, title: 'Station Eleven', author: 'Emily St. John Mandel', status: 'shortlist' }
+				}, null);
+				window.__flush();
+			})()
+		`);
+
+		// Wait for ReadingHistoryPanel initial fetch to reach ready state
+		await session.evaluate(`(async () => {
+			for (let i = 0; i < 30; i += 1) {
+				if (document.getElementById('read-date-301')) break;
+				await new Promise((r) => setTimeout(r, 15));
+			}
+			window.__flush();
+		})()`);
+
+		// 1. MarkReadModal omits inputmode="numeric", validates via parseOptionalReadAtInput, and exposes #mark-read-error in AXTree description
+		const markReadInputMode = await session.evaluate<string | null>(
+			`document.getElementById('mark-read-date')?.getAttribute('inputmode') ?? null`
+		);
+		expect(markReadInputMode).toBeNull();
+
+		await session.evaluate(`
+			(() => {
+				const input = document.getElementById('mark-read-date');
+				input.value = '202406';
+				input.dispatchEvent(new Event('input', { bubbles: true }));
+				window.__flush();
+				document.querySelector('dialog[aria-labelledby="mark-read-title"] button[type="submit"]').click();
+				window.__flush();
+			})()
+		`);
+
+		const markReadInvalidAx = await session.getAxSummary('#mark-read-date');
+		expect(markReadInvalidAx.description).toContain(
+			'Enter a valid completion date (YYYY, YYYY-MM, or YYYY-MM-DD).'
+		);
+		expect(markReadInvalidAx.description).toContain(
+			'Enter a year, month, or exact day. Future dates are not allowed.'
+		);
+
+		// Editing #mark-read-date clears date error and aria-invalid immediately
+		await session.evaluate(`
+			(() => {
+				const input = document.getElementById('mark-read-date');
+				input.value = '2024/06';
+				input.dispatchEvent(new Event('input', { bubbles: true }));
+				window.__flush();
+			})()
+		`);
+		const markReadAfterEdit = await session.evaluate<{
+			ariaInvalid: string | null;
+			hasError: boolean;
+		}>(`
+			(() => ({
+				ariaInvalid: document.getElementById('mark-read-date')?.getAttribute('aria-invalid') ?? null,
+				hasError: Boolean(document.getElementById('mark-read-error'))
+			}))()
+		`);
+		expect(markReadAfterEdit).toEqual({ ariaInvalid: null, hasError: false });
+
+		// Close MarkReadModal so ReadingHistoryPanel controls are un-inerted
+		await session.pressKey('Escape');
+		await session.evaluate(`window.__flush()`);
+
+		// 2. ReadingHistoryPanel #read-date-301 omits inputmode="numeric", ignores IME composing Enter, validates on Enter, and saves valid slash-separated dates on Enter
+		const historyInputMode = await session.evaluate<string | null>(
+			`document.getElementById('read-date-301')?.getAttribute('inputmode') ?? null`
+		);
+		expect(historyInputMode).toBeNull();
+
+		const imeAndInvalidResult = await session.evaluate<{
+			putCountAfterIme: number;
+			putCountAfterInvalid: number;
+			ariaInvalid: string | null;
+			ariaDescribedby: string | null;
+			errorText: string;
+		}>(`
+			(() => {
+				const input = document.getElementById('read-date-301');
+				input.focus();
+				input.value = '202406';
+				input.dispatchEvent(new Event('input', { bubbles: true }));
+				window.__flush();
+
+				// IME composing Enter must NOT trigger saveReadHistoryDate
+				input.dispatchEvent(
+					new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, isComposing: true })
+				);
+				window.__flush();
+				const putCountAfterIme = window.__putCalls.length;
+				const hasErrorAfterIme = Boolean(document.getElementById('read-date-error-301'));
+				if (hasErrorAfterIme) {
+					throw new Error('IME Enter should not validate or submit');
+				}
+
+				// Non-composing Enter triggers client validation and blocks PUT
+				input.dispatchEvent(
+					new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+				);
+				window.__flush();
+				return {
+					putCountAfterIme,
+					putCountAfterInvalid: window.__putCalls.length,
+					ariaInvalid: input.getAttribute('aria-invalid'),
+					ariaDescribedby: input.getAttribute('aria-describedby'),
+					errorText: document.getElementById('read-date-error-301')?.textContent?.trim() ?? ''
+				};
+			})()
+		`);
+		expect(imeAndInvalidResult).toEqual({
+			putCountAfterIme: 0,
+			putCountAfterInvalid: 0,
+			ariaInvalid: 'true',
+			ariaDescribedby: 'read-date-error-301 read-date-hint-301',
+			errorText: 'Enter a valid completion date (YYYY, YYYY-MM, or YYYY-MM-DD).'
+		});
+
+		const historyInvalidAx = await session.getAxSummary('#read-date-301');
+		expect(historyInvalidAx.description).toContain(
+			'Enter a valid completion date (YYYY, YYYY-MM, or YYYY-MM-DD).'
+		);
+
+		// Typing a valid YYYY/MM date clears the inline error, and pressing Enter normalizes & saves '2024-06'
+		await session.evaluate(`
+			(() => {
+				const input = document.getElementById('read-date-301');
+				input.focus();
+				input.value = '2024/06';
+				input.dispatchEvent(new Event('input', { bubbles: true }));
+				window.__flush();
+			})()
+		`);
+		await session.pressKey('Enter');
+
+		const afterEnterSave = await session.evaluate<
+			Promise<{ putBody: Record<string, unknown>; ariaInvalid: string | null; hasError: boolean }>
+		>(`(async () => {
+			await new Promise((r) => setTimeout(r, 30));
+			window.__flush();
+			const input = document.getElementById('read-date-301');
+			return {
+				putBody: window.__putCalls.at(-1)?.body ?? {},
+				ariaInvalid: input?.getAttribute('aria-invalid') ?? null,
+				hasError: Boolean(document.getElementById('read-date-error-301'))
+			};
+		})()`);
+		expect(afterEnterSave).toEqual({
+			putBody: { read_at: '2024-06', timezone: 'UTC' },
+			ariaInvalid: null,
+			hasError: false
+		});
+
+		// 3. Stale source filter reset + fallback focus: filter by source="manual", then Clear date on 301 -> source transitions to "manual_history", source filter resets to "all", and cards stay visible without dropping focus to BODY
+		await session.evaluate(`
+			(() => {
+				const sourceSelect = document.getElementById('reading-history-source-filter');
+				sourceSelect.value = 'manual';
+				sourceSelect.dispatchEvent(new Event('change', { bubbles: true }));
+				window.__flush();
+				const clearBtn = document.querySelector('[data-clear-read-date="301"]');
+				clearBtn.focus();
+			})()
+		`);
+		await session.pressKey('Enter');
+
+		const afterSourceTransition = await session.evaluate<
+			Promise<{
+				sourceFilterValue: string;
+				visibleCount: number;
+				activeTag: string;
+				activeId: string;
+			}>
+		>(`(async () => {
+			await new Promise((r) => setTimeout(r, 40));
+			window.__flush();
+			const sourceSelect = document.getElementById('reading-history-source-filter');
+			return {
+				sourceFilterValue: sourceSelect?.value ?? '',
+				visibleCount: document.querySelectorAll('input[id^="read-date-"]').length,
+				activeTag: document.activeElement?.tagName ?? '',
+				activeId: document.activeElement?.id ?? ''
+			};
+		})()`);
+		expect(afterSourceTransition.sourceFilterValue).toBe('all');
+		expect(afterSourceTransition.visibleCount).toBe(2);
+		expect(afterSourceTransition.activeTag).not.toBe('BODY');
+		expect(afterSourceTransition.activeId).toBe('read-date-301');
 	});
 });

@@ -175,9 +175,29 @@ describe("reading-history-dates", () => {
       ok: true,
       value: "2024",
     });
+    expect(parseOptionalReadAtInput("2024-06", "UTC", fixedNow)).toEqual({
+      ok: true,
+      value: "2024-06",
+    });
     expect(parseOptionalReadAtInput("2024/06", "UTC", fixedNow)).toEqual({
       ok: true,
       value: "2024-06",
+    });
+    expect(parseOptionalReadAtInput("2024/06/15", "UTC", fixedNow)).toEqual({
+      ok: true,
+      value: "2024-06-15",
+    });
+    expect(parseOptionalReadAtInput("202406", "UTC", fixedNow)).toEqual({
+      ok: false,
+      message: READ_DATE_INPUT_VALIDATION_MESSAGE,
+    });
+    expect(parseOptionalReadAtInput("20240615", "UTC", fixedNow)).toEqual({
+      ok: false,
+      message: READ_DATE_INPUT_VALIDATION_MESSAGE,
+    });
+    expect(parseOptionalReadAtInput("2024-13", "UTC", fixedNow)).toEqual({
+      ok: false,
+      message: READ_DATE_INPUT_VALIDATION_MESSAGE,
     });
     expect(parseOptionalReadAtInput("2026-12", "Asia/Tokyo", fixedNow)).toEqual({
       ok: false,

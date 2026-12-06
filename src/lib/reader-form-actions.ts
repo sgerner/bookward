@@ -3,6 +3,7 @@ import { tick } from 'svelte';
 import { actionResultMessage } from '#lib/action-result-message.js';
 import { reconcilePendingFocusAfterUpdate } from '#lib/pending-focus.js';
 import {
+	parseOptionalReadAtInput,
 	READ_DATE_INPUT_VALIDATION_MESSAGE,
 	resolveBrowserTimeZone,
 } from '#lib/reading-history-dates.js';
@@ -146,24 +147,46 @@ export function createMarkReadSubmit<TData = Record<string, unknown>>(options: {
 }): SubmitFunction {
 	const key = `shortlist-read-${options.bookId}`;
 	return ({ formData, formElement, submitter, cancel }) => {
+		const resolvedSubmitter = submitter ?? null;
+		if (
+			options.isPending?.(key) ||
+			resolvedSubmitter?.getAttribute?.('aria-disabled') === 'true'
+		) {
+			cancel?.();
+			return;
+		}
+		let timezone = String(formData.get('timezone') ?? '').trim();
+		if (!timezone) {
+			timezone = resolveBrowserTimeZone();
+			if (timezone) formData.set('timezone', timezone);
+		}
 		const dateInput = formElement?.querySelector?.('input[name="read_at"]') as
 			| HTMLInputElement
 			| null
 			| undefined;
 		if (dateInput?.validity?.badInput) {
 			options.setError(READ_DATE_INPUT_VALIDATION_MESSAGE);
+			dateInput.focus?.();
 			cancel?.();
 			return;
 		}
-		if (!String(formData.get('timezone') ?? '').trim()) {
-			const timezone = resolveBrowserTimeZone();
-			if (timezone) formData.set('timezone', timezone);
+		const rawReadAtEntry = formData.get('read_at');
+		if (rawReadAtEntry !== null && typeof rawReadAtEntry !== 'string') {
+			options.setError(READ_DATE_INPUT_VALIDATION_MESSAGE);
+			dateInput?.focus?.();
+			cancel?.();
+			return;
 		}
-		const resolvedSubmitter = submitter ?? null;
-		if (
-			options.isPending?.(key) ||
-			resolvedSubmitter?.getAttribute?.('aria-disabled') === 'true'
-		) {
+		const rawReadAt =
+			typeof rawReadAtEntry === 'string'
+				? rawReadAtEntry
+				: typeof dateInput?.value === 'string'
+					? dateInput.value
+					: '';
+		const parsedReadAt = parseOptionalReadAtInput(rawReadAt, timezone || undefined);
+		if (!parsedReadAt.ok) {
+			options.setError(parsedReadAt.message);
+			dateInput?.focus?.();
 			cancel?.();
 			return;
 		}
@@ -227,13 +250,17 @@ export function createMarkReadSubmit<TData = Record<string, unknown>>(options: {
 				);
 			} finally {
 				options.setPending(key, false);
-				if (failed && hadFocus) {
+				if (failed) {
 					await tick();
-					reconcilePendingFocusAfterUpdate({
-						doc,
-						submitter: resolvedSubmitter,
-						hadFocus
-					});
+					if (dateInput?.getAttribute?.('aria-invalid') === 'true') {
+						dateInput.focus?.();
+					} else if (hadFocus) {
+						reconcilePendingFocusAfterUpdate({
+							doc,
+							submitter: resolvedSubmitter,
+							hadFocus
+						});
+					}
 				}
 			}
 		};

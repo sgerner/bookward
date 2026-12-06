@@ -537,6 +537,81 @@ describe('reader-form-actions enhancers and reload policy', () => {
 		expect(errors.at(-1)).toBe('Client apply failed');
 	});
 
+	it('validates plain-text read_at via parseOptionalReadAtInput in createMarkReadSubmit before optimistic updates and focuses invalid #mark-read-date', async () => {
+		const errors: string[] = [];
+		const pendingCalls: Array<[string, boolean]> = [];
+		const startOptimistic = vi.fn(() => ({}));
+		const focusDateInput = vi.fn();
+		const mockDateInput = {
+			focus: focusDateInput,
+			getAttribute: (name: string) =>
+				name === 'aria-invalid' &&
+				(errors.at(-1)?.includes('YYYY') || errors.at(-1)?.includes('future'))
+					? 'true'
+					: null
+		};
+		const mockFormElement = {
+			querySelector: (selector: string) =>
+				selector.includes('input[name="read_at"]') ? mockDateInput : null
+		} as unknown as HTMLFormElement;
+
+		const submit = createMarkReadSubmit({
+			bookId: 88,
+			setError: (msg) => errors.push(msg),
+			setPending: (key, val) => pendingCalls.push([key, val]),
+			startOptimistic,
+			onSuccess: () => {}
+		});
+
+		for (const invalidValue of ['202605', '2026-02-30', '2999-01-01']) {
+			const cancel = vi.fn();
+			const formData = new FormData();
+			formData.set('read_at', invalidValue);
+			const result = submit({
+				formData,
+				formElement: mockFormElement,
+				submitter: null,
+				cancel
+			} as never);
+			expect(result).toBeUndefined();
+			expect(cancel).toHaveBeenCalledTimes(1);
+		}
+
+		expect(pendingCalls).toEqual([]);
+		expect(startOptimistic).not.toHaveBeenCalled();
+		expect(focusDateInput).toHaveBeenCalledTimes(3);
+		expect(errors).toEqual([
+			'Enter a valid completion date (YYYY, YYYY-MM, or YYYY-MM-DD).',
+			'Enter a valid completion date (YYYY, YYYY-MM, or YYYY-MM-DD).',
+			'Completion date cannot be in the future.'
+		]);
+
+		// Valid slash-separated partial date populates timezone and proceeds to optimistic submit
+		const validCancel = vi.fn();
+		const validForm = new FormData();
+		validForm.set('read_at', '2024/06');
+		const runValid = submit({
+			formData: validForm,
+			formElement: mockFormElement,
+			submitter: null,
+			cancel: validCancel
+		} as never);
+
+		expect(validCancel).not.toHaveBeenCalled();
+		expect(String(validForm.get('timezone') ?? '').length).toBeGreaterThan(0);
+		expect(pendingCalls).toEqual([['shortlist-read-88', true]]);
+		expect(startOptimistic).toHaveBeenCalledTimes(1);
+
+		await (runValid as (arg: unknown) => Promise<void>)({
+			update: vi.fn().mockResolvedValue(undefined),
+			result: { type: 'success', status: 200, data: { message: 'Marked Read.' } }
+		});
+		expect(pendingCalls).toEqual([
+			['shortlist-read-88', true],
+			['shortlist-read-88', false]
+		]);
+	});
+
 	it('orders onBeforeOptimistic, startOptimistic, onAfterOptimistic, and onFinally for focus handoff and rollback', async () => {
 		const events: string[] = [];
 		const undoSubmit = createUndoDecisionSubmit<Record<string, unknown>, { token: string }>({
