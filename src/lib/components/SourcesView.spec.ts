@@ -1,0 +1,177 @@
+import { describe, expect, it, vi } from "vitest";
+import { render } from "svelte/server";
+import SourcesView from "./reader/SourcesView.svelte";
+import type { FormState, PageProfile, PageSource, ReaderPageData } from "./reader/types.js";
+
+vi.mock("$app/forms", () => ({
+  enhance: vi.fn(),
+}));
+
+const baseProfile: PageProfile = {
+  goodreads_url: "",
+  goodreads_rss_last_sync_at: "",
+  goodreads_rss_last_status: "",
+  goodreads_rss_last_attempt_at: "",
+  goodreads_rss_last_error: "",
+  default_source_enabled: 1,
+  librar_url: "",
+  librar_connected: 0,
+  embedding_backend: "local",
+  embedding_model: "local-hash-v1",
+  embedding_url: "",
+  embedding_api_key_set: false,
+  nyt_api_key_set: false,
+  librarr_url: "",
+  librarr_api_key_set: false,
+  librarr_media_type: "ebook",
+  source_sync_interval_hours: 24,
+  digest: {
+    enabled: false,
+    channels: [],
+    day: 5,
+    time: "14:00",
+    timezone: "UTC",
+    minimum_score: 60,
+    maximum_books: 5,
+    only_new: true,
+    app_url: "",
+    discord_webhook_set: false,
+    email_to: "",
+    email_from: "",
+    smtp_host: "",
+    smtp_port: 587,
+    smtp_security: "starttls",
+    smtp_username_set: false,
+    smtp_password_set: false,
+    last_period: "",
+    last_delivery: null,
+  },
+  llm_rerank: {
+    enabled: false,
+    mode: "",
+    provider: "",
+    api_url: "",
+    api_key_set: false,
+    model: "",
+    last_status: "",
+    last_error: "",
+    last_attempt_at: "",
+    last_success_at: "",
+    cooldown_until: "",
+  },
+  api_tokens: [],
+  unreadable_secrets: [],
+};
+
+const sampleSource: PageSource = {
+  id: 17,
+  name: "Speculative & Weird Weekly",
+  label: "Speculative & Weird Weekly",
+  url: "https://weird.example/feed.xml",
+  enabled: 1,
+  kind: "web",
+  is_default: 0,
+  is_custom: true,
+  lifecycle: "permanent",
+  filters: { include_genres: ["Fantasy"], exclude_genres: [] },
+  last_status: "ok:8",
+  last_scanned_at: "2026-04-12T10:30:00Z",
+  last_attempted_at: "2026-04-12T10:30:00Z",
+};
+
+const createReaderData = (sources: PageSource[]): ReaderPageData =>
+  ({
+    user: {
+      user_id: "user-1",
+      profile_id: "profile-1",
+      username: "reader",
+      display_name: "Reader",
+      role: "admin",
+    },
+    books: [],
+    decisions: [],
+    history: [],
+    readCount: 4,
+    sources,
+    profile: baseProfile,
+  }) as unknown as ReaderPageData;
+
+const renderSourcesView = (formState: FormState, sources: PageSource[] = [sampleSource]) =>
+  render(SourcesView, {
+    props: {
+      data: createReaderData(sources),
+      sources,
+      profile: baseProfile,
+      formState,
+      activeView: "sources",
+      defaultSourceEnabled: true,
+      activeSourceCount: 2,
+      sourceEnabled: (source) => Boolean(source.enabled),
+      optimisticDefaultToggle: () => ({ commit: () => {}, rollback: () => {} }),
+      optimisticSourceToggle: () => ({ commit: () => {}, rollback: () => {} }),
+      setPending: () => () => {},
+      withPending: () => {},
+      isPending: () => false,
+      announceActionError: () => {},
+      onSourceEditSuccess: () => {},
+      motionDuration: () => 0,
+      motionDelay: () => 0,
+    },
+  });
+
+describe("SourcesView filter match preview & single-submit URL form", () => {
+  it("renders matched book counts followed by up to five sample titles and authors", () => {
+    const { body } = renderSourcesView({
+      message: "Preview matched 6 of 10 books.",
+      sourcePreview: {
+        id: 17,
+        url: "https://weird.example/feed.xml",
+        count: 6,
+        rawCount: 10,
+        untaggedCount: 0,
+        includeGenres: "Fantasy",
+        excludeGenres: "",
+        sample: [
+          { title: "Piranesi", author: "Susanna Clarke" },
+          { title: "The Spear Cuts Through Water", author: "Simon Jimenez" },
+          { title: "The Saint of Bright Doors", author: "Vajra Chandrasekera" },
+          { title: "Ambergris", author: "Jeff VanderMeer" },
+          { title: "Untitled Chapbook", author: "" },
+          { title: "Overflow Book Six", author: "Hidden Author" },
+        ],
+      },
+    });
+
+    expect(body).toContain("6 of 10 matched.");
+    expect(body).toContain("Piranesi");
+    expect(body).toContain("Susanna Clarke");
+    expect(body).toContain("The Spear Cuts Through Water");
+    expect(body).toContain("Simon Jimenez");
+    expect(body).toContain("The Saint of Bright Doors");
+    expect(body).toContain("Ambergris");
+    expect(body).toContain("Untitled Chapbook");
+    expect(body).not.toContain("Overflow Book Six");
+    expect(body).not.toContain("Hidden Author");
+  });
+
+  it("keeps the Web URL source form as a single-submit flow without feed chooser steps", () => {
+    const { body } = renderSourcesView({
+      error: true,
+      message: "0 of 4 books in this feed matched these filters. Confirm to save anyway.",
+      sourceZeroMatchConfirm: {
+        label: "",
+        url: "https://magazine.example/",
+        lifecycle: "permanent",
+        includeGenres: "Fantasy",
+        excludeGenres: "",
+        rawCount: 4,
+      },
+    });
+
+    const sourceFormMatches = body.match(/action="\?\/source"/g) ?? [];
+    expect(sourceFormMatches).toHaveLength(1);
+    expect(body).toContain("Add source");
+    expect(body).not.toContain("Choose feed");
+    expect(body).not.toContain("Select feed");
+  });
+});

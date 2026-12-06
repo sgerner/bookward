@@ -152,7 +152,9 @@ describe('account page SSR', () => {
 
 		expect(body).toContain('oidc:legacy-reader');
 		expect(body).toContain('name="current_password"');
-		expect(body).not.toContain('name="username"');
+		expect(body).not.toContain('id="account-username"');
+		expect(body).toContain('action="?/changeUsername"');
+		expect(body).toContain('id="account-rename-username"');
 		expect(body).toContain('action="?/unlink"');
 	});
 
@@ -555,7 +557,7 @@ describe('account page SSR', () => {
 		visit(ast.fragment);
 
 		expect(inlineAlerts.length).toBeGreaterThanOrEqual(4);
-		expect(passwordAlerts).toHaveLength(5);
+		expect(passwordAlerts).toHaveLength(6);
 		for (const alert of [...inlineAlerts, ...passwordAlerts]) {
 			const attrMap = new Map(
 				alert.attributes
@@ -843,5 +845,123 @@ describe('account page SSR', () => {
 		expect(staleProfileReturn.body).toContain(
 			'/auth/oidc/start?intent=link&amp;profile_id=active-alice-profile'
 		);
+	});
+
+	it('renders self-service Profile display name and step-up Username sections while hiding Username for SSO-only accounts and hiding both during forced password change', () => {
+		const localBlankDisplay = render(AccountPage, {
+			props: {
+				data: {
+					...layoutThemeData,
+					user: {
+						id: 'alice-1',
+						profile_id: 'alice-profile',
+						username: 'alice',
+						has_local_username: true,
+						display_name: '',
+						role: 'user',
+						must_change_password: false
+					},
+					methods: {
+						password_enabled: true,
+						has_local_username: true,
+						enrollment_verified: false,
+						oidc_identities: []
+					},
+					oidcEnabled: false,
+					enrollmentVerified: false,
+					forcePasswordChange: false,
+					reauthenticationRequired: false,
+					identityLinked: false,
+					linkError: false,
+					enrollConfirmed: false,
+					enrollError: false
+				},
+				form: null
+			}
+		});
+		expect(localBlankDisplay.body).toContain('Signed in as <strong>alice</strong>.');
+		expect(localBlankDisplay.body).toContain('action="?/updateProfile"');
+		expect(localBlankDisplay.body).toContain('id="account-display-name"');
+		expect(localBlankDisplay.body).toContain('Leave blank to display your username (alice).');
+		expect(localBlankDisplay.body).toContain('action="?/changeUsername"');
+		expect(localBlankDisplay.body).toContain('id="account-rename-username"');
+		expect(localBlankDisplay.body).toContain('id="account-username-current-password"');
+
+		const ssoBlankDisplay = render(AccountPage, {
+			props: {
+				data: {
+					...layoutThemeData,
+					user: {
+						id: 'sso-1',
+						profile_id: 'sso-profile',
+						username: 'oidc:opaque-id',
+						has_local_username: false,
+						display_name: '',
+						role: 'user',
+						must_change_password: false
+					},
+					methods: {
+						password_enabled: false,
+						has_local_username: false,
+						enrollment_verified: false,
+						oidc_identities: [
+							{
+								id: 3,
+								issuer: 'https://idp.example',
+								email: 'sso@example.test',
+								created_at: '2026-10-01T00:00:00Z'
+							}
+						]
+					},
+					oidcEnabled: true,
+					enrollmentVerified: false,
+					forcePasswordChange: false,
+					reauthenticationRequired: false,
+					identityLinked: false,
+					linkError: false,
+					enrollConfirmed: false,
+					enrollError: false
+				},
+				form: null
+			}
+		});
+		expect(ssoBlankDisplay.body).toContain('Signed in as <strong>SSO user</strong>.');
+		expect(ssoBlankDisplay.body).not.toContain('oidc:opaque-id');
+		expect(ssoBlankDisplay.body).toContain('action="?/updateProfile"');
+		expect(ssoBlankDisplay.body).not.toContain('action="?/changeUsername"');
+
+		const forcedChange = render(AccountPage, {
+			props: {
+				data: {
+					...layoutThemeData,
+					user: {
+						id: 'forced-1',
+						profile_id: 'forced-profile',
+						username: 'forced-reader',
+						has_local_username: true,
+						display_name: 'Forced Reader',
+						role: 'user',
+						must_change_password: true
+					},
+					methods: {
+						password_enabled: true,
+						has_local_username: true,
+						enrollment_verified: false,
+						oidc_identities: []
+					},
+					oidcEnabled: false,
+					enrollmentVerified: false,
+					forcePasswordChange: true,
+					reauthenticationRequired: false,
+					identityLinked: false,
+					linkError: false,
+					enrollConfirmed: false,
+					enrollError: false
+				},
+				form: null
+			}
+		});
+		expect(forcedChange.body).not.toContain('action="?/updateProfile"');
+		expect(forcedChange.body).not.toContain('action="?/changeUsername"');
 	});
 });

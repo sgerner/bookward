@@ -73,6 +73,7 @@ class Settings(BaseSettings):
         extra="ignore",
     )
     db: str = "/data/afterword.db"
+    auth_display_name: str = ""
     secret_key: str = ""
     backup_dir: str = ""
     backup_interval_hours: int = 24
@@ -138,6 +139,7 @@ class Settings(BaseSettings):
     oidc_client_secret: str = ""
     oidc_redirect_uri: str = ""
     oidc_auto_provision: bool = False
+    oidc_allowed_hosts: str = ""
 
     @field_validator("*", mode="before")
     @classmethod

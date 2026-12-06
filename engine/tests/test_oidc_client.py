@@ -5,6 +5,8 @@ import base64
 import json
 import logging
 from pathlib import Path
+import secrets
+import socket
 import time
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -94,6 +96,31 @@ def _sign_id_token(
     return jwt.encode(claims, private_key, algorithm="RS256", headers={"kid": kid})
 
 
+def _sign_minimal_id_token(
+    private_key: rsa.RSAPrivateKey,
+    *,
+    kid: str,
+    issuer: str = "https://identity.example",
+    client_id: str = "bookward-client",
+    subject: str = "subject-1",
+    nonce: str = "nonce-1",
+    now: int | None = None,
+    extra_claims: dict[str, Any] | None = None,
+) -> str:
+    issued_at = int(time.time()) if now is None else now
+    claims: dict[str, Any] = {
+        "iss": issuer,
+        "sub": subject,
+        "aud": client_id,
+        "iat": issued_at,
+        "exp": issued_at + 600,
+        "nonce": nonce,
+    }
+    if extra_claims:
+        claims.update(extra_claims)
+    return jwt.encode(claims, private_key, algorithm="RS256", headers={"kid": kid})
+
+
 @pytest.fixture()
 def oidc_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     data_dir = tmp_path / "data"
@@ -102,6 +129,7 @@ def oidc_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(settings, "backup_dir", "")
     monkeypatch.delenv("AFTERWORD_SECRET_KEY", raising=False)
     monkeypatch.setattr(settings, "oidc_issuer", "https://identity.example")
+    monkeypatch.setattr(settings, "oidc_allowed_hosts", "identity.example")
     monkeypatch.setattr(settings, "oidc_client_id", "bookward-client")
     monkeypatch.setattr(settings, "oidc_client_secret", "test-client-secret")
     monkeypatch.setattr(
@@ -404,7 +432,7 @@ def test_oidc_start_and_callback_emit_machine_readable_error_codes(
         assert unconfigured.json()["code"] == "oidc_not_configured"
 
 
-@pytest.mark.parametrize("endpoint", ["discovery", "token", "jwks"])
+@pytest.mark.parametrize("endpoint", ["discovery", "token", "jwks", "userinfo"])
 @pytest.mark.parametrize(
     ("headers", "chunk", "chunk_count", "expected_max_chunks"),
     [
@@ -448,13 +476,24 @@ def test_oidc_client_enforces_streaming_byte_bounds_and_json_content_types(
     monkeypatch.setattr(settings, "oidc_max_bytes", 2048)
     private_key, jwk = _make_rsa_jwk("bounds-key")
     stream = CountingAsyncStream(chunk, chunk_count)
+    public_ip = "93.184.216.34"
 
-    discovery_doc = {
+    discovery_doc: dict[str, Any] = {
         "issuer": issuer,
         "authorization_endpoint": f"{issuer}/authorize",
         "token_endpoint": f"{issuer}/token",
         "jwks_uri": f"{issuer}/jwks",
     }
+    if endpoint == "userinfo":
+        discovery_doc["userinfo_endpoint"] = f"{issuer}/userinfo"
+        monkeypatch.setattr(settings, "oidc_allowed_hosts", "")
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda *_a, **_kw: [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", (public_ip, 443))
+            ],
+        )
 
     if endpoint == "discovery":
         respx.get(f"{issuer}/.well-known/openid-configuration").mock(
@@ -463,7 +502,8 @@ def test_oidc_client_enforces_streaming_byte_bounds_and_json_content_types(
             )
         )
     else:
-        respx.get(f"{issuer}/.well-known/openid-configuration").mock(
+        discovery_host = public_ip if endpoint == "userinfo" else issuer.removeprefix("https://")
+        respx.get(f"https://{discovery_host}/.well-known/openid-configuration").mock(
             return_value=httpx.Response(200, json=discovery_doc)
         )
 
@@ -488,6 +528,29 @@ def test_oidc_client_enforces_streaming_byte_bounds_and_json_content_types(
             )
         )
         respx.get(f"{issuer}/jwks").mock(
+            side_effect=lambda req: httpx.Response(
+                200, headers=headers, stream=stream, request=req
+            )
+        )
+    elif endpoint == "userinfo":
+        respx.post(f"https://{public_ip}/token").mock(
+            side_effect=lambda req: httpx.Response(
+                200,
+                json={
+                    "id_token": _sign_minimal_id_token(
+                        private_key,
+                        kid="bounds-key",
+                        nonce=nonces["bounds-code"],
+                    ),
+                    "access_token": "tok-bounds",
+                },
+                request=req,
+            )
+        )
+        respx.get(f"https://{public_ip}/jwks").mock(
+            return_value=httpx.Response(200, json={"keys": [jwk]})
+        )
+        respx.get(f"https://{public_ip}/userinfo").mock(
             side_effect=lambda req: httpx.Response(
                 200, headers=headers, stream=stream, request=req
             )
@@ -806,6 +869,291 @@ def test_oidc_cache_invalidates_when_auth_registry_file_identity_changes(
     assert jwks_route.call_count == 2
 
 
+def test_valid_oidc_url_restricts_http_to_loopback_or_allowed_hosts() -> None:
+    from afterword_engine.oidc import valid_oidc_url
+
+    assert valid_oidc_url("https://sso.example/realms/books") is True
+    assert valid_oidc_url("http://sso.example/realms/books", allow_local_http=True) is False
+    assert valid_oidc_url("http://127.0.0.1:9000", allow_local_http=True) is True
+    assert valid_oidc_url("http://[::1]:9000", allow_local_http=True) is True
+    assert valid_oidc_url("http://127.0.0.1:9000", allow_local_http=False) is False
+    assert (
+        valid_oidc_url(
+            "http://127.0.0.1:9000",
+            allow_local_http=False,
+            allowed_hosts={"127.0.0.1"},
+        )
+        is True
+    )
+    assert (
+        valid_oidc_url(
+            "http://keycloak:8080/realms/books",
+            allow_local_http=False,
+            allowed_hosts={"keycloak"},
+        )
+        is True
+    )
+    assert valid_oidc_url("http://10.0.0.5:8080", allow_local_http=True) is False
+
+
+@respx.mock
+def test_oidc_client_rejects_unallowlisted_private_discovery_token_and_jwks_with_502(
+    oidc_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import socket
+
+    public_ip = "93.184.216.34"
+    dns_map = {
+        "sso.example": public_ip,
+        "host.docker.internal": "192.168.65.2",
+        "127.0.0.1.nip.io": "127.0.0.1",
+        "rebind-token.example": "127.0.0.1",
+        "rebind-jwks.example": "10.0.0.8",
+    }
+
+    def fake_getaddrinfo(host: str, port: int, *_args: Any, **_kwargs: Any):
+        normalized = str(host).lower().rstrip(".")
+        if normalized in dns_map:
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (dns_map[normalized], port))]
+        raise socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setattr(settings, "oidc_allowed_hosts", "")
+    client = OidcClient()
+
+    # 1. Unallowlisted private/loopback discovery URLs fail closed with HTTP 502.
+    for blocked_issuer in (
+        "http://127.0.0.1:9000",
+        "https://10.0.0.5",
+        "https://host.docker.internal",
+        "https://127.0.0.1.nip.io",
+    ):
+        clear_oidc_cache()
+        monkeypatch.setattr(settings, "oidc_issuer", blocked_issuer)
+        private_probe = respx.route().mock(return_value=httpx.Response(200, json={}))
+        with pytest.raises(CodedHTTPException) as exc_info:
+            asyncio.run(client.get_discovery_metadata())
+        assert exc_info.value.status_code == 502
+        assert private_probe.call_count == 0
+        respx.routes.clear()
+
+    # 2. Discovery succeeds on public issuer, but private token_endpoint (literal or DNS-rebound) fails with 502.
+    issuer = "https://sso.example"
+    monkeypatch.setattr(settings, "oidc_issuer", issuer)
+    private_key, jwk = _make_rsa_jwk("kid-guard")
+
+    for bad_token_endpoint in ("https://10.0.0.5/token", "https://rebind-token.example/token"):
+        clear_oidc_cache()
+        respx.routes.clear()
+        respx.get(f"https://{public_ip}/.well-known/openid-configuration").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "issuer": issuer,
+                    "authorization_endpoint": f"{issuer}/authorize",
+                    "token_endpoint": bad_token_endpoint,
+                    "jwks_uri": f"{issuer}/jwks",
+                },
+            )
+        )
+        token_probe = respx.post(url__regex=r".*").mock(
+            return_value=httpx.Response(200, json={"id_token": "unused"})
+        )
+        with pytest.raises(CodedHTTPException) as token_exc:
+            asyncio.run(
+                client.exchange_code_and_verify(
+                    code="auth-code",
+                    code_verifier="verifier",
+                    expected_nonce="nonce-1",
+                    purpose="login",
+                )
+            )
+        assert token_exc.value.status_code == 502
+        assert token_probe.call_count == 0
+
+    # 3. Private jwks_uri (literal or DNS-rebound) fails with HTTP 502 without hitting private network.
+    for bad_jwks_uri in ("https://169.254.169.254/jwks", "https://rebind-jwks.example/jwks"):
+        clear_oidc_cache()
+        respx.routes.clear()
+        respx.get(f"https://{public_ip}/.well-known/openid-configuration").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "issuer": issuer,
+                    "authorization_endpoint": f"{issuer}/authorize",
+                    "token_endpoint": f"{issuer}/token",
+                    "jwks_uri": bad_jwks_uri,
+                },
+            )
+        )
+        respx.post(f"https://{public_ip}/token").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "id_token": _sign_id_token(
+                        private_key,
+                        kid="kid-guard",
+                        issuer=issuer,
+                        nonce="nonce-1",
+                    )
+                },
+            )
+        )
+        jwks_probe = respx.get(url__regex=r"https://(169\.254\.169\.254|10\.0\.0\.8)/.*").mock(
+            return_value=httpx.Response(200, json={"keys": [jwk]})
+        )
+        with pytest.raises(CodedHTTPException) as jwks_exc:
+            asyncio.run(
+                client.exchange_code_and_verify(
+                    code="auth-code",
+                    code_verifier="verifier",
+                    expected_nonce="nonce-1",
+                    purpose="login",
+                )
+            )
+        assert jwks_exc.value.status_code == 502
+        assert jwks_probe.call_count == 0
+
+
+@respx.mock
+def test_oidc_client_pins_public_endpoints_off_loop_and_honors_oidc_allowed_hosts(
+    oidc_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import socket
+    import threading
+
+    public_ip = "93.184.216.34"
+    dns_threads: list[int] = []
+
+    def offloop_getaddrinfo(host: str, port: int, *_args: Any, **_kwargs: Any):
+        dns_threads.append(threading.get_ident())
+        assert host == "sso.example"
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (public_ip, port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", offloop_getaddrinfo)
+    monkeypatch.setattr(settings, "oidc_allowed_hosts", "")
+    issuer = "https://sso.example"
+    monkeypatch.setattr(settings, "oidc_issuer", issuer)
+
+    observed_client_kwargs: list[dict[str, Any]] = []
+    real_async_client = httpx.AsyncClient
+
+    def spy_client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        observed_client_kwargs.append(dict(kwargs))
+        return real_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", spy_client)
+
+    private_key, jwk = _make_rsa_jwk("kid-pinned")
+    disc_route = respx.get(f"https://{public_ip}/.well-known/openid-configuration").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "issuer": issuer,
+                "authorization_endpoint": f"{issuer}/authorize",
+                "token_endpoint": f"{issuer}/token",
+                "jwks_uri": f"{issuer}/jwks",
+            },
+        )
+    )
+    token_route = respx.post(f"https://{public_ip}/token").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id_token": _sign_id_token(
+                    private_key,
+                    kid="kid-pinned",
+                    issuer=issuer,
+                    nonce="nonce-pinned",
+                )
+            },
+        )
+    )
+    jwks_route = respx.get(f"https://{public_ip}/jwks").mock(
+        return_value=httpx.Response(200, json={"keys": [jwk]})
+    )
+
+    client = OidcClient()
+
+    async def verify_pinned() -> tuple[int, dict[str, Any]]:
+        loop_tid = threading.get_ident()
+        _iss, claims = await client.exchange_code_and_verify(
+            code="code-pinned",
+            code_verifier="verifier",
+            expected_nonce="nonce-pinned",
+            purpose="login",
+        )
+        return loop_tid, claims
+
+    loop_tid, claims = asyncio.run(verify_pinned())
+    assert claims["sub"] == "subject-1"
+    assert len(dns_threads) == 3
+    assert all(tid != loop_tid for tid in dns_threads)
+    for route in (disc_route, token_route, jwks_route):
+        assert route.call_count == 1
+        sent = route.calls[0].request
+        assert sent.url.host == public_ip
+        assert sent.headers["host"] == "sso.example"
+        assert sent.extensions["sni_hostname"] == "sso.example"
+    assert len(observed_client_kwargs) == 3
+    for kwargs in observed_client_kwargs:
+        assert kwargs.get("follow_redirects") is False
+        assert kwargs.get("trust_env") is False
+
+    # Allowlisted private SSO host preserves direct hostname connections without DNS resolution.
+    clear_oidc_cache()
+    respx.routes.clear()
+    dns_threads.clear()
+    private_issuer = "http://keycloak:8080/realms/books"
+    monkeypatch.setattr(settings, "oidc_issuer", private_issuer)
+    monkeypatch.setattr(settings, "oidc_allowed_hosts", "keycloak")
+
+    allow_disc = respx.get(f"{private_issuer}/.well-known/openid-configuration").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "issuer": private_issuer,
+                "authorization_endpoint": f"{private_issuer}/protocol/openid-connect/auth",
+                "token_endpoint": f"{private_issuer}/protocol/openid-connect/token",
+                "jwks_uri": f"{private_issuer}/protocol/openid-connect/certs",
+            },
+        )
+    )
+    allow_token = respx.post(f"{private_issuer}/protocol/openid-connect/token").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id_token": _sign_id_token(
+                    private_key,
+                    kid="kid-pinned",
+                    issuer=private_issuer,
+                    nonce="nonce-allow",
+                )
+            },
+        )
+    )
+    allow_jwks = respx.get(f"{private_issuer}/protocol/openid-connect/certs").mock(
+        return_value=httpx.Response(200, json={"keys": [jwk]})
+    )
+
+    _iss2, claims2 = asyncio.run(
+        client.exchange_code_and_verify(
+            code="code-allow",
+            code_verifier="verifier",
+            expected_nonce="nonce-allow",
+            purpose="login",
+        )
+    )
+    assert claims2["sub"] == "subject-1"
+    assert dns_threads == []
+    assert allow_disc.call_count == 1
+    assert allow_token.call_count == 1
+    assert allow_jwks.call_count == 1
+    assert allow_disc.calls[0].request.url.host == "keycloak"
+
+
 def test_resolve_oidc_config_rejects_local_http_callback_when_issuer_uses_https(
     oidc_env: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1003,3 +1351,673 @@ def test_oidc_coded_exceptions_emit_rate_limited_sanitized_warnings(
     ):
         assert forbidden not in combined
 
+
+@respx.mock
+def test_oidc_userinfo_fetches_missing_claims_and_skips_when_id_token_complete_or_enroll(
+    oidc_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    issuer = settings.oidc_issuer
+    monkeypatch.setattr(settings, "oidc_allowed_hosts", "")
+    public_ip = "93.184.216.34"
+    monkeypatch.setattr(settings, "oidc_auto_provision", True)
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *_a, **_kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (public_ip, 443))],
+    )
+    private_key, jwk = _make_rsa_jwk("userinfo-key")
+
+    respx.get(f"https://{public_ip}/.well-known/openid-configuration").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "issuer": issuer,
+                "authorization_endpoint": f"{issuer}/authorize",
+                "token_endpoint": f"{issuer}/token",
+                "jwks_uri": f"{issuer}/jwks",
+                "userinfo_endpoint": f"{issuer}/userinfo",
+            },
+        )
+    )
+    respx.get(f"https://{public_ip}/jwks").mock(return_value=httpx.Response(200, json={"keys": [jwk]}))
+
+    token_specs: dict[str, dict[str, Any]] = {}
+    userinfo_payloads: dict[str, dict[str, Any]] = {}
+
+    def issue_token(request: httpx.Request) -> httpx.Response:
+        code = parse_qs(request.content.decode())["code"][0]
+        spec = token_specs[code]
+        return httpx.Response(200, json=spec)
+
+    def serve_userinfo(request: httpx.Request) -> httpx.Response:
+        bearer = request.headers.get("authorization", "")
+        return httpx.Response(200, json=userinfo_payloads[bearer])
+
+    respx.post(f"https://{public_ip}/token").mock(side_effect=issue_token)
+    userinfo_route = respx.get(f"https://{public_ip}/userinfo").mock(side_effect=serve_userinfo)
+
+    local_reader = profiles.create_account("local-reader", secrets.token_urlsafe(24))
+    local_session, _ = profiles.create_session(local_reader["id"])
+    local_headers = {"x-bookward-session": local_session}
+
+    with TestClient(app) as client:
+        # 1. Login with Authelia-style minimal id_token fetches UserInfo with pinned IP + Host + SNI.
+        start_login = client.get("/auth/oidc/start")
+        q_login = parse_qs(urlparse(start_login.json()["authorization_url"]).query)
+        token_specs["authelia-login"] = {
+            "id_token": _sign_minimal_id_token(
+                private_key,
+                kid="userinfo-key",
+                subject="authelia-sub-1",
+                nonce=q_login["nonce"][0],
+            ),
+            "access_token": "at-login-1",
+        }
+        userinfo_payloads["Bearer at-login-1"] = {
+            "sub": "authelia-sub-1",
+            "email": "authelia.reader@example.test",
+            "preferred_username": "authelia_reader",
+            "name": "Authelia Reader",
+        }
+        cb_login = client.get(
+            "/auth/oidc/callback",
+            params={"code": "authelia-login", "state": q_login["state"][0]},
+            headers={"x-oidc-state": start_login.json()["csrf"]},
+        )
+        assert cb_login.status_code == 200
+        assert cb_login.json()["account"]["display_name"] == "Authelia Reader"
+        assert userinfo_route.call_count == 1
+        sent = userinfo_route.calls[0].request
+        assert sent.url.host == public_ip
+        assert sent.headers["host"] == "identity.example"
+        assert sent.headers["authorization"] == "Bearer at-login-1"
+        assert sent.extensions["sni_hostname"] == "identity.example"
+        methods = profiles.auth_methods(cb_login.json()["account"]["id"])
+        assert methods["oidc_identities"][0]["email"] == "authelia.reader@example.test"
+
+        # 2. Link with minimal id_token fetches UserInfo and stores email.
+        start_link = client.get("/auth/oidc/start?intent=link", headers=local_headers)
+        q_link = parse_qs(urlparse(start_link.json()["authorization_url"]).query)
+        token_specs["authelia-link"] = {
+            "id_token": _sign_minimal_id_token(
+                private_key,
+                kid="userinfo-key",
+                subject="authelia-linked-sub",
+                nonce=q_link["nonce"][0],
+            ),
+            "access_token": "at-link-1",
+        }
+        userinfo_payloads["Bearer at-link-1"] = {
+            "sub": "authelia-linked-sub",
+            "email": "linked@example.test",
+            "preferred_username": "linked_user",
+        }
+        cb_link = client.get(
+            "/auth/oidc/callback",
+            params={"code": "authelia-link", "state": q_link["state"][0]},
+            headers={**local_headers, "x-oidc-state": start_link.json()["csrf"]},
+        )
+        assert cb_link.status_code == 200
+        assert userinfo_route.call_count == 2
+        assert profiles.auth_methods(local_reader["id"])["oidc_identities"][0]["email"] == (
+            "linked@example.test"
+        )
+
+        # 3. Complete id_token (email + name present) skips UserInfo (zero extra HTTP calls).
+        start_full = client.get("/auth/oidc/start")
+        q_full = parse_qs(urlparse(start_full.json()["authorization_url"]).query)
+        token_specs["full-id-token"] = {
+            "id_token": _sign_id_token(
+                private_key,
+                kid="userinfo-key",
+                subject="full-sub",
+                nonce=q_full["nonce"][0],
+                email="complete@example.test",
+                name="Complete Reader",
+            ),
+            "access_token": "at-unused",
+        }
+        cb_full = client.get(
+            "/auth/oidc/callback",
+            params={"code": "full-id-token", "state": q_full["state"][0]},
+            headers={"x-oidc-state": start_full.json()["csrf"]},
+        )
+        assert cb_full.status_code == 200
+        assert userinfo_route.call_count == 2
+
+        # 4. intent=enroll with minimal id_token skips UserInfo even when access_token is present.
+        start_enroll = client.get("/auth/oidc/start?intent=enroll", headers=local_headers)
+        q_enroll = parse_qs(urlparse(start_enroll.json()["authorization_url"]).query)
+        token_specs["enroll-minimal"] = {
+            "id_token": _sign_minimal_id_token(
+                private_key,
+                kid="userinfo-key",
+                subject="authelia-linked-sub",
+                nonce=q_enroll["nonce"][0],
+                extra_claims={"auth_time": int(time.time())},
+            ),
+            "access_token": "at-enroll-unused",
+        }
+        cb_enroll = client.get(
+            "/auth/oidc/callback",
+            params={"code": "enroll-minimal", "state": q_enroll["state"][0]},
+            headers={**local_headers, "x-oidc-state": start_enroll.json()["csrf"]},
+        )
+        assert cb_enroll.status_code == 200
+        assert cb_enroll.json()["enroll_verified"] is True
+        assert userinfo_route.call_count == 2
+
+        # 5. Missing access_token falls back cleanly to verified id_token claims.
+        start_no_at = client.get("/auth/oidc/start")
+        q_no_at = parse_qs(urlparse(start_no_at.json()["authorization_url"]).query)
+        token_specs["no-access-token"] = {
+            "id_token": _sign_minimal_id_token(
+                private_key,
+                kid="userinfo-key",
+                subject="fallback-sub",
+                nonce=q_no_at["nonce"][0],
+            )
+        }
+        cb_no_at = client.get(
+            "/auth/oidc/callback",
+            params={"code": "no-access-token", "state": q_no_at["state"][0]},
+            headers={"x-oidc-state": start_no_at.json()["csrf"]},
+        )
+        assert cb_no_at.status_code == 200
+        assert cb_no_at.json()["account"]["display_name"] == "SSO user"
+        assert userinfo_route.call_count == 2
+
+
+@pytest.mark.parametrize(
+    ("userinfo_body", "userinfo_status", "expected_status", "expected_code"),
+    [
+        ({"sub": "wrong-subject", "email": "attacker@example.test"}, 200, 401, "oidc_verification_failed"),
+        ({"email": "missing-sub@example.test"}, 200, 401, "oidc_verification_failed"),
+        ({"sub": "", "email": "blank-sub@example.test"}, 200, 401, "oidc_verification_failed"),
+        (["not-an-object"], 200, 502, "oidc_provider_error"),
+        ({"error": "invalid_token"}, 401, 401, "oidc_verification_failed"),
+        ({"error": "insufficient_scope"}, 403, 401, "oidc_verification_failed"),
+    ],
+)
+@respx.mock
+def test_oidc_userinfo_rejects_missing_or_mismatched_sub_and_invalid_responses(
+    oidc_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    userinfo_body: Any,
+    userinfo_status: int,
+    expected_status: int,
+    expected_code: str,
+) -> None:
+    issuer = settings.oidc_issuer
+    monkeypatch.setattr(settings, "oidc_allowed_hosts", "")
+    public_ip = "93.184.216.34"
+    monkeypatch.setattr(settings, "oidc_auto_provision", True)
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *_a, **_kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (public_ip, 443))],
+    )
+    private_key, jwk = _make_rsa_jwk("sub-check-key")
+
+    respx.get(f"https://{public_ip}/.well-known/openid-configuration").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "issuer": issuer,
+                "authorization_endpoint": f"{issuer}/authorize",
+                "token_endpoint": f"{issuer}/token",
+                "jwks_uri": f"{issuer}/jwks",
+                "userinfo_endpoint": f"{issuer}/userinfo",
+            },
+        )
+    )
+    respx.get(f"https://{public_ip}/jwks").mock(return_value=httpx.Response(200, json={"keys": [jwk]}))
+    nonces: dict[str, str] = {}
+    respx.post(f"https://{public_ip}/token").mock(
+        side_effect=lambda req: httpx.Response(
+            200,
+            json={
+                "id_token": _sign_minimal_id_token(
+                    private_key,
+                    kid="sub-check-key",
+                    subject="expected-subject",
+                    nonce=nonces[parse_qs(req.content.decode())["code"][0]],
+                ),
+                "access_token": "at-sub-check",
+            },
+        )
+    )
+    respx.get(f"https://{public_ip}/userinfo").mock(
+        return_value=httpx.Response(userinfo_status, json=userinfo_body)
+    )
+
+    with TestClient(app) as client:
+        start = client.get("/auth/oidc/start")
+        query = parse_qs(urlparse(start.json()["authorization_url"]).query)
+        nonces["sub-code"] = query["nonce"][0]
+        callback = client.get(
+            "/auth/oidc/callback",
+            params={"code": "sub-code", "state": query["state"][0]},
+            headers={"x-oidc-state": start.json()["csrf"]},
+        )
+
+    assert callback.status_code == expected_status
+    assert callback.json()["code"] == expected_code
+
+
+@respx.mock
+def test_oidc_userinfo_validates_discovery_url_and_pins_public_dns_against_rebinding(
+    oidc_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    issuer = settings.oidc_issuer
+    private_key, jwk = _make_rsa_jwk("dns-key")
+
+    # 1. Insecure HTTP userinfo_endpoint in discovery metadata is rejected for HTTPS issuer.
+    respx.get(f"{issuer}/.well-known/openid-configuration").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "issuer": issuer,
+                "authorization_endpoint": f"{issuer}/authorize",
+                "token_endpoint": f"{issuer}/token",
+                "jwks_uri": f"{issuer}/jwks",
+                "userinfo_endpoint": "http://identity.example/userinfo",
+            },
+        )
+    )
+    with TestClient(app) as client:
+        insecure_start = client.get("/auth/oidc/start")
+        assert insecure_start.status_code == 502
+        assert insecure_start.json()["code"] == "oidc_provider_error"
+
+    clear_oidc_cache()
+    respx.get(f"{issuer}/.well-known/openid-configuration").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "issuer": issuer,
+                "authorization_endpoint": f"{issuer}/authorize",
+                "token_endpoint": f"{issuer}/token",
+                "jwks_uri": f"{issuer}/jwks",
+                "userinfo_endpoint": "https://rebind.example:8443/userinfo",
+            },
+        )
+    )
+    respx.get(f"{issuer}/jwks").mock(return_value=httpx.Response(200, json={"keys": [jwk]}))
+    nonces: dict[str, str] = {}
+    respx.post(f"{issuer}/token").mock(
+        side_effect=lambda req: httpx.Response(
+            200,
+            json={
+                "id_token": _sign_minimal_id_token(
+                    private_key,
+                    kid="dns-key",
+                    subject="dns-sub",
+                    nonce=nonces[parse_qs(req.content.decode())["code"][0]],
+                ),
+                "access_token": "at-dns",
+            },
+        )
+    )
+
+    # 2. Private/loopback/metadata DNS answers fail closed before issuing any UserInfo request.
+    private_userinfo = respx.get("https://127.0.0.1:8443/userinfo").mock(
+        return_value=httpx.Response(200, json={"sub": "dns-sub"})
+    )
+    for blocked_ip in ("127.0.0.1", "10.0.0.8", "169.254.169.254"):
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda *_a, _ip=blocked_ip, **_kw: [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", (_ip, 8443))
+            ],
+        )
+        with TestClient(app) as client:
+            start = client.get("/auth/oidc/start")
+            q = parse_qs(urlparse(start.json()["authorization_url"]).query)
+            code = f"priv-{blocked_ip}"
+            nonces[code] = q["nonce"][0]
+            cb = client.get(
+                "/auth/oidc/callback",
+                params={"code": code, "state": q["state"][0]},
+                headers={"x-oidc-state": start.json()["csrf"]},
+            )
+            assert cb.status_code == 502
+            assert cb.json()["code"] == "oidc_provider_error"
+    assert private_userinfo.call_count == 0
+
+    # 3. Even if DNS flips to 127.0.0.1 after resolve_public_target, traffic stays pinned to PUBLIC_IP.
+    public_ip = "93.184.216.34"
+    resolve_calls = 0
+
+    def flip_dns(*_args: Any, **_kwargs: Any):
+        nonlocal resolve_calls
+        resolve_calls += 1
+        target_ip = public_ip if resolve_calls == 1 else "127.0.0.1"
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (target_ip, 8443))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", flip_dns)
+    pinned_userinfo = respx.get(f"https://{public_ip}:8443/userinfo").mock(
+        side_effect=httpx.ConnectTimeout(f"Timed out connecting to {public_ip}:8443")
+    )
+    with TestClient(app) as client:
+        start = client.get("/auth/oidc/start")
+        q = parse_qs(urlparse(start.json()["authorization_url"]).query)
+        nonces["rebind-timeout"] = q["nonce"][0]
+        cb = client.get(
+            "/auth/oidc/callback",
+            params={"code": "rebind-timeout", "state": q["state"][0]},
+            headers={"x-oidc-state": start.json()["csrf"]},
+        )
+        assert cb.status_code == 502
+        assert cb.json()["code"] == "oidc_provider_unavailable"
+        assert public_ip not in cb.text
+    assert pinned_userinfo.call_count == 1
+    assert private_userinfo.call_count == 0
+    pinned_req = pinned_userinfo.calls[0].request
+    assert pinned_req.headers["host"] == "rebind.example:8443"
+    assert pinned_req.extensions["sni_hostname"] == "rebind.example"
+
+    # 4. IPv6 public DNS answers bracket the authority and preserve Host + SNI.
+    ipv6_addr = "2606:4700:4700::1111"
+    monkeypatch.setattr(settings, "oidc_auto_provision", True)
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *_a, **_kw: [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", (ipv6_addr, 8443, 0, 0))
+        ],
+    )
+    ipv6_userinfo = respx.get(f"https://[{ipv6_addr}]:8443/userinfo").mock(
+        return_value=httpx.Response(
+            200,
+            json={"sub": "dns-sub", "email": "v6@example.test", "name": "IPv6 Reader"},
+        )
+    )
+    with TestClient(app) as client:
+        start = client.get("/auth/oidc/start")
+        q = parse_qs(urlparse(start.json()["authorization_url"]).query)
+        nonces["ipv6-ok"] = q["nonce"][0]
+        cb = client.get(
+            "/auth/oidc/callback",
+            params={"code": "ipv6-ok", "state": q["state"][0]},
+            headers={"x-oidc-state": start.json()["csrf"]},
+        )
+        assert cb.status_code == 200
+        assert cb.json()["account"]["display_name"] == "IPv6 Reader"
+    assert ipv6_userinfo.call_count == 1
+    assert ipv6_userinfo.calls[0].request.headers["host"] == "rebind.example:8443"
+    assert ipv6_userinfo.calls[0].request.extensions["sni_hostname"] == "rebind.example"
+
+    # 5. Local HTTP issuer (allow_local_http=True) allows loopback HTTP userinfo_endpoint.
+    local_issuer = "http://127.0.0.1:18080"
+    monkeypatch.setattr(settings, "oidc_issuer", local_issuer)
+    monkeypatch.setattr(settings, "oidc_allowed_hosts", "127.0.0.1")
+    clear_oidc_cache()
+    respx.get(f"{local_issuer}/.well-known/openid-configuration").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "issuer": local_issuer,
+                "authorization_endpoint": f"{local_issuer}/authorize",
+                "token_endpoint": f"{local_issuer}/token",
+                "jwks_uri": f"{local_issuer}/jwks",
+                "userinfo_endpoint": f"{local_issuer}/userinfo",
+            },
+        )
+    )
+    respx.get(f"{local_issuer}/jwks").mock(
+        return_value=httpx.Response(200, json={"keys": [jwk]})
+    )
+    respx.post(f"{local_issuer}/token").mock(
+        side_effect=lambda req: httpx.Response(
+            200,
+            json={
+                "id_token": _sign_minimal_id_token(
+                    private_key,
+                    kid="dns-key",
+                    issuer=local_issuer,
+                    subject="local-sub",
+                    nonce=nonces[parse_qs(req.content.decode())["code"][0]],
+                ),
+                "access_token": "at-local",
+            },
+        )
+    )
+    local_userinfo = respx.get(f"{local_issuer}/userinfo").mock(
+        return_value=httpx.Response(
+            200,
+            json={"sub": "local-sub", "email": "local@example.test", "name": "Local Dev Reader"},
+        )
+    )
+    with TestClient(app) as client:
+        start = client.get("/auth/oidc/start")
+        q = parse_qs(urlparse(start.json()["authorization_url"]).query)
+        nonces["local-ok"] = q["nonce"][0]
+        cb = client.get(
+            "/auth/oidc/callback",
+            params={"code": "local-ok", "state": q["state"][0]},
+            headers={"x-oidc-state": start.json()["csrf"]},
+        )
+        assert cb.status_code == 200
+        assert cb.json()["account"]["display_name"] == "Local Dev Reader"
+    assert local_userinfo.call_count == 1
+
+
+@respx.mock
+def test_oidc_callback_refreshes_placeholder_sso_claims_and_preserves_custom_names(
+    oidc_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    issuer = settings.oidc_issuer
+    monkeypatch.setattr(settings, "oidc_allowed_hosts", "")
+    public_ip = "93.184.216.34"
+    monkeypatch.setattr(settings, "oidc_auto_provision", True)
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *_a, **_kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (public_ip, 443))],
+    )
+    private_key, jwk = _make_rsa_jwk("refresh-key")
+
+    respx.get(f"https://{public_ip}/.well-known/openid-configuration").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "issuer": issuer,
+                "authorization_endpoint": f"{issuer}/authorize",
+                "token_endpoint": f"{issuer}/token",
+                "jwks_uri": f"{issuer}/jwks",
+                "userinfo_endpoint": f"{issuer}/userinfo",
+            },
+        )
+    )
+    respx.get(f"https://{public_ip}/jwks").mock(return_value=httpx.Response(200, json={"keys": [jwk]}))
+
+    # Existing placeholder SSO account created before UserInfo support (blank email + 'SSO user')
+    placeholder_acct = profiles.create_oidc_account(issuer, "placeholder-sub", "", "")
+    assert placeholder_acct["display_name"] == "SSO user"
+    issued_token = profiles.create_profile_api_token(
+        placeholder_acct["profile_id"], "refresh-cache-check"
+    )["token"]
+    assert profiles.authenticate_api_token(issued_token) is not None
+    assert profiles.has_cached_api_token(issued_token) is True
+
+    # Existing blank display_name account/profile
+    blank_acct = profiles.create_oidc_account(issuer, "blank-sub", "old@example.test", "Temp")
+    with profiles.auth_connect() as con:
+        con.execute("UPDATE accounts SET display_name='' WHERE id=?", (blank_acct["id"],))
+        con.execute(
+            "UPDATE profiles SET display_name='' WHERE id=?", (blank_acct["profile_id"],)
+        )
+        con.commit()
+
+    # Existing account with a custom reader-chosen display name and blank linked email
+    custom_acct = profiles.create_account(
+        "bookworm", secrets.token_urlsafe(24), display_name="Custom Bookworm"
+    )
+    profiles.link_oidc_identity(custom_acct["id"], issuer, "custom-sub", "")
+    # Backfill blank email on repeat link_oidc_identity call, then verify login email refresh keeps custom name
+    profiles.link_oidc_identity(
+        custom_acct["id"], issuer, "custom-sub", "initial-custom@example.test"
+    )
+    assert profiles.auth_methods(custom_acct["id"])["oidc_identities"][0]["email"] == (
+        "initial-custom@example.test"
+    )
+    # Subsequent link_oidc_identity does not overwrite an already populated email
+    profiles.link_oidc_identity(
+        custom_acct["id"], issuer, "custom-sub", "ignored-relink@example.test"
+    )
+    assert profiles.auth_methods(custom_acct["id"])["oidc_identities"][0]["email"] == (
+        "initial-custom@example.test"
+    )
+
+    nonces: dict[str, tuple[str, str]] = {}
+    userinfo_by_token: dict[str, dict[str, Any]] = {}
+
+    def issue_token(request: httpx.Request) -> httpx.Response:
+        code = parse_qs(request.content.decode())["code"][0]
+        sub, nonce = nonces[code]
+        return httpx.Response(
+            200,
+            json={
+                "id_token": _sign_minimal_id_token(
+                    private_key, kid="refresh-key", subject=sub, nonce=nonce
+                ),
+                "access_token": f"at-{code}",
+            },
+        )
+
+    respx.post(f"https://{public_ip}/token").mock(side_effect=issue_token)
+    respx.get(f"https://{public_ip}/userinfo").mock(
+        side_effect=lambda req: httpx.Response(
+            200, json=userinfo_by_token[req.headers["authorization"]]
+        )
+    )
+
+    with TestClient(app) as client:
+        # 1. Placeholder 'SSO user' account refreshes display_name, profile display_name, email, and flushes cache
+        s1 = client.get("/auth/oidc/start")
+        q1 = parse_qs(urlparse(s1.json()["authorization_url"]).query)
+        nonces["c-placeholder"] = ("placeholder-sub", q1["nonce"][0])
+        userinfo_by_token["Bearer at-c-placeholder"] = {
+            "sub": "placeholder-sub",
+            "email": "claire@example.test",
+            "name": "Claire Reader",
+        }
+        cb1 = client.get(
+            "/auth/oidc/callback",
+            params={"code": "c-placeholder", "state": q1["state"][0]},
+            headers={"x-oidc-state": s1.json()["csrf"]},
+        )
+        assert cb1.status_code == 200
+        assert cb1.json()["account"]["display_name"] == "Claire Reader"
+        assert profiles.has_cached_api_token(issued_token) is False
+        with profiles.auth_connect() as con:
+            prof_row = con.execute(
+                "SELECT display_name FROM profiles WHERE id=?",
+                (placeholder_acct["profile_id"],),
+            ).fetchone()
+            id_row = con.execute(
+                "SELECT email FROM oidc_identities WHERE issuer=? AND subject=?",
+                (issuer, "placeholder-sub"),
+            ).fetchone()
+        assert prof_row["display_name"] == "Claire Reader"
+        assert id_row["email"] == "claire@example.test"
+
+        # 2. Blank display_name refreshes from preferred_username and updates changed email
+        s2 = client.get("/auth/oidc/start")
+        q2 = parse_qs(urlparse(s2.json()["authorization_url"]).query)
+        nonces["c-blank"] = ("blank-sub", q2["nonce"][0])
+        userinfo_by_token["Bearer at-c-blank"] = {
+            "sub": "blank-sub",
+            "email": "new@example.test",
+            "preferred_username": "marcus_r",
+        }
+        cb2 = client.get(
+            "/auth/oidc/callback",
+            params={"code": "c-blank", "state": q2["state"][0]},
+            headers={"x-oidc-state": s2.json()["csrf"]},
+        )
+        assert cb2.status_code == 200
+        assert cb2.json()["account"]["display_name"] == "marcus_r"
+        with profiles.auth_connect() as con:
+            blank_prof = con.execute(
+                "SELECT display_name FROM profiles WHERE id=?",
+                (blank_acct["profile_id"],),
+            ).fetchone()
+            blank_id = con.execute(
+                "SELECT email FROM oidc_identities WHERE issuer=? AND subject=?",
+                (issuer, "blank-sub"),
+            ).fetchone()
+        assert blank_prof["display_name"] == "marcus_r"
+        assert blank_id["email"] == "new@example.test"
+
+        # 3. Custom display_name is preserved while oidc_identities.email refreshes
+        s3 = client.get("/auth/oidc/start")
+        q3 = parse_qs(urlparse(s3.json()["authorization_url"]).query)
+        nonces["c-custom"] = ("custom-sub", q3["nonce"][0])
+        userinfo_by_token["Bearer at-c-custom"] = {
+            "sub": "custom-sub",
+            "email": "updated-custom@example.test",
+            "name": "IdP Override Attempt",
+        }
+        cb3 = client.get(
+            "/auth/oidc/callback",
+            params={"code": "c-custom", "state": q3["state"][0]},
+            headers={"x-oidc-state": s3.json()["csrf"]},
+        )
+        assert cb3.status_code == 200
+        assert cb3.json()["account"]["display_name"] == "Custom Bookworm"
+        with profiles.auth_connect() as con:
+            custom_prof = con.execute(
+                "SELECT display_name FROM profiles WHERE id=?",
+                (custom_acct["profile_id"],),
+            ).fetchone()
+            custom_id = con.execute(
+                "SELECT email FROM oidc_identities WHERE issuer=? AND subject=?",
+                (issuer, "custom-sub"),
+            ).fetchone()
+        assert custom_prof["display_name"] == "Custom Bookworm"
+        assert custom_id["email"] == "updated-custom@example.test"
+
+
+@respx.mock
+def test_oidc_start_forwards_allowlisted_select_account_prompt_without_overriding_enroll(
+    oidc_env: Path,
+) -> None:
+    issuer = settings.oidc_issuer
+    _private_key, jwk = _make_rsa_jwk("prompt-key")
+    _mock_standard_provider(issuer, jwk)
+
+    reader = profiles.create_account("prompt-reader", secrets.token_urlsafe(24))
+    profiles.link_oidc_identity(reader["id"], issuer, "prompt-sub", "prompt@example.test")
+    session_tok, _ = profiles.create_session(reader["id"])
+    auth_headers = {"x-bookward-session": session_tok}
+
+    with TestClient(app) as client:
+        default_start = client.get("/auth/oidc/start?intent=login")
+        assert default_start.status_code == 200
+        assert "prompt" not in parse_qs(urlparse(default_start.json()["authorization_url"]).query)
+
+        select_start = client.get("/auth/oidc/start?intent=login&prompt=select_account")
+        assert select_start.status_code == 200
+        select_query = parse_qs(urlparse(select_start.json()["authorization_url"]).query)
+        assert select_query["prompt"] == ["select_account"]
+
+        disallowed_start = client.get("/auth/oidc/start?intent=login&prompt=none")
+        assert disallowed_start.status_code == 200
+        assert "prompt" not in parse_qs(
+            urlparse(disallowed_start.json()["authorization_url"]).query
+        )
+
+        enroll_start = client.get(
+            "/auth/oidc/start?intent=enroll&prompt=select_account",
+            headers=auth_headers,
+        )
+        assert enroll_start.status_code == 200
+        enroll_query = parse_qs(urlparse(enroll_start.json()["authorization_url"]).query)
+        assert enroll_query["prompt"] == ["login"]
+        assert enroll_query["max_age"] == ["600"]

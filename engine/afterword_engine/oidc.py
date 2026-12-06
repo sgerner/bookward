@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 import hmac
 import json
@@ -25,7 +25,13 @@ from .http_bounds import (
     ResponseBoundsError,
     ResponseTooLargeError,
     UnsupportedContentTypeError,
-    stream_json_async,
+)
+from .security import (
+    normalize_allowed_host,
+    parse_allowed_hosts,
+    parse_public_target,
+    resolve_pinned_target_async,
+    send_pinned_json_async,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -35,6 +41,7 @@ ALLOWED_ID_TOKEN_ALGORITHMS: tuple[str, ...] = ("RS256", "ES256", "PS256", "EdDS
 DISCOVERY_TIMEOUT_SECONDS = 10.0
 TOKEN_TIMEOUT_SECONDS = 15.0
 JWKS_TIMEOUT_SECONDS = 15.0
+USERINFO_TIMEOUT_SECONDS = 10.0
 
 RegistryScope = tuple[str, int, int]
 IssuerCacheKey = tuple[RegistryScope, str]
@@ -77,21 +84,42 @@ class _CachedJwks:
     last_forced_refresh_at: float | None = None
 
 
-def valid_oidc_url(value: str, *, allow_local_http: bool = False) -> bool:
+_LOOPBACK_OIDC_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def oidc_allowed_hosts(raw: str | None = None) -> set[str]:
+    source = settings.oidc_allowed_hosts if raw is None else raw
+    return parse_allowed_hosts(source)
+
+
+def valid_oidc_url(
+    value: str,
+    *,
+    allow_local_http: bool = False,
+    allowed_hosts: Iterable[str] | str | None = None,
+) -> bool:
     if any(character.isspace() for character in value):
         return False
     try:
         parsed = urlparse(value)
         hostname = parsed.hostname
-        parsed.port
+        port = parsed.port
     except ValueError:
         return False
+    if port == 0:
+        return False
+    normalized_host = normalize_allowed_host(hostname)
+    allowed = parse_allowed_hosts(allowed_hosts)
     secure = parsed.scheme == "https" or (
-        allow_local_http and parsed.scheme == "http" and hostname in {"localhost", "127.0.0.1"}
+        parsed.scheme == "http"
+        and (
+            (allow_local_http and normalized_host in _LOOPBACK_OIDC_HOSTS)
+            or normalized_host in allowed
+        )
     )
     return bool(
         parsed.netloc
-        and hostname
+        and normalized_host
         and secure
         and parsed.username is None
         and parsed.password is None
@@ -109,16 +137,21 @@ def resolve_oidc_config() -> OidcConfig:
             "Single sign-on is not configured",
             code="oidc_not_configured",
         )
-    if not valid_oidc_url(issuer, allow_local_http=True) or "?" in issuer:
+    allowed = oidc_allowed_hosts()
+    if (
+        not valid_oidc_url(issuer, allow_local_http=True, allowed_hosts=allowed)
+        or "?" in issuer
+    ):
         raise CodedHTTPException(
             500,
             "The configured SSO issuer must use HTTPS",
             code="oidc_misconfigured",
         )
     parsed_issuer = urlparse(issuer)
+    normalized_issuer_host = normalize_allowed_host(parsed_issuer.hostname)
     allow_local_http = (
         parsed_issuer.scheme == "http"
-        and parsed_issuer.hostname in {"localhost", "127.0.0.1"}
+        and normalized_issuer_host in _LOOPBACK_OIDC_HOSTS
     )
     discovery_url = f"{issuer.rstrip('/')}/.well-known/openid-configuration"
     configured_redirect_uri = (settings.oidc_redirect_uri or "").strip()
@@ -148,6 +181,7 @@ def build_authorization_url(
     nonce: str,
     code_challenge: str,
     intent: str,
+    prompt: str | None = None,
 ) -> str:
     query_values: dict[str, str] = {
         "client_id": (settings.oidc_client_id or "").strip(),
@@ -162,6 +196,8 @@ def build_authorization_url(
     if intent == "enroll":
         query_values["prompt"] = "login"
         query_values["max_age"] = str(identity_store.ENROLLMENT_VERIFICATION_MINUTES * 60)
+    elif prompt == "select_account":
+        query_values["prompt"] = "select_account"
     parsed_endpoint = urlparse(authorization_endpoint)
     query = urlencode(
         {**dict(parse_qsl(parsed_endpoint.query, keep_blank_values=True)), **query_values}
@@ -176,10 +212,15 @@ def _validate_discovery_payload(
     allow_local_http: bool,
 ) -> dict[str, Any]:
     discovered_issuer = metadata.get("issuer") if isinstance(metadata, dict) else None
+    allowed = oidc_allowed_hosts()
     if (
         not isinstance(metadata, dict)
         or not isinstance(discovered_issuer, str)
-        or not valid_oidc_url(discovered_issuer, allow_local_http=allow_local_http)
+        or not valid_oidc_url(
+            discovered_issuer,
+            allow_local_http=allow_local_http,
+            allowed_hosts=allowed,
+        )
         or "?" in discovered_issuer
         or discovered_issuer.rstrip("/") != issuer.rstrip("/")
         or not all(
@@ -193,7 +234,40 @@ def _validate_discovery_payload(
             code="oidc_provider_error",
         )
     for field in ("authorization_endpoint", "token_endpoint", "jwks_uri"):
-        if not valid_oidc_url(metadata[field], allow_local_http=allow_local_http):
+        endpoint_url = metadata[field]
+        if not valid_oidc_url(
+            endpoint_url,
+            allow_local_http=allow_local_http,
+            allowed_hosts=allowed,
+        ):
+            raise CodedHTTPException(
+                502,
+                "The SSO provider returned an insecure endpoint",
+                code="oidc_provider_error",
+            )
+        if field in {"token_endpoint", "jwks_uri"}:
+            endpoint_host = normalize_allowed_host(urlparse(endpoint_url).hostname)
+            if endpoint_host not in allowed:
+                try:
+                    parse_public_target(endpoint_url, allow_http=False)
+                except ValueError as exc:
+                    raise CodedHTTPException(
+                        502,
+                        "The SSO provider returned an insecure endpoint",
+                        code="oidc_provider_error",
+                    ) from exc
+    if "userinfo_endpoint" in metadata and metadata["userinfo_endpoint"] is not None:
+        userinfo_endpoint = metadata["userinfo_endpoint"]
+        if not isinstance(userinfo_endpoint, str) or not userinfo_endpoint:
+            raise CodedHTTPException(
+                502,
+                "The SSO provider returned invalid discovery metadata",
+                code="oidc_provider_error",
+            )
+        if not valid_oidc_url(
+            userinfo_endpoint,
+            allow_local_http=allow_local_http,
+        ):
             raise CodedHTTPException(
                 502,
                 "The SSO provider returned an insecure endpoint",
@@ -336,8 +410,30 @@ class OidcClient:
         endpoint_kind: str,
         auth: tuple[str, str] | None = None,
         data: dict[str, str] | None = None,
+        headers: dict[str, str] | None = None,
     ) -> Any:
         max_bytes = self._max_bytes()
+        try:
+            target = await resolve_pinned_target_async(
+                url,
+                allow_http=False,
+                allow_allowlisted_http=True,
+                allowed_hosts=oidc_allowed_hosts(),
+            )
+        except ValueError as exc:
+            detail = str(exc)
+            if detail in {"Host could not be resolved", "Host did not resolve to an address"}:
+                raise CodedHTTPException(
+                    502,
+                    "The SSO provider could not be reached",
+                    code="oidc_provider_unavailable",
+                ) from exc
+            raise CodedHTTPException(
+                502,
+                "The SSO provider returned an insecure endpoint",
+                code="oidc_provider_error",
+            ) from exc
+
         try:
             async with httpx.AsyncClient(
                 timeout=timeout_seconds,
@@ -347,13 +443,15 @@ class OidcClient:
                 request_kwargs: dict[str, Any] = {}
                 if data is not None:
                     request_kwargs["data"] = data
+                if headers is not None:
+                    request_kwargs["headers"] = headers
                 stream_kwargs: dict[str, Any] = {}
                 if auth is not None:
                     stream_kwargs["auth"] = auth
-                _response, payload = await stream_json_async(
-                    client,
+                _response, payload = await send_pinned_json_async(
                     method,
-                    url,
+                    target,
+                    client=client,
                     max_bytes=max_bytes,
                     allowed_content_types=OIDC_JSON_CONTENT_TYPES,
                     allow_missing_content_type=False,
@@ -395,7 +493,9 @@ class OidcClient:
                     "Too many SSO requests. Try again shortly.",
                     code="rate_limited",
                 ) from exc
-            if endpoint_kind == "token" and status_code in {400, 401}:
+            if (endpoint_kind == "token" and status_code in {400, 401}) or (
+                endpoint_kind == "userinfo" and status_code in {400, 401, 403}
+            ):
                 raise CodedHTTPException(
                     401,
                     "The SSO provider could not verify this sign-in",
@@ -667,7 +767,99 @@ class OidcClient:
                     code="stale_auth_time",
                 )
 
+        if purpose in {"login", "link"}:
+            claims = await self._enrich_claims_from_userinfo(
+                config=config,
+                metadata=metadata,
+                tokens=tokens,
+                claims=claims,
+                subject=subject,
+            )
+
         return config.issuer, claims
+
+    async def _enrich_claims_from_userinfo(
+        self,
+        *,
+        config: OidcConfig,
+        metadata: dict[str, Any],
+        tokens: dict[str, Any],
+        claims: dict[str, Any],
+        subject: str,
+    ) -> dict[str, Any]:
+        has_email = isinstance(claims.get("email"), str) and bool(claims["email"].strip())
+        has_display_name = any(
+            isinstance(claims.get(field), str) and bool(claims[field].strip())
+            for field in ("name", "preferred_username")
+        )
+        if has_email and has_display_name:
+            return claims
+
+        userinfo_endpoint = metadata.get("userinfo_endpoint")
+        if not isinstance(userinfo_endpoint, str) or not userinfo_endpoint:
+            return claims
+
+        raw_access_token = tokens.get("access_token")
+        if raw_access_token is None:
+            return claims
+        if not isinstance(raw_access_token, str):
+            raise CodedHTTPException(
+                502,
+                "The SSO provider returned an invalid token response",
+                code="oidc_provider_error",
+            )
+        access_token = raw_access_token.strip()
+        if not access_token:
+            return claims
+        if any(ord(character) < 32 or ord(character) == 127 for character in access_token):
+            raise CodedHTTPException(
+                502,
+                "The SSO provider returned an invalid token response",
+                code="oidc_provider_error",
+            )
+
+        userinfo = await self._request_json(
+            "GET",
+            userinfo_endpoint,
+            timeout_seconds=USERINFO_TIMEOUT_SECONDS,
+            endpoint_kind="userinfo",
+            headers={"Authorization": f"Bearer {access_token}"},
+        )
+        if not isinstance(userinfo, dict):
+            raise CodedHTTPException(
+                502,
+                "The SSO provider returned an invalid userinfo response",
+                code="oidc_provider_error",
+            )
+
+        userinfo_sub = userinfo.get("sub")
+        if (
+            not isinstance(userinfo_sub, str)
+            or not userinfo_sub
+            or not hmac.compare_digest(
+                userinfo_sub.encode("utf-8"), subject.encode("utf-8")
+            )
+        ):
+            LOGGER.info("Rejected OIDC callback: invalid userinfo subject")
+            raise CodedHTTPException(
+                401,
+                "The SSO provider could not verify this sign-in",
+                code="oidc_verification_failed",
+            )
+
+        merged = dict(claims)
+        for field in ("email", "name", "preferred_username"):
+            existing = merged.get(field)
+            if isinstance(existing, str) and existing.strip():
+                continue
+            candidate = userinfo.get(field)
+            if isinstance(candidate, str) and candidate.strip():
+                merged[field] = candidate
+        if "email_verified" not in merged and isinstance(
+            userinfo.get("email_verified"), bool
+        ):
+            merged["email_verified"] = userinfo["email_verified"]
+        return merged
 
 
 oidc_client = OidcClient()

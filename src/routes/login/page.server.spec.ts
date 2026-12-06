@@ -104,6 +104,23 @@ describe('login page loader', () => {
 				error_tone: expectedTone
 			});
 		}
+		const unhydratedLoginAction = await load({
+			url: new URL('https://bookward.test/login?/login')
+		} as never);
+		expect(unhydratedLoginAction).toMatchObject({
+			auto_sso: true,
+			manual_login: false,
+			oidc_enabled: true
+		});
+
+		const manualLoginAction = await load({
+			url: new URL('https://bookward.test/login?/login&manual=1')
+		} as never);
+		expect(manualLoginAction).toMatchObject({
+			auto_sso: true,
+			manual_login: true,
+			oidc_enabled: true
+		});
 	});
 
 	it('keeps the local form when no OIDC provider is configured', async () => {
@@ -592,6 +609,80 @@ describe('login page actions', () => {
 		).rejects.toMatchObject({
 			status: 303,
 			location: '/account?force_password_change=1'
+		});
+	});
+
+	it('validates and forwards optional display_name during first-time setup without echoing passwords', async () => {
+		const candidate = makeLongInput();
+		const overlongForm = new FormData();
+		overlongForm.set('username', 'admin');
+		overlongForm.set('display_name', 'x'.repeat(161));
+		overlongForm.set('password', candidate);
+
+		const overlongResult = await actions.setup!({
+			request: new Request('https://bookward.test/login?/setup', {
+				method: 'POST',
+				body: overlongForm
+			}),
+			cookies: { set: vi.fn() },
+			url: new URL('https://bookward.test/login')
+		} as never);
+		expect(overlongResult).toMatchObject({
+			status: 400,
+			data: {
+				formId: 'setup',
+				error: true,
+				fieldErrors: { display_name: 'Use 160 characters or fewer.' },
+				values: { username: 'admin', display_name: 'x'.repeat(161) }
+			}
+		});
+		assertNoPasswordEcho(overlongResult, candidate);
+		expect(engine).not.toHaveBeenCalled();
+
+		const controlForm = new FormData();
+		controlForm.set('username', 'admin');
+		controlForm.set('display_name', 'Bad\x07Name');
+		controlForm.set('password', candidate);
+		const controlResult = await actions.setup!({
+			request: new Request('https://bookward.test/login?/setup', {
+				method: 'POST',
+				body: controlForm
+			}),
+			cookies: { set: vi.fn() },
+			url: new URL('https://bookward.test/login')
+		} as never);
+		expect(controlResult).toMatchObject({
+			status: 400,
+			data: {
+				formId: 'setup',
+				error: true,
+				fieldErrors: { display_name: 'Enter a valid display name.' }
+			}
+		});
+		assertNoPasswordEcho(controlResult, candidate);
+
+		engine.mockResolvedValueOnce({ session_token: 'setup-tok', max_age: 3600 });
+		const validForm = new FormData();
+		validForm.set('username', '  owner  ');
+		validForm.set('display_name', '  Library Steward  ');
+		validForm.set('password', candidate);
+		await expect(
+			actions.setup!({
+				request: new Request('https://bookward.test/login?/setup', {
+					method: 'POST',
+					body: validForm
+				}),
+				cookies: { set: vi.fn() },
+				url: new URL('https://bookward.test/login')
+			} as never)
+		).rejects.toMatchObject({ status: 303, location: '/' });
+		expect(engine).toHaveBeenCalledWith('/auth/setup', {
+			method: 'POST',
+			body: JSON.stringify({
+				username: 'owner',
+				display_name: 'Library Steward',
+				password: candidate
+			})
 		});
 	});
 });
