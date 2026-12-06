@@ -1048,3 +1048,777 @@ def test_open_library_ingestion_strips_series_tags_from_genres_and_surfaces_seri
     assert len(served) == 1
     assert served[0]["genres"] == ["Science Fiction", "Fantasy"]
     assert served[0]["series_label"] == "The Broken Earth"
+
+
+def test_secondary_scan_preserves_primary_link_openlibrary_work_id_and_prh_identifiers(
+    database, monkeypatch
+):
+    from afterword_engine.identity import book_openlibrary_work_id
+    from afterword_engine.ingestion import (
+        _penguin_random_house_book_url,
+        enrich_penguin_random_house_items,
+        resolve_penguin_random_house_product_description,
+    )
+    from afterword_engine.quality import _audit_one
+
+    ol_work_url = "https://openlibrary.org/works/OL777777W"
+    pw_isbn_url = "https://www.publishersweekly.com/0306406152"
+    prh_url = "https://www.penguinrandomhouse.com/books/765432/the-tidal-archive-by-mira-solis/"
+    roundup_ol_url = "https://roundup.example/posts/spring-books"
+    roundup_pw_url = "https://roundup.example/posts/pw-pick"
+    roundup_prh_url = "https://roundup.example/posts/tidal-archive"
+    heavy_url = "https://heavy.example/featured/tidal-archive"
+
+    items_by_url = {
+        "https://openlibrary.org/subjects/literary.json": [
+            {
+                "title": "The Glass Meridian",
+                "author": "Nadia Okafor",
+                "source_url": ol_work_url,
+                "genres": ["Literary Fiction"],
+            }
+        ],
+        "https://www.publishersweekly.com/pw/feeds/recent/index.xml": [
+            {
+                "title": "The Amber Ledger",
+                "author": "Tomas Reyes",
+                "source_url": pw_isbn_url,
+                "genres": ["Literary Fiction"],
+            }
+        ],
+        "https://www.penguinrandomhouse.com/the-read-down/upcoming/": [
+            {
+                "title": "The Tidal Archive",
+                "author": "Mira Solis",
+                "source_url": prh_url,
+                "genres": ["Literary Fiction"],
+            }
+        ],
+        "https://roundup.example/feed.xml": [
+            {
+                "title": "The Glass Meridian",
+                "author": "Nadia Okafor",
+                "source_url": roundup_ol_url,
+            },
+            {
+                "title": "The Amber Ledger",
+                "author": "Tomas Reyes",
+                "source_url": roundup_pw_url,
+            },
+            {
+                "title": "The Tidal Archive",
+                "author": "Mira Solis",
+                "source_url": roundup_prh_url,
+            },
+        ],
+        "https://heavy.example/feed.xml": [
+            {
+                "title": "The Amber Ledger",
+                "author": "Tomas Reyes",
+                "source_url": "https://heavy.example/featured/amber-ledger",
+            },
+            {
+                "title": "The Tidal Archive",
+                "author": "Mira Solis",
+                "source_url": heavy_url,
+            },
+        ],
+    }
+
+    async def fake_fetch(url):
+        return "application/json", [dict(entry) for entry in items_by_url[url]]
+
+    async def no_enrichment(items, **_kwargs):
+        return items
+
+    monkeypatch.setattr("afterword_engine.ingestion._fetch_and_parse_source", fake_fetch)
+    monkeypatch.setattr("afterword_engine.ingestion.enrich_book_metadata", no_enrichment)
+    monkeypatch.setattr(
+        "afterword_engine.ingestion.enrich_penguin_random_house_items",
+        no_enrichment,
+    )
+
+    with transaction() as con:
+        ol_sid = con.execute(
+            "INSERT INTO sources(name,url,enabled,weight) VALUES(?,?,1,1.6) RETURNING id",
+            ("Open Library Literary", "https://openlibrary.org/subjects/literary.json"),
+        ).fetchone()[0]
+        pw_sid = con.execute(
+            "INSERT INTO sources(name,url,enabled,weight) VALUES(?,?,1,1.6) RETURNING id",
+            ("PW Reviews", "https://www.publishersweekly.com/pw/feeds/recent/index.xml"),
+        ).fetchone()[0]
+        prh_sid = con.execute(
+            "INSERT INTO sources(name,url,enabled,weight) VALUES(?,?,1,1.6) RETURNING id",
+            ("PRH Upcoming", "https://www.penguinrandomhouse.com/the-read-down/upcoming/"),
+        ).fetchone()[0]
+        roundup_sid = con.execute(
+            "INSERT INTO sources(name,url,enabled,weight) VALUES(?,?,1,1.0) RETURNING id",
+            ("Indie Roundup", "https://roundup.example/feed.xml"),
+        ).fetchone()[0]
+        heavy_sid = con.execute(
+            "INSERT INTO sources(name,url,enabled,weight) VALUES(?,?,1,2.2) RETURNING id",
+            ("Curated Heavy", "https://heavy.example/feed.xml"),
+        ).fetchone()[0]
+
+    assert asyncio.run(scan_source(row("SELECT * FROM sources WHERE id=?", (ol_sid,)))) == 1
+    assert asyncio.run(scan_source(row("SELECT * FROM sources WHERE id=?", (pw_sid,)))) == 1
+    assert asyncio.run(scan_source(row("SELECT * FROM sources WHERE id=?", (prh_sid,)))) == 1
+    assert asyncio.run(scan_source(row("SELECT * FROM sources WHERE id=?", (roundup_sid,)))) == 3
+
+    ol_candidate = row(
+        "SELECT c.id,c.source_id,c.source_url,q.openlibrary_work_id "
+        "FROM candidates c JOIN candidate_quality q ON q.candidate_id=c.id "
+        "WHERE c.title='The Glass Meridian'"
+    )
+    assert ol_candidate["source_id"] == ol_sid
+    assert ol_candidate["source_url"] == ol_work_url
+    assert ol_candidate["openlibrary_work_id"] == "/works/OL777777W"
+    assert book_openlibrary_work_id(ol_candidate) == "/works/OL777777W"
+
+    pw_candidate = row(
+        "SELECT c.id,c.source_id,c.source_url,c.isbn13,c.isbn10,q.isbn13 AS q_isbn13,q.isbn10 AS q_isbn10 "
+        "FROM candidates c JOIN candidate_quality q ON q.candidate_id=c.id "
+        "WHERE c.title='The Amber Ledger'"
+    )
+    assert pw_candidate["source_id"] == pw_sid
+    assert pw_candidate["source_url"] == pw_isbn_url
+    assert pw_candidate["isbn13"] == "9780306406157"
+    assert pw_candidate["isbn10"] == "0306406152"
+    assert pw_candidate["q_isbn13"] == "9780306406157"
+    assert pw_candidate["q_isbn10"] == "0306406152"
+
+    prh_candidate = row(
+        "SELECT c.id,c.source_id,c.source_url FROM candidates c WHERE c.title='The Tidal Archive'"
+    )
+    assert prh_candidate["source_id"] == prh_sid
+    assert prh_candidate["source_url"] == prh_url
+
+    # Even after a higher-weight feed promotes candidates.source_url to its own URL,
+    # PRH product enrichment and _audit_one still preserve enabled publisher links & ISBNs.
+    assert asyncio.run(scan_source(row("SELECT * FROM sources WHERE id=?", (heavy_sid,)))) == 2
+    promoted_prh = row(
+        "SELECT c.id,c.title,c.author,c.source_id,c.source_url "
+        "FROM candidates c WHERE c.id=?",
+        (prh_candidate["id"],),
+    )
+    assert promoted_prh["source_id"] == heavy_sid
+    assert promoted_prh["source_url"] == heavy_url
+    assert _penguin_random_house_book_url(
+        {
+            "source_url": promoted_prh["source_url"],
+            "_enabled_source_urls": [prh_url],
+        }
+    )
+
+    async def fake_prh_detail(url, client=None):
+        assert url == prh_url
+        return [
+            {
+                "title": "The Tidal Archive",
+                "author": "Mira Solis",
+                "description": "A coastal archivist uncovers a century of lost letters.",
+                "isbn13": "9780306406157",
+                "isbn10": "0306406152",
+                "cover_url": "https://images1.penguinrandomhouse.com/cover/9780306406157",
+            }
+        ]
+
+    monkeypatch.setattr(
+        "afterword_engine.ingestion._load_penguin_random_house_product_items",
+        fake_prh_detail,
+    )
+    resolved_desc = asyncio.run(
+        resolve_penguin_random_house_product_description(
+            {
+                "id": promoted_prh["id"],
+                "title": "The Tidal Archive",
+                "author": "Mira Solis",
+                "source_url": heavy_url,
+            }
+        )
+    )
+    assert resolved_desc["provider"] == "penguinrandomhouse"
+    assert "coastal archivist" in resolved_desc["description"]
+
+    enriched_items = asyncio.run(
+        enrich_penguin_random_house_items(
+            [
+                {
+                    "title": "The Tidal Archive",
+                    "author": "Mira Solis",
+                    "source_url": heavy_url,
+                }
+            ]
+        )
+    )
+    assert "coastal archivist" in enriched_items[0]["description"]
+
+    # Clear candidates.isbn13/isbn10 on an in-memory audit payload to verify _audit_one
+    # reads enabled candidate_sources.source_url rows directly.
+    async def fake_catalog_match(*_args, **kwargs):
+        assert kwargs["isbn13"] == "9780306406157"
+        assert kwargs["isbn10"] == "0306406152"
+        return {
+            "provider": "openlibrary",
+            "provider_id": "/works/OL888888W",
+            "work_id": "/works/OL888888W",
+            "openlibrary_work_id": "/works/OL888888W",
+            "quality_score": 0.96,
+            "title_match": 1.0,
+            "author_match": 1.0,
+            "isbn_verified": True,
+        }
+
+    monkeypatch.setattr(
+        "afterword_engine.quality.resolve_catalog_match",
+        fake_catalog_match,
+    )
+    async def _run_audit():
+        async with httpx.AsyncClient() as client:
+            return await _audit_one(
+                {
+                    "id": pw_candidate["id"],
+                    "title": "The Amber Ledger",
+                    "author": "Tomas Reyes",
+                    "source_url": "https://heavy.example/featured/amber-ledger",
+                    "source_enabled": 1,
+                    "isbn13": "",
+                    "isbn10": "",
+                },
+                client,
+                {},
+            )
+
+    audit_res = asyncio.run(_run_audit())
+    assert audit_res["quality_status"] == "accepted"
+    assert audit_res["isbn13"] == "9780306406157"
+    assert audit_res["isbn10"] == "0306406152"
+
+
+def test_toggle_source_and_eligible_attribution_never_serve_disabled_links(
+    database, monkeypatch
+):
+    from afterword_engine.main import recommendation_list
+
+    monkeypatch.setattr("afterword_engine.main.enqueue_job", lambda *_args, **_kwargs: "job-stub")
+
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO reads(id,title,author,rating,source) "
+            "VALUES(1,'Seed Literary','Seed Author',5,'manual')"
+        )
+        high_sid = con.execute(
+            "INSERT INTO sources(name,url,enabled,weight,filters) VALUES(?,?,1,2.0,?) RETURNING id",
+            (
+                "High Weight Feed",
+                "https://high.example/feed",
+                json.dumps({"include_genres": ["Mystery"]}),
+            ),
+        ).fetchone()[0]
+        low_sid = con.execute(
+            "INSERT INTO sources(name,url,enabled,weight) VALUES(?,?,1,1.2) RETURNING id",
+            ("Enabled Backup Feed", "https://backup.example/feed"),
+        ).fetchone()[0]
+        fallback_sid = con.execute(
+            "INSERT INTO sources(name,url,enabled,weight) VALUES(?,?,1,0.9) RETURNING id",
+            ("Feed Root Only", "https://root-only.example/feed"),
+        ).fetchone()[0]
+
+        cid_with_cs_url = con.execute(
+            "INSERT INTO candidates(title,author,description,source_url,source_id,genres,status,score,explanation,normalized_key) "
+            "VALUES(?,?,?,?,?,?, 'recommended', 90.0, ?, ?) RETURNING id",
+            (
+                "Shared Literary Novel",
+                "claire brennan",
+                "A sweeping family novel.",
+                "https://high.example/books/shared-literary",
+                high_sid,
+                json.dumps(["Literary Fiction"]),
+                json.dumps(["From High Weight Feed"]),
+                normalize_key("Shared Literary Novel", "claire brennan"),
+            ),
+        ).fetchone()[0]
+        con.execute(
+            "INSERT INTO candidate_sources(candidate_id,source_id,source_url) VALUES(?,?,?)",
+            (cid_with_cs_url, low_sid, "https://backup.example/books/shared-literary"),
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.95,"
+            "provider='openlibrary',work_id='/works/OLSLN1W' WHERE candidate_id=?",
+            (cid_with_cs_url,),
+        )
+
+        # Second candidate: owned by a disabled feed while the enabled backup row has empty cs.source_url,
+        # verifying apply_eligible_source_attribution falls back to eligible_source['url'].
+        disabled_owner_sid = con.execute(
+            "INSERT INTO sources(name,url,enabled,weight) VALUES(?,?,1,2.5) RETURNING id",
+            ("Soon Disabled Owner", "https://disabled-owner.example/feed"),
+        ).fetchone()[0]
+        cid_empty_cs_url = con.execute(
+            "INSERT INTO candidates(title,author,description,source_url,source_id,genres,status,score,explanation,normalized_key) "
+            "VALUES(?,?,?,?,?,?, 'recommended', 87.0, ?, ?) RETURNING id",
+            (
+                "Fallback Root Novel",
+                "devon hart",
+                "An intimate character study.",
+                "https://disabled-owner.example/books/fallback-root",
+                disabled_owner_sid,
+                json.dumps(["Literary Fiction"]),
+                json.dumps(["From Soon Disabled Owner"]),
+                normalize_key("Fallback Root Novel", "devon hart"),
+            ),
+        ).fetchone()[0]
+        con.execute(
+            "INSERT INTO candidate_sources(candidate_id,source_id,source_url) VALUES(?,?,?)",
+            (cid_empty_cs_url, fallback_sid, ""),
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.94,"
+            "provider='openlibrary',work_id='/works/OLFRN2W' WHERE candidate_id=?",
+            (cid_empty_cs_url,),
+        )
+        # Simulate legacy/unrecomputed disabled owner state before toggle_source tests.
+        con.execute("PRAGMA ignore_check_constraints=ON")
+        con.execute("DROP TRIGGER IF EXISTS candidates_sync_source_after_source_update")
+        con.execute("UPDATE sources SET enabled=0 WHERE id=?", (disabled_owner_sid,))
+
+    # Recreate schema triggers via initialize so normal runtime triggers are restored,
+    # while checking runtime attribution before recompute.
+    served_before_toggle = {
+        item["id"]: item for item in recommendation_list(status="recommended", limit=20)
+    }
+    # High Weight Feed excludes Literary Fiction, so Enabled Backup Feed owns attribution and link!
+    assert served_before_toggle[cid_with_cs_url]["source_name"] == "Enabled Backup Feed"
+    assert (
+        served_before_toggle[cid_with_cs_url]["source_url"]
+        == "https://backup.example/books/shared-literary"
+    )
+    # Disabled owner with empty backup cs.source_url falls back to eligible_source["url"]!
+    assert served_before_toggle[cid_empty_cs_url]["source_name"] == "Feed Root Only"
+    assert (
+        served_before_toggle[cid_empty_cs_url]["source_url"]
+        == "https://root-only.example/feed"
+    )
+
+    # Digest and scoring align on the same eligible source attribution and URL.
+    cfg = digest_config({"digest_minimum_score": "0", "digest_maximum_books": "10", "digest_only_new": "1"})
+    digest_by_id = {item["id"]: item for item in _candidate_rows(cfg)}
+    assert (
+        digest_by_id[cid_with_cs_url]["source_url"]
+        == "https://backup.example/books/shared-literary"
+    )
+    assert (
+        digest_by_id[cid_empty_cs_url]["source_url"]
+        == "https://root-only.example/feed"
+    )
+
+    assert asyncio.run(score_all(embedder=FakeEmbedder())) >= 2
+
+    # Disabling High Weight Feed via toggle_source immediately syncs candidates.source_url in SQLite
+    # while retaining disabled rows in sources and candidate_sources for provenance.
+    initialize(seed_demo=False)
+    toggle_source(high_sid)
+    synced_row = row(
+        "SELECT source_id,source_url FROM candidates WHERE id=?",
+        (cid_with_cs_url,),
+    )
+    assert synced_row == {
+        "source_id": low_sid,
+        "source_url": "https://backup.example/books/shared-literary",
+    }
+    assert (
+        row("SELECT enabled FROM sources WHERE id=?", (high_sid,))["enabled"] == 0
+    )
+    assert (
+        row(
+            "SELECT source_url FROM candidate_sources WHERE candidate_id=? AND source_id=?",
+            (cid_with_cs_url, high_sid),
+        )["source_url"]
+        == "https://high.example/books/shared-literary"
+    )
+
+    served_after_toggle = {
+        item["id"]: item for item in recommendation_list(status="recommended", limit=20)
+    }
+    assert (
+        served_after_toggle[cid_with_cs_url]["source_url"]
+        == "https://backup.example/books/shared-literary"
+    )
+    assert all(
+        "high.example" not in item["source_url"]
+        and "disabled-owner.example" not in item["source_url"]
+        for item in served_after_toggle.values()
+    )
+
+
+def test_rss_enclosure_and_audit_provenance_guards_preserve_catalog_and_priority_covers(
+    database, monkeypatch
+):
+    from afterword_engine.database import persist_metadata_field_provenance
+    from afterword_engine.ingestion import _persist_scanned_candidate_items
+    from afterword_engine.quality import _plan_store_result, _store_result
+
+    catalog_cover = "https://covers.openlibrary.org/b/id/901234-L.jpg"
+    enclosure_cover = "https://blog.example/uploads/roundup-banner.jpg"
+
+    with transaction() as con:
+        primary_sid = con.execute(
+            "INSERT INTO sources(name,url,enabled,weight) VALUES(?,?,1,1.8) RETURNING id",
+            ("Primary Literary", "https://primary.example/feed.xml"),
+        ).fetchone()[0]
+        enclosure_sid = con.execute(
+            "INSERT INTO sources(name,url,enabled,weight) VALUES(?,?,1,1.0) RETURNING id",
+            ("Roundup Blog", "https://blog.example/rss.xml"),
+        ).fetchone()[0]
+
+        cid = con.execute(
+            "INSERT INTO candidates(title,author,description,cover_url,source_url,source_id,genres,status,normalized_key) "
+            "VALUES(?,?,?,?,?,?,?, 'recommended', ?) RETURNING id",
+            (
+                "Catalog Guarded Book",
+                "Helena Park",
+                "A richly detailed historical novel.",
+                "https://covers.openlibrary.org/b/isbn/9780143127741-L.jpg",
+                "https://primary.example/books/catalog-guarded",
+                primary_sid,
+                json.dumps(["Historical Fiction"]),
+                normalize_key("Catalog Guarded Book", "Helena Park"),
+            ),
+        ).fetchone()[0]
+        # Seed a stale source cover provenance row before _store_result writes the catalog cover.
+        persist_metadata_field_provenance(
+            con,
+            "candidate",
+            cid,
+            "cover_url",
+            {},
+            default_provider="source",
+            default_provider_id=str(primary_sid),
+        )
+        candidate_row = dict(con.execute("SELECT * FROM candidates WHERE id=?", (cid,)).fetchone())
+        _store_result(
+            con,
+            candidate_row,
+            {
+                "candidate_id": cid,
+                "quality_status": "accepted",
+                "quality_score": 0.96,
+                "flags": [],
+                "provider": "openlibrary",
+                "provider_id": "/works/OL901234W",
+                "work_id": "/works/OL901234W",
+                "openlibrary_work_id": "/works/OL901234W",
+                "title_match": 1.0,
+                "author_match": 1.0,
+                "cover_url": catalog_cover,
+                "cover_provider": "openlibrary",
+                "cover_provider_id": "/works/OL901234W",
+                "genres": ["Historical Fiction"],
+                "genres_provider": "openlibrary",
+                "genres_provider_id": "/works/OL901234W",
+            },
+        )
+        # Force due-for-enrichment state (missing release_date and old metadata_checked_at)
+        con.execute(
+            "UPDATE candidate_quality SET metadata_checked_at='2025-01-01T00:00:00+00:00' WHERE candidate_id=?",
+            (cid,),
+        )
+        refreshed_candidate = dict(con.execute("SELECT * FROM candidates WHERE id=?", (cid,)).fetchone())
+        plan_before = _plan_store_result(
+            con,
+            refreshed_candidate,
+            {
+                "candidate_id": cid,
+                "quality_status": "accepted",
+                "quality_score": 0.96,
+                "flags": [],
+                "provider": "openlibrary",
+                "provider_id": "/works/OL901234W",
+                "cover_url": catalog_cover,
+                "cover_provider": "openlibrary",
+                "cover_provider_id": "/works/OL901234W",
+            },
+        )
+        assert plan_before["is_catalog_cover"] is True
+
+    observed_enrichment_covers: list[str] = []
+
+    async def fake_fetch(_url):
+        return "application/rss+xml", [
+            {
+                "title": "Catalog Guarded Book",
+                "author": "Helena Park",
+                "source_url": "https://blog.example/posts/2026-roundup",
+                "cover_url": enclosure_cover,
+            }
+        ]
+
+    async def inspect_enrichment(items, **_kwargs):
+        for item in items:
+            observed_enrichment_covers.append(str(item.get("cover_url") or ""))
+        return items
+
+    monkeypatch.setattr("afterword_engine.ingestion._fetch_and_parse_source", fake_fetch)
+    monkeypatch.setattr("afterword_engine.ingestion.enrich_book_metadata", inspect_enrichment)
+
+    assert asyncio.run(scan_source(row("SELECT * FROM sources WHERE id=?", (enclosure_sid,)))) == 1
+    assert observed_enrichment_covers == [catalog_cover]
+
+    with transaction() as con:
+        # Direct _persist_scanned_candidate_items call with an enclosure image is also blocked by allow_cover_update.
+        _persist_scanned_candidate_items(
+            con,
+            dict(con.execute("SELECT * FROM sources WHERE id=?", (enclosure_sid,)).fetchone()),
+            [
+                {
+                    "title": "Catalog Guarded Book",
+                    "author": "Helena Park",
+                    "source_url": "https://blog.example/posts/2026-roundup",
+                    "cover_url": enclosure_cover,
+                    "_source_provided_fields": ["cover_url"],
+                }
+            ],
+        )
+        after_candidate = dict(con.execute("SELECT * FROM candidates WHERE id=?", (cid,)).fetchone())
+        assert after_candidate["cover_url"] == catalog_cover
+        cover_prov = [
+            dict(r)
+            for r in con.execute(
+                "SELECT provider,provider_id FROM metadata_field_provenance "
+                "WHERE entity_type='candidate' AND entity_id=? AND field='cover_url'",
+                (cid,),
+            ).fetchall()
+        ]
+        assert cover_prov == [{"provider": "openlibrary", "provider_id": "/works/OL901234W"}]
+        plan_after = _plan_store_result(
+            con,
+            after_candidate,
+            {
+                "candidate_id": cid,
+                "quality_status": "accepted",
+                "quality_score": 0.96,
+                "flags": [],
+                "provider": "openlibrary",
+                "provider_id": "/works/OL901234W",
+                "cover_url": catalog_cover,
+                "cover_provider": "openlibrary",
+                "cover_provider_id": "/works/OL901234W",
+            },
+        )
+        assert plan_after["is_catalog_cover"] is True
+
+        # Also verify source-only cover priority guard & stale source provenance cleanup on valid upgrade.
+        src_book_key = normalize_key("Source Owned Cover", "Julian Mercer")
+        _persist_scanned_candidate_items(
+            con,
+            dict(con.execute("SELECT * FROM sources WHERE id=?", (enclosure_sid,)).fetchone()),
+            [
+                {
+                    "title": "Source Owned Cover",
+                    "author": "Julian Mercer",
+                    "source_url": "https://blog.example/posts/julian",
+                    "cover_url": "https://blog.example/covers/low.jpg",
+                    "_source_provided_fields": ["cover_url"],
+                }
+            ],
+        )
+        # Higher-weight primary_sid upgrades the source cover and deletes stale blog.example provenance.
+        _persist_scanned_candidate_items(
+            con,
+            dict(con.execute("SELECT * FROM sources WHERE id=?", (primary_sid,)).fetchone()),
+            [
+                {
+                    "title": "Source Owned Cover",
+                    "author": "Julian Mercer",
+                    "source_url": "https://primary.example/books/julian",
+                    "cover_url": "https://primary.example/covers/high.jpg",
+                    "_source_provided_fields": ["cover_url"],
+                }
+            ],
+        )
+        # Subsequent lower-weight scan cannot overwrite the higher-priority source cover.
+        _persist_scanned_candidate_items(
+            con,
+            dict(con.execute("SELECT * FROM sources WHERE id=?", (enclosure_sid,)).fetchone()),
+            [
+                {
+                    "title": "Source Owned Cover",
+                    "author": "Julian Mercer",
+                    "source_url": "https://blog.example/posts/julian",
+                    "cover_url": "https://blog.example/covers/low-2.jpg",
+                    "_source_provided_fields": ["cover_url"],
+                }
+            ],
+        )
+        src_cand = dict(
+            con.execute(
+                "SELECT id,cover_url FROM candidates WHERE normalized_key=?",
+                (src_book_key,),
+            ).fetchone()
+        )
+        assert src_cand["cover_url"] == "https://primary.example/covers/high.jpg"
+        src_prov = [
+            dict(r)
+            for r in con.execute(
+                "SELECT provider,provider_id FROM metadata_field_provenance "
+                "WHERE entity_type='candidate' AND entity_id=? AND field='cover_url'",
+                (src_cand["id"],),
+            ).fetchall()
+        ]
+        assert src_prov == [{"provider": "source", "provider_id": str(primary_sid)}]
+
+
+def test_coverless_higher_weight_scan_preserves_enabled_publisher_cover_and_batches_large_sets(
+    database, monkeypatch
+):
+    from afterword_engine.covers import fallback_cover_url, safe_cover_url
+    from afterword_engine.main import recommendation_list
+    from afterword_engine.quality import (
+        _attach_catalog_provenance_flags,
+        _candidate_fields_complete,
+    )
+
+    assert MIGRATIONS[-1][0] == 42
+    monkeypatch.setattr("afterword_engine.main.enqueue_job", lambda *_args, **_kwargs: "job-stub")
+
+    publisher_cover = "https://publisher.example/assets/covers/winter-harbor.jpg"
+    items_by_url = {
+        "https://publisher.example/new-releases": [
+            {
+                "title": "Winter Harbor",
+                "author": "Sora Lind",
+                "description": "A quiet maritime drama.",
+                "release_date": "2026-05-12",
+                "genres": ["Literary Fiction"],
+                "source_url": "https://publisher.example/books/winter-harbor",
+                "cover_url": publisher_cover,
+            }
+        ],
+        "https://heavy-digest.example/feed": [
+            {
+                "title": "Winter Harbor",
+                "author": "Sora Lind",
+                "source_url": "https://heavy-digest.example/picks/winter-harbor",
+                "cover_url": "",
+            }
+        ],
+    }
+
+    async def fake_fetch(url):
+        return "application/json", [dict(entry) for entry in items_by_url[url]]
+
+    async def no_enrichment(items, **_kwargs):
+        return items
+
+    monkeypatch.setattr("afterword_engine.ingestion._fetch_and_parse_source", fake_fetch)
+    monkeypatch.setattr("afterword_engine.ingestion.enrich_book_metadata", no_enrichment)
+
+    with transaction() as con:
+        pub_sid = con.execute(
+            "INSERT INTO sources(name,url,enabled,weight) VALUES(?,?,1,1.1) RETURNING id",
+            ("Indie Publisher", "https://publisher.example/new-releases"),
+        ).fetchone()[0]
+        heavy_sid = con.execute(
+            "INSERT INTO sources(name,url,enabled,weight) VALUES(?,?,1,2.4) RETURNING id",
+            ("Coverless Heavy Picks", "https://heavy-digest.example/feed"),
+        ).fetchone()[0]
+
+    assert asyncio.run(scan_source(row("SELECT * FROM sources WHERE id=?", (pub_sid,)))) == 1
+    assert asyncio.run(scan_source(row("SELECT * FROM sources WHERE id=?", (heavy_sid,)))) == 1
+
+    cand = row("SELECT * FROM candidates WHERE title='Winter Harbor'")
+    assert cand["source_id"] == heavy_sid
+    assert cand["source_url"] == "https://heavy-digest.example/picks/winter-harbor"
+    assert cand["cover_url"] == publisher_cover
+
+    with transaction() as con:
+        con.execute(
+            "UPDATE candidates SET status='recommended',score=92.0 WHERE id=?",
+            (cand["id"],),
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.95,"
+            "audit_version=?,provider='openlibrary',work_id='/works/OLWH1W' WHERE candidate_id=?",
+            (QUALITY_VERSION, cand["id"]),
+        )
+        hydrated = _attach_catalog_provenance_flags([dict(cand)], con=con)[0]
+        assert _candidate_fields_complete(hydrated) is True
+
+    served = recommendation_list(status="recommended", limit=10)
+    winter = next(item for item in served if item["id"] == cand["id"])
+    assert winter["source_url"] == "https://heavy-digest.example/picks/winter-harbor"
+    assert winter["cover_url"] == publisher_cover
+    assert not winter["cover_url"].startswith("https://placehold.co/")
+    assert "_enabled_cover_urls" not in winter
+
+    # Credentialed or non-HTTPS source/cover URLs are rejected by _safe_parsed_cover_url.
+    assert (
+        safe_cover_url(
+            "https://publisher.example/assets/covers/winter-harbor.jpg",
+            "http://publisher.example/books/winter-harbor",
+            "https://user:pass@publisher.example/new-releases",
+        )
+        == ""
+    )
+
+    # Disabling Indie Publisher removes publisher.example from enabled candidate_sources,
+    # causing host-scoped cover validation to fall back to placehold.co cleanly.
+    toggle_source(pub_sid)
+    served_after_disable = recommendation_list(status="recommended", limit=10)
+    winter_after_disable = next(
+        item for item in served_after_disable if item["id"] == cand["id"]
+    )
+    assert winter_after_disable["cover_url"].startswith("https://placehold.co/")
+    assert (
+        fallback_cover_url(
+            "Winter Harbor",
+            "Sora Lind",
+            publisher_cover,
+            ["https://heavy-digest.example/picks/winter-harbor"],
+            ["https://publisher.example/new-releases"],
+        )
+        == publisher_cover
+    )
+
+    # Re-enable Indie Publisher and verify >400 candidate batching across recompute and serving.
+    toggle_source(pub_sid)
+    bulk_ids: list[int] = []
+    with transaction() as con:
+        for idx in range(420):
+            title = f"Batch Novel {idx}"
+            author = f"Author {idx}"
+            cid = con.execute(
+                "INSERT INTO candidates(title,author,description,cover_url,source_url,source_id,"
+                "release_date,genres,status,score,normalized_key) "
+                "VALUES(?,?,?,?,?,?, '2026-06-01', ?, 'recommended', ?, ?) RETURNING id",
+                (
+                    title,
+                    author,
+                    "Batch description.",
+                    publisher_cover,
+                    f"https://publisher.example/books/batch-{idx}",
+                    pub_sid,
+                    json.dumps(["Literary Fiction"]),
+                    80.0 - (idx * 0.01),
+                    normalize_key(title, author),
+                ),
+            ).fetchone()[0]
+            con.execute(
+                "INSERT INTO candidate_sources(candidate_id,source_id,source_url) VALUES(?,?,?)",
+                (cid, heavy_sid, f"https://heavy-digest.example/picks/batch-{idx}"),
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.9,"
+                "provider='openlibrary',work_id=? WHERE candidate_id=?",
+                (f"/works/OLBATCH{idx}W", cid),
+            )
+            bulk_ids.append(cid)
+        recomputed = recompute_candidate_sources(con, bulk_ids)
+        assert recomputed == 420
+
+    served_bulk = recommendation_list(status="recommended", limit=450)
+    assert len(served_bulk) >= 421
+    sample_bulk = next(item for item in served_bulk if item["id"] == bulk_ids[-1])
+    assert sample_bulk["source_url"] == "https://heavy-digest.example/picks/batch-419"
+    assert sample_bulk["cover_url"] == publisher_cover
+
