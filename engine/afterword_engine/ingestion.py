@@ -15,7 +15,7 @@ import time
 import unicodedata
 import weakref
 from collections import deque
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar
@@ -99,8 +99,10 @@ _DEFAULT_VALIDATE_PUBLIC_URL = validate_public_url
 from .subjects import extract_series_subjects, normalize_subjects
 
 
-IMPORT_WORKER_CONCURRENCY = 1
+IMPORT_WORKER_CONCURRENCY = 4
 IMPORT_WORKER_MAX_QUEUE = 64
+IMPORT_READ_UPSERT_BATCH_SIZE = 200
+IMPORT_SHELF_UPSERT_BATCH_SIZE = 500
 _IMPORT_WORKER_CANCELLED = "Import worker cancelled"
 
 
@@ -128,7 +130,9 @@ _HELD_PROFILE_IMPORTS: ContextVar[tuple[str, ...]] = ContextVar(
     "bookward_held_profile_imports", default=()
 )
 _IMPORT_THREAD_STATE = threading.local()
-_IMPORT_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="bookward-import")
+_IMPORT_EXECUTOR = ThreadPoolExecutor(
+    max_workers=IMPORT_WORKER_CONCURRENCY, thread_name_prefix="bookward-import"
+)
 
 
 def _check_fenced_restore_state(db_path: Path) -> None:
@@ -2580,6 +2584,7 @@ def import_csv(
     *,
     connection=None,
     include_shelves: bool = False,
+    before_commit: Callable[[object], None] | None = None,
 ) -> dict[str, int | str | dict[str, int]]:
     if len(content) > 10_000_000: raise ValueError("CSV is larger than 10 MB")
     try:
@@ -2924,6 +2929,7 @@ def import_csv(
         parsed_reads=parsed_reads,
         raw_read_keys=raw_read_keys,
         connection=connection,
+        before_commit=before_commit,
     )
     if include_shelves:
         return {"imported": count, "source": source, "shelves": synced_shelves}
@@ -3303,66 +3309,81 @@ async def refresh_read_work_identities(
     }
 
 
-def read_identity_rows_with_current_verified_work_ids(reads, metadata_rows):
-    """Project fresh, provider-consistent verified work IDs onto read rows.
+_PROJECTED_READ_METADATA_KEYS = frozenset(
+    {
+        "quality_work_id",
+        "quality_provider",
+        "read_metadata_work_id",
+        "read_metadata_identity_provider",
+        "read_metadata_identity_provider_id",
+        "read_metadata_identity_hash",
+    }
+)
 
-    Read metadata is a cache, not an authority over the live read row. Its
-    identity hash must still match the current read, and the persisted Open
-    Library work ID must agree with the provider identity that was verified.
-    If the read already carries a different Open Library work ID, its metadata
-    row is ignored so the projection cannot replace a raw identity key.
-    """
 
-    metadata_by_read_id = {}
+def _index_verified_read_metadata_by_read_id(metadata_rows) -> dict[int, dict]:
+    metadata_by_read_id: dict[int, dict] = {}
     for metadata in metadata_rows:
         try:
             metadata_by_read_id[int(metadata["read_id"])] = dict(metadata)
         except (KeyError, TypeError, ValueError, OverflowError):
             continue
+    return metadata_by_read_id
 
-    projected = []
-    for read in reads:
-        item = dict(read)
-        try:
-            metadata = metadata_by_read_id.get(int(item["id"]))
-        except (KeyError, TypeError, ValueError, OverflowError):
-            metadata = None
-        if metadata is None:
-            projected.append(item)
-            continue
 
-        if str(metadata.get("identity_hash") or "") != read_metadata_identity_hash(item):
-            projected.append(item)
-            continue
-        if str(metadata.get("identity_provider") or "").strip().casefold() != "openlibrary":
-            projected.append(item)
-            continue
+def _project_read_identity_row(read, metadata_by_read_id: dict[int, dict]) -> dict:
+    item = dict(read)
+    try:
+        metadata = metadata_by_read_id.get(int(item["id"]))
+    except (KeyError, TypeError, ValueError, OverflowError):
+        metadata = None
+    if metadata is None:
+        return item
 
-        work_id = book_openlibrary_work_id(
-            {"openlibrary_work_id": metadata.get("verified_work_id") or ""}
-        )
-        provider_work_id = book_openlibrary_work_id(
-            {"openlibrary_work_id": metadata.get("identity_provider_id") or ""}
-        )
-        if not work_id or work_id != provider_work_id:
-            projected.append(item)
-            continue
+    if str(metadata.get("identity_hash") or "") != read_metadata_identity_hash(item):
+        return item
+    if str(metadata.get("identity_provider") or "").strip().casefold() != "openlibrary":
+        return item
 
-        current_work_id = book_openlibrary_work_id(item)
-        if current_work_id and current_work_id != work_id:
-            projected.append(item)
-            continue
+    work_id = book_openlibrary_work_id(
+        {"openlibrary_work_id": metadata.get("verified_work_id") or ""}
+    )
+    provider_work_id = book_openlibrary_work_id(
+        {"openlibrary_work_id": metadata.get("identity_provider_id") or ""}
+    )
+    if not work_id or work_id != provider_work_id:
+        return item
 
-        item.update(
-            quality_work_id=work_id,
-            quality_provider="openlibrary",
-            read_metadata_work_id=work_id,
-            read_metadata_identity_provider="openlibrary",
-            read_metadata_identity_provider_id=provider_work_id,
-            read_metadata_identity_hash=str(metadata["identity_hash"]),
-        )
-        projected.append(item)
-    return projected
+    current_work_id = book_openlibrary_work_id(item)
+    if current_work_id and current_work_id != work_id:
+        return item
+
+    item.update(
+        quality_work_id=work_id,
+        quality_provider="openlibrary",
+        read_metadata_work_id=work_id,
+        read_metadata_identity_provider="openlibrary",
+        read_metadata_identity_provider_id=provider_work_id,
+        read_metadata_identity_hash=str(metadata["identity_hash"]),
+    )
+    return item
+
+
+def read_identity_rows_with_current_verified_work_ids(reads, metadata_rows):
+    """Project fresh, provider-consistent verified work IDs onto read rows.
+
+    Read metadata is a cache, not an authority over the live read row. Its
+    identity hash must still match the live read, and the persisted Open
+    Library work ID must agree with the provider identity that was verified.
+    If the read already carries a different Open Library work ID, its metadata
+    row is ignored so the projection cannot replace a raw identity key.
+    """
+
+    metadata_by_read_id = _index_verified_read_metadata_by_read_id(metadata_rows)
+    return [
+        _project_read_identity_row(read, metadata_by_read_id)
+        for read in reads
+    ]
 
 
 def load_verified_read_metadata_rows_in_connection(con) -> list[dict]:
@@ -3389,7 +3410,6 @@ def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
     rows_list = [dict(item) for item in items if item]
     if not rows_list:
         return []
-    read_index = ReadIdentityIndex.from_reads(rows_list)
     quality_projection = candidate_quality_identity_projection(
         con, exclude_quarantined=True
     )
@@ -3402,6 +3422,9 @@ def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
             "WHERE c.status IN ('saved','imported')"
         ).fetchall()
     ]
+    if not shortlisted:
+        return []
+    read_index = ReadIdentityIndex.from_reads(rows_list)
     matched_ids = [
         int(candidate["id"])
         for candidate in shortlisted
@@ -3456,16 +3479,19 @@ class ExistingReadReconciler:
 
     def __init__(self, con):
         self.con = con
+        self._default_created_at = str(
+            con.execute("SELECT CURRENT_TIMESTAMP").fetchone()[0]
+        )
         raw_reads = [
             dict(item)
             for item in con.execute(
                 "SELECT * FROM reads WHERE source!='demo' ORDER BY id"
             ).fetchall()
         ]
-        self._metadata_rows = load_verified_read_metadata_rows_in_connection(con)
-        self.items = read_identity_rows_with_current_verified_work_ids(
-            raw_reads, self._metadata_rows
+        self.metadata_by_read_id = _index_verified_read_metadata_by_read_id(
+            load_verified_read_metadata_rows_in_connection(con)
         )
+        self.items = [self._project_row(item) for item in raw_reads]
         self._by_exact_pair: dict[tuple[str, str], int] = {
             (str(item["title"]), str(item["author"])): idx
             for idx, item in enumerate(self.items)
@@ -3476,9 +3502,7 @@ class ExistingReadReconciler:
         self._touched_items: list[dict] = []
 
     def _project_row(self, row_dict: dict) -> dict:
-        return read_identity_rows_with_current_verified_work_ids(
-            [row_dict], self._metadata_rows
-        )[0]
+        return _project_read_identity_row(row_dict, self.metadata_by_read_id)
 
     def find_match(self, query_item: dict) -> tuple[dict | None, int | None, bool]:
         pair = (
@@ -3585,11 +3609,19 @@ class ExistingReadReconciler:
                         source,
                     ),
                 )
-                inserted = dict(
-                    self.con.execute(
-                        "SELECT * FROM reads WHERE id=?", (cursor.lastrowid,)
-                    ).fetchone()
-                )
+                inserted = {
+                    "id": int(cursor.lastrowid),
+                    "title": title,
+                    "author": author,
+                    "additional_authors": additional_authors or "",
+                    "rating": rating,
+                    "read_at": read_at,
+                    "isbn": isbn,
+                    "source": source,
+                    "created_at": self._default_created_at,
+                    "openlibrary_work_id": "",
+                    "openlibrary_lookup_attempted_at": None,
+                }
                 projected = self._project_row(inserted)
                 idx = self._matcher.add(projected)
                 self.items.append(projected)
@@ -3692,17 +3724,32 @@ class ExistingReadReconciler:
                 ),
             )
             if isbn_changed:
-                self._metadata_rows = [
-                    meta
-                    for meta in self._metadata_rows
-                    if int(meta.get("read_id") or 0) != read_id
-                ]
-            updated = dict(
-                self.con.execute("SELECT * FROM reads WHERE id=?", (read_id,)).fetchone()
+                self.metadata_by_read_id.pop(read_id, None)
+            updated = {
+                key: value
+                for key, value in matched.items()
+                if key not in _PROJECTED_READ_METADATA_KEYS
+            }
+            updated.update(
+                additional_authors=target_additional,
+                rating=target_rating,
+                read_at=target_read_at,
+                openlibrary_work_id=target_work_id,
+                openlibrary_lookup_attempted_at=target_lookup_at,
+                isbn=target_isbn,
             )
             projected = self._project_row(updated)
             self.items[match_idx] = projected
-            self._matcher.update(match_idx, projected)
+            if (
+                target_additional != str(matched.get("additional_authors") or "")
+                or target_isbn != old_isbn
+                or target_work_id != str(matched.get("openlibrary_work_id") or "")
+                or projected.get("read_metadata_work_id")
+                != matched.get("read_metadata_work_id")
+            ):
+                self._matcher.update(match_idx, projected)
+            else:
+                self._matcher._items[match_idx] = projected
             if read_id not in self._batch_recency_by_read_id:
                 self._batch_recency_by_read_id[read_id] = read_recency_key(updated)
         return matched_pairs
@@ -5060,7 +5107,7 @@ def _upsert_goodreads_shelf_items(
         )
     if not normalized_rows:
         return
-    con.executemany(
+    sql = (
         "INSERT INTO goodreads_shelf_items("
         "shelf, source, title, author, additional_authors, isbn, added_at"
         ") VALUES(?, ?, ?, ?, ?, ?, ?) "
@@ -5070,9 +5117,15 @@ def _upsert_goodreads_shelf_items(
         "goodreads_shelf_items.additional_authors), "
         "isbn=COALESCE(NULLIF(excluded.isbn, ''), goodreads_shelf_items.isbn), "
         "added_at=COALESCE(NULLIF(excluded.added_at, ''), goodreads_shelf_items.added_at), "
-        "updated_at=CURRENT_TIMESTAMP",
-        normalized_rows,
+        "updated_at=CURRENT_TIMESTAMP"
     )
+    for start in range(0, len(normalized_rows), IMPORT_SHELF_UPSERT_BATCH_SIZE):
+        if start > 0:
+            _import_worker_batch_yield()
+        con.executemany(
+            sql,
+            normalized_rows[start : start + IMPORT_SHELF_UPSERT_BATCH_SIZE],
+        )
 
 
 def _read_promotion_shelf_sources(source: str) -> tuple[str, ...]:
@@ -5133,6 +5186,7 @@ def _upsert_imported_reads(
             )
 
     shelf_delete_keys_by_sources: dict[tuple[str, ...], list[tuple[str, str]]] = {}
+    shelf_delete_seen_by_sources: dict[tuple[str, ...], set[tuple[str, str]]] = {}
     identity_rows_by_sources: dict[tuple[str, ...], list[dict]] = {}
 
     def _normalize_scope(sources: Iterable[str]) -> tuple[str, ...]:
@@ -5142,9 +5196,10 @@ def _upsert_imported_reads(
         source_scope = _normalize_scope(sources)
         if not source_scope:
             return
-        keys = shelf_delete_keys_by_sources.setdefault(source_scope, [])
-        if key not in keys:
-            keys.append(key)
+        seen = shelf_delete_seen_by_sources.setdefault(source_scope, set())
+        if key not in seen:
+            seen.add(key)
+            shelf_delete_keys_by_sources.setdefault(source_scope, []).append(key)
 
     def add_identity_row(sources: Iterable[str], row_dict: dict) -> None:
         source_scope = _normalize_scope(sources)
@@ -5153,22 +5208,33 @@ def _upsert_imported_reads(
         identity_rows_by_sources.setdefault(source_scope, []).append(row_dict)
 
     reconciler = ExistingReadReconciler(con) if normalized_rows else None
-    for item in normalized_rows:
+    idx = 0
+    total_rows = len(normalized_rows)
+    while idx < total_rows:
         assert reconciler is not None
-        scope = _read_promotion_shelf_sources(item[6])
-        add_shelf_delete_key(scope, (item[0], item[1]))
-        for matched_pair in reconciler.upsert_import_batch([item]):
+        if idx > 0:
+            _import_worker_batch_yield()
+        scope = _read_promotion_shelf_sources(normalized_rows[idx][6])
+        end = min(idx + IMPORT_READ_UPSERT_BATCH_SIZE, total_rows)
+        batch: list[tuple] = []
+        while idx < end and _read_promotion_shelf_sources(normalized_rows[idx][6]) == scope:
+            item = normalized_rows[idx]
+            add_shelf_delete_key(scope, (item[0], item[1]))
+            batch.append(item)
+            idx += 1
+        prev_touched_len = len(reconciler._touched_items)
+        for matched_pair in reconciler.upsert_import_batch(batch):
             add_shelf_delete_key(scope, matched_pair)
-        touched_incoming = reconciler._touched_items[-1]
-        add_identity_row(
-            scope,
-            {
-                "title": touched_incoming["title"],
-                "author": touched_incoming["author"],
-                "additional_authors": touched_incoming["additional_authors"],
-                "isbn": touched_incoming["isbn"],
-            },
-        )
+        for touched_incoming in reconciler._touched_items[prev_touched_len:]:
+            add_identity_row(
+                scope,
+                {
+                    "title": touched_incoming["title"],
+                    "author": touched_incoming["author"],
+                    "additional_authors": touched_incoming["additional_authors"],
+                    "isbn": touched_incoming["isbn"],
+                },
+            )
 
     extra_sources = tuple(extra_shelf_delete_sources)
     for key in extra_shelf_delete_keys:
@@ -5215,7 +5281,21 @@ def _upsert_imported_reads(
         ).fetchall()
         if not remaining_shelves:
             continue
-        completed_lookup = AsymmetricIdentityLookup.from_rows(scope_identity_rows)
+        unique_identity_rows: list[dict] = []
+        seen_identity_tuples: set[tuple[str, str, str, str, str, str]] = set()
+        for id_row in scope_identity_rows:
+            id_sig = (
+                str(id_row.get("title") or ""),
+                str(id_row.get("author") or ""),
+                str(id_row.get("additional_authors") or ""),
+                str(id_row.get("isbn") or ""),
+                str(id_row.get("openlibrary_work_id") or ""),
+                str(id_row.get("read_metadata_work_id") or ""),
+            )
+            if id_sig not in seen_identity_tuples:
+                seen_identity_tuples.add(id_sig)
+                unique_identity_rows.append(id_row)
+        completed_lookup = AsymmetricIdentityLookup.from_rows(unique_identity_rows)
         matched_ids = [
             (int(srow["id"]),)
             for srow in remaining_shelves
@@ -5242,6 +5322,7 @@ def _persist_imported_history(
     parsed_reads: dict[tuple[str, ...], dict] | None = None,
     raw_read_keys: Iterable[tuple[str, str]] = (),
     connection=None,
+    before_commit: Callable[[object], None] | None = None,
 ) -> dict[str, int]:
     """Persist ordered shelf/read import batches and attribute read outcomes atomically."""
     batch_items = []
@@ -5372,14 +5453,17 @@ def _persist_imported_history(
                     csv_source or shelf_source or resolved_shelf_source
                 ),
             )
+        _import_worker_batch_yield()
         purge_deleted_shelf_evidence(
             con,
             previous_shelf_rows,
             extra_read_rows=list(parsed_reads.values()) if parsed_reads else (),
         )
+        _import_worker_batch_yield()
         attribute_read_outcomes(con)
         from .quality import reconcile_hidden_candidates
 
+        _import_worker_batch_yield()
         reconcile_hidden_candidates(con)
         synced_shelves = {shelf: 0 for shelf in DEFAULT_GOODREADS_SHELVES}
         shelf_sources = tuple(
@@ -5399,6 +5483,8 @@ def _persist_imported_history(
                 shelf_name = str(srow["shelf"])
                 if shelf_name in synced_shelves:
                     synced_shelves[shelf_name] = int(srow["total"])
+        if before_commit is not None:
+            before_commit(con)
         return synced_shelves
 
 
