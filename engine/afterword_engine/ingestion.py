@@ -9668,6 +9668,50 @@ def candidate_metadata_refresh_remaining(
     return int(result["count"] if result else 0)
 
 
+def candidate_untagged_and_awaiting_metadata_refresh(
+    candidate_row,
+    *,
+    now: datetime | None = None,
+    retry_days: int = CANDIDATE_METADATA_RETRY_DAYS,
+) -> bool:
+    """Return True when an accepted candidate has no stored genres and is due for ``refresh_missing_candidate_metadata``."""
+
+    if str(candidate_row.get("status") or "") == "rejected":
+        return False
+    if str(candidate_row.get("quality_status") or "") != "accepted":
+        return False
+    if _stored_genre_values(candidate_row.get("genres")):
+        return False
+    if str(candidate_row.get("metadata_version") or "") != METADATA_NORMALIZATION_VERSION:
+        return True
+    checked_at_raw = str(candidate_row.get("metadata_checked_at") or "").strip()
+    if not checked_at_raw:
+        return True
+    reference_time = now or datetime.now(UTC)
+    if reference_time.tzinfo is None:
+        reference_time = reference_time.replace(tzinfo=UTC)
+    retry_status = str(candidate_row.get("metadata_retry_status") or "")
+    cover_url = str(candidate_row.get("cover_url") or "")
+    if retry_status in {"transient", "google_books_transient"}:
+        cutoff = (
+            reference_time - timedelta(hours=CANDIDATE_METADATA_TRANSIENT_RETRY_HOURS)
+        ).isoformat(timespec="seconds")
+    elif (
+        not cover_url
+        or "/b/isbn/" in cover_url
+        or cover_url.startswith("https://placehold.co/")
+    ):
+        cover_days = min(max(1, int(retry_days)), CANDIDATE_METADATA_COVER_RETRY_DAYS)
+        cutoff = (reference_time - timedelta(days=cover_days)).isoformat(
+            timespec="seconds"
+        )
+    else:
+        cutoff = (
+            reference_time - timedelta(days=max(1, int(retry_days)))
+        ).isoformat(timespec="seconds")
+    return checked_at_raw <= cutoff
+
+
 def _prepare_missing_candidate_metadata_inputs(
     reference_time: datetime,
 ) -> tuple[set[int], list[dict], list[dict]]:
