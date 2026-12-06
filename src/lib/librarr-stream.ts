@@ -90,6 +90,238 @@ export function resolveLibrarrResultFormat(
   return searchedMediaType;
 }
 
+export interface LibrarrAttributedBook {
+  title: string;
+  author?: string | null;
+}
+
+const DERIVATIVE_EDITION_MARKER =
+  /\b(?:study\s+guide|workbook|sparknotes|cliffnotes|cliffsnotes|book\s+summary|summary\s+and\s+analysis|summary\s+of|companion\s+to|reader'?s\s+guide)\b/i;
+
+const AUTHOR_SUFFIX_TOKENS = new Set([
+  'jr',
+  'sr',
+  'ii',
+  'iii',
+  'iv',
+  'v',
+  'vi',
+  'vii',
+  'viii',
+  'author',
+  'goodreads',
+]);
+
+const NON_AUTHOR_NORMALIZED = new Set([
+  '',
+  'unknown',
+  'unknown author',
+  'various',
+  'various authors',
+  'anonymous',
+  'na',
+  'n a',
+  'none',
+  'null',
+  'author unavailable',
+]);
+
+function normalizeIdentityText(value: string): string {
+  return value
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/&/g, ' and ')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+    .replace(/\s+/g, ' ');
+}
+
+function stripWrappingParentheticals(value: string): string {
+  let current = value.trim();
+  let previous = '';
+  while (current !== previous) {
+    previous = current;
+    const stripped = current.replace(/\s*(?:\([^()]*\)|\[[^[\]]*\])\s*$/g, '').trim();
+    if (stripped) {
+      current = stripped;
+    }
+  }
+  return current;
+}
+
+function extractBaseBookTitle(title: string): string {
+  const withoutParens = stripWrappingParentheticals(title);
+  const splitMatch = withoutParens.split(/\s*(?::|\s[-–—]\s)\s*/);
+  const head = stripWrappingParentheticals(splitMatch[0] ?? '');
+  const normalizedHead = normalizeIdentityText(head);
+  if (normalizedHead.length >= 2) {
+    return normalizedHead;
+  }
+  return normalizeIdentityText(withoutParens || title);
+}
+
+function extractResultString(result: LibrarrResult, keys: readonly string[]): string {
+  for (const key of keys) {
+    const value = result[key];
+    if (typeof value === 'string' && value.trim()) return value.trim();
+    if (typeof value === 'number') return String(value);
+    if (Array.isArray(value)) {
+      const parts = value
+        .filter((item) => typeof item === 'string' || typeof item === 'number')
+        .map(String)
+        .filter(Boolean);
+      if (parts.length) return parts.join(', ');
+    }
+    if (value && typeof value === 'object') {
+      for (const nestedKey of ['name', 'title']) {
+        const nested = (value as Record<string, unknown>)[nestedKey];
+        if (typeof nested === 'string' && nested.trim()) return nested.trim();
+      }
+    }
+  }
+  return '';
+}
+
+function extractAuthorTokens(rawAuthor: string | null | undefined): {
+  tokens: string[];
+  primaryKey: string;
+} {
+  const cleaned = String(rawAuthor ?? '')
+    .replace(/\([^()]*\)/g, ' ')
+    .trim();
+  const normalizedAll = normalizeIdentityText(cleaned);
+  if (NON_AUTHOR_NORMALIZED.has(normalizedAll)) {
+    return { tokens: [], primaryKey: '' };
+  }
+  const firstSegment = cleaned.split(/\s*(?:;|&|\/|\band\b|\bwith\b)\s*/i)[0] ?? cleaned;
+  let primarySegment = firstSegment.trim();
+  if (primarySegment.includes(',')) {
+    const commaParts = primarySegment
+      .split(',')
+      .map((part) => part.trim())
+      .filter(Boolean);
+    if (commaParts.length === 2) {
+      // Handle "Last, First" catalog formatting by placing surname last.
+      primarySegment = `${commaParts[1]} ${commaParts[0]}`;
+    } else if (commaParts.length > 0) {
+      primarySegment = commaParts[0];
+    }
+  }
+  const primaryTokens = normalizeIdentityText(primarySegment)
+    .split(' ')
+    .filter((token) => token && !AUTHOR_SUFFIX_TOKENS.has(token));
+  const allTokens = normalizedAll
+    .split(' ')
+    .filter((token) => token && !AUTHOR_SUFFIX_TOKENS.has(token));
+  const primaryKey = primaryTokens[primaryTokens.length - 1] ?? '';
+  return { tokens: allTokens, primaryKey };
+}
+
+export function defaultLibrarrQueryForBook(
+  book: LibrarrAttributedBook | null | undefined,
+): string {
+  if (!book) return '';
+  return `${book.title} ${book.author ?? ''}`.trim().slice(0, 200);
+}
+
+export function isLibrarrQueryDetachedFromBook(
+  query: string,
+  book: LibrarrAttributedBook | null | undefined,
+): boolean {
+  if (!book) return false;
+  const defaultQuery = defaultLibrarrQueryForBook(book);
+  if (!defaultQuery) return false;
+  const normalizedQuery = normalizeIdentityText(query);
+  if (!normalizedQuery) return true;
+
+  const fullTitle = normalizeIdentityText(book.title);
+  const baseTitle = extractBaseBookTitle(book.title);
+  const normalizedAuthor = normalizeIdentityText(book.author ?? '');
+  const { primaryKey } = extractAuthorTokens(book.author);
+
+  const allowedQueries = new Set<string>();
+  const addCandidate = (candidate: string) => {
+    const normalized = normalizeIdentityText(candidate.slice(0, 200));
+    if (normalized.length >= 2) {
+      allowedQueries.add(normalized);
+    }
+  };
+
+  addCandidate(defaultQuery);
+  addCandidate(book.title);
+  if (baseTitle.length >= 2) {
+    allowedQueries.add(baseTitle);
+  }
+  if (normalizedAuthor && !NON_AUTHOR_NORMALIZED.has(normalizedAuthor)) {
+    addCandidate(`${book.title} ${book.author ?? ''}`);
+    addCandidate(`${book.author ?? ''} ${book.title}`);
+    if (baseTitle.length >= 2) {
+      addCandidate(`${baseTitle} ${normalizedAuthor}`);
+      addCandidate(`${normalizedAuthor} ${baseTitle}`);
+    }
+    if (primaryKey.length >= 2) {
+      addCandidate(`${book.title} ${primaryKey}`);
+      if (baseTitle.length >= 2) {
+        addCandidate(`${baseTitle} ${primaryKey}`);
+      }
+    }
+  }
+
+  return !allowedQueries.has(normalizedQuery);
+}
+
+export function doesLibrarrResultShareBookWork(
+  result: LibrarrResult,
+  book: LibrarrAttributedBook | null | undefined,
+): boolean {
+  if (!book) return false;
+  const rawResultTitle = extractResultString(result, ['title', 'name', 'book_title']);
+  if (!rawResultTitle) return false;
+
+  const bookFullTitle = normalizeIdentityText(book.title);
+  const bookBaseTitle = extractBaseBookTitle(book.title);
+  const resultFullTitle = normalizeIdentityText(rawResultTitle);
+  const resultBaseTitle = extractBaseBookTitle(rawResultTitle);
+
+  if (!bookFullTitle || !resultFullTitle) return false;
+
+  const titleMatches =
+    resultFullTitle === bookFullTitle ||
+    (bookBaseTitle.length >= 2 && resultBaseTitle === bookBaseTitle);
+  if (!titleMatches) return false;
+
+  const rawResultAuthor = extractResultString(result, ['author', 'authors', 'artist']);
+  const bookAuthors = extractAuthorTokens(book.author);
+  const resultAuthors = extractAuthorTokens(rawResultAuthor);
+
+  if (bookAuthors.primaryKey && resultAuthors.tokens.length > 0) {
+    if (!resultAuthors.tokens.includes(bookAuthors.primaryKey)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+export function isLibrarrResultDetachedFromBook(
+  result: LibrarrResult,
+  book: LibrarrAttributedBook | null | undefined,
+): boolean {
+  if (!book) return true;
+  if (!doesLibrarrResultShareBookWork(result, book)) {
+    return true;
+  }
+  const rawResultTitle = extractResultString(result, ['title', 'name', 'book_title']);
+  if (
+    DERIVATIVE_EDITION_MARKER.test(rawResultTitle) &&
+    !DERIVATIVE_EDITION_MARKER.test(book.title)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function buildLibrarrDownloadPayload(
   searchedMediaType: LibrarrMediaType,
   result: LibrarrResult,
@@ -97,10 +329,16 @@ export function buildLibrarrDownloadPayload(
   runId?: string,
 ): {
   media_type: LibrarrMediaType;
-  candidate_id: number | undefined;
+  candidate_id?: number;
   run_id?: string;
   result: LibrarrResult;
 } {
+  if (candidateId === undefined) {
+    return {
+      media_type: searchedMediaType,
+      result,
+    };
+  }
   const normalizedRunId = runId?.trim() ?? '';
   return {
     media_type: searchedMediaType,

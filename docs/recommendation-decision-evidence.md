@@ -29,7 +29,7 @@ against the stored score and book identity, and separately reports whether the
 candidate's serving-time embedding document still matches the original scorer
 input. A later description or genre edit can make inputs stale while the archived
 batch still reproduces the historical score. Archive loaders and replay helpers
-accept legacy schema v1, extended schema v2 full-pool, and compact stage-delta snapshots. Scores without a
+accept legacy schema v1, extended schema v2 full-pool, and compact stage-delta snapshots, and gate online explanation and post-clamp delta rules by archived `policy_version` (`v1`–`v3` legacy behavior versus `rating-kernel-recency-era-confidence-interaction-installation-slate-v4` post-clamp personalization rounding and `Reduced: LLM ...` caveat formatting) so historical runs verify with zero score or explanation drift. Scores without a
 valid complete batch link remain `unknown`, `incomplete`, or `partial`; a serving
 run is complete when its own online stages are replayable, regardless of older
 unlinked base scores. Runtime source hashes identify installed pipeline files

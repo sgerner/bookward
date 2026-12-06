@@ -173,12 +173,41 @@ export type EnhanceValidatedFormOptions = {
 	onFinish?: () => void;
 };
 
+const SUBMIT_CONTROL_SELECTOR =
+	'button[type="submit"]:not(:disabled), button:not([type]):not(:disabled), input[type="submit"]:not(:disabled), input[type="image"]:not(:disabled)';
+
+function collectSubmitControls(
+	targetForm: HTMLFormElement | null | undefined,
+	submitter: HTMLElement | null
+): HTMLElement[] {
+	const controls: HTMLElement[] = [];
+	const seen = new Set<HTMLElement>();
+	const add = (element: HTMLElement | null | undefined) => {
+		if (element && !seen.has(element)) {
+			seen.add(element);
+			controls.push(element);
+		}
+	};
+
+	const queriedAll = targetForm?.querySelectorAll?.<HTMLElement>(SUBMIT_CONTROL_SELECTOR);
+	if (queriedAll) {
+		for (const control of Array.from(queriedAll)) {
+			add(control);
+		}
+	} else {
+		add(targetForm?.querySelector?.<HTMLElement>(SUBMIT_CONTROL_SELECTOR));
+	}
+	add(submitter);
+	return controls;
+}
+
 export function enhanceValidatedForm(
 	formElement: HTMLFormElement,
 	options: EnhanceValidatedFormOptions = {}
 ) {
 	let currentOptions = options;
 	let pending = false;
+	let restorePendingAria: (() => void) | null = null;
 	formElement.noValidate = true;
 
 	const submit: SubmitFunction = (input) => {
@@ -198,12 +227,54 @@ export function enhanceValidatedForm(
 		pending = true;
 		const doc = targetForm?.ownerDocument;
 		const hadSubmitterFocus = Boolean(submitter && doc?.activeElement === submitter);
-		activeOptions.onStart?.();
-		const resolvedFormId = activeOptions.setFormError
-			? typeof activeOptions.formId === 'function'
-				? activeOptions.formId({ action, formData, formElement: targetForm })
-				: activeOptions.formId || actionFormId(action, targetForm)
-			: '';
+
+		const submitControls = collectSubmitControls(targetForm, submitter);
+		const ariaSnapshot = submitControls.map((control) => ({
+			control,
+			ariaDisabled: control?.getAttribute?.('aria-disabled') ?? null,
+			ariaBusy: control?.getAttribute?.('aria-busy') ?? null
+		}));
+		const activeSubmitter = submitter ?? submitControls[0] ?? null;
+		for (const control of submitControls) {
+			control?.setAttribute?.('aria-disabled', 'true');
+		}
+		activeSubmitter?.setAttribute?.('aria-busy', 'true');
+
+		let restored = false;
+		const restoreAria = () => {
+			if (restored) return;
+			restored = true;
+			if (restorePendingAria === restoreAria) {
+				restorePendingAria = null;
+			}
+			for (const { control, ariaDisabled, ariaBusy } of ariaSnapshot) {
+				if (ariaDisabled === null) {
+					control?.removeAttribute?.('aria-disabled');
+				} else {
+					control?.setAttribute?.('aria-disabled', ariaDisabled);
+				}
+				if (ariaBusy === null) {
+					control?.removeAttribute?.('aria-busy');
+				} else {
+					control?.setAttribute?.('aria-busy', ariaBusy);
+				}
+			}
+		};
+		restorePendingAria = restoreAria;
+
+		let resolvedFormId = '';
+		try {
+			activeOptions.onStart?.();
+			resolvedFormId = activeOptions.setFormError
+				? typeof activeOptions.formId === 'function'
+					? activeOptions.formId({ action, formData, formElement: targetForm })
+					: activeOptions.formId || actionFormId(action, targetForm)
+				: '';
+		} catch (error) {
+			pending = false;
+			restoreAria();
+			throw error;
+		}
 
 		return async ({ result, update }) => {
 			try {
@@ -245,6 +316,7 @@ export function enhanceValidatedForm(
 				focusFirstInvalidControl(targetForm, hadSubmitterFocus ? submitter : null);
 			} finally {
 				pending = false;
+				restoreAria();
 				activeOptions.onFinish?.();
 			}
 		};
@@ -258,6 +330,7 @@ export function enhanceValidatedForm(
 		},
 		destroy() {
 			pending = false;
+			restorePendingAria?.();
 			enhanced?.destroy?.();
 			formElement.noValidate = false;
 		}

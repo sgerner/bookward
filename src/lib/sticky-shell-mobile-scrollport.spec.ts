@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { svelte } from "@sveltejs/vite-plugin-svelte";
 import tailwindcss from "@tailwindcss/vite";
 import { parse } from "svelte/compiler";
-import { build, type Plugin, type Rollup } from "vite";
+import { build, type Plugin } from "vite";
 import { describe, expect, it } from "vitest";
 import { CdpBrowserSession } from "./components/svelte-dom-test-harness";
 import { findChromeBinary, resolveChromeBinary } from "./test-chrome";
@@ -272,7 +272,7 @@ async function buildReaderShellBundle(): Promise<{ js: string; css: string }> {
       target: "esnext",
       minify: false,
       cssCodeSplit: false,
-      rollupOptions: {
+      rolldownOptions: {
         input: "virtual:scrollport-harness-entry.svelte.ts",
         output: {
           format: "iife",
@@ -287,7 +287,7 @@ async function buildReaderShellBundle(): Promise<{ js: string; css: string }> {
   let css = "";
   for (const output of outputs) {
     if (!("output" in output)) continue;
-    for (const chunk of (output as Rollup.RollupOutput).output) {
+    for (const chunk of output.output) {
       if (chunk.type === "chunk") {
         js += `${chunk.code}\n`;
       } else if (typeof chunk.fileName === "string" && chunk.fileName.endsWith(".css")) {
