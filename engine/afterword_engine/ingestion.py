@@ -2057,6 +2057,16 @@ _SURNAME_PARTICLES = frozenset(
 )
 _STORYGRAPH_ISBN_CANDIDATE_RE = re.compile(r"^[0-9\s-]+[0-9Xx]?$")
 _CALIBRE_STAR_GLYPH_RE = re.compile(r"^[★☆½\s]+$")
+_DECIMAL_COMMA_RATING_RE = re.compile(r"^[+-]?\d+,\d+$")
+_UTF32_BOM_PREFIXES = (b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")
+_UTF16_BOM_PREFIXES = (b"\xff\xfe", b"\xfe\xff")
+_BINARY_TABULAR_MAGIC_PREFIXES = (
+    b"PK\x03\x04",
+    b"PK\x05\x06",
+    b"PK\x07\x08",
+    b"%PDF",
+    b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1",
+)
 _GOODREADS_ABANDONED_SHELF_TOKENS = frozenset(
     {"dnf", "dnfed", "abandon", "abandoned", "unfinished"}
 )
@@ -2115,7 +2125,13 @@ def _detect_csv_source(fieldnames) -> str:
 
 def _open_tabular_rows(text: str) -> tuple[list[str], str, object]:
     first_line = next((line for line in text.splitlines() if line.strip()), "")
-    delimiters = ("\t", ",") if first_line.count("\t") > first_line.count(",") else (",", "\t")
+    delimiters = tuple(
+        sorted(
+            (",", "\t", ";"),
+            key=lambda candidate: first_line.count(candidate),
+            reverse=True,
+        )
+    )
     for delimiter in delimiters:
         row_iter = csv.reader(io.StringIO(text), delimiter=delimiter)
         raw_headers = next(row_iter, None)
@@ -2127,9 +2143,6 @@ def _open_tabular_rows(text: str) -> tuple[list[str], str, object]:
             continue
         normalized_headers = [_normalize_header_name(name) for name in raw_headers]
         return normalized_headers, source, row_iter
-    row_iter = csv.reader(io.StringIO(text), delimiter=delimiters[0])
-    raw_headers = next(row_iter, None)
-    _detect_csv_source(raw_headers)
     raise ValueError(SUPPORTED_IMPORT_FORMATS_ERROR)
 
 
@@ -2543,8 +2556,13 @@ def _classify_tags_only(raw: str) -> str:
 def _parse_row_rating(rating_raw: str, *, source: str, row_number: int, title: str) -> float | None:
     if not rating_raw:
         return None
+    normalized_raw = rating_raw.strip() if isinstance(rating_raw, str) else rating_raw
+    if not normalized_raw:
+        return None
+    if isinstance(normalized_raw, str) and _DECIMAL_COMMA_RATING_RE.fullmatch(normalized_raw):
+        normalized_raw = normalized_raw.replace(",", ".", 1)
     if source == "calibre_csv":
-        if _CALIBRE_STAR_GLYPH_RE.fullmatch(rating_raw):
+        if isinstance(rating_raw, str) and _CALIBRE_STAR_GLYPH_RE.fullmatch(rating_raw):
             stars = rating_raw.count("★") + (0.5 if "½" in rating_raw else 0.0)
             if not 0 <= stars <= 5:
                 raise ValueError(
@@ -2552,7 +2570,7 @@ def _parse_row_rating(rating_raw: str, *, source: str, row_number: int, title: s
                 )
             return stars or None
         try:
-            raw_calibre = float(rating_raw)
+            raw_calibre = float(normalized_raw)
         except (TypeError, ValueError) as exc:
             raise ValueError(
                 f"CSV row {row_number} ({title!r}): rating must be numeric and between 0 and 10 (0 to 5 stars). No books were imported."
@@ -2563,7 +2581,7 @@ def _parse_row_rating(rating_raw: str, *, source: str, row_number: int, title: s
             )
         return (raw_calibre / 2.0) or None
     try:
-        rating = float(rating_raw or 0) or None
+        rating = float(normalized_raw or 0) or None
     except (TypeError, ValueError) as exc:
         raise ValueError(
             f"CSV row {row_number} ({title!r}): rating must be numeric and between 0 and 5. No books were imported."
@@ -2575,6 +2593,47 @@ def _parse_row_rating(rating_raw: str, *, source: str, row_number: int, title: s
     return rating
 
 
+def _decode_tabular_bytes(content: bytes) -> str:
+    if content.startswith(_UTF32_BOM_PREFIXES):
+        raise ValueError(
+            "UTF-32 library exports are not supported; save the file as UTF-8 CSV or TSV"
+        )
+    if content.startswith(_BINARY_TABULAR_MAGIC_PREFIXES):
+        raise ValueError(
+            "Binary files such as Excel workbooks, ZIP archives, and PDFs are not supported; export a plain-text CSV or TSV"
+        )
+    if content.startswith(_UTF16_BOM_PREFIXES):
+        try:
+            text = content.decode("utf-16", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise ValueError("UTF-16 CSV or TSV export is malformed") from exc
+    else:
+        if b"\x00" in content:
+            raise ValueError(
+                "Binary files containing NUL bytes are not supported; export a plain-text CSV or TSV"
+            )
+        if content.startswith(b"\xef\xbb\xbf"):
+            try:
+                text = content.decode("utf-8-sig", errors="strict")
+            except UnicodeDecodeError as exc:
+                raise ValueError("CSV with UTF-8 BOM contains invalid UTF-8 bytes") from exc
+        else:
+            try:
+                text = content.decode("utf-8-sig", errors="strict")
+            except UnicodeDecodeError:
+                try:
+                    text = content.decode("cp1252", errors="strict")
+                except UnicodeDecodeError:
+                    text = content.decode("latin-1", errors="strict")
+    if "\x00" in text:
+        raise ValueError(
+            "Binary files containing NUL bytes are not supported; export a plain-text CSV or TSV"
+        )
+    if text.startswith("\ufeff"):
+        text = text.lstrip("\ufeff")
+    return text
+
+
 def import_csv(
     content: bytes,
     *,
@@ -2582,10 +2641,7 @@ def import_csv(
     include_shelves: bool = False,
 ) -> dict[str, int | str | dict[str, int]]:
     if len(content) > 10_000_000: raise ValueError("CSV is larger than 10 MB")
-    try:
-        text = content.decode("utf-8-sig", errors="strict")
-    except UnicodeDecodeError as exc:
-        raise ValueError("CSV must be UTF-8 encoded") from exc
+    text = _decode_tabular_bytes(content)
     try:
         normalized_headers, source, row_iter = _open_tabular_rows(text)
     except csv.Error as exc:
