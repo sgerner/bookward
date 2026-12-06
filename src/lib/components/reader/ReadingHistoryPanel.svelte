@@ -778,7 +778,14 @@
               onchange={(nextRating, trigger, clearedViaButton) =>
                 void ratingSession.controller.update(item, nextRating, "history", trigger, clearedViaButton)}
             />
-            <div class="flex flex-wrap items-center gap-1.5">
+            <form
+              novalidate
+              class="flex flex-wrap items-center gap-1.5"
+              onsubmit={(event) => {
+                event.preventDefault();
+                void saveReadHistoryDate(item);
+              }}
+            >
               <label class="sr-only" for={`read-date-${item.id}`}>Completion date for {item.title}</label>
               <input
                 id={`read-date-${item.id}`}
@@ -790,7 +797,6 @@
                 aria-describedby={`read-date-hint-${item.id}`}
                 value={readDateDrafts[item.id] ?? toReadAtInputValue(item.read_at)}
                 readonly={pendingReadDateIds.has(item.id)}
-                aria-disabled={pendingReadDateIds.has(item.id)}
                 aria-busy={pendingReadDateIds.has(item.id)}
                 onfocus={() => onRefreshToday?.()}
                 oninput={(event) =>
@@ -801,7 +807,7 @@
                   })}
               />
               <button
-                type="button"
+                type="submit"
                 class="btn btn-xs btn-reflow min-h-9 preset-tonal-secondary"
                 aria-label={`Save completion date for ${item.title}`}
                 data-save-read-date={item.id}
@@ -812,7 +818,6 @@
                 }) && !pendingReadDateIds.has(item.id)}
                 aria-disabled={pendingReadDateIds.has(item.id)}
                 aria-busy={pendingReadDateIds.has(item.id)}
-                onclick={() => void saveReadHistoryDate(item)}
               >Save date</button>
               {#if item.read_at}
                 <button
@@ -826,7 +831,7 @@
                     void saveReadHistoryDate(item, null, event.currentTarget)}
                 >Clear date</button>
               {/if}
-            </div>
+            </form>
             <p id={`read-date-hint-${item.id}`} class="mt-1 text-[11px] leading-4 text-surface-600-400">
               Enter a year, month, or exact day.
             </p>

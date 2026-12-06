@@ -1416,4 +1416,247 @@ describe('auth form progressive validation and landmarks in Chromium AXTree', ()
 		})()`);
 		expect(adminRetryAttempts).toBe(2);
 	});
+
+	it('exposes AX disabled: true and busy: true across all 13 enhanced submit buttons on /account and /admin while pending, blocks repeat Enter/click POSTs, and keeps focus', async () => {
+		async function getAxButtonState(selector: string): Promise<{
+			disabled: boolean;
+			busy: boolean;
+		}> {
+			const doc = (await session.send('DOM.getDocument', { depth: 0 })) as {
+				root: { nodeId: number };
+			};
+			const queried = (await session.send('DOM.querySelector', {
+				nodeId: doc.root.nodeId,
+				selector
+			})) as { nodeId: number };
+			if (!queried.nodeId) throw new Error(`Missing button selector: ${selector}`);
+			const ax = (await session.send('Accessibility.getPartialAXTree', {
+				nodeId: queried.nodeId,
+				fetchRelatives: false
+			})) as {
+				nodes?: Array<{
+					ignored?: boolean;
+					properties?: Array<{ name?: string; value?: { value?: unknown } }>;
+				}>;
+			};
+			const node = (ax.nodes ?? []).find((n) => !n.ignored) ?? (ax.nodes ?? [])[0];
+			const propVal = (name: string) =>
+				Boolean(node?.properties?.find((p) => p.name === name)?.value?.value);
+			return {
+				disabled: propVal('disabled'),
+				busy: propVal('busy')
+			};
+		}
+
+		async function verifyPendingSubmitButton(formSelector: string) {
+			const btnSelector = `${formSelector} button[type="submit"]`;
+			const rect = await session.evaluate<{ x: number; y: number }>(`
+				(() => {
+					let attempts = 0;
+					let resolver = null;
+					window.__pendingAuditAttempts = () => attempts;
+					window.__resolvePendingAudit = () =>
+						resolver?.({
+							result: { type: 'failure', status: 400, data: { formId: '__noop__', error: true, fieldErrors: {} } },
+							apply: async () => {},
+						});
+					window.__mockFormAction = () => {
+						attempts += 1;
+						return new Promise((resolve) => {
+							resolver = resolve;
+						});
+					};
+					const formEl = document.querySelector(${JSON.stringify(formSelector)});
+					if (!formEl) throw new Error('Missing form ' + ${JSON.stringify(formSelector)});
+					const details = formEl.closest('details');
+					if (details) details.open = true;
+					const btn = formEl.querySelector('button[type="submit"]');
+					btn.scrollIntoView({ block: 'center' });
+					btn.focus();
+					const box = btn.getBoundingClientRect();
+					return { x: Math.round(box.left + box.width / 2), y: Math.round(box.top + box.height / 2) };
+				})()
+			`);
+
+			await session.pressKey('Enter');
+			// Repeat Enter and pointer click while pending must dispatch zero duplicate POST requests and keep focus
+			await session.pressKey('Enter');
+			await session.mouseClickAt(rect.x, rect.y);
+
+			const inFlightDom = await session.evaluate<{
+				attempts: number;
+				ariaDisabled: string | null;
+				ariaBusy: string | null;
+				nativeDisabled: boolean;
+				focused: boolean;
+			}>(`
+				(async () => {
+					await new Promise((r) => setTimeout(r, 15));
+					window.__flush();
+					const btn = document.querySelector(${JSON.stringify(btnSelector)});
+					return {
+						attempts: window.__pendingAuditAttempts(),
+						ariaDisabled: btn.getAttribute('aria-disabled'),
+						ariaBusy: btn.getAttribute('aria-busy'),
+						nativeDisabled: btn.disabled,
+						focused: document.activeElement === btn,
+					};
+				})()
+			`);
+			const inFlightAx = await getAxButtonState(btnSelector);
+
+			await session.evaluate(`
+				(async () => {
+					window.__resolvePendingAudit();
+					await new Promise((r) => setTimeout(r, 20));
+					window.__flush();
+				})()
+			`);
+
+			const settledDom = await session.evaluate<{
+				ariaDisabled: string | null;
+				ariaBusy: string | null;
+				focused: boolean;
+			}>(`
+				(() => {
+					const btn = document.querySelector(${JSON.stringify(btnSelector)});
+					return {
+						ariaDisabled: btn.getAttribute('aria-disabled'),
+						ariaBusy: btn.getAttribute('aria-busy'),
+						focused: document.activeElement === btn,
+					};
+				})()
+			`);
+			const settledAx = await getAxButtonState(btnSelector);
+
+			expect(inFlightDom, `${formSelector} DOM while pending`).toEqual({
+				attempts: 1,
+				ariaDisabled: 'true',
+				ariaBusy: 'true',
+				nativeDisabled: false,
+				focused: true
+			});
+			expect(inFlightAx, `${formSelector} AXTree while pending`).toEqual({
+				disabled: true,
+				busy: true
+			});
+			expect(settledDom, `${formSelector} DOM after settle`).toEqual({
+				ariaDisabled: null,
+				ariaBusy: null,
+				focused: true
+			});
+			expect(settledAx, `${formSelector} AXTree after settle`).toEqual({
+				disabled: false,
+				busy: false
+			});
+		}
+
+		// Mount /account with all 7 enhanced forms active
+		await session.evaluate(`
+			(() => {
+				window.__setRoute('account', {
+					user: {
+						id: 'u-1',
+						profile_id: 'prof-1',
+						username: 'alice',
+						has_local_username: true,
+						display_name: 'Alice',
+						role: 'admin',
+						must_change_password: false,
+					},
+					methods: {
+						password_enabled: true,
+						has_local_username: true,
+						recent_auth_verified: false,
+						oidc_identities: [
+							{ id: 1, issuer: 'https://sso.example', email: 'alice@sso.example', created_at: '' },
+						],
+					},
+					sessions: [
+						{
+							session_id: 'sess-current',
+							client_label: 'Current Browser',
+							auth_method: 'password',
+							created_at: '2026-10-01T00:00:00Z',
+							last_seen_at: '2026-10-01T00:00:00Z',
+							is_current: true,
+						},
+						{
+							session_id: 'sess-other',
+							client_label: 'Other Device',
+							auth_method: 'password',
+							created_at: '2026-10-01T00:00:00Z',
+							last_seen_at: '2026-10-01T00:00:00Z',
+							is_current: false,
+						},
+					],
+					oidcEnabled: true,
+					forcePasswordChange: false,
+					reauthenticationRequired: true,
+					identityLinked: false,
+					linkError: false,
+				}, null);
+				window.__flush();
+			})()
+		`);
+
+		const accountForms = [
+			'form[action="?/changePassword"]',
+			'form[action="?/unlink"]',
+			'form[action="?/confirmReauth"]',
+			'form[action="?/revokeSession"]',
+			'form[action="?/revokeOtherSessions"]',
+			'form[action="?/resetHistory"]',
+			'form[action="?/deleteAccount"]'
+		];
+		expect(accountForms).toHaveLength(7);
+		for (const formSelector of accountForms) {
+			await verifyPendingSubmitButton(formSelector);
+		}
+
+		// Mount /admin with all 6 enhanced form actions active
+		await session.evaluate(`
+			(() => {
+				window.__setRoute('admin', {
+					user: { id: 'admin-1', profile_id: 'prof-admin' },
+					current_user_id: 'admin-1',
+					identityBackup: null,
+					accounts: [
+						{
+							id: 'admin-1',
+							profile_id: 'prof-admin',
+							username: 'admin',
+							has_local_username: true,
+							display_name: 'Admin',
+							role: 'admin',
+							status: 'active',
+						},
+						{
+							id: 'user-2',
+							profile_id: 'prof-2',
+							username: 'alice',
+							has_local_username: true,
+							display_name: 'Alice',
+							role: 'user',
+							status: 'active',
+						},
+					],
+				}, null);
+				window.__flush();
+			})()
+		`);
+
+		const adminForms = [
+			'form[action="?/create"]',
+			'article[aria-labelledby="account-heading-user-2"] form[action="?/unlock"]',
+			'form[action="?/setStatus"]',
+			'form[action="?/deleteAccount"]',
+			'form[action="?/resetPassword"]',
+			'form[action="?/createAuthBackup"]'
+		];
+		expect(adminForms).toHaveLength(6);
+		for (const formSelector of adminForms) {
+			await verifyPendingSubmitButton(formSelector);
+		}
+	});
 });
