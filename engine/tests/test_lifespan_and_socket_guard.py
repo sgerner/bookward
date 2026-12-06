@@ -490,6 +490,8 @@ def test_uvicorn_sigterm_during_active_score_exits_zero_and_requeues_without_tou
 
         fresh_now = datetime.now(UTC).isoformat()
         foreign_job_id = str(uuid.uuid4())
+        from afterword_engine.ingestion import METADATA_NORMALIZATION_VERSION
+
         with profile_scope("legacy"):
             initialize(seed_demo=False)
             with transaction() as con:
@@ -500,14 +502,26 @@ def test_uvicorn_sigterm_during_active_score_exits_zero_and_requeues_without_tou
                     "INSERT INTO reads(title,author,rating,source) VALUES('Dune','Frank Herbert',5,'test')"
                 )
                 cid = con.execute(
-                    "INSERT INTO candidates(title,author,source_url,source_id,status,normalized_key) "
-                    "VALUES('Hyperion','Dan Simmons','https://example.com/hyperion',?,'new','hyperion-dan-simmons')",
+                    "INSERT INTO candidates("
+                    "title,author,description,cover_url,release_date,genres,"
+                    "source_url,source_id,status,normalized_key"
+                    ") VALUES("
+                    "'Hyperion','Dan Simmons','Pilgrims journey to the Time Tombs.',"
+                    "'https://covers.openlibrary.org/b/id/12345-L.jpg','1989-05-01',"
+                    "'[\"Science Fiction\"]','https://example.com/hyperion',?,'new','hyperion-dan-simmons'"
+                    ")",
                     (source_id,),
                 ).lastrowid
                 con.execute(
-                    "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.9,audit_version=? "
+                    "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.9,"
+                    "audit_version=?,metadata_version=?,metadata_checked_at=? "
                     "WHERE candidate_id=?",
-                    (QUALITY_VERSION, cid),
+                    (
+                        QUALITY_VERSION,
+                        METADATA_NORMALIZATION_VERSION,
+                        fresh_now,
+                        cid,
+                    ),
                 )
                 # Pre-insert an unowned running job from another healthy worker; neither startup
                 # nor SIGTERM shutdown may reclaim it before its 300-second lease expires.
