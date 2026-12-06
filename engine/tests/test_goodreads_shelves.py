@@ -5302,3 +5302,575 @@ def test_mark_read_and_csv_shelf_sync_reconcile_hidden_overlaps_and_guard_unacce
     assert row("SELECT status FROM candidates WHERE id=405")["status"] == "new"
     asyncio.run(score_all("local", "hashing-768"))
     assert row("SELECT status FROM candidates WHERE id=405")["status"] == "recommended"
+
+
+def test_verified_metadata_indexer_and_single_read_projection_skip_invalid_ids_and_unrelated_copies() -> None:
+    from collections.abc import Mapping
+    from afterword_engine.identity import read_metadata_identity_hash
+    from afterword_engine.ingestion import (
+        _index_verified_read_metadata_rows,
+        _project_read_identity_row,
+        read_identity_rows_with_current_verified_work_ids,
+    )
+
+    class _CountingMetadataRow(Mapping):
+        def __init__(self, payload: dict) -> None:
+            self._payload = payload
+            self.copy_iter_calls = 0
+
+        def __getitem__(self, key):
+            return self._payload[key]
+
+        def __iter__(self):
+            self.copy_iter_calls += 1
+            return iter(self._payload)
+
+        def __len__(self) -> int:
+            return len(self._payload)
+
+    target_read = {
+        "id": 42,
+        "title": "Good Omens",
+        "author": "Neil Gaiman",
+        "isbn": "9780060853983",
+        "openlibrary_work_id": "",
+    }
+    second_read = {
+        "id": 99,
+        "title": "Piranesi",
+        "author": "Susanna Clarke",
+        "isbn": "9781635575637",
+        "openlibrary_work_id": "",
+    }
+    target_hash = read_metadata_identity_hash(target_read)
+    second_hash = read_metadata_identity_hash(second_read)
+
+    unrelated_rows = [
+        _CountingMetadataRow(
+            {
+                "read_id": idx,
+                "verified_work_id": f"/works/OL{1000 + idx}W",
+                "identity_provider": "openlibrary",
+                "identity_provider_id": f"/works/OL{1000 + idx}W",
+                "identity_hash": "unrelated-hash",
+            }
+        )
+        for idx in range(1, 40)
+    ]
+    first_target_row = _CountingMetadataRow(
+        {
+            "read_id": "42",
+            "verified_work_id": "/works/OL11111W",
+            "identity_provider": "openlibrary",
+            "identity_provider_id": "/works/OL11111W",
+            "identity_hash": "stale-earlier-duplicate",
+        }
+    )
+    second_target_row = _CountingMetadataRow(
+        {
+            "read_id": 42,
+            "verified_work_id": "/works/OL262458W",
+            "identity_provider": "openlibrary",
+            "identity_provider_id": "/works/OL262458W",
+            "identity_hash": target_hash,
+        }
+    )
+    second_read_meta = _CountingMetadataRow(
+        {
+            "read_id": 99,
+            "verified_work_id": "/works/OL20856847W",
+            "identity_provider": "openlibrary",
+            "identity_provider_id": "/works/OL20856847W",
+            "identity_hash": second_hash,
+        }
+    )
+    invalid_rows = [
+        {},
+        {"read_id": None, "verified_work_id": "/works/OL1W"},
+        {"read_id": "not-an-int", "verified_work_id": "/works/OL2W"},
+        {"read_id": float("inf"), "verified_work_id": "/works/OL3W"},
+        None,
+    ]
+    metadata_rows = [
+        *invalid_rows,
+        *unrelated_rows[:20],
+        first_target_row,
+        *unrelated_rows[20:],
+        second_target_row,
+        second_read_meta,
+    ]
+
+    # Empty reads or empty metadata return early without scanning or copying metadata rows.
+    assert read_identity_rows_with_current_verified_work_ids([], metadata_rows) == []
+    assert read_identity_rows_with_current_verified_work_ids([target_read], []) == [target_read]
+    assert read_identity_rows_with_current_verified_work_ids(
+        [{"title": "Unsaved Read", "author": "Author"}], metadata_rows
+    ) == [{"title": "Unsaved Read", "author": "Author"}]
+    assert all(row.copy_iter_calls == 0 for row in unrelated_rows)
+    assert first_target_row.copy_iter_calls == 0
+    assert second_target_row.copy_iter_calls == 0
+
+    # Single-read fast path skips invalid IDs, avoids copying unrelated rows, and keeps last-row-wins.
+    single_projected = read_identity_rows_with_current_verified_work_ids(
+        [target_read], metadata_rows
+    )
+    assert len(single_projected) == 1
+    assert single_projected[0] is not target_read
+    assert single_projected[0]["quality_work_id"] == "/works/OL262458W"
+    assert single_projected[0]["read_metadata_work_id"] == "/works/OL262458W"
+    assert single_projected[0]["read_metadata_identity_hash"] == target_hash
+    assert all(row.copy_iter_calls == 0 for row in unrelated_rows)
+    assert second_read_meta.copy_iter_calls == 0
+    assert first_target_row.copy_iter_calls == 1
+    assert second_target_row.copy_iter_calls == 1
+
+    # Multi-read path indexes valid rows with last-row-wins and matches helper output.
+    indexed = _index_verified_read_metadata_rows(metadata_rows)
+    assert 42 in indexed and 99 in indexed
+    assert len(indexed) == len(unrelated_rows) + 2
+    assert indexed[42]["verified_work_id"] == "/works/OL262458W"
+    multi_projected = read_identity_rows_with_current_verified_work_ids(
+        [target_read, second_read], metadata_rows
+    )
+    assert multi_projected == [
+        _project_read_identity_row(target_read, indexed),
+        _project_read_identity_row(second_read, indexed),
+    ]
+    assert multi_projected[0] == single_projected[0]
+    assert multi_projected[1]["read_metadata_work_id"] == "/works/OL20856847W"
+
+
+def test_existing_read_reconciler_indexed_metadata_evicts_isbn_changes_and_preserves_coauthors_and_ratings(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from afterword_engine.database import transaction
+    from afterword_engine.identity import read_metadata_identity_hash
+    from afterword_engine.ingestion import ExistingReadReconciler
+
+    db_path = tmp_path / "reconciler_indexed_metadata.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=False)
+
+    with transaction() as con:
+        con.execute(
+            "INSERT OR IGNORE INTO sources(id, name, url, kind, enabled) "
+            "VALUES(997, 'Shortlist Source', 'https://example.com/feed.xml', 'rss', 1)"
+        )
+        omens_id = con.execute(
+            "INSERT INTO reads(title, author, additional_authors, rating, read_at, isbn, "
+            "openlibrary_work_id, openlibrary_lookup_attempted_at, source) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "Good Omens",
+                "Neil Gaiman",
+                "Terry Pratchett",
+                5.0,
+                "2025/05/10",
+                "9780060853983",
+                "/works/OL262458W",
+                "2026-01-01T00:00:00+00:00",
+                "goodreads_csv",
+            ),
+        ).lastrowid
+        piranesi_id = con.execute(
+            "INSERT INTO reads(title, author, additional_authors, rating, read_at, isbn, "
+            "openlibrary_work_id, source) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "Piranesi",
+                "Susanna Clarke",
+                "",
+                4.0,
+                "2025/06/15",
+                "9781635575637",
+                "",
+                "goodreads_csv",
+            ),
+        ).lastrowid
+        # Read with non-ISBN UID whose stripped digits ('1') collide across 'uid-a-1' -> 'uid-b-1',
+        # proving `_metadata_by_read_id.pop(read_id, None)` evicts stale decoupled work IDs even
+        # when `read_metadata_identity_hash` would otherwise match.
+        decoupled_id = con.execute(
+            "INSERT INTO reads(title, author, additional_authors, rating, read_at, isbn, "
+            "openlibrary_work_id, source) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "Solenoid",
+                "Mircea Cartarescu",
+                "",
+                4.5,
+                "2025/07/01",
+                "uid-a-1",
+                "",
+                "goodreads_rss",
+            ),
+        ).lastrowid
+
+        for rid, work_id in (
+            (omens_id, "/works/OL262458W"),
+            (piranesi_id, "/works/OL20856847W"),
+            (decoupled_id, "/works/OL999999W"),
+        ):
+            db_row = dict(con.execute("SELECT * FROM reads WHERE id=?", (rid,)).fetchone())
+            con.execute(
+                "INSERT INTO read_metadata(read_id, verified_work_id, identity_provider, "
+                "identity_provider_id, identity_hash) VALUES(?, ?, 'openlibrary', ?, ?)",
+                (rid, work_id, work_id, read_metadata_identity_hash(db_row)),
+            )
+
+        # Shortlisted candidates whose work IDs match Good Omens and Solenoid only via work ID.
+        for cid, title, author, work_id in (
+            (701, "Translated Good Omens Title", "Different Translator", "/works/OL262458W"),
+            (702, "Piranesi (Translated Edition)", "Other Credit", "/works/OL20856847W"),
+            (703, "Solenoid Foreign Edition", "Sean Cotter", "/works/OL999999W"),
+        ):
+            con.execute(
+                "INSERT INTO candidates(id, source_id, title, author, status, normalized_key) "
+                "VALUES(?, 997, ?, ?, 'saved', ?)",
+                (cid, title, author, f"cand-{cid}"),
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted', provider='openlibrary', "
+                "work_id=?, openlibrary_work_id=? WHERE candidate_id=?",
+                (work_id, work_id, cid),
+            )
+
+        reconciler = ExistingReadReconciler(con)
+        assert set(reconciler._metadata_by_read_id) == {omens_id, piranesi_id, decoupled_id}
+
+        # 1) Canonical-equivalent ISBN-10 + empty co-author + unrated update on Good Omens, and
+        #    older-dated variant + new co-author on Piranesi: metadata stays cached, co-authors
+        #    and existing newer ratings/dates are preserved.
+        reconciler.upsert_import_batch(
+            [
+                (
+                    "Good Omens",
+                    "Neil Gaiman",
+                    "",
+                    None,
+                    "2025/05/12",
+                    "0060853980",
+                    "goodreads_rss",
+                    True,
+                ),
+                (
+                    "Piranesi: A Novel",
+                    "Susanna Clarke",
+                    "Introduction Writer",
+                    2.0,
+                    "2025/05/01",
+                    "9781635575637",
+                    "goodreads_csv",
+                ),
+            ]
+        )
+        assert set(reconciler._metadata_by_read_id) == {omens_id, piranesi_id, decoupled_id}
+        by_id = {int(item["id"]): item for item in reconciler.items}
+        assert by_id[omens_id]["additional_authors"] == "Terry Pratchett"
+        assert by_id[omens_id]["rating"] == 5.0
+        assert by_id[omens_id]["read_at"] == "2025/05/12"
+        assert by_id[omens_id]["isbn"] == "9780060853983"
+        assert by_id[omens_id]["read_metadata_work_id"] == "/works/OL262458W"
+
+        assert by_id[piranesi_id]["additional_authors"] == "Introduction Writer"
+        assert by_id[piranesi_id]["rating"] == 4.0
+        assert by_id[piranesi_id]["read_at"] == "2025/06/15"
+        assert by_id[piranesi_id]["read_metadata_work_id"] == "/works/OL20856847W"
+
+        # 2) Changed ISBN on Good Omens and changed non-ISBN UID on Solenoid evict both read IDs
+        #    from `_metadata_by_read_id` so stale verified work IDs cannot reattach.
+        reconciler.upsert_import_batch(
+            [
+                (
+                    "Good Omens",
+                    "Neil Gaiman",
+                    "",
+                    4.5,
+                    "2025/05/20",
+                    "9780060853976",
+                    "goodreads_rss",
+                    True,
+                ),
+                (
+                    "Solenoid",
+                    "Mircea Cartarescu",
+                    "",
+                    5.0,
+                    "2025/07/02",
+                    "uid-b-1",
+                    "goodreads_rss",
+                ),
+            ]
+        )
+        assert set(reconciler._metadata_by_read_id) == {piranesi_id}
+        by_id = {int(item["id"]): item for item in reconciler.items}
+        assert by_id[omens_id]["isbn"] == "9780060853976"
+        assert by_id[omens_id]["openlibrary_work_id"] == ""
+        assert "read_metadata_work_id" not in by_id[omens_id]
+        assert "quality_work_id" not in by_id[omens_id]
+        assert by_id[omens_id]["additional_authors"] == "Terry Pratchett"
+        assert by_id[omens_id]["rating"] == 4.5
+
+        assert by_id[decoupled_id]["isbn"] == "uid-b-1"
+        assert "read_metadata_work_id" not in by_id[decoupled_id]
+        assert "quality_work_id" not in by_id[decoupled_id]
+
+        # Only Piranesi retains its verified work ID to transition candidate 702; 701 and 703 stay saved.
+        transitioned = reconciler.reconcile_shortlist()
+        assert transitioned == [702]
+
+
+def test_upsert_imported_reads_preserves_first_seen_shelf_delete_order_and_promotes_variants(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from afterword_engine.database import connect, transaction
+    from afterword_engine.identity import read_metadata_identity_hash
+
+    db_path = tmp_path / "shelf_delete_order.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=False)
+
+    with transaction() as con:
+        con.execute(
+            "INSERT OR IGNORE INTO sources(id, name, url, kind, enabled) "
+            "VALUES(996, 'Order Feed', 'https://example.com/order.xml', 'rss', 1)"
+        )
+        piranesi_id = con.execute(
+            "INSERT INTO reads(title, author, rating, read_at, isbn, source) "
+            "VALUES('Piranesi', 'Susanna Clarke', 4.0, '2025/02/01', '9781635575637', 'goodreads_csv')"
+        ).lastrowid
+        piranesi_row = dict(
+            con.execute("SELECT * FROM reads WHERE id=?", (piranesi_id,)).fetchone()
+        )
+        con.execute(
+            "INSERT INTO read_metadata(read_id, verified_work_id, identity_provider, "
+            "identity_provider_id, identity_hash) VALUES(?, '/works/OL20856847W', 'openlibrary', "
+            "'/works/OL20856847W', ?)",
+            (piranesi_id, read_metadata_identity_hash(piranesi_row)),
+        )
+        con.executemany(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author, openlibrary_work_id) "
+            "VALUES(?, ?, ?, ?, ?)",
+            [
+                ("to-read", "goodreads_csv", "Piranesi", "Susanna Clarke", None),
+                ("currently-reading", "goodreads_rss", "Piranesi (Foreign Title)", "Other Translator", "/works/OL20856847W"),
+                ("to-read", "goodreads_csv", "Project Hail Mary", "Andy Weir", None),
+                ("to-read", "storygraph_csv", "Hyperion", "Dan Simmons", None),
+                ("to-read", "goodreads_csv", "Dune", "Frank Herbert", None),
+            ],
+        )
+        con.execute(
+            "INSERT INTO candidates(id, source_id, title, author, status, normalized_key) "
+            "VALUES(801, 996, 'Project Hail Mary', 'Andy Weir', 'saved', 'phm-801')"
+        )
+
+    recorded_delete_calls: list[tuple[tuple[str, ...] | None, list[tuple[str, str]]]] = []
+    real_delete = ingestion.delete_matching_goodreads_shelf_items_in_connection
+
+    def _spy_delete(con, items, *, sources=None):
+        recorded_delete_calls.append(
+            (
+                tuple(sources) if sources is not None else None,
+                [(str(item.get("title") or ""), str(item.get("author") or "")) for item in items],
+            )
+        )
+        return real_delete(con, items, sources=sources)
+
+    monkeypatch.setattr(
+        ingestion, "delete_matching_goodreads_shelf_items_in_connection", _spy_delete
+    )
+
+    with transaction() as con:
+        ingestion._upsert_imported_reads(
+            con,
+            [
+                # Variant match adds ('Piranesi: A Novel', 'Susanna Clarke') then matched ('Piranesi', 'Susanna Clarke')
+                ("Piranesi: A Novel", "Susanna Clarke", "", 5.0, "2025/03/01", "9781635575637", "goodreads_csv"),
+                ("Project Hail Mary", "Andy Weir", "", 5.0, "2025/03/02", "9780593135204", "goodreads_csv"),
+                # Duplicate incoming key must not reorder first-seen sequence
+                ("Piranesi: A Novel", "Susanna Clarke", "", 5.0, "2025/03/03", "9781635575637", "goodreads_rss"),
+                ("Hyperion", "Dan Simmons", "", 4.5, "2025/03/04", "9780553283686", "storygraph_csv"),
+            ],
+            extra_shelf_delete_keys=[
+                ("Project Hail Mary", "Andy Weir"),
+                ("Extra Raw Key", "Author X"),
+                ("Piranesi", "Susanna Clarke"),
+            ],
+            extra_shelf_delete_sources=("goodreads_csv", "goodreads_rss", "legacy"),
+        )
+
+    assert recorded_delete_calls == [
+        (
+            ("goodreads_csv", "goodreads_rss", "legacy"),
+            [
+                ("Piranesi: A Novel", "Susanna Clarke"),
+                ("Piranesi", "Susanna Clarke"),
+                ("Project Hail Mary", "Andy Weir"),
+                ("Extra Raw Key", "Author X"),
+            ],
+        ),
+        (
+            ("storygraph_csv",),
+            [("Hyperion", "Dan Simmons")],
+        ),
+    ]
+
+    with connect() as con:
+        remaining_shelves = con.execute(
+            "SELECT shelf, source, title, author FROM goodreads_shelf_items"
+        ).fetchall()
+        cand_status = con.execute(
+            "SELECT status FROM candidates WHERE id=801"
+        ).fetchone()["status"]
+
+    # Both exact shelf items and the work-ID-matched foreign shelf variant of Piranesi were promoted,
+    # leaving only Dune on to-read, and shortlisted Project Hail Mary transitioned to 'read'.
+    assert [(r["shelf"], r["source"], r["title"], r["author"]) for r in remaining_shelves] == [
+        ("to-read", "goodreads_csv", "Dune", "Frank Herbert"),
+    ]
+    assert cand_status == "read"
+
+
+def test_multi_thousand_row_import_scales_linearly_without_reindexing_metadata(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import time
+    from afterword_engine.database import connect, transaction
+    from afterword_engine.identity import read_metadata_identity_hash
+    from afterword_engine.ingestion import import_csv
+
+    db_path = tmp_path / "large_import_scaling.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=False)
+
+    existing_count = 2_000
+    update_count = 1_500
+    new_read_count = 1_500
+    kept_shelf_count = 500
+
+    with transaction() as con:
+        for idx in range(existing_count):
+            isbn13 = f"978000{idx:06d}"
+            digits = isbn13[:12]
+            check = (
+                10
+                - (
+                    sum((1 if pos % 2 == 0 else 3) * int(ch) for pos, ch in enumerate(digits))
+                    % 10
+                )
+            ) % 10
+            valid_isbn13 = f"{digits}{check}"
+            work_id = f"/works/OL{500_000 + idx}W"
+            rid = con.execute(
+                "INSERT INTO reads(title, author, additional_authors, rating, read_at, isbn, "
+                "openlibrary_work_id, source) VALUES(?, ?, ?, ?, ?, ?, ?, 'goodreads_csv')",
+                (
+                    f"Catalog Book {idx:05d}",
+                    f"Primary Author {idx:05d}",
+                    "Existing Coauthor" if idx % 2 == 0 else "",
+                    4.0,
+                    "2025/01/15",
+                    valid_isbn13,
+                    work_id,
+                ),
+            ).lastrowid
+            read_row = {
+                "id": rid,
+                "title": f"Catalog Book {idx:05d}",
+                "author": f"Primary Author {idx:05d}",
+                "isbn": valid_isbn13,
+                "openlibrary_work_id": work_id,
+            }
+            con.execute(
+                "INSERT INTO read_metadata(read_id, verified_work_id, identity_provider, "
+                "identity_provider_id, identity_hash) VALUES(?, ?, 'openlibrary', ?, ?)",
+                (rid, work_id, work_id, read_metadata_identity_hash(read_row)),
+            )
+
+        con.executemany(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author) VALUES(?, 'goodreads_rss', ?, ?)",
+            [
+                ("to-read", f"New Import Book {idx:05d}", f"New Author {idx:05d}")
+                for idx in range(new_read_count)
+            ]
+            + [
+                ("currently-reading", f"Kept RSS Shelf {idx:05d}", f"Shelf Author {idx:05d}")
+                for idx in range(kept_shelf_count)
+            ],
+        )
+
+    index_calls = 0
+    real_index = ingestion._index_verified_read_metadata_rows
+
+    def _counting_index(metadata_rows):
+        nonlocal index_calls
+        index_calls += 1
+        return real_index(metadata_rows)
+
+    monkeypatch.setattr(ingestion, "_index_verified_read_metadata_rows", _counting_index)
+
+    csv_lines = [
+        "Title,Author,Additional Authors,My Rating,Date Read,Exclusive Shelf"
+    ]
+    for idx in range(update_count):
+        coauthor = f"Updated Coauthor {idx:05d}" if idx % 3 == 0 else ""
+        rating = "0" if idx % 2 == 0 else "5"
+        csv_lines.append(
+            f"Catalog Book {idx:05d},Primary Author {idx:05d},{coauthor},{rating},2025/02/20,read"
+        )
+    for idx in range(new_read_count):
+        csv_lines.append(
+            f"New Import Book {idx:05d},New Author {idx:05d},,5,2025/03/01,read"
+        )
+    for idx in range(kept_shelf_count):
+        csv_lines.append(
+            f"CSV Queue Book {idx:05d},Queue Author {idx:05d},,0,,to-read"
+        )
+    payload = ("\n".join(csv_lines) + "\n").encode("utf-8")
+
+    started = time.perf_counter()
+    result = import_csv(payload, include_shelves=True)
+    elapsed = time.perf_counter() - started
+
+    assert result == {
+        "imported": update_count + new_read_count,
+        "source": "goodreads_csv",
+        "shelves": {"to-read": kept_shelf_count, "currently-reading": 0},
+    }
+    # Metadata rows are indexed once for ExistingReadReconciler (never per imported row).
+    assert 1 <= index_calls <= 3
+    assert elapsed < 15.0
+
+    with connect() as con:
+        total_reads = con.execute("SELECT COUNT(*) FROM reads").fetchone()[0]
+        total_meta = con.execute("SELECT COUNT(*) FROM read_metadata").fetchone()[0]
+        sample_even = con.execute(
+            "SELECT additional_authors, rating, openlibrary_work_id FROM reads "
+            "WHERE title='Catalog Book 00002'"
+        ).fetchone()
+        sample_coauthor_updated = con.execute(
+            "SELECT additional_authors, rating, openlibrary_work_id FROM reads "
+            "WHERE title='Catalog Book 00003'"
+        ).fetchone()
+        rss_shelves_left = con.execute(
+            "SELECT COUNT(*) FROM goodreads_shelf_items WHERE source='goodreads_rss'"
+        ).fetchone()[0]
+        csv_shelves_left = con.execute(
+            "SELECT COUNT(*) FROM goodreads_shelf_items WHERE source='goodreads_csv'"
+        ).fetchone()[0]
+
+    assert total_reads == existing_count + new_read_count
+    assert total_meta == existing_count
+    # idx=2 had rating='0' and empty coauthor -> preserved rating 4.0 and 'Existing Coauthor'
+    assert (
+        sample_even["additional_authors"],
+        sample_even["rating"],
+        sample_even["openlibrary_work_id"],
+    ) == ("Existing Coauthor", 4.0, "/works/OL500002W")
+    # idx=3 had rating='5' and 'Updated Coauthor 00003' -> updated both while keeping verified work_id
+    assert (
+        sample_coauthor_updated["additional_authors"],
+        sample_coauthor_updated["rating"],
+        sample_coauthor_updated["openlibrary_work_id"],
+    ) == ("Updated Coauthor 00003", 5.0, "/works/OL500003W")
+    assert rss_shelves_left == kept_shelf_count
+    assert csv_shelves_left == kept_shelf_count
+
