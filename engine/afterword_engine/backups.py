@@ -1357,7 +1357,7 @@ def identity_backup_status() -> dict:
         hold_read_failed = True
 
     directory = auth_backup_directory()
-    backups = []
+    found_backups = []
     try:
         if directory.is_dir():
             for path in directory.iterdir():
@@ -1365,22 +1365,31 @@ def identity_backup_status() -> dict:
                     continue
                 match = AUTH_BACKUP_ID.fullmatch(path.stem)
                 try:
+                    stat_result = path.stat()
                     created = datetime.strptime(
                         match.group(1), "%Y%m%dT%H%M%SZ"
                     ).replace(tzinfo=UTC)
-                    backups.append(
-                        {
-                            "id": path.stem,
-                            "created_at": created.isoformat(),
-                            "size_bytes": path.stat().st_size,
-                        }
+                    created_iso = created.isoformat()
+                    details = {
+                        "id": path.stem,
+                        "created_at": created_iso,
+                        "size_bytes": stat_result.st_size,
+                    }
+                    found_backups.append(
+                        (
+                            created_iso,
+                            stat_result.st_mtime_ns,
+                            path.stem,
+                            details,
+                        )
                     )
                 except (OSError, ValueError):
                     continue
     except OSError:
         if not state.get(AUTH_BACKUP_ERROR_KEY):
             state[AUTH_BACKUP_ERROR_KEY] = "Identity backup files are temporarily unavailable."
-    backups.sort(key=lambda item: item["created_at"], reverse=True)
+    found_backups.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    backups = [item[3] for item in found_backups]
     hold_value = (state.get(AUTH_BACKUP_HOLD_KEY) or "").strip() or None
     auth_hold_active = bool(
         hold_read_failed or bool(hold_value) or auth_recovery_hold_active()

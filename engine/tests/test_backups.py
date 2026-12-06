@@ -5512,3 +5512,48 @@ def test_auth_admin_release_hold_enforces_cross_process_restore_locks(
     with profile_scope(reader["profile_id"]):
         assert backups.recovery_hold_active() is False
     assert backups.auth_recovery_hold_active() is False
+
+
+def test_identity_backup_status_tie_breaks_identical_second_and_mtime_ns(
+    tmp_path: Path, monkeypatch
+):
+    import os
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+    monkeypatch.delenv("AFTERWORD_SECRET_KEY", raising=False)
+    profiles.initialize_auth()
+    profiles.create_first_admin("tie-admin", f"cred-{uuid.uuid4().hex}")
+
+    first = backups.create_auth_backup()
+    second = backups.create_auth_backup()
+    auth_dir = backups.auth_backup_directory()
+    shared_stamp = "20261206T091100Z"
+    id_a = f"bookward-auth-{shared_stamp}-aaaa1111"
+    id_b = f"bookward-auth-{shared_stamp}-bbbb2222"
+    path_a = auth_dir / f"{id_a}.sqlite3"
+    path_b = auth_dir / f"{id_b}.sqlite3"
+    (auth_dir / f"{first['id']}.sqlite3").rename(path_a)
+    (auth_dir / f"{second['id']}.sqlite3").rename(path_b)
+
+    # Higher mtime_ns wins within the same 1-second timestamp.
+    os.utime(path_a, ns=(1_800_000_000_000_000_100, 1_800_000_000_000_000_100))
+    os.utime(path_b, ns=(1_800_000_000_000_000_200, 1_800_000_000_000_000_200))
+    assert [item["id"] for item in backups.identity_backup_status()["backups"]] == [
+        id_b,
+        id_a,
+    ]
+    os.utime(path_a, ns=(1_800_000_000_000_000_300, 1_800_000_000_000_000_300))
+    assert [item["id"] for item in backups.identity_backup_status()["backups"]] == [
+        id_a,
+        id_b,
+    ]
+
+    # Identical second and identical mtime_ns tie-breaks deterministically by ID.
+    os.utime(path_a, ns=(1_800_000_000_000_000_300, 1_800_000_000_000_000_300))
+    os.utime(path_b, ns=(1_800_000_000_000_000_300, 1_800_000_000_000_000_300))
+    assert [item["id"] for item in backups.identity_backup_status()["backups"]] == [
+        id_b,
+        id_a,
+    ]
+
