@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 import httpx
 import numpy as np
 from fastapi import APIRouter, Body, Depends, FastAPI, File, Header, HTTPException, Query, Request, Response, UploadFile
@@ -153,6 +153,7 @@ from .opml import (
     import_opml_sources,
     shutdown_opml_resolver,
 )
+from . import jobs as _jobs_module
 from .jobs import (
     enqueue_job,
     fenced_write_transaction,
@@ -160,6 +161,7 @@ from .jobs import (
     verify_active_job_claim,
     worker_loop,
 )
+from .password_hasher import is_disconnect_signaled
 from .scoring import cached_vectors, rebuild_all_embeddings, score_all, score_single_book
 from .read_profile import ReadProfile, prepare_read_profile
 from .ranking import (
@@ -664,6 +666,18 @@ def _require_recent_authentication(
 
 def _request_disconnect_checker(request: Request):
     return getattr(request.state, "is_client_disconnected", request.is_disconnected)
+
+
+async def _is_request_disconnected(request: Request | None) -> bool:
+    if request is None:
+        return False
+    checker = _request_disconnect_checker(request)
+    if await is_disconnect_signaled(checker):
+        return True
+    is_disconnected = getattr(request, "is_disconnected", None)
+    if is_disconnected is not None and checker is not is_disconnected:
+        return await is_disconnect_signaled(is_disconnected)
+    return False
 
 
 async def _verify_account_confirmation(
@@ -9900,42 +9914,124 @@ async def download_librarr(payload: LibrarrDownloadIn):
     except ValueError as exc:
         raise HTTPException(400, safe_error_message(exc)) from exc
 
+_DISCONNECTED_IMPORT_HEADERS = {"Cache-Control": "no-store"}
+
+
 @fenced_async
-async def _import_csv_upload(file: UploadFile):
+async def _import_csv_upload(file: UploadFile, request: Request | None = None):
     content = bytearray()
     while chunk := await file.read(1024 * 1024):
         content.extend(chunk)
-        if len(content) > 10_000_000: raise HTTPException(413, "CSV is larger than 10 MB")
-    try:
+        if len(content) > 10_000_000:
+            raise HTTPException(413, "CSV is larger than 10 MB")
+        if await _is_request_disconnected(request):
+            return JSONResponse(
+                {"detail": "Client disconnected"},
+                status_code=499,
+                headers=_DISCONNECTED_IMPORT_HEADERS,
+            )
+    if await _is_request_disconnected(request):
+        return JSONResponse(
+            {"detail": "Client disconnected"},
+            status_code=499,
+            headers=_DISCONNECTED_IMPORT_HEADERS,
+        )
+
+    async def _run_serialized_import() -> dict[str, Any]:
         async with ingestion.serialize_profile_import():
             return await ingestion.run_in_import_worker(
                 _import_csv_and_enqueue_jobs, bytes(content)
             )
+
+    try:
+        if request is None:
+            return await _run_serialized_import()
+
+        disconnected = False
+
+        async def _watch_disconnect(target: asyncio.Task[dict[str, Any]]) -> None:
+            nonlocal disconnected
+            while not target.done():
+                if await _is_request_disconnected(request):
+                    disconnected = True
+                    target.cancel()
+                    return
+                await asyncio.sleep(0.02)
+
+        import_task = asyncio.create_task(_run_serialized_import())
+        watcher_task = asyncio.create_task(_watch_disconnect(import_task))
+        try:
+            return await import_task
+        except asyncio.CancelledError:
+            if not import_task.done():
+                import_task.cancel()
+                while not import_task.done():
+                    try:
+                        await asyncio.shield(import_task)
+                    except asyncio.CancelledError:
+                        continue
+                    except Exception:
+                        break
+                if import_task.done() and not import_task.cancelled():
+                    import_task.exception()
+            if disconnected or await _is_request_disconnected(request):
+                return JSONResponse(
+                    {"detail": "Client disconnected"},
+                    status_code=499,
+                    headers=_DISCONNECTED_IMPORT_HEADERS,
+                )
+            raise
+        finally:
+            if not watcher_task.done():
+                watcher_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await watcher_task
     except ValueError as exc:
         raise HTTPException(400, safe_error_message(exc)) from exc
 
 
 def _import_csv_and_enqueue_jobs(content: bytes) -> dict[str, Any]:
-    result = import_csv(content, include_shelves=True)
-    enqueue_followup_job("read_work_identities")
+    ingestion._check_import_worker_abort()
+    queued_job_id: str | None = None
+    if import_csv is ingestion.import_csv:
+        def _enqueue_in_import_transaction(con) -> None:
+            nonlocal queued_job_id
+            ingestion._check_import_worker_abort()
+            if enqueue_job is _jobs_module.enqueue_job:
+                enqueue_job("read_work_identities", dedupe=True, connection=con)
+                queued_job_id = enqueue_job("score", dedupe=True, connection=con)
+            else:
+                enqueue_job("read_work_identities", dedupe=True)
+                queued_job_id = enqueue_job("score", dedupe=True)
+
+        result = import_csv(
+            content,
+            include_shelves=True,
+            before_commit=_enqueue_in_import_transaction,
+        )
+    else:
+        result = import_csv(content, include_shelves=True)
+        ingestion._check_import_worker_abort()
+        enqueue_job("read_work_identities", dedupe=True)
+        queued_job_id = enqueue_job("score", dedupe=True)
     shelves = result["shelves"]
     return {
         "imported": result["imported"],
         "source": result["source"],
         "shelves": shelves,
         "shelf_items": sum(int(v) for v in shelves.values()) if isinstance(shelves, dict) else 0,
-        "job_id": enqueue_followup_job("score"),
+        "job_id": queued_job_id,
     }
 
 
 @app.post("/api/import/csv")
-async def reading_csv(file: UploadFile = File(...)):
-    return await _import_csv_upload(file)
+async def reading_csv(request: Request, file: UploadFile = File(...)):
+    return await _import_csv_upload(file, request)
 
 
 @app.post("/api/import/goodreads/csv")
-async def goodreads_csv(file: UploadFile = File(...)):
-    return await _import_csv_upload(file)
+async def goodreads_csv(request: Request, file: UploadFile = File(...)):
+    return await _import_csv_upload(file, request)
 
 
 @fenced_async

@@ -5292,6 +5292,135 @@ describe("page actions", () => {
     });
   });
 
+  it("gives importCsv a 120-second budget for 20,000-book uploads, propagates request.signal aborts, and surfaces queue-full 503 messages", async () => {
+    vi.useFakeTimers({ toNotFake: ["setImmediate", "clearImmediate"] });
+    const timeoutSpy = vi.spyOn(AbortSignal, "timeout");
+    try {
+      let upstreamAborted = false;
+      const fetchMock = vi
+        .fn()
+        .mockImplementationOnce(
+          (_url: string, init?: RequestInit) =>
+            new Promise<Response>((resolve, reject) => {
+              init?.signal?.addEventListener(
+                "abort",
+                () => reject(init.signal?.reason),
+                { once: true },
+              );
+              setTimeout(() => {
+                resolve(
+                  new Response(
+                    JSON.stringify({
+                      imported: 16_000,
+                      source: "goodreads_csv",
+                      shelves: { "to-read": 3_500, "currently-reading": 500 },
+                      shelf_items: 4_000,
+                      job_id: null,
+                    }),
+                    {
+                      status: 200,
+                      headers: { "content-type": "application/json" },
+                    },
+                  ),
+                );
+              }, 45_000);
+            }),
+        )
+        .mockImplementationOnce(
+          (_url: string, init?: RequestInit) =>
+            new Promise<Response>((_resolve, reject) => {
+              init?.signal?.addEventListener(
+                "abort",
+                () => {
+                  upstreamAborted = true;
+                  reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError"));
+                },
+                { once: true },
+              );
+            }),
+        )
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              detail: "Import worker queue is full; try again shortly.",
+            }),
+            {
+              status: 503,
+              headers: {
+                "content-type": "application/json",
+                "cache-control": "private, no-store",
+                "retry-after": "1",
+              },
+            },
+          ),
+        );
+      vi.stubGlobal("fetch", fetchMock);
+
+      const make20kForm = () => {
+        const form = new FormData();
+        form.set(
+          "file",
+          new File(["Title,Author,My Rating\nBook 1,Author 1,5\n"], "goodreads-20k.csv", {
+            type: "text/csv",
+          }),
+        );
+        return form;
+      };
+
+      const longImportPromise = actions.importCsv!({
+        request: new Request("http://afterword.test", {
+          method: "POST",
+          body: make20kForm(),
+        }),
+      } as never);
+      await expect(
+        advanceCsvJobTimers(longImportPromise, 45_000),
+      ).resolves.toEqual({
+        message:
+          "Imported 16000 books and synced 4000 shelf books (3500 to-read, 500 currently-reading) from Goodreads.",
+        reloadWorkspace: true,
+      });
+      expect(timeoutSpy).toHaveBeenCalledWith(120_000);
+
+      const clientController = new AbortController();
+      const abortedRequest = new Request("http://afterword.test", {
+        method: "POST",
+        body: make20kForm(),
+        signal: clientController.signal,
+      });
+      const abortedImportPromise = actions.importCsv!({
+        request: abortedRequest,
+      } as never);
+      while (fetchMock.mock.calls.length < 2) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      clientController.abort(new DOMException("Client closed tab", "AbortError"));
+      const abortedResult = (await abortedImportPromise) as {
+        status: number;
+        data: { message: string };
+      };
+      expect(upstreamAborted).toBe(true);
+      expect(abortedResult.status).toBe(503);
+
+      const queueFullResult = await actions.importCsv!({
+        request: new Request("http://afterword.test", {
+          method: "POST",
+          body: make20kForm(),
+        }),
+      } as never);
+      expect(queueFullResult).toMatchObject({
+        status: 503,
+        data: {
+          message: "Import worker queue is full; try again shortly.",
+          error: true,
+        },
+      });
+    } finally {
+      timeoutSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it("forwards missing initial Librarr API key validation from the engine without pre-fetching overview", async () => {
     const fetchMock = vi.fn().mockResolvedValueOnce(
       new Response(

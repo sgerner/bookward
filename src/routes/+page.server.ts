@@ -808,6 +808,8 @@ function formatSyncedShelvesSummary(
   return `${fallbackTotal} ${fallbackNoun}`;
 }
 
+const CSV_IMPORT_TIMEOUT_MS = 120_000;
+
 async function handleCsvImport(request: Request) {
   let incoming: FormData;
   try {
@@ -834,7 +836,12 @@ async function handleCsvImport(request: Request) {
       job_id?: string | number | null;
     }>(
       "/api/import/csv",
-      { method: "POST", body },
+      {
+        method: "POST",
+        body,
+        ...(request.signal ? { signal: request.signal } : {}),
+      },
+      CSV_IMPORT_TIMEOUT_MS,
     );
     const provider = formatReadingSourceProvider(result.source);
     const noun = result.imported === 1 ? "book" : "books";
