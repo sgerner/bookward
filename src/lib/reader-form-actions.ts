@@ -1,8 +1,10 @@
 import type { SubmitFunction } from '$app/forms';
 import { tick } from 'svelte';
 import { actionResultMessage } from '#lib/action-result-message.js';
+import { focusFirstInvalidControl } from '#lib/form-errors.js';
 import { reconcilePendingFocusAfterUpdate } from '#lib/pending-focus.js';
 import {
+	parseOptionalReadAtInput,
 	READ_DATE_INPUT_VALIDATION_MESSAGE,
 	resolveBrowserTimeZone,
 } from '#lib/reading-history-dates.js';
@@ -133,10 +135,26 @@ function applySubmitterFormData(
 	}
 }
 
+function extractActionFieldErrors(result: ActionResultLike): Record<string, string> {
+	if (result.type !== 'failure' || !result.data || typeof result.data !== 'object') {
+		return {};
+	}
+	const raw = (result.data as { fieldErrors?: unknown }).fieldErrors;
+	if (!raw || typeof raw !== 'object') return {};
+	const cleaned: Record<string, string> = {};
+	for (const [field, value] of Object.entries(raw as Record<string, unknown>)) {
+		if (typeof value === 'string' && value.trim()) {
+			cleaned[field] = value.trim();
+		}
+	}
+	return cleaned;
+}
+
 export function createMarkReadSubmit<TData = Record<string, unknown>>(options: {
 	bookId: number;
 	isPending?: (key: string) => boolean;
 	setError: (message: string) => void;
+	setFieldErrors?: (fieldErrors: Record<string, string>) => void;
 	setPending: (key: string, pending: boolean) => void;
 	startOptimistic: (formData: FormData) => OptimisticChange | void;
 	onSuccess: (data?: TData, formData?: FormData) => void;
@@ -146,19 +164,6 @@ export function createMarkReadSubmit<TData = Record<string, unknown>>(options: {
 }): SubmitFunction {
 	const key = `shortlist-read-${options.bookId}`;
 	return ({ formData, formElement, submitter, cancel }) => {
-		const dateInput = formElement?.querySelector?.('input[name="read_at"]') as
-			| HTMLInputElement
-			| null
-			| undefined;
-		if (dateInput?.validity?.badInput) {
-			options.setError(READ_DATE_INPUT_VALIDATION_MESSAGE);
-			cancel?.();
-			return;
-		}
-		if (!String(formData.get('timezone') ?? '').trim()) {
-			const timezone = resolveBrowserTimeZone();
-			if (timezone) formData.set('timezone', timezone);
-		}
 		const resolvedSubmitter = submitter ?? null;
 		if (
 			options.isPending?.(key) ||
@@ -167,14 +172,45 @@ export function createMarkReadSubmit<TData = Record<string, unknown>>(options: {
 			cancel?.();
 			return;
 		}
-		const view = options.getView?.();
-		if (view && !formData.has('view')) {
-			formData.set('view', view);
-		}
 		const doc =
 			formElement?.ownerDocument ??
 			(typeof document !== 'undefined' ? document : undefined);
 		const hadFocus = Boolean(resolvedSubmitter && doc?.activeElement === resolvedSubmitter);
+		let timezone = String(formData.get('timezone') ?? '').trim();
+		if (!timezone) {
+			timezone = resolveBrowserTimeZone();
+			if (timezone) formData.set('timezone', timezone);
+		}
+		const dateInput = formElement?.querySelector?.('input[name="read_at"]') as
+			| HTMLInputElement
+			| null
+			| undefined;
+		const rawReadAt = formData.has('read_at')
+			? String(formData.get('read_at') ?? '')
+			: String(dateInput?.value ?? '');
+		const parsedReadAt = dateInput?.validity?.badInput
+			? ({ ok: false, message: READ_DATE_INPUT_VALIDATION_MESSAGE } as const)
+			: parseOptionalReadAtInput(rawReadAt, timezone || undefined);
+		if (!parsedReadAt.ok) {
+			if (options.setFieldErrors) {
+				options.setFieldErrors({ read_at: parsedReadAt.message });
+				options.setError('');
+			} else {
+				options.setError(parsedReadAt.message);
+			}
+			cancel?.();
+			if (typeof formElement?.querySelector === 'function') {
+				void tick().then(() => {
+					focusFirstInvalidControl(formElement, hadFocus ? resolvedSubmitter : null);
+				});
+			}
+			return;
+		}
+		const view = options.getView?.();
+		if (view && !formData.has('view')) {
+			formData.set('view', view);
+		}
+		options.setFieldErrors?.({});
 		options.setError('');
 		options.setPending(key, true);
 		let change: OptimisticChange | void;
@@ -204,7 +240,14 @@ export function createMarkReadSubmit<TData = Record<string, unknown>>(options: {
 			try {
 				if (!succeeded) {
 					rollback();
-					options.setError(actionResultMessage(result));
+					const responseFieldErrors = extractActionFieldErrors(result);
+					if (options.setFieldErrors && Object.keys(responseFieldErrors).length > 0) {
+						options.setFieldErrors(responseFieldErrors);
+						options.setError('');
+					} else {
+						options.setFieldErrors?.({});
+						options.setError(actionResultMessage(result));
+					}
 					return;
 				}
 				await update({ reset: false, navigate: false, invalidateAll: false });
@@ -220,6 +263,7 @@ export function createMarkReadSubmit<TData = Record<string, unknown>>(options: {
 			} catch (error) {
 				failed = true;
 				rollback();
+				options.setFieldErrors?.({});
 				options.setError(
 					error instanceof Error
 						? error.message
@@ -227,13 +271,22 @@ export function createMarkReadSubmit<TData = Record<string, unknown>>(options: {
 				);
 			} finally {
 				options.setPending(key, false);
-				if (failed && hadFocus) {
+				if (failed) {
 					await tick();
-					reconcilePendingFocusAfterUpdate({
-						doc,
-						submitter: resolvedSubmitter,
-						hadFocus
-					});
+					const focusedInvalid =
+						typeof formElement?.querySelector === 'function'
+							? focusFirstInvalidControl(
+									formElement,
+									hadFocus ? resolvedSubmitter : null
+								)
+							: false;
+					if (!focusedInvalid && hadFocus) {
+						reconcilePendingFocusAfterUpdate({
+							doc,
+							submitter: resolvedSubmitter,
+							hadFocus
+						});
+					}
 				}
 			}
 		};

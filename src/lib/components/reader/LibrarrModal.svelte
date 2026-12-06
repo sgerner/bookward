@@ -1,6 +1,6 @@
 <script lang="ts">
   import { enhance, type SubmitFunction } from "$app/forms";
-  import { onDestroy, untrack } from "svelte";
+  import { onDestroy, tick, untrack } from "svelte";
   import { fade, fly } from "svelte/transition";
   import {
     BookOpen,
@@ -11,11 +11,13 @@
     Search,
     X,
   } from "@lucide/svelte";
+  import FormField from "#lib/components/FormField.svelte";
   import ModalDialog from "#lib/components/ModalDialog.svelte";
   import ProfileField from "#lib/components/ProfileField.svelte";
   import StatusRegion from "#lib/components/StatusRegion.svelte";
   import type { FocusTarget } from "#lib/actions/modal-focus.js";
   import { payloadErrorMessage } from "#lib/client-errors.js";
+  import { focusFirstInvalidControl } from "#lib/form-errors.js";
   import {
     buildLibrarrDownloadPayload,
     canRetryLibrarrSearch,
@@ -96,8 +98,10 @@
   let librarrSearchState = $state<"idle" | "searching" | "ready" | "error">(
     "idle",
   );
+  let librarrQueryError = $state("");
   let librarrSearchError = $state("");
   let librarrWaitlistError = $state("");
+  let librarrSearchFormEl = $state<HTMLFormElement | null>(null);
   let librarrSearchMessage = $state("");
   let librarrSearchMessageSeq = $state(0);
   let localWaitlistPending = $state(false);
@@ -285,6 +289,7 @@
     librarrResults = [];
     librarrAdded = new Set();
     librarrSearchState = action.state;
+    librarrQueryError = "";
     librarrSearchError = "";
     librarrWaitlistError = "";
     setLibrarrModalMessage("");
@@ -295,8 +300,11 @@
     abortActiveSearch();
     if (query.length < 2) {
       librarrSearchState = "error";
-      librarrSearchError = "Enter at least two characters.";
+      librarrQueryError = "Enter at least two characters.";
+      librarrSearchError = "";
       librarrWaitlistError = "";
+      await tick();
+      focusFirstInvalidControl(librarrSearchFormEl);
       return;
     }
     const searchedMediaType = librarrMediaType;
@@ -306,6 +314,7 @@
     librarrResults = [];
     librarrAdded = new Set();
     librarrSearchState = "searching";
+    librarrQueryError = "";
     librarrSearchError = "";
     librarrWaitlistError = "";
     setLibrarrModalMessage("");
@@ -499,6 +508,7 @@
       librarrSearchedMediaType = defaultMediaType;
       librarrResults = [];
       librarrSearchState = "idle";
+      librarrQueryError = "";
       librarrSearchError = "";
       librarrWaitlistError = "";
       setLibrarrModalMessage("");
@@ -543,22 +553,47 @@
     </div>
     <div class="min-w-0 p-4 sm:p-6 [@media(min-height:28rem)]:max-h-[calc(100dvh-11rem)] [@media(min-height:28rem)]:min-h-0 [@media(min-height:28rem)]:flex-1 [@media(min-height:28rem)]:overflow-y-auto">
       <form
-        class="flex flex-col gap-3 sm:flex-row sm:items-center"
+        bind:this={librarrSearchFormEl}
+        novalidate
+        class="flex flex-col gap-3 sm:flex-row sm:items-start"
         onsubmit={(event) => {
           event.preventDefault();
           void searchLibrarr();
         }}
       >
-        <label
-          class="input flex min-h-12 min-w-0 flex-1 cursor-text items-center gap-2 py-0!"
-          ><Search size={17} class="shrink-0 text-surface-600-400" /><input
-            class="input-ghost min-h-12 min-w-0 flex-1 self-stretch"
-            data-modal-initial-focus
-            bind:value={librarrQuery}
-            aria-label="Search Librarr by title or author"
-            placeholder="Search title or author"
-          /></label
+        <FormField
+          id="librarr-search-query"
+          class="min-w-0 flex-1 grid gap-1.5"
+          hint="Enter at least two characters to search by title or author."
+          error={librarrQueryError}
+          errorRole="alert"
+          describedBy={librarrSearchError ? "librarr-search-error" : undefined}
         >
+          {#snippet children(field)}
+            <label
+              for="librarr-search-query"
+              class="input flex min-h-12 min-w-0 flex-1 cursor-text items-center gap-2 py-0!"
+            >
+              <span class="sr-only">Search Librarr by title or author</span>
+              <Search
+                size={17}
+                class="shrink-0 text-surface-600-400"
+                aria-hidden="true"
+              /><input
+                {...field}
+                class="input-ghost min-h-12 min-w-0 flex-1 self-stretch"
+                minlength="2"
+                data-modal-initial-focus
+                bind:value={librarrQuery}
+                oninput={() => {
+                  if (librarrQueryError) librarrQueryError = "";
+                }}
+                aria-label="Search Librarr by title or author"
+                placeholder="Search title or author"
+              />
+            </label>
+          {/snippet}
+        </FormField>
         <label class="sr-only" for="librarr-media-type">Format</label
         ><select
           id="librarr-media-type"
@@ -598,12 +633,13 @@
           <span class="text-reflow">{librarrSearchMessage}</span>
         </div>{/if}
       {#if librarrSearchError}<div
+          id="librarr-search-error"
           in:fly={{ y: -8, duration: motionDuration(180) }}
           class="mt-4 flex flex-wrap items-center justify-between gap-3 preset-tonal-error p-3 text-sm"
           role="alert"
         >
           <div class="flex min-w-0 flex-1 items-start gap-2">
-            <CircleQuestionMark size={16} class="mt-0.5 shrink-0" />
+            <CircleQuestionMark size={16} class="mt-0.5 shrink-0" aria-hidden="true" />
             <span>{librarrSearchError}</span>
           </div>
           {#if canRetryLibrarrSearch(librarrSearchState, librarrQuery)}
@@ -617,11 +653,12 @@
           {/if}
         </div>{/if}
       {#if librarrWaitlistError}<div
+          id="librarr-waitlist-error"
           in:fly={{ y: -8, duration: motionDuration(180) }}
           class="mt-4 flex items-start gap-2 preset-tonal-error p-3 text-sm"
           role="alert"
         >
-          <CircleQuestionMark size={16} class="mt-0.5 shrink-0" />
+          <CircleQuestionMark size={16} class="mt-0.5 shrink-0" aria-hidden="true" />
           <span class="text-reflow">{librarrWaitlistError}</span>
         </div>{/if}
       {#if librarrSearchState === "searching" && librarrResults.length === 0}
@@ -640,7 +677,7 @@
           Searching Librarr… {librarrResults.length} matches so far
         </div>
       {/if}
-      {#if shouldShowLibrarrEmptyBanner(librarrSearchState, librarrResults.length, librarrSearchError)}
+      {#if shouldShowLibrarrEmptyBanner(librarrSearchState, librarrResults.length, librarrSearchError || librarrQueryError)}
         <div
           in:fade={{ duration: motionDuration(160) }}
           class="grid min-h-48 place-items-center text-center text-sm text-surface-700-300"
@@ -653,6 +690,7 @@
               <form
                 method="POST"
                 action="?/importLibrar"
+                aria-describedby={librarrWaitlistError ? "librarr-waitlist-error" : undefined}
                 class="mt-4 flex min-w-0 max-w-full justify-center"
                 use:enhance={buildWaitlistSubmit(book.id)}
               >
@@ -687,6 +725,7 @@
             <form
               method="POST"
               action="?/importLibrar"
+              aria-describedby={librarrWaitlistError ? "librarr-waitlist-error" : undefined}
               class="min-w-0 max-w-full"
               use:enhance={buildWaitlistSubmit(book.id)}
             >

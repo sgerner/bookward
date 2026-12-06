@@ -8,6 +8,7 @@ import {
   compareRecentReadsOrder,
   createReadingHistoryDateController,
   deriveRecentReads,
+  formatDateRollbackError,
   formatHistoryDate,
   formatLocalIsoDate,
   isReadDateSaveDisabled,
@@ -171,6 +172,15 @@ describe("reading-history-dates", () => {
       ok: false,
       message: READ_DATE_INPUT_VALIDATION_MESSAGE,
     });
+    expect(parseOptionalReadAtInput("null", "UTC", fixedNow)).toEqual({
+      ok: false,
+      message: READ_DATE_INPUT_VALIDATION_MESSAGE,
+    });
+    expect(parseOptionalReadAtInput("10/2024", "UTC", fixedNow)).toEqual({
+      ok: false,
+      message: READ_DATE_INPUT_VALIDATION_MESSAGE,
+    });
+    expect(READ_DATE_INPUT_VALIDATION_MESSAGE.toLowerCase()).not.toContain("null");
     expect(parseOptionalReadAtInput("2024", "UTC", fixedNow)).toEqual({
       ok: true,
       value: "2024",
@@ -499,5 +509,27 @@ describe("reading-history-dates", () => {
       algorithm_score: 91.3,
       algorithm_explanation: ["Concurrent score A"],
     });
+  });
+
+  it("includes the book title in date rollback error messages", () => {
+    expect(
+      formatDateRollbackError(
+        "Station Eleven",
+        new Error("Completion date could not be saved."),
+      ),
+    ).toBe(
+      'Completion date for "Station Eleven" could not be saved. Your change was reverted.',
+    );
+    expect(
+      formatDateRollbackError(
+        "Station Eleven",
+        new Error("Database busy, try again."),
+      ),
+    ).toBe(
+      'Completion date for "Station Eleven" could not be saved: Database busy, try again.',
+    );
+    expect(formatDateRollbackError("Station Eleven", "unknown")).toBe(
+      'Completion date for "Station Eleven" could not be saved. Your change was reverted.',
+    );
   });
 });
