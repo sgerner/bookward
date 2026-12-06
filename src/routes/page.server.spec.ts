@@ -6288,6 +6288,182 @@ describe("page actions", () => {
     });
   });
 
+  it("reports reactivated paused feeds and candidate eligibility deltas across source and OPML actions", async () => {
+    const eligibilityPatch = [
+      {
+        id: 77,
+        source_id: 14,
+        source_name: "Reactivated Locus",
+        source_enabled: true,
+        source_filter_eligible: true,
+        explanation: ["From Reactivated Locus"],
+        reason: "From Reactivated Locus",
+      },
+    ];
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            count: 5,
+            url: "https://locus.example/feed.xml",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 14,
+            reactivated: true,
+            job_id: "job-source-reactivate-14",
+            source: {
+              id: 14,
+              name: "Reactivated Locus",
+              url: "https://locus.example/feed.xml",
+              enabled: 1,
+              kind: "web",
+              is_default: 0,
+              lifecycle: "permanent",
+              filters: { include_genres: ["science fiction"], exclude_genres: [] },
+              last_status: "ok:9",
+              last_scanned_at: "2026-10-10T12:00:00Z",
+              last_attempted_at: "2026-10-10T12:00:00Z",
+            },
+            candidate_eligibility: eligibilityPatch,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            imported: 0,
+            reactivated: 2,
+            duplicates: 1,
+            skipped: 0,
+            skip_reasons: [],
+            job_id: "job-opml-reactivate-only",
+            candidate_eligibility: eligibilityPatch,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            imported: 1,
+            reactivated: 1,
+            duplicates: 0,
+            skipped: 0,
+            skip_reasons: [],
+            job_id: "job-opml-mixed",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const sourceForm = new FormData();
+    sourceForm.set("label", "Reactivated Locus");
+    sourceForm.set("url", "https://locus.example/feed.xml");
+    sourceForm.set("includeGenres", "science fiction");
+    const sourceResult = await actions.source!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: sourceForm,
+      }),
+    } as never);
+    expect(sourceResult).toEqual({
+      message:
+        "Permanent source reactivated; a fresh scan is queued (5 books detected).",
+      delta: {
+        sourceUpsert: {
+          id: 14,
+          name: "Reactivated Locus",
+          label: "Reactivated Locus",
+          url: "https://locus.example/feed.xml",
+          enabled: 1,
+          kind: "web",
+          is_default: 0,
+          is_custom: true,
+          lifecycle: "permanent",
+          filters: { include_genres: ["science fiction"], exclude_genres: [] },
+          last_status: "ok:9",
+          last_scanned_at: "2026-10-10T12:00:00Z",
+          last_attempted_at: "2026-10-10T12:00:00Z",
+        },
+        sourceToggle: {
+          id: 14,
+          enabled: 1,
+          isDefault: false,
+          demotedCandidates: 0,
+          affectedRecommended: 0,
+          purgedDemo: 0,
+        },
+        candidateEligibility: eligibilityPatch,
+      },
+      job_id: "job-source-reactivate-14",
+      source_id: 14,
+    });
+
+    const xml =
+      '<opml version="2.0"><body><outline xmlUrl="https://locus.example/feed.xml"/></body></opml>';
+    const opmlOnlyReactivated = new FormData();
+    opmlOnlyReactivated.set(
+      "file",
+      new File([xml], "reactivate.opml", { type: "application/xml" }),
+    );
+    const reactivatedRes = await actions.importOpml!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: opmlOnlyReactivated,
+      }),
+    } as never);
+    expect(reactivatedRes).toEqual({
+      message:
+        "Reactivated 2 paused permanent sources (1 duplicate); background scan queued.",
+      job_id: "job-opml-reactivate-only",
+      reloadWorkspace: true,
+      delta: {
+        candidateEligibility: eligibilityPatch,
+      },
+      opmlImport: {
+        imported: 0,
+        reactivated: 2,
+        duplicates: 1,
+        skipped: 0,
+        skipReasons: [],
+      },
+    });
+
+    const opmlMixed = new FormData();
+    opmlMixed.set(
+      "file",
+      new File([xml], "mixed.opml", { type: "application/xml" }),
+    );
+    opmlMixed.set("lifecycle", "one_time");
+    const mixedRes = await actions.importOpml!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: opmlMixed,
+      }),
+    } as never);
+    expect(mixedRes).toEqual({
+      message:
+        "Added 1 one-time import and reactivated 1 paused one-time import; background scan queued.",
+      job_id: "job-opml-mixed",
+      reloadWorkspace: true,
+      opmlImport: {
+        imported: 1,
+        reactivated: 1,
+        duplicates: 0,
+        skipped: 0,
+        skipReasons: [],
+      },
+    });
+  });
+
   it("fetches /api/sources instead of /api/overview when configureSourceFilters omits url", async () => {
     const fetchMock = vi
       .fn()

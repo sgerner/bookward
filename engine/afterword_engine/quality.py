@@ -55,6 +55,7 @@ from .database import (
     connect,
     persist_metadata_field_provenance,
     private_setting,
+    recompute_candidate_sources,
     row,
     rows,
     transaction,
@@ -4604,6 +4605,20 @@ def _dedupe_and_hide(
             ((cid,) for _status, cid in legacy_recovered_rows),
         )
     return changed
+
+
+def reconcile_reenabled_sources(
+    con: sqlite3.Connection,
+    source_ids: Iterable[int],
+) -> int:
+    """Recompute primary source attribution and hidden-candidate state for re-enabled sources."""
+
+    unique_ids = sorted({int(source_id) for source_id in source_ids})
+    if not unique_ids:
+        return 0
+    for source_id in unique_ids:
+        recompute_candidate_sources(con, source_id=source_id)
+    return reconcile_hidden_candidates(con)
 
 
 def reconcile_hidden_candidates(

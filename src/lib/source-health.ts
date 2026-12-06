@@ -86,3 +86,108 @@ export function formatSourceScanStatus(
   if (!value) return "Not scanned yet";
   return goodDate ? `Scanned ${goodDate}` : "Scanned";
 }
+
+export type SourceStatusFilter = "all" | "active" | "needs_attention" | "paused";
+
+export function normalizeSourceSearchQuery(value: string): string {
+  return value.normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim();
+}
+
+export function matchesSourceSearch(
+  source: { label: string; url?: string | null; kind?: string | null },
+  query: string,
+): boolean {
+  const normalizedQuery = normalizeSourceSearchQuery(query);
+  if (!normalizedQuery) return true;
+  if (normalizeSourceSearchQuery(source.label).includes(normalizedQuery)) {
+    return true;
+  }
+  if (source.kind !== "pasted" && source.url) {
+    if (normalizeSourceSearchQuery(source.url).includes(normalizedQuery)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function sourceNeedsAttention(
+  lastScannedAt: string | null | undefined,
+  lastStatus: string | null | undefined,
+): boolean {
+  const tone = sourceScanTone(lastScannedAt, lastStatus);
+  return tone === "error" || tone === "warning";
+}
+
+export function matchesSourceStatusFilter(
+  params: {
+    enabled: boolean;
+    lastScannedAt?: string | null;
+    lastStatus?: string | null;
+  },
+  filter: SourceStatusFilter,
+): boolean {
+  if (filter === "all") return true;
+  if (filter === "active") return params.enabled;
+  if (filter === "paused") return !params.enabled;
+  return (
+    params.enabled &&
+    sourceNeedsAttention(params.lastScannedAt, params.lastStatus)
+  );
+}
+
+export function sourceTriageRank(params: {
+  enabled: boolean;
+  lastScannedAt?: string | null;
+  lastStatus?: string | null;
+}): number {
+  if (!params.enabled) return 3;
+  const tone = sourceScanTone(params.lastScannedAt, params.lastStatus);
+  if (tone === "error") return 0;
+  if (tone === "warning") return 1;
+  return 2;
+}
+
+export function sortSourcesForTriage<
+  T extends {
+    id: number;
+    label: string;
+    last_scanned_at?: string | null;
+    last_status?: string | null;
+  },
+>(sources: readonly T[], isEnabled: (source: T) => boolean): T[] {
+  return [...sources].sort((left, right) => {
+    const leftRank = sourceTriageRank({
+      enabled: isEnabled(left),
+      lastScannedAt: left.last_scanned_at,
+      lastStatus: left.last_status,
+    });
+    const rightRank = sourceTriageRank({
+      enabled: isEnabled(right),
+      lastScannedAt: right.last_scanned_at,
+      lastStatus: right.last_status,
+    });
+    if (leftRank !== rightRank) return leftRank - rightRank;
+    const labelDiff = left.label.localeCompare(right.label, undefined, {
+      sensitivity: "base",
+    });
+    if (labelDiff !== 0) return labelDiff;
+    return left.id - right.id;
+  });
+}
+
+export function formatSourceFilterStatus(params: {
+  matchedCount: number;
+  totalCount: number;
+  panelNoun: string;
+  hasActiveFilter: boolean;
+}): string {
+  const { matchedCount, totalCount, panelNoun, hasActiveFilter } = params;
+  if (!hasActiveFilter) {
+    if (totalCount === 0) return `No ${panelNoun}s yet.`;
+    return `Showing all ${totalCount} ${panelNoun}${totalCount === 1 ? "" : "s"}.`;
+  }
+  if (matchedCount === 0) {
+    return `No ${panelNoun}s match these filters.`;
+  }
+  return `${matchedCount} of ${totalCount} ${panelNoun}${totalCount === 1 ? "" : "s"} ${matchedCount === 1 ? "matches" : "match"} these filters.`;
+}
