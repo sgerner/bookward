@@ -366,14 +366,20 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
   }
   const hasDigestReview = Boolean(digestPeriod && review);
   const hasDigestReviewOnDiscover = activeView === "discover" && hasDigestReview;
+  const isDigestThresholdPreview =
+    activeView === "discover" &&
+    url.searchParams.get("digest") === "1" &&
+    !url.searchParams.has("digest_period");
   const shouldTrackDiscoverRun =
     activeView === "discover" &&
     !hasDigestReviewOnDiscover &&
+    !isDigestThresholdPreview &&
     !isDataRequest &&
     trackImpressions;
   const isUntrackedDiscoverLoad =
     activeView === "discover" &&
     !hasDigestReviewOnDiscover &&
+    !isDigestThresholdPreview &&
     !shouldTrackDiscoverRun;
   const overviewPath = buildEngineOverviewPath({
     view: isUntrackedDiscoverLoad ? "sources" : activeView,

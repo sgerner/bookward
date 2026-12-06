@@ -225,7 +225,7 @@ export function formatRecommendationStatus({
   }
 
   if (matchedCount === 0) {
-    if (view === "discover" && !digestRequested && discoverHasMore) {
+    if (view === "discover" && !digestRequested && !digestVisible && discoverHasMore) {
       return hasActiveFilter
         ? "More matching recommendations are available."
         : "More recommendations are available.";

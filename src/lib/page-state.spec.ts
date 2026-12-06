@@ -3301,4 +3301,73 @@ describe("per-slice Undo recommendation_run_id restoration and cross-filter isol
       "run-filter-scifi-2",
     );
   });
+
+  it("filters queriedDecisionBooks insertions and queriedDecisionOffset counts by active search and genre predicates", () => {
+    const scifiQueried = Array.from({ length: 24 }, (_, idx) =>
+      scopedBook(600 + idx + 1, "rejected", 80 - idx, ["Science Fiction"]),
+    );
+    const romanceSaved = scopedBook(701, "saved", 91, ["Romance"]);
+    const scifiSaved = scopedBook(702, "saved", 92, ["Science Fiction"]);
+    const scifiMaybeLater = scopedBook(703, "maybe_later", 88, ["Science Fiction"]);
+
+    // Undoing a Romance shortlist action back to rejected while Past Decisions is filtered to Science Fiction + Passed
+    const afterNonMatchingUndo = applyBookStatusDeltas<RunScopedBook>(
+      {
+        serverBooks: [],
+        serverShortlistBooks: [romanceSaved, scifiSaved],
+        serverDecisions: [...scifiQueried],
+        digestReviewBooks: [],
+        additionalDiscoverBooks: [],
+        additionalDecisionBooks: [],
+        filteredDiscoverBooks: [],
+        queriedDecisionBooks: [...scifiQueried],
+        detachedBooks: new Map(),
+      },
+      [
+        { id: 701, status: "rejected" },
+        { id: 703, status: "maybe_later" },
+      ],
+      {
+        fallbackSnapshots: new Map([[703, scifiMaybeLater]]),
+        queriedDecisionApiStatus: "rejected",
+        hasLoadedQueriedDecisions: true,
+        queriedDecisionMatcher: (item) => item.genres.includes("Science Fiction"),
+      },
+    );
+
+    expect(
+      afterNonMatchingUndo.serverDecisions.some((item) => item.id === 701),
+    ).toBe(true);
+    expect(
+      afterNonMatchingUndo.queriedDecisionBooks.some((item) => item.id === 701),
+    ).toBe(false);
+    expect(
+      afterNonMatchingUndo.queriedDecisionBooks.some((item) => item.id === 703),
+    ).toBe(false);
+    expect(afterNonMatchingUndo.queriedDecisionOffset).toBe(24);
+
+    // Undoing a matching Science Fiction book into rejected inserts it and increments queriedDecisionOffset
+    const afterMatchingUndo = applyBookStatusDeltas<RunScopedBook>(
+      {
+        serverBooks: [],
+        serverShortlistBooks: afterNonMatchingUndo.serverShortlistBooks ?? [],
+        serverDecisions: afterNonMatchingUndo.serverDecisions,
+        digestReviewBooks: [],
+        additionalDiscoverBooks: [],
+        additionalDecisionBooks: [],
+        filteredDiscoverBooks: [],
+        queriedDecisionBooks: afterNonMatchingUndo.queriedDecisionBooks,
+        detachedBooks: afterNonMatchingUndo.detachedBooks,
+      },
+      [{ id: 702, status: "rejected" }],
+      {
+        queriedDecisionApiStatus: "rejected",
+        hasLoadedQueriedDecisions: true,
+        queriedDecisionMatcher: (item) => item.genres.includes("Science Fiction"),
+      },
+    );
+
+    expect(afterMatchingUndo.queriedDecisionBooks[0]?.id).toBe(702);
+    expect(afterMatchingUndo.queriedDecisionOffset).toBe(25);
+  });
 });

@@ -1566,6 +1566,7 @@ export interface ApplyBookStatusDeltasOptions<T> {
   activeFilterMatcher?: (book: T) => boolean;
   queriedDecisionApiStatus?: "decisions" | "rejected" | "maybe_later";
   hasLoadedQueriedDecisions?: boolean;
+  queriedDecisionMatcher?: (book: T) => boolean;
 }
 
 export function applyBookStatusDeltas<
@@ -1783,6 +1784,16 @@ export function applyBookStatusDeltas<
     }
   };
 
+  const queriedStatusPredicate =
+    options.queriedDecisionApiStatus === "rejected"
+      ? (status: string) => status === "rejected"
+      : options.queriedDecisionApiStatus === "maybe_later"
+        ? (status: string) => status === "maybe_later"
+        : isDecisionStatus;
+  const matchesQueriedDecision = (book: T) =>
+    queriedStatusPredicate(book.status) &&
+    (!options.queriedDecisionMatcher || options.queriedDecisionMatcher(book));
+
   for (const [id, nextStatus] of statusById.entries()) {
     const known = knownById.get(id);
     if (!known) continue;
@@ -1811,7 +1822,11 @@ export function applyBookStatusDeltas<
         nextServerDecisions.unshift(updatedBook);
         inDecisionSlices.add(id);
       }
-      if (options.hasLoadedQueriedDecisions && !inQueriedDecisionSlice.has(id)) {
+      if (
+        options.hasLoadedQueriedDecisions &&
+        !inQueriedDecisionSlice.has(id) &&
+        matchesQueriedDecision(updatedBook)
+      ) {
         nextQueriedDecisions.unshift(updatedBook);
         inQueriedDecisionSlice.add(id);
       }
@@ -1847,13 +1862,6 @@ export function applyBookStatusDeltas<
     }
   }
 
-  const queriedStatusPredicate =
-    options.queriedDecisionApiStatus === "rejected"
-      ? (status: string) => status === "rejected"
-      : options.queriedDecisionApiStatus === "maybe_later"
-        ? (status: string) => status === "maybe_later"
-        : isDecisionStatus;
-
   return {
     serverBooks: nextServerBooks,
     ...(hasShortlistSlice
@@ -1879,7 +1887,13 @@ export function applyBookStatusDeltas<
       (status) => status === "recommended",
     ),
     queriedDecisionOffset: countDistinctStatusBooks(
-      [nextQueriedDecisions],
+      [
+        options.queriedDecisionMatcher
+          ? nextQueriedDecisions.filter((book) =>
+              options.queriedDecisionMatcher!(book),
+            )
+          : nextQueriedDecisions,
+      ],
       queriedStatusPredicate,
     ),
   };
