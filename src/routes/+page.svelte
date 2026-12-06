@@ -3870,7 +3870,12 @@
     if (msg.startsWith("Quarantined book retry"))
       return "catalog-audit-quarantine";
     if (msg.startsWith("Full catalog audit")) return "catalog-audit-full";
-    if (msg.startsWith("Catalog audit")) return "catalog-audit-incremental";
+    if (msg.startsWith("Catalog audit retry")) return "catalog-audit-retry";
+    if (
+      msg.startsWith("Catalog audit") ||
+      msg.startsWith("Incremental catalog audit")
+    )
+      return "catalog-audit-incremental";
     if (msg.includes("Recommendation refresh is still running"))
       return "csv-import";
     return null;
@@ -3905,8 +3910,12 @@
 
   function isBlockedByPendingAction(key: string) {
     return (
-      (key === "catalog-audit-incremental" || key === "catalog-audit-full") &&
-      (isPending("catalog-audit-incremental") || isPending("catalog-audit-full"))
+      (key === "catalog-audit-incremental" ||
+        key === "catalog-audit-full" ||
+        key === "catalog-audit-retry") &&
+      (isPending("catalog-audit-incremental") ||
+        isPending("catalog-audit-full") ||
+        isPending("catalog-audit-retry"))
     );
   }
 

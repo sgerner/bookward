@@ -1966,6 +1966,7 @@ def test_job_deduplication_across_schema_36_upgrade_crash_recovery_and_eager_res
         "embeddings": 0,
         "scored": 0,
         "skipped": "superseded_by_queued_job",
+        "followup_job_id": "already-queued-next",
     }
 
     # 4) Direct handle_job("rebuild_embeddings") superseded without an existing queued rebuild enqueues a single continuation.

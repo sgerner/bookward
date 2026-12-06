@@ -3684,3 +3684,337 @@ def test_metadata_job_scrubs_stored_candidate_subjects_and_queues_single_deduped
     assert second["metadata"] == 0
     assert provider_calls == []
     assert row("SELECT COUNT(*) AS count FROM jobs WHERE kind='score' AND status='queued'")["count"] == 1
+
+
+def test_superseded_and_coalesced_rebuild_and_score_jobs_return_followup_job_id(
+    database, monkeypatch
+):
+    from afterword_engine import jobs as jobs_module
+    from afterword_engine.embeddings import EmbeddingTargetSupersededError
+
+    with transaction() as con:
+        con.execute("DELETE FROM jobs")
+        con.execute(
+            "INSERT INTO jobs(id, kind, status, created_at) VALUES"
+            "('11111111-1111-4111-8111-111111111111', 'rebuild_embeddings', 'queued', '2026-11-01 00:00:01')"
+        )
+
+    async def superseded_rebuild(*_args, **_kwargs):
+        raise EmbeddingTargetSupersededError("embedding model changed mid-rebuild")
+
+    async def superseded_score(*_args, **_kwargs):
+        raise EmbeddingTargetSupersededError("embedding model changed mid-score")
+
+    monkeypatch.setattr(engine_main, "rebuild_all_embeddings", superseded_rebuild)
+    monkeypatch.setattr(engine_main, "score_all", superseded_score)
+
+    rebuild_res = asyncio.run(handle_job("rebuild_embeddings"))
+    assert rebuild_res == {
+        "embeddings": 0,
+        "scored": 0,
+        "skipped": "superseded_embedding_target",
+        "followup_job_id": "11111111-1111-4111-8111-111111111111",
+    }
+
+    score_res = asyncio.run(handle_job("score"))
+    assert score_res == {
+        "scored": 0,
+        "digest_job_id": None,
+        "skipped": "superseded_embedding_target",
+        "followup_job_id": "11111111-1111-4111-8111-111111111111",
+    }
+
+    # Verify _reap_abandoned_jobs coalesces expired rebuild_embeddings and score jobs with followup_job_id.
+    with transaction() as con:
+        con.execute("DELETE FROM jobs")
+        con.execute(
+            "INSERT INTO jobs(id, kind, status, lease_token, started_at, heartbeat_at, attempts, created_at) VALUES"
+            "('22222222-2222-4222-8222-222222222222', 'rebuild_embeddings', 'running', 'lease-reb', '2000-01-01T00:00:00+00:00', '2000-01-01T00:00:00+00:00', 1, '2026-11-01 00:00:01'),"
+            "('33333333-3333-4333-8333-333333333333', 'score', 'running', 'lease-scr', '2000-01-01T00:00:00+00:00', '2000-01-01T00:00:00+00:00', 1, '2026-11-01 00:00:02'),"
+            "('44444444-4444-4444-8444-444444444444', 'score', 'queued', NULL, NULL, NULL, 0, '2026-11-01 00:00:03'),"
+            "('55555555-5555-4555-8555-555555555555', 'rebuild_embeddings', 'queued', NULL, NULL, NULL, 0, '2026-11-01 00:00:04')"
+        )
+
+    assert jobs_module._reap_abandoned_jobs() == 2
+    reaped_rebuild = row(
+        "SELECT status, result FROM jobs WHERE id='22222222-2222-4222-8222-222222222222'"
+    )
+    reaped_score = row(
+        "SELECT status, result FROM jobs WHERE id='33333333-3333-4333-8333-333333333333'"
+    )
+    assert reaped_rebuild["status"] == "complete"
+    assert json.loads(reaped_rebuild["result"]) == {
+        "embeddings": 0,
+        "scored": 0,
+        "skipped": "superseded_by_queued_job",
+        "followup_job_id": "55555555-5555-4555-8555-555555555555",
+    }
+    assert reaped_score["status"] == "complete"
+    assert json.loads(reaped_score["result"]) == {
+        "scored": 0,
+        "digest_job_id": None,
+        "skipped": "superseded_by_queued_job",
+        "followup_job_id": "55555555-5555-4555-8555-555555555555",
+    }
+
+
+def test_manual_quarantined_retry_chains_75_books_without_cooldown_while_unattended_throttles(
+    tmp_path: Path, monkeypatch
+):
+    import time
+    import uuid
+    from afterword_engine import jobs as jobs_module
+    from afterword_engine import profiles
+    from afterword_engine.tenancy import profile_scope
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "manual-retry-75.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+    monkeypatch.setattr(jobs_module, "QUALITY_RECOVERY_COOLDOWN_SECONDS", 60)
+    monkeypatch.delenv("AFTERWORD_SECRET_KEY", raising=False)
+
+    profiles.initialize_auth()
+    profiles.create_first_admin("reader", f"cred-{uuid.uuid4().hex}")
+
+    with profile_scope("legacy"):
+        initialize(seed_demo=False)
+        recent_ts = datetime.now(UTC).isoformat()
+        with transaction() as con:
+            con.execute("DELETE FROM jobs")
+            con.execute("DELETE FROM candidate_quality")
+            con.execute("DELETE FROM candidates")
+            src_id = con.execute(
+                "INSERT INTO sources(name, kind, url, enabled) "
+                "VALUES('Retry Feed', 'rss', 'https://example.com/retry.xml', 1) RETURNING id"
+            ).fetchone()[0]
+            for idx in range(75):
+                cid = con.execute(
+                    "INSERT INTO candidates(title, author, description, genres, status, source_id, normalized_key) "
+                    "VALUES(?, ?, 'Desc', '[]', 'recommended', ?, ?) RETURNING id",
+                    (
+                        f"Quarantined Novel {idx}",
+                        f"Author {idx}",
+                        src_id,
+                        f"quarantined novel {idx} author {idx}",
+                    ),
+                ).fetchone()[0]
+                con.execute(
+                    "INSERT OR REPLACE INTO candidate_quality"
+                    "(candidate_id, quality_status, quality_score, audit_version, audited_at, updated_at) "
+                    "VALUES(?, 'quarantine', 0.2, ?, ?, ?)",
+                    (cid, QUALITY_VERSION, recent_ts, recent_ts),
+                )
+            # Also seed an unattended completed recovery row 2s ago to verify manual retry bypasses DB cooldown too.
+            con.execute(
+                "INSERT INTO jobs(id, kind, status, finished_at) VALUES(?, 'candidate_quality_recovery', 'complete', ?)",
+                (str(uuid.uuid4()), recent_ts),
+            )
+
+    batch_sizes: list[int] = []
+
+    async def fake_audit(
+        *,
+        only_pending: bool = False,
+        limit: int | None = None,
+        retry_quarantined: bool = False,
+        quarantine_before: str | None = None,
+        **_kwargs,
+    ):
+        assert only_pending is True
+        assert retry_quarantined is True
+        selected = candidate_quality_audit_candidates(
+            limit=limit or QUALITY_AUDIT_BATCH_SIZE,
+            include_quarantined=True,
+            quarantine_before=quarantine_before,
+        )
+        batch_sizes.append(len(selected))
+        audited_ts = engine_main._utc_audit_timestamp()
+        with transaction() as con:
+            for item in selected:
+                con.execute(
+                    "UPDATE candidate_quality SET quality_status='accepted', quality_score=0.95, audited_at=?, updated_at=? "
+                    "WHERE candidate_id=?",
+                    (audited_ts, audited_ts, item["id"]),
+                )
+        remaining_after = engine_main.candidate_quality_audit_remaining(
+            mode="incremental",
+            include_quarantined=True,
+            quarantine_before=quarantine_before,
+        )
+        return {
+            "audited": len(selected),
+            "accepted": len(selected),
+            "quarantine": 0,
+            "rejected": 0,
+            "deduped": 0,
+            "enriched": 0,
+            "status_changed": len(selected),
+            "remaining": remaining_after,
+        }
+
+    async def fake_refresh_missing_metadata(*_args, **_kwargs):
+        return 0
+
+    async def noop_read_work(*_args, **_kwargs):
+        return {"matched": 0, "remaining": 0}
+
+    async def noop_read_meta(*_args, **_kwargs):
+        return {"refreshed": 0, "remaining": 0}
+
+    async def fake_score_all(*_args, **_kwargs):
+        return 75
+
+    monkeypatch.setattr(
+        engine_main, "refresh_missing_candidate_metadata", fake_refresh_missing_metadata
+    )
+    monkeypatch.setattr(engine_main, "candidate_metadata_refresh_remaining", lambda: 0)
+    monkeypatch.setattr(engine_main, "refresh_read_work_identities", noop_read_work)
+    monkeypatch.setattr(engine_main, "refresh_read_metadata", noop_read_meta)
+    monkeypatch.setattr(engine_main, "audit_candidates", fake_audit)
+    monkeypatch.setattr(engine_main, "score_all", fake_score_all)
+    monkeypatch.setattr("afterword_engine.scoring.score_all", fake_score_all)
+
+    with profile_scope("legacy"):
+        queued = engine_main._queue_candidate_audit(
+            effective_mode=None,
+            effective_retry=True,
+            effective_retry_quarantined=False,
+        )
+    assert queued["remaining"] == 75
+    assert queued["quality_summary"]["audit"]["remaining"] == 75
+    batch_1_id = queued["job_id"]
+
+    async def drain_manual_batches():
+        stop = asyncio.Event()
+        worker = asyncio.create_task(
+            jobs_module.worker_loop(engine_main.handle_job, stop)
+        )
+        try:
+            started_mono = time.monotonic()
+            for _ in range(80):
+                with profile_scope("legacy"):
+                    pending = row(
+                        "SELECT COUNT(*) AS count FROM jobs "
+                        "WHERE kind IN ('candidate_quality_recovery','score') AND status IN ('queued','running')"
+                    )["count"]
+                if pending == 0:
+                    break
+                await asyncio.sleep(0.03)
+            elapsed = time.monotonic() - started_mono
+            assert pending == 0
+            assert elapsed < 4.0
+        finally:
+            stop.set()
+            await asyncio.wait_for(worker, timeout=3)
+
+    asyncio.run(drain_manual_batches())
+
+    assert batch_sizes == [50, 25]
+    with profile_scope("legacy"):
+        b1_row = row("SELECT status, result FROM jobs WHERE id=?", (batch_1_id,))
+        assert b1_row["status"] == "complete"
+        b1_res = json.loads(b1_row["result"])
+        assert b1_res["remaining"] == 25
+        assert b1_res["followup_job_id"] is not None
+        assert b1_res["score_job_id"] is not None
+        b2_row = row(
+            "SELECT status, result FROM jobs WHERE id=?",
+            (b1_res["followup_job_id"],),
+        )
+        assert b2_row["status"] == "complete"
+        b2_res = json.loads(b2_row["result"])
+        assert b2_res["remaining"] == 0
+        assert b2_res["followup_job_id"] is None
+        assert b2_res["scored"] == 75
+
+        # Unattended recovery queued right after must still respect QUALITY_RECOVERY_COOLDOWN_SECONDS.
+        unattended_id = jobs_module.enqueue_job("candidate_quality_recovery")
+        claim_status, _, _, _ = jobs_module._claim_profile_job(
+            "legacy",
+            time.monotonic(),
+            set(),
+            {},
+            {},
+            {},
+            {},
+            set(),
+            None,
+        )
+        assert claim_status == "idle"
+        assert (
+            row("SELECT status FROM jobs WHERE id=?", (unattended_id,))["status"]
+            == "queued"
+        )
+
+
+def test_failed_candidate_quality_recovery_lease_expiry_surfaces_sanitized_sweep_error_and_retry(
+    database, monkeypatch
+):
+    import uuid
+    from afterword_engine import jobs as jobs_module
+    from afterword_engine import quality as quality_module
+
+    recent_ts = datetime.now(UTC).isoformat()
+    with transaction() as con:
+        con.execute("DELETE FROM jobs")
+        con.execute("DELETE FROM candidate_quality")
+        con.execute("DELETE FROM candidates")
+        src_id = con.execute(
+            "INSERT INTO sources(name, kind, url, enabled) "
+            "VALUES('Audit Feed', 'rss', 'https://example.com/audit.xml', 1) RETURNING id"
+        ).fetchone()[0]
+        for idx in range(25):
+            cid = con.execute(
+                "INSERT INTO candidates(title, author, description, genres, status, source_id, normalized_key) "
+                "VALUES(?, ?, 'Desc', '[]', 'recommended', ?, ?) RETURNING id",
+                (
+                    f"Unverified Book {idx}",
+                    f"Writer {idx}",
+                    src_id,
+                    f"unverified book {idx} writer {idx}",
+                ),
+            ).fetchone()[0]
+            con.execute(
+                "INSERT OR REPLACE INTO candidate_quality"
+                "(candidate_id, quality_status, quality_score, audit_version, audited_at, updated_at) "
+                "VALUES(?, 'quarantine', 0.2, ?, ?, ?)",
+                (cid, QUALITY_VERSION, recent_ts, recent_ts),
+            )
+        expired_id = str(uuid.uuid4())
+        con.execute(
+            "INSERT INTO jobs(id, kind, status, lease_token, started_at, heartbeat_at, attempts) "
+            "VALUES(?, 'candidate_quality_recovery', 'running', 'expired-lease', '2000-01-01T00:00:00+00:00', '2000-01-01T00:00:00+00:00', ?)",
+            (expired_id, jobs_module.JOB_MAX_ATTEMPTS),
+        )
+
+    assert jobs_module._reap_abandoned_jobs() == 1
+    sweep = quality_module.get_candidate_quality_sweep_status()
+    assert sweep["status"] == "failed"
+    assert sweep["can_retry"] is True
+    assert sweep["remaining"] == 25
+    assert sweep["quarantined_remaining"] == 25
+    assert sweep["last_error"] == "Job lease expired after maximum attempts"
+
+    # Verify raw credential-bearing job errors in DB are sanitized via safe_error_message.
+    cred_token = uuid.uuid4().hex
+    with transaction() as con:
+        con.execute(
+            "UPDATE jobs SET error=? WHERE id=?",
+            (f"Upstream error fetching https://reader:{cred_token}@catalog.example.com/books", expired_id),
+        )
+    sanitized_sweep = quality_module.get_candidate_quality_sweep_status()
+    assert sanitized_sweep["status"] == "failed"
+    assert sanitized_sweep["can_retry"] is True
+    assert cred_token not in (sanitized_sweep["last_error"] or "")
+
+    # Retrying after a failed candidate_quality_recovery job must queue quarantined recovery with remaining=25.
+    retried = engine_main._queue_candidate_audit(
+        effective_mode=None,
+        effective_retry=True,
+        effective_retry_quarantined=False,
+    )
+    assert retried["retry_quarantined"] is True
+    assert retried["remaining"] == 25
+    assert (
+        row("SELECT kind FROM jobs WHERE id=?", (retried["job_id"],))["kind"]
+        == "candidate_quality_recovery"
+    )

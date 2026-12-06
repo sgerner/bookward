@@ -6,6 +6,7 @@ export type CatalogAuditStatus = {
   batch_size: number;
   subbatch_size: number;
   remaining: number;
+  quarantined_remaining?: number;
   progress: number;
   started_at: string | null;
   completed_at: string | null;
@@ -90,6 +91,12 @@ export function normalizeCatalogQuality(raw: unknown): CatalogQuality {
     auditRaw.remaining >= 0
       ? Math.floor(auditRaw.remaining)
       : 0;
+  const quarantinedRemaining =
+    typeof auditRaw.quarantined_remaining === "number" &&
+    Number.isFinite(auditRaw.quarantined_remaining) &&
+    auditRaw.quarantined_remaining >= 0
+      ? Math.floor(auditRaw.quarantined_remaining)
+      : undefined;
   const progress =
     typeof auditRaw.progress === "number" && Number.isFinite(auditRaw.progress)
       ? Math.max(0, Math.min(1, auditRaw.progress))
@@ -173,6 +180,9 @@ export function normalizeCatalogQuality(raw: unknown): CatalogQuality {
       batch_size: batchSize,
       subbatch_size: subbatchSize,
       remaining,
+      ...(quarantinedRemaining !== undefined
+        ? { quarantined_remaining: quarantinedRemaining }
+        : {}),
       progress,
       started_at:
         typeof auditRaw.started_at === "string" && auditRaw.started_at

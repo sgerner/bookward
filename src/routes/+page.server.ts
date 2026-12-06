@@ -2733,6 +2733,7 @@ export const actions: Actions = {
       const queuedIds = collectQueuedJobIds(
         result.job_ids?.metadata,
         result.job_ids?.read_metadata,
+        result.job_ids?.candidate_quality_recovery,
       );
       if (result.validation_status === "deferred") {
         return {
@@ -2880,11 +2881,39 @@ export const actions: Actions = {
         { method: "POST", body: "{}" },
       );
       const job = await waitForJob(result.job_id, 20);
-      if (job.status === "complete")
+      if (job.status === "complete") {
+        let skipped = false;
+        let followupJobId: string | null = null;
+        if (job.result) {
+          try {
+            const parsed = JSON.parse(job.result) as {
+              skipped?: unknown;
+              followup_job_id?: unknown;
+            };
+            skipped = Boolean(parsed?.skipped);
+            followupJobId = normalizeQueuedJobId(parsed?.followup_job_id);
+          } catch {
+            // A malformed optional result should not fail a completed rebuild.
+          }
+        }
+        if (skipped) {
+          if (followupJobId)
+            return {
+              message: `Embedding rebuild is still running (${followupJobId.slice(0, 8)}).`,
+              job_id: followupJobId,
+              pending: true,
+              reloadWorkspace: false,
+            };
+          return {
+            message: "Embedding rebuild was superseded by a newer update.",
+            reloadWorkspace: false,
+          };
+        }
         return {
           message: "Embeddings rebuilt and recommendations refreshed.",
           reloadWorkspace: true,
         };
+      }
       if (job.status === "failed")
         return fail(502, {
           message: sanitizeJobError(job.error) || "Embedding rebuild failed.",
@@ -3028,8 +3057,10 @@ export const actions: Actions = {
       return fail(engineStatus(error), { message: message(error) });
     }
   },
-  retryCatalogAudit: async () => {
+  retryCatalogAudit: async (event) => {
     try {
+      const form = event?.request ? await event.request.formData() : null;
+      const retryQuarantined = form?.get("retryQuarantined") === "true";
       const queued = await engine<{
         job_id: string;
         mode?: string;
@@ -3037,7 +3068,9 @@ export const actions: Actions = {
         quality_summary?: unknown;
       }>("/api/candidates/audit", {
         method: "POST",
-        body: JSON.stringify({ retry: true }),
+        body: JSON.stringify(
+          retryQuarantined ? { retry_quarantined: true } : { retry: true },
+        ),
       });
       const job = await waitForJob(queued.job_id, 2, 250);
       if (job.status === "failed")
@@ -3082,8 +3115,12 @@ export const actions: Actions = {
           followupJobIds,
         );
       }
+      const retryMessage =
+        retryQuarantined && typeof queued.remaining === "number"
+          ? `Quarantined book retry queued in bounded 50-book batches (${queued.remaining} book${queued.remaining === 1 ? "" : "s"} remaining).`
+          : `Catalog audit retry queued (${queued.job_id.slice(0, 8)}).`;
       return {
-        message: `Catalog audit retry queued (${queued.job_id.slice(0, 8)}).`,
+        message: retryMessage,
         job_id: queued.job_id,
         pending: true,
         reloadWorkspace: false,
@@ -3102,7 +3139,7 @@ export const actions: Actions = {
                   : {}),
                 job_id: queued.job_id,
                 last_error: null,
-                can_retry: false,
+                ...(!retryQuarantined ? { can_retry: false } : {}),
               },
             },
       };

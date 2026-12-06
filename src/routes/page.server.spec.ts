@@ -8888,4 +8888,118 @@ describe("page actions", () => {
     expect(emptyPeriod.digestPreview.requested).toBe(false);
     expect(requestedPaths.some((p) => p.includes("/api/digest/review"))).toBe(false);
     expect(requestedPaths.some((p) => p.includes("/api/digest/preview"))).toBe(false);  });
+  it("treats skipped rebuildEmbeddings completions as pending work when followup_job_id exists and chains 75-book retryCatalogAudit handoffs", async () => {
+    const fetchMock = vi
+      .fn()
+      // 1) POST /api/embeddings/rebuild
+      .mockResolvedValueOnce(
+        Response.json({ job_id: "11111111-1111-4111-8111-111111111111" }),
+      )
+      // 2) GET /api/jobs/11111111... -> complete with skipped + followup_job_id
+      .mockResolvedValueOnce(
+        Response.json({
+          id: "11111111-1111-4111-8111-111111111111",
+          kind: "rebuild_embeddings",
+          status: "complete",
+          result: JSON.stringify({
+            embeddings: 0,
+            scored: 0,
+            skipped: "superseded_embedding_target",
+            followup_job_id: "22222222-2222-4222-8222-222222222222",
+          }),
+        }),
+      )
+      // 3) POST /api/embeddings/rebuild (skipped without followup_job_id)
+      .mockResolvedValueOnce(
+        Response.json({ job_id: "33333333-3333-4333-8333-333333333333" }),
+      )
+      // 4) GET /api/jobs/33333333... -> complete with skipped and no followup_job_id
+      .mockResolvedValueOnce(
+        Response.json({
+          id: "33333333-3333-4333-8333-333333333333",
+          kind: "rebuild_embeddings",
+          status: "complete",
+          result: JSON.stringify({
+            embeddings: 0,
+            scored: 0,
+            skipped: "superseded_by_queued_job",
+          }),
+        }),
+      )
+      // 5) POST /api/candidates/audit (75 quarantined books retry)
+      .mockResolvedValueOnce(
+        Response.json({
+          job_id: "44444444-4444-4444-8444-444444444444",
+          mode: "incremental",
+          retry_quarantined: true,
+          remaining: 75,
+        }),
+      )
+      // 6) GET /api/jobs/44444444... -> batch 1 complete with 25 remaining, followup_job_id, score_job_id
+      .mockResolvedValueOnce(
+        Response.json({
+          id: "44444444-4444-4444-8444-444444444444",
+          kind: "candidate_quality_recovery",
+          status: "complete",
+          result: JSON.stringify({
+            audited: 50,
+            remaining: 25,
+            followup_job_id: "55555555-5555-4555-8555-555555555555",
+            score_job_id: "66666666-6666-4666-8666-666666666666",
+            quality_summary: {
+              statuses: [
+                { quality_status: "accepted", count: 50 },
+                { quality_status: "quarantine", count: 25 },
+              ],
+              identifiers: { total: 75, with_isbn13: 50, with_catalog_match: 50 },
+              flags: {},
+              version: "candidate-quality-v6",
+              audit: {
+                status: "queued",
+                active: true,
+                mode: "incremental",
+                last_mode: null,
+                batch_size: 50,
+                subbatch_size: 10,
+                remaining: 25,
+                quarantined_remaining: 25,
+                progress: 0,
+                started_at: null,
+                completed_at: null,
+                job_id: "55555555-5555-4555-8555-555555555555",
+                last_error: null,
+                can_retry: false,
+              },
+            },
+          }),
+        }),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const chainedRebuild = await actions.rebuildEmbeddings!({} as never);
+    expect(chainedRebuild).toEqual({
+      message: "Embedding rebuild is still running (22222222).",
+      job_id: "22222222-2222-4222-8222-222222222222",
+      pending: true,
+      reloadWorkspace: false,
+    });
+
+    const skippedWithoutFollowup = await actions.rebuildEmbeddings!({} as never);
+    expect(skippedWithoutFollowup).toEqual({
+      message: "Embedding rebuild was superseded by a newer update.",
+      reloadWorkspace: false,
+    });
+
+    const retryBatch = await actions.retryCatalogAudit!({} as never);
+    expect(retryBatch).toMatchObject({
+      message:
+        "Catalog audit retry batch finished; 25 books remaining in the background.",
+      reloadWorkspace: false,
+      job_id: "55555555-5555-4555-8555-555555555555",
+      job_ids: [
+        "55555555-5555-4555-8555-555555555555",
+        "66666666-6666-4666-8666-666666666666",
+      ],
+    });
+  });
 });

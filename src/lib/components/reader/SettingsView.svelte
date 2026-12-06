@@ -698,6 +698,14 @@
   const catalogOutageQuarantineCount = $derived(
     getQuarantinedOutageCount(catalogQuality),
   );
+  const eligibleQuarantinedCount = $derived(
+    catalogAudit.quarantined_remaining ?? catalogStatusCounts.quarantine,
+  );
+  const canRetryCatalogChecks = $derived(
+    eligibleQuarantinedCount > 0 ||
+      catalogAudit.status === "failed" ||
+      catalogAudit.can_retry,
+  );
   const catalogAuditPercent = $derived(
     Math.round(Math.max(0, Math.min(1, catalogAudit.progress)) * 100),
   );
@@ -2156,8 +2164,8 @@
           <button
             class="btn btn-sm min-h-9 preset-tonal-secondary"
             type="submit"
-            disabled={catalogAudit.active}
-            aria-disabled={isPending("catalog-audit-retry") || isCatalogAuditActive}
+            disabled={isCatalogAuditActive}
+            aria-disabled={isPending("catalog-audit-retry") || isPending("catalog-audit-incremental") || isPending("catalog-audit-full") || isCatalogAuditActive}
             aria-busy={isPending("catalog-audit-retry")}
           >
             {#if isPending("catalog-audit-retry")}<RefreshCw
@@ -2220,7 +2228,7 @@
           class="btn btn-reflow min-h-11 w-full preset-filled-primary-500"
           type="submit"
           disabled={catalogAudit.active}
-          aria-disabled={isPending("catalog-audit-incremental") || isPending("catalog-audit-full") || isCatalogAuditActive}
+          aria-disabled={isPending("catalog-audit-incremental") || isPending("catalog-audit-full") || isPending("catalog-audit-retry") || isCatalogAuditActive}
           aria-busy={isPending("catalog-audit-incremental")}
         >
           {#if isPending("catalog-audit-incremental") || (isCatalogAuditActive && catalogAudit.mode === "incremental")}<RefreshCw
@@ -2240,7 +2248,7 @@
           class="btn btn-reflow min-h-11 w-full preset-tonal-secondary"
           type="submit"
           disabled={catalogAudit.active && catalogAudit.mode === "full"}
-          aria-disabled={isPending("catalog-audit-full") || isPending("catalog-audit-incremental") || (isCatalogAuditActive && catalogAudit.mode === "full")}
+          aria-disabled={isPending("catalog-audit-full") || isPending("catalog-audit-incremental") || isPending("catalog-audit-retry") || (isCatalogAuditActive && catalogAudit.mode === "full")}
           aria-busy={isPending("catalog-audit-full")}
         >
           {#if isPending("catalog-audit-full") || (isCatalogAuditActive && catalogAudit.mode === "full")}<RefreshCw
@@ -2250,6 +2258,26 @@
         </button>
       </form>
     </div>
+    <form
+      class="mt-2"
+      method="POST"
+      action="?/retryCatalogAudit"
+      use:enhance={setPending("catalog-audit-retry")}
+    >
+      <ProfileField profileId={data.user?.profile_id} view={activeView} />
+      <button
+        class="btn btn-reflow min-h-11 w-full preset-tonal-secondary"
+        type="submit"
+        disabled={isCatalogAuditActive || !canRetryCatalogChecks}
+        aria-disabled={isPending("catalog-audit-retry") || isPending("catalog-audit-incremental") || isPending("catalog-audit-full") || isCatalogAuditActive || !canRetryCatalogChecks}
+        aria-busy={isPending("catalog-audit-retry")}
+      >
+        {#if isPending("catalog-audit-retry")}<RefreshCw
+            size={16}
+            class="animate-spin"
+          />{:else}<RefreshCw size={16} />{/if} Retry failed checks
+      </button>
+    </form>
   </section>
   <section
     in:fly={{

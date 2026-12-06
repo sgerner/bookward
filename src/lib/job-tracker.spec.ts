@@ -3,6 +3,7 @@ import {
 	JOB_MAX_CONCURRENT_POLLS,
 	JOB_MAX_CONSECUTIVE_POLL_ERRORS,
 	JOB_POLL_INTERVAL_MS,
+	createActionJobCoordinator,
 	createJobTracker,
 	extractQueuedJobIds,
 	formatCompletedJobNotice,
@@ -1078,6 +1079,197 @@ describe('job-tracker', () => {
 		]);
 		expect(tracker.getState().scoringActive).toBe(false);
 		expect(pendingClearedCount).toBe(0);
+	});
+	it('chains superseded and coalesced rebuild_embeddings and score follow-ups without premature notices or Discover resets, and announces multi-batch recovery once', async () => {
+		const SUPERSEDED_REBUILD_UUID = '10000000-0000-4000-8000-000000000001';
+		const REPLACEMENT_REBUILD_UUID = '10000000-0000-4000-8000-000000000002';
+		const COALESCED_SCORE_UUID = '10000000-0000-4000-8000-000000000003';
+		const REPLACEMENT_SCORE_UUID = '10000000-0000-4000-8000-000000000004';
+		const RECOVERY_B1_UUID = '10000000-0000-4000-8000-000000000005';
+		const RECOVERY_B2_UUID = '10000000-0000-4000-8000-000000000006';
+		const RECOVERY_SCORE_UUID = '10000000-0000-4000-8000-000000000007';
+
+		const completionNotices: string[] = [];
+		const discoverRefreshes: Array<{ resetPagination: boolean; refreshDecisions: boolean }> = [];
+		let scoreInvalidations = 0;
+
+		const fetchMock = vi
+			.fn()
+			// 1) Superseded rebuild_embeddings hands off to REPLACEMENT_REBUILD_UUID
+			.mockResolvedValueOnce(
+				Response.json({
+					id: SUPERSEDED_REBUILD_UUID,
+					kind: 'rebuild_embeddings',
+					status: 'complete',
+					result: {
+						embeddings: 0,
+						scored: 0,
+						skipped: 'superseded_embedding_target',
+						followup_job_id: REPLACEMENT_REBUILD_UUID
+					},
+					error: null
+				})
+			)
+			// 2) Replacement rebuild completes cleanly
+			.mockResolvedValueOnce(
+				Response.json({
+					id: REPLACEMENT_REBUILD_UUID,
+					kind: 'rebuild_embeddings',
+					status: 'complete',
+					result: { embeddings: 12, scored: 6 },
+					error: null
+				})
+			)
+			// 3) Coalesced score job hands off to REPLACEMENT_SCORE_UUID
+			.mockResolvedValueOnce(
+				Response.json({
+					id: COALESCED_SCORE_UUID,
+					kind: 'score',
+					status: 'complete',
+					result: {
+						scored: 0,
+						digest_job_id: null,
+						skipped: 'superseded_by_queued_job',
+						followup_job_id: REPLACEMENT_SCORE_UUID
+					},
+					error: null
+				})
+			)
+			// 4) Replacement score job completes cleanly
+			.mockResolvedValueOnce(
+				Response.json({
+					id: REPLACEMENT_SCORE_UUID,
+					kind: 'score',
+					status: 'complete',
+					result: { scored: 6, digest_job_id: null },
+					error: null
+				})
+			)
+			// 5) Multi-batch candidate_quality_recovery: batch 1 -> batch 2 + score
+			.mockResolvedValueOnce(
+				Response.json({
+					id: RECOVERY_B1_UUID,
+					kind: 'candidate_quality_recovery',
+					status: 'complete',
+					result: {
+						audited: 50,
+						remaining: 25,
+						status_changed: 50,
+						followup_job_id: RECOVERY_B2_UUID,
+						score_job_id: RECOVERY_SCORE_UUID
+					},
+					error: null
+				})
+			)
+			// 6) Batch 2 + batch 1 score complete
+			.mockResolvedValueOnce(
+				Response.json({
+					id: RECOVERY_B2_UUID,
+					kind: 'candidate_quality_recovery',
+					status: 'complete',
+					result: {
+						audited: 25,
+						remaining: 0,
+						status_changed: 25,
+						scored: 75,
+						followup_job_id: null,
+						score_job_id: null
+					},
+					error: null
+				})
+			)
+			.mockResolvedValueOnce(
+				Response.json({
+					id: RECOVERY_SCORE_UUID,
+					kind: 'score',
+					status: 'complete',
+					result: { scored: 50, digest_job_id: null },
+					error: null
+				})
+			);
+
+		let coordinator!: ReturnType<typeof createActionJobCoordinator>;
+		const tracker = createJobTracker({
+			fetchImpl: fetchMock as unknown as typeof fetch,
+			onCompletionNotice: (msg) => completionNotices.push(msg),
+			onSettled: async (batch) => {
+				await coordinator.handleSettledBatch(batch);
+			}
+		});
+		coordinator = createActionJobCoordinator({
+			getActiveView: () => 'discover',
+			getTrackerState: () => tracker.getState(),
+			pollActiveJobs: () => tracker.pollNow(),
+			applyDelta: () => {},
+			refreshDiscoverWorkspace: async (opts: {
+				resetPagination: boolean;
+				refreshDecisions: boolean;
+			}) => {
+				discoverRefreshes.push(opts);
+			},
+			invalidateReadingHistoryScores: () => {
+				scoreInvalidations += 1;
+			}
+		});
+
+		// Superseded rebuild_embeddings: holds scoringActive & rebuildEmbeddingsRunning, emits 0 notices/refreshes until replacement finishes
+		tracker.track({
+			jobIds: [SUPERSEDED_REBUILD_UUID],
+			actionKey: 'rebuild-embeddings',
+			announceCompletion: true
+		});
+		await vi.advanceTimersByTimeAsync(JOB_POLL_INTERVAL_MS);
+		expect(completionNotices).toEqual([]);
+		expect(discoverRefreshes).toEqual([]);
+		expect(scoreInvalidations).toBe(0);
+		expect(tracker.getState().rebuildEmbeddingsRunning).toBe(true);
+		expect(tracker.getState().scoringActive).toBe(true);
+
+		await vi.advanceTimersByTimeAsync(JOB_POLL_INTERVAL_MS);
+		expect(completionNotices).toEqual(['Embeddings rebuilt and recommendations refreshed.']);
+		expect(discoverRefreshes).toEqual([{ resetPagination: true, refreshDecisions: false }]);
+		expect(scoreInvalidations).toBe(1);
+		expect(tracker.getState().rebuildEmbeddingsRunning).toBe(false);
+		expect(tracker.getState().scoringActive).toBe(false);
+
+		// Coalesced score job: suppresses premature pagination reset while replacement is active
+		const fence = coordinator.beginScoreMutation('history-delete');
+		tracker.track({
+			jobIds: [COALESCED_SCORE_UUID],
+			actionKey: 'history-delete',
+			trackedSeq: fence.seq
+		});
+		fence.finish();
+
+		await vi.advanceTimersByTimeAsync(JOB_POLL_INTERVAL_MS);
+		expect(discoverRefreshes).toHaveLength(1);
+		expect(tracker.getState().scoringActive).toBe(true);
+
+		await vi.advanceTimersByTimeAsync(JOB_POLL_INTERVAL_MS);
+		expect(tracker.getState().scoringActive).toBe(false);
+		expect(discoverRefreshes).toEqual([
+			{ resetPagination: true, refreshDecisions: false },
+			{ resetPagination: true, refreshDecisions: false }
+		]);
+
+		// Multi-batch candidate_quality_recovery: announces completion once after batch 2
+		tracker.track({
+			jobIds: [RECOVERY_B1_UUID],
+			actionKey: 'catalog-audit-retry',
+			kindHint: 'candidate_quality_recovery',
+			announceCompletion: true
+		});
+		await vi.advanceTimersByTimeAsync(JOB_POLL_INTERVAL_MS);
+		expect(completionNotices).toEqual(['Embeddings rebuilt and recommendations refreshed.']);
+		expect(tracker.getState().catalogAuditRunning).toBe(true);
+
+		await vi.advanceTimersByTimeAsync(JOB_POLL_INTERVAL_MS);
+		expect(completionNotices).toEqual([
+			'Embeddings rebuilt and recommendations refreshed.',
+			'Catalog audit complete and recommendations queued for refresh.'
+		]);
+		expect(tracker.getState().catalogAuditRunning).toBe(false);
+		expect(tracker.getState().scoringActive).toBe(false);
 
 		tracker.destroy();
 	});
