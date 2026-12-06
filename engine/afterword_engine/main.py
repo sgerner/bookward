@@ -3060,6 +3060,7 @@ class GoodreadsRSSSettingsIn(BaseModel):
 
 class SourcePreviewIn(UrlIn):
     filters: SourceFilters = Field(default_factory=SourceFilters)
+    lifecycle: Literal["permanent", "one_time"] = "permanent"
 
 
 def _normalize_optional_run_id(value: Any) -> Any:
@@ -9696,8 +9697,21 @@ async def goodreads_rss(payload: UrlIn):
 @app.post("/api/sources/preview")
 async def source_preview(payload: SourcePreviewIn):
     _reject_inline_nyt_key(str(payload.url))
-    try: return await preview_source(str(payload.url), payload.filters.model_dump())
-    except (ValueError,httpx.HTTPError) as exc: raise HTTPException(400,safe_error_message(exc))
+    preview_params = inspect.signature(preview_source).parameters
+    preview_kwargs: dict[str, Any] = {}
+    if "lifecycle" in preview_params or any(
+        param.kind == inspect.Parameter.VAR_KEYWORD
+        for param in preview_params.values()
+    ):
+        preview_kwargs["lifecycle"] = payload.lifecycle
+    try:
+        return await preview_source(
+            str(payload.url),
+            payload.filters.model_dump(),
+            **preview_kwargs,
+        )
+    except (ValueError, httpx.HTTPError) as exc:
+        raise HTTPException(400, safe_error_message(exc))
 
 def _reject_inline_nyt_key(url: str):
     parsed = urlparse(url)

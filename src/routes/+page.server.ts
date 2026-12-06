@@ -641,6 +641,79 @@ const comparableSourceUrl = (value: string) => {
     return value.trim();
   }
 };
+const sanitizeSourceLabel = (raw: string): string => {
+  let out = "";
+  let prevSpace = true;
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    const isIllegalControl =
+      code <= 0x08 ||
+      code === 0x0b ||
+      code === 0x0c ||
+      (code >= 0x0e && code <= 0x1f) ||
+      code === 0x7f;
+    const ch = isIllegalControl ? " " : raw[i];
+    if (
+      ch === " " ||
+      ch === "\t" ||
+      ch === "\n" ||
+      ch === "\r" ||
+      ch === "\f" ||
+      ch === "\v"
+    ) {
+      if (!prevSpace) {
+        out += " ";
+        prevSpace = true;
+      }
+    } else {
+      out += ch;
+      prevSpace = false;
+    }
+  }
+  return out.trim().slice(0, 100).trim();
+};
+const resolveDefaultSourceName = (rawTitle: unknown, sourceUrl: string): string => {
+  if (typeof rawTitle === "string") {
+    const cleanedTitle = sanitizeSourceLabel(rawTitle);
+    if (cleanedTitle.length >= 2) return cleanedTitle;
+  }
+  try {
+    let host = new URL(sourceUrl).hostname.toLowerCase();
+    while (host.endsWith(".")) {
+      host = host.slice(0, -1);
+    }
+    if (host.startsWith("www.") && host.length > 4) {
+      host = host.slice(4);
+    }
+    const cleanedHost = sanitizeSourceLabel(host);
+    if (cleanedHost.length >= 2) return cleanedHost;
+  } catch {
+    // Fall through to generic label.
+  }
+  return "Book feed";
+};
+const normalizePreviewSampleItems = (
+  rawSample: unknown,
+): Array<{ title: string; author: string }> => {
+  if (!Array.isArray(rawSample)) return [];
+  const items: Array<{ title: string; author: string }> = [];
+  for (const entry of rawSample) {
+    if (!entry || typeof entry !== "object") continue;
+    const candidate = entry as { title?: unknown; author?: unknown };
+    if (typeof candidate.title !== "string") continue;
+    const title = candidate.title.trim().slice(0, 500);
+    if (!title) continue;
+    const rawAuthor =
+      typeof candidate.author === "string" ? candidate.author.trim() : "";
+    const author =
+      rawAuthor && rawAuthor.toLowerCase() !== "unknown author"
+        ? rawAuthor.slice(0, 300)
+        : "";
+    items.push({ title, author });
+    if (items.length >= 5) break;
+  }
+  return items;
+};
 const message = (error: unknown) =>
   error instanceof Error
     ? error.message
@@ -1507,17 +1580,22 @@ export const actions: Actions = {
     const confirmZeroMatch = ["1", "true"].includes(formText(data, "confirmZeroMatch").toLowerCase());
     if (!url.success || !label.success)
       return fail(400, { message: "Add a valid name and public URL." });
-    const name = label.data ?? new URL(url.data).hostname.replace(/^www\./i, "");
     try {
       const preview = await engine<{
         count: number;
         raw_count?: number;
         untagged_count?: number;
         url?: string;
+        title?: string;
       }>("/api/sources/preview", {
         method: "POST",
-        body: JSON.stringify({ url: url.data, filters }),
+        body: JSON.stringify({
+          url: url.data,
+          filters,
+          ...(lifecycle === "one_time" ? { lifecycle } : {}),
+        }),
       });
+      const name = label.data ?? resolveDefaultSourceName(preview.title, url.data);
       const untaggedCount =
         typeof preview.untagged_count === "number" ? preview.untagged_count : 0;
       const rawCount =
@@ -1734,7 +1812,13 @@ export const actions: Actions = {
           "/api/sources/preview",
           {
             method: "POST",
-            body: JSON.stringify({ url: url.data, filters }),
+            body: JSON.stringify({
+              url: url.data,
+              filters,
+              ...(current.lifecycle === "one_time"
+                ? { lifecycle: "one_time" }
+                : {}),
+            }),
           },
         );
         const untaggedCount =
@@ -1872,12 +1956,15 @@ export const actions: Actions = {
     const excludeGenresRaw = formText(data, "excludeGenres");
     const submittedUrlRaw = formText(data, "url");
     const currentUrlRaw = formText(data, "currentUrl");
+    const submittedLifecycleRaw = formText(data, "lifecycle");
     const intent = formText(data, "intent") || "save";
     const confirmZeroMatch = ["1", "true"].includes(
       formText(data, "confirmZeroMatch").toLowerCase(),
     );
 
     let targetUrl = "";
+    let previewLifecycle: "permanent" | "one_time" =
+      submittedLifecycleRaw === "one_time" ? "one_time" : "permanent";
     let skipLivePreview = false;
     if (submittedUrlRaw) {
       const parsedUrl = urlSchema.safeParse(submittedUrlRaw);
@@ -1892,6 +1979,9 @@ export const actions: Actions = {
         const sources = await engine<Overview["sources"]>("/api/sources");
         const existing = sources.find((item) => item.id === id.data);
         if (!existing) return fail(404, { message: "Source not found." });
+        if (existing.lifecycle === "one_time") {
+          previewLifecycle = "one_time";
+        }
         if (existing.kind === "association" || existing.kind === "builtin") {
           skipLivePreview = true;
         } else {
@@ -1910,6 +2000,7 @@ export const actions: Actions = {
           raw_count?: number;
           untagged_count?: number;
           url?: string;
+          sample?: Array<{ title?: unknown; author?: unknown }>;
         }>(
           "/api/sources/preview",
           {
@@ -1917,6 +2008,9 @@ export const actions: Actions = {
             body: JSON.stringify({
               url: targetUrl,
               filters,
+              ...(previewLifecycle === "one_time"
+                ? { lifecycle: "one_time" }
+                : {}),
             }),
           },
         );
@@ -1934,6 +2028,7 @@ export const actions: Actions = {
             : preview.count + previewUntaggedCount;
 
         if (intent === "preview") {
+          const sample = normalizePreviewSampleItems(preview.sample);
           const messageText =
             hasIncludeGenres && previewUntaggedCount > 0 && previewRawCount > 0
               ? previewCount === 0
@@ -1954,6 +2049,7 @@ export const actions: Actions = {
               untaggedCount: previewUntaggedCount,
               includeGenres: includeGenresRaw,
               excludeGenres: excludeGenresRaw,
+              sample,
             },
           };
         }
