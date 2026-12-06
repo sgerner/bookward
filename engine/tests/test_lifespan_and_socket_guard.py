@@ -17,7 +17,7 @@ from afterword_engine import main as main_module
 from afterword_engine import profiles
 from afterword_engine.api_tokens import generate_api_token, legacy_hash_api_token
 from afterword_engine.config import Settings, settings
-from afterword_engine.covers import OPEN_LIBRARY_SEARCH
+from afterword_engine.covers import METADATA_NORMALIZATION_VERSION, OPEN_LIBRARY_SEARCH
 from afterword_engine.database import connect, initialize, transaction
 from afterword_engine.main import app
 from afterword_engine.quality import QUALITY_VERSION, audit_candidates
@@ -500,14 +500,23 @@ def test_uvicorn_sigterm_during_active_score_exits_zero_and_requeues_without_tou
                     "INSERT INTO reads(title,author,rating,source) VALUES('Dune','Frank Herbert',5,'test')"
                 )
                 cid = con.execute(
-                    "INSERT INTO candidates(title,author,source_url,source_id,status,normalized_key) "
-                    "VALUES('Hyperion','Dan Simmons','https://example.com/hyperion',?,'new','hyperion-dan-simmons')",
+                    "INSERT INTO candidates("
+                    "title,author,description,cover_url,release_date,genres,"
+                    "source_url,source_id,status,normalized_key"
+                    ") VALUES("
+                    "'Hyperion','Dan Simmons','A pilgrimage to the Time Tombs.',"
+                    "'https://covers.openlibrary.org/b/id/12345-L.jpg','1989',"
+                    "'[\"Science Fiction\"]','https://example.com/hyperion',?,'new',"
+                    "'hyperion-dan-simmons'"
+                    ")",
                     (source_id,),
                 ).lastrowid
                 con.execute(
-                    "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.9,audit_version=? "
+                    "UPDATE candidate_quality "
+                    "SET quality_status='accepted',quality_score=0.9,audit_version=?,"
+                    "metadata_version=?,metadata_checked_at=? "
                     "WHERE candidate_id=?",
-                    (QUALITY_VERSION, cid),
+                    (QUALITY_VERSION, METADATA_NORMALIZATION_VERSION, fresh_now, cid),
                 )
                 # Pre-insert an unowned running job from another healthy worker; neither startup
                 # nor SIGTERM shutdown may reclaim it before its 300-second lease expires.
@@ -541,16 +550,31 @@ def test_uvicorn_sigterm_during_active_score_exits_zero_and_requeues_without_tou
         )
         env.pop("AFTERWORD_SECRET_KEY", None)
 
+        subprocess_bootstrap = (
+            "import signal, sys, uvicorn, httpcore._backends.anyio as ha, httpcore._backends.sync as hs\n"
+            "from tests.conftest import _is_loopback_host\n"
+            "_orig_async = ha.AnyIOBackend.connect_tcp\n"
+            "_orig_sync = hs.SyncBackend.connect_tcp\n"
+            "async def _guarded_async(self, host, port, *a, **kw):\n"
+            "    if not _is_loopback_host(host):\n"
+            "        raise RuntimeError(f'Blocked non-loopback connection to {host}:{port}')\n"
+            "    return await _orig_async(self, host, port, *a, **kw)\n"
+            "def _guarded_sync(self, host, port, *a, **kw):\n"
+            "    if not _is_loopback_host(host):\n"
+            "        raise RuntimeError(f'Blocked non-loopback connection to {host}:{port}')\n"
+            "    return _orig_sync(self, host, port, *a, **kw)\n"
+            "ha.AnyIOBackend.connect_tcp = _guarded_async\n"
+            "hs.SyncBackend.connect_tcp = _guarded_sync\n"
+            "signal.signal(signal.SIGTERM, lambda *_: None)\n"
+            "sys.exit(uvicorn.main())\n"
+        )
+
         engine_dir = Path(__file__).resolve().parents[1]
         proc = subprocess.Popen(
             [
                 sys.executable,
                 "-c",
-                (
-                    "import signal, sys, uvicorn; "
-                    "signal.signal(signal.SIGTERM, lambda *_: None); "
-                    "sys.exit(uvicorn.main())"
-                ),
+                subprocess_bootstrap,
                 "afterword_engine.main:app",
                 "--host",
                 "127.0.0.1",
@@ -566,7 +590,7 @@ def test_uvicorn_sigterm_during_active_score_exits_zero_and_requeues_without_tou
             text=True,
         )
         try:
-            health_deadline = time.monotonic() + 10.0
+            health_deadline = time.monotonic() + 15.0
             healthy = False
             while time.monotonic() < health_deadline:
                 if proc.poll() is not None:
@@ -585,12 +609,12 @@ def test_uvicorn_sigterm_during_active_score_exits_zero_and_requeues_without_tou
             score_resp = httpx.post(
                 f"http://127.0.0.1:{uvicorn_port}/api/v1/score",
                 headers={"Authorization": f"Bearer {api_token}"},
-                timeout=5.0,
+                timeout=10.0,
             )
             assert score_resp.status_code == 200
             score_job_id = score_resp.json()["job_id"]
 
-            assert embed_request_started.wait(timeout=5.0), (
+            assert embed_request_started.wait(timeout=10.0), (
                 "Active score job never reached mock embedding endpoint"
             )
 
