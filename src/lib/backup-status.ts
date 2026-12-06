@@ -6,6 +6,7 @@ export type BackupSnapshot = {
   reads_count?: number | null;
   shortlist_count?: number | null;
   sources_count?: number | null;
+  unreadable_secrets_count?: number | null;
 };
 
 export type BackupStatus = {

@@ -47,6 +47,13 @@ export function resolvePendingActionFallback(
 			() => formElement?.closest?.('details')?.querySelector<HTMLElement>('summary') ?? null
 		];
 	}
+	if (key === 'clear-nyt-key' || key === 'clear-librarything-key') {
+		return [
+			'[data-unreadable-credentials-warning] button[type="submit"]:not(:disabled)',
+			'#backup-recovery button[type="submit"]:not(:disabled)',
+			'#backup-recovery'
+		];
+	}
 	if (key === 'goodreads-rss' || key === 'librarr' || key === 'source') {
 		return () =>
 			formElement?.querySelector<HTMLElement>('button[type="submit"]:not(:disabled)') ?? null;

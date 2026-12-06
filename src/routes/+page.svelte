@@ -3165,6 +3165,10 @@
       String(formData.get(name) ?? "").trim().length > 0;
     if (actionKey === "goodreads-rss") {
       resolved.add("goodreads_rss_url");
+    } else if (actionKey === "clear-nyt-key") {
+      resolved.add("nyt_api_key");
+    } else if (actionKey === "clear-librarything-key") {
+      resolved.add("association_librarything_api_key");
     } else if (actionKey === "librarr") {
       if (
         hasText("apiKey") ||

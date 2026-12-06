@@ -804,6 +804,13 @@
     new Set(profile.unreadable_secrets ?? []),
   );
   const hasUnreadableSecret = (key: string) => unreadableSecretSet.has(key);
+  const hasUnreadableNyt = $derived(unreadableSecretSet.has("nyt_api_key"));
+  const hasUnreadableLibraryThing = $derived(
+    unreadableSecretSet.has("association_librarything_api_key"),
+  );
+  const hiddenUnreadableCount = $derived(
+    Number(hasUnreadableNyt) + Number(hasUnreadableLibraryThing),
+  );
   const hasUnreadableDigestDiscord = $derived(
     unreadableSecretSet.has("digest_discord_webhook_url"),
   );
@@ -1134,6 +1141,7 @@
     reads_count?: number | null;
     shortlist_count?: number | null;
     sources_count?: number | null;
+    unreadable_secrets_count?: number | null;
   }) {
     const parts: string[] = [];
     if (typeof backup.reads_count === "number") {
@@ -1147,6 +1155,14 @@
     if (typeof backup.sources_count === "number") {
       parts.push(
         `${backup.sources_count} ${backup.sources_count === 1 ? "source" : "sources"}`,
+      );
+    }
+    if (
+      typeof backup.unreadable_secrets_count === "number" &&
+      backup.unreadable_secrets_count > 0
+    ) {
+      parts.push(
+        `${backup.unreadable_secrets_count} unreadable ${backup.unreadable_secrets_count === 1 ? "key" : "keys"} tolerated`,
       );
     }
     return parts.join(" · ");
@@ -1277,6 +1293,80 @@
     />
     {#if backupStatus.last_error && (!restoreFenced || backupStatus.last_error !== restoreFenceDetail)}
       <p class="mb-4 border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm">{backupStatus.last_error}</p>
+    {/if}
+
+    {#if hiddenUnreadableCount > 0}
+      <div
+        class="mb-4 rounded-lg border border-warning-500/30 border-l-4 border-l-warning-500 preset-tonal-warning p-4"
+        data-unreadable-credentials-warning
+        role="alert"
+      >
+        <div class="flex items-start gap-3">
+          <TriangleAlert size={18} class="mt-0.5 shrink-0 text-warning-600-400" />
+          <div class="min-w-0 flex-1">
+            <h3 class="text-reflow text-sm font-semibold text-surface-950-50">
+              {hiddenUnreadableCount} saved {hiddenUnreadableCount === 1 ? "credential" : "credentials"} cannot be decrypted with the current key
+            </h3>
+            <p class="mt-1 text-xs leading-relaxed text-surface-800-200">
+              Snapshots stay restorable by skipping known unreadable keys. Clear stale legacy credentials below to silence this warning.
+            </p>
+            <div class="mt-3 space-y-2">
+              {#if hasUnreadableNyt}
+                <div class="flex min-w-0 flex-col gap-2 rounded-md border border-warning-500/25 bg-surface-50-950/40 px-3 py-2 sm:flex-row sm:items-center sm:justify-between">
+                  <span class="text-reflow min-w-0 text-xs font-medium text-surface-950-50">
+                    New York Times Books API · <span class="font-normal text-surface-700-300">Unreadable saved key</span>
+                  </span>
+                  <form
+                    class="shrink-0"
+                    method="POST"
+                    action="?/clearNytKey"
+                    use:enhance={setPending("clear-nyt-key")}
+                  >
+                    <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                    <button
+                      class="btn btn-reflow min-h-9 border border-warning-500/40 preset-tonal-warning px-3 py-1.5 text-xs font-medium text-surface-950-50"
+                      type="submit"
+                      disabled={restoreFenced}
+                      aria-label="Clear saved key for New York Times Books API"
+                      aria-disabled={isPending("clear-nyt-key")}
+                      aria-busy={isPending("clear-nyt-key")}
+                    >
+                      {#if isPending("clear-nyt-key")}<RefreshCw size={14} class="animate-spin" />{/if}
+                      Clear saved key
+                    </button>
+                  </form>
+                </div>
+              {/if}
+              {#if hasUnreadableLibraryThing}
+                <div class="flex min-w-0 flex-col gap-2 rounded-md border border-warning-500/25 bg-surface-50-950/40 px-3 py-2 sm:flex-row sm:items-center sm:justify-between">
+                  <span class="text-reflow min-w-0 text-xs font-medium text-surface-950-50">
+                    LibraryThing recommendations · <span class="font-normal text-surface-700-300">Unreadable saved key</span>
+                  </span>
+                  <form
+                    class="shrink-0"
+                    method="POST"
+                    action="?/clearLibraryThingKey"
+                    use:enhance={setPending("clear-librarything-key")}
+                  >
+                    <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                    <button
+                      class="btn btn-reflow min-h-9 border border-warning-500/40 preset-tonal-warning px-3 py-1.5 text-xs font-medium text-surface-950-50"
+                      type="submit"
+                      disabled={restoreFenced}
+                      aria-label="Clear saved key for LibraryThing recommendations"
+                      aria-disabled={isPending("clear-librarything-key")}
+                      aria-busy={isPending("clear-librarything-key")}
+                    >
+                      {#if isPending("clear-librarything-key")}<RefreshCw size={14} class="animate-spin" />{/if}
+                      Clear saved key
+                    </button>
+                  </form>
+                </div>
+              {/if}
+            </div>
+          </div>
+        </div>
+      </div>
     {/if}
 
     <p class="mb-4 border-l-2 border-warning-500/50 preset-tonal-warning p-3 text-sm leading-6 text-surface-800-200">

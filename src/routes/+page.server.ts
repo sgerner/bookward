@@ -147,6 +147,13 @@ type Overview = {
     goodreads_rss_last_error?: string;
     librarr_media_type: "ebook" | "audiobook";
     google_books_api_key_set?: boolean;
+    associations?: {
+      openlibrary_enabled: boolean;
+      openlibrary_contact: string;
+      librarything_enabled: boolean;
+      librarything_api_key_set: boolean;
+      google_books_api_key_set: boolean;
+    };
     source_sync_interval_hours: number;
     digest: DigestSettings;
     llm_rerank?: {
@@ -2660,6 +2667,63 @@ export const actions: Actions = {
         message: "Google Books API key verified and saved; metadata refresh queued.",
         delta,
         ...(queuedIds.length ? { job_ids: queuedIds } : {}),
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
+  clearNytKey: async () => {
+    try {
+      const result = await engine<{
+        saved: boolean;
+        api_key_set: boolean;
+      }>("/api/settings/nyt", {
+        method: "PUT",
+        body: JSON.stringify({ api_key: "" }),
+      });
+      return {
+        message: "New York Times Books API key cleared.",
+        reloadWorkspace: false,
+        delta: {
+          profile: {
+            nyt_api_key_set: Boolean(result.api_key_set),
+          },
+        },
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
+  clearLibraryThingKey: async () => {
+    try {
+      const current = await engine<{
+        openlibrary_enabled?: boolean;
+        openlibrary_contact?: string;
+        librarything_enabled?: boolean;
+      }>("/api/associations/settings");
+      const saved = await engine<{
+        saved: boolean;
+        associations?: Overview["settings"]["associations"];
+      }>("/api/associations/settings", {
+        method: "PUT",
+        body: JSON.stringify({
+          openlibrary_enabled: Boolean(current?.openlibrary_enabled),
+          openlibrary_contact: String(current?.openlibrary_contact ?? ""),
+          librarything_enabled: false,
+          librarything_api_key: "",
+          google_books_api_key: null,
+        }),
+      });
+      return {
+        message: current?.librarything_enabled
+          ? "LibraryThing API key cleared and recommendations provider disabled."
+          : "LibraryThing API key cleared.",
+        reloadWorkspace: false,
+        delta: {
+          profile: {
+            ...(saved?.associations ? { associations: saved.associations } : {}),
+          },
+        },
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });

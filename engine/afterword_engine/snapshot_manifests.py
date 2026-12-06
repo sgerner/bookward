@@ -9,7 +9,7 @@ with `None` counts.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence, Set as AbstractSet
+from collections.abc import Iterable, Mapping, Sequence, Set as AbstractSet
 from datetime import datetime
 import json
 import logging
@@ -18,16 +18,64 @@ from pathlib import Path
 import sqlite3
 import tempfile
 from typing import Any
+from cryptography.fernet import Fernet, InvalidToken
 
 LOGGER = logging.getLogger(__name__)
 BACKUP_TRIGGERS: tuple[str, ...] = ("scheduled", "manual", "safety")
 SAFETY_BACKUP_RETENTION_COUNT = 3
 MANIFEST_MAX_BYTES = 64 * 1024
 MANIFEST_TEMP_PREFIX = ".bookward-manifest-"
+SNAPSHOT_KEY_CHECK_PLAINTEXT = b"bookward-snapshot-key-check-v1"
 
 
 def manifest_sidecar_path(backup_path: Path) -> Path:
     return backup_path.with_name(f"{backup_path.stem}.manifest.json")
+
+
+def create_snapshot_key_check(fernet_key: bytes) -> str:
+    """Create an encrypted verification value without storing raw Fernet keys."""
+    return "fernet:" + Fernet(fernet_key).encrypt(SNAPSHOT_KEY_CHECK_PLAINTEXT).decode(
+        "utf-8"
+    )
+
+
+def _can_decrypt_ciphertext(ciphertext: bytes, ciphers: Sequence[Fernet]) -> bool:
+    for cipher in ciphers:
+        try:
+            cipher.decrypt(ciphertext)
+            return True
+        except InvalidToken:
+            continue
+    return False
+
+
+def collect_snapshot_unreadable_secrets(
+    con: sqlite3.Connection, ciphers: Sequence[Fernet]
+) -> list[str]:
+    """Return sorted identifiers of encrypted rows in snapshot SQLite that fail decryption."""
+    tables = {
+        str(item[0])
+        for item in con.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        )
+    }
+    unreadable: set[str] = set()
+    if "settings" in tables:
+        for raw_key, raw_value in con.execute(
+            "SELECT key, value FROM settings "
+            "WHERE value LIKE 'fernet:%' AND (secret=1 OR key='goodreads_rss_url')"
+        ):
+            encoded = str(raw_value).removeprefix("fernet:").encode("utf-8")
+            if not _can_decrypt_ciphertext(encoded, ciphers):
+                unreadable.add(str(raw_key))
+    if "llm_connections" in tables:
+        for row_id, raw_secret in con.execute(
+            "SELECT rowid, secret FROM llm_connections WHERE secret LIKE 'fernet:%'"
+        ):
+            encoded = str(raw_secret).removeprefix("fernet:").encode("utf-8")
+            if not _can_decrypt_ciphertext(encoded, ciphers):
+                unreadable.add(f"llm_connections:{int(row_id)}")
+    return sorted(unreadable)
 
 
 def collect_snapshot_counts(con: sqlite3.Connection) -> dict[str, int]:
@@ -76,22 +124,30 @@ def write_snapshot_manifest(
     trigger: str,
     created_at: str,
     counts: Mapping[str, int],
+    unreadable_secrets: Iterable[str] | None = None,
+    key_check: str | None = None,
 ) -> None:
-    """Write snapshot origin and content counts beside the snapshot, mode 0600."""
+    """Write snapshot origin, content counts, and secret verification metadata, mode 0600."""
 
     normalized_trigger = trigger if trigger in BACKUP_TRIGGERS else "manual"
     sidecar = manifest_sidecar_path(backup_path)
-    payload = json.dumps(
-        {
-            "version": 1,
-            "trigger": normalized_trigger,
-            "created_at": created_at,
-            "reads_count": int(counts.get("reads_count", 0)),
-            "shortlist_count": int(counts.get("shortlist_count", 0)),
-            "sources_count": int(counts.get("sources_count", 0)),
-        },
-        separators=(",", ":"),
-    ).encode("utf-8")
+    if sidecar.is_symlink():
+        raise ValueError("Snapshot manifest file cannot be a symlink")
+    document: dict[str, Any] = {
+        "version": 1,
+        "trigger": normalized_trigger,
+        "created_at": created_at,
+        "reads_count": int(counts.get("reads_count", 0)),
+        "shortlist_count": int(counts.get("shortlist_count", 0)),
+        "sources_count": int(counts.get("sources_count", 0)),
+    }
+    if unreadable_secrets is not None:
+        document["unreadable_secrets"] = sorted(
+            {str(item) for item in unreadable_secrets if str(item)}
+        )
+    if key_check is not None:
+        document["key_check"] = str(key_check)
+    payload = json.dumps(document, separators=(",", ":")).encode("utf-8")
     descriptor, name = tempfile.mkstemp(
         prefix=MANIFEST_TEMP_PREFIX, suffix=".tmp", dir=sidecar.parent
     )
@@ -102,6 +158,8 @@ def write_snapshot_manifest(
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
+        if sidecar.is_symlink():
+            raise ValueError("Snapshot manifest file cannot be a symlink")
         os.replace(temporary, sidecar)
         os.chmod(sidecar, 0o600)
     except Exception:
@@ -115,6 +173,17 @@ def _parse_manifest_count(value: object) -> int | None:
     return value
 
 
+def _parse_manifest_unreadable_list(value: object) -> list[str] | None:
+    if not isinstance(value, list):
+        return None
+    parsed: set[str] = set()
+    for item in value:
+        if not isinstance(item, str) or not item:
+            return None
+        parsed.add(item)
+    return sorted(parsed)
+
+
 def read_snapshot_manifest(backup_path: Path) -> dict[str, str | int | None]:
     """Read manifest metadata without touching SQLite; degrade safely if missing/corrupt."""
 
@@ -123,6 +192,7 @@ def read_snapshot_manifest(backup_path: Path) -> dict[str, str | int | None]:
         "reads_count": None,
         "shortlist_count": None,
         "sources_count": None,
+        "unreadable_secrets_count": None,
     }
     sidecar = manifest_sidecar_path(backup_path)
     try:
@@ -142,12 +212,52 @@ def read_snapshot_manifest(backup_path: Path) -> dict[str, str | int | None]:
         if isinstance(raw_trigger, str) and raw_trigger in BACKUP_TRIGGERS
         else "unknown"
     )
+    unreadable_list = _parse_manifest_unreadable_list(raw.get("unreadable_secrets"))
     return {
         "trigger": trigger,
         "reads_count": _parse_manifest_count(raw.get("reads_count")),
         "shortlist_count": _parse_manifest_count(raw.get("shortlist_count")),
         "sources_count": _parse_manifest_count(raw.get("sources_count")),
+        "unreadable_secrets_count": (
+            len(unreadable_list) if unreadable_list is not None else None
+        ),
     }
+
+
+def read_snapshot_manifest_verification(
+    backup_path: Path,
+) -> tuple[str | None, frozenset[str] | None]:
+    """Read key-check and unreadable-secret identifiers for snapshot validation."""
+
+    sidecar = manifest_sidecar_path(backup_path)
+    if sidecar.is_symlink():
+        raise ValueError("Snapshot manifest file cannot be a symlink")
+    if not sidecar.exists():
+        return None, None
+    if not sidecar.is_file():
+        raise ValueError("Snapshot manifest path is invalid")
+    stat_result = sidecar.stat()
+    if stat_result.st_size <= 0 or stat_result.st_size > MANIFEST_MAX_BYTES:
+        raise ValueError("Snapshot manifest size is invalid")
+    raw = json.loads(sidecar.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("Snapshot manifest must be a JSON object")
+    raw_unreadable = raw.get("unreadable_secrets")
+    parsed_unreadable: frozenset[str] | None = None
+    if raw_unreadable is not None:
+        normalized_list = _parse_manifest_unreadable_list(raw_unreadable)
+        if normalized_list is None:
+            raise ValueError("Snapshot manifest unreadable_secrets is invalid")
+        parsed_unreadable = frozenset(normalized_list)
+    if "key_check" not in raw or raw.get("key_check") is None:
+        return None, parsed_unreadable
+    raw_key_check = raw.get("key_check")
+    if not isinstance(raw_key_check, str) or not raw_key_check.startswith("fernet:"):
+        raise ValueError("Snapshot manifest key_check is invalid")
+    return (
+        raw_key_check,
+        parsed_unreadable if parsed_unreadable is not None else frozenset(),
+    )
 
 
 def non_safety_backups(backups: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:

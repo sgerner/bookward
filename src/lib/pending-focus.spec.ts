@@ -201,6 +201,36 @@ describe('pending-focus unit utilities (reusing modal-focus primitives)', () => 
 		});
 		expect(activeTab.focus).toHaveBeenCalledWith({ preventScroll: true });
 		expect(doc.activeElement).toBe(activeTab);
+
+		// Clearing unreadable NYT / LibraryThing keys moves focus to remaining warning button or #backup-recovery button
+		const disconnectedClearBtn = new MockHTMLElement({ isConnected: false });
+		const remainingClearBtn = new MockHTMLElement();
+		const backupPrimaryBtn = new MockHTMLElement();
+		doc.elements.set(
+			'[data-unreadable-credentials-warning] button[type="submit"]:not(:disabled)',
+			remainingClearBtn
+		);
+		doc.elements.set('#backup-recovery button[type="submit"]:not(:disabled)', backupPrimaryBtn);
+		doc.activeElement = doc.body;
+		reconcilePendingFocusAfterUpdate({
+			doc,
+			submitter: disconnectedClearBtn as unknown as Element,
+			hadFocus: true,
+			fallback: resolvePendingActionFallback('clear-nyt-key')
+		});
+		expect(remainingClearBtn.focus).toHaveBeenCalledWith({ preventScroll: true });
+		expect(doc.activeElement).toBe(remainingClearBtn);
+
+		doc.elements.delete('[data-unreadable-credentials-warning] button[type="submit"]:not(:disabled)');
+		doc.activeElement = doc.body;
+		reconcilePendingFocusAfterUpdate({
+			doc,
+			submitter: disconnectedClearBtn as unknown as Element,
+			hadFocus: true,
+			fallback: resolvePendingActionFallback('clear-librarything-key')
+		});
+		expect(backupPrimaryBtn.focus).toHaveBeenCalledWith({ preventScroll: true });
+		expect(doc.activeElement).toBe(backupPrimaryBtn);
 	});
 
 	it('focuses an enabled sibling audit button during incremental audit and falls back to #catalog-audit-settings on full audit lock', () => {
@@ -1147,6 +1177,8 @@ describe('+page.svelte and layout.css narrowed pending-focus guardrails', () => 
 			'isPending("compact-storage")',
 			'isPending("toggle-retention")',
 			'isPending("create-backup")',
+			'isPending("clear-nyt-key")',
+			'isPending("clear-librarything-key")',
 			'isPending("librarr")',
 			'isPending("embeddings")',
 			'isPending("rebuild-embeddings")',
