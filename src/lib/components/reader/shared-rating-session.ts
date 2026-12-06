@@ -4,6 +4,7 @@ import {
   applyReadingHistoryDatePatch,
   createReadingHistoryDateController,
   formatDateConfirmation,
+  formatDateRollbackError,
   formatLocalIsoDate,
   resolveBrowserTimeZone,
   type DateOverridePatch,
@@ -560,7 +561,7 @@ export function getSharedDateSession(sessionKey: object): SharedDateSession {
         listener();
       }
     },
-    onRollbackError: ({ id, serverMutatedBeforeFailure, error }) => {
+    onRollbackError: ({ id, title, serverMutatedBeforeFailure, error }) => {
       if (serverMutatedBeforeFailure) {
         const cacheKey = activeDateCacheKeys.get(id) ?? handlers.getCacheKey?.();
         if (cacheKey) {
@@ -570,11 +571,7 @@ export function getSharedDateSession(sessionKey: object): SharedDateSession {
           listener();
         }
       }
-      handlers.announceError(
-        error instanceof Error
-          ? error.message
-          : "Completion date could not be saved. Your change was reverted.",
-      );
+      handlers.announceError(formatDateRollbackError(title, error));
     },
     afterDomUpdate: () => tick(),
   });

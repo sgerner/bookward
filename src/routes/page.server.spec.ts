@@ -533,6 +533,44 @@ describe("page actions", () => {
     } as never);
     expect(fileResult).toMatchObject({ status: 400 });
     expect(fetchMock).not.toHaveBeenCalled();
+
+    const invalidDateBody = new FormData();
+    invalidDateBody.set("id", "42");
+    invalidDateBody.set("read_at", "10/2024");
+    const invalidDateResult = await actions.markRead!({
+      request: new Request("http://afterword.test", { method: "POST", body: invalidDateBody }),
+      cookies: { get: vi.fn() },
+    } as never);
+    expect(invalidDateResult).toMatchObject({
+      status: 400,
+      data: {
+        error: true,
+        message: "Enter a valid completion date (YYYY, YYYY-MM, or YYYY-MM-DD).",
+        fieldErrors: {
+          read_at: "Enter a valid completion date (YYYY, YYYY-MM, or YYYY-MM-DD).",
+        },
+      },
+    });
+
+    const futureDateBody = new FormData();
+    futureDateBody.set("id", "42");
+    futureDateBody.set("read_at", "2099-01-01");
+    futureDateBody.set("timezone", "UTC");
+    const futureDateResult = await actions.markRead!({
+      request: new Request("http://afterword.test", { method: "POST", body: futureDateBody }),
+      cookies: { get: vi.fn() },
+    } as never);
+    expect(futureDateResult).toMatchObject({
+      status: 400,
+      data: {
+        error: true,
+        message: "Completion date cannot be in the future.",
+        fieldErrors: {
+          read_at: "Completion date cannot be in the future.",
+        },
+      },
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("creates and revokes API tokens through the engine actions", async () => {

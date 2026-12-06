@@ -416,6 +416,7 @@
   let markReadBook = $state<PageBook | null>(null);
   let markReadInitialHistorical = $state(false);
   let markReadError = $state("");
+  let markReadFieldErrors = $state<Record<string, string>>({});
   let markReadOpener = $state<Element | null>(null);
   let removeReadItem = $state<RemoveReadBookItem | null>(null);
   let removeReadSurface = $state<"history" | "recent">("history");
@@ -3047,6 +3048,10 @@
         if (discoverSession.getEpoch() !== expectedEpoch) return;
         markReadError = message;
       },
+      setFieldErrors: (nextFieldErrors) => {
+        if (discoverSession.getEpoch() !== expectedEpoch) return;
+        markReadFieldErrors = nextFieldErrors;
+      },
       setPending: (key, pending) => {
         if (pending) {
           scoreMutationFence?.finish();
@@ -4585,6 +4590,7 @@
     markReadChunkErrorRequest = null;
     markReadInitialHistorical = Boolean(options.historical);
     markReadError = "";
+    markReadFieldErrors = {};
     const requestId = ++markReadOpenRequestId;
     if (MarkReadModalComponent) {
       markReadChunkLoadingBookId = null;
@@ -4627,6 +4633,7 @@
     markReadBook = null;
     markReadInitialHistorical = false;
     markReadError = "";
+    markReadFieldErrors = {};
   }
   function closeLibrarrSearch() {
     librarrOpenRequestId += 1;
@@ -7031,6 +7038,7 @@
       book={markReadBook}
       initialHistorical={markReadInitialHistorical}
       bind:error={markReadError}
+      bind:fieldErrors={markReadFieldErrors}
       opener={markReadOpener}
       {resolveMarkReadFallback}
       profileId={data.user?.profile_id}

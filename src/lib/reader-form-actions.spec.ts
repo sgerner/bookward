@@ -1422,4 +1422,105 @@ describe('Undo decision form enhancement', () => {
 		expect(errors.at(-1)).toBe('Librarr request failed: upstream unavailable');
 		expect(pendingCalls.at(-1)).toEqual(['import-42', false]);
 	});
+
+	it('validates read_at client-side and routes server fieldErrors.read_at with focusFirstInvalidControl in createMarkReadSubmit', async () => {
+		const errors: string[] = [];
+		const fieldErrorsHistory: Array<Record<string, string>> = [];
+		const startOptimistic = vi.fn(() => ({ rollback: vi.fn(), commit: vi.fn() }));
+		const cancelClient = vi.fn();
+
+		let dateInvalid = false;
+		const focusDate = vi.fn();
+		const focusSubmit = vi.fn();
+		const fakeSubmitter = {
+			isConnected: true,
+			hasAttribute: () => false,
+			getAttribute: () => null,
+			focus: focusSubmit
+		} as unknown as HTMLElement;
+		const fakeDateInput = {
+			value: '10/2024',
+			isConnected: true,
+			validity: { badInput: false },
+			closest: () => null,
+			hasAttribute: () => false,
+			focus: focusDate
+		} as unknown as HTMLInputElement;
+		const fakeDoc = {
+			activeElement: fakeSubmitter,
+			body: {},
+			documentElement: {}
+		};
+		const fakeForm = {
+			ownerDocument: fakeDoc,
+			closest: () => null,
+			querySelector: (selector: string) => {
+				if (selector === 'input[name="read_at"]') return fakeDateInput;
+				if (selector.startsWith('[aria-invalid="true"]')) {
+					return dateInvalid ? fakeDateInput : null;
+				}
+				return null;
+			}
+		} as unknown as HTMLFormElement;
+
+		const submit = createMarkReadSubmit({
+			bookId: 55,
+			setError: (msg) => errors.push(msg),
+			setFieldErrors: (fe) => {
+				fieldErrorsHistory.push(fe);
+				dateInvalid = Boolean(fe.read_at);
+			},
+			setPending: () => {},
+			startOptimistic,
+			onSuccess: () => {}
+		});
+
+		// 1. Client-side invalid date cancels before startOptimistic and focuses #mark-read-date
+		const badFormData = new FormData();
+		badFormData.set('read_at', '10/2024');
+		const clientRun = submit({
+			formData: badFormData,
+			formElement: fakeForm,
+			submitter: fakeSubmitter,
+			cancel: cancelClient
+		} as never);
+		expect(clientRun).toBeUndefined();
+		expect(cancelClient).toHaveBeenCalledTimes(1);
+		expect(startOptimistic).not.toHaveBeenCalled();
+		expect(fieldErrorsHistory.at(-1)).toEqual({
+			read_at: 'Enter a valid completion date (YYYY, YYYY-MM, or YYYY-MM-DD).'
+		});
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(focusDate).toHaveBeenCalledTimes(1);
+
+		// 2. Server-side fieldErrors.read_at rolls back and focuses #mark-read-date
+		dateInvalid = false;
+		fakeDateInput.value = '2024-06-01';
+		const validFormData = new FormData();
+		validFormData.set('read_at', '2024-06-01');
+		const serverRun = submit({
+			formData: validFormData,
+			formElement: fakeForm,
+			submitter: fakeSubmitter,
+			cancel: vi.fn()
+		} as never);
+		expect(startOptimistic).toHaveBeenCalledTimes(1);
+		await (serverRun as (arg: unknown) => Promise<void>)({
+			update: vi.fn(),
+			result: {
+				type: 'failure',
+				status: 400,
+				data: {
+					message: 'Completion date cannot be in the future.',
+					fieldErrors: { read_at: 'Completion date cannot be in the future.' }
+				}
+			}
+		});
+		expect(fieldErrorsHistory.at(-1)).toEqual({
+			read_at: 'Completion date cannot be in the future.'
+		});
+		expect(errors.at(-1)).toBe('');
+		expect(focusDate).toHaveBeenCalledTimes(2);
+	});
 });

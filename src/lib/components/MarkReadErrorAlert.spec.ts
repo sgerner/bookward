@@ -14,8 +14,18 @@ describe('MarkReadErrorAlert and createMarkReadSubmit', () => {
 				transitionDuration: 0
 			}
 		});
+		expect(shown.body).toContain('id="mark-read-error"');
 		expect(shown.body).toContain('role="alert"');
 		expect(shown.body).toContain("Bookward's recommendation engine is unavailable.");
+
+		const customId = render(MarkReadErrorAlert, {
+			props: {
+				id: 'custom-mark-read-error',
+				message: 'Database busy, try again.',
+				transitionDuration: 0
+			}
+		});
+		expect(customId.body).toContain('id="custom-mark-read-error"');
 	});
 
 	it('rolls back optimistic state and sets inline modal error on failure or error without closing', async () => {
