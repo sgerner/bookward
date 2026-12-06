@@ -3173,7 +3173,11 @@
         resolved.add("librarr_api_key");
       }
     } else if (actionKey === "embeddings") {
-      if (formData.get("clearApiKey") === "on" || hasText("apiKey")) {
+      if (
+        formData.get("clearApiKey") === "on" ||
+        hasText("apiKey") ||
+        responseData?.delta?.profile?.embedding_api_key_set === false
+      ) {
         resolved.add("embedding_api_key");
       }
     } else if (actionKey === "google-books") {
