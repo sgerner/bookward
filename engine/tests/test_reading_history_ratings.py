@@ -2734,7 +2734,12 @@ def test_edited_starter_demo_reads_promote_to_manual_history_and_survive_all_dem
     assert_promoted_intact()
 
 
-def test_reading_history_and_mark_read_expose_contributors_and_isbn(database):
+def test_reading_history_and_mark_read_expose_contributors_and_isbn(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "ratings-metadata.db"))
+    monkeypatch.setattr(settings, "backup_dir", str(tmp_path / "backups"))
+    initialize(seed_demo=False)
     headers = authenticated_headers()
     client = TestClient(app, headers=headers)
     token_resp = client.post("/api/settings/api-tokens", json={"name": "metadata-cli"})
