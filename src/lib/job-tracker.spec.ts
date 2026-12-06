@@ -971,4 +971,114 @@ describe('job-tracker', () => {
 
 		tracker.destroy();
 	});
+
+	it('suppresses intermediate completion notices across chained sync and rebuild_embeddings continuations and honors cycle guards', async () => {
+		const SYNC_1_UUID = '71111111-1111-4111-8111-111111111111';
+		const SYNC_2_UUID = '72222222-2222-4222-8222-222222222222';
+		const REBUILD_1_UUID = '73333333-3333-4333-8333-333333333333';
+		const REBUILD_2_UUID = '74444444-4444-4444-8444-444444444444';
+
+		const notices: string[] = [];
+		let pendingClearedCount = 0;
+
+		const responses = new Map<string, Record<string, unknown>>([
+			[
+				SYNC_1_UUID,
+				{
+					id: SYNC_1_UUID,
+					kind: 'sync',
+					status: 'complete',
+					result: { collected: 2, followup_job_id: SYNC_2_UUID }
+				}
+			],
+			[
+				SYNC_2_UUID,
+				{
+					id: SYNC_2_UUID,
+					kind: 'sync',
+					status: 'complete',
+					result: { collected: 5, errors: [] }
+				}
+			],
+			[
+				REBUILD_1_UUID,
+				{
+					id: REBUILD_1_UUID,
+					kind: 'rebuild_embeddings',
+					status: 'complete',
+					result: { embeddings: 10, followup_job_id: REBUILD_2_UUID }
+				}
+			],
+			[
+				REBUILD_2_UUID,
+				{
+					id: REBUILD_2_UUID,
+					kind: 'rebuild_embeddings',
+					status: 'complete',
+					// Self-referential cycle back to REBUILD_1_UUID should be rejected by settledIds and still emit the final notice:
+					result: { embeddings: 12, followup_job_id: REBUILD_1_UUID }
+				}
+			]
+		]);
+
+		const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+			const url = String(input);
+			const jobId = url.split('/').pop() ?? '';
+			const payload = responses.get(jobId);
+			if (!payload) {
+				return new Response(JSON.stringify({ detail: 'Not found' }), { status: 404 });
+			}
+			return new Response(JSON.stringify(payload), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			});
+		});
+
+		const tracker = createJobTracker({
+			fetchImpl: fetchMock as unknown as typeof fetch,
+			onCompletionNotice: (notice) => {
+				notices.push(notice);
+			},
+			onPendingCleared: () => {
+				pendingClearedCount += 1;
+			}
+		});
+
+		tracker.track({
+			jobIds: [SYNC_1_UUID],
+			actionKey: 'sync',
+			kindHint: 'sync',
+			announceCompletion: true
+		});
+		await tracker.pollNow();
+		expect(notices).toEqual([]);
+		expect(pendingClearedCount).toBe(0);
+		expect(tracker.getState().syncRunning).toBe(true);
+		expect(tracker.getState().pendingNoticeCount).toBe(1);
+
+		await tracker.pollNow();
+		expect(notices).toEqual(['Sources scanned and recommendations refreshed.']);
+		expect(tracker.getState().syncRunning).toBe(false);
+		expect(tracker.getState().pendingNoticeCount).toBe(0);
+
+		tracker.track({
+			jobIds: [REBUILD_1_UUID],
+			actionKey: 'rebuild-embeddings',
+			kindHint: 'rebuild_embeddings',
+			announceCompletion: true
+		});
+		await tracker.pollNow();
+		expect(notices).toEqual(['Sources scanned and recommendations refreshed.']);
+		expect(tracker.getState().scoringActive).toBe(true);
+
+		await tracker.pollNow();
+		expect(notices).toEqual([
+			'Sources scanned and recommendations refreshed.',
+			'Embeddings rebuilt and recommendations refreshed.'
+		]);
+		expect(tracker.getState().scoringActive).toBe(false);
+		expect(pendingClearedCount).toBe(0);
+
+		tracker.destroy();
+	});
 });
