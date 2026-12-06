@@ -70,7 +70,10 @@
     type DateOverridePatch,
   } from "#lib/reading-history-dates.js";
   import { tokenForView } from "#lib/api-token-ui.js";
-  import { payloadErrorMessage } from "#lib/client-errors.js";
+  import {
+    clientFetchErrorMessage,
+    payloadErrorMessage,
+  } from "#lib/client-errors.js";
   import {
     createNotificationChannels,
     type TransientNotice,
@@ -100,9 +103,12 @@
     type ScoreMutationFence,
   } from "#lib/job-tracker.js";
   import {
+    captureRetryFocusContext,
     isDocumentFocusLost,
     reconcilePendingFocusAfterUpdate,
+    reconcileRetryFocusAfterUpdate,
     resolvePendingActionFallback,
+    type RetryFocusContext,
   } from "#lib/pending-focus.js";
   import {
     formatRecommendationStatus,
@@ -252,6 +258,10 @@
     settings: "",
   });
   let sliceHydrationRetrySeq = $state(0);
+  let pendingSliceRetryFocus: {
+    target: HydrationTarget;
+    context: RetryFocusContext;
+  } | null = null;
   let sliceHydrationAbortController: AbortController | null = null;
   let sliceHydrationGeneration = 0;
   let workspaceHistory = $state<PageHistoryItem[]>(untrack(() => data.history));
@@ -1526,6 +1536,24 @@
             baselineShortlistIds = currentCommitted;
           }
         }
+        if (pendingSliceRetryFocus?.target === target) {
+          const retryFocus = pendingSliceRetryFocus;
+          pendingSliceRetryFocus = null;
+          const matchesActiveView =
+            target === "settings"
+              ? activeView === "settings"
+              : activeView === target;
+          if (matchesActiveView) {
+            void tick().then(() => {
+              reconcileRetryFocusAfterUpdate({
+                context: retryFocus.context,
+                outcome: "ready",
+                retryTargets: `[data-slice-retry="${target}"]`,
+                recoveryTargets: resolveSliceHydrationRecoveryTargets(target),
+              });
+            });
+          }
+        }
       })
       .catch((error: unknown) => {
         if (
@@ -1535,14 +1563,32 @@
         ) {
           return;
         }
-        const message =
-          error instanceof Error && error.message
-            ? error.message
-            : fallbackHydrationErrorMessage(target);
+        const message = clientFetchErrorMessage(
+          error,
+          fallbackHydrationErrorMessage(target),
+        );
         sliceHydrationErrors = {
           ...sliceHydrationErrors,
           [target]: message,
         };
+        if (pendingSliceRetryFocus?.target === target) {
+          const retryFocus = pendingSliceRetryFocus;
+          pendingSliceRetryFocus = null;
+          const matchesActiveView =
+            target === "settings"
+              ? activeView === "settings"
+              : activeView === target;
+          if (matchesActiveView) {
+            void tick().then(() => {
+              reconcileRetryFocusAfterUpdate({
+                context: retryFocus.context,
+                outcome: "error",
+                retryTargets: `[data-slice-retry="${target}"]`,
+                recoveryTargets: resolveSliceHydrationRecoveryTargets(target),
+              });
+            });
+          }
+        }
       })
       .finally(() => {
         if (sliceHydrationAbortController === controller) {
@@ -1558,7 +1604,29 @@
     };
   }
 
+  function resolveSliceHydrationRecoveryTargets(
+    target: HydrationTarget,
+  ): FocusTarget[] {
+    if (target === "settings") {
+      return [
+        'section[aria-label="Recent reads"] [role="radio"][tabindex="0"]',
+        'section[aria-label="Recent reads"] [data-remove-read-trigger]',
+        "#recent-reads-view-history",
+        "[data-view-heading]",
+      ];
+    }
+    return [
+      ...resolveCardHandoffTargets(null, { preferPrimaryAction: true }),
+      '[data-view="recommendations"] button:not(:disabled)',
+      "[data-view-heading]",
+    ];
+  }
+
   function retrySliceHydration(target: HydrationTarget) {
+    pendingSliceRetryFocus = {
+      target,
+      context: captureRetryFocusContext(),
+    };
     sliceHydrationErrors = {
       ...sliceHydrationErrors,
       [target]: "",
@@ -1657,41 +1725,74 @@
     readingHistoryChunkError = "";
   }
 
-  function requestSourcesView(options: { clearError?: boolean } = {}) {
+  function requestSourcesView(
+    options: {
+      clearError?: boolean;
+      retryFocusContext?: RetryFocusContext | null;
+    } = {},
+  ) {
     if (typeof window === "undefined") return Promise.resolve(null);
-    if (options.clearError) {
-      sourcesChunkError = "";
-    }
-    if (ResolvedSourcesView) {
-      sourcesChunkError = "";
-      return Promise.resolve(ResolvedSourcesView);
-    }
-    if (sourcesChunkError && !options.clearError) {
-      return Promise.resolve(null);
-    }
-    sourcesChunkLoading = true;
-    return loadSourcesView()
-      .then((component) => {
+    return untrack(() => {
+      if (options.clearError) {
         sourcesChunkError = "";
-        return component;
-      })
-      .catch(async () => {
-        sourcesChunkError = "Sources could not be loaded.";
-        await tick();
-        if (activeView === "sources" && isFocusLost()) {
-          resolveFocusTarget(["[data-view-heading]"])?.focus({
-            preventScroll: true,
-          });
-        }
-        return null;
-      })
-      .finally(() => {
-        sourcesChunkLoading = false;
-      });
+      }
+      if (ResolvedSourcesView) {
+        sourcesChunkError = "";
+        return Promise.resolve(ResolvedSourcesView);
+      }
+      if (!options.clearError && sourcesChunkError) {
+        return Promise.resolve(null);
+      }
+      if (sourcesChunkLoading && sourcesViewPromise) {
+        return sourcesViewPromise.catch(() => null);
+      }
+      sourcesChunkLoading = true;
+      return loadSourcesView()
+        .then(async (component) => {
+          sourcesChunkError = "";
+          if (options.retryFocusContext && activeView === "sources") {
+            await tick();
+            reconcileRetryFocusAfterUpdate({
+              context: options.retryFocusContext,
+              outcome: "ready",
+              retryTargets: '[data-chunk-retry="sources"]',
+              recoveryTargets: [
+                '[data-view="sources"] [role="tab"][aria-selected="true"]',
+                '[data-view="sources"] button:not(:disabled)',
+                "[data-view-heading]",
+              ],
+            });
+          }
+          return component;
+        })
+        .catch(async () => {
+          sourcesChunkError = "Sources could not be loaded.";
+          await tick();
+          if (activeView === "sources") {
+            if (options.retryFocusContext) {
+              reconcileRetryFocusAfterUpdate({
+                context: options.retryFocusContext,
+                outcome: "error",
+                retryTargets: '[data-chunk-retry="sources"]',
+                recoveryTargets: ["[data-view-heading]"],
+              });
+            } else if (isFocusLost()) {
+              resolveFocusTarget(["[data-view-heading]"])?.focus({
+                preventScroll: true,
+              });
+            }
+          }
+          return null;
+        })
+        .finally(() => {
+          sourcesChunkLoading = false;
+        });
+    });
   }
 
   function retrySourcesView() {
-    void requestSourcesView({ clearError: true });
+    const retryFocusContext = captureRetryFocusContext();
+    void requestSourcesView({ clearError: true, retryFocusContext });
   }
 
   async function completePendingSettingsFocus() {
@@ -1719,78 +1820,149 @@
     options: {
       clearError?: boolean;
       focusSectionId?: "librarr-settings" | "csv-import-settings";
+      retryFocusContext?: RetryFocusContext | null;
     } = {},
   ) {
-    if (options.focusSectionId) {
-      pendingSettingsSectionId = options.focusSectionId;
-    }
-    if (typeof window === "undefined") return Promise.resolve(null);
-    if (options.clearError) {
-      settingsChunkError = "";
-    }
-    if (ResolvedSettingsView) {
-      settingsChunkError = "";
-      return completePendingSettingsFocus().then(() => ResolvedSettingsView);
-    }
-    if (settingsChunkError && !options.clearError) {
-      return Promise.resolve(null);
-    }
-    settingsChunkLoading = true;
-    return loadSettingsView()
-      .then(async (component) => {
+    return untrack(() => {
+      if (options.focusSectionId) {
+        pendingSettingsSectionId = options.focusSectionId;
+      }
+      if (typeof window === "undefined") return Promise.resolve(null);
+      if (options.clearError) {
         settingsChunkError = "";
-        await completePendingSettingsFocus();
-        return component;
-      })
-      .catch(async () => {
-        settingsChunkError = "Settings could not be loaded.";
-        await tick();
-        if (activeView === "settings" && isFocusLost()) {
-          resolveFocusTarget(["[data-view-heading]"])?.focus({
-            preventScroll: true,
-          });
-        }
-        return null;
-      })
-      .finally(() => {
-        settingsChunkLoading = false;
-      });
+      }
+      if (ResolvedSettingsView) {
+        settingsChunkError = "";
+        return completePendingSettingsFocus().then(() => ResolvedSettingsView);
+      }
+      if (!options.clearError && settingsChunkError) {
+        return Promise.resolve(null);
+      }
+      if (settingsChunkLoading && settingsViewPromise) {
+        return settingsViewPromise.catch(() => null);
+      }
+      settingsChunkLoading = true;
+      return loadSettingsView()
+        .then(async (component) => {
+          settingsChunkError = "";
+          await completePendingSettingsFocus();
+          if (options.retryFocusContext && activeView === "settings") {
+            await tick();
+            reconcileRetryFocusAfterUpdate({
+              context: options.retryFocusContext,
+              outcome: "ready",
+              retryTargets: '[data-chunk-retry="settings"]',
+              recoveryTargets: [
+                '[data-view="settings"] input:not([type="hidden"]):not(:disabled)',
+                '[data-view="settings"] button:not(:disabled)',
+                "[data-view-heading]",
+              ],
+            });
+          }
+          return component;
+        })
+        .catch(async () => {
+          settingsChunkError = "Settings could not be loaded.";
+          await tick();
+          if (activeView === "settings") {
+            if (options.retryFocusContext) {
+              reconcileRetryFocusAfterUpdate({
+                context: options.retryFocusContext,
+                outcome: "error",
+                retryTargets: '[data-chunk-retry="settings"]',
+                recoveryTargets: ["[data-view-heading]"],
+              });
+            } else if (isFocusLost()) {
+              resolveFocusTarget(["[data-view-heading]"])?.focus({
+                preventScroll: true,
+              });
+            }
+          }
+          return null;
+        })
+        .finally(() => {
+          settingsChunkLoading = false;
+        });
+    });
   }
 
   function retrySettingsView() {
-    void requestSettingsView({ clearError: true });
+    const retryFocusContext = captureRetryFocusContext();
+    void requestSettingsView({ clearError: true, retryFocusContext });
   }
 
-  function requestReadingHistoryPanel(options: { clearError?: boolean } = {}) {
+  function requestReadingHistoryPanel(
+    options: {
+      clearError?: boolean;
+      retryFocusContext?: RetryFocusContext | null;
+    } = {},
+  ) {
     if (typeof window === "undefined") return;
-    if (options.clearError) {
-      readingHistoryChunkError = "";
-    }
-    if (ReadingHistoryPanelComponent) {
-      readingHistoryChunkError = "";
-      return;
-    }
-    if (readingHistoryChunkError && !options.clearError) {
-      return;
-    }
-    readingHistoryChunkLoading = true;
-    readingHistoryStatusMessage = "Loading your read books…";
-    readingHistoryImmediate = true;
-    void loadReadingHistoryPanel()
-      .then(() => {
+    untrack(() => {
+      if (options.clearError) {
         readingHistoryChunkError = "";
-      })
-      .catch(() => {
-        readingHistoryStatusMessage = "";
-        readingHistoryChunkError = "Reading history could not be loaded.";
-      })
-      .finally(() => {
-        readingHistoryChunkLoading = false;
-      });
+      }
+      if (ReadingHistoryPanelComponent) {
+        readingHistoryChunkError = "";
+        return;
+      }
+      if (!options.clearError && readingHistoryChunkError) {
+        return;
+      }
+      if (readingHistoryChunkLoading) {
+        return;
+      }
+      readingHistoryChunkLoading = true;
+      readingHistoryStatusMessage = "Loading your read books…";
+      readingHistoryImmediate = true;
+      void loadReadingHistoryPanel()
+        .then(async () => {
+          readingHistoryChunkError = "";
+          if (
+            options.retryFocusContext &&
+            activeView === "decisions" &&
+            decisionFilter === "read"
+          ) {
+            await tick();
+            reconcileRetryFocusAfterUpdate({
+              context: options.retryFocusContext,
+              outcome: "ready",
+              retryTargets: '[data-chunk-retry="reading-history"]',
+              recoveryTargets: [
+                'section[aria-label="Read books"] article [role="radio"][tabindex="0"]',
+                'section[aria-label="Read books"] article button:not(:disabled)',
+                "#reading-history-rating-filter",
+                "[data-view-heading]",
+              ],
+            });
+          }
+        })
+        .catch(async () => {
+          readingHistoryStatusMessage = "";
+          readingHistoryChunkError = "Reading history could not be loaded.";
+          if (
+            options.retryFocusContext &&
+            activeView === "decisions" &&
+            decisionFilter === "read"
+          ) {
+            await tick();
+            reconcileRetryFocusAfterUpdate({
+              context: options.retryFocusContext,
+              outcome: "error",
+              retryTargets: '[data-chunk-retry="reading-history"]',
+              recoveryTargets: ["[data-view-heading]"],
+            });
+          }
+        })
+        .finally(() => {
+          readingHistoryChunkLoading = false;
+        });
+    });
   }
 
   function retryReadingHistoryPanel() {
-    requestReadingHistoryPanel({ clearError: true });
+    const retryFocusContext = captureRetryFocusContext();
+    requestReadingHistoryPanel({ clearError: true, retryFocusContext });
   }
   const urlNavigation = createUrlNavigationController({
     getState: () =>
@@ -1802,7 +1974,12 @@
     setState: (patch) => {
       if (patch.view !== undefined) activeView = patch.view;
       if (patch.decisionFilter !== undefined) {
-        if (patch.decisionFilter === "read" && decisionFilter !== "read") decisionsGenre = "";
+        if (
+          patch.decisionFilter === "read" &&
+          untrack(() => decisionFilter) !== "read"
+        ) {
+          decisionsGenre = "";
+        }
         decisionFilter = patch.decisionFilter;
       }
       if (patch.digestMode !== undefined) digestMode = patch.digestMode;
@@ -1814,31 +1991,37 @@
     scrollToTop: () => {
       resetStickyShellScrollTop();
     },
-    onViewEvaluated: (view) => {
-      const nextToken = tokenForView(view, untrack(() => revealedApiToken));
-      if (!nextToken) apiTokenCopyStatus = null;
-      revealedApiToken = nextToken;
-      if (view !== "settings") {
-        pendingSettingsSectionId = null;
-        pendingSettingsAnchorId = null;
-      }
-      librarrChunkError = "";
-      librarrChunkErrorBook = null;
-      markReadChunkError = "";
-      markReadChunkErrorRequest = null;
-      if (view === "discover") {
-        void actionJobCoordinator.flushDiscoverRefresh();
-      }
-      if (typeof window !== "undefined") {
-        if (view === "sources" && !untrack(() => ResolvedSourcesView)) {
-          void requestSourcesView({ clearError: true });
-        } else if (
-          view === "settings" &&
-          !untrack(() => ResolvedSettingsView)
-        ) {
-          void requestSettingsView({ clearError: true });
+    onViewEvaluated: (view, meta) => {
+      untrack(() => {
+        const viewChanged = Boolean(meta?.viewChanged);
+        const nextToken = tokenForView(view, revealedApiToken);
+        if (!nextToken) apiTokenCopyStatus = null;
+        revealedApiToken = nextToken;
+        if (view !== "settings") {
+          pendingSettingsSectionId = null;
+          pendingSettingsAnchorId = null;
         }
-      }
+        if (viewChanged) {
+          pendingSliceRetryFocus = null;
+          if (view !== "sources") sourcesChunkError = "";
+          if (view !== "settings") settingsChunkError = "";
+          if (view !== "decisions") readingHistoryChunkError = "";
+        }
+        librarrChunkError = "";
+        librarrChunkErrorBook = null;
+        markReadChunkError = "";
+        markReadChunkErrorRequest = null;
+        if (view === "discover") {
+          void actionJobCoordinator.flushDiscoverRefresh();
+        }
+        if (typeof window !== "undefined") {
+          if (view === "sources" && !ResolvedSourcesView) {
+            void requestSourcesView({ clearError: viewChanged });
+          } else if (view === "settings" && !ResolvedSettingsView) {
+            void requestSettingsView({ clearError: viewChanged });
+          }
+        }
+      });
     },
     onResetDiscoverFilters: () => {
       resetDiscoverFilters();
@@ -1855,15 +2038,18 @@
     onExitDigestMode: () => {
       clearDigestSelection();
     },
-    onRequestReadingHistoryLoad: () => {
-      requestReadingHistoryPanel({ clearError: true });
+    onRequestReadingHistoryLoad: (meta) => {
+      untrack(() => {
+        requestReadingHistoryPanel({ clearError: meta?.clearError ?? true });
+      });
     },
   });
   function syncFromUrl(url: Parameters<typeof readUrlViewState>[0]) {
     if (restoreFenced) {
+      const viewChanged = untrack(() => activeView) !== "settings";
       activeView = "settings";
-      if (typeof window !== "undefined" && !ResolvedSettingsView) {
-        void requestSettingsView();
+      if (typeof window !== "undefined" && !untrack(() => ResolvedSettingsView)) {
+        untrack(() => void requestSettingsView({ clearError: viewChanged }));
       }
       return;
     }
@@ -4270,11 +4456,29 @@
 
   async function retryDiscover() {
     if (discoverSessionStarting || discoverLoading) return;
+    const retryFocusContext = captureRetryFocusContext();
     const focusContext = capturePostPaginationFocusContext();
     const outcome = (await discoverSession.retry()) as
       | { status?: string }
       | undefined;
-    if (outcome?.status === "ready" || outcome?.status === "error") {
+    if (outcome?.status === "error") {
+      await tick();
+      const restored = reconcileRetryFocusAfterUpdate({
+        context: retryFocusContext,
+        outcome: "error",
+        retryTargets: [
+          '[data-empty-view-retry="discover"]',
+          "[data-discover-footer-retry]",
+          "[data-pagination-footer] button:not(:disabled)",
+        ],
+        recoveryTargets: ["[data-view-heading]"],
+      });
+      if (restored) {
+        ensurePaginationFocusVisible(restored);
+        return;
+      }
+      await reconcilePostPaginationFocus(focusContext);
+    } else if (outcome?.status === "ready") {
       await reconcilePostPaginationFocus(focusContext);
     }
   }
@@ -4287,7 +4491,7 @@
   ) {
     const capturedProfileId = data.user?.profile_id ?? "";
     const requestSeq = untrack(() => discoverSession.beginReload());
-    await runPagedRecommendationsRequest<PageBook>({
+    return runPagedRecommendationsRequest<PageBook>({
       query: {
         status: apiStatus,
         limit: DECISION_PAGE_SIZE,
@@ -4332,6 +4536,7 @@
 
   function reloadQueriedDecisions() {
     if (!isQueriedDecisionMode) return;
+    const retryFocusContext = captureRetryFocusContext();
     recommendationsImmediate = true;
     decisionsLoadError = "";
     queriedDecisionPending = true;
@@ -4340,7 +4545,23 @@
       activeDecisionApiStatus,
       decisionsSearch.trim(),
       decisionsGenre.trim(),
-    );
+    ).then(async (outcome) => {
+      if (outcome.status !== "ready" && outcome.status !== "error") return;
+      await tick();
+      const restored = reconcileRetryFocusAfterUpdate({
+        context: retryFocusContext,
+        outcome: outcome.status,
+        retryTargets: '[data-empty-view-retry="decisions"]',
+        recoveryTargets: [
+          ...resolveCardHandoffTargets(null, { preferPrimaryAction: true }),
+          '[data-view="recommendations"] button:not(:disabled)',
+          "[data-view-heading]",
+        ],
+      });
+      if (restored) {
+        ensurePaginationFocusVisible(restored);
+      }
+    });
   }
 
   async function loadMoreDecisions(options?: PagedLoadOptions) {
@@ -4830,10 +5051,10 @@
         removeReadPending = false;
         return;
       }
-      removeReadError =
-        error instanceof Error
-          ? error.message
-          : "Could not remove this book from read history.";
+      removeReadError = clientFetchErrorMessage(
+        error,
+        "Could not remove this book from read history.",
+      );
       removeReadPending = false;
       await tick();
       if (typeof document !== "undefined") {
@@ -5124,14 +5345,14 @@
       !sourcesChunkError &&
       !sourcesChunkLoading
     ) {
-      void requestSourcesView();
+      untrack(() => void requestSourcesView());
     } else if (
       activeView === "settings" &&
       !ResolvedSettingsView &&
       !settingsChunkError &&
       !settingsChunkLoading
     ) {
-      void requestSettingsView();
+      untrack(() => void requestSettingsView());
     } else if (
       activeView === "decisions" &&
       decisionFilter === "read" &&
@@ -5139,7 +5360,7 @@
       !readingHistoryChunkError &&
       !readingHistoryChunkLoading
     ) {
-      requestReadingHistoryPanel();
+      untrack(() => requestReadingHistoryPanel());
     }
   });
 
@@ -6526,11 +6747,16 @@
                       triggerLabel={`More options for ${book.title}`}
                       triggerTitle="More options"
                       triggerCardAction="read-menu"
+                      triggerBusy={markReadChunkLoadingBookId === book.id}
                       dialogLabel={`More options for ${book.title}`}
                       panelClass="fixed left-0 top-0 right-auto bottom-auto z-50 m-0 min-w-0 w-[min(14rem,calc(100vw-2rem))] overflow-x-hidden overflow-y-auto rounded-container border border-surface-200-800 preset-filled-surface-50-950 p-3 text-left normal-case shadow-xl"
                     >
                       {#snippet trigger()}
-                        <EllipsisVertical size={15} aria-hidden="true" />
+                        {#if markReadChunkLoadingBookId === book.id}
+                          <RefreshCw size={15} class="animate-spin" aria-hidden="true" />
+                        {:else}
+                          <EllipsisVertical size={15} aria-hidden="true" />
+                        {/if}
                       {/snippet}
                       {#snippet children({ close, panelId })}
                         <div use:positionReadMenu={{ open: openReadMenuId === book.id, panelId }}>
@@ -6656,7 +6882,7 @@
               </div>
             {:else if viewHydrationError}<div class="card col-span-full flex min-h-48 flex-col items-center justify-center gap-3 preset-tonal-surface p-8 text-center">
                 <InlineAlert message={viewHydrationError} />
-                <button type="button" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" onclick={() => retrySliceHydration(viewHydrationTarget)}><RefreshCw size={14} /> Try again</button>
+                <button type="button" data-slice-retry={viewHydrationTarget} class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" onclick={() => retrySliceHydration(viewHydrationTarget)}><RefreshCw size={14} /> Try again</button>
               </div>
             {:else if viewInitialLoading}<div class="card col-span-full flex min-h-48 items-center justify-center gap-3 preset-tonal-surface p-8 text-sm text-surface-700-300" aria-busy="true">
                 <RefreshCw size={17} class="animate-spin" />{view === "decisions" ? "Loading past decisions…" : viewHasFilter ? "Searching recommendations…" : "Loading recommendations…"}
@@ -6670,6 +6896,7 @@
                 <InlineAlert message={viewEmptyError} />
                 <button
                   type="button"
+                  data-empty-view-retry={view}
                   class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500"
                   onclick={(event) => {
                     if (
@@ -6744,6 +6971,7 @@
               <InlineAlert message={discoverLoadError} />
               <button
                 type="button"
+                data-discover-footer-retry
                 class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary"
                 onclick={(event) => {
                   if (discoverSessionStarting || discoverLoading) {
@@ -6807,6 +7035,7 @@
                 <InlineAlert message={readingHistoryChunkError} />
                 <button
                   type="button"
+                  data-chunk-retry="reading-history"
                   class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500"
                   onclick={retryReadingHistoryPanel}
                 >
@@ -6901,6 +7130,7 @@
                   <InlineAlert message={sourcesChunkError} />
                   <button
                     type="button"
+                    data-chunk-retry="sources"
                     class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500"
                     onclick={retrySourcesView}
                   >
@@ -6983,6 +7213,7 @@
                   <InlineAlert message={settingsChunkError} />
                   <button
                     type="button"
+                    data-chunk-retry="settings"
                     class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500"
                     onclick={retrySettingsView}
                   >

@@ -1,3 +1,4 @@
+import { clientFetchErrorMessage } from "./client-errors.js";
 import {
   appendPagedBooks,
   applyBookStatusDeltas,
@@ -1075,8 +1076,7 @@ export function createDiscoverSessionController<
         ? "refresh"
         : "initial";
       retryMode = nextRetryMode;
-      const message =
-        error instanceof Error && error.message ? error.message : fallbackError;
+      const message = clientFetchErrorMessage(error, fallbackError);
       options.applyState({
         discoverSessionStarting: false,
         discoverLoadError: message,
