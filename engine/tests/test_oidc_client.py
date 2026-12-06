@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 from pathlib import Path
 import secrets
 import socket
@@ -17,11 +18,16 @@ import jwt
 import pytest
 import respx
 
-from afterword_engine import backups, profiles
+from afterword_engine import backups, main, profiles
 from afterword_engine.config import settings
 from afterword_engine.database import initialize
 from afterword_engine.main import app
-from afterword_engine.oidc import CodedHTTPException, OidcClient, clear_oidc_cache
+from afterword_engine.oidc import (
+    CodedHTTPException,
+    OidcClient,
+    clear_oidc_cache,
+    resolve_oidc_config,
+)
 
 
 class CountingAsyncStream(httpx.AsyncByteStream):
@@ -123,6 +129,7 @@ def oidc_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(settings, "backup_dir", "")
     monkeypatch.delenv("AFTERWORD_SECRET_KEY", raising=False)
     monkeypatch.setattr(settings, "oidc_issuer", "https://identity.example")
+    monkeypatch.setattr(settings, "oidc_allowed_hosts", "identity.example")
     monkeypatch.setattr(settings, "oidc_client_id", "bookward-client")
     monkeypatch.setattr(settings, "oidc_client_secret", "test-client-secret")
     monkeypatch.setattr(
@@ -477,10 +484,13 @@ def test_oidc_client_enforces_streaming_byte_bounds_and_json_content_types(
     }
     if endpoint == "userinfo":
         discovery_doc["userinfo_endpoint"] = f"{issuer}/userinfo"
+        monkeypatch.setattr(settings, "oidc_allowed_hosts", "")
         monkeypatch.setattr(
             socket,
             "getaddrinfo",
-            lambda *_a, **_kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (public_ip, 443))],
+            lambda *_a, **_kw: [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", (public_ip, 443))
+            ],
         )
 
     if endpoint == "discovery":
@@ -490,7 +500,8 @@ def test_oidc_client_enforces_streaming_byte_bounds_and_json_content_types(
             )
         )
     else:
-        respx.get(f"{issuer}/.well-known/openid-configuration").mock(
+        discovery_host = public_ip if endpoint == "userinfo" else issuer.removeprefix("https://")
+        respx.get(f"https://{discovery_host}/.well-known/openid-configuration").mock(
             return_value=httpx.Response(200, json=discovery_doc)
         )
 
@@ -520,7 +531,7 @@ def test_oidc_client_enforces_streaming_byte_bounds_and_json_content_types(
             )
         )
     elif endpoint == "userinfo":
-        respx.post(f"{issuer}/token").mock(
+        respx.post(f"https://{public_ip}/token").mock(
             side_effect=lambda req: httpx.Response(
                 200,
                 json={
@@ -534,7 +545,7 @@ def test_oidc_client_enforces_streaming_byte_bounds_and_json_content_types(
                 request=req,
             )
         )
-        respx.get(f"{issuer}/jwks").mock(
+        respx.get(f"https://{public_ip}/jwks").mock(
             return_value=httpx.Response(200, json={"keys": [jwk]})
         )
         respx.get(f"https://{public_ip}/userinfo").mock(
@@ -856,12 +867,496 @@ def test_oidc_cache_invalidates_when_auth_registry_file_identity_changes(
     assert jwks_route.call_count == 2
 
 
+def test_valid_oidc_url_restricts_http_to_loopback_or_allowed_hosts() -> None:
+    from afterword_engine.oidc import valid_oidc_url
+
+    assert valid_oidc_url("https://sso.example/realms/books") is True
+    assert valid_oidc_url("http://sso.example/realms/books", allow_local_http=True) is False
+    assert valid_oidc_url("http://127.0.0.1:9000", allow_local_http=True) is True
+    assert valid_oidc_url("http://[::1]:9000", allow_local_http=True) is True
+    assert valid_oidc_url("http://127.0.0.1:9000", allow_local_http=False) is False
+    assert (
+        valid_oidc_url(
+            "http://127.0.0.1:9000",
+            allow_local_http=False,
+            allowed_hosts={"127.0.0.1"},
+        )
+        is True
+    )
+    assert (
+        valid_oidc_url(
+            "http://keycloak:8080/realms/books",
+            allow_local_http=False,
+            allowed_hosts={"keycloak"},
+        )
+        is True
+    )
+    assert valid_oidc_url("http://10.0.0.5:8080", allow_local_http=True) is False
+
+
+@respx.mock
+def test_oidc_client_rejects_unallowlisted_private_discovery_token_and_jwks_with_502(
+    oidc_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import socket
+
+    public_ip = "93.184.216.34"
+    dns_map = {
+        "sso.example": public_ip,
+        "host.docker.internal": "192.168.65.2",
+        "127.0.0.1.nip.io": "127.0.0.1",
+        "rebind-token.example": "127.0.0.1",
+        "rebind-jwks.example": "10.0.0.8",
+    }
+
+    def fake_getaddrinfo(host: str, port: int, *_args: Any, **_kwargs: Any):
+        normalized = str(host).lower().rstrip(".")
+        if normalized in dns_map:
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (dns_map[normalized], port))]
+        raise socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setattr(settings, "oidc_allowed_hosts", "")
+    client = OidcClient()
+
+    # 1. Unallowlisted private/loopback discovery URLs fail closed with HTTP 502.
+    for blocked_issuer in (
+        "http://127.0.0.1:9000",
+        "https://10.0.0.5",
+        "https://host.docker.internal",
+        "https://127.0.0.1.nip.io",
+    ):
+        clear_oidc_cache()
+        monkeypatch.setattr(settings, "oidc_issuer", blocked_issuer)
+        private_probe = respx.route().mock(return_value=httpx.Response(200, json={}))
+        with pytest.raises(CodedHTTPException) as exc_info:
+            asyncio.run(client.get_discovery_metadata())
+        assert exc_info.value.status_code == 502
+        assert private_probe.call_count == 0
+        respx.routes.clear()
+
+    # 2. Discovery succeeds on public issuer, but private token_endpoint (literal or DNS-rebound) fails with 502.
+    issuer = "https://sso.example"
+    monkeypatch.setattr(settings, "oidc_issuer", issuer)
+    private_key, jwk = _make_rsa_jwk("kid-guard")
+
+    for bad_token_endpoint in ("https://10.0.0.5/token", "https://rebind-token.example/token"):
+        clear_oidc_cache()
+        respx.routes.clear()
+        respx.get(f"https://{public_ip}/.well-known/openid-configuration").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "issuer": issuer,
+                    "authorization_endpoint": f"{issuer}/authorize",
+                    "token_endpoint": bad_token_endpoint,
+                    "jwks_uri": f"{issuer}/jwks",
+                },
+            )
+        )
+        token_probe = respx.post(url__regex=r".*").mock(
+            return_value=httpx.Response(200, json={"id_token": "unused"})
+        )
+        with pytest.raises(CodedHTTPException) as token_exc:
+            asyncio.run(
+                client.exchange_code_and_verify(
+                    code="auth-code",
+                    code_verifier="verifier",
+                    expected_nonce="nonce-1",
+                    purpose="login",
+                )
+            )
+        assert token_exc.value.status_code == 502
+        assert token_probe.call_count == 0
+
+    # 3. Private jwks_uri (literal or DNS-rebound) fails with HTTP 502 without hitting private network.
+    for bad_jwks_uri in ("https://169.254.169.254/jwks", "https://rebind-jwks.example/jwks"):
+        clear_oidc_cache()
+        respx.routes.clear()
+        respx.get(f"https://{public_ip}/.well-known/openid-configuration").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "issuer": issuer,
+                    "authorization_endpoint": f"{issuer}/authorize",
+                    "token_endpoint": f"{issuer}/token",
+                    "jwks_uri": bad_jwks_uri,
+                },
+            )
+        )
+        respx.post(f"https://{public_ip}/token").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "id_token": _sign_id_token(
+                        private_key,
+                        kid="kid-guard",
+                        issuer=issuer,
+                        nonce="nonce-1",
+                    )
+                },
+            )
+        )
+        jwks_probe = respx.get(url__regex=r"https://(169\.254\.169\.254|10\.0\.0\.8)/.*").mock(
+            return_value=httpx.Response(200, json={"keys": [jwk]})
+        )
+        with pytest.raises(CodedHTTPException) as jwks_exc:
+            asyncio.run(
+                client.exchange_code_and_verify(
+                    code="auth-code",
+                    code_verifier="verifier",
+                    expected_nonce="nonce-1",
+                    purpose="login",
+                )
+            )
+        assert jwks_exc.value.status_code == 502
+        assert jwks_probe.call_count == 0
+
+
+@respx.mock
+def test_oidc_client_pins_public_endpoints_off_loop_and_honors_oidc_allowed_hosts(
+    oidc_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import socket
+    import threading
+
+    public_ip = "93.184.216.34"
+    dns_threads: list[int] = []
+
+    def offloop_getaddrinfo(host: str, port: int, *_args: Any, **_kwargs: Any):
+        dns_threads.append(threading.get_ident())
+        assert host == "sso.example"
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (public_ip, port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", offloop_getaddrinfo)
+    monkeypatch.setattr(settings, "oidc_allowed_hosts", "")
+    issuer = "https://sso.example"
+    monkeypatch.setattr(settings, "oidc_issuer", issuer)
+
+    observed_client_kwargs: list[dict[str, Any]] = []
+    real_async_client = httpx.AsyncClient
+
+    def spy_client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        observed_client_kwargs.append(dict(kwargs))
+        return real_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", spy_client)
+
+    private_key, jwk = _make_rsa_jwk("kid-pinned")
+    disc_route = respx.get(f"https://{public_ip}/.well-known/openid-configuration").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "issuer": issuer,
+                "authorization_endpoint": f"{issuer}/authorize",
+                "token_endpoint": f"{issuer}/token",
+                "jwks_uri": f"{issuer}/jwks",
+            },
+        )
+    )
+    token_route = respx.post(f"https://{public_ip}/token").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id_token": _sign_id_token(
+                    private_key,
+                    kid="kid-pinned",
+                    issuer=issuer,
+                    nonce="nonce-pinned",
+                )
+            },
+        )
+    )
+    jwks_route = respx.get(f"https://{public_ip}/jwks").mock(
+        return_value=httpx.Response(200, json={"keys": [jwk]})
+    )
+
+    client = OidcClient()
+
+    async def verify_pinned() -> tuple[int, dict[str, Any]]:
+        loop_tid = threading.get_ident()
+        _iss, claims = await client.exchange_code_and_verify(
+            code="code-pinned",
+            code_verifier="verifier",
+            expected_nonce="nonce-pinned",
+            purpose="login",
+        )
+        return loop_tid, claims
+
+    loop_tid, claims = asyncio.run(verify_pinned())
+    assert claims["sub"] == "subject-1"
+    assert len(dns_threads) == 3
+    assert all(tid != loop_tid for tid in dns_threads)
+    for route in (disc_route, token_route, jwks_route):
+        assert route.call_count == 1
+        sent = route.calls[0].request
+        assert sent.url.host == public_ip
+        assert sent.headers["host"] == "sso.example"
+        assert sent.extensions["sni_hostname"] == "sso.example"
+    assert len(observed_client_kwargs) == 3
+    for kwargs in observed_client_kwargs:
+        assert kwargs.get("follow_redirects") is False
+        assert kwargs.get("trust_env") is False
+
+    # Allowlisted private SSO host preserves direct hostname connections without DNS resolution.
+    clear_oidc_cache()
+    respx.routes.clear()
+    dns_threads.clear()
+    private_issuer = "http://keycloak:8080/realms/books"
+    monkeypatch.setattr(settings, "oidc_issuer", private_issuer)
+    monkeypatch.setattr(settings, "oidc_allowed_hosts", "keycloak")
+
+    allow_disc = respx.get(f"{private_issuer}/.well-known/openid-configuration").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "issuer": private_issuer,
+                "authorization_endpoint": f"{private_issuer}/protocol/openid-connect/auth",
+                "token_endpoint": f"{private_issuer}/protocol/openid-connect/token",
+                "jwks_uri": f"{private_issuer}/protocol/openid-connect/certs",
+            },
+        )
+    )
+    allow_token = respx.post(f"{private_issuer}/protocol/openid-connect/token").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id_token": _sign_id_token(
+                    private_key,
+                    kid="kid-pinned",
+                    issuer=private_issuer,
+                    nonce="nonce-allow",
+                )
+            },
+        )
+    )
+    allow_jwks = respx.get(f"{private_issuer}/protocol/openid-connect/certs").mock(
+        return_value=httpx.Response(200, json={"keys": [jwk]})
+    )
+
+    _iss2, claims2 = asyncio.run(
+        client.exchange_code_and_verify(
+            code="code-allow",
+            code_verifier="verifier",
+            expected_nonce="nonce-allow",
+            purpose="login",
+        )
+    )
+    assert claims2["sub"] == "subject-1"
+    assert dns_threads == []
+    assert allow_disc.call_count == 1
+    assert allow_token.call_count == 1
+    assert allow_jwks.call_count == 1
+    assert allow_disc.calls[0].request.url.host == "keycloak"
+
+
+def test_resolve_oidc_config_rejects_local_http_callback_when_issuer_uses_https(
+    oidc_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "oidc_issuer", "  https://idp.example.com  ")
+    monkeypatch.setattr(settings, "oidc_client_id", "  bookward-client  ")
+    monkeypatch.setattr(settings, "oidc_client_secret", "  super-secret-value  ")
+    monkeypatch.setattr(settings, "oidc_redirect_uri", "   ")
+    monkeypatch.setattr(settings, "public_url", "  http://127.0.0.1:3000  ")
+
+    with pytest.raises(CodedHTTPException) as exc_info:
+        resolve_oidc_config()
+    assert exc_info.value.status_code == 500
+    assert exc_info.value.code == "oidc_misconfigured"
+    assert exc_info.value.detail == "The SSO callback URL must use HTTPS"
+
+    # Local loopback HTTP issuer continues to allow local HTTP callback for dev/tests
+    monkeypatch.setattr(settings, "oidc_issuer", "http://127.0.0.1:9000")
+    local_config = resolve_oidc_config()
+    assert local_config.redirect_uri == "http://127.0.0.1:3000/auth/oidc/callback"
+
+
+def test_auth_config_treats_whitespace_only_oidc_fields_as_disabled(
+    oidc_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "oidc_issuer", "   ")
+    monkeypatch.setattr(settings, "oidc_client_id", "bookward-client")
+    monkeypatch.setattr(settings, "oidc_client_secret", "secret")
+
+    with TestClient(app) as http_client:
+        res = http_client.get("/auth/config")
+    assert res.status_code == 200
+    assert res.json()["oidc_enabled"] is False
+
+
+@pytest.mark.parametrize(
+    ("configured_issuer", "metadata_issuer", "token_issuer"),
+    [
+        (
+            "https://identity.example/application/o/bookward",
+            "https://identity.example/application/o/bookward/",
+            "https://identity.example/application/o/bookward/",
+        ),
+        (
+            "https://identity.example/application/o/bookward/",
+            "https://identity.example/application/o/bookward",
+            "https://identity.example/application/o/bookward",
+        ),
+    ],
+)
+@respx.mock
+def test_discovery_and_token_validation_tolerate_trailing_issuer_slash(
+    oidc_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    configured_issuer: str,
+    metadata_issuer: str,
+    token_issuer: str,
+) -> None:
+    monkeypatch.setattr(settings, "oidc_issuer", configured_issuer)
+    canonical = configured_issuer.rstrip("/")
+    private_key, jwk = _make_rsa_jwk("kid-slash")
+
+    respx.get(f"{canonical}/.well-known/openid-configuration").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "issuer": metadata_issuer,
+                "authorization_endpoint": f"{canonical}/authorize",
+                "token_endpoint": f"{canonical}/token",
+                "jwks_uri": f"{canonical}/jwks",
+            },
+        )
+    )
+    respx.get(f"{canonical}/jwks").mock(
+        return_value=httpx.Response(200, json={"keys": [jwk]})
+    )
+    respx.post(f"{canonical}/token").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id_token": _sign_id_token(
+                    private_key,
+                    kid="kid-slash",
+                    issuer=token_issuer,
+                    nonce="nonce-slash",
+                )
+            },
+        )
+    )
+
+    client = OidcClient()
+    verified_issuer, claims = asyncio.run(
+        client.exchange_code_and_verify(
+            code="slash-code",
+            code_verifier="verifier",
+            expected_nonce="nonce-slash",
+            purpose="login",
+        )
+    )
+    assert verified_issuer == configured_issuer.strip()
+    assert claims["sub"] == "subject-1"
+
+
+@respx.mock
+def test_oidc_coded_exceptions_emit_rate_limited_sanitized_warnings(
+    oidc_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fake_now = [1_000.0]
+    monkeypatch.setattr(main, "_oidc_warn_clock", lambda: fake_now[0])
+    secret_marker = "oidc-super-secret-do-not-log"
+    monkeypatch.setattr(settings, "oidc_client_secret", secret_marker)
+    monkeypatch.setattr(settings, "oidc_redirect_uri", "")
+    monkeypatch.setattr(settings, "public_url", "http://127.0.0.1:3000")
+
+    caplog.set_level(logging.WARNING, logger="afterword_engine.main")
+    with TestClient(app) as http_client:
+        first = http_client.get(
+            "/auth/oidc/start?intent=login&code=secret-code&nonce=secret-nonce"
+        )
+        second = http_client.get(
+            "/auth/oidc/start?intent=login&code=secret-code-2&nonce=secret-nonce-2"
+        )
+        assert first.status_code == 500
+        assert first.json() == {
+            "detail": "The SSO callback URL must use HTTPS",
+            "code": "oidc_misconfigured",
+        }
+        assert second.status_code == 500
+
+        warnings = [
+            rec.getMessage()
+            for rec in caplog.records
+            if rec.name == "afterword_engine.main"
+            and rec.levelno >= logging.WARNING
+            and rec.getMessage().startswith("OIDC request failed")
+        ]
+        assert len(warnings) == 1
+        assert "code=oidc_misconfigured" in warnings[0]
+        assert "on /auth/oidc/start:" in warnings[0]
+        assert "The SSO callback URL must use HTTPS" in warnings[0]
+
+        # Advance past 60s cooldown -> logs suppressed count
+        fake_now[0] += 61.0
+        third = http_client.get("/auth/oidc/start?intent=login&token=secret-token")
+        assert third.status_code == 500
+
+        # Also verify oidc_provider_error and oidc_provider_unavailable log warnings
+        monkeypatch.setattr(
+            settings,
+            "oidc_redirect_uri",
+            "https://bookward.example/auth/oidc/callback",
+        )
+        clear_oidc_cache()
+        respx.get("https://identity.example/.well-known/openid-configuration").mock(
+            return_value=httpx.Response(200, json={"issuer": "https://wrong.example"})
+        )
+        provider_err = http_client.get("/auth/oidc/start?intent=login&state=secret-state")
+        assert provider_err.status_code == 502
+        assert provider_err.json()["code"] == "oidc_provider_error"
+
+        clear_oidc_cache()
+        respx.get("https://identity.example/.well-known/openid-configuration").mock(
+            side_effect=httpx.ConnectError("connection refused")
+        )
+        unavail_err = http_client.get("/auth/oidc/start?intent=login&nonce=secret-nonce-3")
+        assert unavail_err.status_code == 502
+        assert unavail_err.json()["code"] == "oidc_provider_unavailable"
+
+    oidc_warnings = [
+        rec.getMessage()
+        for rec in caplog.records
+        if rec.name == "afterword_engine.main"
+        and rec.levelno >= logging.WARNING
+        and rec.getMessage().startswith("OIDC request failed")
+    ]
+    assert len(oidc_warnings) == 4
+    assert "(1 similar OIDC failures suppressed)." in oidc_warnings[1]
+    assert any("code=oidc_provider_error" in msg for msg in oidc_warnings)
+    assert any("code=oidc_provider_unavailable" in msg for msg in oidc_warnings)
+    combined = "\n".join(
+        rec.getMessage()
+        for rec in caplog.records
+        if rec.name.startswith("afterword_engine")
+    )
+    for forbidden in (
+        secret_marker,
+        "secret-code",
+        "secret-nonce",
+        "secret-token",
+        "secret-state",
+        "?intent=",
+    ):
+        assert forbidden not in combined
+
+
 @respx.mock
 def test_oidc_userinfo_fetches_missing_claims_and_skips_when_id_token_complete_or_enroll(
     oidc_env: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     issuer = settings.oidc_issuer
+    monkeypatch.setattr(settings, "oidc_allowed_hosts", "")
     public_ip = "93.184.216.34"
     monkeypatch.setattr(settings, "oidc_auto_provision", True)
     monkeypatch.setattr(
@@ -871,7 +1366,7 @@ def test_oidc_userinfo_fetches_missing_claims_and_skips_when_id_token_complete_o
     )
     private_key, jwk = _make_rsa_jwk("userinfo-key")
 
-    respx.get(f"{issuer}/.well-known/openid-configuration").mock(
+    respx.get(f"https://{public_ip}/.well-known/openid-configuration").mock(
         return_value=httpx.Response(
             200,
             json={
@@ -883,7 +1378,7 @@ def test_oidc_userinfo_fetches_missing_claims_and_skips_when_id_token_complete_o
             },
         )
     )
-    respx.get(f"{issuer}/jwks").mock(return_value=httpx.Response(200, json={"keys": [jwk]}))
+    respx.get(f"https://{public_ip}/jwks").mock(return_value=httpx.Response(200, json={"keys": [jwk]}))
 
     token_specs: dict[str, dict[str, Any]] = {}
     userinfo_payloads: dict[str, dict[str, Any]] = {}
@@ -897,7 +1392,7 @@ def test_oidc_userinfo_fetches_missing_claims_and_skips_when_id_token_complete_o
         bearer = request.headers.get("authorization", "")
         return httpx.Response(200, json=userinfo_payloads[bearer])
 
-    respx.post(f"{issuer}/token").mock(side_effect=issue_token)
+    respx.post(f"https://{public_ip}/token").mock(side_effect=issue_token)
     userinfo_route = respx.get(f"https://{public_ip}/userinfo").mock(side_effect=serve_userinfo)
 
     local_reader = profiles.create_account("local-reader", secrets.token_urlsafe(24))
@@ -1053,6 +1548,7 @@ def test_oidc_userinfo_rejects_missing_or_mismatched_sub_and_invalid_responses(
     expected_code: str,
 ) -> None:
     issuer = settings.oidc_issuer
+    monkeypatch.setattr(settings, "oidc_allowed_hosts", "")
     public_ip = "93.184.216.34"
     monkeypatch.setattr(settings, "oidc_auto_provision", True)
     monkeypatch.setattr(
@@ -1062,7 +1558,7 @@ def test_oidc_userinfo_rejects_missing_or_mismatched_sub_and_invalid_responses(
     )
     private_key, jwk = _make_rsa_jwk("sub-check-key")
 
-    respx.get(f"{issuer}/.well-known/openid-configuration").mock(
+    respx.get(f"https://{public_ip}/.well-known/openid-configuration").mock(
         return_value=httpx.Response(
             200,
             json={
@@ -1074,9 +1570,9 @@ def test_oidc_userinfo_rejects_missing_or_mismatched_sub_and_invalid_responses(
             },
         )
     )
-    respx.get(f"{issuer}/jwks").mock(return_value=httpx.Response(200, json={"keys": [jwk]}))
+    respx.get(f"https://{public_ip}/jwks").mock(return_value=httpx.Response(200, json={"keys": [jwk]}))
     nonces: dict[str, str] = {}
-    respx.post(f"{issuer}/token").mock(
+    respx.post(f"https://{public_ip}/token").mock(
         side_effect=lambda req: httpx.Response(
             200,
             json={
@@ -1256,6 +1752,7 @@ def test_oidc_userinfo_validates_discovery_url_and_pins_public_dns_against_rebin
     # 5. Local HTTP issuer (allow_local_http=True) allows loopback HTTP userinfo_endpoint.
     local_issuer = "http://127.0.0.1:18080"
     monkeypatch.setattr(settings, "oidc_issuer", local_issuer)
+    monkeypatch.setattr(settings, "oidc_allowed_hosts", "127.0.0.1")
     clear_oidc_cache()
     respx.get(f"{local_issuer}/.well-known/openid-configuration").mock(
         return_value=httpx.Response(
@@ -1313,6 +1810,7 @@ def test_oidc_callback_refreshes_placeholder_sso_claims_and_preserves_custom_nam
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     issuer = settings.oidc_issuer
+    monkeypatch.setattr(settings, "oidc_allowed_hosts", "")
     public_ip = "93.184.216.34"
     monkeypatch.setattr(settings, "oidc_auto_provision", True)
     monkeypatch.setattr(
@@ -1322,7 +1820,7 @@ def test_oidc_callback_refreshes_placeholder_sso_claims_and_preserves_custom_nam
     )
     private_key, jwk = _make_rsa_jwk("refresh-key")
 
-    respx.get(f"{issuer}/.well-known/openid-configuration").mock(
+    respx.get(f"https://{public_ip}/.well-known/openid-configuration").mock(
         return_value=httpx.Response(
             200,
             json={
@@ -1334,7 +1832,7 @@ def test_oidc_callback_refreshes_placeholder_sso_claims_and_preserves_custom_nam
             },
         )
     )
-    respx.get(f"{issuer}/jwks").mock(return_value=httpx.Response(200, json={"keys": [jwk]}))
+    respx.get(f"https://{public_ip}/jwks").mock(return_value=httpx.Response(200, json={"keys": [jwk]}))
 
     # Existing placeholder SSO account created before UserInfo support (blank email + 'SSO user')
     placeholder_acct = profiles.create_oidc_account(issuer, "placeholder-sub", "", "")
@@ -1390,7 +1888,7 @@ def test_oidc_callback_refreshes_placeholder_sso_claims_and_preserves_custom_nam
             },
         )
 
-    respx.post(f"{issuer}/token").mock(side_effect=issue_token)
+    respx.post(f"https://{public_ip}/token").mock(side_effect=issue_token)
     respx.get(f"https://{public_ip}/userinfo").mock(
         side_effect=lambda req: httpx.Response(
             200, json=userinfo_by_token[req.headers["authorization"]]

@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 import hmac
-import ipaddress
 import json
 import logging
 import os
@@ -26,9 +25,14 @@ from .http_bounds import (
     ResponseBoundsError,
     ResponseTooLargeError,
     UnsupportedContentTypeError,
-    stream_json_async,
 )
-from .security import redact_url, resolve_public_target, sanitize_pinned_error_message
+from .security import (
+    normalize_allowed_host,
+    parse_allowed_hosts,
+    parse_public_target,
+    resolve_pinned_target_async,
+    send_pinned_json_async,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -80,21 +84,42 @@ class _CachedJwks:
     last_forced_refresh_at: float | None = None
 
 
-def valid_oidc_url(value: str, *, allow_local_http: bool = False) -> bool:
+_LOOPBACK_OIDC_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def oidc_allowed_hosts(raw: str | None = None) -> set[str]:
+    source = settings.oidc_allowed_hosts if raw is None else raw
+    return parse_allowed_hosts(source)
+
+
+def valid_oidc_url(
+    value: str,
+    *,
+    allow_local_http: bool = False,
+    allowed_hosts: Iterable[str] | str | None = None,
+) -> bool:
     if any(character.isspace() for character in value):
         return False
     try:
         parsed = urlparse(value)
         hostname = parsed.hostname
-        parsed.port
+        port = parsed.port
     except ValueError:
         return False
+    if port == 0:
+        return False
+    normalized_host = normalize_allowed_host(hostname)
+    allowed = parse_allowed_hosts(allowed_hosts)
     secure = parsed.scheme == "https" or (
-        allow_local_http and parsed.scheme == "http" and hostname in {"localhost", "127.0.0.1"}
+        parsed.scheme == "http"
+        and (
+            (allow_local_http and normalized_host in _LOOPBACK_OIDC_HOSTS)
+            or normalized_host in allowed
+        )
     )
     return bool(
         parsed.netloc
-        and hostname
+        and normalized_host
         and secure
         and parsed.username is None
         and parsed.password is None
@@ -103,29 +128,38 @@ def valid_oidc_url(value: str, *, allow_local_http: bool = False) -> bool:
 
 
 def resolve_oidc_config() -> OidcConfig:
-    if not (settings.oidc_issuer and settings.oidc_client_id and settings.oidc_client_secret):
+    issuer = (settings.oidc_issuer or "").strip()
+    client_id = (settings.oidc_client_id or "").strip()
+    client_secret = (settings.oidc_client_secret or "").strip()
+    if not (issuer and client_id and client_secret):
         raise CodedHTTPException(
             404,
             "Single sign-on is not configured",
             code="oidc_not_configured",
         )
-    issuer = settings.oidc_issuer
-    if not valid_oidc_url(issuer, allow_local_http=True) or "?" in issuer:
+    allowed = oidc_allowed_hosts()
+    if (
+        not valid_oidc_url(issuer, allow_local_http=True, allowed_hosts=allowed)
+        or "?" in issuer
+    ):
         raise CodedHTTPException(
             500,
             "The configured SSO issuer must use HTTPS",
             code="oidc_misconfigured",
         )
     parsed_issuer = urlparse(issuer)
+    normalized_issuer_host = normalize_allowed_host(parsed_issuer.hostname)
     allow_local_http = (
         parsed_issuer.scheme == "http"
-        and parsed_issuer.hostname in {"localhost", "127.0.0.1"}
+        and normalized_issuer_host in _LOOPBACK_OIDC_HOSTS
     )
     discovery_url = f"{issuer.rstrip('/')}/.well-known/openid-configuration"
+    configured_redirect_uri = (settings.oidc_redirect_uri or "").strip()
+    public_url = (settings.public_url or "").strip()
     redirect_uri = (
-        settings.oidc_redirect_uri or f"{settings.public_url.rstrip('/')}/auth/oidc/callback"
+        configured_redirect_uri or f"{public_url.rstrip('/')}/auth/oidc/callback"
     )
-    if not valid_oidc_url(redirect_uri, allow_local_http=True):
+    if not valid_oidc_url(redirect_uri, allow_local_http=allow_local_http):
         raise CodedHTTPException(
             500,
             "The SSO callback URL must use HTTPS",
@@ -150,7 +184,7 @@ def build_authorization_url(
     prompt: str | None = None,
 ) -> str:
     query_values: dict[str, str] = {
-        "client_id": settings.oidc_client_id,
+        "client_id": (settings.oidc_client_id or "").strip(),
         "response_type": "code",
         "scope": "openid profile email",
         "redirect_uri": redirect_uri,
@@ -177,9 +211,22 @@ def _validate_discovery_payload(
     issuer: str,
     allow_local_http: bool,
 ) -> dict[str, Any]:
-    if not isinstance(metadata, dict) or metadata.get("issuer") != issuer or not all(
-        isinstance(metadata.get(field), str) and metadata[field]
-        for field in ("authorization_endpoint", "token_endpoint", "jwks_uri")
+    discovered_issuer = metadata.get("issuer") if isinstance(metadata, dict) else None
+    allowed = oidc_allowed_hosts()
+    if (
+        not isinstance(metadata, dict)
+        or not isinstance(discovered_issuer, str)
+        or not valid_oidc_url(
+            discovered_issuer,
+            allow_local_http=allow_local_http,
+            allowed_hosts=allowed,
+        )
+        or "?" in discovered_issuer
+        or discovered_issuer.rstrip("/") != issuer.rstrip("/")
+        or not all(
+            isinstance(metadata.get(field), str) and metadata[field]
+            for field in ("authorization_endpoint", "token_endpoint", "jwks_uri")
+        )
     ):
         raise CodedHTTPException(
             502,
@@ -187,12 +234,28 @@ def _validate_discovery_payload(
             code="oidc_provider_error",
         )
     for field in ("authorization_endpoint", "token_endpoint", "jwks_uri"):
-        if not valid_oidc_url(metadata[field], allow_local_http=allow_local_http):
+        endpoint_url = metadata[field]
+        if not valid_oidc_url(
+            endpoint_url,
+            allow_local_http=allow_local_http,
+            allowed_hosts=allowed,
+        ):
             raise CodedHTTPException(
                 502,
                 "The SSO provider returned an insecure endpoint",
                 code="oidc_provider_error",
             )
+        if field in {"token_endpoint", "jwks_uri"}:
+            endpoint_host = normalize_allowed_host(urlparse(endpoint_url).hostname)
+            if endpoint_host not in allowed:
+                try:
+                    parse_public_target(endpoint_url, allow_http=False)
+                except ValueError as exc:
+                    raise CodedHTTPException(
+                        502,
+                        "The SSO provider returned an insecure endpoint",
+                        code="oidc_provider_error",
+                    ) from exc
     if "userinfo_endpoint" in metadata and metadata["userinfo_endpoint"] is not None:
         userinfo_endpoint = metadata["userinfo_endpoint"]
         if not isinstance(userinfo_endpoint, str) or not userinfo_endpoint:
@@ -201,7 +264,10 @@ def _validate_discovery_payload(
                 "The SSO provider returned invalid discovery metadata",
                 code="oidc_provider_error",
             )
-        if not valid_oidc_url(userinfo_endpoint, allow_local_http=allow_local_http):
+        if not valid_oidc_url(
+            userinfo_endpoint,
+            allow_local_http=allow_local_http,
+        ):
             raise CodedHTTPException(
                 502,
                 "The SSO provider returned an insecure endpoint",
@@ -235,12 +301,14 @@ def _resolve_token_client_auth(
             "The SSO provider returned invalid token authentication metadata",
             code="oidc_provider_error",
         )
+    client_id = (settings.oidc_client_id or "").strip()
+    client_secret = (settings.oidc_client_secret or "").strip()
     if "client_secret_basic" in auth_methods:
-        return (settings.oidc_client_id, settings.oidc_client_secret), {}
+        return (client_id, client_secret), {}
     if "client_secret_post" in auth_methods:
         return None, {
-            "client_id": settings.oidc_client_id,
-            "client_secret": settings.oidc_client_secret,
+            "client_id": client_id,
+            "client_secret": client_secret,
         }
     raise CodedHTTPException(
         502,
@@ -343,70 +411,28 @@ class OidcClient:
         auth: tuple[str, str] | None = None,
         data: dict[str, str] | None = None,
         headers: dict[str, str] | None = None,
-        pin_public_target: bool = False,
-        allow_local_http: bool = False,
     ) -> Any:
         max_bytes = self._max_bytes()
-        target_url: httpx.URL | str = url
-        request_headers: dict[str, str] | None = dict(headers) if headers else None
-        extensions: dict[str, Any] | None = None
-        pinned_address = ""
-        pinned_hostname = ""
-        original_url: httpx.URL | None = None
-
-        if pin_public_target:
-            parsed = urlparse(url)
-            is_local_http = (
-                allow_local_http
-                and parsed.scheme == "http"
-                and parsed.hostname in {"localhost", "127.0.0.1"}
+        try:
+            target = await resolve_pinned_target_async(
+                url,
+                allow_http=False,
+                allow_allowlisted_http=True,
+                allowed_hosts=oidc_allowed_hosts(),
             )
-            if not is_local_http:
-                original_url = httpx.URL(url)
-                try:
-                    _, pinned_address, pinned_hostname = await asyncio.to_thread(
-                        resolve_public_target,
-                        str(original_url),
-                        allow_http=False,
-                    )
-                except ValueError as exc:
-                    if str(exc) in {
-                        "Host could not be resolved",
-                        "Host did not resolve to an address",
-                    }:
-                        raise CodedHTTPException(
-                            502,
-                            "The SSO provider could not be reached",
-                            code="oidc_provider_unavailable",
-                        ) from exc
-                    raise CodedHTTPException(
-                        502,
-                        "The SSO provider returned an insecure endpoint",
-                        code="oidc_provider_error",
-                    ) from exc
-                connect_host = (
-                    f"[{pinned_address}]"
-                    if ":" in pinned_address and not pinned_address.startswith("[")
-                    else pinned_address
-                )
-                target_url = original_url.copy_with(host=connect_host)
-                default_port = 443 if original_url.scheme == "https" else 80
-                host_display = (
-                    f"[{pinned_hostname}]" if ":" in pinned_hostname else pinned_hostname
-                )
-                host_header = (
-                    host_display
-                    if original_url.port in (None, default_port)
-                    else f"{host_display}:{original_url.port}"
-                )
-                request_headers = {**(request_headers or {}), "Host": host_header}
-                try:
-                    ipaddress.ip_address(pinned_hostname)
-                    is_ip_literal = True
-                except ValueError:
-                    is_ip_literal = False
-                if original_url.scheme == "https" and not is_ip_literal:
-                    extensions = {"sni_hostname": pinned_hostname}
+        except ValueError as exc:
+            detail = str(exc)
+            if detail in {"Host could not be resolved", "Host did not resolve to an address"}:
+                raise CodedHTTPException(
+                    502,
+                    "The SSO provider could not be reached",
+                    code="oidc_provider_unavailable",
+                ) from exc
+            raise CodedHTTPException(
+                502,
+                "The SSO provider returned an insecure endpoint",
+                code="oidc_provider_error",
+            ) from exc
 
         try:
             async with httpx.AsyncClient(
@@ -417,48 +443,24 @@ class OidcClient:
                 request_kwargs: dict[str, Any] = {}
                 if data is not None:
                     request_kwargs["data"] = data
-                if request_headers is not None:
-                    request_kwargs["headers"] = request_headers
-                if extensions is not None:
-                    request_kwargs["extensions"] = extensions
+                if headers is not None:
+                    request_kwargs["headers"] = headers
                 stream_kwargs: dict[str, Any] = {}
                 if auth is not None:
                     stream_kwargs["auth"] = auth
-                public_request: httpx.Request | None = None
-                if original_url is not None:
-                    public_request = client.build_request(
-                        method, redact_url(str(original_url))
-                    )
-                    stream_kwargs["public_request"] = public_request
-                try:
-                    _response, payload = await stream_json_async(
-                        client,
-                        method,
-                        target_url,
-                        max_bytes=max_bytes,
-                        allowed_content_types=OIDC_JSON_CONTENT_TYPES,
-                        allow_missing_content_type=False,
-                        content_type_error="The SSO provider returned an unsupported content type",
-                        size_error="The SSO provider response exceeded the maximum allowed size",
-                        **stream_kwargs,
-                        **request_kwargs,
-                    )
-                    return payload
-                except httpx.RequestError as exc:
-                    if public_request is not None:
-                        sanitized = sanitize_pinned_error_message(
-                            exc,
-                            address=pinned_address,
-                            hostname=pinned_hostname,
-                        )
-                        try:
-                            rewritten = type(exc)(sanitized, request=public_request)
-                        except TypeError:
-                            rewritten = httpx.RequestError(
-                                sanitized, request=public_request
-                            )
-                        raise rewritten from None
-                    raise
+                _response, payload = await send_pinned_json_async(
+                    method,
+                    target,
+                    client=client,
+                    max_bytes=max_bytes,
+                    allowed_content_types=OIDC_JSON_CONTENT_TYPES,
+                    allow_missing_content_type=False,
+                    content_type_error="The SSO provider returned an unsupported content type",
+                    size_error="The SSO provider response exceeded the maximum allowed size",
+                    **stream_kwargs,
+                    **request_kwargs,
+                )
+                return payload
         except ResponseTooLargeError as exc:
             raise CodedHTTPException(
                 502,
@@ -701,14 +703,27 @@ class OidcClient:
             kid=raw_kid,
         )
 
+        client_id = (settings.oidc_client_id or "").strip()
+        allowed_issuers = [config.issuer]
+        discovered_issuer = metadata.get("issuer")
+        if (
+            isinstance(discovered_issuer, str)
+            and discovered_issuer
+            and discovered_issuer not in allowed_issuers
+        ):
+            allowed_issuers.append(discovered_issuer)
+        stripped_issuer = config.issuer.rstrip("/")
+        if stripped_issuer and stripped_issuer not in allowed_issuers:
+            allowed_issuers.append(stripped_issuer)
+
         try:
             signing_key = jwt.PyJWK.from_dict(jwk).key
             claims = jwt.decode(
                 id_token,
                 signing_key,
                 algorithms=list(ALLOWED_ID_TOKEN_ALGORITHMS),
-                audience=settings.oidc_client_id,
-                issuer=config.issuer,
+                audience=client_id,
+                issuer=allowed_issuers,
                 leeway=60,
                 options={"require": ["exp", "iat", "iss", "sub", "aud", "nonce"]},
             )
@@ -716,12 +731,12 @@ class OidcClient:
                 raise ValueError("Invalid nonce")
             audience = claims.get("aud")
             authorized_party = claims.get("azp")
-            if authorized_party is not None and authorized_party != settings.oidc_client_id:
+            if authorized_party is not None and authorized_party != client_id:
                 raise ValueError("Invalid authorized party")
             if (
                 isinstance(audience, list)
                 and len(audience) > 1
-                and authorized_party != settings.oidc_client_id
+                and authorized_party != client_id
             ):
                 raise ValueError("Invalid authorized party")
             subject = claims.get("sub")
@@ -809,8 +824,6 @@ class OidcClient:
             timeout_seconds=USERINFO_TIMEOUT_SECONDS,
             endpoint_kind="userinfo",
             headers={"Authorization": f"Bearer {access_token}"},
-            pin_public_target=True,
-            allow_local_http=config.allow_local_http,
         )
         if not isinstance(userinfo, dict):
             raise CodedHTTPException(

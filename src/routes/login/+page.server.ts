@@ -11,7 +11,11 @@ import {
 	throwEngineUnavailable
 } from '#lib/server/engine.js';
 import { formatWaitDuration } from '#lib/lockout-ui.js';
-import { authenticatedLoginRedirectTarget } from '#lib/server/oidc-recovery.js';
+import {
+	authenticatedLoginRedirectTarget,
+	parseLoginOidcError,
+	resolveLoginOidcAlert
+} from '#lib/server/oidc-recovery.js';
 import {
 	currentClientIp,
 	currentClientLabel,
@@ -39,15 +43,10 @@ export const load: PageServerLoad = async ({ url, locals }) => {
 		throwEngineUnavailable(error);
 	}
 	const next = authenticatedLoginRedirectTarget(url);
-	const errorCode = url.searchParams.get('error');
-	const error =
-		errorCode === 'disabled'
-			? 'This account is disabled. Contact an administrator to restore access.'
-			: errorCode === 'unlinked'
-				? 'This SSO identity is not linked yet. Sign in with your local account and link it from Account settings.'
-				: errorCode === 'sso'
-					? 'Single sign-on could not be completed. Try again or use your username and password.'
-					: '';
+	const errorCode = parseLoginOidcError(url.searchParams.get('error'));
+	const errorAlert = resolveLoginOidcAlert(errorCode);
+	const error = errorAlert?.message ?? '';
+	const error_tone = errorAlert?.tone ?? 'error';
 	const deletedCode = url.searchParams.get('deleted');
 	const notice =
 		deletedCode === 'cleanup'
@@ -58,11 +57,19 @@ export const load: PageServerLoad = async ({ url, locals }) => {
 	const autoSso = env.OIDC_AUTO_LOGIN?.trim().toLowerCase() === 'true' && config.oidc_enabled;
 	const manualLogin = url.searchParams.get('manual') === '1';
 	const loginAction = url.searchParams.has('/login');
-	const ssoFailed = errorCode === 'sso' || errorCode === 'unlinked' || errorCode === 'disabled';
+	const ssoFailed = Boolean(errorCode);
 	if (autoSso && !config.setup_required && !manualLogin && !loginAction && !ssoFailed && !notice) {
 		throw redirect(303, `/auth/oidc/start?intent=login&next=${encodeURIComponent(next)}`);
 	}
-	return { ...config, next, auto_sso: autoSso, manual_login: manualLogin, error, notice };
+	return {
+		...config,
+		next,
+		auto_sso: autoSso,
+		manual_login: manualLogin,
+		error,
+		error_tone,
+		notice
+	};
 };
 
 const formFail = (
@@ -164,12 +171,22 @@ export const actions: Actions = {
 		const form = await request.formData();
 		const username = String(form.get('username') || '');
 		const cleanUsername = username.trim();
+		const hasDisplayNameField = form.has('display_name');
+		const display_name = String(form.get('display_name') || '').trim();
 		const password = String(form.get('password') || '');
+		const values: Record<string, string> = hasDisplayNameField
+			? { username: cleanUsername, display_name }
+			: { username: cleanUsername };
 		const fieldErrors: Record<string, string> = {};
 		if (!cleanUsername) {
 			fieldErrors.username = 'Enter a username.';
-		} else if (cleanUsername.length > 160 || hasControlCharacters(cleanUsername)) {
+		} else if (cleanUsername.length > 160 || hasControlCharacters(cleanUsername) || cleanUsername.includes('\x7f')) {
 			fieldErrors.username = 'Enter a valid username.';
+		}
+		if (display_name.length > 160) {
+			fieldErrors.display_name = 'Use 160 characters or fewer.';
+		} else if (hasControlCharacters(display_name) || display_name.includes('\x7f')) {
+			fieldErrors.display_name = 'Enter a valid display name.';
 		}
 		if (!password) {
 			fieldErrors.password = 'Enter a password.';
@@ -178,10 +195,10 @@ export const actions: Actions = {
 		}
 		if (Object.keys(fieldErrors).length > 0) {
 			const summary =
-				!cleanUsername && !password
+				!cleanUsername && !password && !fieldErrors.display_name
 					? 'Enter a username and password.'
-					: (fieldErrors.username ?? fieldErrors.password!);
-			return formFail(400, 'setup', summary, fieldErrors, { username: cleanUsername });
+					: (fieldErrors.username ?? fieldErrors.display_name ?? fieldErrors.password!);
+			return formFail(400, 'setup', summary, fieldErrors, values);
 		}
 		const clientIp = currentClientIp() ?? resolveClientAddress(event);
 		const clientLabel = currentClientLabel() ?? resolveClientLabel(event);
@@ -190,7 +207,11 @@ export const actions: Actions = {
 			result = await withRequestContext({ clientIp, clientLabel }, () =>
 				engine<SessionResult>('/auth/setup', {
 					method: 'POST',
-					body: JSON.stringify({ username, password })
+					body: JSON.stringify(
+						display_name
+							? { username: cleanUsername, display_name, password }
+							: { username: cleanUsername, password }
+					)
 				})
 			);
 		} catch (error) {
@@ -203,16 +224,18 @@ export const actions: Actions = {
 				status === 400
 					? /username/i.test(msg)
 						? { username: msg }
-						: /password/i.test(msg)
-							? { password: msg }
-							: {}
+						: /display name|160 characters/i.test(msg)
+							? { display_name: msg }
+							: /password/i.test(msg)
+								? { password: msg }
+								: {}
 					: {};
 			return formFail(
 				status,
 				'setup',
 				msg,
 				mappedFieldErrors,
-				{ username: cleanUsername },
+				values,
 				isServiceAuthMismatch(error) ? SERVICE_AUTH_MISMATCH_CODE : undefined
 			);
 		}

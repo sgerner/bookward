@@ -18,10 +18,16 @@ import httpx
 from .config import settings
 from .http_bounds import (
     JSON_CONTENT_TYPES,
-    stream_bytes_async,
     validate_response_headers,
 )
-from .security import validate_service_url
+from .security import (
+    PinnedRequestTarget,
+    open_pinned_stream_async,
+    parse_allowed_hosts,
+    resolve_service_target_async,
+    send_pinned_bytes_async,
+    validate_service_url,
+)
 
 MEDIA_TYPES = frozenset({"ebook", "audiobook"})
 
@@ -96,18 +102,32 @@ def download_idempotency_key(
     ).hexdigest()
 
 
-def _service(config: dict[str, Any]) -> tuple[str, dict[str, str]]:
+def _service_credentials(config: Mapping[str, Any]) -> tuple[str, dict[str, str], set[str]]:
     base_url = str(config.get("librarr_url", "")).strip().rstrip("/")
     api_key = str(config.get("librarr_api_key", "")).strip()
     if not base_url or not api_key:
         raise ValueError("Connect Librarr first")
-    allowed_hosts = {
-        host.strip().lower()
-        for host in str(config.get("librarr_allowed_hosts", "")).split(",")
-        if host.strip()
-    }
+    allowed_hosts = parse_allowed_hosts(config.get("librarr_allowed_hosts", ""))
+    return base_url, {"X-Api-Key": api_key}, allowed_hosts
+
+
+def _service(config: dict[str, Any]) -> tuple[str, dict[str, str]]:
+    base_url, headers, allowed_hosts = _service_credentials(config)
     validate_service_url(base_url, allowed_hosts)
-    return base_url, {"X-Api-Key": api_key}
+    return base_url, headers
+
+
+async def _resolve_librarr_target(
+    config: Mapping[str, Any],
+    endpoint: str,
+) -> tuple[PinnedRequestTarget, dict[str, str]]:
+    base_url, headers, allowed_hosts = _service_credentials(config)
+    target = await resolve_service_target_async(
+        base_url,
+        endpoint,
+        allowed_hosts=allowed_hosts,
+    )
+    return target, headers
 
 
 def _results(payload: Any) -> list[dict[str, Any]]:
@@ -141,13 +161,13 @@ async def search(config: dict[str, Any], query: str, media_type: str) -> dict[st
     clean_query = str(query).strip()
     if len(clean_query) < 2 or len(clean_query) > 200:
         raise ValueError("Search must be between 2 and 200 characters")
-    base_url, headers = _service(config)
     endpoint = "/api/search/audiobooks" if media == "audiobook" else "/api/search"
+    target, headers = await _resolve_librarr_target(config, endpoint)
     async with httpx.AsyncClient(timeout=30, follow_redirects=False, trust_env=False) as client:
-        _response, body = await stream_bytes_async(
-            client,
+        _response, body = await send_pinned_bytes_async(
             "GET",
-            f"{base_url}{endpoint}",
+            target,
+            client=client,
             params={"q": clean_query},
             headers=headers,
             max_bytes=settings.librarr_max_bytes,
@@ -176,27 +196,21 @@ async def open_search_stream(
     clean_query = str(query).strip()
     if len(clean_query) < 2 or len(clean_query) > 200:
         raise ValueError("Search must be between 2 and 200 characters")
-    base_url, headers = _service(config)
     endpoint = (
         "/api/search/audiobooks/stream"
         if media == "audiobook"
         else "/api/search/stream"
     )
+    target, headers = await _resolve_librarr_target(config, endpoint)
     headers = {**headers, "Accept": "text/event-stream"}
-    client = httpx.AsyncClient(
+    client, response = await open_pinned_stream_async(
+        "GET",
+        target,
         timeout=httpx.Timeout(55.0, connect=5.0),
-        follow_redirects=False,
-        trust_env=False,
+        params={"q": clean_query},
+        headers=headers,
     )
-    response: httpx.Response | None = None
     try:
-        request = client.build_request(
-            "GET",
-            f"{base_url}{endpoint}",
-            params={"q": clean_query},
-            headers=headers,
-        )
-        response = await client.send(request, stream=True)
         if response.status_code in {404, 405}:
             raise StreamingUnsupportedError(
                 "The connected Librarr version does not support streaming search"
@@ -216,8 +230,7 @@ async def open_search_stream(
         )
         return client, response
     except BaseException:
-        if response is not None:
-            await response.aclose()
+        await response.aclose()
         await client.aclose()
         raise
 
@@ -233,14 +246,14 @@ async def download(config: dict[str, Any], result: dict[str, Any], media_type: s
         raise ValueError("Librarr search result is not valid JSON") from exc
     if len(encoded) > 100_000:
         raise ValueError("Librarr search result is too large")
-    base_url, headers = _service(config)
     endpoint = "/api/download/audiobook" if media == "audiobook" else "/api/download"
+    target, headers = await _resolve_librarr_target(config, endpoint)
     request_headers = {**headers, "Idempotency-Key": idempotency_key}
     async with httpx.AsyncClient(timeout=30, follow_redirects=False, trust_env=False) as client:
-        _response, body = await stream_bytes_async(
-            client,
+        _response, body = await send_pinned_bytes_async(
             "POST",
-            f"{base_url}{endpoint}",
+            target,
+            client=client,
             headers=request_headers,
             json=result,
             max_bytes=settings.librarr_max_bytes,
