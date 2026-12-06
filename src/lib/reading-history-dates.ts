@@ -456,6 +456,8 @@ export function deriveRecentReads<
     id: number;
     title: string;
     author: string;
+    additional_authors?: string;
+    isbn?: string | null;
     rating: number | null;
     read_at?: string | null;
     source?: string;
@@ -467,6 +469,8 @@ export function deriveRecentReads<
     id: number;
     title: string;
     author: string;
+    additional_authors?: string;
+    isbn?: string | null;
     rating: number | null;
     read_at: string | null;
     source: string;
@@ -494,6 +498,15 @@ export function deriveRecentReads<
     }
     mergedById.set(item.id, {
       ...item,
+      ...(loaded.additional_authors !== undefined
+        ? {
+            additional_authors:
+              loaded.additional_authors || item.additional_authors || "",
+          }
+        : {}),
+      ...(loaded.isbn !== undefined
+        ? { isbn: loaded.isbn ?? item.isbn ?? null }
+        : {}),
       rating: loaded.rating,
       read_at: loaded.read_at,
       ...("source" in item || loaded.source !== undefined
@@ -508,6 +521,10 @@ export function deriveRecentReads<
         id: entry.id,
         title: entry.title,
         author: entry.author,
+        ...(entry.additional_authors !== undefined
+          ? { additional_authors: entry.additional_authors }
+          : {}),
+        ...(entry.isbn !== undefined ? { isbn: entry.isbn } : {}),
         rating: entry.rating,
         read_at: entry.read_at,
         source: entry.source,

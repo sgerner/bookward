@@ -2732,3 +2732,89 @@ def test_edited_starter_demo_reads_promote_to_manual_history_and_survive_all_dem
     assert toggle_resp.status_code == 200
     assert row("SELECT COUNT(*) count FROM reads WHERE source='demo'")["count"] == 0
     assert_promoted_intact()
+
+
+def test_reading_history_and_mark_read_expose_contributors_and_isbn(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "ratings-metadata.db"))
+    monkeypatch.setattr(settings, "backup_dir", str(tmp_path / "backups"))
+    initialize(seed_demo=False)
+    headers = authenticated_headers()
+    client = TestClient(app, headers=headers)
+    token_resp = client.post("/api/settings/api-tokens", json={"name": "metadata-cli"})
+    assert token_resp.status_code == 200
+    v1_client = TestClient(
+        app,
+        headers={"Authorization": f"Bearer {token_resp.json()['token']}"},
+    )
+
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+        con.execute("DELETE FROM candidates")
+        source_id = con.execute("SELECT id FROM sources WHERE is_default=1 LIMIT 1").fetchone()[0]
+        coauthored_read_id = con.execute(
+            "INSERT INTO reads(title,author,additional_authors,isbn,rating,read_at,source) "
+            "VALUES('Good Omens','Terry Pratchett','Neil Gaiman','9780060853983',4.5,'2026-07-01','goodreads_csv')"
+        ).lastrowid
+        plain_read_id = con.execute(
+            "INSERT INTO reads(title,author,additional_authors,isbn,rating,read_at,source) "
+            "VALUES('Piranesi','Susanna Clarke','','',5,'2026-07-02','manual')"
+        ).lastrowid
+        cand_existing_read_id = con.execute(
+            "INSERT INTO candidates(title,author,isbn13,genres,description,score,status,source_id,normalized_key) "
+            "VALUES('Good Omens','Terry Pratchett','9780060853983','[\"fantasy\"]','Apocalyptic comedy.',82,'saved',?,?)",
+            (source_id, "good omens::terry pratchett"),
+        ).lastrowid
+        cand_new_read_id = con.execute(
+            "INSERT INTO candidates(title,author,isbn13,genres,description,score,status,source_id,normalized_key) "
+            "VALUES('The Talisman','Stephen King, Peter Straub','9781451697216','[\"fantasy\"]','Quest novel.',79,'saved',?,?)",
+            (source_id, "the talisman::stephen king, peter straub"),
+        ).lastrowid
+
+    for api_client, prefix in ((client, "/api"), (v1_client, "/api/v1")):
+        listed = api_client.get(f"{prefix}/reading-history")
+        assert listed.status_code == 200
+        by_id = {item["id"]: item for item in listed.json()}
+        assert by_id[coauthored_read_id]["additional_authors"] == "Neil Gaiman"
+        assert by_id[coauthored_read_id]["isbn"] == "9780060853983"
+        assert by_id[plain_read_id]["additional_authors"] == ""
+        assert by_id[plain_read_id]["isbn"] is None
+
+    # Inline rating and completion-date edits preserve additional_authors and isbn across internal & v1 endpoints
+    put_internal = client.put(
+        f"/api/reading-history/{coauthored_read_id}",
+        json={"rating": 4.75},
+    )
+    assert put_internal.status_code == 200
+    assert put_internal.json()["additional_authors"] == "Neil Gaiman"
+    assert put_internal.json()["isbn"] == "9780060853983"
+
+    put_v1_date = v1_client.put(
+        f"/api/v1/reading-history/{coauthored_read_id}",
+        json={"read_at": "2026-07-15"},
+    )
+    assert put_v1_date.status_code == 200
+    assert put_v1_date.json()["additional_authors"] == "Neil Gaiman"
+    assert put_v1_date.json()["isbn"] == "9780060853983"
+
+    # Marking a candidate read returns stored additional_authors and isbn on both /api and /api/v1
+    mark_existing = client.post(
+        f"/api/recommendations/{cand_existing_read_id}/read",
+        json={"rating": 5},
+    )
+    assert mark_existing.status_code == 200
+    mark_existing_body = mark_existing.json()
+    assert mark_existing_body["read_id"] == coauthored_read_id
+    assert mark_existing_body["additional_authors"] == "Neil Gaiman"
+    assert mark_existing_body["isbn"] == "9780060853983"
+
+    mark_new_v1 = v1_client.post(
+        f"/api/v1/recommendations/{cand_new_read_id}/read",
+        json={"rating": 4.25},
+    )
+    assert mark_new_v1.status_code == 200
+    mark_new_body = mark_new_v1.json()
+    assert mark_new_body["isbn"] == "9781451697216"
+    assert mark_new_body["additional_authors"] == ""
+
