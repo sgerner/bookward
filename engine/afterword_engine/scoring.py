@@ -52,6 +52,7 @@ from .subjects import normalize_subjects
 from .tenancy import ProfileDeletedError
 
 SCORING_BATCH_SIZE = 256
+_WORKER_YIELD_SECONDS = 0.0002
 LOGGER = logging.getLogger(__name__)
 GOODREADS_TO_READ_EXPLANATION = "On your Goodreads to-read shelf"
 STORYGRAPH_TO_READ_EXPLANATION = "On your StoryGraph to-read shelf"
@@ -214,6 +215,8 @@ def _lookup_cached_vectors_stage(
     # Keep the lookup bounded for large Goodreads imports while replacing the
     # per-item connection/query loop with a small number of batch reads.
     for start in range(0, len(entity_ids), 500):
+        if start:
+            time.sleep(_WORKER_YIELD_SECONDS)
         batch_ids = entity_ids[start : start + 500]
         if not batch_ids:
             continue
@@ -248,7 +251,7 @@ def _lookup_cached_vectors_stage(
     cached_dimensions = set()
     for index, item in enumerate(items):
         if index and index % 64 == 0:
-            time.sleep(0)
+            time.sleep(_WORKER_YIELD_SECONDS)
         entity_id = int(item["id"])
         text = document(item)
         digest = content_hash(text)
@@ -312,7 +315,7 @@ def _finalize_cached_vectors_stage(
         while raw_generated:
             del raw_generated[-128:]
             if raw_generated:
-                time.sleep(0)
+                time.sleep(_WORKER_YIELD_SECONDS)
     if not dimensions:
         raise ValueError("Embedding provider returned invalid or inconsistent vectors")
     if expected_dimensions is not None and dimensions != expected_dimensions:
@@ -351,6 +354,7 @@ def _finalize_cached_vectors_stage(
             for start in range(0, len(cache_rows), 128):
                 if start:
                     verify_active_job_claim(con)
+                    time.sleep(_WORKER_YIELD_SECONDS)
                 con.executemany(
                     "INSERT INTO embeddings(entity_type,entity_id,backend,model,vector,dimensions,content_hash) "
                     "VALUES(?,?,?,?,?,?,?) ON CONFLICT(entity_type,entity_id,backend,model) "
@@ -512,7 +516,7 @@ def _provider_vector_values(
     dimensions = None
     for idx, vector in enumerate(vectors):
         if idx and idx % 64 == 0:
-            time.sleep(0)
+            time.sleep(_WORKER_YIELD_SECONDS)
         try:
             with np.errstate(over="ignore", invalid="ignore"):
                 array = np.asarray(vector, dtype=np.float32)
@@ -575,10 +579,12 @@ def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = 
     read_identity_history = read_identity_rows_with_current_verified_work_ids(
         read_history, read_metadata_rows
     )
+    time.sleep(_WORKER_YIELD_SECONDS)
     read_history_keys: list[tuple[set[tuple[str, ...]], set[tuple[str, ...]]]] = []
     read_identity_index = ReadIdentityIndex.from_reads(
         read_identity_history, row_keys_out=read_history_keys
     )
+    time.sleep(_WORKER_YIELD_SECONDS)
     with fenced_write_transaction(
         expected_fence=fence,
         check_embedding_target=True,
@@ -656,9 +662,10 @@ def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = 
         int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
     ] = {}
     unread_candidates = []
+    time.sleep(_WORKER_YIELD_SECONDS)
     for idx, item in enumerate(candidates):
-        if idx and idx % 128 == 0:
-            time.sleep(0)
+        if idx and idx % 64 == 0:
+            time.sleep(_WORKER_YIELD_SECONDS)
         is_saved_or_imported = item["status"] in {"saved", "imported"}
         eligible_source = (
             None
@@ -685,8 +692,8 @@ def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = 
         eligible_source,
         candidate_keys,
     ) in enumerate(unread_candidates):
-        if idx and idx % 128 == 0:
-            time.sleep(0)
+        if idx and idx % 64 == 0:
+            time.sleep(_WORKER_YIELD_SECONDS)
         if item.get("status") == "new" and decision_index.matches_keys(
             *candidate_keys
         ):
@@ -760,7 +767,9 @@ def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = 
         int(projected_row["id"]): (projected_row, row_keys)
         for projected_row, row_keys in zip(read_identity_history, read_history_keys)
     }
-    for read_item in reads:
+    for read_idx, read_item in enumerate(reads):
+        if read_idx and read_idx % 128 == 0:
+            time.sleep(_WORKER_YIELD_SECONDS)
         projected_entry = projected_by_id.get(int(read_item["id"]))
         if projected_entry is None:
             continue
@@ -840,6 +849,7 @@ def _rank_scoring_candidates_stage(
         candidate_vectors,
         era_fit=resolved_era_fit,
     )
+    time.sleep(_WORKER_YIELD_SECONDS)
     candidate_inputs_by_id = {int(item["id"]): item for item in candidates}
     resolved_keys = candidate_keys_by_id if isinstance(candidate_keys_by_id, dict) else {}
     hidden_ids: list[int] = []
@@ -849,8 +859,8 @@ def _rank_scoring_candidates_stage(
     planned_to_read_sources: dict[int, list[str]] = {}
 
     for idx, candidate in enumerate(ranked):
-        if idx and idx % 128 == 0:
-            time.sleep(0)
+        if idx and idx % 32 == 0:
+            time.sleep(_WORKER_YIELD_SECONDS)
         candidate_keys = resolved_keys.get(int(candidate["id"]))
         if candidate_keys is None:
             candidate_keys = book_row_exact_and_prefix_match_keys(candidate)
@@ -1059,10 +1069,9 @@ def _persist_scores_stage(
             else:
                 candidate, explanation_json, on_to_read = entry
                 matched_providers = ["goodreads"] if on_to_read else []
-            if upd_idx and upd_idx % 64 == 0:
+            if upd_idx and upd_idx % 32 == 0:
                 verify_active_job_claim(con)
-                if upd_idx % 128 == 0:
-                    time.sleep(0)
+                time.sleep(_WORKER_YIELD_SECONDS)
             cursor = con.execute(
                 "UPDATE candidates SET score=?, explanation=?, score_batch_id=NULL, "
                 "status=CASE WHEN status='new' THEN 'recommended' ELSE status END, "
@@ -1134,11 +1143,16 @@ def _persist_scores_stage(
                     candidate_match_keys=batch_index_keys_by_id,
                 )
                 if capture_status in {"complete", "incomplete"}:
-                    marks = ",".join("?" for _ in written_ids)
-                    con.execute(
-                        f"UPDATE candidates SET score_batch_id=? WHERE id IN ({marks})",
-                        (batch_id, *sorted(written_ids)),
-                    )
+                    ordered_written_ids = sorted(written_ids)
+                    for start in range(0, len(ordered_written_ids), 200):
+                        if start:
+                            time.sleep(_WORKER_YIELD_SECONDS)
+                        batch_written_ids = ordered_written_ids[start : start + 200]
+                        marks = ",".join("?" for _ in batch_written_ids)
+                        con.execute(
+                            f"UPDATE candidates SET score_batch_id=? WHERE id IN ({marks})",
+                            (batch_id, *batch_written_ids),
+                        )
                 con.execute("RELEASE SAVEPOINT scoring_batch_evidence")
             except (
                 RestoreEpochError,
@@ -1336,7 +1350,7 @@ def _prepare_rebuild_rows_stage(
         known_hashes = doc_hashes_by_type[entity_type]
         for idx, (item, vector) in enumerate(zip(items, vectors)):
             if idx and idx % 64 == 0:
-                time.sleep(0)
+                time.sleep(_WORKER_YIELD_SECONDS)
             entity_id = int(item["id"])
             keep_keys.add((entity_type, entity_id))
             digest = (
@@ -1378,6 +1392,7 @@ def _persist_rebuilt_embeddings_stage(
             for start in range(0, len(replacement_rows), 128):
                 if start:
                     verify_active_job_claim(con)
+                    time.sleep(_WORKER_YIELD_SECONDS)
                 con.executemany(
                     "INSERT INTO embeddings(entity_type,entity_id,backend,model,vector,dimensions,content_hash) "
                     "VALUES(?,?,?,?,?,?,?) ON CONFLICT(entity_type,entity_id,backend,model) "
@@ -1451,14 +1466,18 @@ async def rebuild_all_embeddings(
         candidate_vectors,
     )
     await _checkpoint_stage()
+    total_embeddings = len(reads) + len(candidates)
+    backend_name = embedder.name
+    model_name = embedder.model
     await run_fenced_write_stage(
         _persist_rebuilt_embeddings_stage,
-        embedder.name,
-        embedder.model,
+        backend_name,
+        model_name,
         replacement_rows,
         keep_keys,
         expected_fence=fence,
     )
+    del replacement_rows, keep_keys, read_vectors, candidate_vectors, reads, candidates
     await _checkpoint_stage()
     with embedding_target_fence_scope(fence):
         scored = await score_all(
@@ -1470,10 +1489,10 @@ async def rebuild_all_embeddings(
             expected_fence=fence,
         )
     return {
-        "embeddings": len(reads) + len(candidates),
+        "embeddings": total_embeddings,
         "scored": scored,
-        "backend": embedder.name,
-        "model": embedder.model,
+        "backend": backend_name,
+        "model": model_name,
     }
 
 

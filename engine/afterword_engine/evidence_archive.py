@@ -6,6 +6,8 @@ import hashlib
 import json
 import math
 import re
+import threading
+import time
 import zlib
 from collections.abc import Callable, Iterable, Mapping
 from datetime import UTC, datetime
@@ -21,6 +23,12 @@ MAX_FIELD_BYTES = 24 * 1024
 MAX_JSON_DEPTH = 8
 MAX_VECTOR_DIMENSIONS = 8_192
 SUPPORTED_ARCHIVE_SCHEMA_VERSIONS = frozenset({1, 2})
+WORKER_YIELD_SECONDS = 0.0002
+
+
+def worker_yield() -> None:
+    if threading.current_thread() is not threading.main_thread():
+        time.sleep(WORKER_YIELD_SECONDS)
 
 _ALLOWED_VECTOR_LINK_TABLES: dict[tuple[str, str], tuple[str, str]] = {
     ("recommendation_run_evidence_vectors", "run_id"): (
@@ -674,7 +682,10 @@ def persist_vector_artifacts(
     collision_label: str,
 ) -> None:
     insert_link_sql, _ = _ALLOWED_VECTOR_LINK_TABLES[(link_table, owner_column)]
-    for descriptor, raw, artifact_hash in vector_records:
+    in_worker = threading.current_thread() is not threading.main_thread()
+    for idx, (descriptor, raw, artifact_hash) in enumerate(vector_records):
+        if in_worker and idx and idx % 64 == 0:
+            time.sleep(WORKER_YIELD_SECONDS)
         connection.execute(
             "INSERT OR IGNORE INTO recommendation_evidence_vectors("
             "artifact_hash,backend,model,dimensions,encoding,vector) "
