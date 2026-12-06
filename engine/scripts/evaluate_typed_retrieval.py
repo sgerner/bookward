@@ -47,7 +47,6 @@ from afterword_engine.identity import (  # noqa: E402
     book_author_identity_key,
     book_identity,
     book_identity_matches,
-    book_openlibrary_work_id,
     book_row_identity_match_keys,
     canonical_part,
 )
