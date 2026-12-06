@@ -166,74 +166,257 @@ type SharedRatingSession = {
   subscribeScoreRefresh: (listener: ScoreRefreshListener) => () => void;
 };
 
-const sessionMap = new WeakMap<object, SharedRatingSession>();
+type RatingSessionHandlers = Parameters<SharedRatingSession["setHandlers"]>[0];
+type SharedSessionBaseHandlers = Omit<RatingSessionHandlers, "onItemRated">;
+type DateSessionHandlers = SharedSessionBaseHandlers & {
+  getBrowserTimeZone: () => string;
+  refreshLocalToday: () => string;
+  onItemDateChanged?: (id: number, patch: DateOverridePatch) => void;
+};
 
-export function getSharedRatingSession(sessionKey: object): SharedRatingSession {
-  const existing = sessionMap.get(sessionKey);
-  if (existing) return existing;
+type ReadingHistoryMutationPayload<TItem> = {
+  item?: TItem;
+  job_id?: string | null;
+  message?: string;
+  detail?: string;
+};
 
-  let overrides: Record<number, number | null> = {};
+function createListenerSet<TArgs extends unknown[]>() {
+  const listeners = new Set<(...args: TArgs) => void>();
+  return {
+    subscribe: (listener: (...args: TArgs) => void) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    emit: (...args: TArgs) => {
+      for (const listener of listeners) {
+        listener(...args);
+      }
+    },
+  };
+}
+
+function createSharedSessionCore<
+  TOverride,
+  THandlers extends SharedSessionBaseHandlers,
+>(
+  actionKey: string,
+  defaultHandlers: THandlers,
+  skipInitialHistoryReconcile = false,
+) {
+  let overrides: Record<number, TOverride> = {};
   let pendingIds = new Set<number>();
+  let hasInitializedHistoryRef = !skipInitialHistoryReconcile;
   let previousHistoryRef: unknown = null;
-  const activeRatingCacheKeys = new Map<number, object>();
-  let handlers: {
-    getProfileHeaders: () => Record<string, string>;
-    getCacheKey?: () => object;
-    announceSuccess: (message: string) => void;
-    announceError: (message: string) => void;
-    onItemRated?: (id: number, rating: number | null) => void;
-    beginScoreMutation?: (actionKey: string) => {
-      seq: number;
-      finish: () => void;
-    };
-    onScoreJobQueued?: (
-      actionKey: string,
-      payload: unknown,
-      trackedSeq?: number,
-    ) => void;
-  } = {
-    getProfileHeaders: () => ({} as Record<string, string>),
-    announceSuccess: (_message: string) => {},
-    announceError: (_message: string) => {},
+  const activeCacheKeys = new Map<number, object>();
+  let handlers = defaultHandlers;
+
+  const stateListeners = new Set<
+    (state: { overrides: Record<number, TOverride>; pendingIds: Set<number> }) => void
+  >();
+  const scoreRefreshListeners = createListenerSet<[]>();
+
+  const emitState = () => {
+    for (const listener of stateListeners) {
+      listener({ overrides, pendingIds });
+    }
   };
 
-  const stateListeners = new Set<RatingListener>();
-  const itemListeners = new Set<ItemRatingListener>();
-  const sourceListeners = new Set<ItemSourceListener>();
-  const itemRemovedListeners = new Set<ItemRemovedListener>();
-  const scoreRefreshListeners = new Set<ScoreRefreshListener>();
+  const resolveCacheKey = (id: number): object | undefined =>
+    activeCacheKeys.get(id) ?? handlers.getCacheKey?.();
 
-  const controller = createReadingHistoryRatingController({
-    saveRating: async (id, nextRating) => {
-      const mutationFence = handlers.beginScoreMutation?.("history-rating");
+  return {
+    getHandlers: () => handlers,
+    resolveCacheKey,
+    onStateChange: (nextState: {
+      overrides: Record<number, TOverride>;
+      pendingIds: Set<number>;
+    }) => {
+      overrides = nextState.overrides;
+      pendingIds = nextState.pendingIds;
+      for (const id of pendingIds) {
+        if (!activeCacheKeys.has(id)) {
+          const cacheKey = handlers.getCacheKey?.();
+          if (cacheKey) activeCacheKeys.set(id, cacheKey);
+        }
+      }
+      for (const id of [...activeCacheKeys.keys()]) {
+        if (!pendingIds.has(id)) {
+          activeCacheKeys.delete(id);
+        }
+      }
+      emitState();
+    },
+    evictOverride: (id: number) => {
+      if (id in overrides) {
+        const nextOverrides = { ...overrides };
+        delete nextOverrides[id];
+        overrides = nextOverrides;
+        emitState();
+      }
+    },
+    putHistoryItem: async <TItem>(
+      id: number,
+      buildBody: () => Record<string, unknown>,
+      saveErrorMessage: string,
+    ): Promise<ReadingHistoryMutationPayload<TItem>> => {
+      const mutationFence = handlers.beginScoreMutation?.(actionKey);
       try {
+        const body = buildBody();
         const response = await fetch(`/api/reading-history/${id}`, {
           method: "PUT",
           headers: {
             "content-type": "application/json",
             ...handlers.getProfileHeaders(),
           },
-          body: JSON.stringify({ rating: nextRating }),
+          body: JSON.stringify(body),
         });
-        const payload = (await response.json().catch(() => ({}))) as {
-          item?: { rating?: number | null; source?: string };
-          job_id?: string | null;
-          message?: string;
-          detail?: string;
-        };
+        const payload = (await response
+          .json()
+          .catch(() => ({}))) as ReadingHistoryMutationPayload<TItem>;
         if (!response.ok) {
-          throw new Error(
-            payloadErrorMessage(
-              payload,
-              "Rating could not be saved. Your change was reverted.",
-            ),
-          );
+          throw new Error(payloadErrorMessage(payload, saveErrorMessage));
         }
-        handlers.onScoreJobQueued?.(
-          "history-rating",
-          payload,
-          mutationFence?.seq,
+        handlers.onScoreJobQueued?.(actionKey, payload, mutationFence?.seq);
+        return payload;
+      } finally {
+        mutationFence?.finish();
+      }
+    },
+    completeMutation: (
+      id: number,
+      confirmationMessage: string,
+      hooks?: {
+        beforeScoreRefreshMark?: (cacheKey: object | undefined) => void;
+        beforeAnnounce?: () => void;
+      },
+    ) => {
+      const cacheKey = resolveCacheKey(id);
+      hooks?.beforeScoreRefreshMark?.(cacheKey);
+      if (cacheKey) markCachedReadingHistoryScoreRefreshNeeded(cacheKey);
+      hooks?.beforeAnnounce?.();
+      handlers.announceSuccess(confirmationMessage);
+      scoreRefreshListeners.emit();
+    },
+    handleRollbackError: (
+      id: number,
+      serverMutatedBeforeFailure: boolean,
+      error: unknown,
+      fallbackErrorMessage: string,
+      onServerMutated?: (cacheKey: object | undefined) => void,
+    ) => {
+      if (serverMutatedBeforeFailure) {
+        const cacheKey = resolveCacheKey(id);
+        onServerMutated?.(cacheKey);
+        if (cacheKey) markCachedReadingHistoryScoreRefreshNeeded(cacheKey);
+        scoreRefreshListeners.emit();
+      }
+      handlers.announceError(
+        error instanceof Error ? error.message : fallbackErrorMessage,
+      );
+    },
+    buildSession: <
+      TController extends { reconcileServerHistory: () => void },
+      TExtensions extends Record<string, unknown>,
+    >(
+      controller: TController,
+      extensions: TExtensions,
+    ) => ({
+      controller,
+      getOverrides: () => overrides,
+      getPendingIds: () => pendingIds,
+      reconcileHistoryIfChanged: (nextHistory: unknown) => {
+        if (!hasInitializedHistoryRef) {
+          hasInitializedHistoryRef = true;
+          previousHistoryRef = nextHistory;
+          return;
+        }
+        if (previousHistoryRef === nextHistory) return;
+        previousHistoryRef = nextHistory;
+        controller.reconcileServerHistory();
+      },
+      setHandlers: (nextHandlers: THandlers) => {
+        handlers = nextHandlers;
+      },
+      subscribeState: (
+        listener: (state: {
+          overrides: Record<number, TOverride>;
+          pendingIds: Set<number>;
+        }) => void,
+      ) => {
+        stateListeners.add(listener);
+        listener({ overrides, pendingIds });
+        return () => {
+          stateListeners.delete(listener);
+        };
+      },
+      subscribeScoreRefresh: scoreRefreshListeners.subscribe,
+      ...extensions,
+    }),
+  };
+}
+
+function createSharedHistorySession<TOverride>() {
+  return <THandlers extends SharedSessionBaseHandlers, TSession>(
+    actionKey: string,
+    createDefaultHandlers: () => THandlers,
+    setup: (
+      core: ReturnType<typeof createSharedSessionCore<TOverride, THandlers>>,
+    ) => TSession,
+    skipInitialHistoryReconcile = false,
+  ): ((sessionKey: object) => TSession) => {
+    const sessions = new WeakMap<object, TSession>();
+    return (sessionKey: object) => {
+      let session = sessions.get(sessionKey);
+      if (!session) {
+        session = setup(
+          createSharedSessionCore<TOverride, THandlers>(
+            actionKey,
+            createDefaultHandlers(),
+            skipInitialHistoryReconcile,
+          ),
         );
+        sessions.set(sessionKey, session);
+      }
+      return session;
+    };
+  };
+}
+
+const ratingSessionErrorFallback =
+  "Rating could not be saved. Your change was reverted.";
+
+const resolveSharedRatingSession = createSharedHistorySession<number | null>()(
+  "history-rating",
+  (): RatingSessionHandlers => ({
+    getProfileHeaders: () => ({} as Record<string, string>),
+    announceSuccess: (_message: string) => {},
+    announceError: (_message: string) => {},
+  }),
+  (core): SharedRatingSession => {
+    const itemListeners =
+      createListenerSet<[id: number, rating: number | null]>();
+    const sourceListeners = createListenerSet<[id: number, source: string]>();
+    const itemRemovedListeners = createListenerSet<[id: number]>();
+
+    const syncCommittedSource = (
+      cacheKey: object | undefined,
+      id: number,
+      source: string | undefined,
+    ) => {
+      if (!source) return;
+      if (cacheKey) markCachedReadingHistorySource(cacheKey, id, source);
+      sourceListeners.emit(id, source);
+    };
+
+    const controller = createReadingHistoryRatingController({
+      saveRating: async (id, nextRating) => {
+        const payload = await core.putHistoryItem<{
+          rating?: number | null;
+          source?: string;
+        }>(id, () => ({ rating: nextRating }), ratingSessionErrorFallback);
         const savedRating =
           payload.item && "rating" in payload.item
             ? (payload.item.rating ?? null)
@@ -243,266 +426,89 @@ export function getSharedRatingSession(sessionKey: object): SharedRatingSession 
           ...(payload.item?.source ? { source: payload.item.source } : {}),
           job_id: payload.job_id ?? null,
         };
-      } finally {
-        mutationFence?.finish();
-      }
-    },
-    onStateChange: (nextState) => {
-      overrides = nextState.overrides;
-      pendingIds = nextState.pendingIds;
-      for (const id of pendingIds) {
-        if (!activeRatingCacheKeys.has(id)) {
-          const cacheKey = handlers.getCacheKey?.();
-          if (cacheKey) activeRatingCacheKeys.set(id, cacheKey);
-        }
-      }
-      for (const id of [...activeRatingCacheKeys.keys()]) {
-        if (!pendingIds.has(id)) {
-          activeRatingCacheKeys.delete(id);
-        }
-      }
-      for (const listener of stateListeners) {
-        listener({ overrides, pendingIds });
-      }
-    },
-    onItemRatingChange: (id, rating) => {
-      const cacheKey = activeRatingCacheKeys.get(id) ?? handlers.getCacheKey?.();
-      if (cacheKey) {
-        markCachedReadingHistoryRating(cacheKey, id, rating);
-      }
-      handlers.onItemRated?.(id, rating);
-      for (const listener of itemListeners) {
-        listener(id, rating);
-      }
-    },
-    onCommittedSuccess: ({ id, title, rating, source }) => {
-      const cacheKey = activeRatingCacheKeys.get(id) ?? handlers.getCacheKey?.();
-      if (source) {
-        if (cacheKey) {
-          markCachedReadingHistorySource(cacheKey, id, source);
-        }
-        for (const listener of sourceListeners) {
-          listener(id, source);
-        }
-      }
-      if (cacheKey) {
-        markCachedReadingHistoryScoreRefreshNeeded(cacheKey);
-      }
-      handlers.announceSuccess(formatRatingConfirmation(title, rating));
-      for (const listener of scoreRefreshListeners) {
-        listener();
-      }
-    },
-    onRollbackError: ({
-      id,
-      serverMutatedBeforeFailure,
-      committedSource,
-      error,
-    }) => {
-      if (serverMutatedBeforeFailure) {
-        const cacheKey =
-          activeRatingCacheKeys.get(id) ?? handlers.getCacheKey?.();
-        if (committedSource) {
-          if (cacheKey) {
-            markCachedReadingHistorySource(cacheKey, id, committedSource);
-          }
-          for (const listener of sourceListeners) {
-            listener(id, committedSource);
-          }
-        }
-        if (cacheKey) {
-          markCachedReadingHistoryScoreRefreshNeeded(cacheKey);
-        }
-        for (const listener of scoreRefreshListeners) {
-          listener();
-        }
-      }
-      handlers.announceError(
-        error instanceof Error
-          ? error.message
-          : "Rating could not be saved. Your change was reverted.",
-      );
-    },
-    afterDomUpdate: () => tick(),
-  });
+      },
+      onStateChange: core.onStateChange,
+      onItemRatingChange: (id, rating) => {
+        const cacheKey = core.resolveCacheKey(id);
+        if (cacheKey) markCachedReadingHistoryRating(cacheKey, id, rating);
+        core.getHandlers().onItemRated?.(id, rating);
+        itemListeners.emit(id, rating);
+      },
+      onCommittedSuccess: ({ id, title, rating, source }) => {
+        core.completeMutation(id, formatRatingConfirmation(title, rating), {
+          beforeScoreRefreshMark: (cacheKey) =>
+            syncCommittedSource(cacheKey, id, source),
+        });
+      },
+      onRollbackError: ({
+        id,
+        serverMutatedBeforeFailure,
+        committedSource,
+        error,
+      }) => {
+        core.handleRollbackError(
+          id,
+          serverMutatedBeforeFailure,
+          error,
+          ratingSessionErrorFallback,
+          (cacheKey) => syncCommittedSource(cacheKey, id, committedSource),
+        );
+      },
+      afterDomUpdate: () => tick(),
+    });
 
-  const session: SharedRatingSession = {
-    controller,
-    getOverrides: () => overrides,
-    getPendingIds: () => pendingIds,
-    reconcileHistoryIfChanged: (nextHistory) => {
-      if (previousHistoryRef === nextHistory) return;
-      previousHistoryRef = nextHistory;
-      controller.reconcileServerHistory();
-    },
-    notifyItemRemoved: (id) => {
-      if (id in overrides) {
-        const nextOverrides = { ...overrides };
-        delete nextOverrides[id];
-        overrides = nextOverrides;
-        for (const listener of stateListeners) {
-          listener({ overrides, pendingIds });
-        }
-      }
-      for (const listener of itemRemovedListeners) {
-        listener(id);
-      }
-    },
-    setHandlers: (nextHandlers) => {
-      handlers = nextHandlers;
-    },
-    subscribeState: (listener) => {
-      stateListeners.add(listener);
-      listener({ overrides, pendingIds });
-      return () => {
-        stateListeners.delete(listener);
-      };
-    },
-    subscribeItemRating: (listener) => {
-      itemListeners.add(listener);
-      return () => {
-        itemListeners.delete(listener);
-      };
-    },
-    subscribeItemSource: (listener) => {
-      sourceListeners.add(listener);
-      return () => {
-        sourceListeners.delete(listener);
-      };
-    },
-    subscribeItemRemoved: (listener) => {
-      itemRemovedListeners.add(listener);
-      return () => {
-        itemRemovedListeners.delete(listener);
-      };
-    },
-    subscribeScoreRefresh: (listener) => {
-      scoreRefreshListeners.add(listener);
-      return () => {
-        scoreRefreshListeners.delete(listener);
-      };
-    },
-  };
+    return core.buildSession(controller, {
+      notifyItemRemoved: (id: number) => {
+        core.evictOverride(id);
+        itemRemovedListeners.emit(id);
+      },
+      subscribeItemRating: itemListeners.subscribe,
+      subscribeItemSource: sourceListeners.subscribe,
+      subscribeItemRemoved: itemRemovedListeners.subscribe,
+    });
+  },
+);
 
-  sessionMap.set(sessionKey, session);
-  return session;
+export function getSharedRatingSession(sessionKey: object): SharedRatingSession {
+  return resolveSharedRatingSession(sessionKey);
 }
 
-type DateListener = (state: {
-  overrides: Record<number, DateOverridePatch>;
-  pendingIds: Set<number>;
-}) => void;
-
-type ItemDateListener = (id: number, patch: DateOverridePatch) => void;
-type DateCommittedListener = (result: {
+type DateCommittedResult = {
   id: number;
   title: string;
   read_at: string | null;
   source?: string;
-}) => void;
-
-type SharedDateSession = {
-  controller: ReturnType<typeof createReadingHistoryDateController>;
-  getOverrides: () => Record<number, DateOverridePatch>;
-  getPendingIds: () => Set<number>;
-  reconcileHistoryIfChanged: (nextHistory: unknown) => void;
-  setHandlers: (handlers: {
-    getProfileHeaders: () => Record<string, string>;
-    getCacheKey?: () => object;
-    getBrowserTimeZone: () => string;
-    refreshLocalToday: () => string;
-    announceSuccess: (message: string) => void;
-    announceError: (message: string) => void;
-    onItemDateChanged?: (id: number, patch: DateOverridePatch) => void;
-    beginScoreMutation?: (actionKey: string) => {
-      seq: number;
-      finish: () => void;
-    };
-    onScoreJobQueued?: (
-      actionKey: string,
-      payload: unknown,
-      trackedSeq?: number,
-    ) => void;
-  }) => void;
-  subscribeState: (listener: DateListener) => () => void;
-  subscribeItemDate: (listener: ItemDateListener) => () => void;
-  subscribeCommitted: (listener: DateCommittedListener) => () => void;
-  subscribeScoreRefresh: (listener: ScoreRefreshListener) => () => void;
 };
 
-const dateSessionMap = new WeakMap<object, SharedDateSession>();
-
-export function getSharedDateSession(sessionKey: object): SharedDateSession {
-  const existing = dateSessionMap.get(sessionKey);
-  if (existing) return existing;
-
-  let overrides: Record<number, DateOverridePatch> = {};
-  let pendingIds = new Set<number>();
-  let hasInitializedHistoryRef = false;
-  let previousHistoryRef: unknown = null;
-  const activeDateCacheKeys = new Map<number, object>();
-  let handlers: {
-    getProfileHeaders: () => Record<string, string>;
-    getCacheKey?: () => object;
-    getBrowserTimeZone: () => string;
-    refreshLocalToday: () => string;
-    announceSuccess: (message: string) => void;
-    announceError: (message: string) => void;
-    onItemDateChanged?: (id: number, patch: DateOverridePatch) => void;
-    beginScoreMutation?: (actionKey: string) => {
-      seq: number;
-      finish: () => void;
-    };
-    onScoreJobQueued?: (
-      actionKey: string,
-      payload: unknown,
-      trackedSeq?: number,
-    ) => void;
-  } = {
+const resolveSharedDateSession = createSharedHistorySession<DateOverridePatch>()(
+  "history-date",
+  (): DateSessionHandlers => ({
     getProfileHeaders: () => ({} as Record<string, string>),
     getBrowserTimeZone: () => resolveBrowserTimeZone(),
     refreshLocalToday: () => formatLocalIsoDate(),
     announceSuccess: (_message: string) => {},
     announceError: (_message: string) => {},
-  };
+  }),
+  (core) => {
+    const itemListeners =
+      createListenerSet<[id: number, patch: DateOverridePatch]>();
+    const committedListeners =
+      createListenerSet<[result: DateCommittedResult]>();
 
-  const stateListeners = new Set<DateListener>();
-  const itemListeners = new Set<ItemDateListener>();
-  const committedListeners = new Set<DateCommittedListener>();
-  const scoreRefreshListeners = new Set<ScoreRefreshListener>();
-
-  const controller = createReadingHistoryDateController({
-    saveDate: async (id, nextReadAt) => {
-      const mutationFence = handlers.beginScoreMutation?.("history-date");
-      try {
-        handlers.refreshLocalToday();
-        const tz = handlers.getBrowserTimeZone() || resolveBrowserTimeZone();
-        const response = await fetch(`/api/reading-history/${id}`, {
-          method: "PUT",
-          headers: {
-            "content-type": "application/json",
-            ...handlers.getProfileHeaders(),
+    const controller = createReadingHistoryDateController({
+      saveDate: async (id, nextReadAt) => {
+        const payload = await core.putHistoryItem<
+          Partial<ReadingHistoryItem> & { id: number }
+        >(
+          id,
+          () => {
+            const handlers = core.getHandlers();
+            handlers.refreshLocalToday();
+            const tz =
+              handlers.getBrowserTimeZone() || resolveBrowserTimeZone();
+            return { read_at: nextReadAt, ...(tz ? { timezone: tz } : {}) };
           },
-          body: JSON.stringify({
-            read_at: nextReadAt,
-            ...(tz ? { timezone: tz } : {}),
-          }),
-        });
-        const payload = (await response.json().catch(() => ({}))) as {
-          item?: Partial<ReadingHistoryItem> & { id: number };
-          job_id?: string | null;
-          message?: string;
-          detail?: string;
-        };
-        if (!response.ok) {
-          throw new Error(
-            payloadErrorMessage(payload, "Completion date could not be saved."),
-          );
-        }
-        handlers.onScoreJobQueued?.(
-          "history-date",
-          payload,
-          mutationFence?.seq,
+          "Completion date could not be saved.",
         );
         const committed = payload.item;
         return {
@@ -512,117 +518,40 @@ export function getSharedDateSession(sessionKey: object): SharedDateSession {
               : nextReadAt,
           ...(committed?.source ? { source: committed.source } : {}),
         };
-      } finally {
-        mutationFence?.finish();
-      }
-    },
-    onStateChange: (nextState) => {
-      overrides = nextState.overrides;
-      pendingIds = nextState.pendingIds;
-      for (const id of pendingIds) {
-        if (!activeDateCacheKeys.has(id)) {
-          const cacheKey = handlers.getCacheKey?.();
-          if (cacheKey) activeDateCacheKeys.set(id, cacheKey);
-        }
-      }
-      for (const id of [...activeDateCacheKeys.keys()]) {
-        if (!pendingIds.has(id)) {
-          activeDateCacheKeys.delete(id);
-        }
-      }
-      for (const listener of stateListeners) {
-        listener({ overrides, pendingIds });
-      }
-    },
-    onItemDateChange: (id, patch) => {
-      const cacheKey = activeDateCacheKeys.get(id) ?? handlers.getCacheKey?.();
-      if (cacheKey) {
-        markCachedReadingHistoryDate(cacheKey, id, patch);
-      }
-      handlers.onItemDateChanged?.(id, patch);
-      for (const listener of itemListeners) {
-        listener(id, patch);
-      }
-    },
-    onCommittedSuccess: (result) => {
-      const cacheKey =
-        activeDateCacheKeys.get(result.id) ?? handlers.getCacheKey?.();
-      if (cacheKey) {
-        markCachedReadingHistoryScoreRefreshNeeded(cacheKey);
-      }
-      for (const listener of committedListeners) {
-        listener(result);
-      }
-      handlers.announceSuccess(
-        formatDateConfirmation(result.title, result.read_at),
-      );
-      for (const listener of scoreRefreshListeners) {
-        listener();
-      }
-    },
-    onRollbackError: ({ id, serverMutatedBeforeFailure, error }) => {
-      if (serverMutatedBeforeFailure) {
-        const cacheKey = activeDateCacheKeys.get(id) ?? handlers.getCacheKey?.();
-        if (cacheKey) {
-          markCachedReadingHistoryScoreRefreshNeeded(cacheKey);
-        }
-        for (const listener of scoreRefreshListeners) {
-          listener();
-        }
-      }
-      handlers.announceError(
-        error instanceof Error
-          ? error.message
-          : "Completion date could not be saved. Your change was reverted.",
-      );
-    },
-    afterDomUpdate: () => tick(),
-  });
+      },
+      onStateChange: core.onStateChange,
+      onItemDateChange: (id, patch) => {
+        const cacheKey = core.resolveCacheKey(id);
+        if (cacheKey) markCachedReadingHistoryDate(cacheKey, id, patch);
+        core.getHandlers().onItemDateChanged?.(id, patch);
+        itemListeners.emit(id, patch);
+      },
+      onCommittedSuccess: (result) => {
+        core.completeMutation(
+          result.id,
+          formatDateConfirmation(result.title, result.read_at),
+          { beforeAnnounce: () => committedListeners.emit(result) },
+        );
+      },
+      onRollbackError: ({ id, serverMutatedBeforeFailure, error }) => {
+        core.handleRollbackError(
+          id,
+          serverMutatedBeforeFailure,
+          error,
+          "Completion date could not be saved. Your change was reverted.",
+        );
+      },
+      afterDomUpdate: () => tick(),
+    });
 
-  const session: SharedDateSession = {
-    controller,
-    getOverrides: () => overrides,
-    getPendingIds: () => pendingIds,
-    reconcileHistoryIfChanged: (nextHistory) => {
-      if (!hasInitializedHistoryRef) {
-        hasInitializedHistoryRef = true;
-        previousHistoryRef = nextHistory;
-        return;
-      }
-      if (previousHistoryRef === nextHistory) return;
-      previousHistoryRef = nextHistory;
-      controller.reconcileServerHistory();
-    },
-    setHandlers: (nextHandlers) => {
-      handlers = nextHandlers;
-    },
-    subscribeState: (listener) => {
-      stateListeners.add(listener);
-      listener({ overrides, pendingIds });
-      return () => {
-        stateListeners.delete(listener);
-      };
-    },
-    subscribeItemDate: (listener) => {
-      itemListeners.add(listener);
-      return () => {
-        itemListeners.delete(listener);
-      };
-    },
-    subscribeCommitted: (listener) => {
-      committedListeners.add(listener);
-      return () => {
-        committedListeners.delete(listener);
-      };
-    },
-    subscribeScoreRefresh: (listener) => {
-      scoreRefreshListeners.add(listener);
-      return () => {
-        scoreRefreshListeners.delete(listener);
-      };
-    },
-  };
+    return core.buildSession(controller, {
+      subscribeItemDate: itemListeners.subscribe,
+      subscribeCommitted: committedListeners.subscribe,
+    });
+  },
+  true,
+);
 
-  dateSessionMap.set(sessionKey, session);
-  return session;
+export function getSharedDateSession(sessionKey: object) {
+  return resolveSharedDateSession(sessionKey);
 }
