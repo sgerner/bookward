@@ -76,8 +76,10 @@ movement down; missing or invalid confidence means no movement. Only the
 `recommended` state changes score. Saved/imported records remain in their
 existing state and order. The complete eligible pool is adjusted before
 pagination so a qualified preference can promote a candidate that used to sit
-below the page boundary. The existing explanation field says when observed
-actions affected a result.
+below the page boundary. Score movement is clamped to 0–100 and rounded to one
+decimal place before checking the 0.05 threshold, incrementing adjusted counts,
+or adding an explanation, so ceiling `100.0` and floor `0.0` cards with zero
+rounded movement omit false boost or penalty text.
 
 The request path reads only cached vectors whose content hash matches the
 current candidate text. It never calls an embedding provider while serving a

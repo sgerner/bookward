@@ -82,6 +82,10 @@ export type FormState =
         untaggedCount?: number;
         includeGenres: string;
         excludeGenres: string;
+        sample?: Array<{
+          title: string;
+          author: string;
+        }>;
       };
       zeroMatchConfirm?: {
         id: number;
@@ -133,6 +137,8 @@ export type ReadingHistoryItem = {
   id: number;
   title: string;
   author: string;
+  additional_authors?: string;
+  isbn?: string | null;
   rating: number | null;
   read_at: string | null;
   source: string;

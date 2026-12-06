@@ -944,7 +944,7 @@ def test_opml_export_and_v1_profile_isolation(database, monkeypatch: pytest.Monk
         second_token = client.post(
             "/api/settings/api-tokens",
             headers=second_session_headers,
-            json={"name": "opml-cli"},
+            json={"name": "opml-cli", "scope": "read_write"},
         ).json()["token"]
 
         unauth = client.get("/api/v1/sources/opml")

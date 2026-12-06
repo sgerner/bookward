@@ -106,6 +106,28 @@ describe("source scan health formatting", () => {
     );
     expect(sourceScanTone(null, "unverified:0")).toBe("warning");
   });
+
+  it("formats deferred:N outage scans with contextual retry copy instead of unverified warnings", () => {
+    expect(formatSourceScanStatus("2026-04-12T10:30:00Z", "deferred:3")).toBe(
+      "Scanned Apr 12 · Catalog verification deferred (3 books queued for retry)",
+    );
+    expect(formatSourceScanStatus("2026-04-12T10:30:00Z", "deferred:1")).toBe(
+      "Scanned Apr 12 · Catalog verification deferred (1 book queued for retry)",
+    );
+    expect(formatSourceScanStatus(null, "deferred:0")).toBe(
+      "Catalog verification deferred",
+    );
+    expect(formatSourceScanStatus("2026-04-12T10:30:00Z", "deferred:3")).not.toContain(
+      "0 books passed catalog verification",
+    );
+    expect(sourceScanTone("2026-04-12T10:30:00Z", "deferred:3")).toBe("warning");
+    expect(sourceScanTone(null, "deferred:1")).toBe("warning");
+    expect(
+      formatSourceScanStatus("2026-04-12T10:30:00Z", "deferred:3", {
+        scanning: true,
+      }),
+    ).toBe("Scanning…");
+  });
 });
 
 describe("source triage search, status filters, sorting, and live status", () => {

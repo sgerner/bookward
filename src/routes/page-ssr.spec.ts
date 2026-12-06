@@ -246,13 +246,71 @@ describe("+page.svelte URL state & Read history initial render", () => {
       "Recovery hold active — scheduled backups are paused",
     );
     expect(persistedRender.body).toContain(
-      "afterword_engine.auth_admin release-hold",
+      "python -m afterword_engine.auth_admin release-hold profile-1 --confirm",
     );
     expect(persistedRender.body).toContain(
       "Snapshot this current database while keeping the recovery hold active",
     );
     expect(persistedRender.body).toContain('name="confirmRecoveryHold"');
     expect(persistedRender.body).not.toContain("?/dismissRecoveryHold");
+
+    const readerHoldRaw = createPageData();
+    Object.assign(readerHoldRaw, {
+      user: {
+        id: "reader-2",
+        profile_id: "7f4c91e2b0484d1aa3c95f8102e4b7d1",
+        username: "maya",
+        display_name: "Maya Lin",
+        role: "user",
+        must_change_password: false,
+      },
+    });
+    Object.assign(readerHoldRaw.backupStatus, {
+      enabled: true,
+      recovery_hold: true,
+      recovery_hold_at: "2026-11-21T20:00:00+00:00",
+      backups: [
+        {
+          id: "bookward-20261120T190000Z-aaaa1111",
+          created_at: "2026-11-20T19:00:00+00:00",
+          size_bytes: 65536,
+        },
+      ],
+    });
+    const readerHoldData = await load({
+      url: mockPage.url,
+      data: readerHoldRaw as never,
+    } as never);
+    const readerHoldRender = render(Page, {
+      props: {
+        data: readerHoldData as never,
+        form: null,
+      },
+    });
+    expect(readerHoldRender.body).toContain(
+      "python -m afterword_engine.auth_admin release-hold 7f4c91e2b0484d1aa3c95f8102e4b7d1 --confirm",
+    );
+
+    const legacyFallbackRaw = createPageData();
+    Object.assign(legacyFallbackRaw.user, { profile_id: "" });
+    Object.assign(legacyFallbackRaw.backupStatus, {
+      enabled: true,
+      recovery_hold: true,
+      recovery_hold_at: "2026-11-21T20:00:00+00:00",
+    });
+    const legacyFallbackData = await load({
+      url: mockPage.url,
+      data: legacyFallbackRaw as never,
+    } as never);
+    const legacyFallbackRender = render(Page, {
+      props: {
+        data: legacyFallbackData as never,
+        form: null,
+      },
+    });
+    expect(legacyFallbackRender.body).toContain(
+      "python -m afterword_engine.auth_admin release-hold legacy --confirm",
+    );
 
     const unreadableRaw = createPageData();
     Object.assign(unreadableRaw.backupStatus, {
@@ -293,6 +351,84 @@ describe("+page.svelte URL state & Read history initial render", () => {
     );
     expect(unreadableRender.body).toContain('name="confirmRecoveryHold"');
     expect(unreadableRender.body).not.toContain("?/dismissRecoveryHold");
+  });
+
+  it("stacks backup directory read error under recovery hold without misleading zero-snapshot copy in Settings", async () => {
+    mockPage.url = new URL("http://bookward.test/?view=settings");
+    mockPage.shallow = null;
+
+    const directoryErrorMessage =
+      "Could not read the private Bookward backup directory. Check container read and execute permissions on the mounted backup path.";
+    const unreadableDirRaw = createPageData();
+    Object.assign(unreadableDirRaw.backupStatus, {
+      enabled: true,
+      recovery_hold: true,
+      recovery_hold_at: "2026-11-21T20:00:00+00:00",
+      last_success_at: null,
+      last_error: directoryErrorMessage,
+      backups: [],
+    });
+    const unreadableDirData = await load({
+      url: mockPage.url,
+      data: unreadableDirRaw as never,
+    } as never);
+    const unreadableDirRender = render(Page, {
+      props: {
+        data: unreadableDirData as never,
+        form: null,
+      },
+    });
+    expect(unreadableDirRender.body).toContain("Recovery hold · backups paused");
+    expect(unreadableDirRender.body).toContain(
+      "Recovery hold active — scheduled backups are paused",
+    );
+    expect(unreadableDirRender.body).toContain(
+      "Automatic snapshots and retention pruning remain paused while recovery snapshots on disk cannot be listed.",
+    );
+    expect(unreadableDirRender.body).toContain(
+      "afterword_engine.auth_admin release-hold",
+    );
+    expect(unreadableDirRender.body).toContain(directoryErrorMessage);
+    expect(unreadableDirRender.body).toContain(
+      "Snapshots cannot be listed until backup directory access recovers.",
+    );
+    expect(unreadableDirRender.body).toContain(
+      "Recovery snapshots are unavailable because the backup directory could not be read.",
+    );
+    expect(unreadableDirRender.body).not.toContain("0 recovery snapshots");
+    expect(unreadableDirRender.body).not.toContain(
+      "Create a backup before using restore.",
+    );
+    expect(unreadableDirRender.body).not.toContain(
+      "No backup files are available yet.",
+    );
+    expect(unreadableDirRender.body).not.toContain("?/dismissRecoveryHold");
+
+    const emptyHoldRaw = createPageData();
+    Object.assign(emptyHoldRaw.backupStatus, {
+      enabled: true,
+      recovery_hold: true,
+      recovery_hold_at: "2026-11-21T20:00:00+00:00",
+      last_error: null,
+      backups: [],
+    });
+    const emptyHoldData = await load({
+      url: mockPage.url,
+      data: emptyHoldRaw as never,
+    } as never);
+    const emptyHoldRender = render(Page, {
+      props: {
+        data: emptyHoldData as never,
+        form: null,
+      },
+    });
+    expect(emptyHoldRender.body).not.toContain("0 recovery snapshots");
+    expect(emptyHoldRender.body).not.toContain(
+      "Create a backup before using restore.",
+    );
+    expect(emptyHoldRender.body).toContain(
+      "No readable recovery snapshots were found in the backup directory.",
+    );
   });
 
   it("renders Weekly digest preview action, off-schedule channel controls, and per-channel delivery statuses", async () => {
@@ -1246,6 +1382,12 @@ describe("+page.svelte URL state & Read history initial render", () => {
     });
     expect(settingsRender.body).toContain('id="csv-import-settings"');
     expect(settingsRender.body).toContain('action="?/importCsv"');
+    expect(settingsRender.body).toContain(
+      'accept=".csv,.tsv,.txt,text/csv,text/tab-separated-values,text/plain"',
+    );
+    expect(settingsRender.body).toContain(
+      "plain-text <code>.txt</code> TSV exports",
+    );
   });
 
   it("renders SSR pending action notices as 'In progress' and marks matching header and Settings controls busy", async () => {
@@ -1779,6 +1921,607 @@ describe("+page.svelte URL state & Read history initial render", () => {
     expect(body).toContain('name="clearSmtpCredentials"');
   });
 
+  it("renders deferred provider-outage badge, outage count, and Retry quarantined books callout in Settings alongside paused sweeps", async () => {
+    mockPage.url = new URL("http://bookward.test/?view=settings");
+    mockPage.shallow = null;
+
+    const baseRaw = createPageData();
+    const catalogQuality = {
+      statuses: [
+        { quality_status: "accepted", count: 4 },
+        { quality_status: "quarantine", count: 3 },
+      ],
+      quarantine_outage_count: 3,
+      identifiers: { total: 7, with_isbn13: 4, with_catalog_match: 4 },
+      flags: { catalog_provider_unavailable: 3 },
+      version: "candidate-quality-v4",
+      audit: {
+        status: "idle",
+        active: false,
+        mode: "incremental",
+        last_mode: "incremental",
+        batch_size: 50,
+        subbatch_size: 10,
+        remaining: 0,
+        progress: 1,
+        started_at: null as string | null,
+        completed_at: "2026-12-05T10:00:00Z" as string | null,
+        job_id: null as string | null,
+        last_error: null as string | null,
+        can_retry: false,
+      },
+    };
+    const idleRaw = {
+      ...baseRaw,
+      profile: {
+        ...baseRaw.profile,
+        google_books_api_key_set: false,
+      },
+      catalogQuality,
+    };
+    const idleData = await load({
+      url: mockPage.url,
+      data: idleRaw as never,
+    } as never);
+    const { body: idleBody } = render(Page, {
+      props: {
+        data: idleData as never,
+        form: null,
+      },
+    });
+
+    expect(idleBody).toContain("3 deferred");
+    expect(idleBody).toMatch(
+      /4 accepted · 3 quarantined(?:<!--\[0?-->)? \(3 provider outage\)/,
+    );
+    expect(idleBody).toContain(
+      "Catalog provider outage deferred 3 books. Retry now or add a Google Books key.",
+    );
+    expect(idleBody).toContain("Retry quarantined books");
+    expect(idleBody).toContain('name="retryQuarantined" value="true"');
+
+    const pausedRaw = {
+      ...idleRaw,
+      catalogQuality: {
+        ...catalogQuality,
+        audit: {
+          ...catalogQuality.audit,
+          status: "paused",
+          mode: "full",
+          last_mode: "full",
+          remaining: 15,
+          progress: 0.7,
+          last_error: "Catalog sweep paused.",
+          can_retry: true,
+        },
+      },
+    };
+    const pausedData = await load({
+      url: mockPage.url,
+      data: pausedRaw as never,
+    } as never);
+    const { body: pausedBody } = render(Page, {
+      props: {
+        data: pausedData as never,
+        form: null,
+      },
+    });
+
+    expect(pausedBody).toContain("Paused · 15 left");
+    expect(pausedBody).toContain("Full audit paused");
+    expect(pausedBody).toMatch(
+      /4 accepted · 3 quarantined(?:<!--\[0?-->)? \(3 provider outage\)/,
+    );
+    expect(pausedBody).toContain("Retry quarantined books");
+  });
+
+  it("renders deduplicated Settings Open digest links, hydrates server digestPreview in Discover, and preserves digest mode and selection across tabs until exited", async () => {
+    // 1. Settings renders deduplicated Open digest links for every sent weekly edition from digestDeliveries
+    mockPage.url = new URL("http://bookward.test/?view=settings");
+    mockPage.shallow = null;
+
+    const settingsRaw = createPageData() as ReturnType<typeof createPageData> & {
+      digestDeliveries?: Array<Record<string, unknown>>;
+    };
+    settingsRaw.digestDeliveries = [
+      {
+        id: "deliv-w48-failed",
+        period_key: "2026-W48",
+        channel: "email",
+        status: "failed",
+        error: "SMTP timeout",
+        updated_at: "2026-11-30 09:02:00",
+      },
+      {
+        id: "deliv-w47-email",
+        period_key: "2026-W47",
+        channel: "email",
+        status: "sent",
+        error: null,
+        sent_at: "2026-11-28 09:01:00",
+      },
+      {
+        id: "deliv-w47-discord",
+        period_key: "2026-W47",
+        channel: "discord",
+        status: "sent",
+        error: null,
+        sent_at: "2026-11-28 09:00:00",
+      },
+      {
+        id: "deliv-w46-discord",
+        period_key: "2026-W46",
+        channel: "discord",
+        status: "sent",
+        error: null,
+        sent_at: "2026-11-21 09:00:00",
+      },
+    ];
+    const settingsData = await load({
+      url: mockPage.url,
+      data: settingsRaw as never,
+    } as never);
+    const settingsRender = render(Page, {
+      props: { data: settingsData as never, form: null },
+    });
+    expect(settingsRender.body).toContain("Sent weekly editions");
+    expect(settingsRender.body).toContain(
+      'href="/?view=discover&amp;digest=1&amp;digest_period=2026-W47"',
+    );
+    expect(settingsRender.body).toContain(
+      'href="/?view=discover&amp;digest=1&amp;digest_period=2026-W46"',
+    );
+    expect(settingsRender.body).not.toContain(
+      "digest_period=2026-W48",
+    );
+    // 2026-W47 was sent via both Email and Discord -> deduplicated to exactly 1 link.
+    const w47Matches = settingsRender.body.match(
+      /href="\/\?view=discover&amp;digest=1&amp;digest_period=2026-W47"/g,
+    );
+    expect(w47Matches).toHaveLength(1);
+
+    const makeBook = (overrides: {
+      id: number;
+      title: string;
+      author: string;
+      score: number;
+      status: string;
+      genres?: string[];
+    }) => ({
+      id: overrides.id,
+      recommendation_run_id: "run-digest-spec",
+      title: overrides.title,
+      author: overrides.author,
+      cover_url: null,
+      source_url: `https://books.example/${overrides.id}`,
+      source_id: 1,
+      source_name: "Feed A",
+      source_enabled: true,
+      quality_status: "accepted",
+      published_on: "2026-10-01",
+      published_kind: "day",
+      genres: overrides.genres ?? ["Science Fiction"],
+      score: overrides.score,
+      metadata_confidence: 0.9,
+      synopsis: `${overrides.title} synopsis`,
+      explanation: ["Matches rated books"],
+      reason: "Matches rated books",
+      status: overrides.status,
+    });
+
+    // 2. Visiting /?view=discover&digest=1 renders server-hydrated digestPreview items (excluding already-sent Discover books)
+    mockPage.url = new URL("http://bookward.test/?view=discover&digest=1");
+    mockPage.shallow = null;
+    const previewRaw = {
+      ...createPageData(),
+      books: [
+        makeBook({
+          id: 1,
+          title: "Already Sent High Score Pick",
+          author: "Old Digest Author",
+          score: 96,
+          status: "recommended",
+        }),
+        makeBook({
+          id: 2,
+          title: "Full Feed Regular Pick",
+          author: "Feed Author",
+          score: 74,
+          status: "recommended",
+        }),
+      ],
+      digestPreview: {
+        requested: true,
+        ids: [501],
+        books: [
+          makeBook({
+            id: 501,
+            title: "Server Filtered Only-New Preview Pick",
+            author: "Preview Author",
+            score: 88,
+            status: "recommended",
+          }),
+        ],
+      },
+    };
+    const previewRender = render(Page, {
+      props: { data: previewRaw as never, form: null },
+    });
+    expect(previewRender.body).toContain("Server Filtered Only-New Preview Pick");
+    expect(previewRender.body).not.toContain("Already Sent High Score Pick");
+    expect(previewRender.body).not.toContain("Full Feed Regular Pick");
+
+    // 3. Interactive browser check: preserves digest=1, digest_period, and selectedDigestIds across tabs until View all or Home
+    const crossTabData = {
+      ...createPageData(),
+      books: [
+        makeBook({
+          id: 90,
+          title: "Full Feed Restored Book",
+          author: "Catalog Author",
+          score: 82,
+          status: "recommended",
+        }),
+        makeBook({
+          id: 91,
+          title: "Shortlisted Tab Book",
+          author: "Saved Author",
+          score: 90,
+          status: "saved",
+        }),
+      ],
+      hydrated: {
+        discover: true,
+        saved: true,
+        decisions: true,
+        history: true,
+      },
+      digestReview: {
+        requested: true,
+        ids: [301, 302],
+        books: [
+          makeBook({
+            id: 301,
+            title: "Delivered Digest Pick One",
+            author: "Digest Writer One",
+            score: 92,
+            status: "recommended",
+          }),
+          makeBook({
+            id: 302,
+            title: "Delivered Digest Pick Two",
+            author: "Digest Writer Two",
+            score: 89,
+            status: "recommended",
+          }),
+        ],
+      },
+      digestPreview: {
+        requested: false,
+        ids: [],
+        books: [],
+      },
+    };
+
+    const bundle = await compileSvelteClientBundle({
+      entryFile: "src/routes/__digest_cross_tab_entry.ts",
+      files: {
+        "src/routes/__digest_cross_tab_entry.ts": `
+          import { mount } from 'svelte';
+          import { page } from '$app/state';
+          import Page from './+page.svelte';
+
+          window.fetch = async () =>
+            new Response('{}', {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            });
+          navigator.sendBeacon = () => true;
+
+          const initialUrl = new URL('http://bookward.test/?view=discover&digest=1&digest_period=2026-W47');
+          window.history.replaceState({}, '', initialUrl.toString());
+          page.url = initialUrl;
+          page.shallow = null;
+          page.data = ${JSON.stringify(crossTabData)};
+          mount(Page, {
+            target: document.getElementById('app'),
+            props: { data: page.data, form: null },
+          });
+        `,
+      },
+    });
+
+    const session = await CdpBrowserSession.launch({ width: 1280, height: 900 });
+    try {
+      await session.loadBundle(bundle);
+      const result = await session.evaluate<{
+        savedUrl: string;
+        decisionsUrl: string;
+        returnedDiscoverUrl: string;
+        selectedIdsAfterRoundTrip: string[];
+        urlAfterViewAll: string;
+        restoredFullFeedVisible: boolean;
+        digestBannerAfterViewAll: boolean;
+      }>(`
+        (async () => {
+          const firstCheckbox = document.querySelector(
+            'input[type="checkbox"][aria-label*="Select Delivered Digest Pick One"]',
+          );
+          if (!firstCheckbox) throw new Error('Digest checkbox not found');
+          firstCheckbox.click();
+          await new Promise((r) => setTimeout(r, 40));
+
+          const clickNav = (label) => {
+            const btn = Array.from(document.querySelectorAll('header nav button')).find(
+              (el) => (el.textContent || '').includes(label),
+            );
+            if (!btn) throw new Error('Nav button not found: ' + label);
+            btn.click();
+          };
+
+          clickNav('Shortlist');
+          await new Promise((r) => setTimeout(r, 50));
+          const savedUrl = window.location.pathname + window.location.search;
+
+          clickNav('History');
+          await new Promise((r) => setTimeout(r, 50));
+          const decisionsUrl = window.location.pathname + window.location.search;
+
+          clickNav('Discover');
+          await new Promise((r) => setTimeout(r, 50));
+          const returnedDiscoverUrl = window.location.pathname + window.location.search;
+
+          const bulkForm = document.querySelector('form[action="?/shortlistBulk"]');
+          const selectedIdsAfterRoundTrip = bulkForm
+            ? Array.from(bulkForm.querySelectorAll('input[name="ids"]')).map((el) => el.value)
+            : [];
+
+          const viewAllBtn = Array.from(document.querySelectorAll('button')).find(
+            (el) => (el.textContent || '').trim() === 'View all',
+          );
+          if (!viewAllBtn) throw new Error('View all button not found');
+          viewAllBtn.click();
+          await new Promise((r) => setTimeout(r, 60));
+
+          return {
+            savedUrl,
+            decisionsUrl,
+            returnedDiscoverUrl,
+            selectedIdsAfterRoundTrip,
+            urlAfterViewAll: window.location.pathname + window.location.search,
+            restoredFullFeedVisible: (document.body.textContent || '').includes(
+              'Full Feed Restored Book',
+            ),
+            digestBannerAfterViewAll: Boolean(
+              document.querySelector('section[aria-label="Digest review"]'),
+            ),
+          };
+        })()
+      `);
+
+      expect(result.savedUrl).toBe("/?view=saved&digest=1&digest_period=2026-W47");
+      expect(result.decisionsUrl).toBe(
+        "/?view=decisions&digest=1&digest_period=2026-W47",
+      );
+      expect(result.returnedDiscoverUrl).toBe(
+        "/?view=discover&digest=1&digest_period=2026-W47",
+      );
+      expect(result.selectedIdsAfterRoundTrip).toEqual(["301"]);
+      expect(result.urlAfterViewAll).toBe("/");
+      expect(result.restoredFullFeedVisible).toBe(true);
+      expect(result.digestBannerAfterViewAll).toBe(false);
+    } finally {
+      await session.close();
+    }  });
+  it("renders the tonal-error recovery alert and keeps Retry failed checks enabled only when eligible quarantined books remain and no audit runs", async () => {
+    mockPage.url = new URL("http://bookward.test/?view=settings");
+    mockPage.shallow = null;
+
+    // 1) Failed recovery run: Needs retry badge, tonal-error alert with sanitized error, and enabled Retry failed checks
+    const failedCatalogQuality = {
+      statuses: [
+        { quality_status: "accepted", count: 4 },
+        { quality_status: "quarantine", count: 25 },
+      ],
+      identifiers: { total: 29, with_isbn13: 4, with_catalog_match: 4 },
+      flags: {},
+      version: "candidate-quality-v6",
+      audit: {
+        status: "failed" as const,
+        active: false,
+        mode: "incremental" as const,
+        last_mode: null,
+        batch_size: 50,
+        subbatch_size: 10,
+        remaining: 25,
+        quarantined_remaining: 25,
+        progress: 0.4,
+        started_at: null,
+        completed_at: null,
+        job_id: "failed-recovery-job",
+        last_error: "Job lease expired after maximum attempts",
+        can_retry: true,
+      },
+    };
+    const failedData = await load({
+      url: mockPage.url,
+      data: {
+        ...createPageData(),
+        catalogQuality: failedCatalogQuality,
+      } as never,
+    } as never);
+    const failedRender = render(Page, {
+      props: { data: failedData as never, form: null },
+    });
+    expect(failedRender.body).toContain("Needs retry");
+    expect(failedRender.body).toContain("Incremental audit failed");
+    expect(failedRender.body).toContain("25 books remaining");
+    expect(failedRender.body).toContain(
+      "Job lease expired after maximum attempts",
+    );
+    expect(failedRender.body).toContain("Retry failed checks");
+    expect(failedRender.body).toMatch(
+      /<button[^>]*aria-disabled="false"[^>]*>[^<]*(?:<[^>]+>[^<]*)*Retry failed checks\s*<\/button>/,
+    );
+    expect(failedRender.body).not.toMatch(
+      /<button[^>]*\sdisabled(?:=|[\s>])[^>]*>[^<]*(?:<[^>]+>[^<]*)*Retry failed checks\s*<\/button>/,
+    );
+
+    // 2) Eligible quarantined books remain with no active/failed audit: Retry failed checks stays enabled without error alert
+    const eligibleCatalogQuality = {
+      statuses: [
+        { quality_status: "accepted", count: 10 },
+        { quality_status: "quarantine", count: 8 },
+      ],
+      identifiers: { total: 18, with_isbn13: 10, with_catalog_match: 10 },
+      flags: {},
+      version: "candidate-quality-v6",
+      audit: {
+        status: "complete" as const,
+        active: false,
+        mode: "incremental" as const,
+        last_mode: "incremental" as const,
+        batch_size: 50,
+        subbatch_size: 10,
+        remaining: 0,
+        quarantined_remaining: 8,
+        progress: 1,
+        started_at: null,
+        completed_at: "2026-12-01T00:00:00Z",
+        job_id: "done-job",
+        last_error: null,
+        can_retry: false,
+      },
+    };
+    const eligibleData = await load({
+      url: mockPage.url,
+      data: {
+        ...createPageData(),
+        catalogQuality: eligibleCatalogQuality,
+      } as never,
+    } as never);
+    const eligibleRender = render(Page, {
+      props: { data: eligibleData as never, form: null },
+    });
+    expect(eligibleRender.body).not.toContain("Incremental audit failed");
+    expect(eligibleRender.body).toMatch(
+      /<button[^>]*aria-disabled="false"[^>]*>[^<]*(?:<[^>]+>[^<]*)*Retry failed checks\s*<\/button>/,
+    );
+    expect(eligibleRender.body).not.toMatch(
+      /<button[^>]*\sdisabled(?:=|[\s>])[^>]*>[^<]*(?:<[^>]+>[^<]*)*Retry failed checks\s*<\/button>/,
+    );
+
+    // 3) Quarantined rows exist only on ineligible/disabled sources (quarantined_remaining === 0) or an audit is running: disabled
+    const ineligibleData = await load({
+      url: mockPage.url,
+      data: {
+        ...createPageData(),
+        catalogQuality: {
+          ...eligibleCatalogQuality,
+          audit: {
+            ...eligibleCatalogQuality.audit,
+            quarantined_remaining: 0,
+          },
+        },
+      } as never,
+    } as never);
+    const ineligibleRender = render(Page, {
+      props: { data: ineligibleData as never, form: null },
+    });
+    expect(ineligibleRender.body).toMatch(
+      /<button[^>]*\sdisabled(?:=|[\s>])[^>]*>[^<]*(?:<[^>]+>[^<]*)*Retry failed checks\s*<\/button>/,
+    );
+
+    const runningData = await load({
+      url: mockPage.url,
+      data: {
+        ...createPageData(),
+        catalogQuality: {
+          ...eligibleCatalogQuality,
+          audit: {
+            ...eligibleCatalogQuality.audit,
+            status: "running" as const,
+            active: true,
+            quarantined_remaining: 8,
+          },
+        },
+      } as never,
+    } as never);
+    const runningRender = render(Page, {
+      props: { data: runningData as never, form: null },
+    });
+    expect(runningRender.body).toMatch(
+      /<button[^>]*\sdisabled(?:=|[\s>])[^>]*>[^<]*(?:<[^>]+>[^<]*)*Retry failed checks\s*<\/button>/,
+    );
+  });
+
+  it("scopes embedding form fields by provider mode, populates FastEmbed presets, and renders remote discovery and allowlist guidance", async () => {
+    mockPage.url = new URL("http://bookward.test/?view=settings");
+    mockPage.shallow = null;
+
+    // 1. Local CPU mode: hides Endpoint & API key, locks model to hashing-768, renders Test connection
+    const localRaw = createPageData();
+    localRaw.profile.embedding_backend = "local";
+    localRaw.profile.embedding_model = "hashing-768";
+    const localData = await load({
+      url: mockPage.url,
+      data: localRaw as never,
+    } as never);
+    const localHtml = render(Page, {
+      props: { data: localData as never, form: null },
+    }).body;
+    const localEmbedForm =
+      localHtml.split('id="embedding-settings"')[1]?.split("</form>")[0] ?? "";
+    expect(localEmbedForm).toContain('value="hashing-768"');
+    expect(localEmbedForm).toContain("readonly");
+    expect(localEmbedForm).not.toContain('name="url"');
+    expect(localEmbedForm).not.toContain('name="apiKey"');
+    expect(localEmbedForm).toContain('formaction="?/testEmbeddings"');
+    expect(localEmbedForm).toContain("Test connection");
+    expect(localEmbedForm).toContain("Save provider");
+
+    // 2. FastEmbed mode: hides Endpoint & API key, renders Model preset selector
+    const fastembedRaw = createPageData();
+    fastembedRaw.profile.embedding_backend = "fastembed";
+    fastembedRaw.profile.embedding_model = "BAAI/bge-small-en-v1.5";
+    const fastembedData = await load({
+      url: mockPage.url,
+      data: fastembedRaw as never,
+    } as never);
+    const fastembedHtml = render(Page, {
+      props: { data: fastembedData as never, form: null },
+    }).body;
+    const fastembedForm =
+      fastembedHtml.split('id="embedding-settings"')[1]?.split("</form>")[0] ??
+      "";
+    expect(fastembedForm).toContain("Model preset");
+    expect(fastembedForm).toContain("BAAI/bge-base-en-v1.5");
+    expect(fastembedForm).not.toContain('name="url"');
+    expect(fastembedForm).not.toContain('name="apiKey"');
+
+    // 3. Remote Ollama/OpenAI-compatible mode with unallowlisted host: shows Endpoint, discovery, API key, and AFTERWORD_EMBEDDING_ALLOWED_HOSTS warning
+    const remoteRaw = createPageData();
+    remoteRaw.profile.embedding_backend = "openai-compatible";
+    remoteRaw.profile.embedding_model = "BAAI/bge-m3";
+    remoteRaw.profile.embedding_url = "http://host.docker.internal:8000/v1";
+    remoteRaw.profile.embedding_api_key_set = true;
+    const remoteData = await load({
+      url: mockPage.url,
+      data: remoteRaw as never,
+    } as never);
+    const remoteHtml = render(Page, {
+      props: { data: remoteData as never, form: null },
+    }).body;
+    const remoteForm =
+      remoteHtml.split('id="embedding-settings"')[1]?.split("</form>")[0] ?? "";
+    expect(remoteForm).toContain('name="url"');
+    expect(remoteForm).toContain('name="apiKey"');
+    expect(remoteForm).toContain("Endpoint model discovery");
+    expect(remoteForm).toContain("Discover models");
+    expect(remoteForm).toContain("AFTERWORD_EMBEDDING_ALLOWED_HOSTS");
+    expect(remoteForm).toContain("Already configured · leave blank to keep");
+  });
+
   it("renders Sources triage controls, health-first ordering, Refresh all states, header sync tooltip, and OPML reactivation summary", async () => {
     mockPage.url = new URL("http://bookward.test/?view=sources");
     mockPage.shallow = null;
@@ -1950,7 +2693,7 @@ describe("+page.svelte URL state & Read history initial render", () => {
     expect(opmlReactivatedRender.body).toContain(
       "1 added · 2 reactivated · 1 duplicate · 0 skipped",
     );
-  });
+  })
 
   it(
     "filters Sources client-side by search and status chips across lifecycle tabs with zero network requests and live StatusRegion announcements",
@@ -2169,6 +2912,236 @@ describe("+page.svelte URL state & Read history initial render", () => {
         );
         expect(result.pastedSearchByInternalUrlHeadings).toEqual([]);
         expect(result.fetchCalls).toEqual([]);
+      } finally {
+        await session.close();
+      }
+    },
+    30_000,
+  )
+
+  it("renders Backup & recovery warning, clear forms, and tolerated unreadable snapshot counts for nyt_api_key and association_librarything_api_key", async () => {
+    mockPage.url = new URL("http://bookward.test/?view=settings");
+    mockPage.shallow = null;
+
+    const raw = createPageData();
+    raw.profile.unreadable_secrets = [
+      "nyt_api_key",
+      "association_librarything_api_key",
+    ];
+    Object.assign(raw.backupStatus, {
+      enabled: true,
+      retention_count: 7,
+      backups: [
+        {
+          id: "bookward-20261204T143000Z-aaaa1111",
+          created_at: "2026-12-04T14:30:00+00:00",
+          size_bytes: 628 * 1024,
+          trigger: "scheduled",
+          reads_count: 42,
+          shortlist_count: 6,
+          sources_count: 11,
+          unreadable_secrets_count: 2,
+        },
+      ],
+    });
+
+    const data = await load({
+      url: mockPage.url,
+      data: raw as never,
+    } as never);
+    const { body } = render(Page, {
+      props: {
+        data: data as never,
+        form: null,
+      },
+    });
+
+    expect(body).toContain(
+      "2 saved credentials cannot be decrypted with the current key",
+    );
+    expect(body).toContain(
+      "Snapshots stay restorable by skipping known unreadable keys. Clear stale legacy credentials below to silence this warning.",
+    );
+    expect(body).toContain("New York Times Books API");
+    expect(body).toContain("LibraryThing recommendations");
+    expect(body).toContain('action="?/clearNytKey"');
+    expect(body).toContain('action="?/clearLibraryThingKey"');
+    expect(body).toContain(
+      'aria-label="Clear saved key for New York Times Books API"',
+    );
+    expect(body).toContain(
+      'aria-label="Clear saved key for LibraryThing recommendations"',
+    );
+    expect(body).toContain(
+      "42 reads · 6 shortlisted · 11 sources · 2 unreadable keys tolerated",
+    );
+  });
+
+  it(
+    "clears unreadable NYT and LibraryThing keys in Settings via use:enhance with invalidateAll:false and preserves focus",
+    async () => {
+      mockPage.url = new URL("http://bookward.test/?view=settings");
+      mockPage.shallow = null;
+      const rawData = createPageData();
+      rawData.profile.unreadable_secrets = [
+        "nyt_api_key",
+        "association_librarything_api_key",
+      ];
+      Object.assign(rawData.backupStatus, {
+        enabled: true,
+        retention_count: 7,
+        backups: [],
+      });
+      const domData = await load({
+        url: mockPage.url,
+        data: rawData as never,
+      } as never);
+
+      const bundle = await compileSvelteClientBundle({
+        entryFile: "src/routes/__clear_unreadable_keys_entry.ts",
+        includeTailwindAndLayoutCss: false,
+        files: {
+          "src/routes/__clear_unreadable_keys_entry.ts": `
+            import { mount } from 'svelte';
+            import Page from './+page.svelte';
+            import { page } from '$app/state';
+
+            window.__recordedActions = [];
+            window.__mockFormAction = async ({ action, formData }) => {
+              const actionName = action.search;
+              let recordedUpdateOpts = null;
+              const isNyt = actionName === '?/clearNytKey';
+              return {
+                result: {
+                  type: 'success',
+                  status: 200,
+                  data: isNyt
+                    ? {
+                        message: 'New York Times Books API key cleared.',
+                        reloadWorkspace: false,
+                        delta: { profile: { nyt_api_key_set: false } },
+                      }
+                    : {
+                        message: 'LibraryThing API key cleared and recommendations provider disabled.',
+                        reloadWorkspace: false,
+                        delta: {
+                          profile: {
+                            associations: {
+                              openlibrary_enabled: false,
+                              openlibrary_contact: '',
+                              librarything_enabled: false,
+                              librarything_api_key_set: false,
+                              google_books_api_key_set: false,
+                            },
+                          },
+                        },
+                      },
+                },
+                apply: async (opts) => {
+                  recordedUpdateOpts = opts;
+                  window.__recordedActions.push({
+                    action: actionName,
+                    profileId: formData.get('__profile_id'),
+                    view: formData.get('view'),
+                    invalidateAll: opts?.invalidateAll,
+                  });
+                },
+              };
+            };
+
+            window.fetch = async () =>
+              new Response('{}', {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              });
+            navigator.sendBeacon = () => true;
+
+            const initialUrl = new URL('http://bookward.test/?view=settings');
+            window.history.replaceState({}, '', initialUrl.toString());
+            page.url = initialUrl;
+            page.data = ${JSON.stringify(domData)};
+            mount(Page, {
+              target: document.getElementById('app'),
+              props: { data: page.data, form: null },
+            });
+          `,
+        },
+      });
+
+      const session = await CdpBrowserSession.launch({ width: 1280, height: 900 });
+      try {
+        await session.loadBundle(bundle);
+        const result = await session.evaluate<{
+          initialHeading: string;
+          afterNytHeading: string;
+          activeAfterNytLabel: string;
+          warningPresentAfterBoth: boolean;
+          activeInsideBackupRecoveryAfterBoth: boolean;
+          recordedActions: Array<{
+            action: string;
+            profileId: string | null;
+            view: string | null;
+            invalidateAll: boolean | undefined;
+          }>;
+        }>(`
+          (async () => {
+            await new Promise((r) => setTimeout(r, 30));
+            const warning = () => document.querySelector('[data-unreadable-credentials-warning]');
+            const initialHeading = (warning()?.querySelector('h3')?.textContent ?? '').trim();
+
+            const nytBtn = document.querySelector('button[aria-label="Clear saved key for New York Times Books API"]');
+            nytBtn?.focus();
+            nytBtn?.click();
+            await new Promise((r) => setTimeout(r, 40));
+
+            const afterNytHeading = (warning()?.querySelector('h3')?.textContent ?? '').trim();
+            const activeAfterNytLabel = document.activeElement?.getAttribute('aria-label') ?? '';
+
+            const ltBtn = document.querySelector('button[aria-label="Clear saved key for LibraryThing recommendations"]');
+            ltBtn?.click();
+            await new Promise((r) => setTimeout(r, 40));
+
+            const warningPresentAfterBoth = Boolean(warning());
+            const activeInsideBackupRecoveryAfterBoth = Boolean(
+              document.activeElement?.closest('#backup-recovery'),
+            );
+
+            return {
+              initialHeading,
+              afterNytHeading,
+              activeAfterNytLabel,
+              warningPresentAfterBoth,
+              activeInsideBackupRecoveryAfterBoth,
+              recordedActions: window.__recordedActions,
+            };
+          })()
+        `);
+
+        expect(result.initialHeading).toBe(
+          "2 saved credentials cannot be decrypted with the current key",
+        );
+        expect(result.afterNytHeading).toBe(
+          "1 saved credential cannot be decrypted with the current key",
+        );
+        expect(result.activeAfterNytLabel).toBe(
+          "Clear saved key for LibraryThing recommendations",
+        );
+        expect(result.warningPresentAfterBoth).toBe(false);
+        expect(result.activeInsideBackupRecoveryAfterBoth).toBe(true);
+        expect(result.recordedActions).toEqual([
+          {
+            action: "?/clearNytKey",
+            profileId: "profile-1",
+            view: "settings",
+            invalidateAll: false,
+          },
+          {
+            action: "?/clearLibraryThingKey",
+            profileId: "profile-1",
+            view: "settings",
+            invalidateAll: false,
+          },
+        ]);
       } finally {
         await session.close();
       }

@@ -12,6 +12,8 @@ from datetime import UTC, date, datetime
 import hashlib
 import json
 import re
+import threading
+import time
 from typing import Any
 
 from .identity import book_openlibrary_work_id, read_metadata_identity_hash
@@ -23,6 +25,7 @@ _FIRST_PUBLICATION_FIELDS = frozenset({"first_publish_year", "first_publish_date
 _MIN_YEAR = 1000
 _MAX_YEAR = 2100
 _QUERY_BATCH_SIZE = 400
+_WORKER_YIELD_SECONDS = 0.0002
 
 
 def _json_object(value: Any) -> dict[str, Any]:
@@ -134,7 +137,10 @@ def _ledger_payload_years(ledger_rows: Sequence[Mapping[str, Any]], work_id: str
 
 def _fetch_entity_ledger_rows(db, entity_type: str, entity_ids: Sequence[int]):
     found: dict[int, list[dict[str, Any]]] = {}
+    in_worker = threading.current_thread() is not threading.main_thread()
     for start in range(0, len(entity_ids), _QUERY_BATCH_SIZE):
+        if in_worker and start:
+            time.sleep(_WORKER_YIELD_SECONDS)
         batch = entity_ids[start : start + _QUERY_BATCH_SIZE]
         if not batch:
             continue
@@ -146,7 +152,9 @@ def _fetch_entity_ledger_rows(db, entity_type: str, entity_ids: Sequence[int]):
             f"AND entity_id IN ({marks})",
             (entity_type, *batch),
         ).fetchall()
-        for row in rows:
+        for idx, row in enumerate(rows):
+            if in_worker and idx and idx % 128 == 0:
+                time.sleep(_WORKER_YIELD_SECONDS)
             item = dict(row)
             found.setdefault(int(item["entity_id"]), []).append(item)
     return found
@@ -154,7 +162,10 @@ def _fetch_entity_ledger_rows(db, entity_type: str, entity_ids: Sequence[int]):
 
 def _fetch_read_metadata(db, read_ids: Sequence[int]):
     found: dict[int, dict[str, Any]] = {}
+    in_worker = threading.current_thread() is not threading.main_thread()
     for start in range(0, len(read_ids), _QUERY_BATCH_SIZE):
+        if in_worker and start:
+            time.sleep(_WORKER_YIELD_SECONDS)
         batch = read_ids[start : start + _QUERY_BATCH_SIZE]
         if not batch:
             continue
@@ -170,7 +181,10 @@ def _fetch_read_metadata(db, read_ids: Sequence[int]):
 
 def _fetch_candidate_quality(db, candidate_ids: Sequence[int]):
     found: dict[int, dict[str, Any]] = {}
+    in_worker = threading.current_thread() is not threading.main_thread()
     for start in range(0, len(candidate_ids), _QUERY_BATCH_SIZE):
+        if in_worker and start:
+            time.sleep(_WORKER_YIELD_SECONDS)
         batch = candidate_ids[start : start + _QUERY_BATCH_SIZE]
         if not batch:
             continue
@@ -200,10 +214,16 @@ def _verified_read_year(
     read: Mapping[str, Any],
     metadata: Mapping[str, Any] | None,
     ledger_rows: Sequence[Mapping[str, Any]],
+    *,
+    identity_verified: bool | None = None,
 ) -> int | None:
     if not isinstance(metadata, Mapping):
         return None
-    if str(metadata.get("identity_hash") or "") != read_metadata_identity_hash(read):
+    if identity_verified is False:
+        return None
+    if identity_verified is None and (
+        str(metadata.get("identity_hash") or "") != read_metadata_identity_hash(read)
+    ):
         return None
     work_id = _strict_work_id(metadata.get("verified_work_id"))
     current_work_id = book_openlibrary_work_id(read)
@@ -231,6 +251,8 @@ def _verified_candidate_year(
     candidate: Mapping[str, Any],
     quality: Mapping[str, Any] | None,
     ledger_rows: Sequence[Mapping[str, Any]],
+    *,
+    max_work_year: int | None = None,
 ) -> int | None:
     if not isinstance(quality, Mapping) or quality.get("quality_status") != "accepted":
         return None
@@ -243,28 +265,49 @@ def _verified_candidate_year(
     if passed_work_id and _strict_work_id(passed_work_id) != work_id:
         return None
 
-    years = set(_ledger_payload_years(ledger_rows, work_id))
+    years: set[int] = set()
+    release_date = candidate.get("release_date")
     for ledger in ledger_rows:
         if (
-            ledger.get("field") != "release_date"
-            or ledger.get("provider") != "openlibrary"
+            ledger.get("provider") != "openlibrary"
             or ledger.get("provider_id") != work_id
         ):
             continue
         source = _json_object(ledger.get("source_payload"))
-        if source.get("field") != "release_date":
-            continue
-        field_info = source.get("field_provenance")
-        year = _hashed_release_year(
-            candidate.get("release_date"), field_info, work_id=work_id
-        )
-        if year is not None:
-            years.add(year)
+        field = str(ledger.get("field") or "")
+        field_provenance = source.get("field_provenance")
+        payload = source.get("payload")
+        if (
+            field
+            and source.get("field") == field
+            and isinstance(field_provenance, Mapping)
+            and field_provenance.get("provider") == "openlibrary"
+            and field_provenance.get("provider_id") == work_id
+            and isinstance(payload, Mapping)
+            and payload.get("key") == work_id
+            and payload.get("publication_date_source_field") in _FIRST_PUBLICATION_FIELDS
+        ):
+            payload_year = _explicit_payload_year(
+                payload.get("publication_date"),
+                payload.get("publication_date_source_field"),
+            )
+            if payload_year is not None:
+                years.add(payload_year)
+        if field == "release_date" and source.get("field") == "release_date":
+            direct_year = _hashed_release_year(
+                release_date, field_provenance, work_id=work_id
+            )
+            if direct_year is not None:
+                years.add(direct_year)
     if len(years) != 1:
         return None
     year = next(iter(years))
-    max_work_year = datetime.now(UTC).date().year + 1
-    return year if year <= max_work_year else None
+    resolved_max_year = (
+        max_work_year
+        if max_work_year is not None
+        else datetime.now(UTC).date().year + 1
+    )
+    return year if year <= resolved_max_year else None
 
 
 def attach_publication_years(
@@ -296,23 +339,36 @@ def attach_publication_years(
     candidate_quality = _fetch_candidate_quality(db, candidate_ids)
     candidate_ledger = _fetch_entity_ledger_rows(db, "candidate", candidate_ids)
 
-    for read in mutable_reads:
+    in_worker = threading.current_thread() is not threading.main_thread()
+    if in_worker:
+        time.sleep(_WORKER_YIELD_SECONDS)
+    for idx, read in enumerate(mutable_reads):
+        if in_worker and idx and idx % 64 == 0:
+            time.sleep(_WORKER_YIELD_SECONDS)
         try:
             read_id = int(read.get("id"))
         except (TypeError, ValueError, OverflowError):
             continue
+        metadata = read_metadata.get(read_id)
+        identity_matches = bool(
+            isinstance(metadata, Mapping)
+            and str(metadata.get("identity_hash") or "") == read_metadata_identity_hash(read)
+        )
         read[PUBLICATION_YEAR_FIELD] = _verified_read_year(
             read,
-            read_metadata.get(read_id),
+            metadata,
             read_ledger.get(read_id, ()),
+            identity_verified=identity_matches,
         )
-        metadata = read_metadata.get(read_id)
-        if (metadata and metadata.get("identity_hash") == read_metadata_identity_hash(read)):
+        if identity_matches and metadata is not None:
             work_id = _strict_work_id(metadata.get("verified_work_id"))
             current_work_id = book_openlibrary_work_id(read)
             if work_id and (not current_work_id or current_work_id == work_id):
                 read["publication_work_id"] = work_id
-    for candidate in mutable_candidates:
+    max_work_year = datetime.now(UTC).date().year + 1
+    for idx, candidate in enumerate(mutable_candidates):
+        if in_worker and idx and idx % 64 == 0:
+            time.sleep(_WORKER_YIELD_SECONDS)
         try:
             candidate_id = int(candidate.get("id"))
         except (TypeError, ValueError, OverflowError):
@@ -321,6 +377,7 @@ def attach_publication_years(
             candidate,
             candidate_quality.get(candidate_id),
             candidate_ledger.get(candidate_id, ()),
+            max_work_year=max_work_year,
         )
         if candidate[PUBLICATION_YEAR_FIELD] is not None:
             candidate["publication_work_id"] = _strict_work_id(

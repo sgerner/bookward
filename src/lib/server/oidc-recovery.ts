@@ -1,4 +1,5 @@
 import type { Cookies } from '@sveltejs/kit';
+import type { LoginOidcErrorCode, OidcInfrastructureErrorCode } from '#lib/oidc-account-state.js';
 import { oidcCookieDeleteOptions, oidcCookieOptions } from '#lib/server/cookies.js';
 import { EngineError } from '#lib/server/engine.js';
 import { safeNext } from '#lib/server/safe-next.js';
@@ -6,8 +7,12 @@ import { safeNext } from '#lib/server/safe-next.js';
 export {
 	parseEnrollError,
 	parseLinkError,
+	parseLoginOidcError,
+	resolveLoginOidcAlert,
 	type EnrollErrorCode,
-	type LinkErrorCode
+	type LinkErrorCode,
+	type LoginOidcErrorCode,
+	type OidcInfrastructureErrorCode
 } from '#lib/oidc-account-state.js';
 
 export const OIDC_STATE_COOKIE = 'oidc_state';
@@ -171,13 +176,51 @@ export function hookOidcStartProfileMismatchLocation(
 	);
 }
 
-export function loginOidcErrorLocation(
-	error: 'sso' | 'unlinked' | 'disabled',
-	next: string
-): string {
+export function classifyOidcInfrastructureError(
+	error: unknown
+): OidcInfrastructureErrorCode | null {
+	if (!(error instanceof EngineError)) {
+		return 'unavailable';
+	}
+	if (error.code === 'oidc_misconfigured') {
+		if (error.message === 'The SSO callback URL must use HTTPS') {
+			return 'callback_https';
+		}
+		if (error.message === 'The configured SSO issuer must use HTTPS') {
+			return 'issuer_https';
+		}
+		return 'misconfigured';
+	}
+	if (error.code === 'oidc_provider_error') {
+		return 'provider_error';
+	}
+	if (
+		error.code === 'oidc_provider_unavailable' ||
+		error.code === 'profile_unavailable' ||
+		error.code === 'service_auth_mismatch' ||
+		error.unavailable ||
+		error.status >= 500
+	) {
+		return 'unavailable';
+	}
+	return null;
+}
+
+export function loginOidcErrorLocation(error: LoginOidcErrorCode, next: string): string {
 	const query = new URLSearchParams({ error });
 	if (next !== '/') query.set('next', next);
 	return `/login?${query}`;
+}
+
+export function loginOidcStartErrorLocation(error: unknown, next: string): string {
+	if (error instanceof EngineError && (error.code === 'rate_limited' || error.status === 429)) {
+		return loginOidcErrorLocation('rate_limited', next);
+	}
+	const infra = classifyOidcInfrastructureError(error);
+	if (infra) {
+		return loginOidcErrorLocation(infra, next);
+	}
+	return loginOidcErrorLocation('sso', next);
 }
 
 export function accountOidcStartErrorLocation(
@@ -201,6 +244,10 @@ export function accountOidcStartErrorLocation(
 		}
 		if (intent === 'enroll' && error.status === 400 && !error.code) {
 			return targetLocationWithContext(intent, { enroll_error: '1' }, context);
+		}
+		const infra = classifyOidcInfrastructureError(error);
+		if (infra) {
+			return targetLocationWithContext(intent, { [param]: infra }, context);
 		}
 	}
 	return targetLocationWithContext(intent, { [param]: 'unavailable' }, context);
@@ -385,15 +432,11 @@ export function accountOidcCallbackErrorLocation(
 		if (intent === 'enroll' && error.code === 'no_linked_identity') {
 			return targetLocationWithContext(intent, { enroll_error: 'no_identity' }, context);
 		}
-		if (
-			error.code === 'oidc_provider_unavailable' ||
-			error.code === 'oidc_provider_error' ||
-			error.code === 'oidc_not_configured' ||
-			error.code === 'oidc_misconfigured' ||
-			error.code === 'profile_unavailable' ||
-			error.code === 'service_auth_mismatch' ||
-			error.status >= 500
-		) {
+		const infra = classifyOidcInfrastructureError(error);
+		if (infra) {
+			return targetLocationWithContext(intent, { [param]: infra }, context);
+		}
+		if (error.code === 'oidc_not_configured') {
 			return targetLocationWithContext(intent, { [param]: 'unavailable' }, context);
 		}
 		return targetLocationWithContext(intent, { [param]: '1' }, context);
@@ -402,14 +445,24 @@ export function accountOidcCallbackErrorLocation(
 }
 
 export function loginOidcCallbackErrorLocation(error: unknown, next: string): string {
-	if (error instanceof EngineError && error.code === 'account_disabled') {
-		return loginOidcErrorLocation('disabled', next);
+	if (error instanceof EngineError) {
+		if (error.code === 'account_disabled') {
+			return loginOidcErrorLocation('disabled', next);
+		}
+		if (error.code === 'identity_unlinked' || error.status === 403) {
+			return loginOidcErrorLocation('unlinked', next);
+		}
+		if (error.code === 'invalid_state') {
+			return loginOidcErrorLocation('expired', next);
+		}
+		if (error.code === 'rate_limited' || error.status === 429) {
+			return loginOidcErrorLocation('rate_limited', next);
+		}
+		const infra = classifyOidcInfrastructureError(error);
+		if (infra) {
+			return loginOidcErrorLocation(infra, next);
+		}
+		return loginOidcErrorLocation('sso', next);
 	}
-	if (
-		error instanceof EngineError &&
-		(error.code === 'identity_unlinked' || error.status === 403)
-	) {
-		return loginOidcErrorLocation('unlinked', next);
-	}
-	return loginOidcErrorLocation('sso', next);
+	return loginOidcErrorLocation('unavailable', next);
 }
