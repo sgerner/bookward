@@ -307,3 +307,30 @@ def test_docker_compose_cli_blocks_dotenv_leakage_and_overrides_host_port(tmp_pa
     assert afterword_smoke["environment"]["ORIGIN"] == "http://127.0.0.1:13000"
     assert engine_smoke["environment"]["AFTERWORD_PUBLIC_URL"] == "http://127.0.0.1:13000"
     assert engine_smoke["environment"]["AFTERWORD_AUTH_PASSWORD"] == ""
+
+
+def test_compose_and_dotenv_wire_oidc_allowed_hosts(monkeypatch):
+    from afterword_engine.config import Settings
+
+    dotenv_entries = _parse_dotenv(DOTENV_EXAMPLE_PATH.read_text(encoding="utf-8"))
+    assert dotenv_entries.get("OIDC_ALLOWED_HOSTS") == ""
+
+    compose = _load_yaml(COMPOSE_PATH)
+    engine_env = compose["services"]["engine"]["environment"]
+    assert engine_env.get("AFTERWORD_OIDC_ALLOWED_HOSTS") == "${OIDC_ALLOWED_HOSTS:-}"
+    assert (
+        _interpolate_compose_default(engine_env["AFTERWORD_OIDC_ALLOWED_HOSTS"], {})
+        == ""
+    )
+    assert (
+        _interpolate_compose_default(
+            engine_env["AFTERWORD_OIDC_ALLOWED_HOSTS"],
+            {"OIDC_ALLOWED_HOSTS": "keycloak,authelia"},
+        )
+        == "keycloak,authelia"
+    )
+
+    monkeypatch.delenv("AFTERWORD_OIDC_ALLOWED_HOSTS", raising=False)
+    assert Settings().oidc_allowed_hosts == ""
+    monkeypatch.setenv("AFTERWORD_OIDC_ALLOWED_HOSTS", "keycloak, authelia")
+    assert Settings().oidc_allowed_hosts == "keycloak, authelia"

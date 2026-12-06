@@ -92,6 +92,7 @@
 		triggerTitle,
 		triggerClass = 'btn btn-icon min-h-11 min-w-11 preset-tonal-surface',
 		triggerCardAction,
+		triggerBusy = false,
 		dialogLabel,
 		dialogLabelledby,
 		panelClass = '',
@@ -106,6 +107,7 @@
 		triggerTitle?: string;
 		triggerClass?: string;
 		triggerCardAction?: string;
+		triggerBusy?: boolean;
 		dialogLabel?: string;
 		dialogLabelledby?: string;
 		panelClass?: string;
@@ -250,6 +252,7 @@
 		aria-label={triggerLabel}
 		title={triggerTitle}
 		data-card-action={triggerCardAction}
+		aria-busy={triggerBusy ? 'true' : undefined}
 		aria-haspopup="dialog"
 		aria-expanded={open}
 		aria-controls={resolvedPanelId}

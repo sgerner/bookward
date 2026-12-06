@@ -6,6 +6,7 @@
 
 	let {
 		message = '',
+		role = 'status',
 		immediate = false,
 		announceOnMount = false,
 		debounceMs = LIVE_STATUS_DEBOUNCE_MS,
@@ -14,6 +15,7 @@
 		class: className = 'sr-only',
 	}: {
 		message?: string | null;
+		role?: 'status' | 'alert';
 		immediate?: boolean;
 		announceOnMount?: boolean;
 		debounceMs?: number;
@@ -21,12 +23,14 @@
 		paused?: boolean;
 		class?: string;
 	} = $props();
+
+	const ariaLive = $derived(role === 'alert' ? 'assertive' : 'polite');
 </script>
 
 <div
 	class={className}
-	role="status"
-	aria-live="polite"
+	{role}
+	aria-live={ariaLive}
 	aria-atomic="true"
 	use:liveStatus={{
 		message,

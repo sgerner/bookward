@@ -1217,3 +1217,87 @@ def test_contributor_key_compatibility_with_variant_deduplication_and_multi_excl
     )[0]
     assert bridged_ranked["score"] == baseline_only["score"]
     assert "You rated a book by this author highly" not in bridged_ranked["explanation"]
+
+
+def test_rank_candidates_awards_full_affinity_to_translated_mononyms_without_translator_leakage():
+    reads = [
+        {
+            **book(1, "The Odyssey", "Homer", rating=5),
+            "additional_authors": "Emily Wilson (Translator)",
+        },
+        book(2, "Baseline Book A", "Neutral Writer A", rating=3),
+        book(3, "Baseline Book B", "Neutral Writer B", rating=3),
+    ]
+    read_vectors = [[1.0, 0.0], [0.0, 1.0], [0.0, 1.0]]
+    candidates = [
+        book(10, "The Iliad", "Homer"),
+        book(11, "The Iliad (Translated)", "Homer, Robert Fagles (Translator)"),
+        book(12, "The Iliad (Audiobook)", "Homer / Ian McKellen (Narrator)"),
+        book(13, "Medea", "Euripides, Emily Wilson (Translator)"),
+    ]
+    candidate_vectors = [[0.6, 0.8]] * len(candidates)
+
+    ranked = {
+        item["id"]: item
+        for item in rank_candidates(reads, read_vectors, candidates, candidate_vectors)
+    }
+
+    assert ranked[10]["score"] == ranked[11]["score"] == ranked[12]["score"]
+    assert ranked[11]["score"] > ranked[13]["score"]
+    for cid in (10, 11, 12):
+        assert "You rated a book by this author highly" in ranked[cid]["explanation"]
+    assert "You rated a book by this author highly" not in ranked[13]["explanation"]
+
+
+def test_normalize_explanation_items_strips_role_notes_with_nested_parentheses():
+    from afterword_engine.ranking import normalize_explanation_items
+
+    assert normalize_explanation_items(
+        [
+            "Lowered using books you rejected or rated poorly (author Emily Wilson (Translator))",
+        ],
+        author="Homer",
+        additional_authors="Emily Wilson (Translator)",
+    ) == [
+        "Lowered using books you rejected or rated poorly (author Emily Wilson)",
+    ]
+
+    assert normalize_explanation_items(
+        [
+            "Raised using books you saved, imported, or positively rated (author Kurt Vonnegut, Jr. (Author), subject sci fi fantasy)",
+        ],
+        author="Kurt Vonnegut, Jr. (Author)",
+        genres=["Sci-Fi & Fantasy"],
+    ) == [
+        "Raised using books you shortlisted, added to Librarr, or rated highly (author Kurt Vonnegut, subject Sci-Fi & Fantasy)",
+    ]
+
+
+def test_negative_llm_deltas_and_listwise_nudges_classify_and_sort_as_caveats():
+    from afterword_engine.ranking import is_caveat_explanation, normalize_explanation_items
+
+    assert is_caveat_explanation("Reduced: LLM delta (-1.20): Older classic canon") is True
+    assert is_caveat_explanation("Reduced: LLM rerank (-4.00): Good secondary pick") is True
+    assert is_caveat_explanation("LLM delta (-0.65): Slower pacing than favorites") is True
+    assert is_caveat_explanation("LLM rerank (-1.10): Lower fit") is True
+
+    assert is_caveat_explanation("LLM delta (+1.00): Contemporary speculative match") is False
+    assert is_caveat_explanation("LLM rerank: Strong thematic fit") is False
+
+    mixed = [
+        "Reduced: LLM delta (-1.20): Older classic canon",
+        "From Speculative Feed",
+        "Moved up for variety so one author does not crowd your top picks",
+        "LLM delta (+1.00): Contemporary speculative match",
+        "Closest highly rated title: Hyperion",
+        "Reduced: LLM rerank (-0.80): Secondary option",
+    ]
+    normalized = normalize_explanation_items(mixed)
+    assert normalized == [
+        "LLM delta (+1.00): Contemporary speculative match",
+        "Closest highly rated title: Hyperion",
+        "From Speculative Feed",
+        "Moved up for variety so one author does not crowd your top picks",
+        "Reduced: LLM delta (-1.20): Older classic canon",
+        "Reduced: LLM rerank (-0.80): Secondary option",
+    ]

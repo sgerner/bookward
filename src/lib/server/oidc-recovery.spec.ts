@@ -279,4 +279,86 @@ describe('OIDC account state and recovery helpers', () => {
 			accountOidcCallbackSuccessLocation('enroll_verified', forcedAdminConsumed.context)
 		).toBe('/account?enroll=1&force_password_change=1&next=%2Fadmin');
 	});
+
+	it('maps oidc_misconfigured, oidc_provider_error, and oidc_provider_unavailable to safe recovery codes without leaking raw detail strings', async () => {
+		const {
+			loginOidcCallbackErrorLocation,
+			loginOidcStartErrorLocation,
+			parseLoginOidcError,
+			resolveLoginOidcAlert
+		} = await import('#lib/server/oidc-recovery.js');
+
+		const callbackHttpsErr = new EngineError(
+			'The SSO callback URL must use HTTPS',
+			500,
+			undefined,
+			undefined,
+			'oidc_misconfigured'
+		);
+		const issuerHttpsErr = new EngineError(
+			'The configured SSO issuer must use HTTPS',
+			500,
+			undefined,
+			undefined,
+			'oidc_misconfigured'
+		);
+		const maxBytesErr = new EngineError(
+			'Invalid OIDC maximum response size configuration',
+			500,
+			undefined,
+			undefined,
+			'oidc_misconfigured'
+		);
+		const providerErr = new EngineError(
+			'The SSO provider discovery metadata did not match the configured issuer',
+			502,
+			undefined,
+			undefined,
+			'oidc_provider_error'
+		);
+		const unavailErr = new EngineError(
+			'The SSO provider could not be reached',
+			503,
+			undefined,
+			undefined,
+			'oidc_provider_unavailable'
+		);
+
+		expect(loginOidcStartErrorLocation(callbackHttpsErr, '/account')).toBe(
+			'/login?error=callback_https&next=%2Faccount'
+		);
+		expect(loginOidcStartErrorLocation(issuerHttpsErr, '/')).toBe('/login?error=issuer_https');
+		expect(loginOidcStartErrorLocation(maxBytesErr, '/')).toBe('/login?error=misconfigured');
+		expect(loginOidcStartErrorLocation(providerErr, '/')).toBe('/login?error=provider_error');
+		expect(loginOidcStartErrorLocation(unavailErr, '/')).toBe('/login?error=unavailable');
+
+		expect(loginOidcCallbackErrorLocation(callbackHttpsErr, '/')).toBe(
+			'/login?error=callback_https'
+		);
+		expect(loginOidcCallbackErrorLocation(providerErr, '/account')).toBe(
+			'/login?error=provider_error&next=%2Faccount'
+		);
+		expect(loginOidcCallbackErrorLocation(unavailErr, '/')).toBe('/login?error=unavailable');
+
+		expect(accountOidcStartErrorLocation('link', callbackHttpsErr)).toBe(
+			'/account?link_error=callback_https'
+		);
+		expect(accountOidcStartErrorLocation('enroll', issuerHttpsErr, { enrollTarget: '/admin' })).toBe(
+			'/admin?enroll_error=issuer_https'
+		);
+		expect(accountOidcCallbackErrorLocation('link', providerErr)).toBe(
+			'/account?link_error=provider_error'
+		);
+		expect(accountOidcCallbackErrorLocation('enroll', maxBytesErr)).toBe(
+			'/account?enroll_error=misconfigured'
+		);
+
+		expect(parseLoginOidcError('callback_https')).toBe('callback_https');
+		expect(parseLoginOidcError('https://internal-idp.local/error')).toBe('sso');
+		expect(resolveLoginOidcAlert('callback_https')?.message).toBe(
+			'The SSO callback URL must use HTTPS. Update AFTERWORD_PUBLIC_URL or set OIDC_REDIRECT_URI to an https:// URL, or sign in below with your local password.'
+		);
+		expect(resolveLinkAlert('callback_https')?.message).toContain('AFTERWORD_PUBLIC_URL');
+		expect(resolveEnrollAlert('provider_error')?.message).toContain('OIDC_ISSUER');
+	});
 });

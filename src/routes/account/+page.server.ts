@@ -44,7 +44,10 @@ type AuthMethods = {
 };
 type AuthConfig = { oidc_enabled: boolean };
 const hasControlCharacters = (value: string) =>
-	[...value].some((character) => character.charCodeAt(0) < 32);
+	[...value].some((character) => {
+		const code = character.charCodeAt(0);
+		return code < 32 || code === 127;
+	});
 
 const fail = (
 	status: number,
@@ -120,6 +123,123 @@ export const load: PageServerLoad = async ({ locals, url }) => {
 };
 
 export const actions: Actions = {
+	updateProfile: async ({ request, locals, setHeaders }) => {
+		const form = await request.formData();
+		const rawDisplayName = String(form.get('display_name') ?? '');
+		const display_name = rawDisplayName.trim();
+		const fieldErrors: Record<string, string> = {};
+		if (display_name.length > 160) {
+			fieldErrors.display_name = 'Use 160 characters or fewer.';
+		} else if (hasControlCharacters(display_name)) {
+			fieldErrors.display_name = 'Enter a valid display name.';
+		}
+		if (Object.keys(fieldErrors).length > 0) {
+			return fail(400, {
+				formId: 'updateProfile',
+				message: fieldErrors.display_name!,
+				fieldErrors,
+				values: { display_name }
+			});
+		}
+		try {
+			const updated = await engine<{
+				updated: boolean;
+				display_name: string;
+				profile_display_name?: string;
+			}>('/auth/account/profile', {
+				method: 'PATCH',
+				body: JSON.stringify({ display_name })
+			});
+			if (locals?.user) {
+				locals.user = {
+					...locals.user,
+					display_name: updated.display_name
+				};
+			}
+			return {
+				formId: 'updateProfile',
+				message: updated.display_name ? 'Display name updated.' : 'Display name cleared.'
+			};
+		} catch (error) {
+			if (error instanceof EngineError && error.retryAfterSeconds !== undefined) {
+				setHeaders?.({ 'retry-after': String(error.retryAfterSeconds) });
+			}
+			const status = error instanceof EngineError ? error.status : 503;
+			const message =
+				error instanceof Error ? error.message : 'Display name could not be updated.';
+			const mappedFieldErrors: Record<string, string> =
+				status === 400 && /display name|160 characters/i.test(message)
+					? { display_name: message }
+					: {};
+			return fail(status, {
+				formId: 'updateProfile',
+				message,
+				fieldErrors: mappedFieldErrors,
+				values: { display_name },
+				...(error instanceof EngineError && error.code ? { code: error.code } : {})
+			});
+		}
+	},
+	changeUsername: async (event) => {
+		const { request, cookies, locals, url } = event;
+		const form = await request.formData();
+		const username = String(form.get('username') || '').trim();
+		const hasLocalUsername = locals?.user
+			? ownsLocalUsername(locals.user.username, locals.user.has_local_username)
+			: true;
+		const fieldErrors: Record<string, string> = {};
+		if (!hasLocalUsername) {
+			fieldErrors.username =
+				'Set a local username and password before renaming your username.';
+		} else if (!username) {
+			fieldErrors.username = 'Enter a new username.';
+		} else if (username.length > 160 || hasControlCharacters(username)) {
+			fieldErrors.username = 'Enter a valid username.';
+		} else if (username.toLowerCase().startsWith('oidc:')) {
+			fieldErrors.username = "Usernames cannot start with 'oidc:'.";
+		} else if (locals?.user && username === locals.user.username) {
+			fieldErrors.username = 'Enter a different username.';
+		}
+		const outcome = await runPasswordConfirmedAction({
+			event,
+			form,
+			formId: 'changeUsername',
+			requireCurrentPassword: true,
+			fieldErrors,
+			validationMessage: (errors) =>
+				errors.username ?? errors.current_password ?? 'Username could not be updated.',
+			values: { username },
+			fallbackMessage: 'Username could not be updated.',
+			errorMatchers: [
+				{ status: 409, field: 'username' },
+				{ status: 400, pattern: /username/i, field: 'username' }
+			],
+			execute: (current_password) =>
+				engine<{
+					session_token: string;
+					max_age: number;
+					username: string;
+					has_local_username?: boolean;
+					display_name?: string;
+				}>('/auth/account/username', {
+					method: 'POST',
+					body: JSON.stringify({ username, current_password })
+				})
+		});
+		if (!outcome.ok) return outcome.failure;
+		const result = outcome.data;
+		cookies.set(SESSION_COOKIE, result.session_token, sessionCookieOptions(url, result.max_age));
+		setCurrentSessionToken(result.session_token);
+		if (locals?.user) {
+			locals.user = {
+				...locals.user,
+				username: result.username,
+				has_local_username: true,
+				...(typeof result.display_name === 'string' ? { display_name: result.display_name } : {})
+			};
+		}
+		return { formId: 'changeUsername', message: 'Username updated.' };
+	},
 	changePassword: async (event) => {
 		const { request, cookies, locals, url } = event;
 		const form = await request.formData();
@@ -173,6 +293,7 @@ export const actions: Actions = {
 					max_age: number;
 					username?: string;
 					has_local_username?: boolean;
+					display_name?: string;
 				}>('/auth/password/change', {
 					method: 'POST',
 					body: JSON.stringify(
@@ -194,7 +315,8 @@ export const actions: Actions = {
 				...(typeof result.username === 'string' ? { username: result.username } : {}),
 				...(typeof result.has_local_username === 'boolean'
 					? { has_local_username: result.has_local_username }
-					: {})
+					: {}),
+				...(typeof result.display_name === 'string' ? { display_name: result.display_name } : {})
 			};
 		}
 		if (wasForced) {
