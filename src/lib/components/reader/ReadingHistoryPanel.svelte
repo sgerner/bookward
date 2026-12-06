@@ -115,6 +115,8 @@
 <script lang="ts">
   import { onDestroy, tick, untrack } from "svelte";
   import { ArrowRight, BookOpen, ChevronDown, RefreshCw, Trash } from "@lucide/svelte";
+  import FormField from "#lib/components/FormField.svelte";
+  import { focusFirstInvalidControl } from "#lib/form-errors.js";
   import InlineAlert from "#lib/components/InlineAlert.svelte";
   import LabeledSelect from "#lib/components/LabeledSelect.svelte";
   import StarRating from "#lib/components/StarRating.svelte";
@@ -606,7 +608,11 @@
       explicitReadAt !== undefined
         ? explicitReadAt
         : (hasDraft ? readDateDrafts[item.id] : savedInput).trim();
-    if (explicitReadAt === undefined && rawDraft === savedInput) {
+    if (
+      explicitReadAt === undefined &&
+      rawDraft === savedInput &&
+      !readDateErrors[item.id]
+    ) {
       clearReadDateError(item.id);
       return;
     }
@@ -622,8 +628,14 @@
         ...readDateErrors,
         [item.id]: parsedReadAt.message,
       };
-      announceActionError(parsedReadAt.message);
-      doc?.querySelector<HTMLElement>(`#read-date-${item.id}`)?.focus();
+      ensureReadHistoryItemVisible(item.id);
+      await tick();
+      const fieldContainer = doc?.querySelector(
+        `[data-read-date-field="${item.id}"]`,
+      ) as HTMLFormElement | null;
+      if (!focusFirstInvalidControl(fieldContainer)) {
+        doc?.getElementById(`read-date-${item.id}`)?.focus({ preventScroll: true });
+      }
       return;
     }
     clearReadDateError(item.id);
@@ -841,83 +853,92 @@
                 void saveReadHistoryDate(item, undefined, event.submitter);
               }}
             >
-              <label class="sr-only" for={`read-date-${item.id}`}>Completion date for {item.title}</label>
-              <input
-                id={`read-date-${item.id}`}
-                class="input min-h-9 w-auto min-w-[9.5rem] flex-1 px-2.5 py-1 text-xs preset-tonal-surface"
-                type="text"
-                autocomplete="off"
-                placeholder="YYYY, YYYY-MM, or YYYY-MM-DD"
-                aria-invalid={readDateErrors[item.id] ? "true" : undefined}
-                aria-describedby={readDateErrors[item.id]
-                  ? `read-date-error-${item.id} read-date-hint-${item.id}`
-                  : `read-date-hint-${item.id}`}
-                value={readDateDrafts[item.id] ?? toReadAtInputValue(item.read_at)}
-                readonly={pendingReadDateIds.has(item.id)}
-                aria-busy={pendingReadDateIds.has(item.id)}
-                onfocus={() => onRefreshToday?.()}
-                oninput={(event) => {
-                  if (pendingReadDateIds.has(item.id)) return;
-                  readDateDrafts = {
-                    ...readDateDrafts,
-                    [item.id]: (event.currentTarget as HTMLInputElement).value,
-                  };
-                  clearReadDateError(item.id);
-                }}
-                onkeydown={(event) => {
-                  if (
-                    event.key !== "Enter" ||
-                    event.isComposing ||
-                    event.keyCode === 229
-                  ) {
-                    return;
-                  }
-                  event.preventDefault();
-                  if (pendingReadDateIds.has(item.id)) return;
-                  void saveReadHistoryDate(item, undefined, event.currentTarget);
-                }}
-              />
-              <button
-                type="submit"
-                class="btn btn-xs btn-reflow min-h-9 preset-tonal-secondary"
-                aria-label={`Save completion date for ${item.title}`}
-                data-save-read-date={item.id}
-                disabled={isReadDateSaveDisabled({
-                  savedReadAt: item.read_at,
-                  draftValue: readDateDrafts[item.id],
-                  pending: false,
-                }) && !pendingReadDateIds.has(item.id)}
-                aria-disabled={pendingReadDateIds.has(item.id)}
-                aria-busy={pendingReadDateIds.has(item.id)}
-              >Save date</button>
-              {#if item.read_at}
-                <button
-                  type="button"
-                  class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
-                  aria-label={`Clear completion date for ${item.title}`}
-                  data-clear-read-date={item.id}
-                  aria-disabled={pendingReadDateIds.has(item.id)}
-                  aria-busy={pendingReadDateIds.has(item.id)}
-                  onclick={(event) => {
-                    if (pendingReadDateIds.has(item.id)) {
-                      event.preventDefault();
-                      return;
-                    }
-                    void saveReadHistoryDate(item, null, event.currentTarget);
-                  }}
-                >Clear date</button>
-              {/if}
+              <div data-read-date-field={item.id}>
+                <FormField
+                  id={`read-date-${item.id}`}
+                  label={`Completion date for ${item.title}`}
+                  labelClass="sr-only"
+                  class="grid gap-1"
+                  hint="Enter YYYY, YYYY-MM, or YYYY-MM-DD. Future dates are not allowed."
+                  hintClass="text-[11px] leading-4 text-surface-600-400"
+                  error={readDateErrors[item.id]}
+                  errorRole="alert"
+                  errorClass="text-[11px] font-medium leading-4 text-error-600-400"
+                  describedBy={item.source === "goodreads_rss"
+                    ? `read-date-rss-warning-${item.id}`
+                    : undefined}
+                >
+                  {#snippet children(field)}
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <input
+                        {...field}
+                        class="input min-h-9 w-auto min-w-[9.5rem] flex-1 px-2.5 py-1 text-xs preset-tonal-surface"
+                        type="text"
+                        autocomplete="off"
+                        placeholder="YYYY, YYYY-MM, or YYYY-MM-DD"
+                        value={readDateDrafts[item.id] ?? toReadAtInputValue(item.read_at)}
+                        readonly={pendingReadDateIds.has(item.id)}
+                        aria-disabled={pendingReadDateIds.has(item.id)}
+                        aria-busy={pendingReadDateIds.has(item.id)}
+                        onfocus={() => onRefreshToday?.()}
+                        oninput={(event) => {
+                          if (pendingReadDateIds.has(item.id)) return;
+                          readDateDrafts = {
+                            ...readDateDrafts,
+                            [item.id]: (event.currentTarget as HTMLInputElement).value,
+                          };
+                          clearReadDateError(item.id);
+                        }}
+                        onkeydown={(event) => {
+                          if (
+                            event.key !== "Enter" ||
+                            event.isComposing ||
+                            event.keyCode === 229
+                          ) {
+                            return;
+                          }
+                          event.preventDefault();
+                          if (pendingReadDateIds.has(item.id)) return;
+                          void saveReadHistoryDate(item, undefined, event.currentTarget);
+                        }}
+                      />
+                      <button
+                        type="submit"
+                        class="btn btn-xs btn-reflow min-h-9 preset-tonal-secondary"
+                        aria-label={`Save completion date for ${item.title}`}
+                        data-save-read-date={item.id}
+                        disabled={isReadDateSaveDisabled({
+                          savedReadAt: item.read_at,
+                          draftValue: readDateDrafts[item.id],
+                          pending: false,
+                        }) && !pendingReadDateIds.has(item.id)}
+                        aria-disabled={pendingReadDateIds.has(item.id)}
+                        aria-busy={pendingReadDateIds.has(item.id)}
+                      >Save date</button>
+                      {#if item.read_at}
+                        <button
+                          type="button"
+                          class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
+                          aria-label={`Clear completion date for ${item.title}`}
+                          data-clear-read-date={item.id}
+                          aria-disabled={pendingReadDateIds.has(item.id)}
+                          aria-busy={pendingReadDateIds.has(item.id)}
+                          onclick={(event) => {
+                            if (pendingReadDateIds.has(item.id)) {
+                              event.preventDefault();
+                              return;
+                            }
+                            void saveReadHistoryDate(item, null, event.currentTarget);
+                          }}
+                        >Clear date</button>
+                      {/if}
+                    </div>
+                  {/snippet}
+                </FormField>
+              </div>
             </form>
-            {#if readDateErrors[item.id]}
-              <p id={`read-date-error-${item.id}`} class="text-reflow mt-1 text-[11px] font-medium leading-4 text-error-600-400">
-                {readDateErrors[item.id]}
-              </p>
-            {/if}
-            <p id={`read-date-hint-${item.id}`} class="mt-1 text-[11px] leading-4 text-surface-600-400">
-              Enter a year, month, or exact day.
-            </p>
             {#if item.source === "goodreads_rss"}
-              <p class="text-[11px] leading-4 text-surface-600-400">
+              <p id={`read-date-rss-warning-${item.id}`} class="text-[11px] leading-4 text-surface-600-400">
                 Synced from Goodreads RSS — future feed syncs may overwrite changes if Goodreads differs.
               </p>
             {/if}

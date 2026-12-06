@@ -555,47 +555,14 @@ def test_uvicorn_sigterm_during_active_score_exits_zero_and_requeues_without_tou
         )
         env.pop("AFTERWORD_SECRET_KEY", None)
 
-        subprocess_bootstrap = "\n".join(
-            [
-                "import anyio._core._sockets as anyio_sockets",
-                "import httpcore._backends.anyio as httpcore_anyio",
-                "import httpcore._backends.sync as httpcore_sync",
-                "import ipaddress, signal, socket, sys, uvicorn",
-                "def _is_loopback(host):",
-                "    text = (host.decode('ascii', 'ignore') if isinstance(host, bytes) else str(host or '')).strip().lower().rstrip('.').strip('[]').split('%', 1)[0]",
-                "    if text == 'localhost': return True",
-                "    try:",
-                "        ip = ipaddress.ip_address(text)",
-                "        return bool(ip.is_loopback or (getattr(ip, 'ipv4_mapped', None) and ip.ipv4_mapped.is_loopback))",
-                "    except ValueError:",
-                "        return False",
-                "_orig_create_conn = socket.create_connection",
-                "def _guarded_create_conn(address, *a, **kw):",
-                "    if not (isinstance(address, tuple) and address and _is_loopback(address[0])):",
-                "        raise RuntimeError(f'Blocked unmocked non-loopback connection to {address!r}')",
-                "    return _orig_create_conn(address, *a, **kw)",
-                "socket.create_connection = _guarded_create_conn",
-                "_orig_anyio_tcp = anyio_sockets.connect_tcp",
-                "async def _guarded_anyio_tcp(remote_host, remote_port, *a, **kw):",
-                "    if not _is_loopback(remote_host):",
-                "        raise RuntimeError(f'Blocked unmocked non-loopback connection to {remote_host}:{remote_port}')",
-                "    return await _orig_anyio_tcp(remote_host, remote_port, *a, **kw)",
-                "anyio_sockets.connect_tcp = _guarded_anyio_tcp",
-                "_orig_sync_tcp = httpcore_sync.SyncBackend.connect_tcp",
-                "def _guarded_sync_tcp(self, host, port, *a, **kw):",
-                "    if not _is_loopback(host):",
-                "        raise RuntimeError(f'Blocked unmocked non-loopback connection to {host}:{port}')",
-                "    return _orig_sync_tcp(self, host, port, *a, **kw)",
-                "httpcore_sync.SyncBackend.connect_tcp = _guarded_sync_tcp",
-                "_orig_async_tcp = httpcore_anyio.AnyIOBackend.connect_tcp",
-                "async def _guarded_async_tcp(self, host, port, *a, **kw):",
-                "    if not _is_loopback(host):",
-                "        raise RuntimeError(f'Blocked unmocked non-loopback connection to {host}:{port}')",
-                "    return await _orig_async_tcp(self, host, port, *a, **kw)",
-                "httpcore_anyio.AnyIOBackend.connect_tcp = _guarded_async_tcp",
-                "signal.signal(signal.SIGTERM, lambda *_: None)",
-                "sys.exit(uvicorn.main())",
-            ]
+        subprocess_bootstrap = (
+            "import signal, sys, uvicorn; "
+            "sys.path.insert(0, \"tests\"); "
+            "import pytest, conftest; "
+            "_mp = pytest.MonkeyPatch(); "
+            "conftest.install_non_loopback_socket_guard(_mp); "
+            "signal.signal(signal.SIGTERM, lambda *_: None); "
+            "sys.exit(uvicorn.main())"
         )
         engine_dir = Path(__file__).resolve().parents[1]
         proc = subprocess.Popen(
@@ -642,9 +609,17 @@ def test_uvicorn_sigterm_during_active_score_exits_zero_and_requeues_without_tou
             assert score_resp.status_code == 200
             score_job_id = score_resp.json()["job_id"]
 
-            assert embed_request_started.wait(timeout=5.0), (
-                "Active score job never reached mock embedding endpoint"
-            )
+            if not embed_request_started.wait(timeout=5.0):
+                proc.send_signal(signal.SIGTERM)
+                try:
+                    proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5.0)
+                output = proc.stdout.read() if proc.stdout else ""
+                pytest.fail(
+                    f"Active score job never reached mock embedding endpoint:\n{output}"
+                )
 
             sigterm_sent_at = time.monotonic()
             proc.send_signal(signal.SIGTERM)

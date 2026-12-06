@@ -4,6 +4,7 @@ import {
   applyReadingHistoryDatePatch,
   createReadingHistoryDateController,
   formatDateConfirmation,
+  formatDateRollbackError,
   formatLocalIsoDate,
   resolveBrowserTimeZone,
   type DateOverridePatch,
@@ -306,6 +307,7 @@ function createSharedSessionCore<
       error: unknown,
       fallbackErrorMessage: string,
       onServerMutated?: (cacheKey: object | undefined) => void,
+      formatError?: (error: unknown) => string,
     ) => {
       if (serverMutatedBeforeFailure) {
         const cacheKey = resolveCacheKey(id);
@@ -314,7 +316,8 @@ function createSharedSessionCore<
         scoreRefreshListeners.emit();
       }
       handlers.announceError(
-        error instanceof Error ? error.message : fallbackErrorMessage,
+        formatError?.(error) ??
+          (error instanceof Error ? error.message : fallbackErrorMessage),
       );
     },
     buildSession: <
@@ -533,12 +536,14 @@ const resolveSharedDateSession = createSharedHistorySession<DateOverridePatch>()
           { beforeAnnounce: () => committedListeners.emit(result) },
         );
       },
-      onRollbackError: ({ id, serverMutatedBeforeFailure, error }) => {
+      onRollbackError: ({ id, title, serverMutatedBeforeFailure, error }) => {
         core.handleRollbackError(
           id,
           serverMutatedBeforeFailure,
           error,
           "Completion date could not be saved. Your change was reverted.",
+          undefined,
+          (rollbackError) => formatDateRollbackError(title, rollbackError),
         );
       },
       afterDomUpdate: () => tick(),

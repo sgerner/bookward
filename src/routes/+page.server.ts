@@ -1408,7 +1408,10 @@ export const actions: Actions = {
       });
     }
     if (!parsedReadAt.ok) {
-      return fail(400, { message: parsedReadAt.message });
+      return fail(400, {
+        message: parsedReadAt.message,
+        fieldErrors: { read_at: parsedReadAt.message },
+      });
     }
     try {
       const result = await engine<{

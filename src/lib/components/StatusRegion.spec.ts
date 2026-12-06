@@ -2588,7 +2588,7 @@ describe("triage focus handoff and Undo StatusRegion in headless Chromium", () =
       statusObserver.observe(statusRegion, { childList: true, characterData: true, subtree: true });
 
       // 2. Enter < 2 characters ('x') and submit twice -> clears results, marks input aria-invalid="true", and re-announces on repeat submit.
-      const queryInput = dialog.querySelector('#librarr-query');
+      const queryInput = dialog.querySelector('#librarr-search-query');
       queryInput.value = 'x';
       queryInput.dispatchEvent(new Event('input', { bubbles: true }));
       statusMutations.length = 0;
@@ -2727,7 +2727,9 @@ describe("triage focus handoff and Undo StatusRegion in headless Chromium", () =
 
     expect(guardReport.shortQueryClearedResults).toBe(true);
     expect(guardReport.shortQueryAriaInvalid).toBe("true");
-    expect(guardReport.shortQueryDescribedBy).toBe("librarr-search-error");
+    expect(guardReport.shortQueryDescribedBy).toBe(
+      "librarr-search-query-error librarr-search-query-hint",
+    );
     expect(guardReport.shortQueryAlertRoleCount).toBe(0);
     expect(guardReport.shortQueryRepeatMutations).toContain("Enter at least two characters.");
     expect(guardReport.detachedNoticeVisible).toBe(true);

@@ -3,6 +3,7 @@
   import { untrack } from "svelte";
   import { BookOpen, Check, RefreshCw, X } from "@lucide/svelte";
   import type { FocusTarget } from "#lib/actions/modal-focus.js";
+  import FormField from "#lib/components/FormField.svelte";
   import ModalDialog from "#lib/components/ModalDialog.svelte";
   import MarkReadErrorAlert from "#lib/components/MarkReadErrorAlert.svelte";
   import ProfileField from "#lib/components/ProfileField.svelte";
@@ -18,6 +19,7 @@
     book,
     initialHistorical = false,
     error = $bindable(""),
+    fieldErrors = $bindable<Record<string, string>>({}),
     opener = undefined,
     resolveMarkReadFallback = undefined,
     profileId = undefined,
@@ -31,6 +33,7 @@
     book: PageBook | null;
     initialHistorical?: boolean;
     error?: string;
+    fieldErrors?: Record<string, string>;
     opener?: Element | null;
     resolveMarkReadFallback?: FocusTarget | readonly FocusTarget[];
     profileId?: string;
@@ -47,17 +50,24 @@
   let markReadDate = $state("");
   let markReadDateInput = $state<HTMLInputElement | null>(null);
   let previousBookId: number | null = untrack(() => book?.id ?? null);
-
   const hasDateError = $derived(
     error === READ_DATE_INPUT_VALIDATION_MESSAGE ||
       error === FUTURE_READ_DATE_MESSAGE ||
       error === READ_DATE_UPDATE_VALIDATION_MESSAGE,
+  );
+  const readAtError = $derived(
+    fieldErrors.read_at ?? (hasDateError ? error : ""),
   );
 
   function clearMarkReadDate() {
     markReadDate = "";
     if (hasDateError) {
       error = "";
+    }
+    if (fieldErrors.read_at) {
+      const nextErrors = { ...fieldErrors };
+      delete nextErrors.read_at;
+      fieldErrors = nextErrors;
     }
     markReadDateInput?.focus();
   }
@@ -70,6 +80,7 @@
       markReadRating = 0;
       markReadHistorical = nextHistorical;
       markReadDate = "";
+      fieldErrors = {};
     }
   });
 </script>
@@ -107,7 +118,12 @@
       ><X size={17} /></button>
     </div>
 
-    <form method="POST" action="?/markRead" use:enhance={submitMarkRead(book.id)}>
+    <form
+      method="POST"
+      action="?/markRead"
+      aria-describedby={!readAtError && error ? "mark-read-error" : undefined}
+      use:enhance={submitMarkRead(book.id)}
+    >
       <div class="min-w-0 p-4 sm:p-7">
         <ProfileField {profileId} {view} />
         <input type="hidden" name="id" value={book.id} />
@@ -159,48 +175,52 @@
           </div>
         </div>
 
-        <div class="mt-5">
-          <div class="flex items-baseline justify-between gap-3">
-            <label for="mark-read-date" class="text-sm font-semibold text-surface-950-50">Completion date</label>
-            <span class="text-xs text-surface-600-400">Optional</span>
-          </div>
-          <div class="mt-2 flex flex-wrap items-center gap-2">
-            <input
-              bind:this={markReadDateInput}
-              id="mark-read-date"
-              type="text"
-              name="read_at"
-              autocomplete="off"
-              placeholder="YYYY, YYYY-MM, or YYYY-MM-DD"
-              aria-invalid={hasDateError ? "true" : undefined}
-              aria-describedby={hasDateError
-                ? "mark-read-error mark-read-date-hint"
-                : "mark-read-date-hint"}
-              onfocus={() => onRefreshToday?.()}
-              oninput={() => {
-                if (hasDateError) {
-                  error = "";
-                }
-              }}
-              bind:value={markReadDate}
-              class="input min-h-10 w-auto min-w-[11rem] preset-tonal-surface"
-            />
-            {#if markReadDate}
-              <button
-                type="button"
-                class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
-                onclick={clearMarkReadDate}
-              >Clear date</button>
-            {/if}
-          </div>
-          <p id="mark-read-date-hint" class="mt-1 text-xs text-surface-600-400">
-            Enter a year, month, or exact day. Future dates are not allowed.
-          </p>
-        </div>
+        <FormField
+          id="mark-read-date"
+          label="Completion date"
+          labelMeta="Optional"
+          class="mt-5 grid gap-2"
+          labelClass="text-sm font-semibold text-surface-950-50"
+          hint="Enter YYYY, YYYY-MM, or YYYY-MM-DD. Future dates are not allowed."
+          hintClass="text-xs text-surface-600-400"
+          error={readAtError}
+          errorRole="alert"
+        >
+          {#snippet children(field)}
+            <div class="flex flex-wrap items-center gap-2">
+              <input
+                {...field}
+                bind:this={markReadDateInput}
+                type="text"
+                name="read_at"
+                autocomplete="off"
+                placeholder="YYYY, YYYY-MM, or YYYY-MM-DD"
+                onfocus={() => onRefreshToday?.()}
+                oninput={() => {
+                  if (hasDateError) error = "";
+                  if (fieldErrors.read_at) {
+                    const nextErrors = { ...fieldErrors };
+                    delete nextErrors.read_at;
+                    fieldErrors = nextErrors;
+                  }
+                }}
+                bind:value={markReadDate}
+                class="input min-h-10 w-auto min-w-[11rem] preset-tonal-surface"
+              />
+              {#if markReadDate}
+                <button
+                  type="button"
+                  class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
+                  onclick={clearMarkReadDate}
+                >Clear date</button>
+              {/if}
+            </div>
+          {/snippet}
+        </FormField>
 
         <MarkReadErrorAlert
           id="mark-read-error"
-          message={error}
+          message={readAtError ? "" : error}
           transitionDuration={motionDuration(180)}
         />
 
