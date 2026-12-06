@@ -1,3 +1,4 @@
+import { clientFetchErrorMessage } from "./client-errors.js";
 import {
   appendPagedBooks,
   applyBookStatusDeltas,
@@ -387,11 +388,19 @@ export function mergeDiscoverPaginationSlice<T extends ReconcilableBook>(params:
 
 export function resolveLibrarrDownloadReconciliation(
   payload: { candidate?: { id?: unknown; status?: unknown } } | null | undefined,
+  options?: { detached?: boolean },
 ): {
   candidateId?: number;
   candidateStatus?: string;
   shouldInvalidate: boolean;
 } {
+  if (options?.detached) {
+    return {
+      candidateId: undefined,
+      candidateStatus: undefined,
+      shouldInvalidate: false,
+    };
+  }
   const rawId = payload?.candidate?.id;
   const candidateId =
     typeof rawId === "number" && Number.isInteger(rawId) && rawId > 0
@@ -418,6 +427,7 @@ export type DiscoverSessionContext = {
   search: string;
   genre: string;
   digestRequested: boolean;
+  digestVisible?: boolean;
   ssrRunId: string;
 };
 
@@ -450,6 +460,7 @@ export type DiscoverSessionSlices<T extends ReconcilableBook> = {
   activeFilterMatcher?: (book: T) => boolean;
   queriedDecisionApiStatus?: "decisions" | "rejected" | "maybe_later";
   hasLoadedQueriedDecisions?: boolean;
+  queriedDecisionMatcher?: (book: T) => boolean;
 };
 
 export type DiscoverSessionStatePatch<T extends ReconcilableBook> = {
@@ -614,6 +625,7 @@ export function createDiscoverSessionController<
       stripUnfilteredRunIds?: boolean;
       queriedDecisionApiStatus?: "decisions" | "rejected" | "maybe_later";
       hasLoadedQueriedDecisions?: boolean;
+      queriedDecisionMatcher?: (book: T) => boolean;
     },
   ) {
     const newerEntries = [...committedDeltas.values()]
@@ -654,6 +666,7 @@ export function createDiscoverSessionController<
       activeFilterMatcher: sliceOptions.activeFilterMatcher,
       queriedDecisionApiStatus: sliceOptions.queriedDecisionApiStatus,
       hasLoadedQueriedDecisions: sliceOptions.hasLoadedQueriedDecisions,
+      queriedDecisionMatcher: sliceOptions.queriedDecisionMatcher,
     });
   }
 
@@ -767,6 +780,7 @@ export function createDiscoverSessionController<
         activeFilterMatcher: slices.activeFilterMatcher,
         queriedDecisionApiStatus: slices.queriedDecisionApiStatus,
         hasLoadedQueriedDecisions: slices.hasLoadedQueriedDecisions,
+        queriedDecisionMatcher: slices.queriedDecisionMatcher,
       },
     );
     if (!applied) return;
@@ -882,7 +896,9 @@ export function createDiscoverSessionController<
 
     options.applyState({
       discoverSessionStarting: true,
-      ...(!ctx.hasActiveFilter ? { discoverLoading: false } : {}),
+      ...(ctx.hasActiveFilter
+        ? { filteredDiscoverPending: true }
+        : { discoverLoading: false }),
       discoverLoadError: "",
       discoverRunRetryMode: "none",
     });
@@ -986,6 +1002,7 @@ export function createDiscoverSessionController<
           stripUnfilteredRunIds: forceNew,
           queriedDecisionApiStatus: latestSlices.queriedDecisionApiStatus,
           hasLoadedQueriedDecisions: latestSlices.hasLoadedQueriedDecisions,
+          queriedDecisionMatcher: latestSlices.queriedDecisionMatcher,
         },
       );
 
@@ -1017,6 +1034,9 @@ export function createDiscoverSessionController<
               ...(latestSlices.filteredDiscoverLoadedKey !== ""
                 ? { filteredDiscoverOffset: appliedNewer.filteredDiscoverOffset }
                 : {}),
+              ...(latestSlices.hasLoadedQueriedDecisions
+                ? { queriedDecisionOffset: appliedNewer.queriedDecisionOffset }
+                : {}),
             }
           : forceNew
             ? { detachedBooks: baseDetached }
@@ -1043,6 +1063,9 @@ export function createDiscoverSessionController<
         activeRunIdOverride: resolvedRunId || null,
         discoverSessionInitializedOverride: true,
         discoverSessionStarting: false,
+        ...(!forceNew && latestCtx.hasActiveFilter && latestCtx.activeView !== "discover"
+          ? { filteredDiscoverPending: false }
+          : {}),
         discoverLoadError: "",
         discoverRunRetryMode: "none",
         ...(latestCtx.activeView === "discover"
@@ -1082,10 +1105,10 @@ export function createDiscoverSessionController<
         ? "refresh"
         : "initial";
       retryMode = nextRetryMode;
-      const message =
-        error instanceof Error && error.message ? error.message : fallbackError;
+      const message = clientFetchErrorMessage(error, fallbackError);
       options.applyState({
         discoverSessionStarting: false,
+        ...(latestCtx.hasActiveFilter ? { filteredDiscoverPending: false } : {}),
         discoverLoadError: message,
         discoverRunRetryMode: nextRetryMode,
       });
@@ -1168,6 +1191,7 @@ export function createDiscoverSessionController<
             {
               queriedDecisionApiStatus: latestSlices.queriedDecisionApiStatus,
               hasLoadedQueriedDecisions: latestSlices.hasLoadedQueriedDecisions,
+              queriedDecisionMatcher: latestSlices.queriedDecisionMatcher,
               activeFilteredKey: key,
               hasLoadedActiveFilter: true,
               activeFilterMatcher: latestSlices.activeFilterMatcher,
@@ -1271,7 +1295,8 @@ export function createDiscoverSessionController<
     if (
       slices.discoverLoading ||
       slices.filteredDiscoverPending ||
-      ctx.digestRequested
+      ctx.digestRequested ||
+      ctx.digestVisible
     ) {
       return undefined;
     }
@@ -1403,6 +1428,7 @@ export function createDiscoverSessionController<
             {
               queriedDecisionApiStatus: latestSlices.queriedDecisionApiStatus,
               hasLoadedQueriedDecisions: latestSlices.hasLoadedQueriedDecisions,
+              queriedDecisionMatcher: latestSlices.queriedDecisionMatcher,
               activeFilteredKey: expectedFilterKey,
               hasLoadedActiveFilter: true,
               activeFilterMatcher: latestSlices.activeFilterMatcher,
@@ -1508,6 +1534,7 @@ export function createDiscoverSessionController<
             activeFilterMatcher: latestSlices.activeFilterMatcher,
             queriedDecisionApiStatus: latestSlices.queriedDecisionApiStatus,
             hasLoadedQueriedDecisions: latestSlices.hasLoadedQueriedDecisions,
+            queriedDecisionMatcher: latestSlices.queriedDecisionMatcher,
           },
         );
 

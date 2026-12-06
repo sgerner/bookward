@@ -17,7 +17,7 @@ from afterword_engine import main as main_module
 from afterword_engine import profiles
 from afterword_engine.api_tokens import generate_api_token, legacy_hash_api_token
 from afterword_engine.config import Settings, settings
-from afterword_engine.covers import OPEN_LIBRARY_SEARCH
+from afterword_engine.covers import METADATA_NORMALIZATION_VERSION, OPEN_LIBRARY_SEARCH
 from afterword_engine.database import connect, initialize, transaction
 from afterword_engine.main import app
 from afterword_engine.quality import QUALITY_VERSION, audit_candidates
@@ -120,6 +120,43 @@ def test_lifespan_starts_and_stops_workers_schedulers_and_queues_backfills_when_
                 "UPDATE candidate_quality SET quality_status='pending',audit_version=? "
                 "WHERE candidate_id=?",
                 (QUALITY_VERSION, cid),
+            )
+            metadata_cid = con.execute(
+                "INSERT INTO candidates(title,author,source_url,source_id,status,normalized_key) "
+                "VALUES('Metadata Book','A Writer','https://example.com/metadata',?,'new','metadata-book')",
+                (source_id,),
+            ).lastrowid
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.9,"
+                "work_id='/works/OL999W',audit_version=?,metadata_version='old',metadata_checked_at=NULL "
+                "WHERE candidate_id=?",
+                (QUALITY_VERSION, metadata_cid),
+            )
+            con.execute(
+                "INSERT INTO reads(title,author,rating,isbn,source) VALUES(?,?,?,?,?)",
+                ("Prior Book", "A Writer", 4.0, "9780593099322", "test"),
+            )
+
+    with profile_scope(alice["profile_id"]):
+        initialize(seed_demo=False)
+        with transaction() as con:
+            source_id = con.execute(
+                "SELECT id FROM sources WHERE url='builtin://upcoming'"
+            ).fetchone()[0]
+            cid = con.execute(
+                "INSERT INTO candidates(title,author,source_url,source_id,status,normalized_key) "
+                "VALUES('Metadata Book','A Writer','https://example.com/metadata',?,'new','metadata-book')",
+                (source_id,),
+            ).lastrowid
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.9,"
+                "work_id='/works/OL999W',audit_version=?,metadata_version='old',metadata_checked_at=NULL "
+                "WHERE candidate_id=?",
+                (QUALITY_VERSION, cid),
+            )
+            con.execute(
+                "INSERT INTO reads(title,author,rating,isbn,source) VALUES(?,?,?,?,?)",
+                ("Prior Book", "A Writer", 4.0, "9780593099322", "test"),
             )
 
     started: list[str] = []
@@ -451,7 +488,9 @@ def test_uvicorn_sigterm_during_active_score_exits_zero_and_requeues_without_tou
     profiles.initialize_auth()
     owner_cred = f"cred-{uuid.uuid4().hex}"
     profiles.create_first_admin("owner", owner_cred)
-    api_token = profiles.create_profile_api_token("legacy", "SIGTERM token")["token"]
+    api_token = profiles.create_profile_api_token(
+        "legacy", "SIGTERM token", scope="read_write"
+    )["token"]
 
     embed_request_started = threading.Event()
     release_embed_server = threading.Event()
@@ -490,6 +529,8 @@ def test_uvicorn_sigterm_during_active_score_exits_zero_and_requeues_without_tou
 
         fresh_now = datetime.now(UTC).isoformat()
         foreign_job_id = str(uuid.uuid4())
+        from afterword_engine.ingestion import METADATA_NORMALIZATION_VERSION
+
         with profile_scope("legacy"):
             initialize(seed_demo=False)
             with transaction() as con:
@@ -500,14 +541,28 @@ def test_uvicorn_sigterm_during_active_score_exits_zero_and_requeues_without_tou
                     "INSERT INTO reads(title,author,rating,source) VALUES('Dune','Frank Herbert',5,'test')"
                 )
                 cid = con.execute(
-                    "INSERT INTO candidates(title,author,source_url,source_id,status,normalized_key) "
-                    "VALUES('Hyperion','Dan Simmons','https://example.com/hyperion',?,'new','hyperion-dan-simmons')",
-                    (source_id,),
+                    "INSERT INTO candidates("
+                    "title,author,description,cover_url,source_url,source_id,"
+                    "release_date,date_kind,genres,status,normalized_key"
+                    ") VALUES(?,?,?,?,?,?,?,?,?,'new','hyperion-dan-simmons')",
+                    (
+                        "Hyperion",
+                        "Dan Simmons",
+                        "Seven pilgrims travel to the Time Tombs on Hyperion.",
+                        "https://covers.openlibrary.org/b/id/12345-L.jpg",
+                        "https://example.com/hyperion",
+                        source_id,
+                        "1989-05-01",
+                        "day",
+                        '["Science Fiction"]',
+                    ),
                 ).lastrowid
                 con.execute(
-                    "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.9,audit_version=? "
+                    "UPDATE candidate_quality "
+                    "SET quality_status='accepted',quality_score=0.9,"
+                    "audit_version=?,metadata_version=?,metadata_checked_at=? "
                     "WHERE candidate_id=?",
-                    (QUALITY_VERSION, cid),
+                    (QUALITY_VERSION, METADATA_NORMALIZATION_VERSION, fresh_now, cid),
                 )
                 # Pre-insert an unowned running job from another healthy worker; neither startup
                 # nor SIGTERM shutdown may reclaim it before its 300-second lease expires.
@@ -525,6 +580,11 @@ def test_uvicorn_sigterm_during_active_score_exits_zero_and_requeues_without_tou
                     ),
                 )
 
+            assert main_module.candidate_metadata_refresh_remaining() == 0
+            assert main_module.read_metadata_refresh_remaining() == 0
+            assert main_module.read_work_identities_refresh_remaining() == 0
+            assert main_module._has_due_quality_recovery() is False
+
         env = os.environ.copy()
         env.update(
             {
@@ -541,16 +601,28 @@ def test_uvicorn_sigterm_during_active_score_exits_zero_and_requeues_without_tou
         )
         env.pop("AFTERWORD_SECRET_KEY", None)
 
+        subprocess_bootstrap = (
+            "import signal, sys, uvicorn\n"
+            "sys.path.insert(0, \"tests\")\n"
+            "import pytest, conftest\n"
+            "import afterword_engine.main as m\n"
+            "async def _noop_meta(*a, **k): return 0\n"
+            "async def _noop_reads(*a, **k): return {'matched': 0, 'updated': 0, 'remaining': 0}\n"
+            "m.refresh_missing_candidate_metadata = _noop_meta\n"
+            "m.candidate_metadata_refresh_remaining = lambda *a, **k: 0\n"
+            "m.refresh_read_work_identities = _noop_reads\n"
+            "m.refresh_read_metadata = _noop_reads\n"
+            "_mp = pytest.MonkeyPatch()\n"
+            "conftest.install_non_loopback_socket_guard(_mp)\n"
+            "signal.signal(signal.SIGTERM, lambda *_: None)\n"
+            "sys.exit(uvicorn.main())\n"
+        )
         engine_dir = Path(__file__).resolve().parents[1]
         proc = subprocess.Popen(
             [
                 sys.executable,
                 "-c",
-                (
-                    "import signal, sys, uvicorn; "
-                    "signal.signal(signal.SIGTERM, lambda *_: None); "
-                    "sys.exit(uvicorn.main())"
-                ),
+                subprocess_bootstrap,
                 "afterword_engine.main:app",
                 "--host",
                 "127.0.0.1",
@@ -590,9 +662,17 @@ def test_uvicorn_sigterm_during_active_score_exits_zero_and_requeues_without_tou
             assert score_resp.status_code == 200
             score_job_id = score_resp.json()["job_id"]
 
-            assert embed_request_started.wait(timeout=5.0), (
-                "Active score job never reached mock embedding endpoint"
-            )
+            if not embed_request_started.wait(timeout=5.0):
+                proc.send_signal(signal.SIGTERM)
+                try:
+                    proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5.0)
+                output = proc.stdout.read() if proc.stdout else ""
+                pytest.fail(
+                    f"Active score job never reached mock embedding endpoint:\n{output}"
+                )
 
             sigterm_sent_at = time.monotonic()
             proc.send_signal(signal.SIGTERM)
@@ -617,6 +697,11 @@ def test_uvicorn_sigterm_during_active_score_exits_zero_and_requeues_without_tou
             "SELECT status,lease_token,attempts FROM jobs WHERE id=?",
             (foreign_job_id,),
         ).fetchone()
+        failed_jobs = con.execute(
+            "SELECT kind,error FROM jobs WHERE status='failed'"
+        ).fetchall()
+
+    assert not failed_jobs, [dict(item) for item in failed_jobs]
 
     assert score_row["status"] == "queued"
     assert score_row["lease_token"] is None

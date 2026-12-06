@@ -23,9 +23,9 @@
 </script>
 
 {#if children}
-	<div class={`rounded-xl ${sizeClass} ${toneClass} ${className}`.trim()} role="alert">
+	<div class={`text-reflow rounded-xl ${sizeClass} ${toneClass} ${className}`.trim()} role="alert">
 		{@render children()}
 	</div>
 {:else if trimmedMessage}
-	<p class={`rounded-xl ${sizeClass} ${toneClass} ${className}`.trim()} role="alert">{trimmedMessage}</p>
+	<p class={`text-reflow rounded-xl ${sizeClass} ${toneClass} ${className}`.trim()} role="alert">{trimmedMessage}</p>
 {/if}
