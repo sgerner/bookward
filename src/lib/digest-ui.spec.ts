@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
+  buildDigestPeriodHref,
   canRunDigestNow,
   canTestDigestChannel,
   hasSavedDigestChannelCredentials,
   hasUnsavedDigestChanges,
+  sentDigestEditions,
   shouldShowDigestTestButton,
   visibleDigestDeliveries,
   type DigestFormDraft,
@@ -183,5 +185,69 @@ describe("digest settings dirty guard and action controls", () => {
       },
     };
     expect(visibleDigestDeliveries(legacyTestRow)).toEqual([]);
+  });
+
+  it("deduplicates sent weekly digest editions across channels and builds Discover digest_period links", () => {
+    expect(buildDigestPeriodHref("2026-W47")).toBe(
+      "/?view=discover&digest=1&digest_period=2026-W47",
+    );
+
+    const editions = sentDigestEditions([
+      {
+        id: "d-48-failed",
+        period_key: "2026-W48",
+        channel: "email",
+        status: "failed",
+        error: "SMTP timeout",
+        updated_at: "2026-11-30 09:05:00",
+      },
+      {
+        id: "d-test",
+        period_key: "test-20261130090000",
+        channel: "discord",
+        status: "sent",
+        error: null,
+        sent_at: "2026-11-30 09:00:00",
+      },
+      {
+        id: "d-47-email",
+        period_key: "2026-W47",
+        channel: "email",
+        status: "sent",
+        error: null,
+        sent_at: "2026-11-28 09:01:00",
+      },
+      {
+        id: "d-47-discord",
+        period_key: "2026-W47",
+        channel: "discord",
+        status: "sent",
+        error: null,
+        sent_at: "2026-11-28 09:00:00",
+      },
+      {
+        id: "d-46-discord",
+        period_key: "2026-W46",
+        channel: "discord",
+        status: "sent",
+        error: null,
+        sent_at: "2026-11-21 09:00:00",
+      },
+    ]);
+
+    expect(editions).toEqual([
+      {
+        period_key: "2026-W47",
+        href: "/?view=discover&digest=1&digest_period=2026-W47",
+        channels: ["email", "discord"],
+        sent_at: "2026-11-28 09:01:00",
+      },
+      {
+        period_key: "2026-W46",
+        href: "/?view=discover&digest=1&digest_period=2026-W46",
+        channels: ["discord"],
+        sent_at: "2026-11-21 09:00:00",
+      },
+    ]);
   });
 });
