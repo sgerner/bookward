@@ -3086,3 +3086,270 @@ def test_lease_loss_during_rebuild_fences_vector_replacement_score_publication_a
         "embedding_model": "qwen3-embedding:0.6b",
         "capture_status": "complete",
     }
+
+
+def test_unhiding_unscored_siblings_and_saving_unscored_history_gate_rank_zero_and_queue_score_job(
+    database, monkeypatch
+):
+    from afterword_engine import profiles
+    from afterword_engine.quality import QUALITY_VERSION, reconcile_hidden_candidates
+
+    profiles.initialize_auth()
+    monkeypatch.setattr(settings, "embedding_backend", "local")
+    monkeypatch.setattr(settings, "embedding_model", "hashing-768")
+    model_local = _DeterministicModelEmbedder("local", "hashing-768", [0.85, 0.25, 0.15])
+    monkeypatch.setattr(main_module, "get_embedder", lambda: model_local)
+    monkeypatch.setattr(embeddings_module, "get_embedder", lambda: model_local)
+
+    with transaction() as con:
+        src_id = int(
+            con.execute(
+                "INSERT INTO sources(name,url,kind,enabled) VALUES('Lineage Feed','https://example.com/lin','rss',1) RETURNING id"
+            ).fetchone()[0]
+        )
+        con.execute("DELETE FROM reads")
+        con.execute(
+            "INSERT INTO reads(title,author,rating,read_at,source) "
+            "VALUES('Piranesi','Susanna Clarke',5,'2025-01-10','manual')"
+        )
+
+    assert asyncio.run(score_all(embedder=model_local)) >= 1
+
+    with transaction() as con:
+        con.execute("DELETE FROM jobs")
+        current_batch_id = str(
+            con.execute(
+                "SELECT id FROM scoring_batches WHERE capture_status='complete' ORDER BY id DESC LIMIT 1"
+            ).fetchone()[0]
+        )
+
+        def _seed_book(
+            title: str,
+            author: str,
+            *,
+            status: str,
+            score: float,
+            batch_id: str | None,
+            work_id: str,
+            qscore: float = 0.90,
+            flags: list[str] | None = None,
+        ) -> int:
+            cid = int(
+                con.execute(
+                    "INSERT INTO candidates(title,author,description,genres,source_id,status,score,explanation,score_batch_id,normalized_key) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?) RETURNING id",
+                    (
+                        title,
+                        author,
+                        f"Synopsis for {title}.",
+                        json.dumps(["Speculative fiction"]),
+                        src_id,
+                        status,
+                        score,
+                        json.dumps(["Initial signal"] if score > 0 else []),
+                        batch_id,
+                        f"{title.lower()}|{author.lower()}|{status}",
+                    ),
+                ).fetchone()[0]
+            )
+            con.execute(
+                "INSERT OR IGNORE INTO candidate_sources(candidate_id,source_id,source_url) VALUES(?,?,?)",
+                (cid, src_id, f"https://example.com/lin/{cid}"),
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',quality_score=?,flags_json=?,"
+                "provider='openlibrary',work_id=?,audit_version=? WHERE candidate_id=?",
+                (qscore, json.dumps(flags or []), work_id, QUALITY_VERSION, cid),
+            )
+            return cid
+
+        # Shortlist item with current lineage + unscored hidden sibling (score=0, no lineage).
+        saved_winner_cid = _seed_book(
+            "The Dispossessed",
+            "Ursula K. Le Guin",
+            status="saved",
+            score=86.0,
+            batch_id=current_batch_id,
+            work_id="/works/OL59864W",
+            qscore=0.88,
+        )
+        unscored_sibling_cid = _seed_book(
+            "The Dispossessed (Anniversary Edition)",
+            "Ursula K. Le Guin",
+            status="hidden",
+            score=0.0,
+            batch_id=None,
+            work_id="/works/OL59864W",
+            qscore=0.95,
+            flags=["shortlisted_overlap"],
+        )
+
+        # Unscored History books for single save, bulk save, and single restore+undo.
+        unscored_hist_save = _seed_book(
+            "Roadside Picnic",
+            "Arkady Strugatsky",
+            status="rejected",
+            score=0.0,
+            batch_id=None,
+            work_id="/works/OL100001W",
+        )
+        unscored_hist_bulk_1 = _seed_book(
+            "Embassytown",
+            "China Mieville",
+            status="rejected",
+            score=0.0,
+            batch_id=None,
+            work_id="/works/OL100002W",
+        )
+        unscored_hist_bulk_2 = _seed_book(
+            "Perdido Street Station",
+            "China Mieville",
+            status="maybe_later",
+            score=0.0,
+            batch_id=None,
+            work_id="/works/OL100003W",
+        )
+        unscored_hist_restore = _seed_book(
+            "anathem",
+            "Neal Stephenson",
+            status="rejected",
+            score=0.0,
+            batch_id=None,
+            work_id="/works/OL100004W",
+        )
+        for cid, action in (
+            (unscored_hist_save, "reject"),
+            (unscored_hist_bulk_1, "reject"),
+            (unscored_hist_bulk_2, "maybe_later"),
+            (unscored_hist_restore, "reject"),
+        ):
+            con.execute(
+                "INSERT INTO feedback(candidate_id,action,previous_status) VALUES(?,?,?)",
+                (cid, action, "recommended"),
+            )
+        reconcile_hidden_candidates(con)
+
+    client = TestClient(app, headers=authenticated_headers())
+
+    # 1) Shortlist restore when higher-quality hidden sibling has score <= 0:
+    #    unscored_sibling_cid wins deduplication as status='new' (NOT Rank 0.0 recommended) and queues 1 score job.
+    restore_shortlist = client.post(
+        f"/api/recommendations/{saved_winner_cid}/feedback",
+        json={"action": "restore"},
+    )
+    assert restore_shortlist.status_code == 200
+    assert row("SELECT status FROM candidates WHERE id=?", (unscored_sibling_cid,))["status"] == "new"
+    assert (
+        row("SELECT COUNT(*) AS count FROM jobs WHERE kind='score' AND status='queued'")["count"]
+        == 1
+    )
+    discover_items = client.get("/api/recommendations?status=recommended").json()
+    discover_ids = {item["id"] for item in discover_items}
+    assert unscored_sibling_cid not in discover_ids
+    assert all(float(item["score"]) > 0 for item in discover_items)
+
+    # Clear queued job and test single History restore + undo on an unscored Passed book.
+    with transaction() as con:
+        con.execute("DELETE FROM jobs")
+    restore_hist = client.post(
+        f"/api/recommendations/{unscored_hist_restore}/feedback",
+        json={"action": "restore"},
+    )
+    assert restore_hist.status_code == 200
+    assert restore_hist.json()["status"] == "new"
+    assert (
+        row("SELECT COUNT(*) AS count FROM jobs WHERE kind='score' AND status='queued'")["count"]
+        == 1
+    )
+    assert unscored_hist_restore not in {
+        item["id"] for item in client.get("/api/recommendations?status=recommended").json()
+    }
+    undo_restore_hist = client.post(
+        f"/api/recommendations/{unscored_hist_restore}/undo",
+        json={"decision_id": restore_hist.json()["decision_id"]},
+    )
+    assert undo_restore_hist.status_code == 200
+    assert undo_restore_hist.json()["status"] == "rejected"
+
+    # 2) Single History save on an unscored book sets status='saved' and queues 1 score job.
+    with transaction() as con:
+        con.execute("DELETE FROM jobs")
+    save_single = client.post(
+        f"/api/recommendations/{unscored_hist_save}/feedback",
+        json={"action": "save"},
+    )
+    assert save_single.status_code == 200
+    assert save_single.json()["status"] == "saved"
+    assert row("SELECT status FROM candidates WHERE id=?", (unscored_hist_save,))["status"] == "saved"
+    assert (
+        row("SELECT COUNT(*) AS count FROM jobs WHERE kind='score' AND status='queued'")["count"]
+        == 1
+    )
+
+    # 3) Bulk History save on unscored books sets status='saved' and queues 1 deduplicated score job.
+    with transaction() as con:
+        con.execute("DELETE FROM jobs")
+    save_bulk = client.post(
+        "/api/recommendations/bulk-feedback",
+        json={"ids": [unscored_hist_bulk_1, unscored_hist_bulk_2], "action": "save"},
+    )
+    assert save_bulk.status_code == 200
+    assert save_bulk.json()["status"] == "saved"
+    assert (
+        row("SELECT COUNT(*) AS count FROM jobs WHERE kind='score' AND status='queued'")["count"]
+        == 1
+    )
+
+    # 4) Single undo and bulk undo queue 1 deduplicated score job when an unhidden sibling lacks scoring lineage.
+    save_again = client.post(
+        f"/api/recommendations/{saved_winner_cid}/feedback",
+        json={"action": "save"},
+    )
+    assert save_again.status_code == 200
+    assert row("SELECT status FROM candidates WHERE id=?", (unscored_sibling_cid,))["status"] == "hidden"
+    with transaction() as con:
+        con.execute("DELETE FROM jobs")
+    undo_save = client.post(
+        f"/api/recommendations/{saved_winner_cid}/undo",
+        json={"decision_id": save_again.json()["decision_id"]},
+    )
+    assert undo_save.status_code == 200
+    assert row("SELECT status FROM candidates WHERE id=?", (unscored_sibling_cid,))["status"] == "new"
+    assert (
+        row("SELECT COUNT(*) AS count FROM jobs WHERE kind='score' AND status='queued'")["count"]
+        == 1
+    )
+
+    save_bulk_winner = client.post(
+        "/api/recommendations/bulk-feedback",
+        json={"ids": [saved_winner_cid], "action": "save"},
+    )
+    assert save_bulk_winner.status_code == 200
+    with transaction() as con:
+        con.execute("DELETE FROM jobs")
+    bulk_undo_res = client.post(
+        "/api/recommendations/bulk-undo",
+        json={"decisions": save_bulk_winner.json()["decisions"]},
+    )
+    assert bulk_undo_res.status_code == 200
+    assert row("SELECT status FROM candidates WHERE id=?", (unscored_sibling_cid,))["status"] == "new"
+    assert (
+        row("SELECT COUNT(*) AS count FROM jobs WHERE kind='score' AND status='queued'")["count"]
+        == 1
+    )
+
+    # 5) Once score_all finishes, unscored_sibling_cid promotes to recommended and saved History items gain scores.
+    assert asyncio.run(score_all(embedder=model_local)) >= 4
+    assert (
+        row("SELECT status FROM candidates WHERE id=?", (unscored_sibling_cid,))["status"]
+        == "recommended"
+    )
+    assert float(row("SELECT score FROM candidates WHERE id=?", (unscored_sibling_cid,))["score"]) > 0
+    for saved_cid in (unscored_hist_save, unscored_hist_bulk_1, unscored_hist_bulk_2):
+        saved_row = row(
+            "SELECT status, score, score_batch_id FROM candidates WHERE id=?",
+            (saved_cid,),
+        )
+        assert saved_row["status"] == "saved"
+        assert float(saved_row["score"]) > 0
+        assert saved_row["score_batch_id"]

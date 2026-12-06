@@ -4146,7 +4146,11 @@ def purge_demo_reads(con: sqlite3.Connection) -> int:
         return 0
 
     from .decision_evidence import purge_recommendation_evidence
-    from .ingestion import read_identity_rows_with_current_verified_work_ids
+    from .identity import WorkIdentityIndex
+    from .ingestion import (
+        read_identity_rows_with_current_verified_work_ids,
+        resolve_eligible_candidate_sources,
+    )
     from .quality import (
         DYNAMIC_OVERLAP_FLAGS,
         _HIDDEN_USER_DISMISSAL_GUARD_SQL,
@@ -4258,6 +4262,21 @@ def purge_demo_reads(con: sqlite3.Connection) -> int:
             f"WHERE c.status='read' OR (c.status='hidden' AND {_HIDDEN_USER_DISMISSAL_GUARD_SQL})"
         ).fetchall()
     ]
+    eligible_source_ids = set(
+        resolve_eligible_candidate_sources(read_candidates, con=con)
+    )
+    currently_reading_rows: list[dict[str, object]] = []
+    try:
+        for shelf_row in con.execute(
+            "SELECT title, author, additional_authors, isbn, openlibrary_work_id "
+            "FROM goodreads_shelf_items WHERE shelf IN ('currently-reading', 'did-not-finish')"
+        ).fetchall():
+            currently_reading_rows.append(dict(shelf_row))
+    except sqlite3.OperationalError as exc:
+        if "no such table: goodreads_shelf_items" not in str(exc).casefold():
+            raise
+    currently_reading_index = WorkIdentityIndex.from_items(currently_reading_rows)
+
     for cand in read_candidates:
         cid = int(cand["id"])
         projected_cand = _projected_verified_identity_row(cand)
@@ -4290,7 +4309,17 @@ def purge_demo_reads(con: sqlite3.Connection) -> int:
                     (cid, encoded_reject),
                 )
                 continue
-            if int(cand["source_enabled"]) and str(cand["quality_status"]) == "accepted":
+            if currently_reading_index.matches(projected_cand):
+                con.execute(
+                    "UPDATE candidates SET status='hidden', score_batch_id=NULL, "
+                    "updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    (cid,),
+                )
+            elif (
+                cid in eligible_source_ids
+                and str(cand["quality_status"]) == "accepted"
+                and float(cand.get("score") or 0) > 0
+            ):
                 con.execute(
                     "UPDATE candidates SET status='recommended', score_batch_id=NULL, "
                     "updated_at=CURRENT_TIMESTAMP WHERE id=?",

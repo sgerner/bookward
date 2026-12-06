@@ -258,10 +258,11 @@ def test_migration_backfills_candidate_sources_handles_null_and_dangling_sources
         == "2026-01-05 06:07:08"
     )
 
-    # Migration 36 recovers previously catalog-verified duplicate_identity candidates.
+    # Migration 36/42 recovers previously catalog-verified duplicate_identity candidates
+    # into 'new' when unscored (score <= 0) so they await scoring before entering Discover.
     assert (
         row("SELECT status FROM candidates WHERE id=?", (rejected_duplicate_cid,))["status"]
-        == "recommended"
+        == "new"
     )
     assert row(
         "SELECT quality_status,flags_json FROM candidate_quality WHERE candidate_id=?",

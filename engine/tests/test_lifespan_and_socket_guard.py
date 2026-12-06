@@ -492,6 +492,8 @@ def test_uvicorn_sigterm_during_active_score_exits_zero_and_requeues_without_tou
 
         fresh_now = datetime.now(UTC).isoformat()
         foreign_job_id = str(uuid.uuid4())
+        from afterword_engine.ingestion import METADATA_NORMALIZATION_VERSION
+
         with profile_scope("legacy"):
             initialize(seed_demo=False)
             with transaction() as con:

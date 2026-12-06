@@ -4037,7 +4037,7 @@ def active_decision_identity_index(
         f"{restore_projection},{latest_feedback_expr} "
         "FROM candidates c "
         "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
-        "WHERE c.status='recommended' AND ("
+        "WHERE c.status IN ('recommended','new','hidden') AND ("
         "SELECT f.action FROM feedback f "
         f"WHERE f.candidate_id=c.id AND {feedback_active_sql('f')} "
         "ORDER BY f.id DESC LIMIT 1"
@@ -4310,6 +4310,7 @@ def _dedupe_and_hide(
     *,
     scoped_ids: set[int] | None = None,
     target_work_index: WorkIdentityIndex | None = None,
+    unhidden_ids_out: set[int] | None = None,
 ) -> int:
     """Suppress read/shortlist overlaps and duplicate editions in status='hidden' and restore newly eligible rows."""
 
@@ -4548,7 +4549,11 @@ def _dedupe_and_hide(
         cid = int(item["id"])
         was_hidden = str(item["status"]) == "hidden"
         if was_hidden:
-            if str(item["quality_status"] or "") == "accepted" and cid in eligible_source_ids:
+            if (
+                str(item["quality_status"] or "") == "accepted"
+                and cid in eligible_source_ids
+                and float(item["score"] or 0) > 0
+            ):
                 promoted_ids.append(cid)
             else:
                 reset_to_new_ids.append(cid)
@@ -4792,6 +4797,10 @@ def _dedupe_and_hide(
             ((cid,) for _status, cid in legacy_recovered_rows),
         )
     _dedupe_checkpoint()
+    if unhidden_ids_out is not None:
+        unhidden_ids_out.update(promoted_ids)
+        unhidden_ids_out.update(reset_to_new_ids)
+        unhidden_ids_out.update(cid for _status, cid in legacy_recovered_rows)
     return changed
 
 
@@ -4799,30 +4808,37 @@ def reconcile_hidden_candidates(
     con,
     *,
     candidate_ids: Iterable[int] | None = None,
+    extra_work_rows: Iterable[Mapping[str, Any]] | None = None,
+    unhidden_ids_out: set[int] | None = None,
 ) -> int:
     """Reconcile reversible overlap/duplicate suppression against current reader and source state."""
 
-    if candidate_ids is None:
-        return _dedupe_and_hide(con)
+    if candidate_ids is None and extra_work_rows is None:
+        return _dedupe_and_hide(con, unhidden_ids_out=unhidden_ids_out)
 
-    scoped_ids = {int(cid) for cid in candidate_ids}
-    if not scoped_ids:
+    scoped_ids = {int(cid) for cid in (candidate_ids or ())}
+    extra_rows = [dict(item) for item in (extra_work_rows or ())]
+    if not scoped_ids and not extra_rows:
         return 0
 
-    placeholders = ",".join("?" for _ in scoped_ids)
-    projection = _quality_identity_projection(con, include_flags=True)
-    target_rows = con.execute(
-        f"""SELECT c.id,c.title,c.author,c.status,c.isbn13,c.isbn10,c.source_url,
-        {projection}
-        FROM candidates c
-        LEFT JOIN candidate_quality q ON q.candidate_id=c.id
-        WHERE c.id IN ({placeholders})""",
-        tuple(scoped_ids),
-    ).fetchall()
-    if not target_rows:
+    target_rows = []
+    if scoped_ids:
+        placeholders = ",".join("?" for _ in scoped_ids)
+        projection = _quality_identity_projection(con, include_flags=True)
+        target_rows = con.execute(
+            f"""SELECT c.id,c.title,c.author,c.status,c.isbn13,c.isbn10,c.source_url,
+            {projection}
+            FROM candidates c
+            LEFT JOIN candidate_quality q ON q.candidate_id=c.id
+            WHERE c.id IN ({placeholders})""",
+            tuple(scoped_ids),
+        ).fetchall()
+    if not target_rows and not extra_rows:
         return 0
 
     target_work_index = WorkIdentityIndex()
+    for erow in extra_rows:
+        target_work_index.add(erow)
     for trow in target_rows:
         trow_dict = dict(trow)
         target_work_index.add(_projected_verified_identity_row(trow_dict))
@@ -4866,6 +4882,7 @@ def reconcile_hidden_candidates(
         con,
         scoped_ids=scoped_ids,
         target_work_index=target_work_index,
+        unhidden_ids_out=unhidden_ids_out,
     )
 
 
