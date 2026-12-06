@@ -8609,3 +8609,138 @@ def test_scan_source_url_promotion_enforces_security_uniqueness_rewrite_and_conc
         )["count"]
         == 1
     )
+
+
+def test_calibre_and_librarything_coauthors_flip_names_preserve_suffixes_and_rank_secondary_authors(
+    database,
+):
+    from afterword_engine.identity import book_row_author_identity_keys
+    from afterword_engine.ingestion import _calibre_authors, _librarything_authors, import_csv
+    from afterword_engine.read_profile import prepare_read_profile
+
+    assert _calibre_authors(
+        "El-Mohtar, Amal & Gladstone, Max",
+        "El-Mohtar, Amal & Gladstone, Max",
+    ) == ("Amal El-Mohtar", "Max Gladstone")
+    assert _calibre_authors(
+        "Strugatsky, Arkady; Strugatsky, Boris",
+        "",
+    ) == ("Arkady Strugatsky", "Boris Strugatsky")
+    assert _calibre_authors(
+        "Walter M. Miller, Jr.",
+        "Miller, Walter M., Jr.",
+    ) == ("Walter M. Miller, Jr.", "")
+    assert _calibre_authors(
+        "Miller, Walter M., Jr.",
+        "Miller, Walter M., Jr.",
+    ) == ("Walter M. Miller, Jr.", "")
+    assert _calibre_authors(
+        "Miller, Walter M., Jr. & Le Guin, Ursula K.",
+        "",
+    ) == ("Walter M. Miller, Jr.", "Ursula K. Le Guin")
+
+    assert _librarything_authors(
+        {
+            "author (last, first)": "Gaiman, Neil",
+            "other authors": "Pratchett, Terry",
+        }
+    ) == ("Neil Gaiman", "Terry Pratchett")
+    assert _librarything_authors(
+        {
+            "primary author": "Corey, James S. A.",
+            "other authors": "Abraham, Daniel (Author); Franck, Ty | Miller, Walter M., Jr.",
+        }
+    ) == ("James S. A. Corey", "Daniel Abraham, Ty Franck, Walter M. Miller, Jr.")
+
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+        con.execute("UPDATE candidates SET status='rejected'")
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE url='builtin://upcoming'"
+        ).fetchone()[0]
+        for cid, title, author in (
+            (951, "Three Parts Dead", "Max Gladstone"),
+            (952, "Small Gods", "Terry Pratchett"),
+            (953, "Unrelated Baseline Novel", "Completely Unknown Writer"),
+        ):
+            con.execute(
+                "INSERT INTO candidates(id, source_id, title, author, description, genres, status, score, normalized_key) "
+                "VALUES(?, ?, ?, ?, 'Speculative fantasy novel', '[\"fantasy\"]', 'new', 0.0, ?)",
+                (cid, source_id, title, author, f"coauthor-test-{cid}"),
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted', quality_score=0.95, "
+                "metadata_confidence=1.0 WHERE candidate_id=?",
+                (cid,),
+            )
+
+    calibre_coauthor_csv = (
+        "Title,Authors,Author Sort,ISBN,Rating,Tags,UUID\n"
+        '"This Is How You Lose the Time War","El-Mohtar, Amal & Gladstone, Max","El-Mohtar, Amal & Gladstone, Max",9781534431003,10,"read",u-timewar\n'
+        '"A Canticle for Leibowitz","Walter M. Miller, Jr.","Miller, Walter M., Jr.",9780060892999,10,"read",u-leibowitz\n'
+    ).encode("utf-8")
+    assert import_csv(calibre_coauthor_csv) == {"imported": 2, "source": "calibre_csv"}
+
+    librarything_coauthor_tsv = (
+        "Book ID\tTitle\tAuthor (First, Last)\tAuthor (Last, First)\tOther Authors\tISBNs\tStars\tCollections\tDate Read\n"
+        "1\tGood Omens\t\tGaiman, Neil\tPratchett, Terry\t[9780060853983]\t5\tYour library\t2025-04-01\n"
+        "2\tLow Baseline Book\t\tWriter, Harsh\t\t\t1\tYour library\t2025-04-02\n"
+    ).encode("utf-8")
+    assert import_csv(librarything_coauthor_tsv) == {
+        "imported": 2,
+        "source": "librarything_tsv",
+    }
+
+    time_war_row = row(
+        "SELECT title, author, additional_authors, rating FROM reads "
+        "WHERE title='This Is How You Lose the Time War'"
+    )
+    assert time_war_row == {
+        "title": "This Is How You Lose the Time War",
+        "author": "Amal El-Mohtar",
+        "additional_authors": "Max Gladstone",
+        "rating": 5.0,
+    }
+    assert book_row_author_identity_keys(time_war_row) == {
+        "amal el mohtar",
+        "max gladstone",
+    }
+
+    leibowitz_row = row(
+        "SELECT title, author, additional_authors FROM reads "
+        "WHERE title='A Canticle for Leibowitz'"
+    )
+    assert leibowitz_row == {
+        "title": "A Canticle for Leibowitz",
+        "author": "Walter M. Miller, Jr.",
+        "additional_authors": "",
+    }
+    assert book_row_author_identity_keys(leibowitz_row) == {"walter m miller"}
+
+    good_omens_row = row(
+        "SELECT title, author, additional_authors, rating FROM reads WHERE title='Good Omens'"
+    )
+    assert good_omens_row == {
+        "title": "Good Omens",
+        "author": "Neil Gaiman",
+        "additional_authors": "Terry Pratchett",
+        "rating": 5.0,
+    }
+    assert book_row_author_identity_keys(good_omens_row) == {
+        "neil gaiman",
+        "terry pratchett",
+    }
+
+    all_reads = rows("SELECT * FROM reads ORDER BY id")
+    profile = prepare_read_profile(all_reads, [[1.0, 0.0] for _ in all_reads])
+    assert "max gladstone" in profile.author_history_indices
+    assert "terry pratchett" in profile.author_history_indices
+    assert "walter m miller" in profile.author_history_indices
+
+    asyncio.run(score_all("local", "hashing-768"))
+    gladstone_score = row("SELECT score FROM candidates WHERE id=951")["score"]
+    pratchett_score = row("SELECT score FROM candidates WHERE id=952")["score"]
+    baseline_score = row("SELECT score FROM candidates WHERE id=953")["score"]
+    assert gladstone_score > baseline_score
+    assert pratchett_score > baseline_score
+
