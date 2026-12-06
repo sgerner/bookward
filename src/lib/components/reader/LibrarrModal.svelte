@@ -1,6 +1,6 @@
 <script lang="ts">
   import { enhance, type SubmitFunction } from "$app/forms";
-  import { onDestroy, untrack } from "svelte";
+  import { onDestroy, tick, untrack } from "svelte";
   import { fade, fly } from "svelte/transition";
   import {
     BookOpen,
@@ -497,9 +497,10 @@
         { detached: detachedDownload },
       );
       if (closeAfter) {
-        announceActionSuccess(`${resultTitle(result)} added to Librarr.`);
         closeModal();
-      } else {
+        await tick();
+        announceActionSuccess(`${resultTitle(result)} added to Librarr.`);
+      } else if (!librarrBulkAdding) {
         setLibrarrModalMessage(`${resultTitle(result)} added to Librarr.`);
       }
       return "added";
@@ -554,10 +555,11 @@
       }
     } else if (added || alreadyAdded) {
       const completedCount = added || alreadyAdded;
+      closeModal();
+      await tick();
       announceActionSuccess(
         `${completedCount} high-confidence match${completedCount === 1 ? "" : "es"} added to Librarr.`,
       );
-      closeModal();
     }
   }
 

@@ -1934,4 +1934,54 @@ describe('Consolidated optimistic submit lifecycle parity', () => {
 		expect(fallbackSubmitBtn.focus).toHaveBeenCalledWith({ preventScroll: true });
 		expect(librarrEnv.doc.activeElement).toBe(fallbackSubmitBtn);
 	});
+
+	it('closes MarkReadModal and flushes a Svelte tick before update() mutates page form state', async () => {
+		const callOrder: string[] = [];
+		let dialogOpen = true;
+		const submit = createMarkReadSubmit({
+			bookId: 21,
+			setError: (msg) => {
+				if (msg) callOrder.push(`error:${msg}`);
+			},
+			setPending: () => {},
+			closeModal: () => {
+				dialogOpen = false;
+				callOrder.push('closeModal');
+			},
+			startOptimistic: () => ({
+				beforeUpdate: () => {
+					dialogOpen = false;
+					callOrder.push('beforeUpdate');
+				},
+				commit: () => callOrder.push('commit'),
+				rollback: () => callOrder.push('rollback')
+			}),
+			onSuccess: () => callOrder.push('onSuccess')
+		});
+
+		const runFailure = submit({ formData: new FormData(), submitter: null } as never);
+		await (runFailure as (arg: unknown) => Promise<void>)({
+			update: vi.fn(),
+			result: { type: 'failure', status: 400, data: { message: 'Invalid read date.' } }
+		});
+		expect(dialogOpen).toBe(true);
+		expect(callOrder).toEqual(['rollback', 'error:Invalid read date.']);
+
+		callOrder.length = 0;
+		const runSuccess = submit({ formData: new FormData(), submitter: null } as never);
+		await (runSuccess as (arg: unknown) => Promise<void>)({
+			update: vi.fn(async () => {
+				expect(dialogOpen).toBe(false);
+				callOrder.push('update');
+			}),
+			result: { type: 'success', status: 200, data: { message: 'Marked as read.' } }
+		});
+		expect(callOrder).toEqual([
+			'closeModal',
+			'beforeUpdate',
+			'update',
+			'onSuccess',
+			'commit'
+		]);
+	});
 });

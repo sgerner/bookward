@@ -19,6 +19,7 @@ export type ActionResultLike = {
 };
 
 export type OptimisticChange = {
+	beforeUpdate?: () => void;
 	commit?: (result?: ActionResultLike) => void;
 	rollback?: () => void;
 };
@@ -225,6 +226,10 @@ function createOptimisticSubmit<TState = void>(config: {
 		pendingKey: string
 	) => OptimisticChange | void;
 	onAfterOptimistic?: (state: TState) => void;
+	prepareSuccess?: (
+		params: OptimisticResultContext<TState>,
+		change: OptimisticChange | void
+	) => Promise<void> | void;
 	flushTelemetry?: () => Promise<void> | void;
 	reportError: (message: string) => void;
 	onSuccess: (params: OptimisticResultContext<TState>) => Promise<void> | void;
@@ -317,6 +322,7 @@ function createOptimisticSubmit<TState = void>(config: {
 					await config.onNonSuccess(resultCtx);
 					return;
 				}
+				await config.prepareSuccess?.(resultCtx, change);
 				await config.onSuccess(resultCtx);
 				change?.commit?.(result);
 			} catch (error) {
@@ -341,6 +347,7 @@ export function createMarkReadSubmit<TData = Record<string, unknown>>(options: {
 	setError: (message: string) => void;
 	setPending: (key: string, pending: boolean) => void;
 	startOptimistic: (formData: FormData) => OptimisticChange | void;
+	closeModal?: () => void;
 	onSuccess: (data?: TData, formData?: FormData) => void;
 	getView?: () => string;
 	onSuccessResult?: (data: Record<string, unknown> | undefined) => void;
@@ -395,6 +402,12 @@ export function createMarkReadSubmit<TData = Record<string, unknown>>(options: {
 		startOptimistic: ({ formData }) => options.startOptimistic(formData),
 		flushTelemetry: options.flushTelemetry,
 		reportError: options.setError,
+		prepareSuccess: async ({ result }, change) => {
+			if (result.type !== 'success') return;
+			options.closeModal?.();
+			change?.beforeUpdate?.();
+			await tick();
+		},
 		onNonSuccess: ({ result }) => {
 			options.setError(actionResultMessage(result));
 		},
