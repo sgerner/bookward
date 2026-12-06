@@ -246,13 +246,71 @@ describe("+page.svelte URL state & Read history initial render", () => {
       "Recovery hold active — scheduled backups are paused",
     );
     expect(persistedRender.body).toContain(
-      "afterword_engine.auth_admin release-hold",
+      "python -m afterword_engine.auth_admin release-hold profile-1 --confirm",
     );
     expect(persistedRender.body).toContain(
       "Snapshot this current database while keeping the recovery hold active",
     );
     expect(persistedRender.body).toContain('name="confirmRecoveryHold"');
     expect(persistedRender.body).not.toContain("?/dismissRecoveryHold");
+
+    const readerHoldRaw = createPageData();
+    Object.assign(readerHoldRaw, {
+      user: {
+        id: "reader-2",
+        profile_id: "7f4c91e2b0484d1aa3c95f8102e4b7d1",
+        username: "maya",
+        display_name: "Maya Lin",
+        role: "user",
+        must_change_password: false,
+      },
+    });
+    Object.assign(readerHoldRaw.backupStatus, {
+      enabled: true,
+      recovery_hold: true,
+      recovery_hold_at: "2026-11-21T20:00:00+00:00",
+      backups: [
+        {
+          id: "bookward-20261120T190000Z-aaaa1111",
+          created_at: "2026-11-20T19:00:00+00:00",
+          size_bytes: 65536,
+        },
+      ],
+    });
+    const readerHoldData = await load({
+      url: mockPage.url,
+      data: readerHoldRaw as never,
+    } as never);
+    const readerHoldRender = render(Page, {
+      props: {
+        data: readerHoldData as never,
+        form: null,
+      },
+    });
+    expect(readerHoldRender.body).toContain(
+      "python -m afterword_engine.auth_admin release-hold 7f4c91e2b0484d1aa3c95f8102e4b7d1 --confirm",
+    );
+
+    const legacyFallbackRaw = createPageData();
+    Object.assign(legacyFallbackRaw.user, { profile_id: "" });
+    Object.assign(legacyFallbackRaw.backupStatus, {
+      enabled: true,
+      recovery_hold: true,
+      recovery_hold_at: "2026-11-21T20:00:00+00:00",
+    });
+    const legacyFallbackData = await load({
+      url: mockPage.url,
+      data: legacyFallbackRaw as never,
+    } as never);
+    const legacyFallbackRender = render(Page, {
+      props: {
+        data: legacyFallbackData as never,
+        form: null,
+      },
+    });
+    expect(legacyFallbackRender.body).toContain(
+      "python -m afterword_engine.auth_admin release-hold legacy --confirm",
+    );
 
     const unreadableRaw = createPageData();
     Object.assign(unreadableRaw.backupStatus, {

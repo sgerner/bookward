@@ -1355,6 +1355,7 @@ def accounts_list():
         item["locked_bucket_count"] = locked_count
         item["lockout_retry_after_seconds"] = max_retry_after
         item["has_restore_journal"] = _safe_has_restore_journal(str(item["profile_id"]))
+        item["has_recovery_hold"] = _safe_has_recovery_hold(str(item["profile_id"]))
         result.append(item)
     return result
 
@@ -2674,7 +2675,7 @@ def profile_ids(active_only: bool = True) -> list[str]:
         return [row[0] for row in con.execute(f"SELECT id FROM profiles {where} ORDER BY created_at,id")]
 
 
-def profiles_journal_summary(*, include_recovery_hold: bool = False) -> list[dict]:
+def profiles_journal_summary(*, include_recovery_hold: bool = True) -> list[dict]:
     from .backups import _profile_id_from_profiles_entry
     from .database import is_profile_tombstoned
     from .tenancy import profile_database_path
@@ -2729,9 +2730,9 @@ def profiles_journal_summary(*, include_recovery_hold: bool = False) -> list[dic
             legacy_entry["has_recovery_hold"] = _safe_has_recovery_hold("legacy")
         rows.insert(0, legacy_entry)
         seen_ids.add("legacy")
+    unattached_ids: set[str] = set()
     profiles_dir = Path(settings.db).parent / "profiles"
     if profiles_dir.is_dir() and not profiles_dir.is_symlink():
-        unattached_ids: set[str] = set()
         try:
             for entry in profiles_dir.iterdir():
                 if entry.is_symlink() or not entry.is_file():
@@ -2741,30 +2742,44 @@ def profiles_journal_summary(*, include_recovery_hold: bool = False) -> list[dic
                     unattached_ids.add(pid)
         except OSError:
             pass
-        for pid in sorted(unattached_ids):
-            try:
-                if is_profile_tombstoned(pid):
-                    continue
-            except ValueError:
-                continue
-            has_journal = _safe_has_restore_journal(pid)
-            if not has_journal and not profile_database_path(pid).is_file():
-                continue
-            seen_ids.add(pid)
-            rows.append(
-                {
-                    "profile_id": pid,
-                    "profile_display_name": "",
-                    "profile_status": "unattached",
-                    "account_id": None,
-                    "username": None,
-                    "account_display_name": None,
-                    "account_status": None,
-                    "has_restore_journal": has_journal,
-                }
-            )
     if include_recovery_hold:
-        for entry in rows:
-            if "has_recovery_hold" not in entry:
-                entry["has_recovery_hold"] = _safe_has_recovery_hold(entry["profile_id"])
+        configured_backup = str(settings.backup_dir or "").strip()
+        backup_base = (
+            Path(configured_backup)
+            if configured_backup
+            else Path(settings.db).parent / "backups"
+        )
+        if backup_base.is_dir() and not backup_base.is_symlink():
+            try:
+                for entry in backup_base.iterdir():
+                    if entry.is_symlink() or not entry.is_dir():
+                        continue
+                    if re.fullmatch(r"[0-9a-f]{32}", entry.name) and entry.name not in seen_ids:
+                        unattached_ids.add(entry.name)
+            except OSError:
+                pass
+    for pid in sorted(unattached_ids):
+        try:
+            if is_profile_tombstoned(pid):
+                continue
+        except ValueError:
+            continue
+        has_journal = _safe_has_restore_journal(pid)
+        has_hold = _safe_has_recovery_hold(pid) if include_recovery_hold else False
+        if not has_journal and not has_hold and not profile_database_path(pid).is_file():
+            continue
+        seen_ids.add(pid)
+        unattached_entry = {
+            "profile_id": pid,
+            "profile_display_name": "",
+            "profile_status": "unattached",
+            "account_id": None,
+            "username": None,
+            "account_display_name": None,
+            "account_status": None,
+            "has_restore_journal": has_journal,
+        }
+        if include_recovery_hold:
+            unattached_entry["has_recovery_hold"] = has_hold
+        rows.append(unattached_entry)
     return rows

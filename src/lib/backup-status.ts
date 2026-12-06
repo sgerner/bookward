@@ -14,6 +14,7 @@ export type BackupStatus = {
   retention_count: number;
   recovery_hold?: boolean;
   recovery_hold_at?: string | null;
+  retention_paused?: boolean;
   last_success_at: string | null;
   last_error: string | null;
   next_backup_at: string | null;
@@ -42,6 +43,7 @@ export const fallbackBackupStatus: BackupStatus = {
   retention_count: 0,
   recovery_hold: false,
   recovery_hold_at: null,
+  retention_paused: false,
   last_success_at: null,
   last_error: null,
   next_backup_at: null,

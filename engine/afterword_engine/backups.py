@@ -463,7 +463,7 @@ def ensure_no_offline_auth_restore() -> None:
 def profile_restore_lock(
     live_path: str | Path | None = None,
     *,
-    purpose: Literal["restore", "recover", "clear-journal"] = "restore",
+    purpose: Literal["restore", "recover", "clear-journal", "release-hold"] = "restore",
 ):
     """Serialize profile restore and CLI journal recovery across processes."""
 
@@ -748,6 +748,8 @@ def _read_profile_restore_hold(
 ) -> str | bool | None:
     con = None
     try:
+        if path.is_symlink():
+            return True
         if not path.is_file() or path.stat().st_size == 0:
             return (
                 _utc_now().isoformat(timespec="seconds")
@@ -871,37 +873,45 @@ def dismiss_recovery_hold(*, confirm: bool = False) -> dict:
         raise RecoveryHoldError(
             "Confirm keeping the current database before resuming scheduled backups."
         )
-    live_path = profile_database_path()
-    released = False
-    with _profile_backup_lock(live_path), database_lock(live_path):
-        if _has_restore_journal():
-            raise BackupError(RESTORE_FENCE_DETAIL)
-        if not live_path.is_file() or _file_size(live_path) == 0:
-            raise BackupError(
-                "The profile database is not initialized; restore a snapshot or start Bookward before releasing the recovery hold."
-            )
-        try:
-            with unbind_restore_epoch(), transaction() as con:
-                has_settings = (
-                    con.execute(
-                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'"
-                    ).fetchone()
-                    is not None
+    with guard_against_offline_auth_restore():
+        live_path = profile_database_path()
+        lock = database_lock(live_path)
+        if lock.is_deleted:
+            raise ProfileDeletedError("Profile has been deleted")
+        released = False
+        with (
+            _profile_backup_lock(live_path),
+            profile_restore_lock(live_path, purpose="release-hold"),
+            lock,
+        ):
+            if _has_restore_journal():
+                raise BackupError(RESTORE_FENCE_DETAIL)
+            if not live_path.is_file() or _file_size(live_path) == 0:
+                raise BackupError(
+                    "The profile database is not initialized; restore a snapshot or start Bookward before releasing the recovery hold."
                 )
-                if not has_settings:
-                    raise BackupError(
-                        "The profile database is not initialized; restore a snapshot or start Bookward before releasing the recovery hold."
+            try:
+                with unbind_restore_epoch(), transaction() as con:
+                    has_settings = (
+                        con.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'"
+                        ).fetchone()
+                        is not None
                     )
-                cursor = con.execute(
-                    "DELETE FROM settings WHERE key=?", (RECOVERY_HOLD_KEY,)
-                )
-                released = cursor.rowcount > 0
-        except BackupError:
-            raise
-        except (sqlite3.Error, OSError) as exc:
-            raise BackupError(
-                "The profile database is unavailable; restore a snapshot before releasing the recovery hold."
-            ) from exc
+                    if not has_settings:
+                        raise BackupError(
+                            "The profile database is not initialized; restore a snapshot or start Bookward before releasing the recovery hold."
+                        )
+                    cursor = con.execute(
+                        "DELETE FROM settings WHERE key=?", (RECOVERY_HOLD_KEY,)
+                    )
+                    released = cursor.rowcount > 0
+            except BackupError:
+                raise
+            except (sqlite3.Error, OSError) as exc:
+                raise BackupError(
+                    "The profile database is unavailable; restore a snapshot before releasing the recovery hold."
+                ) from exc
     return {**backup_status(), "released": released}
 
 
@@ -936,6 +946,56 @@ def auth_recovery_hold_active() -> bool:
     return bool(_auth_recovery_hold_value())
 
 
+def _profile_holds_pause_auth_retention() -> bool:
+    from .profiles import profiles_journal_summary
+
+    profiles_dir = Path(settings.db).parent / "profiles"
+    try:
+        if profiles_dir.exists():
+            if profiles_dir.is_symlink() or not profiles_dir.is_dir():
+                return True
+            next(profiles_dir.iterdir(), None)
+    except OSError:
+        LOGGER.warning(
+            "Could not inspect profile directory for recovery holds; failing closed",
+            exc_info=True,
+        )
+        return True
+    configured_backup = str(settings.backup_dir or "").strip()
+    backup_base = (
+        Path(configured_backup)
+        if configured_backup
+        else Path(settings.db).parent / "backups"
+    )
+    try:
+        if backup_base.exists():
+            if backup_base.is_symlink() or not backup_base.is_dir():
+                return True
+            next(backup_base.iterdir(), None)
+    except OSError:
+        LOGGER.warning(
+            "Could not inspect backup directory for profile recovery holds; failing closed",
+            exc_info=True,
+        )
+        return True
+    try:
+        summary = profiles_journal_summary(include_recovery_hold=True)
+    except (sqlite3.Error, OSError, BackupError):
+        LOGGER.warning(
+            "Could not inspect profile recovery holds; failing closed",
+            exc_info=True,
+        )
+        return True
+    return any(
+        bool(item.get("has_recovery_hold") or item.get("has_restore_journal"))
+        for item in summary
+    )
+
+
+def auth_backup_retention_paused() -> bool:
+    return auth_recovery_hold_active() or _profile_holds_pause_auth_retention()
+
+
 def dismiss_auth_recovery_hold(*, confirm: bool = False) -> dict:
     if not confirm:
         raise RecoveryHoldError(
@@ -943,44 +1003,50 @@ def dismiss_auth_recovery_hold(*, confirm: bool = False) -> dict:
         )
     from .profiles import auth_path
 
-    path = auth_path()
-    released = False
-    with _AUTH_BACKUP_LOCK, _profile_backup_lock(path), database_lock(path):
-        if not path.is_file() or _file_size(path) == 0:
-            raise BackupError("The Bookward identity registry is not available.")
-        try:
-            con = sqlite3.connect(path, timeout=30)
-        except sqlite3.Error as exc:
-            raise BackupError("The Bookward identity registry is not available.") from exc
-        try:
-            con.execute("BEGIN IMMEDIATE")
-            has_meta = (
-                con.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='auth_meta'"
-                ).fetchone()
-                is not None
-            )
-            if not has_meta:
+    with guard_against_offline_auth_restore():
+        path = auth_path()
+        released = False
+        with (
+            _AUTH_BACKUP_LOCK,
+            _profile_backup_lock(path),
+            profile_restore_lock(path, purpose="release-hold"),
+            database_lock(path),
+        ):
+            if not path.is_file() or _file_size(path) == 0:
                 raise BackupError("The Bookward identity registry is not available.")
-            cursor = con.execute(
-                "DELETE FROM auth_meta WHERE key=?", (AUTH_BACKUP_HOLD_KEY,)
-            )
-            released = cursor.rowcount > 0
-            con.commit()
-        except BackupError:
-            if con.in_transaction:
-                con.rollback()
-            raise
-        except (sqlite3.Error, OSError) as exc:
-            if con.in_transaction:
-                con.rollback()
-            raise BackupError("The Bookward identity registry is not available.") from exc
-        except Exception:
-            if con.in_transaction:
-                con.rollback()
-            raise
-        finally:
-            con.close()
+            try:
+                con = sqlite3.connect(path, timeout=30)
+            except sqlite3.Error as exc:
+                raise BackupError("The Bookward identity registry is not available.") from exc
+            try:
+                con.execute("BEGIN IMMEDIATE")
+                has_meta = (
+                    con.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='auth_meta'"
+                    ).fetchone()
+                    is not None
+                )
+                if not has_meta:
+                    raise BackupError("The Bookward identity registry is not available.")
+                cursor = con.execute(
+                    "DELETE FROM auth_meta WHERE key=?", (AUTH_BACKUP_HOLD_KEY,)
+                )
+                released = cursor.rowcount > 0
+                con.commit()
+            except BackupError:
+                if con.in_transaction:
+                    con.rollback()
+                raise
+            except (sqlite3.Error, OSError) as exc:
+                if con.in_transaction:
+                    con.rollback()
+                raise BackupError("The Bookward identity registry is not available.") from exc
+            except Exception:
+                if con.in_transaction:
+                    con.rollback()
+                raise
+            finally:
+                con.close()
     return {**identity_backup_status(), "released": released}
 
 
@@ -1065,12 +1131,12 @@ def backup_status() -> dict:
     hold_value = None
     hold_active = False
     status_read_failed = False
+    path = profile_database_path()
     journal = _restore_journal_path()
     fenced = _has_restore_journal(journal)
     if fenced:
         last_error = _RESTORE_JOURNAL_ERRORS.get(str(journal)) or RESTORE_FENCE_DETAIL
     else:
-        path = profile_database_path()
         try:
             if path.is_file():
                 with connect() as con:
@@ -1087,6 +1153,12 @@ def backup_status() -> dict:
             last_error = "Backup status is temporarily unavailable."
             hold_active = True
             status_read_failed = True
+    retention_paused = bool(
+        hold_active
+        or fenced
+        or (not path.is_file() and has_profile_backups())
+        or auth_recovery_hold_active()
+    )
     storage = database_storage_metrics(
         backups, skip_database=fenced or status_read_failed
     )
@@ -1107,6 +1179,7 @@ def backup_status() -> dict:
         "retention_count": backup_retention_count(),
         "recovery_hold": hold_active,
         "recovery_hold_at": hold_value,
+        "retention_paused": retention_paused,
         "last_success_at": last_success,
         "last_error": last_error,
         "next_backup_at": next_backup,
@@ -1284,7 +1357,7 @@ def identity_backup_status() -> dict:
         hold_read_failed = True
 
     directory = auth_backup_directory()
-    backups = []
+    found_backups = []
     try:
         if directory.is_dir():
             for path in directory.iterdir():
@@ -1292,29 +1365,45 @@ def identity_backup_status() -> dict:
                     continue
                 match = AUTH_BACKUP_ID.fullmatch(path.stem)
                 try:
+                    stat_result = path.stat()
                     created = datetime.strptime(
                         match.group(1), "%Y%m%dT%H%M%SZ"
                     ).replace(tzinfo=UTC)
-                    backups.append(
-                        {
-                            "id": path.stem,
-                            "created_at": created.isoformat(),
-                            "size_bytes": path.stat().st_size,
-                        }
+                    created_iso = created.isoformat()
+                    details = {
+                        "id": path.stem,
+                        "created_at": created_iso,
+                        "size_bytes": stat_result.st_size,
+                    }
+                    found_backups.append(
+                        (
+                            created_iso,
+                            stat_result.st_mtime_ns,
+                            path.stem,
+                            details,
+                        )
                     )
                 except (OSError, ValueError):
                     continue
     except OSError:
         if not state.get(AUTH_BACKUP_ERROR_KEY):
             state[AUTH_BACKUP_ERROR_KEY] = "Identity backup files are temporarily unavailable."
-    backups.sort(key=lambda item: item["created_at"], reverse=True)
+    found_backups.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    backups = [item[3] for item in found_backups]
     hold_value = (state.get(AUTH_BACKUP_HOLD_KEY) or "").strip() or None
+    auth_hold_active = bool(
+        hold_read_failed or bool(hold_value) or auth_recovery_hold_active()
+    )
+    retention_paused = bool(
+        auth_hold_active or _profile_holds_pause_auth_retention()
+    )
     return {
         "enabled": backup_interval_hours() > 0,
         "interval_hours": backup_interval_hours(),
         "retention_count": backup_retention_count(),
-        "recovery_hold": hold_read_failed or bool(hold_value),
+        "recovery_hold": auth_hold_active,
         "recovery_hold_at": hold_value,
+        "retention_paused": retention_paused,
         "last_success_at": state.get(AUTH_BACKUP_SUCCESS_KEY)
         or (backups[0]["created_at"] if backups else None),
         "last_attempt_at": state.get(AUTH_BACKUP_ATTEMPT_KEY),
@@ -1585,7 +1674,7 @@ def _create_auth_backup_unlocked(*, prune: bool = True) -> dict:
             os.fsync(directory_fd)
         finally:
             os.close(directory_fd)
-        if prune and not auth_recovery_hold_active():
+        if prune and not auth_backup_retention_paused():
             retention = backup_retention_count()
             snapshots = sorted(
                 (path for path in directory.iterdir() if path.is_file() and not path.is_symlink() and AUTH_BACKUP_ID.fullmatch(path.stem)),
@@ -3699,14 +3788,14 @@ def restore_backup(backup_id: str) -> dict:
 
 def _run_scheduled_auth_backup(stop: Any = None) -> dict | None:
     from .auth_retention import prune_auth_registry
-    from .profiles import auth_path, profiles_journal_summary
+    from .profiles import auth_path
 
     if _backup_stop_requested(stop):
         return None
     auth_hold: str | bool | None = False
     if auth_path().is_file():
         auth_hold = _auth_recovery_hold_value()
-        if not auth_hold:
+        if not auth_hold and not auth_recovery_hold_active():
             try:
                 prune_auth_registry()
             except Exception:
@@ -3727,7 +3816,7 @@ def _run_scheduled_auth_backup(stop: Any = None) -> dict | None:
             "new account-registry changes are not backed up until the recovery hold is released"
         )
         return None
-    if auth_hold is True:
+    if auth_hold is True or auth_recovery_hold_active():
         LOGGER.warning(
             "Scheduled identity-registry backup skipped because recovery hold status could not be read"
         )
@@ -3737,14 +3826,6 @@ def _run_scheduled_auth_backup(stop: Any = None) -> dict | None:
     if _backup_stop_requested(stop):
         return None
     if not auth_backup_is_due():
-        return None
-    if any(
-        profile["has_recovery_hold"] or profile["has_restore_journal"]
-        for profile in profiles_journal_summary(include_recovery_hold=True)
-    ):
-        LOGGER.warning(
-            "Scheduled identity-registry backup skipped while a profile recovery hold is active"
-        )
         return None
     return create_auth_backup()
 
