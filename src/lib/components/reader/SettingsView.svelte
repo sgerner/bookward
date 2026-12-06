@@ -1257,7 +1257,7 @@
             {#if backupStatus.recovery_hold_at}
               <p class="font-semibold text-surface-950-50">Recovery hold active — scheduled backups are paused</p>
               <p class="mt-1 text-surface-800-200">
-                Automatic snapshots and retention pruning remain paused—even after restoring a backup or creating a manual snapshot—so {backupStatus.backups.length === 1 ? "the surviving recovery snapshot stays" : `all ${backupStatus.backups.length} recovery snapshots stay`} intact until a host operator releases the hold with <code class="break-words wrap-anywhere">afterword_engine.auth_admin release-hold</code>.
+                Automatic snapshots and retention pruning remain paused—even after restoring a backup or creating a manual snapshot—so {backupStatus.backups.length === 1 ? "the surviving recovery snapshot stays" : `all ${backupStatus.backups.length} recovery snapshots stay`} intact until a host operator releases the hold with <code class="code-reflow">afterword_engine.auth_admin release-hold</code>.
               </p>
             {:else}
               <p class="font-semibold text-surface-950-50">Scheduled backups paused — recovery hold status could not be read</p>
@@ -2485,7 +2485,7 @@
     <div class="mb-5 min-w-0 border border-surface-300-700/50 p-3 text-sm">
       <span class="block text-xs font-semibold uppercase tracking-wide text-surface-600-400">API base URL</span>
       <code class="url-reflow mt-1 block text-surface-950-50">{page.url.origin}/api/v1</code>
-      <span class="mt-2 block text-xs leading-5 text-surface-700-300">Send the token as <code class="break-words wrap-anywhere">Authorization: Bearer &lt;token&gt;</code>.</span>
+      <span class="mt-2 block text-xs leading-5 text-surface-700-300">Send the token as <code class="code-reflow">Authorization: Bearer &lt;token&gt;</code>.</span>
     </div>
 
     {#if revealedApiToken}
@@ -2538,7 +2538,7 @@
             <li class="flex flex-wrap items-center gap-3 p-3">
               <div class="min-w-0 flex-1 basis-[8rem]">
                 <p class="text-reflow text-sm font-medium text-surface-950-50">{token.name}</p>
-                <p class="mt-1 text-xs text-surface-700-300"><code class="break-words wrap-anywhere">{token.token_prefix}…</code> · Created {token.created_at}</p>
+                <p class="mt-1 text-xs text-surface-700-300"><code class="code-reflow">{token.token_prefix}…</code> · Created {token.created_at}</p>
                 {#if token.last_used_at}<p class="mt-1 text-xs text-surface-700-300">Last used {token.last_used_at}</p>{/if}
               </div>
               {#if token.revoked_at}

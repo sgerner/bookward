@@ -413,6 +413,10 @@ async function buildRealComponentHarnessUncached(): Promise<HarnessAssets> {
     <button id="plain-utility-btn" class="btn h-10 text-left whitespace-nowrap">Plain utility button</button>
     <button id="reflow-btn" class="btn btn-reflow w-36">Save Librarr connection settings</button>
     <button id="reflow-overridden-btn" class="btn btn-reflow h-12 text-left whitespace-nowrap">Utility wins over layer</button>
+    <code id="inline-code-probe">afterword_engine.auth_admin release-hold auth --confirm</code>
+    <code id="nowrap-code-probe" class="code-reflow whitespace-nowrap">no wrap</code>
+    <pre id="pre-code-wrapper"><code id="pre-code-probe">line 1
+  line 2</code></pre>
   </div>
   <div id="app"></div>
   <script type="module" src="/assets/entry.js"></script>
@@ -445,6 +449,16 @@ async function withHarnessServer<T>(
   const server = http.createServer((req, res) => {
     const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
     if (reqUrl.pathname === "/api/librarr/search/stream") {
+      if ((reqUrl.searchParams.get("q") ?? "").includes("gateway-error-320x256")) {
+        res.writeHead(502, { "content-type": "application/json; charset=utf-8" });
+        res.end(
+          JSON.stringify({
+            detail:
+              "Librarr gateway request failed for https://librarr-internal-gateway.cluster.example.org/api/v1/search/audiobooks/extremely-long-unbroken-diagnostic-endpoint-path-segment-320x256",
+          }),
+        );
+        return;
+      }
       res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
       res.end(
         `event: results\ndata: ${JSON.stringify(librarrResultsPayload)}\n\nevent: complete\ndata: {}\n\n`,
@@ -746,6 +760,7 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
       "header-reflow",
       "text-reflow",
       "url-reflow",
+      "code-reflow",
       "btn-reflow",
       "btn",
       "badge",
@@ -756,6 +771,9 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
 
     expect(compiledCss).toMatch(/@layer\s+[^;]*components\s*,\s*utilities\s*;/);
     expect(compiledCss).toContain("@layer components");
+    expect(compiledCss).toMatch(
+      /@layer components\s*\{[\s\S]*?:where\(code\):not\(pre code\)[\s\S]*?\.code-reflow\s*\{/,
+    );
     // Only #274's narrow <= 24rem media block may target .btn:not(.btn-icon); no viewport-wide .btn or .badge overrides
     const withoutNarrowBtnMedia = compiledCss.replace(
       /@media\s*\(max-width:\s*24rem\)\s*\{[\s\S]*?\n\}/g,
@@ -826,7 +844,7 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
             await new Promise((r) => setTimeout(r, 50));
           }
 
-          // 1. Verify Tailwind utility cascade wins on plain .btn AND .btn-reflow above 24rem
+          // 1. Verify Tailwind utility cascade wins on plain .btn AND .btn-reflow above 24rem, and inline code wraps while <pre><code> preserves pre
           const cascadeMetrics = await cdp.eval<{
             plainHeight: string;
             plainAlign: string;
@@ -835,12 +853,18 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
             overrideHeight: string;
             overrideAlign: string;
             overrideWrap: string;
+            inlineCodeWrap: string;
+            nowrapCodeWrap: string;
+            preCodeWrap: string;
           }>(`(() => {
             const probe = document.getElementById('cascade-probe');
             probe.hidden = false;
             const plain = getComputedStyle(document.getElementById('plain-utility-btn'));
             const reflowEl = document.getElementById('reflow-btn');
             const overridden = getComputedStyle(document.getElementById('reflow-overridden-btn'));
+            const inlineCode = getComputedStyle(document.getElementById('inline-code-probe'));
+            const nowrapCode = getComputedStyle(document.getElementById('nowrap-code-probe'));
+            const preCode = getComputedStyle(document.getElementById('pre-code-probe'));
             const out = {
               plainHeight: plain.height,
               plainAlign: plain.textAlign,
@@ -849,6 +873,9 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
               overrideHeight: overridden.height,
               overrideAlign: overridden.textAlign,
               overrideWrap: overridden.whiteSpace,
+              inlineCodeWrap: inlineCode.whiteSpace,
+              nowrapCodeWrap: nowrapCode.whiteSpace,
+              preCodeWrap: preCode.whiteSpace,
             };
             probe.hidden = true;
             return out;
@@ -861,6 +888,9 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
             overrideHeight: "48px",
             overrideAlign: "left",
             overrideWrap: "nowrap",
+            inlineCodeWrap: "normal",
+            nowrapCodeWrap: "nowrap",
+            preCodeWrap: "pre",
           });
 
           await cdp.send("Emulation.setDeviceMetricsOverride", {
@@ -1094,11 +1124,22 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
                   password_enabled: true,
                   oidc_identities: [{ id: 1, issuer: 'https://auth.example.org/application/o/bookward/', email: 'alexandra@example.org' }],
                 },
+                sessions: [
+                  {
+                    id: 'sess-current',
+                    current: true,
+                    created_at: '2026-11-24T01:00:00Z',
+                    last_seen_at: '2026-11-24T02:00:00Z',
+                    expires_at: '2026-12-24T02:00:00Z',
+                    user_agent_summary: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0',
+                    ip_prefix: '2001:db8:85a3:0000::/64',
+                  },
+                ],
               },
               form: null,
             })`,
           );
-          await checkVisibleButtons("account", { checkPageOverflow: false });
+          await checkVisibleButtons("account", { checkPageOverflow: true });
 
           await cdp.eval(
             `window.__harness.mountRoute('admin', {
@@ -1106,20 +1147,63 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
                 user: { id: 'u-1', username: 'alexandra', display_name: 'Alexandra', role: 'admin', profile_id: 'p-1' },
                 current_user_id: 'u-1',
                 accounts: [
-                  { id: 'u-1', username: 'alexandra', display_name: 'Alexandra', role: 'admin', status: 'active' },
-                  { id: 'u-2', username: 'marcus-reader', display_name: 'Marcus Reader', role: 'user', status: 'active' },
+                  {
+                    id: 'u-1',
+                    username: 'alexandra',
+                    display_name: 'Alexandra',
+                    role: 'admin',
+                    status: 'active',
+                    has_restore_journal: true,
+                    locked_bucket_count: 2,
+                    lockout_retry_after_seconds: 900,
+                    recent_failed_attempts: 5,
+                  },
+                  {
+                    id: 'u-2',
+                    username: 'marcus-reader-long-identifier',
+                    display_name: 'Marcus Reader',
+                    role: 'user',
+                    status: 'active',
+                    password_enabled: false,
+                    oidc_identity_count: 1,
+                    recent_failed_attempts: 3,
+                  },
                 ],
-                identityBackup: null,
+                unattached_fenced_profiles: [
+                  {
+                    profile_id: 'fenced-profile-9f8e7d6c5b4a3f2e1d0c',
+                    book_count: 42,
+                    read_count: 19,
+                    source_count: 4,
+                  },
+                ],
+                identityBackup: {
+                  enabled: true,
+                  interval_hours: 24,
+                  retention_count: 7,
+                  retention_enabled: true,
+                  last_success_at: '2026-11-24T02:00:00Z',
+                  last_error: null,
+                  next_backup_at: '2026-11-25T02:00:00Z',
+                  recovery_hold: true,
+                  recovery_hold_at: '2026-11-28T18:30:00Z',
+                  backups: [],
+                },
               },
               form: null,
             })`,
           );
-          await checkVisibleButtons("admin", { checkPageOverflow: false });
+          await checkVisibleButtons("admin", { checkPageOverflow: true });
 
           await cdp.eval(
             `window.__harness.mountRoute('error', {}, { status: 404, error: { message: 'Not found' } })`,
           );
-          await checkVisibleButtons("error:404", { checkPageOverflow: false });
+          await checkVisibleButtons("error:404", { checkPageOverflow: true });
+
+          await cdp.eval(
+            `window.__harness.mountRoute('error', {}, { status: 503, error: { message: 'Service secret mismatch', code: 'service_auth_mismatch' } })`,
+          );
+          await checkVisibleButtons("error:503", { checkPageOverflow: true });
 
           // 5. Remount REAL +page.svelte and verify ModalDialog (Mark Read & Librarr) reflow + single-scroll + focus trapping
           await cdp.eval(
@@ -1319,6 +1403,348 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
             restoredOverflow: "auto",
             restoredFocusStartsWithFind: true,
           });
+
+          // 6. Verify WCAG 1.4.10 Reflow at 320x256 (100% font size) across Settings, LibrarrModal error URL, /account, /admin, and +error
+          await cdp.send("Emulation.setDeviceMetricsOverride", {
+            width: 320,
+            height: 256,
+            deviceScaleFactor: 2,
+            mobile: false,
+          });
+          await cdp.eval(`document.getElementById('mode-override').textContent = ''`);
+
+          // 6a. Settings at 320x256 with recovery hold + API tokens inline <code>
+          const settingsHoldData = {
+            ...homeData,
+            backupStatus: {
+              ...homeData.backupStatus,
+              recovery_hold: true,
+              recovery_hold_at: "2026-11-24T02:00:00Z",
+            },
+          };
+          await cdp.eval(
+            `window.__harness.mountRoute('home', { data: ${JSON.stringify(settingsHoldData)}, form: null }, { href: '${baseUrl}/?view=settings' })`,
+          );
+          await new Promise((r) => setTimeout(r, 40));
+
+          const settingsReflow320 = await cdp.eval<{
+            scrollWidth: number;
+            matchedCodeSnippets: string[];
+            nonNormalCodeCount: number;
+            clippedCodeSnippets: string[];
+          }>(`(() => {
+            for (const details of document.querySelectorAll('details')) {
+              details.open = true;
+            }
+            const codes = Array.from(document.querySelectorAll('#main-content code')).filter(
+              (el) => el.getClientRects().length > 0 && !el.closest('pre'),
+            );
+            const nonNormalCodeCount = codes.filter(
+              (el) => getComputedStyle(el).whiteSpace !== 'normal',
+            ).length;
+            const clippedCodeSnippets = codes
+              .filter((el) => {
+                const rect = el.getBoundingClientRect();
+                const parent = el.parentElement;
+                return (
+                  rect.right > 320 + 1.5 ||
+                  rect.left < -1.5 ||
+                  (parent ? parent.scrollWidth > parent.clientWidth + 2 : false)
+                );
+              })
+              .map((el) => (el.textContent || '').trim());
+            const expectedTargets = [
+              'afterword_engine.auth_admin release-hold',
+              'Authorization: Bearer <token>',
+              'bkw_live_98ab…',
+              'to-read',
+              'currently-reading',
+            ];
+            const matchedCodeSnippets = expectedTargets.filter((snippet) =>
+              codes.some((el) => (el.textContent || '').includes(snippet)),
+            );
+            return {
+              scrollWidth: document.documentElement.scrollWidth,
+              matchedCodeSnippets,
+              nonNormalCodeCount,
+              clippedCodeSnippets,
+            };
+          })()`);
+          expect(settingsReflow320.scrollWidth).toBeLessThanOrEqual(320);
+          expect(settingsReflow320.matchedCodeSnippets).toEqual([
+            "afterword_engine.auth_admin release-hold",
+            "Authorization: Bearer <token>",
+            "bkw_live_98ab…",
+            "to-read",
+            "currently-reading",
+          ]);
+          expect(settingsReflow320.nonNormalCodeCount).toBe(0);
+          expect(settingsReflow320.clippedCodeSnippets).toEqual([]);
+
+          // 6b. LibrarrModal search error with long unbroken URL at 320x256
+          await cdp.eval(
+            `window.__harness.mountRoute('home', { data: ${JSON.stringify(homeData)}, form: null }, { href: '${baseUrl}/' })`,
+          );
+          await cdp.eval(`(() => {
+            const findBtn = document.querySelector('button[aria-label^="Find in Librarr:"]');
+            findBtn.click();
+          })()`);
+          for (let attempt = 0; attempt < 40; attempt++) {
+            const opened = await cdp.eval<boolean>(
+              "Boolean(document.querySelector('dialog[open][aria-labelledby=\"librarr-search-title\"] input[aria-label=\"Search Librarr by title or author\"]'))",
+            );
+            if (opened) break;
+            await new Promise((r) => setTimeout(r, 25));
+          }
+          await cdp.eval(`(() => {
+            const dialog = document.querySelector('dialog[open][aria-labelledby="librarr-search-title"]');
+            const input = dialog.querySelector('input[aria-label="Search Librarr by title or author"]');
+            input.value = 'gateway-error-320x256';
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+            dialog.querySelector('form button[type="submit"]').click();
+          })()`);
+          for (let attempt = 0; attempt < 40; attempt++) {
+            const hasAlert = await cdp.eval<boolean>(
+              "Boolean(document.querySelector('dialog[open][aria-labelledby=\"librarr-search-title\"] [role=\"alert\"] span.text-reflow'))",
+            );
+            if (hasAlert) break;
+            await new Promise((r) => setTimeout(r, 25));
+          }
+
+          const librarrErrorReflow320 = await cdp.eval<{
+            scrollWidth: number;
+            hasLongUrl: boolean;
+            spanScrollMatchesClient: boolean;
+            fitsInsideDialog: boolean;
+          }>(`(() => {
+            const dialog = document.querySelector('dialog[open][aria-labelledby="librarr-search-title"]');
+            const span = dialog.querySelector('[role="alert"] span.text-reflow');
+            const dr = dialog.getBoundingClientRect();
+            const sr = span.getBoundingClientRect();
+            const closeBtn = dialog.querySelector('button[aria-label="Close Librarr search"]');
+            closeBtn.click();
+            return {
+              scrollWidth: document.documentElement.scrollWidth,
+              hasLongUrl: (span.textContent || '').includes('https://librarr-internal-gateway.cluster.example.org/'),
+              spanScrollMatchesClient: span.scrollWidth === span.clientWidth,
+              fitsInsideDialog: sr.right <= dr.right + 1 && sr.left >= dr.left - 1,
+            };
+          })()`);
+          expect(librarrErrorReflow320).toEqual({
+            scrollWidth: 320,
+            hasLongUrl: true,
+            spanScrollMatchesClient: true,
+            fitsInsideDialog: true,
+          });
+
+          // 6c. /account connected OIDC rows and disclosures at 320x256
+          await cdp.eval(
+            `window.__harness.mountRoute('account', {
+              data: {
+                user: { id: 'u-1', username: 'alexandra-montgomery-archivist', display_name: 'Alexandra Montgomery-Archivist', role: 'admin', profile_id: 'p-1' },
+                forcePasswordChange: false,
+                reauthenticationRequired: false,
+                linkError: false,
+                identityLinked: false,
+                oidcEnabled: true,
+                methods: {
+                  password_enabled: true,
+                  oidc_identities: [
+                    {
+                      id: 1,
+                      issuer: 'https://sso-identity-gateway.enterprise.example.org/application/o/bookward-production-tenant/',
+                      email: 'alexandra.montgomery.archivist+bookward-sso@enterprise-mail.example.org',
+                    },
+                  ],
+                },
+                sessions: [
+                  {
+                    id: 'sess-current',
+                    current: true,
+                    created_at: '2026-11-24T01:00:00Z',
+                    last_seen_at: '2026-11-24T02:00:00Z',
+                    expires_at: '2026-12-24T02:00:00Z',
+                    user_agent_summary: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0',
+                    ip_prefix: '2001:db8:85a3:0000::/64',
+                  },
+                ],
+              },
+              form: null,
+            })`,
+          );
+          const accountReflow320 = await cdp.eval<{
+            scrollWidth: number;
+            clippedElements: string[];
+          }>(`(() => {
+            for (const details of document.querySelectorAll('details')) {
+              details.open = true;
+            }
+            const clippedElements = Array.from(document.querySelectorAll('.text-reflow, .btn'))
+              .filter((el) => el.getClientRects().length > 0 && el.scrollWidth > el.clientWidth + 2)
+              .map((el) => (el.textContent || '').trim().slice(0, 60));
+            return {
+              scrollWidth: document.documentElement.scrollWidth,
+              clippedElements,
+            };
+          })()`);
+          expect(accountReflow320.scrollWidth).toBeLessThanOrEqual(320);
+          expect(accountReflow320.clippedElements).toEqual([]);
+
+          // 6d. /admin account cards, reset-password wrappers, fenced profiles, and recovery-hold <code> at 320x256
+          await cdp.eval(
+            `window.__harness.mountRoute('admin', {
+              data: {
+                user: { id: 'u-1', username: 'alexandra', display_name: 'Alexandra', role: 'admin', profile_id: 'p-1' },
+                current_user_id: 'u-1',
+                accounts: [
+                  {
+                    id: 'u-1',
+                    username: 'alexandra-montgomery-archivist',
+                    display_name: 'Alexandra Montgomery-Archivist',
+                    role: 'admin',
+                    status: 'active',
+                    has_restore_journal: true,
+                    locked_bucket_count: 2,
+                    lockout_retry_after_seconds: 900,
+                    recent_failed_attempts: 5,
+                  },
+                  {
+                    id: 'u-2',
+                    username: 'marcus-aurelius-reader-account',
+                    display_name: 'Marcus Aurelius Reader Account',
+                    role: 'user',
+                    status: 'active',
+                    password_enabled: false,
+                    oidc_identity_count: 1,
+                    recent_failed_attempts: 3,
+                  },
+                ],
+                unattached_fenced_profiles: [
+                  {
+                    profile_id: 'fenced-profile-9f8e7d6c5b4a3f2e1d0c9b8a',
+                    book_count: 42,
+                    read_count: 19,
+                    source_count: 4,
+                  },
+                ],
+                identityBackup: {
+                  enabled: true,
+                  interval_hours: 24,
+                  retention_count: 7,
+                  retention_enabled: true,
+                  last_success_at: '2026-11-24T02:00:00Z',
+                  last_error: null,
+                  next_backup_at: '2026-11-25T02:00:00Z',
+                  recovery_hold: true,
+                  recovery_hold_at: '2026-11-28T18:30:00Z',
+                  backups: [],
+                },
+              },
+              form: null,
+            })`,
+          );
+          const adminReflow320 = await cdp.eval<{
+            scrollWidth: number;
+            matchedCodeSnippets: string[];
+            nonNormalCodeCount: number;
+            clippedCodeSnippets: string[];
+            clippedElements: string[];
+          }>(`(() => {
+            for (const details of document.querySelectorAll('details')) {
+              details.open = true;
+            }
+            const codes = Array.from(document.querySelectorAll('code')).filter(
+              (el) => el.getClientRects().length > 0 && !el.closest('pre'),
+            );
+            const nonNormalCodeCount = codes.filter(
+              (el) => getComputedStyle(el).whiteSpace !== 'normal',
+            ).length;
+            const clippedCodeSnippets = codes
+              .filter((el) => {
+                const rect = el.getBoundingClientRect();
+                const parent = el.parentElement;
+                return (
+                  rect.right > 320 + 1.5 ||
+                  rect.left < -1.5 ||
+                  (parent ? parent.scrollWidth > parent.clientWidth + 2 : false)
+                );
+              })
+              .map((el) => (el.textContent || '').trim());
+            const expectedTargets = [
+              'auth-registry',
+              'afterword_engine.auth_admin release-hold auth --confirm',
+            ];
+            const matchedCodeSnippets = expectedTargets.filter((snippet) =>
+              codes.some((el) => (el.textContent || '').includes(snippet)),
+            );
+            const clippedElements = Array.from(document.querySelectorAll('.text-reflow, .btn'))
+              .filter((el) => el.getClientRects().length > 0 && el.scrollWidth > el.clientWidth + 2)
+              .map((el) => (el.textContent || '').trim().slice(0, 60));
+            return {
+              scrollWidth: document.documentElement.scrollWidth,
+              matchedCodeSnippets,
+              nonNormalCodeCount,
+              clippedCodeSnippets,
+              clippedElements,
+            };
+          })()`);
+          expect(adminReflow320.scrollWidth).toBeLessThanOrEqual(320);
+          expect(adminReflow320.matchedCodeSnippets).toEqual([
+            "auth-registry",
+            "afterword_engine.auth_admin release-hold auth --confirm",
+          ]);
+          expect(adminReflow320.nonNormalCodeCount).toBe(0);
+          expect(adminReflow320.clippedCodeSnippets).toEqual([]);
+          expect(adminReflow320.clippedElements).toEqual([]);
+
+          // 6e. +error.svelte service_auth_mismatch inline <code> at 320x256
+          await cdp.eval(
+            `window.__harness.mountRoute('error', {}, { status: 503, error: { message: 'Service secret mismatch', code: 'service_auth_mismatch' } })`,
+          );
+          const errorReflow320 = await cdp.eval<{
+            scrollWidth: number;
+            matchedCodeSnippets: string[];
+            nonNormalCodeCount: number;
+            clippedCodeSnippets: string[];
+          }>(`(() => {
+            for (const details of document.querySelectorAll('details')) {
+              details.open = true;
+            }
+            const codes = Array.from(document.querySelectorAll('code')).filter(
+              (el) => el.getClientRects().length > 0 && !el.closest('pre'),
+            );
+            const nonNormalCodeCount = codes.filter(
+              (el) => getComputedStyle(el).whiteSpace !== 'normal',
+            ).length;
+            const clippedCodeSnippets = codes
+              .filter((el) => {
+                const rect = el.getBoundingClientRect();
+                const parent = el.parentElement;
+                return (
+                  rect.right > 320 + 1.5 ||
+                  rect.left < -1.5 ||
+                  (parent ? parent.scrollWidth > parent.clientWidth + 2 : false)
+                );
+              })
+              .map((el) => (el.textContent || '').trim());
+            const expectedTargets = ['ENGINE_SERVICE_SECRET', 'AFTERWORD_SERVICE_SECRET'];
+            const matchedCodeSnippets = expectedTargets.filter((snippet) =>
+              codes.some((el) => (el.textContent || '').includes(snippet)),
+            );
+            return {
+              scrollWidth: document.documentElement.scrollWidth,
+              matchedCodeSnippets,
+              nonNormalCodeCount,
+              clippedCodeSnippets,
+            };
+          })()`);
+          expect(errorReflow320.scrollWidth).toBeLessThanOrEqual(320);
+          expect(errorReflow320.matchedCodeSnippets).toEqual([
+            "ENGINE_SERVICE_SECRET",
+            "AFTERWORD_SERVICE_SECRET",
+          ]);
+          expect(errorReflow320.nonNormalCodeCount).toBe(0);
+          expect(errorReflow320.clippedCodeSnippets).toEqual([]);
         });
       });
     },
