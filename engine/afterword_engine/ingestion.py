@@ -2236,18 +2236,30 @@ def _calibre_authors(authors_raw: str, author_sort_raw: str) -> tuple[str, str]:
     if not raw and author_sort_raw.strip():
         parts = [
             _flip_last_first_author(part)
-            for part in re.split(r"\s*[&;]\s*", author_sort_raw)
+            for part in re.split(r"\s*[&;|]\s*", author_sort_raw)
             if part.strip()
         ]
         if not parts:
             return "", ""
         return parts[0][:300], ", ".join(parts[1:])[:500]
-    if "&" in raw or ";" in raw:
-        return _split_author_contributors(raw)
+    if "&" in raw or ";" in raw or "|" in raw:
+        parts = [
+            _flip_last_first_author(part)
+            for part in re.split(r"\s*[&;|]\s*", raw)
+            if part.strip()
+        ]
+        if not parts:
+            return "", ""
+        return parts[0][:300], ", ".join(parts[1:])[:500]
     if "," in raw:
         if author_sort_raw.strip() and raw.casefold() == author_sort_raw.strip().casefold():
             return _flip_last_first_author(raw), ""
         parts = [part.strip() for part in raw.split(",") if part.strip()]
+        if len(parts) == 3 and (
+            parts[1].rstrip(".").casefold() in _STORYGRAPH_AUTHOR_SUFFIXES
+            or parts[2].rstrip(".").casefold() in _STORYGRAPH_AUTHOR_SUFFIXES
+        ):
+            return _flip_last_first_author(raw), ""
         if len(parts) == 2 and parts[1].rstrip(".").casefold() not in _STORYGRAPH_AUTHOR_SUFFIXES:
             left_words = parts[0].split()
             right_words = parts[1].split()
@@ -2280,15 +2292,18 @@ def _librarything_authors(row_map: dict[str, str]) -> tuple[str, str]:
     secondary_raw = row_map.get("other authors") or row_map.get("secondary author") or ""
     if not secondary_raw:
         return primary, ""
-    if ";" in secondary_raw or "|" in secondary_raw:
-        secondary_parts = [
-            _flip_last_first_author(part)
-            for part in re.split(r"\s*[;|]\s*", secondary_raw)
-            if part.strip()
-        ]
+    if ";" in secondary_raw or "|" in secondary_raw or "&" in secondary_raw:
+        raw_parts = re.split(r"\s*[;|&]\s*", secondary_raw)
     else:
-        sec_primary, sec_rest = _split_author_contributors(secondary_raw)
-        secondary_parts = [p for p in (sec_primary, sec_rest) if p]
+        raw_parts = [secondary_raw]
+    secondary_parts: list[str] = []
+    for part in raw_parts:
+        cleaned = _clean_storygraph_coauthor(part)
+        if not cleaned:
+            continue
+        flipped = _flip_last_first_author(cleaned)
+        if flipped:
+            secondary_parts.append(flipped)
     return primary, ", ".join(secondary_parts)[:500]
 
 
@@ -2388,6 +2403,79 @@ def _extract_canonical_isbn(*values: object, identifiers: object = "") -> str | 
     return fallback_isbn13 or None
 
 
+_OPENLIBRARY_IDENTIFIER_PREFIXES = frozenset(
+    {
+        "openlibrary",
+        "openlibrary_work",
+        "openlibrary-work",
+        "open_library",
+        "olid",
+        "ol",
+        "work",
+        "work_id",
+        "uri",
+        "url",
+    }
+)
+
+
+def _normalize_imported_openlibrary_work_id(candidate: str) -> str:
+    cleaned = candidate.strip().strip("=\"[]'").strip()
+    if not cleaned:
+        return ""
+    if cleaned.casefold().startswith(("http://", "https://")):
+        try:
+            host = (urlparse(cleaned).hostname or "").casefold().rstrip(".")
+        except ValueError:
+            return ""
+        if host not in {"openlibrary.org", "www.openlibrary.org"}:
+            return ""
+    return book_openlibrary_work_id({"openlibrary_work_id": cleaned})
+
+
+def _extract_openlibrary_work_id(*values: object, identifiers: object = "") -> str:
+    for raw_value in values:
+        text = str(raw_value or "").strip()
+        if not text:
+            continue
+        direct = _normalize_imported_openlibrary_work_id(text)
+        if direct:
+            return direct
+        for token in re.split(r"[,;|]+", text):
+            work_id = _normalize_imported_openlibrary_work_id(token)
+            if work_id:
+                return work_id
+    id_text = str(identifiers or "").strip()
+    if id_text:
+        for token in re.split(r"[,;|]+", id_text):
+            cleaned = token.strip().strip("=\"[]'").strip()
+            if not cleaned:
+                continue
+            if cleaned.casefold().startswith(("http://", "https://")):
+                work_id = _normalize_imported_openlibrary_work_id(cleaned)
+                if work_id:
+                    return work_id
+                continue
+            if ":" in cleaned:
+                prefix, _, rest = cleaned.partition(":")
+                norm_prefix = prefix.strip().casefold()
+                rest = rest.strip().strip("=\"[]'").strip()
+                if not rest or norm_prefix not in _OPENLIBRARY_IDENTIFIER_PREFIXES:
+                    continue
+                if norm_prefix in {"uri", "url"} and not (
+                    rest.casefold().startswith(("http://", "https://", "/works/"))
+                ):
+                    continue
+                work_id = _normalize_imported_openlibrary_work_id(rest)
+                if work_id:
+                    return work_id
+            else:
+                work_id = _normalize_imported_openlibrary_work_id(cleaned)
+                if work_id:
+                    return work_id
+    return ""
+
+
 def _goodreads_isbn(isbn13_value, isbn_value) -> str | None:
     candidates = []
     for raw in (isbn13_value, isbn_value):
@@ -2399,7 +2487,12 @@ def _goodreads_isbn(isbn13_value, isbn_value) -> str | None:
 
 
 def _is_abandoned_goodreads_shelf(shelf: str) -> bool:
-    tokens = [token for token in re.split(r"[^a-z0-9]+", shelf.casefold()) if token]
+    lowered = re.sub(r"\s+", " ", shelf.strip()).casefold()
+    if not lowered:
+        return False
+    if lowered in _ABANDONED_OR_UNREAD_STATUS_VALUES:
+        return True
+    tokens = [token for token in re.split(r"[^a-z0-9]+", lowered) if token]
     if not tokens:
         return False
     if any(token in _GOODREADS_ABANDONED_SHELF_TOKENS for token in tokens):
@@ -2457,6 +2550,17 @@ def _merge_csv_read_entry(existing: dict, incoming: dict) -> None:
         existing["allow_isbn_update"] = True
     elif not existing.get("isbn") and incoming.get("isbn"):
         existing["isbn"] = incoming["isbn"]
+    incoming_work_id = book_openlibrary_work_id(incoming)
+    existing_work_id = book_openlibrary_work_id(existing)
+    if incoming_work_id and (
+        not existing_work_id
+        or (existing_day is not None and incoming_day is not None and incoming_day >= existing_day)
+        or (incoming_day is not None and existing_day is None)
+        or (existing_day is None and incoming_day is None)
+    ):
+        existing["openlibrary_work_id"] = incoming_work_id
+    elif existing_work_id:
+        existing["openlibrary_work_id"] = existing_work_id
 
 
 def _storygraph_completion_date_from_entry(entry: str) -> str | None:
@@ -2566,11 +2670,15 @@ def _split_tokens(raw: str) -> list[str]:
 
 def _classify_exclusive_shelf(raw: str) -> str:
     if not raw:
-        return "read"
+        return "neutral"
     tokens = _split_tokens(raw)
     if not tokens:
-        return "read"
-    if any(token in _ABANDONED_OR_UNREAD_STATUS_VALUES for token in tokens):
+        return "neutral"
+    if any(
+        token in _ABANDONED_OR_UNREAD_STATUS_VALUES
+        or _is_abandoned_goodreads_shelf(token)
+        for token in tokens
+    ):
         return "skip"
     if any(token in _COMPLETED_STATUS_VALUES for token in tokens):
         return "read"
@@ -2578,12 +2686,18 @@ def _classify_exclusive_shelf(raw: str) -> str:
         return "currently-reading"
     if any(token in _TO_READ_STATUS_VALUES for token in tokens):
         return "to-read"
-    return "skip"
+    return "neutral"
 
 
 def _classify_tags_only(raw: str) -> str:
     tokens = _split_tokens(raw)
-    if any(token in _ABANDONED_OR_UNREAD_STATUS_VALUES for token in tokens):
+    if not tokens:
+        return "neutral"
+    if any(
+        token in _ABANDONED_OR_UNREAD_STATUS_VALUES
+        or _is_abandoned_goodreads_shelf(token)
+        for token in tokens
+    ):
         return "skip"
     if any(token in _COMPLETED_STATUS_VALUES for token in tokens):
         return "read"
@@ -2591,7 +2705,7 @@ def _classify_tags_only(raw: str) -> str:
         return "currently-reading"
     if any(token in _TO_READ_STATUS_VALUES for token in tokens):
         return "to-read"
-    return "read"
+    return "neutral"
 
 
 def _parse_row_rating(rating_raw: str, *, source: str, row_number: int, title: str) -> float | None:
@@ -2694,6 +2808,7 @@ def import_csv(
     )
     shelf_rows: list[tuple] = []
     parsed_reads: dict[tuple[str, ...], dict] = {}
+    work_key_by_ol_id: dict[str, tuple[str, ...]] = {}
     raw_read_keys: list[tuple[str, str]] = []
     try:
         for row_number, raw_cells in enumerate(row_iter, start=2):
@@ -2711,11 +2826,37 @@ def import_csv(
                     row_map[header] = val
             title = row_map.get("title", "")[:500]
             added_at: str | None = None
+            openlibrary_work_id = _extract_openlibrary_work_id(
+                row_map.get("openlibrary_work_id"),
+                row_map.get("openlibrary_key"),
+                row_map.get("openlibrary"),
+                row_map.get("olid"),
+                row_map.get("work id"),
+                row_map.get("work_id"),
+                row_map.get("#openlibrary"),
+                row_map.get("#olid"),
+                row_map.get("#work_id"),
+                row_map.get("isbn/uid"),
+                row_map.get("key"),
+                identifiers=row_map.get("identifiers", ""),
+            )
             if source == "storygraph_csv":
                 author, additional_authors = _storygraph_authors(
                     row_map.get("authors"), row_map.get("contributors")
                 )
-                shelf = row_map.get("read status", "").lower()
+                raw_status = row_map.get("read status", "").strip().casefold()
+                if raw_status == "read" or raw_status in _COMPLETED_STATUS_VALUES:
+                    shelf = "read"
+                elif raw_status in {"to-read", "currently-reading"}:
+                    shelf = raw_status
+                elif raw_status in _CURRENTLY_READING_STATUS_VALUES:
+                    shelf = "currently-reading"
+                elif raw_status in _TO_READ_STATUS_VALUES:
+                    shelf = "to-read"
+                elif _is_abandoned_goodreads_shelf(raw_status):
+                    shelf = "skip"
+                else:
+                    shelf = "neutral"
                 isbn = _storygraph_isbn(row_map.get("isbn/uid"))
                 rating_raw = row_map.get("star rating", "")
                 read_at = _storygraph_read_date(
@@ -2802,13 +2943,22 @@ def import_csv(
                 )
                 bool_read = _first_present(row_map, "#read", "read").casefold()
                 tags_raw = row_map.get("tags", "")
-                if explicit_status:
+                if bool_read in _FALSY_BOOL_VALUES:
+                    status_shelf = (
+                        _classify_exclusive_shelf(explicit_status) if explicit_status else ""
+                    )
+                    tag_shelf = _classify_tags_only(tags_raw)
+                    if status_shelf in {"to-read", "currently-reading"}:
+                        shelf = status_shelf
+                    elif status_shelf != "skip" and tag_shelf in {"to-read", "currently-reading"}:
+                        shelf = tag_shelf
+                    else:
+                        shelf = "skip"
+                elif explicit_status:
                     shelf = _classify_exclusive_shelf(explicit_status)
                 elif bool_read in _TRUTHY_BOOL_VALUES:
-                    shelf = "read"
-                elif bool_read in _FALSY_BOOL_VALUES:
                     tag_shelf = _classify_tags_only(tags_raw)
-                    shelf = tag_shelf if tag_shelf in {"to-read", "currently-reading"} else "skip"
+                    shelf = "skip" if tag_shelf == "skip" else "read"
                 elif bool_read:
                     shelf = _classify_exclusive_shelf(bool_read)
                 else:
@@ -2941,7 +3091,11 @@ def import_csv(
                     row_map.get("to read", "").casefold() in _TRUTHY_BOOL_VALUES
                     or row_map.get("wishlist", "").casefold() in _TRUTHY_BOOL_VALUES
                 )
-                if any(token in _ABANDONED_OR_UNREAD_STATUS_VALUES for token in combined_tokens):
+                if any(
+                    token in _ABANDONED_OR_UNREAD_STATUS_VALUES
+                    or _is_abandoned_goodreads_shelf(token)
+                    for token in combined_tokens
+                ):
                     shelf = "skip"
                 elif any(token in _COMPLETED_STATUS_VALUES for token in collections_tokens):
                     shelf = "read"
@@ -2953,21 +3107,26 @@ def import_csv(
                     token in _TO_READ_STATUS_VALUES for token in combined_tokens
                 ):
                     shelf = "to-read"
-                elif (
-                    not collections_tokens
-                    or "your library" in collections_tokens
-                    or read_at is not None
-                    or any(token in _COMPLETED_STATUS_VALUES for token in tags_tokens)
-                ):
+                elif any(token in _COMPLETED_STATUS_VALUES for token in tags_tokens):
                     shelf = "read"
                 else:
-                    shelf = "skip"
+                    shelf = "neutral"
             else:
                 author = row_map.get("author", "")[:300]
                 additional_authors = _first_present(
                     row_map, "additional authors", "additional_authors"
                 )[:500]
-                shelf = _first_present(row_map, "exclusive shelf", "shelf").lower()
+                raw_shelf = _first_present(row_map, "exclusive shelf", "shelf").strip().lower()
+                if not has_shelf_column:
+                    shelf = "read"
+                elif raw_shelf == "read":
+                    shelf = "read"
+                elif raw_shelf in {"to-read", "currently-reading"}:
+                    shelf = raw_shelf
+                elif _is_abandoned_goodreads_shelf(raw_shelf):
+                    shelf = "skip"
+                else:
+                    shelf = "neutral"
                 isbn = _goodreads_isbn(row_map.get("isbn13"), row_map.get("isbn"))
                 rating_raw = _first_present(row_map, "my rating", "rating")
                 read_at = _read_date_value(_first_present(row_map, "date read", "date_read"))
@@ -2982,18 +3141,16 @@ def import_csv(
                         additional_authors,
                         isbn,
                         added_at,
+                        openlibrary_work_id or None,
                     )
                 )
                 continue
-            is_custom_goodreads_shelf = False
-            if shelf and shelf != "read":
-                if source != "goodreads_csv" or _is_abandoned_goodreads_shelf(shelf):
-                    continue
-                is_custom_goodreads_shelf = True
+            if shelf == "skip":
+                continue
             rating = _parse_row_rating(
                 rating_raw, source=source, row_number=row_number, title=title
             )
-            if is_custom_goodreads_shelf and read_at is None and (rating is None or rating <= 0):
+            if shelf != "read" and read_at is None and (rating is None or rating <= 0):
                 continue
             raw_read_keys.append((title, author))
             work_key = _csv_read_work_key(title, author)
@@ -3004,12 +3161,21 @@ def import_csv(
                 "rating": rating,
                 "read_at": read_at,
                 "isbn": isbn,
+                "openlibrary_work_id": openlibrary_work_id,
                 "source": source,
             }
             if work_key in parsed_reads:
                 _merge_csv_read_entry(parsed_reads[work_key], entry)
+                merged_work_id = book_openlibrary_work_id(parsed_reads[work_key])
+                if merged_work_id:
+                    work_key_by_ol_id.setdefault(merged_work_id, work_key)
+            elif openlibrary_work_id and openlibrary_work_id in work_key_by_ol_id:
+                existing_key = work_key_by_ol_id[openlibrary_work_id]
+                _merge_csv_read_entry(parsed_reads[existing_key], entry)
             else:
                 parsed_reads[work_key] = entry
+                if openlibrary_work_id:
+                    work_key_by_ol_id[openlibrary_work_id] = work_key
     except csv.Error as exc:
         raise ValueError("CSV is malformed") from exc
     count = len(parsed_reads)
@@ -3412,13 +3578,14 @@ _PROJECTED_READ_METADATA_KEYS = frozenset(
 )
 
 
-def _index_verified_read_metadata_by_read_id(metadata_rows) -> dict[int, dict]:
+def _index_verified_read_metadata_rows(metadata_rows) -> dict[int, dict]:
     metadata_by_read_id: dict[int, dict] = {}
     for metadata in metadata_rows:
         try:
-            metadata_by_read_id[int(metadata["read_id"])] = dict(metadata)
+            read_id = int(metadata["read_id"])
         except (KeyError, TypeError, ValueError, OverflowError):
             continue
+        metadata_by_read_id[read_id] = dict(metadata)
     return metadata_by_read_id
 
 
@@ -3470,10 +3637,34 @@ def read_identity_rows_with_current_verified_work_ids(reads, metadata_rows):
     row is ignored so the projection cannot replace a raw identity key.
     """
 
-    metadata_by_read_id = _index_verified_read_metadata_by_read_id(metadata_rows)
+    read_rows = [dict(read) for read in reads]
+    if not read_rows:
+        return []
+    read_ids: set[int] = set()
+    for read in read_rows:
+        try:
+            read_ids.add(int(read["id"]))
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+    if not read_ids:
+        return read_rows
+    metadata_rows = list(metadata_rows)
+    if not metadata_rows:
+        return read_rows
+
+    def matching_metadata_rows():
+        for metadata in metadata_rows:
+            try:
+                read_id = int(metadata["read_id"])
+            except (KeyError, TypeError, ValueError, OverflowError):
+                continue
+            if read_id in read_ids:
+                yield metadata
+
+    metadata_by_read_id = _index_verified_read_metadata_rows(matching_metadata_rows())
     return [
         _project_read_identity_row(read, metadata_by_read_id)
-        for read in reads
+        for read in read_rows
     ]
 
 
@@ -3579,7 +3770,7 @@ class ExistingReadReconciler:
                 "SELECT * FROM reads WHERE source!='demo' ORDER BY id"
             ).fetchall()
         ]
-        self.metadata_by_read_id = _index_verified_read_metadata_by_read_id(
+        self._metadata_by_read_id = _index_verified_read_metadata_rows(
             load_verified_read_metadata_rows_in_connection(con)
         )
         self.items = [self._project_row(item) for item in raw_reads]
@@ -3593,7 +3784,7 @@ class ExistingReadReconciler:
         self._touched_items: list[dict] = []
 
     def _project_row(self, row_dict: dict) -> dict:
-        return _project_read_identity_row(row_dict, self.metadata_by_read_id)
+        return _project_read_identity_row(row_dict, self._metadata_by_read_id)
 
     def find_match(self, query_item: dict) -> tuple[dict | None, int | None, bool]:
         pair = (
@@ -3610,6 +3801,7 @@ class ExistingReadReconciler:
             query_item.get("title", ""), query_item.get("author", "")
         )
         query_isbns = _isbn_match_keys(query_item)
+        query_work_id = book_openlibrary_work_id(query_item)
 
         def _rank(idx: int):
             row_item = self.items[idx]
@@ -3617,6 +3809,9 @@ class ExistingReadReconciler:
                 1
                 if book_identity(row_item.get("title", ""), row_item.get("author", ""))
                 == exact_identity
+                else 0,
+                1
+                if bool(query_work_id and book_openlibrary_work_id(row_item) == query_work_id)
                 else 0,
                 1 if bool(query_isbns and (_isbn_match_keys(row_item) & query_isbns)) else 0,
                 read_recency_key(row_item),
@@ -3626,9 +3821,22 @@ class ExistingReadReconciler:
         return self.items[best_idx], best_idx, False
 
     def upsert_import_batch(self, values: list[tuple]) -> list[tuple[str, str]]:
-        matched_pairs: list[tuple[str, str]] = []
+        shelf_delete_keys: list[tuple[str, str]] = []
         for raw_row in values:
-            if len(raw_row) == 8:
+            if len(raw_row) == 9:
+                (
+                    title,
+                    author,
+                    additional_authors,
+                    raw_rating,
+                    raw_read_at,
+                    raw_isbn,
+                    source,
+                    raw_allow_isbn_update,
+                    raw_openlibrary_work_id,
+                ) = raw_row
+                allow_isbn_update: bool | None = bool(raw_allow_isbn_update)
+            elif len(raw_row) == 8:
                 (
                     title,
                     author,
@@ -3639,7 +3847,8 @@ class ExistingReadReconciler:
                     source,
                     raw_allow_isbn_update,
                 ) = raw_row
-                allow_isbn_update: bool | None = bool(raw_allow_isbn_update)
+                allow_isbn_update = bool(raw_allow_isbn_update)
+                raw_openlibrary_work_id = ""
             else:
                 (
                     title,
@@ -3651,6 +3860,7 @@ class ExistingReadReconciler:
                     source,
                 ) = raw_row
                 allow_isbn_update = None
+                raw_openlibrary_work_id = ""
             self._batch_pos += 1
             rating = (
                 raw_rating
@@ -3671,6 +3881,9 @@ class ExistingReadReconciler:
                 if raw_isbn is not None
                 else None
             )
+            openlibrary_work_id = book_openlibrary_work_id(
+                {"openlibrary_work_id": raw_openlibrary_work_id}
+            )
             incoming = {
                 "title": title,
                 "author": author,
@@ -3678,8 +3891,10 @@ class ExistingReadReconciler:
                 "rating": rating,
                 "read_at": read_at,
                 "isbn": isbn,
+                "openlibrary_work_id": openlibrary_work_id,
                 "source": source,
             }
+            shelf_delete_keys.append((str(title), str(author)))
             self._touched_items.append(incoming)
             incoming_recency = read_recency_key(
                 incoming, fallback_order=self._batch_pos
@@ -3688,8 +3903,8 @@ class ExistingReadReconciler:
             if matched is None:
                 cursor = self.con.execute(
                     "INSERT INTO reads("
-                    "title,author,additional_authors,rating,read_at,isbn,source"
-                    ") VALUES(?,?,?,?,?,?,?)",
+                    "title,author,additional_authors,rating,read_at,isbn,openlibrary_work_id,source"
+                    ") VALUES(?,?,?,?,?,?,?,?)",
                     (
                         title,
                         author,
@@ -3697,6 +3912,7 @@ class ExistingReadReconciler:
                         rating,
                         read_at,
                         isbn,
+                        openlibrary_work_id,
                         source,
                     ),
                 )
@@ -3723,7 +3939,7 @@ class ExistingReadReconciler:
                 continue
 
             assert match_idx is not None
-            matched_pairs.append((str(matched["title"]), str(matched["author"])))
+            shelf_delete_keys.append((str(matched["title"]), str(matched["author"])))
             read_id = int(matched["id"])
             prior_batch_recency = self._batch_recency_by_read_id.get(read_id)
             inc_add = str(additional_authors or "").strip()
@@ -3791,14 +4007,25 @@ class ExistingReadReconciler:
             else:
                 target_isbn = isbn if isbn is not None else old_isbn
                 isbn_changed = target_isbn is not None and target_isbn != old_isbn
-            target_work_id = (
-                "" if isbn_changed else str(matched.get("openlibrary_work_id") or "")
-            )
+            existing_work_id = str(matched.get("openlibrary_work_id") or "")
+            if openlibrary_work_id:
+                if (older_than_prior_batch or older_dated_variant) and existing_work_id and not isbn_changed:
+                    target_work_id = existing_work_id
+                else:
+                    target_work_id = openlibrary_work_id
+            else:
+                target_work_id = "" if isbn_changed else existing_work_id
+            work_id_changed = target_work_id != existing_work_id
+            if work_id_changed and existing_work_id:
+                for touched_item in self._touched_items:
+                    if book_openlibrary_work_id(touched_item) == existing_work_id:
+                        touched_item["openlibrary_work_id"] = target_work_id
             target_lookup_at = (
                 None
-                if isbn_changed
+                if (isbn_changed or work_id_changed)
                 else matched.get("openlibrary_lookup_attempted_at")
             )
+            incoming["openlibrary_work_id"] = target_work_id
 
             self.con.execute(
                 "UPDATE reads SET additional_authors=?,rating=?,read_at=?,"
@@ -3814,8 +4041,14 @@ class ExistingReadReconciler:
                     read_id,
                 ),
             )
-            if isbn_changed:
-                self.metadata_by_read_id.pop(read_id, None)
+            if target_work_id and target_isbn != old_isbn:
+                self.con.execute(
+                    "UPDATE reads SET openlibrary_work_id=?,"
+                    "openlibrary_lookup_attempted_at=? WHERE id=?",
+                    (target_work_id, target_lookup_at, read_id),
+                )
+            if isbn_changed or work_id_changed or target_isbn != old_isbn:
+                self._metadata_by_read_id.pop(read_id, None)
             updated = {
                 key: value
                 for key, value in matched.items()
@@ -3843,7 +4076,7 @@ class ExistingReadReconciler:
                 self._matcher._items[match_idx] = projected
             if read_id not in self._batch_recency_by_read_id:
                 self._batch_recency_by_read_id[read_id] = read_recency_key(updated)
-        return matched_pairs
+        return shelf_delete_keys
 
     def touched_rows(self) -> list[dict]:
         touched_reads = [
@@ -3887,14 +4120,15 @@ def _read_metadata_rows():
             m.metadata_checked_at
         FROM reads r LEFT JOIN read_metadata m ON m.read_id=r.id
         WHERE TRIM(COALESCE(r.isbn,''))!=''
+           OR TRIM(COALESCE(r.openlibrary_work_id,''))!=''
         ORDER BY COALESCE(m.metadata_checked_at,'') ASC,r.id"""
     )
 
 
 def _read_metadata_attempt_is_due(read, retry_before):
-    if not any(isbn_parts(read.get("isbn"))):
-        return False
     current_work_id = book_openlibrary_work_id(read)
+    if not any(isbn_parts(read.get("isbn"))) and not current_work_id:
+        return False
     cached_work_id = book_openlibrary_work_id(
         {"openlibrary_work_id": read.get("cached_work_id") or ""}
     )
@@ -5057,10 +5291,14 @@ def goodreads_shelf_rss_url(read_rss_url: str, shelf: str) -> str:
 
 DEFAULT_GOODREADS_SHELVES: tuple[str, ...] = ("to-read", "currently-reading")
 GoodreadsShelfRow = tuple[str, str, str, str | None, str | None]
-GoodreadsCsvShelfRow = tuple[str, str, str, str, str | None, str | None]
+GoodreadsCsvShelfRow = (
+    tuple[str, str, str, str, str | None, str | None]
+    | tuple[str, str, str, str, str | None, str | None, str | None]
+)
 ImportedReadRow = (
     tuple[str, str, str, float | None, str | None, str | None, str]
     | tuple[str, str, str, float | None, str | None, str | None, str, bool]
+    | tuple[str, str, str, float | None, str | None, str | None, str, bool, str | None]
 )
 _GOODREADS_SHELF_SNAPSHOT_COLUMNS: tuple[str, ...] = (
     "shelf",
@@ -5259,17 +5497,25 @@ def _upsert_goodreads_shelf_items(
     *,
     source: str,
 ) -> None:
-    """Upsert 5- or 6-tuple shelf rows while preserving non-empty metadata on conflict."""
+    """Upsert 5-, 6-, or 7-tuple shelf rows while preserving non-empty metadata on conflict."""
     normalized_rows = []
     for item in shelf_rows:
         if len(item) == 5:
             shelf, title, author, isbn, added_at = item
             additional_authors = ""
+            raw_work_id = ""
         elif len(item) == 6:
             shelf, title, author, additional_authors, isbn, added_at = item
             additional_authors = additional_authors or ""
+            raw_work_id = ""
+        elif len(item) == 7:
+            shelf, title, author, additional_authors, isbn, added_at, raw_work_id = item
+            additional_authors = additional_authors or ""
         else:
-            raise ValueError(f"Expected 5- or 6-tuple shelf row, got {len(item)} values")
+            raise ValueError(f"Expected 5-, 6-, or 7-tuple shelf row, got {len(item)} values")
+        openlibrary_work_id = (
+            book_openlibrary_work_id({"openlibrary_work_id": raw_work_id}) or None
+        )
         normalized_rows.append(
             (
                 shelf,
@@ -5278,6 +5524,7 @@ def _upsert_goodreads_shelf_items(
                 author,
                 additional_authors,
                 isbn or None,
+                openlibrary_work_id,
                 added_at or None,
             )
         )
@@ -5285,13 +5532,15 @@ def _upsert_goodreads_shelf_items(
         return
     sql = (
         "INSERT INTO goodreads_shelf_items("
-        "shelf, source, title, author, additional_authors, isbn, added_at"
-        ") VALUES(?, ?, ?, ?, ?, ?, ?) "
+        "shelf, source, title, author, additional_authors, isbn, openlibrary_work_id, added_at"
+        ") VALUES(?, ?, ?, ?, ?, ?, ?, ?) "
         "ON CONFLICT(source, title, author) DO UPDATE SET "
         "shelf=excluded.shelf, "
         "additional_authors=COALESCE(NULLIF(excluded.additional_authors, ''), "
         "goodreads_shelf_items.additional_authors), "
         "isbn=COALESCE(NULLIF(excluded.isbn, ''), goodreads_shelf_items.isbn), "
+        "openlibrary_work_id=COALESCE(NULLIF(excluded.openlibrary_work_id, ''), "
+        "goodreads_shelf_items.openlibrary_work_id), "
         "added_at=COALESCE(NULLIF(excluded.added_at, ''), goodreads_shelf_items.added_at), "
         "updated_at=CURRENT_TIMESTAMP"
     )
@@ -5323,7 +5572,32 @@ def _upsert_imported_reads(
 
     normalized_rows: list[tuple] = []
     for raw_item in read_rows:
-        if len(raw_item) == 8:
+        if len(raw_item) == 9:
+            (
+                title,
+                author,
+                additional_authors,
+                rating,
+                read_at,
+                isbn,
+                source,
+                allow_isbn_update,
+                openlibrary_work_id,
+            ) = raw_item
+            normalized_rows.append(
+                (
+                    title,
+                    author,
+                    additional_authors or "",
+                    rating,
+                    read_at or None,
+                    isbn or None,
+                    source,
+                    bool(allow_isbn_update),
+                    book_openlibrary_work_id({"openlibrary_work_id": openlibrary_work_id}),
+                )
+            )
+        elif len(raw_item) == 8:
             (
                 title,
                 author,
@@ -5394,12 +5668,11 @@ def _upsert_imported_reads(
         batch: list[tuple] = []
         while idx < end and _read_promotion_shelf_sources(normalized_rows[idx][6]) == scope:
             item = normalized_rows[idx]
-            add_shelf_delete_key(scope, (item[0], item[1]))
             batch.append(item)
             idx += 1
         prev_touched_len = len(reconciler._touched_items)
-        for matched_pair in reconciler.upsert_import_batch(batch):
-            add_shelf_delete_key(scope, matched_pair)
+        for shelf_delete_key in reconciler.upsert_import_batch(batch):
+            add_shelf_delete_key(scope, shelf_delete_key)
         for touched_incoming in reconciler._touched_items[prev_touched_len:]:
             add_identity_row(
                 scope,
@@ -5408,6 +5681,7 @@ def _upsert_imported_reads(
                     "author": touched_incoming["author"],
                     "additional_authors": touched_incoming["additional_authors"],
                     "isbn": touched_incoming["isbn"],
+                    "openlibrary_work_id": touched_incoming.get("openlibrary_work_id") or "",
                 },
             )
 
@@ -5619,6 +5893,7 @@ def _persist_imported_history(
                         entry["isbn"],
                         entry["source"],
                         bool(entry.get("allow_isbn_update")),
+                        entry.get("openlibrary_work_id") or "",
                     )
                     for entry in parsed_read_entries
                 ],

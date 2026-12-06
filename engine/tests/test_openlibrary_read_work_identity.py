@@ -342,3 +342,105 @@ def test_refresh_read_work_identities_resolves_coauthor_collisions_without_suffi
     assert row("SELECT openlibrary_work_id FROM reads WHERE id=?", (read_suffix,)) == {
         "openlibrary_work_id": ""
     }
+
+
+def test_isbnless_read_with_imported_work_id_is_selected_and_enriched_by_refresh_read_metadata(
+    database, monkeypatch
+):
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+
+    openlibrary_csv = (
+        "Work ID,Title,Authors,ISBN,Bookshelf,My Ratings,RatingsDate\n"
+        "OL45804W,The Left Hand of Darkness,Ursula K. Le Guin,,Already Read,5,2025-02-10\n"
+        ",ISBNless Without Work ID,Ursula K. Le Guin,,Already Read,4,2025-02-11\n"
+    ).encode("utf-8")
+    assert ingestion.import_csv(openlibrary_csv) == {
+        "imported": 2,
+        "source": "openlibrary_csv",
+    }
+
+    due_rows = ingestion._read_metadata_rows()
+    assert [r["title"] for r in due_rows] == ["The Left Hand of Darkness"]
+    assert ingestion.read_metadata_refresh_remaining() == 1
+
+    called_works: list[str] = []
+
+    async def fake_resolve_work_metadata(work_id, *, title="", author="", client=None):
+        called_works.append(work_id)
+        return {
+            "work_id": work_id,
+            "provider": "openlibrary",
+            "provider_id": work_id,
+            "catalog_title": title,
+            "description": "A human envoy visits the winter planet Gethen.",
+            "description_kind": "synopsis",
+            "genres": ["Science fiction", "Hugo Award"],
+            "cover_url": "https://covers.openlibrary.org/b/id/12345-L.jpg",
+            "release_date": "1969",
+            "date_kind": "first_published",
+            "metadata_provenance": {
+                "fetched_at": "2026-01-01T00:00:00+00:00",
+                "fetch_trace": [
+                    {
+                        "provider": "openlibrary",
+                        "provider_id": work_id,
+                        "query_kind": "work",
+                        "status": "matched",
+                        "http_status": 200,
+                        "matched_count": 1,
+                    }
+                ],
+                "fields": {
+                    "description": {
+                        "provider": "openlibrary",
+                        "provider_id": work_id,
+                        "kind": "synopsis",
+                    },
+                    "genres": {
+                        "sources": [
+                            {"provider": "openlibrary", "provider_id": work_id}
+                        ]
+                    },
+                    "cover": {
+                        "provider": "openlibrary",
+                        "provider_id": work_id,
+                    },
+                    "release_date": {
+                        "provider": "openlibrary",
+                        "provider_id": work_id,
+                        "kind": "first_published",
+                    },
+                },
+                "source_payloads": [
+                    {
+                        "provider": "openlibrary",
+                        "provider_id": work_id,
+                        "payload": {
+                            "title": title,
+                            "authors": [author],
+                            "genres": ["Science fiction", "Hugo Award"],
+                        },
+                    }
+                ],
+            },
+        }
+
+    monkeypatch.setattr(
+        ingestion, "resolve_openlibrary_work_metadata", fake_resolve_work_metadata
+    )
+    summary = asyncio.run(ingestion.refresh_read_metadata())
+    assert summary == {"checked": 1, "updated": 1, "lookup_failures": 0, "remaining": 0}
+    assert called_works == ["/works/OL45804W"]
+    cached = row(
+        "SELECT m.verified_work_id, m.identity_provider, m.description "
+        "FROM read_metadata m JOIN reads r ON r.id = m.read_id "
+        "WHERE r.title = 'The Left Hand of Darkness'"
+    )
+    assert cached == {
+        "verified_work_id": "/works/OL45804W",
+        "identity_provider": "openlibrary",
+        "description": "A human envoy visits the winter planet Gethen.",
+    }
+    assert ingestion.read_metadata_refresh_remaining() == 0
+
