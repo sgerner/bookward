@@ -1425,8 +1425,14 @@ _NON_BOOK_HEADING_TITLE_RE = re.compile(
     re.I,
 )
 _ATTRIBUTION_REVIEW_PREFIX_RE = re.compile(
-    r"^(?:(?:audio\s*book|book|featured|starred|mini|quick)\s+review|review|new\s+release|"
-    r"book\s+excerpt|excerpt)\s*[:\-–—]\s*",
+    r"^(?:(?:(?:audio\s*book|book|featured|starred|mini|quick)\s+review|review)"
+    r"(?:\s*[:\-–—]\s*|\s+of\s+)"
+    r"|(?:new\s+release|book\s+excerpt|excerpt)\s*[:\-–—]\s*)",
+    re.I,
+)
+_REVIEW_ONLY_PREFIX_RE = re.compile(
+    r"^(?:(?:audio\s*book|book|featured|starred|mini|quick)\s+review|review)"
+    r"(?:\s*[:\-–—]\s*|\s+of\s+)",
     re.I,
 )
 _ATTRIBUTION_SECONDARY_CONTRIBUTOR_RE = re.compile(
@@ -1675,9 +1681,9 @@ def _split_attributed_book_title(
     return raw_title, _clean_text(raw_author, 300), release_date
 
 
-def _single_heading_blurb_and_cover(heading, source_url):
+def _single_heading_blurb_and_cover(heading, source_url, feed_url=""):
     book_container = _generic_card_container(heading)
-    cover_url = _generic_container_cover(book_container, source_url)
+    cover_url = _generic_container_cover(book_container, source_url, feed_url=feed_url)
     blurb_parts = []
     sibling = heading.find_next_sibling()
     while sibling is not None:
@@ -1703,7 +1709,7 @@ def _single_heading_blurb_and_cover(heading, source_url):
         if hasattr(sibling, "select_one") and sibling.select_one("h1, h2, h3, h4"):
             break
         if not cover_url and sibling.name in ("figure", "div", "p"):
-            cover_url = _generic_container_cover(sibling, source_url)
+            cover_url = _generic_container_cover(sibling, source_url, feed_url=feed_url)
         if sibling.name == "p":
             paragraph = _generic_heading_pair_description(sibling)
             if paragraph:
@@ -1714,9 +1720,10 @@ def _single_heading_blurb_and_cover(heading, source_url):
     return _clean_text(" ".join(blurb_parts), 4000), cover_url
 
 
-def _parse_generic_single_headings(soup, source_url):
+def _parse_generic_single_headings(soup, source_url, feed_url="", max_items=None):
     """Parse single-heading ``Title by Author`` / ``edited by Author`` entries across HTML pages."""
 
+    item_limit = settings.source_max_items if max_items is None else max_items
     items = []
     for heading in soup.select("h2, h3, h4"):
         if heading.find_parent(["nav", "header", "footer", "aside", "form"]) is not None:
@@ -1755,7 +1762,9 @@ def _parse_generic_single_headings(soup, source_url):
         if split is None:
             continue
         parsed_title, author, date_value = split
-        description, cover_url = _single_heading_blurb_and_cover(heading, source_url)
+        description, cover_url = _single_heading_blurb_and_cover(
+            heading, source_url, feed_url=feed_url
+        )
         has_book_evidence = bool(
             title_links
             or full_heading_link is not None
@@ -1804,7 +1813,7 @@ def _parse_generic_single_headings(soup, source_url):
                     },
                     source_url,
                 )
-                if len(items) >= settings.source_max_items:
+                if len(items) >= item_limit:
                     return items
         else:
             href = full_heading_link.get("href", "") if full_heading_link is not None else ""
@@ -1823,7 +1832,7 @@ def _parse_generic_single_headings(soup, source_url):
                 },
                 source_url,
             )
-            if len(items) >= settings.source_max_items:
+            if len(items) >= item_limit:
                 return items
     return items
 
@@ -6010,7 +6019,8 @@ def _merge_book_item(items, item, source_url):
     items.append(normalized)
 
 
-def _parse_jsonld_books(payloads, source_url):
+def _parse_jsonld_books(payloads, source_url, feed_url="", max_items=None):
+    item_limit = settings.source_max_items if max_items is None else max_items
     items = []
     for payload in payloads:
         for value in _iter_jsonld_nodes(payload):
@@ -6024,7 +6034,7 @@ def _parse_jsonld_books(payloads, source_url):
                     "title": _schema_text(value.get("name"), 500),
                     "author": _schema_author(value.get("author")),
                     "description": _schema_text(value.get("description"), 4000),
-                    "cover_url": safe_cover_url(urljoin(source_url, image), source_url) if image else "",
+                    "cover_url": safe_cover_url(urljoin(source_url, image), source_url, feed_url) if image else "",
                     "source_url": _book_metadata_url(value.get("url") or value.get("sameAs") or value.get("@id"), source_url),
                     "isbn13": value.get("isbn13"),
                     "isbn10": value.get("isbn10"),
@@ -6035,7 +6045,7 @@ def _parse_jsonld_books(payloads, source_url):
                 },
                 source_url,
             )
-            if len(items) >= settings.source_max_items:
+            if len(items) >= item_limit:
                 return items
     return items
 
@@ -6046,7 +6056,7 @@ def _html_node_value(node):
     return node.get("content") or node.get("datetime") or node.get_text(" ", strip=True)
 
 
-def _generic_container_cover(container, source_url):
+def _generic_container_cover(container, source_url, feed_url=""):
     if not container:
         return ""
     attributes = (
@@ -6069,7 +6079,7 @@ def _generic_container_cover(container, source_url):
                 image = image.split(",", 1)[0].strip().split(" ", 1)[0]
             if not image or image.startswith("data:"):
                 continue
-            cover = safe_cover_url(urljoin(source_url, image), source_url)
+            cover = safe_cover_url(urljoin(source_url, image), source_url, feed_url)
             if cover:
                 return cover
     return ""
@@ -6103,7 +6113,7 @@ def _container_has_cover_candidate(container):
 
 def _generic_card_container(heading):
     for ancestor in heading.parents:
-        if not ancestor or ancestor.name in ("body", "html"):
+        if not ancestor or ancestor.name in ("body", "html", "[document]"):
             break
         classes = {str(value).casefold() for value in (ancestor.get("class") or [])}
         if ancestor.name == "td" and "starredreview-grid" in classes:
@@ -6127,14 +6137,20 @@ def _generic_card_container(heading):
             {"book", "book-card", "book-item", "book-listing", "book-blurb", "card", "listing"}
         ):
             return ancestor
-    if heading.parent and heading.parent.select_one(".author-name, [itemprop='author']"):
-        return heading.parent
+    parent = heading.parent
+    if (
+        parent
+        and parent.name not in ("body", "html", "[document]", "main", "section")
+        and len(parent.select("h1, h2, h3, h4")) <= 2
+        and parent.select_one(".author-name, [itemprop='author']")
+    ):
+        return parent
     return None
 
 
 def _has_generic_book_semantics(heading):
     for ancestor in [heading, *heading.parents]:
-        if not ancestor or ancestor.name in ("body", "html"):
+        if not ancestor or ancestor.name in ("body", "html", "[document]"):
             break
         classes = {str(value).casefold() for value in (ancestor.get("class") or [])}
         itemtype = str(ancestor.get("itemtype") or "").casefold()
@@ -6145,7 +6161,8 @@ def _has_generic_book_semantics(heading):
     return False
 
 
-def _parse_generic_book_cards(soup, source_url):
+def _parse_generic_book_cards(soup, source_url, feed_url="", max_items=None):
+    item_limit = settings.source_max_items if max_items is None else max_items
     items = []
     for heading in soup.select(
         "h1.book-title, h2.book-title, h3.book-title, h4.book-title, "
@@ -6185,7 +6202,7 @@ def _parse_generic_book_cards(soup, source_url):
                 "title": title,
                 "author": author,
                 "description": description,
-                "cover_url": _generic_container_cover(container, source_url),
+                "cover_url": _generic_container_cover(container, source_url, feed_url=feed_url),
                 "source_url": metadata_url(urljoin(source_url, href), source_url),
                 "release_date": _date_value(raw_date),
                 "date_kind": _date_kind(raw_date),
@@ -6193,7 +6210,7 @@ def _parse_generic_book_cards(soup, source_url):
             },
             source_url,
         )
-        if len(items) >= settings.source_max_items:
+        if len(items) >= item_limit:
             break
     return items
 
@@ -6260,7 +6277,8 @@ def _generic_author_from_line(value):
     return author
 
 
-def _parse_generic_heading_pairs(soup, source_url):
+def _parse_generic_heading_pairs(soup, source_url, feed_url="", max_items=None):
+    item_limit = settings.source_max_items if max_items is None else max_items
     items = []
     for heading in soup.select("h2, h3, h4"):
         heading_classes = {str(value).casefold() for value in (heading.get("class") or [])}
@@ -6295,7 +6313,7 @@ def _parse_generic_heading_pairs(soup, source_url):
                 "title": title,
                 "author": author,
                 "description": description,
-                "cover_url": _generic_container_cover(book_container, source_url),
+                "cover_url": _generic_container_cover(book_container, source_url, feed_url=feed_url),
                 "source_url": metadata_url(urljoin(source_url, href), source_url),
                 "isbn": isbn,
                 "release_date": None,
@@ -6304,22 +6322,125 @@ def _parse_generic_heading_pairs(soup, source_url):
             },
             source_url,
         )
-        if len(items) >= settings.source_max_items:
+        if len(items) >= item_limit:
             break
     return items
 
 
-def _parse_generic_html(soup, source_url):
-    items = _parse_generic_book_cards(soup, source_url)
-    for item in _parse_generic_heading_pairs(soup, source_url):
+def _parse_generic_html(soup, source_url, feed_url="", max_items=None):
+    item_limit = settings.source_max_items if max_items is None else max_items
+    items = _parse_generic_book_cards(
+        soup, source_url, feed_url=feed_url, max_items=item_limit
+    )
+    for item in _parse_generic_heading_pairs(
+        soup, source_url, feed_url=feed_url, max_items=item_limit
+    ):
         _merge_book_item(items, item, source_url)
-        if len(items) >= settings.source_max_items:
-            return items[: settings.source_max_items]
-    for item in _parse_generic_single_headings(soup, source_url):
+        if len(items) >= item_limit:
+            return items[:item_limit]
+    for item in _parse_generic_single_headings(
+        soup, source_url, feed_url=feed_url, max_items=item_limit
+    ):
         _merge_book_item(items, item, source_url)
-        if len(items) >= settings.source_max_items:
+        if len(items) >= item_limit:
             break
-    return items[: settings.source_max_items]
+    return items[:item_limit]
+
+
+_HTML_TAG_START_RE = re.compile(r"<[a-zA-Z!/]")
+
+
+def _unescape_feed_html_fragment(raw_value: str) -> str:
+    current = raw_value
+    for _ in range(3):
+        unescaped = html.unescape(current)
+        if unescaped == current:
+            break
+        current = unescaped
+    return current
+
+
+def _extract_html_fragment_books(
+    html_text: str,
+    entry_url: str,
+    *,
+    feed_url: str = "",
+    max_items: int | None = None,
+) -> list[dict]:
+    item_limit = settings.source_max_items if max_items is None else max_items
+    soup = BeautifulSoup(html_text, "html.parser")
+    payloads = []
+    for node in soup.select('script[type="application/ld+json"]'):
+        try:
+            payloads.append(json.loads(node.string or node.get_text() or "null"))
+        except json.JSONDecodeError:
+            continue
+    items = _parse_jsonld_books(
+        payloads, entry_url, feed_url=feed_url, max_items=item_limit
+    )
+    if len(items) < item_limit:
+        for item in _parse_generic_html(
+            soup, entry_url, feed_url=feed_url, max_items=item_limit
+        ):
+            _merge_book_item(items, item, entry_url)
+            if len(items) >= item_limit:
+                break
+    return items[:item_limit]
+
+
+def _parse_entry_html_books(
+    fragments: Iterable[object],
+    entry_url: str,
+    *,
+    feed_url: str = "",
+    max_items: int | None = None,
+) -> list[dict]:
+    item_limit = settings.source_max_items if max_items is None else max_items
+    if item_limit <= 0:
+        return []
+    target_url = metadata_url(entry_url, feed_url)
+    extracted: list[dict] = []
+    seen_fragments: set[str] = set()
+    for raw_fragment in fragments:
+        if not isinstance(raw_fragment, str):
+            continue
+        trimmed = raw_fragment.strip()
+        if not trimmed or trimmed in seen_fragments:
+            continue
+        seen_fragments.add(trimmed)
+        if "<" not in trimmed and "&" not in trimmed:
+            continue
+        if _HTML_TAG_START_RE.search(trimmed):
+            fragment_books = _extract_html_fragment_books(
+                trimmed,
+                target_url,
+                feed_url=feed_url,
+                max_items=item_limit,
+            )
+            if not fragment_books and "&" in trimmed:
+                unescaped = _unescape_feed_html_fragment(trimmed)
+                if unescaped != trimmed and _HTML_TAG_START_RE.search(unescaped):
+                    fragment_books = _extract_html_fragment_books(
+                        unescaped,
+                        target_url,
+                        feed_url=feed_url,
+                        max_items=item_limit,
+                    )
+        else:
+            unescaped = _unescape_feed_html_fragment(trimmed)
+            if not _HTML_TAG_START_RE.search(unescaped):
+                continue
+            fragment_books = _extract_html_fragment_books(
+                unescaped,
+                target_url,
+                feed_url=feed_url,
+                max_items=item_limit,
+            )
+        for book in fragment_books:
+            _merge_book_item(extracted, book, target_url)
+            if len(extracted) >= item_limit:
+                return extracted[:item_limit]
+    return extracted[:item_limit]
 
 def _strip_url_fragment(url: str) -> str:
     try:
@@ -6700,11 +6821,54 @@ def _normalize_xml_byline_author(raw_value: object) -> str:
     return cleaned
 
 
-def _xml_entry_title_and_author(entry, source_url: str) -> tuple[str, str]:
+def _strip_feed_review_prefix(raw_title: str) -> tuple[str, bool]:
+    cleaned = _strip_outer_quotes(raw_title)
+    if not cleaned:
+        return "", False
+    review_only_match = _REVIEW_ONLY_PREFIX_RE.match(cleaned)
+    prefix_match = _ATTRIBUTION_REVIEW_PREFIX_RE.match(cleaned)
+    if not prefix_match:
+        return cleaned, False
+    candidate = _strip_outer_quotes(cleaned[prefix_match.end() :].strip())
+    if not _is_plausible_attributed_title(candidate):
+        return cleaned, False
+    return candidate, bool(review_only_match)
+
+
+def _xml_entry_has_explicit_book_fields(entry) -> bool:
+    if _clean_xml_text(entry.get("book_title"), 500):
+        return True
+    for book_author_field in ("book_author_name", "author_name", "book_author"):
+        if _normalize_xml_byline_author(entry.get(book_author_field)):
+            return True
+    if _clean_xml_text(entry.get("book_description"), 4000):
+        return True
+    if _clean_xml_text(entry.get("book_published"), 40):
+        return True
+    for image_field in (
+        "book_large_image_url",
+        "book_medium_image_url",
+        "book_image_url",
+        "book_small_image_url",
+    ):
+        if str(entry.get(image_field) or "").strip():
+            return True
+    isbn13, isbn10 = isbn_parts(
+        *(entry.get(key) for key in ("isbn13", "isbn10", "isbn", "book_isbn", "prism_isbn"))
+    )
+    return bool(isbn13 or isbn10)
+
+
+def _resolve_xml_entry_title_and_author(
+    entry,
+    source_url: str,
+    *,
+    allow_byline: bool = True,
+) -> tuple[str, str, str | None, bool]:
     raw_book_title = _clean_xml_text(entry.get("book_title"), 500)
     raw_title = raw_book_title or _clean_xml_text(entry.get("title"), 500)
     if not raw_title:
-        return "", "Unknown author"
+        return "", "Unknown author", None, False
 
     for book_author_field in ("book_author_name", "author_name", "book_author"):
         explicit_book_author = _normalize_xml_byline_author(entry.get(book_author_field))
@@ -6713,12 +6877,25 @@ def _xml_entry_title_and_author(entry, source_url: str) -> tuple[str, str]:
                 raw_title, source_url, allow_single_word_author=True
             )
             if split and normalize_key(split[1], "") == normalize_key(explicit_book_author, ""):
-                return split[0], explicit_book_author
-            return _strip_outer_quotes(raw_title), explicit_book_author
+                return split[0], explicit_book_author, split[2], True
+            cleaned_title = (
+                _strip_outer_quotes(raw_title)
+                if raw_book_title
+                else _strip_feed_review_prefix(raw_title)[0]
+            )
+            return cleaned_title, explicit_book_author, None, True
 
     split = _split_attributed_book_title(raw_title, source_url, allow_single_word_author=False)
     if split is not None:
-        return split[0], split[1]
+        return split[0], split[1], split[2], True
+
+    cleaned_title, had_review_only_prefix = (
+        (_strip_outer_quotes(raw_title), False)
+        if raw_book_title
+        else _strip_feed_review_prefix(raw_title)
+    )
+    if not allow_byline or had_review_only_prefix:
+        return cleaned_title, "Unknown author", None, bool(raw_book_title)
 
     byline = _normalize_xml_byline_author(entry.get("author"))
     if not byline:
@@ -6731,22 +6908,97 @@ def _xml_entry_title_and_author(entry, source_url: str) -> tuple[str, str]:
             names = [name for name in names if name]
             if names:
                 byline = ", ".join(dict.fromkeys(names))[:300]
-    return _strip_outer_quotes(raw_title), (byline or "Unknown author")
+    return cleaned_title, (byline or "Unknown author"), None, bool(raw_book_title)
 
 
-def _parse_xml_feed_items(entries, source_url: str):
-    items = []
-    for entry in entries[: settings.source_max_items]:
-        title, author = _xml_entry_title_and_author(entry, source_url)
-        if not title:
-            continue
+def _xml_entry_title_and_author(entry, source_url: str) -> tuple[str, str]:
+    title, author, _, _ = _resolve_xml_entry_title_and_author(entry, source_url)
+    return title, author
+
+
+def _parse_xml_feed_items(entries, source_url: str, *, feed_link: str = ""):
+    max_items = int(settings.source_max_items)
+    if max_items <= 0:
+        return []
+    entry_scan_limit = max(max_items, 50)
+    html_item_probe_limit = max(max_items, 2)
+    prepared_entries = []
+    has_roundup_entries = False
+    is_editorial_feed = _is_editorial_source(source_url) or _is_editorial_source(feed_link)
+
+    for entry in entries[:entry_scan_limit]:
         entry_source_url = metadata_url(
             urljoin(source_url, str(entry.get("link"))) if entry.get("link") else "",
             source_url,
         )
+        if not is_editorial_feed and _is_editorial_source(entry_source_url):
+            is_editorial_feed = True
+        has_explicit_fields = _xml_entry_has_explicit_book_fields(entry)
+        extracted_books: list[dict] = []
+        if not has_explicit_fields:
+            html_fragments = [
+                *(
+                    block.get("value")
+                    for block in (entry.get("content") or [])
+                    if isinstance(block, dict) and block.get("value")
+                ),
+                entry.get("summary"),
+                entry.get("description"),
+            ]
+            extracted_books = _parse_entry_html_books(
+                html_fragments,
+                entry_source_url or source_url,
+                feed_url=source_url,
+                max_items=html_item_probe_limit,
+            )
+            if len(extracted_books) > 1:
+                has_roundup_entries = True
+        prepared_entries.append((entry, entry_source_url, has_explicit_fields, extracted_books))
+
+    skip_unattributed_headlines = has_roundup_entries or is_editorial_feed
+    items: list[dict] = []
+    for entry, entry_source_url, has_explicit_fields, extracted_books in prepared_entries:
+        if len(items) >= max_items:
+            break
+        entry_genres = _xml_entry_genres(entry)
+        if extracted_books:
+            is_single_book_entry = len(extracted_books) == 1
+            entry_cover = (
+                _xml_entry_cover_url(entry, source_url, entry_source_url)
+                if is_single_book_entry
+                else ""
+            )
+            entry_description = _xml_entry_description(entry) if is_single_book_entry else ""
+            for book in extracted_books:
+                merged_book = dict(book)
+                if not merged_book.get("genres") and entry_genres:
+                    merged_book["genres"] = list(entry_genres)
+                if is_single_book_entry:
+                    if not merged_book.get("cover_url") and entry_cover:
+                        merged_book["cover_url"] = entry_cover
+                    if not merged_book.get("description") and entry_description:
+                        merged_book["description"] = entry_description
+                _merge_book_item(items, merged_book, entry_source_url or source_url)
+                if len(items) >= max_items:
+                    break
+            continue
+
+        title, author, split_release_date, is_attributed = _resolve_xml_entry_title_and_author(
+            entry,
+            entry_source_url or source_url,
+            allow_byline=not skip_unattributed_headlines,
+        )
+        if not title:
+            continue
+        if skip_unattributed_headlines and not is_attributed and not has_explicit_fields:
+            continue
         book_published_raw = _clean_xml_text(entry.get("book_published"), 40)
-        release_date = _date_value(book_published_raw) if book_published_raw else None
-        date_kind = _date_kind(book_published_raw) if release_date else ""
+        release_date = _date_value(book_published_raw) if book_published_raw else split_release_date
+        date_kind = (
+            _date_kind(book_published_raw)
+            if (book_published_raw and release_date)
+            else ("day" if split_release_date else "")
+        )
         item = _with_source_isbn(
             {
                 "title": title[:500],
@@ -6756,15 +7008,18 @@ def _parse_xml_feed_items(entries, source_url: str):
                 "source_url": entry_source_url,
                 "release_date": release_date,
                 "date_kind": date_kind,
-                "genres": _xml_entry_genres(entry),
+                "genres": entry_genres,
             },
             [
                 entry.get(key)
                 for key in ("isbn13", "isbn10", "isbn", "book_isbn", "prism_isbn")
             ],
         )
-        items.append(item)
-    return items
+        if skip_unattributed_headlines:
+            _merge_book_item(items, item, entry_source_url or source_url)
+        else:
+            items.append(item)
+    return items[:max_items]
 
 
 def _json_feed_author(node: object) -> str:
@@ -6817,7 +7072,103 @@ def _json_feed_item_url(value: object, base_url: str) -> str:
     return metadata_url(candidate)
 
 
+def _json_feed_entry_genres(entry: dict) -> list[str]:
+    raw_tags = entry.get("tags")
+    if isinstance(raw_tags, (list, tuple)):
+        candidates = raw_tags
+    elif isinstance(raw_tags, str):
+        candidates = [raw_tags]
+    else:
+        return []
+    filtered: list[str] = []
+    for raw in candidates:
+        cleaned = _clean_text(raw, 80) if isinstance(raw, str) else ""
+        if cleaned and " ".join(cleaned.casefold().split()) not in _XML_NOISE_TAGS:
+            filtered.append(cleaned)
+    return normalize_subjects(filtered, limit=METADATA_GENRE_LIMIT)
+
+
+def _json_entry_has_explicit_book_fields(entry: dict) -> bool:
+    if isinstance(entry.get("book_title"), str) and _clean_text(entry.get("book_title"), 500):
+        return True
+    for book_author_field in ("book_author_name", "author_name", "book_author"):
+        if _normalize_xml_byline_author(entry.get(book_author_field)):
+            return True
+    isbn13, isbn10 = isbn_parts(
+        entry.get("isbn13"),
+        entry.get("isbn10"),
+        entry.get("isbn"),
+    )
+    return bool(isbn13 or isbn10)
+
+
+def _resolve_json_entry_title_and_author(
+    entry: dict,
+    feed_author: str,
+    source_url: str,
+    *,
+    allow_byline: bool = True,
+) -> tuple[str, str, str | None, bool]:
+    raw_book_title = (
+        _clean_text(entry.get("book_title"), 500)
+        if isinstance(entry.get("book_title"), str)
+        else ""
+    )
+    raw_entry_title = entry.get("title")
+    raw_title = raw_book_title or (
+        _clean_text(raw_entry_title, 500) if isinstance(raw_entry_title, str) else ""
+    )
+    if not raw_title:
+        return "", "Unknown author", None, False
+
+    for book_author_field in ("book_author_name", "author_name", "book_author"):
+        explicit_book_author = _normalize_xml_byline_author(entry.get(book_author_field))
+        if explicit_book_author:
+            split = _split_attributed_book_title(
+                raw_title, source_url, allow_single_word_author=True
+            )
+            if split and normalize_key(split[1], "") == normalize_key(explicit_book_author, ""):
+                return split[0], explicit_book_author, split[2], True
+            cleaned_title = (
+                _strip_outer_quotes(raw_title)
+                if raw_book_title
+                else _strip_feed_review_prefix(raw_title)[0]
+            )
+            return cleaned_title, explicit_book_author, None, True
+
+    split = _split_attributed_book_title(raw_title, source_url, allow_single_word_author=False)
+    if split is not None:
+        return split[0], split[1], split[2], True
+
+    cleaned_title, had_review_only_prefix = (
+        (_strip_outer_quotes(raw_title), False)
+        if raw_book_title
+        else _strip_feed_review_prefix(raw_title)
+    )
+    if not allow_byline or had_review_only_prefix:
+        return cleaned_title, "Unknown author", None, bool(raw_book_title)
+
+    byline = _json_feed_author(entry) or feed_author
+    if byline and _UNKNOWN_SOURCE_AUTHOR_RE.fullmatch(byline):
+        byline = ""
+    return cleaned_title, (byline or "Unknown author"), None, bool(raw_book_title)
+
+
+def _json_feed_entry_cover_url(entry: dict, base_url: str) -> str:
+    for raw_image in (entry.get("image"), entry.get("banner_image")):
+        if isinstance(raw_image, str) and raw_image.strip():
+            candidate_image = raw_image.strip()
+            if not candidate_image.startswith("data:"):
+                cover_url = safe_cover_url(urljoin(base_url, candidate_image), base_url)
+                if cover_url:
+                    return cover_url
+    return ""
+
+
 def _parse_json_feed_items(payload: dict, source_url: str) -> list[dict]:
+    max_items = int(settings.source_max_items)
+    if max_items <= 0:
+        return []
     raw_items = payload.get("items") if isinstance(payload, dict) else None
     if not isinstance(raw_items, list):
         return []
@@ -6827,58 +7178,133 @@ def _parse_json_feed_items(payload: dict, source_url: str) -> list[dict]:
         or metadata_url(payload.get("feed_url"))
         or metadata_url(payload.get("home_page_url"))
     )
-    items: list[dict] = []
+    entry_scan_limit = max(max_items, 50)
+    html_item_probe_limit = max(max_items, 2)
+    prepared_entries = []
+    has_roundup_entries = False
+    is_editorial_feed = any(
+        _is_editorial_source(candidate)
+        for candidate in (
+            source_url,
+            base_url,
+            str(payload.get("feed_url") or ""),
+            str(payload.get("home_page_url") or ""),
+        )
+        if candidate
+    )
+
     for entry in raw_items:
         if not isinstance(entry, dict):
             continue
-        raw_title = entry.get("title")
-        title = _clean_text(raw_title, 500) if isinstance(raw_title, str) else ""
-        if not title:
-            continue
-        author = _json_feed_author(entry) or feed_author or "Unknown author"
+        if len(prepared_entries) >= entry_scan_limit:
+            break
         resolved_url = _json_feed_item_url(entry.get("url"), base_url)
         resolved_external_url = _json_feed_item_url(entry.get("external_url"), base_url)
         item_source_url = resolved_url or resolved_external_url or metadata_url(source_url)
-        cover_url = ""
-        for raw_image in (entry.get("image"), entry.get("banner_image")):
-            if isinstance(raw_image, str) and raw_image.strip():
-                candidate_image = raw_image.strip()
-                if not candidate_image.startswith("data:"):
-                    cover_url = safe_cover_url(urljoin(base_url, candidate_image), base_url)
-                    if cover_url:
-                        break
-        raw_tags = entry.get("tags")
-        genres = normalize_subjects(
-            raw_tags if isinstance(raw_tags, (list, tuple, str)) else [],
-            limit=METADATA_GENRE_LIMIT,
+        entry_parse_url = item_source_url or base_url
+        if not is_editorial_feed and _is_editorial_source(entry_parse_url):
+            is_editorial_feed = True
+        has_explicit_fields = _json_entry_has_explicit_book_fields(entry)
+        extracted_books: list[dict] = []
+        if not has_explicit_fields:
+            extracted_books = _parse_entry_html_books(
+                (entry.get("content_html"), entry.get("summary")),
+                entry_parse_url,
+                feed_url=base_url,
+                max_items=html_item_probe_limit,
+            )
+            if len(extracted_books) > 1:
+                has_roundup_entries = True
+        prepared_entries.append(
+            (
+                entry,
+                item_source_url,
+                entry_parse_url,
+                resolved_external_url,
+                has_explicit_fields,
+                extracted_books,
+            )
         )
+
+    skip_unattributed_headlines = has_roundup_entries or is_editorial_feed
+    items: list[dict] = []
+    for (
+        entry,
+        item_source_url,
+        entry_parse_url,
+        resolved_external_url,
+        has_explicit_fields,
+        extracted_books,
+    ) in prepared_entries:
+        if len(items) >= max_items:
+            break
+        genres = _json_feed_entry_genres(entry)
+        if extracted_books:
+            is_single_book_entry = len(extracted_books) == 1
+            entry_cover = _json_feed_entry_cover_url(entry, base_url) if is_single_book_entry else ""
+            entry_description = _json_feed_description(entry) if is_single_book_entry else ""
+            external_isbns = (
+                isbn_parts_from_source((), resolved_external_url)
+                if is_single_book_entry and resolved_external_url
+                else ("", "")
+            )
+            for book in extracted_books:
+                merged_book = dict(book)
+                if not merged_book.get("genres") and genres:
+                    merged_book["genres"] = list(genres)
+                if is_single_book_entry:
+                    if not merged_book.get("cover_url") and entry_cover:
+                        merged_book["cover_url"] = entry_cover
+                    if not merged_book.get("description") and entry_description:
+                        merged_book["description"] = entry_description
+                    if not merged_book.get("isbn13") and not merged_book.get("isbn10"):
+                        merged_book = _with_source_isbn(merged_book, external_isbns)
+                _merge_book_item(items, merged_book, entry_parse_url)
+                if len(items) >= max_items:
+                    break
+            continue
+
+        title, author, split_release_date, is_attributed = _resolve_json_entry_title_and_author(
+            entry,
+            feed_author,
+            entry_parse_url,
+            allow_byline=not skip_unattributed_headlines,
+        )
+        if not title:
+            continue
+        if skip_unattributed_headlines and not is_attributed and not has_explicit_fields:
+            continue
+        cover_url = _json_feed_entry_cover_url(entry, base_url)
         raw_published = entry.get("date_published")
         release_date, date_kind = _schema_release(
             raw_published if isinstance(raw_published, str) else ""
         )
-        items.append(
-            _with_source_isbn(
-                {
-                    "title": title,
-                    "author": author,
-                    "description": _json_feed_description(entry),
-                    "cover_url": cover_url,
-                    "source_url": item_source_url,
-                    "release_date": release_date,
-                    "date_kind": date_kind,
-                    "genres": genres,
-                },
-                [
-                    entry.get("isbn13"),
-                    entry.get("isbn10"),
-                    entry.get("isbn"),
-                    *isbn_parts_from_source((), resolved_external_url),
-                ],
-            )
+        if not release_date and split_release_date:
+            release_date = split_release_date
+            date_kind = "day"
+        item = _with_source_isbn(
+            {
+                "title": title,
+                "author": author,
+                "description": _json_feed_description(entry),
+                "cover_url": cover_url,
+                "source_url": item_source_url,
+                "release_date": release_date,
+                "date_kind": date_kind,
+                "genres": genres,
+            },
+            [
+                entry.get("isbn13"),
+                entry.get("isbn10"),
+                entry.get("isbn"),
+                *isbn_parts_from_source((), resolved_external_url),
+            ],
         )
-        if len(items) >= settings.source_max_items:
-            break
-    return items
+        if skip_unattributed_headlines:
+            _merge_book_item(items, item, entry_parse_url)
+        else:
+            items.append(item)
+    return items[:max_items]
 
 
 def parse_book_items(content: bytes, content_type: str, source_url: str):
@@ -6889,13 +7315,10 @@ def parse_book_items(content: bytes, content_type: str, source_url: str):
         or "atom" in lowered_type
         or content.lstrip().startswith((b"<?xml", b"<rss", b"<feed", b"<rdf:"))
     ):
-        apple_xml_images = (
-            _extract_apple_xml_images(content)
-            if _is_apple_source(source_url)
-            else []
-        )
-        feed = feedparser.parse(content)
-        if _is_apple_source(source_url):
+        is_apple = _is_apple_source(source_url)
+        apple_xml_images = _extract_apple_xml_images(content) if is_apple else []
+        feed = feedparser.parse(content, sanitize_html=is_apple)
+        if is_apple:
             entries = [
                 {**entry, "im:image": apple_xml_images[index]}
                 if isinstance(entry, dict)
@@ -6905,7 +7328,13 @@ def parse_book_items(content: bytes, content_type: str, source_url: str):
                 for index, entry in enumerate(feed.entries)
             ]
             return _parse_apple_entries(entries, source_url)
-        return _parse_xml_feed_items(feed.entries, source_url)
+        feed_header = getattr(feed, "feed", None)
+        feed_link = (
+            str(feed_header.get("link") or "")
+            if isinstance(feed_header, dict)
+            else ""
+        )
+        return _parse_xml_feed_items(feed.entries, source_url, feed_link=feed_link)
     payloads = []
     soup = None
     if "json" in lowered_type or "javascript" in lowered_type:
