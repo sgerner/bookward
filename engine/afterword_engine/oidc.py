@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
 import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -27,6 +28,7 @@ from .http_bounds import (
     UnsupportedContentTypeError,
     stream_json_async,
 )
+from .security import redact_url, resolve_public_target, sanitize_pinned_error_message
 
 LOGGER = logging.getLogger(__name__)
 
@@ -35,6 +37,7 @@ ALLOWED_ID_TOKEN_ALGORITHMS: tuple[str, ...] = ("RS256", "ES256", "PS256", "EdDS
 DISCOVERY_TIMEOUT_SECONDS = 10.0
 TOKEN_TIMEOUT_SECONDS = 15.0
 JWKS_TIMEOUT_SECONDS = 15.0
+USERINFO_TIMEOUT_SECONDS = 10.0
 
 RegistryScope = tuple[str, int, int]
 IssuerCacheKey = tuple[RegistryScope, str]
@@ -144,6 +147,7 @@ def build_authorization_url(
     nonce: str,
     code_challenge: str,
     intent: str,
+    prompt: str | None = None,
 ) -> str:
     query_values: dict[str, str] = {
         "client_id": settings.oidc_client_id,
@@ -158,6 +162,8 @@ def build_authorization_url(
     if intent == "enroll":
         query_values["prompt"] = "login"
         query_values["max_age"] = str(identity_store.ENROLLMENT_VERIFICATION_MINUTES * 60)
+    elif prompt == "select_account":
+        query_values["prompt"] = "select_account"
     parsed_endpoint = urlparse(authorization_endpoint)
     query = urlencode(
         {**dict(parse_qsl(parsed_endpoint.query, keep_blank_values=True)), **query_values}
@@ -182,6 +188,20 @@ def _validate_discovery_payload(
         )
     for field in ("authorization_endpoint", "token_endpoint", "jwks_uri"):
         if not valid_oidc_url(metadata[field], allow_local_http=allow_local_http):
+            raise CodedHTTPException(
+                502,
+                "The SSO provider returned an insecure endpoint",
+                code="oidc_provider_error",
+            )
+    if "userinfo_endpoint" in metadata and metadata["userinfo_endpoint"] is not None:
+        userinfo_endpoint = metadata["userinfo_endpoint"]
+        if not isinstance(userinfo_endpoint, str) or not userinfo_endpoint:
+            raise CodedHTTPException(
+                502,
+                "The SSO provider returned invalid discovery metadata",
+                code="oidc_provider_error",
+            )
+        if not valid_oidc_url(userinfo_endpoint, allow_local_http=allow_local_http):
             raise CodedHTTPException(
                 502,
                 "The SSO provider returned an insecure endpoint",
@@ -322,8 +342,72 @@ class OidcClient:
         endpoint_kind: str,
         auth: tuple[str, str] | None = None,
         data: dict[str, str] | None = None,
+        headers: dict[str, str] | None = None,
+        pin_public_target: bool = False,
+        allow_local_http: bool = False,
     ) -> Any:
         max_bytes = self._max_bytes()
+        target_url: httpx.URL | str = url
+        request_headers: dict[str, str] | None = dict(headers) if headers else None
+        extensions: dict[str, Any] | None = None
+        pinned_address = ""
+        pinned_hostname = ""
+        original_url: httpx.URL | None = None
+
+        if pin_public_target:
+            parsed = urlparse(url)
+            is_local_http = (
+                allow_local_http
+                and parsed.scheme == "http"
+                and parsed.hostname in {"localhost", "127.0.0.1"}
+            )
+            if not is_local_http:
+                original_url = httpx.URL(url)
+                try:
+                    _, pinned_address, pinned_hostname = await asyncio.to_thread(
+                        resolve_public_target,
+                        str(original_url),
+                        allow_http=False,
+                    )
+                except ValueError as exc:
+                    if str(exc) in {
+                        "Host could not be resolved",
+                        "Host did not resolve to an address",
+                    }:
+                        raise CodedHTTPException(
+                            502,
+                            "The SSO provider could not be reached",
+                            code="oidc_provider_unavailable",
+                        ) from exc
+                    raise CodedHTTPException(
+                        502,
+                        "The SSO provider returned an insecure endpoint",
+                        code="oidc_provider_error",
+                    ) from exc
+                connect_host = (
+                    f"[{pinned_address}]"
+                    if ":" in pinned_address and not pinned_address.startswith("[")
+                    else pinned_address
+                )
+                target_url = original_url.copy_with(host=connect_host)
+                default_port = 443 if original_url.scheme == "https" else 80
+                host_display = (
+                    f"[{pinned_hostname}]" if ":" in pinned_hostname else pinned_hostname
+                )
+                host_header = (
+                    host_display
+                    if original_url.port in (None, default_port)
+                    else f"{host_display}:{original_url.port}"
+                )
+                request_headers = {**(request_headers or {}), "Host": host_header}
+                try:
+                    ipaddress.ip_address(pinned_hostname)
+                    is_ip_literal = True
+                except ValueError:
+                    is_ip_literal = False
+                if original_url.scheme == "https" and not is_ip_literal:
+                    extensions = {"sni_hostname": pinned_hostname}
+
         try:
             async with httpx.AsyncClient(
                 timeout=timeout_seconds,
@@ -333,22 +417,48 @@ class OidcClient:
                 request_kwargs: dict[str, Any] = {}
                 if data is not None:
                     request_kwargs["data"] = data
+                if request_headers is not None:
+                    request_kwargs["headers"] = request_headers
+                if extensions is not None:
+                    request_kwargs["extensions"] = extensions
                 stream_kwargs: dict[str, Any] = {}
                 if auth is not None:
                     stream_kwargs["auth"] = auth
-                _response, payload = await stream_json_async(
-                    client,
-                    method,
-                    url,
-                    max_bytes=max_bytes,
-                    allowed_content_types=OIDC_JSON_CONTENT_TYPES,
-                    allow_missing_content_type=False,
-                    content_type_error="The SSO provider returned an unsupported content type",
-                    size_error="The SSO provider response exceeded the maximum allowed size",
-                    **stream_kwargs,
-                    **request_kwargs,
-                )
-                return payload
+                public_request: httpx.Request | None = None
+                if original_url is not None:
+                    public_request = client.build_request(
+                        method, redact_url(str(original_url))
+                    )
+                    stream_kwargs["public_request"] = public_request
+                try:
+                    _response, payload = await stream_json_async(
+                        client,
+                        method,
+                        target_url,
+                        max_bytes=max_bytes,
+                        allowed_content_types=OIDC_JSON_CONTENT_TYPES,
+                        allow_missing_content_type=False,
+                        content_type_error="The SSO provider returned an unsupported content type",
+                        size_error="The SSO provider response exceeded the maximum allowed size",
+                        **stream_kwargs,
+                        **request_kwargs,
+                    )
+                    return payload
+                except httpx.RequestError as exc:
+                    if public_request is not None:
+                        sanitized = sanitize_pinned_error_message(
+                            exc,
+                            address=pinned_address,
+                            hostname=pinned_hostname,
+                        )
+                        try:
+                            rewritten = type(exc)(sanitized, request=public_request)
+                        except TypeError:
+                            rewritten = httpx.RequestError(
+                                sanitized, request=public_request
+                            )
+                        raise rewritten from None
+                    raise
         except ResponseTooLargeError as exc:
             raise CodedHTTPException(
                 502,
@@ -381,7 +491,9 @@ class OidcClient:
                     "Too many SSO requests. Try again shortly.",
                     code="rate_limited",
                 ) from exc
-            if endpoint_kind == "token" and status_code in {400, 401}:
+            if (endpoint_kind == "token" and status_code in {400, 401}) or (
+                endpoint_kind == "userinfo" and status_code in {400, 401, 403}
+            ):
                 raise CodedHTTPException(
                     401,
                     "The SSO provider could not verify this sign-in",
@@ -640,7 +752,101 @@ class OidcClient:
                     code="stale_auth_time",
                 )
 
+        if purpose in {"login", "link"}:
+            claims = await self._enrich_claims_from_userinfo(
+                config=config,
+                metadata=metadata,
+                tokens=tokens,
+                claims=claims,
+                subject=subject,
+            )
+
         return config.issuer, claims
+
+    async def _enrich_claims_from_userinfo(
+        self,
+        *,
+        config: OidcConfig,
+        metadata: dict[str, Any],
+        tokens: dict[str, Any],
+        claims: dict[str, Any],
+        subject: str,
+    ) -> dict[str, Any]:
+        has_email = isinstance(claims.get("email"), str) and bool(claims["email"].strip())
+        has_display_name = any(
+            isinstance(claims.get(field), str) and bool(claims[field].strip())
+            for field in ("name", "preferred_username")
+        )
+        if has_email and has_display_name:
+            return claims
+
+        userinfo_endpoint = metadata.get("userinfo_endpoint")
+        if not isinstance(userinfo_endpoint, str) or not userinfo_endpoint:
+            return claims
+
+        raw_access_token = tokens.get("access_token")
+        if raw_access_token is None:
+            return claims
+        if not isinstance(raw_access_token, str):
+            raise CodedHTTPException(
+                502,
+                "The SSO provider returned an invalid token response",
+                code="oidc_provider_error",
+            )
+        access_token = raw_access_token.strip()
+        if not access_token:
+            return claims
+        if any(ord(character) < 32 or ord(character) == 127 for character in access_token):
+            raise CodedHTTPException(
+                502,
+                "The SSO provider returned an invalid token response",
+                code="oidc_provider_error",
+            )
+
+        userinfo = await self._request_json(
+            "GET",
+            userinfo_endpoint,
+            timeout_seconds=USERINFO_TIMEOUT_SECONDS,
+            endpoint_kind="userinfo",
+            headers={"Authorization": f"Bearer {access_token}"},
+            pin_public_target=True,
+            allow_local_http=config.allow_local_http,
+        )
+        if not isinstance(userinfo, dict):
+            raise CodedHTTPException(
+                502,
+                "The SSO provider returned an invalid userinfo response",
+                code="oidc_provider_error",
+            )
+
+        userinfo_sub = userinfo.get("sub")
+        if (
+            not isinstance(userinfo_sub, str)
+            or not userinfo_sub
+            or not hmac.compare_digest(
+                userinfo_sub.encode("utf-8"), subject.encode("utf-8")
+            )
+        ):
+            LOGGER.info("Rejected OIDC callback: invalid userinfo subject")
+            raise CodedHTTPException(
+                401,
+                "The SSO provider could not verify this sign-in",
+                code="oidc_verification_failed",
+            )
+
+        merged = dict(claims)
+        for field in ("email", "name", "preferred_username"):
+            existing = merged.get(field)
+            if isinstance(existing, str) and existing.strip():
+                continue
+            candidate = userinfo.get(field)
+            if isinstance(candidate, str) and candidate.strip():
+                merged[field] = candidate
+        if "email_verified" not in merged and isinstance(
+            userinfo.get("email_verified"), bool
+        ):
+            merged["email_verified"] = userinfo["email_verified"]
+        return merged
 
 
 oidc_client = OidcClient()

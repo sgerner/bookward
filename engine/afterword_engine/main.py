@@ -2714,7 +2714,11 @@ async def _oidc_metadata():
 
 
 @app.get("/auth/oidc/start")
-async def oidc_start(request: Request, intent: Literal["login", "link", "enroll"] = "login"):
+async def oidc_start(
+    request: Request,
+    intent: Literal["login", "link", "enroll"] = "login",
+    prompt: str | None = Query(default=None, max_length=64),
+):
     account = getattr(request.state, "account", None)
     if intent == "link" and not account:
         raise CodedHTTPException(
@@ -2771,6 +2775,7 @@ async def oidc_start(request: Request, intent: Literal["login", "link", "enroll"
         nonce=nonce,
         code_challenge=challenge,
         intent=intent,
+        prompt="select_account" if prompt == "select_account" else None,
     )
     return {"authorization_url": authorization_url, "csrf": csrf}
 
@@ -2796,9 +2801,15 @@ async def oidc_callback(request: Request, code: str = Query(min_length=1, max_le
     )
     subject = claims["sub"]
     email_claim = claims.get("email")
-    email = email_claim[:320] if isinstance(email_claim, str) else ""
-    name_claim = claims.get("name") or claims.get("preferred_username")
-    name = (name_claim if isinstance(name_claim, str) else email or "SSO user")[:160]
+    email = email_claim.strip()[:320] if isinstance(email_claim, str) else ""
+    raw_name = claims.get("name")
+    claim_display_name = raw_name.strip()[:160] if isinstance(raw_name, str) else ""
+    if not claim_display_name:
+        raw_preferred = claims.get("preferred_username")
+        claim_display_name = (
+            raw_preferred.strip()[:160] if isinstance(raw_preferred, str) else ""
+        )
+    name = (claim_display_name or email or "SSO user")[:160]
     if transaction_record["purpose"] == "link":
         current = getattr(request.state, "account", None)
         if not current or current["id"] != transaction_record["account_id"]:
@@ -2839,7 +2850,9 @@ async def oidc_callback(request: Request, code: str = Query(min_length=1, max_le
             )
         return {"enroll_verified": True, "account": current}
 
-    resolution = identity_store.resolve_oidc_identity(issuer, subject)
+    resolution = identity_store.refresh_oidc_identity(
+        issuer, subject, email, claim_display_name
+    )
     if resolution.status == "disabled":
         raise CodedHTTPException(
             403,
