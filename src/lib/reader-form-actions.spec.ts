@@ -733,6 +733,56 @@ describe('reader-form-actions enhancers and reload policy', () => {
 		expect(pendingKeys.has('shortlist-read-77')).toBe(false);
 		expect(markReadSuccess).toHaveBeenCalledTimes(1);
 
+		// Invalid or future read_at dates cancel before setPending or startOptimistic runs
+		const guardedErrors: string[] = [];
+		const guardedPending = vi.fn();
+		const guardedOptimistic = vi.fn();
+		const guardedSubmit = createMarkReadSubmit({
+			bookId: 88,
+			setError: (msg) => guardedErrors.push(msg),
+			setPending: guardedPending,
+			startOptimistic: guardedOptimistic,
+			onSuccess: vi.fn()
+		});
+
+		for (const [invalidDate, expectedMessage] of [
+			['not-a-date', 'Enter a valid completion date (YYYY, YYYY-MM, or YYYY-MM-DD).'],
+			['2024-02-30', 'Enter a valid completion date (YYYY, YYYY-MM, or YYYY-MM-DD).'],
+			['2999-01-01', 'Completion date cannot be in the future.'],
+			['2999-06', 'Completion date cannot be in the future.']
+		] as const) {
+			guardedErrors.length = 0;
+			const invalidForm = new FormData();
+			invalidForm.set('read_at', invalidDate);
+			invalidForm.set('timezone', 'UTC');
+			const cancelInvalid = vi.fn();
+			const resultHandler = guardedSubmit({
+				formData: invalidForm,
+				submitter: null,
+				cancel: cancelInvalid
+			} as never);
+			expect(resultHandler).toBeUndefined();
+			expect(cancelInvalid).toHaveBeenCalledTimes(1);
+			expect(guardedErrors).toEqual([expectedMessage]);
+			expect(guardedPending).not.toHaveBeenCalled();
+			expect(guardedOptimistic).not.toHaveBeenCalled();
+		}
+
+		// Valid partial or full dates pass pre-validation and run optimistic update
+		const validForm = new FormData();
+		validForm.set('read_at', '2024-05');
+		validForm.set('timezone', 'UTC');
+		const cancelValid = vi.fn();
+		const validHandler = guardedSubmit({
+			formData: validForm,
+			submitter: null,
+			cancel: cancelValid
+		} as never);
+		expect(validHandler).toEqual(expect.any(Function));
+		expect(cancelValid).not.toHaveBeenCalled();
+		expect(guardedPending).toHaveBeenCalledWith('shortlist-read-88', true);
+		expect(guardedOptimistic).toHaveBeenCalledTimes(1);
+
 		// 2. createUndoDecisionSubmit: blocks duplicate activation while pending and recovers after error
 		const undoSubmit = createUndoDecisionSubmit({
 			key: 'undo-77',
