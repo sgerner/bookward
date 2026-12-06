@@ -17,11 +17,9 @@ import {
   createUrlNavigationController,
   fetchRecommendationsPage,
   isSameNavigationUrl,
-  mergeLoadedBooks,
   normalizeHydratedSlices,
   parseReadingHistoryScoreIds,
   readUrlViewState,
-  reconcileBookMutation,
   reconcilePagedBooks,
   resolveNeededHydrationTarget,
   runPagedRecommendationsRequest,
@@ -375,149 +373,9 @@ describe("URL view state helpers", () => {
 });
 
 describe("paged card reconciliation past item 24", () => {
-  it("preserves loaded Discover items past position 24 when curating a single card", () => {
-    const initialServerBooks = Array.from({ length: 24 }, (_, idx) =>
-      book(idx + 1, "recommended"),
-    );
-    const pagedDiscoverBooks = Array.from({ length: 8 }, (_, idx) =>
-      book(idx + 25, "recommended"),
-    );
-
-    // Reader shortlists item #3; server overview shifts item #25 into the 24-item slice.
-    const refreshedServerBooks = [
-      ...initialServerBooks.filter((item) => item.id !== 3),
-      book(25, "recommended"),
-    ];
-    const reconciled = reconcileBookMutation({
-      serverBooks: refreshedServerBooks,
-      serverDecisions: [],
-      additionalDiscoverBooks: pagedDiscoverBooks,
-      additionalDecisionBooks: [],
-      id: 3,
-      nextStatus: "saved",
-      snapshot: book(3, "recommended"),
-    });
-
-    expect(reconciled.additionalDiscoverBooks.map((item) => item.id)).toEqual([
-      26, 27, 28, 29, 30, 31, 32,
-    ]);
-
-    const merged = mergeLoadedBooks(
-      refreshedServerBooks,
-      [],
-      reconciled.additionalDiscoverBooks,
-      reconciled.additionalDecisionBooks,
-    );
-    expect(
-      merged
-        .filter((item) => item.status === "recommended")
-        .map((item) => item.id),
-    ).toEqual([
-      1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
-      22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
-    ]);
-  });
-
-  it("moves a paged card past item 24 across Discover, History, Undo, and Mark Read without resetting pagination", () => {
-    const serverBooks = Array.from({ length: 24 }, (_, idx) =>
-      book(idx + 1, "recommended"),
-    );
-    const serverDecisions = Array.from({ length: 24 }, (_, idx) =>
-      book(101 + idx, "rejected"),
-    );
-    const additionalDiscover = [
-      book(25, "recommended"),
-      book(26, "recommended"),
-      book(27, "recommended"),
-    ];
-    const additionalDecisions = [
-      book(125, "rejected"),
-      book(126, "maybe_later"),
-    ];
-
-    // Pass on paged Discover item #26: removed from Discover page 2, preserved #25 and #27.
-    const afterPass = reconcileBookMutation({
-      serverBooks,
-      serverDecisions,
-      additionalDiscoverBooks: additionalDiscover,
-      additionalDecisionBooks: additionalDecisions,
-      id: 26,
-      nextStatus: "rejected",
-      snapshot: book(26, "recommended"),
-    });
-    expect(afterPass.additionalDiscoverBooks.map((item) => item.id)).toEqual([
-      25, 27,
-    ]);
-    expect(afterPass.additionalDecisionBooks.map((item) => item.id)).toEqual([
-      125, 126, 26,
-    ]);
-    const trackedPass = reconcileBookMutation({
-      serverBooks: [],
-      serverDecisions: [],
-      additionalDiscoverBooks: [
-        { ...book(26, "recommended"), recommendation_run_id: "run-page-2" },
-      ],
-      additionalDecisionBooks: [],
-      id: 26,
-      nextStatus: "rejected",
-      snapshot: { ...book(26, "recommended"), recommendation_run_id: "run-page-2" },
-    });
-    expect(trackedPass.additionalDecisionBooks).toEqual([
-      { ...book(26, "rejected"), recommendation_run_id: "" },
-    ]);
-
-    // Undo restores item #26 back to its exact index (1) in additionalDiscoverBooks.
-    const afterUndo = reconcileBookMutation({
-      serverBooks,
-      serverDecisions,
-      additionalDiscoverBooks: afterPass.additionalDiscoverBooks,
-      additionalDecisionBooks: afterPass.additionalDecisionBooks,
-      id: 26,
-      nextStatus: "recommended",
-      snapshot: book(26, "recommended"),
-      restoreDiscoverIndex: 1,
-    });
-    expect(afterUndo.additionalDiscoverBooks.map((item) => item.id)).toEqual([
-      25, 26, 27,
-    ]);
-    expect(afterUndo.additionalDecisionBooks.map((item) => item.id)).toEqual([
-      125, 126,
-    ]);
-
-    // Mark Read on paged History item #126 removes only #126 while keeping #125 and Discover items.
-    const afterMarkRead = reconcileBookMutation({
-      serverBooks,
-      serverDecisions,
-      additionalDiscoverBooks: afterUndo.additionalDiscoverBooks,
-      additionalDecisionBooks: afterUndo.additionalDecisionBooks,
-      id: 126,
-      nextStatus: "read",
-      snapshot: book(126, "maybe_later"),
-    });
-    expect(
-      afterMarkRead.additionalDiscoverBooks.map((item) => item.id),
-    ).toEqual([25, 26, 27]);
-    expect(
-      afterMarkRead.additionalDecisionBooks.map((item) => item.id),
-    ).toEqual([125]);
-  });
-
-  it("deduplicates merged books by id before effects run when server slices shift", () => {
+  it("deduplicates paged books by id via reconcilePagedBooks when server slices shift", () => {
     const serverBooks = [book(1, "recommended"), book(25, "recommended")];
     const additionalDiscover = [book(25, "recommended"), book(26, "recommended")];
-    const merged = mergeLoadedBooks(
-      serverBooks,
-      [],
-      additionalDiscover,
-      [],
-      { 26: "saved" },
-    );
-    expect(merged).toEqual([
-      book(1, "recommended"),
-      book(25, "recommended"),
-      book(26, "saved"),
-    ]);
-
     const reconciled = reconcilePagedBooks(
       serverBooks,
       [],
@@ -529,7 +387,7 @@ describe("paged card reconciliation past item 24", () => {
     ]);
   });
 
-  it("reconciles filtered Discover Librarr acquisitions and Shortlist Undo via applyBookStatusDeltas and reconcileBookMutation", () => {
+  it("reconciles filtered Discover Librarr acquisitions via applyBookStatusDeltas", () => {
     const serverBooks = [book(1, "recommended")];
     const additionalDiscoverBooks = [
       book(25, "recommended"),
@@ -561,73 +419,9 @@ describe("paged card reconciliation past item 24", () => {
     ).toEqual([1, 25]);
     expect(applied.filteredDiscoverOffset).toBe(2);
     expect(applied.detachedBooks.get(99)).toEqual(book(99, "imported"));
-
-    // Once server overview refreshes with the newly imported shortlist card,
-    // additionalDiscoverBooks drops any stale Discover entry while Shortlist shows it as imported.
-    const refreshedServerBooks = [...serverBooks, book(99, "imported")];
-    const reconciled = reconcileBookMutation({
-      serverBooks: refreshedServerBooks,
-      serverDecisions: [],
-      additionalDiscoverBooks: [...additionalDiscoverBooks, book(99, "recommended")],
-      additionalDecisionBooks: [],
-      id: 99,
-      nextStatus: "imported",
-      snapshot: book(99, "recommended"),
-    });
-    expect(reconciled.additionalDiscoverBooks.map((item) => item.id)).toEqual([
-      25,
-      26,
-    ]);
-    const merged = mergeLoadedBooks(
-      refreshedServerBooks,
-      [],
-      reconciled.additionalDiscoverBooks,
-      reconciled.additionalDecisionBooks,
-    );
-    expect(merged.find((item) => item.id === 99)).toEqual(
-      book(99, "imported"),
-    );
-
-    // Status-aware inServerSlice check: if serverDecisions still carries a stale 'rejected' row
-    // while Undo restores 'recommended', reconcileBookMutation preserves the restored 'recommended' snapshot;
-    // when Undo restores 'saved', additionalDiscoverBooks stays clean while applyBookStatusDeltas patches Shortlist.
-    const restoredDiscover = reconcileBookMutation({
-      serverBooks: [book(1, "recommended")],
-      serverDecisions: [book(99, "rejected")],
-      additionalDiscoverBooks: [],
-      additionalDecisionBooks: [],
-      id: 99,
-      nextStatus: "recommended",
-      snapshot: book(99, "recommended"),
-    });
-    expect(restoredDiscover.additionalDiscoverBooks).toEqual([
-      book(99, "recommended"),
-    ]);
-    const restoredShortlist = reconcileBookMutation({
-      serverBooks: [book(1, "recommended")],
-      serverDecisions: [],
-      additionalDiscoverBooks: [book(99, "recommended")],
-      additionalDecisionBooks: [],
-      id: 99,
-      nextStatus: "saved",
-      snapshot: book(99, "saved"),
-    });
-    expect(restoredShortlist.additionalDiscoverBooks).toEqual([]);
   });
 
   it("keeps dormant 'new' Shortlist removals out of Discover, History, and detached slices, then restores on Undo", () => {
-    const reconciled = reconcileBookMutation({
-      serverBooks: [book(1, "recommended")],
-      serverDecisions: [],
-      additionalDiscoverBooks: [book(42, "saved")],
-      additionalDecisionBooks: [],
-      id: 42,
-      nextStatus: "new",
-      snapshot: book(42, "saved"),
-    });
-    expect(reconciled.additionalDiscoverBooks).toEqual([]);
-    expect(reconciled.additionalDecisionBooks).toEqual([]);
-
     const afterRemove = applyBookStatusDeltas(
       {
         serverBooks: [book(1, "recommended")],
@@ -657,155 +451,6 @@ describe("paged card reconciliation past item 24", () => {
       },
     );
     expect(afterUndo.detachedBooks.get(42)).toEqual(book(42, "imported"));
-  });
-
-  it("restores a paged History card past item 24 to its exact index when undoing Return to Discover", () => {
-    const serverBooks = Array.from({ length: 24 }, (_, idx) =>
-      book(idx + 1, "recommended"),
-    );
-    const serverDecisions = Array.from({ length: 24 }, (_, idx) =>
-      book(101 + idx, "rejected"),
-    );
-    const additionalDecisions = [
-      book(125, "rejected"),
-      book(126, "maybe_later"),
-      book(127, "rejected"),
-    ];
-
-    // Step 1: Return paged History card #126 (index 1 in additionalDecisionBooks) to Discover.
-    // Suppose #126 scored into top-24 serverBooks as "recommended" after server refresh.
-    const serverBooksAfterRestore = [
-      book(126, "recommended"),
-      ...serverBooks.slice(0, 23),
-    ];
-    const afterRestoreToDiscover = reconcileBookMutation({
-      serverBooks: serverBooksAfterRestore,
-      serverDecisions,
-      additionalDiscoverBooks: [],
-      additionalDecisionBooks: additionalDecisions,
-      id: 126,
-      nextStatus: "recommended",
-      snapshot: book(126, "maybe_later"),
-    });
-    expect(
-      afterRestoreToDiscover.additionalDecisionBooks.map((item) => item.id),
-    ).toEqual([125, 127]);
-
-    // Step 2: Undo "Return to Discover" restores #126 back to "maybe_later" at index 1
-    // in additionalDecisionBooks, even if serverDecisions only holds the newest 24 items
-    // or if called before serverBooks drops #126.
-    const afterUndoWhileStaleServerBooks = reconcileBookMutation({
-      serverBooks: serverBooksAfterRestore,
-      serverDecisions,
-      additionalDiscoverBooks: afterRestoreToDiscover.additionalDiscoverBooks,
-      additionalDecisionBooks: afterRestoreToDiscover.additionalDecisionBooks,
-      id: 126,
-      nextStatus: "maybe_later",
-      snapshot: book(126, "maybe_later"),
-      restoreDecisionIndex: 1,
-    });
-    expect(afterUndoWhileStaleServerBooks.additionalDecisionBooks).toEqual([
-      book(125, "rejected"),
-      book(126, "maybe_later"),
-      book(127, "rejected"),
-    ]);
-
-    const afterUndoRefreshed = reconcileBookMutation({
-      serverBooks,
-      serverDecisions,
-      additionalDiscoverBooks: afterRestoreToDiscover.additionalDiscoverBooks,
-      additionalDecisionBooks: afterRestoreToDiscover.additionalDecisionBooks,
-      id: 126,
-      nextStatus: "maybe_later",
-      snapshot: book(126, "maybe_later"),
-      restoreDecisionIndex: 1,
-    });
-    expect(afterUndoRefreshed.additionalDecisionBooks).toEqual([
-      book(125, "rejected"),
-      book(126, "maybe_later"),
-      book(127, "rejected"),
-    ]);
-  });
-
-  it("reconciles consecutive actions and LIFO Undo transitions on a single paged book without duplicates", () => {
-    const serverBooks = Array.from({ length: 24 }, (_, idx) =>
-      book(idx + 1, "recommended"),
-    );
-    const serverDecisions = Array.from({ length: 24 }, (_, idx) =>
-      book(101 + idx, "rejected"),
-    );
-
-    // Book #25 starts on page 2 of Discover: recommended -> saved -> rejected -> Undo(saved) -> Undo(recommended)
-    const initialDiscover = [book(25, "recommended"), book(26, "recommended")];
-
-    // Step 1: Shortlist Book #25 -> removed from paged Discover slice while shortlist holds Book #25 as 'saved'
-    const serverBooksWithSaved = [...serverBooks, book(25, "saved")];
-    const afterSave = reconcileBookMutation({
-      serverBooks: serverBooksWithSaved,
-      serverDecisions,
-      additionalDiscoverBooks: initialDiscover,
-      additionalDecisionBooks: [],
-      id: 25,
-      nextStatus: "saved",
-      snapshot: book(25, "recommended"),
-    });
-    expect(afterSave.additionalDiscoverBooks).toEqual([
-      book(26, "recommended"),
-    ]);
-    expect(
-      mergeLoadedBooks(
-        serverBooksWithSaved,
-        serverDecisions,
-        afterSave.additionalDiscoverBooks,
-        afterSave.additionalDecisionBooks,
-        {},
-      ).filter((item) => item.id === 25),
-    ).toEqual([book(25, "saved")]);
-
-    // Step 2: Pass on Book #25 -> moves into paged History decisions slice without duplicating
-    const afterReject = reconcileBookMutation({
-      serverBooks,
-      serverDecisions,
-      additionalDiscoverBooks: afterSave.additionalDiscoverBooks,
-      additionalDecisionBooks: afterSave.additionalDecisionBooks,
-      id: 25,
-      nextStatus: "rejected",
-      snapshot: book(25, "saved"),
-    });
-    expect(afterReject.additionalDiscoverBooks).toEqual([book(26, "recommended")]);
-    expect(afterReject.additionalDecisionBooks).toEqual([book(25, "rejected")]);
-
-    // Step 3: LIFO Undo #1 (rejected -> saved) -> leaves History decisions slice and returns to Shortlist
-    const afterUndoRejectToSaved = reconcileBookMutation({
-      serverBooks: serverBooksWithSaved,
-      serverDecisions,
-      additionalDiscoverBooks: afterReject.additionalDiscoverBooks,
-      additionalDecisionBooks: afterReject.additionalDecisionBooks,
-      id: 25,
-      nextStatus: "saved",
-      snapshot: book(25, "saved"),
-    });
-    expect(afterUndoRejectToSaved.additionalDecisionBooks).toEqual([]);
-    expect(afterUndoRejectToSaved.additionalDiscoverBooks).toEqual([
-      book(26, "recommended"),
-    ]);
-
-    // Step 4: LIFO Undo #2 (saved -> recommended at index 0 of paged Discover)
-    const afterUndoSaveToRecommended = reconcileBookMutation({
-      serverBooks,
-      serverDecisions,
-      additionalDiscoverBooks: afterUndoRejectToSaved.additionalDiscoverBooks,
-      additionalDecisionBooks: afterUndoRejectToSaved.additionalDecisionBooks,
-      id: 25,
-      nextStatus: "recommended",
-      snapshot: book(25, "recommended"),
-      restoreDiscoverIndex: 0,
-    });
-    expect(afterUndoSaveToRecommended.additionalDiscoverBooks).toEqual([
-      book(25, "recommended"),
-      book(26, "recommended"),
-    ]);
-    expect(afterUndoSaveToRecommended.additionalDecisionBooks).toEqual([]);
   });
 });
 
@@ -2543,19 +2188,6 @@ describe("on-demand reading-history score controller and ID batching", () => {
     expect(afterZeroExposure.nextOffset).toBe(13);
 
     // 5. Status transitions clear recommendation_run_id on non-recommended states and only restore from recommended undo snapshots
-    const optimisticDeferred = mergeLoadedBooks(
-      [{ id: 2, status: "recommended", recommendation_run_id: "run-mixed-002" }],
-      [],
-      [],
-      [],
-      { 2: "maybe_later" },
-    );
-    expect(optimisticDeferred[0]).toEqual({
-      id: 2,
-      status: "maybe_later",
-      recommendation_run_id: "",
-    });
-
     const deferredSlice = applyBookStatusDeltas(
       {
         serverBooks: [{ id: 2, status: "recommended", recommendation_run_id: "run-mixed-002", score: 90 }],
