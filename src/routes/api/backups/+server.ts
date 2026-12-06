@@ -10,6 +10,7 @@ export const GET: RequestHandler = async ({ request }) => {
       ...status,
       recovery_hold: Boolean(status.recovery_hold),
       recovery_hold_at: status.recovery_hold_at ?? null,
+      retention_paused: Boolean(status.retention_paused ?? status.recovery_hold),
     });
   } catch (error) {
     return Response.json(

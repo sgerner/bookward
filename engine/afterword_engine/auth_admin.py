@@ -21,6 +21,7 @@ from .backups import (
     dismiss_recovery_hold,
     identity_backup_status,
     guard_against_offline_auth_restore,
+    profile_restore_lock,
     restore_auth_backup,
 )
 from .database import is_profile_tombstoned
@@ -28,6 +29,7 @@ from .profiles import (
     auth_path,
     profile_ids,
     profiles_journal_summary,
+    set_account_role_by_target,
 )
 from .tenancy import ProfileDeletedError, profile_scope
 
@@ -120,6 +122,24 @@ def main(argv: list[str] | None = None):
         "--confirm",
         action="store_true",
         help="Confirm keeping the current database or identity registry and resuming retention pruning",
+    )
+    set_role = commands.add_parser(
+        "set-role",
+        help="Promote or demote an account between user and admin roles",
+    )
+    set_role.add_argument(
+        "username",
+        help="Username or account ID to update",
+    )
+    set_role.add_argument(
+        "role",
+        choices=("user", "admin"),
+        help="Target role ('user' or 'admin')",
+    )
+    set_role.add_argument(
+        "--confirm",
+        action="store_true",
+        help="Confirm updating the account role (revoking active browser sessions upon demotion)",
     )
     args = parser.parse_args(argv)
     if args.command == "list":
@@ -272,12 +292,39 @@ def main(argv: list[str] | None = None):
             parser.error(
                 "Releasing a recovery hold resumes scheduled backups and retention pruning for the current database; pass --confirm to proceed"
             )
+        try:
+            with guard_against_offline_auth_restore():
+                if target in _AUTH_HOLD_TARGETS:
+                    with profile_restore_lock(auth_path(), purpose="release-hold"):
+                        result = dismiss_auth_recovery_hold(confirm=True)
+                        had_hold = bool(result.get("released"))
+                else:
+                    known_profiles = {"legacy"}
+                    if auth_path().is_file():
+                        known_profiles.update(profile_ids(active_only=False))
+                    if target not in known_profiles:
+                        known_profiles.update(
+                            item["profile_id"]
+                            for item in profiles_journal_summary(
+                                include_recovery_hold=True
+                            )
+                        )
+                    if target not in known_profiles:
+                        safe_target = target.replace("\r", "").replace("\n", "")
+                        if target != "legacy" and is_profile_tombstoned(target):
+                            parser.error(
+                                "Account deletion is incomplete; retry deleting this account"
+                            )
+                        parser.error(f"Profile not found: {safe_target}")
+                    with (
+                        profile_scope(target),
+                        profile_restore_lock(purpose="release-hold"),
+                    ):
+                        result = dismiss_recovery_hold(confirm=True)
+                        had_hold = bool(result.get("released"))
+        except (ProfileDeletedError, BackupError, ValueError) as exc:
+            parser.error(str(exc))
         if target in _AUTH_HOLD_TARGETS:
-            try:
-                result = dismiss_auth_recovery_hold(confirm=True)
-                had_hold = bool(result.get("released"))
-            except (BackupError, ValueError) as exc:
-                parser.error(str(exc))
             LOGGER.warning(
                 "Operator released identity-registry recovery hold actor=cli target=auth-registry released=%s",
                 had_hold,
@@ -290,25 +337,6 @@ def main(argv: list[str] | None = None):
             else:
                 print("No active recovery hold found for auth-registry.")
             return
-        known_profiles = {"legacy"}
-        if auth_path().is_file():
-            known_profiles.update(profile_ids(active_only=False))
-        if target not in known_profiles:
-            known_profiles.update(item["profile_id"] for item in profiles_journal_summary())
-        if target not in known_profiles:
-            safe_target = target.replace("\r", "").replace("\n", "")
-            try:
-                if target != "legacy" and is_profile_tombstoned(target):
-                    parser.error("Account deletion is incomplete; retry deleting this account")
-            except ValueError as exc:
-                parser.error(str(exc))
-            parser.error(f"Profile not found: {safe_target}")
-        try:
-            with profile_scope(target):
-                result = dismiss_recovery_hold(confirm=True)
-                had_hold = bool(result.get("released"))
-        except (ProfileDeletedError, BackupError, ValueError) as exc:
-            parser.error(str(exc))
         safe_profile = target.replace("\r", "").replace("\n", "")
         LOGGER.warning(
             "Operator released recovery hold actor=cli profile_id=%s released=%s",
@@ -322,6 +350,51 @@ def main(argv: list[str] | None = None):
             )
         else:
             print(f"No active recovery hold found for profile {target}.")
+        return
+    if args.command == "set-role":
+        target_account = args.username.strip()
+        if not target_account:
+            parser.error("Provide a username or account ID to update")
+        if not args.confirm:
+            parser.error(
+                "Changing an account role updates administrative privileges (and revokes sessions upon demotion); pass --confirm to proceed"
+            )
+        try:
+            with guard_against_offline_auth_restore():
+                if not auth_path().is_file():
+                    print("Identity registry database not found.", file=sys.stderr)
+                    raise SystemExit(1)
+                updated = set_account_role_by_target(
+                    target_account,
+                    args.role,
+                    actor_label="cli",
+                )
+        except BackupError as exc:
+            parser.error(str(exc))
+        except (LookupError, ValueError) as exc:
+            print(_sanitize_log_field(exc), file=sys.stderr)
+            raise SystemExit(1) from exc
+        label = (
+            updated["username"]
+            if updated["has_local_username"]
+            else (updated["display_name"].strip() or updated["id"])
+        )
+        safe_label = _sanitize_log_field(label)
+        if updated["previous_role"] == updated["role"]:
+            print(
+                f"Account {safe_label} ({updated['id']}) already has role {updated['role']}."
+            )
+        elif updated["role"] == "user":
+            print(
+                f"Updated account {safe_label} ({updated['id']}) role from "
+                f"{updated['previous_role']} to {updated['role']} "
+                f"(revoked {updated['revoked_sessions']} active sessions)."
+            )
+        else:
+            print(
+                f"Updated account {safe_label} ({updated['id']}) role from "
+                f"{updated['previous_role']} to {updated['role']}."
+            )
         return
     if not args.confirm:
         parser.error("Restoring replaces the account registry; pass --confirm after stopping the engine")

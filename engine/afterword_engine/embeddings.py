@@ -8,6 +8,7 @@ import ipaddress
 import json
 import os
 import re
+import threading
 import time
 from typing import Any
 from urllib.parse import urlparse, urlunsplit
@@ -25,8 +26,9 @@ from .http_bounds import (
     stream_json_async,
 )
 from .security import (
+    parse_allowed_hosts,
     redact_url,
-    resolve_public_target,
+    resolve_pinned_target_async,
     safe_error_message,
     sanitize_pinned_error_message,
 )
@@ -104,11 +106,7 @@ FASTEMBED_MODEL_PRESETS: tuple[dict[str, Any], ...] = (
 
 def embedding_allowed_hosts(raw: str | None = None) -> set[str]:
     source = settings.embedding_allowed_hosts if raw is None else raw
-    return {
-        host.strip().lower().rstrip(".").strip("[]")
-        for host in str(source or "").split(",")
-        if host.strip().rstrip(".").strip("[]")
-    }
+    return parse_allowed_hosts(source)
 
 
 def looks_like_local_embedding_host(host: str) -> bool:
@@ -254,6 +252,7 @@ def _canonical_embedding_url(base_url: str, suffix: str) -> tuple[httpx.URL, str
     authority_host = f"[{hostname}]" if is_ipv6 else hostname
     authority = f"{authority_host}:{port}" if port is not None else authority_host
     return httpx.URL(urlunsplit((scheme, authority, full_path, "", ""))), hostname
+
 
 
 def _extract_error_detail_from_bytes(
@@ -407,38 +406,26 @@ async def _request_embedding_json(
 ) -> Any:
     verb = method.strip().upper() or "POST"
     original, hostname = _canonical_embedding_url(base_url, suffix)
-    request_headers = dict(headers or {})
-    if hostname in embedding_allowed_hosts():
-        async with httpx.AsyncClient(
-            timeout=timeout_seconds,
-            follow_redirects=False,
-            trust_env=False,
-        ) as client:
-            return await _stream_embedding_json(
-                client,
-                verb,
-                original,
-                headers=request_headers,
-                json_body=json_body,
-                max_bytes=settings.embedding_max_bytes,
-                size_error=size_error,
-                api_key=api_key,
-            )
-
-    _, address, resolved_host = await asyncio.to_thread(
-        resolve_public_target,
-        str(original),
+    target = await resolve_pinned_target_async(
+        original,
         allow_http=original.scheme == "http",
+        allowed_hosts=embedding_allowed_hosts(),
     )
-    pinned = original.copy_with(host=address)
-    default_port = 443 if original.scheme == "https" else 80
-    host_display = f"[{resolved_host}]" if ":" in resolved_host else resolved_host
-    host_header = (
-        host_display
-        if original.port in (None, default_port)
-        else f"{host_display}:{original.port}"
-    )
-    pinned_headers = {**request_headers, "Host": host_header}
+    request_headers = dict(headers or {})
+    request_url = original
+    extensions: dict[str, Any] | None = None
+    if target.pinned and target.address:
+        request_url = original.copy_with(host=target.address)
+        default_port = 443 if original.scheme == "https" else 80
+        display_host = f"[{target.hostname}]" if ":" in target.hostname else target.hostname
+        host_header = (
+            display_host
+            if original.port in (None, default_port)
+            else f"{display_host}:{original.port}"
+        )
+        request_headers["Host"] = host_header
+        extensions = {"sni_hostname": target.hostname}
+
     async with httpx.AsyncClient(
         timeout=timeout_seconds,
         follow_redirects=False,
@@ -449,28 +436,29 @@ async def _request_embedding_json(
             return await _stream_embedding_json(
                 client,
                 verb,
-                pinned,
-                headers=pinned_headers,
-                extensions={"sni_hostname": resolved_host},
+                request_url,
+                headers=request_headers,
+                extensions=extensions,
                 json_body=json_body,
                 max_bytes=settings.embedding_max_bytes,
                 size_error=size_error,
                 public_request=public_request,
                 api_key=api_key,
-                pinned_address=address,
-                logical_host=resolved_host,
+                pinned_address=target.address or "",
+                logical_host=target.hostname or hostname,
             )
         except httpx.RequestError as exc:
             sanitized = sanitize_pinned_error_message(
                 exc,
-                address=address,
-                hostname=resolved_host,
+                address=target.address or "",
+                hostname=target.hostname or hostname,
             )
             try:
                 rewritten = type(exc)(sanitized, request=public_request)
             except TypeError:
                 rewritten = httpx.RequestError(sanitized, request=public_request)
             raise rewritten from None
+
 
 
 async def _post_embedding_json(
@@ -640,12 +628,13 @@ class LocalHashingEmbedder(Embedder):
     def _embed_sync(self, texts: list[str]) -> list[list[float]]:
         if not texts:
             return []
+        in_worker = threading.current_thread() is not threading.main_thread()
         vectors: list[list[float]] = []
-        for start in range(0, len(texts), 32):
-            if start:
-                time.sleep(0)
+        for start in range(0, len(texts), 16):
+            if start and in_worker:
+                time.sleep(0.0002)
             batch = (
-                self.vectorizer.transform(texts[start : start + 32])
+                self.vectorizer.transform(texts[start : start + 16])
                 .toarray()
                 .astype("float32")
             )
@@ -655,12 +644,13 @@ class LocalHashingEmbedder(Embedder):
     def _embed_numpy_sync(self, texts: list[str]) -> list[np.ndarray]:
         if not texts:
             return []
+        in_worker = threading.current_thread() is not threading.main_thread()
         vectors: list[np.ndarray] = []
-        for start in range(0, len(texts), 32):
-            if start:
-                time.sleep(0)
+        for start in range(0, len(texts), 16):
+            if start and in_worker:
+                time.sleep(0.0002)
             batch = (
-                self.vectorizer.transform(texts[start : start + 32])
+                self.vectorizer.transform(texts[start : start + 16])
                 .toarray()
                 .astype("float32")
             )
